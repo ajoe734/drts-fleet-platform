@@ -1172,6 +1172,110 @@ export class BillingSettlementRepository {
     );
   }
 
+  /**
+   * Atomically deduplicates and inserts an active bank settlement statement
+   * dispute for `(tenantId, channelKey, tripId)` across concurrent callers and
+   * multiple API instances using a transaction-scoped PostgreSQL advisory lock.
+   */
+  async createTenantSettlementStatementDisputeIfAbsent(input: {
+    tenantId: string;
+    period: string;
+    tripId: string;
+    channelKey: string;
+    issue: ReconciliationIssueRecord;
+  }): Promise<
+    | { created: true; issue: ReconciliationIssueRecord }
+    | { created: false; existingIssue: ReconciliationIssueRecord }
+  > {
+    if (!this.isEnabled()) {
+      throw new Error("Billing settlement persistence is unavailable.");
+    }
+    const client = await this.databaseService!.connect();
+    const lockKey = `settlement-statement-dispute:${input.tenantId}:${input.channelKey}:${input.tripId}`;
+    let inTransaction = false;
+    let releaseError: Error | undefined;
+    try {
+      await client.query("BEGIN");
+      inTransaction = true;
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [lockKey],
+      );
+      const existingResult = await client.query<JsonRecordRow>(
+        `SELECT record
+           FROM billing.phase1_reconciliation_issues
+          WHERE channel_key = $1
+            AND COALESCE(record->>'tenantId', '') = $2
+            AND COALESCE(record->>'orderId', '') = $3
+            AND status <> 'resolved'
+          ORDER BY updated_at DESC, created_at DESC
+          LIMIT 1`,
+        [input.channelKey, input.tenantId, input.tripId],
+      );
+      const existingIssue = existingResult.rows
+        .map((row) =>
+          this.parseRecord<ReconciliationIssueRecord>(
+            row.record,
+            "billing.phase1_reconciliation_issues",
+          ),
+        )
+        .find((issue) => issue.status !== "resolved");
+      if (existingIssue) {
+        await client.query("COMMIT");
+        inTransaction = false;
+        return { created: false, existingIssue };
+      }
+
+      await client.query(
+        `
+          INSERT INTO billing.phase1_reconciliation_issues (
+            issue_id,
+            issue_type,
+            status,
+            channel_key,
+            owner_id,
+            created_at,
+            updated_at,
+            record
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8::jsonb
+          )
+        `,
+        [
+          input.issue.issueId,
+          input.issue.issueType,
+          input.issue.status,
+          input.issue.channelKey,
+          input.issue.ownerId,
+          input.issue.createdAt,
+          input.issue.updatedAt,
+          JSON.stringify(input.issue),
+        ],
+      );
+      await client.query("COMMIT");
+      inTransaction = false;
+      return { created: true, issue: input.issue };
+    } catch (error) {
+      if (inTransaction) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          releaseError =
+            rollbackError instanceof Error
+              ? rollbackError
+              : new Error(String(rollbackError));
+        }
+      }
+      throw error;
+    } finally {
+      if (releaseError) {
+        client.release(releaseError);
+      } else {
+        client.release();
+      }
+    }
+  }
+
   async findCommittedReconciliationIssue(
     issueId: string,
   ): Promise<ReconciliationIssueRecord | null> {

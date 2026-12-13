@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import jwt from "jsonwebtoken";
@@ -175,15 +176,19 @@ describe("S1F-BANK-002 Statement Artifacts and Role Authorization", () => {
               `%PDF-1.4\n% ${artifactId} ${tenantHeader}\n%%EOF\n`,
               "utf8",
             );
+            const pdfSha256 = createHash("sha256")
+              .update(pdfPayload)
+              .digest("hex");
             return new Response(pdfPayload, {
               status: 200,
               headers: {
                 "content-type": "application/pdf",
                 "content-disposition": `attachment; filename="${artifactId}.pdf"`,
                 "x-drts-artifact-id": artifactId,
-                "x-drts-artifact-sha256": isContoso
-                  ? "b".repeat(64)
-                  : "a".repeat(64),
+                "x-drts-artifact-sha256": pdfSha256,
+                "x-drts-statement-manifest-hash": isContoso
+                  ? "e".repeat(64)
+                  : "f".repeat(64),
                 "x-drts-signature-key-id": "phase1-controlled-download-key-v1",
                 "x-drts-signature-version": "1",
                 "x-drts-signature": isContoso

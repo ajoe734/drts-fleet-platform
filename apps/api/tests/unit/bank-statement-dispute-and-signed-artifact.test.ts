@@ -1,18 +1,22 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { getIamTenantRoleScopes } from "@drts/contracts";
+import { getIamTenantRoleScopes, type ReconciliationIssueRecord } from "@drts/contracts";
+import type { Pool, PoolClient } from "pg";
+import * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
 
 import {
   resolveRouteAuthPolicy,
   type BootstrapRequestIdentity,
 } from "../../src/common/auth";
 import { verifyControlledDownloadSignature } from "../../src/common/controlled-download";
+import { DatabaseService } from "../../src/common/db";
 import {
   DocumentArtifactRebuildRegistry,
   InMemoryDocumentArtifactStore,
 } from "../../src/common/document-artifacts";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { BillingSettlementController } from "../../src/modules/billing-settlement/billing-settlement.controller";
+import { BillingSettlementRepository } from "../../src/modules/billing-settlement/billing-settlement.repository";
 import { BillingSettlementService } from "../../src/modules/billing-settlement/billing-settlement.service";
 import { ControlledDownloadController } from "../../src/modules/controlled-download/controlled-download.controller";
 
@@ -99,6 +103,29 @@ async function readStreamableBytes(streamable: { getStream(): NodeJS.ReadableStr
   return Buffer.concat(chunks);
 }
 
+async function extractPdfReadableText(pdfBytes: Buffer): Promise<string> {
+  const loadingTask = pdfjsLib.getDocument({
+    data: new Uint8Array(pdfBytes),
+    useSystemFonts: true,
+    isEvalSupported: false,
+  });
+  const doc = await loadingTask.promise;
+  try {
+    const pages: string[] = [];
+    for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber += 1) {
+      const page = await doc.getPage(pageNumber);
+      const content = await page.getTextContent();
+      const pageText = content.items
+        .map((item) => ("str" in item ? item.str : ""))
+        .join(" ");
+      pages.push(pageText);
+    }
+    return pages.join("\n");
+  } finally {
+    await loadingTask.destroy();
+  }
+}
+
 describe("Bank settlement statement dispute reporting and signed PDF artifact download", () => {
   it("enforces tenant billing scopes in central route policy", () => {
     const listPolicy = resolveRouteAuthPolicy(
@@ -175,11 +202,21 @@ describe("Bank settlement statement dispute reporting and signed PDF artifact do
       channelKey: "partner_airport",
       status: "open",
       summary: "Subsidy cap mismatch against issuer authorization",
-      benefitReference: "BEN-ACME-202608-001",
-      issuerAuthorizationRef: "AUTH-ACME-001",
+      benefitReferenceMasked: "BEN-...01",
+      issuerAuthorizationRefMasked: "AUTH...01",
       openedBy: financeIdentity.actorId,
     });
+    expect(JSON.stringify(created.data)).not.toContain("BEN-ACME-202608-001");
+    expect(JSON.stringify(created.data)).not.toContain("AUTH-ACME-001");
     expect(created.data.issueId).toMatch(/^recon-partner_sponsor_mismatch-/);
+
+    // Internal reconciliation issue retains full unmasked correlation for DRTS operators.
+    const internalIssue = service
+      .listReconciliationIssues({ channelKey: "partner_airport" })
+      .find((issue) => issue.issueId === created.data.issueId);
+    expect(internalIssue?.sponsorReference).toBe("BEN-ACME-202608-001");
+    expect(internalIssue?.comments[0]?.message).toContain("BEN-ACME-202608-001");
+    expect(internalIssue?.comments[0]?.message).toContain("AUTH-ACME-001");
 
     // Same idempotency key replays the exact receipt instead of failing 409.
     const replayed = await controller.reportTenantSettlementStatementDispute(
@@ -431,6 +468,13 @@ describe("Bank settlement statement dispute reporting and signed PDF artifact do
 
     const pdfBytes = await readStreamableBytes(streamable);
     expect(pdfBytes.subarray(0, 5).toString("ascii")).toBe("%PDF-");
+    const pdfReadableText = await extractPdfReadableText(pdfBytes);
+    expect(pdfReadableText).toContain("trip-acme-pdf-001");
+    expect(pdfReadableText).toContain("BEN-...01");
+    expect(pdfReadableText).toContain("AUTH...01");
+    expect(pdfReadableText).not.toContain("BEN-ACME-PDF-001");
+    expect(pdfReadableText).not.toContain("AUTH-ACME-PDF-001");
+    expect(pdfReadableText).not.toContain("raw-rider-pii-do-not-expose");
     expect(pdfBytes.toString("latin1")).not.toContain(
       "raw-rider-pii-do-not-expose",
     );
@@ -566,5 +610,657 @@ describe("Bank settlement statement dispute reporting and signed PDF artifact do
       status: 400,
       response: { error: { code: "VALIDATION_ERROR" } },
     });
+
+    // F7: non-string field types must return 400 VALIDATION_ERROR instead of TypeError.
+    await expect(
+      controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        { tripId: "trip-1", reason: 44 as unknown as string },
+        TENANT_ACME,
+        "idem-non-string-reason",
+        "req-non-string-reason",
+        financeIdentity,
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      response: { error: { code: "VALIDATION_ERROR" } },
+    });
+
+    await expect(
+      controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        { tripId: 123 as unknown as string, reason: "valid reason" },
+        TENANT_ACME,
+        undefined,
+        "req-non-string-trip",
+        financeIdentity,
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      response: { error: { code: "VALIDATION_ERROR" } },
+    });
+
+    await expect(
+      controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        {
+          tripId: "trip-1",
+          reason: "valid reason",
+          detail: { nested: true } as unknown as string,
+        },
+        TENANT_ACME,
+        undefined,
+        "req-non-string-detail",
+        financeIdentity,
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      response: { error: { code: "VALIDATION_ERROR" } },
+    });
+
+    await expect(
+      controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        null as unknown as { tripId: string; reason: string },
+        TENANT_ACME,
+        undefined,
+        "req-null-body",
+        financeIdentity,
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      response: { error: { code: "VALIDATION_ERROR" } },
+    });
+  });
+
+  it("F2: fails closed on authoritative DB read errors (trips, disputes, or periods) instead of signing PDFs or downgrading active disputes, while preserving genuine empty 404", async () => {
+    const orderRows: Array<{ order_record: unknown; task_record: unknown }> = [];
+    const issueRows: ReconciliationIssueRecord[] = [];
+    const fault = {
+      failTrips: false,
+      failDisputes: false,
+      failPeriods: false,
+    };
+
+    const executeQuery = async (sqlInput: unknown, values?: unknown[]) => {
+      const sql =
+        typeof sqlInput === "string"
+          ? sqlInput
+          : typeof (sqlInput as { text?: unknown })?.text === "string"
+            ? String((sqlInput as { text?: unknown }).text)
+            : "";
+
+      if (sql.includes("FROM billing.phase1_reconciliation_issues")) {
+        if (fault.failDisputes) {
+          throw new Error("simulated PG failure reading reconciliation issues");
+        }
+        const [channelKey, tenantId] = (values ?? []) as [string, string];
+        const filtered = issueRows.filter(
+          (issue) =>
+            issue.channelKey === channelKey && issue.tenantId === tenantId,
+        );
+        return {
+          command: "SELECT",
+          rowCount: filtered.length,
+          oid: 0,
+          fields: [],
+          rows: filtered.map((record) => ({ record: structuredClone(record) })),
+        };
+      }
+
+      if (
+        sql.includes("FROM ops.phase1_driver_tasks") &&
+        sql.includes("SELECT DISTINCT")
+      ) {
+        if (fault.failPeriods) {
+          throw new Error("simulated PG failure listing statement periods");
+        }
+        return {
+          command: "SELECT",
+          rowCount: orderRows.length > 0 ? 1 : 0,
+          oid: 0,
+          fields: [],
+          rows: orderRows.length > 0 ? [{ period_month: "2026-08" }] : [],
+        };
+      }
+
+      if (sql.includes("FROM ops.phase1_driver_tasks")) {
+        if (fault.failTrips) {
+          throw new Error("simulated PG failure reading completed trips");
+        }
+        const [, periodStart] = (values ?? []) as [string, string];
+        const matching = periodStart?.startsWith("2026-08") ? orderRows : [];
+        return {
+          command: "SELECT",
+          rowCount: matching.length,
+          oid: 0,
+          fields: [],
+          rows: matching.map((row) => structuredClone(row)),
+        };
+      }
+
+      return { command: "SELECT", rowCount: 0, oid: 0, fields: [], rows: [] };
+    };
+
+    const fakePool = {
+      query: executeQuery,
+      connect: async () =>
+        ({
+          query: executeQuery,
+          release: () => undefined,
+        }) as unknown as PoolClient,
+      end: async () => undefined,
+    } as unknown as Pool;
+
+    const databaseService = new DatabaseService(fakePool);
+    const repository = new BillingSettlementRepository(databaseService);
+    const audit = new AuditNotificationService();
+    const artifactStore = new InMemoryDocumentArtifactStore();
+    const rebuildRegistry = new DocumentArtifactRebuildRegistry();
+    const service = new BillingSettlementService(
+      audit,
+      repository,
+      undefined,
+      undefined,
+      artifactStore,
+      undefined,
+      rebuildRegistry,
+    );
+    const controller = new BillingSettlementController(service);
+    const downloadController = new ControlledDownloadController(
+      artifactStore,
+      rebuildRegistry,
+    );
+    const financeIdentity = buildTenantIdentity(
+      TENANT_ACME,
+      "tenant_finance_admin",
+    );
+
+    // Seed live trip in memory via handleOwnedMobilityTripCompleted AND in simulated PG.
+    await seedCardBenefitTrip(service, {
+      tenantId: TENANT_ACME,
+      orderId: "trip-acme-auth-001",
+      completedAt: "2026-08-10T05:30:00Z",
+      benefitReference: "BEN-ACME-AUTH-001",
+      issuerAuthorizationRef: "AUTH-ACME-AUTH-001",
+    });
+    orderRows.push({
+      order_record: {
+        orderId: "trip-acme-auth-001",
+        tenantId: TENANT_ACME,
+        passenger: { passengerId: "rider-auth-001" },
+        bookingId: null,
+        status: "completed",
+        completedAt: "2026-08-10T05:30:00Z",
+        updatedAt: "2026-08-10T05:30:00Z",
+        orderSource: "portal",
+        serviceBucket: "business_dispatch",
+        businessDispatchSubtype: "credit_card_airport_transfer",
+        costCenter: null,
+        partnerId: "partner-bank-issuer",
+        partnerProgramId: "program-airport-elite",
+        partnerEntrySlug: "bank-airport-elite",
+        eligibilityVerificationId: "elig-001",
+        issuerAuthorizationRef: "AUTH-ACME-AUTH-001",
+        benefitReference: "BEN-ACME-AUTH-001",
+        serviceProduct: "credit_card_airport_transfer",
+        quotedFare: { amountMinor: 145000, currency: "TWD" },
+      },
+      task_record: {
+        driverId: "driver-bank-001",
+        completedAt: "2026-08-10T05:30:00Z",
+        updatedAt: "2026-08-10T05:30:00Z",
+        fare: { amountMinor: 145000, currency: "TWD" },
+      },
+    });
+    issueRows.push({
+      issueId: "recon-partner_sponsor_mismatch-open-001",
+      issueType: "partner_sponsor_mismatch",
+      source: "finance_manual",
+      status: "open",
+      channelKey: "partner_airport",
+      summary: "Active dispute on trip-acme-auth-001",
+      ownerId: null,
+      openedBy: financeIdentity.actorId,
+      orderId: "trip-acme-auth-001",
+      tenantId: TENANT_ACME,
+      partnerId: "partner-bank-issuer",
+      partnerProgramId: "program-airport-elite",
+      sponsorReference: "BEN-ACME-AUTH-001",
+      mirrorOrderId: null,
+      externalOrderId: null,
+      linkedReconciliationJobId: null,
+      linkedInvoiceId: null,
+      linkedReimbursementBatchId: null,
+      forwardedFinanceContext: null,
+      resolutionCode: null,
+      resolutionSummary: null,
+      resolvedAt: null,
+      reopenCount: 0,
+      evidenceArtifactIds: [],
+      comments: [],
+      createdAt: "2026-08-10T06:00:00Z",
+      updatedAt: "2026-08-10T06:00:00Z",
+    });
+
+    // Healthy baseline: active dispute is visible, PDF download succeeds, empty period returns 404.
+    const healthyStatement = await service.getTenantSettlementStatement(
+      TENANT_ACME,
+      "2026-08",
+    );
+    expect(healthyStatement.lines[0]?.disputed).toBe(true);
+    expect(healthyStatement.artifactRef.available).toBe(true);
+    const healthyArtifact =
+      await service.downloadTenantSettlementStatementArtifact(
+        TENANT_ACME,
+        "2026-08",
+        financeIdentity,
+      );
+    const signedUrl = new URL(
+      healthyArtifact.signature.downloadUrl,
+      "https://api.example.test",
+    );
+    await expect(
+      controller.downloadTenantSettlementStatementArtifact(
+        "2025-01",
+        TENANT_ACME,
+        "req-auth-empty",
+        financeIdentity,
+      ),
+    ).rejects.toMatchObject({
+      status: 404,
+      response: { error: { code: "SETTLEMENT_STATEMENT_ARTIFACT_NOT_FOUND" } },
+    });
+
+    // Clear in-memory artifact store to verify rebuild behavior under faults.
+    const coldArtifactStore = new InMemoryDocumentArtifactStore();
+    const coldRebuildRegistry = new DocumentArtifactRebuildRegistry();
+    const coldService = new BillingSettlementService(
+      new AuditNotificationService(),
+      repository,
+      undefined,
+      undefined,
+      coldArtifactStore,
+      undefined,
+      coldRebuildRegistry,
+    );
+    const coldDownloadController = new ControlledDownloadController(
+      coldArtifactStore,
+      coldRebuildRegistry,
+    );
+
+    // 1. Both trips and disputes fail: must NOT sign/return PDF from in-memory fallback.
+    fault.failTrips = true;
+    fault.failDisputes = true;
+    await expect(
+      service.downloadTenantSettlementStatementArtifact(
+        TENANT_ACME,
+        "2026-08",
+        financeIdentity,
+      ),
+    ).rejects.toMatchObject({ status: 503 });
+    await expect(
+      coldDownloadController.resolve(
+        "report",
+        healthyArtifact.artifactId,
+        signedUrl.searchParams.get("signed_at") ?? undefined,
+        signedUrl.searchParams.get("expires_at") ?? undefined,
+        signedUrl.searchParams.get("key_id") ?? undefined,
+        signedUrl.searchParams.get("manifest_hash") ?? undefined,
+        signedUrl.searchParams.get("sig") ?? undefined,
+        signedUrl.searchParams.get("sig_v") ?? undefined,
+      ),
+    ).rejects.toMatchObject({ status: 503 });
+
+    // 2. Only disputes query fails: must NOT downgrade active disputed=true to false,
+    // must NOT issue a PDF with altered manifest, and must NOT allow duplicate dispute creation.
+    fault.failTrips = false;
+    fault.failDisputes = true;
+    await expect(
+      service.getTenantSettlementStatement(TENANT_ACME, "2026-08"),
+    ).rejects.toMatchObject({
+      status: 503,
+      response: { error: { code: "SETTLEMENT_STATEMENT_DISPUTE_READ_UNAVAILABLE" } },
+    });
+    await expect(
+      service.downloadTenantSettlementStatementArtifact(
+        TENANT_ACME,
+        "2026-08",
+        financeIdentity,
+      ),
+    ).rejects.toMatchObject({
+      status: 503,
+      response: { error: { code: "SETTLEMENT_STATEMENT_DISPUTE_READ_UNAVAILABLE" } },
+    });
+    await expect(
+      service.reportTenantSettlementStatementDispute(
+        TENANT_ACME,
+        "2026-08",
+        { tripId: "trip-acme-auth-001", reason: "Should fail closed" },
+        financeIdentity,
+      ),
+    ).rejects.toMatchObject({
+      status: 503,
+      response: { error: { code: "SETTLEMENT_STATEMENT_DISPUTE_READ_UNAVAILABLE" } },
+    });
+    await expect(
+      coldDownloadController.resolve(
+        "report",
+        healthyArtifact.artifactId,
+        signedUrl.searchParams.get("signed_at") ?? undefined,
+        signedUrl.searchParams.get("expires_at") ?? undefined,
+        signedUrl.searchParams.get("key_id") ?? undefined,
+        signedUrl.searchParams.get("manifest_hash") ?? undefined,
+        signedUrl.searchParams.get("sig") ?? undefined,
+        signedUrl.searchParams.get("sig_v") ?? undefined,
+      ),
+    ).rejects.toMatchObject({ status: 503 });
+
+    // 3. Only trips query fails: must fail closed with 503 instead of in-memory fallback or 404.
+    fault.failTrips = true;
+    fault.failDisputes = false;
+    await expect(
+      service.getTenantSettlementStatement(TENANT_ACME, "2026-08"),
+    ).rejects.toMatchObject({
+      status: 503,
+      response: { error: { code: "TENANT_INVOICE_TRIP_READ_UNAVAILABLE" } },
+    });
+    await expect(
+      service.downloadTenantSettlementStatementArtifact(
+        TENANT_ACME,
+        "2026-08",
+        financeIdentity,
+      ),
+    ).rejects.toMatchObject({
+      status: 503,
+      response: { error: { code: "TENANT_INVOICE_TRIP_READ_UNAVAILABLE" } },
+    });
+
+    // 4. Only period discovery query fails: list must fail closed with 503.
+    fault.failTrips = false;
+    fault.failPeriods = true;
+    await expect(
+      coldService.listTenantSettlementStatements(TENANT_ACME),
+    ).rejects.toMatchObject({
+      status: 503,
+      response: { error: { code: "SETTLEMENT_STATEMENT_PERIOD_READ_UNAVAILABLE" } },
+    });
+    expect(downloadController).toBeDefined();
+  });
+
+  it("F4: atomically serializes concurrent disputes with different idempotency keys across single and multiple instances so only one issue, audit, and notification are created", async () => {
+    // 1. In-process race with two distinct idempotency keys via controller.
+    const { audit, service, controller } = createHarness();
+    await seedCardBenefitTrip(service, {
+      tenantId: TENANT_ACME,
+      orderId: "trip-acme-race-001",
+      completedAt: "2026-08-11T05:30:00Z",
+      benefitReference: "BEN-ACME-RACE-001",
+      issuerAuthorizationRef: "AUTH-ACME-RACE-001",
+    });
+    const financeIdentity = buildTenantIdentity(
+      TENANT_ACME,
+      "tenant_finance_admin",
+    );
+
+    const [first, second] = await Promise.allSettled([
+      controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        { tripId: "trip-acme-race-001", reason: "Concurrent dispute A" },
+        TENANT_ACME,
+        "idem-race-key-a",
+        "req-race-a",
+        financeIdentity,
+      ),
+      controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        { tripId: "trip-acme-race-001", reason: "Concurrent dispute B" },
+        TENANT_ACME,
+        "idem-race-key-b",
+        "req-race-b",
+        financeIdentity,
+      ),
+    ]);
+
+    const fulfilled = [first, second].filter(
+      (result): result is PromiseFulfilledResult<Awaited<ReturnType<typeof controller.reportTenantSettlementStatementDispute>>> =>
+        result.status === "fulfilled",
+    );
+    const rejected = [first, second].filter(
+      (result): result is PromiseRejectedResult => result.status === "rejected",
+    );
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]!.reason).toMatchObject({
+      status: 409,
+      response: {
+        error: { code: "SETTLEMENT_STATEMENT_DISPUTE_ALREADY_OPEN" },
+      },
+    });
+
+    const openIssues = service
+      .listReconciliationIssues({ channelKey: "partner_airport" })
+      .filter(
+        (issue) =>
+          issue.orderId === "trip-acme-race-001" && issue.status !== "resolved",
+      );
+    expect(openIssues).toHaveLength(1);
+    expect(
+      audit
+        .listAuditLogs()
+        .filter(
+          (entry) =>
+            entry.actionName === "report_tenant_settlement_statement_dispute",
+        ),
+    ).toHaveLength(1);
+    expect(
+      audit
+        .listNotifications()
+        .filter(
+          (entry) =>
+            entry.channel === "ops_notice" &&
+            entry.message.includes("trip-acme-race-001"),
+        ),
+    ).toHaveLength(1);
+
+    // 2. Cross-instance race backed by real BillingSettlementRepository + pg_advisory_xact_lock.
+    const persistedIssues: ReconciliationIssueRecord[] = [];
+    const advisoryLockKeys: string[] = [];
+    let lockTail: Promise<void> = Promise.resolve();
+    const orderRows = [
+      {
+        order_record: {
+          orderId: "trip-acme-xinst-001",
+          tenantId: TENANT_ACME,
+          passenger: { passengerId: "rider-xinst-001" },
+          bookingId: null,
+          status: "completed",
+          completedAt: "2026-08-12T05:30:00Z",
+          updatedAt: "2026-08-12T05:30:00Z",
+          orderSource: "portal",
+          serviceBucket: "business_dispatch",
+          businessDispatchSubtype: "credit_card_airport_transfer",
+          costCenter: null,
+          partnerId: "partner-bank-issuer",
+          partnerProgramId: "program-airport-elite",
+          partnerEntrySlug: "bank-airport-elite",
+          eligibilityVerificationId: "elig-001",
+          issuerAuthorizationRef: "AUTH-ACME-XINST-001",
+          benefitReference: "BEN-ACME-XINST-001",
+          serviceProduct: "credit_card_airport_transfer",
+          quotedFare: { amountMinor: 145000, currency: "TWD" },
+        },
+        task_record: {
+          driverId: "driver-bank-001",
+          completedAt: "2026-08-12T05:30:00Z",
+          updatedAt: "2026-08-12T05:30:00Z",
+          fare: { amountMinor: 145000, currency: "TWD" },
+        },
+      },
+    ];
+
+    const runSharedQuery = async (
+      sqlInput: unknown,
+      values: unknown[] | undefined,
+      clientState: { releaseLock: (() => void) | null },
+    ) => {
+      const sql = typeof sqlInput === "string" ? sqlInput : "";
+      if (sql === "BEGIN") {
+        return { command: "BEGIN", rowCount: 0, oid: 0, fields: [], rows: [] };
+      }
+      if (sql.includes("pg_advisory_xact_lock")) {
+        advisoryLockKeys.push(String(values?.[0] ?? ""));
+        const previous = lockTail;
+        let release!: () => void;
+        lockTail = previous.then(
+          () =>
+            new Promise<void>((resolve) => {
+              release = resolve;
+            }),
+        );
+        await previous;
+        clientState.releaseLock = release;
+        return { command: "SELECT", rowCount: 1, oid: 0, fields: [], rows: [{}] };
+      }
+      if (sql === "COMMIT" || sql === "ROLLBACK") {
+        clientState.releaseLock?.();
+        clientState.releaseLock = null;
+        return { command: sql, rowCount: 0, oid: 0, fields: [], rows: [] };
+      }
+      if (sql.includes("INSERT INTO billing.phase1_reconciliation_issues")) {
+        // Yield once inside the lock to widen the race window between instances.
+        await Promise.resolve();
+        const record = JSON.parse(String(values?.[7])) as ReconciliationIssueRecord;
+        persistedIssues.push(record);
+        return { command: "INSERT", rowCount: 1, oid: 0, fields: [], rows: [] };
+      }
+      if (sql.includes("FROM billing.phase1_reconciliation_issues")) {
+        const [channelKey, tenantId, orderId] = (values ?? []) as [
+          string,
+          string,
+          string | undefined,
+        ];
+        const filtered = persistedIssues.filter(
+          (issue) =>
+            issue.channelKey === channelKey &&
+            issue.tenantId === tenantId &&
+            (!orderId || issue.orderId === orderId) &&
+            (!sql.includes("status <> 'resolved'") ||
+              issue.status !== "resolved"),
+        );
+        return {
+          command: "SELECT",
+          rowCount: filtered.length,
+          oid: 0,
+          fields: [],
+          rows: filtered.map((record) => ({ record: structuredClone(record) })),
+        };
+      }
+      if (sql.includes("FROM ops.phase1_driver_tasks")) {
+        return {
+          command: "SELECT",
+          rowCount: orderRows.length,
+          oid: 0,
+          fields: [],
+          rows: orderRows.map((row) => structuredClone(row)),
+        };
+      }
+      return { command: "SELECT", rowCount: 0, oid: 0, fields: [], rows: [] };
+    };
+
+    const sharedPool = {
+      query: (sqlInput: unknown, values?: unknown[]) =>
+        runSharedQuery(sqlInput, values, { releaseLock: null }),
+      connect: async () => {
+        const clientState: { releaseLock: (() => void) | null } = {
+          releaseLock: null,
+        };
+        return {
+          query: (sqlInput: unknown, values?: unknown[]) =>
+            runSharedQuery(sqlInput, values, clientState),
+          release: () => {
+            clientState.releaseLock?.();
+            clientState.releaseLock = null;
+          },
+        } as unknown as PoolClient;
+      },
+      end: async () => undefined,
+    } as unknown as Pool;
+
+    const sharedDb = new DatabaseService(sharedPool);
+    const sharedRepo = new BillingSettlementRepository(sharedDb);
+    const auditA = new AuditNotificationService();
+    const auditB = new AuditNotificationService();
+    const serviceA = new BillingSettlementService(auditA, sharedRepo);
+    const serviceB = new BillingSettlementService(auditB, sharedRepo);
+    const controllerA = new BillingSettlementController(serviceA);
+    const controllerB = new BillingSettlementController(serviceB);
+
+    const [resA, resB] = await Promise.allSettled([
+      controllerA.reportTenantSettlementStatementDispute(
+        "2026-08",
+        { tripId: "trip-acme-xinst-001", reason: "Instance A dispute" },
+        TENANT_ACME,
+        "idem-xinst-a",
+        "req-xinst-a",
+        financeIdentity,
+      ),
+      controllerB.reportTenantSettlementStatementDispute(
+        "2026-08",
+        { tripId: "trip-acme-xinst-001", reason: "Instance B dispute" },
+        TENANT_ACME,
+        "idem-xinst-b",
+        "req-xinst-b",
+        financeIdentity,
+      ),
+    ]);
+
+    const xFulfilled = [resA, resB].filter((r) => r.status === "fulfilled");
+    const xRejected = [resA, resB].filter(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+    expect(xFulfilled).toHaveLength(1);
+    expect(xRejected).toHaveLength(1);
+    expect(xRejected[0]!.reason).toMatchObject({
+      status: 409,
+      response: {
+        error: { code: "SETTLEMENT_STATEMENT_DISPUTE_ALREADY_OPEN" },
+      },
+    });
+    expect(persistedIssues).toHaveLength(1);
+    expect(advisoryLockKeys).toEqual([
+      `settlement-statement-dispute:${TENANT_ACME}:partner_airport:trip-acme-xinst-001`,
+      `settlement-statement-dispute:${TENANT_ACME}:partner_airport:trip-acme-xinst-001`,
+    ]);
+    const totalCrossInstanceAudits =
+      auditA
+        .listAuditLogs()
+        .filter(
+          (entry) =>
+            entry.actionName === "report_tenant_settlement_statement_dispute",
+        ).length +
+      auditB
+        .listAuditLogs()
+        .filter(
+          (entry) =>
+            entry.actionName === "report_tenant_settlement_statement_dispute",
+        ).length;
+    const totalCrossInstanceNotices =
+      auditA
+        .listNotifications()
+        .filter(
+          (entry) =>
+            entry.channel === "ops_notice" &&
+            entry.message.includes("trip-acme-xinst-001"),
+        ).length +
+      auditB
+        .listNotifications()
+        .filter(
+          (entry) =>
+            entry.channel === "ops_notice" &&
+            entry.message.includes("trip-acme-xinst-001"),
+        ).length;
+    expect(totalCrossInstanceAudits).toBe(1);
+    expect(totalCrossInstanceNotices).toBe(1);
   });
 });

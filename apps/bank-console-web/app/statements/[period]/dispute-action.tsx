@@ -1,9 +1,21 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { CanvasPill } from "@drts/ui-web";
 import { t, type Locale } from "@/lib/translations";
 import type { BankConsoleRole } from "@/lib/session";
+
+function createDisputeIdempotencyKey(
+  bankCode: string,
+  period: string,
+  tripId: string,
+): string {
+  const nonce =
+    typeof globalThis.crypto?.randomUUID === "function"
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `bank-dispute:${bankCode}:${period}:${tripId}:${nonce}`;
+}
 
 export interface StatementDisputeActionProps {
   period: string;
@@ -12,6 +24,7 @@ export interface StatementDisputeActionProps {
   role: BankConsoleRole;
   locale: Locale;
   canReportDispute: boolean;
+  canViewSummary?: boolean;
   initialDisputed: boolean;
   initialIssueId?: string | null;
   initialSummary?: string | null;
@@ -24,19 +37,25 @@ export function StatementDisputeAction({
   role,
   locale,
   canReportDispute,
+  canViewSummary,
   initialDisputed,
   initialIssueId = null,
   initialSummary = null,
 }: StatementDisputeActionProps) {
+  const allowSummary = canViewSummary ?? canReportDispute;
   const [disputed, setDisputed] = useState(initialDisputed);
   const [issueId, setIssueId] = useState<string | null>(initialIssueId);
-  const [summary, setSummary] = useState<string | null>(initialSummary);
+  const [summary, setSummary] = useState<string | null>(
+    allowSummary ? initialSummary : null,
+  );
   const [isOpen, setIsOpen] = useState(false);
   const [reason, setReason] = useState("");
   const [detail, setDetail] = useState("");
   const [pending, setPending] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const attemptKeyRef = useRef<string | null>(null);
+  const attemptPayloadRef = useRef<string | null>(null);
 
   if (disputed) {
     return (
@@ -45,7 +64,10 @@ export function StatementDisputeAction({
           {t("statements.actions.disputed", locale)}
         </CanvasPill>
         {issueId ? (
-          <span title={summary ?? undefined} style={{ fontSize: "0.75rem" }}>
+          <span
+            title={allowSummary && summary ? summary : undefined}
+            style={{ fontSize: "0.75rem" }}
+          >
             {issueId}
           </span>
         ) : null}
@@ -82,6 +104,25 @@ export function StatementDisputeAction({
       return;
     }
 
+    const trimmedDetail = detail.trim();
+    const payloadSignature = JSON.stringify({
+      tripId,
+      reason: trimmedReason,
+      detail: trimmedDetail,
+    });
+    if (
+      !attemptKeyRef.current ||
+      attemptPayloadRef.current !== payloadSignature
+    ) {
+      attemptKeyRef.current = createDisputeIdempotencyKey(
+        bankCode,
+        period,
+        tripId,
+      );
+      attemptPayloadRef.current = payloadSignature;
+    }
+    const idempotencyKey = attemptKeyRef.current;
+
     setPending(true);
     setErrorMessage(null);
     setStatusMessage(null);
@@ -94,36 +135,65 @@ export function StatementDisputeAction({
           cache: "no-store",
           headers: {
             "Content-Type": "application/json",
-            "Idempotency-Key": `bank-dispute:${bankCode}:${period}:${tripId}`,
+            "Idempotency-Key": idempotencyKey,
           },
           body: JSON.stringify({
             tripId,
             reason: trimmedReason,
-            ...(detail.trim() ? { detail: detail.trim() } : {}),
+            ...(trimmedDetail ? { detail: trimmedDetail } : {}),
           }),
         },
       );
       const payload = (await response.json().catch(() => null)) as {
         ok?: boolean;
-        data?: { issueId?: string; summary?: string };
+        data?: {
+          issueId?: unknown;
+          tripId?: unknown;
+          status?: unknown;
+          summary?: unknown;
+        } | null;
         error?: { code?: string; message?: string };
       } | null;
 
-      if (!response.ok || !payload?.ok) {
+      const receipt =
+        payload?.data &&
+        typeof payload.data === "object" &&
+        !Array.isArray(payload.data)
+          ? payload.data
+          : null;
+      const createdIssueId =
+        typeof receipt?.issueId === "string" ? receipt.issueId.trim() : "";
+      const returnedTripId =
+        typeof receipt?.tripId === "string" ? receipt.tripId.trim() : "";
+      const returnedStatus =
+        typeof receipt?.status === "string" ? receipt.status.trim() : "";
+      const returnedSummary =
+        typeof receipt?.summary === "string" && receipt.summary.trim()
+          ? receipt.summary.trim()
+          : trimmedReason;
+
+      if (
+        !response.ok ||
+        !payload?.ok ||
+        !createdIssueId ||
+        (returnedTripId && returnedTripId !== tripId) ||
+        returnedStatus === "resolved"
+      ) {
         setErrorMessage(
           payload?.error?.message || t("statements.dispute.failed", locale),
         );
         return;
       }
 
-      const createdIssueId = payload.data?.issueId ?? null;
+      attemptKeyRef.current = null;
+      attemptPayloadRef.current = null;
       setDisputed(true);
       setIssueId(createdIssueId);
-      setSummary(payload.data?.summary ?? trimmedReason);
+      setSummary(allowSummary ? returnedSummary : null);
       setIsOpen(false);
       setStatusMessage(
         t("statements.dispute.submitted", locale, {
-          issueId: createdIssueId ?? tripId,
+          issueId: createdIssueId,
         }),
       );
     } catch (error) {
@@ -145,6 +215,8 @@ export function StatementDisputeAction({
         data-drt-operation="bank-statement-report-dispute"
         data-drt-trip-id={tripId}
         onClick={() => {
+          attemptKeyRef.current = null;
+          attemptPayloadRef.current = null;
           setErrorMessage(null);
           setIsOpen(true);
         }}
@@ -168,7 +240,11 @@ export function StatementDisputeAction({
           name="reason"
           type="text"
           value={reason}
-          onChange={(event) => setReason(event.target.value)}
+          onChange={(event) => {
+            attemptKeyRef.current = null;
+            attemptPayloadRef.current = null;
+            setReason(event.target.value);
+          }}
           placeholder={t("statements.dispute.reasonPlaceholder", locale)}
           required
           maxLength={500}
@@ -183,7 +259,11 @@ export function StatementDisputeAction({
           name="detail"
           type="text"
           value={detail}
-          onChange={(event) => setDetail(event.target.value)}
+          onChange={(event) => {
+            attemptKeyRef.current = null;
+            attemptPayloadRef.current = null;
+            setDetail(event.target.value);
+          }}
           maxLength={2000}
           disabled={pending}
         />
@@ -204,6 +284,8 @@ export function StatementDisputeAction({
           className="statement-link"
           disabled={pending}
           onClick={() => {
+            attemptKeyRef.current = null;
+            attemptPayloadRef.current = null;
             setIsOpen(false);
             setErrorMessage(null);
           }}

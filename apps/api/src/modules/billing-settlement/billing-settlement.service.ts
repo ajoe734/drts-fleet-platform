@@ -683,11 +683,11 @@ function buildTenantSettlementStatementPdfRows(
     `Cardholder Paid Total: ${formatMoneyForPdf(statement.totals.paidTotal)}`,
     `Issuer Payable Total: ${formatMoneyForPdf(statement.totals.issuerPayable)}`,
     "",
-    "Trip ID | Completed At | Fare | Subsidised | Paid | Benefit Ref | Issuer Auth Ref | Cardholder | Dispute",
+    "Trip ID | Completed At | Fare | Subsidised | Paid | Benefit Ref (Masked) | Issuer Auth Ref (Masked) | Cardholder (Masked) | Dispute",
     "----------------------------------------------------------------",
     ...statement.lines.map(
       (line) =>
-        `${toPdfText(line.tripId)} | ${toPdfText(line.completedAt)} | ${formatMoneyForPdf(line.fare)} | ${formatMoneyForPdf(line.subsidisedAmount)} | ${formatMoneyForPdf(line.paidAmount)} | ${toPdfText(line.benefitReference)} | ${toPdfText(line.issuerAuthorizationRef)} | ${toPdfText(line.cardholderRefMasked)} | ${line.disputed ? `disputed (${toPdfText(line.disputeIssueId ?? "open")})` : "none"}`,
+        `${toPdfText(line.tripId)} | ${toPdfText(line.completedAt)} | ${formatMoneyForPdf(line.fare)} | ${formatMoneyForPdf(line.subsidisedAmount)} | ${formatMoneyForPdf(line.paidAmount)} | ${toPdfText(maskOpaqueToken(line.benefitReference, 4, 2) ?? "***")} | ${toPdfText(maskOpaqueToken(line.issuerAuthorizationRef, 4, 2) ?? "***")} | ${toPdfText(line.cardholderRefMasked)} | ${line.disputed ? `disputed (${toPdfText(line.disputeIssueId ?? "open")})` : "none"}`,
     ),
     "----------------------------------------------------------------",
     `Total Lines: ${statement.lines.length}`,
@@ -718,6 +718,91 @@ function advanceReimbursementWorkflowState(
     REIMBURSEMENT_BATCH_WORKFLOW_RANK[current]
     ? next
     : current;
+}
+
+export function normalizeReportSettlementStatementDisputeInput(
+  periodMonth: unknown,
+  command: unknown,
+): {
+  period: string;
+  tripId: string;
+  reason: string;
+  detail: string | null;
+} {
+  if (typeof periodMonth !== "string" || !periodMonth.trim()) {
+    throw new ApiRequestError(
+      HttpStatus.BAD_REQUEST,
+      "VALIDATION_ERROR",
+      "period must be in YYYY-MM format.",
+      { period: periodMonth },
+    );
+  }
+  const period = periodMonth.trim();
+
+  if (!command || typeof command !== "object" || Array.isArray(command)) {
+    throw new ApiRequestError(
+      HttpStatus.BAD_REQUEST,
+      "VALIDATION_ERROR",
+      "Request body must be a JSON object.",
+      { field: "body" },
+    );
+  }
+
+  const candidate = command as Record<string, unknown>;
+  if (typeof candidate.tripId !== "string" || !candidate.tripId.trim()) {
+    throw new ApiRequestError(
+      HttpStatus.BAD_REQUEST,
+      "VALIDATION_ERROR",
+      "tripId must be a non-empty string.",
+      { field: "tripId" },
+    );
+  }
+  const tripId = candidate.tripId.trim();
+
+  if (typeof candidate.reason !== "string" || !candidate.reason.trim()) {
+    throw new ApiRequestError(
+      HttpStatus.BAD_REQUEST,
+      "VALIDATION_ERROR",
+      "reason must be a non-empty string.",
+      { field: "reason" },
+    );
+  }
+  const reason = candidate.reason.trim();
+  if (reason.length > 500) {
+    throw new ApiRequestError(
+      HttpStatus.BAD_REQUEST,
+      "VALIDATION_ERROR",
+      "reason must not exceed 500 characters.",
+      { field: "reason", maxLength: 500 },
+    );
+  }
+
+  if (
+    candidate.detail !== undefined &&
+    candidate.detail !== null &&
+    typeof candidate.detail !== "string"
+  ) {
+    throw new ApiRequestError(
+      HttpStatus.BAD_REQUEST,
+      "VALIDATION_ERROR",
+      "detail must be a string when provided.",
+      { field: "detail" },
+    );
+  }
+  const detail =
+    typeof candidate.detail === "string" && candidate.detail.trim()
+      ? candidate.detail.trim()
+      : null;
+  if (detail && detail.length > 2000) {
+    throw new ApiRequestError(
+      HttpStatus.BAD_REQUEST,
+      "VALIDATION_ERROR",
+      "detail must not exceed 2000 characters.",
+      { field: "detail", maxLength: 2000 },
+    );
+  }
+
+  return { period, tripId, reason, detail };
 }
 
 @Injectable()
@@ -755,6 +840,11 @@ export class BillingSettlementService implements OnModuleInit {
   );
 
   private readonly reconciliationIssueUpdates = new Map<
+    string,
+    Promise<void>
+  >();
+
+  private readonly settlementStatementDisputeLocks = new Map<
     string,
     Promise<void>
   >();
@@ -4153,6 +4243,7 @@ export class BillingSettlementService implements OnModuleInit {
     // them in so GET /settlement-statements is not limited to seed memory.
     for (const periodMonth of await this.listLiveCardBenefitSettlementPeriods(
       tenantId,
+      { requireAuthoritativeRead: true },
     )) {
       months.add(periodMonth);
     }
@@ -4161,8 +4252,13 @@ export class BillingSettlementService implements OnModuleInit {
 
   private async listLiveCardBenefitSettlementPeriods(
     tenantId: string,
+    options?: { requireAuthoritativeRead?: boolean },
   ): Promise<string[]> {
-    if (!this.billingSettlementRepository?.isEnabled()) {
+    if (
+      !this.billingSettlementRepository?.isEnabled() ||
+      typeof this.billingSettlementRepository
+        .listLiveCardBenefitSettlementPeriods !== "function"
+    ) {
       return [];
     }
 
@@ -4175,6 +4271,19 @@ export class BillingSettlementService implements OnModuleInit {
         error,
         "list_live_card_benefit_settlement_periods",
       );
+      if (options?.requireAuthoritativeRead) {
+        if (error instanceof ApiRequestError) {
+          throw error;
+        }
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new ApiRequestError(
+          HttpStatus.SERVICE_UNAVAILABLE,
+          "SETTLEMENT_STATEMENT_PERIOD_READ_UNAVAILABLE",
+          `Authoritative settlement statement period query failed: ${detail}`,
+          { tenantId },
+          true,
+        );
+      }
       return [];
     }
   }
@@ -4197,6 +4306,30 @@ export class BillingSettlementService implements OnModuleInit {
     );
   }
 
+  private async withSettlementStatementDisputeLock<T>(
+    lockKey: string,
+    execute: () => Promise<T>,
+  ): Promise<T> {
+    const previous =
+      this.settlementStatementDisputeLocks.get(lockKey) ?? Promise.resolve();
+    let releaseCurrent!: () => void;
+    const current = new Promise<void>((resolve) => {
+      releaseCurrent = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.settlementStatementDisputeLocks.set(lockKey, tail);
+
+    await previous;
+    try {
+      return await execute();
+    } finally {
+      releaseCurrent();
+      if (this.settlementStatementDisputeLocks.get(lockKey) === tail) {
+        this.settlementStatementDisputeLocks.delete(lockKey);
+      }
+    }
+  }
+
   /**
    * Flags a card-benefit settlement statement trip line as disputed and routes
    * it to DRTS settlement operators via the canonical reconciliation-issue
@@ -4209,193 +4342,218 @@ export class BillingSettlementService implements OnModuleInit {
     identity?: BootstrapRequestIdentity | null,
     requestId?: string,
   ): Promise<SettlementStatementDisputeReceipt> {
-    const normalizedPeriod = periodMonth?.trim();
-    if (!normalizedPeriod) {
-      throw new ApiRequestError(
-        HttpStatus.BAD_REQUEST,
-        "VALIDATION_ERROR",
-        "period must be in YYYY-MM format.",
-        { period: periodMonth },
-      );
-    }
-    this.getPeriodMonthRange(normalizedPeriod);
-
-    const tripId = command?.tripId?.trim();
-    if (!tripId) {
-      throw new ApiRequestError(
-        HttpStatus.BAD_REQUEST,
-        "VALIDATION_ERROR",
-        "tripId is required.",
-        { field: "tripId" },
-      );
-    }
-    const reason = command?.reason?.trim();
-    if (!reason) {
-      throw new ApiRequestError(
-        HttpStatus.BAD_REQUEST,
-        "VALIDATION_ERROR",
-        "reason is required.",
-        { field: "reason" },
-      );
-    }
-    if (reason.length > 500) {
-      throw new ApiRequestError(
-        HttpStatus.BAD_REQUEST,
-        "VALIDATION_ERROR",
-        "reason must not exceed 500 characters.",
-        { field: "reason", maxLength: 500 },
-      );
-    }
-    const detail = command?.detail?.trim() || null;
-    if (detail && detail.length > 2000) {
-      throw new ApiRequestError(
-        HttpStatus.BAD_REQUEST,
-        "VALIDATION_ERROR",
-        "detail must not exceed 2000 characters.",
-        { field: "detail", maxLength: 2000 },
-      );
-    }
-
+    const {
+      period: normalizedPeriod,
+      tripId,
+      reason,
+      detail,
+    } = normalizeReportSettlementStatementDisputeInput(periodMonth, command);
     const { periodStart, periodEnd } =
       this.getPeriodMonthRange(normalizedPeriod);
-    const tenantTrips = (
-      await this.listTenantInvoiceTripsInPeriod(
-        tenantId,
-        periodStart,
-        periodEnd,
-      )
-    ).filter((trip) => this.isCardBenefitSettlementTrip(trip));
-    const statement = await this.buildTenantSettlementStatement(
-      tenantId,
-      normalizedPeriod,
-    );
-    const line = statement.lines.find((candidate) => candidate.tripId === tripId);
-    if (!line) {
-      throw new ApiRequestError(
-        HttpStatus.NOT_FOUND,
-        "SETTLEMENT_STATEMENT_LINE_NOT_FOUND",
-        "Trip line was not found in this tenant's settlement statement period.",
-        { tenantId, period: normalizedPeriod, tripId },
-      );
-    }
-    if (line.disputed) {
-      throw new ApiRequestError(
-        HttpStatus.CONFLICT,
-        "SETTLEMENT_STATEMENT_DISPUTE_ALREADY_OPEN",
-        "An active dispute is already open for this statement trip line.",
-        {
+
+    const lockKey = `${tenantId}:${SETTLEMENT_STATEMENT_CHANNEL_KEY}:${tripId}`;
+    return this.withSettlementStatementDisputeLock(lockKey, async () => {
+      const tenantTrips = (
+        await this.listTenantInvoiceTripsInPeriod(
           tenantId,
-          period: normalizedPeriod,
-          tripId,
-          issueId: line.disputeIssueId,
-        },
-      );
-    }
-
-    const matchingTrip = tenantTrips.find((trip) => trip.orderId === tripId);
-    const openedBy = identity?.actorId?.trim() || `tenant:${tenantId}`;
-    const now = new Date().toISOString();
-    const issueId = `recon-partner_sponsor_mismatch-${randomUUID()}`;
-    const commentBody = [
-      `[statement:${statement.statementId}] [period:${normalizedPeriod}] [benefit:${line.benefitReference}] [issuer_auth:${line.issuerAuthorizationRef}]`,
-      detail ? `${reason}\n${detail}` : reason,
-    ].join("\n");
-
-    const issue: ReconciliationIssueRecord = {
-      issueId,
-      issueType: "partner_sponsor_mismatch",
-      source: "finance_manual",
-      status: "open",
-      channelKey: SETTLEMENT_STATEMENT_CHANNEL_KEY,
-      summary: reason,
-      ownerId: null,
-      openedBy,
-      orderId: line.tripId,
-      tenantId,
-      partnerId: matchingTrip?.partnerId ?? null,
-      partnerProgramId: matchingTrip?.partnerProgramId ?? null,
-      sponsorReference: line.benefitReference,
-      mirrorOrderId: null,
-      externalOrderId: null,
-      linkedReconciliationJobId: null,
-      linkedInvoiceId: null,
-      linkedReimbursementBatchId: null,
-      forwardedFinanceContext: null,
-      resolutionCode: null,
-      resolutionSummary: null,
-      resolvedAt: null,
-      reopenCount: 0,
-      evidenceArtifactIds: [statement.artifactRef.artifactId],
-      comments: [
-        this.createIssueComment(
-          openedBy,
-          commentBody,
-          [statement.artifactRef.artifactId],
-          now,
-        ),
-      ],
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    await this.persistChanges(
-      {
-        reconciliationIssues: [this.cloneReconciliationIssue(issue)],
-      },
-      "report_tenant_settlement_statement_dispute",
-    );
-    this.publishReconciliationIssue(issue);
-
-    this.auditNotificationService.recordNotification({
-      tenantId,
-      channel: "ops_notice",
-      title: "Bank settlement statement dispute reported",
-      message: `Tenant ${tenantId} flagged trip ${line.tripId} in statement ${statement.statementId} (${normalizedPeriod}): ${reason}`,
-      status: "unread",
-    });
-
-    this.recordAudit(
-      {
-        actorId: openedBy,
-        actorType:
-          identity?.actorType === "driver_user"
-            ? "system"
-            : (identity?.actorType ?? "tenant_admin"),
+          periodStart,
+          periodEnd,
+          { requireAuthoritativeRead: true },
+        )
+      ).filter((trip) => this.isCardBenefitSettlementTrip(trip));
+      const statement = await this.buildTenantSettlementStatement(
         tenantId,
-        moduleName: "billing-settlement",
-        actionName: "report_tenant_settlement_statement_dispute",
-        resourceType: "reconciliation_issue",
-        resourceId: issue.issueId,
-        newValuesSummary: {
-          statementId: statement.statementId,
-          period: normalizedPeriod,
-          tripId: line.tripId,
-          issueType: issue.issueType,
-          channelKey: issue.channelKey,
-          status: issue.status,
-          benefitReference: line.benefitReference,
-          issuerAuthorizationRef: line.issuerAuthorizationRef,
-          summary: issue.summary,
-        },
-      },
-      requestId,
-    );
+        normalizedPeriod,
+      );
+      const line = statement.lines.find(
+        (candidate) => candidate.tripId === tripId,
+      );
+      if (!line) {
+        throw new ApiRequestError(
+          HttpStatus.NOT_FOUND,
+          "SETTLEMENT_STATEMENT_LINE_NOT_FOUND",
+          "Trip line was not found in this tenant's settlement statement period.",
+          { tenantId, period: normalizedPeriod, tripId },
+        );
+      }
+      if (line.disputed) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "SETTLEMENT_STATEMENT_DISPUTE_ALREADY_OPEN",
+          "An active dispute is already open for this statement trip line.",
+          {
+            tenantId,
+            period: normalizedPeriod,
+            tripId,
+            issueId: line.disputeIssueId,
+          },
+        );
+      }
 
-    return {
-      issueId: issue.issueId,
-      statementId: statement.statementId,
-      tenantId,
-      period: normalizedPeriod,
-      tripId: line.tripId,
-      issueType: "partner_sponsor_mismatch",
-      channelKey: SETTLEMENT_STATEMENT_CHANNEL_KEY,
-      status: issue.status,
-      summary: issue.summary,
-      benefitReference: line.benefitReference,
-      issuerAuthorizationRef: line.issuerAuthorizationRef,
-      openedBy: issue.openedBy,
-      createdAt: issue.createdAt,
-    };
+      const matchingTrip = tenantTrips.find((trip) => trip.orderId === tripId);
+      const openedBy = identity?.actorId?.trim() || `tenant:${tenantId}`;
+      const now = new Date().toISOString();
+      const issueId = `recon-partner_sponsor_mismatch-${randomUUID()}`;
+      const commentBody = [
+        `[statement:${statement.statementId}] [period:${normalizedPeriod}] [benefit:${line.benefitReference}] [issuer_auth:${line.issuerAuthorizationRef}]`,
+        detail ? `${reason}\n${detail}` : reason,
+      ].join("\n");
+
+      const issue: ReconciliationIssueRecord = {
+        issueId,
+        issueType: "partner_sponsor_mismatch",
+        source: "finance_manual",
+        status: "open",
+        channelKey: SETTLEMENT_STATEMENT_CHANNEL_KEY,
+        summary: reason,
+        ownerId: null,
+        openedBy,
+        orderId: line.tripId,
+        tenantId,
+        partnerId: matchingTrip?.partnerId ?? null,
+        partnerProgramId: matchingTrip?.partnerProgramId ?? null,
+        sponsorReference: line.benefitReference,
+        mirrorOrderId: null,
+        externalOrderId: null,
+        linkedReconciliationJobId: null,
+        linkedInvoiceId: null,
+        linkedReimbursementBatchId: null,
+        forwardedFinanceContext: null,
+        resolutionCode: null,
+        resolutionSummary: null,
+        resolvedAt: null,
+        reopenCount: 0,
+        evidenceArtifactIds: [statement.artifactRef.artifactId],
+        comments: [
+          this.createIssueComment(
+            openedBy,
+            commentBody,
+            [statement.artifactRef.artifactId],
+            now,
+          ),
+        ],
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const atomicCreate =
+        this.billingSettlementRepository?.isEnabled() &&
+        typeof this.billingSettlementRepository
+          .createTenantSettlementStatementDisputeIfAbsent === "function"
+          ? this.billingSettlementRepository.createTenantSettlementStatementDisputeIfAbsent.bind(
+              this.billingSettlementRepository,
+            )
+          : null;
+
+      if (atomicCreate) {
+        let outcome:
+          | { created: true; issue: ReconciliationIssueRecord }
+          | { created: false; existingIssue: ReconciliationIssueRecord };
+        try {
+          outcome = await atomicCreate({
+            tenantId,
+            period: normalizedPeriod,
+            tripId: line.tripId,
+            channelKey: SETTLEMENT_STATEMENT_CHANNEL_KEY,
+            issue: this.cloneReconciliationIssue(issue),
+          });
+        } catch (error) {
+          this.billingSettlementRepository!.reportPersistenceFailure(
+            error,
+            "report_tenant_settlement_statement_dispute",
+          );
+          if (error instanceof ApiRequestError) {
+            throw error;
+          }
+          const failureDetail =
+            error instanceof Error ? error.message : String(error);
+          throw new ApiRequestError(
+            HttpStatus.SERVICE_UNAVAILABLE,
+            "BILLING_SETTLEMENT_PERSISTENCE_UNAVAILABLE",
+            `Unable to persist settlement statement dispute: ${failureDetail}`,
+            { tenantId, period: normalizedPeriod, tripId: line.tripId },
+            true,
+          );
+        }
+
+        if (!outcome.created) {
+          this.publishReconciliationIssue(outcome.existingIssue);
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "SETTLEMENT_STATEMENT_DISPUTE_ALREADY_OPEN",
+            "An active dispute is already open for this statement trip line.",
+            {
+              tenantId,
+              period: normalizedPeriod,
+              tripId: line.tripId,
+              issueId: outcome.existingIssue.issueId,
+            },
+          );
+        }
+      } else {
+        await this.persistChanges(
+          {
+            reconciliationIssues: [this.cloneReconciliationIssue(issue)],
+          },
+          "report_tenant_settlement_statement_dispute",
+        );
+      }
+
+      this.publishReconciliationIssue(issue);
+
+      this.auditNotificationService.recordNotification({
+        tenantId,
+        channel: "ops_notice",
+        title: "Bank settlement statement dispute reported",
+        message: `Tenant ${tenantId} flagged trip ${line.tripId} in statement ${statement.statementId} (${normalizedPeriod}): ${reason}`,
+        status: "unread",
+      });
+
+      this.recordAudit(
+        {
+          actorId: openedBy,
+          actorType:
+            identity?.actorType === "driver_user"
+              ? "system"
+              : (identity?.actorType ?? "tenant_admin"),
+          tenantId,
+          moduleName: "billing-settlement",
+          actionName: "report_tenant_settlement_statement_dispute",
+          resourceType: "reconciliation_issue",
+          resourceId: issue.issueId,
+          newValuesSummary: {
+            statementId: statement.statementId,
+            period: normalizedPeriod,
+            tripId: line.tripId,
+            issueType: issue.issueType,
+            channelKey: issue.channelKey,
+            status: issue.status,
+            benefitReference: line.benefitReference,
+            issuerAuthorizationRef: line.issuerAuthorizationRef,
+            summary: issue.summary,
+          },
+        },
+        requestId,
+      );
+
+      return {
+        issueId: issue.issueId,
+        statementId: statement.statementId,
+        tenantId,
+        period: normalizedPeriod,
+        tripId: line.tripId,
+        issueType: "partner_sponsor_mismatch",
+        channelKey: SETTLEMENT_STATEMENT_CHANNEL_KEY,
+        status: issue.status,
+        summary: issue.summary,
+        benefitReferenceMasked:
+          maskOpaqueToken(line.benefitReference, 4, 2) ?? "***",
+        issuerAuthorizationRefMasked:
+          maskOpaqueToken(line.issuerAuthorizationRef, 4, 2) ?? "***",
+        openedBy: issue.openedBy,
+        createdAt: issue.createdAt,
+      };
+    });
   }
 
   /**
@@ -4504,43 +4662,66 @@ export class BillingSettlementService implements OnModuleInit {
       return null;
     }
     try {
-      const statement = await this.buildTenantSettlementStatement(
-        tenantId,
-        periodMonth,
-      );
-      if (!statement.artifactRef.available || statement.lines.length === 0) {
-        return null;
-      }
-      const { record } = await this.documentArtifactStore.putIfAbsent({
-        kind: "report",
-        subjectId,
-        mimeType: "application/pdf",
-        bytes: await renderBillingDocumentPdf(
-          buildTenantSettlementStatementPdfRows(statement),
-        ),
-      });
-      return record;
+      this.getPeriodMonthRange(periodMonth);
     } catch {
       return null;
     }
+
+    const statement = await this.buildTenantSettlementStatement(
+      tenantId,
+      periodMonth,
+    );
+    if (!statement.artifactRef.available || statement.lines.length === 0) {
+      return null;
+    }
+    const { record } = await this.documentArtifactStore.putIfAbsent({
+      kind: "report",
+      subjectId,
+      mimeType: "application/pdf",
+      bytes: await renderBillingDocumentPdf(
+        buildTenantSettlementStatementPdfRows(statement),
+      ),
+    });
+    return record;
   }
 
   private async listTenantSettlementDisputesByOrderId(
     tenantId: string,
+    options?: { requireAuthoritativeRead?: boolean },
   ): Promise<Map<string, ReconciliationIssueRecord>> {
     let issues: ReconciliationIssueRecord[];
-    if (this.billingSettlementRepository?.isEnabled()) {
+    const listTenantDisputes =
+      this.billingSettlementRepository?.isEnabled() &&
+      typeof this.billingSettlementRepository
+        .listCommittedReconciliationIssuesForTenantChannel === "function"
+        ? this.billingSettlementRepository.listCommittedReconciliationIssuesForTenantChannel.bind(
+            this.billingSettlementRepository,
+          )
+        : null;
+    if (listTenantDisputes) {
       try {
-        issues =
-          await this.billingSettlementRepository.listCommittedReconciliationIssuesForTenantChannel(
-            tenantId,
-            SETTLEMENT_STATEMENT_CHANNEL_KEY,
-          );
+        issues = await listTenantDisputes(
+          tenantId,
+          SETTLEMENT_STATEMENT_CHANNEL_KEY,
+        );
       } catch (error) {
-        this.billingSettlementRepository.reportPersistenceFailure(
+        this.billingSettlementRepository!.reportPersistenceFailure(
           error,
           "list_tenant_settlement_disputes",
         );
+        if (options?.requireAuthoritativeRead) {
+          if (error instanceof ApiRequestError) {
+            throw error;
+          }
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new ApiRequestError(
+            HttpStatus.SERVICE_UNAVAILABLE,
+            "SETTLEMENT_STATEMENT_DISPUTE_READ_UNAVAILABLE",
+            `Authoritative dispute query for settlement statement failed: ${detail}`,
+            { tenantId },
+            true,
+          );
+        }
         issues = [];
       }
     } else {
@@ -4582,10 +4763,13 @@ export class BillingSettlementService implements OnModuleInit {
         tenantId,
         periodStart,
         periodEnd,
+        { requireAuthoritativeRead: true },
       )
     ).filter((trip) => this.isCardBenefitSettlementTrip(trip));
-    const disputesByOrderId =
-      await this.listTenantSettlementDisputesByOrderId(tenantId);
+    const disputesByOrderId = await this.listTenantSettlementDisputesByOrderId(
+      tenantId,
+      { requireAuthoritativeRead: true },
+    );
 
     const lines = trips.map((trip) =>
       this.createSettlementStatementLine(
@@ -5080,7 +5264,11 @@ export class BillingSettlementService implements OnModuleInit {
       liveTripMap.set(trip.orderId, trip);
     }
 
-    if (!this.billingSettlementRepository?.isEnabled()) {
+    if (
+      !this.billingSettlementRepository?.isEnabled() ||
+      typeof this.billingSettlementRepository.listLiveCompletedTenantTrips !==
+        "function"
+    ) {
       return [...liveTripMap.values()].map((trip) =>
         this.mapLiveTripToSettlementSnapshot(trip),
       );

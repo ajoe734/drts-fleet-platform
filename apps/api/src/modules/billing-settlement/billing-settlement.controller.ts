@@ -60,7 +60,10 @@ import {
 } from "../../common/idempotency";
 import { READ_HEAVY_RATE_LIMIT } from "../../common/throttling/rate-limit.constants";
 import { authorizeInvoiceTenant } from "./invoice-mail.service";
-import { BillingSettlementService } from "./billing-settlement.service";
+import {
+  BillingSettlementService,
+  normalizeReportSettlementStatementDisputeInput,
+} from "./billing-settlement.service";
 import type { ReportSettlementStatementDisputeCommand } from "./settlement-statement.types";
 
 @Controller()
@@ -307,24 +310,32 @@ export class BillingSettlementController {
       tenantId,
       "tenant:billing:write",
     );
-    const scope = `billing:settlement_statement:${authorizedTenantId}:${period}:dispute:${command?.tripId?.trim() || "unknown"}`;
+    const normalized = normalizeReportSettlementStatementDisputeInput(
+      period,
+      command,
+    );
+    const scope = `billing:settlement_statement:${authorizedTenantId}:${normalized.period}:dispute:${normalized.tripId}`;
     const result = await this.idempotencyService.execute({
       scope,
       idempotencyKey,
       required: false,
       payload: {
         tenantId: authorizedTenantId,
-        period,
-        tripId: command?.tripId?.trim() ?? "",
-        reason: command?.reason?.trim() ?? "",
-        detail: command?.detail?.trim() ?? null,
+        period: normalized.period,
+        tripId: normalized.tripId,
+        reason: normalized.reason,
+        detail: normalized.detail,
       },
       execute: async () => {
         const data =
           await this.billingSettlementService.reportTenantSettlementStatementDispute(
             authorizedTenantId,
-            period,
-            command,
+            normalized.period,
+            {
+              tripId: normalized.tripId,
+              reason: normalized.reason,
+              detail: normalized.detail,
+            },
             identity ?? null,
             requestId,
           );

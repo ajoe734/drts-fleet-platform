@@ -16,32 +16,63 @@ type DisputeRequestPayload = {
 };
 
 type ApiDisputeReceipt = {
-  issue_id?: string;
-  issueId?: string;
-  statement_id?: string;
-  statementId?: string;
-  tenant_id?: string;
-  tenantId?: string;
-  period?: string;
-  trip_id?: string;
-  tripId?: string;
-  issue_type?: string;
-  issueType?: string;
-  channel_key?: string;
-  channelKey?: string;
-  status?: string;
-  summary?: string;
-  benefit_reference?: string;
-  benefitReference?: string;
-  issuer_authorization_ref?: string;
-  issuerAuthorizationRef?: string;
-  opened_by?: string;
-  openedBy?: string;
-  created_at?: string;
-  createdAt?: string;
+  issue_id?: unknown;
+  issueId?: unknown;
+  statement_id?: unknown;
+  statementId?: unknown;
+  tenant_id?: unknown;
+  tenantId?: unknown;
+  period?: unknown;
+  trip_id?: unknown;
+  tripId?: unknown;
+  issue_type?: unknown;
+  issueType?: unknown;
+  channel_key?: unknown;
+  channelKey?: unknown;
+  status?: unknown;
+  summary?: unknown;
+  benefit_reference?: unknown;
+  benefitReference?: unknown;
+  benefit_reference_masked?: unknown;
+  benefitReferenceMasked?: unknown;
+  issuer_authorization_ref?: unknown;
+  issuerAuthorizationRef?: unknown;
+  issuer_authorization_ref_masked?: unknown;
+  issuerAuthorizationRefMasked?: unknown;
+  opened_by?: unknown;
+  openedBy?: unknown;
+  created_at?: unknown;
+  createdAt?: unknown;
 };
 
 const PERIOD_PATTERN = /^\d{4}-\d{2}$/;
+
+function readNonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function maskDisputeReference(value: unknown): string {
+  const text = readNonEmptyString(value);
+  if (!text) {
+    return "••••";
+  }
+  if (text.includes("...") || text.includes("••") || text.includes("***")) {
+    return text;
+  }
+  const parts = text.split("-");
+  if (parts.length >= 3) {
+    return `${parts[0]}-••••-${parts.at(-1)}`;
+  }
+  const compact = text.replace(/\s+/g, "");
+  if (compact.length <= 4) {
+    return "••••";
+  }
+  return `${compact.slice(0, 2)}••••${compact.slice(-2)}`;
+}
 
 export async function POST(
   request: NextRequest,
@@ -63,9 +94,9 @@ export async function POST(
       );
     }
 
-    let body: DisputeRequestPayload;
+    let rawBody: unknown;
     try {
-      body = (await request.json()) as DisputeRequestPayload;
+      rawBody = await request.json();
     } catch {
       return NextResponse.json(
         {
@@ -78,6 +109,19 @@ export async function POST(
         { status: 400 },
       );
     }
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: {
+            code: "BAD_REQUEST",
+            message: "Request body must be a JSON object.",
+          },
+        },
+        { status: 400 },
+      );
+    }
+    const body = rawBody as DisputeRequestPayload;
 
     const searchParams = request.nextUrl.searchParams;
     const bankCode =
@@ -139,6 +183,22 @@ export async function POST(
 
     const tripId = typeof body.tripId === "string" ? body.tripId.trim() : "";
     const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+    if (
+      body.detail !== undefined &&
+      body.detail !== null &&
+      typeof body.detail !== "string"
+    ) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: {
+            code: "VALIDATION_ERROR",
+            message: "detail must be a string when provided.",
+          },
+        },
+        { status: 400 },
+      );
+    }
     const detail =
       typeof body.detail === "string" && body.detail.trim()
         ? body.detail.trim()
@@ -210,28 +270,94 @@ export async function POST(
       { idempotencyKey },
     );
 
+    if (
+      !rawReceipt ||
+      typeof rawReceipt !== "object" ||
+      Array.isArray(rawReceipt)
+    ) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: {
+            code: "INVALID_UPSTREAM_RESPONSE",
+            message:
+              "Upstream dispute API returned an empty or malformed receipt.",
+          },
+        },
+        { status: 502 },
+      );
+    }
+
+    const issueId = readNonEmptyString(
+      rawReceipt.issueId ?? rawReceipt.issue_id,
+    );
+    const statementId = readNonEmptyString(
+      rawReceipt.statementId ?? rawReceipt.statement_id,
+    );
+    const receiptTripId = readNonEmptyString(
+      rawReceipt.tripId ?? rawReceipt.trip_id,
+    );
+    const receiptStatus = readNonEmptyString(rawReceipt.status);
+    const receiptSummary = readNonEmptyString(rawReceipt.summary);
+    const createdAt = readNonEmptyString(
+      rawReceipt.createdAt ?? rawReceipt.created_at,
+    );
+
+    if (
+      !issueId ||
+      !statementId ||
+      !receiptTripId ||
+      receiptTripId !== tripId ||
+      !receiptStatus ||
+      receiptStatus === "resolved" ||
+      !receiptSummary ||
+      !createdAt
+    ) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: {
+            code: "INVALID_UPSTREAM_RESPONSE",
+            message:
+              "Upstream dispute API returned an incomplete or inconsistent dispute receipt.",
+          },
+        },
+        { status: 502 },
+      );
+    }
+
     const receipt = {
-      issueId: rawReceipt?.issueId ?? rawReceipt?.issue_id ?? "",
-      statementId: rawReceipt?.statementId ?? rawReceipt?.statement_id ?? "",
-      tenantId: rawReceipt?.tenantId ?? rawReceipt?.tenant_id ?? tenant.tenantId,
-      period: rawReceipt?.period ?? normalizedPeriod,
-      tripId: rawReceipt?.tripId ?? rawReceipt?.trip_id ?? tripId,
+      issueId,
+      statementId,
+      tenantId:
+        readNonEmptyString(rawReceipt.tenantId ?? rawReceipt.tenant_id) ??
+        tenant.tenantId,
+      period: readNonEmptyString(rawReceipt.period) ?? normalizedPeriod,
+      tripId: receiptTripId,
       issueType:
-        rawReceipt?.issueType ??
-        rawReceipt?.issue_type ??
+        readNonEmptyString(rawReceipt.issueType ?? rawReceipt.issue_type) ??
         "partner_sponsor_mismatch",
       channelKey:
-        rawReceipt?.channelKey ?? rawReceipt?.channel_key ?? "partner_airport",
-      status: rawReceipt?.status ?? "open",
-      summary: rawReceipt?.summary ?? reason,
-      benefitReference:
-        rawReceipt?.benefitReference ?? rawReceipt?.benefit_reference ?? "",
-      issuerAuthorizationRef:
-        rawReceipt?.issuerAuthorizationRef ??
-        rawReceipt?.issuer_authorization_ref ??
-        "",
-      openedBy: rawReceipt?.openedBy ?? rawReceipt?.opened_by ?? actorId,
-      createdAt: rawReceipt?.createdAt ?? rawReceipt?.created_at ?? "",
+        readNonEmptyString(rawReceipt.channelKey ?? rawReceipt.channel_key) ??
+        "partner_airport",
+      status: receiptStatus,
+      summary: receiptSummary,
+      benefitReferenceMasked: maskDisputeReference(
+        rawReceipt.benefitReferenceMasked ??
+          rawReceipt.benefit_reference_masked ??
+          rawReceipt.benefitReference ??
+          rawReceipt.benefit_reference,
+      ),
+      issuerAuthorizationRefMasked: maskDisputeReference(
+        rawReceipt.issuerAuthorizationRefMasked ??
+          rawReceipt.issuer_authorization_ref_masked ??
+          rawReceipt.issuerAuthorizationRef ??
+          rawReceipt.issuer_authorization_ref,
+      ),
+      openedBy:
+        readNonEmptyString(rawReceipt.openedBy ?? rawReceipt.opened_by) ??
+        actorId,
+      createdAt,
     };
 
     return NextResponse.json(

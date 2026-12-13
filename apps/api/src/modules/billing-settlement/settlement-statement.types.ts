@@ -109,8 +109,8 @@ export interface SettlementStatementDisputeReceipt {
   channelKey: typeof SETTLEMENT_STATEMENT_CHANNEL_KEY;
   status: ReconciliationIssueStatus;
   summary: string;
-  benefitReference: string;
-  issuerAuthorizationRef: string;
+  benefitReferenceMasked: string;
+  issuerAuthorizationRefMasked: string;
   openedBy: string;
   createdAt: string;
 }

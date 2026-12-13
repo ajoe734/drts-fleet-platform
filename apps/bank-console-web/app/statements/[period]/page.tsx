@@ -438,12 +438,18 @@ export default async function StatementDetailPage({
                   role={session.role}
                   locale={locale}
                   canReportDispute={
-                    session.role === "bank_finance" ||
-                    session.role === "bank_program_admin"
+                    canViewSettlementAmounts(session.role) &&
+                    (session.role === "bank_finance" ||
+                      session.role === "bank_program_admin")
                   }
+                  canViewSummary={canViewSettlementAmounts(session.role)}
                   initialDisputed={trip.disputed}
                   initialIssueId={trip.disputeIssueId}
-                  initialSummary={trip.disputeSummary}
+                  initialSummary={
+                    canViewSettlementAmounts(session.role)
+                      ? trip.disputeSummary
+                      : null
+                  }
                 />
               </Td>
             </Tr>

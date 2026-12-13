@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { BANK_DEMO_TENANTS, resolveBankDemoTenant } from "@/lib/demo-tenants";
 import {
@@ -39,6 +40,131 @@ function extractFilenameFromDisposition(
     return null;
   }
   return sanitizePdfFilename(candidate);
+}
+
+const HEX_SHA256_PATTERN = /^[0-9a-f]{64}$/i;
+const SIGNATURE_VERSION_PATTERN = /^[1-9]\d*$/;
+
+function extractExpectedArtifactId(statement: {
+  statementNo: string;
+  signedArtifactHref: string;
+}): string {
+  const match = /\/artifacts\/statements\/([^/?#]+?)(?:\.pdf)?$/i.exec(
+    statement.signedArtifactHref,
+  );
+  return match?.[1] ? decodeURIComponent(match[1]) : statement.statementNo;
+}
+
+function validateSignedArtifactHeaders(
+  headers: Headers,
+  bytes: Uint8Array,
+  statement: {
+    statementNo: string;
+    signedArtifactHref: string;
+    artifactManifestHash: string | null;
+  },
+): { ok: true } | { ok: false; code: string; message: string } {
+  const missingHeaders = FORWARDED_SIGNATURE_HEADERS.filter(
+    (name) => !headers.get(name)?.trim(),
+  );
+  if (missingHeaders.length > 0) {
+    return {
+      ok: false,
+      code: "INVALID_ARTIFACT_SIGNATURE",
+      message: `Upstream settlement statement artifact is missing required signature headers: ${missingHeaders.join(", ")}.`,
+    };
+  }
+
+  const reportedArtifactId = headers.get("x-drts-artifact-id")!.trim();
+  const expectedArtifactId = extractExpectedArtifactId(statement);
+  if (reportedArtifactId !== expectedArtifactId) {
+    return {
+      ok: false,
+      code: "INVALID_ARTIFACT_SIGNATURE",
+      message:
+        "Upstream settlement statement artifact ID does not match the requested statement.",
+    };
+  }
+
+  const reportedSha256 = headers.get("x-drts-artifact-sha256")!.trim();
+  if (!HEX_SHA256_PATTERN.test(reportedSha256)) {
+    return {
+      ok: false,
+      code: "INVALID_ARTIFACT_SIGNATURE",
+      message:
+        "Upstream settlement statement artifact SHA-256 header is malformed.",
+    };
+  }
+  const actualSha256 = createHash("sha256").update(bytes).digest("hex");
+  if (actualSha256 !== reportedSha256.toLowerCase()) {
+    return {
+      ok: false,
+      code: "ARTIFACT_DIGEST_MISMATCH",
+      message:
+        "Upstream settlement statement PDF digest does not match signed X-DRTS-Artifact-Sha256 metadata.",
+    };
+  }
+
+  const reportedManifestHash = headers
+    .get("x-drts-statement-manifest-hash")!
+    .trim();
+  if (!HEX_SHA256_PATTERN.test(reportedManifestHash)) {
+    return {
+      ok: false,
+      code: "INVALID_ARTIFACT_SIGNATURE",
+      message:
+        "Upstream settlement statement manifest hash header is malformed.",
+    };
+  }
+  if (
+    statement.artifactManifestHash &&
+    HEX_SHA256_PATTERN.test(statement.artifactManifestHash) &&
+    reportedManifestHash.toLowerCase() !==
+      statement.artifactManifestHash.toLowerCase()
+  ) {
+    return {
+      ok: false,
+      code: "ARTIFACT_MANIFEST_MISMATCH",
+      message:
+        "Upstream settlement statement manifest hash does not match the statement metadata.",
+    };
+  }
+
+  const signatureVersion = headers.get("x-drts-signature-version")!.trim();
+  if (!SIGNATURE_VERSION_PATTERN.test(signatureVersion)) {
+    return {
+      ok: false,
+      code: "INVALID_ARTIFACT_SIGNATURE",
+      message:
+        "Upstream settlement statement signature version header is invalid.",
+    };
+  }
+
+  const signatureHex = headers.get("x-drts-signature")!.trim();
+  if (!HEX_SHA256_PATTERN.test(signatureHex)) {
+    return {
+      ok: false,
+      code: "INVALID_ARTIFACT_SIGNATURE",
+      message: "Upstream settlement statement HMAC signature header is invalid.",
+    };
+  }
+
+  const signedAtMs = Date.parse(headers.get("x-drts-signed-at")!.trim());
+  const expiresAtMs = Date.parse(headers.get("x-drts-expires-at")!.trim());
+  if (
+    Number.isNaN(signedAtMs) ||
+    Number.isNaN(expiresAtMs) ||
+    expiresAtMs <= signedAtMs
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_ARTIFACT_SIGNATURE",
+      message:
+        "Upstream settlement statement signature timestamp headers are invalid.",
+    };
+  }
+
+  return { ok: true };
 }
 
 function isPdfBytes(bytes: Uint8Array): boolean {
@@ -285,6 +411,24 @@ export async function GET(
             code: "INVALID_ARTIFACT",
             message:
               "Upstream settlement statement artifact did not return a valid PDF document.",
+          },
+        },
+        { status: 502 },
+      );
+    }
+
+    const signatureCheck = validateSignedArtifactHeaders(
+      upstream.headers,
+      bytes,
+      statement,
+    );
+    if (!signatureCheck.ok) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: {
+            code: signatureCheck.code,
+            message: signatureCheck.message,
           },
         },
         { status: 502 },
