@@ -1017,6 +1017,10 @@ export function buildProviderToolCatalog(options?: {
  * prevents a ref from authorizing a later readback or a reconnected route. */
 export const nativeConfirmationUtteranceSchema = z
   .object({
+    requestId: z.string().uuid(),
+    providerResponseId: opaqueRef,
+    providerItemId: opaqueRef,
+    providerCallId: opaqueRef,
     sourceUtteranceRef: opaqueRef,
     callerLegId: opaqueRef,
     confirmationId: opaqueRef,
