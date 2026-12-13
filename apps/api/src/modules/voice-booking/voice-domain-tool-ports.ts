@@ -13,6 +13,22 @@ import {
   type VoiceToolExecutionResult,
   voiceToolErrorCodeSchema,
 } from "@drts/contracts";
+import { computePayloadHash } from "../../common/idempotency/canonical-json";
+import {
+  bookingCommand,
+  latestRequest,
+  matchesRequest,
+  needsReplacement,
+  originalConditions,
+  qualificationHash,
+  rebookEvent,
+  rebookReadbackVersion,
+  rebookRefs,
+  rebookSeal,
+  requestProjection,
+  verifiedBinding,
+  type RebookBinding,
+} from "./voice-rebook-preflight";
 import { ApiRequestError } from "../../common/api-envelope";
 import { GeoService } from "../geo/geo.service";
 import {
@@ -1159,6 +1175,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         booking_ref: bookingRef,
         status: order?.status ?? "active",
         order_version: order?.aggregateVersion ?? 1,
+        service_product_code: order?.serviceProductCode ?? null,
+        passenger_count: order?.bookingRequirements?.passengerCount ?? null,
+        required_capabilities:
+          order?.bookingRequirements?.requiredCapabilities ?? null,
         dispatch_announcement: proj?.announcement ?? null,
         pickup_address: order?.pickup?.address ?? null,
         dropoff_address: order?.dropoff?.address ?? null,
@@ -1272,6 +1292,28 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       productPreference: args.product_preference ?? "ordinary_taxi",
       passengerInstructions: args.passenger_instructions ?? null,
     };
+    if (args.rebook_ref) {
+      return this.prepareReplacement(
+        args,
+        context,
+        session.callId,
+        payload,
+        `${timingLabel}，上車地點 ${pickupAddr}，下車地點 ${dropoffAddr}，乘客 ${args.passenger_count} 位，行李 ${payload.luggageCount} 件`,
+      );
+    }
+    if (
+      args.task_ref &&
+      repo.listApplicationEvents &&
+      (await latestRequest(repo, context.claims.voiceSessionId, {
+        taskRef: args.task_ref,
+      }))
+    ) {
+      return this.unavailable(
+        "prepare_booking",
+        "換車須使用原單的 rebook_ref。",
+        corr,
+      );
+    }
     const payloadHash = hashPayload(payload);
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
 
@@ -1316,6 +1358,344 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         timing_mode: args.timing.mode,
         authoritative_readback: authoritativeReadback,
         expires_at: expiresAt,
+      },
+      corr,
+      ["present_confirmation"],
+    );
+  }
+
+  private async qualifyReplacement(
+    payload: Record<string, unknown>,
+    locations: string[],
+    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+    tx?: VoiceQueryExecutor,
+  ) {
+    const sid = context.claims.voiceSessionId;
+    const [pickupRef, dropoffRef] = locations;
+    if (
+      !pickupRef ||
+      !dropoffRef ||
+      !this.booking?.commands?.enqueue ||
+      !this.domain?.ownedMobility?.createVoiceOrder ||
+      !this.booking.drafts?.qualifyResolved
+    )
+      return null;
+    const [phone, pickup, dropoff] = await Promise.all([
+      this.booking.sessionRepository?.findAssertedCallerPhone(sid),
+      this.findLocationByLocationRef(sid, pickupRef, tx),
+      this.findLocationByLocationRef(sid, dropoffRef, tx),
+    ]);
+    if (
+      !phone ||
+      !pickup ||
+      !dropoff ||
+      computePayloadHash([pickup, dropoff]) !==
+        computePayloadHash([payload.pickupLocation, payload.dropoffLocation]) ||
+      (typeof payload.pickupPointRef === "string" &&
+        !this.isPickupPointRefConsistent(pickup, payload.pickupPointRef))
+    )
+      return null;
+    const timing = payload.timing as Extract<
+      VoiceAgentToolCall,
+      { name: "prepare_booking" }
+    >["args"]["timing"];
+    if (timing.mode === "scheduled" && timing.time_zone !== "Asia/Taipei")
+      return null;
+    const command = bookingCommand(
+      payload,
+      pickup,
+      dropoff,
+      phone,
+      timing.mode === "scheduled" ? timing.pickup_at : new Date().toISOString(),
+    );
+    try {
+      return await this.booking.drafts.qualifyResolved(sid, command, tx);
+    } catch (err) {
+      if (err instanceof ApiRequestError) return null;
+      throw err;
+    }
+  }
+
+  private async prepareReplacement(
+    args: Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"],
+    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+    callId: string,
+    booking: Record<string, unknown>,
+    trip: string,
+  ) {
+    const { voiceSessionId: sid, leaseEpoch } = context.claims;
+    const corr = context.trustedContext.executionRef;
+    const repo = this.booking!.repository;
+    const request = await latestRequest(repo, sid, {
+      requestRef: args.rebook_ref!,
+    });
+    const bookingRef = request?.publicProjection.booking_ref;
+    if (
+      !request?.taskRef ||
+      request.eventRef !== args.rebook_ref ||
+      typeof bookingRef !== "string" ||
+      !context.authorizedOrderIds.includes(bookingRef)
+    ) {
+      return this.rejected(
+        "prepare_booking",
+        "RESOURCE_NOT_ACCESSIBLE",
+        "無法核對本次換車要求。",
+        corr,
+      );
+    }
+    const order = await this.domain?.ownedMobility
+      ?.getOrderForRead(bookingRef)
+      .catch(() => null);
+    const scope = booking.qualificationScope as {
+      resourceScopeId: string;
+      scopeVersion: number;
+    };
+    if (
+      !order?.aggregateVersion ||
+      order.orderId !== bookingRef ||
+      !order.serviceProductCode ||
+      !isOrderCancelableWindow(order).cancelable ||
+      !matchesRequest(
+        request,
+        args,
+        order,
+        callId,
+        leaseEpoch,
+        scope.resourceScopeId,
+        scope.scopeVersion,
+      )
+    ) {
+      return this.rejected(
+        "prepare_booking",
+        "ORDER_VERSION_CHANGED",
+        "原單或換車條件已變更，請重新核對。",
+        corr,
+      );
+    }
+    const locations = [args.pickup_location_ref, args.dropoff_location_ref];
+    const payload = {
+      ...booking,
+      taskRef: request.taskRef,
+      pickupPointRef: args.pickup_point_ref ?? null,
+    };
+    const result = await this.qualifyReplacement(payload, locations, context);
+    if (
+      !result ||
+      result.bookingQualification.serviceProductCode ===
+        order.serviceProductCode ||
+      args.booker_contact_ref ||
+      args.passenger_contact_ref
+    ) {
+      return this.unavailable(
+        "prepare_booking",
+        "無法核實新產品、車型、人數或服務資格，原單保留，請轉人工協助。",
+        corr,
+      );
+    }
+    const q = result.bookingQualification;
+    const expiresAt = new Date(
+      Math.min(
+        Date.parse(String(request.publicProjection.expires_at)),
+        Date.parse(q.validUntil),
+      ),
+    ).toISOString();
+    const rebook: RebookBinding = {
+      requestRef: request.eventRef,
+      bookingRef,
+      originalVersion: order.aggregateVersion,
+      originalHash: originalConditions(order),
+      qualificationHash: qualificationHash(result),
+      product: q.serviceProductCode,
+      lease: leaseEpoch,
+      callId,
+      expiresAt,
+    };
+    const refs = rebookRefs(request.eventRef);
+    const summary = `一般計程車，${trip}`;
+    const readback = `原訂單 ${bookingRef} 已取消。請另行確認是否建立新訂單：${summary}。新單與派車都不保證成功。`;
+    const sealed = {
+      ...payload,
+      rebook,
+      summary,
+      readbackSeal: rebookSeal(readback, locations),
+    };
+    const intent = await repo.createOrGetTaskIntent({
+      voiceSessionId: sid,
+      taskRef: request.taskRef,
+      operationRef: refs.createOp,
+      action: "create_owned_order",
+      effect: "create_booking",
+    });
+    const proposal = await repo.createProposal({
+      voiceSessionId: sid,
+      intentId: intent.intentId,
+      taskRef: request.taskRef,
+      operationRef: refs.createOp,
+      proposalRef: refs.create,
+      proposalVersion: 1,
+      effect: "create_booking",
+      resourceRefs: [bookingRef],
+      resourceVersions: { [bookingRef]: request.resourceVersion! },
+      payload: sealed,
+      payloadHash: computePayloadHash(sealed),
+      policyVersion: result.bookingRequirements.policyVersion,
+      locationEvidenceRefs: locations,
+      authoritativeReadback: readback,
+      readbackVersion: rebookReadbackVersion,
+      confirmationPurpose: "create_booking",
+      expiresAt,
+    });
+    const stored = await verifiedBinding(repo, proposal, request);
+    if (
+      !stored ||
+      proposal.status !== "prepared" ||
+      stored.qualificationHash !== rebook.qualificationHash ||
+      computePayloadHash({ ...sealed, rebook: stored }) !== proposal.payloadHash
+    ) {
+      return this.rejected(
+        "prepare_booking",
+        "ORDER_VERSION_CHANGED",
+        "請重新核對換車要求。",
+        corr,
+      );
+    }
+    return this.ok(
+      "prepare_booking",
+      {
+        task_ref: request.taskRef,
+        operation_ref: refs.createOp,
+        proposal_ref: refs.create,
+        effect: "create_booking",
+        service_product_code: q.serviceProductCode,
+        booking_ref: bookingRef,
+        expires_at: proposal.expiresAt,
+        replacement_summary: summary,
+        message:
+          "新方案通過資格預查，尚未取消原單，未保留車輛，新單不保證成功。",
+      },
+      corr,
+      ["prepare_booking_cancellation"],
+    );
+  }
+
+  private async prepareRebookCancellation(
+    order: OwnedOrderRecord,
+    request: import("./voice-booking.repository").VoiceApplicationEventRecord,
+    reason: string | undefined,
+    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+  ) {
+    const repo = this.booking!.repository;
+    const { voiceSessionId: sid, leaseEpoch } = context.claims;
+    const corr = context.trustedContext.executionRef;
+    const refs = rebookRefs(request.eventRef);
+    const replacement = await repo.findProposalByRef(refs.create);
+    const b =
+      replacement && (await verifiedBinding(repo, replacement, request));
+    if (
+      !replacement ||
+      !b ||
+      replacement.status !== "prepared" ||
+      leaseEpoch !== b.lease ||
+      b.originalHash !== originalConditions(order) ||
+      b.bookingRef !== order.orderId ||
+      b.callId !== (await repo.findSessionById(sid))?.callId
+    ) {
+      return this.rejected(
+        "prepare_booking_cancellation",
+        "ORDER_VERSION_CHANGED",
+        "新方案或原單條件已失效，請重新核對。",
+        corr,
+      );
+    }
+    const result = await this.qualifyReplacement(
+      replacement.payload,
+      replacement.locationEvidenceRefs,
+      context,
+    );
+    if (
+      !result ||
+      qualificationHash(result) !== b.qualificationHash ||
+      !(Date.parse(b.expiresAt) > Date.now())
+    ) {
+      return this.unavailable(
+        "prepare_booking_cancellation",
+        "新方案資格已變動，原單保留。",
+        corr,
+      );
+    }
+    const terms = isOrderCancelableWindow(order);
+    const deadline = order.cancelableUntil
+      ? `取消期限為 ${order.cancelableUntil}。`
+      : "";
+    const readback = `換車需要兩次確認。這次只取消原訂單 ${order.orderId}。${deadline}${terms.policyNote}取消後原單不會自動恢復。新方案為${replacement.payload.summary}。需另行確認重訂，尚未保留車輛，新單與派車都不保證成功。請確認是否只取消原單？`;
+    const payload = {
+      bookingRef: order.orderId,
+      expectedAggregateVersion: b.originalVersion,
+      reason: reason ?? "passenger_requested",
+      feeMinor: terms.feeMinor,
+      feeKnown: terms.feeKnown,
+      rebook: b,
+      replacementHash: replacement.payloadHash,
+      readbackSeal: rebookSeal(readback, []),
+    };
+    const intent = await repo.createOrGetTaskIntent({
+      voiceSessionId: sid,
+      taskRef: replacement.taskRef,
+      operationRef: refs.cancelOp,
+      action: "cancel_booking",
+      effect: "cancel_booking",
+      targetResourceType: "order",
+      targetResourceRef: order.orderId,
+    });
+    const proposal = await repo.createProposal({
+      voiceSessionId: sid,
+      intentId: intent.intentId,
+      taskRef: replacement.taskRef,
+      operationRef: refs.cancelOp,
+      proposalRef: refs.cancel,
+      proposalVersion: 1,
+      effect: "cancel_booking",
+      resourceRefs: [order.orderId],
+      resourceVersions: { [order.orderId]: String(b.originalVersion) },
+      payload,
+      payloadHash: computePayloadHash(payload),
+      policyVersion: `cancel-policy-v1:${order.runtimeProfileCode}`,
+      locationEvidenceRefs: [],
+      amountMinor: terms.feeMinor,
+      currency: "TWD",
+      amountBasis: terms.feeKnown ? "fixed" : "estimate",
+      authoritativeReadback: readback,
+      readbackVersion: rebookReadbackVersion,
+      confirmationPurpose: "cancel_booking",
+      expiresAt: b.expiresAt,
+    });
+    if (
+      proposal.status !== "prepared" ||
+      proposal.payloadHash !== computePayloadHash(payload) ||
+      !(await verifiedBinding(repo, proposal, request))
+    ) {
+      return this.rejected(
+        "prepare_booking_cancellation",
+        "ORDER_VERSION_CHANGED",
+        "請重新核對取消條件。",
+        corr,
+      );
+    }
+    return this.ok(
+      "prepare_booking_cancellation",
+      {
+        task_ref: proposal.taskRef,
+        operation_ref: refs.cancelOp,
+        proposal_ref: refs.cancel,
+        effect: "cancel_booking",
+        booking_ref: order.orderId,
+        fee_minor: terms.feeMinor,
+        fee_known: terms.feeKnown,
+        currency: "TWD",
+        policy_note: terms.policyNote,
+        replacement_proposal_ref: refs.create,
+        authoritative_readback: readback,
+        expires_at: b.expiresAt,
       },
       corr,
       ["present_confirmation"],
@@ -1384,6 +1764,66 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_booking_change",
         corr,
       );
+    if (needsReplacement(order, args.changes)) {
+      const sid = context.claims.voiceSessionId;
+      const session = await repo.findSessionById(sid);
+      if (
+        !session ||
+        session.leaseEpoch !== context.claims.leaseEpoch ||
+        order.orderId !== args.booking_ref
+      ) {
+        return this.rejected(
+          "prepare_booking_change",
+          "OWNER_CHANGED",
+          "Session or order changed.",
+          corr,
+        );
+      }
+      const request = await repo.appendApplicationEvent({
+        eventRef: this.deterministicRef(
+          "rebook",
+          sid,
+          "prepare_booking_change",
+          corr,
+        ),
+        voiceSessionId: sid,
+        taskRef,
+        eventType: rebookEvent,
+        resourceVersion: String(order.aggregateVersion),
+        publicProjection: requestProjection(
+          order,
+          args.changes,
+          session.callId,
+          session.leaseEpoch,
+          scope.scopeId,
+          scope.version,
+        ),
+        occurredAt: new Date().toISOString(),
+      });
+      return this.ok(
+        "prepare_booking_change",
+        {
+          task_ref: request.taskRef,
+          booking_ref: order.orderId,
+          rebook_ref: request.eventRef,
+          requires_rebooking: true,
+          order_version: order.aggregateVersion,
+          message: "原單不能直接換車。請先預查新方案，未核對前保留原單。",
+        },
+        corr,
+        ["prepare_booking"],
+      );
+    }
+    if (
+      args.changes.product_preference &&
+      Object.keys(args.changes).length === 1
+    ) {
+      return this.unavailable(
+        "prepare_booking_change",
+        "所選產品與原單相同，沒有可變更的項目。",
+        corr,
+      );
+    }
     const operationRef = this.deterministicRef(
       "op_chg",
       context.claims.voiceSessionId,
@@ -1538,6 +1978,35 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         evaluation.policyNote,
         corr,
         { booking_ref: args.booking_ref, status: order.status },
+      );
+    }
+
+    const sid = context.claims.voiceSessionId;
+    const request =
+      repo.listApplicationEvents &&
+      (await latestRequest(repo, sid, {
+        bookingRef: args.booking_ref,
+        ...(args.task_ref ? { taskRef: args.task_ref } : {}),
+      }));
+    if (request || args.replacement_proposal_ref) {
+      if (
+        !request ||
+        !args.replacement_proposal_ref ||
+        request.publicProjection.booking_ref !== args.booking_ref ||
+        (args.task_ref && request.taskRef !== args.task_ref) ||
+        args.replacement_proposal_ref !== rebookRefs(request.eventRef).create
+      ) {
+        return this.unavailable(
+          "prepare_booking_cancellation",
+          "請先核對這張原單的新方案，尚未取消。",
+          corr,
+        );
+      }
+      return this.prepareRebookCancellation(
+        order,
+        request,
+        args.reason,
+        context,
       );
     }
 
@@ -2390,32 +2859,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       try {
         qualifyResult = await this.booking!.drafts.qualifyResolved(
           sid,
-          {
-            pickup: pickupLoc as unknown as VoiceResolvedLocation,
-            dropoff: dropoffLoc as unknown as VoiceResolvedLocation,
-            expectedScope: payload.qualificationScope as {
-              resourceScopeId: string;
-              scopeVersion: number;
-            },
-            timingMode: timing.mode,
-            requestedAt: requestedAtIso,
-            timeZone: "Asia/Taipei",
-            requirements: {
-              passengerCount: Number(payload.passengerCount ?? 1),
-              luggageCount: Number(payload.luggageCount ?? 0),
-              luggageSize:
-                (payload.luggageSize as "standard" | "oversized") ?? "standard",
-              requiredCapabilities:
-                (payload.requiredCapabilities as Array<
-                  "wheelchair" | "child_seat"
-                >) ?? [],
-              bookerContact: { name: "Voice Caller", phone: dialPhone },
-              passengerContact: { name: "Voice Caller", phone: dialPhone },
-              driverContactRole: "passenger",
-            },
-            productPreference:
-              (payload.productPreference as string | null | undefined) ?? null,
-          },
+          bookingCommand(
+            payload,
+            pickupLoc,
+            dropoffLoc,
+            dialPhone,
+            requestedAtIso,
+          ),
           tx,
         );
       } catch (err) {
