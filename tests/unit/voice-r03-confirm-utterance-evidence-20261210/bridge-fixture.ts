@@ -14,6 +14,7 @@ import type {
 import {
   attachNativeVoiceCallBridge,
   type NativeVoiceCallBridgeSource,
+  type NativePbxAudioPort,
 } from "../../../apps/voice-media-worker/src/server/native-voice-route";
 import {
   createNativeConfirmationReadbackPlayer,
@@ -87,6 +88,13 @@ export function makeSpeechMuLawFrame(): Uint8Array {
   );
 }
 
+// Distinct from both the 413/727 Hz prompt and the 233/1123 Hz caller.
+export function followUpAudio() {
+  return Uint8Array.from({ length: 1600 }, (_, i) =>
+    i % 34 < 17 ? 0x1e : 0x9e,
+  );
+}
+
 export function transmitReadback(onTransmitted?: (frame: Uint8Array) => void) {
   const audio = pcm16ToMuLaw(readbackPcm());
   for (let offset = 0; offset < audio.length; offset += 160) {
@@ -114,6 +122,7 @@ export function createR03Bridge(
     return true;
   },
   supportsInputTranscript = false,
+  sendAudio?: NativePbxAudioPort["sendAudio"],
 ) {
   const listeners = new Set<(event: NativeVoiceDuplexEvent) => void>();
   const results = new Map<string, VoiceToolExecutionResult>();
@@ -162,10 +171,21 @@ export function createR03Bridge(
       events.push(event);
     },
   };
+  const sentFrames: Uint8Array[] = [];
   class Source extends EventEmitter {
-    sendAudio(_id: string, _chunk: Uint8Array, onTransmitted?: () => void) {
-      onTransmitted?.();
-    }
+    sendAudio: NativePbxAudioPort["sendAudio"] = (
+      id,
+      chunk,
+      sent,
+      discarded,
+    ) => {
+      const transmit = () => {
+        sentFrames.push(chunk.slice());
+        sent?.();
+      };
+      if (sendAudio) return sendAudio(id, chunk, transmit, discarded);
+      transmit();
+    };
     flush() {}
   }
   const source = new Source();
@@ -198,6 +218,23 @@ export function createR03Bridge(
     emit,
     inbound,
     requests,
+    sentFrames,
+    followUp(chunks: Uint8Array[]) {
+      const responseId = `follow_${++sequence}`;
+      emit({ kind: "response_started", responseId });
+      chunks.forEach((audio, index) =>
+        emit({
+          kind: "audio_output",
+          responseId,
+          itemId: responseId,
+          audio,
+          sequence: index,
+          outputIndex: 0,
+          contentIndex: 0,
+        }),
+      );
+      emit({ kind: "response_terminal", responseId, status: "completed" });
+    },
     speech: () => inbound(makeSpeechMuLawFrame()),
     silence: () => {
       for (let i = 0; i < 15; ++i) inbound(new Uint8Array(160).fill(0xff));

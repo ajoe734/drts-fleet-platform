@@ -1,5 +1,6 @@
 import {
   createR03Bridge,
+  followUpAudio,
   makeSpeechMuLawFrame,
   makeValidAsteriskWav,
   reflectReadback,
@@ -1296,6 +1297,96 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     },
   );
 
+  it.each([
+    "immediate",
+    "drain",
+    "discard",
+    "unknown",
+    "throw",
+    "old playback",
+  ] as const)(
+    "tracks only transmitted post-readback speech across response completion (%s)",
+    async (delivery) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      const settle: Array<() => void> = [];
+      const bridge = createR03Bridge(
+        SESSION_ID,
+        buildApiClient(stack, contexts),
+        undefined,
+        false,
+        (_id, _chunk, sent, discarded) => {
+          if (delivery === "immediate") return sent?.();
+          if (delivery === "throw") throw new Error("unknown PBX settlement");
+          if (delivery === "unknown") return;
+          settle.push(() =>
+            delivery === "discard" ? discarded?.() : sent?.(),
+          );
+          return "queued";
+        },
+      );
+      const present = async (count: number) => {
+        await bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await bridge.played(count);
+      };
+      const respond = () =>
+        bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+      try {
+        await present(1);
+        const audio = followUpAudio();
+        bridge.followUp([
+          audio.slice(0, 117),
+          audio.slice(117, 712),
+          audio.slice(712),
+        ]);
+        if (delivery !== "immediate") expect(bridge.sentFrames).toHaveLength(0);
+        if (delivery === "old playback") await present(2);
+        settle.forEach((finish) => finish());
+        if (delivery === "discard" || delivery === "old playback") {
+          // Neither discarded audio nor a late callback from the retired
+          // readback may contaminate the current reference.
+          bridge.inbound(audio.slice(0, 160));
+        } else {
+          if (delivery === "immediate" || delivery === "drain") {
+            const wire = Buffer.concat(bridge.sentFrames);
+            expect(wire).toEqual(Buffer.from(audio));
+            for (let i = 0; i < wire.length; i += 160)
+              bridge.inbound(wire.subarray(i, i + 160));
+          } else {
+            bridge.speech();
+          }
+          bridge.silence();
+          expect((await respond()).outcome).toBe("rejected");
+          expect(bridge.requests).toHaveLength(0);
+          expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+          expect(contexts.at(-1)?.sourceUtteranceRefs).toEqual([]);
+          expect(stack.getProposal("prop_r03_1")?.status).toBe(
+            "awaiting_confirmation",
+          );
+          expect(stack.getSessionState().confirmationState).toBe(
+            "awaiting_answer",
+          );
+          if (delivery === "throw" || delivery === "unknown") await present(2);
+          bridge.speech();
+        }
+        bridge.silence();
+        expect((await respond()).outcome).toBe("ok");
+        expect(bridge.requests).toHaveLength(1);
+        expect(stack.getSessionState().confirmationState).toBe("consumed");
+        expect((await respond()).outcome).toBe("rejected");
+        expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+      } finally {
+        bridge.close();
+      }
+    },
+  );
+
   it("does not trust a local speech onset if the player acknowledges completion without a transmitted reference", async () => {
     const stack = createRealConfirmationStack();
     const contexts: TrustedExecutionContext[] = [];
@@ -1326,6 +1417,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     };
     try {
       await present();
+      bridge.followUp([followUpAudio()]);
       expect((await confirm()).outcome).toBe("rejected");
       expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
       expect(stack.getProposal("prop_r03_1")?.status).toBe(

@@ -31,6 +31,7 @@ import {
 } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
 import {
   createR03Bridge,
+  followUpAudio,
   makeValidAsteriskWav,
   reflectReadback,
   transmitReadback,
@@ -475,6 +476,20 @@ describe.skipIf(!connectionString)(
         await assertEchoRejectedThenSingleCallback(f);
       },
     );
+
+    it("rejects PBX feedback of system speech sent after arming and dispatches only the next caller answer", async () => {
+      const f = await fixture();
+      await f.present();
+      const audio = followUpAudio();
+      f.bridge.followUp(
+        Array.from({ length: 10 }, (_, i) =>
+          audio.slice(i * 160, (i + 1) * 160),
+        ),
+      );
+      expect(f.bridge.sentFrames).toHaveLength(10);
+      for (const frame of f.bridge.sentFrames) f.bridge.inbound(frame);
+      await assertEchoRejectedThenSingleCallback(f);
+    });
 
     async function assertEchoRejectedThenSingleCallback(
       f: Awaited<ReturnType<typeof fixture>>,
