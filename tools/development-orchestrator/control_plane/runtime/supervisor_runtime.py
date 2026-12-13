@@ -5259,6 +5259,11 @@ def retry_due_workers(
             )
             changed = True
             continue
+        # Direct retries bypass process_queue. Leave a blocked attempt due
+        # so it can resume as soon as the guard lifts. Normal reconciliation
+        # can still retire stale assignments and resolved approval reviews.
+        if disk_guard_dispatch_blocked(config, state):
+            continue
         ok, outcome, _ = start_worker_for_request(
             config,
             state,
