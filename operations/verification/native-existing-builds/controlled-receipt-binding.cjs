@@ -8,6 +8,7 @@ const SHA = /^[0-9a-f]{40}$/;
 /**
  * @typedef {{androidBuildId: string, iosBuildId: string, reviewedHeadSha: string}} Expected
  * @typedef {ReturnType<typeof createPublicReceiptIndex>} PublicIndex
+ * @typedef {{builds: Record<string, any>[]} & Record<string, any>} LookupReceipt
  */
 
 /**
@@ -37,19 +38,14 @@ function readExpectations(expected, sourceSha) {
 }
 
 /**
- * Compare the two projections written by lookupExistingBuilds. In particular,
- * terminalStateReadBack means *observed*, even for a queued build.
- * @param {Record<string, any>} receipt
- * @param {PublicIndex} index
+ * @param {LookupReceipt} receipt
  * @param {Expected} expected
  */
-function bindingFailure(receipt, index, expected) {
+function checkRows(receipt, expected) {
   const { androidBuildId, iosBuildId, reviewedHeadSha } = expected;
   if (receipt.checkedOutHeadSha !== reviewedHeadSha)
     return "execution_mismatch";
 
-  let allObserved = true;
-  let denied = false;
   for (const build of receipt.builds) {
     // The index has already rejected unknown and repeated platforms.
     const id = build.platform === "ANDROID" ? androidBuildId : iosBuildId;
@@ -57,12 +53,11 @@ function bindingFailure(receipt, index, expected) {
     if (build.retryPerformed !== false || build.alternateIdentityUsed !== false)
       return "inconsistent_readback";
     if (build.readbackStatus !== "observed") {
-      allObserved = false;
-      if (build.readbackStatus === "blocked_cli_view_failed") {
-        if (typeof build.cliFailure?.isAuthorizationDenial !== "boolean")
-          return "inconsistent_readback";
-        denied ||= build.cliFailure.isAuthorizationDenial;
-      }
+      if (
+        build.readbackStatus === "blocked_cli_view_failed" &&
+        typeof build.cliFailure?.isAuthorizationDenial !== "boolean"
+      )
+        return "inconsistent_readback";
       continue;
     }
 
@@ -77,19 +72,39 @@ function bindingFailure(receipt, index, expected) {
     const terminal = metadata.terminalState;
     if (
       build.cliFailure !== null ||
+      source.commitHashValid !== true ||
+      (terminal.isFinished && terminal.error !== null) ||
       terminal.isErrored !== (terminal.status === "ERRORED") ||
       terminal.isTerminal !==
         ["FINISHED", "ERRORED", "CANCELED"].includes(terminal.status)
     )
       return "inconsistent_readback";
   }
+  return null;
+}
 
+/**
+ * Compare the two projections written by lookupExistingBuilds. In particular,
+ * terminalStateReadBack means *observed*, even for a queued build.
+ * @param {LookupReceipt} receipt
+ * @param {PublicIndex} index
+ * @param {Expected} expected
+ */
+function checkBindings(receipt, index, expected) {
   const statuses = index.builds.map((build) => build.status);
   if (
     statuses.includes("missing_build") ||
     statuses.includes("missing_artifact")
   )
     return "missing_evidence";
+  const allObserved = receipt.builds.every(
+    (build) => build.readbackStatus === "observed",
+  );
+  const denied = receipt.builds.some(
+    (build) =>
+      build.readbackStatus === "blocked_cli_view_failed" &&
+      build.cliFailure.isAuthorizationDenial,
+  );
   const signed = statuses.every((status) => status === "artifact_indexed");
   const errored = allObserved && statuses.includes("build_errored");
   const status = signed
@@ -102,7 +117,7 @@ function bindingFailure(receipt, index, expected) {
   if (receipt.status !== status || receipt.awaitingOperatorAction !== denied)
     return "inconsistent_readback";
 
-  const targetBuildIds = [androidBuildId, iosBuildId];
+  const targetBuildIds = [expected.androidBuildId, expected.iosBuildId];
   const bindings = receipt.downstreamCardBindings;
   if (
     !isDeepStrictEqual(bindings?.["NATIVE-SIGNED-BUILD-READBACK-20261123"], {
@@ -146,9 +161,14 @@ function bindingFailure(receipt, index, expected) {
  * @param {Expected} expected
  */
 function verifyControlledReceiptBinding(receiptBytes, retainedIndex, expected) {
-  // Use the same snapshot for the public projection and the private fields.
-  if (!Buffer.isBuffer(receiptBytes)) throw new Error("INVALID_LOOKUP_RECEIPT");
-  const bytes = Buffer.from(receiptBytes);
+  // Copy the view's exact bytes once, without invoking valueOf on the input.
+  let bytes;
+  try {
+    if (!Buffer.isBuffer(receiptBytes)) throw new Error();
+    bytes = Buffer.copyBytesFrom(receiptBytes);
+  } catch {
+    throw new Error("INVALID_LOOKUP_RECEIPT");
+  }
   const index = createPublicReceiptIndex(bytes);
   const receipt = JSON.parse(
     new TextDecoder("utf-8", { fatal: true }).decode(bytes),
@@ -162,7 +182,8 @@ function verifyControlledReceiptBinding(receiptBytes, retainedIndex, expected) {
   if (!matchesIndex) throw new Error("PUBLIC_INDEX_MISMATCH");
 
   const inputs = readExpectations(expected, index.expectedSourceSha);
-  const reason = bindingFailure(receipt, index, inputs);
+  const reason =
+    checkRows(receipt, inputs) ?? checkBindings(receipt, index, inputs);
   return {
     status: reason === null ? "binding_matched" : "blocked",
     reason,

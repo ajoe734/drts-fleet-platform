@@ -90,7 +90,11 @@ async function fixture(android = "FINISHED", ios = "FINISHED") {
     },
   );
   // Unexpected private fields must never cross the verifier boundary.
-  return structuredClone({ ...receipt, diagnostic: PRIVATE });
+  return structuredClone({
+    ...receipt,
+    project: { ...receipt.project, expectedProjectId: PROJECT },
+    diagnostic: PRIVATE,
+  });
 }
 
 function encode(receipt: unknown) {
@@ -355,6 +359,27 @@ describe("controlled PD-01 receipt binding", () => {
     });
   });
 
+  it("rejects a finished row with contradictory source, error or retry evidence", async () => {
+    const receipt = await fixture();
+    const row = receipt.builds[0];
+    const metadata = row.metadataComparison;
+    for (const [field, patch] of [
+      [metadata.sourceRevision, { commitHashValid: false }],
+      [metadata.terminalState, { error: { message: PRIVATE } }],
+      [row, { retryPerformed: true }],
+      [row, { alternateIdentityUsed: true }],
+      [row, { cliFailure: PRIVATE }],
+    ]) {
+      const original = { ...field };
+      Object.assign(field, patch);
+      expect(check(receipt)).toMatchObject({
+        status: "blocked",
+        reason: "inconsistent_readback",
+      });
+      Object.assign(field, original);
+    }
+  });
+
   it.each([0, 1])(
     "never upgrades missing, duplicate or mismatched evidence in slot %i",
     async (slot) => {
@@ -436,6 +461,17 @@ describe("controlled PD-01 receipt binding", () => {
     };
     rejects(
       () => verifyControlledReceiptBinding(bytes, badIndex, EXPECTED),
+      "PUBLIC_INDEX_MISMATCH",
+    );
+  });
+
+  it("hashes the actual Buffer even if its valueOf points at an earlier original", async () => {
+    const original = encode(await fixture());
+    const retained = createPublicReceiptIndex(original);
+    const replaced = original.subarray(0, -1);
+    replaced.valueOf = () => original;
+    rejects(
+      () => verifyControlledReceiptBinding(replaced, retained, EXPECTED),
       "PUBLIC_INDEX_MISMATCH",
     );
   });
