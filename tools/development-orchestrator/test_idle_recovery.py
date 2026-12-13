@@ -507,6 +507,7 @@ class Activation(unittest.TestCase):
         self.starts = []
         self.stops = []
         self.after_stop = lambda: None
+        self.after_new_start = lambda: None
         self.on_tick = lambda: None
         artifacts = self.root / ".artifacts"
         releases = artifacts / "releases"
@@ -564,6 +565,9 @@ class Activation(unittest.TestCase):
             self.starts.append(self.link.resolve())
             self.main = 2 if self.starts[-1] == self.new else 3
             (self.runtime / "supervisor.pid").write_text(str(self.main))
+            if self.starts[-1] == self.new:
+                self.after_new_start()
+                self.save()
         else:
             self.fail(command)
 
@@ -592,6 +596,57 @@ class Activation(unittest.TestCase):
     def test_stalled_heartbeat_without_work_rolls_back(self):
         self.on_tick = lambda: self.state["supervisor"].update(pid=2)
         self.assert_rollback()
+
+    def crash_before_pid_read(self):
+        self.main = 0
+        (self.runtime / "supervisor.pid").unlink()
+
+    def test_crash_before_pid_read_rolls_back_without_waiting(self):
+        self.after_new_start = self.crash_before_pid_read
+        self.on_tick = Mock()
+        self.assert_rollback()
+        self.on_tick.assert_not_called()
+        self.assertEqual(self.stops, [1, 0])
+        self.assertEqual(self.state["supervisor"]["last_heartbeat_at"], "2")
+
+    def test_crash_cancels_restart_before_restartsec(self):
+        elapsed = 0
+        def tick():
+            nonlocal elapsed
+            elapsed += 1
+            if elapsed == 1:
+                self.main = 0
+            elif elapsed == 11:  # Restart=on-failure, RestartSec=10
+                self.main = 4
+        self.on_tick = tick
+        self.assert_rollback()
+        self.assertEqual(elapsed, 1)
+        self.assertEqual(self.stops, [1, 0])
+
+    def test_no_launch_pid_with_replacement_shutdown_requires_operator(self):
+        self.after_new_start = lambda: self.exit_cleanly(4)
+        self.assert_operator_required()
+
+    def test_no_launch_pid_with_replacement_state_requires_operator(self):
+        def replaced():
+            self.crash_before_pid_read()
+            self.state["supervisor"]["pid"] = 4
+        self.after_new_start = replaced
+        self.assert_operator_required()
+
+    def test_no_launch_pid_with_unattributed_pid_file_requires_operator(self):
+        def replaced():
+            self.main = 0
+            (self.runtime / "supervisor.pid").write_text("4")
+        self.after_new_start = replaced
+        self.assert_operator_required()
+
+    def test_crash_before_pid_read_with_pending_delivery_requires_operator(self):
+        def crash():
+            self.crash_before_pid_read()
+            QueueRepository(self.events).enqueue({"event_id": "queued"})
+        self.after_new_start = crash
+        self.assert_operator_required()
 
     def test_dead_idle_process_rolls_back(self):
         self.on_tick = lambda: setattr(self, "main", 0)

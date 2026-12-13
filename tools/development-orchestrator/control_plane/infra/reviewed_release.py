@@ -146,11 +146,23 @@ class SupervisorChanged(RuntimeError):
     """A different service instance was observed. Only an operator may intervene."""
 
 
+def recorded_pid(root):
+    try:
+        return (root / ".orchestrator/supervisor.pid").read_text().strip()
+    except FileNotFoundError:
+        return None
+
+
+def check_stopped_identity(root, live, expected_pid):
+    if (live["pid"] is not None or pid() != 0 or live.get("last_pid") != expected_pid
+            or recorded_pid(root) is not None):
+        raise SupervisorChanged("different supervisor during shutdown")
+
+
 def check_idle(root, expected_pid, task, *, stopped=False):
     live = check_work(root)
     if stopped:
-        if live["pid"] is not None or pid() != 0 or live.get("last_pid") != expected_pid:
-            raise SupervisorChanged("different supervisor during shutdown")
+        check_stopped_identity(root, live, expected_pid)
     elif live["pid"] != expected_pid or pid() != expected_pid:
         raise SupervisorChanged("different supervisor")
     board = load(root / "ai-status.json")
@@ -165,18 +177,20 @@ def check_idle(root, expected_pid, task, *, stopped=False):
 
 def check_startup_identity(root, live, previous_pids, launched, *, stale_pid=None):
     """Allow a missing first tick or clean exit, but never a replacement."""
+    if launched == 0:
+        # Type=simple may exit before the first MainPID query. Only the
+        # original stopped state, with no PID file, is safe to recover.
+        check_stopped_identity(root, live, previous_pids[0])
+        return 0, False
     current = pid()
     if (not launched or launched in previous_pids or current not in (0, launched)
             or live["pid"] not in (None, launched, stale_pid)
             or live.get("last_pid") not in (None, launched, *previous_pids)):
         raise SupervisorChanged("different supervisor")
-    try:
-        recorded = (root / ".orchestrator/supervisor.pid").read_text().strip()
-    except FileNotFoundError:
-        recorded = None
-    if recorded is not None and recorded != str(launched) and not (stale_pid and recorded == str(stale_pid)):
+    recorded = recorded_pid(root)
+    if recorded not in (None, str(launched)) and not (stale_pid and recorded == str(stale_pid)):
         raise SupervisorChanged("different supervisor PID file")
-    return current == live["pid"] == launched and recorded == str(launched)
+    return current, current == live["pid"] == launched and recorded == str(launched)
 
 
 def check_health(root, old_pid, target, launched, *, failed_pid=None):
@@ -187,9 +201,13 @@ def check_health(root, old_pid, target, launched, *, failed_pid=None):
     previous_pids = (old_pid, failed_pid) if failed_pid else (old_pid,)
     first = None
     for _ in range(45):
-        sleep(1)
+        if launched:
+            sleep(1)
         live = load(path / "state.json")["supervisor"]
-        if check_startup_identity(root, live, previous_pids, launched, stale_pid=failed_pid):
+        current, ready = check_startup_identity(root, live, previous_pids, launched, stale_pid=failed_pid)
+        # Do not sleep through RestartSec and mistake a retry for a takeover.
+        require(current, "no fresh supervisor heartbeat (supervisor exited)")
+        if ready:
             failed_pid = None
             stamp = live["last_heartbeat_at"]
             if first and stamp > first:
