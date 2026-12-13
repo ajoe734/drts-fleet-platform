@@ -3480,6 +3480,7 @@ def expire_provider_pauses(
 ) -> list[str]:
     pauses = provider_pause_registry(state)
     expired: list[str] = []
+    quota_resets_by_pool: dict[str, float] = {}
     quota_resets_by_lane: dict[str, float] = {}
     now_ts = datetime.now(timezone.utc).timestamp()
     for pause_key, entry in list(pauses.items()):
@@ -3500,19 +3501,27 @@ def expire_provider_pauses(
             pauses.pop(pause_key, None)
             expired.append(pause_key)
             if kind == "quota":
+                if entry.get("scope") == "quota_pool" and entry.get("quota_pool"):
+                    quota_resets_by_pool[entry["quota_pool"]] = resume_at
                 for lane in lanes_covered_by_pause(config, provider_report, entry):
                     quota_resets_by_lane[lane] = max(resume_at, quota_resets_by_lane.get(lane, resume_at))
             console_log(f"provider pause expired: scope={pause_key} now available", quiet=SUPERVISOR_LOG_QUIET)
 
     # A quota failure also holds the task for reassignment. Remove failures from
     # the expired quota period so normal dispatch can retry the current assignment.
-    if quota_resets_by_lane:
+    if quota_resets_by_pool or quota_resets_by_lane:
         failures = failure_streak_registry(state)
         for key, failure in list(failures.items()):
             if not isinstance(failure, dict) or failure.get("last_failure_kind") != "quota_terminal":
                 continue
-            lane = normalize_agent_id(str(failure.get("agent") or ""))
-            reset_at = quota_resets_by_lane.get(lane)
+            # A lane can change models while the task is waiting. Only legacy
+            # records and failures without a pool use current lane coverage.
+            pool = failure.get("last_failure_quota_pool")
+            if pool:
+                reset_at = quota_resets_by_pool.get(pool)
+            else:
+                lane = normalize_agent_id(str(failure.get("agent") or ""))
+                reset_at = quota_resets_by_lane.get(lane)
             failed_at = parse_runtime_timestamp(str(failure.get("last_failure_at") or ""))
             if reset_at is not None and failed_at is not None and failed_at.timestamp() < reset_at:
                 failures.pop(key)
@@ -3975,6 +3984,12 @@ def register_worker_failure_streak(
         "last_worker_run_id": worker.get("run_id"),
         "last_evidence_ref": worker.get("last_evidence_ref"),
     }
+    if kind == "quota_terminal":
+        # The worker may have used an override. Bind the wait to its pool
+        # only for a pool-scoped pause (rotation can pause a whole lane).
+        pool = (worker.get("identity") or {}).get("quota_pool")
+        if pool and f"pool:{pool}" in state.get("provider_pauses", {}):
+            record["last_failure_quota_pool"] = pool
     registry[key] = record
     return record
 
