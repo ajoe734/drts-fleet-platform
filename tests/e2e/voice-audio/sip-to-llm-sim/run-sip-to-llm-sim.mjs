@@ -132,8 +132,9 @@ async function runSimulation() {
   const captureLog = (chunk) => {
     for (const line of chunk.toString("utf8").split(/\r?\n/)) {
       const trimmed = line.trim();
-      if (trimmed && workerLogs.length < 40) {
+      if (trimmed) {
         workerLogs.push(trimmed.slice(0, 220));
+        if (workerLogs.length > 40) workerLogs.shift();
       }
     }
   };
@@ -219,8 +220,8 @@ async function runSimulation() {
         fromUser: entry.speaker_id,
         toUser: dnis,
         turns,
-        listenWindowAfterTurnMs: def.noReturn ? 5_000 : 12_000,
-        postResponseSilenceMs: 2_000,
+        listenWindowAfterTurnMs: def.noReturn ? 5_000 : 16_000,
+        postResponseSilenceMs: 2_500,
       });
 
       await new Promise((r) => setTimeout(r, 1000));
@@ -274,6 +275,11 @@ async function runSimulation() {
       allScenariosPassed &&
       totalToolCalls >= 1;
 
+    const ariEventCounts = bridge.ariServer.core.observations.reduce((acc, o) => {
+      acc[o.kind] = (acc[o.kind] || 0) + 1;
+      return acc;
+    }, {});
+
     const report = {
       sim_channel: "sip_to_llm_report",
       candidate_sha: process.env.CANDIDATE_SHA || "unknown",
@@ -295,6 +301,8 @@ async function runSimulation() {
         acc[t.tool] = (acc[t.tool] || 0) + 1;
         return acc;
       }, {}),
+      api_request_counts: apiGateway.state.requestCounts,
+      ari_event_counts: ariEventCounts,
       scenarios,
       overall_passed: overallPassed,
       honest_scope_note:

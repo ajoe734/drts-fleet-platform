@@ -126,6 +126,7 @@ export async function startSipAriBridge({
     if (!activeCall) return;
     activeCall.connectionId = connectionId;
     activeCall.sessionId = sessionId;
+    activeCall.sendOkOnce?.();
     const ws = ariServer.core.mediaSockets.get(connectionId);
     if (ws && inboundFramesQueued.length > 0) {
       for (const frame of inboundFramesQueued) {
@@ -189,6 +190,27 @@ export async function startSipAriBridge({
       const fromUser = userM ? userM[1] : "synthetic-caller";
 
       inboundFramesQueued = [];
+      let okSent = false;
+      let okFallbackTimer = null;
+      const sendOkOnce = () => {
+        if (okSent) return;
+        okSent = true;
+        if (okFallbackTimer) {
+          clearTimeout(okFallbackTimer);
+          okFallbackTimer = null;
+        }
+        sipSock.send(
+          buildSip200Ok(parsed, {
+            localHost: "127.0.0.1",
+            localSipPort: sipPort,
+            localRtpPort: rtpPort,
+            toTag,
+          }),
+          rinfo.port,
+          rinfo.address,
+        );
+      };
+
       activeCall = {
         callId,
         callerRtp: callerRtp
@@ -197,19 +219,17 @@ export async function startSipAriBridge({
         channelId: null,
         connectionId: null,
         sessionId: null,
+        sendOkOnce,
+        cancelOkTimer: () => {
+          if (okFallbackTimer) {
+            clearTimeout(okFallbackTimer);
+            okFallbackTimer = null;
+          }
+        },
       };
 
       sipSock.send(buildSip100Trying(parsed), rinfo.port, rinfo.address);
-      sipSock.send(
-        buildSip200Ok(parsed, {
-          localHost: "127.0.0.1",
-          localSipPort: sipPort,
-          localRtpPort: rtpPort,
-          toTag,
-        }),
-        rinfo.port,
-        rinfo.address,
-      );
+      okFallbackTimer = setTimeout(sendOkOnce, 6_000);
 
       const { channelId } = ariServer.core.triggerSyntheticInboundCall({
         dnis,
@@ -224,6 +244,7 @@ export async function startSipAriBridge({
     }
 
     if (parsed.method === "BYE") {
+      activeCall?.cancelOkTimer?.();
       sipSock.send(buildSipBye200Ok(parsed), rinfo.port, rinfo.address);
       if (activeCall?.channelId) {
         ariServer.core.hangupSyntheticCall(activeCall.channelId);
@@ -242,6 +263,7 @@ export async function startSipAriBridge({
       noReturnMode = Boolean(enabled);
     },
     async close() {
+      activeCall?.cancelOkTimer?.();
       if (activeCall?.channelId) {
         ariServer.core.hangupSyntheticCall(activeCall.channelId);
         activeCall = null;

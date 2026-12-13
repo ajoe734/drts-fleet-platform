@@ -19,7 +19,15 @@ export function createVoiceApiSimState() {
     confirmations: new Map(),
     toolExecutions: [],
     readbacksCompleted: [],
+    requestCounts: {},
   };
+}
+
+function normalizeRoutePattern(pathname) {
+  return String(pathname || "/")
+    .replace(/(\/callcenter\/voice\/sessions\/)[^/]+/, "$1:id")
+    .replace(/(\/confirmations\/)[^/]+/, "$1:id")
+    .replace(/(\/handoffs\/)[^/]+/, "$1:id");
 }
 
 function buildCapabilityEnvelope({ sessionId, resourceScopeId }) {
@@ -329,6 +337,21 @@ function executeSimulatedTool({ toolName, args, sessionId, state }) {
 
 export function handleVoiceApiSimRequest({ method, pathname, body, state }) {
   const normalizedMethod = String(method || "GET").toUpperCase();
+  const out = dispatchVoiceApiSimRequest({
+    normalizedMethod,
+    pathname,
+    body,
+    state,
+  });
+  if (state && typeof state === "object") {
+    if (!state.requestCounts) state.requestCounts = {};
+    const key = `${normalizedMethod} ${normalizeRoutePattern(pathname)} ${out.status}`;
+    state.requestCounts[key] = (state.requestCounts[key] || 0) + 1;
+  }
+  return out;
+}
+
+function dispatchVoiceApiSimRequest({ normalizedMethod, pathname, body, state }) {
   const payload = body && typeof body === "object" ? body : {};
 
   if (pathname === "/health" || pathname === "/healthz") {
@@ -348,6 +371,7 @@ export function handleVoiceApiSimRequest({ method, pathname, body, state }) {
       resourceScopeId,
       callAuthorityToken,
       carrierLegId,
+      providerAccountId: payload.providerAccountId || "carrier-trunk",
       dnis: payload.dnis || "19000",
       providerCallId: payload.providerCallId || randomUUID(),
       createdAt: new Date().toISOString(),
@@ -450,14 +474,20 @@ export function handleVoiceApiSimRequest({ method, pathname, body, state }) {
     return {
       status: 200,
       body: {
-        voiceSessionId: sessionId,
-        sessionVersion: 1,
-        resourceScopeId: s?.resourceScopeId || randomUUID(),
-        routeProfileVersion: 1,
-        leaseEpoch: 1,
-        inputEpoch: 1,
-        pendingInput: false,
-        lastAppliedControlSequence: 0,
+        session: {
+          voiceSessionId: sessionId,
+          resourceScopeId: s?.resourceScopeId || randomUUID(),
+          providerAccountId: s?.providerAccountId || "carrier-trunk",
+          routeProfileVersion: 1,
+          leaseEpoch: 1,
+          sessionVersion: 1,
+          inputEpoch: 1,
+          controlOwner: "ai",
+          dialogState: "active",
+          mediaState: "connected",
+          pendingInput: false,
+          lastAppliedControlSequence: 0,
+        },
       },
     };
   }

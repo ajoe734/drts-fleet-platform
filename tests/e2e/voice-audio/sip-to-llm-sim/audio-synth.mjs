@@ -166,14 +166,14 @@ export function mixAdditiveNoise(ulawBytes, noiseProfile = "quiet_indoor") {
   return pcm16LeToUlaw(pcm);
 }
 
-async function synthesizeViaEdgeTts({ text, voice, workDir }) {
+async function runEdgeTtsOnce({ text, voice, workDir }) {
   const id = randomUUID().slice(0, 8);
   const mp3Path = path.join(workDir, `${id}.mp3`);
   const ulawPath = path.join(workDir, `${id}.ulaw`);
   try {
     await execFileAsync(
       "edge-tts",
-      ["--voice", voice || "zh-TW-HsiaoChenNeural", "--text", text, "--write-media", mp3Path],
+      ["--voice", voice, "--text", text, "--write-media", mp3Path],
       { timeout: 15_000 },
     );
     await execFileAsync(
@@ -186,6 +186,20 @@ async function synthesizeViaEdgeTts({ text, voice, workDir }) {
     return { synthesizer: "edge-tts", ulawBytes: bytes };
   } finally {
     await Promise.allSettled([rm(mp3Path, { force: true }), rm(ulawPath, { force: true })]);
+  }
+}
+
+async function synthesizeViaEdgeTts({ text, voice, workDir }) {
+  const primaryVoice = voice || "zh-TW-HsiaoChenNeural";
+  try {
+    return await runEdgeTtsOnce({ text, voice: primaryVoice, workDir });
+  } catch (err) {
+    if (primaryVoice === "zh-TW-HsiaoChenNeural") throw err;
+    return await runEdgeTtsOnce({
+      text,
+      voice: "zh-TW-HsiaoChenNeural",
+      workDir,
+    });
   }
 }
 

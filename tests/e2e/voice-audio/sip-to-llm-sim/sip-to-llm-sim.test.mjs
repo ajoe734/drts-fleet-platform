@@ -172,6 +172,18 @@ test("Voice API sim gateway satisfies PBX admission, capability claims, tool exe
   const sid = admit.body.sessionId;
   assert.ok(admit.body.lineCapability.claims.scopes.includes("knowledge_search"));
 
+  const getSess = handleVoiceApiSimRequest({
+    method: "GET",
+    pathname: `/callcenter/voice/sessions/${sid}`,
+    state,
+  });
+  assert.equal(getSess.status, 200);
+  assert.equal(getSess.body.session.voiceSessionId, sid);
+  assert.equal(getSess.body.session.controlOwner, "ai");
+  assert.equal(getSess.body.session.dialogState, "active");
+  assert.equal(getSess.body.session.mediaState, "connected");
+  assert.ok(state.requestCounts["GET /callcenter/voice/sessions/:id 200"] >= 1);
+
   const verify = handleVoiceApiSimRequest({
     method: "POST",
     pathname: "/callcenter/voice/pbx/call-authority/verify",
