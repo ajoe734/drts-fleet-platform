@@ -202,36 +202,41 @@ describe("automatic matching and manual assignment", () => {
     ).toEqual([]);
   });
 
+  async function airportReservation(direction: "pickup" | "dropoff") {
+    vi.stubEnv("SCHEDULED_BOOKING_MIN_LEAD_TIME_MINUTES", "1");
+    const { mobility, registry } = await fixture(null);
+    const ops = new OwnedMobilityController(
+      mobility,
+      mobility.getIdempotencyService(),
+    );
+    await registry.recordDriverLocation({
+      driverId,
+      lat: 25.0142,
+      lng: 121.4636,
+      accuracyM: 5,
+    });
+    const terminal = { address: "Terminal 1", lat: 25.0797, lng: 121.2342 };
+    const city = { address: "City Hall", lat: 25.0375, lng: 121.5637 };
+    const { orderId } = await mobility.createTenantBooking(
+      {
+        businessDispatchSubtype: "credit_card_airport_transfer",
+        direction,
+        flightNo: "SIM-101",
+        reservationWindowStart: new Date(Date.now() + 120_000).toISOString(),
+        reservationWindowEnd: new Date(Date.now() + 1_920_000).toISOString(),
+        pickup: direction === "pickup" ? terminal : city,
+        dropoff: direction === "pickup" ? city : terminal,
+        passenger: { name: "Probe rider", phone: "0900000000" },
+      },
+      "tenant-demo-001",
+    );
+    return { mobility, ops, registry, orderId };
+  }
+
   it.each(["pickup", "dropoff"] as const)(
     "keeps Ops manual assignment available for airport %s outside the radius inside the confirmation window",
     async (direction) => {
-      vi.stubEnv("SCHEDULED_BOOKING_MIN_LEAD_TIME_MINUTES", "1");
-      const { mobility, registry } = await fixture(null);
-      const ops = new OwnedMobilityController(
-        mobility,
-        mobility.getIdempotencyService(),
-      );
-      await registry.recordDriverLocation({
-        driverId,
-        lat: 25.0142,
-        lng: 121.4636,
-        accuracyM: 5,
-      });
-      const terminal = { address: "Terminal 1", lat: 25.0797, lng: 121.2342 };
-      const city = { address: "City Hall", lat: 25.0375, lng: 121.5637 };
-      const { orderId } = await mobility.createTenantBooking(
-        {
-          businessDispatchSubtype: "credit_card_airport_transfer",
-          direction,
-          flightNo: "SIM-101",
-          reservationWindowStart: new Date(Date.now() + 120_000).toISOString(),
-          reservationWindowEnd: new Date(Date.now() + 1_920_000).toISOString(),
-          pickup: direction === "pickup" ? terminal : city,
-          dropoff: direction === "pickup" ? city : terminal,
-          passenger: { name: "Probe rider", phone: "0900000000" },
-        },
-        "tenant-demo-001",
-      );
+      const { mobility, ops, orderId } = await airportReservation(direction);
       expect(
         await mobility.listEligibleDispatchCandidatesForOrder(orderId),
       ).toEqual([]);
@@ -260,6 +265,59 @@ describe("automatic matching and manual assignment", () => {
       expect(mobility.getDriverTask(task.taskId).status).toBe(
         "pending_acceptance",
       );
+    },
+  );
+
+  it("keeps a reservation on hold if Ops has no qualified driver", async () => {
+    const { mobility, ops, orderId, registry } =
+      await airportReservation("pickup");
+    registry.updateDriverWorkState(driverId, { workState: "offline" });
+    const { data: job } = await ops.dispatchOrder(
+      orderId,
+      { mode: "auto" },
+      undefined,
+      "open-empty-job",
+    );
+    expect(
+      (await ops.listDispatchCandidates(job.dispatchJobId)).data.items,
+    ).toEqual([]);
+    expect(mobility.getOrder(orderId).exceptionHold?.reasonCode).toBe(
+      "no_eligible_supply",
+    );
+    expect(mobility.getDriverTasksForOrder(orderId)).toHaveLength(0);
+  });
+
+  it.each([false, true])(
+    "excludes a distant driver from an autonomous reservation round (Ops job already open: %s)",
+    async (alreadyOpen) => {
+      const { mobility, ops, orderId } = await airportReservation("dropoff");
+      if (alreadyOpen) {
+        const { data: job } = await ops.dispatchOrder(
+          orderId,
+          { mode: "auto" },
+          undefined,
+          "open-before-offer",
+        );
+        expect(job.status).toBe("reserved");
+      }
+      const result = await mobility.executeAutoDispatch(orderId);
+      expect(result.status).toBe("no_supply");
+      expect(mobility.getOrder(orderId).exceptionHold?.reasonCode).toBe(
+        "no_eligible_supply",
+      );
+      expect(mobility.getDriverTasksForOrder(orderId)).toHaveLength(0);
+      // Booking itself also creates a hold. Only a job opened for the
+      // operator should have recorded supply for this reservation.
+      const jobHold = mobility
+        .listDispatchTrace(orderId)
+        .find(
+          (trace) =>
+            trace.eventType === "reservation.hold.created" &&
+            trace.details?.dispatchJobId === result.dispatchJobId,
+        );
+      if (alreadyOpen)
+        expect(jobHold?.details?.candidateCount).toBeGreaterThan(0);
+      else expect(jobHold).toBeUndefined();
     },
   );
 
