@@ -17,6 +17,7 @@ import {
   UnavailablePaymentRecoveryPort,
 } from "../../../../apps/api/src/modules/billing-settlement/payment-recovery.port";
 import {
+  buildEcpayEnvelope,
   deriveEcpayMerchantTradeNo,
   normalizeEcpayEnvelopeInput,
 } from "../../../../apps/api/src/modules/passenger-app/payment/ecpay-cipher";
@@ -25,6 +26,7 @@ import {
   ECPAY_PROD_PAYMENT_BASE_URL,
   ECPAY_STAGE_BASE_URL,
   ECPAY_STAGE_PAYMENT_BASE_URL,
+  EcpayPaymentProvider,
   minorUnitsToWholeTwd,
 } from "../../../../apps/api/src/modules/passenger-app/payment/ecpay-payment-provider";
 import { paymentCapturePolicyFromEnv } from "../../../../apps/api/src/modules/passenger-app/payment/payment-capture.config";
@@ -5326,6 +5328,1001 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       });
       expect(shapeReport.offlineCorrelationPassed).toBe(true);
       expect(shapeReport.liveAcceptancePassed).toBe(false);
+    });
+  });
+
+  describe("AL. Round-7 Finding 1 — Readback uncertainty, definitive decline, amount, order, and terminal-after-terminal", () => {
+    const makeTimeoutBaseCall = (t: PaymentScenarioReceipt) => ({
+      step: "08_capture_with_card_id",
+      endpoint: "/Merchant/CreatePaymentWithCardID",
+      host: new URL(ECPAY_STAGE_BASE_URL).host,
+      startedAt: "2026-12-13T00:00:00.000Z",
+      durationMs: 10,
+      httpStatus: 200,
+      transCode: 1,
+      transMsg: null,
+      rtnCode: 10300066,
+      rtnMsg: null,
+      responseVerified: true,
+      fields: {
+        merchantTradeNo_sha12: t.paymentOutcome.merchantTradeNo_sha12,
+        totalAmount: "85",
+      },
+      error: null,
+    });
+
+    const makeQueryTradeCall = (
+      t: PaymentScenarioReceipt,
+      overrides: Record<string, unknown> = {},
+    ) => ({
+      step: "08_capture_with_card_id",
+      endpoint: "/1.0.0/Cashier/QueryTrade",
+      host: new URL(ECPAY_STAGE_PAYMENT_BASE_URL).host,
+      startedAt: "2026-12-13T00:00:01.000Z",
+      durationMs: 10,
+      httpStatus: 200,
+      transCode: 1,
+      transMsg: null,
+      rtnCode: 1,
+      rtnMsg: null,
+      responseVerified: true,
+      fields: {
+        merchantTradeNo_sha12: t.paymentOutcome.merchantTradeNo_sha12,
+        tradeNo_sha12: t.paymentOutcome.tradeNo_sha12,
+        tradeStatus: "1",
+      },
+      error: null,
+      ...overrides,
+    });
+
+    const makeResolvedCapturedTimeoutBundle = () => {
+      const b = buildSyntheticBundle();
+      const t = b.scenarios[2]!;
+      t.timeoutResolution = "resolved_captured_via_readback";
+      t.paymentOutcome.status = "completed";
+      t.paymentOutcome.errorCode = null;
+      t.paymentOutcome.readbackCount = 1;
+      t.paymentOutcome.nextOperation = null;
+      t.paymentOutcome.tradeNo_sha12 = syntheticDigest12("trade:readback-r7");
+      t.paymentOutcome.providerCaptureRef_sha12 = syntheticDigest12(
+        "capture:readback-r7",
+      );
+      t.dualLedger.chargeRecord.status = "captured";
+      t.dualLedger.chargeRecord.idempotencyOutcome = "completed";
+      t.dualLedger.chargeRecord.providerCaptureRef_sha12 =
+        t.paymentOutcome.providerCaptureRef_sha12;
+      t.dualLedger.billingPayment.status = "captured";
+      t.dualLedger.billingPayment.providerPaymentRef_sha12 =
+        t.paymentOutcome.providerCaptureRef_sha12;
+      t.dualLedger.electronicReceipt.verified = true;
+      t.dualLedger.electronicReceipt.receiptHtmlContainsMaskedCard = true;
+      t.dualLedger.electronicReceipt.receiptPdfMagicHeader = "%PDF-1.7";
+      t.calls = [makeTimeoutBaseCall(t), makeQueryTradeCall(t)];
+      return b;
+    };
+
+    const setTimeoutAsFailedReadback = (
+      b: SrLiveFinanceEvidenceBundle,
+      queryOverrides: Record<string, unknown>,
+    ) => {
+      const t = b.scenarios[2]!;
+      t.timeoutResolution = "resolved_failed_via_readback";
+      t.paymentOutcome.status = "failed";
+      t.paymentOutcome.errorCode = "card_declined";
+      t.paymentOutcome.readbackCount = 1;
+      t.paymentOutcome.nextOperation = null;
+      t.paymentOutcome.tradeNo_sha12 = null;
+      t.paymentOutcome.providerCaptureRef_sha12 = null;
+      t.dualLedger.chargeRecord.status = "manual_recovery";
+      t.dualLedger.chargeRecord.idempotencyOutcome = "failed";
+      t.dualLedger.chargeRecord.providerCaptureRef_sha12 = null;
+      t.dualLedger.billingPayment.status = "manual_recovery";
+      t.dualLedger.billingPayment.providerPaymentRef_sha12 = null;
+      t.dualLedger.electronicReceipt = {
+        verified: false,
+        orderId: t.productOrder.orderId,
+      };
+      t.calls = [makeTimeoutBaseCall(t), makeQueryTradeCall(t, queryOverrides)];
+      return b;
+    };
+
+    it("aligns with real EcpayPaymentProvider.readCapture -> captureDisposition(PAX_STAGE_CAPTURE_POLICY)", async () => {
+      const merchantId = "2000132";
+      const hashKey = "ejCk326UnaZWKisg";
+      const hashIv = "q9jcZX8Ib9LM8wYk";
+      const makeProviderWithResponse = (
+        responder: () => Promise<Record<string, unknown>>,
+      ) =>
+        new EcpayPaymentProvider({
+          merchantId,
+          hashKey,
+          hashIv,
+          sandbox: true,
+          now: () => new Date("2026-12-13T00:00:01.000Z"),
+          fetchFn: async () => {
+            const payload = await responder();
+            const envelope = buildEcpayEnvelope({
+              merchantId,
+              hashKey,
+              hashIv,
+              data: payload,
+              timestamp: Math.floor(
+                new Date("2026-12-13T00:00:01.000Z").getTime() / 1000,
+              ),
+            });
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ ...envelope, TransCode: 1 }),
+            };
+          },
+        });
+
+      const uncertainCases: Array<() => Promise<Record<string, unknown>>> = [
+        async () => {
+          throw new Error("synthetic transport error");
+        },
+        async () => ({ RtnCode: 1, OrderInfo: { TradeNo: "TN123" } }),
+        async () => ({ RtnCode: 10100001, TradeStatus: "2" }),
+      ];
+
+      for (const responder of uncertainCases) {
+        const provider = makeProviderWithResponse(responder);
+        const money = await provider.readCapture(
+          `pax:capture:${TIMEOUT_ORDER_ID}`,
+        );
+        expect(money).toEqual({ status: "unknown" });
+        const disp = captureDisposition(PAX_STAGE_CAPTURE_POLICY, {
+          result: money,
+          attemptCount: 1,
+          readbackCount: 1,
+          now: new Date(0),
+        });
+        expect(disp.status).toBe("failed");
+        expect(disp.nextOperation).toBe("readback");
+        expect(disp.error).toBe("unknown");
+      }
+
+      const declinedProvider = makeProviderWithResponse(async () => ({
+        RtnCode: 1,
+        TradeStatus: "2",
+      }));
+      const declinedMoney = await declinedProvider.readCapture(
+        `pax:capture:${TIMEOUT_ORDER_ID}`,
+      );
+      expect(declinedMoney).toEqual({
+        status: "failed",
+        error: "card_declined",
+        retryable: false,
+      });
+      const declinedDisp = captureDisposition(PAX_STAGE_CAPTURE_POLICY, {
+        result: declinedMoney,
+        attemptCount: 1,
+        readbackCount: 1,
+        now: new Date(0),
+      });
+      expect(declinedDisp.status).toBe("manual_recovery");
+      expect(declinedDisp.nextOperation).toBeNull();
+      expect(declinedDisp.error).toBe("card_declined");
+    });
+
+    it("rejects uncertain readbacks claimed as failed, definitive declines claimed as unknown, mismatched readback amounts, reversed calls, and readbacks after terminal state", () => {
+      // Counterexamples 1-3: uncertain readback (transport error, missing TradeStatus, RtnCode=10100001) claimed as resolved_failed_via_readback
+      const uncertainReadbackOverrides: Array<Record<string, unknown>> = [
+        {
+          httpStatus: null,
+          transCode: null,
+          rtnCode: null,
+          responseVerified: false,
+          fields: {},
+          error: "synthetic transport error",
+        },
+        {
+          fields: {
+            merchantTradeNo_sha12:
+              buildScenarioReceipt("timeout").paymentOutcome
+                .merchantTradeNo_sha12,
+          },
+        },
+        {
+          rtnCode: 10100001,
+          fields: {
+            merchantTradeNo_sha12:
+              buildScenarioReceipt("timeout").paymentOutcome
+                .merchantTradeNo_sha12,
+            tradeStatus: "2",
+          },
+        },
+      ];
+
+      for (const qOverride of uncertainReadbackOverrides) {
+        const invalidBundle = setTimeoutAsFailedReadback(
+          buildSyntheticBundle(),
+          qOverride,
+        );
+        const invalidReport = evaluateSrLiveFinanceEvidence(invalidBundle, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        });
+        expect(invalidReport.offlineCorrelationPassed).toBe(false);
+        expect(invalidReport.liveAcceptancePassed).toBe(false);
+        expect(invalidReport.rejectionCodes).toContain(
+          "pax_source_call_mismatch",
+        );
+
+        // Positive control: honestly reported as unresolved_readback_pending (unknown -> failed/readback, journal unknown)
+        const honestBundle = buildSyntheticBundle();
+        const ht = honestBundle.scenarios[2]!;
+        ht.paymentOutcome.readbackCount = 1;
+        ht.calls = [makeTimeoutBaseCall(ht), makeQueryTradeCall(ht, qOverride)];
+        const honestReport = evaluateSrLiveFinanceEvidence(honestBundle, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        });
+        expect(honestReport.offlineCorrelationPassed).toBe(true);
+        expect(honestReport.liveAcceptancePassed).toBe(false);
+      }
+
+      // Counterexample 4: RtnCode=1, TradeStatus="2" (definitive decline) claimed as unresolved unknown
+      const declinedAsUnknown = buildSyntheticBundle();
+      const dt = declinedAsUnknown.scenarios[2]!;
+      dt.paymentOutcome.readbackCount = 1;
+      dt.calls = [
+        makeTimeoutBaseCall(dt),
+        makeQueryTradeCall(dt, {
+          rtnCode: 1,
+          fields: {
+            merchantTradeNo_sha12: dt.paymentOutcome.merchantTradeNo_sha12,
+            tradeStatus: "2",
+          },
+        }),
+      ];
+      const declinedAsUnknownReport = evaluateSrLiveFinanceEvidence(
+        declinedAsUnknown,
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(declinedAsUnknownReport.offlineCorrelationPassed).toBe(false);
+      expect(declinedAsUnknownReport.rejectionCodes).toContain(
+        "pax_source_call_mismatch",
+      );
+
+      // Positive control: RtnCode=1, TradeStatus="2" honestly reported as resolved_failed_via_readback
+      const honestDeclinedBundle = setTimeoutAsFailedReadback(
+        buildSyntheticBundle(),
+        {
+          rtnCode: 1,
+          fields: {
+            merchantTradeNo_sha12:
+              buildScenarioReceipt("timeout").paymentOutcome
+                .merchantTradeNo_sha12,
+            tradeStatus: "2",
+          },
+        },
+      );
+      const honestDeclinedReport = evaluateSrLiveFinanceEvidence(
+        honestDeclinedBundle,
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(honestDeclinedReport.offlineCorrelationPassed).toBe(true);
+      expect(honestDeclinedReport.liveAcceptancePassed).toBe(false);
+
+      // Counterexample 5: 2nd QueryTrade call has mismatched totalAmount="99" (order is 85 TWD)
+      const wrongAmountBundle = makeResolvedCapturedTimeoutBundle();
+      (
+        wrongAmountBundle.scenarios[2]!.calls![1] as {
+          fields: Record<string, unknown>;
+        }
+      ).fields.totalAmount = "99";
+      const wrongAmountReport = evaluateSrLiveFinanceEvidence(
+        wrongAmountBundle,
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(wrongAmountReport.offlineCorrelationPassed).toBe(false);
+      expect(wrongAmountReport.rejectionCodes).toContain(
+        "ledger_amount_mismatch",
+      );
+
+      // Counterexample 6: reversed calls order (QueryTrade before CreatePaymentWithCardID)
+      const reversedBundle = makeResolvedCapturedTimeoutBundle();
+      reversedBundle.scenarios[2]!.calls = [
+        ...reversedBundle.scenarios[2]!.calls!,
+      ].reverse();
+      const reversedReport = evaluateSrLiveFinanceEvidence(reversedBundle, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(reversedReport.offlineCorrelationPassed).toBe(false);
+      expect(reversedReport.rejectionCodes).toContain(
+        "pax_source_call_mismatch",
+      );
+
+      // Counterexample 7: two readbacks where 1st is definitive decline then 2nd is captured
+      const readbackAfterDecline = makeResolvedCapturedTimeoutBundle();
+      const rt = readbackAfterDecline.scenarios[2]!;
+      rt.paymentOutcome.readbackCount = 2;
+      rt.calls = [
+        rt.calls![0]!,
+        makeQueryTradeCall(rt, {
+          startedAt: "2026-12-13T00:00:01.000Z",
+          fields: {
+            merchantTradeNo_sha12: rt.paymentOutcome.merchantTradeNo_sha12,
+            tradeStatus: "2",
+          },
+        }),
+        makeQueryTradeCall(rt, {
+          startedAt: "2026-12-13T00:00:02.000Z",
+          fields: {
+            merchantTradeNo_sha12: rt.paymentOutcome.merchantTradeNo_sha12,
+            tradeNo_sha12: rt.paymentOutcome.tradeNo_sha12,
+            tradeStatus: "1",
+            totalAmount: "85",
+          },
+        }),
+      ];
+      const readbackAfterDeclineReport = evaluateSrLiveFinanceEvidence(
+        readbackAfterDecline,
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(readbackAfterDeclineReport.offlineCorrelationPassed).toBe(false);
+      expect(readbackAfterDeclineReport.rejectionCodes).toContain(
+        "pax_source_call_mismatch",
+      );
+
+      // Positive control: two readbacks where 1st is pending (tradeStatus="0") then 2nd is captured
+      const validTwoReadbacks = makeResolvedCapturedTimeoutBundle();
+      const vt = validTwoReadbacks.scenarios[2]!;
+      vt.paymentOutcome.readbackCount = 2;
+      vt.calls = [
+        vt.calls![0]!,
+        makeQueryTradeCall(vt, {
+          startedAt: "2026-12-13T00:00:01.000Z",
+          fields: {
+            merchantTradeNo_sha12: vt.paymentOutcome.merchantTradeNo_sha12,
+            tradeStatus: "0",
+          },
+        }),
+        makeQueryTradeCall(vt, {
+          startedAt: "2026-12-13T00:00:02.000Z",
+          fields: {
+            merchantTradeNo_sha12: vt.paymentOutcome.merchantTradeNo_sha12,
+            tradeNo_sha12: vt.paymentOutcome.tradeNo_sha12,
+            tradeStatus: "1",
+            totalAmount: "85",
+          },
+        }),
+      ];
+      const validTwoReadbacksReport = evaluateSrLiveFinanceEvidence(
+        validTwoReadbacks,
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(validTwoReadbacksReport.offlineCorrelationPassed).toBe(true);
+      expect(validTwoReadbacksReport.liveAcceptancePassed).toBe(false);
+    });
+  });
+
+  describe("AM. Round-7 Finding 2 — 01/05 binding isolation and 06 sentOtpRequest boolean controls", () => {
+    const makeStep01 = (overrides: Record<string, unknown> = {}) => ({
+      name: "01_create_binding_session",
+      status: "passed",
+      startedAt: "2026-12-13T00:00:00.000Z",
+      finishedAt: "2026-12-13T00:00:00.100Z",
+      outcome: {
+        controllerEndpoint:
+          "GET /api/passenger-app/payment-methods?binding_session=1",
+        httpStatus: 200,
+        provider: "ecpay",
+        serverType: "Stage",
+        sandbox: true,
+        merchantToken_present: true,
+        ...overrides,
+      },
+      error: null,
+    });
+
+    const makeStep05 = (overrides: Record<string, unknown> = {}) => ({
+      name: "05_create_bind_card",
+      status: "passed",
+      startedAt: "2026-12-13T00:00:00.200Z",
+      finishedAt: "2026-12-13T00:00:00.300Z",
+      outcome: {
+        controllerEndpoint: "POST /api/passenger-app/payment-methods",
+        httpStatus: 201,
+        status: "action_required",
+        operationKey_present: true,
+        threeDUrl_host: "cc-stage.ecpay.com.tw",
+        db_bind_journal_outcome: "action_required",
+        db_psp_tokens_count_before_3ds: 0,
+        ...overrides,
+      },
+      error: null,
+    });
+
+    const makeStep06 = (overrides: Record<string, unknown> = {}) => ({
+      name: "06_three_d_verification",
+      status: "passed",
+      startedAt: "2026-12-13T00:00:01.000Z",
+      finishedAt: "2026-12-13T00:00:02.000Z",
+      outcome: {
+        merchantTradeNo_sha12: syntheticDigest12("binding-mtn-06"),
+        tradeNo_sha12: syntheticDigest12("binding-trade-06"),
+        merchantMemberId_sha12: syntheticDigest12("member-a"),
+        merchantMemberId_matches: true,
+        controllerEndpoint:
+          "POST /api/passenger-app/payment-methods/ecpay/order-result",
+        controllerHttpStatus: 200,
+        bindStatus: "completed",
+        paymentMethodId: PRIMARY_METHOD_ID,
+        card_last4: "2222",
+        cardType: "VISA",
+        isDefault: true,
+        ...overrides,
+      },
+      error: null,
+    });
+
+    const makeStep07 = (s: PaymentScenarioReceipt) => ({
+      name: "07_bound_card_masked",
+      status: "passed",
+      startedAt: "2026-12-13T00:00:02.000Z",
+      finishedAt: "2026-12-13T00:00:03.000Z",
+      outcome: {
+        paymentMethodId: s.productOrder.paymentMethodId,
+        card_last4: "2222",
+        cardType: "VISA",
+        isDefault: true,
+        last4_matches_test_card: true,
+        cipher_roundtrip: true,
+        bindingCallbackReplayIdempotent: true,
+        pspTokensRowCountAfterReplay: 1,
+      },
+      error: null,
+    });
+
+    it("rejects Prod/non-sandbox 01_create_binding_session and Prod-host/failed-journal 05_create_bind_card while allowing both sentOtpRequest booleans", () => {
+      // Positive controls: sentOtpRequest true and false with valid 01/05/06/07
+      for (const sentOtpRequest of [true, false]) {
+        const validBundle = buildSyntheticBundle();
+        const s = validBundle.scenarios[0]!;
+        s.environment = {
+          merchantMemberId_sha12: syntheticDigest12("member-a"),
+        };
+        s.steps = [
+          makeStep01(),
+          makeStep05(),
+          makeStep06({ sentOtpRequest }),
+          makeStep07(s),
+        ];
+        const report = evaluateSrLiveFinanceEvidence(validBundle, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        });
+        expect(report.offlineCorrelationPassed).toBe(true);
+        expect(report.liveAcceptancePassed).toBe(false);
+      }
+
+      const stepMutations: Array<{
+        buildSteps: (s: PaymentScenarioReceipt) => unknown[];
+        expectedCode: string;
+      }> = [
+        {
+          buildSteps: (s) => [
+            makeStep01({ serverType: "Prod" }),
+            makeStep06(),
+            makeStep07(s),
+          ],
+          expectedCode: "production_or_non_isolated_environment_rejected",
+        },
+        {
+          buildSteps: (s) => [
+            makeStep01({ sandbox: false }),
+            makeStep06(),
+            makeStep07(s),
+          ],
+          expectedCode: "production_or_non_isolated_environment_rejected",
+        },
+        {
+          buildSteps: (s) => [
+            makeStep05({
+              threeDUrl_host: new URL(ECPAY_PROD_BASE_URL).host,
+            }),
+            makeStep06(),
+            makeStep07(s),
+          ],
+          expectedCode: "production_or_non_isolated_environment_rejected",
+        },
+        {
+          buildSteps: (s) => [
+            makeStep05({ db_bind_journal_outcome: "failed" }),
+            makeStep06(),
+            makeStep07(s),
+          ],
+          expectedCode: "callback_controller_verification_failed",
+        },
+        {
+          buildSteps: (s) => [
+            makeStep06({ sentOtpRequest: "false" }),
+            makeStep07(s),
+          ],
+          expectedCode: "pax_source_step_mismatch",
+        },
+        {
+          buildSteps: (s) => [
+            makeStep06({ sentOtpRequest: false, bindStatus: "failed" }),
+            makeStep07(s),
+          ],
+          expectedCode: "callback_controller_verification_failed",
+        },
+      ];
+
+      for (const { buildSteps, expectedCode } of stepMutations) {
+        const mutated = buildSyntheticBundle();
+        const ms = mutated.scenarios[0]!;
+        ms.environment = {
+          merchantMemberId_sha12: syntheticDigest12("member-a"),
+        };
+        ms.steps = buildSteps(ms) as PaymentScenarioReceipt["steps"];
+        const report = evaluateSrLiveFinanceEvidence(mutated, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        });
+        expect(report.offlineCorrelationPassed).toBe(false);
+        expect(report.liveAcceptancePassed).toBe(false);
+        expect(report.rejectionCodes).toContain(expectedCode);
+      }
+    });
+  });
+
+  describe("AN. Round-7 Finding 3 — Same-key refund uniqueness and 09_refund_attempt calls reconciliation", () => {
+    const makeCaptureCall = (s: PaymentScenarioReceipt) => ({
+      step: "08_capture_with_card_id",
+      endpoint: "/Merchant/CreatePaymentWithCardID",
+      host: new URL(ECPAY_STAGE_BASE_URL).host,
+      startedAt: "2026-12-13T00:00:00.000Z",
+      durationMs: 10,
+      httpStatus: 200,
+      transCode: 1,
+      transMsg: null,
+      rtnCode: 1,
+      rtnMsg: null,
+      responseVerified: true,
+      fields: {
+        merchantTradeNo_sha12: s.paymentOutcome.merchantTradeNo_sha12,
+        tradeNo_sha12: s.paymentOutcome.tradeNo_sha12,
+        totalAmount: "85",
+      },
+      error: null,
+    });
+
+    const makeSucceededRefundStep = () => ({
+      name: "09_refund_attempt",
+      status: "passed" as const,
+      startedAt: "2026-12-13T00:00:01.000Z",
+      finishedAt: "2026-12-13T00:00:02.000Z",
+      outcome: {
+        controllerEndpoint:
+          "POST /api/passenger-app/platform/rides/:orderId/refund",
+        controllerHttpStatus: 201,
+        refundReplayHttpStatus: 201,
+        dbChargeStatusAfterRefund: "refunded",
+        dbBillingStatusAfterRefund: "refunded",
+        dbRefundJournalOutcome: "completed",
+        providerRefundRef_sha12: syntheticDigest12("stage-refund-001"),
+        errorCode: null,
+      },
+      error: null,
+    });
+
+    const makeRefundCalls = (
+      s: PaymentScenarioReceipt,
+      doActionRtnCode = 1,
+    ) => [
+      makeCaptureCall(s),
+      {
+        step: "09_refund_attempt",
+        endpoint: "/1.0.0/CreditDetail/QueryTrade",
+        host: new URL(ECPAY_STAGE_PAYMENT_BASE_URL).host,
+        startedAt: "2026-12-13T00:00:01.000Z",
+        durationMs: 10,
+        httpStatus: 200,
+        transCode: 1,
+        transMsg: null,
+        rtnCode: 1,
+        rtnMsg: null,
+        responseVerified: true,
+        fields: {
+          merchantTradeNo_sha12: s.paymentOutcome.merchantTradeNo_sha12,
+          tradeNo_sha12: s.paymentOutcome.tradeNo_sha12,
+          closeStatus: "1",
+        },
+        error: null,
+      },
+      {
+        step: "09_refund_attempt",
+        endpoint: "/1.0.0/Credit/DoAction",
+        host: new URL(ECPAY_STAGE_PAYMENT_BASE_URL).host,
+        startedAt: "2026-12-13T00:00:02.000Z",
+        durationMs: 10,
+        httpStatus: 200,
+        transCode: 1,
+        transMsg: null,
+        rtnCode: doActionRtnCode,
+        rtnMsg: null,
+        responseVerified: true,
+        fields: {
+          merchantTradeNo_sha12: s.paymentOutcome.merchantTradeNo_sha12,
+          tradeNo_sha12: s.paymentOutcome.tradeNo_sha12,
+        },
+        error: null,
+      },
+    ];
+
+    it("rejects conflicting refunds for the same order key, failed 09 calls claimed as 201/refunded, false doActionAttempted, and orphaned 09 calls while preserving consistent replays and 06b cancel", () => {
+      const makeSameOrderRefundPair = () => {
+        const b = buildSyntheticBundle();
+        b.refundRecord = null;
+        const s = b.scenarios[0]!;
+        s.refund = {
+          classification: "stage_refund_succeeded_via_product_controller",
+          controllerHttpStatus: 201,
+          postRefundDbStatus: "refunded",
+          controllerEndpoint:
+            "POST /api/passenger-app/platform/rides/:orderId/refund",
+        };
+        s.steps = [makeSucceededRefundStep()];
+        const rClone = structuredClone(s);
+        rClone.scenario = "duplicate_callback";
+        rClone.callbackDelivery.replayCount = 2;
+        b.scenarios = [
+          b.scenarios[0]!,
+          b.scenarios[1]!,
+          b.scenarios[2]!,
+          rClone,
+        ];
+        return b;
+      };
+
+      // Positive control 1: consistent same-order refund across s and r
+      const consistentReplayReport = evaluateSrLiveFinanceEvidence(
+        makeSameOrderRefundPair(),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(consistentReplayReport.offlineCorrelationPassed).toBe(true);
+      expect(consistentReplayReport.liveAcceptancePassed).toBe(false);
+
+      // Counterexample 1: same-order r has different providerRefundRef_sha12
+      const diffRefBundle = makeSameOrderRefundPair();
+      (
+        diffRefBundle.scenarios[3]!.steps![0]!.outcome as Record<
+          string,
+          unknown
+        >
+      ).providerRefundRef_sha12 = syntheticDigest12("other-refund");
+      const diffRefReport = evaluateSrLiveFinanceEvidence(diffRefBundle, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(diffRefReport.offlineCorrelationPassed).toBe(false);
+      expect(diffRefReport.rejectionCodes).toContain(
+        "conflicting_terminal_state_for_same_key",
+      );
+      expect(diffRefReport.rejectionCodes).toContain(
+        "pax_source_refund_mismatch",
+      );
+
+      // Counterexample 2: same-order s (201/refunded) vs r (409/failed unconfirmed)
+      const conflict409Bundle = makeSameOrderRefundPair();
+      conflict409Bundle.scenarios[3]!.refund = {
+        classification:
+          "stage_refund_not_supported_or_unconfirmed_in_stage — actual Stage result preserved",
+        controllerHttpStatus: 409,
+        postRefundDbStatus: "captured",
+        controllerEndpoint:
+          "POST /api/passenger-app/platform/rides/:orderId/refund",
+      };
+      conflict409Bundle.scenarios[3]!.steps = [
+        {
+          name: "09_refund_attempt",
+          status: "passed",
+          startedAt: "2026-12-13T00:00:01.000Z",
+          finishedAt: "2026-12-13T00:00:02.000Z",
+          outcome: {
+            controllerEndpoint:
+              "POST /api/passenger-app/platform/rides/:orderId/refund",
+            controllerHttpStatus: 409,
+            refundReplayHttpStatus: null,
+            dbChargeStatusAfterRefund: "captured",
+            dbBillingStatusAfterRefund: "captured",
+            dbRefundJournalOutcome: "failed",
+            providerRefundRef_sha12: null,
+            errorCode: "payment_refund_failed",
+          },
+          error: null,
+        },
+      ];
+      const conflict409Report = evaluateSrLiveFinanceEvidence(
+        conflict409Bundle,
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(conflict409Report.offlineCorrelationPassed).toBe(false);
+      expect(conflict409Report.rejectionCodes).toContain(
+        "conflicting_terminal_state_for_same_key",
+      );
+      expect(conflict409Report.rejectionCodes).toContain(
+        "pax_source_refund_mismatch",
+      );
+
+      // Counterexample 3: 09 DoAction rtnCode=10100001 claimed as 201/201/refunded
+      const failedDoActionClaimed201 = buildSyntheticBundle();
+      const s3 = failedDoActionClaimed201.scenarios[0]!;
+      s3.refund = {
+        classification: "stage_refund_succeeded_via_product_controller",
+        controllerHttpStatus: 201,
+        postRefundDbStatus: "refunded",
+        controllerEndpoint:
+          "POST /api/passenger-app/platform/rides/:orderId/refund",
+        doActionRtnCode: 10100001,
+      };
+      s3.steps = [makeSucceededRefundStep()];
+      s3.calls = makeRefundCalls(s3, 10100001);
+      const failedDoActionClaimed201Report = evaluateSrLiveFinanceEvidence(
+        failedDoActionClaimed201,
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(failedDoActionClaimed201Report.offlineCorrelationPassed).toBe(
+        false,
+      );
+      expect(failedDoActionClaimed201Report.rejectionCodes).toContain(
+        "pax_source_call_mismatch",
+      );
+      expect(failedDoActionClaimed201Report.rejectionCodes).toContain(
+        "stage_refund_contract_violation",
+      );
+
+      // Counterexample 4: successful 09 DoAction rtnCode=1 but refund.doActionAttempted=false
+      const falseDoActionAttempted = buildSyntheticBundle();
+      const s4 = falseDoActionAttempted.scenarios[0]!;
+      s4.refund = {
+        classification: "stage_refund_succeeded_via_product_controller",
+        controllerHttpStatus: 201,
+        postRefundDbStatus: "refunded",
+        controllerEndpoint:
+          "POST /api/passenger-app/platform/rides/:orderId/refund",
+        doActionAttempted: false,
+      };
+      s4.steps = [makeSucceededRefundStep()];
+      s4.calls = makeRefundCalls(s4, 1);
+      const falseDoActionAttemptedReport = evaluateSrLiveFinanceEvidence(
+        falseDoActionAttempted,
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(falseDoActionAttemptedReport.offlineCorrelationPassed).toBe(false);
+      expect(falseDoActionAttemptedReport.rejectionCodes).toContain(
+        "pax_source_call_mismatch",
+      );
+
+      // Counterexample 5: 09 calls kept while refund summary and steps are removed
+      const orphaned09Calls = buildSyntheticBundle();
+      const s5 = orphaned09Calls.scenarios[0]!;
+      s5.calls = makeRefundCalls(s5, 1);
+      const orphaned09CallsReport = evaluateSrLiveFinanceEvidence(
+        orphaned09Calls,
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(orphaned09CallsReport.offlineCorrelationPassed).toBe(false);
+      expect(orphaned09CallsReport.rejectionCodes).toContain(
+        "pax_source_call_mismatch",
+      );
+
+      // Positive control 2: consistent 09 calls + 201/refunded summary + step
+      const valid09CallsBundle = buildSyntheticBundle();
+      const sOk = valid09CallsBundle.scenarios[0]!;
+      sOk.refund = {
+        classification: "stage_refund_succeeded_via_product_controller",
+        controllerHttpStatus: 201,
+        postRefundDbStatus: "refunded",
+        controllerEndpoint:
+          "POST /api/passenger-app/platform/rides/:orderId/refund",
+        queryTradeHttp: 200,
+        queryTradeRtnCode: 1,
+        queryTradeCloseStatus: "1",
+        doActionAttempted: true,
+        doActionHttp: 200,
+        doActionRtnCode: 1,
+      };
+      sOk.steps = [makeSucceededRefundStep()];
+      sOk.calls = makeRefundCalls(sOk, 1);
+      const valid09CallsReport = evaluateSrLiveFinanceEvidence(
+        valid09CallsBundle,
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(valid09CallsReport.offlineCorrelationPassed).toBe(true);
+      expect(valid09CallsReport.liveAcceptancePassed).toBe(false);
+
+      // Positive control 3: honest unconfirmed 09 calls (rtnCode=10100001 -> 409/captured/failed)
+      const honestUnconfirmedCalls = buildSyntheticBundle();
+      const sUnconf = honestUnconfirmedCalls.scenarios[0]!;
+      sUnconf.refund = {
+        classification:
+          "stage_refund_not_supported_or_unconfirmed_in_stage — actual Stage result preserved",
+        controllerHttpStatus: 409,
+        postRefundDbStatus: "captured",
+        controllerEndpoint:
+          "POST /api/passenger-app/platform/rides/:orderId/refund",
+        queryTradeHttp: 200,
+        queryTradeRtnCode: 1,
+        queryTradeCloseStatus: "1",
+        doActionAttempted: true,
+        doActionHttp: 200,
+        doActionRtnCode: 10100001,
+      };
+      sUnconf.steps = [
+        {
+          name: "09_refund_attempt",
+          status: "passed",
+          startedAt: "2026-12-13T00:00:01.000Z",
+          finishedAt: "2026-12-13T00:00:02.000Z",
+          outcome: {
+            controllerEndpoint:
+              "POST /api/passenger-app/platform/rides/:orderId/refund",
+            controllerHttpStatus: 409,
+            refundReplayHttpStatus: null,
+            dbChargeStatusAfterRefund: "captured",
+            dbBillingStatusAfterRefund: "captured",
+            dbRefundJournalOutcome: "failed",
+            providerRefundRef_sha12: null,
+            errorCode: "payment_refund_failed",
+          },
+          error: null,
+        },
+      ];
+      sUnconf.calls = makeRefundCalls(sUnconf, 10100001);
+      const honestUnconfirmedReport = evaluateSrLiveFinanceEvidence(
+        honestUnconfirmedCalls,
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(honestUnconfirmedReport.offlineCorrelationPassed).toBe(true);
+      expect(honestUnconfirmedReport.liveAcceptancePassed).toBe(false);
+    });
+  });
+
+  describe("AO. Round-7 Finding 4 — Capture calls card_last4 and merchantMemberId_sha12 attribution", () => {
+    const makeCaptureCall = (s: PaymentScenarioReceipt) => ({
+      step: "08_capture_with_card_id",
+      endpoint: "/Merchant/CreatePaymentWithCardID",
+      host: new URL(ECPAY_STAGE_BASE_URL).host,
+      startedAt: "2026-12-13T00:00:00.000Z",
+      durationMs: 10,
+      httpStatus: 200,
+      transCode: 1,
+      transMsg: null,
+      rtnCode: 1,
+      rtnMsg: null,
+      responseVerified: true,
+      fields: {
+        merchantTradeNo_sha12: s.paymentOutcome.merchantTradeNo_sha12,
+        tradeNo_sha12: s.paymentOutcome.tradeNo_sha12,
+        totalAmount: "85",
+      },
+      error: null,
+    });
+
+    it("rejects mismatched card_last4 on capture calls and conflicting calls-only merchantMemberId_sha12 across same-order scenarios", () => {
+      // Counterexample 1: capture call fields.card_last4="9999" on order with cardLast4="2222"
+      const wrongLast4Bundle = buildSyntheticBundle();
+      const callWrongLast4 = makeCaptureCall(wrongLast4Bundle.scenarios[0]!);
+      (callWrongLast4.fields as Record<string, unknown>).card_last4 = "9999";
+      wrongLast4Bundle.scenarios[0]!.calls = [callWrongLast4];
+      const wrongLast4Report = evaluateSrLiveFinanceEvidence(wrongLast4Bundle, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(wrongLast4Report.offlineCorrelationPassed).toBe(false);
+      expect(wrongLast4Report.rejectionCodes).toContain(
+        "payment_method_card_last4_mismatch",
+      );
+      expect(wrongLast4Report.rejectionCodes).toContain(
+        "pax_source_call_mismatch",
+      );
+
+      // Counterexample 2: calls-only merchantMemberId_sha12 differs between same-order s and r
+      const diffMemberBundle = buildSyntheticBundle();
+      const dupMemberReceipt = structuredClone(diffMemberBundle.scenarios[0]!);
+      dupMemberReceipt.scenario = "duplicate_callback";
+      dupMemberReceipt.callbackDelivery.replayCount = 2;
+      diffMemberBundle.scenarios = [
+        diffMemberBundle.scenarios[0]!,
+        diffMemberBundle.scenarios[1]!,
+        diffMemberBundle.scenarios[2]!,
+        dupMemberReceipt,
+      ];
+      const callMemberA = makeCaptureCall(diffMemberBundle.scenarios[0]!);
+      (callMemberA.fields as Record<string, unknown>).merchantMemberId_sha12 =
+        syntheticDigest12("member-a");
+      diffMemberBundle.scenarios[0]!.calls = [callMemberA];
+      const callMemberB = makeCaptureCall(diffMemberBundle.scenarios[3]!);
+      (callMemberB.fields as Record<string, unknown>).merchantMemberId_sha12 =
+        syntheticDigest12("member-b");
+      diffMemberBundle.scenarios[3]!.calls = [callMemberB];
+      const diffMemberReport = evaluateSrLiveFinanceEvidence(diffMemberBundle, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(diffMemberReport.offlineCorrelationPassed).toBe(false);
+      expect(diffMemberReport.rejectionCodes).toContain(
+        "payment_owner_mismatch",
+      );
+
+      // Positive control: consistent card_last4 and calls-only merchantMemberId_sha12
+      const validBundle = structuredClone(diffMemberBundle);
+      (
+        validBundle.scenarios[0]!.calls![0]!.fields as Record<string, unknown>
+      ).card_last4 = "2222";
+      (
+        validBundle.scenarios[3]!.calls![0]!.fields as Record<string, unknown>
+      ).merchantMemberId_sha12 = syntheticDigest12("member-a");
+      (
+        validBundle.scenarios[3]!.calls![0]!.fields as Record<string, unknown>
+      ).card_last4 = "2222";
+      const validReport = evaluateSrLiveFinanceEvidence(validBundle, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(validReport.offlineCorrelationPassed).toBe(true);
+      expect(validReport.liveAcceptancePassed).toBe(false);
+    });
+  });
+
+  describe("AP. Round-7 Finding 5 — De-identification rejects next_action_url and nextActionUrl without echoing", () => {
+    it("rejects raw next_action_url and nextActionUrl on 05_create_bind_card while preserving threeDUrl_host and threeDUrl_present", () => {
+      const synthetic3dsUrl =
+        "https://cc-stage.ecpay.com.tw/3ds/SYNTHETIC_ONLY";
+      const makeStep05 = (extra: Record<string, unknown>) => ({
+        name: "05_create_bind_card",
+        status: "passed" as const,
+        startedAt: "2026-12-13T00:00:00.200Z",
+        finishedAt: "2026-12-13T00:00:00.300Z",
+        outcome: {
+          controllerEndpoint: "POST /api/passenger-app/payment-methods",
+          httpStatus: 201,
+          status: "action_required",
+          operationKey_present: true,
+          threeDUrl_host: "cc-stage.ecpay.com.tw",
+          threeDUrl_present: true,
+          ...extra,
+        },
+        error: null,
+      });
+
+      for (const fieldName of [
+        "next_action_url",
+        "nextActionUrl",
+        "ThreeDURL",
+      ] as const) {
+        const bundle = buildSyntheticBundle();
+        bundle.scenarios[0]!.steps = [
+          makeStep05({ [fieldName]: synthetic3dsUrl }),
+        ];
+
+        const findings = scanDeidentifiedPayloadForLeaks(bundle);
+        expect(findings.length).toBeGreaterThan(0);
+        expect(findings.some((f) => f.kind === "forbidden_secret_field")).toBe(
+          true,
+        );
+        expect(JSON.stringify(findings)).not.toContain("SYNTHETIC_ONLY");
+        expect(JSON.stringify(findings)).not.toContain(synthetic3dsUrl);
+
+        const report = evaluateSrLiveFinanceEvidence(bundle, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        });
+        expect(report.offlineCorrelationPassed).toBe(false);
+        expect(report.liveAcceptancePassed).toBe(false);
+        expect(report.rejectionCodes).toContain(
+          "deidentification_leak_detected",
+        );
+        expect(JSON.stringify(report)).not.toContain("SYNTHETIC_ONLY");
+        expect(JSON.stringify(report)).not.toContain(synthetic3dsUrl);
+      }
+
+      // Positive control: only threeDUrl_host and threeDUrl_present
+      const cleanBundle = buildSyntheticBundle();
+      cleanBundle.scenarios[0]!.steps = [makeStep05({})];
+      expect(scanDeidentifiedPayloadForLeaks(cleanBundle)).toEqual([]);
+      const cleanReport = evaluateSrLiveFinanceEvidence(cleanBundle, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(cleanReport.offlineCorrelationPassed).toBe(true);
+      expect(cleanReport.liveAcceptancePassed).toBe(false);
     });
   });
 });
