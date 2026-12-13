@@ -16,6 +16,11 @@ export const ORIGINAL_REQUIRED_ACCEPTANCE_KEYS = [
 export type OriginalAcceptanceKey =
   (typeof ORIGINAL_REQUIRED_ACCEPTANCE_KEYS)[number];
 
+export const KNOWN_HISTORICAL_ERRORED_BUILD_IDS = Object.freeze([
+  "cb4b7f81-90bd-481e-970a-fbb1009582c0",
+  "3f4d1b8b-9811-4d03-ab31-e7554de30bff",
+] as const);
+
 export const REQUIRED_PLATFORMS = ["ANDROID", "IOS"] as const;
 export type NativePlatform = (typeof REQUIRED_PLATFORMS)[number];
 
@@ -86,6 +91,14 @@ export interface SensitiveLeakFinding {
   category: string;
 }
 
+export interface BackendVersionReadbackInput {
+  source: string;
+  observedVersion: string;
+  observedSha: string;
+  observedAtUtc: string;
+  readbackRef: string;
+}
+
 export interface VersionBindingInput {
   artifactSourceSha: string;
   checkerSha: string;
@@ -94,6 +107,7 @@ export interface VersionBindingInput {
   observedAtUtc: string;
   liveCandidateSha: string;
   releaseControlRef: string;
+  backendVersionReadback?: BackendVersionReadbackInput | undefined;
 }
 
 export interface BuildEntryReceiptInput {
@@ -102,6 +116,8 @@ export interface BuildEntryReceiptInput {
   readbackStatus: string;
   metadataComparison?:
     | {
+        id?: string | null | undefined;
+        platform?: string | null | undefined;
         project?:
           | {
               id?: string | null | undefined;
@@ -142,6 +158,8 @@ export interface BuildEntryReceiptInput {
           | {
               gitCommitHash?: string | null | undefined;
               expectedSourceSha?: string | null | undefined;
+              checkedOutHeadSha?: string | null | undefined;
+              matchesExpectedSourceSha?: boolean | undefined;
             }
           | null
           | undefined;
@@ -175,8 +193,21 @@ export interface BuildEntryReceiptInput {
           | undefined;
         inspection?:
           | {
+              platform?: string | null | undefined;
+              archive_format?: string | null | undefined;
+              size_bytes?: number | undefined;
+              sha256?: string | null | undefined;
+              app_identifier?: string | null | undefined;
+              app_version?: string | null | undefined;
+              app_build_version?: string | null | undefined;
               signature_verified?: boolean | undefined;
               device_identifiers_recorded?: boolean | undefined;
+              provisioning_profile?:
+                | {
+                    device_identifiers_recorded?: boolean | undefined;
+                  }
+                | null
+                | undefined;
             }
           | null
           | undefined;
@@ -194,6 +225,7 @@ export interface BuildReceiptInput {
   project?:
     | {
         projectId?: string | null | undefined;
+        expectedProjectId?: string | null | undefined;
         slug?: string | null | undefined;
         ownerAccount?: string | null | undefined;
         appIdentifier?: string | null | undefined;
@@ -262,6 +294,14 @@ export interface TestEnvironmentInput {
   productionDispatchUntouched: boolean;
 }
 
+export interface AuthKeyboardDetail {
+  registration_or_login_observed: boolean;
+  task_list_reached_observed: boolean;
+  keyboard_input_observed: boolean;
+  server_session_readback_observed: boolean;
+  credentials_and_registration_code_redacted: boolean;
+}
+
 export interface PermissionMatrixEntry {
   denied_observed: boolean;
   regranted_observed: boolean;
@@ -286,6 +326,7 @@ export interface LifecycleDetail {
   background_or_lockscreen_observed?: boolean | undefined;
   background_delivery_state?: string | undefined;
   claimed_continuous_tracking_while_killed?: boolean | undefined;
+  recovery_same_order_readback_observed?: boolean | undefined;
   duplicate_detected: boolean;
   server_timeline_correlated: boolean;
 }
@@ -339,6 +380,7 @@ export interface DriverScenarioRecordInput {
   permissions_detail?:
     | Record<DriverPermissionName, PermissionMatrixEntry>
     | undefined;
+  auth_keyboard_detail?: AuthKeyboardDetail | undefined;
   navigation_detail?: NavigationDetail | undefined;
   proof_detail?: ProofDetail | undefined;
   lifecycle_detail?: LifecycleDetail | undefined;
@@ -380,6 +422,7 @@ export interface EvaluateOptions {
 export interface DriverLiveEvidenceEvaluation {
   originalTaskId: typeof ORIGINAL_TASK_ID;
   devTaskId: typeof DEV_TASK_ID;
+  structuralValid: boolean;
   passed: boolean;
   liveAcceptanceEligible: boolean;
   canAutoRecordAcceptance: false;
@@ -468,27 +511,77 @@ const FORBIDDEN_SENSITIVE_KEY_NAMES = new Set([
 ]);
 
 const FORBIDDEN_RAW_URL_REGEX = /https?:\/\/[^\s"'<>]+/i;
+const FORBIDDEN_RAW_URL_GLOBAL_REGEX = /https?:\/\/[^\s"'<>]+/gi;
 const FORBIDDEN_SIGNED_PARAM_REGEX =
   /(?:X-Goog-Signature|X-Goog-Credential|AWSAccessKeyId|X-Amz-Signature|X-Amz-Credential)/i;
+const FORBIDDEN_SIGNED_PARAM_GLOBAL_REGEX =
+  /(?:X-Goog-Signature|X-Goog-Credential|AWSAccessKeyId|X-Amz-Signature|X-Amz-Credential)(?:\s*[=:]\s*[^\s&"'<>]+)?/gi;
 const FORBIDDEN_PRIVATE_KEY_REGEX =
   /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/i;
+const FORBIDDEN_PRIVATE_KEY_BLOCK_GLOBAL_REGEX =
+  /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/gi;
+const FORBIDDEN_PRIVATE_KEY_GLOBAL_REGEX =
+  /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/gi;
 const FORBIDDEN_JWT_REGEX =
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/;
+const FORBIDDEN_JWT_GLOBAL_REGEX =
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const FORBIDDEN_EXPO_PUSH_REGEX = /\b(?:Exponent|Expo)PushToken\[[^\]]+\]/i;
+const FORBIDDEN_EXPO_PUSH_GLOBAL_REGEX =
+  /\b(?:Exponent|Expo)PushToken\[[^\]]+\]/gi;
 const FORBIDDEN_FCM_TOKEN_REGEX = /[A-Za-z0-9_-]{12,}:APA91b[A-Za-z0-9_-]{10,}/;
+const FORBIDDEN_FCM_TOKEN_GLOBAL_REGEX =
+  /[A-Za-z0-9_-]{12,}:APA91b[A-Za-z0-9_-]{10,}/g;
 const FORBIDDEN_APPLE_UDID_REGEX = /\b00008\d{3}-[0-9A-Fa-f]{16}\b/;
+const FORBIDDEN_APPLE_UDID_GLOBAL_REGEX = /\b00008\d{3}-[0-9A-Fa-f]{16}\b/gi;
 const FORBIDDEN_LABELED_DEVICE_SECRET_REGEX =
-  /\b(?:imei|udid|registration_code|activation_code|otp|push_token|apns_token|fcm_token)\s*[:=]\s*(?!\[REDACTED\b)[A-Za-z0-9_+.-]{4,}/i;
-const FORBIDDEN_E164_PHONE_REGEX = /\+\d{8,15}\b/;
+  /(?:["']?\b(?:imei|udid|registration_code|activation_code|otp|push_token|apns_token|fcm_token)\b["']?)\s*[:=]\s*(?:["']\s*)?(?!\[REDACTED(?:_[A-Z0-9_]+)?\])[A-Za-z0-9_+.-]{4,}/i;
+const FORBIDDEN_LABELED_DEVICE_SECRET_GLOBAL_REGEX =
+  /(["']?\b(?:imei|udid|registration_code|activation_code|otp|push_token|apns_token|fcm_token)\b["']?\s*[:=]\s*["']?)(?!\[REDACTED(?:_[A-Z0-9_]+)?\])([^\s"',;}]+)(["']?)/gi;
+const FORBIDDEN_E164_PHONE_REGEX = /(?<![A-Za-z0-9])\+\d{8,15}\b/;
+const FORBIDDEN_E164_PHONE_GLOBAL_REGEX = /(?<![A-Za-z0-9])\+\d{8,15}\b/g;
 const FORBIDDEN_TAIWAN_MOBILE_INLINE_REGEX = /\b09\d{2}[- ]?\d{3}[- ]?\d{3}\b/;
 const FORBIDDEN_TAIWAN_LANDLINE_INLINE_REGEX =
   /\b0[2-8][- ]?\d{3,4}[- ]?\d{4}\b/;
 const FORBIDDEN_EMAIL_INLINE_REGEX =
   /\b[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+\b/;
+const FORBIDDEN_EMAIL_INLINE_GLOBAL_REGEX =
+  /\b[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+\b/gi;
 const FORBIDDEN_ROC_ID_INLINE_REGEX = /\b[A-Z][1289]\d{8}\b/;
 const FORBIDDEN_CARD_INLINE_REGEX = /\b(?:\d{4}[- ]?){3}\d{4}\b/;
 const FORBIDDEN_GPS_COORDS_REGEX =
   /(?:^|[\s([{"':=,])(-?(?:[1-8]?\d(?:\.\d{3,})|90(?:\.0{3,})))\s*,\s*(-?(?:1[0-7]\d(?:\.\d{3,})|[1-9]?\d(?:\.\d{3,})|180(?:\.0{3,})))(?=$|[\s)\]}"',;])/g;
+
+const SAFE_DIAGNOSTIC_PATH_REGEX =
+  /^\$(?:\.[A-Za-z0-9_-]+|\[\d+\]|\["[A-Za-z0-9_.-]+"\])*$/;
+const SAFE_DIAGNOSTIC_CODE_REGEX = /^[A-Z][A-Z0-9_]{1,63}$/;
+const SAFE_OBJECT_KEY_REGEX = /^[A-Za-z0-9_-]+$/;
+
+const DUMMY_REFERENCE_TOKENS = new Set([
+  "x",
+  "xx",
+  "xxx",
+  "test",
+  "sample",
+  "abc",
+  "xyz",
+  "foo",
+  "bar",
+  "123",
+  "1234",
+]);
+
+const RESERVED_NON_VERSIONS = new Set([
+  "x",
+  "latest",
+  "unknown",
+  "dev",
+  "prod",
+  "staging",
+  "local",
+  "test",
+  "version",
+]);
 
 const VALID_BACKGROUND_DELIVERY_STATES = new Set([
   "deferred_offline_then_replayed",
@@ -514,6 +607,80 @@ function isPlaceholderValue(value: unknown): boolean {
     return true;
   }
   return PLACEHOLDER_PATH_TOKENS.some((token) => normalized.includes(token));
+}
+
+function isSubstantiveText(value: unknown, minLen = 8): boolean {
+  if (isPlaceholderValue(value)) {
+    return false;
+  }
+  const trimmed = (value as string).trim();
+  if (trimmed.length < minLen) {
+    return false;
+  }
+  const compact = trimmed.replace(/\s+/g, "");
+  if (/^(.)\1+$/.test(compact)) {
+    return false;
+  }
+  const wordTokens = trimmed
+    .split(/[\s,;:./_-]+/)
+    .filter((token) => token.length >= 2);
+  const cjkChars = trimmed.match(/[\u4e00-\u9fff]/g) ?? [];
+  return wordTokens.length >= 2 || cjkChars.length >= 4;
+}
+
+function isValidReferenceId(value: unknown): value is string {
+  if (isPlaceholderValue(value)) {
+    return false;
+  }
+  const trimmed = (value as string).trim();
+  if (trimmed.length < 3 || DUMMY_REFERENCE_TOKENS.has(trimmed.toLowerCase())) {
+    return false;
+  }
+  return !/^(.)\1+$/.test(trimmed);
+}
+
+function isValidBackendVersion(value: unknown): value is string {
+  if (isPlaceholderValue(value)) {
+    return false;
+  }
+  const trimmed = (value as string).trim();
+  if (
+    trimmed.length < 5 ||
+    /\s/.test(trimmed) ||
+    RESERVED_NON_VERSIONS.has(trimmed.toLowerCase())
+  ) {
+    return false;
+  }
+  const hasSemverOrCalver = /\d+\.\d+(?:\.\d+)?/.test(trimmed);
+  const hasRevisionTag =
+    /^(?:[a-z][a-z0-9-]{2,}-\d{3,}-[a-z0-9]{3,}|(?:sha-)?[0-9a-f]{7,40})$/i.test(
+      trimmed,
+    );
+  return hasSemverOrCalver || hasRevisionTag;
+}
+
+function isValidWeakNetworkRecoveryState(value: unknown): boolean {
+  if (isPlaceholderValue(value)) {
+    return false;
+  }
+  const normalized = (value as string).trim().toLowerCase();
+  if (/\b(?:online_only|always_online|normal_online)\b/.test(normalized)) {
+    return false;
+  }
+  const hasDegradedOrOffline =
+    /(?:offline|weak|degraded|loss|airplane|disconnected|2g|3g|throttl|no_network)/.test(
+      normalized,
+    );
+  const hasRecoveryOrReconnect =
+    /(?:recover|restor|reconnect|4g|5g|lte|wifi|online)/.test(normalized);
+  return hasDegradedOrOffline && hasRecoveryOrReconnect;
+}
+
+function isKnownHistoricalErroredBuildId(value: unknown): boolean {
+  return (
+    typeof value === "string" &&
+    (KNOWN_HISTORICAL_ERRORED_BUILD_IDS as readonly string[]).includes(value)
+  );
 }
 
 function isValidSha40(value: unknown): value is string {
@@ -550,29 +717,48 @@ export function redactDriverEvidenceText(input: string): string {
   if (typeof input !== "string" || !input) {
     return input;
   }
-  let result = redactPii(input);
-  result = result.replace(FORBIDDEN_RAW_URL_REGEX, "[REDACTED_URL]");
+  let result = input;
+  result = result.replace(FORBIDDEN_RAW_URL_GLOBAL_REGEX, "[REDACTED_URL]");
   result = result.replace(
-    FORBIDDEN_SIGNED_PARAM_REGEX,
+    FORBIDDEN_EMAIL_INLINE_GLOBAL_REGEX,
+    "[REDACTED_EMAIL]",
+  );
+  result = result.replace(
+    FORBIDDEN_SIGNED_PARAM_GLOBAL_REGEX,
     "[REDACTED_CREDENTIAL]",
   );
   result = result.replace(
-    FORBIDDEN_PRIVATE_KEY_REGEX,
+    FORBIDDEN_PRIVATE_KEY_BLOCK_GLOBAL_REGEX,
     "[REDACTED_PRIVATE_KEY]",
   );
-  result = result.replace(FORBIDDEN_JWT_REGEX, "[REDACTED_JWT]");
-  result = result.replace(FORBIDDEN_EXPO_PUSH_REGEX, "[REDACTED_PUSH_TOKEN]");
-  result = result.replace(FORBIDDEN_FCM_TOKEN_REGEX, "[REDACTED_PUSH_TOKEN]");
-  result = result.replace(FORBIDDEN_APPLE_UDID_REGEX, "[REDACTED_UDID]");
   result = result.replace(
-    /\b(imei|udid|registration_code|activation_code|otp|push_token|apns_token|fcm_token)(\s*[:=]\s*)([^\s"',;]+)/gi,
-    (_m, k: string, sep: string) => `${k}${sep}[REDACTED]`,
+    FORBIDDEN_PRIVATE_KEY_GLOBAL_REGEX,
+    "[REDACTED_PRIVATE_KEY]",
   );
-  result = result.replace(FORBIDDEN_E164_PHONE_REGEX, "[REDACTED_PHONE]");
+  result = result.replace(FORBIDDEN_JWT_GLOBAL_REGEX, "[REDACTED_JWT]");
+  result = result.replace(
+    FORBIDDEN_EXPO_PUSH_GLOBAL_REGEX,
+    "[REDACTED_PUSH_TOKEN]",
+  );
+  result = result.replace(
+    FORBIDDEN_FCM_TOKEN_GLOBAL_REGEX,
+    "[REDACTED_PUSH_TOKEN]",
+  );
+  result = result.replace(FORBIDDEN_APPLE_UDID_GLOBAL_REGEX, "[REDACTED_UDID]");
+  result = result.replace(
+    FORBIDDEN_LABELED_DEVICE_SECRET_GLOBAL_REGEX,
+    (_m, prefix: string, _val: string, suffix: string) =>
+      `${prefix}[REDACTED]${suffix}`,
+  );
+  result = result.replace(
+    FORBIDDEN_E164_PHONE_GLOBAL_REGEX,
+    "[REDACTED_PHONE]",
+  );
   result = result.replace(FORBIDDEN_GPS_COORDS_REGEX, (full) => {
     const leading = /^[\s([{"':=,]/.test(full) ? full[0] : "";
     return `${leading}[REDACTED_COORDINATES]`;
   });
+  result = redactPii(result);
   return result;
 }
 
@@ -651,6 +837,38 @@ function scanStringForLeaks(
   }
 }
 
+function sanitizeDiagnosticPath(
+  rawPath: unknown,
+  fallbackPath: string,
+): string {
+  if (!isNonEmptyString(rawPath)) {
+    return fallbackPath;
+  }
+  const trimmed = rawPath.trim();
+  if (!SAFE_DIAGNOSTIC_PATH_REGEX.test(trimmed)) {
+    return fallbackPath;
+  }
+  const leakFindings: SensitiveLeakFinding[] = [];
+  scanStringForLeaks(trimmed, "$", leakFindings);
+  return leakFindings.length === 0 ? trimmed : fallbackPath;
+}
+
+function sanitizeDiagnosticCode(
+  rawCode: unknown,
+  fallbackCode: string,
+): string {
+  if (!isNonEmptyString(rawCode)) {
+    return fallbackCode;
+  }
+  const trimmed = rawCode.trim();
+  if (!SAFE_DIAGNOSTIC_CODE_REGEX.test(trimmed)) {
+    return fallbackCode;
+  }
+  const leakFindings: SensitiveLeakFinding[] = [];
+  scanStringForLeaks(trimmed, "$", leakFindings);
+  return leakFindings.length === 0 ? trimmed : fallbackCode;
+}
+
 /**
  * Scans an object or primitive recursively for forbidden keys and unredacted sensitive data.
  * Never includes raw secret/PII values in its output.
@@ -660,6 +878,7 @@ export function detectSensitiveDataLeaks(
   currentPath = "$",
 ): SensitiveLeakFinding[] {
   const findings: SensitiveLeakFinding[] = [];
+  const safeRootPath = sanitizeDiagnosticPath(currentPath, "$");
 
   const visit = (node: unknown, nodePath: string): void => {
     if (node === null || node === undefined) {
@@ -677,7 +896,15 @@ export function detectSensitiveDataLeaks(
     }
     if (isRecord(node)) {
       for (const [key, val] of Object.entries(node)) {
-        const childPath = `${nodePath}.${key}`;
+        const keyLeaks: SensitiveLeakFinding[] = [];
+        scanStringForLeaks(key, `${nodePath}.[REDACTED_KEY]`, keyLeaks);
+        findings.push(...keyLeaks);
+
+        const childPath =
+          SAFE_OBJECT_KEY_REGEX.test(key) && keyLeaks.length === 0
+            ? `${nodePath}.${key}`
+            : `${nodePath}.[REDACTED_KEY]`;
+
         if (FORBIDDEN_SENSITIVE_KEY_NAMES.has(key.toLowerCase())) {
           if (
             val !== null &&
@@ -697,7 +924,7 @@ export function detectSensitiveDataLeaks(
     }
   };
 
-  visit(value, currentPath);
+  visit(value, safeRootPath);
   return findings;
 }
 
@@ -782,6 +1009,7 @@ function failBundleEvaluation(
   return {
     originalTaskId: ORIGINAL_TASK_ID,
     devTaskId: DEV_TASK_ID,
+    structuralValid: false,
     passed: false,
     liveAcceptanceEligible: false,
     canAutoRecordAcceptance: false,
@@ -819,9 +1047,9 @@ export function evaluateLiveDriverEvidence(
     message: string,
   ): void => {
     errors.push({
-      code,
+      code: sanitizeDiagnosticCode(code, "VALIDATION_ERROR"),
       gate,
-      path: fieldPath,
+      path: sanitizeDiagnosticPath(fieldPath, "$"),
       message: redactDriverEvidenceText(message),
     });
   };
@@ -870,6 +1098,28 @@ export function evaluateLiveDriverEvidence(
       `Evidence taskId must equal ${ORIGINAL_TASK_ID}.`,
     );
   }
+  if (
+    input.isSynthetic !== undefined &&
+    typeof input.isSynthetic !== "boolean"
+  ) {
+    pushError(
+      "INVALID_SYNTHETIC_FLAG_TYPE",
+      "bundle",
+      "$.isSynthetic",
+      "isSynthetic must be a boolean when provided.",
+    );
+  }
+  if (
+    input.offlineSimulation !== undefined &&
+    typeof input.offlineSimulation !== "boolean"
+  ) {
+    pushError(
+      "INVALID_OFFLINE_SIMULATION_FLAG_TYPE",
+      "bundle",
+      "$.offlineSimulation",
+      "offlineSimulation must be a boolean when provided.",
+    );
+  }
   if (input.isSynthetic === true || input.offlineSimulation === true) {
     pushError(
       "SYNTHETIC_EVIDENCE_REJECTED",
@@ -909,11 +1159,10 @@ export function evaluateLiveDriverEvidence(
   const liveCandidateSha =
     vb && isValidSha40(vb.liveCandidateSha) ? vb.liveCandidateSha : null;
   const observedBackendVersion =
-    vb &&
-    isNonEmptyString(vb.observedBackendVersion) &&
-    !isPlaceholderValue(vb.observedBackendVersion)
-      ? vb.observedBackendVersion
+    vb && isValidBackendVersion(vb.observedBackendVersion)
+      ? vb.observedBackendVersion.trim()
       : null;
+  const observedAtMs = vb ? parseUtcTimestampMs(vb.observedAtUtc) : null;
 
   if (!vb) {
     pushError(
@@ -957,13 +1206,51 @@ export function evaluateLiveDriverEvidence(
     }
     if (!observedBackendVersion) {
       pushError(
-        "MISSING_OBSERVED_BACKEND_VERSION",
+        isNonEmptyString(vb.observedBackendVersion)
+          ? "INVALID_OBSERVED_BACKEND_VERSION"
+          : "MISSING_OBSERVED_BACKEND_VERSION",
         "live_candidate_sha",
         "$.versionBinding.observedBackendVersion",
-        "observedBackendVersion must be a non-placeholder backend version string.",
+        "observedBackendVersion must be a structured semantic/calendar version or revision tag (no arbitrary stubs).",
       );
     }
-    if (parseUtcTimestampMs(vb.observedAtUtc) === null) {
+    if (vb.backendVersionReadback === undefined) {
+      unverifiedItems.push({
+        code: "MISSING_BACKEND_VERSION_READBACK",
+        gate: "live_candidate_sha",
+        path: "$.versionBinding.backendVersionReadback",
+        message:
+          "Live backend version readback receipt is missing; cannot verify observedBackendVersion without readback.",
+        blocksLiveAcceptance: true,
+      });
+    } else {
+      const br = isRecord(vb.backendVersionReadback)
+        ? vb.backendVersionReadback
+        : null;
+      const brAtMs = br ? parseUtcTimestampMs(br.observedAtUtc) : null;
+      if (
+        !br ||
+        !isNonEmptyString(br.source) ||
+        isPlaceholderValue(br.source) ||
+        br.source.trim().length < 3 ||
+        !isValidReferenceId(br.readbackRef) ||
+        !isValidBackendVersion(br.observedVersion) ||
+        (observedBackendVersion &&
+          br.observedVersion.trim() !== observedBackendVersion) ||
+        !isValidSha40(br.observedSha) ||
+        (observedRuntimeSha && br.observedSha !== observedRuntimeSha) ||
+        brAtMs === null ||
+        (observedAtMs !== null && brAtMs !== observedAtMs)
+      ) {
+        pushError(
+          "INVALID_BACKEND_VERSION_READBACK",
+          "live_candidate_sha",
+          "$.versionBinding.backendVersionReadback",
+          "backendVersionReadback must record concrete source, readbackRef, matching observedVersion, observedSha, and observedAtUtc.",
+        );
+      }
+    }
+    if (observedAtMs === null) {
       pushError(
         "INVALID_OBSERVED_AT_UTC",
         "live_candidate_sha",
@@ -1161,6 +1448,9 @@ export function evaluateLiveDriverEvidence(
     }
 
     const project = isRecord(receiptRaw.project) ? receiptRaw.project : null;
+    let checkedOutAppVersion: string | null = null;
+    let checkedOutAndroidVersionCode: string | null = null;
+    let checkedOutIosBuildNumber: string | null = null;
     if (!project) {
       pushError(
         "MISSING_BUILD_PROJECT",
@@ -1175,6 +1465,17 @@ export function evaluateLiveDriverEvidence(
           "native_build_candidate",
           "$.buildReceipt.project.projectId",
           "buildReceipt.project.projectId mismatch.",
+        );
+      }
+      if (
+        project.expectedProjectId !== undefined &&
+        project.expectedProjectId !== EXPECTED_DRIVER_APP.projectId
+      ) {
+        pushError(
+          "BUILD_PROJECT_ID_MISMATCH",
+          "native_build_candidate",
+          "$.buildReceipt.project.expectedProjectId",
+          "buildReceipt.project.expectedProjectId mismatch.",
         );
       }
       if (project.slug !== EXPECTED_DRIVER_APP.slug) {
@@ -1199,6 +1500,35 @@ export function evaluateLiveDriverEvidence(
           "native_build_candidate",
           "$.buildReceipt.project.appIdentifier",
           "buildReceipt.project.appIdentifier mismatch.",
+        );
+      }
+      checkedOutAppVersion =
+        isNonEmptyString(project.checkedOutAppVersion) &&
+        /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(
+          project.checkedOutAppVersion.trim(),
+        )
+          ? project.checkedOutAppVersion.trim()
+          : null;
+      checkedOutAndroidVersionCode =
+        isNonEmptyString(project.checkedOutAndroidVersionCode) &&
+        /^\d+$/.test(project.checkedOutAndroidVersionCode.trim())
+          ? project.checkedOutAndroidVersionCode.trim()
+          : null;
+      checkedOutIosBuildNumber =
+        isNonEmptyString(project.checkedOutIosBuildNumber) &&
+        /^\d+(?:\.\d+)*$/.test(project.checkedOutIosBuildNumber.trim())
+          ? project.checkedOutIosBuildNumber.trim()
+          : null;
+      if (
+        !checkedOutAppVersion ||
+        !checkedOutAndroidVersionCode ||
+        !checkedOutIosBuildNumber
+      ) {
+        pushError(
+          "MISSING_BUILD_PROJECT_VERSIONS",
+          "native_build_candidate",
+          "$.buildReceipt.project",
+          "buildReceipt.project must declare valid checkedOutAppVersion, checkedOutAndroidVersionCode, and checkedOutIosBuildNumber.",
         );
       }
     }
@@ -1291,6 +1621,13 @@ export function evaluateLiveDriverEvidence(
           `${bPath}.id`,
           "Build id must be a lowercase UUID.",
         );
+      } else if (isKnownHistoricalErroredBuildId(buildId)) {
+        pushError(
+          "HISTORICAL_ERRORED_BUILD_ID_REJECTED",
+          "native_build_candidate",
+          `${bPath}.id`,
+          `Build id ${buildId} belongs to a known historical ERRORED build and cannot satisfy native_build_candidate.`,
+        );
       } else if (seenBuildIds.has(buildId)) {
         pushError(
           "DUPLICATE_BUILD_IDS",
@@ -1334,11 +1671,34 @@ export function evaluateLiveDriverEvidence(
         );
       }
 
+      if (meta && meta.platform !== undefined && meta.platform !== plat) {
+        pushError(
+          "BUILD_ENTRY_PLATFORM_MISMATCH",
+          "native_build_candidate",
+          `${bPath}.metadataComparison.platform`,
+          `Build ${plat} metadataComparison.platform does not match ${plat}.`,
+        );
+      }
+      if (
+        meta &&
+        meta.id !== undefined &&
+        typeof buildId === "string" &&
+        meta.id !== buildId
+      ) {
+        pushError(
+          "INVALID_BUILD_ID",
+          "native_build_candidate",
+          `${bPath}.metadataComparison.id`,
+          `Build ${plat} metadataComparison.id does not match build id.`,
+        );
+      }
+
       const terminal =
         meta && isRecord(meta.terminalState) ? meta.terminalState : null;
       if (
         !terminal ||
         terminal.status !== "FINISHED" ||
+        terminal.isTerminal !== true ||
         terminal.isFinished !== true ||
         terminal.isErrored !== false
       ) {
@@ -1422,22 +1782,67 @@ export function evaluateLiveDriverEvidence(
           `Build ${plat} gitCommitHash does not match versionBinding.artifactSourceSha.`,
         );
       }
+      if (
+        !srcRev ||
+        !isValidSha40(srcRev.expectedSourceSha) ||
+        (isValidSha40(receiptRaw.expectedSourceSha) &&
+          srcRev.expectedSourceSha !== receiptRaw.expectedSourceSha)
+      ) {
+        pushError(
+          "BUILD_SOURCE_EXPECTED_SHA_MISMATCH",
+          "native_build_candidate",
+          `${bPath}.metadataComparison.sourceRevision.expectedSourceSha`,
+          `Build ${plat} sourceRevision.expectedSourceSha must match buildReceipt.expectedSourceSha.`,
+        );
+      }
+      if (
+        srcRev &&
+        srcRev.matchesExpectedSourceSha !== undefined &&
+        srcRev.matchesExpectedSourceSha !== true
+      ) {
+        pushError(
+          "MIXED_ARTIFACT_SOURCE_VERSION",
+          "native_build_candidate",
+          `${bPath}.metadataComparison.sourceRevision.matchesExpectedSourceSha`,
+          `Build ${plat} sourceRevision.matchesExpectedSourceSha must be true.`,
+        );
+      }
+      if (
+        srcRev &&
+        srcRev.checkedOutHeadSha !== undefined &&
+        isValidSha40(receiptRaw.checkedOutHeadSha) &&
+        srcRev.checkedOutHeadSha !== receiptRaw.checkedOutHeadSha
+      ) {
+        pushError(
+          "BUILD_RECEIPT_HEAD_SHA_MISMATCH",
+          "native_build_candidate",
+          `${bPath}.metadataComparison.sourceRevision.checkedOutHeadSha`,
+          `Build ${plat} sourceRevision.checkedOutHeadSha does not match buildReceipt.checkedOutHeadSha.`,
+        );
+      }
 
+      const expectedPlatformBuildVersion =
+        plat === "ANDROID"
+          ? checkedOutAndroidVersionCode
+          : checkedOutIosBuildNumber;
       const metaVer = meta && isRecord(meta.version) ? meta.version : null;
       const metaAppVersion =
         metaVer && isNonEmptyString(metaVer.appVersion)
-          ? metaVer.appVersion
+          ? metaVer.appVersion.trim()
           : null;
       const metaAppBuildVersion =
         metaVer && isNonEmptyString(metaVer.appBuildVersion)
-          ? metaVer.appBuildVersion
+          ? metaVer.appBuildVersion.trim()
           : null;
       if (
         !metaVer ||
         !metaAppVersion ||
         !metaAppBuildVersion ||
         metaVer.matchesCheckedOutAppVersion !== true ||
-        metaVer.matchesCheckedOutBuildVersion !== true
+        metaVer.matchesCheckedOutBuildVersion !== true ||
+        (checkedOutAppVersion && metaAppVersion !== checkedOutAppVersion) ||
+        (expectedPlatformBuildVersion &&
+          metaAppBuildVersion !== expectedPlatformBuildVersion)
       ) {
         pushError(
           "BUILD_VERSION_MISMATCH",
@@ -1489,9 +1894,15 @@ export function evaluateLiveDriverEvidence(
         !packaged ||
         packaged.appIdentifier !== EXPECTED_DRIVER_APP.appIdentifier ||
         packaged.matchesExpectedDriverIdentifier !== true ||
-        (metaAppVersion && packaged.appVersion !== metaAppVersion) ||
+        !isNonEmptyString(packaged.appVersion) ||
+        !isNonEmptyString(packaged.appBuildVersion) ||
+        (metaAppVersion && packaged.appVersion.trim() !== metaAppVersion) ||
         (metaAppBuildVersion &&
-          packaged.appBuildVersion !== metaAppBuildVersion)
+          packaged.appBuildVersion.trim() !== metaAppBuildVersion) ||
+        (checkedOutAppVersion &&
+          packaged.appVersion.trim() !== checkedOutAppVersion) ||
+        (expectedPlatformBuildVersion &&
+          packaged.appBuildVersion.trim() !== expectedPlatformBuildVersion)
       ) {
         pushError(
           "PACKAGED_IDENTITY_MISMATCH",
@@ -1508,7 +1919,54 @@ export function evaluateLiveDriverEvidence(
           `Build ${plat} cryptographic signature_verified must be true.`,
         );
       }
-      if (plat === "IOS" && inspection?.device_identifiers_recorded === true) {
+      if (!inspection || inspection.platform !== plat) {
+        pushError(
+          "ARTIFACT_INSPECTION_PLATFORM_MISMATCH",
+          "native_build_candidate",
+          `${bPath}.artifactReadback.inspection.platform`,
+          `Build ${plat} artifact inspection platform must equal ${plat}.`,
+        );
+      }
+      const expectedArchiveFormat = plat === "ANDROID" ? "apk" : "ipa";
+      if (
+        inspection &&
+        ((inspection.archive_format !== undefined &&
+          inspection.archive_format !== expectedArchiveFormat) ||
+          (inspection.sha256 !== undefined &&
+            artSha256 &&
+            inspection.sha256 !== artSha256) ||
+          (inspection.size_bytes !== undefined &&
+            typeof art?.sizeBytes === "number" &&
+            inspection.size_bytes !== art.sizeBytes) ||
+          (inspection.app_identifier !== undefined &&
+            inspection.app_identifier !== EXPECTED_DRIVER_APP.appIdentifier) ||
+          (inspection.app_version !== undefined &&
+            ((metaAppVersion && inspection.app_version !== metaAppVersion) ||
+              (checkedOutAppVersion &&
+                inspection.app_version !== checkedOutAppVersion))) ||
+          (inspection.app_build_version !== undefined &&
+            ((metaAppBuildVersion &&
+              inspection.app_build_version !== metaAppBuildVersion) ||
+              (expectedPlatformBuildVersion &&
+                inspection.app_build_version !==
+                  expectedPlatformBuildVersion))))
+      ) {
+        pushError(
+          "ARTIFACT_INSPECTION_METADATA_MISMATCH",
+          "native_build_candidate",
+          `${bPath}.artifactReadback.inspection`,
+          `Build ${plat} artifact inspection metadata disagrees with build receipt.`,
+        );
+      }
+      const inspectionProfile =
+        inspection && isRecord(inspection.provisioning_profile)
+          ? inspection.provisioning_profile
+          : null;
+      if (
+        plat === "IOS" &&
+        (inspection?.device_identifiers_recorded === true ||
+          inspectionProfile?.device_identifiers_recorded === true)
+      ) {
         pushError(
           "IOS_UDID_RECORDED",
           "native_build_candidate",
@@ -1544,6 +2002,21 @@ export function evaluateLiveDriverEvidence(
           `buildReceipt.builds is missing required platform ${requiredPlat}.`,
         );
       }
+    }
+
+    const verifiedAndroidBuild = verifiedBuildsByPlatform.get("ANDROID");
+    const verifiedIosBuild = verifiedBuildsByPlatform.get("IOS");
+    if (
+      verifiedAndroidBuild &&
+      verifiedIosBuild &&
+      verifiedAndroidBuild.appVersion !== verifiedIosBuild.appVersion
+    ) {
+      pushError(
+        "CROSS_PLATFORM_APP_VERSION_MISMATCH",
+        "native_build_candidate",
+        "$.buildReceipt.builds",
+        "ANDROID and IOS builds must share the same checked-out appVersion.",
+      );
     }
 
     const bindings = isRecord(receiptRaw.downstreamCardBindings)
@@ -1740,15 +2213,31 @@ export function evaluateLiveDriverEvidence(
           `${dPath}.installed_build`,
           `Device ${plat} missing installed_build metadata.`,
         );
-      } else if (verifiedBuild) {
+      } else {
+        if (isKnownHistoricalErroredBuildId(installed.build_id)) {
+          pushError(
+            "HISTORICAL_ERRORED_BUILD_ID_REJECTED",
+            "native_build_candidate",
+            `${dPath}.installed_build.build_id`,
+            `Device ${plat} installed_build.build_id references a known historical ERRORED build.`,
+          );
+        }
         if (
-          installed.build_id !== verifiedBuild.id ||
+          !isValidUuid(installed.build_id) ||
           installed.build_receipt_ref !== bundleBuildReceiptRef ||
-          installed.source_SHA !== verifiedBuild.sourceSha ||
-          installed.app_identifier !== verifiedBuild.appIdentifier ||
-          installed.app_version !== verifiedBuild.appVersion ||
-          installed.app_build_version !== verifiedBuild.appBuildVersion ||
-          installed.artifact_sha256 !== verifiedBuild.artifactSha256
+          !isValidSha40(installed.source_SHA) ||
+          (artifactSourceSha && installed.source_SHA !== artifactSourceSha) ||
+          installed.app_identifier !== EXPECTED_DRIVER_APP.appIdentifier ||
+          !isNonEmptyString(installed.app_version) ||
+          !isNonEmptyString(installed.app_build_version) ||
+          !isValidSha64(installed.artifact_sha256) ||
+          (verifiedBuild &&
+            (installed.build_id !== verifiedBuild.id ||
+              installed.source_SHA !== verifiedBuild.sourceSha ||
+              installed.app_identifier !== verifiedBuild.appIdentifier ||
+              installed.app_version !== verifiedBuild.appVersion ||
+              installed.app_build_version !== verifiedBuild.appBuildVersion ||
+              installed.artifact_sha256 !== verifiedBuild.artifactSha256))
         ) {
           pushError(
             "INSTALLED_BUILD_MISMATCH",
@@ -1779,6 +2268,27 @@ export function evaluateLiveDriverEvidence(
     }
   }
 
+  if (observedAtMs !== null && devicesByPlatform.size > 0) {
+    const windowStarts = Array.from(devicesByPlatform.values())
+      .map((d) => d.windowStartMs)
+      .filter((v) => Number.isFinite(v));
+    const windowEnds = Array.from(devicesByPlatform.values())
+      .map((d) => d.windowEndMs)
+      .filter((v) => Number.isFinite(v));
+    if (windowStarts.length > 0 && windowEnds.length > 0) {
+      const minStart = Math.min(...windowStarts);
+      const maxEnd = Math.max(...windowEnds);
+      if (observedAtMs < minStart || observedAtMs > maxEnd) {
+        pushError(
+          "OBSERVED_AT_OUTSIDE_AUTH_WINDOW",
+          "live_candidate_sha",
+          "$.versionBinding.observedAtUtc",
+          "versionBinding.observedAtUtc falls outside authorized device test windows.",
+        );
+      }
+    }
+  }
+
   // 5. Validate scenario records across both platforms
   const scenariosRaw = Array.isArray(input.scenarios) ? input.scenarios : null;
   const seenPlatformScenarios = new Set<string>();
@@ -1786,12 +2296,29 @@ export function evaluateLiveDriverEvidence(
   const seenEvidencePaths = new Set<string>();
   const orderRefsByPlatform = new Map<NativePlatform, string>();
   const proofRefsByPlatform = new Map<NativePlatform, string>();
+  const scenarioRefsByPlatform = new Map<
+    NativePlatform,
+    Map<LifecycleScenarioName, string>
+  >();
+  const allRefsByPlatform = new Map<NativePlatform, Set<string>>();
   const pushEventIds = new Set<string>();
   const sosEventIds = new Set<string>();
   const referencedFilesToCheck: Array<{
     path: string;
     expectedSha256: string;
     fieldPath: string;
+    platform: NativePlatform;
+    scenario: LifecycleScenarioName;
+    deviceAlias: string;
+    os: string;
+    buildReceiptRef: string;
+    sourceSha: string | null;
+    observedRuntimeSha: string | null;
+    outcome: string;
+    syntheticTaskEventRef: string;
+    pushEventId: string | null;
+    sosEventId: string | null;
+    isolatedSosRecipientRef: string | null;
   }> = [];
 
   if (!scenariosRaw) {
@@ -1930,22 +2457,36 @@ export function evaluateLiveDriverEvidence(
         );
       }
 
+      if (!isValidReferenceId(rec.synthetic_task_event_ref)) {
+        pushError(
+          "PLACEHOLDER_SCENARIO_FIELD",
+          "background_offline_sos_evidence",
+          `${sPath}.synthetic_task_event_ref`,
+          `Scenario ${compositeKey} field synthetic_task_event_ref must be a concrete non-placeholder reference.`,
+        );
+      }
       for (const textField of [
-        "synthetic_task_event_ref",
         "expected",
         "observed_client",
         "observed_server_or_recipient",
-        "redacted_evidence_path",
         "cleanup",
       ] as const) {
-        if (isPlaceholderValue(rec[textField])) {
+        if (!isSubstantiveText(rec[textField])) {
           pushError(
             "PLACEHOLDER_SCENARIO_FIELD",
             "background_offline_sos_evidence",
             `${sPath}.${textField}`,
-            `Scenario ${compositeKey} field ${textField} must be concrete and non-placeholder.`,
+            `Scenario ${compositeKey} field ${textField} must be substantive and non-placeholder.`,
           );
         }
+      }
+      if (isPlaceholderValue(rec.redacted_evidence_path)) {
+        pushError(
+          "PLACEHOLDER_SCENARIO_FIELD",
+          "background_offline_sos_evidence",
+          `${sPath}.redacted_evidence_path`,
+          `Scenario ${compositeKey} field redacted_evidence_path must be concrete and non-placeholder.`,
+        );
       }
 
       const evPath = isNonEmptyString(rec.redacted_evidence_path)
@@ -1986,11 +2527,61 @@ export function evaluateLiveDriverEvidence(
         }
       }
 
+      const taskRef = isNonEmptyString(rec.synthetic_task_event_ref)
+        ? rec.synthetic_task_event_ref.trim()
+        : "";
+      if (taskRef) {
+        let platMap = scenarioRefsByPlatform.get(plat);
+        if (!platMap) {
+          platMap = new Map<LifecycleScenarioName, string>();
+          scenarioRefsByPlatform.set(plat, platMap);
+        }
+        platMap.set(scenarioName as LifecycleScenarioName, taskRef);
+
+        let platRefs = allRefsByPlatform.get(plat);
+        if (!platRefs) {
+          platRefs = new Set<string>();
+          allRefsByPlatform.set(plat, platRefs);
+        }
+        platRefs.add(taskRef);
+      }
+
+      const pushDetailRec = isRecord(rec.push_detail) ? rec.push_detail : null;
+      const sosDetailRec = isRecord(rec.sos_detail) ? rec.sos_detail : null;
+
       if (evPath && evSha) {
         referencedFilesToCheck.push({
           path: evPath,
           expectedSha256: evSha,
           fieldPath: `${sPath}.redacted_evidence_path`,
+          platform: plat,
+          scenario: scenarioName as LifecycleScenarioName,
+          deviceAlias: isNonEmptyString(rec.device_alias)
+            ? rec.device_alias.trim()
+            : "",
+          os: isNonEmptyString(rec.OS) ? rec.OS.trim() : "",
+          buildReceiptRef: isNonEmptyString(rec.build_receipt_ref)
+            ? rec.build_receipt_ref.trim()
+            : "",
+          sourceSha: isValidSha40(rec.source_SHA) ? rec.source_SHA : null,
+          observedRuntimeSha: isValidSha40(rec.observed_runtime_SHA)
+            ? rec.observed_runtime_SHA
+            : null,
+          outcome: typeof rec.outcome === "string" ? rec.outcome : "",
+          syntheticTaskEventRef: taskRef,
+          pushEventId:
+            pushDetailRec && isNonEmptyString(pushDetailRec.push_event_id)
+              ? pushDetailRec.push_event_id.trim()
+              : null,
+          sosEventId:
+            sosDetailRec && isNonEmptyString(sosDetailRec.sos_event_id)
+              ? sosDetailRec.sos_event_id.trim()
+              : null,
+          isolatedSosRecipientRef:
+            sosDetailRec &&
+            isNonEmptyString(sosDetailRec.isolated_recipient_ref)
+              ? sosDetailRec.isolated_recipient_ref.trim()
+              : null,
         });
       }
 
@@ -2024,10 +2615,6 @@ export function evaluateLiveDriverEvidence(
         );
       }
 
-      const taskRef = isNonEmptyString(rec.synthetic_task_event_ref)
-        ? rec.synthetic_task_event_ref.trim()
-        : "";
-
       // Scenario-specific checks
       switch (scenarioName) {
         case "permissions_denied_and_regranted": {
@@ -2057,6 +2644,27 @@ export function evaluateLiveDriverEvidence(
                 `Scenario ${compositeKey} must prove both denied_observed and regranted_observed for ${perm}.`,
               );
             }
+          }
+          break;
+        }
+        case "auth_and_keyboard_input": {
+          const detail = isRecord(rec.auth_keyboard_detail)
+            ? rec.auth_keyboard_detail
+            : null;
+          if (
+            !detail ||
+            detail.registration_or_login_observed !== true ||
+            detail.task_list_reached_observed !== true ||
+            detail.keyboard_input_observed !== true ||
+            detail.server_session_readback_observed !== true ||
+            detail.credentials_and_registration_code_redacted !== true
+          ) {
+            pushError(
+              "INCOMPLETE_AUTH_KEYBOARD_EVIDENCE",
+              "background_offline_sos_evidence",
+              `${sPath}.auth_keyboard_detail`,
+              `Scenario ${compositeKey} must prove login/registration, task list navigation, keyboard input, server session readback, and credential redaction.`,
+            );
           }
           break;
         }
@@ -2116,6 +2724,7 @@ export function evaluateLiveDriverEvidence(
             !VALID_BACKGROUND_DELIVERY_STATES.has(
               detail.background_delivery_state,
             ) ||
+            detail.recovery_same_order_readback_observed !== true ||
             detail.duplicate_detected !== false ||
             detail.server_timeline_correlated !== true
           ) {
@@ -2123,7 +2732,7 @@ export function evaluateLiveDriverEvidence(
               "INCOMPLETE_BACKGROUND_EVIDENCE",
               "background_offline_sos_evidence",
               `${sPath}.lifecycle_detail`,
-              `Scenario ${compositeKey} must record foreground/background observation, OS/network state, valid delivery classification, duplicate_detected=false, and server timeline correlation.`,
+              `Scenario ${compositeKey} must record foreground/background observation, OS/network state, valid delivery classification, same-order readback, duplicate_detected=false, and server timeline correlation.`,
             );
           }
           break;
@@ -2134,8 +2743,23 @@ export function evaluateLiveDriverEvidence(
             : null;
           if (
             !detail ||
-            isPlaceholderValue(detail.network_state) ||
+            !isValidWeakNetworkRecoveryState(detail.network_state)
+          ) {
+            pushError(
+              "INVALID_OFFLINE_NETWORK_STATE",
+              "background_offline_sos_evidence",
+              `${sPath}.lifecycle_detail.network_state`,
+              `Scenario ${compositeKey} network_state must show weak-network/offline transition followed by recovery (cannot be online_only).`,
+            );
+          }
+          if (
+            !detail ||
             isPlaceholderValue(detail.os_permission_state) ||
+            !isNonEmptyString(detail.background_delivery_state) ||
+            !VALID_BACKGROUND_DELIVERY_STATES.has(
+              detail.background_delivery_state,
+            ) ||
+            detail.recovery_same_order_readback_observed !== true ||
             detail.duplicate_detected !== false ||
             detail.server_timeline_correlated !== true
           ) {
@@ -2143,7 +2767,7 @@ export function evaluateLiveDriverEvidence(
               "INCOMPLETE_OFFLINE_RECOVERY_EVIDENCE",
               "background_offline_sos_evidence",
               `${sPath}.lifecycle_detail`,
-              `Scenario ${compositeKey} must record weak-network/offline state, OS permissions, duplicate_detected=false, and server timeline correlation.`,
+              `Scenario ${compositeKey} must record weak-network/offline state, OS permissions, delivery classification, same-order readback, duplicate_detected=false, and server timeline correlation.`,
             );
           }
           break;
@@ -2167,6 +2791,7 @@ export function evaluateLiveDriverEvidence(
             !detail ||
             isPlaceholderValue(detail.network_state) ||
             isPlaceholderValue(detail.os_permission_state) ||
+            detail.recovery_same_order_readback_observed !== true ||
             detail.duplicate_detected !== false ||
             detail.server_timeline_correlated !== true
           ) {
@@ -2174,7 +2799,7 @@ export function evaluateLiveDriverEvidence(
               "INCOMPLETE_PROCESS_KILL_EVIDENCE",
               "background_offline_sos_evidence",
               `${sPath}.lifecycle_detail`,
-              `Scenario ${compositeKey} must verify post-kill reopen recovery with server timeline correlation and no duplicates.`,
+              `Scenario ${compositeKey} must verify post-kill reopen recovery with same-order readback, server timeline correlation, and no duplicates.`,
             );
           }
           break;
@@ -2183,10 +2808,19 @@ export function evaluateLiveDriverEvidence(
           const detail = isRecord(rec.lifecycle_detail)
             ? rec.lifecycle_detail
             : null;
+          if (detail?.claimed_continuous_tracking_while_killed === true) {
+            pushError(
+              "INVALID_PROCESS_KILL_TRACKING_CLAIM",
+              "background_offline_sos_evidence",
+              `${sPath}.lifecycle_detail.claimed_continuous_tracking_while_killed`,
+              `Scenario ${compositeKey} cannot claim continuous tracking across a device reboot.`,
+            );
+          }
           if (
             !detail ||
             isPlaceholderValue(detail.network_state) ||
             isPlaceholderValue(detail.os_permission_state) ||
+            detail.recovery_same_order_readback_observed !== true ||
             detail.duplicate_detected !== false ||
             detail.server_timeline_correlated !== true
           ) {
@@ -2194,7 +2828,7 @@ export function evaluateLiveDriverEvidence(
               "INCOMPLETE_REBOOT_EVIDENCE",
               "background_offline_sos_evidence",
               `${sPath}.lifecycle_detail`,
-              `Scenario ${compositeKey} must verify post-reboot recovery with server timeline correlation and no duplicates.`,
+              `Scenario ${compositeKey} must verify post-reboot recovery with same-order readback, server timeline correlation, and no duplicates.`,
             );
           }
           break;
@@ -2207,7 +2841,7 @@ export function evaluateLiveDriverEvidence(
               : "";
           if (
             !detail ||
-            isPlaceholderValue(pushId) ||
+            !isValidReferenceId(pushId) ||
             detail.device_receipt_observed !== true ||
             detail.server_event_correlated !== true
           ) {
@@ -2217,15 +2851,25 @@ export function evaluateLiveDriverEvidence(
               `${sPath}.push_detail`,
               `Scenario ${compositeKey} must correlate push_event_id across server event and physical device receipt.`,
             );
-          } else if (pushEventIds.has(pushId)) {
-            pushError(
-              "REUSED_PUSH_EVENT_REF",
-              "background_offline_sos_evidence",
-              `${sPath}.push_detail.push_event_id`,
-              `push_event_id "${pushId}" reused across platforms.`,
-            );
           } else {
-            pushEventIds.add(pushId);
+            if (taskRef && pushId !== taskRef) {
+              pushError(
+                "UNCORRELATED_PUSH_EVENT_REF",
+                "background_offline_sos_evidence",
+                `${sPath}.push_detail.push_event_id`,
+                `Scenario ${compositeKey} push_event_id must match synthetic_task_event_ref.`,
+              );
+            }
+            if (pushEventIds.has(pushId)) {
+              pushError(
+                "REUSED_PUSH_EVENT_REF",
+                "background_offline_sos_evidence",
+                `${sPath}.push_detail.push_event_id`,
+                `push_event_id "${pushId}" reused across platforms.`,
+              );
+            } else {
+              pushEventIds.add(pushId);
+            }
           }
           break;
         }
@@ -2243,22 +2887,32 @@ export function evaluateLiveDriverEvidence(
           const sosId = isNonEmptyString(detail.sos_event_id)
             ? detail.sos_event_id.trim()
             : "";
-          if (isPlaceholderValue(sosId)) {
+          if (!isValidReferenceId(sosId)) {
             pushError(
               "INVALID_SOS_EVENT_ID",
               "background_offline_sos_evidence",
               `${sPath}.sos_detail.sos_event_id`,
               "sos_event_id must be non-placeholder.",
             );
-          } else if (sosEventIds.has(sosId)) {
-            pushError(
-              "REUSED_SOS_EVENT_REF",
-              "background_offline_sos_evidence",
-              `${sPath}.sos_detail.sos_event_id`,
-              `sos_event_id "${sosId}" reused across platforms.`,
-            );
           } else {
-            sosEventIds.add(sosId);
+            if (taskRef && sosId !== taskRef) {
+              pushError(
+                "UNCORRELATED_SOS_EVENT_REF",
+                "background_offline_sos_evidence",
+                `${sPath}.sos_detail.sos_event_id`,
+                `Scenario ${compositeKey} sos_event_id must match synthetic_task_event_ref.`,
+              );
+            }
+            if (sosEventIds.has(sosId)) {
+              pushError(
+                "REUSED_SOS_EVENT_REF",
+                "background_offline_sos_evidence",
+                `${sPath}.sos_detail.sos_event_id`,
+                `sos_event_id "${sosId}" reused across platforms.`,
+              );
+            } else {
+              sosEventIds.add(sosId);
+            }
           }
 
           if (
@@ -2312,6 +2966,33 @@ export function evaluateLiveDriverEvidence(
               `${sPath}.sos_detail`,
               `Scenario ${compositeKey} requires ordered UTC timestamps: emitted <= server_ingested <= recipient_acked <= recipient_settled.`,
             );
+          } else {
+            if (
+              utcStart !== null &&
+              utcEnd !== null &&
+              (emittedMs < utcStart || settledMs > utcEnd)
+            ) {
+              pushError(
+                "SOS_TIMELINE_OUTSIDE_SCENARIO_WINDOW",
+                "background_offline_sos_evidence",
+                `${sPath}.sos_detail`,
+                `Scenario ${compositeKey} SOS timestamps must fall within scenario [UTC_start, UTC_end].`,
+              );
+            }
+            if (
+              devInfo &&
+              Number.isFinite(devInfo.windowStartMs) &&
+              Number.isFinite(devInfo.windowEndMs) &&
+              (emittedMs < devInfo.windowStartMs ||
+                settledMs > devInfo.windowEndMs)
+            ) {
+              pushError(
+                "SOS_TIMELINE_OUTSIDE_AUTH_WINDOW",
+                "authorized_android_ios_devices",
+                `${sPath}.sos_detail`,
+                `Scenario ${compositeKey} SOS timestamps fall outside authorized device window.`,
+              );
+            }
           }
           break;
         }
@@ -2342,6 +3023,13 @@ export function evaluateLiveDriverEvidence(
       }
     }
 
+    const recoveryScenarios: LifecycleScenarioName[] = [
+      "foreground_background_lockscreen",
+      "weak_network_offline_recovery",
+      "process_kill_and_reopen",
+      "device_reboot_recovery",
+    ];
+
     for (const plat of REQUIRED_PLATFORMS) {
       for (const scenario of REQUIRED_LIFECYCLE_SCENARIOS) {
         if (!seenPlatformScenarios.has(`${plat}:${scenario}`)) {
@@ -2364,6 +3052,21 @@ export function evaluateLiveDriverEvidence(
           `Platform ${plat} proof_photo_capture_and_readback synthetic_task_event_ref must match order_accept_trip_navigation.`,
         );
       }
+
+      const platScenarioRefs = scenarioRefsByPlatform.get(plat);
+      if (orderRef && platScenarioRefs) {
+        for (const recScenario of recoveryScenarios) {
+          const recRef = platScenarioRefs.get(recScenario);
+          if (recRef && recRef !== orderRef) {
+            pushError(
+              "UNCORRELATED_RECOVERY_ORDER",
+              "background_offline_sos_evidence",
+              "$.scenarios",
+              `Platform ${plat} ${recScenario} synthetic_task_event_ref must match order_accept_trip_navigation for same-order readback.`,
+            );
+          }
+        }
+      }
     }
 
     const androidOrderRef = orderRefsByPlatform.get("ANDROID");
@@ -2376,53 +3079,117 @@ export function evaluateLiveDriverEvidence(
         "ANDROID and IOS order_accept_trip_navigation scenarios cannot reuse the same synthetic_task_event_ref.",
       );
     }
-  }
 
-  // 6. Explicit unverified declarations (never invent passing proof for missing formats)
-  if (Array.isArray(input.unverifiedDeclarations)) {
-    for (let i = 0; i < input.unverifiedDeclarations.length; i += 1) {
-      const decl = input.unverifiedDeclarations[i];
-      const uPath = `$.unverifiedDeclarations[${i}]`;
-      if (!isRecord(decl)) {
-        pushError(
-          "INVALID_UNVERIFIED_DECLARATION",
-          "bundle",
-          uPath,
-          "Unverified declaration must be an object.",
-        );
-        continue;
-      }
-      const gate =
-        decl.gate === "bundle" ||
-        (ORIGINAL_REQUIRED_ACCEPTANCE_KEYS as readonly string[]).includes(
-          String(decl.gate),
-        )
-          ? (decl.gate as OriginalAcceptanceKey | "bundle")
-          : "bundle";
-      const item: UnverifiedItem = {
-        code: isNonEmptyString(decl.code)
-          ? decl.code.trim()
-          : "UNVERIFIED_EVIDENCE_ITEM",
-        gate,
-        path: isNonEmptyString(decl.path) ? decl.path.trim() : uPath,
-        message: isNonEmptyString(decl.message)
-          ? redactDriverEvidenceText(decl.message)
-          : "Evidence item marked unverified.",
-        blocksLiveAcceptance: Boolean(decl.blocksLiveAcceptance),
-      };
-      unverifiedItems.push(item);
-      if (item.blocksLiveAcceptance) {
-        pushError(
-          item.code,
-          gate,
-          item.path,
-          `Blocking unverified evidence item: ${item.message}`,
-        );
+    const androidAllRefs = allRefsByPlatform.get("ANDROID");
+    const iosAllRefs = allRefsByPlatform.get("IOS");
+    if (androidAllRefs && iosAllRefs) {
+      for (const ref of androidAllRefs) {
+        if (iosAllRefs.has(ref)) {
+          pushError(
+            "CROSS_PLATFORM_TASK_REF_REUSE",
+            "background_offline_sos_evidence",
+            "$.scenarios",
+            `ANDROID and IOS scenarios cannot reuse synthetic_task_event_ref "${ref}" across platforms.`,
+          );
+        }
       }
     }
   }
 
-  // 7. Optional referenced artifact file existence, hash & leak checks
+  // 6. Explicit unverified declarations (never invent passing proof for missing formats)
+  if (input.unverifiedDeclarations !== undefined) {
+    if (!Array.isArray(input.unverifiedDeclarations)) {
+      pushError(
+        "INVALID_UNVERIFIED_DECLARATIONS_TYPE",
+        "bundle",
+        "$.unverifiedDeclarations",
+        "unverifiedDeclarations must be an array when provided.",
+      );
+    } else {
+      for (let i = 0; i < input.unverifiedDeclarations.length; i += 1) {
+        const decl = input.unverifiedDeclarations[i];
+        const uPath = `$.unverifiedDeclarations[${i}]`;
+        if (!isRecord(decl)) {
+          pushError(
+            "INVALID_UNVERIFIED_DECLARATION",
+            "bundle",
+            uPath,
+            "Unverified declaration must be an object.",
+          );
+          continue;
+        }
+        const rawGate = decl.gate;
+        const gateValid =
+          rawGate === "bundle" ||
+          (typeof rawGate === "string" &&
+            (ORIGINAL_REQUIRED_ACCEPTANCE_KEYS as readonly string[]).includes(
+              rawGate,
+            ));
+        if (!gateValid) {
+          pushError(
+            "INVALID_UNVERIFIED_DECLARATION",
+            "bundle",
+            `${uPath}.gate`,
+            "Unverified declaration gate must be bundle or an original acceptance key.",
+          );
+        }
+        const gate: OriginalAcceptanceKey | "bundle" = gateValid
+          ? (rawGate as OriginalAcceptanceKey | "bundle")
+          : "bundle";
+
+        const blocksValid = typeof decl.blocksLiveAcceptance === "boolean";
+        if (!blocksValid) {
+          pushError(
+            "INVALID_UNVERIFIED_DECLARATION",
+            "bundle",
+            `${uPath}.blocksLiveAcceptance`,
+            "Unverified declaration blocksLiveAcceptance must be a boolean.",
+          );
+        }
+        const blocksLiveAcceptance = blocksValid
+          ? (decl.blocksLiveAcceptance as boolean)
+          : true;
+
+        const safePath = sanitizeDiagnosticPath(decl.path, uPath);
+        const safeCode = sanitizeDiagnosticCode(
+          decl.code,
+          "UNVERIFIED_EVIDENCE_ITEM",
+        );
+        if (
+          (decl.path !== undefined && safePath !== String(decl.path).trim()) ||
+          (decl.code !== undefined && safeCode !== String(decl.code).trim())
+        ) {
+          pushError(
+            "INVALID_UNVERIFIED_DECLARATION",
+            "bundle",
+            uPath,
+            "Unverified declaration path/code must use safe diagnostic format without sensitive values.",
+          );
+        }
+
+        const item: UnverifiedItem = {
+          code: safeCode,
+          gate,
+          path: safePath,
+          message: isNonEmptyString(decl.message)
+            ? redactDriverEvidenceText(decl.message)
+            : "Evidence item marked unverified.",
+          blocksLiveAcceptance,
+        };
+        unverifiedItems.push(item);
+        if (item.blocksLiveAcceptance) {
+          pushError(
+            item.code,
+            gate,
+            item.path,
+            `Blocking unverified evidence item: ${item.message}`,
+          );
+        }
+      }
+    }
+  }
+
+  // 7. Referenced artifact file existence, hash, content correlation & leak checks
   if (options.evidenceRootDir !== undefined) {
     if (!isNonEmptyString(options.evidenceRootDir)) {
       pushError(
@@ -2432,51 +3199,210 @@ export function evaluateLiveDriverEvidence(
         "evidenceRootDir must be a non-empty directory path when provided.",
       );
     } else {
-      for (const ref of referencedFilesToCheck) {
-        const resolved = resolveContainedEvidencePath(
-          options.evidenceRootDir,
-          ref.path,
+      const rootResolved = path.resolve(options.evidenceRootDir);
+      if (
+        !fs.existsSync(rootResolved) ||
+        !fs.statSync(rootResolved).isDirectory()
+      ) {
+        pushError(
+          "INVALID_EVIDENCE_ROOT_DIR",
+          "bundle",
+          "$",
+          "evidenceRootDir must point to an existing directory.",
         );
-        if (!resolved) {
-          pushError(
-            "INVALID_EVIDENCE_PATH",
-            "background_offline_sos_evidence",
+      } else {
+        for (const ref of referencedFilesToCheck) {
+          const resolved = resolveContainedEvidencePath(
+            options.evidenceRootDir,
+            ref.path,
+          );
+          if (!resolved) {
+            pushError(
+              "INVALID_EVIDENCE_PATH",
+              "background_offline_sos_evidence",
+              ref.fieldPath,
+              `Referenced evidence path must be relative and contained within evidenceRootDir.`,
+            );
+            continue;
+          }
+          if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+            pushError(
+              "REFERENCED_EVIDENCE_FILE_MISSING",
+              "background_offline_sos_evidence",
+              ref.fieldPath,
+              `Referenced redacted evidence file is missing: ${ref.path}.`,
+            );
+            continue;
+          }
+          const bytes = fs.readFileSync(resolved);
+          if (bytes.length === 0) {
+            pushError(
+              "EMPTY_REFERENCED_EVIDENCE_FILE",
+              "background_offline_sos_evidence",
+              ref.fieldPath,
+              `Referenced redacted evidence file is empty (0 bytes): ${ref.path}.`,
+            );
+            continue;
+          }
+          const actualSha256 = createHash("sha256").update(bytes).digest("hex");
+          if (actualSha256 !== ref.expectedSha256) {
+            pushError(
+              "REFERENCED_EVIDENCE_HASH_MISMATCH",
+              "background_offline_sos_evidence",
+              ref.fieldPath,
+              `Referenced evidence file SHA-256 mismatch for ${ref.path}.`,
+            );
+          }
+
+          const utf8Text = bytes.toString("utf8");
+          const rawTextLeaks = detectSensitiveDataLeaks(
+            utf8Text,
             ref.fieldPath,
-            `Referenced evidence path must be relative and contained within evidenceRootDir.`,
           );
-          continue;
-        }
-        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-          pushError(
-            "REFERENCED_EVIDENCE_FILE_MISSING",
-            "background_offline_sos_evidence",
-            ref.fieldPath,
-            `Referenced redacted evidence file is missing: ${ref.path}.`,
-          );
-          continue;
-        }
-        const bytes = fs.readFileSync(resolved);
-        const actualSha256 = createHash("sha256").update(bytes).digest("hex");
-        if (actualSha256 !== ref.expectedSha256) {
-          pushError(
-            "REFERENCED_EVIDENCE_HASH_MISMATCH",
-            "background_offline_sos_evidence",
-            ref.fieldPath,
-            `Referenced evidence file SHA-256 mismatch for ${ref.path}.`,
-          );
-        }
-        const fileLeaks = detectSensitiveDataLeaks(
-          bytes.toString("utf8"),
-          ref.fieldPath,
-        );
-        for (const leak of fileLeaks) {
-          sensitiveLeaks.push(leak);
-          pushError(
-            "SENSITIVE_DATA_LEAK",
-            "bundle",
-            leak.path,
-            `Referenced evidence file ${ref.path} contains unredacted sensitive data (${leak.category}).`,
-          );
+          const ext = path.extname(ref.path).toLowerCase();
+
+          if (ext === ".json") {
+            let parsedArtifact: unknown = null;
+            let jsonValid = false;
+            try {
+              parsedArtifact = JSON.parse(utf8Text);
+              jsonValid =
+                isRecord(parsedArtifact) &&
+                Object.keys(parsedArtifact).length > 0;
+            } catch {
+              jsonValid = false;
+            }
+
+            if (!jsonValid || !isRecord(parsedArtifact)) {
+              for (const leak of rawTextLeaks) {
+                sensitiveLeaks.push(leak);
+                pushError(
+                  "SENSITIVE_DATA_LEAK",
+                  "bundle",
+                  leak.path,
+                  `Referenced evidence file ${ref.path} contains unredacted sensitive data (${leak.category}).`,
+                );
+              }
+              pushError(
+                "INVALID_REFERENCED_EVIDENCE_JSON",
+                "background_offline_sos_evidence",
+                ref.fieldPath,
+                `Referenced JSON evidence file must be a non-empty structured object: ${ref.path}.`,
+              );
+              continue;
+            }
+
+            const structuredLeaks = detectSensitiveDataLeaks(
+              parsedArtifact,
+              ref.fieldPath,
+            );
+            const seenLeakKeys = new Set<string>();
+            for (const leak of [...structuredLeaks, ...rawTextLeaks]) {
+              const dedupKey = `${leak.path}|${leak.category}`;
+              if (!seenLeakKeys.has(dedupKey)) {
+                seenLeakKeys.add(dedupKey);
+                sensitiveLeaks.push(leak);
+                pushError(
+                  "SENSITIVE_DATA_LEAK",
+                  "bundle",
+                  leak.path,
+                  `Referenced evidence file ${ref.path} contains unredacted sensitive data (${leak.category}).`,
+                );
+              }
+            }
+
+            const mismatches: string[] = [];
+            if (parsedArtifact.platform !== ref.platform) {
+              mismatches.push("platform");
+            }
+            if (parsedArtifact.scenario !== ref.scenario) {
+              mismatches.push("scenario");
+            }
+            if (
+              parsedArtifact.outcome !== "pass" ||
+              parsedArtifact.outcome !== ref.outcome
+            ) {
+              mismatches.push("outcome");
+            }
+            if (parsedArtifact.device_alias !== ref.deviceAlias) {
+              mismatches.push("device_alias");
+            }
+            if (
+              parsedArtifact.synthetic_task_event_ref !==
+              ref.syntheticTaskEventRef
+            ) {
+              mismatches.push("synthetic_task_event_ref");
+            }
+            if (!ref.sourceSha || parsedArtifact.source_SHA !== ref.sourceSha) {
+              mismatches.push("source_SHA");
+            }
+            if (
+              !ref.observedRuntimeSha ||
+              parsedArtifact.observed_runtime_SHA !== ref.observedRuntimeSha
+            ) {
+              mismatches.push("observed_runtime_SHA");
+            }
+            if (
+              !isSubstantiveText(parsedArtifact.observed_server_or_recipient)
+            ) {
+              mismatches.push("observed_server_or_recipient");
+            }
+            if (
+              parsedArtifact.OS !== undefined &&
+              parsedArtifact.OS !== ref.os
+            ) {
+              mismatches.push("OS");
+            }
+            if (
+              parsedArtifact.build_receipt_ref !== undefined &&
+              parsedArtifact.build_receipt_ref !== ref.buildReceiptRef
+            ) {
+              mismatches.push("build_receipt_ref");
+            }
+            if (
+              ref.scenario === "push_notification_delivery" &&
+              (!ref.pushEventId ||
+                parsedArtifact.push_event_id !== ref.pushEventId)
+            ) {
+              mismatches.push("push_event_id");
+            }
+            if (
+              ref.scenario === "offline_sos_recovery_and_settlement" &&
+              (!ref.sosEventId ||
+                parsedArtifact.sos_event_id !== ref.sosEventId ||
+                !ref.isolatedSosRecipientRef ||
+                parsedArtifact.isolated_recipient_ref !==
+                  ref.isolatedSosRecipientRef)
+            ) {
+              mismatches.push("sos_detail_binding");
+            }
+
+            if (mismatches.length > 0) {
+              pushError(
+                "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+                "background_offline_sos_evidence",
+                ref.fieldPath,
+                `Referenced JSON evidence file ${ref.path} failed correlation checks (${mismatches.join(", ")}).`,
+              );
+            }
+          } else {
+            for (const leak of rawTextLeaks) {
+              sensitiveLeaks.push(leak);
+              pushError(
+                "SENSITIVE_DATA_LEAK",
+                "bundle",
+                leak.path,
+                `Referenced evidence file ${ref.path} contains unredacted sensitive data (${leak.category}).`,
+              );
+            }
+            unverifiedItems.push({
+              code: "REFERENCED_EVIDENCE_FORMAT_UNVERIFIABLE",
+              gate: "background_offline_sos_evidence",
+              path: ref.fieldPath,
+              message: `Referenced evidence artifact (${ext || "no-extension"}) has no verifiable structured JSON contract for platform, scenario, outcome, and server readback.`,
+              blocksLiveAcceptance: true,
+            });
+          }
         }
       }
     }
@@ -2486,8 +3412,8 @@ export function evaluateLiveDriverEvidence(
       gate: "background_offline_sos_evidence",
       path: "$.scenarios",
       message:
-        "Referenced artifact files were not re-hashed because evidenceRootDir was not supplied.",
-      blocksLiveAcceptance: false,
+        "Referenced artifact files cannot be verified because evidenceRootDir was not supplied.",
+      blocksLiveAcceptance: true,
     });
   }
 
@@ -2495,15 +3421,16 @@ export function evaluateLiveDriverEvidence(
   const hasBlockingUnverified = unverifiedItems.some(
     (u) => u.blocksLiveAcceptance,
   );
+  const structuralValid = errors.length === 0 && sensitiveLeaks.length === 0;
   const passed =
-    errors.length === 0 &&
-    sensitiveLeaks.length === 0 &&
+    structuralValid &&
     !hasBlockingUnverified &&
     ORIGINAL_REQUIRED_ACCEPTANCE_KEYS.every((k) => gates[k] === "pass");
 
   return {
     originalTaskId: ORIGINAL_TASK_ID,
     devTaskId: DEV_TASK_ID,
+    structuralValid,
     passed,
     liveAcceptanceEligible: passed,
     canAutoRecordAcceptance: false,
@@ -2623,14 +3550,14 @@ export function formatEvaluationFailureSummary(
     .slice(0, 12)
     .map(
       (err) =>
-        `[${err.code}] (${err.gate} @ ${err.path}): ${redactDriverEvidenceText(err.message)}`,
+        `[${sanitizeDiagnosticCode(err.code, "VALIDATION_ERROR")}] (${err.gate} @ ${sanitizeDiagnosticPath(err.path, "$")}): ${redactDriverEvidenceText(err.message)}`,
     );
   const unverifiedBlocking = evaluation.unverifiedItems
     .filter((u) => u.blocksLiveAcceptance)
     .slice(0, 6)
     .map(
       (u) =>
-        `[UNVERIFIED:${u.code}] (${u.gate} @ ${u.path}): ${redactDriverEvidenceText(u.message)}`,
+        `[UNVERIFIED:${sanitizeDiagnosticCode(u.code, "UNVERIFIED_EVIDENCE_ITEM")}] (${u.gate} @ ${sanitizeDiagnosticPath(u.path, "$")}): ${redactDriverEvidenceText(u.message)}`,
     );
   return [
     `${evaluation.originalTaskId} evidence evaluation (passed=${String(evaluation.passed)}, gates: ${gateSummary})`,

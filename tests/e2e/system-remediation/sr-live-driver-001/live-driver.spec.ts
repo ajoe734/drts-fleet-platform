@@ -11,8 +11,13 @@ test.describe(`${ORIGINAL_TASK_ID} physical-device lifecycle evidence gate`, () 
     const summary = formatEvaluationFailureSummary(evaluation);
 
     expect(evaluation.canAutoRecordAcceptance, summary).toBe(false);
+    expect(evaluation.structuralValid, summary).toBe(true);
     expect(evaluation.sensitiveLeaks, summary).toEqual([]);
     expect(evaluation.errors, summary).toEqual([]);
+    expect(
+      evaluation.unverifiedItems.filter((item) => item.blocksLiveAcceptance),
+      summary,
+    ).toEqual([]);
     expect(evaluation.liveAcceptanceEligible, summary).toBe(true);
     expect(evaluation.passed, summary).toBe(true);
   });
@@ -73,6 +78,7 @@ test.describe(`${ORIGINAL_TASK_ID} physical-device lifecycle evidence gate`, () 
     expect(evaluation.versions.liveCandidateSha, summary).toBe(
       evaluation.versions.observedRuntimeSha,
     );
+    expect(evaluation.versions.observedBackendVersion, summary).toBeTruthy();
     expect(
       evaluation.unverifiedItems.filter((item) => item.blocksLiveAcceptance),
       summary,
