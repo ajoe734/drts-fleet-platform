@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from itertools import cycle
 from pathlib import Path
 from unittest import mock
 
@@ -15,6 +16,7 @@ import common
 import provider_permissions
 import watch_events
 from adapters import codex
+from control_plane.infra import approval_repo
 from control_plane.runtime import supervisor_runtime as runtime
 
 
@@ -54,10 +56,10 @@ class DispatchSafetyTests(unittest.TestCase):
         self.activity = self.enterContext(mock.patch.object(runtime, "write_activity_log"))
         self.enterContext(mock.patch.object(runtime, "console_log"))
         self.enterContext(mock.patch.object(codex, "command_exists", return_value="/opt/codex"))
-        self.probe = self.enterContext(mock.patch.object(codex.subprocess, "run", side_effect=[
+        self.probe = self.enterContext(mock.patch.object(codex.subprocess, "run", side_effect=cycle([
             mock.Mock(stdout="codex-cli 0.177.4"),
             mock.Mock(stdout=json.dumps({"models": [{"slug": model} for model in models]})),
-        ] * 2))
+        ])))
         self.enterContext(mock.patch.object(codex, "worker_result_path", return_value=self.root / "result"))
         self.enterContext(mock.patch.object(codex, "runtime_log_path", return_value=self.root / "log"))
         self.spawn = self.enterContext(mock.patch.object(
@@ -116,6 +118,146 @@ class DispatchSafetyTests(unittest.TestCase):
         self.enterContext(mock.patch.object(provider_permissions, "command_exists", return_value="/opt/codex"))
         self.enterContext(mock.patch.object(provider_permissions, "_codex_auth_ready", return_value=True))
         (self.root / "auth.json").write_text('{"tokens":{"account_id":"same-login"}}')
+
+    def _chair_setup(self, *, models=("new",), rotation=0, secondary="new"):
+        self._mock_shared_login(models)
+        self.config["providers"]["codex2"]["codex"]["model"] = secondary
+        self.config["paths"]["approval_queue"] = str(self.root / "approvals.json")
+        self.config["schema"] = {"tasks_path": "tasks", "task_id_field": "id", "handoffs_path": "handoffs"}
+        self.config["chair_review"] = {"enabled": True}
+        self.config["supervisor"]["stall_after_seconds"] = 3600
+        self.base.write_text(json.dumps(self.config))
+        self.reload = runtime.ModelReload(str(self.base))
+        self.board = {"execution_mode": "supervisor_managed_execution", "tasks": [], "handoffs": []}
+        (self.root / "ai-status.json").write_text(json.dumps(self.board))
+        state = runtime.load_runtime_state(self.config)
+        state["chair_review"]["rotation_index"] = rotation
+        runtime.save_runtime_state(self.config, state)
+
+        start = datetime.now(timezone.utc).replace(microsecond=0)
+        self.seconds = 0
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return (start + timedelta(seconds=self.seconds)).astimezone(tz)
+
+        for module in (runtime, common):
+            self.enterContext(mock.patch.object(module, "datetime", Clock))
+        self.enterContext(mock.patch.object(codex, "time")).monotonic.side_effect = lambda: self.seconds
+        self.alive = self.enterContext(mock.patch.object(runtime, "pid_is_alive", return_value=True))
+        self.terminate = self.enterContext(mock.patch.object(runtime, "terminate_worker_pid"))
+        self.enterContext(mock.patch.object(runtime, "worker_process_tree_cpu_ticks", return_value={}))
+        self.enterContext(mock.patch.object(runtime, "worker_unit_cpu_usage", return_value=None))
+        self.enterContext(mock.patch.object(runtime, "reap_finished_children", return_value=0))
+        self.enterContext(mock.patch.object(runtime.OptionalAutomation, "reconcile", return_value=False))
+        for name in ("maintain_disk_guard", "ensure_candidate_lifecycle_migration", "sync_github_bus",
+                     "cleanup_inactive_worker_worktrees", "refresh_control_plane_summary", "_sd_notify",
+                     "log_runtime_summary"):
+            self.enterContext(mock.patch.object(runtime, name, return_value=False))
+        self.runner = runtime.SupervisorTickRunner(runtime.supervisor_tick_ports())
+
+    def _chair_tick(self, seconds, *, approval=False):
+        self.seconds = seconds
+        if approval:
+            item = {"approval_id": "A", "task_id": "T", "status": "pending", "created_at": common.utc_now()}
+            approval_repo.save_approval_state(self.config, {"pending": [item]})
+        result = self.runner.run(self.config, runtime.SupervisorTickOptions(watch=True, manage_pid_file=False))
+        self.assertTrue(result.saved)
+        self.assertEqual(result.focus_mode, "execution")
+        state = runtime.load_runtime_state(self.config)
+        self.assertFalse(state["provider_pauses"])
+        return state
+
+    def _assert_approval_worker(self, state, lane, starts):
+        active = state["chair_review"]["active_review"]
+        self.assertEqual((active["reason"], active["briefed_approval_ids"]), ("approval_triage", ["A"]))
+        pending = approval_repo.load_approval_state(self.config)["pending"]
+        self.assertEqual([item["approval_id"] for item in pending], ["A"])
+        running = [(w["agent_id"], w["queue_event_id"]) for w in state["workers"].values()
+                   if w["status"] == "running"]
+        self.assertEqual(running, [(lane, active["queue_event_id"])])
+        self.assertEqual(active["agent_id"], lane)
+        self.assertEqual(list(state["queue"]["events"]), [active["queue_event_id"]])
+        self.assertEqual(self.spawn.call_count, starts)
+
+    def _chair_exit(self, state):
+        worker, = state["workers"].values()
+        Path(worker["log_path"]).write_text("Error: unknown configuration field `ask_for_approval` for -c/--config.\n")
+        self.alive.return_value = False
+        state = self._chair_tick(2)
+        self.alive.return_value = True
+        Path(worker["log_path"]).unlink()
+        return state
+
+    def _check_chair_preemption(self, source):
+        self._chair_setup(models=("new",) if source == "preflight" else ("old", "new"))
+        state = self._chair_tick(0)
+        original = state["chair_review"]["active_review"]
+        self.assertEqual((original["reason"], original["agent_id"]), ("operational_review", "codex"))
+        if source == "startup":
+            state = self._chair_exit(state)
+        record = state["queue"]["events"][original["queue_event_id"]]
+        if source != "running":
+            self.assertEqual(record["status"], "waiting_capacity")
+            self.assertTrue(record["blocked_reason"].startswith(codex.PREFLIGHT_PREFIX))
+        state = self._chair_tick(self.seconds + 2, approval=True)
+        self.assertEqual(state["chair_review"]["active_review"]["agent_id"], "codex2")
+        self.assertEqual(self.terminate.call_count, int(source == "running"))
+        self.config = self._reload_primary()
+        for seconds in (65, 67):
+            state = self._chair_tick(seconds)
+        self._assert_approval_worker(state, "codex2", 1 if source == "preflight" else 2)
+
+    def test_chair_preempts_preflight_wait(self):
+        self._check_chair_preemption("preflight")
+
+    def test_chair_preempts_native_startup_wait(self):
+        self._check_chair_preemption("startup")
+
+    def test_chair_preempts_running_worker(self):
+        self._check_chair_preemption("running")
+
+    def test_chair_approval_rotates_from_incompatible_lane(self):
+        self._chair_setup()
+        state = self._chair_tick(0, approval=True)
+        active = state["chair_review"]["active_review"]
+        self.assertEqual((active["reason"], active["agent_id"]), ("approval_triage", "codex"))
+        self.assertEqual(state["queue"]["events"][active["queue_event_id"]]["status"], "waiting_capacity")
+        self.spawn.assert_not_called()
+        for seconds in (65, 130, 960, 1800):
+            state = self._chair_tick(seconds)
+        self._assert_approval_worker(state, "codex2", 1)
+
+    def test_chair_approval_healthy_lane_starts_first(self):
+        self._chair_setup(rotation=1)
+        self._assert_approval_worker(self._chair_tick(0, approval=True), "codex2", 1)
+
+    def test_chair_approval_same_launch_waits_for_repair(self):
+        self._chair_setup(secondary="old")
+        state = self._chair_tick(0, approval=True)
+        original = state["chair_review"]["active_review"]
+        for seconds in (2, 4, 65):
+            state = self._chair_tick(seconds)
+            self.assertEqual(state["chair_review"]["active_review"], original)
+        self.spawn.assert_not_called()
+        self.assertEqual(self.probe.call_count, 4)
+        self.config = self._reload_primary()
+        for seconds in (130, 132):
+            state = self._chair_tick(seconds)
+            self.assertEqual(state["chair_review"]["active_review"], original)
+            self._assert_approval_worker(state, "codex", 1)
+
+    def test_chair_operational_wait_recovers_once(self):
+        self._chair_setup()
+        state = self._chair_tick(0)
+        original = state["chair_review"]["active_review"]
+        self.config = self._reload_primary()
+        for seconds in (65, 67):
+            state = self._chair_tick(seconds)
+            self.assertEqual(state["chair_review"]["active_review"], original)
+            self.assertEqual(state["queue"]["events"][original["queue_event_id"]]["status"], "started")
+            self.spawn.assert_called_once()
 
     def _check_quota_after_reload(self, shared_scope):
         self._mock_shared_login()
