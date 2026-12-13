@@ -20,7 +20,7 @@ import type {
   VoiceToolExecutionResult,
 } from "@drts/contracts";
 import type { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
-import type { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import type { VoiceEvidenceService } from "../../../apps/api/src/modules/voice-booking/voice-evidence.service";
 import type {
@@ -125,6 +125,7 @@ function createFakeDuplexSession() {
 }
 
 interface StoredProposal {
+  operationRef: string;
   proposalId: string;
   proposalRef: string;
   voiceSessionId: string;
@@ -191,6 +192,7 @@ function createRealConfirmationStack() {
   ): void {
     proposals.set(ref, {
       proposalId: `prop-uuid-${ref}`,
+      operationRef: `op_${ref}`,
       proposalRef: ref,
       voiceSessionId: SESSION_ID,
       intentId: "intent-1",
@@ -326,6 +328,10 @@ function createRealConfirmationStack() {
   };
 
   const repo = {
+    // A repeated confirm runs the real receipt lookup against the same
+    // transaction. This in-memory fixture has no durable command receipts.
+    findOperationReceiptByExecutionRef:
+      VoiceBookingRepository.prototype.findOperationReceiptByExecutionRef,
     isEnabled: () => true,
     withTransaction: async <T>(fn: (executor: typeof tx) => Promise<T>) =>
       fn(tx),
@@ -1279,7 +1285,10 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         expect(contexts.at(-1)?.confirmationUtterance?.echoFiltered).toBe(true);
         expect(stack.getSessionState().confirmationState).toBe("consumed");
         expect(bridge.requests).toHaveLength(1);
-        expect((await respond()).outcome).toBe("rejected");
+        expect(await respond()).toMatchObject({
+          outcome: "rejected",
+          error_code: "OPERATION_PENDING",
+        });
         expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
       } finally {
         bridge.close();
