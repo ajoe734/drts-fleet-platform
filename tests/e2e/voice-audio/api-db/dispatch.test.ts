@@ -38,6 +38,21 @@ const input = {
   confirmationId: "confirmation",
   orderId: "order",
   expectOffer: true,
+  presentation: {
+    callId: "call",
+    principalId: "voice-principal",
+    playbackId: "playback",
+    proposal: {
+      proposalId: "proposal-id",
+      taskRef: "task-ref",
+      proposalVersion: 1,
+      payload: { passengerCount: 1 },
+      payloadHash:
+        "1d7bf322c0db2ee75ee7b50397a2ea9da14cf38a72b612edb434f9890eff6030",
+      readbackVersion: "v1",
+      authoritativeReadback: "Synthetic booking",
+    },
+  },
 };
 
 // Only the PG client is replaced. Every observation goes through production
@@ -72,7 +87,55 @@ function booking({ missingCommand = false } = {}) {
     draft_version: 0,
     result_version: 1,
     bound_order_id: input.orderId,
+    target_resource_ref: input.orderId,
     order_id: input.orderId,
+  };
+  const intent = { ...row, status: "committed" };
+  const prepared = input.presentation.proposal;
+  const proposal = {
+    ...row,
+    status: "consumed",
+    payload: structuredClone(prepared.payload),
+    payload_hash: prepared.payloadHash,
+    confirmation_purpose: "create_booking",
+    readback_version: prepared.readbackVersion,
+    authoritative_readback: prepared.authoritativeReadback,
+  };
+  const evidence = {
+    proposalRef: input.proposalRef,
+    proposalVersion: prepared.proposalVersion,
+    effect: proposal.effect,
+    readbackVersion: prepared.readbackVersion,
+    authoritativeReadback: prepared.authoritativeReadback,
+  };
+  const confirmation = {
+    ...row,
+    action: proposal.effect,
+    state: "consumed",
+    decision: "confirm",
+    confirmed_at: now,
+    confirmation_method: "speech_llm",
+    confirmation_purpose: proposal.confirmation_purpose,
+    snapshot_hash: proposal.payload_hash,
+    readback_playback_id: input.presentation.playbackId,
+    armed_after_playback_seq: "1",
+    playback_generation: 1,
+    source_utterance_refs: ["utterance"],
+    consumed_command_id: null,
+    evidence,
+  };
+  const receipt = {
+    ...row,
+    status: "succeeded",
+    // SHA-256 of the tool's ordered proposalRef, operationRef and intentId object.
+    payload_hash:
+      "ba8adf2c397134ce120106b4b6d1bafe9b318123334d91f7a19d031d423f5b46",
+  };
+  const operation = {
+    ...row,
+    receipt_status: receipt.status,
+    intent_status: intent.status,
+    receipt_updated_at: now,
   };
   const close = {
     voiceSessionId: input.sessionId,
@@ -92,6 +155,14 @@ function booking({ missingCommand = false } = {}) {
     callId: row.call_id,
     tenantId: null,
     voiceIntentId: input.intentId,
+    customerConfirmationId: input.confirmationId,
+    brandId: fixture.brandId,
+    resourceScopeId: fixture.scopeId,
+    bookingActor: {
+      type: "voice_agent",
+      voiceSessionId: input.sessionId,
+      principalId: input.presentation.principalId,
+    },
     status: "assigned",
     aggregateVersion: 2,
     bookingQualification: {
@@ -161,13 +232,10 @@ function booking({ missingCommand = false } = {}) {
       expect(args).toEqual([input.orderId]);
       return result({ record: graph });
     }
-    if (sql.includes("LEFT JOIN voice.command_receipt"))
-      return result({
-        ...row,
-        receipt_status: "succeeded",
-        intent_status: "committed",
-        receipt_updated_at: now,
-      });
+    if (sql.includes("LEFT JOIN voice.command_receipt")) {
+      expect(args).toEqual([input.sessionId, input.operationRef]);
+      return result(operation);
+    }
     if (sql.includes("work_type = 'request_dispatch'")) {
       expect(args).toEqual([row.command_id]);
       return result({ status: workStatus });
@@ -216,18 +284,19 @@ function booking({ missingCommand = false } = {}) {
       case "resource_scope":
         return result({ ...row, status: "active" });
       case "intent":
-        return result({ ...row, status: "committed" });
+        return result(intent);
       case "proposal":
-        return result({ ...row, status: "consumed" });
+        return result(proposal);
       case "confirmation":
-        return result({
-          ...row,
-          state: "consumed",
-          decision: "confirm",
-          confirmed_at: now,
-        });
+        return result(confirmation);
       case "command_receipt":
-        return result({ ...row, status: "succeeded" });
+        expect(args).toEqual([
+          fixture.brandId,
+          row.call_id,
+          input.intentId,
+          row.action,
+        ]);
+        return result(receipt);
       case "call_resource_link":
       case "identity_grant":
         return result();
@@ -244,6 +313,13 @@ function booking({ missingCommand = false } = {}) {
   } as VoiceAudioDatabaseRun;
   const { createdBooking } = bindVoiceAudioReadback(run, fixture);
   return {
+    intent,
+    proposal,
+    evidence,
+    confirmation,
+    receipt,
+    operation,
+    actor: order.bookingActor,
     command,
     readInitial: (initialDispatchJobId = "job") =>
       createdBooking({
@@ -266,6 +342,93 @@ function booking({ missingCommand = false } = {}) {
     },
   };
 }
+
+describe("confirmed booking ownership (offline PG row boundary)", () => {
+  it("links the consumed create_booking to the create_owned_order receipt with no tenant", async () => {
+    const b = booking();
+    expect(b.order.tenantId).toBeNull();
+    const before = await b.readInitial();
+    expect(before).toMatchObject({
+      action: "create_owned_order",
+      confirmationId: input.confirmationId,
+      receiptId: b.receipt.command_id,
+      proposalVersion: input.presentation.proposal.proposalVersion,
+    });
+    b.hangup();
+    assertHangupReplay(before, await b.readInitial(), await b.readInitial());
+  });
+
+  it.each([
+    ["intent", { status: "collecting" }],
+    ["intent", { target_resource_ref: "other" }],
+    ["proposal", { task_ref: "other" }],
+    ["proposal", { payload: { passengerCount: 2 } }],
+    ["proposal", { confirmation_purpose: "change_booking" }],
+    ["confirmation", { action: "cancel_booking" }],
+    ["confirmation", { action: "create_owned_order" }],
+    ["confirmation", { confirmation_method: "dtmf" }],
+    ["confirmation", { confirmation_purpose: "cancel_booking" }],
+    ["confirmation", { snapshot_hash: "b".repeat(64) }],
+    ["confirmation", { evidence: null }],
+    ["confirmation", { consumed_command_id: "other" }],
+    ["confirmation", { readback_playback_id: "other" }],
+    ["confirmation", { armed_after_playback_seq: null }],
+    ["confirmation", { source_utterance_refs: [] }],
+    ["evidence", { proposalRef: "other" }],
+    ["evidence", { proposalVersion: 2 }],
+    ["evidence", { effect: "cancel_booking" }],
+    ["evidence", { readbackVersion: "other" }],
+    ["evidence", { authoritativeReadback: "other" }],
+    ["order", { customerConfirmationId: "other" }],
+    ["order", { brandId: "other" }],
+    ["order", { resourceScopeId: "other" }],
+    ["order", { bookingActor: null }],
+    ["order", { tenantId: "other" }],
+    ["actor", { type: "passenger" }],
+    ["actor", { voiceSessionId: "other" }],
+    ["actor", { principalId: "other" }],
+    ["receipt", { payload_hash: "other" }],
+    ["operation", { task_ref: "other" }],
+    ["operation", { effect: "cancel_booking" }],
+    ["operation", { target_resource_type: "case" }],
+  ] as const)(
+    "rejects a changed %s %j on replay and before dispatch",
+    async (node, change) => {
+      const b = booking();
+      await b.readInitial();
+      b.hangup();
+      await b.readInitial();
+      Object.assign(b[node], change);
+      await expect(b.readInitial()).rejects.toThrow(
+        /confirmation|receipt|outside the run scope/,
+      );
+      const early = booking();
+      early.pending();
+      Object.assign(early[node], change);
+      await expect(early.read(false)).rejects.toThrow(
+        /confirmation|receipt|outside the run scope/,
+      );
+    },
+  );
+
+  it.each(["brand_id", "call_id"] as const)(
+    "rejects another succeeded operation receipt with the same order and version but a different %s",
+    async (field) => {
+      const b = booking();
+      b.hangup();
+      await b.readInitial();
+      b.operation[field] = "other";
+      b.operation.command_id = "newer-command";
+      await expect(b.readInitial()).rejects.toThrow("receipt");
+    },
+  );
+
+  it("rejects a proposal and confirmation changed together after presentation", async () => {
+    const b = booking();
+    b.proposal.payload_hash = b.confirmation.snapshot_hash = "b".repeat(64);
+    await expect(b.read()).rejects.toThrow("confirmation");
+  });
+});
 
 describe("booking dispatch readback (offline PG row boundary)", () => {
   it("allows the authorized booking before dispatch with no offer yet", async () => {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   isIso8601InstantWithTimezone,
@@ -16,6 +17,9 @@ import {
 import { VoiceBookingAuthorizationService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import {
   VoiceBookingRepository,
+  type VoiceConfirmationRecord,
+  type VoiceIntentRecord,
+  type VoiceProposalRecord,
   type VoiceQueryExecutor,
   type VoiceSessionRecord,
 } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
@@ -36,6 +40,22 @@ interface CreatedBooking {
   operationRef: string;
   orderId: string;
   expectOffer: boolean;
+  /** The D1 caller retains these in memory from admission and presentation. */
+  presentation?: {
+    callId: string;
+    principalId: string;
+    playbackId: string;
+    proposal: Pick<
+      VoiceProposalRecord,
+      | "proposalId"
+      | "taskRef"
+      | "proposalVersion"
+      | "payload"
+      | "payloadHash"
+      | "readbackVersion"
+      | "authoritativeReadback"
+    >;
+  };
   /** Job returned by the initial on-demand request_dispatch runner, when observed. */
   initialDispatchJobId?: string;
   /** Exact completed recorder prerequisite, if the fixture used one. */
@@ -53,6 +73,112 @@ interface CreatedBooking {
       payload: unknown;
     };
   };
+}
+
+function verifyConfirmation(
+  input: CreatedBooking,
+  intent: VoiceIntentRecord,
+  proposal: VoiceProposalRecord,
+  confirmation: VoiceConfirmationRecord,
+) {
+  const { presentation } = input;
+  if (presentation) {
+    const prepared = presentation.proposal;
+    // JSONB can reorder object keys. Compare the original value and the
+    // original digest independently instead of re-hashing the SELECT result.
+    requireState(
+      proposal.proposalId === prepared.proposalId &&
+        proposal.taskRef === prepared.taskRef &&
+        proposal.proposalVersion === prepared.proposalVersion &&
+        proposal.payloadHash === prepared.payloadHash &&
+        isDeepStrictEqual(proposal.payload, prepared.payload) &&
+        proposal.readbackVersion === prepared.readbackVersion &&
+        proposal.authoritativeReadback === prepared.authoritativeReadback &&
+        confirmation.readbackPlaybackId === presentation.playbackId,
+      "Persisted confirmation differs from the presented proposal",
+    );
+  }
+  requireState(
+    intent.intentId === input.intentId &&
+      intent.voiceSessionId === input.sessionId &&
+      intent.operationRef === input.operationRef &&
+      intent.action === "create_owned_order" &&
+      intent.effect === "create_booking" &&
+      intent.status === "committed" &&
+      intent.boundOrderId === input.orderId &&
+      intent.targetResourceRef === input.orderId &&
+      proposal.proposalRef === input.proposalRef &&
+      proposal.operationRef === input.operationRef &&
+      proposal.taskRef === intent.taskRef &&
+      proposal.effect === intent.effect &&
+      proposal.confirmationPurpose === "create_booking" &&
+      proposal.voiceSessionId === input.sessionId &&
+      proposal.intentId === intent.intentId &&
+      proposal.status === "consumed",
+    "Create booking confirmation has a mismatched proposal or intent",
+  );
+  // presentProposalConfirmation writes the effect here. The receipt instead
+  // uses the intent's create_owned_order action.
+  requireState(
+    confirmation.confirmationId === input.confirmationId &&
+      confirmation.voiceSessionId === input.sessionId &&
+      confirmation.intentId === intent.intentId &&
+      confirmation.proposalId === proposal.proposalId &&
+      confirmation.action === proposal.effect &&
+      confirmation.confirmationPurpose === proposal.confirmationPurpose &&
+      confirmation.confirmationMethod === "speech_llm" &&
+      confirmation.snapshotHash === proposal.payloadHash &&
+      confirmation.draftVersion === intent.currentDraftVersion &&
+      confirmation.state === "consumed" &&
+      confirmation.decision === "confirm" &&
+      confirmation.confirmedAt &&
+      confirmation.armedAfterPlaybackSeq != null &&
+      confirmation.sourceUtteranceRefs?.length &&
+      isDeepStrictEqual(confirmation.evidence, {
+        proposalRef: proposal.proposalRef,
+        proposalVersion: proposal.proposalVersion,
+        effect: proposal.effect,
+        readbackVersion: proposal.readbackVersion,
+        authoritativeReadback: proposal.authoritativeReadback,
+      }),
+    "Create booking is missing matching durable confirmation evidence",
+  );
+}
+
+// executeConfirmedProposalEffect adds these fields to the persisted JSON
+// beyond the general OwnedOrderRecord contract.
+function matchesVoiceOrder(
+  order: OwnedOrderRecord & {
+    customerConfirmationId?: string;
+    brandId?: string;
+    resourceScopeId?: string;
+    bookingActor?: {
+      type?: string;
+      voiceSessionId?: string;
+      principalId?: string;
+    };
+  },
+  fixture: VoiceAudioFixture,
+  input: CreatedBooking,
+  callId: string,
+) {
+  return (
+    order.callId === callId &&
+    order.voiceIntentId === input.intentId &&
+    order.customerConfirmationId === input.confirmationId &&
+    order.brandId === fixture.brandId &&
+    order.resourceScopeId === fixture.scopeId &&
+    order.bookingActor?.type === "voice_agent" &&
+    order.bookingActor.voiceSessionId === input.sessionId &&
+    (!input.presentation ||
+      (input.presentation.callId === callId &&
+        order.bookingActor.principalId === input.presentation.principalId)) &&
+    (order.tenantId === null || order.tenantId === fixture.tenantId) &&
+    order.bookingQualification?.resourceScopeId === fixture.scopeId &&
+    order.bookingQualification.serviceArea.serviceAreaCodes.includes(
+      fixture.areaCode,
+    )
+  );
 }
 
 function hasLiveDeadline(value: string | null | undefined, now: number) {
@@ -354,28 +480,10 @@ export function bindVoiceAudioReadback(
         );
 
         requireState(
-          intent &&
-            proposal &&
-            confirmation &&
-            intent.voiceSessionId === input.sessionId &&
-            intent.operationRef === input.operationRef &&
-            intent.action === "create_owned_order" &&
-            intent.effect === "create_booking" &&
-            intent.boundOrderId === input.orderId &&
-            proposal.operationRef === input.operationRef &&
-            proposal.effect === "create_booking" &&
-            proposal.voiceSessionId === input.sessionId &&
-            proposal.intentId === intent.intentId &&
-            proposal.status === "consumed" &&
-            confirmation.voiceSessionId === input.sessionId &&
-            confirmation.intentId === intent.intentId &&
-            confirmation.proposalId === proposal.proposalId &&
-            confirmation.state === "consumed" &&
-            confirmation.decision === "confirm" &&
-            confirmation.confirmedAt &&
-            confirmation.draftVersion === intent.currentDraftVersion,
+          intent && proposal && confirmation,
           "Create booking is missing matching durable confirmation and intent",
         );
+        verifyConfirmation(input, intent, proposal, confirmation);
 
         const scope = await authorization.assertAuthorizedOrderAccess(
           input.sessionId,
@@ -396,12 +504,37 @@ export function bindVoiceAudioReadback(
           input.sessionId,
           input.operationRef,
         );
+        // The confirmation tool hashes these references in this order, not
+        // the proposal body or the checkpoint-based command's request.
+        const receiptHash = createHash("sha256")
+          .update(
+            JSON.stringify({
+              proposalRef: proposal.proposalRef,
+              operationRef: proposal.operationRef,
+              intentId: proposal.intentId,
+            }),
+          )
+          .digest("hex");
         requireState(
-          receipt &&
+          receipt?.commandId &&
+            receipt.brandId === fixture.brandId &&
+            receipt.callId === session.callId &&
+            receipt.intentId === intent.intentId &&
+            receipt.action === intent.action &&
+            receipt.payloadHash === receiptHash &&
+            (confirmation.consumedCommandId == null ||
+              confirmation.consumedCommandId === receipt.commandId) &&
             receipt.status === "succeeded" &&
             receipt.orderId === input.orderId &&
             operation?.state === "succeeded" &&
+            operation.actionKey ===
+              `${receipt.brandId}:${receipt.callId}:${receipt.intentId}:${receipt.action}` &&
+            operation.operationRef === input.operationRef &&
+            operation.taskRef === proposal.taskRef &&
+            operation.effect === proposal.effect &&
+            operation.resourceType === "order" &&
             operation.resourceRef === input.orderId &&
+            operation.updatedAt === receipt.updatedAt &&
             operation.receiptVersion === receipt.resultVersion,
           "Action and execution readbacks disagree with the committed receipt",
         );
@@ -413,13 +546,7 @@ export function bindVoiceAudioReadback(
         requireState(
           dispatch &&
             order &&
-            order.callId === session.callId &&
-            order.voiceIntentId === intent.intentId &&
-            (order.tenantId === null || order.tenantId === fixture.tenantId) &&
-            order.bookingQualification?.resourceScopeId === fixture.scopeId &&
-            order.bookingQualification.serviceArea.serviceAreaCodes.includes(
-              fixture.areaCode,
-            ) &&
+            matchesVoiceOrder(order, fixture, input, session.callId) &&
             order.aggregateVersion &&
             order.aggregateVersion >= receipt.resultVersion,
           "Owned order is missing or outside the run scope or service area",

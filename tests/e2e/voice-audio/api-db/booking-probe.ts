@@ -341,7 +341,7 @@ export async function verifyBooking(
     action: "create_owned_order",
     effect: "create_booking",
   });
-  const { proposalRef } = await voice.createProposal({
+  const proposal = await voice.createProposal({
     voiceSessionId: sessionId,
     taskRef,
     operationRef,
@@ -360,14 +360,24 @@ export async function verifyBooking(
     confirmationPurpose: "create_booking",
     expiresAt,
   });
+  const { proposalRef } = proposal;
   const presented = await callTool({
     name: "present_confirmation",
     args: { proposal_ref: proposalRef },
   });
   const confirmationId = presented.data.confirmation_id;
-  if (presented.outcome !== "ok" || typeof confirmationId !== "string") {
+  const playbackId = presented.data.readback_playback_id;
+  if (
+    presented.outcome !== "ok" ||
+    typeof confirmationId !== "string" ||
+    typeof playbackId !== "string" ||
+    presented.data.proposal_ref !== proposalRef ||
+    presented.data.proposal_version !== proposal.proposalVersion ||
+    presented.data.effect !== proposal.effect ||
+    presented.data.authoritative_readback !== proposal.authoritativeReadback
+  ) {
     throw new Error(
-      `Formal confirmation presentation failed (${presented.error_code ?? "missing ID"})`,
+      `Formal confirmation presentation failed (${presented.error_code ?? "proposal mismatch"})`,
     );
   }
   const confirm = {
@@ -397,6 +407,12 @@ export async function verifyBooking(
   const readback = bindVoiceAudioReadback(run, fixture);
   const input = {
     sessionId,
+    presentation: {
+      callId: session.callId,
+      principalId: admission.lineCapability.claims.servicePrincipalId,
+      playbackId,
+      proposal,
+    },
     intentId: intent.intentId,
     proposalRef,
     confirmationId,
@@ -437,6 +453,8 @@ export async function verifyBooking(
     initialDispatchJobId: offer.dispatchJobId,
   };
   const before = await readback.createdBooking(offeredInput);
+  expect(before.receiptId).toBe(bookedSnapshot.receiptId);
+  expect(before.receiptVersion).toBe(bookedSnapshot.receiptVersion);
   expect(before.dispatchJobs).toHaveLength(1);
   expect(before.offers).toHaveLength(1);
   expect(before.driverTasks).toHaveLength(1);
