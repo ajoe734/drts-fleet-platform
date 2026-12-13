@@ -196,25 +196,31 @@ export class ConfirmationEchoReference {
       const needed = minExplained - slope * xy;
       remaining -= 2 * limit;
       if (remaining < 0) return undefined;
-      for (let d = needed > 0 ? 1 : 0; d <= limit; d++) {
+      // One bit per non-zero delay (1..32). Keep the expensive edge
+      // verification outside the sliding correlation loop.
+      let matches = 0;
+      for (let d = 1; d <= limit; d++) {
         const other = index + d;
-        const otherSum = sums[other]!;
         const product =
           cross[d]! +
           enter * reference[left + d]! -
           leave * reference[right + d]!;
         cross[d] = product;
-        if (needed > 0) {
-          const xz = product - mean * otherSum;
-          const residualPower = variances[other]! - xz * xz * inversePower;
-          const residualDot = covariances[other]! - slope * xz;
-          if (
-            residualPower <= 0 ||
-            residualDot * residualDot < needed * residualPower
-          )
-            continue;
-        }
-
+        const xz = product - mean * sums[other]!;
+        const residualPower = variances[other]! - xz * xz * inversePower;
+        const residualDot = covariances[other]! - slope * xz;
+        if (
+          needed <= 0 ||
+          (residualPower > 0 &&
+            residualDot * residualDot >= needed * residualPower)
+        )
+          matches |= 1 << (d - 1);
+      }
+      if (needed > 0 && !matches) continue;
+      for (let d = 0; d <= limit; d++) {
+        if (d === 0 ? needed > 0 : !(matches & (1 << (d - 1)))) continue;
+        const other = index + d;
+        const otherSum = sums[other]!;
         remaining -= 2 * trim * 5;
         if (remaining < 0) return undefined;
         let sx = refSum,

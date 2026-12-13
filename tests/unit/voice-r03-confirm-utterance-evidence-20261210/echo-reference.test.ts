@@ -52,6 +52,36 @@ describe("per-playback G.711 confirmation echo reference", () => {
     ref.dispose();
   });
 
+  it("checks every short two-path delay even with similar gains and phase cancellation", () => {
+    // A broadband reference prevents a periodic tone matching at a different
+    // offset. Equal-gain paths need not be close to either single copy.
+    let seed = 13;
+    const audio = pcm16ToMuLaw(
+      Int16Array.from({ length: 640 }, () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed >>> 18) - 8192;
+      }),
+    );
+    const played = muLawToPcm16(audio);
+    const ref = referenceFor(audio);
+    for (let delay = 1; delay <= 32; delay++) {
+      for (const gain of [-1, 0.7, 1]) {
+        const start = 47 + delay * 7;
+        const incoming = Int16Array.from({ length: frame }, (_, i) =>
+          Math.round(
+            0.5 * (played[start + i]! + gain * played[start + i - delay]!),
+          ),
+        );
+        expect(
+          ref.isLikelyEcho(muLawToPcm16(pcm16ToMuLaw(incoming))),
+          `delay ${delay}, gain ${gain}`,
+        ).toBe(true);
+      }
+    }
+    expect(ref.isLikelyEcho(caller)).toBe(false);
+    ref.dispose();
+  });
+
   it("detects partial echoes across a silence-padded beginning or end", () => {
     const ref = referenceFor(prompt);
     for (const start of [-131, -41, sent.length - 68, sent.length - 23])
