@@ -68,11 +68,16 @@ class DispatchSafetyTests(unittest.TestCase):
         self.spawn = self.enterContext(mock.patch.object(
             codex, "spawn_background_process", return_value=(mock.Mock(pid=42), None)))
 
-    def _reload_primary(self):
-        self.local.write_text('{"providers":{"codex":{"codex":{"model":"new"}}}}')
+    def _reload_primary(self, *, secondary=None):
+        providers = {"codex": {"codex": {"model": "new"}}}
+        if secondary:
+            providers["codex2"] = {"codex": {"model": secondary}}
+        self.local.write_text(json.dumps({"providers": providers}))
         self.assertIs(self.reload.poll(self.config), self.config)
         updated = self.reload.poll(self.config)
         self.assertEqual(updated["providers"]["codex"]["codex"]["model"], "new")
+        if secondary:
+            self.assertEqual(updated["providers"]["codex2"]["codex"]["model"], secondary)
         return updated
 
     def test_stable_model_changes_are_atomic_only_for_new_dispatch(self):
@@ -163,7 +168,7 @@ class DispatchSafetyTests(unittest.TestCase):
             self.enterContext(mock.patch.object(runtime, name, return_value=False))
         self.runner = runtime.SupervisorTickRunner(runtime.supervisor_tick_ports())
 
-    def _chair_tick(self, seconds, *, approval=False):
+    def _chair_tick(self, seconds, *, approval=False, paused=False):
         self.seconds = seconds
         if approval:
             item = {"approval_id": "A", "task_id": "T", "status": "pending", "created_at": common.utc_now()}
@@ -172,7 +177,7 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertTrue(result.saved)
         self.assertEqual(result.focus_mode, "execution")
         state = runtime.load_runtime_state(self.config)
-        self.assertFalse(state["provider_pauses"])
+        self.assertEqual(bool(state["provider_pauses"]), paused)
         return state
 
     def _assert_approval_worker(self, state, lane, starts):
@@ -300,11 +305,56 @@ class DispatchSafetyTests(unittest.TestCase):
     def test_chair_approval_keeps_original_if_both_lanes_recover(self):
         self._chair_setup(secondary="old")
         original = self._chair_tick(0, approval=True)["chair_review"]["active_review"]
-        self.local.write_text(json.dumps({"providers": {
-            lane: {"codex": {"model": "new"}} for lane in ("codex", "codex2")}}))
-        self.assertIs(self.reload.poll(self.config), self.config)
-        self.config = self.reload.poll(self.config)
+        self.config = self._reload_primary(secondary="new")
         for seconds in (65, 67):
+            state = self._chair_tick(seconds)
+            self.assertEqual(state["chair_review"]["active_review"], original)
+            self._assert_approval_worker(state, "codex", 1)
+
+    def _pause_new_pool(self, state, seconds):
+        identity = runtime._dispatch_identity(self.config, runtime.load_provider_report(self.config),
+                                              "codex", {"model_preference": "new"})
+        runtime.pause_provider(state, "codex", "quota", kind="quota", reset_seconds=seconds, identity=identity)
+        runtime.save_runtime_state(self.config, state)
+
+    def _chair_waiting_for_pool(self, *, secondary=None):
+        self._chair_setup(secondary="old", models=("new", "other"))
+        state = self._chair_tick(0, approval=True)
+        original = state["chair_review"]["active_review"]
+        self._pause_new_pool(state, 3600)
+        self.assertEqual(self._chair_tick(2, paused=True)["chair_review"]["active_review"], original)
+        self.spawn.assert_not_called()
+        self.config = self._reload_primary(secondary=secondary)
+        return original
+
+    def _assert_chair_pool_rotation(self, original, times):
+        for seconds in times:
+            state = self._chair_tick(seconds, paused=True)
+            self.assertEqual(self._paused_lanes(self.config, state, runtime.load_provider_report(self.config)),
+                             [True, False])
+            self._assert_approval_worker(state, "codex2", 1)
+            self.assertNotIn(original["queue_event_id"], state["queue"]["events"])
+
+    def test_chair_approval_rotates_after_reload_into_paused_pool(self):
+        original = self._chair_waiting_for_pool(secondary="other")
+        self._assert_chair_pool_rotation(original, (65, 130, 960, 1800))
+
+    def test_chair_approval_rotates_when_alternative_recovers_later(self):
+        original = self._chair_waiting_for_pool()
+        state = self._chair_tick(65, paused=True)
+        record = state["queue"]["events"][original["queue_event_id"]]
+        self.assertEqual(record["blocked_reason"], runtime.CODEX_DISPATCH_PAUSED)
+        self.spawn.assert_not_called()
+        self.config = self._reload_primary(secondary="other")
+        self._assert_chair_pool_rotation(original, (130, 960, 1800))
+
+    def test_chair_approval_waits_for_pool_reset_without_alternative(self):
+        original = self._chair_waiting_for_pool()
+        for seconds in (65, 130, 960, 1800):
+            state = self._chair_tick(seconds, paused=True)
+            self.assertEqual(state["chair_review"]["active_review"], original)
+            self.spawn.assert_not_called()
+        for seconds in (3602, 3605):
             state = self._chair_tick(seconds)
             self.assertEqual(state["chair_review"]["active_review"], original)
             self._assert_approval_worker(state, "codex", 1)
