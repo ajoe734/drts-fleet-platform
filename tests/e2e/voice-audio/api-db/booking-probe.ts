@@ -62,6 +62,7 @@ import { VoiceSessionService } from "../../../../apps/api/src/modules/voice-book
 import { VoiceToolGatewayService } from "../../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
 import {
+  assertAwaitingFirstDispatch,
   assertDispatchRun,
   assertHangupReplay,
   bindVoiceAudioReadback,
@@ -442,14 +443,17 @@ export async function verifyBooking(
     ...input,
     expectOffer: false,
   });
-  expect(bookedSnapshot.dispatchWorkStatus).toBe("pending");
+  assertAwaitingFirstDispatch(bookedSnapshot);
   expect((await callTool(confirm)).data).toMatchObject({
     ...expectedBooking,
     idempotent_replay: true,
   });
-  expect(
-    await readback.createdBooking({ ...input, expectOffer: false }),
-  ).toEqual(bookedSnapshot);
+  const replayed = await readback.createdBooking({
+    ...input,
+    expectOffer: false,
+  });
+  assertAwaitingFirstDispatch(replayed);
+  expect(replayed).toEqual(bookedSnapshot);
 
   const dispatched = await runner.runOnce({
     supportedTypes: ["request_dispatch"],
@@ -458,6 +462,8 @@ export async function verifyBooking(
   if (
     offer?.status !== "offered" ||
     offer.orderId !== orderId ||
+    offer.driverId !== fixture.driverId ||
+    offer.vehicleId !== fixture.vehicleId ||
     !offer.dispatchJobId
   ) {
     throw new Error("Expected a new offer for the committed order");
@@ -468,16 +474,7 @@ export async function verifyBooking(
     initialDispatchJobId: offer.dispatchJobId,
   };
   const before = await readback.createdBooking(offeredInput);
-  assertDispatchRun(bookedSnapshot, dispatched, before);
-  expect(before.dispatchJobs).toHaveLength(1);
-  expect(before.offers).toHaveLength(1);
-  expect(before.driverTasks).toHaveLength(1);
-  expect(before.offers[0]).toMatchObject({
-    id: offer.assignmentId,
-    jobId: offer.dispatchJobId,
-    taskId: offer.taskId,
-    acceptanceDeadline: offer.acceptanceDeadline,
-  });
+  assertDispatchRun(replayed, dispatched, before);
   const current = await sessionService.getSession(sessionId);
   const close = {
     voiceSessionId: sessionId,

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   isIso8601InstantWithTimezone,
+  type AutonomousDispatchOfferResult,
   type OwnedOrderRecord,
 } from "@drts/contracts";
 import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
@@ -865,6 +866,18 @@ type BookingReadback = Awaited<
   ReturnType<ReturnType<typeof bindVoiceAudioReadback>["createdBooking"]>
 >;
 
+/** Only the isolated D1 probe owns the interval before the first runner. */
+export function assertAwaitingFirstDispatch(snapshot: BookingReadback) {
+  requireState(
+    snapshot.orderStatus === "created" &&
+      snapshot.dispatchWorkStatus === "pending" &&
+      snapshot.dispatchJobs.length === 0 &&
+      snapshot.offers.length === 0 &&
+      snapshot.driverTasks.length === 0,
+    "Expected a created order, pending work and no results before first dispatch",
+  );
+}
+
 export function assertDispatchRun(
   pending: BookingReadback,
   runner: VoiceWorkExecutionResult | null,
@@ -885,8 +898,30 @@ export function assertDispatchRun(
       offered.proposalVersion === pending.proposalVersion &&
       offered.confirmationId === pending.confirmationId &&
       offered.draftVersion === pending.draftVersion &&
-      offered.orderId === pending.orderId,
+      offered.orderId === pending.orderId &&
+      offered.qualificationSha256 === pending.qualificationSha256,
     "Runner did not complete the pending dispatch work for this booking",
+  );
+
+  // Only initialDispatchJobId reads carry this command proof. Ordinary
+  // retries may recover an offer without another dispatch write.
+  if (offered.dispatchCommandId === null) return;
+  assertAwaitingFirstDispatch(pending);
+  const result = runner.result as AutonomousDispatchOfferResult | undefined;
+  const offer = offered.offers[0];
+  requireState(
+    result?.status === "offered" &&
+      result.round === 1 &&
+      result.orderId === pending.orderId &&
+      offered.dispatchJobs.length === 1 &&
+      offered.offers.length === 1 &&
+      offered.driverTasks.length === 1 &&
+      offer &&
+      offer.id === result.assignmentId &&
+      offer.jobId === result.dispatchJobId &&
+      offer.taskId === result.taskId &&
+      offer.acceptanceDeadline === result.acceptanceDeadline,
+    "Expected one new offer matching the first dispatch result",
   );
 }
 

@@ -11,6 +11,7 @@ import { assertAutonomousServiceArea } from "../../../../apps/api/src/modules/se
 import { ServiceAreaService } from "../../../../apps/api/src/modules/service-area/service-area.service";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
 import {
+  assertAwaitingFirstDispatch,
   assertDispatchRun,
   assertHangupReplay,
   bindVoiceAudioReadback,
@@ -70,6 +71,7 @@ const payload = {
   luggageCount: 0,
 };
 const areas = new ServiceAreaService();
+let confirmedQualification: BookingQualification;
 beforeAll(async () => {
   const actor = { actorId: fixture.brandId, actorType: "system" as const };
   const { record } = await areas.createServiceArea(
@@ -83,6 +85,7 @@ beforeAll(async () => {
     actor,
   );
   await areas.publishServiceArea(record.serviceAreaId, {}, actor);
+  confirmedQualification = qualify();
 });
 
 function qualify(
@@ -237,7 +240,7 @@ function booking({ missingCommand = false } = {}) {
       payload: { reason: "caller_hangup" },
     },
   } as const;
-  const qualification = qualify();
+  const qualification = structuredClone(confirmedQualification);
   const order = {
     orderId: input.orderId,
     callId: row.call_id,
@@ -862,29 +865,141 @@ describe("booking dispatch readback (offline PG row boundary)", () => {
 });
 
 describe("request_dispatch work (offline PG row boundary)", () => {
+  function runnerResult(b: ReturnType<typeof booking>) {
+    return {
+      workId: b.work.work_id,
+      workType: "request_dispatch",
+      commandId: b.receipt.command_id,
+      success: true,
+      result: {
+        status: "offered",
+        orderId: b.order.orderId,
+        round: 1,
+        dispatchJobId: b.job.dispatchJobId,
+        assignmentId: b.assignment.assignmentId,
+        taskId: b.task.taskId,
+        acceptanceDeadline: b.assignment.acceptanceDeadline,
+        driverId: fixture.driverId,
+        vehicleId: fixture.vehicleId,
+      },
+    };
+  }
+
   async function dispatch() {
     const queued = booking();
     queued.pending();
     const pending = await queued.read(false);
-    const runner = {
-      workId: queued.work.work_id,
-      workType: "request_dispatch",
-      commandId: queued.receipt.command_id,
-      success: true,
-    };
     const b = booking();
+    const runner = runnerResult(b);
     const offered = await b.readInitial();
     return { pending, runner, offered, b };
   }
 
   it("tracks one work ID from pending through the runner, offer and both closes", async () => {
     const { pending, runner, offered, b } = await dispatch();
+    assertAwaitingFirstDispatch(pending);
     expect(pending.dispatchWorkId).toBe(runner.workId);
     expect(offered.dispatchWorkId).toBe(runner.workId);
     expect(offered.dispatchCommandId).toBe(b.command.record_id);
     assertDispatchRun(pending, runner, offered);
     b.hangup();
     assertHangupReplay(offered, await b.readInitial(), await b.readInitial());
+  });
+
+  it.each(["leased", "completed"])(
+    "checks for pending work again after confirmation replay (%s)",
+    async (status) => {
+      const b = booking();
+      b.pending();
+      assertAwaitingFirstDispatch(await b.read(false));
+      b.work.status = status;
+      const replay = await b.read(false);
+      expect(() => assertAwaitingFirstDispatch(replay)).toThrow(
+        "first dispatch",
+      );
+    },
+  );
+
+  it("allows history in readback but requires exactly one new result from the first runner", async () => {
+    const { pending, runner, b } = await dispatch();
+    b.graph.dispatchJobs.push({
+      ...b.job,
+      dispatchJobId: "other",
+      status: "failed",
+    });
+    const offered = await b.readInitial();
+    expect(() => assertDispatchRun(pending, runner, offered)).toThrow(
+      "one new offer",
+    );
+  });
+
+  it("allows recovery of a pending work item with an existing offer but rejects it as a first dispatch", async () => {
+    const b = booking();
+    b.work.status = "pending";
+    const pending = await b.read(false);
+    const replay = await b.read(false);
+    expect(replay).toEqual(pending);
+    expect(() => assertAwaitingFirstDispatch(pending)).toThrow(
+      "first dispatch",
+    );
+    expect(() => assertAwaitingFirstDispatch(replay)).toThrow("first dispatch");
+    b.work.status = "completed";
+    const runner = runnerResult(b);
+    const recovered = await b.read();
+    expect(recovered.offers).toEqual(pending.offers);
+    assertDispatchRun(replay, runner, recovered);
+    const offered = await b.readInitial();
+    expect(() => assertDispatchRun(replay, runner, offered)).toThrow(
+      "first dispatch",
+    );
+  });
+
+  it.each(["order status", "prior job", "prior offer and task"] as const)(
+    "refuses a first dispatch with %s on the previous read",
+    async (change) => {
+      const { runner, offered } = await dispatch();
+      const b = booking();
+      b.pending();
+      if (change === "order status") b.order.status = "assigned";
+      else {
+        b.graph.dispatchJobs.push(b.job);
+        if (change === "prior offer and task") {
+          b.graph.dispatchAssignments.push(b.assignment);
+          b.graph.driverTasks.push(b.task);
+        }
+      }
+      const previous = await b.read(false);
+      expect(() => assertDispatchRun(previous, runner, offered)).toThrow(
+        "first dispatch",
+      );
+    },
+  );
+
+  it.each([
+    { status: "already_assigned" },
+    { round: 2 },
+    { orderId: "other" },
+    { dispatchJobId: "other" },
+    { assignmentId: "other" },
+    { taskId: "other" },
+    { acceptanceDeadline: new Date(0).toISOString() },
+  ])("rejects mismatched first offer result %j", async (change) => {
+    const { pending, runner, offered } = await dispatch();
+    Object.assign(runner.result, change);
+    expect(() => assertDispatchRun(pending, runner, offered)).toThrow(
+      "new offer",
+    );
+  });
+
+  it("rejects a different qualification between enqueue and dispatch", async () => {
+    const { pending, runner, b } = await dispatch();
+    for (const target of [b.order, b.assignment, b.task]) {
+      target.bookingQualification.scopeVersion++;
+    }
+    const offered = await b.readInitial();
+    expect(() => assertDispatchRun(pending, runner, offered)).toThrow(
+      "pending dispatch work",
+    );
   });
 
   it.each([
