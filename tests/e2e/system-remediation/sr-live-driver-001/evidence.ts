@@ -612,6 +612,10 @@ const CANONICAL_LATIN_SECRET_KEYS = [
   "device_registration_code",
   "six_digit_registration_code",
   "registration_code",
+  "registered_mobile_number",
+  "mobile_number",
+  "contact_number",
+  "contact_phone",
   "registration_contact",
   "onboarding_contact",
   "activation_code",
@@ -691,6 +695,11 @@ const CANONICAL_CJK_SENSITIVE_SECRET_LABELS = [
   "序号",
   "手機號碼",
   "手机号码",
+  "登記手機號碼",
+  "登记手机号码",
+  "登記手機號",
+  "登记手机号",
+  "行動電話號碼",
   "手機號",
   "手机号",
   "行動電話",
@@ -837,11 +846,18 @@ const FORBIDDEN_BEARER_TOKEN_REGEX =
   /\bBearer\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\])[A-Za-z0-9\-._~+/]+=*/i;
 const FORBIDDEN_BEARER_TOKEN_GLOBAL_REGEX =
   /\bBearer\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\])[A-Za-z0-9\-._~+/]+=*/gi;
-const FORBIDDEN_E164_PHONE_REGEX = /(?<![A-Za-z0-9])\+\d{8,15}\b/;
-const FORBIDDEN_E164_PHONE_GLOBAL_REGEX = /(?<![A-Za-z0-9])\+\d{8,15}\b/g;
-const FORBIDDEN_TAIWAN_MOBILE_INLINE_REGEX = /\b09\d{2}[- ]?\d{3}[- ]?\d{3}\b/;
+const FORBIDDEN_E164_PHONE_REGEX =
+  /(?<![A-Za-z0-9])\+\(?\d(?:[ \t()-]*\d){7,14}(?=$|[^0-9A-Za-z])/;
+const FORBIDDEN_E164_PHONE_GLOBAL_REGEX =
+  /(?<![A-Za-z0-9])\+\(?\d(?:[ \t()-]*\d){7,14}(?=$|[^0-9A-Za-z])/g;
+const FORBIDDEN_TAIWAN_MOBILE_INLINE_REGEX =
+  /(?<![0-9A-Za-z])(?:\(0[ \t-]*9\)(?:[ \t-]*\d){8}|\(0[ \t-]*9[ \t-]*\d\)(?:[ \t-]*\d){7}|\(0[ \t-]*9(?:[ \t-]*\d){2}\)(?:[ \t-]*\d){6}|0[ \t()-]*9(?:[ \t()-]*\d){8})(?=$|[^0-9A-Za-z])/;
+const FORBIDDEN_TAIWAN_MOBILE_INLINE_GLOBAL_REGEX =
+  /(?<![0-9A-Za-z])(?:\(0[ \t-]*9\)(?:[ \t-]*\d){8}|\(0[ \t-]*9[ \t-]*\d\)(?:[ \t-]*\d){7}|\(0[ \t-]*9(?:[ \t-]*\d){2}\)(?:[ \t-]*\d){6}|0[ \t()-]*9(?:[ \t()-]*\d){8})(?=$|[^0-9A-Za-z])/g;
 const FORBIDDEN_TAIWAN_LANDLINE_INLINE_REGEX =
-  /\b0[2-8][- ]?\d{3,4}[- ]?\d{4}\b/;
+  /(?<![0-9A-Za-z])(?:\(0[2-8]\)[ \t-]*\d{3,4}[ \t-]*\d{4}|0[2-8][ \t-]*\d{3,4}[ \t-]*\d{4})(?=$|[^0-9A-Za-z])/;
+const FORBIDDEN_TAIWAN_LANDLINE_INLINE_GLOBAL_REGEX =
+  /(?<![0-9A-Za-z])(?:\(0[2-8]\)[ \t-]*\d{3,4}[ \t-]*\d{4}|0[2-8][ \t-]*\d{3,4}[ \t-]*\d{4})(?=$|[^0-9A-Za-z])/g;
 const FORBIDDEN_EMAIL_INLINE_REGEX =
   /\b[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+\b/;
 const FORBIDDEN_EMAIL_INLINE_GLOBAL_REGEX =
@@ -1502,7 +1518,12 @@ const CORE_NEGATIVE_READBACK_PATTERNS: readonly RegExp[] = [
   /\b(?:no|without|missing|unavailable|none|not|unobserved|unverified|never|absent|pending|skipped|omitted|failed)\b(?:\s+\w+){0,3}\s+\b(?:readback|receipt|ack(?:nowledg(?:e|ed|ement))?|confirm(?:ed|ation)?|server|recipient|correlat(?:ed|ion)|deliver(?:ed|y)|evidence|proof|timeline|log)\b/i,
   /\b(?:readback|receipt|ack(?:nowledg(?:e|ed|ement))?|confirm(?:ed|ation)?|server|recipient|correlat(?:ed|ion)|deliver(?:ed|y)|evidence|proof|timeline|log)\b(?:\s+\w+){0,3}\s+\b(?:unavailable|missing|not\s+(?:available|observed|verified|received|confirmed|recorded|present|found|performed|run)|absent|none|pending|failed|skipped)\b/i,
   /\bno\s+(?:readback|receipt|server|recipient|confirmation|delivery|ack|evidence|proof|data|record|log)\b/i,
-  /\bnot\s+(?:available|observed|verified|received|confirmed|recorded|captured|tested|executed|run|applicable)\b/i,
+  /\bnot\s+(?:available|observed|verified|received|confirmed|recorded|captured|tested|executed|run|applicable|performed|conducted)\b/i,
+  /\b(?:no|zero)\s+(?:live\s+|real\s+|physical\s+|device\s+|actual\s+|field\s+)?(?:test(?:ing|s)?|execution|verification|validation|check(?:s|ing)?|run(?:s|ning)?|scenario(?:s)?|operation(?:s)?)\s+(?:was|were|has\s+been|have\s+been|is|are)?\s*(?:performed|conducted|executed|run|completed|carried\s+out|done|recorded|collected|captured|obtained)\b/i,
+  /\b(?:no|without)\s+(?:live\s+|real\s+|physical\s+|device\s+|actual\s+|field\s+)?(?:testing|test\s+execution|live\s+test(?:ing|s)?|device\s+test(?:ing|s)?|execution|verification)\b/i,
+  /\b(?:not|never)\s+(?:performed|conducted|carried\s+out)\b/i,
+  /\bnothing\s+(?:was\s+)?(?:tested|executed|performed|conducted|run|verified|observed)\b/i,
+  /\b(?:test(?:ing|s)?|scenario|execution|verification)\s+(?:was|were|has\s+been|have\s+been)?\s*(?:not|never)\s+(?:performed|conducted|executed|run|completed|started|done|carried\s+out)\b/i,
   /\bunable\s+to\s+(?:verify|confirm|observe|read|correlate)\b/i,
   /\b(?:unreceived|undelivered|unacked|unacknowledged|unsettled|unconfirmed|uncorrelated|unverified|unobserved|incomplete|failed|failure|rejected|cancelled|canceled|declined|timed[\s_-]?out|timeout|error(?:ed)?)\b/i,
   /\b(?:not|never|still\s+not|failed\s+to|unable\s+to)\s+(?:yet\s+)?(?:received|delivered|acked|acknowledged|settled|confirmed|correlated|completed|accepted|verified|observed|recovered|restored)\b/i,
@@ -2021,31 +2042,179 @@ function setsHaveSameValues(
   return true;
 }
 
+function normalizeDriverIdentity(raw: string): string {
+  const trimmed = raw.trim();
+  return trimmed.startsWith("e2e-driver-")
+    ? trimmed.slice("e2e-driver-".length)
+    : trimmed;
+}
+
+function isDriverIdentityMatching(a: string, b: string): boolean {
+  const normA = normalizeDriverIdentity(a);
+  const normB = normalizeDriverIdentity(b);
+  return normA !== "" && normB !== "" && normA === normB;
+}
+
+function extractStructuredDriverIds(value: unknown): string[] {
+  let target: unknown = value;
+  if (typeof value === "string") {
+    const parsedObs = tryParseStructuredJsonObservation(value);
+    if (!parsedObs.isJsonLike || !parsedObs.valid) {
+      return [];
+    }
+    target = parsedObs.payload;
+  }
+  if (!isRecord(target)) {
+    return [];
+  }
+  const containers: Record<string, unknown>[] = [target];
+  for (const nestedKey of [
+    "task",
+    "order",
+    "event",
+    "session",
+    "binding",
+    "deviceBinding",
+    "device_binding",
+  ] as const) {
+    const nested = target[nestedKey];
+    if (isRecord(nested)) {
+      containers.push(nested);
+    }
+  }
+  const ids = new Set<string>();
+  for (const container of containers) {
+    for (const key of ["driverId", "driver_id"] as const) {
+      const raw = container[key];
+      if (typeof raw === "string" && raw.trim() !== "") {
+        ids.add(raw.trim());
+      }
+    }
+  }
+  return Array.from(ids);
+}
+
+function extractSosAckMetadata(value: unknown): {
+  ackByRefs: string[];
+  ackAtUsList: bigint[];
+} {
+  let target: unknown = value;
+  if (typeof value === "string") {
+    const parsedObs = tryParseStructuredJsonObservation(value);
+    if (!parsedObs.isJsonLike || !parsedObs.valid) {
+      return { ackByRefs: [], ackAtUsList: [] };
+    }
+    target = parsedObs.payload;
+  }
+  if (!isRecord(target)) {
+    return { ackByRefs: [], ackAtUsList: [] };
+  }
+  const ackByRefs = new Set<string>();
+  const ackAtUsSet = new Set<bigint>();
+  const collectAckObj = (rawAck: unknown): void => {
+    if (!isRecord(rawAck)) {
+      return;
+    }
+    const rawBy =
+      rawAck.acknowledgedByActorId ??
+      rawAck.acknowledged_by_actor_id ??
+      rawAck.acknowledgedBy ??
+      rawAck.acknowledged_by;
+    if (isValidReferenceId(rawBy)) {
+      ackByRefs.add(String(rawBy).trim());
+    }
+    const rawAt =
+      rawAck.acknowledgedAt ??
+      rawAck.acknowledged_at ??
+      rawAck.acknowledged_at_utc;
+    const atUs = parseUtcTimestampUs(rawAt);
+    if (atUs !== null) {
+      ackAtUsSet.add(atUs);
+    }
+  };
+  if (isRecord(target.event)) {
+    collectAckObj(
+      target.event.dutyAcknowledgement ?? target.event.duty_acknowledgement,
+    );
+  }
+  collectAckObj(target.dutyAcknowledgement ?? target.duty_acknowledgement);
+  collectAckObj(target);
+  if (Array.isArray(target.timeline)) {
+    for (const entry of target.timeline) {
+      if (!isRecord(entry)) {
+        continue;
+      }
+      const rawEvType = entry.eventType ?? entry.event_type;
+      const evType =
+        typeof rawEvType === "string" ? rawEvType.trim().toLowerCase() : "";
+      if (evType !== "duty_acknowledged") {
+        continue;
+      }
+      const rawActor = entry.actorId ?? entry.actor_id;
+      if (isValidReferenceId(rawActor)) {
+        ackByRefs.add(String(rawActor).trim());
+      }
+      if (isRecord(entry.payload)) {
+        const nestedActor =
+          entry.payload.acknowledgedByActorId ??
+          entry.payload.acknowledged_by_actor_id;
+        if (isValidReferenceId(nestedActor)) {
+          ackByRefs.add(String(nestedActor).trim());
+        }
+      }
+      const occUs = parseUtcTimestampUs(entry.occurredAt ?? entry.occurred_at);
+      if (occUs !== null) {
+        ackAtUsSet.add(occUs);
+      }
+    }
+  }
+  return {
+    ackByRefs: Array.from(ackByRefs),
+    ackAtUsList: Array.from(ackAtUsSet),
+  };
+}
+
 interface SameOrderTaskMetadata {
   orderIds: string[];
   taskIds: string[];
   status: AcceptedDriverTaskStatus | null;
   completedAtUs: bigint | null;
+  acceptedAtUs: bigint | null;
   observedAtUs: bigint | null;
 }
 
-function extractSameOrderTaskMetadata(rawText: string): SameOrderTaskMetadata {
+function extractSameOrderTaskMetadata(
+  value: unknown,
+  envelopeObservedAtUs?: bigint | null,
+): SameOrderTaskMetadata {
   const empty: SameOrderTaskMetadata = {
     orderIds: [],
     taskIds: [],
     status: null,
     completedAtUs: null,
+    acceptedAtUs: null,
     observedAtUs: null,
   };
-  const parsedObs = tryParseStructuredJsonObservation(rawText);
-  if (
-    !parsedObs.isJsonLike ||
-    !parsedObs.valid ||
-    !isRecord(parsedObs.payload)
-  ) {
+  let payload: Record<string, unknown> | null = null;
+  let metaObservedAtUs: bigint | null = envelopeObservedAtUs ?? null;
+  if (typeof value === "string") {
+    const parsedObs = tryParseStructuredJsonObservation(value);
+    if (
+      !parsedObs.isJsonLike ||
+      !parsedObs.valid ||
+      !isRecord(parsedObs.payload)
+    ) {
+      return empty;
+    }
+    payload = parsedObs.payload;
+    metaObservedAtUs = parsedObs.hasMetaTimestamp
+      ? parseUtcTimestampUs(parsedObs.metaTimestampRaw)
+      : null;
+  } else if (isRecord(value)) {
+    payload = value;
+  } else {
     return empty;
   }
-  const payload = parsedObs.payload;
   const orderObj = isRecord(payload.task)
     ? payload.task
     : isRecord(payload.order)
@@ -2065,31 +2234,45 @@ function extractSameOrderTaskMetadata(rawText: string): SameOrderTaskMetadata {
         .map((v) => v.trim()),
     ),
   );
-  const rawStatus =
+  const rawNestedStatus =
     orderObj.status ??
     orderObj.taskStatus ??
     orderObj.task_status ??
     orderObj.orderStatus ??
-    orderObj.order_status ??
+    orderObj.order_status;
+  const rawTopStatus =
     payload.status ??
     payload.taskStatus ??
     payload.task_status ??
     payload.orderStatus ??
     payload.order_status;
-  const normalizedStatus =
-    typeof rawStatus === "string" ? rawStatus.trim().toLowerCase() : "";
-  const status = ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedStatus)
-    ? (normalizedStatus as AcceptedDriverTaskStatus)
-    : null;
+  const normalizedNested =
+    typeof rawNestedStatus === "string"
+      ? rawNestedStatus.trim().toLowerCase()
+      : "";
+  const normalizedTop =
+    typeof rawTopStatus === "string" ? rawTopStatus.trim().toLowerCase() : "";
+  const status = ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedNested)
+    ? (normalizedNested as AcceptedDriverTaskStatus)
+    : ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedTop)
+      ? (normalizedTop as AcceptedDriverTaskStatus)
+      : null;
   const completedAtRaw =
     orderObj.completedAt ??
     orderObj.completed_at ??
+    orderObj.completed_at_utc ??
     payload.completedAt ??
-    payload.completed_at;
+    payload.completed_at ??
+    payload.completed_at_utc;
   const completedAtUs = parseUtcTimestampUs(completedAtRaw);
-  const metaObservedAtUs = parsedObs.hasMetaTimestamp
-    ? parseUtcTimestampUs(parsedObs.metaTimestampRaw)
-    : null;
+  const acceptedAtRaw =
+    orderObj.acceptedAt ??
+    orderObj.accepted_at ??
+    orderObj.accepted_at_utc ??
+    payload.acceptedAt ??
+    payload.accepted_at ??
+    payload.accepted_at_utc;
+  const acceptedAtUs = parseUtcTimestampUs(acceptedAtRaw);
   const fallbackObservedAtUs = parseUtcTimestampUs(
     orderObj.updatedAt ??
       orderObj.updated_at ??
@@ -2105,6 +2288,7 @@ function extractSameOrderTaskMetadata(rawText: string): SameOrderTaskMetadata {
     taskIds,
     status,
     completedAtUs,
+    acceptedAtUs,
     observedAtUs: metaObservedAtUs ?? fallbackObservedAtUs,
   };
 }
@@ -2674,6 +2858,79 @@ interface ValidatedSosAckInfo {
   sosEventId: string | null;
 }
 
+function inspectNegativeOrNonPhysicalObjectFlags(
+  obj: Record<string, unknown>,
+  options?: { checkStatus?: boolean },
+): string | null {
+  const isTruthyBoolOrString = (v: unknown): boolean =>
+    v === true || (typeof v === "string" && v.trim().toLowerCase() === "true");
+  const isFalsyBoolOrString = (v: unknown): boolean =>
+    v === false ||
+    (typeof v === "string" && v.trim().toLowerCase() === "false");
+
+  if (
+    isFalsyBoolOrString(obj.isPhysicalDevice) ||
+    isFalsyBoolOrString(obj.is_physical_device) ||
+    isTruthyBoolOrString(obj.isEmulator) ||
+    isTruthyBoolOrString(obj.is_emulator) ||
+    isTruthyBoolOrString(obj.isSimulator) ||
+    isTruthyBoolOrString(obj.is_simulator)
+  ) {
+    return "non_physical_device_observation";
+  }
+  if ("outcome" in obj && obj.outcome !== undefined) {
+    const rawOutcome = obj.outcome;
+    const normOutcome =
+      typeof rawOutcome === "string" ? rawOutcome.trim().toLowerCase() : "";
+    if (!VALID_STRUCTURED_PASS_OUTCOMES.has(normOutcome)) {
+      return "negative_structured_outcome";
+    }
+  }
+  if (
+    isTruthyBoolOrString(obj.notRun) ||
+    isTruthyBoolOrString(obj.not_run) ||
+    isTruthyBoolOrString(obj.skipped)
+  ) {
+    return "negative_structured_outcome";
+  }
+  if (
+    isFalsyBoolOrString(obj.readbackObserved) ||
+    isFalsyBoolOrString(obj.readback_observed) ||
+    isFalsyBoolOrString(obj.serverReadbackObserved) ||
+    isFalsyBoolOrString(obj.server_readback_observed)
+  ) {
+    return "readback_not_observed";
+  }
+  if (
+    isFalsyBoolOrString(obj.passed) ||
+    isFalsyBoolOrString(obj.success) ||
+    isFalsyBoolOrString(obj.ok) ||
+    isFalsyBoolOrString(obj.verified) ||
+    isFalsyBoolOrString(obj.confirmed) ||
+    isFalsyBoolOrString(obj.executed) ||
+    isFalsyBoolOrString(obj.live)
+  ) {
+    return "negative_structured_result";
+  }
+  if (options?.checkStatus !== false) {
+    const rawStatus =
+      obj.status ??
+      obj.taskStatus ??
+      obj.task_status ??
+      obj.orderStatus ??
+      obj.order_status;
+    const normalizedStatus =
+      typeof rawStatus === "string" ? rawStatus.trim().toLowerCase() : "";
+    if (
+      normalizedStatus &&
+      NEGATIVE_STRUCTURED_STATUSES.has(normalizedStatus)
+    ) {
+      return "negative_structured_status";
+    }
+  }
+  return null;
+}
+
 function validateSosDutyAckObject(
   rawAck: unknown,
   params: {
@@ -2745,6 +3002,8 @@ function validateSosDutyAckObject(
     (params.srvRecvUs !== null && ackAtUs < params.srvRecvUs) ||
     (params.sosTimeline?.ingestedUs != null &&
       ackAtUs < params.sosTimeline.ingestedUs) ||
+    (params.sosTimeline?.ackedUs != null &&
+      ackAtUs !== params.sosTimeline.ackedUs) ||
     (params.sosTimeline?.settledUs != null &&
       ackAtUs > params.sosTimeline.settledUs)
   ) {
@@ -2791,6 +3050,7 @@ function inspectStructuredPayloadObject(
       return "invalid_cleanup_payload";
     }
     let hasRevokedInWindow = false;
+    const seenBindingIds = new Set<string>();
     for (const item of payload) {
       if (!isRecord(item)) {
         return "invalid_cleanup_payload";
@@ -2800,6 +3060,14 @@ function inspectStructuredPayloadObject(
       });
       if (itemRes.error !== null) {
         return itemRes.error;
+      }
+      const rawBid = item.bindingId ?? item.binding_id;
+      if (typeof rawBid === "string" && rawBid.trim() !== "") {
+        const trimmedBid = rawBid.trim();
+        if (seenBindingIds.has(trimmedBid)) {
+          return "duplicate_cleanup_binding_id";
+        }
+        seenBindingIds.add(trimmedBid);
       }
       if (itemRes.revokedInWindow) {
         hasRevokedInWindow = true;
@@ -2825,63 +3093,9 @@ function inspectStructuredPayloadObject(
   for (const targetObj of nestedCandidate
     ? [payload, nestedCandidate]
     : [payload]) {
-    if ("outcome" in targetObj) {
-      const rawOutcome = targetObj.outcome;
-      const normOutcome =
-        typeof rawOutcome === "string" ? rawOutcome.trim().toLowerCase() : "";
-      if (!VALID_STRUCTURED_PASS_OUTCOMES.has(normOutcome)) {
-        return "negative_structured_outcome";
-      }
-    }
-    if (
-      targetObj.readbackObserved === false ||
-      targetObj.readback_observed === false ||
-      targetObj.serverReadbackObserved === false ||
-      targetObj.server_readback_observed === false
-    ) {
-      return "readback_not_observed";
-    }
-    if (
-      targetObj.passed === false ||
-      targetObj.success === false ||
-      targetObj.ok === false ||
-      targetObj.verified === false ||
-      targetObj.confirmed === false ||
-      targetObj.executed === false ||
-      targetObj.live === false
-    ) {
-      return "negative_structured_result";
-    }
-    if (
-      targetObj.notRun === true ||
-      targetObj.not_run === true ||
-      targetObj.skipped === true
-    ) {
-      return "negative_structured_outcome";
-    }
-    if (
-      targetObj.isPhysicalDevice === false ||
-      targetObj.is_physical_device === false ||
-      targetObj.isEmulator === true ||
-      targetObj.is_emulator === true ||
-      targetObj.isSimulator === true ||
-      targetObj.is_simulator === true
-    ) {
-      return "non_physical_device_observation";
-    }
-    const rawStatus =
-      targetObj.status ??
-      targetObj.taskStatus ??
-      targetObj.task_status ??
-      targetObj.orderStatus ??
-      targetObj.order_status;
-    const normalizedStatus =
-      typeof rawStatus === "string" ? rawStatus.trim().toLowerCase() : "";
-    if (
-      normalizedStatus &&
-      NEGATIVE_STRUCTURED_STATUSES.has(normalizedStatus)
-    ) {
-      return "negative_structured_status";
+    const flagIssue = inspectNegativeOrNonPhysicalObjectFlags(targetObj);
+    if (flagIssue !== null) {
+      return flagIssue;
     }
     if (
       targetObj.rejectedAt !== undefined &&
@@ -2972,17 +3186,112 @@ function inspectStructuredPayloadObject(
       return "invalid_order_or_task_ref";
     }
 
-    const orderStatusRaw =
-      orderObj.status ??
-      orderObj.taskStatus ??
-      orderObj.task_status ??
-      orderObj.orderStatus ??
-      orderObj.order_status ??
-      rawTopStatus;
+    const orderDriverIds: string[] = [];
+    for (const driverTarget of orderObj !== payload
+      ? [payload, orderObj]
+      : [payload]) {
+      if ("driverId" in driverTarget || "driver_id" in driverTarget) {
+        if (
+          "driverId" in driverTarget &&
+          "driver_id" in driverTarget &&
+          driverTarget.driverId !== driverTarget.driver_id
+        ) {
+          return "driver_id_mismatch";
+        }
+        const rawDrv = driverTarget.driverId ?? driverTarget.driver_id;
+        if (!isValidReferenceId(rawDrv, { allowSyntheticTaskPrefix: true })) {
+          return "invalid_driver_id";
+        }
+        orderDriverIds.push(normalizeDriverIdentity(rawDrv));
+      }
+    }
+    if (new Set(orderDriverIds).size > 1) {
+      return "driver_id_mismatch";
+    }
+
+    const nestedOrderStatusRaw =
+      orderObj !== payload
+        ? (orderObj.status ??
+          orderObj.taskStatus ??
+          orderObj.task_status ??
+          orderObj.orderStatus ??
+          orderObj.order_status)
+        : undefined;
+    const normNestedOrderStatus =
+      typeof nestedOrderStatusRaw === "string"
+        ? nestedOrderStatusRaw.trim().toLowerCase()
+        : "";
+    if (
+      orderObj !== payload &&
+      ACCEPTED_DRIVER_TASK_STATUS_SET.has(normNestedOrderStatus) &&
+      ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedTopStatus) &&
+      normNestedOrderStatus !== normalizedTopStatus
+    ) {
+      return "conflicting_nested_task_status";
+    }
+
+    const orderStatusRaw = nestedOrderStatusRaw ?? rawTopStatus;
     const normalizedOrderStatus =
       typeof orderStatusRaw === "string"
         ? orderStatusRaw.trim().toLowerCase()
         : "";
+
+    if (
+      !options?.isAttachmentServerReadback &&
+      field === "observed_server_or_recipient" &&
+      !hasOrderRefKey &&
+      orderStatusRaw === undefined &&
+      !("proof" in orderObj) &&
+      !("photos" in orderObj) &&
+      !("proof" in payload) &&
+      !("photos" in payload) &&
+      !isRecord(payload.task) &&
+      !isRecord(payload.order)
+    ) {
+      return "unrelated_or_incomplete_order_payload";
+    }
+
+    const hasAcceptedAtKey =
+      "acceptedAt" in orderObj ||
+      "accepted_at" in orderObj ||
+      "accepted_at_utc" in orderObj ||
+      "acceptedAt" in payload ||
+      "accepted_at" in payload ||
+      "accepted_at_utc" in payload;
+    let parsedAcceptedUs: bigint | null = null;
+    if (hasAcceptedAtKey) {
+      const acceptedCandidates = [
+        orderObj.acceptedAt,
+        orderObj.accepted_at,
+        orderObj.accepted_at_utc,
+        payload.acceptedAt,
+        payload.accepted_at,
+        payload.accepted_at_utc,
+      ].filter((v) => v !== undefined);
+      if (
+        acceptedCandidates.length === 0 ||
+        acceptedCandidates.some((v) => typeof v !== "string") ||
+        new Set(acceptedCandidates.map((v) => String(v).trim())).size > 1
+      ) {
+        return "invalid_accepted_at";
+      }
+      parsedAcceptedUs = parseUtcTimestampUs(acceptedCandidates[0]);
+      if (
+        parsedAcceptedUs === null ||
+        !isTimestampInWindows(
+          parsedAcceptedUs,
+          scenario === "order_accept_trip_navigation" ? utcStartUs : null,
+          utcEndUs,
+          devWindowStartUs,
+          devWindowEndUs,
+        )
+      ) {
+        return "invalid_accepted_at";
+      }
+      if (metaTsUs !== null && metaTsUs < parsedAcceptedUs) {
+        return "invalid_api_meta_timestamp";
+      }
+    }
 
     if (scenario === "order_accept_trip_navigation") {
       if (
@@ -2991,38 +3300,6 @@ function inspectStructuredPayloadObject(
           !ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedOrderStatus))
       ) {
         return "order_not_accepted";
-      }
-      const hasAcceptedAtKey =
-        "acceptedAt" in orderObj ||
-        "accepted_at" in orderObj ||
-        "accepted_at_utc" in orderObj ||
-        "acceptedAt" in payload ||
-        "accepted_at" in payload ||
-        "accepted_at_utc" in payload;
-      if (hasAcceptedAtKey) {
-        const rawAcceptedAt =
-          orderObj.acceptedAt ??
-          orderObj.accepted_at ??
-          orderObj.accepted_at_utc ??
-          payload.acceptedAt ??
-          payload.accepted_at ??
-          payload.accepted_at_utc;
-        const parsedAcceptedUs = parseUtcTimestampUs(rawAcceptedAt);
-        if (
-          parsedAcceptedUs === null ||
-          !isTimestampInWindows(
-            parsedAcceptedUs,
-            utcStartUs,
-            utcEndUs,
-            devWindowStartUs,
-            devWindowEndUs,
-          )
-        ) {
-          return "invalid_accepted_at";
-        }
-        if (metaTsUs !== null && metaTsUs < parsedAcceptedUs) {
-          return "invalid_api_meta_timestamp";
-        }
       }
     } else if (scenario === "proof_photo_capture_and_readback") {
       if (
@@ -3119,6 +3396,9 @@ function inspectStructuredPayloadObject(
         }
         if (metaTsUs !== null && metaTsUs < completedAtUs) {
           return "invalid_api_meta_timestamp";
+        }
+        if (parsedAcceptedUs !== null && parsedAcceptedUs > completedAtUs) {
+          return "invalid_accepted_at";
         }
       } else if (
         normalizedOrderStatus !== "" &&
@@ -3255,6 +3535,28 @@ function inspectStructuredPayloadObject(
     ) {
       return "sos_event_id_mismatch";
     }
+    const sosDriverIds: string[] = [];
+    for (const driverTarget of sosObj !== payload
+      ? [payload, sosObj]
+      : [payload]) {
+      if ("driverId" in driverTarget || "driver_id" in driverTarget) {
+        if (
+          "driverId" in driverTarget &&
+          "driver_id" in driverTarget &&
+          driverTarget.driverId !== driverTarget.driver_id
+        ) {
+          return "driver_id_mismatch";
+        }
+        const rawDrv = driverTarget.driverId ?? driverTarget.driver_id;
+        if (!isValidReferenceId(rawDrv, { allowSyntheticTaskPrefix: true })) {
+          return "invalid_driver_id";
+        }
+        sosDriverIds.push(normalizeDriverIdentity(rawDrv));
+      }
+    }
+    if (new Set(sosDriverIds).size > 1) {
+      return "driver_id_mismatch";
+    }
     const rawFalseAlarm =
       sosObj.falseAlarm ??
       sosObj.false_alarm ??
@@ -3361,22 +3663,44 @@ function inspectStructuredPayloadObject(
 
     let ackByRef: string | null = null;
     let ackAtUs: bigint | null = null;
+    if (
+      !options?.isAttachmentServerReadback &&
+      field === "observed_client" &&
+      !isRecord(payload.event) &&
+      !hasSosIdKey &&
+      !("dutyAcknowledgement" in payload) &&
+      !("duty_acknowledgement" in payload) &&
+      !("timeline" in payload) &&
+      !("offlineAtTrigger" in payload) &&
+      !("offline_at_trigger" in payload) &&
+      !("originalTriggeredAt" in payload) &&
+      !("original_triggered_at" in payload)
+    ) {
+      return "unrelated_or_incomplete_sos_payload";
+    }
     if (field === "observed_server_or_recipient") {
       const sosStatusRaw = sosObj.status ?? payload.status;
       const sosStatus =
         typeof sosStatusRaw === "string"
           ? sosStatusRaw.trim().toLowerCase()
           : "";
-      if (sosStatusRaw !== undefined || isRecord(payload.event)) {
-        if (!sosStatus || !SETTLED_DRIVER_SOS_STATUS_SET.has(sosStatus)) {
-          return "sos_not_settled";
-        }
-      }
       const hasEventAckKey =
         isRecord(payload.event) &&
         ("dutyAcknowledgement" in sosObj || "duty_acknowledgement" in sosObj);
       const hasOuterAckKey =
         "dutyAcknowledgement" in payload || "duty_acknowledgement" in payload;
+      if (
+        !options?.isAttachmentServerReadback &&
+        !isRecord(payload.event) &&
+        !(hasSosIdKey && sosStatusRaw !== undefined && hasOuterAckKey)
+      ) {
+        return "unrelated_or_incomplete_sos_payload";
+      }
+      if (sosStatusRaw !== undefined || isRecord(payload.event)) {
+        if (!sosStatus || !SETTLED_DRIVER_SOS_STATUS_SET.has(sosStatus)) {
+          return "sos_not_settled";
+        }
+      }
       const ackValidationParams = {
         expectedTaskRef,
         utcStartUs,
@@ -3622,6 +3946,9 @@ function inspectStructuredPayloadObject(
           if (ackAtUs !== null && occUs !== ackAtUs) {
             return "sos_timeline_ack_mismatch";
           }
+          if (sosTimeline?.ackedUs != null && occUs !== sosTimeline.ackedUs) {
+            return "sos_timeline_ack_mismatch";
+          }
           const rawActorType = entry.actorType ?? entry.actor_type;
           if (
             typeof rawActorType === "string" &&
@@ -3670,6 +3997,31 @@ function inspectStructuredPayloadObject(
       ) {
         return "push_event_id_mismatch";
       }
+    }
+    if ("driverId" in payload || "driver_id" in payload) {
+      if (
+        "driverId" in payload &&
+        "driver_id" in payload &&
+        payload.driverId !== payload.driver_id
+      ) {
+        return "driver_id_mismatch";
+      }
+      const rawDrv = payload.driverId ?? payload.driver_id;
+      if (!isValidReferenceId(rawDrv, { allowSyntheticTaskPrefix: true })) {
+        return "invalid_driver_id";
+      }
+    }
+    if (
+      !options?.isAttachmentServerReadback &&
+      field === "observed_server_or_recipient" &&
+      !pushIdKeys.some((k) => k in payload) &&
+      rawTopStatus === undefined &&
+      !("deliveryStatus" in payload) &&
+      !("delivery_status" in payload) &&
+      !("deliveredAt" in payload) &&
+      !("delivered_at" in payload)
+    ) {
+      return "unrelated_or_incomplete_push_payload";
     }
     if (
       field === "observed_server_or_recipient" &&
@@ -3740,6 +4092,7 @@ function inspectStructuredPayloadObject(
         return "invalid_cleanup_payload";
       }
       let hasRevokedInWindow = false;
+      const seenBindingIds = new Set<string>();
       for (const item of listCandidate) {
         if (!isRecord(item)) {
           return "invalid_cleanup_payload";
@@ -3750,6 +4103,14 @@ function inspectStructuredPayloadObject(
         });
         if (itemRes.error !== null) {
           return itemRes.error;
+        }
+        const rawBid = item.bindingId ?? item.binding_id;
+        if (typeof rawBid === "string" && rawBid.trim() !== "") {
+          const trimmedBid = rawBid.trim();
+          if (seenBindingIds.has(trimmedBid)) {
+            return "duplicate_cleanup_binding_id";
+          }
+          seenBindingIds.add(trimmedBid);
         }
         if (itemRes.revokedInWindow) {
           hasRevokedInWindow = true;
@@ -3764,6 +4125,29 @@ function inspectStructuredPayloadObject(
         payload.deviceBinding ??
         payload.device_binding ??
         payload.session;
+      if (
+        !options?.isAttachmentServerReadback &&
+        field === "observed_server_or_recipient" &&
+        singleNested === undefined &&
+        !(
+          "bindingId" in payload ||
+          "binding_id" in payload ||
+          "revokedAt" in payload ||
+          "revoked_at" in payload ||
+          "revoked_at_utc" in payload ||
+          "sessionRevoked" in payload ||
+          "session_revoked" in payload ||
+          "loggedOut" in payload ||
+          "logged_out" in payload ||
+          "status" in payload ||
+          "bindingStatus" in payload ||
+          "binding_status" in payload ||
+          "sessionStatus" in payload ||
+          "session_status" in payload
+        )
+      ) {
+        return "unrelated_or_incomplete_cleanup_payload";
+      }
       const targets: Record<string, unknown>[] = [payload];
       if (singleNested !== undefined) {
         if (!isRecord(singleNested)) {
@@ -4115,6 +4499,18 @@ export function redactDriverEvidenceText(input: string): string {
     "Bearer [REDACTED_TOKEN]",
   );
   result = result.replace(
+    FORBIDDEN_E164_PHONE_GLOBAL_REGEX,
+    "[REDACTED_PHONE]",
+  );
+  result = result.replace(
+    FORBIDDEN_TAIWAN_MOBILE_INLINE_GLOBAL_REGEX,
+    "[REDACTED_PHONE]",
+  );
+  result = result.replace(
+    FORBIDDEN_TAIWAN_LANDLINE_INLINE_GLOBAL_REGEX,
+    "[REDACTED_PHONE]",
+  );
+  result = result.replace(
     FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_GLOBAL_REGEX,
     (_m, prefix: string, _val: string, suffix: string) =>
       `${prefix}[REDACTED]${suffix}`,
@@ -4131,10 +4527,6 @@ export function redactDriverEvidenceText(input: string): string {
   result = result.replace(
     FORBIDDEN_CJK_LABELED_SECRET_UNQUOTED_GLOBAL_REGEX,
     (_m, prefix: string) => `${prefix}[REDACTED]`,
-  );
-  result = result.replace(
-    FORBIDDEN_E164_PHONE_GLOBAL_REGEX,
-    "[REDACTED_PHONE]",
   );
   result = result.replace(
     FORBIDDEN_LABELED_GPS_COORD_GLOBAL_REGEX,
@@ -5153,6 +5545,24 @@ export function evaluateLiveDriverEvidence(
       "versionBinding object is required.",
     );
   } else {
+    const vbFlagIssue = inspectNegativeOrNonPhysicalObjectFlags(vb, {
+      checkStatus: false,
+    });
+    if (vbFlagIssue === "non_physical_device_observation") {
+      pushError(
+        "NON_PHYSICAL_DEVICE_REJECTED",
+        "live_candidate_sha",
+        "$.versionBinding",
+        "versionBinding cannot declare an emulator/simulator or non-physical device.",
+      );
+    } else if (vbFlagIssue !== null) {
+      pushError(
+        "INVALID_BACKEND_VERSION_READBACK",
+        "live_candidate_sha",
+        "$.versionBinding",
+        `versionBinding indicates non-observed/negative state (${vbFlagIssue}).`,
+      );
+    }
     if (!artifactSourceSha) {
       pushError(
         "INVALID_ARTIFACT_SOURCE_SHA",
@@ -5286,8 +5696,17 @@ export function evaluateLiveDriverEvidence(
           "backendVersionReadback.observedVersion cannot reference synthetic or fixture versions.",
         );
       }
+      const brFlagIssue = br
+        ? inspectNegativeOrNonPhysicalObjectFlags(br)
+        : null;
+      const brReadbackNotTrue =
+        br !== null &&
+        (("readback_observed" in br && br.readback_observed !== true) ||
+          ("readbackObserved" in br && br.readbackObserved !== true));
       if (
         !br ||
+        brFlagIssue !== null ||
+        brReadbackNotTrue ||
         brSourceStatus === "invalid" ||
         !isValidReferenceId(br.readbackRef) ||
         !isValidBackendVersion(br.observedVersion) ||
@@ -6709,13 +7128,37 @@ export function evaluateLiveDriverEvidence(
         );
       }
 
-      if (dev.is_physical_device !== true || dev.is_emulator !== false) {
+      if (
+        dev.is_physical_device !== true ||
+        dev.is_emulator !== false ||
+        ("isPhysicalDevice" in dev && dev.isPhysicalDevice !== true) ||
+        ("isEmulator" in dev && dev.isEmulator !== false) ||
+        ("is_simulator" in dev && dev.is_simulator !== false) ||
+        ("isSimulator" in dev && dev.isSimulator !== false)
+      ) {
         pushError(
           "NON_PHYSICAL_DEVICE_REJECTED",
           "authorized_android_ios_devices",
           dPath,
           `Device ${plat} must be an authorized physical device (is_physical_device=true, is_emulator=false).`,
         );
+      } else {
+        const devFlagIssue = inspectNegativeOrNonPhysicalObjectFlags(dev);
+        if (devFlagIssue === "non_physical_device_observation") {
+          pushError(
+            "NON_PHYSICAL_DEVICE_REJECTED",
+            "authorized_android_ios_devices",
+            dPath,
+            `Device ${plat} indicates an emulator/simulator instead of a physical device.`,
+          );
+        } else if (devFlagIssue !== null) {
+          pushError(
+            "INVALID_DEVICE_METADATA",
+            "authorized_android_ios_devices",
+            dPath,
+            `Device ${plat} reports negative/non-passing metadata (${devFlagIssue}).`,
+          );
+        }
       }
       if (isEmulatorOrVirtualDeviceText(osVal)) {
         pushError(
@@ -6929,6 +7372,31 @@ export function evaluateLiveDriverEvidence(
   const proofPhotoHashesByPlatform = new Map<NativePlatform, Set<string>>();
   const explicitOrderIdsByPlatform = new Map<NativePlatform, Set<string>>();
   const explicitTaskIdsByPlatform = new Map<NativePlatform, Set<string>>();
+  const explicitAcceptedAtByPlatform = new Map<
+    NativePlatform,
+    Array<{
+      scenario: LifecycleScenarioName;
+      path: string;
+      acceptedAtUs: bigint;
+    }>
+  >();
+  const scenarioDriverIdsByPlatform = new Map<
+    NativePlatform,
+    Array<{
+      scenario: LifecycleScenarioName;
+      driverId: string;
+      normalizedDriverId: string;
+      path: string;
+    }>
+  >();
+  const sosAckObsByPlatform = new Map<
+    NativePlatform,
+    Array<{
+      path: string;
+      ackByRefs: string[];
+      ackAtUsList: bigint[];
+    }>
+  >();
   const taskStatusObsByPlatform = new Map<
     NativePlatform,
     Array<{
@@ -7355,6 +7823,36 @@ export function evaluateLiveDriverEvidence(
             platTaskIds.add(tid);
           }
         }
+        if (
+          clientMeta?.acceptedAtUs !== null &&
+          clientMeta?.acceptedAtUs !== undefined
+        ) {
+          let platAccList = explicitAcceptedAtByPlatform.get(plat);
+          if (!platAccList) {
+            platAccList = [];
+            explicitAcceptedAtByPlatform.set(plat, platAccList);
+          }
+          platAccList.push({
+            scenario: scenarioName as LifecycleScenarioName,
+            path: `${sPath}.observed_client`,
+            acceptedAtUs: clientMeta.acceptedAtUs,
+          });
+        }
+        if (
+          serverMeta?.acceptedAtUs !== null &&
+          serverMeta?.acceptedAtUs !== undefined
+        ) {
+          let platAccList = explicitAcceptedAtByPlatform.get(plat);
+          if (!platAccList) {
+            platAccList = [];
+            explicitAcceptedAtByPlatform.set(plat, platAccList);
+          }
+          platAccList.push({
+            scenario: scenarioName as LifecycleScenarioName,
+            path: `${sPath}.observed_server_or_recipient`,
+            acceptedAtUs: serverMeta.acceptedAtUs,
+          });
+        }
         if (utcStart !== null && utcEnd !== null) {
           let platObsList = taskStatusObsByPlatform.get(plat);
           if (!platObsList) {
@@ -7493,6 +7991,62 @@ export function evaluateLiveDriverEvidence(
           }
           if (meta.revokedAtUs !== null && cleanRec.revokedAtUs === null) {
             cleanRec.revokedAtUs = meta.revokedAtUs;
+          }
+        }
+      }
+      if (
+        scenarioName !== "auth_and_keyboard_input" &&
+        scenarioName !== "post_test_cleanup"
+      ) {
+        let platDrvList = scenarioDriverIdsByPlatform.get(plat);
+        if (!platDrvList) {
+          platDrvList = [];
+          scenarioDriverIdsByPlatform.set(plat, platDrvList);
+        }
+        for (const [obsField, rawObs] of [
+          ["observed_client", rec.observed_client],
+          ["observed_server_or_recipient", rec.observed_server_or_recipient],
+        ] as const) {
+          if (!isNonEmptyString(rawObs)) {
+            continue;
+          }
+          for (const drid of extractStructuredDriverIds(rawObs)) {
+            platDrvList.push({
+              scenario: scenarioName as LifecycleScenarioName,
+              driverId: drid,
+              normalizedDriverId: normalizeDriverIdentity(drid),
+              path: `${sPath}.${obsField}`,
+            });
+          }
+        }
+      }
+      if (scenarioName === "offline_sos_recovery_and_settlement") {
+        let platSosAckList = sosAckObsByPlatform.get(plat);
+        if (!platSosAckList) {
+          platSosAckList = [];
+          sosAckObsByPlatform.set(plat, platSosAckList);
+        }
+        if (sosTimelineForScenario?.ackedUs != null) {
+          platSosAckList.push({
+            path: `${sPath}.sos_detail.recipient_acked_at_utc`,
+            ackByRefs: [],
+            ackAtUsList: [sosTimelineForScenario.ackedUs],
+          });
+        }
+        for (const [obsField, rawObs] of [
+          ["observed_client", rec.observed_client],
+          ["observed_server_or_recipient", rec.observed_server_or_recipient],
+        ] as const) {
+          if (!isNonEmptyString(rawObs)) {
+            continue;
+          }
+          const ackMeta = extractSosAckMetadata(rawObs);
+          if (ackMeta.ackByRefs.length > 0 || ackMeta.ackAtUsList.length > 0) {
+            platSosAckList.push({
+              path: `${sPath}.${obsField}`,
+              ackByRefs: ackMeta.ackByRefs,
+              ackAtUsList: ackMeta.ackAtUsList,
+            });
           }
         }
       }
@@ -8425,57 +8979,45 @@ export function evaluateLiveDriverEvidence(
                   platTaskIds = new Set<string>();
                   explicitTaskIdsByPlatform.set(ref.platform, platTaskIds);
                 }
-                for (const oidKey of ["orderId", "order_id"] as const) {
-                  const oid = sr[oidKey];
-                  if (typeof oid === "string" && oid.trim() !== "") {
-                    platOrderIds.add(oid.trim());
-                  }
+                const srTaskMeta = extractSameOrderTaskMetadata(sr, srAtUs);
+                for (const oid of srTaskMeta.orderIds) {
+                  platOrderIds.add(oid);
                 }
-                for (const tidKey of ["taskId", "task_id"] as const) {
-                  const tid = sr[tidKey];
-                  if (typeof tid === "string" && tid.trim() !== "") {
-                    platTaskIds.add(tid.trim());
-                  }
+                for (const tid of srTaskMeta.taskIds) {
+                  platTaskIds.add(tid);
                 }
-                const normSrStatus =
-                  typeof sr.status === "string"
-                    ? sr.status.trim().toLowerCase()
-                    : "";
-                let srCompletedAtUs: bigint | null = null;
-                const hasSrCompletedAt =
-                  "completedAt" in sr ||
-                  "completed_at" in sr ||
-                  "completed_at_utc" in sr;
-                if (hasSrCompletedAt) {
-                  const rawSrCompleted =
-                    sr.completedAt ?? sr.completed_at ?? sr.completed_at_utc;
-                  if (normSrStatus === "completed") {
-                    srCompletedAtUs = parseUtcTimestampUs(rawSrCompleted);
-                    if (
-                      srCompletedAtUs === null ||
-                      (ref.utcEndUs !== null &&
-                        srCompletedAtUs > ref.utcEndUs) ||
-                      (srAtUs !== null && srCompletedAtUs > srAtUs) ||
-                      !isTimestampInWindows(
-                        srCompletedAtUs,
-                        null,
-                        null,
-                        ref.deviceWindowStartUs,
-                        ref.deviceWindowEndUs,
-                      )
-                    ) {
-                      mismatches.push("server_readback");
-                    }
-                  } else if (
-                    normSrStatus !== "" &&
-                    rawSrCompleted !== undefined &&
-                    rawSrCompleted !== null
-                  ) {
-                    mismatches.push("server_readback");
+                if (srTaskMeta.acceptedAtUs !== null) {
+                  let platAccList = explicitAcceptedAtByPlatform.get(
+                    ref.platform,
+                  );
+                  if (!platAccList) {
+                    platAccList = [];
+                    explicitAcceptedAtByPlatform.set(ref.platform, platAccList);
                   }
+                  platAccList.push({
+                    scenario: ref.scenario,
+                    path: `${ref.fieldPath}.server_readback`,
+                    acceptedAtUs: srTaskMeta.acceptedAtUs,
+                  });
+                }
+                const srCompletedAtUs = srTaskMeta.completedAtUs;
+                if (
+                  srCompletedAtUs !== null &&
+                  (srTaskMeta.status !== "completed" ||
+                    (ref.utcEndUs !== null && srCompletedAtUs > ref.utcEndUs) ||
+                    (srAtUs !== null && srCompletedAtUs > srAtUs) ||
+                    !isTimestampInWindows(
+                      srCompletedAtUs,
+                      null,
+                      null,
+                      ref.deviceWindowStartUs,
+                      ref.deviceWindowEndUs,
+                    ))
+                ) {
+                  mismatches.push("server_readback");
                 }
                 if (
-                  ACCEPTED_DRIVER_TASK_STATUS_SET.has(normSrStatus) &&
+                  srTaskMeta.status !== null &&
                   ref.utcStartUs !== null &&
                   ref.utcEndUs !== null
                 ) {
@@ -8486,12 +9028,12 @@ export function evaluateLiveDriverEvidence(
                   }
                   platObsList.push({
                     scenario: ref.scenario,
-                    path: `${ref.fieldPath}.server_readback.status`,
+                    path: `${ref.fieldPath}.server_readback`,
                     startUs: ref.utcStartUs,
                     endUs: ref.utcEndUs,
-                    status: normSrStatus as AcceptedDriverTaskStatus,
+                    status: srTaskMeta.status,
                     completedAtUs: srCompletedAtUs,
-                    observedAtUs: srAtUs,
+                    observedAtUs: srTaskMeta.observedAtUs,
                   });
                 }
                 const srProof = extractProofPhotoArtifacts(sr);
@@ -8595,6 +9137,60 @@ export function evaluateLiveDriverEvidence(
                   cleanRec.revokedAtUs === null
                 ) {
                   cleanRec.revokedAtUs = srCleanMeta.revokedAtUs;
+                }
+              }
+              if (
+                ref.scenario !== "auth_and_keyboard_input" &&
+                ref.scenario !== "post_test_cleanup"
+              ) {
+                const srDriverIds = extractStructuredDriverIds(sr);
+                if (srDriverIds.length > 0) {
+                  let platDrvList = scenarioDriverIdsByPlatform.get(
+                    ref.platform,
+                  );
+                  if (!platDrvList) {
+                    platDrvList = [];
+                    scenarioDriverIdsByPlatform.set(ref.platform, platDrvList);
+                  }
+                  for (const drid of srDriverIds) {
+                    platDrvList.push({
+                      scenario: ref.scenario,
+                      driverId: drid,
+                      normalizedDriverId: normalizeDriverIdentity(drid),
+                      path: `${ref.fieldPath}.server_readback`,
+                    });
+                  }
+                }
+              }
+              if (ref.scenario === "offline_sos_recovery_and_settlement") {
+                const srSosAckMeta = extractSosAckMetadata(sr);
+                if (
+                  srSosAckMeta.ackByRefs.length > 0 ||
+                  srSosAckMeta.ackAtUsList.length > 0 ||
+                  attSosTimeline?.ackedUs != null
+                ) {
+                  let platSosAckList = sosAckObsByPlatform.get(ref.platform);
+                  if (!platSosAckList) {
+                    platSosAckList = [];
+                    sosAckObsByPlatform.set(ref.platform, platSosAckList);
+                  }
+                  if (
+                    srSosAckMeta.ackByRefs.length > 0 ||
+                    srSosAckMeta.ackAtUsList.length > 0
+                  ) {
+                    platSosAckList.push({
+                      path: `${ref.fieldPath}.server_readback`,
+                      ackByRefs: srSosAckMeta.ackByRefs,
+                      ackAtUsList: srSosAckMeta.ackAtUsList,
+                    });
+                  }
+                  if (attSosTimeline?.ackedUs != null) {
+                    platSosAckList.push({
+                      path: `${ref.fieldPath}.sos_detail.recipient_acked_at_utc`,
+                      ackByRefs: [],
+                      ackAtUsList: [attSosTimeline.ackedUs],
+                    });
+                  }
                 }
               }
               const srStructuredIssue = inspectStructuredPayloadObject(
@@ -8783,14 +9379,15 @@ export function evaluateLiveDriverEvidence(
       }
 
       const platWindows = scenarioWindowsByPlatform.get(plat);
+      const authWin = platWindows?.get("auth_and_keyboard_input");
       const cleanupWin = platWindows?.get("post_test_cleanup");
       const navAcceptedAt = navAcceptedAtByPlatform.get(plat);
       const platStatusObs = taskStatusObsByPlatform.get(plat);
       let minCompletedEndUs: bigint | null = null;
       const completedScenariosOnPlat = new Set<LifecycleScenarioName>();
+      const distinctCompletedAt = new Set<bigint>();
 
       if (platStatusObs && platStatusObs.length > 0) {
-        const distinctCompletedAt = new Set<bigint>();
         for (const obs of platStatusObs) {
           if (obs.status === "completed") {
             completedScenariosOnPlat.add(obs.scenario);
@@ -8953,20 +9550,122 @@ export function evaluateLiveDriverEvidence(
         }
       }
 
+      const platAcceptedObs = explicitAcceptedAtByPlatform.get(plat) ?? [];
+      if (platAcceptedObs.length > 0 || navAcceptedAt !== undefined) {
+        const distinctAcceptedAt = new Set<bigint>();
+        if (navAcceptedAt !== undefined) {
+          distinctAcceptedAt.add(navAcceptedAt);
+        }
+        for (const acc of platAcceptedObs) {
+          distinctAcceptedAt.add(acc.acceptedAtUs);
+        }
+        if (distinctAcceptedAt.size > 1) {
+          pushError(
+            "INCONSISTENT_TASK_ACCEPTED_AT",
+            "background_offline_sos_evidence",
+            "$.scenarios",
+            `Platform ${plat} same-order scenarios report conflicting acceptedAt timestamps.`,
+          );
+        }
+        for (const acc of platAcceptedObs) {
+          let badAccepted = false;
+          for (const compUs of distinctCompletedAt) {
+            if (acc.acceptedAtUs > compUs) {
+              badAccepted = true;
+              break;
+            }
+          }
+          if (
+            cleanupWin !== undefined &&
+            acc.acceptedAtUs > cleanupWin.startUs
+          ) {
+            badAccepted = true;
+          }
+          if (badAccepted) {
+            pushError(
+              "INVALID_TASK_ACCEPTED_AT",
+              "background_offline_sos_evidence",
+              acc.path,
+              `Platform ${plat} scenario ${acc.scenario} acceptedAt occurs after completion or cleanup.`,
+            );
+          }
+        }
+      }
+
       const authBind = authBindingsByPlatform.get(plat);
       const cleanupBind = cleanupBindingsByPlatform.get(plat);
       const cleanupSources = cleanupSourcesByPlatform.get(plat) ?? [];
+      const normalizedAuthDriverIds = authBind
+        ? Array.from(
+            new Set(
+              Array.from(authBind.driverIds).map(normalizeDriverIdentity),
+            ),
+          )
+        : [];
       if (authBind) {
         if (
           authBind.bindingIds.size > 1 ||
           authBind.deviceIds.size > 1 ||
-          authBind.driverIds.size > 1
+          normalizedAuthDriverIds.length > 1
         ) {
           pushError(
             "INCONSISTENT_AUTH_BINDING",
             "background_offline_sos_evidence",
             "$.scenarios",
             `Platform ${plat} auth_and_keyboard_input reports conflicting device binding identifiers.`,
+          );
+        }
+      }
+      const platScenarioDrivers = scenarioDriverIdsByPlatform.get(plat) ?? [];
+      if (platScenarioDrivers.length > 0) {
+        const distinctNormScenarioDrivers = new Set(
+          platScenarioDrivers.map((d) => d.normalizedDriverId),
+        );
+        if (distinctNormScenarioDrivers.size > 1) {
+          pushError(
+            "INCONSISTENT_PLATFORM_DRIVER_ID",
+            "background_offline_sos_evidence",
+            "$.scenarios",
+            `Platform ${plat} lifecycle scenarios reference conflicting driverId values.`,
+          );
+        }
+        const expectedAuthDriverId =
+          normalizedAuthDriverIds.length === 1
+            ? Array.from(authBind!.driverIds)[0]!
+            : null;
+        if (expectedAuthDriverId !== null) {
+          for (const drvEntry of platScenarioDrivers) {
+            if (
+              !isDriverIdentityMatching(drvEntry.driverId, expectedAuthDriverId)
+            ) {
+              pushError(
+                "PLATFORM_DRIVER_ID_MISMATCH",
+                "background_offline_sos_evidence",
+                drvEntry.path,
+                `Platform ${plat} scenario ${drvEntry.scenario} driverId "${drvEntry.driverId}" does not match auth_and_keyboard_input.`,
+              );
+            }
+          }
+        }
+      }
+      const platSosAcks = sosAckObsByPlatform.get(plat) ?? [];
+      if (platSosAcks.length > 0) {
+        const distinctAckActors = new Set<string>();
+        const distinctAckTimestamps = new Set<bigint>();
+        for (const ackObs of platSosAcks) {
+          for (const actor of ackObs.ackByRefs) {
+            distinctAckActors.add(actor);
+          }
+          for (const ts of ackObs.ackAtUsList) {
+            distinctAckTimestamps.add(ts);
+          }
+        }
+        if (distinctAckActors.size > 1 || distinctAckTimestamps.size > 1) {
+          pushError(
+            "SOS_DUTY_ACK_CONFLICT",
+            "background_offline_sos_evidence",
+            "$.scenarios",
+            `Platform ${plat} offline_sos_recovery_and_settlement reports conflicting duty acknowledgement actor or timestamp across observations/attachments.`,
           );
         }
       }
@@ -8980,7 +9679,7 @@ export function evaluateLiveDriverEvidence(
             ? Array.from(authBind.deviceIds)[0]!
             : null;
         const expectedDriverId =
-          authBind.driverIds.size === 1
+          normalizedAuthDriverIds.length === 1
             ? Array.from(authBind.driverIds)[0]!
             : null;
         let reportedCleanupMismatch = false;
@@ -8990,7 +9689,7 @@ export function evaluateLiveDriverEvidence(
           if (
             expectedDriverId !== null &&
             src.outerDriverId !== null &&
-            src.outerDriverId !== expectedDriverId
+            !isDriverIdentityMatching(src.outerDriverId, expectedDriverId)
           ) {
             if (!reportedCleanupMismatch) {
               pushError(
@@ -9004,6 +9703,17 @@ export function evaluateLiveDriverEvidence(
             continue;
           }
           if (src.isMultiBindingList) {
+            const listBindingIds = new Set<string>();
+            let hasDuplicateBindingId = false;
+            for (const rec of src.records) {
+              if (rec.bindingId !== null) {
+                if (listBindingIds.has(rec.bindingId)) {
+                  hasDuplicateBindingId = true;
+                  break;
+                }
+                listBindingIds.add(rec.bindingId);
+              }
+            }
             const conflictingActive = src.records.some(
               (rec) =>
                 rec.isExplicitlyActive &&
@@ -9011,6 +9721,17 @@ export function evaluateLiveDriverEvidence(
                   rec.bindingId === expectedBindingId) ||
                   (expectedDeviceId !== null &&
                     rec.deviceId === expectedDeviceId)),
+            );
+            const conflictingBindingIdentity = src.records.some(
+              (rec) =>
+                expectedBindingId !== null &&
+                rec.bindingId === expectedBindingId &&
+                ((expectedDeviceId !== null &&
+                  rec.deviceId !== null &&
+                  rec.deviceId !== expectedDeviceId) ||
+                  (expectedDriverId !== null &&
+                    rec.driverId !== null &&
+                    !isDriverIdentityMatching(rec.driverId, expectedDriverId))),
             );
             const matchedRecords = src.records.filter(
               (rec) =>
@@ -9020,27 +9741,41 @@ export function evaluateLiveDriverEvidence(
                   rec.deviceId === expectedDeviceId) &&
                 (expectedDriverId === null ||
                   rec.driverId === null ||
-                  rec.driverId === expectedDriverId) &&
+                  isDriverIdentityMatching(rec.driverId, expectedDriverId)) &&
                 rec.isExplicitlyRevoked &&
                 !rec.isExplicitlyActive &&
                 rec.inCleanupWindow,
             );
-            if (conflictingActive || matchedRecords.length === 0) {
+            if (
+              hasDuplicateBindingId ||
+              conflictingActive ||
+              conflictingBindingIdentity ||
+              matchedRecords.length === 0 ||
+              (expectedBindingId !== null && matchedRecords.length !== 1)
+            ) {
               if (!reportedCleanupMismatch) {
                 pushError(
                   "CLEANUP_BINDING_MISMATCH",
                   "background_offline_sos_evidence",
                   src.path,
-                  `Platform ${plat} post_test_cleanup binding list has no matching revoked record for auth_and_keyboard_input.`,
+                  `Platform ${plat} post_test_cleanup binding list has missing, duplicate, or conflicting revoked record for auth_and_keyboard_input.`,
                 );
                 reportedCleanupMismatch = true;
               }
             } else if (
-              authBind.issuedAtUs !== null &&
               matchedRecords.some(
                 (rec) =>
-                  rec.revokedAtUs !== null &&
-                  rec.revokedAtUs < authBind.issuedAtUs!,
+                  (authBind.issuedAtUs !== null &&
+                    rec.revokedAtUs !== null &&
+                    rec.revokedAtUs < authBind.issuedAtUs) ||
+                  (authBind.issuedAtUs !== null &&
+                    rec.issuedAtUs !== null &&
+                    rec.issuedAtUs > authBind.issuedAtUs) ||
+                  (authWin !== undefined &&
+                    expectedBindingId !== null &&
+                    rec.bindingId === expectedBindingId &&
+                    rec.issuedAtUs !== null &&
+                    rec.issuedAtUs > authWin.endUs),
               ) &&
               !reportedCleanupChronology
             ) {
@@ -9048,7 +9783,7 @@ export function evaluateLiveDriverEvidence(
                 "CLEANUP_BINDING_CHRONOLOGY_INVALID",
                 "background_offline_sos_evidence",
                 src.path,
-                `Platform ${plat} post_test_cleanup revokedAt precedes auth_and_keyboard_input issuedAt.`,
+                `Platform ${plat} post_test_cleanup binding issuedAt/revokedAt chronology conflicts with auth_and_keyboard_input.`,
               );
               reportedCleanupChronology = true;
             }
@@ -9064,7 +9799,10 @@ export function evaluateLiveDriverEvidence(
                   singleRec.deviceId !== expectedDeviceId) ||
                 (expectedDriverId !== null &&
                   singleRec.driverId !== null &&
-                  singleRec.driverId !== expectedDriverId);
+                  !isDriverIdentityMatching(
+                    singleRec.driverId,
+                    expectedDriverId,
+                  ));
               if (singleMismatch && !reportedCleanupMismatch) {
                 pushError(
                   "CLEANUP_BINDING_MISMATCH",
@@ -9074,16 +9812,22 @@ export function evaluateLiveDriverEvidence(
                 );
                 reportedCleanupMismatch = true;
               } else if (
-                authBind.issuedAtUs !== null &&
-                singleRec.revokedAtUs !== null &&
-                singleRec.revokedAtUs < authBind.issuedAtUs &&
+                ((authBind.issuedAtUs !== null &&
+                  singleRec.revokedAtUs !== null &&
+                  singleRec.revokedAtUs < authBind.issuedAtUs) ||
+                  (authBind.issuedAtUs !== null &&
+                    singleRec.issuedAtUs !== null &&
+                    singleRec.issuedAtUs > authBind.issuedAtUs) ||
+                  (authWin !== undefined &&
+                    singleRec.issuedAtUs !== null &&
+                    singleRec.issuedAtUs > authWin.endUs)) &&
                 !reportedCleanupChronology
               ) {
                 pushError(
                   "CLEANUP_BINDING_CHRONOLOGY_INVALID",
                   "background_offline_sos_evidence",
                   src.path,
-                  `Platform ${plat} post_test_cleanup revokedAt precedes auth_and_keyboard_input issuedAt.`,
+                  `Platform ${plat} post_test_cleanup binding issuedAt/revokedAt chronology conflicts with auth_and_keyboard_input.`,
                 );
                 reportedCleanupChronology = true;
               }
@@ -9099,10 +9843,16 @@ export function evaluateLiveDriverEvidence(
             authBind.deviceIds.size > 0 &&
             cleanupBind.deviceIds.size > 0 &&
             !setsHaveSameValues(authBind.deviceIds, cleanupBind.deviceIds);
+          const normCleanDriverIds = new Set(
+            Array.from(cleanupBind.driverIds).map(normalizeDriverIdentity),
+          );
           const driverIdMismatch =
-            authBind.driverIds.size > 0 &&
-            cleanupBind.driverIds.size > 0 &&
-            !setsHaveSameValues(authBind.driverIds, cleanupBind.driverIds);
+            normalizedAuthDriverIds.length > 0 &&
+            normCleanDriverIds.size > 0 &&
+            !setsHaveSameValues(
+              new Set(normalizedAuthDriverIds),
+              normCleanDriverIds,
+            );
           if (
             (bindingIdMismatch || deviceIdMismatch || driverIdMismatch) &&
             !reportedCleanupMismatch
