@@ -8291,6 +8291,10 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "目前後端暫時不允許此操作。",
     en: "This action is currently disabled by the backend.",
   },
+  m2074: {
+    zhTW: "目前外部平台行程進行中，暫時無法解除綁定。",
+    en: "Cannot unbind while an active trip is in progress on this platform.",
+  },
 } as const;
 
 export type DriverMessageKey = keyof typeof DRIVER_UI_MESSAGES;

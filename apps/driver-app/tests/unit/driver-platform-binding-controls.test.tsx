@@ -237,12 +237,22 @@ function setupContractFetchHarness(options?: Partial<MockServerState>) {
         riskLevel: "medium",
       });
     }
-    actions.push({
-      action: "unbind",
-      enabled: true,
-      requiresReason: true,
-      riskLevel: "high",
-    });
+    if (state.sandboxBusy) {
+      actions.push({
+        action: "unbind",
+        enabled: false,
+        disabledReasonCode: "DRIVER_BUSY",
+        requiresReason: true,
+        riskLevel: "high",
+      });
+    } else {
+      actions.push({
+        action: "unbind",
+        enabled: true,
+        requiresReason: true,
+        riskLevel: "high",
+      });
+    }
     return actions;
   }
 
@@ -327,6 +337,10 @@ function setupContractFetchHarness(options?: Partial<MockServerState>) {
       driverId: state.driverId,
       presences,
       bindablePlatforms,
+      driverSuppression: {
+        incidentHeld: state.incidentHeld,
+        onLeave: state.onLeave,
+      },
       adapterStatuses: bindablePlatforms.map((item) => ({
         platformCode: item.platformCode,
         status: state.adapterStatus,
@@ -459,6 +473,16 @@ function setupContractFetchHarness(options?: Partial<MockServerState>) {
       }
       const conflict = verifyExpected(body);
       if (conflict) return conflict;
+      if (state.sandboxBusy) {
+        return jsonResponse(409, {
+          ok: false,
+          error: {
+            code: "PLATFORM_DRIVER_BUSY",
+            message:
+              "Platform forwarder_sandbox cannot be unbound while a trip is active.",
+          },
+        });
+      }
       state.sandboxAccountId = null;
       state.sandboxEpoch = null;
       state.sandboxOnline = false;
@@ -1342,6 +1366,105 @@ describe("Round 12 Finding 3 & 4: busy protection and confirmation revalidation 
       expect(requests.filter((r) => r.url.endsWith("/online"))).toHaveLength(1);
     } finally {
       await act(async () => {
+        presence.unmount();
+      });
+    }
+  });
+
+  it("Round 13 Finding 1: rejects stale unbind confirmation when backend enters busy before poll, reloads to disabled unbind with m2074 on both screens", async () => {
+    for (const target of ["settings", "presence"] as const) {
+      const { state, requests } = setupContractFetchHarness({
+        sandboxAccountId: "sandbox-busy-unbind-01",
+        sandboxEpoch: "epoch-busy-unbind-1",
+        sandboxOnline: true,
+      });
+
+      let screen!: Renderer;
+      await act(async () => {
+        screen = create(
+          target === "settings" ? <PlatformBinding /> : <PlatformPresenceScreen />,
+        ) as Renderer;
+      });
+      await flush();
+
+      try {
+        await act(async () => {
+          (findButtonByText(screen, "解除綁定").props.onPress as () => void)();
+        });
+        await act(async () => {
+          (
+            screen.root.findAll((n) => n.type === "TextInput")[0]!.props
+              .onChangeText as (v: string) => void
+          )("行程前想解綁");
+        });
+
+        state.sandboxBusy = true;
+
+        await act(async () => {
+          (findButtonByText(screen, "確認解除綁定").props.onPress as () => void)();
+        });
+        await flush();
+
+        expect(requests.filter((r) => r.url.endsWith("/unbind"))).toHaveLength(1);
+        expect(state.sandboxAccountId).toBe("sandbox-busy-unbind-01");
+        expect(state.sandboxBusy).toBe(true);
+        expect(findButtonsByText(screen, "解除綁定")).toHaveLength(0);
+        expect(
+          findButtonsByText(screen, "解除綁定", { includeDisabled: true }),
+        ).toHaveLength(1);
+        expect(visibleTexts(screen).join("\n")).toContain(
+          "目前外部平台行程進行中，暫時無法解除綁定。",
+        );
+      } finally {
+        await act(async () => {
+          screen.unmount();
+        });
+      }
+    }
+  });
+
+  it("Round 13 Finding 1b: disables unbind with m2074 on mount when already busy on both screens", async () => {
+    setupContractFetchHarness({
+      sandboxAccountId: "sandbox-already-busy",
+      sandboxEpoch: "epoch-already-busy",
+      sandboxOnline: true,
+      sandboxBusy: true,
+    });
+
+    let settings!: Renderer;
+    let presence!: Renderer;
+    await act(async () => {
+      settings = create(<PlatformBinding />) as Renderer;
+      presence = create(<PlatformPresenceScreen />) as Renderer;
+    });
+    await flush();
+
+    try {
+      expect(findButtonsByText(settings, "解除綁定")).toHaveLength(0);
+      expect(
+        findButtonsByText(settings, "解除綁定", { includeDisabled: true }),
+      ).toHaveLength(1);
+      expect(visibleTexts(settings).join("\n")).toContain(
+        "目前外部平台行程進行中，暫時無法解除綁定。",
+      );
+
+      expect(findButtonsByText(presence, "解除綁定")).toHaveLength(0);
+      expect(
+        findButtonsByText(presence, "解除綁定", { includeDisabled: true }),
+      ).toHaveLength(1);
+      expect(findButtonsByText(presence, "下線")).toHaveLength(0);
+      expect(
+        findButtonsByText(presence, "下線", { includeDisabled: true }),
+      ).toHaveLength(1);
+      expect(visibleTexts(presence).join("\n")).toContain(
+        "目前外部平台行程進行中，暫時無法切換下線。",
+      );
+      expect(visibleTexts(presence).join("\n")).toContain(
+        "目前外部平台行程進行中，暫時無法解除綁定。",
+      );
+    } finally {
+      await act(async () => {
+        settings.unmount();
         presence.unmount();
       });
     }

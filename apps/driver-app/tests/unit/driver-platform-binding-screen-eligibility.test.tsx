@@ -884,4 +884,166 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
       await act(async () => mixedScreen.unmount());
     }
   });
+
+  it("Round 13 Finding 2: displays active incidentHold and onLeave driverSuppression while unbound and right after unbinding across 15s polls until lifted", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const mode of ["incidentHeld", "onLeave"] as const) {
+        getPlatformPresence.mockReset();
+        post.mockReset();
+        let activeHold = mode === "incidentHeld";
+        let activeLeave = mode === "onLeave";
+        let bound = false;
+
+        getPlatformPresence.mockImplementation(async () => {
+          const baseRecord = bound
+            ? {
+                ...notBoundSandbox,
+                bindingState: activeHold ? "incident_hold" : "suspended",
+                accountId: "sandbox-driver-screen-001",
+                maskedAccountId: "sa••••-001",
+                bindingEpoch: "epoch-screen-supp-1",
+                availableActions: [
+                  {
+                    action: "go_online",
+                    enabled: false,
+                    disabledReasonCode: activeHold
+                      ? "INCIDENT_HOLD"
+                      : "DRIVER_ON_LEAVE",
+                    riskLevel: "medium",
+                  },
+                  {
+                    action: "unbind",
+                    enabled: true,
+                    requiresReason: true,
+                    riskLevel: "high",
+                  },
+                ],
+                eligibility: "ineligible",
+              }
+            : notBoundSandbox;
+          return {
+            driverId: "driver-screen-001",
+            presences: bound ? [baseRecord] : [],
+            bindablePlatforms: [baseRecord],
+            driverSuppression: {
+              incidentHeld: activeHold,
+              onLeave: activeLeave,
+            },
+            adapterStatuses: [
+              {
+                platformCode: "forwarder_sandbox",
+                status: "healthy",
+                blockingReason: null,
+                lastSyncAt: null,
+              },
+            ],
+          };
+        });
+        post.mockImplementation(async (url: string) => {
+          if (url.endsWith("/bind")) {
+            bound = true;
+            return {
+              ...notBoundSandbox,
+              bindingState: activeHold ? "incident_hold" : "suspended",
+              accountId: "sandbox-driver-screen-001",
+              maskedAccountId: "sa••••-001",
+              bindingEpoch: "epoch-screen-supp-1",
+              availableActions: [
+                {
+                  action: "go_online",
+                  enabled: false,
+                  disabledReasonCode: activeHold
+                    ? "INCIDENT_HOLD"
+                    : "DRIVER_ON_LEAVE",
+                  riskLevel: "medium",
+                },
+                {
+                  action: "unbind",
+                  enabled: true,
+                  requiresReason: true,
+                  riskLevel: "high",
+                },
+              ],
+              eligibility: "ineligible",
+            };
+          }
+          bound = false;
+          return notBoundSandbox;
+        });
+
+        const expectedTitle = mode === "incidentHeld" ? "事故暫停中" : "暫停派單中";
+        const expectedBody =
+          mode === "incidentHeld"
+            ? "目前因事故暫停配對與車隊派單，待解除後恢復。"
+            : "目前請假中，暫停上班打卡與車隊派單，待休假結束後恢復。";
+
+        const screen = await mount();
+        try {
+          let texts = visibleText(screen);
+          expect(texts).toContain("尚未綁定");
+          expect(texts).toContain(expectedTitle);
+          expect(texts.join("\n")).toContain(expectedBody);
+          expect(texts.join("\n")).not.toContain("目前不符合派單資格");
+          expect(texts.join("\n")).not.toContain("資格審核");
+
+          await confirmBind(screen);
+          await confirmUnbind(screen, "測試解綁仍保留抑制");
+
+          await act(async () => {
+            vi.advanceTimersByTime(15_000);
+          });
+          await act(async () => {
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+
+          texts = visibleText(screen);
+          expect(texts).toContain("尚未綁定");
+          expect(texts).toContain(expectedTitle);
+          expect(texts.join("\n")).toContain(expectedBody);
+          expect(texts.join("\n")).not.toContain("目前不符合派單資格");
+          expect(texts.join("\n")).not.toContain("資格審核");
+
+          activeHold = false;
+          activeLeave = false;
+          await act(async () => {
+            vi.advanceTimersByTime(15_000);
+          });
+          await act(async () => {
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+
+          texts = visibleText(screen);
+          expect(texts).not.toContain(expectedTitle);
+          expect(texts.join("\n")).not.toContain(expectedBody);
+        } finally {
+          await act(async () => screen.unmount());
+        }
+      }
+
+      // Simultaneous incidentHold + onLeave while unbound displays both reasons without false eligibility warnings
+      getPlatformPresence.mockResolvedValue({
+        driverId: "driver-screen-001",
+        presences: [],
+        bindablePlatforms: [notBoundSandbox],
+        driverSuppression: { incidentHeld: true, onLeave: true },
+        adapterStatuses: [],
+      });
+      const bothScreen = await mount();
+      try {
+        const joined = visibleText(bothScreen).join("\n");
+        expect(joined).toContain("事故暫停中");
+        expect(joined).toContain("目前因事故暫停配對與車隊派單，待解除後恢復。");
+        expect(joined).toContain("目前請假中，暫停上班打卡與車隊派單，待休假結束後恢復。");
+        expect(joined).toContain("尚未綁定");
+        expect(joined).not.toContain("目前不符合派單資格");
+      } finally {
+        await act(async () => bothScreen.unmount());
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

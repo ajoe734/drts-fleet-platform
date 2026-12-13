@@ -3380,4 +3380,209 @@ describe("Round 10e: PlatformBinding focus-GET overlap with definite 4xx POST re
       }
     }
   });
+
+  it("Round 13 Finding 3: POST Network request failed locks/cancels already-open confirmations on the peer tab across all 4 combos (even when immediate follow-up GET fails), recovers after bounded checks, and preserves 4xx/driver isolation", async () => {
+    const setupNetworkFailureFetch = (
+      initialState: ServerBindingState,
+      driverId = "driver-sync-001",
+    ) => {
+      const state = {
+        driverId,
+        bindingState: initialState,
+        postCalls: 0,
+        getCalls: 0,
+        failNextPostNetwork: false,
+        failNextGetNetwork: false,
+        forcePostError: null as { status: number; code: string; message: string } | null,
+      };
+      const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : String(input);
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method === "GET" && url.includes("/api/platform-presence")) {
+          state.getCalls += 1;
+          if (state.failNextGetNetwork) {
+            state.failNextGetNetwork = false;
+            throw new TypeError("Network request failed");
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              data: makeControllerSummary(state.driverId, state.bindingState),
+            }),
+          };
+        }
+        if (
+          method === "POST" &&
+          (url.endsWith("/api/platform-presence/bind") ||
+            url.endsWith("/api/platform-presence/unbind"))
+        ) {
+          state.postCalls += 1;
+          const isBind = url.endsWith("/api/platform-presence/bind");
+          if (state.failNextPostNetwork) {
+            state.failNextPostNetwork = false;
+            throw new TypeError("Network request failed");
+          }
+          if (state.forcePostError) {
+            const errSpec = state.forcePostError;
+            state.forcePostError = null;
+            return {
+              ok: false,
+              status: errSpec.status,
+              text: async () =>
+                JSON.stringify({
+                  error: {
+                    code: errSpec.code,
+                    message: errSpec.message,
+                    retryable: false,
+                  },
+                }),
+            };
+          }
+          state.bindingState = isBind ? "bound_offline" : "not_bound";
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              data: makeControllerSummary(state.driverId, state.bindingState)
+                .bindablePlatforms[0],
+            }),
+          };
+        }
+        throw new Error(`Unexpected fetch: ${method} ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      mockState.customClient = createDriverClient("https://driver.test", driverId);
+      return state;
+    };
+
+    // 1) All 4 combinations (bind/unbind x settings/presence) + follow-up GET failure
+    for (const action of ["bind", "unbind"] as const) {
+      const openBtnLabel = action === "bind" ? "綁定帳號" : "解除綁定";
+      const confirmBtnLabel = action === "bind" ? "確認綁定" : "確認解除綁定";
+      const initialState: ServerBindingState =
+        action === "bind" ? "not_bound" : "bound_offline";
+
+      for (const initiator of ["settings", "presence"] as const) {
+        for (const failFollowUpGet of [false, true] as const) {
+          const state = setupNetworkFailureFetch(initialState);
+          let settings!: Renderer;
+          let presence!: Renderer;
+          await act(async () => {
+            settings = create(<PlatformBinding />) as Renderer;
+            presence = create(<PlatformPresenceScreen />) as Renderer;
+          });
+          await flush();
+
+          try {
+            await openConfirmationPanel(settings, openBtnLabel, "原因一");
+            await openConfirmationPanel(presence, openBtnLabel, "原因二");
+
+            const page1 = initiator === "settings" ? settings : presence;
+            const page2 = initiator === "settings" ? presence : settings;
+
+            state.failNextPostNetwork = true;
+            state.failNextGetNetwork = failFollowUpGet;
+
+            await act(async () => {
+              (findButtonByText(page1, confirmBtnLabel).props.onPress as () => void)();
+            });
+            await flush();
+
+            // Focus GET on peer tab returns unchanged state (within 4 checks / 45s)
+            await act(async () => {
+              for (const cb of focusCallbacks) cb();
+            });
+            await flush();
+
+            expect(state.postCalls).toBe(1);
+            expect(hasEnabledButton(page2, confirmBtnLabel)).toBe(false);
+            expect(hasDisabledButton(page2, openBtnLabel)).toBe(true);
+            expect(hasEnabledButton(page2, openBtnLabel)).toBe(false);
+
+            // Bounded recovery: advance past 45s + 15s poll so pending outcome expires -> unlocks fresh operation
+            await act(async () => {
+              vi.advanceTimersByTime(60_000);
+            });
+            await flush();
+
+            expect(hasEnabledButton(page2, openBtnLabel)).toBe(true);
+            await triggerConfirmedPress(page2, openBtnLabel, "恢復後重送");
+            await flush();
+            expect(state.postCalls).toBe(2);
+          } finally {
+            await act(async () => {
+              settings.unmount();
+              presence.unmount();
+            });
+            vi.unstubAllGlobals();
+            mockState.customClient = null;
+          }
+        }
+      }
+    }
+
+    // 2) Explicit 4xx does NOT lock peer confirmation; different driver is isolated
+    {
+      const state = setupNetworkFailureFetch("not_bound", "driver-sync-001");
+      let settings1!: Renderer;
+      let presence1!: Renderer;
+      await act(async () => {
+        settings1 = create(<PlatformBinding />) as Renderer;
+        presence1 = create(<PlatformPresenceScreen />) as Renderer;
+      });
+      await flush();
+
+      const beforeDriver2Cbs = new Set(focusCallbacks);
+      mockState.customClient = createDriverClient("https://driver.test", "driver-sync-002");
+      state.driverId = "driver-sync-002";
+      let presence2!: Renderer;
+      await act(async () => {
+        presence2 = create(<PlatformPresenceScreen />) as Renderer;
+      });
+      await flush();
+
+      try {
+        // Explicit 400 from settings1 does not lock presence1's open bind confirmation
+        state.driverId = "driver-sync-001";
+        await openConfirmationPanel(presence1, "綁定帳號");
+        state.forcePostError = {
+          status: 400,
+          code: "PLATFORM_BINDING_UNSUPPORTED",
+          message: "Bad request",
+        };
+        await triggerConfirmedPress(settings1, "綁定帳號");
+        await flush();
+
+        expect(hasEnabledButton(presence1, "確認綁定")).toBe(true);
+
+        // Network failure on driver-sync-001 does NOT lock driver-sync-002's open confirmation
+        await openConfirmationPanel(presence2, "綁定帳號");
+        state.failNextPostNetwork = true;
+        await act(async () => {
+          (findButtonByText(presence1, "確認綁定").props.onPress as () => void)();
+        });
+        await flush();
+
+        expect(hasEnabledButton(presence1, "確認綁定")).toBe(false);
+        expect(hasEnabledButton(presence2, "確認綁定")).toBe(true);
+        // Triggering focus on driver-sync-001 only affects driver-sync-001
+        await act(async () => {
+          for (const cb of beforeDriver2Cbs) cb();
+        });
+        await flush();
+        expect(hasEnabledButton(presence2, "確認綁定")).toBe(true);
+      } finally {
+        await act(async () => {
+          settings1.unmount();
+          presence1.unmount();
+          presence2.unmount();
+        });
+        vi.unstubAllGlobals();
+        mockState.customClient = null;
+      }
+    }
+  });
 });

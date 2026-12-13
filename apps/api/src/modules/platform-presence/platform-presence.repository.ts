@@ -469,11 +469,15 @@ export class PlatformPresenceRepository {
     record: PlatformPresenceRecord,
     expectedAccountId: string,
     expectedToken?: PresenceConcurrencyToken,
+    options?: { rejectIfBusy?: boolean | undefined },
   ): Promise<PlatformPresenceRecord | null> {
     if (!this.isEnabled()) return record;
 
     const expectedBindingEpoch = expectedToken?.bindingEpoch ?? null;
     const offlineAtIso = record.lastOfflineAt ?? record.updatedAt;
+    const busyGuardClause = options?.rejectIfBusy
+      ? "\n           AND online_status <> 'busy'"
+      : "";
     const result = await this.db!.query<PresenceRow>(
       `UPDATE ops.phase1_platform_presence
        SET
@@ -502,7 +506,7 @@ export class PlatformPresenceRepository {
          AND account_id = $3
          AND account_id IS NOT NULL
          AND BTRIM(account_id) <> ''
-         AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $9::text)
+         AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $9::text)${busyGuardClause}
        RETURNING driver_id, platform_code, account_id, online_status, eligibility,
                  token_expires_at, reauth_required, last_online_at, last_offline_at,
                  last_heartbeat_at, updated_at, record`,

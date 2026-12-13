@@ -914,6 +914,46 @@ describe.skipIf(!process.env.DATABASE_URL)(
           canReceiveOrders: false,
         }),
       );
+
+      // 3) Reset to online, then delayed driver self-service unbindAccount loses race to setBusy -> 409 PLATFORM_DRIVER_BUSY, account & busy preserved
+      await service1.setOnline(driverId, "forwarder_sandbox");
+      const unbindIntercept = interceptNextPresenceUpdate();
+      const delayedUnbind = service2.unbindAccount(
+        driverId,
+        "forwarder_sandbox",
+        {
+          expectedAccountId: bound.accountId,
+          expectedBindingEpoch: bound.bindingEpoch,
+          reason: "pg busy unbind race",
+          enforceDriverSelfService: true,
+        },
+      );
+      await unbindIntercept.arrivedPromise;
+      await service1.setBusy(driverId, "forwarder_sandbox");
+      unbindIntercept.release();
+      await expect(delayedUnbind).rejects.toMatchObject({
+        status: 409,
+        code: "PLATFORM_DRIVER_BUSY",
+      });
+
+      reread = await makeService(database).summary(driverId);
+      expect(reread.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          accountId: bound.accountId,
+          status: "busy",
+          canReceiveOrders: false,
+        }),
+      );
+
+      // 4) Internal/system unbindAccount clears busy legally on real PG
+      const sysUnbound = await service1.unbindAccount(
+        driverId,
+        "forwarder_sandbox",
+        { reason: "system end trip unbind" },
+      );
+      expect(sysUnbound.accountId).toBeNull();
+      expect(sysUnbound.bindingState).toBe("not_bound");
     });
   },
 );

@@ -123,7 +123,7 @@ describe("complete Driver language resources", () => {
     const entries = Object.entries(DRIVER_UI_MESSAGES);
     expect(entries.map(([key]) => key)).toEqual(
       Array.from(
-        { length: 2073 },
+        { length: 2074 },
         (_, index) => `m${String(index + 1).padStart(4, "0")}`,
       ),
     );

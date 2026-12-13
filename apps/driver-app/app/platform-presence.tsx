@@ -151,7 +151,10 @@ function getRecordAction(
   return findAction(record, [actionName]);
 }
 
-function getDisabledActionReason(disabledReasonCode?: string): string {
+function getDisabledActionReason(
+  disabledReasonCode?: string,
+  actionName?: string,
+): string {
   switch (disabledReasonCode) {
     case "INCIDENT_HOLD":
       return driverMessage("m2067");
@@ -164,7 +167,9 @@ function getDisabledActionReason(disabledReasonCode?: string): string {
     case "ADAPTER_UNAVAILABLE":
       return driverMessage("m2071");
     case "DRIVER_BUSY":
-      return driverMessage("m2072");
+      return actionName === "unbind"
+        ? driverMessage("m2074")
+        : driverMessage("m2072");
     default:
       return driverMessage("m2073");
   }
@@ -426,6 +431,14 @@ function getPlatformPresenceUncertainOutcome(
     }
   }
   return best;
+}
+
+function hasPlatformPresenceUncertainOutcome(
+  driverId: string | null,
+  platformCode: PlatformCode,
+): boolean {
+  const active = getPlatformPresenceUncertainOutcome(driverId);
+  return Boolean(active && active.platformCode === platformCode);
 }
 
 function allocateSyncInstanceId(): number {
@@ -987,9 +1000,17 @@ function PlatformCard({
   const unbindAction = isNotBound
     ? null
     : getRecordAction(item.record, "unbind");
-  const disabledReasons = [goOnlineAction, goOfflineAction, bindAction, unbindAction]
-    .filter((action): action is ResourceActionDescriptor => Boolean(action && !action.enabled))
-    .map((action) => getDisabledActionReason(action.disabledReasonCode));
+  const disabledReasons = Array.from(
+    new Set(
+      [goOnlineAction, goOfflineAction, bindAction, unbindAction]
+        .filter((action): action is ResourceActionDescriptor =>
+          Boolean(action && !action.enabled),
+        )
+        .map((action) =>
+          getDisabledActionReason(action.disabledReasonCode, action.action),
+        ),
+    ),
+  );
   const hasAnyAction = Boolean(
     goOnlineAction || goOfflineAction || bindAction || unbindAction,
   );
@@ -1000,7 +1021,7 @@ function PlatformCard({
       ? getRecordAction(item.record, pendingConfirmation.action)
       : null;
   const confirmActionAllowed = Boolean(
-    confirmActionDescriptor && confirmActionDescriptor.enabled,
+    confirmActionDescriptor && confirmActionDescriptor.enabled && !disabled,
   );
 
   return (
@@ -1293,7 +1314,7 @@ function PlatformCard({
               theme={THEME}
               variant="primary"
               size="sm"
-              disabled={pending || isOffline || !confirmActionAllowed}
+              disabled={pending || disabled || isOffline || !confirmActionAllowed}
               onPress={onSubmitConfirm}
             >
               {pendingConfirmation.action === "bind"
@@ -1330,6 +1351,7 @@ export default function PlatformPresenceScreen() {
     useState<PlatformCode | null>(null);
   const [stalePlatformCode, setStalePlatformCode] =
     useState<PlatformCode | null>(null);
+  const stalePlatformCodeRef = useRef<PlatformCode | null>(null);
   const [actionError, setActionError] = useState<string | (() => string) | null>(
     null,
   );
@@ -1382,11 +1404,40 @@ export default function PlatformPresenceScreen() {
 
   const isProvisioned = isDriverIdentityProvisioned();
 
+  const updateStalePlatformCode = (next: PlatformCode | null) => {
+    stalePlatformCodeRef.current = next;
+    setStalePlatformCode(next);
+    if (
+      next !== null &&
+      pendingConfirmationRef.current?.platformCode === next
+    ) {
+      pendingConfirmationRef.current = null;
+      setPendingConfirmation(null);
+      setConfirmReason("");
+      setConfirmValidationError(null);
+    }
+  };
+
+  const isPlatformPendingVerification = (platformCode: PlatformCode) =>
+    stalePlatformCodeRef.current === platformCode ||
+    pendingOutcomeCheckRef.current?.platformCode === platformCode ||
+    hasPlatformPresenceUncertainOutcome(
+      currentDriverIdRef.current,
+      platformCode,
+    );
+
   const reconcileConfirmationForRecord = (
     updated: PlatformPresenceRecord | undefined,
   ) => {
     const open = pendingConfirmationRef.current;
     if (!open || !updated || updated.platformCode !== open.platformCode) {
+      return;
+    }
+    if (isPlatformPendingVerification(open.platformCode)) {
+      pendingConfirmationRef.current = null;
+      setPendingConfirmation(null);
+      setConfirmReason("");
+      setConfirmValidationError(null);
       return;
     }
     const nextAccountId = updated.accountId?.trim() || null;
@@ -1586,7 +1637,7 @@ export default function PlatformPresenceScreen() {
               remainingChecks: nextRemaining,
             };
             keepStale = true;
-            setStalePlatformCode(check.platformCode);
+            updateStalePlatformCode(check.platformCode);
           } else {
             pendingOutcomeCheckRef.current = null;
             clearPlatformPresenceUncertainOutcome(
@@ -1598,7 +1649,7 @@ export default function PlatformPresenceScreen() {
         }
       }
       if (!keepStale) {
-        setStalePlatformCode(null);
+        updateStalePlatformCode(null);
       }
     } catch (loadError) {
       if (
@@ -1659,7 +1710,7 @@ export default function PlatformPresenceScreen() {
       pendingConfirmationRef.current = null;
       setSummary(null);
       setPendingPlatformCode(null);
-      setStalePlatformCode(null);
+      updateStalePlatformCode(null);
       setPendingConfirmation(null);
       setConfirmReason("");
       setConfirmValidationError(null);
@@ -1769,7 +1820,7 @@ export default function PlatformPresenceScreen() {
           );
         }
         if (event.platformCode) {
-          setStalePlatformCode(event.platformCode);
+          updateStalePlatformCode(event.platformCode);
           if (typeof event.expectedBound === "boolean") {
             const existing = pendingOutcomeCheckRef.current;
             if (
@@ -2077,7 +2128,7 @@ export default function PlatformPresenceScreen() {
     platformCode: PlatformCode,
   ) => {
     if (!updated || typeof updated !== "object" || !updated.platformCode) {
-      setStalePlatformCode(platformCode);
+      updateStalePlatformCode(platformCode);
       return;
     }
     if (
@@ -2114,7 +2165,7 @@ export default function PlatformPresenceScreen() {
     });
     reconcileConfirmationForRecord(updated);
     pendingOutcomeCheckRef.current = null;
-    setStalePlatformCode(null);
+    updateStalePlatformCode(null);
   };
   reconcileRef.current = reconcilePresenceRecord;
 
@@ -2258,7 +2309,7 @@ export default function PlatformPresenceScreen() {
         )
       ) {
         if (!mutatingRef.current && !isDefinitePreWriteRejection(mutationError)) {
-          setStalePlatformCode(platformCode);
+          updateStalePlatformCode(platformCode);
           ++requestEpochRef.current;
           lastAppliedSyncSeqRef.current = publishPlatformPresenceSync({
             type: "sync_uncertain",
@@ -2322,7 +2373,7 @@ export default function PlatformPresenceScreen() {
             mutationToken,
           });
         }
-        setStalePlatformCode(platformCode);
+        updateStalePlatformCode(platformCode);
         ++requestEpochRef.current;
         lastAppliedSyncSeqRef.current = publishPlatformPresenceSync({
           type: "sync_uncertain",
@@ -2387,7 +2438,7 @@ export default function PlatformPresenceScreen() {
         mutationToken,
       )
     ) {
-      setStalePlatformCode(platformCode);
+      updateStalePlatformCode(platformCode);
       ++requestEpochRef.current;
       lastAppliedSyncSeqRef.current = publishPlatformPresenceSync({
         type: "sync_uncertain",
@@ -2423,6 +2474,9 @@ export default function PlatformPresenceScreen() {
     action: PendingConfirmationState["action"],
     requiresReason = false,
   ) => {
+    if (isPlatformPendingVerification(item.record.platformCode)) {
+      return;
+    }
     setActionError(null);
     setConfirmReason("");
     setConfirmValidationError(null);
@@ -2450,6 +2504,11 @@ export default function PlatformPresenceScreen() {
     }
     if (isDeviceOffline) {
       setActionError(() => () => driverMessage("m2065"));
+      return;
+    }
+    if (isPlatformPendingVerification(confirmation.platformCode)) {
+      pendingConfirmationRef.current = null;
+      cancelConfirmation();
       return;
     }
     const liveRecord = latestPresencesRef.current.find(
@@ -2573,6 +2632,21 @@ export default function PlatformPresenceScreen() {
         summary.ownedDispatchBlock.platformCode !==
           PLATFORM_CODE_FORWARDER_SANDBOX),
   );
+  const incidentHeld = Boolean(summary?.driverSuppression?.incidentHeld);
+  const onLeave = Boolean(summary?.driverSuppression?.onLeave);
+  const driverSuppressionBanner =
+    emptyReason !== "permission_denied" && (incidentHeld || onLeave)
+      ? {
+          tone: incidentHeld ? ("danger" as const) : ("warn" as const),
+          title: incidentHeld ? driverMessage("m2032") : driverMessage("m2031"),
+          body: [
+            incidentHeld ? driverMessage("m2037") : null,
+            onLeave ? driverMessage("m2045") : null,
+          ]
+            .filter((part): part is string => Boolean(part))
+            .join("\n"),
+        }
+      : null;
   const emptyState = emptyReason
     ? emptyStateCopy(emptyReason, hasDriverDispatchSuppression)
     : null;
@@ -2660,6 +2734,30 @@ export default function PlatformPresenceScreen() {
           title={driverMessage("m1256")}
           body={localizeDriverText(actionError)}
           icon={<Ionicons name="alert-circle" size={16} color={THEME.danger} />}
+        />
+      ) : null}
+
+      {driverSuppressionBanner ? (
+        <Banner
+          theme={THEME}
+          tone={driverSuppressionBanner.tone}
+          title={driverSuppressionBanner.title}
+          body={driverSuppressionBanner.body}
+          icon={
+            <Ionicons
+              name={
+                driverSuppressionBanner.tone === "danger"
+                  ? "alert-circle"
+                  : "warning"
+              }
+              size={16}
+              color={
+                driverSuppressionBanner.tone === "danger"
+                  ? THEME.danger
+                  : THEME.warn
+              }
+            />
+          }
         />
       ) : null}
 

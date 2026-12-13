@@ -3016,9 +3016,16 @@ describe("Round 12 Finding 3: busy protection on driver online/offline (service 
       status: 409,
       code: "PLATFORM_DRIVER_BUSY",
     });
+    await expect(
+      controller.unbindAccount(d, { ...cmd, reason: "try unbind while busy" }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_DRIVER_BUSY",
+    });
 
     const summary = await controller.getSummary(d);
     expect(summary.data.presences[0]).toMatchObject({
+      accountId: bound.data.accountId,
       status: "busy",
       canReceiveOrders: false,
       availableActions: [
@@ -3030,7 +3037,8 @@ describe("Round 12 Finding 3: busy protection on driver online/offline (service 
         },
         {
           action: "unbind",
-          enabled: true,
+          enabled: false,
+          disabledReasonCode: "DRIVER_BUSY",
           requiresReason: true,
           riskLevel: "high",
         },
@@ -3038,10 +3046,52 @@ describe("Round 12 Finding 3: busy protection on driver online/offline (service 
     });
     expect(await service.findDispatchBlockingPresence(d.actorId!)).toBeNull();
 
-    // System/internal path can legally clear busy
+    // Stale binding epoch conflict still returns 409 PLATFORM_BINDING_CHANGED even if busy
+    await expect(
+      controller.unbindAccount(d, {
+        ...b,
+        expectedAccountId: bound.data.accountId,
+        expectedBindingEpoch: "stale-epoch",
+        reason: "stale epoch",
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_BINDING_CHANGED",
+    });
+
+    // System/internal path can legally clear busy via setOnline or unbindAccount
     const cleared = await service.setOnline(d.actorId!, "forwarder_sandbox");
     expect(cleared.status).toBe("online");
     expect(cleared.canReceiveOrders).toBe(true);
+
+    // Non-busy driver unbind succeeds, and system unbind while busy also succeeds
+    await controller.setBusy(d, b);
+    const sysUnbound = await controller.unbindAccount(
+      {
+        authMode: "bootstrap_headers",
+        actorType: "system",
+        actorId: "system-dispatch",
+        realm: "system",
+        tenantId: null,
+        roleFamilies: [],
+        roles: [],
+        scopes: ["driver:read", "driver:write"],
+      },
+      { ...b, reason: "system clear after trip" },
+      d.actorId!,
+    );
+    expect(sysUnbound.data.accountId).toBeNull();
+    expect(sysUnbound.data.bindingState).toBe("not_bound");
+
+    const rebound = await controller.bindAccount(d, { ...b, accountId: "sandbox-busy-02" });
+    const driverUnbound = await controller.unbindAccount(d, {
+      ...b,
+      expectedAccountId: rebound.data.accountId,
+      expectedBindingEpoch: rebound.data.bindingEpoch,
+      reason: "normal unbind when not busy",
+    });
+    expect(driverUnbound.data.accountId).toBeNull();
+    expect(driverUnbound.data.bindingState).toBe("not_bound");
   });
 
   it("enforces SQL-level online_status <> 'busy' guard when cross-instance driver setOnline/setOffline UPDATE lands after setBusy on the same epoch", async () => {
@@ -3108,6 +3158,28 @@ describe("Round 12 Finding 3: busy protection on driver online/offline (service 
         }
         if (normalized.includes("online_status <> 'busy'") && existing.online_status === "busy") {
           return { rows: [], rowCount: 0 };
+        }
+        if (normalized.includes("account_id = NULL")) {
+          const next: StoredRow = {
+            ...existing,
+            account_id: null,
+            online_status: String(values[3]),
+            eligibility: String(values[4]),
+            token_expires_at: null,
+            reauth_required: false,
+            last_heartbeat_at: null,
+            updated_at: new Date(),
+            record: {
+              ...existing.record,
+              accountId: null,
+              status: String(values[3]),
+              eligibility: String(values[4]),
+              _bindingEpoch: null,
+              _rowVersion: 0,
+            },
+          };
+          rows.set(key, next);
+          return { rows: [next], rowCount: 1 };
         }
         const nextStatus = normalized.includes("online_status = 'online'")
           ? "online"
@@ -3224,5 +3296,40 @@ describe("Round 12 Finding 3: busy protection on driver online/offline (service 
     expect(observedUpdateSqls[3]).toContain("online_status = 'busy'");
     expect(observedUpdateSqls[4]).toContain("online_status <> 'busy'");
     expect(rows.get(`${raceDriver.actorId!}:forwarder_sandbox`)?.online_status).toBe("busy");
+
+    // 3) Reset to online, then delayed driver unbindAccount collides with setBusy -> rejected 409 PLATFORM_DRIVER_BUSY, account preserved
+    await s1.setOnline(raceDriver.actorId!, "forwarder_sandbox");
+    updateArrivedPromise = new Promise<void>((r) => {
+      updateArrived = r;
+    });
+    releaseUpdatePromise = new Promise<void>((r) => {
+      releaseUpdate = r;
+    });
+    delayNextUpdate = true;
+    const delayedUnbind = c2.unbindAccount(raceDriver, {
+      ...cmd,
+      reason: "sql race unbind while busy",
+    });
+    await updateArrivedPromise;
+    await s1.setBusy(raceDriver.actorId!, "forwarder_sandbox");
+    releaseUpdate();
+    await expect(delayedUnbind).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_DRIVER_BUSY",
+    });
+    expect(observedUpdateSqls[observedUpdateSqls.length - 1]).toContain(
+      "online_status <> 'busy'",
+    );
+    expect(rows.get(`${raceDriver.actorId!}:forwarder_sandbox`)?.online_status).toBe("busy");
+    expect(rows.get(`${raceDriver.actorId!}:forwarder_sandbox`)?.account_id).toBe(
+      "sandbox-sql-busy",
+    );
+
+    // 4) System/internal unbindAccount still clears busy legally
+    const sysCleared = await s1.unbindAccount(raceDriver.actorId!, "forwarder_sandbox", {
+      reason: "system end trip unbind",
+    });
+    expect(sysCleared.accountId).toBeNull();
+    expect(sysCleared.bindingState).toBe("not_bound");
   });
 });

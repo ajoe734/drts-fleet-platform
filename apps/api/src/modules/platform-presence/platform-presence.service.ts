@@ -423,12 +423,14 @@ export class PlatformPresenceService {
     record: PlatformPresenceRecord,
     expectedAccountId: string,
     expectedToken?: PresenceConcurrencyToken,
+    options?: { rejectIfBusy?: boolean | undefined },
   ): Promise<PlatformPresenceRecord | null> {
     if (this.dbEnabled()) {
       return this.repo!.unbindBoundAccount(
         record,
         expectedAccountId,
         expectedToken,
+        options,
       );
     }
     const bucket = this.getMemoryBucket(record.driverId);
@@ -446,6 +448,9 @@ export class PlatformPresenceService {
       expectedToken &&
       currentToken.bindingEpoch !== expectedToken.bindingEpoch
     ) {
+      return null;
+    }
+    if (options?.rejectIfBusy && current.status === "busy") {
       return null;
     }
     bucket.set(record.platformCode, record);
@@ -1056,6 +1061,14 @@ export class PlatformPresenceService {
           );
         }
       }
+      if (options?.enforceDriverSelfService && existing?.status === "busy") {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "PLATFORM_DRIVER_BUSY",
+          `Platform ${platformCode} cannot be unbound while a trip is active.`,
+          { driverId, platformCode },
+        );
+      }
 
       // Resolve suspension signals before mutating adapter or DB state so a
       // transient read failure never leaves an unbind persisted while the
@@ -1089,12 +1102,19 @@ export class PlatformPresenceService {
         record,
         existingAccountId,
         existingToken,
+        options?.enforceDriverSelfService ? { rejectIfBusy: true } : undefined,
       );
       if (!saved) {
         return await this.throwBindingConflictAfterFailedWrite(
           driverId,
           platformCode,
           `No ${platformCode} account is bound for this driver.`,
+          {
+            expectedAccountId: existingAccountId,
+            expectedBindingEpoch: existingToken?.bindingEpoch ?? null,
+            rejectIfBusy: Boolean(options?.enforceDriverSelfService),
+            busyMessage: `Platform ${platformCode} cannot be unbound while a trip is active.`,
+          },
         );
       }
       return this.attachBindingState(saved, suspensionContext, {
@@ -1411,12 +1431,22 @@ export class PlatformPresenceService {
         riskLevel: "medium",
       });
     }
-    actions.push({
-      action: "unbind",
-      enabled: true,
-      requiresReason: true,
-      riskLevel: "high",
-    });
+    if (input.status === "busy") {
+      actions.push({
+        action: "unbind",
+        enabled: false,
+        disabledReasonCode: "DRIVER_BUSY",
+        requiresReason: true,
+        riskLevel: "high",
+      });
+    } else {
+      actions.push({
+        action: "unbind",
+        enabled: true,
+        requiresReason: true,
+        riskLevel: "high",
+      });
+    }
     return actions;
   }
 
