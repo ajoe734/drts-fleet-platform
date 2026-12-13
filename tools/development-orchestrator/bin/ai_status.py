@@ -1797,10 +1797,9 @@ def sync_all(state: dict[str, Any]) -> None:
 
 
 def mark_blockers_resolved(state: dict[str, Any], task_id: str) -> None:
-    for blocker in state.get("blockers", []):
-        if blocker["task_id"] == task_id and blocker["status"] == "open":
-            blocker["status"] = "resolved"
-            blocker["resolved_at"] = iso_now()
+    for blocker in open_task_blockers(state.get("blockers"), task_id):
+        blocker["status"] = "resolved"
+        blocker["resolved_at"] = iso_now()
 
 
 def mark_handoffs_done(state: dict[str, Any], task_id: str) -> None:
@@ -2078,8 +2077,7 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
     resolved_open_blockers = [
         {key: row.get(key) for key in ("created_at", "owner", "waiting_for")}
         | {"message": str(row.get("message") or "")[:300]}
-        for row in state.get("blockers", [])
-        if isinstance(row, dict) and row.get("task_id") == task_id and row.get("status") == "open"
+        for row in open_task_blockers(state.get("blockers"), task_id)
     ]
     # For candidate CI recovery this resolves exactly the fingerprinted set,
     # re-read under the same lock above.
@@ -2221,6 +2219,10 @@ def validate_candidate_ci_resume(
         )
     if os.environ.get("TASK_RESUME_BLOCKER_FINGERPRINT", "").strip() != fingerprint:
         raise SystemExit("Open blockers changed after the Chair observation")
+    # A note or operational hold can supersede the decision without changing
+    # the candidate identity or the set of open blockers.
+    if os.environ.get("TASK_CLAIM_SNAPSHOT") != claim_snapshot(task):
+        raise SystemExit("Task changed before candidate CI recovery")
     if (
         os.environ.get("CANDIDATE_HEAD_SHA", "").strip() != identity["candidate_sha"]
         or os.environ.get("CANDIDATE_BRANCH", "").strip() != identity["candidate_branch"]
@@ -2596,6 +2598,15 @@ def command_system_block(state: dict[str, Any], args: list[str]) -> None:
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
     timestamp = iso_now()
+    # Keep an independent hold visible even to a later Chair decision with
+    # a fresh snapshot of a previously CI-only wait.
+    identity = candidate_ci_recovery_identity(task)
+    if identity and candidate_ci_blockers_recoverable(state.get("blockers"), task, identity):
+        state["blockers"].append({
+            "task_id": task_id, "owner": task["owner"],
+            "waiting_for": task.get("waiting_for") or task["owner"],
+            "message": message, "status": "open", "kind": "general", "created_at": timestamp,
+        })
     task["status"] = "blocked"
     task["next"] = message
     task["last_update"] = timestamp

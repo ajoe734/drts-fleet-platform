@@ -103,9 +103,9 @@ def parent_resume_blocker(
     completed_at = _timestamp(helper.get("resolved_parent_at"))
     if completed_at is None:
         return "helper has no verifiable parent resolution time"
-    for blocker in status.get("blockers", []) or []:
-        if not isinstance(blocker, dict) or blocker.get("task_id") != parent.get("id") or blocker.get("status") != "open":
-            continue
+    from .chair_policy import open_task_blockers
+
+    for blocker in open_task_blockers(status.get("blockers"), parent["id"]):
         blocked_at = _timestamp(blocker.get("created_at"))
         if blocked_at is not None and (completed_at is None or blocked_at > completed_at):
             return "parent has an open blocker newer than the completed helper"
