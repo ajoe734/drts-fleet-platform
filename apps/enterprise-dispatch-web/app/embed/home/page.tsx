@@ -73,11 +73,11 @@ export default async function EmbedHomePage() {
               }}
             >
               <strong>
-                {item.pickupAddress} → {item.dropoffAddress}
+                {item.pickup.address} → {item.dropoff.address}
               </strong>
               <span style={{ fontSize: 13, color: tc.ink2 }}>
                 {formatEnterpriseBookingTime(item.reservationWindowStart)} ·{" "}
-                {tr(`status.order.${item.status}`)}
+                {tr(`status.order.${item.orderStatus}`)}
               </span>
             </Link>
           ))

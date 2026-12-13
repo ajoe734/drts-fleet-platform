@@ -3,6 +3,7 @@ import {
   BOOKING_STATUSES,
   OWNED_ORDER_STATUSES,
   type BookingRecord,
+  type OwnedOrderStatus,
   type TenantBookingApprovalState,
 } from "@drts/contracts";
 import { EmbedFrame, EmbedGate } from "@/components/ent-embed-screens";
@@ -33,20 +34,6 @@ function identifier(value: unknown): value is string {
   );
 }
 
-export async function upcoming(
-  client: EnterpriseDispatchTenantClient,
-  tenantId: string,
-) {
-  const dashboard = await client.getDashboardSummary();
-  if (dashboard.tenantId !== tenantId) throw new Error("Mismatched dashboard");
-  return dashboard.upcomingBookings.filter(
-    (item) =>
-      item.serviceProduct === "enterprise_dispatch" &&
-      identifier(item.bookingId) &&
-      identifier(item.orderId),
-  );
-}
-
 const approvalStates: Record<TenantBookingApprovalState, boolean> = {
   not_required: true,
   pending: true,
@@ -61,9 +48,10 @@ function isEnterpriseBooking(record: BookingRecord, tenantId: string) {
     record?.tenantId === tenantId &&
     identifier(record.bookingId) &&
     identifier(record.orderId) &&
-    !record.partnerId &&
-    !record.partnerProgramId &&
-    !record.partnerEntrySlug &&
+    record.partnerId === null &&
+    record.partnerProgramId === null &&
+    record.partnerEntrySlug === null &&
+    !record.partnerBookingDetails &&
     record.serviceBucket === "business_dispatch" &&
     record.businessDispatchSubtype === "enterprise_dispatch" &&
     BOOKING_STATUSES.includes(record.status) &&
@@ -72,6 +60,75 @@ function isEnterpriseBooking(record: BookingRecord, tenantId: string) {
     typeof record.pickup?.address === "string" &&
     typeof record.dropoff?.address === "string" &&
     typeof record.passenger?.name === "string"
+  );
+}
+
+async function readEnterpriseBooking(
+  client: EnterpriseDispatchTenantClient,
+  tenantId: string,
+  bookingId: string,
+  orderId?: string,
+) {
+  const record = await client.getBooking(bookingId);
+  return isEnterpriseBooking(record, tenantId) &&
+    record.bookingId === bookingId &&
+    (orderId === undefined || record.orderId === orderId)
+    ? record
+    : null;
+}
+
+const upcomingStatuses = new Set<OwnedOrderStatus>([
+  "created",
+  "recording_pending",
+  "ready_for_dispatch",
+  "preassigned",
+  "assigned",
+  "driver_accepted",
+  "enroute_pickup",
+  "arrived_pickup",
+  "redispatch_required",
+  "delayed_queue",
+]);
+
+export async function upcoming(
+  client: EnterpriseDispatchTenantClient,
+  tenantId: string,
+) {
+  const dashboard = await client.getDashboardSummary();
+  if (dashboard.tenantId !== tenantId) throw new Error("Mismatched dashboard");
+  // The dashboard's five summaries include partner orders of the same
+  // subtype. Only render fields from a verified, still upcoming booking.
+  const records = await Promise.all(
+    dashboard.upcomingBookings.map(async (item) => {
+      if (
+        item.serviceProduct !== "enterprise_dispatch" ||
+        !identifier(item.bookingId) ||
+        !identifier(item.orderId) ||
+        !upcomingStatuses.has(item.status)
+      )
+        return null;
+      try {
+        return await readEnterpriseBooking(
+          client,
+          tenantId,
+          item.bookingId,
+          item.orderId,
+        );
+      } catch (error) {
+        if ((error as { statusCode?: number } | null)?.statusCode === 404)
+          return null;
+        throw error;
+      }
+    }),
+  );
+  const now = Date.now();
+  return records.filter(
+    (record): record is BookingRecord =>
+      record !== null &&
+      record.status === "active" &&
+      approvalStates[record.approvalState] &&
+      upcomingStatuses.has(record.orderStatus) &&
+      Date.parse(record.reservationWindowStart) >= now,
   );
 }
 
@@ -140,12 +197,13 @@ export async function renderBookingStatus(
       identifier(bookingId) &&
       (orderId === undefined || identifier(orderId))
     ) {
-      const record = await client.getBooking(bookingId);
-      if (
-        !isEnterpriseBooking(record, session.tenantId) ||
-        record.bookingId !== bookingId ||
-        (orderId !== undefined && record.orderId !== orderId)
-      ) {
+      const record = await readEnterpriseBooking(
+        client,
+        session.tenantId,
+        bookingId,
+        orderId,
+      );
+      if (!record) {
         message = "bookingLifecycle.detail.notFound.title";
       } else if (screen === "trip" && !isActiveTrip(record)) {
         message = "trip.empty.title";
