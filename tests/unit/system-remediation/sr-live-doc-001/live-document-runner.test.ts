@@ -1,7 +1,13 @@
-import { describe, expect, it } from "vitest";
-import { generateKeyPairSync } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { join } from "node:path";
+import { buffer } from "node:stream/consumers";
 
+import { getIamTenantRoleScopes } from "@drts/contracts";
+import { verifyControlledDownloadSignature } from "../../../../apps/api/src/common/controlled-download";
+import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { BillingSettlementController } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.controller";
+import { BillingSettlementService } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.service";
 import { buildArtifactText } from "../../../../apps/bank-console-web/app/artifacts/artifact-crypto";
 import {
   downloadArtifact,
@@ -20,6 +26,160 @@ const VERIFIER_SCRIPT_PATH = join(
 function fakeFetch(response: Response): FetchLike {
   return (async () => response) as unknown as FetchLike;
 }
+
+describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
+  const bankOrigin = "https://bank.example.invalid";
+  const statementPath = "/artifacts/statements/2026-08.pdf";
+  const statementUrl = `${bankOrigin}${statementPath}?bank=offline`;
+  const candidateSha = "a".repeat(40);
+
+  beforeEach(() => {
+    vi.stubEnv("SR_LIVE_DOC_LIVE_TARGET_ORIGIN", bankOrigin);
+    vi.stubEnv("SR_LIVE_DOC_LIVE_STATEMENT_PATH", statementPath);
+    vi.stubEnv("CANDIDATE_SHA", candidateSha);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  async function renderStatement(tenantId: string) {
+    const service = new BillingSettlementService(
+      new AuditNotificationService(),
+    );
+    await service.handleOwnedMobilityTripCompleted({
+      tenantId,
+      driverId: "driver-offline",
+      orderId: "trip-offline",
+      bookingId: null,
+      completedAt: "2026-08-10T03:00:00Z",
+      grossEarning: { amountMinor: 120000, currency: "TWD" },
+      orderSource: "portal",
+      serviceBucket: "business_dispatch",
+      businessDispatchSubtype: "credit_card_airport_transfer",
+      costCenterCode: null,
+      riderId: null,
+      partnerId: "issuer-offline",
+      partnerProgramId: null,
+      partnerEntrySlug: null,
+      eligibilityVerificationId: null,
+      issuerAuthorizationRef: "auth-offline",
+      benefitReference: "benefit-offline",
+    });
+    const controller = new BillingSettlementController(service);
+    const headers = new Headers();
+    const file = await controller.downloadTenantSettlementStatementArtifact(
+      "2026-08",
+      tenantId,
+      "request-offline",
+      {
+        authMode: "bootstrap_headers",
+        actorType: "tenant_admin",
+        actorId: "finance-offline",
+        realm: "tenant",
+        tenantId,
+        roleFamilies: ["tenant"],
+        roles: ["tenant_finance_admin"],
+        scopes: [...(getIamTenantRoleScopes("tenant_finance_admin") ?? [])],
+        requestId: "request-offline",
+      },
+      { setHeader: (name, value) => headers.set(name, value) },
+    );
+
+    // Stand in for HTTP and the bank console's forwarding boundary only.
+    const bytes = await buffer(file.getStream());
+    headers.set("content-type", file.getHeaders().type ?? "");
+    headers.delete("x-drts-download-url");
+    headers.set("x-drts-candidate-sha", candidateSha);
+    return { bytes, headers };
+  }
+
+  it("verifies the PDF download HMAC but rejects the same bytes for independent signing", async () => {
+    const tenantId = "tenant-offline";
+    const signingSecret = randomBytes(32).toString("hex");
+    vi.stubEnv("CONTROLLED_DOWNLOAD_SIGNING_SECRET", signingSecret);
+    const { bytes, headers } = await renderStatement(tenantId);
+    const download = await downloadArtifact(
+      statementUrl,
+      {},
+      fakeFetch(new Response(new Uint8Array(bytes), { headers })),
+    );
+    expect(download.status).toBe(200);
+    expect(download.candidateSha).toBe(candidateSha);
+    expect(download.contentType).toBe("application/pdf");
+    expect(download.bytes!.equals(bytes)).toBe(true);
+    expect(download.bytes!.subarray(0, 5).toString()).toBe("%PDF-");
+    const claims = {
+      kind: "report",
+      subjectId: headers.get("x-drts-artifact-id")!,
+      manifestHash: headers.get("x-drts-artifact-sha256")!,
+      signedAt: headers.get("x-drts-signed-at")!,
+      expiresAt: headers.get("x-drts-expires-at")!,
+      keyId: headers.get("x-drts-signature-key-id")!,
+      signatureVersion: Number(headers.get("x-drts-signature-version")),
+      signature: headers.get("x-drts-signature")!,
+    };
+    expect(claims.subjectId).toBe(`settlement-statement-${tenantId}-2026-08`);
+    expect(claims.manifestHash).toBe(sha256Hex(download.bytes!));
+    expect(claims.signature).toMatch(/^[a-f0-9]{64}$/);
+    expect(
+      verifyControlledDownloadSignature(claims, { signingSecret }),
+    ).toEqual({
+      ok: true,
+    });
+    const statementHash = headers.get("x-drts-statement-manifest-hash")!;
+    expect(statementHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(
+      verifyControlledDownloadSignature(
+        { ...claims, manifestHash: statementHash },
+        { signingSecret },
+      ),
+    ).toEqual({ ok: false, reason: "signature_invalid" });
+
+    const { publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const outcome = runIndependentBankVerifier({
+      verifierScriptPath: VERIFIER_SCRIPT_PATH,
+      artifactBytes: download.bytes!,
+      publicKeyPem: publicKey
+        .export({ type: "spki", format: "pem" })
+        .toString(),
+    });
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.ok).toBe(false);
+    expect(outcome.stderr).toContain("UnicodeDecodeError");
+    expect(outcome.stdout).toBe("");
+    expect(outcome.signatureStatus).toBe("UNKNOWN");
+    expect(outcome.signatureVerified).toBeNull();
+    expect(liveSigningGatePassed(outcome)).toBe(false);
+    expect(outcome.diagnostic).toBe("PDF_UNSUPPORTED_BY_TEXT_VERIFIER");
+    expect(outcome.hashMatch).toBeNull();
+  });
+
+  it.each([
+    [undefined, candidateSha, "Missing CANDIDATE_SHA"],
+    ["unknown", "unknown", "Invalid CANDIDATE_SHA"],
+    [candidateSha, undefined, "Missing x-drts-candidate-sha"],
+    [candidateSha, " ", "Missing x-drts-candidate-sha"],
+    [candidateSha, "unconfigured", "Mismatch x-drts-candidate-sha"],
+    [candidateSha, "b".repeat(40), "Mismatch x-drts-candidate-sha"],
+  ] as const)(
+    "rejects candidate %s with response SHA %s (%s)",
+    async (expected, received, reason) => {
+      vi.stubEnv("CANDIDATE_SHA", expected);
+      vi.stubEnv("GITHUB_SHA", candidateSha);
+      vi.stubEnv("WORKFLOW_SHA", candidateSha);
+      const headers = new Headers();
+      if (received !== undefined) headers.set("x-drts-candidate-sha", received);
+      await expect(
+        downloadArtifact(
+          statementUrl,
+          {},
+          fakeFetch(new Response("statement", { headers })),
+        ),
+      ).rejects.toThrow(reason);
+    },
+  );
+});
 
 describe("SR-LIVE-DOC-RUNNER-001: live-document-runner adapters (test doubles only)", () => {
   describe("sha256Hex", () => {
@@ -82,6 +242,21 @@ describe("SR-LIVE-DOC-RUNNER-001: live-document-runner adapters (test doubles on
   });
 
   describe("runIndependentBankVerifier + liveSigningGatePassed", () => {
+    it("distinguishes a missing text manifest from a PDF or a proven digest mismatch", () => {
+      const outcome = runIndependentBankVerifier({
+        verifierScriptPath: VERIFIER_SCRIPT_PATH,
+        artifactBytes: Buffer.from("Statement without a manifest"),
+      });
+      expect(outcome.exitCode).toBe(1);
+      expect(outcome.stderr).toContain(
+        "Missing manifest delimiter in artifact",
+      );
+      expect(outcome.diagnostic).toBe("INVALID_TEXT_MANIFEST");
+      expect(outcome.hashMatch).toBeNull();
+      expect(outcome.signatureVerified).toBeNull();
+      expect(liveSigningGatePassed(outcome)).toBe(false);
+    });
+
     it("clears the live signing gate for a genuinely SIGNED, untampered artifact with the correct public key", () => {
       const keyPair = generateKeyPairSync("rsa", {
         modulusLength: 2048,
@@ -108,8 +283,41 @@ describe("SR-LIVE-DOC-RUNNER-001: live-document-runner adapters (test doubles on
       expect(liveSigningGatePassed(outcome)).toBe(true);
     });
 
+    it("rejects a SIGNED manifest without the public key or signature bytes", () => {
+      const { publicKey, privateKey } = generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      const text = buildArtifactText("OFFLINE STATEMENT", {
+        signingConfig: { privateKeyPem: privateKey, keyId: "offline" },
+      });
+      const noKey = runIndependentBankVerifier({
+        verifierScriptPath: VERIFIER_SCRIPT_PATH,
+        artifactBytes: Buffer.from(text),
+      });
+      expect(noKey.stdout).toContain("no public key was supplied");
+      expect(noKey.exitCode).toBe(1);
+      expect(liveSigningGatePassed(noKey)).toBe(false);
+
+      const noSignature = runIndependentBankVerifier({
+        verifierScriptPath: VERIFIER_SCRIPT_PATH,
+        artifactBytes: Buffer.from(text.replace(/^Digital Signature.*$/m, "")),
+        publicKeyPem: publicKey,
+      });
+      expect(noSignature.exitCode).toBe(1);
+      expect(noSignature.hashMatch).toBe(true);
+      expect(noSignature.signatureVerified).toBe(false);
+      expect(noSignature.stdout).toContain(
+        "OpenSSL Signature Verification: FAILED",
+      );
+      expect(liveSigningGatePassed(noSignature)).toBe(false);
+    });
+
     it("does not clear the live signing gate for an explicitly UNSIGNED artifact, even though the artifact is itself valid", () => {
-      const artifactText = buildArtifactText("STATEMENT PAYLOAD: TWD 1,200");
+      const artifactText = buildArtifactText("STATEMENT PAYLOAD: TWD 1,200", {
+        signingConfig: { privateKeyPem: null },
+      });
 
       const outcome = runIndependentBankVerifier({
         verifierScriptPath: VERIFIER_SCRIPT_PATH,
