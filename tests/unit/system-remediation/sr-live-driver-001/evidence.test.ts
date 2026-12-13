@@ -5176,6 +5176,643 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
       });
     });
   });
+
+  describe("round-8 hardening (Codex findings on 3f9b239ad)", () => {
+    const camelToSnake = (key: string): string =>
+      key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
+
+    const deepToSnake = (value: unknown): unknown => {
+      if (Array.isArray(value)) {
+        return value.map(deepToSnake);
+      }
+      if (value !== null && typeof value === "object") {
+        return Object.fromEntries(
+          Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+            camelToSnake(k),
+            deepToSnake(v),
+          ]),
+        );
+      }
+      return value;
+    };
+
+    const toSnakeCaseApiEnvelope = (
+      data: unknown,
+      requestId: string,
+      timestamp: string,
+    ): Record<string, unknown> => ({
+      data: deepToSnake(data),
+      meta: {
+        request_id: requestId,
+        timestamp,
+      },
+    });
+
+    const runRound8Case = (
+      mutatePre?: (bundle: DriverLiveEvidenceBundleInput) => void,
+      mutateAttachment?: (
+        index: number,
+        payload: Record<string, unknown>,
+      ) => boolean,
+    ) => {
+      const tmpDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "sr-live-driver-r8-"),
+      );
+      try {
+        const bundle = makeValidBundle();
+        mutatePre?.(bundle);
+        const { evidenceRoot, bundlePath, env } = materializeEvidenceBundle(
+          bundle,
+          tmpDir,
+        );
+        if (mutateAttachment) {
+          let changed = false;
+          for (let i = 0; i < bundle.scenarios.length; i += 1) {
+            const scenario = bundle.scenarios[i]!;
+            const fullPath = path.join(
+              evidenceRoot,
+              scenario.redacted_evidence_path,
+            );
+            const payload = JSON.parse(
+              fs.readFileSync(fullPath, "utf8"),
+            ) as Record<string, unknown>;
+            if (mutateAttachment(i, payload)) {
+              const raw = JSON.stringify(payload);
+              fs.writeFileSync(fullPath, raw, "utf8");
+              scenario.redacted_evidence_sha256 = sha256Hex(raw);
+              changed = true;
+            }
+          }
+          if (changed) {
+            fs.writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+          }
+        }
+        return loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    it("rejects emulator/simulator models, synthetic backend versions, CJK non-live claims, and negative outcome/readback JSON while preserving synthetic trips", () => {
+      // 1a & 1b. Android Emulator / iPhone 15 Simulator in devices[].model must fail
+      const androidEmu = runRound8Case((b) => {
+        b.devices[0]!.model = "Android Emulator";
+      });
+      expect(androidEmu.passed).toBe(false);
+      expect(androidEmu.liveAcceptanceEligible).toBe(false);
+      expect(androidEmu.canAutoRecordAcceptance).toBe(false);
+      expect(androidEmu.errors.map((e) => e.code)).toContain(
+        "NON_PHYSICAL_DEVICE_REJECTED",
+      );
+
+      const iosSim = runRound8Case((b) => {
+        b.devices[1]!.model = "iPhone 15 Simulator";
+      });
+      expect(iosSim.passed).toBe(false);
+      expect(iosSim.liveAcceptanceEligible).toBe(false);
+      expect(iosSim.canAutoRecordAcceptance).toBe(false);
+      expect(iosSim.errors.map((e) => e.code)).toContain(
+        "NON_PHYSICAL_DEVICE_REJECTED",
+      );
+
+      // 1c. synthetic_unit_fixture-1.2.3 in observedBackendVersion + backendVersionReadback.observedVersion must fail
+      const synVer = runRound8Case((b) => {
+        b.versionBinding.observedBackendVersion =
+          "synthetic_unit_fixture-1.2.3";
+        b.versionBinding.backendVersionReadback!.observedVersion =
+          "synthetic_unit_fixture-1.2.3";
+      });
+      expect(synVer.passed).toBe(false);
+      expect(synVer.liveAcceptanceEligible).toBe(false);
+      expect(synVer.canAutoRecordAcceptance).toBe(false);
+      expect(synVer.errors.map((e) => e.code)).toContain(
+        "SYNTHETIC_EVIDENCE_REJECTED",
+      );
+
+      // 1d. CJK synthetic/non-physical observation on [18] must fail
+      const cjkNonLive = runRound8Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient =
+          "僅為合成資料，非實機測試";
+      });
+      expect(cjkNonLive.passed).toBe(false);
+      expect(cjkNonLive.liveAcceptanceEligible).toBe(false);
+      expect(cjkNonLive.canAutoRecordAcceptance).toBe(false);
+      expect(cjkNonLive.errors.map((e) => e.code)).toContain(
+        "SYNTHETIC_EVIDENCE_REJECTED",
+      );
+
+      // 1e. API envelope with outcome="not_run" and readback_observed=false on [18] must fail
+      const notRunJson = runRound8Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            { outcome: "not_run", readback_observed: false },
+            "REQ-R8-1E",
+            "2026-12-13T10:19:45Z",
+          ),
+        );
+      });
+      expect(notRunJson.passed).toBe(false);
+      expect(notRunJson.liveAcceptanceEligible).toBe(false);
+      expect(notRunJson.canAutoRecordAcceptance).toBe(false);
+
+      // 1f. All 22 scenarios declaring offline simulation must fail
+      const allOfflineSim = runRound8Case((b) => {
+        for (const s of b.scenarios) {
+          s.observed_client = "僅為離線模擬，未實機執行";
+          s.observed_server_or_recipient = "僅為離線模擬，未實機執行";
+        }
+      });
+      expect(allOfflineSim.passed).toBe(false);
+      expect(allOfflineSim.liveAcceptanceEligible).toBe(false);
+      expect(allOfflineSim.canAutoRecordAcceptance).toBe(false);
+      expect(allOfflineSim.errors.map((e) => e.code)).toContain(
+        "SYNTHETIC_EVIDENCE_REJECTED",
+      );
+
+      // 1g. Positive control: legitimate synthetic trip / synthetic event CJK wording passes
+      const syntheticTripPositive = runRound8Case((b) => {
+        b.scenarios[4]!.observed_server_or_recipient =
+          "專屬測試租戶之合成行程已完成回讀，已清除合成事件且未影響既有客戶資料";
+      });
+      expect(syntheticTripPositive.passed).toBe(true);
+      expect(syntheticTripPositive.liveAcceptanceEligible).toBe(true);
+      expect(syntheticTripPositive.canAutoRecordAcceptance).toBe(false);
+      expect(syntheticTripPositive.errors).toEqual([]);
+    });
+
+    it("rejects attachment server_readback ID mismatches, empty/null proof even without completed status, and non-revoked cleanup flags", () => {
+      // 2a. [10] attachment server_readback.order_id="TEST-ORDER-IOS-001" must fail
+      const srOrderMismatch = runRound8Case(undefined, (idx, p) => {
+        if (idx === 10) {
+          (p.server_readback as Record<string, unknown>).order_id =
+            "TEST-ORDER-IOS-001";
+          return true;
+        }
+        return false;
+      });
+      expect(srOrderMismatch.passed).toBe(false);
+      expect(srOrderMismatch.liveAcceptanceEligible).toBe(false);
+      expect(srOrderMismatch.canAutoRecordAcceptance).toBe(false);
+      expect(srOrderMismatch.errors.map((e) => e.code)).toContain(
+        "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+      );
+
+      // 2b. [16] attachment server_readback.push_event_id="PUSH-IOS-001" must fail
+      const srPushMismatch = runRound8Case(undefined, (idx, p) => {
+        if (idx === 16) {
+          (p.server_readback as Record<string, unknown>).push_event_id =
+            "PUSH-IOS-001";
+          return true;
+        }
+        return false;
+      });
+      expect(srPushMismatch.passed).toBe(false);
+      expect(srPushMismatch.liveAcceptanceEligible).toBe(false);
+      expect(srPushMismatch.errors.map((e) => e.code)).toContain(
+        "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+      );
+
+      // 2c. [18] attachment server_readback.sos_event_id="SOS-IOS-001" must fail
+      const srSosMismatch = runRound8Case(undefined, (idx, p) => {
+        if (idx === 18) {
+          (p.server_readback as Record<string, unknown>).sos_event_id =
+            "SOS-IOS-001";
+          return true;
+        }
+        return false;
+      });
+      expect(srSosMismatch.passed).toBe(false);
+      expect(srSosMismatch.liveAcceptanceEligible).toBe(false);
+      expect(srSosMismatch.errors.map((e) => e.code)).toContain(
+        "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+      );
+
+      // 2d & 2e. [6] attachment server_readback.proof = null or {photos: []} (while status="confirmed") must fail
+      for (const badProof of [null, { photos: [] }] as const) {
+        const srProofErr = runRound8Case(undefined, (idx, p) => {
+          if (idx === 6) {
+            (p.server_readback as Record<string, unknown>).proof = badProof;
+            return true;
+          }
+          return false;
+        });
+        expect(srProofErr.passed).toBe(false);
+        expect(srProofErr.liveAcceptanceEligible).toBe(false);
+        expect(srProofErr.canAutoRecordAcceptance).toBe(false);
+      }
+
+      // 2f & 2g. [20] attachment server_readback.session_revoked=false or active=true must fail
+      for (const badField of [
+        { session_revoked: false },
+        { active: true },
+      ] as const) {
+        const srCleanupErr = runRound8Case(undefined, (idx, p) => {
+          if (idx === 20) {
+            Object.assign(
+              p.server_readback as Record<string, unknown>,
+              badField,
+            );
+            return true;
+          }
+          return false;
+        });
+        expect(srCleanupErr.passed).toBe(false);
+        expect(srCleanupErr.liveAcceptanceEligible).toBe(false);
+        expect(srCleanupErr.canAutoRecordAcceptance).toBe(false);
+      }
+    });
+
+    it("rejects same-scenario and overlapping-window terminal completed->on_trip regression based on explicit readback timestamps", () => {
+      const makeSameScenarioPayload = () =>
+        JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            {
+              taskId: "TASK-AND-001",
+              orderId: "TEST-ORDER-AND-001",
+              status: "completed",
+              completedAt: "2026-12-13T10:13:30Z",
+              proof: { photos: ["TEST-PHOTO-AND-01"] },
+            },
+            "REQ-R8-3",
+            "2026-12-13T10:15:30Z",
+          ),
+        );
+
+      // 3a. Positive control: [10] API completed (10:15:30Z) and attachment server_readback completed (10:15:45Z) passes
+      const sameScenarioPositive = runRound8Case(
+        (b) => {
+          b.scenarios[10]!.observed_server_or_recipient =
+            makeSameScenarioPayload();
+        },
+        (idx, p) => {
+          if (idx === 10) {
+            const sr = p.server_readback as Record<string, unknown>;
+            sr.task_id = "TASK-AND-001";
+            sr.order_id = "TEST-ORDER-AND-001";
+            sr.observed_at_utc = "2026-12-13T10:15:45Z";
+            sr.status = "completed";
+            return true;
+          }
+          return false;
+        },
+      );
+      expect(sameScenarioPositive.passed).toBe(true);
+      expect(sameScenarioPositive.liveAcceptanceEligible).toBe(true);
+      expect(sameScenarioPositive.canAutoRecordAcceptance).toBe(false);
+      expect(sameScenarioPositive.errors).toEqual([]);
+
+      // 3b. Same-scenario regression: [10] attachment server_readback.status="on_trip" at 10:15:45Z after completed at 10:15:30Z must fail
+      const sameScenarioRegression = runRound8Case(
+        (b) => {
+          b.scenarios[10]!.observed_server_or_recipient =
+            makeSameScenarioPayload();
+        },
+        (idx, p) => {
+          if (idx === 10) {
+            const sr = p.server_readback as Record<string, unknown>;
+            sr.task_id = "TASK-AND-001";
+            sr.order_id = "TEST-ORDER-AND-001";
+            sr.observed_at_utc = "2026-12-13T10:15:45Z";
+            sr.status = "on_trip";
+            return true;
+          }
+          return false;
+        },
+      );
+      expect(sameScenarioRegression.passed).toBe(false);
+      expect(sameScenarioRegression.liveAcceptanceEligible).toBe(false);
+      expect(sameScenarioRegression.canAutoRecordAcceptance).toBe(false);
+      expect(sameScenarioRegression.errors.map((e) => e.code)).toContain(
+        "INVALID_TASK_STATUS_TRANSITION",
+      );
+
+      // 3c. Overlapping cross-scenario windows: [8] (10:14:00..10:16:00) completed at 10:15:30Z followed by [10] (10:15:00..10:16:30) on_trip at 10:15:45Z must fail
+      const overlapRegression = runRound8Case(
+        (b) => {
+          b.scenarios[8]!.UTC_start = "2026-12-13T10:14:00Z";
+          b.scenarios[8]!.UTC_end = "2026-12-13T10:16:00Z";
+          b.scenarios[10]!.UTC_start = "2026-12-13T10:15:00Z";
+          b.scenarios[10]!.UTC_end = "2026-12-13T10:16:30Z";
+          b.scenarios[8]!.observed_server_or_recipient =
+            makeSameScenarioPayload();
+        },
+        (idx, p) => {
+          if (idx === 10) {
+            const sr = p.server_readback as Record<string, unknown>;
+            sr.task_id = "TASK-AND-001";
+            sr.order_id = "TEST-ORDER-AND-001";
+            sr.observed_at_utc = "2026-12-13T10:15:45Z";
+            sr.status = "on_trip";
+            return true;
+          }
+          return false;
+        },
+      );
+      expect(overlapRegression.passed).toBe(false);
+      expect(overlapRegression.liveAcceptanceEligible).toBe(false);
+      expect(overlapRegression.errors.map((e) => e.code)).toContain(
+        "INVALID_TASK_STATUS_TRANSITION",
+      );
+    });
+
+    it("correlates GET /driver/profile deviceBindings per-record while preserving historical revoked entries and no-status revokes", () => {
+      const loginPayload = {
+        bindingId: "TEST-BIND-AND-01",
+        deviceId: "driver-android-01",
+        driverId: "TEST-DRIVER-01",
+        issuedAt: "2026-12-13T10:11:25Z",
+      };
+      const bindingA = {
+        bindingId: "TEST-BIND-AND-01",
+        deviceId: "driver-android-01",
+        deviceLabel: null,
+        status: "revoked",
+        issuedAt: "2026-12-13T10:11:25Z",
+        refreshedAt: "2026-12-13T10:20:25Z",
+        revokedAt: "2026-12-13T10:20:25Z",
+      };
+      const bindingB = {
+        bindingId: "TEST-BIND-AND-02",
+        deviceId: "driver-android-02",
+        deviceLabel: null,
+        status: "revoked",
+        issuedAt: "2026-12-13T10:11:25Z",
+        refreshedAt: "2026-12-13T10:20:25Z",
+        revokedAt: "2026-12-13T10:20:25Z",
+      };
+
+      const runProfileCleanup = (profileData: Record<string, unknown>) =>
+        runRound8Case((b) => {
+          b.scenarios[2]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              loginPayload,
+              "REQ-R8-AUTH",
+              "2026-12-13T10:11:25Z",
+            ),
+          );
+          b.scenarios[20]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              profileData,
+              "REQ-R8-PROF",
+              "2026-12-13T10:20:30Z",
+            ),
+          );
+        });
+
+      // 4a. Positive control: matching A & B revoked profile passes
+      const profilePass = runProfileCleanup({
+        driverId: "TEST-DRIVER-01",
+        deviceBindings: [bindingA, bindingB],
+        updatedAt: "2026-12-13T10:20:25Z",
+      });
+      expect(profilePass.passed).toBe(true);
+      expect(profilePass.liveAcceptanceEligible).toBe(true);
+      expect(profilePass.canAutoRecordAcceptance).toBe(false);
+      expect(profilePass.errors).toEqual([]);
+
+      // 4b. Swapping deviceId between A and B must fail (per-record correlation, not flat sets)
+      const swappedDevices = runProfileCleanup({
+        driverId: "TEST-DRIVER-01",
+        deviceBindings: [
+          { ...bindingA, deviceId: "driver-android-02" },
+          { ...bindingB, deviceId: "driver-android-01" },
+        ],
+        updatedAt: "2026-12-13T10:20:25Z",
+      });
+      expect(swappedDevices.passed).toBe(false);
+      expect(swappedDevices.liveAcceptanceEligible).toBe(false);
+      expect(swappedDevices.errors.map((e) => e.code)).toContain(
+        "CLEANUP_BINDING_MISMATCH",
+      );
+
+      // 4c. Outer driverId="TEST-DRIVER-02" must fail
+      const outerDriverMismatch = runProfileCleanup({
+        driverId: "TEST-DRIVER-02",
+        deviceBindings: [bindingA, bindingB],
+        updatedAt: "2026-12-13T10:20:25Z",
+      });
+      expect(outerDriverMismatch.passed).toBe(false);
+      expect(outerDriverMismatch.liveAcceptanceEligible).toBe(false);
+      expect(outerDriverMismatch.errors.map((e) => e.code)).toContain(
+        "CLEANUP_BINDING_MISMATCH",
+      );
+
+      // 4d. deviceBindings=[{}] must fail
+      const emptyBindingEntry = runProfileCleanup({
+        driverId: "TEST-DRIVER-01",
+        deviceBindings: [{}],
+        updatedAt: "2026-12-13T10:20:25Z",
+      });
+      expect(emptyBindingEntry.passed).toBe(false);
+      expect(emptyBindingEntry.liveAcceptanceEligible).toBe(false);
+      expect(emptyBindingEntry.canAutoRecordAcceptance).toBe(false);
+
+      // 4e. Historical binding B (10:05:15 -> 10:06:15) alongside revoked A in cleanup window must PASS
+      const historicalBPass = runProfileCleanup({
+        driverId: "TEST-DRIVER-01",
+        deviceBindings: [
+          bindingA,
+          {
+            ...bindingB,
+            issuedAt: "2026-12-13T10:05:15Z",
+            refreshedAt: "2026-12-13T10:06:15Z",
+            revokedAt: "2026-12-13T10:06:15Z",
+          },
+        ],
+        updatedAt: "2026-12-13T10:20:25Z",
+      });
+      expect(historicalBPass.passed).toBe(true);
+      expect(historicalBPass.liveAcceptanceEligible).toBe(true);
+      expect(historicalBPass.canAutoRecordAcceptance).toBe(false);
+      expect(historicalBPass.errors).toEqual([]);
+    });
+
+    it("enforces SOS timeline duty_acknowledged uniqueness, mandatory timestamps, and outer dutyAcknowledgement consistency", () => {
+      const makeBaseSos = () => ({
+        event: {
+          sosEventId: "SOS-ANDROID-001",
+          status: "closed",
+          offlineAtTrigger: true,
+          originalTriggeredAt: "2026-12-13T10:19:05Z",
+          serverReceivedAt: "2026-12-13T10:19:20Z",
+          dutyAcknowledgement: {
+            acknowledgedAt: "2026-12-13T10:19:30Z",
+            acknowledgedByActorId: "DUTY-TEST-01",
+          },
+          updatedAt: "2026-12-13T10:19:40Z",
+        },
+        timeline: [
+          {
+            timelineId: "TL-AND-001",
+            sosEventId: "SOS-ANDROID-001",
+            eventType: "duty_acknowledged",
+            actorType: "ops",
+            actorId: "DUTY-TEST-01",
+            occurredAt: "2026-12-13T10:19:30Z",
+            recordedAt: "2026-12-13T10:19:30Z",
+            payload: {},
+          },
+        ],
+      });
+
+      const runSosCase = (data: Record<string, unknown>) =>
+        runRound8Case((b) => {
+          b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(data, "REQ-R8-SOS", "2026-12-13T10:19:45Z"),
+          );
+        });
+
+      // 5a. Duplicate duty_acknowledged timeline entry with distinct timelineId must fail
+      const dupDutyAck = makeBaseSos();
+      dupDutyAck.timeline.push({
+        ...dupDutyAck.timeline[0]!,
+        timelineId: "TL-AND-002",
+      });
+      const dupRes = runSosCase(dupDutyAck);
+      expect(dupRes.passed).toBe(false);
+      expect(dupRes.liveAcceptanceEligible).toBe(false);
+      expect(dupRes.canAutoRecordAcceptance).toBe(false);
+
+      // 5b. Timeline entry missing occurredAt and recordedAt must fail
+      const missingTs = makeBaseSos();
+      const entryWithoutTs = { ...missingTs.timeline[0]! } as Record<
+        string,
+        unknown
+      >;
+      delete entryWithoutTs.occurredAt;
+      delete entryWithoutTs.recordedAt;
+      const missingTsRes = runSosCase({
+        ...missingTs,
+        timeline: [entryWithoutTs],
+      });
+      expect(missingTsRes.passed).toBe(false);
+      expect(missingTsRes.liveAcceptanceEligible).toBe(false);
+
+      // 5c. Timeline occurredAt (10:19:25Z) != event.dutyAcknowledgement.acknowledgedAt (10:19:30Z) must fail
+      const occMismatch = makeBaseSos();
+      occMismatch.timeline[0]!.occurredAt = "2026-12-13T10:19:25Z";
+      const occRes = runSosCase(occMismatch);
+      expect(occRes.passed).toBe(false);
+      expect(occRes.liveAcceptanceEligible).toBe(false);
+
+      // 5d. Positive control: wonAcknowledgement=true + consistent outer dutyAcknowledgement passes
+      const posSosBase = makeBaseSos();
+      const posOuterAckRes = runSosCase({
+        ...posSosBase,
+        wonAcknowledgement: true,
+        dutyAcknowledgement: {
+          ...posSosBase.event.dutyAcknowledgement,
+          sosEventId: posSosBase.event.sosEventId,
+          note: null,
+        },
+      });
+      expect(posOuterAckRes.passed).toBe(true);
+      expect(posOuterAckRes.liveAcceptanceEligible).toBe(true);
+      expect(posOuterAckRes.canAutoRecordAcceptance).toBe(false);
+      expect(posOuterAckRes.errors).toEqual([]);
+
+      // 5e. Outer dutyAcknowledgement.sosEventId="SOS-IOS-001" must fail
+      const outerSosMismatch = runSosCase({
+        ...posSosBase,
+        wonAcknowledgement: true,
+        dutyAcknowledgement: {
+          ...posSosBase.event.dutyAcknowledgement,
+          sosEventId: "SOS-IOS-001",
+          note: null,
+        },
+      });
+      expect(outerSosMismatch.passed).toBe(false);
+      expect(outerSosMismatch.liveAcceptanceEligible).toBe(false);
+
+      // 5f. Outer dutyAcknowledgement.acknowledgedByActorId="DUTY-TEST-02" must fail
+      const outerActorMismatch = runSosCase({
+        ...posSosBase,
+        wonAcknowledgement: true,
+        dutyAcknowledgement: {
+          ...posSosBase.event.dutyAcknowledgement,
+          sosEventId: posSosBase.event.sosEventId,
+          acknowledgedByActorId: "DUTY-TEST-02",
+          note: null,
+        },
+      });
+      expect(outerActorMismatch.passed).toBe(false);
+      expect(outerActorMismatch.liveAcceptanceEligible).toBe(false);
+    });
+
+    it("detects and redacts google.navigation: and comgooglemaps:// coordinate URIs at any decimal precision without diagnostic echo", () => {
+      const navUrls = [
+        "google.navigation:q=25.03,121.565432&mode=d",
+        "comgooglemaps://?daddr=25.03,121.565432&directionsmode=driving",
+        "google.navigation:q=25,121&mode=d",
+        "comgooglemaps://?daddr=25.0,121.5&directionsmode=driving",
+        "https://www.google.com/maps/dir/?api=1&destination=25.03%2C121.565432&travelmode=driving",
+      ];
+
+      // 6a. Appended to [4]/[5].observed_client -> must fail with SENSITIVE_DATA_LEAK
+      for (const [scenarioIdx, url] of [
+        [4, navUrls[0]!],
+        [5, navUrls[1]!],
+        [4, navUrls[2]!],
+        [5, navUrls[3]!],
+        [4, navUrls[4]!],
+      ] as const) {
+        const obsRes = runRound8Case((b) => {
+          b.scenarios[scenarioIdx]!.observed_client =
+            `${b.scenarios[scenarioIdx]!.observed_client} ${url}`;
+        });
+        expect(obsRes.passed).toBe(false);
+        expect(obsRes.liveAcceptanceEligible).toBe(false);
+        expect(obsRes.canAutoRecordAcceptance).toBe(false);
+        expect(obsRes.errors.map((e) => e.code)).toContain(
+          "SENSITIVE_DATA_LEAK",
+        );
+
+        const attNoteRes = runRound8Case(undefined, (idx, p) => {
+          if (idx === scenarioIdx) {
+            p.note = url;
+            return true;
+          }
+          return false;
+        });
+        expect(attNoteRes.passed).toBe(false);
+        expect(attNoteRes.liveAcceptanceEligible).toBe(false);
+        expect(attNoteRes.errors.map((e) => e.code)).toContain(
+          "SENSITIVE_DATA_LEAK",
+        );
+      }
+
+      // 6b. Blocking unverifiedDeclaration message must never echo 25.03 or 121.565432 anywhere
+      for (const url of [navUrls[0]!, navUrls[1]!]) {
+        const redacted = redactDriverEvidenceText(url);
+        expect(redacted).not.toContain("25.03");
+        expect(redacted).not.toContain("121.565432");
+
+        const declRes = runRound8Case((b) => {
+          b.unverifiedDeclarations = [
+            {
+              gate: "bundle",
+              path: "$",
+              code: "NAV_URL_LEAK",
+              blocksLiveAcceptance: true,
+              message: url,
+            },
+          ];
+        });
+        expect(declRes.passed).toBe(false);
+        expect(declRes.canAutoRecordAcceptance).toBe(false);
+        const summary = formatEvaluationFailureSummary(declRes);
+        for (const tok of ["25.03", "121.565432"]) {
+          expect(summary).not.toContain(tok);
+          for (const err of declRes.errors) {
+            expect(err.message).not.toContain(tok);
+          }
+          for (const item of declRes.unverifiedItems) {
+            expect(item.message).not.toContain(tok);
+          }
+        }
+      }
+    });
+  });
 });
 
 function isRecordLike(value: unknown): value is Record<string, unknown> {
