@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -334,6 +334,7 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -861,10 +862,18 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
   });
 
   it("F6: enforces required X-DRTS-* signature headers and PDF SHA-256 digest integrity on GET /artifacts/statements/[id]", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+    });
+    vi.stubEnv(
+      "BANK_ARTIFACT_SIGNING_PRIVATE_KEY",
+      privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    );
+    vi.stubEnv("BANK_ARTIFACT_SIGNING_KEY_ID", "offline-pdf");
     const artifactId = "settlement-statement-tenant-demo-001-2026-08";
     const validPdf = Buffer.from(
-      "%PDF-1.4\n% signed statement payload\n%%EOF\n",
-      "utf8",
+      "%PDF-1.4\r\n%\xff\xd8\x00\x80\n% signed statement payload\n%%EOF\n",
+      "latin1",
     );
     const validSha256 = createHash("sha256").update(validPdf).digest("hex");
     const validHeaders = (): Record<string, string> => ({
@@ -876,6 +885,8 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
       "x-drts-signature-key-id": "phase1-controlled-download-key-v1",
       "x-drts-signature-version": "1",
       "x-drts-signature": "c".repeat(64),
+      "x-drts-pdf-signature": "untrusted-upstream-value",
+      "x-drts-pdf-public-key": "untrusted-upstream-key",
       "x-drts-signed-at": new Date(Date.now() - 60_000).toISOString(),
       "x-drts-expires-at": new Date(Date.now() + 15 * 60_000).toISOString(),
     });
@@ -932,6 +943,20 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
     expect(okRes.status).toBe(200);
     expect(okRes.headers.get("content-type")).toBe("application/pdf");
     expect(okRes.headers.get("x-drts-artifact-sha256")).toBe(validSha256);
+    expect(okRes.headers.get("x-drts-signature")).toBe("c".repeat(64));
+    expect(okRes.headers.get("x-drts-statement-manifest-hash")).toBe("f".repeat(64));
+    const delivered = Buffer.from(await okRes.arrayBuffer());
+    expect(delivered).toEqual(validPdf);
+    expect(okRes.headers.get("x-drts-pdf-signature-version")).toBe("1");
+    expect(okRes.headers.get("x-drts-pdf-signature-status")).toBe("SIGNED");
+    expect(okRes.headers.get("x-drts-pdf-signature-algorithm")).toBe(
+      "RSASSA-PKCS1-v1_5-SHA256",
+    );
+    expect(okRes.headers.get("x-drts-pdf-signature-key-id")).toBe("offline-pdf");
+    expect(okRes.headers.has("x-drts-pdf-public-key")).toBe(false);
+    expect(
+      verify("sha256", delivered, publicKey, Buffer.from(okRes.headers.get("x-drts-pdf-signature")!, "base64")),
+    ).toBe(true);
 
     // 2. Removing any required X-DRTS-* header fails closed with 502 INVALID_ARTIFACT_SIGNATURE.
     for (const missingHeader of [
@@ -948,6 +973,7 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
       delete activeHeaders[missingHeader];
       const missingRes = await invokeDownload();
       expect(missingRes.status).toBe(502);
+      expect(missingRes.headers.has("x-drts-pdf-signature")).toBe(false);
       expect(await missingRes.json()).toMatchObject({
         ok: false,
         error: { code: "INVALID_ARTIFACT_SIGNATURE" },
@@ -959,6 +985,7 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
     activeHeaders["x-drts-artifact-sha256"] = "0".repeat(64);
     const badDigestRes = await invokeDownload();
     expect(badDigestRes.status).toBe(502);
+    expect(badDigestRes.headers.has("x-drts-pdf-signature")).toBe(false);
     expect(await badDigestRes.json()).toMatchObject({
       ok: false,
       error: { code: "ARTIFACT_DIGEST_MISMATCH" },
@@ -969,6 +996,7 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
     activeHeaders["x-drts-statement-manifest-hash"] = "1".repeat(64);
     const badManifestRes = await invokeDownload();
     expect(badManifestRes.status).toBe(502);
+    expect(badManifestRes.headers.has("x-drts-pdf-signature")).toBe(false);
     expect(await badManifestRes.json()).toMatchObject({
       ok: false,
       error: { code: "ARTIFACT_MANIFEST_MISMATCH" },
