@@ -1,6 +1,11 @@
 "use client";
 
-import { type CSSProperties, useState, useTransition } from "react";
+import {
+  type CSSProperties,
+  type ReactNode,
+  useState,
+  useTransition,
+} from "react";
 import type {
   BookingRecord,
   OwnedOrderRecord,
@@ -21,7 +26,7 @@ import "./airport-transfer-site.css";
 // `mode="site"` = the per-bank official airport-transfer website (desktop).
 // `mode="embed"` = the same site inside the bank's online-banking app webview.
 
-type Mode = "site" | "embed";
+import { t as translate, type Locale } from "@/lib/translations";
 
 export type AirportTransferBookingSubmission = {
   address: string;
@@ -135,20 +140,9 @@ function formatStatusLabel(
   return label === key ? status : label;
 }
 
-export function AirportTransferSite({
-  bank,
-  mode = "site",
-  onSubmitBooking,
-  embedSessionReady = true,
-  embeddedPassengerName,
-  embeddedCardLast4,
-  initialFlightNo,
-  embedReferenceToken,
-  embedBenefitReference,
-  defaultRideDate,
-}: {
+type EmbedProps = {
   bank: AirportBank;
-  mode?: Mode;
+  mode: "embed";
   onSubmitBooking?: (
     submission: AirportTransferBookingSubmission,
   ) => Promise<AirportTransferBookingActionResult>;
@@ -159,7 +153,36 @@ export function AirportTransferSite({
   embedReferenceToken?: string | null;
   embedBenefitReference?: string | null;
   defaultRideDate?: string;
-}) {
+};
+
+// The standalone site gets its booking form from the verified server flow.
+// Keep bank-app preview data and defaults entirely out of the site branch.
+export function AirportTransferSite(
+  props: EmbedProps | { mode: "site"; locale: Locale; children: ReactNode },
+) {
+  if (props.mode === "embed") return <EmbeddedAirportTransfer {...props} />;
+  return (
+    <div className="grid gap-5">
+      <p className="text-[color:var(--pbk-muted)]">
+        {translate("site.cardInfo", undefined, props.locale)}
+      </p>
+      {props.children}
+    </div>
+  );
+}
+
+function EmbeddedAirportTransfer({
+  bank,
+  mode,
+  onSubmitBooking,
+  embedSessionReady = true,
+  embeddedPassengerName,
+  embeddedCardLast4,
+  initialFlightNo,
+  embedReferenceToken,
+  embedBenefitReference,
+  defaultRideDate,
+}: EmbedProps) {
   const { locale, t } = useTranslation();
   const [isPending, startTransition] = useTransition();
   const [step, setStep] = useState(1);

@@ -3,6 +3,14 @@ export type Locale = "en" | "zh";
 type Params = Record<string, string | number>;
 
 const en = {
+  "site.closed": "Online booking is unavailable for this program.",
+  "site.signIn": "Sign in with your partner and reopen the booking link.",
+  "site.continue": "Continue with partner sign-in",
+  "site.cardInfo":
+    "Verify eligibility with the issuer before entering passenger contact and flight details.",
+  "site.guidance": "Booking help for {topic}",
+  "site.noDecision":
+    "This link does not show an individual eligibility decision. Return to the partner to check the current status.",
   "book.travel.plan.import":
     "Import a tour plan supplied by your operator (optional)",
   "book.travel.plan.recordScope":
@@ -708,6 +716,12 @@ const en = {
 } as const;
 
 const zh = {
+  "site.closed": "本方案尚未開放線上預約。",
+  "site.signIn": "請回到合作夥伴登入，再從原預約連結進入。",
+  "site.continue": "使用合作夥伴登入繼續",
+  "site.cardInfo": "請先向發卡機構確認資格，再填寫乘客聯絡方式及航班資料。",
+  "site.guidance": "預約協助 · {topic}",
+  "site.noDecision": "此連結無法顯示個人資格結果。請回到合作夥伴查詢最新狀態。",
   "book.travel.plan.import": "匯入業者團務計畫（選用）",
   "book.travel.plan.recordScope":
     "本筆預約為所選車次。實際司機與車輛請看行程進度，其他車次請另行預約。",
