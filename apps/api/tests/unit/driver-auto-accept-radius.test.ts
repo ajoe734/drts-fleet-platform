@@ -6,6 +6,10 @@ import { EventEmitter2 } from "@nestjs/event-emitter";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OpsDispatchEventsService } from "../../src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
+import { DriverDeviceSessionRepository } from "../../src/modules/auth/driver-device-session.repository";
+import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
+import { PlatformPresenceService } from "../../src/modules/platform-presence/platform-presence.service";
+import { ShiftAttendanceService } from "../../src/modules/shift-attendance/shift-attendance.service";
 import { CallcenterService } from "../../src/modules/callcenter/callcenter.service";
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
 import { DriverSettingsService } from "../../src/modules/driver-settings/driver-settings.service";
@@ -34,9 +38,17 @@ async function fixture(distanceKm: number | null = 0.1) {
     new OwnedMobilityTaskEventsService(events),
     dispatchEvents,
   ];
+  const presence = new PlatformPresenceService();
+  const devices = new DriverDeviceSessionRepository();
+  const shifts = new ShiftAttendanceService(audit);
+  const forwarder = new ForwarderService(registry, audit);
+  args[18] = presence;
   args[24] = createEnterpriseGeoServiceStub();
   args[25] = createEnterpriseFareRepositoryStub();
   args[28] = settings;
+  args[29] = shifts;
+  args[30] = devices;
+  args[31] = forwarder;
   const mobility = new OwnedMobilityService(...args);
   if (distanceKm !== null)
     await registry.recordDriverLocation({
@@ -54,7 +66,18 @@ async function fixture(distanceKm: number | null = 0.1) {
     (await mobility.listEligibleDispatchCandidatesForOrder(orderId)).map(
       (c) => c.driverId,
     );
-  return { registry, mobility, settings, orderId, candidates, audit };
+  return {
+    registry,
+    mobility,
+    settings,
+    orderId,
+    candidates,
+    audit,
+    presence,
+    shifts,
+    devices,
+    forwarder,
+  };
 }
 
 beforeEach(() => {
@@ -207,5 +230,100 @@ describe("automatic matching and manual assignment", () => {
     expect(await candidates()).toEqual([]);
     mobility.registerForwarderSource(orderId, "forwarder_sandbox");
     expect(await candidates()).toContain(driverId);
+  });
+});
+
+async function readyDriver(
+  options: {
+    bound?: boolean;
+    working?: boolean;
+    online?: boolean;
+    optIn?: boolean;
+  } = {},
+) {
+  const f = await fixture(null);
+  const deviceId = "driver-phone";
+  const vehicleId = "veh-demo-001";
+  if (options.bound !== false)
+    await f.devices.saveBinding({
+      bindingId: "binding-1",
+      driverId,
+      deviceId,
+      deviceLabel: null,
+      status: "active",
+      issuedAt: now,
+      refreshedAt: now,
+      revokedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+  if (options.working !== false)
+    await f.shifts.clockIn({ driverId, vehicleId });
+  const { items } = await f.registry.recordDriverLocationBatch({
+    items: [
+      {
+        eventId: "6c21077f-b086-473d-8bce-a4fd85c18412",
+        driverId,
+        deviceId,
+        vehicleId,
+        taskId: null,
+        sequenceNo: 1,
+        recordedAt: now,
+        lat: pickup.lat,
+        lng: pickup.lng,
+        accuracyM: 10,
+        workState: options.online === false ? "offline" : "available",
+        appState: "foreground",
+        transportMode: "foreground",
+        networkType: "unknown",
+      },
+    ],
+  });
+  expect(items[0]?.currentLocationUpdated).toBe(true);
+  const prefs = await f.settings.updateSettings(
+    driverId,
+    options.optIn === false
+      ? { autoAcceptEnabled: true }
+      : { autoAcceptByPlatform: { owned: true } },
+  );
+  if (options.optIn !== false)
+    expect(prefs.autoAcceptByPlatform?.owned).toBe(true);
+  return f;
+}
+
+describe("automatic acceptance of a new owned offer", () => {
+  it("occupies the original reservation and audits the accepted task once across redelivery", async () => {
+    const { mobility, orderId, audit } = await readyDriver();
+    const offer = await mobility.executeAutoDispatch(orderId);
+    expect(offer.driverId).toBe(driverId);
+    expect(mobility.getDriverTask(offer.taskId!).status).toBe("accepted");
+    expect(mobility.getOrder(orderId).status).toBe("driver_accepted");
+    await mobility.executeAutoDispatch(orderId);
+    const executor = mobility.getAutonomousDispatchExecutor();
+    expect(
+      executor.getReceipt(`assignment:${offer.assignmentId}:accept`)?.status,
+    ).toBe("succeeded");
+    expect(executor.getInMemReservations().map((row) => row.status)).toEqual([
+      "occupied",
+      "occupied",
+    ]);
+    expect(
+      audit
+        .listAuditLogs()
+        .filter((log) => log.actionName === "auto_accept_task"),
+    ).toHaveLength(1);
+  });
+
+  it.each([
+    { bound: false },
+    { working: false },
+    { online: false },
+    { optIn: false },
+  ])("leaves an offer pending with %j", async (options) => {
+    const { mobility, orderId } = await readyDriver(options);
+    const result = await mobility.executeAutoDispatch(orderId);
+    expect(mobility.getDriverTask(result.taskId!).status).toBe(
+      "pending_acceptance",
+    );
   });
 });

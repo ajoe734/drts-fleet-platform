@@ -6,6 +6,9 @@ import {
 } from "../multi-taxi/masked-call.port";
 import { Module, OnModuleInit, forwardRef } from "@nestjs/common";
 
+import { AuthModule } from "../auth/auth.module";
+import { ForwarderModule } from "../forwarder/forwarder.module";
+import { ShiftAttendanceModule } from "../shift-attendance/shift-attendance.module";
 import { DriverSettingsModule } from "../driver-settings/driver-settings.module";
 import { GeoModule } from "../geo/geo.module";
 import { DatabaseModule } from "../../common/db";
@@ -37,6 +40,9 @@ import { ReferralDemoTripService } from "./referral-demo-trip.service";
 @Module({
   imports: [
     DriverSettingsModule,
+    forwardRef(() => AuthModule),
+    forwardRef(() => ShiftAttendanceModule),
+    forwardRef(() => ForwarderModule),
     GeoModule,
     ComplaintModule,
     DatabaseModule,

@@ -76,6 +76,7 @@ import type {
   ComplianceGateState,
   CompletionProofBundle,
   ConsumerNotificationOutboxRecord,
+  AutonomousDispatchOfferResult,
   AssignDispatchCommand,
   BookingRecord,
   CancelOwnedOrderCommand,
@@ -235,6 +236,13 @@ import { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligib
 import { SandboxFallbackCostPolicyResolverService } from "../billing-settlement/sandbox-fallback-cost-policy-resolver.service";
 import { RuntimeEligibilityEvaluator } from "../vehicle-eligibility/runtime-eligibility-evaluator.service";
 import { ServiceAreaService } from "../service-area/service-area.service";
+import { DriverDeviceSessionRepository } from "../auth/driver-device-session.repository";
+import { ShiftAttendanceService } from "../shift-attendance/shift-attendance.service";
+import { ForwarderService } from "../forwarder/forwarder.service";
+import {
+  OwnedAutoAcceptCommand,
+  lockOwnedAvailability,
+} from "../driver-settings/owned-auto-accept";
 import { DriverSettingsService } from "../driver-settings/driver-settings.service";
 import { withinOwnedDispatchRadius } from "../driver-settings/owned-dispatch-radius";
 import { PlatformPresenceService } from "../platform-presence/platform-presence.service";
@@ -716,6 +724,12 @@ export class OwnedMobilityService
     // Required in Nest. Preserve positional construction by existing callers.
     @Inject(DriverSettingsService)
     private readonly driverSettingsService?: DriverSettingsService,
+    @Inject(forwardRef(() => ShiftAttendanceService))
+    private readonly shifts?: ShiftAttendanceService,
+    @Inject(DriverDeviceSessionRepository)
+    private readonly devices?: DriverDeviceSessionRepository,
+    @Inject(forwardRef(() => ForwarderService))
+    private readonly forwarder?: ForwarderService,
   ) {}
 
   private _fallbackIdempotencyService?: IdempotencyService;
@@ -820,14 +834,75 @@ export class OwnedMobilityService
     );
   }
 
-  executeAutoDispatch(
+  async executeAutoDispatch(
     orderId: string,
     options?: { requestId?: string; idempotencyKey?: string },
   ) {
-    return this.getAutonomousDispatchExecutor().requestDispatch(
-      orderId,
-      options,
-    );
+    const executor = this.getAutonomousDispatchExecutor();
+    const key = options?.idempotencyKey ?? `order:${orderId}:request_dispatch`;
+    const replay = executor.getReceipt(key);
+    const offer = await executor.requestDispatch(orderId, options);
+    if (!replay) await this.tryAutoAcceptOffer(offer, options?.requestId);
+    return offer;
+  }
+
+  async tryAutoAcceptOffer(
+    offer: AutonomousDispatchOfferResult,
+    requestId?: string,
+  ) {
+    if (
+      !this.driverSettingsService ||
+      offer.status !== "offered" ||
+      !offer.taskId ||
+      !offer.assignmentId ||
+      !offer.driverId ||
+      !offer.outboxId
+    )
+      return;
+    const executor = this.getAutonomousDispatchExecutor();
+    const operationKey = `assignment:${offer.assignmentId}:auto_accept`;
+    if (executor.getReceipt(operationKey)) return;
+    try {
+      const settings = (
+        await this.driverSettingsService.readForDispatch([offer.driverId])
+      ).get(offer.driverId);
+      if (
+        settings?.autoAcceptAllowed?.owned !== true ||
+        settings.autoAcceptByPlatform?.owned !== true
+      )
+        return;
+      await executor.handleDriverAccept(
+        offer.taskId,
+        new OwnedAutoAcceptCommand({ ...offer }),
+        requestId ? { requestId } : {},
+      );
+      executor.recordReceipt(
+        operationKey,
+        "succeeded",
+        { taskId: offer.taskId },
+        { status: "accepted" },
+      );
+    } catch (error) {
+      // Losing the race may never unwind the already committed offer,
+      // release its reservation, or cause the executor to try another driver.
+      if (
+        !(
+          error instanceof ApiRequestError &&
+          error.code === "AUTO_ACCEPT_INELIGIBLE"
+        )
+      )
+        this.logger.warn(
+          `Automatic acceptance skipped for ${offer.assignmentId}: ${error instanceof ApiRequestError ? error.code : "authority unavailable"}`,
+        );
+    } finally {
+      if (!executor.getReceipt(operationKey))
+        executor.recordReceipt(
+          operationKey,
+          "superseded",
+          { taskId: offer.taskId },
+          { status: "skipped" },
+        );
+    }
   }
 
   private callRecordingListenersRegistered = false;
@@ -9244,6 +9319,183 @@ export class OwnedMobilityService
     return this.applyAcceptDriverTask(taskId, command, requestId);
   }
 
+  private assertCurrentAutomaticOffer(
+    offer: AutonomousDispatchOfferResult,
+    { task, assignment, order, dispatchJob }: DriverTaskCompletionBundleRecord,
+  ) {
+    if (
+      !this.isOwnedMatching(order) ||
+      order.status !== "assigned" ||
+      order.dispatchSemantics !== "realtime" ||
+      order.timingMode === "scheduled" ||
+      order.reservationWindowStart != null ||
+      task.sourcePlatform != null ||
+      dispatchJob.status !== "assigned" ||
+      dispatchJob.orderId !== order.orderId ||
+      dispatchJob.dispatchJobId !== offer.dispatchJobId ||
+      task.dispatchJobId !== offer.dispatchJobId ||
+      order.orderId !== offer.orderId ||
+      task.orderId !== order.orderId ||
+      task.taskId !== offer.taskId ||
+      task.status !== "pending_acceptance" ||
+      task.acceptedAt != null ||
+      !this.isReconciledAssignmentTask(assignment, task) ||
+      assignment.driverId !== offer.driverId ||
+      assignment.vehicleId !== offer.vehicleId ||
+      assignment.assignmentId !== offer.assignmentId ||
+      assignment.status !== "assigned" ||
+      assignment.acceptedAt != null ||
+      assignment.rejectedAt != null ||
+      assignment.rejectReasonCode != null ||
+      !(offer.round > 0) ||
+      assignment.assignmentVersion !== offer.round ||
+      assignment.acceptanceDeadline !== offer.acceptanceDeadline ||
+      !(Date.parse(assignment.acceptanceDeadline ?? "") > Date.now())
+    )
+      throw new ApiRequestError(
+        409,
+        "AUTO_ACCEPT_INELIGIBLE",
+        "Automatic offer is no longer current.",
+      );
+  }
+
+  private async liveOwnedLocation(driverId: string, vehicleId: string) {
+    if (!this.devices || !this.shifts || !this.forwarder) return null;
+    const tracking =
+      await this.regulatoryRegistryService.getDriverTrackingStatus(driverId);
+    const location = tracking.currentLocation;
+    if (
+      !location ||
+      !tracking.lastDeviceId ||
+      tracking.trackingState !== "available" ||
+      tracking.networkType === "offline" ||
+      tracking.currentTaskId ||
+      (tracking.currentVehicleId && tracking.currentVehicleId !== vehicleId) ||
+      tracking.lastHeartbeatRecordedAt !== location.recordedAt ||
+      tracking.lastHeartbeatReceivedAt !== location.updatedAt
+    )
+      return null;
+    const [bindings, shifts] = await Promise.all([
+      this.devices.findActiveBindingsByDriverId(driverId),
+      this.shifts.listShifts(driverId),
+    ]);
+    if (
+      !bindings.some(
+        (binding) =>
+          binding.driverId === driverId &&
+          binding.deviceId === tracking.lastDeviceId &&
+          binding.status === "active" &&
+          !binding.revokedAt &&
+          Date.parse(binding.issuedAt) <= Date.parse(location.recordedAt),
+      ) ||
+      !shifts.some(
+        (shift) =>
+          shift.driverId === driverId &&
+          shift.status === "active" &&
+          !shift.clockedOutAt &&
+          (!shift.vehicleId || shift.vehicleId === vehicleId) &&
+          Date.parse(shift.clockedInAt) <= Date.parse(location.recordedAt),
+      ) ||
+      this.forwarder
+        .listOrders()
+        .some(
+          (mirror) =>
+            mirror.acceptedDriverId === driverId &&
+            ["accept_pending", "confirmed_by_platform", "sync_failed"].includes(
+              mirror.status,
+            ),
+        )
+    )
+      return null;
+    return location;
+  }
+
+  private async recheckAutomaticAcceptance(
+    offer: AutonomousDispatchOfferResult,
+    bundle: DriverTaskCompletionBundleRecord,
+    tx?: OwnedMobilityQueryExecutor,
+  ) {
+    this.assertCurrentAutomaticOffer(offer, bundle);
+    const { order, task } = bundle;
+    const { driverId, vehicleId } = task;
+    const deny = () =>
+      new ApiRequestError(
+        409,
+        "AUTO_ACCEPT_INELIGIBLE",
+        "Automatic acceptance prerequisites are no longer met.",
+      );
+    if (!this.driverSettingsService || !this.platformPresenceService)
+      throw deny();
+    const settings = (
+      await this.driverSettingsService.readForDispatch([driverId], tx)
+    ).get(driverId);
+    if (
+      settings?.autoAcceptAllowed?.owned !== true ||
+      settings.autoAcceptByPlatform?.owned !== true
+    )
+      throw deny();
+    await this.regulatoryRegistryService.prepareDispatchSupply(
+      order.serviceBucket,
+    );
+    const forms = await this.prepareDispatchEligibility(order, [vehicleId], tx);
+    this.assertDispatchComplianceGatesClear(order);
+    await this.regulatoryRegistryService.assertCurrentMatchingSuppressionClear(
+      driverId,
+      tx,
+    );
+    await this.assertAssignmentEligibilityRecheck(
+      order,
+      task.dispatchJobId,
+      vehicleId,
+      driverId,
+      forms,
+    );
+    const candidate = this.listEligibleDispatchCandidates(order).find(
+      (pair) => pair.driverId === driverId && pair.vehicleId === vehicleId,
+    );
+    if (!candidate) throw deny();
+    const location = tx
+      ? await lockOwnedAvailability(tx, driverId, vehicleId)
+      : await this.liveOwnedLocation(driverId, vehicleId);
+    if (!location) throw deny();
+    if (this.runtimeEligibilityEvaluator && this.vehicleEligibilityService) {
+      const eligibility = await this.runtimeEligibilityEvaluator.evaluate({
+        orderId: order.orderId,
+        dispatchJobId: task.dispatchJobId,
+        driverId,
+        vehicleId,
+        serviceProductCode:
+          this.vehicleEligibilityService.resolveServiceProductForOwnedOrder(
+            order,
+          ),
+        currentLocation: location,
+        sourcePlatform: null,
+        ...(order.bookingRequirements && {
+          bookingRequirements: order.bookingRequirements,
+        }),
+      });
+      if (eligibility.decision !== "eligible") throw deny();
+    }
+    if (
+      await this.platformPresenceService.findDispatchBlockingPresence(driverId)
+    )
+      throw deny();
+    const current = tx
+      ? settings
+      : this.driverSettingsService.getSettings(driverId);
+    if (
+      current.autoAcceptAllowed?.owned !== true ||
+      current.autoAcceptByPlatform?.owned !== true ||
+      !withinOwnedDispatchRadius(
+        order.pickup,
+        { driverId, currentLocation: location },
+        current.maxAcceptRadius,
+      )
+    )
+      throw deny();
+    this.assertCurrentAutomaticOffer(offer, bundle);
+  }
+
   private async applyAcceptDriverTask(
     taskId: string,
     command: DriverAcceptTaskCommand,
@@ -9253,6 +9505,17 @@ export class OwnedMobilityService
     const assignment = this.requireAssignment(task.assignmentId);
     const order = this.requireOrder(task.orderId);
     const now = new Date().toISOString();
+    const auto =
+      command instanceof OwnedAutoAcceptCommand ? command.offer : undefined;
+    const acceptanceDetails = auto
+      ? {
+          automatic: true,
+          platform: "owned",
+          assignmentId: auto.assignmentId,
+          assignmentVersion: auto.round,
+          operationKey: `assignment:${auto.assignmentId}:accept`,
+        }
+      : {};
 
     if (this.ownedMobilityRepository?.isEnabled()) {
       // SD §7.6: accept must not blind-upsert the in-memory snapshot -- a
@@ -9264,6 +9527,12 @@ export class OwnedMobilityService
       const useBundleCas =
         typeof repository.loadDriverTaskCompletionBundleForUpdate ===
           "function" && typeof repository.updateOrderWithCas === "function";
+      if (auto && !useBundleCas)
+        throw new ApiRequestError(
+          409,
+          "AUTO_ACCEPT_INELIGIBLE",
+          "A locked offer bundle is required.",
+        );
       const committed = await repository.withTransaction(async (tx) => {
         if (useBundleCas) {
           const missingTask = () =>
@@ -9311,6 +9580,7 @@ export class OwnedMobilityService
               },
             );
           }
+          if (auto) await this.recheckAutomaticAcceptance(auto, bundle, tx);
           const lockedTask = bundle.task;
           this.assertDriverTaskTransition(lockedTask, "accepted");
           const currentOrder = bundle.order;
@@ -9334,6 +9604,7 @@ export class OwnedMobilityService
             {
               taskId,
               assignmentId: lockedAssignment.assignmentId,
+              ...acceptanceDetails,
             },
           );
           updatedOrder.aggregateVersion = await repository.updateOrderWithCas(
@@ -9447,6 +9718,33 @@ export class OwnedMobilityService
       }
       this.dispatchTraceLogs = [committed.traceLog, ...this.dispatchTraceLogs];
     } else {
+      if (auto) {
+        const dispatchJob = this.requireDispatchJob(task.dispatchJobId);
+        await this.recheckAutomaticAcceptance(auto, {
+          task,
+          assignment,
+          order,
+          dispatchJob,
+        });
+        // The no-DB cancellation path can replace objects while eligibility
+        // reads are outstanding. Fence the live references without an await.
+        if (
+          this.requireOrder(order.orderId) !== order ||
+          this.requireTask(taskId) !== task ||
+          this.getActiveDispatchAssignmentForOrder(order.orderId) !== assignment
+        )
+          throw new ApiRequestError(
+            409,
+            "AUTO_ACCEPT_INELIGIBLE",
+            "The offer changed during acceptance.",
+          );
+        this.assertCurrentAutomaticOffer(auto, {
+          task,
+          assignment,
+          order,
+          dispatchJob,
+        });
+      }
       this.assertDriverTaskTransition(task, "accepted");
       task.status = "accepted";
       task.acceptedAt = command.acceptedAt;
@@ -9458,6 +9756,7 @@ export class OwnedMobilityService
       const traceLog = this.appendTrace(order.orderId, "driver.accepted", {
         taskId,
         assignmentId: assignment.assignmentId,
+        ...acceptanceDetails,
       });
       await this.persistChangesRequired(
         {
@@ -9472,14 +9771,15 @@ export class OwnedMobilityService
     await this.recordAudit(
       {
         actorId: task.driverId,
-        actorType: "ops_user",
+        actorType: auto ? "system" : "ops_user",
         tenantId: null,
         moduleName: "driver-task",
-        actionName: "accept_task",
+        actionName: auto ? "auto_accept_task" : "accept_task",
         resourceType: "driver_task",
         resourceId: taskId,
         newValuesSummary: {
           status: task.status,
+          ...acceptanceDetails,
         },
       },
       requestId,
@@ -14884,6 +15184,10 @@ export class OwnedMobilityService
       vehicleId,
       driverId,
       assignmentType: order.fixedPrice ? "fixed_price" : "metered",
+      ...(options?.dispatchAttemptSequence &&
+        !options.previousAssignmentId && {
+          assignmentVersion: options.dispatchAttemptSequence,
+        }),
       status: "assigned",
       acceptanceDeadline: new Date(
         Date.parse(now) + acceptanceTimeoutMs,

@@ -4158,6 +4158,8 @@ export interface DispatchAssignmentRecord {
   driverId: string;
   assignmentType: "metered" | "fixed_price";
   status: DispatchAssignmentStatus;
+  /** Autonomous round persisted before publication. Absent on manual/legacy offers. */
+  assignmentVersion?: number;
   /** Persisted offer deadline; absent legacy offers require reconciliation. */
   acceptanceDeadline?: string | null;
   acceptedAt: string | null;
