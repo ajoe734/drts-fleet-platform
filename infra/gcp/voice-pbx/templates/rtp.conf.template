@@ -1,0 +1,11 @@
+; DRTS Voice PBX pilot — RTP configuration (offline render template)
+; This range must stay consistent with the carrier media firewall rule
+; (see firewall-rules.yaml.template) — both are rendered from the same
+; carrier.rtpPortRangeStart/End config value so they cannot drift.
+
+[general]
+rtpstart = {{RTP_PORT_RANGE_START}}
+rtpend = {{RTP_PORT_RANGE_END}}
+strictrtp = yes
+icesupport = no
+rtcpinterval = 5000

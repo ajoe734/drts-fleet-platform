@@ -423,7 +423,13 @@ import type {
   UpdateStopPolicyCommand,
   PartnerNotificationDeliveryQuery,
   PartnerNotificationDeliveryRecord,
+  PlatformTenantModule,
 } from "@drts/contracts";
+
+export interface TenantEnabledModulesPayload {
+  tenantId: string;
+  enabledModules: PlatformTenantModule[];
+}
 
 export interface ApiClientConfig {
   baseUrl: string;
@@ -1587,9 +1593,11 @@ export class ApiClient {
     );
   }
 
-  async listDispatchJobs(): Promise<DispatchJobRecord[]> {
+  async listDispatchJobs(filters?: {
+    orderId: string;
+  }): Promise<DispatchJobRecord[]> {
     const res = await this.get<ListEnvelope<DispatchJobRecord>>(
-      "/api/dispatch/tasks",
+      `/api/dispatch/tasks${filters ? `?orderId=${encodeURIComponent(filters.orderId)}` : ""}`,
     );
     return res.items ?? [];
   }
@@ -1641,8 +1649,12 @@ export class ApiClient {
 
   // ── Owned Mobility: Driver Tasks ──
 
-  async listDriverTasks(): Promise<DriverTaskRecord[]> {
-    return this.getList<DriverTaskRecord>("/api/driver/tasks");
+  async listDriverTasks(filters?: {
+    orderId: string;
+  }): Promise<DriverTaskRecord[]> {
+    return this.getList<DriverTaskRecord>(
+      `/api/driver/tasks${filters ? `?orderId=${encodeURIComponent(filters.orderId)}` : ""}`,
+    );
   }
 
   async listUnifiedDriverTasks(filters?: {
@@ -3612,6 +3624,15 @@ export class ApiClient {
     return this.getTenantIntegrationReadiness();
   }
 
+  async getTenantEnabledModules(
+    options?: RequestOptions,
+  ): Promise<TenantEnabledModulesPayload> {
+    return this.get<TenantEnabledModulesPayload>(
+      "/api/tenant/modules",
+      options,
+    );
+  }
+
   async getNotificationPreferences(): Promise<TenantNotificationPreferences> {
     return this.get<TenantNotificationPreferences>("/api/tenant/notifications");
   }
@@ -4817,9 +4838,18 @@ export class ApiClient {
     );
   }
 
-  async listDrivers(): Promise<DriverRegistryRecord[]> {
+  async listDrivers(filters?: {
+    driverIds: string[];
+  }): Promise<DriverRegistryRecord[]> {
+    const driverIds = filters
+      ? [...new Set(filters.driverIds.map((id) => id.trim()).filter(Boolean))]
+      : undefined;
+    if (driverIds?.length === 0) return [];
+    const query = driverIds
+      ? `?${new URLSearchParams({ driverIds: driverIds.join(",") })}`
+      : "";
     return this.getList<DriverRegistryRecord>(
-      "/api/regulatory-registry/drivers",
+      `/api/regulatory-registry/drivers${query}`,
     );
   }
 

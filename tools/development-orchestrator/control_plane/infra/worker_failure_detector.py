@@ -57,6 +57,8 @@ WORKER_FAILURE_PATTERNS = (
     re.compile(r"\bnot eligible for Antigravity\b", re.IGNORECASE),
     # pi words the ChatGPT subscription wall "You have hit your ChatGPT usage limit".
     re.compile(r"\bhit your (?:chatgpt )?usage limit\b", re.IGNORECASE),
+    # ...and its openai-codex provider as "Codex error: The usage limit has been reached".
+    re.compile(r"\busage limit has been reached\b", re.IGNORECASE),
     re.compile(r"\bexceeded your monthly quota\b", re.IGNORECASE),
     re.compile(r"\b(?:selected )?model is at capacity\b", re.IGNORECASE),
     re.compile(r"^An unexpected critical error occurred", re.IGNORECASE),
@@ -73,7 +75,7 @@ JSON_WORKER_FAILURE_PATTERN = re.compile(
     r"token_invalidated|refresh_token_reused|authentication token has been invalidated|"
     r"refresh_token_invalidated|refresh token was revoked|access token could not be refreshed|"
     r"ineligibletiererror|not eligible for gemini code assist|restricted_dasher_user|"
-    r"individual quota reached|hit your usage limit|exceeded your monthly quota|"
+    r"individual quota reached|hit your usage limit|usage limit has been reached|exceeded your monthly quota|"
     r"not eligible for antigravity|eligibility check failed|model is at capacity",
     re.IGNORECASE,
 )
@@ -343,6 +345,14 @@ def _detect_json_worker_failure_signal(line: str) -> WorkerFailureSignal | None:
         )
     payload_type = str(payload.get("type") or "").strip().lower()
     if payload_type in {"assistant", "user"}:
+        return None
+    if payload_type == "system" and payload.get("subtype") in (
+        "hook_started", "hook_progress", "hook_response",
+    ):
+        # Claude local hooks echo tool commands, permission reasons and stdout.
+        # Even a failed hook is not evidence about the model's credentials.
+        # Ignore only these known telemetry events; provider errors/results and
+        # unknown system subtypes still reach their existing detection paths.
         return None
     if payload_type in {"item.started", "item.updated", "item.completed"}:
         item = payload.get("item")

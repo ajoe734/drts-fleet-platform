@@ -16,9 +16,10 @@ import {
 } from "../../../apps/voice-media-worker/src/dialogue/dialogue-state";
 import type { VoiceDialogueRequest } from "../../../apps/voice-media-worker/src/dialogue/voice-dialogue-provider";
 import {
+  createDefaultVoiceLanguageProfile,
   replyLanguagesFromEnv,
   resolveReplyLanguage,
-  VoiceLanguageRouter,
+  updateVoiceLanguageProfileFromUtterance,
 } from "../../../apps/voice-media-worker/src/language/language-router";
 
 const unclear: VoiceDialogueOutput = {
@@ -44,8 +45,8 @@ const booking: VoiceDialogueOutput = {
   ],
 };
 
-describe("two turns not understood hand the caller to a human", () => {
-  it("counts consecutive unclear turns and resets on progress", () => {
+describe("continuous session unclear turn telemetry without hard 2-turn handoff cliff", () => {
+  it("counts consecutive unclear turns and resets on progress without forcing handoff", () => {
     const state = new VoiceDialogueState();
     state.apply(unclear, "t1");
     expect(state.unclearTurns).toBe(1);
@@ -55,10 +56,8 @@ describe("two turns not understood hand the caller to a human", () => {
     for (let turn = 0; turn < MAX_UNCLEAR_TURNS; turn += 1) {
       state.apply(unclear, `t${turn + 3}`);
     }
-    expect(state.handoff).toEqual({
-      reason: "speech_not_understood",
-      intent: "unknown",
-    });
+    expect(state.unclearTurns).toBe(MAX_UNCLEAR_TURNS);
+    expect(state.handoff).toBeNull();
   });
 
   it("keeps the count across a worker restart via the snapshot", () => {
@@ -72,7 +71,8 @@ describe("two turns not understood hand the caller to a human", () => {
     const restored = new VoiceDialogueState();
     restored.restoreFromSnapshotContent(content);
     restored.apply(unclear, "t2");
-    expect(restored.handoff?.reason).toBe("speech_not_understood");
+    expect(restored.unclearTurns).toBe(2);
+    expect(restored.handoff).toBeNull();
   });
 
   it("restores older snapshots without the counter as zero", () => {
@@ -92,7 +92,14 @@ describe("withHandoffRequest", () => {
     expect(voiceDialogueOutputSchema.parse(sent)).toMatchObject({
       terminal: "handoff",
       tools: [
-        { name: "request_handoff", args: { reason: "speech_not_understood" } },
+        {
+          name: "request_handoff",
+          args: {
+            initiated_by: "assistant_judgment",
+            reason_summary: "speech_not_understood",
+            customer_goal: "connect_human_agent",
+          },
+        },
       ],
     });
   });
@@ -103,7 +110,14 @@ describe("withHandoffRequest", () => {
       ...unclear,
       intent: "human",
       tools: [
-        { name: "request_handoff", args: { reason: "customer_requested" } },
+        {
+          name: "request_handoff",
+          args: {
+            initiated_by: "customer_request",
+            reason_summary: "customer_requested",
+            customer_goal: "speak_to_agent",
+          },
+        },
       ],
     };
     expect(
@@ -111,14 +125,21 @@ describe("withHandoffRequest", () => {
     ).toBe(requested);
   });
 
-  it("falls back to customer_requested for reasons the gateway does not know", () => {
+  it("preserves provided reason_summary under assistant_judgment", () => {
     expect(withHandoffRequest(unclear, { reason: "made_up" }).tools[0]).toEqual(
-      { name: "request_handoff", args: { reason: "customer_requested" } },
+      {
+        name: "request_handoff",
+        args: {
+          initiated_by: "assistant_judgment",
+          reason_summary: "made_up",
+          customer_goal: "connect_human_agent",
+        },
+      },
     );
   });
 });
 
-describe("VoiceDialogueEngine sends the decided handoff", () => {
+describe("VoiceDialogueEngine executes model-decided handoff without forcing 2-turn cutoff", () => {
   function request(turnId: string): VoiceDialogueRequest {
     return {
       sessionId: "s",
@@ -132,28 +153,56 @@ describe("VoiceDialogueEngine sends the decided handoff", () => {
     };
   }
 
-  it("calls the gateway with request_handoff on the second unclear turn", async () => {
+  it("stays in continuous dialogue on unclear turns and executes request_handoff when model requests it", async () => {
+    const modelHandoff: VoiceDialogueOutput = {
+      intent: "human",
+      text: "",
+      slots: [],
+      tools: [
+        {
+          name: "request_handoff",
+          args: {
+            initiated_by: "assistant_judgment",
+            reason_summary: "speech_not_understood",
+            customer_goal: "connect_human_agent",
+          },
+        },
+      ],
+      usage: { inputTokens: null, outputTokens: null },
+      terminal: "handoff",
+    };
+    let callCount = 0;
     const engine = new VoiceDialogueEngine(
-      { mode: "fixture", profileVersion: "p1", propose: async () => unclear },
+      {
+        mode: "fixture",
+        profileVersion: "p1",
+        propose: async () => (++callCount === 1 ? unclear : modelHandoff),
+      },
       false,
     );
     const state = new VoiceDialogueState();
     const execute = vi.fn(async (output: VoiceDialogueOutput) =>
-      output.tools.map(() => ({ status: "queued", handoffId: "h1" })),
+      output.tools.map(() => ({ status: "handoff_wait", handoffId: "h1" })),
     );
     const ports = { persist: vi.fn(async () => undefined), execute };
 
     const first = await engine.turn(request("t1"), state, () => 1, ports);
     expect(first.terminal).toBe("turn_complete");
-    expect(execute).toHaveBeenLastCalledWith(unclear, expect.anything());
+    expect(execute).not.toHaveBeenCalled();
 
     const second = await engine.turn(request("t2"), state, () => 1, ports);
     expect(second.terminal).toBe("handoff");
     expect(second.prompt).toContain("轉接客服人員");
-    expect(execute.mock.calls[1]![0]).toMatchObject({
+    expect(execute.mock.calls[0]![0]).toMatchObject({
       terminal: "handoff",
       tools: [
-        { name: "request_handoff", args: { reason: "speech_not_understood" } },
+        {
+          name: "request_handoff",
+          args: {
+            initiated_by: "assistant_judgment",
+            reason_summary: "speech_not_understood",
+          },
+        },
       ],
     });
   });
@@ -175,22 +224,13 @@ describe("reply language", () => {
     expect(resolveReplyLanguage("hak-TW", verified)).toBe("cmn-TW");
   });
 
-  it("tells callers they can press 0 for a person", () => {
-    const router = new VoiceLanguageRouter(
-      new Map([
-        [
-          "cmn-TW",
-          {
-            language: "cmn-TW",
-            asrModelName: "myVoca",
-            ttsVoiceEnabled: true,
-            asrCapabilityVerified: true,
-            selectionPrompt: { assetId: "a", verified: true },
-          },
-        ],
-      ]),
-      "cmn-TW",
+  it("tracks mixed Mandarin/Taiwanese utterances cleanly in continuous mode", () => {
+    const profile = createDefaultVoiceLanguageProfile("cmn-TW");
+    const next = updateVoiceLanguageProfileFromUtterance(
+      profile,
+      "這馬欲坐車去高鐵站",
     );
-    expect(router.shortPrompt()).toContain("請按0");
+    expect(next.mixedSpeechDetected).toBe(true);
+    expect(next.replyLanguage).toBe("cmn-TW");
   });
 });

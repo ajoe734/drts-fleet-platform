@@ -72,6 +72,13 @@ export interface CreatePartnerIngressHandoffCommand {
   apiKey?: string;
   partnerUserRef: string;
   consentScope?: PartnerUserIdentityConsentScope;
+  /**
+   * Bank-issued signed embed session (JWS) binding entrySlug + partnerUserRef
+   * + exp + jti. Required in strict (production/staging) environments when
+   * no apiKey is presented; the API verifies it and derives the authoritative
+   * partnerUserRef from its claims instead of trusting the raw field above.
+   */
+  issuerSession?: string;
 }
 
 export const REFERRAL_EMBED_REQUIRED_CONSENT_SCOPES = [

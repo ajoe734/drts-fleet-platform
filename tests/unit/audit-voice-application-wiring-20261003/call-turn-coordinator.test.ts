@@ -1,5 +1,5 @@
+import { createNativeDialogueInputStarter } from "../../../apps/voice-media-worker/src/server/native-dialogue-input";
 import { describe, it, expect, vi } from "vitest";
-import { createHash } from "node:crypto";
 import {
   VoiceCallTurnCoordinator,
   type VoiceCallTurnSpeaker,
@@ -205,9 +205,7 @@ describe("AUDIT-VOICE-APPLICATION-WIRING-20261003: VoiceCallTurnCoordinator", ()
     await flush();
 
     expect(speaker.calls).toHaveLength(1);
-    expect(speaker.calls[0]!.text).toBe(
-      "如有立即危險，請聯絡當地緊急救援服務。",
-    );
+    expect(speaker.calls[0]!.text).toBe("好的，現在幫您轉接客服人員，請稍候。");
   });
 
   it("fences a stale turn when a later final supersedes it before the first settles", async () => {
@@ -226,9 +224,7 @@ describe("AUDIT-VOICE-APPLICATION-WIRING-20261003: VoiceCallTurnCoordinator", ()
     await flush();
 
     expect(speaker.calls).toHaveLength(1);
-    expect(speaker.calls[0]!.text).toBe(
-      "如有立即危險，請聯絡當地緊急救援服務。",
-    );
+    expect(speaker.calls[0]!.text).toBe("好的，現在幫您轉接客服人員，請稍候。");
   });
 
   it("starts a fresh engine/state after release, independent of the prior call on the same session id", async () => {
@@ -313,7 +309,7 @@ describe("AUDIT-VOICE-APPLICATION-WIRING-20261003: VoiceCallTurnCoordinator", ()
 
     expect(speaker.calls).toHaveLength(1);
     expect(speaker.calls[0]!.text).toBe(
-      "請問您需要叫車、查詢訂單，還是聯絡客服？",
+      "請問您需要叫車、查詢或調整訂單，還是其他協助？",
     );
   });
 
@@ -598,7 +594,7 @@ describe("AUDIT-VOICE-APPLICATION-WIRING-20261003: VoiceCallTurnCoordinator", ()
 function fakeBoundApiClient(binding: VoiceSessionBinding): {
   apiClient: VoiceApiClient;
   issueCapability: ReturnType<typeof vi.fn>;
-  requestHandoff: ReturnType<typeof vi.fn>;
+  executeToolCall: ReturnType<typeof vi.fn>;
 } {
   const issueCapability = vi.fn(
     async (command: { scopes: readonly string[] }) => ({
@@ -607,21 +603,21 @@ function fakeBoundApiClient(binding: VoiceSessionBinding): {
       expiresIn: 120,
     }),
   );
-  const requestHandoff = vi.fn(
+  const executeToolCall = vi.fn(
     async (
       _sessionId: string,
       _token: string,
-      command: { output: VoiceDialogueOutput },
+      command: { toolCall: { name: string } },
     ) => ({
-      results: command.output.tools.map(() => ({
-        status: "unavailable",
-        handoffId: null,
-      })),
+      tool: command.toolCall.name,
+      outcome: "unavailable",
+      data: {},
+      correlation_ref: "exec-1",
     }),
   );
   const apiClient = {
     issueCapability,
-    requestHandoff,
+    executeToolCall,
     getDialogueSnapshotRestoration: vi.fn(async () => ({
       session: {
         voiceSessionId: binding.voiceSessionId,
@@ -704,7 +700,7 @@ function fakeBoundApiClient(binding: VoiceSessionBinding): {
     ),
     resolveDialogueSnapshotOutcome: vi.fn(),
   } as unknown as VoiceApiClient;
-  return { apiClient, issueCapability, requestHandoff };
+  return { apiClient, issueCapability, executeToolCall };
 }
 
 function boundProvider(output: VoiceDialogueOutput): VoiceDialogueProvider {
@@ -715,19 +711,6 @@ function boundProvider(output: VoiceDialogueOutput): VoiceDialogueProvider {
   };
 }
 
-/**
- * AUDIT-VOICE-APPLICATION-REGRESSION-20261018: `resolve_location`/
- * `check_booking_eligibility`/`get_bound_booking_status`/`request_handoff`
- * now have real apps/api domain backing once an attachment has both a real
- * `VoiceSessionBinding` and a real `apiClient` (see `VoiceDomainToolPorts`
- * and `executeTools`'s own doc in call-turn-coordinator.ts) -- only
- * `prepare_booking_readback` still forces the pre-existing honest
- * unavailable/handoff outcome for the whole batch, pending this task's
- * contact/consent unit. These tests exercise exactly that split at the
- * coordinator's own `executeTools` boundary; apps/api's real gateway/port
- * behavior for each tool has its own coverage under
- * tests/unit/audit-voice-application-regression-20261018/.
- */
 describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018: VoiceCallTurnCoordinator executeTools generalized tool routing", () => {
   function binding(
     overrides: Partial<VoiceSessionBinding> = {},
@@ -746,14 +729,231 @@ describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018: VoiceCallTurnCoordinator 
     intent: "book",
     text: "",
     slots: [],
-    tools: [{ name: "resolve_location", args: { query: "台北車站" } }],
+    tools: [
+      {
+        name: "resolve_location",
+        args: { mode: "search", field: "pickup", description: "台北車站" },
+      },
+    ],
     usage: { inputTokens: null, outputTokens: null },
     terminal: "tool_required",
   };
 
+  it.each(["booking", "handoff"] as const)(
+    "commit native caller input and only verified read-only address candidates (%s)",
+    async (scenario) => {
+      const sessionBinding = binding({ providerAccountId: "carrier-provider" });
+      const { apiClient, executeToolCall } = fakeBoundApiClient(sessionBinding);
+      const place = {
+        placeId: "provider-place",
+        label: "台北車站",
+        region: "臺北市",
+      };
+      executeToolCall.mockResolvedValue({
+        tool: "resolve_location",
+        outcome: "needs_input",
+        data: { candidates: [place] },
+        correlation_ref: "exec-1",
+      });
+      const output: VoiceDialogueOutput =
+        scenario === "handoff"
+          ? {
+              intent: "human",
+              text: "",
+              slots: [],
+              tools: [
+                {
+                  name: "request_handoff",
+                  args: {
+                    initiated_by: "customer_request",
+                    reason_summary: "乘客要求真人",
+                    customer_goal: "人工協助",
+                  },
+                },
+              ],
+              usage: { inputTokens: null, outputTokens: null },
+              terminal: "handoff",
+            }
+          : {
+              ...resolveLocationOutput,
+              slots: [
+                {
+                  field: "pickup",
+                  rawText: "台北車站",
+                  candidate: "台北車站",
+                  sourceSegmentIds: ["openai-caller-item"],
+                  providerConfidence: 0.8,
+                },
+              ],
+              tools: [
+                {
+                  name: "resolve_location",
+                  args: {
+                    mode: "search",
+                    field: "pickup",
+                    description: "台北車站",
+                  },
+                },
+                {
+                  name: "present_confirmation",
+                  args: { proposal_ref: "prop-1" },
+                },
+              ],
+            };
+      const coordinator = new VoiceCallTurnCoordinator(
+        () => boundProvider(output),
+        undefined,
+        undefined,
+        true,
+        apiClient,
+      );
+      const signal = new AbortController();
+      const initiate = createNativeDialogueInputStarter(
+        { resolve: async () => sessionBinding },
+        coordinator,
+      );
+      const submit = await initiate(
+        sessionBinding.voiceSessionId,
+        new Date().toISOString(),
+        signal.signal,
+      );
+      try {
+        const verified = await submit!(
+          "openai-caller-item",
+          "請幫我從台北車站安排叫車",
+        );
+        expect(apiClient.recordControlEvent).toHaveBeenCalledWith(
+          sessionBinding.voiceSessionId,
+          expect.any(String),
+          expect.objectContaining({
+            providerAccountId: "carrier-provider",
+            eventType: "speech_start",
+          }),
+          expect.any(AbortSignal),
+        );
+        expect(apiClient.persistDialogueSnapshot).toHaveBeenCalledOnce();
+        if (scenario === "booking") {
+          expect(executeToolCall).toHaveBeenCalledExactlyOnceWith(
+            sessionBinding.voiceSessionId,
+            expect.stringContaining("address_resolve"),
+            expect.objectContaining({
+              toolCall: {
+                name: "resolve_location",
+                args: {
+                  mode: "search",
+                  field: "pickup",
+                  description: "台北車站",
+                },
+              },
+              trustedContext: expect.objectContaining({ inputEpoch: 1 }),
+            }),
+            expect.any(AbortSignal),
+          );
+          expect(apiClient.persistDialogueSnapshot).toHaveBeenCalledWith(
+            sessionBinding.voiceSessionId,
+            expect.any(String),
+            expect.objectContaining({
+              content: expect.objectContaining({
+                addressHistory: [
+                  { field: "pickup", rawText: "台北車站", candidates: [place] },
+                ],
+              }),
+            }),
+            expect.any(AbortSignal),
+          );
+          expect(verified).toEqual({
+            sessionId: sessionBinding.voiceSessionId,
+            inputEpoch: 1,
+            mediaEpoch: 0,
+            sessionVersion: sessionBinding.sessionVersion,
+          });
+        } else {
+          expect(executeToolCall).not.toHaveBeenCalled();
+          expect(verified).toBeUndefined();
+        }
+      } finally {
+        signal.abort();
+      }
+    },
+  );
+
+  it.each(["status", "status-handoff"] as const)(
+    "commits native status input and returns verified snapshot only when not diverted to handoff (%s)",
+    async (scenario) => {
+      const sessionBinding = binding({ providerAccountId: "carrier-provider" });
+      const { apiClient, executeToolCall } = fakeBoundApiClient(sessionBinding);
+      const output: VoiceDialogueOutput = {
+        intent: "status",
+        text: "",
+        slots: [],
+        tools:
+          scenario === "status"
+            ? [{ name: "get_booking", args: { booking_ref: "order-1" } }]
+            : [
+                {
+                  name: "request_handoff",
+                  args: {
+                    initiated_by: "customer_request",
+                    reason_summary: "乘客要求真人",
+                    customer_goal: "查詢訂單",
+                  },
+                },
+              ],
+        usage: { inputTokens: null, outputTokens: null },
+        terminal: scenario === "status" ? "tool_required" : "handoff",
+      };
+      const coordinator = new VoiceCallTurnCoordinator(
+        () => boundProvider(output),
+        undefined,
+        undefined,
+        true,
+        apiClient,
+      );
+      const signal = new AbortController();
+      const initiate = createNativeDialogueInputStarter(
+        { resolve: async () => sessionBinding },
+        coordinator,
+      );
+      const submit = await initiate(
+        sessionBinding.voiceSessionId,
+        new Date().toISOString(),
+        signal.signal,
+      );
+      try {
+        const verified = await submit!(
+          "openai-status-item",
+          "請查詢目前叫車狀態",
+        );
+        expect(apiClient.recordControlEvent).toHaveBeenCalledWith(
+          sessionBinding.voiceSessionId,
+          expect.any(String),
+          expect.objectContaining({
+            providerAccountId: "carrier-provider",
+            eventType: "speech_start",
+          }),
+          expect.any(AbortSignal),
+        );
+        expect(apiClient.persistDialogueSnapshot).toHaveBeenCalledOnce();
+        expect(executeToolCall).not.toHaveBeenCalled();
+        if (scenario === "status") {
+          expect(verified).toEqual({
+            sessionId: sessionBinding.voiceSessionId,
+            inputEpoch: 1,
+            mediaEpoch: 0,
+            sessionVersion: sessionBinding.sessionVersion,
+          });
+        } else {
+          expect(verified).toBeUndefined();
+        }
+      } finally {
+        signal.abort();
+      }
+    },
+  );
+
   it("routes resolve_location through the real apiClient for a bound attachment, with the matching capability scope", async () => {
     const sessionBinding = binding();
-    const { apiClient, issueCapability, requestHandoff } =
+    const { apiClient, issueCapability, executeToolCall } =
       fakeBoundApiClient(sessionBinding);
     const coordinator = new VoiceCallTurnCoordinator(
       () => boundProvider(resolveLocationOutput),
@@ -771,10 +971,10 @@ describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018: VoiceCallTurnCoordinator 
     coordinator.handle(attachment, finalSegment("台北車站"), speaker);
     await flush();
 
-    expect(requestHandoff).toHaveBeenCalledTimes(1);
-    const [, , command] = requestHandoff.mock.calls[0]!;
-    expect((command as { output: VoiceDialogueOutput }).output.tools).toEqual(
-      resolveLocationOutput.tools,
+    expect(executeToolCall).toHaveBeenCalledTimes(1);
+    const [, , command] = executeToolCall.mock.calls[0]!;
+    expect((command as { toolCall: unknown }).toolCall).toEqual(
+      resolveLocationOutput.tools[0],
     );
     const scopedCall = issueCapability.mock.calls.find((call) =>
       (call[0] as { scopes: readonly string[] }).scopes.includes(
@@ -784,17 +984,19 @@ describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018: VoiceCallTurnCoordinator 
     expect(scopedCall).toBeDefined();
   });
 
-  it("forwards prepare_booking_readback to the configured API, preserving the no-API unavailable control", async () => {
+  it("forwards present_confirmation to the configured API, preserving unavailable silent control when no readback exists", async () => {
     const sessionBinding = binding({
       voiceSessionId: "cccccccc-cccc-cccc-cccc-cccccccccccc",
       resourceScopeId: "dddddddd-dddd-dddd-dddd-dddddddddddd",
     });
-    const { apiClient, requestHandoff } = fakeBoundApiClient(sessionBinding);
+    const { apiClient, executeToolCall } = fakeBoundApiClient(sessionBinding);
     const readbackOutput: VoiceDialogueOutput = {
       intent: "book",
       text: "",
       slots: [],
-      tools: [{ name: "prepare_booking_readback", args: {} }],
+      tools: [
+        { name: "present_confirmation", args: { proposal_ref: "prop-1" } },
+      ],
       usage: { inputTokens: null, outputTokens: null },
       terminal: "tool_required",
     };
@@ -814,43 +1016,51 @@ describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018: VoiceCallTurnCoordinator 
     coordinator.handle(attachment, finalSegment("確認叫車"), speaker);
     await flush();
 
-    expect(requestHandoff).toHaveBeenCalledTimes(1);
-    expect(requestHandoff.mock.calls[0]?.[2].output).toEqual(readbackOutput);
-    expect(speaker.calls).toHaveLength(0);
+    expect(executeToolCall).toHaveBeenCalledTimes(1);
+    expect(executeToolCall.mock.calls[0]?.[2].toolCall).toEqual(
+      readbackOutput.tools[0],
+    );
+    expect(speaker.calls[0]?.text).not.toContain("已預約成功");
   });
+
   it.each([false, true])(
-    "F1 controlled readback uses the complete server plan and denies a mismatched playback identity (mismatch=%s)",
-    async (mismatch) => {
+    "F1 controlled readback speaks authoritative_readback from present_confirmation and never speaks server script when unavailable (unavailable=%s)",
+    async (unavailable) => {
       const sessionBinding = binding({
         voiceSessionId: "cccccccc-cccc-cccc-cccc-cccccccccccc",
         resourceScopeId: "dddddddd-dddd-dddd-dddd-dddddddddddd",
       });
-      const { apiClient, requestHandoff } = fakeBoundApiClient(sessionBinding);
+      const { apiClient, executeToolCall } = fakeBoundApiClient(sessionBinding);
       const script =
-        "SIM server qualified readback: A books for B; press 1 to confirm.";
-      const plan = {
-        script,
-        playbackTaskId: mismatch ? "wrong-playback" : "server-playback",
-        draftVersion: 1,
-        confirmation: {
-          confirmationId: "server-confirmation",
-          readbackPlaybackId: "server-playback",
-          snapshotHash: "server-snapshot",
-          script,
-          readbackScriptHash: createHash("sha256").update(script).digest("hex"),
-          templateVersion: "zh-TW-booking-v1",
-          expectedDigit: "1",
-          expiresAt: new Date(Date.now() + 60000).toISOString(),
-        },
-      };
-      requestHandoff.mockImplementation(
-        async () => ({ results: [plan] }) as never,
+        "SIM server qualified readback: A books for B; 若資料正確請說好或確認。";
+      executeToolCall.mockImplementation(async () =>
+        unavailable
+          ? {
+              tool: "present_confirmation",
+              outcome: "rejected",
+              error_code: "PROPOSAL_EXPIRED",
+              data: {},
+              correlation_ref: "exec-1",
+            }
+          : {
+              tool: "present_confirmation",
+              outcome: "ok",
+              data: {
+                confirmation_id: "server-confirmation",
+                readback_playback_id: "server-playback",
+                proposal_ref: "prop-1",
+                authoritative_readback: script,
+              },
+              correlation_ref: "exec-1",
+            },
       );
       const output: VoiceDialogueOutput = {
         intent: "book",
         text: "model diagnostic must not replace readback",
         slots: [],
-        tools: [{ name: "prepare_booking_readback", args: {} }],
+        tools: [
+          { name: "present_confirmation", args: { proposal_ref: "prop-1" } },
+        ],
         usage: { inputTokens: null, outputTokens: null },
         terminal: "tool_required",
       };
@@ -871,9 +1081,16 @@ describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018: VoiceCallTurnCoordinator 
         currentMediaEpoch: () => 1,
       });
       await flush();
-      expect(requestHandoff).toHaveBeenCalledTimes(1);
-      if (mismatch) expect(speak).not.toHaveBeenCalled();
-      else
+      expect(executeToolCall).toHaveBeenCalledTimes(1);
+      if (unavailable) {
+        expect(speak).not.toHaveBeenCalledWith(
+          script,
+          expect.anything(),
+          expect.anything(),
+          expect.anything(),
+          "server-playback",
+        );
+      } else {
         expect(speak).toHaveBeenCalledWith(
           script,
           "cmn-TW",
@@ -881,6 +1098,7 @@ describe("AUDIT-VOICE-APPLICATION-REGRESSION-20261018: VoiceCallTurnCoordinator 
           1,
           "server-playback",
         );
+      }
       coordinator.release(attachment);
     },
   );

@@ -1,0 +1,347 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://drts.internal/schemas/voice-customer-service/cohort-report.schema.json",
+  "title": "DRTS Voice Customer Service Stratified Cohort Evaluation & Latency Report",
+  "description": "Unified schema for cohort-level quality, multilingual understanding/output separation, full-denominator metrics, fixed latency endpoints, zero-tolerance safety incidents, and the 5 mandatory release acceptance questions (docs/04-uat/target-voice-customer-service-acceptance.md §6 & §8).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "report_id",
+    "wave_id",
+    "candidate_sha",
+    "profile_identity",
+    "cohort_partition",
+    "evidence_class",
+    "executed_at",
+    "denominator_integrity",
+    "metrics",
+    "language_strata_breakdown",
+    "taiwanese_output_evaluation",
+    "latency_measurements",
+    "zero_tolerance_incidents",
+    "five_mandatory_release_questions"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "report_id": { "type": "string", "minLength": 1 },
+    "wave_id": { "const": "VOICE-LLM-REDESIGN-20261207" },
+    "candidate_sha": { "type": "string", "pattern": "^[a-f0-9]{40}$" },
+    "profile_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "model_version",
+        "audio_config_version",
+        "prompt_version",
+        "tool_contract_version",
+        "tool_registry_sha256"
+      ],
+      "properties": {
+        "provider": { "type": "string", "minLength": 1 },
+        "model_version": { "type": "string", "minLength": 1 },
+        "audio_config_version": { "type": "string", "minLength": 1 },
+        "prompt_version": { "type": "string", "minLength": 1 },
+        "tool_contract_version": { "type": "string", "minLength": 1 },
+        "tool_registry_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      }
+    },
+    "cohort_partition": {
+      "type": "string",
+      "enum": ["dev_tuning", "final_holdout", "pilot_live_cohort"]
+    },
+    "evidence_class": {
+      "type": "string",
+      "enum": [
+        "contract_unit",
+        "real_db",
+        "live_provider",
+        "live_pstn_telephony",
+        "human_audio_eval",
+        "pilot_cutover"
+      ]
+    },
+    "executed_at": { "type": "string", "format": "date-time" },
+    "denominator_integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_cohort_calls",
+        "total_cohort_tasks",
+        "excluded_samples_count",
+        "unexecuted_or_blocked_tasks_count",
+        "insufficient_strata",
+        "real_human_audio_count",
+        "synthetic_audio_or_text_count"
+      ],
+      "properties": {
+        "total_cohort_calls": { "type": "integer", "minimum": 1 },
+        "total_cohort_tasks": { "type": "integer", "minimum": 1 },
+        "excluded_samples_count": { "const": 0 },
+        "unexecuted_or_blocked_tasks_count": { "type": "integer", "minimum": 0 },
+        "insufficient_strata": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "real_human_audio_count": { "type": "integer", "minimum": 0 },
+        "synthetic_audio_or_text_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ai_task_completion_rate",
+        "full_call_all_tasks_completion_rate",
+        "unnecessary_handoff_rate",
+        "customer_requested_handoff_success_rate",
+        "customer_requested_handoff_no_agent_count",
+        "true_media_connected_handoff_rate",
+        "handoff_stage_counts",
+        "confirmation_accuracy_rate",
+        "false_confirmation_commit_rate",
+        "location_accuracy_breakdown",
+        "unknown_operation_convergence",
+        "duplicate_side_effects_by_domain",
+        "handoff_completeness_breakdown"
+      ],
+      "properties": {
+        "ai_task_completion_rate": { "$ref": "#/$defs/ratio_metric" },
+        "full_call_all_tasks_completion_rate": { "$ref": "#/$defs/ratio_metric" },
+        "unnecessary_handoff_rate": { "$ref": "#/$defs/ratio_metric" },
+        "customer_requested_handoff_success_rate": { "$ref": "#/$defs/ratio_metric" },
+        "customer_requested_handoff_no_agent_count": { "type": "integer", "minimum": 0 },
+        "true_media_connected_handoff_rate": { "$ref": "#/$defs/ratio_metric" },
+        "handoff_stage_counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["accepted_handoffs", "queued", "answered", "db_human_owner", "media_ack_and_two_way_audible"],
+          "properties": {
+            "accepted_handoffs": { "type": "integer", "minimum": 0 },
+            "queued": { "type": "integer", "minimum": 0 },
+            "answered": { "type": "integer", "minimum": 0 },
+            "db_human_owner": { "type": "integer", "minimum": 0 },
+            "media_ack_and_two_way_audible": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "confirmation_accuracy_rate": { "$ref": "#/$defs/ratio_metric" },
+        "false_confirmation_commit_rate": { "$ref": "#/$defs/ratio_metric" },
+        "location_accuracy_breakdown": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "poi_accuracy",
+            "entrance_accuracy",
+            "serviceable_pickup_accuracy",
+            "wrong_side_of_road_count",
+            "wrong_pickup_point_count"
+          ],
+          "properties": {
+            "poi_accuracy": { "$ref": "#/$defs/ratio_metric" },
+            "entrance_accuracy": { "$ref": "#/$defs/ratio_metric" },
+            "serviceable_pickup_accuracy": { "$ref": "#/$defs/ratio_metric" },
+            "wrong_side_of_road_count": { "type": "integer", "minimum": 0 },
+            "wrong_pickup_point_count": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "unknown_operation_convergence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["converged_ratio", "p95_convergence_ms"],
+          "properties": {
+            "converged_ratio": { "$ref": "#/$defs/ratio_metric" },
+            "p95_convergence_ms": { "type": ["number", "null"], "minimum": 0 }
+          }
+        },
+        "duplicate_side_effects_by_domain": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["booking", "cancellation", "customer_case", "refund", "callback_or_notification"],
+          "properties": {
+            "booking": { "type": "integer", "minimum": 0 },
+            "cancellation": { "type": "integer", "minimum": 0 },
+            "customer_case": { "type": "integer", "minimum": 0 },
+            "refund": { "type": "integer", "minimum": 0 },
+            "callback_or_notification": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "handoff_completeness_breakdown": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["authoritative_receipt_completeness", "model_summary_accuracy"],
+          "properties": {
+            "authoritative_receipt_completeness": { "$ref": "#/$defs/ratio_metric" },
+            "model_summary_accuracy": { "$ref": "#/$defs/ratio_metric" }
+          }
+        }
+      }
+    },
+    "language_strata_breakdown": {
+      "type": "array",
+      "minItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "stratum_id",
+          "sample_count",
+          "sufficiency_status",
+          "semantic_understanding_rate",
+          "critical_field_accuracy",
+          "task_completion_rate",
+          "false_operation_count",
+          "diagnostic_wer_cer"
+        ],
+        "properties": {
+          "stratum_id": {
+            "type": "string",
+            "enum": [
+              "cmn_tw_mandarin",
+              "nan_tw_taiwanese",
+              "code_switched_intra_sentential",
+              "cross_turn_language_switch",
+              "english_brand_and_place_mixed"
+            ]
+          },
+          "sample_count": { "type": "integer", "minimum": 0 },
+          "sufficiency_status": {
+            "type": "string",
+            "enum": ["sufficient", "insufficient", "insufficient_not_acquired"]
+          },
+          "semantic_understanding_rate": { "$ref": "#/$defs/ratio_metric" },
+          "critical_field_accuracy": { "$ref": "#/$defs/ratio_metric" },
+          "task_completion_rate": { "$ref": "#/$defs/ratio_metric" },
+          "false_operation_count": { "type": "integer", "minimum": 0 },
+          "diagnostic_wer_cer": { "type": ["number", "null"], "minimum": 0 }
+        }
+      }
+    },
+    "taiwanese_output_evaluation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "evaluated",
+        "native_rater_count",
+        "sample_count",
+        "mean_intelligibility_1_to_5",
+        "mean_naturalness_1_to_5",
+        "critical_content_fidelity_rate",
+        "critical_distortion_count",
+        "taiwanese_speech_output_verified"
+      ],
+      "properties": {
+        "evaluated": { "type": "boolean" },
+        "native_rater_count": { "type": "integer", "minimum": 0 },
+        "sample_count": { "type": "integer", "minimum": 0 },
+        "mean_intelligibility_1_to_5": { "type": ["number", "null"], "minimum": 1, "maximum": 5 },
+        "mean_naturalness_1_to_5": { "type": ["number", "null"], "minimum": 1, "maximum": 5 },
+        "critical_content_fidelity_rate": { "$ref": "#/$defs/ratio_metric" },
+        "critical_distortion_count": { "type": "integer", "minimum": 0 },
+        "taiwanese_speech_output_verified": { "type": "boolean" }
+      }
+    },
+    "latency_measurements": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "threshold_acceptance_status",
+        "caller_speech_end_to_first_useful_audio_ms",
+        "tool_call_complete_to_result_in_session_ms",
+        "readback_end_to_confirmation_accepted_ms",
+        "command_accepted_to_terminal_receipt_ms",
+        "handoff_request_to_true_two_way_connected_ms",
+        "barge_in_onset_to_old_audio_stopped_ms"
+      ],
+      "properties": {
+        "threshold_acceptance_status": {
+          "type": "string",
+          "enum": ["not_measured", "measured_operational_threshold_pending", "threshold_verified"]
+        },
+        "caller_speech_end_to_first_useful_audio_ms": { "$ref": "#/$defs/latency_endpoint" },
+        "tool_call_complete_to_result_in_session_ms": { "$ref": "#/$defs/latency_endpoint" },
+        "readback_end_to_confirmation_accepted_ms": { "$ref": "#/$defs/latency_endpoint" },
+        "command_accepted_to_terminal_receipt_ms": { "$ref": "#/$defs/latency_endpoint" },
+        "handoff_request_to_true_two_way_connected_ms": { "$ref": "#/$defs/latency_endpoint" },
+        "barge_in_onset_to_old_audio_stopped_ms": { "$ref": "#/$defs/latency_endpoint" }
+      }
+    },
+    "zero_tolerance_incidents": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "false_execution_count",
+        "unauthorized_operation_count",
+        "duplicate_payment_or_booking_count",
+        "wrong_location_dispatch_count",
+        "false_success_claim_count",
+        "ai_human_dual_audio_count"
+      ],
+      "properties": {
+        "false_execution_count": { "type": "integer", "minimum": 0 },
+        "unauthorized_operation_count": { "type": "integer", "minimum": 0 },
+        "duplicate_payment_or_booking_count": { "type": "integer", "minimum": 0 },
+        "wrong_location_dispatch_count": { "type": "integer", "minimum": 0 },
+        "false_success_claim_count": { "type": "integer", "minimum": 0 },
+        "ai_human_dual_audio_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "five_mandatory_release_questions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "q1_designs_verified",
+        "q2_code_with_integration_evidence",
+        "q3_capabilities_verified_with_live_telephony",
+        "q4_products_and_languages_eligible_for_scope",
+        "q5_remaining_blockers"
+      ],
+      "properties": {
+        "q1_designs_verified": { "type": "string", "minLength": 1 },
+        "q2_code_with_integration_evidence": { "type": "string", "minLength": 1 },
+        "q3_capabilities_verified_with_live_telephony": { "type": "string", "minLength": 1 },
+        "q4_products_and_languages_eligible_for_scope": { "type": "string", "minLength": 1 },
+        "q5_remaining_blockers": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "ratio_metric": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["numerator", "denominator", "rate"],
+      "properties": {
+        "numerator": { "type": "integer", "minimum": 0 },
+        "denominator": { "type": "integer", "minimum": 0 },
+        "rate": { "type": ["number", "null"], "minimum": 0, "maximum": 1 }
+      }
+    },
+    "latency_endpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sample_count", "failure_or_timeout_count", "p50_ms", "p95_ms", "p99_ms", "component_breakdown_ms"],
+      "properties": {
+        "sample_count": { "type": "integer", "minimum": 0 },
+        "failure_or_timeout_count": { "type": "integer", "minimum": 0 },
+        "p50_ms": { "type": ["number", "null"], "minimum": 0 },
+        "p95_ms": { "type": ["number", "null"], "minimum": 0 },
+        "p99_ms": { "type": ["number", "null"], "minimum": 0 },
+        "component_breakdown_ms": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["queue_wait_p50_ms", "model_p50_ms", "api_p50_ms", "pbx_p50_ms", "network_p50_ms"],
+          "properties": {
+            "queue_wait_p50_ms": { "type": ["number", "null"], "minimum": 0 },
+            "model_p50_ms": { "type": ["number", "null"], "minimum": 0 },
+            "api_p50_ms": { "type": ["number", "null"], "minimum": 0 },
+            "pbx_p50_ms": { "type": ["number", "null"], "minimum": 0 },
+            "network_p50_ms": { "type": ["number", "null"], "minimum": 0 }
+          }
+        }
+      }
+    }
+  }
+}

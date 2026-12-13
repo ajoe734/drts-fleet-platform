@@ -1,4 +1,8 @@
 import { createElement } from "react";
+import {
+  normalizeServerRuntimeEnv,
+  type AuthoritativeRuntimeEnv,
+} from "@drts/ui-web";
 
 const DEFAULT_SERVER_API_BASE_URL = "http://localhost:3001";
 const DEFAULT_BROWSER_API_BASE_URL = "/control-plane-proxy";
@@ -9,6 +13,7 @@ declare global {
   interface Window {
     __DRTS_TENANT_CONSOLE_CONFIG__?: {
       apiBaseUrl?: string;
+      env?: AuthoritativeRuntimeEnv;
       opsConsoleOrigin?: string;
       platformAdminOrigin?: string;
     };
@@ -87,9 +92,29 @@ export function getBrowserApiBaseUrl() {
   return process.env.NEXT_PUBLIC_API_URL || DEFAULT_BROWSER_API_BASE_URL;
 }
 
-export function RuntimeConfigScript() {
+export function getServerRuntimeEnv(): AuthoritativeRuntimeEnv {
+  return normalizeServerRuntimeEnv(process.env.DRTS_ENV);
+}
+
+export function getRuntimeEnv(): AuthoritativeRuntimeEnv {
+  if (typeof window !== "undefined") {
+    const fromConfig = window.__DRTS_TENANT_CONSOLE_CONFIG__?.env;
+    if (fromConfig) {
+      return normalizeServerRuntimeEnv(fromConfig);
+    }
+  }
+
+  return getServerRuntimeEnv();
+}
+
+export function RuntimeConfigScript({
+  env,
+}: {
+  env?: AuthoritativeRuntimeEnv;
+} = {}) {
   const config = {
     apiBaseUrl: process.env.NEXT_PUBLIC_API_URL || DEFAULT_BROWSER_API_BASE_URL,
+    env: env ?? getServerRuntimeEnv(),
     opsConsoleOrigin: resolveCrossAppOrigin("ops-console"),
     platformAdminOrigin: resolveCrossAppOrigin("platform-admin"),
   };

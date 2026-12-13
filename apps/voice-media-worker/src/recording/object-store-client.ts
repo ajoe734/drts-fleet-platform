@@ -26,17 +26,18 @@ export interface ObjectStoreGetResult {
  * `ObjectStoreRecorderObjectStore` (`./object-store-recorder.ts`) can be
  * fully implemented and unit-tested today against this seam.
  *
- * No implementation of this interface is constructed in this worker's
- * production composition today. Reaching a real backend this way (the
- * `S3DriverSosAttachmentStorageAdapter` convention,
- * `apps/api/src/modules/driver-sos/s3-driver-sos-attachment-storage.adapter.ts`)
- * needs `@aws-sdk/client-s3` added to this package's own dependencies --
- * `apps/voice-media-worker/package.json` depends on nothing but
- * `@drts/contracts` today. That is a dependency-manifest/lockfile change
- * outside this task's `write_scopes` and requires the dependency-gates
- * owner's coordination before it is made (see
- * docs/04-uat/audit-voice-application-wiring-20261003.md); it is not,
- * itself, a reason to leave this seam unimplemented in the meantime.
+ * `./s3-object-store-client.ts` implements this against a real, versioned
+ * S3 bucket and is already constructed in this worker's production
+ * composition (`./recording-adapter-factory.ts`). `./gcs-object-store-
+ * client.ts` (UV-REC-001) implements it a second time against a real,
+ * private GCS bucket reached through workload-identity-authenticated XML
+ * API calls -- GCS's own generation precondition, hash readback, and
+ * same-key-conflict reconciliation are specific to that implementation,
+ * not part of this neutral interface. It is not yet constructed in
+ * `./recording-adapter-factory.ts`; wiring a provider-selectable GCS
+ * composition path (and a real workload-identity-token-minting
+ * `GcsAccessTokenSource`) there is separate follow-on work, outside
+ * UV-REC-001's own `write_scopes`.
  */
 export interface ObjectStoreClient {
   putObjectVersion(

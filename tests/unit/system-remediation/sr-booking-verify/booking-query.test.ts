@@ -13,6 +13,10 @@ import {
   isIso8601InstantWithTimezone,
 } from "@drts/contracts";
 import { DrtsApiClient } from "../../../../packages/api-client/src";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 function createTestService(
   repository?: OwnedMobilityRepository,
@@ -24,6 +28,11 @@ function createTestService(
     undefined as never,
     undefined,
     repository,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
 }
 

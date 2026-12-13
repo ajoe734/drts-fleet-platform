@@ -82,10 +82,13 @@ describe.skipIf(!connectionString)(
         ),
       );
       for (const name of [
+        "V0014__feature_flags.sql",
+        "V0031__feature_flags_tenant_override_constraint_fix.sql",
         "V0086__voice_persistence_domain_schema.sql",
         "V0088__voice_runtime_identity_linkage.sql",
         "V0089__owned_order_aggregate_version.sql",
         "V0092__voice_booking_command_proof.sql",
+        "V0146__voice_pbx_admission_stop.sql",
       ])
         await pool.query(migration(name));
     });
@@ -97,6 +100,13 @@ describe.skipIf(!connectionString)(
 
     async function fixture() {
       fault = undefined;
+      // UV-PBX-004-BOOKING-COMMAND-STOP reuses this shared global flag inside
+      // VoiceBookingCommandService.acceptNew's own transaction. V0146 seeds it
+      // stopped; reset it to off so the rest of this matrix keeps committing
+      // unless a test explicitly flips it.
+      await pool.query(
+        "UPDATE admin.feature_flags SET enabled = false WHERE flag_key = 'voice.admissionStopped'",
+      );
       const f = voiceCommandFixture();
       const lineId = randomUUID(),
         profileId = randomUUID(),
@@ -472,5 +482,36 @@ describe.skipIf(!connectionString)(
         blocker.release();
       }
     }, 10_000);
+    it("UV-PBX-004-BOOKING-COMMAND-STOP: stops a brand-new command once the shared flag is enabled after admission, leaves no receipt/proof/outbox, and never blocks the prior accepted receipt's replay", async () => {
+      const f = await fixture();
+      await pool.query(
+        "UPDATE admin.feature_flags SET enabled = true WHERE flag_key = 'voice.admissionStopped'",
+      );
+      await expect(f.accept()).rejects.toMatchObject({
+        code: "VOICE_COMMAND_MUTATION_STOPPED",
+      });
+      expect(await counts(f.request.intentId)).toEqual({
+        orders: 0,
+        receipts: 0,
+        audits: 0,
+      });
+      await pool.query(
+        "UPDATE admin.feature_flags SET enabled = false WHERE flag_key = 'voice.admissionStopped'",
+      );
+      const accepted = await f.accept();
+      expect(accepted.status).toBe("pending");
+      await pool.query(
+        "UPDATE admin.feature_flags SET enabled = true WHERE flag_key = 'voice.admissionStopped'",
+      );
+      const replayed = await f.accept();
+      expect(replayed).toEqual(accepted);
+      expect(
+        await f.commands.query(
+          "test",
+          f.request.voiceSessionId,
+          f.request.intentId,
+        ),
+      ).toEqual(accepted);
+    });
   },
 );

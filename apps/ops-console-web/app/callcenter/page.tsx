@@ -913,24 +913,35 @@ function buildSessionLinks(
   t: (key: string, params?: Record<string, string | number>) => string,
 ): CrossAppResourceLink[] {
   const links: CrossAppResourceLink[] = [];
-
-  if (session.linkedOrderId) {
+  const orderIds = Array.from(
+    new Set([
+      ...(session.linkedOrderIds ?? []),
+      ...(session.linkedOrderId ? [session.linkedOrderId] : []),
+    ]),
+  );
+  for (const orderId of orderIds) {
     links.push({
       targetApp: "ops-console",
-      route: `/dispatch/${encodeURIComponent(session.linkedOrderId)}`,
+      route: `/dispatch/${encodeURIComponent(orderId)}`,
       resourceType: "order",
-      resourceId: session.linkedOrderId,
+      resourceId: orderId,
       openMode: "same_tab",
       label: t("callcenter.link.dispatchWorkspace"),
     });
   }
 
-  if (session.linkedCaseNo) {
+  const caseNos = Array.from(
+    new Set([
+      ...(session.linkedCaseNos ?? []),
+      ...(session.linkedCaseNo ? [session.linkedCaseNo] : []),
+    ]),
+  );
+  for (const caseNo of caseNos) {
     links.push({
       targetApp: "ops-console",
-      route: `/complaints/${encodeURIComponent(session.linkedCaseNo)}`,
+      route: `/complaints/${encodeURIComponent(caseNo)}`,
       resourceType: "complaint_case",
-      resourceId: session.linkedCaseNo,
+      resourceId: caseNo,
       openMode: "same_tab",
       label: t("callcenter.link.complaintDetail"),
     });
@@ -1476,8 +1487,8 @@ export default function CallcenterPage() {
       completedCount: completed,
       breachedCount: breached,
       averageFirstContactSeconds,
-    });
-  }, [callbacks]);
+    }, currentLocale);
+  }, [callbacks, currentLocale]);
 
   const cohortMetrics = useMemo(() => {
     if (serverCohort) {
@@ -1555,8 +1566,8 @@ export default function CallcenterPage() {
       transferCalls,
       errorBookings,
       totalCostTwd,
-    });
-  }, [sessions, serverCohort, usageRecords]);
+    }, currentLocale);
+  }, [sessions, serverCohort, usageRecords, currentLocale]);
 
   useEffect(() => {
     setOrderForm(INITIAL_ORDER_FORM);
@@ -1618,7 +1629,7 @@ export default function CallcenterPage() {
 
   useEffect(() => {
     void loadData();
-  }, []);
+  }, [currentLocale]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1650,7 +1661,7 @@ export default function CallcenterPage() {
     }, CALLCENTER_REFRESH_INTERVAL_MS);
 
     return () => window.clearInterval(intervalId);
-  }, [selectedCallId]);
+  }, [selectedCallId, currentLocale]);
 
   useEffect(() => {
     const linkedOrderId = selectedSession?.linkedOrderId;
@@ -1710,6 +1721,7 @@ export default function CallcenterPage() {
             buildDefaultVoiceObservationWindow(),
             {},
             { serverCohort, usageRecords },
+            currentLocale,
           ),
         ]);
 
@@ -2612,9 +2624,22 @@ export default function CallcenterPage() {
                       <CanvasInput
                         theme={theme}
                         value={
-                          selectedSession.linkedOrderId ??
-                          selectedSession.linkedCaseNo ??
-                          "—"
+                          [
+                            ...(selectedSession.linkedOrderIds ?? []),
+                            ...(selectedSession.linkedOrderId &&
+                            !(selectedSession.linkedOrderIds ?? []).includes(
+                              selectedSession.linkedOrderId,
+                            )
+                              ? [selectedSession.linkedOrderId]
+                              : []),
+                            ...(selectedSession.linkedCaseNos ?? []),
+                            ...(selectedSession.linkedCaseNo &&
+                            !(selectedSession.linkedCaseNos ?? []).includes(
+                              selectedSession.linkedCaseNo,
+                            )
+                              ? [selectedSession.linkedCaseNo]
+                              : []),
+                          ].join(", ") || "—"
                         }
                       />
                     </CanvasField>

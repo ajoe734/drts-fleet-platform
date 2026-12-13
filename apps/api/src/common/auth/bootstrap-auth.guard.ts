@@ -12,6 +12,7 @@ import { DriverDeviceSessionService } from "../../modules/auth/driver-device-ses
 import { AuditNotificationService } from "../../modules/audit-notification/audit-notification.service";
 import { IAPSubjectAdapter } from "../../modules/auth/iap-subject.adapter";
 import { extractIapJwtAssertion } from "@drts/control-plane-auth";
+import { resolveIapExpectedAudience } from "./iap-expected-audience";
 import {
   AUTH_ALLOWED_REALMS_KEY,
   AUTH_OPEN_ROUTE_KEY,
@@ -438,10 +439,7 @@ export class BootstrapAuthGuard implements CanActivate {
       process.env.STRICT_IAP_MODE === "true" ||
       authEnvironment === "production" ||
       authEnvironment === "staging";
-    const expectedAudience =
-      process.env.IAP_EXPECTED_AUDIENCE ||
-      process.env.IAP_AUDIENCE ||
-      process.env.JWT_AUDIENCE;
+    const expectedAudience = resolveIapExpectedAudience(process.env);
     const expectedIssuer = process.env.IAP_EXPECTED_ISSUER;
     const jwtSecretOrPublicKey =
       process.env.IAP_JWT_SECRET_OR_PUBLIC_KEY || process.env.IAP_JWT_SECRET;

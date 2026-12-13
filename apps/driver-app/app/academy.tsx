@@ -16,6 +16,11 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { Tokens } from "@/components/ui/tokens";
 import { formatDriverError, getDriverClient } from "@/lib/api-client";
+import { useDriverLocale } from "@/lib/driver-locale-context";
+import {
+  driverMessage,
+  localizeDriverText,
+} from "@/lib/locale-presentation";
 import {
   CourseCard,
   ModuleReader,
@@ -34,6 +39,7 @@ type TabKey = "courses" | "records";
 type ViewMode = "list" | "detail" | "quiz" | "result";
 
 export default function DriverAcademyScreen() {
+  useDriverLocale();
   const router = useRouter();
   const [activeTab, setActiveTab] = useState<TabKey>("courses");
   const [viewMode, setViewMode] = useState<ViewMode>("list");
@@ -52,8 +58,10 @@ export default function DriverAcademyScreen() {
   // List-view errors (loading courses, opening a course) and quiz-submit
   // errors are kept apart: a background list refresh that fails after a
   // successful submit must not show up on the next quiz.
-  const [error, setError] = useState<string | null>(null);
-  const [quizError, setQuizError] = useState<string | null>(null);
+  const [error, setError] = useState<string | (() => string) | null>(null);
+  const [quizError, setQuizError] = useState<string | (() => string) | null>(
+    null,
+  );
 
   const loadData = useCallback(async () => {
     setIsLoading(true);
@@ -67,9 +75,7 @@ export default function DriverAcademyScreen() {
       setCourses(courseRes.items ?? []);
       setRecords(recordRes.items ?? []);
     } catch (err) {
-      setError(
-        formatDriverError(err, "載入學院資料失敗，請確認網路連線與司機權限。"),
-      );
+      setError(() => () => formatDriverError(err, driverMessage("m1462")));
     } finally {
       setIsLoading(false);
     }
@@ -88,7 +94,7 @@ export default function DriverAcademyScreen() {
       setSelectedCourse(detail);
       setViewMode("detail");
     } catch (err) {
-      setError(formatDriverError(err, "無法取得課程詳細教材，請稍候重試。"));
+      setError(() => () => formatDriverError(err, driverMessage("m1293")));
     } finally {
       setIsDetailLoading(false);
     }
@@ -103,7 +109,7 @@ export default function DriverAcademyScreen() {
       setSelectedCourse(detail);
       setViewMode("detail");
     } catch (err) {
-      setError(formatDriverError(err, "無法取得課程詳細教材，請稍候重試。"));
+      setError(() => () => formatDriverError(err, driverMessage("m1293")));
     } finally {
       setIsDetailLoading(false);
     }
@@ -131,9 +137,7 @@ export default function DriverAcademyScreen() {
       // Refresh list in background so new score and status are immediately updated
       void loadData();
     } catch (err) {
-      setQuizError(
-        formatDriverError(err, "提交測驗失敗，請檢查答案後再試一次。"),
-      );
+      setQuizError(() => () => formatDriverError(err, driverMessage("m1283")));
     } finally {
       setIsSubmitting(false);
     }
@@ -151,7 +155,10 @@ export default function DriverAcademyScreen() {
     setViewMode("list");
   };
 
-  const renderBackButton = (onPress: () => void, label = "返回") => (
+  const renderBackButton = (
+    onPress: () => void,
+    label = driverMessage("m0906"),
+  ) => (
     <Pressable
       onPress={onPress}
       style={{
@@ -180,15 +187,18 @@ export default function DriverAcademyScreen() {
     return (
       <AppScreen testID="academy-quiz-screen">
         <PageHeader
-          title="線上測驗"
+          title={driverMessage("m1552")}
           subtitle={selectedCourse.title}
-          rightElement={renderBackButton(handleCancelQuiz, "放棄測驗")}
+          rightElement={renderBackButton(
+            handleCancelQuiz,
+            driverMessage("m0894"),
+          )}
         />
         {/* A failed submit must stay visible here; the list-view banner is not
             rendered while the quiz is open. */}
         {quizError ? (
           <View style={styles.errorWrapper}>
-            <ErrorBanner message={quizError} />
+            <ErrorBanner message={localizeDriverText(quizError)} />
           </View>
         ) : null}
         <QuizRunner
@@ -206,9 +216,12 @@ export default function DriverAcademyScreen() {
     return (
       <AppScreen testID="academy-result-screen">
         <PageHeader
-          title="測驗成績"
+          title={driverMessage("m1286")}
           subtitle={selectedCourse.title}
-          rightElement={renderBackButton(handleBackToCourses, "回課程")}
+          rightElement={renderBackButton(
+            handleBackToCourses,
+            driverMessage("m0598"),
+          )}
         />
         <QuizResultView
           result={quizResult}
@@ -225,9 +238,12 @@ export default function DriverAcademyScreen() {
     return (
       <AppScreen testID="academy-detail-screen">
         <PageHeader
-          title="課程專區"
+          title={driverMessage("m1556")}
           subtitle={selectedCourse.title}
-          rightElement={renderBackButton(handleBackToCourses, "回清單")}
+          rightElement={renderBackButton(
+            handleBackToCourses,
+            driverMessage("m0595"),
+          )}
         />
         <ModuleReader course={selectedCourse} onStartQuiz={handleStartQuiz} />
       </AppScreen>
@@ -238,15 +254,15 @@ export default function DriverAcademyScreen() {
   return (
     <AppScreen testID="academy-screen">
       <PageHeader
-        title="司機學院"
-        subtitle="專業培訓 · SOP 標準作業 · 測驗認證"
+        title={driverMessage("m0284")}
+        subtitle={driverMessage("m1150")}
         rightElement={renderBackButton(() => {
           if (router.canGoBack()) {
             router.back();
           } else {
             router.push("/");
           }
-        }, "工作台")}
+        }, driverMessage("m0105"))}
       />
 
       <View style={styles.container}>
@@ -254,8 +270,14 @@ export default function DriverAcademyScreen() {
         <View style={styles.tabContainer}>
           <SegmentedControl
             options={[
-              { value: "courses", label: `課程專區 (${courses.length})` },
-              { value: "records", label: `完訓紀錄 (${records.length})` },
+              {
+                value: "courses",
+                label: driverMessage("m1557", [courses.length]),
+              },
+              {
+                value: "records",
+                label: driverMessage("m0721", [records.length]),
+              },
             ]}
             selectedValue={activeTab}
             onValueChange={(val: string) => setActiveTab(val as TabKey)}
@@ -264,9 +286,9 @@ export default function DriverAcademyScreen() {
 
         {error && (
           <View style={styles.errorWrapper}>
-            <ErrorBanner message={error} />
+            <ErrorBanner message={localizeDriverText(error)} />
             <ActionButton
-              title="重新載入"
+              title={driverMessage("m1025")}
               variant="secondary"
               onPress={loadData}
             />
@@ -277,7 +299,9 @@ export default function DriverAcademyScreen() {
           <View style={styles.loadingWrapper}>
             <ActivityIndicator size="large" color={Tokens.colors.brandHi} />
             <Text style={styles.loadingText}>
-              {isDetailLoading ? "正在載入課程教材..." : "正在同步學院資料..."}
+              {isDetailLoading
+                ? driverMessage("m0437")
+                : driverMessage("m0424")}
             </Text>
           </View>
         )}
@@ -287,8 +311,8 @@ export default function DriverAcademyScreen() {
             {activeTab === "courses" ? (
               courses.length === 0 ? (
                 <EmptyState
-                  title="目前尚無可用課程"
-                  description="新課程上架後將在此發布，請留意車行最新通知。"
+                  title={driverMessage("m0500")}
+                  description={driverMessage("m1383")}
                 />
               ) : (
                 <View style={styles.courseList}>

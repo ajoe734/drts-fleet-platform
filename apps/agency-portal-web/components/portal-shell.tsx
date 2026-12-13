@@ -78,6 +78,10 @@ export function PortalShell({
           ...(activeItem ? [activeItem.label] : []),
         ]}
         hideEnv
+        responsiveHeader
+        navDrawerLabel={t("shell.navAriaLabel")}
+        navToggleOpenLabel={t("shell.nav.open")}
+        navToggleCloseLabel={t("shell.nav.close")}
         style={{ height: "100dvh", minHeight: "100dvh" }}
         headerControls={
           <>

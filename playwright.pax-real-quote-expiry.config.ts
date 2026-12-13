@@ -7,6 +7,11 @@ export default defineConfig({
   ...base,
   testMatch: /pax-real-quote-expiry\.spec\.ts/,
   timeout: 22 * 60_000,
+  use: {
+    ...base.use,
+    actionTimeout: 15_000,
+    navigationTimeout: 30_000,
+  },
   outputDir: ".artifacts/pax-real-quote-expiry/results",
   reporter: [
     ["list"],

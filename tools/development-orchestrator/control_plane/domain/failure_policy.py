@@ -75,6 +75,11 @@ QUOTA_TERMINAL_MARKERS = frozenset(
         "individual quota reached",
         "hit your usage limit",
         "hit your chatgpt usage limit",
+        # pi's openai-codex provider words the same ChatGPT wall differently:
+        # "Codex error: The usage limit has been reached". Unmatched, it was
+        # filed as a plain terminal failure, never paused the lane, and the
+        # idle Pi lane was re-picked as chair 89 times from 2026-12-05.
+        "usage limit has been reached",
         "exceeded your monthly quota",
     }
 )

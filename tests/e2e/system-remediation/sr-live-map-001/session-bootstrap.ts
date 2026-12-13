@@ -151,7 +151,7 @@ export async function bootstrapMapSessions(env: LiveEnv, deps: BootstrapDeps) {
     // not be mistaken by always() teardown for "nothing was created".
     deps.exportSession("DRTS_LIVE_MAP_INVITATION_ATTEMPTED", "true");
     evidence.cleanup = "unconfirmed";
-    const invite = await request<{ data: { registrationCode: string } }>(
+    const invite = await request<{ data: { activationToken: string } }>(
       "auth/driver/device/invite",
       {
         method: "POST",
@@ -162,16 +162,16 @@ export async function bootstrapMapSessions(env: LiveEnv, deps: BootstrapDeps) {
         body: JSON.stringify({ driverId: config.driverId }),
       },
     );
-    const registrationCode = invite.data.registrationCode;
+    const activationToken = invite.data.activationToken;
     assert(
-      typeof registrationCode === "string" &&
-        registrationCode &&
-        !/\s/.test(registrationCode),
+      typeof activationToken === "string" &&
+        activationToken &&
+        !/\s/.test(activationToken),
     );
-    deps.mask(registrationCode);
+    deps.mask(activationToken);
 
     try {
-      deps.exportSession("DRTS_LIVE_MAP_INVITE_CODE", registrationCode);
+      deps.exportSession("DRTS_LIVE_MAP_INVITE_CODE", activationToken);
       evidence.cleanup = "required";
       evidence.stage = `driver:register-device`;
       const deviceId = `live-map-run-${Date.now()}`;
@@ -182,7 +182,7 @@ export async function bootstrapMapSessions(env: LiveEnv, deps: BootstrapDeps) {
         headers: {
           "content-type": "application/json",
         },
-        body: JSON.stringify({ registrationCode, deviceId }),
+        body: JSON.stringify({ activationToken, deviceId }),
       });
       const driverToken = driverSession.data.accessToken;
       assert(
@@ -237,7 +237,7 @@ export async function bootstrapMapSessions(env: LiveEnv, deps: BootstrapDeps) {
           env,
           deps.fetch,
           provisioner.token,
-          registrationCode,
+          activationToken,
         );
         evidence.cleanup = "passed";
       } catch {

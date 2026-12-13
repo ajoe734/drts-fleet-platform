@@ -161,6 +161,25 @@ export class OwnedMobilityController {
     );
   }
 
+  // The generic "orders" route policy admits platform/ops/tenant realms
+  // (and cancelOwnedOrder performs no tenant-ownership check), so a tenant
+  // caller must be rejected here explicitly rather than relying on the
+  // route-level allow-list alone.
+  private assertOpsOrPlatformIdentity(
+    identity: BootstrapRequestIdentity | null,
+  ) {
+    const realm = identity?.realm;
+    if (realm === "ops" || realm === "platform" || realm === "system") {
+      return;
+    }
+    throw new ApiRequestError(
+      HttpStatus.FORBIDDEN,
+      "ORDER_CANCEL_REALM_FORBIDDEN",
+      "Only ops or platform identities may cancel an order through this route.",
+      { realm: realm ?? null },
+    );
+  }
+
   private requireTenantId(tenantId?: string) {
     const normalizedTenantId = tenantId?.trim();
     if (!normalizedTenantId) {
@@ -323,6 +342,27 @@ export class OwnedMobilityController {
     return toApiSuccessEnvelope(result.data, requestId);
   }
 
+  @Post("tenant/bookings/fare-preview")
+  @Throttle(BOOKING_INTAKE_RATE_LIMIT)
+  async previewTenantBookingFare(
+    @Body() command: CreateTenantBookingCommand,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const resolvedTenantId = this.requireTenantId(tenantId);
+    this.assertTenantAccessScope(resolvedTenantId, identity);
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.previewTenantBookingFare(
+        command,
+        resolvedTenantId,
+        identity,
+        requestId,
+      ),
+      requestId,
+    );
+  }
+
   @Post("tenant/bookings")
   @Throttle(BOOKING_INTAKE_RATE_LIMIT)
   async createTenantBooking(
@@ -413,6 +453,30 @@ export class OwnedMobilityController {
         this.requireTenantId(tenantId),
         bookingId,
         identity,
+      ),
+      requestId,
+    );
+  }
+
+  @Post("partner/bookings/:bookingId/cancel")
+  @RequireRealms("partner")
+  @RequireScopes("partner:book")
+  async cancelPartnerBooking(
+    @Param("bookingId") bookingId: string,
+    @Body() command: CancelOwnedOrderCommand,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+    @Headers("idempotency-key") idempotencyKey?: string,
+  ) {
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.cancelPartnerBooking(
+        this.requireTenantId(tenantId),
+        bookingId,
+        command,
+        identity,
+        requestId,
+        idempotencyKey,
       ),
       requestId,
     );
@@ -732,6 +796,46 @@ export class OwnedMobilityController {
     );
   }
 
+  @Get("tenant/bookings/:bookingId/receipt")
+  @Throttle(READ_HEAVY_RATE_LIMIT)
+  async getTenantBookingReceipt(
+    @Param("bookingId") bookingId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const resolvedTenantId = this.requireTenantId(tenantId);
+    this.assertTenantAccessScope(resolvedTenantId, identity);
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.getTenantBookingReceipt(
+        resolvedTenantId,
+        bookingId,
+        identity,
+      ),
+      requestId,
+    );
+  }
+
+  @Get("tenant/bookings/:bookingId/receipt/pdf")
+  @Throttle(READ_HEAVY_RATE_LIMIT)
+  async getTenantBookingReceiptPdf(
+    @Param("bookingId") bookingId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const resolvedTenantId = this.requireTenantId(tenantId);
+    this.assertTenantAccessScope(resolvedTenantId, identity);
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.getTenantBookingReceiptPdf(
+        resolvedTenantId,
+        bookingId,
+        identity,
+      ),
+      requestId,
+    );
+  }
+
   @Get("tenant/bookings/:bookingId/driver-contact")
   @Throttle(READ_HEAVY_RATE_LIMIT)
   async getTenantBookingDriverContact(
@@ -813,6 +917,24 @@ export class OwnedMobilityController {
     @Body() command: CancelOwnedOrderCommand,
     @Headers("x-request-id") requestId?: string,
   ) {
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.cancelOwnedOrder(
+        orderId,
+        command,
+        requestId,
+      ),
+      requestId,
+    );
+  }
+
+  @Post("orders/:orderId/cancel")
+  async cancelOrder(
+    @Param("orderId") orderId: string,
+    @Body() command: CancelOwnedOrderCommand,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    this.assertOpsOrPlatformIdentity(identity);
     return toApiSuccessEnvelope(
       await this.ownedMobilityService.cancelOwnedOrder(
         orderId,
@@ -986,11 +1108,13 @@ export class OwnedMobilityController {
   async listDispatchJobs(
     @Headers("x-request-id") requestId?: string,
     @Query("recentDays") recentDays?: string,
+    @Query("orderId") orderId?: string,
   ) {
     return toApiSuccessEnvelope(
       {
         items: await this.ownedMobilityService.listDispatchJobsForRead(
           parseRecentDaysWindow(recentDays),
+          orderId,
         ),
       },
       requestId,
@@ -1109,6 +1233,7 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Query("driverId") requestedDriverId?: string,
     @Headers("x-request-id") requestId?: string,
+    @Query("orderId") orderId?: string,
   ) {
     if (identity?.realm === "driver" || identity?.actorType === "driver_user") {
       const actorId = identity.actorId;
@@ -1125,7 +1250,8 @@ export class OwnedMobilityController {
         );
       }
       const driverId = normalizeDriverId(actorId) ?? requestedDriverId;
-      const allTasks = await this.ownedMobilityService.listDriverTasksForRead();
+      const allTasks =
+        await this.ownedMobilityService.listDriverTasksForRead(orderId);
       const items = driverId
         ? allTasks.filter((t) => isDriverIdentityMatching(t.driverId, driverId))
         : allTasks;
@@ -1133,7 +1259,7 @@ export class OwnedMobilityController {
     }
     return toApiSuccessEnvelope(
       {
-        items: await this.ownedMobilityService.listDriverTasksForRead(),
+        items: await this.ownedMobilityService.listDriverTasksForRead(orderId),
       },
       requestId,
     );

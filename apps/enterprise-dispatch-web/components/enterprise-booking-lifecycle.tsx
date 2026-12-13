@@ -26,6 +26,7 @@ import {
   DEFAULT_ENTERPRISE_BOOKING_SEARCH_FILTERS,
   DEFAULT_ENTERPRISE_BOOKING_SEARCH_PAGE_SIZE,
   ENTERPRISE_BOOKING_SEARCH_PAGE_SIZE_OPTIONS,
+  ENTERPRISE_DISPATCH_CANCELLATION_REASON,
   formatEnterpriseBookingTime,
   getEnterpriseDispatchTenantClient,
   hasActiveEnterpriseBookingFilters,
@@ -62,15 +63,20 @@ function actionAllowed(record: BookingRecord, action: "edit" | "cancel") {
   );
 }
 
-function bookingState(record: BookingRecord) {
+function bookingState(
+  record: BookingRecord,
+  tr: ReturnType<typeof useTranslation>["t"],
+) {
   if (record.status === "cancelled")
-    return { label: "已取消", tone: "neutral" as const };
+    return { label: tr("status.order.cancelled"), tone: "neutral" as const };
   if (record.orderStatus === "no_supply")
-    return { label: "暫無可派車輛", tone: "danger" as const };
+    return { label: tr("status.order.no_supply"), tone: "danger" as const };
   if (record.approvalState === "pending")
-    return { label: "待審批", tone: "warn" as const };
+    return { label: tr("submitted.approval.pending"), tone: "warn" as const };
   return {
-    label: record.orderStatus ?? record.status,
+    label: record.orderStatus
+      ? tr(`status.order.${record.orderStatus}`)
+      : tr(`bookingLifecycle.status.${record.status}`),
     tone: "primary" as const,
   };
 }
@@ -83,13 +89,7 @@ function errorContent(
   return (
     <ECard t={t} accent={state === "no-supply" ? t.danger : t.warn}>
       <div data-testid="enterprise-booking-api-state">
-        <strong>
-          {state === "quota-blocked"
-            ? "額度或政策限制"
-            : state === "no-supply"
-              ? "目前無法派車"
-              : "服務暫時不穩定"}
-        </strong>
+        <strong>{tr(`bookingLifecycle.gateway.${state}`)}</strong>
         <p style={{ color: t.muted, lineHeight: 1.6 }}>
           {tr("bookingLifecycle.gateway.body")}
         </p>
@@ -490,7 +490,7 @@ export function EnterpriseBookingHistory({ tenantId }: { tenantId: string }) {
           </div>
         ) : (
           items.map((booking, index) => {
-            const display = bookingState(booking);
+            const display = bookingState(booking, tr);
             return (
               <Link
                 key={booking.bookingId}
@@ -647,16 +647,35 @@ export function EnterpriseBookingDetail({
   const [state, setState] = useState<GatewayState | null>(null);
   const [notFound, setNotFound] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
+  const [receiptOrderId, setReceiptOrderId] = useState<string | null>(null);
+  const receiptHref = `/receipts/${encodeURIComponent(bookingId)}`;
 
   useEffect(() => {
     let active = true;
+    const receiptRequest = new AbortController();
     setBooking(null);
+    setReceiptOrderId(null);
     setState(null);
     setNotFound(false);
     getEnterpriseDispatchTenantClient(tenantId ?? enterpriseTenant.id)
       .getBooking(bookingId)
       .then((record) => {
-        if (active) setBooking(record);
+        if (!active) return;
+        setBooking(record);
+        if (record.status !== "completed") return;
+        void fetch(`${receiptHref}/download`, {
+          method: "HEAD",
+          cache: "no-store",
+          signal: receiptRequest.signal,
+        })
+          .then((response) => {
+            if (active && response.status === 204) {
+              setReceiptOrderId(record.orderId);
+            }
+          })
+          .catch(() => {
+            // The booking remains readable when its receipt is unavailable.
+          });
       })
       .catch((error: unknown) => {
         if (!active) return;
@@ -669,13 +688,14 @@ export function EnterpriseBookingDetail({
       });
     return () => {
       active = false;
+      receiptRequest.abort();
     };
-  }, [bookingId, tenantId]);
+  }, [bookingId, receiptHref, tenantId]);
 
   const editHref = useMemo(
     () =>
       booking
-        ? `/bookings/new?${serializeEnterpriseBookingDraft(createEnterpriseBookingDraftFromRecord(booking)).toString()}&bookingId=${encodeURIComponent(booking.bookingId)}`
+        ? `/bookings/new?${serializeEnterpriseBookingDraft(createEnterpriseBookingDraftFromRecord(booking, { separatePlacard: true })).toString()}&bookingId=${encodeURIComponent(booking.bookingId)}`
         : "#",
     [booking],
   );
@@ -719,9 +739,15 @@ export function EnterpriseBookingDetail({
         </span>
       </ECard>
     );
-  const display = bookingState(booking);
+  const display = bookingState(booking, tr);
   const canEdit = actionAllowed(booking, "edit");
   const canCancel = actionAllowed(booking, "cancel");
+  const receiptAction =
+    booking.status === "cancelled"
+      ? "detail.tripOutcome"
+      : booking.status === "completed" && booking.orderId === receiptOrderId
+        ? "detail.receipt"
+        : null;
 
   async function cancel() {
     if (!canCancel || isCancelling) return;
@@ -732,7 +758,7 @@ export function EnterpriseBookingDetail({
       const result = await getEnterpriseDispatchTenantClient(
         tenantId ?? enterpriseTenant.id,
       ).cancelBooking(bookingToCancel.bookingId, {
-        reason: "Cancelled from Enterprise Dispatch",
+        reason: ENTERPRISE_DISPATCH_CANCELLATION_REASON,
       });
       setBooking(result);
     } catch (error) {
@@ -746,7 +772,7 @@ export function EnterpriseBookingDetail({
   return (
     <>
       <EntPageHead
-        back="我的預約"
+        back={<Link href="/bookings">{tr("bookings.title")}</Link>}
         title={
           <span>
             <span data-testid="enterprise-booking-detail-id">
@@ -761,6 +787,14 @@ export function EnterpriseBookingDetail({
         sub={`${booking.pickup.address} → ${booking.dropoff.address}`}
         actions={
           <>
+            {receiptAction && booking.bookingId === bookingId ? (
+              <Link
+                href={receiptHref}
+                style={entBtnStyle(t, { variant: "default" })}
+              >
+                <EBtnContent>{tr(receiptAction)}</EBtnContent>
+              </Link>
+            ) : null}
             <Link
               href={editHref}
               aria-disabled={!canEdit}
@@ -782,7 +816,11 @@ export function EnterpriseBookingDetail({
               })}
             >
               <EBtnContent icon="ban">
-                {isCancelling ? "取消中…" : "取消預約"}
+                {tr(
+                  isCancelling
+                    ? "bookingLifecycle.detail.cancelling"
+                    : "bookingLifecycle.detail.cancel",
+                )}
               </EBtnContent>
             </button>
           </>
@@ -791,16 +829,12 @@ export function EnterpriseBookingDetail({
       <div
         style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: 18 }}
       >
-        <ECard
-          t={t}
-          title={tr("bookingLifecycle.detail.tripTitle")}
-          sub="tenant booking record"
-        >
+        <ECard t={t} title={tr("bookingLifecycle.detail.tripTitle")}>
           <EntRoute
             t={t}
             from={booking.pickup.address}
             to={booking.dropoff.address}
-            win={booking.reservationWindowStart}
+            win={formatEnterpriseBookingTime(booking.reservationWindowStart)}
             airportLabel={
               booking.flightNo
                 ? `${booking.flightNo} · ${booking.terminal ?? ""}`
@@ -808,17 +842,22 @@ export function EnterpriseBookingDetail({
             }
           />
         </ECard>
-        <ECard
-          t={t}
-          title={tr("bookingLifecycle.detail.contactTitle")}
-          sub="persisted values"
-        >
-          <ERow t={t} k="乘客" v={booking.passenger.name} />
-          <ERow t={t} k="下單人" v={booking.bookedBy?.name ?? "—"} />
-          <ERow t={t} k="成本中心" v={booking.costCenter ?? "—"} mono />
+        <ECard t={t} title={tr("bookingLifecycle.detail.contactTitle")}>
+          <ERow t={t} k={tr("receipt.passenger")} v={booking.passenger.name} />
           <ERow
             t={t}
-            k="現場聯絡"
+            k={tr("detail.bookedBy")}
+            v={booking.bookedBy?.name ?? "—"}
+          />
+          <ERow
+            t={t}
+            k={tr("detail.costCenter")}
+            v={booking.costCenter ?? "—"}
+            mono
+          />
+          <ERow
+            t={t}
+            k={tr("bookingLifecycle.detail.onsiteContact")}
             v={booking.onsiteContact?.phone ?? "—"}
             mono
             last

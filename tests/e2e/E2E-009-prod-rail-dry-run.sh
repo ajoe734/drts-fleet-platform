@@ -72,15 +72,17 @@ assert_contains "$WORKFLOW_PROD" 'git fetch --no-tags origin "refs/tags/${RELEAS
 assert_contains "$WORKFLOW_PROD" "FETCH_HEAD^{commit}" "tag is resolved to immutable commit"
 assert_contains "$WORKFLOW_PROD" "vars.PROD_GCP_PROJECT_ID" "PROD_GCP_PROJECT_ID config gate is present"
 assert_contains "$WORKFLOW_PROD" "vars.PROD_GCP_REGION" "PROD_GCP_REGION config gate is present"
-assert_contains "$RAIL" "PROD_GCP_CLOUDSQL_INSTANCE" "PROD_GCP_CLOUDSQL_INSTANCE config gate is present"
-assert_contains "$RAIL" "PROD_GCP_RUNTIME_SERVICE_ACCOUNT" "PROD_GCP_RUNTIME_SERVICE_ACCOUNT config gate is present"
+# The rail reads <tier prefix>_<KEY>: PROD_ for production, STAGING_ for staging.
+assert_contains "$RAIL" 'production: "PROD"' "production tier reads PROD_ variables"
+assert_contains "$RAIL" '`${P}_GCP_CLOUDSQL_INSTANCE`' "PROD_GCP_CLOUDSQL_INSTANCE config gate is present"
+assert_contains "$RAIL" '`${P}_GCP_RUNTIME_SERVICE_ACCOUNT`' "PROD_GCP_RUNTIME_SERVICE_ACCOUNT config gate is present"
 assert_contains "$WORKFLOW_PROD" "secrets.PROD_WIF_SERVICE_ACCOUNT" "PROD_WIF_SERVICE_ACCOUNT config gate is present"
 assert_contains "$WORKFLOW_PROD" "secrets.PROD_WIF_PROVIDER" "PROD_WIF_PROVIDER config gate is present"
-assert_contains "$RAIL" "PROD_ARTIFACT_REGISTRY" "PROD_ARTIFACT_REGISTRY config gate is present"
+assert_contains "$RAIL" '`${P}_ARTIFACT_REGISTRY`' "PROD_ARTIFACT_REGISTRY config gate is present"
 assert_contains "$WORKFLOW_PROD" 'registry_host: ${{ steps.plan.outputs.registry_host }}' "preflight exports frozen registry host"
 assert_contains "$WORKFLOW_PROD" 'REGISTRY_HOST: ${{ needs.validate-config.outputs.registry_host }}' "build receives the validated registry host"
 assert_contains "$WORKFLOW_PROD" 'gcloud auth configure-docker "$REGISTRY_HOST" --quiet' "docker auth uses derived registry host"
-assert_contains "$RAIL" "PROD_GCP_MIGRATION_JOB" "PROD_GCP_MIGRATION_JOB override is wired"
+assert_contains "$RAIL" '`${P}_GCP_MIGRATION_JOB`' "PROD_GCP_MIGRATION_JOB override is wired"
 
 assert_contains "$WORKFLOW_PROD" 'PROD_VARIABLES_JSON: ${{ toJSON(vars) }}' "all production variables reach the plan builder"
 assert_contains "$WORKFLOW_PROD" 'buildPlan(JSON.parse(process.env.PROD_VARIABLES_JSON)' "actual builder validates configuration before build"
@@ -88,18 +90,21 @@ assert_contains "$WORKFLOW_PROD" 'buildPlan(JSON.parse(process.env.PROD_VARIABLE
 # cloud boundary is stubbed, while strict validators/factories remain real.
 # The suite checks all ten service overrides, immutable arguments, public entry,
 # durable providers, and missing/partial configuration before rollout.
-(cd "$REPO_ROOT" && pnpm exec vitest run tests/unit/sr-prod-full-surface-rail-20261012/production-rail.test.ts)
+(cd "$REPO_ROOT" && pnpm exec vitest run tests/unit/sr-prod-full-surface-rail-20261012/production-rail.test.ts tests/unit/staging-release-rail-20261130/staging-rail.test.ts)
 
 save_check "validate_config" "status" "pass"
 save_check "validate_config" "mode" "workflow_wiring_and_offline_production_functions"
 
 log_surface "build-push — prod rail real implementation"
 
+# Staging rehearses the same rail and job graph with RAIL_TIER=staging.
 assert_contains "$WORKFLOW_STAGING" "build-push:" "staging build-push source job exists"
-assert_contains "$WORKFLOW_STAGING" "Build & push — api" "staging api image build exists"
-assert_contains "$WORKFLOW_STAGING" "Build & push — migrate" "staging migrate image build exists"
-assert_contains "$WORKFLOW_STAGING" "Build & push — platform-admin-web" "staging platform-admin-web image build exists"
-assert_contains "$WORKFLOW_STAGING" "Build & push — ops-console-web" "staging ops-console-web image build exists"
+assert_contains "$WORKFLOW_STAGING" "RAIL_TIER: staging" "staging selects the staging rail tier"
+assert_contains "$WORKFLOW_STAGING" "group: deploy-staging" "staging concurrency group is fixed"
+assert_contains "$WORKFLOW_STAGING" "name: Build immutable staging image (\${{ matrix.id }})" "staging builds every planned image (api, migrate and all web surfaces)"
+assert_contains "$WORKFLOW_STAGING" "name: Validate public-entry policies and strict startup; freeze secret versions" "staging freezes secret versions through the shared preflight"
+assert_contains "$WORKFLOW_STAGING" "name: Deploy — api and all active web surfaces" "staging deploys api and all active web surfaces through run.cjs"
+assert_contains "$WORKFLOW_STAGING" "run.cjs verify" "staging verifies exact revisions through run.cjs"
 # PROD-RAIL-001 upgrade: deploy-prod.yml has real build-push job (no longer skeleton)
 assert_contains "$WORKFLOW_PROD" "build-push:" "prod build-push job exists (non-skeleton)"
 assert_contains "$WORKFLOW_PROD" "docker/build-push-action" "prod uses docker/build-push-action"

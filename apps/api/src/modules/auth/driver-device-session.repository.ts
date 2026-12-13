@@ -171,7 +171,7 @@ export class DriverDeviceSessionRepository {
   }
 
   async withRegistrationLock<T>(
-    scope: { regCodeHash: string; deviceId: string },
+    scope: { regCodeHash: string; deviceId?: string },
     callback: () => Promise<T>,
   ): Promise<T> {
     return this.runWithInMemoryLock(async () => {
@@ -181,7 +181,7 @@ export class DriverDeviceSessionRepository {
 
       return this.runWithTransaction(async (client) => {
         await this.acquireAdvisoryXactLocks(client, [
-          `iam.driver_device_session:1:device:${scope.deviceId}`,
+          ...(scope.deviceId ? [`iam.driver_device_session:1:device:${scope.deviceId}`] : []),
           `iam.driver_device_session:1:invite:${scope.regCodeHash}`,
         ]);
         return callback();
@@ -264,9 +264,11 @@ export class DriverDeviceSessionRepository {
             revoked_at,
             created_at,
             updated_at,
-            record
+            record,
+            onboarding_contact_hash,
+            activation_token_hash
           ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12
           )
           ON CONFLICT (invitation_id) DO UPDATE SET
             status = EXCLUDED.status,
@@ -287,6 +289,8 @@ export class DriverDeviceSessionRepository {
           record.createdAt,
           record.updatedAt,
           JSON.stringify(record),
+          record.onboardingContactHash ?? null,
+          record.activationTokenHash ?? null,
         ],
       );
       return this.parseRecord<DriverDeviceInvitationRecord>(
@@ -309,26 +313,15 @@ export class DriverDeviceSessionRepository {
     invitation: DriverDeviceInvitationRecord,
     executor?: TransactionQueryClient,
   ): Promise<DriverDeviceInvitationRecord> {
-    if (this.isEnabled() && !executor) {
-      throw new Error("Driver onboarding requires the approval transaction");
-    }
     if (executor && !this.isEnabled()) {
       throw new Error("Driver onboarding requires persisted invitations");
     }
-    const saved = await this.saveInvitation(invitation, executor);
-    if (executor) {
-      await executor.query(
-        `UPDATE iam.driver_device_invitations
-         SET onboarding_contact_hash = $2, activation_token_hash = $3
-         WHERE invitation_id = $1`,
-        [
-          saved.invitationId,
-          saved.onboardingContactHash,
-          saved.activationTokenHash,
-        ],
+    if (this.isEnabled() && !executor) {
+      return this.runWithTransaction((client) =>
+        this.saveInvitation(invitation, client),
       );
     }
-    return saved;
+    return this.saveInvitation(invitation, executor);
   }
 
   async findOnboardingInvitation(
@@ -375,52 +368,6 @@ export class DriverDeviceSessionRepository {
           "iam.driver_device_invitations",
         )
       : null;
-  }
-
-  async findInvitationByCodeHash(
-    hash: string,
-  ): Promise<DriverDeviceInvitationRecord | null> {
-    if (!this.isEnabled()) {
-      for (const inv of this.fallbackInvitations.values()) {
-        if (inv.registrationCodeHash === hash) {
-          return { ...inv };
-        }
-      }
-      return null;
-    }
-
-    const txClient = this.activeTransactionClient;
-    const lockClause = txClient ? "FOR UPDATE" : "";
-    try {
-      const result = await this.executeQuery<JsonRecordRow>(
-        `
-          SELECT record
-          FROM iam.driver_device_invitations
-          WHERE registration_code_hash = $1
-          LIMIT 1
-          ${lockClause}
-        `,
-        [hash],
-      );
-      if (result.rows.length === 0) {
-        return null;
-      }
-      return this.parseRecord<DriverDeviceInvitationRecord>(
-        result.rows[0]?.record,
-        "iam.driver_device_invitations",
-      );
-    } catch (error) {
-      if (txClient) {
-        throw error;
-      }
-      this.reportPersistenceFailure(error, "findInvitationByCodeHash");
-      for (const inv of this.fallbackInvitations.values()) {
-        if (inv.registrationCodeHash === hash) {
-          return { ...inv };
-        }
-      }
-      return null;
-    }
   }
 
   async saveBinding(

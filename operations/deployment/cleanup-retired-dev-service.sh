@@ -40,6 +40,7 @@ intended_services=(
 )
 optional_services=(
   "drts-dev-scanner"
+  "drts-dev-voice-media-worker"
 )
 
 inventory_output="$(

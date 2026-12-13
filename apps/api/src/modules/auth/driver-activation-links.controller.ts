@@ -33,6 +33,7 @@ const DRIVER_ACTIVATION_FALLBACK = `<!doctype html>
 export class DriverActivationLinksController {
   @Get(".well-known/apple-app-site-association")
   @Header("Cache-Control", "public, max-age=300")
+  @Header("Content-Type", "application/json")
   appleAssociation() {
     const appId = process.env.DRIVER_ONBOARDING_IOS_APP_ID?.trim();
     if (!appId || !IOS_TEAM_AND_BUNDLE.test(appId)) {
@@ -40,13 +41,14 @@ export class DriverActivationLinksController {
         "Driver app link association is unavailable.",
       );
     }
-    return {
+    // Pre-serialize Apple's case-sensitive keys before the API wire interceptor.
+    return JSON.stringify({
       applinks: {
         details: [
           { appIDs: [appId], components: [{ "/": "/driver-activate" }] },
         ],
       },
-    };
+    });
   }
 
   @Get(".well-known/assetlinks.json")

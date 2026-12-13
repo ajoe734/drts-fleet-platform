@@ -7,7 +7,14 @@ const {
   verify: verifySignature,
   constants,
 } = require("node:crypto");
-const { buildPlan, reject } = require("./rail.cjs");
+const {
+  buildPlan,
+  reject,
+  railTier,
+  railFiles,
+  tierPrefix,
+  iapAuthorizedMembers,
+} = require("./rail.cjs");
 const { checkPublicEntryPolicies } = require("./public-entry.cjs");
 const { validateDriverOnboardingRuntime } = require("./driver-onboarding.cjs");
 
@@ -65,6 +72,7 @@ function validators() {
   };
 }
 function validateRuntime(plan, values, checks = validators()) {
+  const P = tierPrefix(plan.tier || "production");
   const api = plan.services.find((s) => s.id === "api");
   const env = {
     ...api.env,
@@ -74,7 +82,7 @@ function validateRuntime(plan, values, checks = validators()) {
   };
   const report = checks.auth(env);
   if (!report.valid) reject(report.issues.map((i) => i.control).join(", "));
-  validateArtifactRuntime(env, checks);
+  validateArtifactRuntime(env, checks, P);
   validateDriverOnboardingRuntime(env, checks, reject);
   const providers = plan.services.find((s) => s.id === "passenger-app-web")
     .publicEntry.expectedProviders;
@@ -177,7 +185,7 @@ function validateRuntime(plan, values, checks = validators()) {
     !env.OIDC_CLIENT_SECRET
   )
     reject(
-      "PROD_OIDC_CLIENT_SECRET_SECRET (Google authorization-code exchange)",
+      `${P}_OIDC_CLIENT_SECRET_SECRET (Google authorization-code exchange)`,
     );
   // Partial provider credentials must not silently select an unavailable/fake
   // provider. Absence remains explicitly unavailable, as in the real module.
@@ -270,22 +278,22 @@ function validateRuntime(plan, values, checks = validators()) {
     reject("bank IAP/artifact signing configuration");
   }
 }
-function validateArtifactRuntime(env, checks = validators()) {
+function validateArtifactRuntime(env, checks = validators(), P = "PROD") {
   let document, storage, scanner;
   try {
     document = checks.document(env);
   } catch {
-    reject("PROD_DOCUMENT_ARTIFACT_ storage factory configuration");
+    reject(`${P}_DOCUMENT_ARTIFACT_ storage factory configuration`);
   }
   try {
     storage = checks.proofStorage(env);
   } catch {
-    reject("PROD_REMITTANCE_PROOF_ storage factory configuration");
+    reject(`${P}_REMITTANCE_PROOF_ storage factory configuration`);
   }
   try {
     scanner = checks.proofScanner(storage, env);
   } catch {
-    reject("PROD_REMITTANCE_PROOF_ scanner factory configuration");
+    reject(`${P}_REMITTANCE_PROOF_ scanner factory configuration`);
   }
   // These availability reports describe configured adapters only. They do not
   // prove live bucket IAM, bytes, scanner health or C125 legal-role acceptance.
@@ -296,18 +304,18 @@ function validateArtifactRuntime(env, checks = validators()) {
     ].includes(document.constructor.name)
   )
     reject(
-      "PROD_DOCUMENT_ARTIFACT_STORAGE_PROVIDER durable adapter unavailable",
+      `${P}_DOCUMENT_ARTIFACT_STORAGE_PROVIDER durable adapter unavailable`,
     );
   if (storage.availability().state !== "available")
     reject(
-      "PROD_REMITTANCE_PROOF_STORAGE_PROVIDER durable adapter unavailable",
+      `${P}_REMITTANCE_PROOF_STORAGE_PROVIDER durable adapter unavailable`,
     );
   if (
     scanner.availability().state !== "available" ||
     !["clamd-instream", "cloud-run-clamd"].includes(scanner.providerName)
   )
     reject(
-      "PROD_REMITTANCE_PROOF_SCANNER_PROVIDER real scanner adapter unavailable",
+      `${P}_REMITTANCE_PROOF_SCANNER_PROVIDER real scanner adapter unavailable`,
     );
   return { document, storage, scanner };
 }
@@ -344,17 +352,20 @@ function validateSmokeHeaders(plan, raw) {
   }
   return headers;
 }
-function preflight(vars, sha, tag, deployer, cloud) {
-  const plan = buildPlan(vars, sha, tag, deployer);
-  plan.publicEntryPolicies = checkPublicEntryPolicies(
-    plan,
-    cloud.publicEntryRead,
-  );
+function preflight(vars, sha, tag, deployer, cloud, tier = "production") {
+  const plan = buildPlan(vars, sha, tag, deployer, tier);
+  // Staging creates its public run.app IAM in the deploy job itself, so the
+  // read-only public policy evidence is collected by verify after deploy.
+  if (plan.tier !== "staging")
+    plan.publicEntryPolicies = checkPublicEntryPolicies(
+      plan,
+      cloud.publicEntryRead,
+    );
   cloud.checkActAs(plan.runtime, plan.project);
   const names = [
     ...new Set([
       ...plan.services.flatMap((s) => Object.values(s.secrets)),
-      plan.smokeSecret,
+      ...(plan.smokeSecret ? [plan.smokeSecret] : []),
     ]),
   ];
   const values = {},
@@ -375,9 +386,10 @@ function preflight(vars, sha, tag, deployer, cloud) {
         `${name}:${versions[name]}`,
       ]),
     );
-  plan.smokeSecret = `${plan.smokeSecret}:${versions[plan.smokeSecret]}`;
+  if (plan.smokeSecret)
+    plan.smokeSecret = `${plan.smokeSecret}:${versions[plan.smokeSecret]}`;
   validateRuntime(plan, values);
-  validateSmokeHeaders(plan, values[plan.smokeSecret]);
+  if (plan.smokeSecret) validateSmokeHeaders(plan, values[plan.smokeSecret]);
   if (apiMapBackend(plan) === "google") cloud.checkMap(plan, values);
   return plan;
 }
@@ -489,12 +501,17 @@ const cloud = {
 };
 if (require.main === module) {
   try {
+    const tier = railTier(process.env.RAIL_TIER);
+    // Staging IAP accessors are a GitHub secret; validate before any mutation.
+    if (tier === "staging")
+      iapAuthorizedMembers(process.env.STAGING_IAP_AUTHORIZED_EMAILS);
     const plan = preflight(
-      JSON.parse(process.env.PROD_VARIABLES_JSON),
+      JSON.parse(process.env[`${tierPrefix(tier)}_VARIABLES_JSON`]),
       process.env.SOURCE_SHA,
       process.env.RELEASE_TAG,
       process.env.DEPLOYER_SERVICE_ACCOUNT,
       cloud,
+      tier,
     );
     // This checked reference is the existing workflow registry gate; the plan
     // uses its resolved numeric version, never the mutable latest alias.
@@ -507,7 +524,7 @@ if (require.main === module) {
       `WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS=${expected}:latest`
     )
       reject("Google registry mount reference");
-    fs.writeFileSync("production-plan.json", JSON.stringify(plan, null, 2));
+    fs.writeFileSync(railFiles(tier).plan, JSON.stringify(plan, null, 2));
     fs.appendFileSync(
       process.env.GITHUB_OUTPUT,
       `matrix=${JSON.stringify({ include: plan.builds })}\nregistry=${plan.registry}\nregistry_host=${plan.registry.split("/")[0]}\n`,

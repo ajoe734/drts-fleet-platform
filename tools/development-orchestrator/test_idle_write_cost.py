@@ -166,6 +166,179 @@ class IdleTickWriteCostTests(unittest.TestCase):
                 "an idle tick rewrote the state digest",
             )
 
+    def test_resaving_unchanged_state_across_second_boundary_keeps_digest_and_timestamp(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            state_path = root / ".orchestrator" / "state.json"
+            state_path.parent.mkdir(parents=True)
+            digest_path = state_path.parent / "state-digest.json"
+            config = {"paths": {"state_file": str(state_path)}}
+
+            from control_plane.infra import runtime_repo
+
+            state = {"supervisor": {"lifecycle": "running"}, "workers": {}}
+            with mock.patch.object(
+                runtime_repo,
+                "utc_now",
+                side_effect=[
+                    "2026-12-04T15:27:00Z",
+                    "2026-12-04T15:27:01Z",
+                    "2026-12-04T15:27:02Z",
+                ],
+            ):
+                runtime_repo.save_runtime_state(config, dict(state))
+                state_mtime = state_path.stat().st_mtime_ns
+                digest_mtime = digest_path.stat().st_mtime_ns
+                first_digest = json.loads(digest_path.read_text(encoding="utf-8"))
+                self.assertEqual(first_digest["generated_at"], "2026-12-04T15:27:00Z")
+
+                with mock.patch.object(
+                    common, "atomic_write_text", wraps=common.atomic_write_text
+                ) as atomic_write:
+                    runtime_repo.save_runtime_state(config, dict(state))
+                    runtime_repo.save_runtime_state(config, dict(state))
+
+            self.assertEqual(
+                atomic_write.call_count,
+                0,
+                "unchanged cross-second saves must not perform atomic writes",
+            )
+            self.assertEqual(state_path.stat().st_mtime_ns, state_mtime)
+            self.assertEqual(digest_path.stat().st_mtime_ns, digest_mtime)
+            second_digest = json.loads(digest_path.read_text(encoding="utf-8"))
+            self.assertEqual(second_digest, first_digest)
+
+    def test_substantive_digest_changes_refresh_digest_and_generated_at(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            state_path = root / ".orchestrator" / "state.json"
+            state_path.parent.mkdir(parents=True)
+            digest_path = state_path.parent / "state-digest.json"
+            config = {"paths": {"state_file": str(state_path)}}
+
+            from control_plane.infra import runtime_repo
+
+            state = {
+                "last_scan_at": "2026-12-04T15:27:00Z",
+                "supervisor": {
+                    "lifecycle": "running",
+                    "last_heartbeat_at": "2026-12-04T15:27:00Z",
+                },
+                "workers": {
+                    "run-1": {
+                        "status": "running",
+                        "task_id": "UV-CI-IDLE-DIGEST-20261204",
+                        "provider": "gemini",
+                        "agent_id": "gemini2",
+                    }
+                },
+            }
+
+            with mock.patch.object(
+                runtime_repo,
+                "utc_now",
+                side_effect=[
+                    "2026-12-04T15:27:00Z",
+                    "2026-12-04T15:27:05Z",
+                    "2026-12-04T15:27:10Z",
+                    "2026-12-04T15:27:15Z",
+                ],
+            ):
+                runtime_repo.save_runtime_state(config, state)
+                initial = json.loads(digest_path.read_text(encoding="utf-8"))
+                self.assertEqual(initial["generated_at"], "2026-12-04T15:27:00Z")
+
+                # Heartbeat update refreshes digest and generated_at.
+                state["supervisor"]["last_heartbeat_at"] = "2026-12-04T15:27:05Z"
+                runtime_repo.save_runtime_state(config, state)
+                after_heartbeat = json.loads(digest_path.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    after_heartbeat["supervisor"]["last_heartbeat_at"],
+                    "2026-12-04T15:27:05Z",
+                )
+                self.assertEqual(after_heartbeat["generated_at"], "2026-12-04T15:27:05Z")
+
+                # last_scan_at update refreshes digest and generated_at.
+                state["last_scan_at"] = "2026-12-04T15:27:10Z"
+                runtime_repo.save_runtime_state(config, state)
+                after_scan = json.loads(digest_path.read_text(encoding="utf-8"))
+                self.assertEqual(after_scan["last_scan_at"], "2026-12-04T15:27:10Z")
+                self.assertEqual(after_scan["generated_at"], "2026-12-04T15:27:10Z")
+
+                # Worker status change refreshes digest and generated_at.
+                state["workers"]["run-1"]["status"] = "completed"
+                runtime_repo.save_runtime_state(config, state)
+                after_worker = json.loads(digest_path.read_text(encoding="utf-8"))
+                self.assertEqual(after_worker["workers"]["run-1"]["status"], "completed")
+                self.assertEqual(after_worker["generated_at"], "2026-12-04T15:27:15Z")
+
+    def test_missing_legacy_and_corrupt_digest_files_are_rebuilt(self) -> None:
+        from control_plane.infra import runtime_repo
+
+        def _mutate_digest(mutator):
+            def _apply(digest_path: Path) -> None:
+                payload = json.loads(digest_path.read_text(encoding="utf-8"))
+                mutator(payload)
+                digest_path.write_text(
+                    json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+
+            return _apply
+
+        cases = [
+            ("missing", lambda p: p.unlink()),
+            ("corrupt_json", lambda p: p.write_bytes(b"{not valid json")),
+            ("invalid_utf8", lambda p: p.write_bytes(b"\xff\xfe not utf-8")),
+            ("non_dict_json", lambda p: p.write_bytes(b"[]\n")),
+            ("missing_generated_at", _mutate_digest(lambda d: d.pop("generated_at", None))),
+            (
+                "invalid_generated_at",
+                _mutate_digest(lambda d: d.__setitem__("generated_at", "not-a-timestamp")),
+            ),
+            (
+                "legacy_version",
+                _mutate_digest(lambda d: d.__setitem__("version", 5)),
+            ),
+            (
+                "legacy_missing_field",
+                _mutate_digest(lambda d: d.pop("approvals", None)),
+            ),
+        ]
+
+        for label, corrupt_digest in cases:
+            with self.subTest(case=label):
+                with TemporaryDirectory() as tmpdir:
+                    root = Path(tmpdir)
+                    state_path = root / ".orchestrator" / "state.json"
+                    state_path.parent.mkdir(parents=True)
+                    digest_path = state_path.parent / "state-digest.json"
+                    config = {"paths": {"state_file": str(state_path)}}
+                    state = {"supervisor": {"lifecycle": "running"}, "workers": {}}
+
+                    with mock.patch.object(
+                        runtime_repo,
+                        "utc_now",
+                        side_effect=["2026-12-04T15:27:00Z", "2026-12-04T15:27:01Z"],
+                    ):
+                        runtime_repo.save_runtime_state(config, dict(state))
+                        state_mtime = state_path.stat().st_mtime_ns
+                        corrupt_digest(digest_path)
+
+                        runtime_repo.save_runtime_state(config, dict(state))
+
+                    self.assertEqual(
+                        state_path.stat().st_mtime_ns,
+                        state_mtime,
+                        "rebuilding the digest should not rewrite unchanged state.json",
+                    )
+                    rebuilt = json.loads(digest_path.read_text(encoding="utf-8"))
+                    self.assertEqual(rebuilt["version"], 6)
+                    self.assertEqual(rebuilt["generated_at"], "2026-12-04T15:27:01Z")
+                    self.assertEqual(rebuilt["supervisor"]["lifecycle"], "running")
+                    self.assertIn("approvals", rebuilt)
+                    self.assertIn("resource_guard", rebuilt)
+
 
 if __name__ == "__main__":
     unittest.main()

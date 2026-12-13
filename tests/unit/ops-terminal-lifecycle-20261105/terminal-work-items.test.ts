@@ -21,7 +21,35 @@ import { toApiListData } from "../../../apps/api/src/common/api-envelope";
 import { formatOpsCodeLabel } from "../../../apps/ops-console-web/lib/localized-labels";
 import { apiWireResponse } from "../pax-web-shell-20261009/api-wire-fixtures";
 import { createUiModuleLoader } from "../system-remediation/sr-wire-001/ui-module-loader";
-import { buildOwnedMobilityServiceForTest } from "../system-remediation/sr-qa-dispatch-001/test-support";
+import { buildOwnedMobilityServiceForTest as buildOwnedMobilityServiceForTestBase } from "../system-remediation/sr-qa-dispatch-001/test-support";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
+
+// buildOwnedMobilityServiceForTest (test-support.ts) is shared by many other
+// test files outside this task's scope, so it isn't wired with a published
+// tariff / geo provider. createTenantBooking now prices bookings from those
+// (ENTERPRISE-BOOKING-QUOTE-FROM-PRICING-20261209); wire stubs onto the
+// already-constructed instance here instead of touching the shared helper.
+function buildOwnedMobilityServiceForTest(
+  ...args: Parameters<typeof buildOwnedMobilityServiceForTestBase>
+) {
+  const built = buildOwnedMobilityServiceForTestBase(...args);
+  (
+    built.service as unknown as {
+      passengerRouteGeoService: unknown;
+      referralFareRepository: unknown;
+    }
+  ).passengerRouteGeoService = createEnterpriseGeoServiceStub();
+  (
+    built.service as unknown as {
+      passengerRouteGeoService: unknown;
+      referralFareRepository: unknown;
+    }
+  ).referralFareRepository = createEnterpriseFareRepositoryStub();
+  return built;
+}
 
 const ORIGIN = "https://ops-terminal-lifecycle.example.test";
 const PHOTO = "cHJvb2YtcGhvdG8tMDAx";
@@ -159,15 +187,25 @@ function harness(rows: Snapshot[]) {
       const method = init?.method ?? "GET";
       requestPaths.push(url.pathname);
       // The dashboard and dispatch board read their working lists with the
-      // open-or-recent window; no other read may carry a query string.
+      // open-or-recent window; a detail read is restricted to one known order.
+      const scopedOrderRead =
+        ["/api/dispatch/tasks", "/api/driver/tasks"].includes(url.pathname) &&
+        rows.some((row) => url.search === `?orderId=${row.order.orderId}`);
       const workingList =
         (url.pathname === "/api/orders" ||
           url.pathname === "/api/dispatch/tasks") &&
         url.search === "?recentDays=30";
+      const scopedDriverRead =
+        url.pathname === "/api/regulatory-registry/drivers" &&
+        url.searchParams.has("driverIds") &&
+        url.searchParams
+          .get("driverIds")!
+          .split(",")
+          .every((id) => rows.some((row) => row.task?.driverId === id));
       if (
         url.origin !== ORIGIN ||
         method !== "GET" ||
-        (url.search && !workingList)
+        (url.search && !workingList && !scopedOrderRead && !scopedDriverRead)
       ) {
         const detail = `${method} ${url.href}`;
         unexpectedRequests.push(detail);
@@ -209,7 +247,18 @@ function harness(rows: Snapshot[]) {
         );
       }
       const items = lists.get(url.pathname);
-      if (items) return apiWireResponse(toApiListData(items));
+      if (items)
+        return apiWireResponse(
+          toApiListData(
+            scopedOrderRead
+              ? items.filter(
+                  (item) =>
+                    (item as { orderId?: string }).orderId ===
+                    url.searchParams.get("orderId"),
+                )
+              : items,
+          ),
+        );
       const order = rows.find(
         (row) => url.pathname === `/api/orders/${row.order.orderId}`,
       );

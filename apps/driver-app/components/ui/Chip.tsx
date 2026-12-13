@@ -1,3 +1,6 @@
+import { localizeDriverText } from "@/lib/locale-presentation";
+import { driverMessage } from "@/lib/locale-presentation";
+import { useDriverLocale } from "@/lib/driver-locale-context";
 import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { tokens } from "./tokens";
@@ -19,14 +22,18 @@ export function Chip({
   onClose,
   icon,
 }: ChipProps) {
+  useDriverLocale();
+
   const isInteractive = onPress || onClose;
   const content = (
     <>
       {icon && <View style={styles.iconContainer}>{icon}</View>}
-      <Text style={[styles.label, labelStyles[variant]]}>{label}</Text>
+      <Text style={[styles.label, labelStyles[variant]]}>
+        {localizeDriverText(label)}
+      </Text>
       {onClose && (
         <Pressable
-          accessibilityLabel={`移除 ${label}`}
+          accessibilityLabel={driverMessage("m1209", [label])}
           accessibilityRole="button"
           onPress={onClose}
           style={styles.closeButton}

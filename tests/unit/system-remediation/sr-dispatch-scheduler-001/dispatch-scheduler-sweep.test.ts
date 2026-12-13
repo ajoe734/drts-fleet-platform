@@ -13,9 +13,37 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  buildOwnedMobilityServiceForTest,
+  buildOwnedMobilityServiceForTest as buildOwnedMobilityServiceForTestBase,
   createTestPassengerOrder,
 } from "../sr-qa-dispatch-001/test-support";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
+
+// buildOwnedMobilityServiceForTest (test-support.ts) is shared by many other
+// test files outside this task's scope, so it isn't wired with a published
+// tariff / geo provider. createTenantBooking now prices bookings from those
+// (ENTERPRISE-BOOKING-QUOTE-FROM-PRICING-20261209); wire stubs onto the
+// already-constructed instance here instead of touching the shared helper.
+function buildOwnedMobilityServiceForTest(
+  ...args: Parameters<typeof buildOwnedMobilityServiceForTestBase>
+) {
+  const built = buildOwnedMobilityServiceForTestBase(...args);
+  (
+    built.service as unknown as {
+      passengerRouteGeoService: unknown;
+      referralFareRepository: unknown;
+    }
+  ).passengerRouteGeoService = createEnterpriseGeoServiceStub();
+  (
+    built.service as unknown as {
+      passengerRouteGeoService: unknown;
+      referralFareRepository: unknown;
+    }
+  ).referralFareRepository = createEnterpriseFareRepositoryStub();
+  return built;
+}
 
 describe("SR-DISPATCH-SCHEDULER-001: real automatic dispatch-timeout trigger", () => {
   it("Positive: a matching job left unassigned past the matching-timeout window is automatically timed out by the sweep, with no manual call", async () => {

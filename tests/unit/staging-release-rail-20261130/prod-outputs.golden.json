@@ -1,0 +1,1299 @@
+{
+  "base": {
+    "plan": {
+      "schema": 1,
+      "sha": "6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924",
+      "tag": "prod/v2026.10.11.0",
+      "project": "drts-prod-fixture",
+      "region": "us-central1",
+      "registry": "us-central1-docker.pkg.dev/drts-prod-fixture/drts",
+      "runtime": "runtime@drts-prod-fixture.iam.gserviceaccount.com",
+      "cloudsql": "drts-prod-fixture:us-central1:database",
+      "migrationJob": "drts-prod-migrate",
+      "smokeSecret": "drts-prod-release-smoke-headers:7",
+      "services": [
+        {
+          "id": "api",
+          "name": "drts-prod-api",
+          "port": 3001,
+          "origin": "https://api.drts.invalid",
+          "transportAudience": "api-iap-client",
+          "probe": {
+            "path": "/api/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/api/Dockerfile"
+        },
+        {
+          "id": "platform-admin-web",
+          "name": "drts-prod-platform-admin-web",
+          "port": 3002,
+          "origin": "https://platform-admin-web.drts.invalid",
+          "transportAudience": "platform-admin-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/platform-admin-web/Dockerfile"
+        },
+        {
+          "id": "ops-console-web",
+          "name": "drts-prod-ops-console-web",
+          "port": 3003,
+          "origin": "https://ops-console-web.drts.invalid",
+          "transportAudience": "ops-console-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/ops-console-web/Dockerfile"
+        },
+        {
+          "id": "fleet-partner-portal-web",
+          "name": "drts-prod-fleet-partner-portal-web",
+          "port": 3007,
+          "origin": "https://fleet-partner-portal-web.drts.invalid",
+          "transportAudience": "fleet-partner-portal-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/fleet-partner-portal-web/Dockerfile"
+        },
+        {
+          "id": "tenant-console-web",
+          "name": "drts-prod-tenant-console-web",
+          "port": 3004,
+          "origin": "https://tenant-console-web.drts.invalid",
+          "transportAudience": "tenant-console-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/tenant-console-web/Dockerfile"
+        },
+        {
+          "id": "bank-console-web",
+          "name": "drts-prod-bank-console-web",
+          "port": 3008,
+          "origin": "https://bank-console-web.drts.invalid",
+          "transportAudience": "bank-console-web-iap-client",
+          "probe": {
+            "path": "/api/statements/2026-10/export",
+            "expect": {
+              "Period": "2026-10",
+              "StatementNo": "fixture-001"
+            }
+          },
+          "dockerfile": "apps/bank-console-web/Dockerfile"
+        },
+        {
+          "id": "referral-embed-web",
+          "name": "drts-prod-referral-embed-web",
+          "port": 3014,
+          "origin": "https://referral-embed-web.drts.invalid",
+          "transportAudience": null,
+          "publicEntry": {
+            "mode": "iap-public-entry",
+            "backendService": "referral-public-lb",
+            "approvalRef": "https://github.com/ajoe734/drts-fleet-platform/issues/1",
+            "entrySlug": "entry-fixture",
+            "entryHost": "embed.drts.invalid"
+          },
+          "probe": {
+            "path": "/api/referral/active",
+            "expect": {
+              "data.fixture": true
+            }
+          },
+          "dockerfile": "apps/referral-embed-web/Dockerfile"
+        },
+        {
+          "id": "enterprise-dispatch-web",
+          "name": "drts-prod-enterprise-dispatch-web",
+          "port": 3010,
+          "origin": "https://enterprise-dispatch-web.drts.invalid",
+          "transportAudience": "enterprise-dispatch-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/tenant/bookings",
+            "expect": {
+              "data.fixture": true
+            }
+          },
+          "dockerfile": "apps/enterprise-dispatch-web/Dockerfile"
+        },
+        {
+          "id": "channel-partner-portal-web",
+          "name": "drts-prod-channel-partner-portal-web",
+          "port": 3013,
+          "origin": "https://channel-partner-portal-web.drts.invalid",
+          "transportAudience": "channel-partner-portal-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/channel-partner-portal-web/Dockerfile"
+        },
+        {
+          "id": "passenger-app-web",
+          "name": "drts-prod-passenger-app-web",
+          "port": 3009,
+          "origin": "https://passenger-app-web.drts.invalid",
+          "transportAudience": null,
+          "publicEntry": {
+            "mode": "iap-public-entry",
+            "backendService": "passenger-public-lb",
+            "approvalRef": "https://github.com/ajoe734/drts-fleet-platform/issues/1",
+            "expectedProviders": ["google"]
+          },
+          "probe": {
+            "path": "/api/passenger-app/me",
+            "expect": {
+              "data.fixture": true
+            }
+          },
+          "dockerfile": "apps/passenger-app-web/Dockerfile"
+        },
+        {
+          "id": "agency-portal-web",
+          "name": "drts-prod-agency-portal-web",
+          "port": 3012,
+          "origin": "https://agency-portal-web.drts.invalid",
+          "transportAudience": null,
+          "allowUnauthenticated": true,
+          "probe": {
+            "path": "/api/auth/session",
+            "expect": {
+              "data.active": true,
+              "data.identity.realm": "agency",
+              "data.identity.actor_type": "agency_user",
+              "data.identity.agency_id": "agency-fixture"
+            }
+          },
+          "dockerfile": "apps/agency-portal-web/Dockerfile"
+        }
+      ],
+      "builds": [
+        {
+          "id": "api",
+          "dockerfile": "apps/api/Dockerfile"
+        },
+        {
+          "id": "platform-admin-web",
+          "dockerfile": "apps/platform-admin-web/Dockerfile"
+        },
+        {
+          "id": "ops-console-web",
+          "dockerfile": "apps/ops-console-web/Dockerfile"
+        },
+        {
+          "id": "fleet-partner-portal-web",
+          "dockerfile": "apps/fleet-partner-portal-web/Dockerfile"
+        },
+        {
+          "id": "tenant-console-web",
+          "dockerfile": "apps/tenant-console-web/Dockerfile"
+        },
+        {
+          "id": "bank-console-web",
+          "dockerfile": "apps/bank-console-web/Dockerfile"
+        },
+        {
+          "id": "referral-embed-web",
+          "dockerfile": "apps/referral-embed-web/Dockerfile"
+        },
+        {
+          "id": "enterprise-dispatch-web",
+          "dockerfile": "apps/enterprise-dispatch-web/Dockerfile"
+        },
+        {
+          "id": "channel-partner-portal-web",
+          "dockerfile": "apps/channel-partner-portal-web/Dockerfile"
+        },
+        {
+          "id": "passenger-app-web",
+          "dockerfile": "apps/passenger-app-web/Dockerfile"
+        },
+        {
+          "id": "agency-portal-web",
+          "dockerfile": "apps/agency-portal-web/Dockerfile"
+        },
+        {
+          "id": "migrate",
+          "dockerfile": "Dockerfile.migrate"
+        }
+      ],
+      "tile": "https://tiles.drts.invalid/{z}/{x}/{y}.png",
+      "publicEntryPolicies": [
+        {
+          "service": "referral-embed-web",
+          "mode": "iap-public-entry",
+          "backendService": "referral-public-lb",
+          "approvalRef": "https://github.com/ajoe734/drts-fleet-platform/issues/1",
+          "policySha256": "0dc876ad64f46bcb216affe77602efcea945c07a80acb557ddd2c27aa2dacacd"
+        },
+        {
+          "service": "passenger-app-web",
+          "mode": "iap-public-entry",
+          "backendService": "passenger-public-lb",
+          "approvalRef": "https://github.com/ajoe734/drts-fleet-platform/issues/1",
+          "policySha256": "165e6d22d7f7ef639ab96c6822d2d58bd5de59c93c60672d55b90ea8b7f3e528"
+        }
+      ]
+    },
+    "cloudCalls": [
+      "public-policy projects describe drts-prod-fixture --project drts-prod-fixture --format=json",
+      "public-policy compute backend-services describe referral-public-lb --global --project drts-prod-fixture --format=json",
+      "public-policy compute network-endpoint-groups describe referral-public-lb-neg --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy iap web get-iam-policy --resource-type=backend-services --service=referral-public-lb --project drts-prod-fixture --format=json",
+      "public-policy run services get-iam-policy drts-prod-referral-embed-web --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy run services describe drts-prod-referral-embed-web --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy projects describe drts-prod-fixture --project drts-prod-fixture --format=json",
+      "public-policy compute backend-services describe passenger-public-lb --global --project drts-prod-fixture --format=json",
+      "public-policy compute network-endpoint-groups describe passenger-public-lb-neg --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy iap web get-iam-policy --resource-type=backend-services --service=passenger-public-lb --project drts-prod-fixture --format=json",
+      "public-policy run services get-iam-policy drts-prod-passenger-app-web --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy run services describe drts-prod-passenger-app-web --region us-central1 --project drts-prod-fixture --format=json",
+      "actAs runtime@drts-prod-fixture.iam.gserviceaccount.com drts-prod-fixture",
+      "read drts-prod-db-url drts-prod-fixture",
+      "read drts-prod-api-key-salt drts-prod-fixture",
+      "read drts-prod-jwt-secret drts-prod-fixture",
+      "read drts-prod-cookie-secret drts-prod-fixture",
+      "read drts-prod-csrf-secret drts-prod-fixture",
+      "read drts-prod-controlled-download-signing-secret drts-prod-fixture",
+      "read drts-prod-passenger-subject-pepper drts-prod-fixture",
+      "read drts-prod-passenger-ride-token-pepper drts-prod-fixture",
+      "read drts-prod-workload-identity-jwt-public-key drts-prod-fixture",
+      "read drts-prod-workload-identity-service-principals drts-prod-fixture",
+      "read drts-prod-workload-identity-google-service-principals drts-prod-fixture",
+      "read drts-prod-oidc-client-secret drts-prod-fixture",
+      "read drts-prod-passenger-google-secret drts-prod-fixture",
+      "read drts-prod-bff-state-secret drts-prod-fixture",
+      "read drts-prod-bank-session-secret drts-prod-fixture",
+      "read drts-prod-bank-iap-jwt-public-key drts-prod-fixture",
+      "read drts-prod-bank-artifact-signing-private-key drts-prod-fixture",
+      "read drts-prod-bank-artifact-signing-public-key drts-prod-fixture",
+      "read drts-prod-bank-artifact-signing-key-id drts-prod-fixture",
+      "read drts-prod-referral-embed-session-secret drts-prod-fixture",
+      "read drts-prod-release-smoke-headers drts-prod-fixture"
+    ],
+    "deploy": [
+      "[\"run\",\"deploy\",\"drts-prod-api\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/api@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3001\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~APP_ENV=production~DRTS~DRTS_ENV=production~DRTS~API_PORT=3001~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~SESSION_STORE_TYPE=durable~DRTS~AUDIT_STORE_TYPE=durable~DRTS~OIDC_ENABLED=true~DRTS~OIDC_MOCK_MODE=false~DRTS~STRICT_IAP_MODE=true~DRTS~IAP_EXPECTED_AUDIENCE=/projects/123/locations/us-central1/services/api~DRTS~IAP_EXPECTED_ISSUER=https://cloud.google.com/iap~DRTS~AUTH_MODE=production~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~JWT_ALGORITHMS=HS256~DRTS~OIDC_ISSUER=https://accounts.google.com~DRTS~OIDC_CLIENT_ID=oidc-client~DRTS~OIDC_TOKEN_ENDPOINT=https://oauth2.googleapis.com/token~DRTS~OIDC_AUTHORIZATION_ENDPOINT=https://accounts.google.com/o/oauth2/v2/auth~DRTS~WORKLOAD_IDENTITY_ISSUER=https://workload.drts.invalid~DRTS~WORKLOAD_IDENTITY_AUDIENCE=drts-workload~DRTS~WORKLOAD_IDENTITY_JWT_ALGORITHMS=HS256~DRTS~OAUTH_REDIRECT_ALLOWLIST=https://passenger-app-web.drts.invalid/auth/callback/google~DRTS~GOOGLE_OAUTH_CLIENT_ID=passenger-google-client~DRTS~PASSWORD_LOGIN_ENABLED=false~DRTS~DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED=false~DRTS~DOCUMENT_ARTIFACT_STORAGE_PROVIDER=gcs~DRTS~DOCUMENT_ARTIFACT_GCS_BUCKET=drts-prod-fixture-document-artifacts~DRTS~REMITTANCE_PROOF_STORAGE_PROVIDER=gcs~DRTS~REMITTANCE_PROOF_GCS_BUCKET=drts-prod-fixture-remittance-proofs~DRTS~REMITTANCE_PROOF_SCANNER_PROVIDER=cloud-run-clamd~DRTS~REMITTANCE_PROOF_SCANNER_URL=https://fixture-scanner.run.app~DRTS~REMITTANCE_PROOF_SCANNER_TIMEOUT_MS=60000~DRTS~MAP_PROVIDER_BACKEND=mock~DRTS~MAP_PROVIDER_MODE=mock~DRTS~MAP_PROVIDER_NAME=mock~DRTS~AUTH_ALLOWED_ORIGINS=https://platform-admin-web.drts.invalid,https://ops-console-web.drts.invalid,https://fleet-partner-portal-web.drts.invalid,https://tenant-console-web.drts.invalid,https://bank-console-web.drts.invalid,https://referral-embed-web.drts.invalid,https://enterprise-dispatch-web.drts.invalid,https://channel-partner-portal-web.drts.invalid,https://passenger-app-web.drts.invalid,https://agency-portal-web.drts.invalid~DRTS~TENANT_INVITATION_ACCEPT_URL_BASE=https://tenant-console-web.drts.invalid/invite~DRTS~FLEET_INVITATION_ACCEPT_URL_BASE=https://fleet-partner-portal-web.drts.invalid/invite~DRTS~AGENCY_INVITATION_ACCEPT_URL_BASE=https://agency-portal-web.drts.invalid/invite\",\"--set-secrets\",\"DATABASE_URL=drts-prod-db-url:7,API_KEY_SALT=drts-prod-api-key-salt:7,JWT_SECRET=drts-prod-jwt-secret:7,COOKIE_SECRET=drts-prod-cookie-secret:7,CSRF_SECRET=drts-prod-csrf-secret:7,CONTROLLED_DOWNLOAD_SIGNING_SECRET=drts-prod-controlled-download-signing-secret:7,PASSENGER_SUBJECT_PEPPER=drts-prod-passenger-subject-pepper:7,PASSENGER_RIDE_TOKEN_PEPPER=drts-prod-passenger-ride-token-pepper:7,WORKLOAD_IDENTITY_JWT_SECRET_OR_PUBLIC_KEY=drts-prod-workload-identity-jwt-public-key:7,WORKLOAD_IDENTITY_SERVICE_PRINCIPALS=drts-prod-workload-identity-service-principals:7,WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS=drts-prod-workload-identity-google-service-principals:7,OIDC_CLIENT_SECRET=drts-prod-oidc-client-secret:7,GOOGLE_OAUTH_CLIENT_SECRET=drts-prod-passenger-google-secret:7\",\"--set-cloudsql-instances\",\"drts-prod-fixture:us-central1:database\",\"--min-instances\",\"1\",\"--max-instances\",\"6\",\"--quiet\"]",
+      "[\"run\",\"services\",\"add-iam-policy-binding\",\"drts-prod-api\",\"--region\",\"us-central1\",\"--project\",\"drts-prod-fixture\",\"--member\",\"serviceAccount:runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--role\",\"roles/run.invoker\",\"--quiet\"]",
+      "[\"iap\",\"web\",\"add-iam-policy-binding\",\"--resource-type=cloud-run\",\"--service=drts-prod-api\",\"--region\",\"us-central1\",\"--project\",\"drts-prod-fixture\",\"--member\",\"serviceAccount:runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--role\",\"roles/iap.httpsResourceAccessor\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-platform-admin-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/platform-admin-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3002\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-ops-console-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/ops-console-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3003\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~MAP_PROVIDER_MODE=mock~DRTS~MAP_PROVIDER_NAME=mock\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-fleet-partner-portal-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/fleet-partner-portal-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3007\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~DRTS_FLEET_PARTNER_ID=fleet-fixture\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-tenant-console-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/tenant-console-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3004\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~NEXT_PUBLIC_PLATFORM_ADMIN_ORIGIN=https://platform-admin-web.drts.invalid~DRTS~NEXT_PUBLIC_OPS_CONSOLE_ORIGIN=https://ops-console-web.drts.invalid\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,BFF_STATE_SECRET=drts-prod-bff-state-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-bank-console-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/bank-console-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3008\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~BANK_IAP_AUDIENCE=/projects/123/locations/us-central1/services/bank~DRTS~BANK_IAP_ISSUER=https://cloud.google.com/iap~DRTS~BANK_CONSOLE_DEMO_LOGIN=false\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,BANK_SESSION_SECRET=drts-prod-bank-session-secret:7,BANK_IAP_JWT_SECRET=drts-prod-bank-iap-jwt-public-key:7,BANK_ARTIFACT_SIGNING_PRIVATE_KEY=drts-prod-bank-artifact-signing-private-key:7,BANK_ARTIFACT_SIGNING_PUBLIC_KEY=drts-prod-bank-artifact-signing-public-key:7,BANK_ARTIFACT_SIGNING_KEY_ID=drts-prod-bank-artifact-signing-key-id:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-referral-embed-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/referral-embed-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3014\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~REFERRAL_EMBED_ALLOWED_HOSTS=embed.drts.invalid~DRTS~REFERRAL_EMBED_DEMO=false\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,REFERRAL_EMBED_SESSION_SECRET=drts-prod-referral-embed-session-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-enterprise-dispatch-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/enterprise-dispatch-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3010\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~DRTS_ENTERPRISE_DISPATCH_TENANT_ID=10000000-0000-4000-8000-000000000201~DRTS~DRTS_ENTERPRISE_DISPATCH_ACTOR_ID=enterprise-fixture\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,BFF_STATE_SECRET=drts-prod-bff-state-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-channel-partner-portal-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/channel-partner-portal-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3013\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~DRTS_PARTNER_ID=partner-fixture~DRTS~DRTS_TENANT_ID=tenant-fixture~DRTS~DRTS_PARTNER_PROGRAM_ID=program-fixture~DRTS~DRTS_PARTNER_ENTRY_SLUG=entry-fixture\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-passenger-app-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/passenger-app-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3009\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client\",\"--clear-secrets\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-agency-portal-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/agency-portal-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3012\",\"--ingress\",\"all\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,BFF_STATE_SECRET=drts-prod-bff-state-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]"
+    ],
+    "migrate": [
+      "[\"run\",\"jobs\",\"list\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--format=json\"]",
+      "[\"run\",\"jobs\",\"create\",\"drts-prod-migrate\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/migrate@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--set-cloudsql-instances\",\"drts-prod-fixture:us-central1:database\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--set-secrets\",\"DATABASE_URL=drts-prod-db-url:7\",\"--max-retries\",\"0\",\"--tasks\",\"1\",\"--parallelism\",\"1\",\"--quiet\"]",
+      "[\"run\",\"jobs\",\"execute\",\"drts-prod-migrate\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--wait\",\"--quiet\"]"
+    ]
+  },
+  "driver-onboarding": {
+    "plan": {
+      "schema": 1,
+      "sha": "6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924",
+      "tag": "prod/v2026.10.11.0",
+      "project": "drts-prod-fixture",
+      "region": "us-central1",
+      "registry": "us-central1-docker.pkg.dev/drts-prod-fixture/drts",
+      "runtime": "runtime@drts-prod-fixture.iam.gserviceaccount.com",
+      "cloudsql": "drts-prod-fixture:us-central1:database",
+      "migrationJob": "drts-prod-migrate",
+      "smokeSecret": "drts-prod-release-smoke-headers:7",
+      "services": [
+        {
+          "id": "api",
+          "name": "drts-prod-api",
+          "port": 3001,
+          "origin": "https://api.drts.invalid",
+          "transportAudience": "api-iap-client",
+          "probe": {
+            "path": "/api/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/api/Dockerfile"
+        },
+        {
+          "id": "platform-admin-web",
+          "name": "drts-prod-platform-admin-web",
+          "port": 3002,
+          "origin": "https://platform-admin-web.drts.invalid",
+          "transportAudience": "platform-admin-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/platform-admin-web/Dockerfile"
+        },
+        {
+          "id": "ops-console-web",
+          "name": "drts-prod-ops-console-web",
+          "port": 3003,
+          "origin": "https://ops-console-web.drts.invalid",
+          "transportAudience": "ops-console-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/ops-console-web/Dockerfile"
+        },
+        {
+          "id": "fleet-partner-portal-web",
+          "name": "drts-prod-fleet-partner-portal-web",
+          "port": 3007,
+          "origin": "https://fleet-partner-portal-web.drts.invalid",
+          "transportAudience": "fleet-partner-portal-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/fleet-partner-portal-web/Dockerfile"
+        },
+        {
+          "id": "tenant-console-web",
+          "name": "drts-prod-tenant-console-web",
+          "port": 3004,
+          "origin": "https://tenant-console-web.drts.invalid",
+          "transportAudience": "tenant-console-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/tenant-console-web/Dockerfile"
+        },
+        {
+          "id": "bank-console-web",
+          "name": "drts-prod-bank-console-web",
+          "port": 3008,
+          "origin": "https://bank-console-web.drts.invalid",
+          "transportAudience": "bank-console-web-iap-client",
+          "probe": {
+            "path": "/api/statements/2026-10/export",
+            "expect": {
+              "Period": "2026-10",
+              "StatementNo": "fixture-001"
+            }
+          },
+          "dockerfile": "apps/bank-console-web/Dockerfile"
+        },
+        {
+          "id": "referral-embed-web",
+          "name": "drts-prod-referral-embed-web",
+          "port": 3014,
+          "origin": "https://referral-embed-web.drts.invalid",
+          "transportAudience": null,
+          "publicEntry": {
+            "mode": "iap-public-entry",
+            "backendService": "referral-public-lb",
+            "approvalRef": "https://github.com/ajoe734/drts-fleet-platform/issues/1",
+            "entrySlug": "entry-fixture",
+            "entryHost": "embed.drts.invalid"
+          },
+          "probe": {
+            "path": "/api/referral/active",
+            "expect": {
+              "data.fixture": true
+            }
+          },
+          "dockerfile": "apps/referral-embed-web/Dockerfile"
+        },
+        {
+          "id": "enterprise-dispatch-web",
+          "name": "drts-prod-enterprise-dispatch-web",
+          "port": 3010,
+          "origin": "https://enterprise-dispatch-web.drts.invalid",
+          "transportAudience": "enterprise-dispatch-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/tenant/bookings",
+            "expect": {
+              "data.fixture": true
+            }
+          },
+          "dockerfile": "apps/enterprise-dispatch-web/Dockerfile"
+        },
+        {
+          "id": "channel-partner-portal-web",
+          "name": "drts-prod-channel-partner-portal-web",
+          "port": 3013,
+          "origin": "https://channel-partner-portal-web.drts.invalid",
+          "transportAudience": "channel-partner-portal-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/channel-partner-portal-web/Dockerfile"
+        },
+        {
+          "id": "passenger-app-web",
+          "name": "drts-prod-passenger-app-web",
+          "port": 3009,
+          "origin": "https://passenger-app-web.drts.invalid",
+          "transportAudience": null,
+          "publicEntry": {
+            "mode": "iap-public-entry",
+            "backendService": "passenger-public-lb",
+            "approvalRef": "https://github.com/ajoe734/drts-fleet-platform/issues/1",
+            "expectedProviders": ["google"]
+          },
+          "probe": {
+            "path": "/api/passenger-app/me",
+            "expect": {
+              "data.fixture": true
+            }
+          },
+          "dockerfile": "apps/passenger-app-web/Dockerfile"
+        },
+        {
+          "id": "agency-portal-web",
+          "name": "drts-prod-agency-portal-web",
+          "port": 3012,
+          "origin": "https://agency-portal-web.drts.invalid",
+          "transportAudience": null,
+          "allowUnauthenticated": true,
+          "probe": {
+            "path": "/api/auth/session",
+            "expect": {
+              "data.active": true,
+              "data.identity.realm": "agency",
+              "data.identity.actor_type": "agency_user",
+              "data.identity.agency_id": "agency-fixture"
+            }
+          },
+          "dockerfile": "apps/agency-portal-web/Dockerfile"
+        }
+      ],
+      "builds": [
+        {
+          "id": "api",
+          "dockerfile": "apps/api/Dockerfile"
+        },
+        {
+          "id": "platform-admin-web",
+          "dockerfile": "apps/platform-admin-web/Dockerfile"
+        },
+        {
+          "id": "ops-console-web",
+          "dockerfile": "apps/ops-console-web/Dockerfile"
+        },
+        {
+          "id": "fleet-partner-portal-web",
+          "dockerfile": "apps/fleet-partner-portal-web/Dockerfile"
+        },
+        {
+          "id": "tenant-console-web",
+          "dockerfile": "apps/tenant-console-web/Dockerfile"
+        },
+        {
+          "id": "bank-console-web",
+          "dockerfile": "apps/bank-console-web/Dockerfile"
+        },
+        {
+          "id": "referral-embed-web",
+          "dockerfile": "apps/referral-embed-web/Dockerfile"
+        },
+        {
+          "id": "enterprise-dispatch-web",
+          "dockerfile": "apps/enterprise-dispatch-web/Dockerfile"
+        },
+        {
+          "id": "channel-partner-portal-web",
+          "dockerfile": "apps/channel-partner-portal-web/Dockerfile"
+        },
+        {
+          "id": "passenger-app-web",
+          "dockerfile": "apps/passenger-app-web/Dockerfile"
+        },
+        {
+          "id": "agency-portal-web",
+          "dockerfile": "apps/agency-portal-web/Dockerfile"
+        },
+        {
+          "id": "migrate",
+          "dockerfile": "Dockerfile.migrate"
+        }
+      ],
+      "tile": "https://tiles.drts.invalid/{z}/{x}/{y}.png",
+      "publicEntryPolicies": [
+        {
+          "service": "referral-embed-web",
+          "mode": "iap-public-entry",
+          "backendService": "referral-public-lb",
+          "approvalRef": "https://github.com/ajoe734/drts-fleet-platform/issues/1",
+          "policySha256": "0dc876ad64f46bcb216affe77602efcea945c07a80acb557ddd2c27aa2dacacd"
+        },
+        {
+          "service": "passenger-app-web",
+          "mode": "iap-public-entry",
+          "backendService": "passenger-public-lb",
+          "approvalRef": "https://github.com/ajoe734/drts-fleet-platform/issues/1",
+          "policySha256": "165e6d22d7f7ef639ab96c6822d2d58bd5de59c93c60672d55b90ea8b7f3e528"
+        }
+      ]
+    },
+    "cloudCalls": [
+      "public-policy projects describe drts-prod-fixture --project drts-prod-fixture --format=json",
+      "public-policy compute backend-services describe referral-public-lb --global --project drts-prod-fixture --format=json",
+      "public-policy compute network-endpoint-groups describe referral-public-lb-neg --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy iap web get-iam-policy --resource-type=backend-services --service=referral-public-lb --project drts-prod-fixture --format=json",
+      "public-policy run services get-iam-policy drts-prod-referral-embed-web --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy run services describe drts-prod-referral-embed-web --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy projects describe drts-prod-fixture --project drts-prod-fixture --format=json",
+      "public-policy compute backend-services describe passenger-public-lb --global --project drts-prod-fixture --format=json",
+      "public-policy compute network-endpoint-groups describe passenger-public-lb-neg --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy iap web get-iam-policy --resource-type=backend-services --service=passenger-public-lb --project drts-prod-fixture --format=json",
+      "public-policy run services get-iam-policy drts-prod-passenger-app-web --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy run services describe drts-prod-passenger-app-web --region us-central1 --project drts-prod-fixture --format=json",
+      "actAs runtime@drts-prod-fixture.iam.gserviceaccount.com drts-prod-fixture",
+      "read drts-prod-db-url drts-prod-fixture",
+      "read drts-prod-api-key-salt drts-prod-fixture",
+      "read drts-prod-jwt-secret drts-prod-fixture",
+      "read drts-prod-cookie-secret drts-prod-fixture",
+      "read drts-prod-csrf-secret drts-prod-fixture",
+      "read drts-prod-controlled-download-signing-secret drts-prod-fixture",
+      "read drts-prod-passenger-subject-pepper drts-prod-fixture",
+      "read drts-prod-passenger-ride-token-pepper drts-prod-fixture",
+      "read drts-prod-workload-identity-jwt-public-key drts-prod-fixture",
+      "read drts-prod-workload-identity-service-principals drts-prod-fixture",
+      "read drts-prod-workload-identity-google-service-principals drts-prod-fixture",
+      "read drts-prod-oidc-client-secret drts-prod-fixture",
+      "read drts-prod-smtp-user drts-prod-fixture",
+      "read drts-prod-smtp-password drts-prod-fixture",
+      "read drts-prod-passenger-google-secret drts-prod-fixture",
+      "read drts-prod-driver-onboarding-code-pepper drts-prod-fixture",
+      "read drts-prod-driver-onboarding-delivery-key drts-prod-fixture",
+      "read drts-prod-twilio-account-sid drts-prod-fixture",
+      "read drts-prod-twilio-api-key-sid drts-prod-fixture",
+      "read drts-prod-twilio-api-key-secret drts-prod-fixture",
+      "read drts-prod-twilio-from-number drts-prod-fixture",
+      "read drts-prod-bff-state-secret drts-prod-fixture",
+      "read drts-prod-bank-session-secret drts-prod-fixture",
+      "read drts-prod-bank-iap-jwt-public-key drts-prod-fixture",
+      "read drts-prod-bank-artifact-signing-private-key drts-prod-fixture",
+      "read drts-prod-bank-artifact-signing-public-key drts-prod-fixture",
+      "read drts-prod-bank-artifact-signing-key-id drts-prod-fixture",
+      "read drts-prod-referral-embed-session-secret drts-prod-fixture",
+      "read drts-prod-release-smoke-headers drts-prod-fixture"
+    ],
+    "deploy": [
+      "[\"run\",\"deploy\",\"drts-prod-api\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/api@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3001\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~APP_ENV=production~DRTS~DRTS_ENV=production~DRTS~API_PORT=3001~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~SESSION_STORE_TYPE=durable~DRTS~AUDIT_STORE_TYPE=durable~DRTS~OIDC_ENABLED=true~DRTS~OIDC_MOCK_MODE=false~DRTS~STRICT_IAP_MODE=true~DRTS~IAP_EXPECTED_AUDIENCE=/projects/123/locations/us-central1/services/api~DRTS~IAP_EXPECTED_ISSUER=https://cloud.google.com/iap~DRTS~AUTH_MODE=production~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~JWT_ALGORITHMS=HS256~DRTS~OIDC_ISSUER=https://accounts.google.com~DRTS~OIDC_CLIENT_ID=oidc-client~DRTS~OIDC_TOKEN_ENDPOINT=https://oauth2.googleapis.com/token~DRTS~OIDC_AUTHORIZATION_ENDPOINT=https://accounts.google.com/o/oauth2/v2/auth~DRTS~WORKLOAD_IDENTITY_ISSUER=https://workload.drts.invalid~DRTS~WORKLOAD_IDENTITY_AUDIENCE=drts-workload~DRTS~WORKLOAD_IDENTITY_JWT_ALGORITHMS=HS256~DRTS~NOTIFICATION_FROM_EMAIL=drivers@drts.invalid~DRTS~REMOTE_SMTP_HOST=smtp.drts.invalid~DRTS~REMOTE_SMTP_PORT=587~DRTS~REMOTE_SMTP_FROM_EMAIL=drivers@drts.invalid~DRTS~OAUTH_REDIRECT_ALLOWLIST=https://passenger-app-web.drts.invalid/auth/callback/google~DRTS~GOOGLE_OAUTH_CLIENT_ID=passenger-google-client~DRTS~PASSWORD_LOGIN_ENABLED=false~DRTS~DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED=true~DRTS~DRIVER_ONBOARDING_ANDROID_CERT_FINGERPRINTS=AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB~DRTS~DRIVER_ONBOARDING_IOS_APP_ID=A1B2C3D4E5.com.cctechsupport.drts.driver~DRTS~DOCUMENT_ARTIFACT_STORAGE_PROVIDER=gcs~DRTS~DOCUMENT_ARTIFACT_GCS_BUCKET=drts-prod-fixture-document-artifacts~DRTS~REMITTANCE_PROOF_STORAGE_PROVIDER=gcs~DRTS~REMITTANCE_PROOF_GCS_BUCKET=drts-prod-fixture-remittance-proofs~DRTS~REMITTANCE_PROOF_SCANNER_PROVIDER=cloud-run-clamd~DRTS~REMITTANCE_PROOF_SCANNER_URL=https://fixture-scanner.run.app~DRTS~REMITTANCE_PROOF_SCANNER_TIMEOUT_MS=60000~DRTS~MAP_PROVIDER_BACKEND=mock~DRTS~MAP_PROVIDER_MODE=mock~DRTS~MAP_PROVIDER_NAME=mock~DRTS~AUTH_ALLOWED_ORIGINS=https://platform-admin-web.drts.invalid,https://ops-console-web.drts.invalid,https://fleet-partner-portal-web.drts.invalid,https://tenant-console-web.drts.invalid,https://bank-console-web.drts.invalid,https://referral-embed-web.drts.invalid,https://enterprise-dispatch-web.drts.invalid,https://channel-partner-portal-web.drts.invalid,https://passenger-app-web.drts.invalid,https://agency-portal-web.drts.invalid~DRTS~TENANT_INVITATION_ACCEPT_URL_BASE=https://tenant-console-web.drts.invalid/invite~DRTS~FLEET_INVITATION_ACCEPT_URL_BASE=https://fleet-partner-portal-web.drts.invalid/invite~DRTS~AGENCY_INVITATION_ACCEPT_URL_BASE=https://agency-portal-web.drts.invalid/invite\",\"--set-secrets\",\"DATABASE_URL=drts-prod-db-url:7,API_KEY_SALT=drts-prod-api-key-salt:7,JWT_SECRET=drts-prod-jwt-secret:7,COOKIE_SECRET=drts-prod-cookie-secret:7,CSRF_SECRET=drts-prod-csrf-secret:7,CONTROLLED_DOWNLOAD_SIGNING_SECRET=drts-prod-controlled-download-signing-secret:7,PASSENGER_SUBJECT_PEPPER=drts-prod-passenger-subject-pepper:7,PASSENGER_RIDE_TOKEN_PEPPER=drts-prod-passenger-ride-token-pepper:7,WORKLOAD_IDENTITY_JWT_SECRET_OR_PUBLIC_KEY=drts-prod-workload-identity-jwt-public-key:7,WORKLOAD_IDENTITY_SERVICE_PRINCIPALS=drts-prod-workload-identity-service-principals:7,WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS=drts-prod-workload-identity-google-service-principals:7,OIDC_CLIENT_SECRET=drts-prod-oidc-client-secret:7,REMOTE_SMTP_USERNAME=drts-prod-smtp-user:7,REMOTE_SMTP_PASSWORD=drts-prod-smtp-password:7,GOOGLE_OAUTH_CLIENT_SECRET=drts-prod-passenger-google-secret:7,DRIVER_ONBOARDING_CODE_PEPPER=drts-prod-driver-onboarding-code-pepper:7,DRIVER_ONBOARDING_DELIVERY_KEY=drts-prod-driver-onboarding-delivery-key:7,TWILIO_ACCOUNT_SID=drts-prod-twilio-account-sid:7,TWILIO_API_KEY_SID=drts-prod-twilio-api-key-sid:7,TWILIO_API_KEY_SECRET=drts-prod-twilio-api-key-secret:7,TWILIO_FROM_NUMBER=drts-prod-twilio-from-number:7\",\"--set-cloudsql-instances\",\"drts-prod-fixture:us-central1:database\",\"--min-instances\",\"1\",\"--max-instances\",\"6\",\"--quiet\"]",
+      "[\"run\",\"services\",\"add-iam-policy-binding\",\"drts-prod-api\",\"--region\",\"us-central1\",\"--project\",\"drts-prod-fixture\",\"--member\",\"serviceAccount:runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--role\",\"roles/run.invoker\",\"--quiet\"]",
+      "[\"iap\",\"web\",\"add-iam-policy-binding\",\"--resource-type=cloud-run\",\"--service=drts-prod-api\",\"--region\",\"us-central1\",\"--project\",\"drts-prod-fixture\",\"--member\",\"serviceAccount:runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--role\",\"roles/iap.httpsResourceAccessor\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-platform-admin-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/platform-admin-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3002\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-ops-console-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/ops-console-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3003\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~MAP_PROVIDER_MODE=mock~DRTS~MAP_PROVIDER_NAME=mock\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-fleet-partner-portal-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/fleet-partner-portal-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3007\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~DRTS_FLEET_PARTNER_ID=fleet-fixture\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-tenant-console-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/tenant-console-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3004\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~NEXT_PUBLIC_PLATFORM_ADMIN_ORIGIN=https://platform-admin-web.drts.invalid~DRTS~NEXT_PUBLIC_OPS_CONSOLE_ORIGIN=https://ops-console-web.drts.invalid\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,BFF_STATE_SECRET=drts-prod-bff-state-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-bank-console-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/bank-console-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3008\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~BANK_IAP_AUDIENCE=/projects/123/locations/us-central1/services/bank~DRTS~BANK_IAP_ISSUER=https://cloud.google.com/iap~DRTS~BANK_CONSOLE_DEMO_LOGIN=false\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,BANK_SESSION_SECRET=drts-prod-bank-session-secret:7,BANK_IAP_JWT_SECRET=drts-prod-bank-iap-jwt-public-key:7,BANK_ARTIFACT_SIGNING_PRIVATE_KEY=drts-prod-bank-artifact-signing-private-key:7,BANK_ARTIFACT_SIGNING_PUBLIC_KEY=drts-prod-bank-artifact-signing-public-key:7,BANK_ARTIFACT_SIGNING_KEY_ID=drts-prod-bank-artifact-signing-key-id:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-referral-embed-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/referral-embed-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3014\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~REFERRAL_EMBED_ALLOWED_HOSTS=embed.drts.invalid~DRTS~REFERRAL_EMBED_DEMO=false\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,REFERRAL_EMBED_SESSION_SECRET=drts-prod-referral-embed-session-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-enterprise-dispatch-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/enterprise-dispatch-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3010\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~DRTS_ENTERPRISE_DISPATCH_TENANT_ID=10000000-0000-4000-8000-000000000201~DRTS~DRTS_ENTERPRISE_DISPATCH_ACTOR_ID=enterprise-fixture\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,BFF_STATE_SECRET=drts-prod-bff-state-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-channel-partner-portal-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/channel-partner-portal-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3013\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~DRTS_PARTNER_ID=partner-fixture~DRTS~DRTS_TENANT_ID=tenant-fixture~DRTS~DRTS_PARTNER_PROGRAM_ID=program-fixture~DRTS~DRTS_PARTNER_ENTRY_SLUG=entry-fixture\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-passenger-app-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/passenger-app-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3009\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client\",\"--clear-secrets\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-agency-portal-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/agency-portal-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3012\",\"--ingress\",\"all\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,BFF_STATE_SECRET=drts-prod-bff-state-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]"
+    ],
+    "migrate": [
+      "[\"run\",\"jobs\",\"list\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--format=json\"]",
+      "[\"run\",\"jobs\",\"create\",\"drts-prod-migrate\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/migrate@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--set-cloudsql-instances\",\"drts-prod-fixture:us-central1:database\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--set-secrets\",\"DATABASE_URL=drts-prod-db-url:7\",\"--max-retries\",\"0\",\"--tasks\",\"1\",\"--parallelism\",\"1\",\"--quiet\"]",
+      "[\"run\",\"jobs\",\"execute\",\"drts-prod-migrate\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--wait\",\"--quiet\"]"
+    ]
+  },
+  "google-maps-password-login": {
+    "plan": {
+      "schema": 1,
+      "sha": "6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924",
+      "tag": "prod/v2026.10.11.0",
+      "project": "drts-prod-fixture",
+      "region": "us-central1",
+      "registry": "us-central1-docker.pkg.dev/drts-prod-fixture/drts",
+      "runtime": "runtime@drts-prod-fixture.iam.gserviceaccount.com",
+      "cloudsql": "drts-prod-fixture:us-central1:database",
+      "migrationJob": "drts-prod-migrate",
+      "smokeSecret": "drts-prod-release-smoke-headers:7",
+      "services": [
+        {
+          "id": "api",
+          "name": "drts-prod-api",
+          "port": 3001,
+          "origin": "https://api.drts.invalid",
+          "transportAudience": "api-iap-client",
+          "probe": {
+            "path": "/api/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/api/Dockerfile"
+        },
+        {
+          "id": "platform-admin-web",
+          "name": "drts-prod-platform-admin-web",
+          "port": 3002,
+          "origin": "https://platform-admin-web.drts.invalid",
+          "transportAudience": "platform-admin-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/platform-admin-web/Dockerfile"
+        },
+        {
+          "id": "ops-console-web",
+          "name": "drts-prod-ops-console-web",
+          "port": 3003,
+          "origin": "https://ops-console-web.drts.invalid",
+          "transportAudience": "ops-console-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/ops-console-web/Dockerfile"
+        },
+        {
+          "id": "fleet-partner-portal-web",
+          "name": "drts-prod-fleet-partner-portal-web",
+          "port": 3007,
+          "origin": "https://fleet-partner-portal-web.drts.invalid",
+          "transportAudience": "fleet-partner-portal-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/fleet-partner-portal-web/Dockerfile"
+        },
+        {
+          "id": "tenant-console-web",
+          "name": "drts-prod-tenant-console-web",
+          "port": 3004,
+          "origin": "https://tenant-console-web.drts.invalid",
+          "transportAudience": "tenant-console-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/tenant-console-web/Dockerfile"
+        },
+        {
+          "id": "bank-console-web",
+          "name": "drts-prod-bank-console-web",
+          "port": 3008,
+          "origin": "https://bank-console-web.drts.invalid",
+          "transportAudience": "bank-console-web-iap-client",
+          "probe": {
+            "path": "/api/statements/2026-10/export",
+            "expect": {
+              "Period": "2026-10",
+              "StatementNo": "fixture-001"
+            }
+          },
+          "dockerfile": "apps/bank-console-web/Dockerfile"
+        },
+        {
+          "id": "referral-embed-web",
+          "name": "drts-prod-referral-embed-web",
+          "port": 3014,
+          "origin": "https://referral-embed-web.drts.invalid",
+          "transportAudience": null,
+          "publicEntry": {
+            "mode": "iap-public-entry",
+            "backendService": "referral-public-lb",
+            "approvalRef": "https://github.com/ajoe734/drts-fleet-platform/issues/1",
+            "entrySlug": "entry-fixture",
+            "entryHost": "embed.drts.invalid"
+          },
+          "probe": {
+            "path": "/api/referral/active",
+            "expect": {
+              "data.fixture": true
+            }
+          },
+          "dockerfile": "apps/referral-embed-web/Dockerfile"
+        },
+        {
+          "id": "enterprise-dispatch-web",
+          "name": "drts-prod-enterprise-dispatch-web",
+          "port": 3010,
+          "origin": "https://enterprise-dispatch-web.drts.invalid",
+          "transportAudience": "enterprise-dispatch-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/tenant/bookings",
+            "expect": {
+              "data.fixture": true
+            }
+          },
+          "dockerfile": "apps/enterprise-dispatch-web/Dockerfile"
+        },
+        {
+          "id": "channel-partner-portal-web",
+          "name": "drts-prod-channel-partner-portal-web",
+          "port": 3013,
+          "origin": "https://channel-partner-portal-web.drts.invalid",
+          "transportAudience": "channel-partner-portal-web-iap-client",
+          "probe": {
+            "path": "/control-plane-proxy/identity/context",
+            "expect": {
+              "data.principalId": "principal-fixture",
+              "data.authMode": "jwt_bearer"
+            }
+          },
+          "dockerfile": "apps/channel-partner-portal-web/Dockerfile"
+        },
+        {
+          "id": "passenger-app-web",
+          "name": "drts-prod-passenger-app-web",
+          "port": 3009,
+          "origin": "https://passenger-app-web.drts.invalid",
+          "transportAudience": null,
+          "publicEntry": {
+            "mode": "iap-public-entry",
+            "backendService": "passenger-public-lb",
+            "approvalRef": "https://github.com/ajoe734/drts-fleet-platform/issues/1",
+            "expectedProviders": ["google"]
+          },
+          "probe": {
+            "path": "/api/passenger-app/me",
+            "expect": {
+              "data.fixture": true
+            }
+          },
+          "dockerfile": "apps/passenger-app-web/Dockerfile"
+        },
+        {
+          "id": "agency-portal-web",
+          "name": "drts-prod-agency-portal-web",
+          "port": 3012,
+          "origin": "https://agency-portal-web.drts.invalid",
+          "transportAudience": null,
+          "allowUnauthenticated": true,
+          "probe": {
+            "path": "/api/auth/session",
+            "expect": {
+              "data.active": true,
+              "data.identity.realm": "agency",
+              "data.identity.actor_type": "agency_user",
+              "data.identity.agency_id": "agency-fixture"
+            }
+          },
+          "dockerfile": "apps/agency-portal-web/Dockerfile"
+        }
+      ],
+      "builds": [
+        {
+          "id": "api",
+          "dockerfile": "apps/api/Dockerfile"
+        },
+        {
+          "id": "platform-admin-web",
+          "dockerfile": "apps/platform-admin-web/Dockerfile"
+        },
+        {
+          "id": "ops-console-web",
+          "dockerfile": "apps/ops-console-web/Dockerfile"
+        },
+        {
+          "id": "fleet-partner-portal-web",
+          "dockerfile": "apps/fleet-partner-portal-web/Dockerfile"
+        },
+        {
+          "id": "tenant-console-web",
+          "dockerfile": "apps/tenant-console-web/Dockerfile"
+        },
+        {
+          "id": "bank-console-web",
+          "dockerfile": "apps/bank-console-web/Dockerfile"
+        },
+        {
+          "id": "referral-embed-web",
+          "dockerfile": "apps/referral-embed-web/Dockerfile"
+        },
+        {
+          "id": "enterprise-dispatch-web",
+          "dockerfile": "apps/enterprise-dispatch-web/Dockerfile"
+        },
+        {
+          "id": "channel-partner-portal-web",
+          "dockerfile": "apps/channel-partner-portal-web/Dockerfile"
+        },
+        {
+          "id": "passenger-app-web",
+          "dockerfile": "apps/passenger-app-web/Dockerfile"
+        },
+        {
+          "id": "agency-portal-web",
+          "dockerfile": "apps/agency-portal-web/Dockerfile"
+        },
+        {
+          "id": "migrate",
+          "dockerfile": "Dockerfile.migrate"
+        }
+      ],
+      "tile": "https://tiles.drts.invalid/{z}/{x}/{y}.png",
+      "publicEntryPolicies": [
+        {
+          "service": "referral-embed-web",
+          "mode": "iap-public-entry",
+          "backendService": "referral-public-lb",
+          "approvalRef": "https://github.com/ajoe734/drts-fleet-platform/issues/1",
+          "policySha256": "0dc876ad64f46bcb216affe77602efcea945c07a80acb557ddd2c27aa2dacacd"
+        },
+        {
+          "service": "passenger-app-web",
+          "mode": "iap-public-entry",
+          "backendService": "passenger-public-lb",
+          "approvalRef": "https://github.com/ajoe734/drts-fleet-platform/issues/1",
+          "policySha256": "165e6d22d7f7ef639ab96c6822d2d58bd5de59c93c60672d55b90ea8b7f3e528"
+        }
+      ]
+    },
+    "cloudCalls": [
+      "public-policy projects describe drts-prod-fixture --project drts-prod-fixture --format=json",
+      "public-policy compute backend-services describe referral-public-lb --global --project drts-prod-fixture --format=json",
+      "public-policy compute network-endpoint-groups describe referral-public-lb-neg --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy iap web get-iam-policy --resource-type=backend-services --service=referral-public-lb --project drts-prod-fixture --format=json",
+      "public-policy run services get-iam-policy drts-prod-referral-embed-web --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy run services describe drts-prod-referral-embed-web --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy projects describe drts-prod-fixture --project drts-prod-fixture --format=json",
+      "public-policy compute backend-services describe passenger-public-lb --global --project drts-prod-fixture --format=json",
+      "public-policy compute network-endpoint-groups describe passenger-public-lb-neg --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy iap web get-iam-policy --resource-type=backend-services --service=passenger-public-lb --project drts-prod-fixture --format=json",
+      "public-policy run services get-iam-policy drts-prod-passenger-app-web --region us-central1 --project drts-prod-fixture --format=json",
+      "public-policy run services describe drts-prod-passenger-app-web --region us-central1 --project drts-prod-fixture --format=json",
+      "actAs runtime@drts-prod-fixture.iam.gserviceaccount.com drts-prod-fixture",
+      "read drts-prod-db-url drts-prod-fixture",
+      "read drts-prod-api-key-salt drts-prod-fixture",
+      "read drts-prod-jwt-secret drts-prod-fixture",
+      "read drts-prod-cookie-secret drts-prod-fixture",
+      "read drts-prod-csrf-secret drts-prod-fixture",
+      "read drts-prod-controlled-download-signing-secret drts-prod-fixture",
+      "read drts-prod-passenger-subject-pepper drts-prod-fixture",
+      "read drts-prod-passenger-ride-token-pepper drts-prod-fixture",
+      "read drts-prod-workload-identity-jwt-public-key drts-prod-fixture",
+      "read drts-prod-workload-identity-service-principals drts-prod-fixture",
+      "read drts-prod-workload-identity-google-service-principals drts-prod-fixture",
+      "read drts-prod-oidc-client-secret drts-prod-fixture",
+      "read drts-prod-passenger-google-secret drts-prod-fixture",
+      "read drts-prod-password-pepper drts-prod-fixture",
+      "read drts-prod-totp-encryption-key drts-prod-fixture",
+      "read drts-prod-google-maps-geocoding-api-key drts-prod-fixture",
+      "read drts-prod-google-maps-routes-api-key drts-prod-fixture",
+      "read drts-prod-google-maps-browser-key drts-prod-fixture",
+      "read drts-prod-bff-state-secret drts-prod-fixture",
+      "read drts-prod-bank-session-secret drts-prod-fixture",
+      "read drts-prod-bank-iap-jwt-public-key drts-prod-fixture",
+      "read drts-prod-bank-artifact-signing-private-key drts-prod-fixture",
+      "read drts-prod-bank-artifact-signing-public-key drts-prod-fixture",
+      "read drts-prod-bank-artifact-signing-key-id drts-prod-fixture",
+      "read drts-prod-referral-embed-session-secret drts-prod-fixture",
+      "read drts-prod-release-smoke-headers drts-prod-fixture",
+      "map-provider"
+    ],
+    "deploy": [
+      "[\"run\",\"deploy\",\"drts-prod-api\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/api@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3001\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~APP_ENV=production~DRTS~DRTS_ENV=production~DRTS~API_PORT=3001~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~SESSION_STORE_TYPE=durable~DRTS~AUDIT_STORE_TYPE=durable~DRTS~OIDC_ENABLED=true~DRTS~OIDC_MOCK_MODE=false~DRTS~STRICT_IAP_MODE=true~DRTS~IAP_EXPECTED_AUDIENCE=/projects/123/locations/us-central1/services/api~DRTS~IAP_EXPECTED_ISSUER=https://cloud.google.com/iap~DRTS~AUTH_MODE=production~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~JWT_ALGORITHMS=HS256~DRTS~OIDC_ISSUER=https://accounts.google.com~DRTS~OIDC_CLIENT_ID=oidc-client~DRTS~OIDC_TOKEN_ENDPOINT=https://oauth2.googleapis.com/token~DRTS~OIDC_AUTHORIZATION_ENDPOINT=https://accounts.google.com/o/oauth2/v2/auth~DRTS~WORKLOAD_IDENTITY_ISSUER=https://workload.drts.invalid~DRTS~WORKLOAD_IDENTITY_AUDIENCE=drts-workload~DRTS~WORKLOAD_IDENTITY_JWT_ALGORITHMS=HS256~DRTS~OAUTH_REDIRECT_ALLOWLIST=https://passenger-app-web.drts.invalid/auth/callback/google~DRTS~GOOGLE_OAUTH_CLIENT_ID=passenger-google-client~DRTS~PASSWORD_LOGIN_ENABLED=true~DRTS~PASSWORD_PEPPER_CURRENT_VERSION=v1~DRTS~DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED=false~DRTS~DOCUMENT_ARTIFACT_STORAGE_PROVIDER=gcs~DRTS~DOCUMENT_ARTIFACT_GCS_BUCKET=drts-prod-fixture-document-artifacts~DRTS~REMITTANCE_PROOF_STORAGE_PROVIDER=gcs~DRTS~REMITTANCE_PROOF_GCS_BUCKET=drts-prod-fixture-remittance-proofs~DRTS~REMITTANCE_PROOF_SCANNER_PROVIDER=cloud-run-clamd~DRTS~REMITTANCE_PROOF_SCANNER_URL=https://fixture-scanner.run.app~DRTS~REMITTANCE_PROOF_SCANNER_TIMEOUT_MS=60000~DRTS~MAP_PROVIDER_BACKEND=google~DRTS~MAP_PROVIDER_MODE=external~DRTS~MAP_PROVIDER_NAME=google~DRTS~MAP_PROVIDER_ALLOWED_ORIGINS=https://ops-console-web.drts.invalid~DRTS~MAP_PROVIDER_MONTHLY_BUDGET_USD=100~DRTS~MAP_PROVIDER_BUDGET_ALERT_PCT=50;80;95~DRTS~AUTH_ALLOWED_ORIGINS=https://platform-admin-web.drts.invalid,https://ops-console-web.drts.invalid,https://fleet-partner-portal-web.drts.invalid,https://tenant-console-web.drts.invalid,https://bank-console-web.drts.invalid,https://referral-embed-web.drts.invalid,https://enterprise-dispatch-web.drts.invalid,https://channel-partner-portal-web.drts.invalid,https://passenger-app-web.drts.invalid,https://agency-portal-web.drts.invalid~DRTS~TENANT_INVITATION_ACCEPT_URL_BASE=https://tenant-console-web.drts.invalid/invite~DRTS~FLEET_INVITATION_ACCEPT_URL_BASE=https://fleet-partner-portal-web.drts.invalid/invite~DRTS~AGENCY_INVITATION_ACCEPT_URL_BASE=https://agency-portal-web.drts.invalid/invite\",\"--set-secrets\",\"DATABASE_URL=drts-prod-db-url:7,API_KEY_SALT=drts-prod-api-key-salt:7,JWT_SECRET=drts-prod-jwt-secret:7,COOKIE_SECRET=drts-prod-cookie-secret:7,CSRF_SECRET=drts-prod-csrf-secret:7,CONTROLLED_DOWNLOAD_SIGNING_SECRET=drts-prod-controlled-download-signing-secret:7,PASSENGER_SUBJECT_PEPPER=drts-prod-passenger-subject-pepper:7,PASSENGER_RIDE_TOKEN_PEPPER=drts-prod-passenger-ride-token-pepper:7,WORKLOAD_IDENTITY_JWT_SECRET_OR_PUBLIC_KEY=drts-prod-workload-identity-jwt-public-key:7,WORKLOAD_IDENTITY_SERVICE_PRINCIPALS=drts-prod-workload-identity-service-principals:7,WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS=drts-prod-workload-identity-google-service-principals:7,OIDC_CLIENT_SECRET=drts-prod-oidc-client-secret:7,GOOGLE_OAUTH_CLIENT_SECRET=drts-prod-passenger-google-secret:7,PASSWORD_PEPPER_SECRETS_JSON=drts-prod-password-pepper:7,TOTP_ENCRYPTION_KEYS_JSON=drts-prod-totp-encryption-key:7,GOOGLE_MAPS_GEOCODING_API_KEY=drts-prod-google-maps-geocoding-api-key:7,GOOGLE_MAPS_ROUTES_API_KEY=drts-prod-google-maps-routes-api-key:7\",\"--set-cloudsql-instances\",\"drts-prod-fixture:us-central1:database\",\"--min-instances\",\"1\",\"--max-instances\",\"6\",\"--quiet\"]",
+      "[\"run\",\"services\",\"add-iam-policy-binding\",\"drts-prod-api\",\"--region\",\"us-central1\",\"--project\",\"drts-prod-fixture\",\"--member\",\"serviceAccount:runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--role\",\"roles/run.invoker\",\"--quiet\"]",
+      "[\"iap\",\"web\",\"add-iam-policy-binding\",\"--resource-type=cloud-run\",\"--service=drts-prod-api\",\"--region\",\"us-central1\",\"--project\",\"drts-prod-fixture\",\"--member\",\"serviceAccount:runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--role\",\"roles/iap.httpsResourceAccessor\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-platform-admin-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/platform-admin-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3002\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-ops-console-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/ops-console-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3003\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~MAP_PROVIDER_MODE=external~DRTS~MAP_PROVIDER_NAME=google~DRTS~MAP_PROVIDER_ALLOWED_ORIGINS=https://ops-console-web.drts.invalid\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,GOOGLE_MAPS_BROWSER_KEY=drts-prod-google-maps-browser-key:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-fleet-partner-portal-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/fleet-partner-portal-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3007\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~DRTS_FLEET_PARTNER_ID=fleet-fixture\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-tenant-console-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/tenant-console-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3004\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~NEXT_PUBLIC_PLATFORM_ADMIN_ORIGIN=https://platform-admin-web.drts.invalid~DRTS~NEXT_PUBLIC_OPS_CONSOLE_ORIGIN=https://ops-console-web.drts.invalid\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,BFF_STATE_SECRET=drts-prod-bff-state-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-bank-console-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/bank-console-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3008\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~BANK_IAP_AUDIENCE=/projects/123/locations/us-central1/services/bank~DRTS~BANK_IAP_ISSUER=https://cloud.google.com/iap~DRTS~BANK_CONSOLE_DEMO_LOGIN=false\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,BANK_SESSION_SECRET=drts-prod-bank-session-secret:7,BANK_IAP_JWT_SECRET=drts-prod-bank-iap-jwt-public-key:7,BANK_ARTIFACT_SIGNING_PRIVATE_KEY=drts-prod-bank-artifact-signing-private-key:7,BANK_ARTIFACT_SIGNING_PUBLIC_KEY=drts-prod-bank-artifact-signing-public-key:7,BANK_ARTIFACT_SIGNING_KEY_ID=drts-prod-bank-artifact-signing-key-id:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-referral-embed-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/referral-embed-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3014\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~REFERRAL_EMBED_ALLOWED_HOSTS=embed.drts.invalid~DRTS~REFERRAL_EMBED_DEMO=false\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,REFERRAL_EMBED_SESSION_SECRET=drts-prod-referral-embed-session-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-enterprise-dispatch-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/enterprise-dispatch-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3010\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~DRTS_ENTERPRISE_DISPATCH_TENANT_ID=10000000-0000-4000-8000-000000000201~DRTS~DRTS_ENTERPRISE_DISPATCH_ACTOR_ID=enterprise-fixture\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,BFF_STATE_SECRET=drts-prod-bff-state-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-channel-partner-portal-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/channel-partner-portal-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3013\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client~DRTS~NEXT_PUBLIC_API_URL=/control-plane-proxy~DRTS~DRTS_PARTNER_ID=partner-fixture~DRTS~DRTS_TENANT_ID=tenant-fixture~DRTS~DRTS_PARTNER_PROGRAM_ID=program-fixture~DRTS~DRTS_PARTNER_ENTRY_SLUG=entry-fixture\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-passenger-app-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/passenger-app-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3009\",\"--ingress\",\"internal-and-cloud-load-balancing\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--no-allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client\",\"--clear-secrets\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]",
+      "[\"run\",\"deploy\",\"drts-prod-agency-portal-web\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/agency-portal-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--port\",\"3012\",\"--ingress\",\"all\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--allow-unauthenticated\",\"--set-env-vars\",\"^~DRTS~^NODE_ENV=production~DRTS~DRTS_ENV=production~DRTS~DRTS_CANDIDATE_SHA=6bc5f4af6afeffb327ece5f2b0ef3fe056aa5924~DRTS~JWT_ISSUER=https://auth.drts.invalid~DRTS~JWT_AUDIENCE=drts-production-api~DRTS~DRTS_API_URL=https://api.drts.invalid~DRTS~DRTS_API_AUTH_AUDIENCE=api-iap-client\",\"--set-secrets\",\"JWT_SECRET=drts-prod-jwt-secret:7,BFF_STATE_SECRET=drts-prod-bff-state-secret:7\",\"--min-instances\",\"1\",\"--max-instances\",\"3\",\"--quiet\"]"
+    ],
+    "migrate": [
+      "[\"run\",\"jobs\",\"list\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--format=json\"]",
+      "[\"run\",\"jobs\",\"create\",\"drts-prod-migrate\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--image\",\"us-central1-docker.pkg.dev/drts-prod-fixture/drts/migrate@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"--set-cloudsql-instances\",\"drts-prod-fixture:us-central1:database\",\"--service-account\",\"runtime@drts-prod-fixture.iam.gserviceaccount.com\",\"--set-secrets\",\"DATABASE_URL=drts-prod-db-url:7\",\"--max-retries\",\"0\",\"--tasks\",\"1\",\"--parallelism\",\"1\",\"--quiet\"]",
+      "[\"run\",\"jobs\",\"execute\",\"drts-prod-migrate\",\"--project\",\"drts-prod-fixture\",\"--region\",\"us-central1\",\"--wait\",\"--quiet\"]"
+    ]
+  },
+  "rejections": [
+    ["-PROD_AGENCY_PORTAL_ALLOW_UNAUTHENTICATED", "accepted"],
+    [
+      "-PROD_AGENCY_PORTAL_ORIGIN",
+      "Missing or invalid production configuration: PROD_AGENCY_PORTAL_ORIGIN"
+    ],
+    [
+      "-PROD_AUTH_ALLOWED_ORIGINS",
+      "Missing or invalid production configuration: PROD_AUTH_ALLOWED_ORIGINS"
+    ],
+    [
+      "-PROD_AUTH_MODE",
+      "Missing or invalid production configuration: PROD_AUTH_MODE"
+    ],
+    [
+      "-PROD_BANK_CONSOLE_IAP_CLIENT_ID",
+      "Missing or invalid production configuration: PROD_BANK_CONSOLE_IAP_CLIENT_ID"
+    ],
+    [
+      "-PROD_BANK_CONSOLE_ORIGIN",
+      "Missing or invalid production configuration: PROD_BANK_CONSOLE_ORIGIN"
+    ],
+    [
+      "-PROD_BANK_IAP_AUDIENCE",
+      "Missing or invalid production configuration: PROD_BANK_IAP_AUDIENCE"
+    ],
+    [
+      "-PROD_CHANNEL_PARTNER_PORTAL_IAP_CLIENT_ID",
+      "Missing or invalid production configuration: PROD_CHANNEL_PARTNER_PORTAL_IAP_CLIENT_ID"
+    ],
+    [
+      "-PROD_CHANNEL_PARTNER_PORTAL_ORIGIN",
+      "Missing or invalid production configuration: PROD_CHANNEL_PARTNER_PORTAL_ORIGIN"
+    ],
+    [
+      "-PROD_CONTROL_PLANE_API_ORIGIN",
+      "Missing or invalid production configuration: PROD_CONTROL_PLANE_API_ORIGIN"
+    ],
+    [
+      "-PROD_DOCUMENT_ARTIFACT_GCS_BUCKET",
+      "Missing or invalid production configuration: PROD_DOCUMENT_ARTIFACT_GCS_BUCKET"
+    ],
+    [
+      "-PROD_DOCUMENT_ARTIFACT_STORAGE_PROVIDER",
+      "Missing or invalid production configuration: PROD_DOCUMENT_ARTIFACT_STORAGE_PROVIDER"
+    ],
+    [
+      "-PROD_DRTS_ENTERPRISE_DISPATCH_ACTOR_ID",
+      "Missing or invalid production configuration: PROD_DRTS_ENTERPRISE_DISPATCH_ACTOR_ID"
+    ],
+    [
+      "-PROD_DRTS_ENTERPRISE_DISPATCH_TENANT_ID",
+      "Missing or invalid production configuration: PROD_DRTS_ENTERPRISE_DISPATCH_TENANT_ID"
+    ],
+    [
+      "-PROD_DRTS_FLEET_PARTNER_ID",
+      "Missing or invalid production configuration: PROD_DRTS_FLEET_PARTNER_ID"
+    ],
+    [
+      "-PROD_DRTS_PARTNER_ENTRY_SLUG",
+      "Missing or invalid production configuration: PROD_DRTS_PARTNER_ENTRY_SLUG"
+    ],
+    [
+      "-PROD_DRTS_PARTNER_ID",
+      "Missing or invalid production configuration: PROD_DRTS_PARTNER_ID"
+    ],
+    [
+      "-PROD_DRTS_PARTNER_PROGRAM_ID",
+      "Missing or invalid production configuration: PROD_DRTS_PARTNER_PROGRAM_ID"
+    ],
+    [
+      "-PROD_DRTS_TENANT_ID",
+      "Missing or invalid production configuration: PROD_DRTS_TENANT_ID"
+    ],
+    [
+      "-PROD_ENTERPRISE_DISPATCH_IAP_CLIENT_ID",
+      "Missing or invalid production configuration: PROD_ENTERPRISE_DISPATCH_IAP_CLIENT_ID"
+    ],
+    [
+      "-PROD_ENTERPRISE_DISPATCH_ORIGIN",
+      "Missing or invalid production configuration: PROD_ENTERPRISE_DISPATCH_ORIGIN"
+    ],
+    [
+      "-PROD_FLEET_PARTNER_PORTAL_IAP_CLIENT_ID",
+      "Missing or invalid production configuration: PROD_FLEET_PARTNER_PORTAL_IAP_CLIENT_ID"
+    ],
+    [
+      "-PROD_FLEET_PARTNER_PORTAL_ORIGIN",
+      "Missing or invalid production configuration: PROD_FLEET_PARTNER_PORTAL_ORIGIN"
+    ],
+    [
+      "-PROD_GCP_AGENCY_PORTAL_SERVICE",
+      "Missing or invalid production configuration: PROD_GCP_AGENCY_PORTAL_SERVICE"
+    ],
+    [
+      "-PROD_GCP_API_SERVICE",
+      "Missing or invalid production configuration: PROD_GCP_API_SERVICE"
+    ],
+    [
+      "-PROD_GCP_BANK_CONSOLE_SERVICE",
+      "Missing or invalid production configuration: PROD_GCP_BANK_CONSOLE_SERVICE"
+    ],
+    [
+      "-PROD_GCP_CHANNEL_PARTNER_PORTAL_SERVICE",
+      "Missing or invalid production configuration: PROD_GCP_CHANNEL_PARTNER_PORTAL_SERVICE"
+    ],
+    [
+      "-PROD_GCP_CLOUDSQL_INSTANCE",
+      "Missing or invalid production configuration: PROD_GCP_CLOUDSQL_INSTANCE"
+    ],
+    [
+      "-PROD_GCP_ENTERPRISE_DISPATCH_SERVICE",
+      "Missing or invalid production configuration: PROD_GCP_ENTERPRISE_DISPATCH_SERVICE"
+    ],
+    [
+      "-PROD_GCP_FLEET_PARTNER_PORTAL_SERVICE",
+      "Missing or invalid production configuration: PROD_GCP_FLEET_PARTNER_PORTAL_SERVICE"
+    ],
+    [
+      "-PROD_GCP_MIGRATION_JOB",
+      "Missing or invalid production configuration: PROD_GCP_MIGRATION_JOB"
+    ],
+    [
+      "-PROD_GCP_OPS_CONSOLE_SERVICE",
+      "Missing or invalid production configuration: PROD_GCP_OPS_CONSOLE_SERVICE"
+    ],
+    [
+      "-PROD_GCP_PASSENGER_APP_SERVICE",
+      "Missing or invalid production configuration: PROD_GCP_PASSENGER_APP_SERVICE"
+    ],
+    [
+      "-PROD_GCP_PLATFORM_ADMIN_SERVICE",
+      "Missing or invalid production configuration: PROD_GCP_PLATFORM_ADMIN_SERVICE"
+    ],
+    [
+      "-PROD_GCP_PROJECT_ID",
+      "Missing or invalid production configuration: PROD_GCP_PROJECT_ID"
+    ],
+    [
+      "-PROD_GCP_REFERRAL_EMBED_SERVICE",
+      "Missing or invalid production configuration: PROD_GCP_REFERRAL_EMBED_SERVICE"
+    ],
+    [
+      "-PROD_GCP_REGION",
+      "Missing or invalid production configuration: PROD_GCP_REGION"
+    ],
+    [
+      "-PROD_GCP_RUNTIME_SERVICE_ACCOUNT",
+      "Missing or invalid production configuration: PROD_GCP_RUNTIME_SERVICE_ACCOUNT"
+    ],
+    [
+      "-PROD_GCP_TENANT_CONSOLE_SERVICE",
+      "Missing or invalid production configuration: PROD_GCP_TENANT_CONSOLE_SERVICE"
+    ],
+    [
+      "-PROD_GOOGLE_OAUTH_CLIENT_ID",
+      "Missing or invalid production configuration: PROD_GOOGLE_OAUTH_CLIENT_ID"
+    ],
+    [
+      "-PROD_GOOGLE_OAUTH_CLIENT_SECRET_SECRET",
+      "Missing or invalid production configuration: PROD_GOOGLE_OAUTH_CLIENT_SECRET_SECRET"
+    ],
+    [
+      "-PROD_IAP_CLIENT_ID",
+      "Missing or invalid production configuration: PROD_IAP_CLIENT_ID"
+    ],
+    [
+      "-PROD_IAP_EXPECTED_AUDIENCE",
+      "Missing or invalid production configuration: PROD_IAP_EXPECTED_AUDIENCE"
+    ],
+    [
+      "-PROD_JWT_ALGORITHMS",
+      "Missing or invalid production configuration: PROD_JWT_ALGORITHMS"
+    ],
+    [
+      "-PROD_JWT_AUDIENCE",
+      "Missing or invalid production configuration: PROD_JWT_AUDIENCE"
+    ],
+    [
+      "-PROD_JWT_ISSUER",
+      "Missing or invalid production configuration: PROD_JWT_ISSUER"
+    ],
+    [
+      "-PROD_MAP_PROVIDER_BACKEND",
+      "Missing or invalid production configuration: PROD_MAP_PROVIDER_BACKEND"
+    ],
+    [
+      "-PROD_MAP_TILE_URL_TEMPLATE",
+      "Missing or invalid production configuration: PROD_MAP_TILE_URL_TEMPLATE"
+    ],
+    [
+      "-PROD_OAUTH_REDIRECT_ALLOWLIST",
+      "Missing or invalid production configuration: PROD_OAUTH_REDIRECT_ALLOWLIST"
+    ],
+    [
+      "-PROD_OIDC_AUTHORIZATION_ENDPOINT",
+      "Missing or invalid production configuration: PROD_OIDC_AUTHORIZATION_ENDPOINT"
+    ],
+    [
+      "-PROD_OIDC_CLIENT_ID",
+      "Missing or invalid production configuration: PROD_OIDC_CLIENT_ID"
+    ],
+    ["-PROD_OIDC_CLIENT_SECRET_SECRET", "accepted"],
+    [
+      "-PROD_OIDC_ISSUER",
+      "Missing or invalid production configuration: PROD_OIDC_ISSUER"
+    ],
+    [
+      "-PROD_OIDC_TOKEN_ENDPOINT",
+      "Missing or invalid production configuration: PROD_OIDC_TOKEN_ENDPOINT"
+    ],
+    [
+      "-PROD_OPS_CONSOLE_IAP_CLIENT_ID",
+      "Missing or invalid production configuration: PROD_OPS_CONSOLE_IAP_CLIENT_ID"
+    ],
+    [
+      "-PROD_OPS_CONSOLE_ORIGIN",
+      "Missing or invalid production configuration: PROD_OPS_CONSOLE_ORIGIN"
+    ],
+    [
+      "-PROD_PASSENGER_APP_ORIGIN",
+      "Missing or invalid production configuration: PROD_PASSENGER_APP_ORIGIN"
+    ],
+    [
+      "-PROD_PLATFORM_ADMIN_IAP_CLIENT_ID",
+      "Missing or invalid production configuration: PROD_PLATFORM_ADMIN_IAP_CLIENT_ID"
+    ],
+    [
+      "-PROD_PLATFORM_ADMIN_ORIGIN",
+      "Missing or invalid production configuration: PROD_PLATFORM_ADMIN_ORIGIN"
+    ],
+    [
+      "-PROD_PUBLIC_ENTRY_CONFIG_JSON",
+      "Missing or invalid production configuration: F-PUBLIC-ENTRY deployment blocker: PROD_PUBLIC_ENTRY_CONFIG_JSON (approved public IAM/OAuth policy evidence required)"
+    ],
+    [
+      "-PROD_REFERRAL_EMBED_ALLOWED_HOSTS",
+      "Missing or invalid production configuration: PROD_REFERRAL_EMBED_ALLOWED_HOSTS"
+    ],
+    [
+      "-PROD_REFERRAL_EMBED_ORIGIN",
+      "Missing or invalid production configuration: PROD_REFERRAL_EMBED_ORIGIN"
+    ],
+    [
+      "-PROD_RELEASE_SMOKE_CONFIG_JSON",
+      "Missing or invalid production configuration: PROD_RELEASE_SMOKE_CONFIG_JSON"
+    ],
+    [
+      "-PROD_REMITTANCE_PROOF_GCS_BUCKET",
+      "Missing or invalid production configuration: PROD_REMITTANCE_PROOF_GCS_BUCKET"
+    ],
+    [
+      "-PROD_REMITTANCE_PROOF_SCANNER_PROVIDER",
+      "Missing or invalid production configuration: PROD_REMITTANCE_PROOF_SCANNER_PROVIDER"
+    ],
+    [
+      "-PROD_REMITTANCE_PROOF_SCANNER_TIMEOUT_MS",
+      "Missing or invalid production configuration: PROD_REMITTANCE_PROOF_SCANNER_TIMEOUT_MS"
+    ],
+    [
+      "-PROD_REMITTANCE_PROOF_SCANNER_URL",
+      "Missing or invalid production configuration: PROD_REMITTANCE_PROOF_SCANNER_URL"
+    ],
+    [
+      "-PROD_REMITTANCE_PROOF_STORAGE_PROVIDER",
+      "Missing or invalid production configuration: PROD_REMITTANCE_PROOF_STORAGE_PROVIDER"
+    ],
+    [
+      "-PROD_TENANT_CONSOLE_IAP_CLIENT_ID",
+      "Missing or invalid production configuration: PROD_TENANT_CONSOLE_IAP_CLIENT_ID"
+    ],
+    [
+      "-PROD_TENANT_CONSOLE_ORIGIN",
+      "Missing or invalid production configuration: PROD_TENANT_CONSOLE_ORIGIN"
+    ],
+    [
+      "-PROD_WORKLOAD_IDENTITY_AUDIENCE",
+      "Missing or invalid production configuration: PROD_WORKLOAD_IDENTITY_AUDIENCE"
+    ],
+    [
+      "-PROD_WORKLOAD_IDENTITY_ISSUER",
+      "Missing or invalid production configuration: PROD_WORKLOAD_IDENTITY_ISSUER"
+    ],
+    [
+      "-PROD_WORKLOAD_IDENTITY_JWT_ALGORITHMS",
+      "Missing or invalid production configuration: PROD_WORKLOAD_IDENTITY_JWT_ALGORITHMS"
+    ],
+    [
+      "PROD_AUTH_MODE=mock",
+      "Missing or invalid production configuration: PROD_AUTH_MODE"
+    ],
+    [
+      "PROD_OPS_CONSOLE_ALLOW_UNAUTHENTICATED=true",
+      "Missing or invalid production configuration: PROD_OPS_CONSOLE_ALLOW_UNAUTHENTICATED (private backend; public entry requires verified LB policy)"
+    ],
+    [
+      "PROD_DOCUMENT_ARTIFACT_TYPO=x",
+      "Missing or invalid production configuration: PROD_DOCUMENT_ARTIFACT_TYPO"
+    ],
+    [
+      "PROD_PUBLIC_ENTRY_CONFIG_JSON={}",
+      "Missing or invalid production configuration: F-PUBLIC-ENTRY deployment blocker: PROD_PUBLIC_ENTRY_CONFIG_JSON must cover only referral and passenger entry"
+    ],
+    [
+      "PROD_RELEASE_SMOKE_CONFIG_JSON=[]",
+      "Missing or invalid production configuration: PROD_RELEASE_SMOKE_CONFIG_JSON"
+    ],
+    [
+      "PROD_GCP_REGION=bad",
+      "Missing or invalid production configuration: PROD_GCP_PROJECT_ID/PROD_GCP_REGION"
+    ],
+    [
+      "PROD_DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED=yes",
+      "Missing or invalid production configuration: PROD_DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED (true/false)"
+    ],
+    [
+      "PROD_REMITTANCE_PROOF_SCANNER_PROVIDER=none",
+      "Missing or invalid production configuration: PROD_REMITTANCE_PROOF_SCANNER_PROVIDER"
+    ],
+    [
+      "PROD_JWT_ALGORITHMS=RS256",
+      "Missing or invalid production configuration: PROD_JWT_ALGORITHMS (supported rail: HS256)"
+    ],
+    [
+      "PROD_IAP_EXPECTED_AUDIENCE=api-iap-client",
+      "Missing or invalid production configuration: PROD_IAP_EXPECTED_AUDIENCE (IAP assertion resource audience, separate from OAuth client ID)"
+    ],
+    [
+      "PROD_ALLOW_INSECURE_DEV_AUTH=true",
+      "Missing or invalid production configuration: PROD_ALLOW_INSECURE_DEV_AUTH"
+    ]
+  ]
+}

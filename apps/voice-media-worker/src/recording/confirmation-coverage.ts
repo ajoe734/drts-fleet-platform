@@ -43,6 +43,7 @@ export interface RecordedConfirmationReceipt {
         expectedDigit: string;
         timingSource: "provider";
         timingPrecision: "event_order";
+        recordedThroughMs?: number;
       }
   );
 }
@@ -136,6 +137,18 @@ export function assertConfirmationCoverage(
       confirmation.timingSource === "provider" &&
       confirmation.timingPrecision ===
         "event_order", "Untrusted DTMF confirmation");
+    if (confirmation.recordedThroughMs !== undefined) {
+      require(Number.isSafeInteger(confirmation.recordedThroughMs) &&
+        confirmation.recordedThroughMs > readback.endMs &&
+        confirmation.recordedThroughMs <=
+          manifest.endMs, "Recording ends before the authorized answer");
+      assertBidirectionalCoverage(
+        binding.scope,
+        manifest.segments,
+        readback.endMs,
+        confirmation.recordedThroughMs,
+      );
+    }
     // No tone offsets are invented: authenticated event order binds this digit
     // to the completed recorded prompt even if the provider does not record tones.
   } else {

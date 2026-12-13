@@ -9,6 +9,7 @@ import type {
   DispatchJobRecord,
   DriverTaskRecord,
   DriverProfileRecord,
+  OwnedOrderRecord,
 } from "@drts/contracts";
 import { OwnedMobilityController } from "../../src/modules/owned-mobility/owned-mobility.controller";
 import { RegulatoryRegistryRepository } from "../../src/modules/regulatory-registry/regulatory-registry.repository";
@@ -51,6 +52,11 @@ import { ServiceAreaService } from "../../src/modules/service-area/service-area.
 import { ServiceProductService } from "../../src/modules/service-product/service-product.service";
 import { TenantPartnerService } from "../../src/modules/tenant-partner/tenant-partner.service";
 import { VehicleEligibilityService } from "../../src/modules/vehicle-eligibility/vehicle-eligibility.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+  ENTERPRISE_QUOTE_FARE_TARIFF,
+} from "../../../../tests/unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 function defaultReservationWindowStart(offsetHours = 2): string {
   return new Date(Date.now() + offsetHours * 3600_000).toISOString();
@@ -152,6 +158,14 @@ function createOwnedMobilityService(options?: {
       ...args: any[]
     ) => Promise<DriverRatingSummary>;
   };
+  // createTenantBooking prices non-referral bookings from a published tariff
+  // (ENTERPRISE-BOOKING-QUOTE-FROM-PRICING-20261209): default-wire working
+  // stubs so the ~80 existing tests that use createTenantBooking as setup
+  // (not to assert on the quoted fare itself) keep getting a priced booking
+  // back instead of a FARE_QUOTE_UNAVAILABLE throw. Pass `null` explicitly to
+  // test the no-pricing-infra fail-closed path instead.
+  geoService?: unknown | null;
+  fareRepository?: unknown | null;
 }) {
   const regulatoryRegistryService = {
     assertCurrentMatchingSuppressionClear: vi.fn(() => undefined),
@@ -268,6 +282,21 @@ function createOwnedMobilityService(options?: {
     undefined,
     options?.serviceAreaService,
     options?.fareAnomalyService,
+    undefined, // idempotencyService
+    undefined, // voiceBookingRepository
+    undefined, // autonomousDispatchExecutor
+    undefined, // platformPresenceService
+    undefined, // partnerUserIdentityLinkRepository
+    undefined, // receiptFleetRepository
+    undefined, // receiptRegistryRepository
+    undefined, // receiptPaymentMethods
+    undefined, // tenantMaskedCallPort
+    options?.geoService === null
+      ? undefined
+      : options?.geoService ?? createEnterpriseGeoServiceStub(),
+    options?.fareRepository === null
+      ? undefined
+      : options?.fareRepository ?? createEnterpriseFareRepositoryStub(),
   );
 
   if (
@@ -277,8 +306,11 @@ function createOwnedMobilityService(options?: {
     options.repository.loadOrderCancellationForUpdate = vi.fn(
       async (_tx, orderId) => {
         const snapshot = service.getReportingSnapshot();
+        const order = service.getOrder(orderId);
+        const aggregateVersion = order.aggregateVersion ?? 1;
         return {
-          order: service.getOrder(orderId),
+          order: { ...order, aggregateVersion },
+          aggregateVersion,
           assignment:
             snapshot.dispatchAssignments.find(
               (assignment) =>
@@ -297,6 +329,7 @@ function createOwnedMobilityService(options?: {
     service,
     regulatoryRegistryService,
     auditNotificationService,
+    vehicleEligibilityService,
   };
 }
 
@@ -820,6 +853,12 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
 
     const detail = service.getOrder(booking.orderId);
     expect(detail.complianceFlags).toContain("service_area_serviceable");
+    // Partner-settlement bookings (partner pays/prices directly) keep a
+    // populated quotedFare for existing fixed-price tooling, but it must
+    // never be stamped with a platform-rule quote they never received.
+    expect(detail.quotedFare).toMatchObject({ amountMinor: 0 });
+    expect(detail.quotedFareSource).toBeNull();
+    expect(detail.quotedFareRuleVersion).toBeNull();
   });
 
   it("uses immutable spatial snapshots instead of re-evaluating created orders", () => {
@@ -1122,10 +1161,10 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     }
   });
 
-  it("resolves sandbox fallback billing treatment from partner and tenant policy", () => {
+  it("resolves sandbox fallback billing treatment from partner and tenant policy", async () => {
     const { service } = createOwnedMobilityService();
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -1244,6 +1283,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
+        direction: "dropoff",
         reservationWindowStart: defaultReservationWindowStart(),
         reservationWindowEnd: defaultReservationWindowEnd(),
         pickup: { address: "Pickup" },
@@ -1284,6 +1324,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
+        direction: "dropoff",
         reservationWindowStart: defaultReservationWindowStart(),
         reservationWindowEnd: defaultReservationWindowEnd(),
         pickup: { address: "Pickup" },
@@ -1616,6 +1657,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
+        direction: "dropoff",
         reservationWindowStart: defaultReservationWindowStart(),
         reservationWindowEnd: defaultReservationWindowEnd(),
         pickup: { address: "HQ", lat: 25.033, lng: 121.5654 },
@@ -1719,7 +1761,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     });
     expect(created.quotedFareSource).toBe("platform_pricing_rule");
     expect(created.quotedFareRuleVersion).toBe(
-      "enterprise_dispatch.default.v1",
+      ENTERPRISE_QUOTE_FARE_TARIFF.version,
     );
     expect(created.pickup).toMatchObject({
       addressId: pickupAddress.addressId,
@@ -2410,11 +2452,11 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     }
   });
 
-  it("requires actor, reason, and trace for manual fare override and writes trace evidence", () => {
+  it("requires actor, reason, and trace for manual fare override and writes trace evidence", async () => {
     const { service, auditNotificationService } = createOwnedMobilityService({
       candidates: [],
     });
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -2493,7 +2535,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       ],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -2577,14 +2619,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     }
   });
 
-  it("keeps reservation orders in redispatch queue before the confirmation window", () => {
+  it("keeps reservation orders in redispatch queue before the confirmation window", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service, auditNotificationService } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -2622,14 +2664,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("escalates reservation orders to exception hold inside the confirmation window", () => {
+  it("escalates reservation orders to exception hold inside the confirmation window", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -2667,14 +2709,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("escalates redispatch queue with confirmation_window_expired once the window opens", () => {
+  it("escalates redispatch queue with confirmation_window_expired once the window opens", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T13:00:00.000Z",
@@ -2713,14 +2755,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("resolves exception hold by releasing order to dispatch", () => {
+  it("resolves exception hold by releasing order to dispatch", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -2786,14 +2828,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("re-enters requested hold before redispatch after exception hold release", () => {
+  it("re-enters requested hold before redispatch after exception hold release", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -2830,14 +2872,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     expect(order.reservationHoldStatus).toBe("exception_hold");
   });
 
-  it("creates an auditable pending exception override request", () => {
+  it("creates an auditable pending exception override request", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service, auditNotificationService } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -2907,14 +2949,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("approves exception override with a second actor and resolves the hold", () => {
+  it("approves exception override with a second actor and resolves the hold", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service, auditNotificationService } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -3010,14 +3052,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("rejects exception override while preserving the hold and audit trail", () => {
+  it("rejects exception override while preserving the hold and audit trail", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service, auditNotificationService } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -3093,14 +3135,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("expires pending exception overrides explicitly before approval", () => {
+  it("expires pending exception overrides explicitly before approval", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service, auditNotificationService } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -3183,14 +3225,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("forbids self-approval on exception override requests", () => {
+  it("forbids self-approval on exception override requests", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -3257,7 +3299,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     expect(order.status).toBe("exception_hold");
   });
 
-  it("allows dispatch assignment after release_to_dispatch without invalid hold transitions", () => {
+  it("allows dispatch assignment after release_to_dispatch without invalid hold transitions", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const candidates = [
@@ -3273,7 +3315,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -3319,14 +3361,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     expect(order.reservationHoldStatus).toBe("released");
   });
 
-  it("resolves exception hold by cancelling the order", () => {
+  it("resolves exception hold by cancelling the order", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -3365,7 +3407,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     expect(cancelledOrder.queueEntryReason).toBeNull();
   });
 
-  it("surfaces queue family and entry reason for realtime, recording, redispatch, and manual-review queues", () => {
+  it("surfaces queue family and entry reason for realtime, recording, redispatch, and manual-review queues", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
 
@@ -3391,7 +3433,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       "recording_missing_for_dispatch",
     );
 
-    const reservationBooking = service.createTenantBooking(
+    const reservationBooking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -3503,14 +3545,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     }
   });
 
-  it("rejects resolveExceptionHold without authenticated identity even when operatorId is provided", () => {
+  it("rejects resolveExceptionHold without authenticated identity even when operatorId is provided", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -3549,7 +3591,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     }
   });
 
-  it("releases reservation hold on assignment and traces it", () => {
+  it("releases reservation hold on assignment and traces it", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const candidates = [
@@ -3563,7 +3605,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     ];
     const { service } = createOwnedMobilityService({ candidates });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -3603,7 +3645,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("allows reservation reassignment after the assignment release already finalized the hold", () => {
+  it("allows reservation reassignment after the assignment release already finalized the hold", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const candidates = [
@@ -3617,7 +3659,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     ];
     const { service } = createOwnedMobilityService({ candidates });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -3914,7 +3956,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -3953,10 +3995,29 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
       const tx = {};
+      const orderVersions = new Map<string, number>();
       const repository = {
         isEnabled: () => true,
         persistChanges: vi.fn(async () => undefined),
         persistOrderWorkflow: vi.fn(async () => undefined),
+        updateOrderWithCas: vi.fn(
+          async (
+            _tx: unknown,
+            order: OwnedOrderRecord,
+            expectedVersion: number,
+          ) => {
+            const currentVersion = orderVersions.get(order.orderId) ?? 1;
+            if (currentVersion !== expectedVersion) {
+              throw new OwnedOrderVersionConflictError(
+                order.orderId,
+                expectedVersion,
+              );
+            }
+            const nextVersion = expectedVersion + 1;
+            orderVersions.set(order.orderId, nextVersion);
+            return nextVersion;
+          },
+        ),
         withTransaction: vi.fn(
           async (work: (tx: unknown) => Promise<unknown>) => work(tx),
         ),
@@ -3975,7 +4036,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
         },
       });
 
-      const tenantBooking = service.createTenantBooking(
+      const tenantBooking = await service.createTenantBooking(
         {
           businessDispatchSubtype: "enterprise_dispatch",
           reservationWindowStart: defaultReservationWindowStart(),
@@ -3993,6 +4054,21 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       // Ensure no outbox was created for tenant booking cancellation
       const outboxAfterTenant = (service as any).consumerNotificationOutbox;
       expect(outboxAfterTenant).toHaveLength(0);
+      if (persisted) {
+        expect(repository.updateOrderWithCas).toHaveBeenNthCalledWith(
+          1,
+          tx,
+          expect.objectContaining({
+            orderId: tenantBooking.orderId,
+            status: "cancelled",
+          }),
+          1,
+        );
+        expect(repository.persistOrderWorkflow).toHaveBeenLastCalledWith(
+          tx,
+          expect.objectContaining({ consumerNotificationOutbox: [] }),
+        );
+      }
 
       const authorization = {
         authorizationId: "auth-mtx-001",
@@ -4031,28 +4107,20 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
         "Cancel partner",
       );
       if (persisted) {
+        expect(repository.updateOrderWithCas).toHaveBeenNthCalledWith(
+          2,
+          tx,
+          expect.objectContaining({
+            orderId: partnerBooking.orderId,
+            status: "cancelled",
+          }),
+          1,
+        );
+        expect(service.getOrder(partnerBooking.orderId).aggregateVersion).toBe(2);
         expect(repository.persistOrderWorkflow).toHaveBeenLastCalledWith(
           tx,
           expect.objectContaining({
-            orders: [
-              expect.objectContaining({
-                orderId: partnerBooking.orderId,
-                status: "cancelled",
-              }),
-            ],
             consumerNotificationOutbox: [outboxAfterPartner[0]],
-          }),
-        );
-        expect(repository.persistOrderWorkflow).toHaveBeenCalledWith(
-          tx,
-          expect.objectContaining({
-            orders: [
-              expect.objectContaining({
-                orderId: tenantBooking.orderId,
-                status: "cancelled",
-              }),
-            ],
-            consumerNotificationOutbox: [],
           }),
         );
       }
@@ -4061,6 +4129,9 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
           reason: "Retry cancellation",
         }),
       ).rejects.toMatchObject({ code: "ORDER_NOT_CANCELABLE" });
+      if (persisted) {
+        expect(repository.updateOrderWithCas).toHaveBeenCalledTimes(2);
+      }
       expect((service as any).consumerNotificationOutbox).toEqual(
         outboxAfterPartner,
       );
@@ -4080,7 +4151,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       ],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -4160,9 +4231,10 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       ],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
+        direction: "dropoff",
         reservationWindowStart: defaultReservationWindowStart(),
         reservationWindowEnd: defaultReservationWindowEnd(),
         pickup: { address: "Pickup" },
@@ -4258,7 +4330,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       tenantPartnerService,
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -4429,7 +4501,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       tenantPartnerService,
     });
 
-    const booking = seedService.createTenantBooking(
+    const booking = await seedService.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -4610,7 +4682,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       tenantPartnerService,
     });
 
-    const booking = seedService.createTenantBooking(
+    const booking = await seedService.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -4745,7 +4817,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       tenantPartnerService,
     });
 
-    const booking = seedService.createTenantBooking(
+    const booking = await seedService.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -4876,7 +4948,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       tenantPartnerService,
     });
 
-    const booking = seedService.createTenantBooking(
+    const booking = await seedService.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -5045,7 +5117,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       tenantPartnerService,
     });
 
-    const booking = seedService.createTenantBooking(
+    const booking = await seedService.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -5536,7 +5608,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       ],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -5611,7 +5683,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       ],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -5809,6 +5881,8 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
   });
 
   it("creates on-demand and scheduled multi-taxi orders with canonical runtime context", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       serviceProductOverrides: {
         serviceProductType: "taxi_reservation",
@@ -5849,7 +5923,9 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
         pickup: { address: "台北車站" },
         dropoff: { address: "桃園機場" },
         passenger: { name: "預約乘客", phone: "0911000000" },
-        requestedPickupAt: "2026-12-01T10:00:00.000Z",
+        requestedPickupAt: new Date(
+          Date.now() + 24 * 60 * 60 * 1000,
+        ).toISOString(),
         timingMode: "scheduled",
         paymentMethodTokenRef: null,
       },
@@ -6658,14 +6734,14 @@ describe("ORX-DP-002: reassign / redispatch / timeout / no-supply workflow", () 
     });
   });
 
-  it("rejects redispatch while an order remains in exception hold", () => {
+  it("rejects redispatch while an order remains in exception hold", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -7715,6 +7791,9 @@ describe("C032 noncore booking detail persistence", () => {
       details: {
         subtype: "travel_agency_transfer" as const,
         groupCode: "SIM-TOUR-20261111",
+        routeStops: [
+          { address: "SIM persisted stop", lat: 25.04, lng: 121.51 },
+        ],
         groupSize: 2,
         itineraryLink: "https://travel.example.test/itinerary/SIM-TOUR",
         rosterPassengers: ["SIM Tour Leader", "SIM Passenger"],
@@ -8864,5 +8943,1150 @@ describe("normal airport booking uses the preview route authority", () => {
     expect(() =>
       service.dispatchOrder(booking.orderId, { mode: "auto" }),
     ).toThrowError(ApiRequestError);
+  });
+});
+
+describe("declared airport intent across create, update and persisted legacy reads", () => {
+  it.each([undefined, null, "", "sideways"])(
+    "rejects missing or invalid airport intent %s before creation even without a map service",
+    async (direction) => {
+      const { service, auditNotificationService } =
+        createOwnedMobilityService();
+      const command = {
+        ...airportRouteBookingCommand(
+          "dropoff",
+          AIRPORT_ROUTE_SIM_HOME,
+          AIRPORT_ROUTE_SIM_AIRPORT,
+        ),
+        direction,
+      };
+      await expect(
+        Promise.resolve().then(() =>
+          service.createTenantBooking(command as never, "tenant-demo-001"),
+        ),
+      ).rejects.toMatchObject({
+        code: "VALIDATION_ERROR",
+        response: { error: { details: { field: "direction" } } },
+      });
+      expect(service.listOrders()).toEqual([]);
+      expect(auditNotificationService.recordAuditLog).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps direction optional for non-airport bookings", async () => {
+    const { service } = createOwnedMobilityService();
+    const command = airportRouteBookingCommand(
+      "dropoff",
+      AIRPORT_ROUTE_SIM_HOME,
+      AIRPORT_ROUTE_SIM_AIRPORT,
+    );
+    Reflect.deleteProperty(command, "direction");
+    const booking = await service.createTenantBooking(
+      { ...command, businessDispatchSubtype: "enterprise_dispatch" },
+      "tenant-demo-001",
+    );
+    expect(service.getOrder(booking.orderId).direction).toBeNull();
+  });
+
+  it("rejects a real direction change against the original airport endpoint authority and leaves the old order atomic", async () => {
+    const { areas } = await createAirportRouteAreas();
+    const { service, auditNotificationService } = createOwnedMobilityService({
+      serviceAreaService: areas,
+    });
+    const booking = await service.createTenantBooking(
+      airportRouteBookingCommand(
+        "pickup",
+        AIRPORT_ROUTE_SIM_AIRPORT,
+        AIRPORT_ROUTE_SIM_HOME,
+      ),
+      "tenant-demo-001",
+    );
+    const before = service.getOrder(booking.orderId);
+    const traceBefore = service.listDispatchTrace(booking.orderId);
+    auditNotificationService.recordAuditLog.mockClear();
+    await expect(
+      Promise.resolve().then(() =>
+        service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+          direction: "dropoff",
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "AIRPORT_DROPOFF_REQUIRED" });
+    expect(service.getOrder(booking.orderId)).toEqual(before);
+    expect(service.listDispatchTrace(booking.orderId)).toEqual(traceBefore);
+    expect(auditNotificationService.recordAuditLog).not.toHaveBeenCalled();
+  });
+
+  it("re-evaluates a real route change and retains the old spatial snapshot and audit lineage", async () => {
+    const { areas } = await createAirportRouteAreas();
+    const { service } = createOwnedMobilityService({
+      serviceAreaService: areas,
+    });
+    const booking = await service.createTenantBooking(
+      airportRouteBookingCommand(
+        "pickup",
+        AIRPORT_ROUTE_SIM_AIRPORT,
+        AIRPORT_ROUTE_SIM_HOME,
+      ),
+      "tenant-demo-001",
+    );
+    const before = service.getOrder(booking.orderId);
+    await service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+      direction: "dropoff",
+      pickup: { address: "SIM city stop", ...AIRPORT_ROUTE_SIM_HOME },
+      dropoff: { address: "SIM airport stop", ...AIRPORT_ROUTE_SIM_AIRPORT },
+    });
+    const after = service.getOrder(booking.orderId);
+    expect(after.spatialAudit?.capturedReason).toBe("booking_update");
+    expect(after.spatialAudit?.snapshotId).not.toBe(
+      before.spatialAudit?.snapshotId,
+    );
+    expect(after.spatialAudit?.previousSnapshots).toContainEqual(
+      before.spatialAudit,
+    );
+    expect(after.spatialAudit?.stops).toMatchObject([
+      { kind: "pickup", location: AIRPORT_ROUTE_SIM_HOME },
+      { kind: "dropoff", location: AIRPORT_ROUTE_SIM_AIRPORT },
+    ]);
+    expect(after.spatialAudit?.serviceAreaEvaluation?.decision).toBe(
+      "serviceable",
+    );
+    // Returned lineage must not alias the authoritative historical record.
+    after.spatialAudit!.previousSnapshots![0]!.reasonCodes.push(
+      "MUTATED_HISTORY",
+    );
+    expect(
+      service.getOrder(booking.orderId).spatialAudit?.previousSnapshots?.[0]
+        ?.reasonCodes,
+    ).not.toContain("MUTATED_HISTORY");
+  });
+
+  it("does not reinterpret a notes-only legacy update or identical resent normalized stops", async () => {
+    const { areas } = await createAirportRouteAreas();
+    const { service } = createOwnedMobilityService({
+      serviceAreaService: areas,
+    });
+    const booking = await service.createTenantBooking(
+      airportRouteBookingCommand(
+        "dropoff",
+        AIRPORT_ROUTE_SIM_HOME,
+        AIRPORT_ROUTE_SIM_AIRPORT,
+      ),
+      "tenant-demo-001",
+    );
+    const stored = (
+      service as unknown as {
+        orders: import("@drts/contracts").OwnedOrderRecord[];
+      }
+    ).orders.find((order) => order.orderId === booking.orderId)!;
+    stored.direction = null;
+    const snapshot = structuredClone(stored.spatialAudit);
+    const evaluate = vi.spyOn(areas, "evaluateAirportTransferRoute");
+    const updated = await service.updateTenantBooking(
+      "tenant-demo-001",
+      booking.bookingId,
+      {
+        notes: "legacy notes remain legal",
+        pickup: { ...stored.pickup, address: `  ${stored.pickup.address}  ` },
+        dropoff: { ...stored.dropoff },
+      },
+    );
+    expect(updated.notes).toBe("legacy notes remain legal");
+    expect(updated.direction).toBeNull();
+    expect(service.getOrder(booking.orderId).spatialAudit).toEqual(snapshot);
+    expect(evaluate).not.toHaveBeenCalled();
+    const gate = service
+      .getOrder(booking.orderId)
+      .complianceGates?.find(
+        (candidate) => candidate.gateType === "service_area",
+      );
+    expect(gate).toMatchObject({
+      state: "blocked",
+      overrideAllowed: false,
+      overrideActors: [],
+      missingItems: ["airport_transfer_direction"],
+    });
+    expect(gate?.impacts).toContainEqual(
+      expect.objectContaining({ stage: "dispatch", effect: "blocked" }),
+    );
+    expect(() =>
+      service.dispatchOrder(booking.orderId, { mode: "auto" }),
+    ).toThrowError(ApiRequestError);
+  });
+
+  it("reads a directionless persisted airport order without a snapshot and requires declared intent before route changes", async () => {
+    const { areas } = await createAirportRouteAreas();
+    const { service } = createOwnedMobilityService({
+      serviceAreaService: areas,
+    });
+    const booking = await service.createTenantBooking(
+      airportRouteBookingCommand(
+        "dropoff",
+        AIRPORT_ROUTE_SIM_HOME,
+        AIRPORT_ROUTE_SIM_AIRPORT,
+      ),
+      "tenant-demo-001",
+    );
+    const stored = (
+      service as unknown as {
+        orders: import("@drts/contracts").OwnedOrderRecord[];
+      }
+    ).orders.find((order) => order.orderId === booking.orderId)!;
+    stored.direction = null;
+    stored.spatialAudit = null;
+    expect(() => service.getOrder(booking.orderId)).not.toThrow();
+    expect(() =>
+      service.getTenantBooking("tenant-demo-001", booking.bookingId),
+    ).not.toThrow();
+    await expect(
+      Promise.resolve().then(() =>
+        service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+          dropoff: {
+            address: "different city stop",
+            ...AIRPORT_ROUTE_SIM_OTHER_CITY,
+          },
+        }),
+      ),
+    ).rejects.toMatchObject({
+      code: "VALIDATION_ERROR",
+      response: { error: { details: { field: "direction" } } },
+    });
+    expect(service.getOrder(booking.orderId).direction).toBeNull();
+    const cancelled = await service.cancelTenantBooking(
+      "tenant-demo-001",
+      booking.bookingId,
+      { reason: "legacy normal cancellation" },
+    );
+    expect(cancelled.status).toBe("cancelled");
+  });
+});
+
+describe("airport route updates use the current effective-window clock", () => {
+  it("rejects a changed route after the formerly valid airport identity expires", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2030-01-01T00:00:00.000Z"));
+      const { areas } = await createAirportRouteAreas(
+        new ServiceAreaService(),
+        { effectiveUntil: "2030-01-01T01:00:00.000Z" },
+      );
+      const { service } = createOwnedMobilityService({
+        serviceAreaService: areas,
+      });
+      const booking = await service.createTenantBooking(
+        {
+          ...airportRouteBookingCommand(
+            "dropoff",
+            AIRPORT_ROUTE_SIM_HOME,
+            AIRPORT_ROUTE_SIM_AIRPORT,
+          ),
+          reservationWindowStart: defaultReservationWindowStart(24),
+          reservationWindowEnd: defaultReservationWindowEnd(25),
+        },
+        "tenant-demo-001",
+      );
+      const before = service.getOrder(booking.orderId);
+      vi.setSystemTime(new Date("2030-01-01T02:00:00.000Z"));
+      await expect(
+        Promise.resolve().then(() =>
+          service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+            pickup: {
+              address: "SIM changed city pickup",
+              lat: 25.034,
+              lng: 121.565,
+            },
+          }),
+        ),
+      ).rejects.toMatchObject({ code: "AIRPORT_REFERENCE_NOT_CONFIGURED" });
+      expect(service.getOrder(booking.orderId)).toEqual(before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("accepts explicitly resolved stops against an airport identity newly effective at update time", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2030-01-01T00:00:00.000Z"));
+      const { areas } = await createAirportRouteAreas(
+        new ServiceAreaService(),
+        { effectiveFrom: "2030-01-01T01:00:00.000Z" },
+      );
+      const { service } = createOwnedMobilityService({
+        serviceAreaService: areas,
+      });
+      const booking = await service.createTenantBooking(
+        {
+          ...airportRouteBookingCommand(
+            "dropoff",
+            AIRPORT_ROUTE_SIM_HOME,
+            AIRPORT_ROUTE_SIM_AIRPORT,
+          ),
+          pickup: { address: "SIM unresolved city" },
+          dropoff: { address: "SIM unresolved airport" },
+          reservationWindowStart: defaultReservationWindowStart(24),
+          reservationWindowEnd: defaultReservationWindowEnd(25),
+        },
+        "tenant-demo-001",
+      );
+      const before = service.getOrder(booking.orderId);
+      const evaluationAt = "2030-01-01T02:00:00.000Z";
+      vi.setSystemTime(new Date(evaluationAt));
+      await service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+        pickup: { address: "SIM resolved city", ...AIRPORT_ROUTE_SIM_HOME },
+        dropoff: {
+          address: "SIM resolved airport",
+          ...AIRPORT_ROUTE_SIM_AIRPORT,
+        },
+      });
+      const after = service.getOrder(booking.orderId);
+      expect(after.createdAt).toBe(before.createdAt);
+      expect(after.spatialAudit?.capturedAt).toBe(evaluationAt);
+      expect(after.spatialAudit?.capturedReason).toBe("booking_update");
+      expect(after.spatialAudit?.serviceAreaEvaluation?.decision).toBe(
+        "serviceable",
+      );
+      expect(after.spatialAudit?.previousSnapshots).toContainEqual(
+        before.spatialAudit,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("travel selected places reach the existing dispatch task", () => {
+  it("rejects invalid places and projects the actual canonical pickup, repeated stops and dropoff in order", async () => {
+    const { service } = createOwnedMobilityService({
+      enableVehicleEligibility: true,
+      candidates: [
+        {
+          driverId: "drv-demo-004",
+          vehicleId: "veh-demo-004",
+          etaMinutes: 5,
+          operatingArea: "north",
+          serviceBuckets: ["business_dispatch"],
+        },
+      ],
+      serviceProductOverrides: {
+        serviceProductType: "travel_agency_transfer",
+        displayName: "SIM selected stops",
+        timing: "reservation",
+        active: true,
+        allowedLicenseTypes: ["business_vehicle"],
+        defaultBillingMode: "partner_settlement",
+        defaultProofRequirements: ["photo"],
+      },
+    });
+    const stop = { address: "SIM actual stop", lat: 25.04, lng: 121.51 };
+    const command = {
+      businessDispatchSubtype: "travel_agency_transfer" as const,
+      pickup: { address: "SIM pickup", lat: 25.01, lng: 121.5 },
+      dropoff: { address: "SIM dropoff", lat: 25.06, lng: 121.55 },
+      passenger: { name: "SIM Rider", phone: "0900000000" },
+      reservationWindowStart: defaultReservationWindowStart(),
+      reservationWindowEnd: defaultReservationWindowEnd(),
+      partnerBookingDetails: {
+        subtype: "travel_agency_transfer" as const,
+        groupCode: "SIM-ROUTE",
+        groupSize: 1,
+        itineraryLink: "https://travel.example.test/route",
+        rosterPassengers: ["SIM Rider"],
+        meetingPoint: "SIM pickup",
+        routeStops: [stop, { ...stop }],
+      },
+    };
+    await expect(async () =>
+      service.createTenantBooking(
+        {
+          ...command,
+          partnerBookingDetails: {
+            ...command.partnerBookingDetails,
+            routeStops: [{ ...stop, lat: 91 }],
+          },
+        },
+        "tenant-demo-001",
+      ),
+    ).rejects.toMatchObject({
+      code: "TRAVEL_ROUTE_STOPS_INVALID",
+      response: {
+        error: {
+          message:
+            "routeStops must contain selected places with valid coordinates",
+        },
+      },
+    });
+    await expect(async () =>
+      service.createTenantBooking(
+        {
+          ...command,
+          businessDispatchSubtype: "insurance_replacement_vehicle",
+        },
+        "tenant-demo-001",
+      ),
+    ).rejects.toMatchObject({
+      code: "TRAVEL_ROUTE_STOPS_INVALID",
+      response: {
+        error: { message: "routeStops are only available for travel bookings" },
+      },
+    });
+    const booking = await service.createTenantBooking(
+      command,
+      "tenant-demo-001",
+    );
+    const dispatched = await service.dispatchOrder(booking.orderId, {
+      mode: "auto",
+    });
+    const assignment = await service.assignDispatch({
+      dispatchJobId: dispatched.dispatchJobId,
+      vehicleId: "veh-demo-004",
+      driverId: "drv-demo-004",
+    });
+    const task = await service.getDriverTask(assignment.taskId);
+    expect(task.routeProvided).toBe(true);
+    expect(
+      task.waypoints.map(({ sequence, address, lat, lng }) => ({
+        sequence,
+        address,
+        lat,
+        lng,
+      })),
+    ).toEqual([
+      { sequence: 0, ...command.pickup },
+      { sequence: 1, ...stop },
+      { sequence: 2, ...stop },
+      { sequence: 3, ...command.dropoff },
+    ]);
+    expect(
+      task.waypoints.every(
+        (point) => point.arrivedAt === null && point.departedAt === null,
+      ),
+    ).toBe(true);
+    expect(task.sourcePlatform).toBeNull();
+  });
+});
+
+// Normal booking and public dispatch entry points use the real license-class
+// capability authority. Registry/runtime evaluation remain the existing unit ports;
+// these assertions do not claim physical vehicle, HTTP or PG verification.
+describe("travel booking load follows current dispatch vehicle capacity", () => {
+  function capacityFixture(
+    subtype:
+      | "travel_agency_transfer"
+      | "insurance_replacement_vehicle" = "travel_agency_transfer",
+    enableVehicleEligibility = true,
+  ) {
+    const fixture = createOwnedMobilityService({
+      enableVehicleEligibility,
+      candidates: [
+        {
+          driverId: "drv-demo-004",
+          vehicleId: "veh-demo-004",
+          etaMinutes: 5,
+          operatingArea: "north",
+          serviceBuckets: ["business_dispatch"],
+        },
+      ],
+      serviceProductOverrides: {
+        serviceProductType: subtype,
+        displayName: "SIM booking load",
+        timing: "reservation",
+        active: true,
+        allowedLicenseTypes: ["business_vehicle"],
+        defaultBillingMode: "partner_settlement",
+        defaultProofRequirements: ["photo"],
+      },
+      runtimeEligibilityEvaluator: {
+        evaluate: vi.fn().mockResolvedValue({
+          serviceProductId: "SIM-travel-capacity",
+          serviceProductCode: subtype,
+          policyVersion: "SIM-existing-runtime-evaluation",
+          decision: "eligible",
+          hardReasonCodes: [],
+          softReasonCodes: [],
+          missingRequirements: [],
+          locationState: "fresh",
+          evaluatedAt: new Date().toISOString(),
+        }),
+      },
+    });
+    const controller = new OwnedMobilityController(
+      fixture.service,
+      {} as never,
+    );
+    const command = {
+      businessDispatchSubtype: subtype,
+      pickup: { address: "SIM load pickup", lat: 25.03, lng: 121.51 },
+      dropoff: { address: "SIM load dropoff", lat: 25.06, lng: 121.55 },
+      passenger: { name: "SIM load rider", phone: "0900000000" },
+      reservationWindowStart: defaultReservationWindowStart(),
+      reservationWindowEnd: defaultReservationWindowEnd(),
+      luggageCount: 4,
+      partnerBookingDetails: {
+        subtype: "travel_agency_transfer" as const,
+        groupCode: "SIM-CAPACITY",
+        groupSize: 5,
+        itineraryLink: "https://travel.example.test/capacity",
+        rosterPassengers: ["SIM A", "SIM B", "SIM C", "SIM D", "SIM E"],
+        meetingPoint: "SIM load pickup",
+        // Tour declarations neither supply nor enlarge the actual candidate.
+        planGroupSize: 40,
+        planVehicleSeats: 50,
+      },
+    };
+    const setCapacity = (
+      patch: {
+        seatCount?: number;
+        luggageCapacity?: number;
+        conditionallyAllowed?: boolean;
+      } | null,
+    ) => {
+      const authority = fixture.vehicleEligibilityService;
+      if (!authority) throw new Error("Capacity authority is not enabled");
+      authority.updateMatrix(
+        {
+          items: authority
+            .listMatrix()
+            .flatMap((item) =>
+              item.licenseType !== "business_vehicle"
+                ? [item]
+                : patch === null
+                  ? []
+                  : [{ ...item, ...patch }],
+            ),
+        },
+        {
+          actorId: "SIM-capacity-operator",
+          actorType: "ops_user",
+          tenantId: null,
+        },
+      );
+    };
+    return { ...fixture, controller, command, setCapacity };
+  }
+
+  it.each([
+    {
+      name: "five riders and four bags",
+      riders: 5,
+      bags: 4,
+      capacity: 4,
+      allowed: true,
+    },
+    {
+      name: "too many riders",
+      riders: 6,
+      bags: 4,
+      capacity: 4,
+      allowed: false,
+    },
+    { name: "too many bags", riders: 5, bags: 5, capacity: 4, allowed: false },
+    {
+      name: "zero bags with zero luggage capacity",
+      riders: 5,
+      bags: 0,
+      capacity: 0,
+      allowed: true,
+    },
+  ])(
+    "$name is evaluated at initial dispatch and both candidate views",
+    async ({ riders, bags, capacity, allowed }) => {
+      const { service, controller, command, setCapacity } = capacityFixture();
+      setCapacity({ luggageCapacity: capacity, conditionallyAllowed: true });
+      const booking = await service.createTenantBooking(
+        {
+          ...command,
+          luggageCount: bags,
+          partnerBookingDetails: {
+            ...command.partnerBookingDetails,
+            groupSize: riders,
+            rosterPassengers: Array.from(
+              { length: riders },
+              (_, index) => `SIM capacity rider ${index + 1}`,
+            ),
+          },
+        },
+        "tenant-demo-001",
+      );
+      expect(service.getOrder(booking.orderId)).toMatchObject({
+        luggageCount: bags,
+        partnerBookingDetails: {
+          groupSize: riders,
+          planGroupSize: 40,
+          planVehicleSeats: 50,
+        },
+      });
+      const dispatch = await service.dispatchOrder(booking.orderId, {
+        mode: "auto",
+      });
+      expect(dispatch.status).toBe(allowed ? "reserved" : "queued");
+      for (const includeIneligible of ["false", "true"]) {
+        const response = await controller.listDispatchCandidates(
+          dispatch.dispatchJobId,
+          includeIneligible,
+        );
+        expect(
+          response.data.items.map((candidate) => candidate.vehicleId),
+        ).toEqual(allowed ? ["veh-demo-004"] : []);
+      }
+      if (allowed) {
+        const assignment = await service.assignDispatch({
+          dispatchJobId: dispatch.dispatchJobId,
+          vehicleId: "veh-demo-004",
+          driverId: "drv-demo-004",
+        });
+        expect(await service.getDriverTask(assignment.taskId)).toMatchObject({
+          orderId: booking.orderId,
+          vehicleId: "veh-demo-004",
+          driverId: "drv-demo-004",
+        });
+      }
+    },
+  );
+
+  it.each([
+    { name: "seats", patch: { seatCount: 4 } },
+    { name: "luggage", patch: { luggageCapacity: 3 } },
+    { name: "removed canonical capability", patch: null },
+  ])(
+    "rechecks reduced $name capacity after candidate read before final assignment",
+    async ({ patch }) => {
+      const {
+        service,
+        controller,
+        command,
+        setCapacity,
+        vehicleEligibilityService,
+      } = capacityFixture();
+      const booking = await service.createTenantBooking(
+        command,
+        "tenant-demo-001",
+      );
+      const dispatch = await service.dispatchOrder(booking.orderId, {
+        mode: "auto",
+      });
+      expect(dispatch.status).toBe("reserved");
+      expect(
+        (await controller.listDispatchCandidates(dispatch.dispatchJobId)).data
+          .items,
+      ).toEqual([expect.objectContaining({ vehicleId: "veh-demo-004" })]);
+      setCapacity(patch);
+      if (patch === null) {
+        expect(
+          vehicleEligibilityService?.resolveRuntimeVehicleCapability(
+            "veh-demo-004",
+          ),
+        ).toBeNull();
+      }
+      // A caller can retain the earlier candidate, so assignment must re-read
+      // authority even before the next GET refresh has hidden that candidate.
+      await expect(async () =>
+        service.assignDispatch({
+          dispatchJobId: dispatch.dispatchJobId,
+          vehicleId: "veh-demo-004",
+          driverId: "drv-demo-004",
+        }),
+      ).rejects.toMatchObject({
+        code: "BOOKING_REQUIREMENTS_NOT_MET",
+        status: 409,
+      });
+      expect(service.getReportingSnapshot().dispatchAssignments).toEqual([]);
+      for (const includeIneligible of ["false", "true"]) {
+        expect(
+          (
+            await controller.listDispatchCandidates(
+              dispatch.dispatchJobId,
+              includeIneligible,
+            )
+          ).data.items,
+        ).toEqual([]);
+      }
+    },
+  );
+
+  it("does not treat a missing capacity authority as satisfying declared travel load", async () => {
+    const { service, controller, command } = capacityFixture(
+      "travel_agency_transfer",
+      false,
+    );
+    const booking = await service.createTenantBooking(
+      command,
+      "tenant-demo-001",
+    );
+    const dispatch = await service.dispatchOrder(booking.orderId, {
+      mode: "auto",
+    });
+    expect(dispatch.status).toBe("queued");
+    expect(
+      (await controller.listDispatchCandidates(dispatch.dispatchJobId)).data
+        .items,
+    ).toEqual([]);
+    await expect(async () =>
+      service.assignDispatch({
+        dispatchJobId: dispatch.dispatchJobId,
+        vehicleId: "veh-demo-004",
+        driverId: "drv-demo-004",
+      }),
+    ).rejects.toMatchObject({ code: "BOOKING_REQUIREMENTS_NOT_MET" });
+    expect(service.getReportingSnapshot().dispatchAssignments).toEqual([]);
+  });
+
+  it.each(["absent", "passengers only", "luggage only"] as const)(
+    "preserves legacy %s demand without inventing a missing count",
+    async (kind) => {
+      const { service, controller, command, setCapacity } = capacityFixture();
+      // Missing seats/demand are not inferred from any planned vehicle declaration.
+      setCapacity({
+        seatCount: kind === "luggage only" ? 1 : 5,
+        luggageCapacity: kind === "luggage only" ? 2 : 0,
+      });
+      const booking = await service.createTenantBooking(
+        {
+          ...command,
+          luggageCount: kind === "luggage only" ? 2 : undefined,
+          partnerBookingDetails:
+            kind === "passengers only"
+              ? command.partnerBookingDetails
+              : undefined,
+        },
+        "tenant-demo-001",
+      );
+      const dispatch = await service.dispatchOrder(booking.orderId, {
+        mode: "auto",
+      });
+      expect(dispatch.status).toBe("reserved");
+      expect(
+        (await controller.listDispatchCandidates(dispatch.dispatchJobId)).data
+          .items,
+      ).toEqual([expect.objectContaining({ vehicleId: "veh-demo-004" })]);
+      const assignment = await service.assignDispatch({
+        dispatchJobId: dispatch.dispatchJobId,
+        vehicleId: "veh-demo-004",
+        driverId: "drv-demo-004",
+      });
+      expect((await service.getDriverTask(assignment.taskId)).orderId).toBe(
+        booking.orderId,
+      );
+    },
+  );
+
+  it("preserves a legacy zero-bag booking without requiring a new capacity authority", async () => {
+    const { service, controller, command } = capacityFixture(
+      "travel_agency_transfer",
+      false,
+    );
+    const booking = await service.createTenantBooking(
+      { ...command, partnerBookingDetails: undefined, luggageCount: 0 },
+      "tenant-demo-001",
+    );
+    expect(service.getOrder(booking.orderId).luggageCount).toBe(0);
+    const dispatch = await service.dispatchOrder(booking.orderId, {
+      mode: "auto",
+    });
+    expect(dispatch.status).toBe("reserved");
+    expect(
+      (await controller.listDispatchCandidates(dispatch.dispatchJobId)).data
+        .items,
+    ).toEqual([expect.objectContaining({ vehicleId: "veh-demo-004" })]);
+    const assignment = await service.assignDispatch({
+      dispatchJobId: dispatch.dispatchJobId,
+      vehicleId: "veh-demo-004",
+      driverId: "drv-demo-004",
+    });
+    expect((await service.getDriverTask(assignment.taskId)).orderId).toBe(
+      booking.orderId,
+    );
+  });
+
+  it("keeps non-travel luggage outside the new travel capacity comparison", async () => {
+    const { service, controller, command } = capacityFixture(
+      "insurance_replacement_vehicle",
+    );
+    const booking = await service.createTenantBooking(
+      { ...command, partnerBookingDetails: undefined, luggageCount: 99 },
+      "tenant-demo-001",
+    );
+    const dispatch = await service.dispatchOrder(booking.orderId, {
+      mode: "auto",
+    });
+    expect(dispatch.status).toBe("reserved");
+    expect(
+      (await controller.listDispatchCandidates(dispatch.dispatchJobId)).data
+        .items,
+    ).toEqual([expect.objectContaining({ vehicleId: "veh-demo-004" })]);
+    const assignment = await service.assignDispatch({
+      dispatchJobId: dispatch.dispatchJobId,
+      vehicleId: "veh-demo-004",
+      driverId: "drv-demo-004",
+    });
+    expect((await service.getDriverTask(assignment.taskId)).orderId).toBe(
+      booking.orderId,
+    );
+  });
+});
+
+describe("owned travel canonical waypoint visits", () => {
+  async function journey() {
+    const setup = createOwnedMobilityService({
+      enableVehicleEligibility: true,
+      candidates: [
+        {
+          driverId: "drv-demo-004",
+          vehicleId: "veh-demo-004",
+          etaMinutes: 5,
+          operatingArea: "north",
+          serviceBuckets: ["business_dispatch"],
+        },
+      ],
+      serviceProductOverrides: {
+        serviceProductType: "travel_agency_transfer",
+        displayName: "SIM visits",
+        timing: "reservation",
+        active: true,
+        allowedLicenseTypes: ["business_vehicle"],
+        defaultBillingMode: "partner_settlement",
+        defaultProofRequirements: ["photo"],
+      },
+    });
+    const stop = { address: "SIM repeated stop", lat: 25.04, lng: 121.51 };
+    const booking = await setup.service.createTenantBooking(
+      {
+        businessDispatchSubtype: "travel_agency_transfer",
+        pickup: { address: "SIM pickup", lat: 25.01, lng: 121.5 },
+        dropoff: { address: "SIM dropoff", lat: 25.06, lng: 121.55 },
+        passenger: { name: "SIM Rider", phone: "0900000000" },
+        reservationWindowStart: defaultReservationWindowStart(),
+        reservationWindowEnd: defaultReservationWindowEnd(),
+        partnerBookingDetails: {
+          subtype: "travel_agency_transfer",
+          groupCode: "SIM-VISITS",
+          groupSize: 1,
+          itineraryLink: "https://travel.example.test/visits",
+          rosterPassengers: ["SIM Rider"],
+          meetingPoint: "SIM pickup",
+          routeStops: [stop, { ...stop }],
+        },
+      },
+      "tenant-demo-001",
+    );
+    const dispatched = await setup.service.dispatchOrder(booking.orderId, {
+      mode: "auto",
+    });
+    const assignment = await setup.service.assignDispatch({
+      dispatchJobId: dispatched.dispatchJobId,
+      vehicleId: "veh-demo-004",
+      driverId: "drv-demo-004",
+    });
+    const taskId = assignment.taskId;
+    await setup.service.acceptDriverTask(taskId, {
+      acceptedAt: "2026-04-29T12:00:00.000Z",
+    });
+    await setup.service.departDriverTask(taskId, {
+      departedAt: "2026-04-29T12:01:00.000Z",
+    });
+    await setup.service.arrivedPickup(taskId, {
+      arrivedAt: "2026-04-29T12:02:00.000Z",
+    });
+    await setup.service.startDriverTask(taskId, {
+      startedAt: "2026-04-29T12:03:00.000Z",
+    });
+    return { ...setup, booking, assignment, taskId };
+  }
+  const arrive = (sequence: number, minute: number) => ({
+    waypointSequence: sequence,
+    arrivedAt: `2026-04-29T12:${String(minute).padStart(2, "0")}:00.000Z`,
+  });
+  const leave = (sequence: number, minute: number) => ({
+    waypointSequence: sequence,
+    departedAt: `2026-04-29T12:${String(minute).padStart(2, "0")}:00.000Z`,
+  });
+
+  it("records each repeated stop independently, preserves phase times on retries, and arrives at the destination before real completion", async () => {
+    const { service, taskId, booking } = await journey();
+    expect(service.getDriverTask(taskId).waypoints[0]).toMatchObject({
+      arrivedAt: "2026-04-29T12:02:00.000Z",
+      departedAt: "2026-04-29T12:03:00.000Z",
+    });
+    for (const sequence of [1, 2]) {
+      const arrival = arrive(sequence, 4 + (sequence - 1) * 2);
+      const departure = leave(sequence, 5 + (sequence - 1) * 2);
+      await service.arrivedPickup(taskId, arrival);
+      await service.arrivedPickup(taskId, arrive(sequence, 40));
+      expect(service.getDriverTask(taskId).waypoints[sequence]?.arrivedAt).toBe(
+        arrival.arrivedAt,
+      );
+      await service.departDriverTask(taskId, departure);
+      await service.departDriverTask(taskId, leave(sequence, 41));
+      expect(
+        service.getDriverTask(taskId).waypoints[sequence]?.departedAt,
+      ).toBe(departure.departedAt);
+      expect(service.getDriverTask(taskId).status).toBe("on_trip");
+    }
+    await service.arrivedPickup(taskId, arrive(3, 8));
+    const completed = await service.completeDriverTask(
+      taskId,
+      {
+        completedAt: "2026-04-29T12:10:00.000Z",
+        actualDistanceKm: 5,
+        actualDurationSec: 420,
+        proof: { photos: [SAMPLE_PROOF_PHOTO] },
+      },
+      "SIM-visit-complete",
+    );
+    expect(completed.status).toBe("completed");
+    expect(completed.waypoints[3]).toMatchObject({
+      arrivedAt: "2026-04-29T12:08:00.000Z",
+      departedAt: null,
+    });
+    expect(service.getOrder(booking.orderId).status).toBe("completed");
+    expect(
+      service
+        .listDispatchTrace(booking.orderId)
+        .filter((x) => x.eventType === "driver.waypoint_arrived"),
+    ).toHaveLength(3);
+    expect(
+      service
+        .listDispatchTrace(booking.orderId)
+        .filter((x) => x.eventType === "driver.waypoint_departed"),
+    ).toHaveLength(2);
+  });
+
+  it("rejects skipping, invalid indices, leaving before arrival and false completion without changing any canonical stop", async () => {
+    const { service, taskId } = await journey();
+    const before = structuredClone(service.getDriverTask(taskId));
+    for (const sequence of [-1, 0, 1.5, 2, 4, Number.NaN])
+      await expect(
+        service.arrivedPickup(taskId, arrive(sequence, 4)),
+      ).rejects.toBeInstanceOf(ApiRequestError);
+    await expect(
+      service.departDriverTask(taskId, leave(1, 4)),
+    ).rejects.toBeInstanceOf(ApiRequestError);
+    await expect(
+      service.departDriverTask(taskId, leave(3, 4)),
+    ).rejects.toBeInstanceOf(ApiRequestError);
+    await expect(
+      service.completeDriverTask(taskId, {
+        completedAt: "2026-04-29T12:10:00.000Z",
+        actualDistanceKm: 5,
+        actualDurationSec: 420,
+        proof: { photos: [SAMPLE_PROOF_PHOTO] },
+      }),
+    ).rejects.toMatchObject({ code: "TRAVEL_WAYPOINTS_INCOMPLETE" });
+    expect(service.getDriverTask(taskId)).toEqual(before);
+  });
+
+  it("rejects invalid or backwards timestamps and keeps the same reported arrival after concurrent retries", async () => {
+    const { service, taskId } = await journey();
+    await expect(
+      service.arrivedPickup(taskId, {
+        waypointSequence: 1,
+        arrivedAt: "invalid",
+      }),
+    ).rejects.toBeInstanceOf(ApiRequestError);
+    await expect(
+      service.arrivedPickup(taskId, arrive(1, 2)),
+    ).rejects.toBeInstanceOf(ApiRequestError);
+    await Promise.all([
+      service.arrivedPickup(taskId, arrive(1, 4)),
+      service.arrivedPickup(taskId, arrive(1, 5)),
+    ]);
+    expect(service.getDriverTask(taskId).waypoints[1]?.arrivedAt).toBe(
+      arrive(1, 4).arrivedAt,
+    );
+    await expect(
+      service.departDriverTask(taskId, leave(1, 3)),
+    ).rejects.toBeInstanceOf(ApiRequestError);
+    expect(service.getDriverTask(taskId).waypoints[1]?.departedAt).toBeNull();
+  });
+
+  it("rejects local visit mutation for forwarded routes and preserves their source timestamps", async () => {
+    const { service, taskId } = await journey();
+    const task = (service as any).driverTasks.find(
+      (x: DriverTaskRecord) => x.taskId === taskId,
+    );
+    task.sourcePlatform = "SIM-source-platform";
+    const before = structuredClone(task.waypoints);
+    await expect(
+      service.arrivedPickup(taskId, arrive(1, 4)),
+    ).rejects.toBeInstanceOf(ApiRequestError);
+    await expect(
+      service.departDriverTask(taskId, leave(1, 5)),
+    ).rejects.toBeInstanceOf(ApiRequestError);
+    expect(service.getDriverTask(taskId).waypoints).toEqual(before);
+  });
+
+  async function databaseJourney() {
+    const setup = await journey();
+    const snapshot = setup.service.getReportingSnapshot();
+    let durable = structuredClone({
+      order: setup.service.getOrder(setup.booking.orderId),
+      task: setup.service.getDriverTask(setup.taskId),
+      assignment: snapshot.dispatchAssignments.find(
+        (x) => x.taskId === setup.taskId,
+      )!,
+      dispatchJob: snapshot.dispatchJobs.find(
+        (x) =>
+          x.dispatchJobId ===
+          setup.service.getDriverTask(setup.taskId).dispatchJobId,
+      )!,
+    });
+    const state = { failCommit: false, traces: [] as any[] };
+    const repository = {
+      isEnabled: () => true,
+      withTransaction: vi.fn(async (work: (tx: any) => Promise<any>) => {
+        const tx = { bundle: structuredClone(durable), traces: [] as any[] };
+        const result = await work(tx);
+        if (state.failCommit) throw new Error("SIM commit rejected");
+        durable = tx.bundle;
+        state.traces.push(...tx.traces);
+        return result;
+      }),
+      loadDriverTaskCompletionBundleForUpdate: vi.fn(async (tx: any) =>
+        structuredClone(tx.bundle),
+      ),
+      persistOrderWorkflow: vi.fn(async (tx: any, changes: any) => {
+        if (changes.orders?.[0])
+          tx.bundle.order = structuredClone(changes.orders[0]);
+        if (changes.driverTasks?.[0])
+          tx.bundle.task = structuredClone(changes.driverTasks[0]);
+        tx.traces.push(...structuredClone(changes.dispatchTraceLogs ?? []));
+      }),
+      loadOrderActionContext: vi.fn(async () => ({
+        orders: [structuredClone(durable.order)],
+        driverTasks: [structuredClone(durable.task)],
+        dispatchAssignments: [structuredClone(durable.assignment)],
+        dispatchJobs: [structuredClone(durable.dispatchJob)],
+        dispatchTraceLogs: [],
+        dispatchAttempts: [],
+        passengerDisclosureSnapshots: [],
+      })),
+      reportPersistenceFailure: vi.fn(),
+    };
+    (setup.service as any).ownedMobilityRepository = repository;
+    return { ...setup, repository, state, durable: () => durable };
+  }
+
+  it("uses the locked durable visit for stale-cache retries and never repeats the trace", async () => {
+    const { service, taskId, repository, state, durable } =
+      await databaseJourney();
+    await service.arrivedPickup(taskId, arrive(1, 4));
+    const warm = (service as any).driverTasks.find(
+      (x: DriverTaskRecord) => x.taskId === taskId,
+    );
+    warm.waypoints[1].arrivedAt = null;
+    const replay = await service.arrivedPickup(taskId, arrive(1, 5));
+    expect(replay.waypoints[1]?.arrivedAt).toBe(arrive(1, 4).arrivedAt);
+    expect(durable().task.waypoints[1]?.arrivedAt).toBe(arrive(1, 4).arrivedAt);
+    expect(repository.persistOrderWorkflow).toHaveBeenCalledTimes(1);
+    expect(state.traces).toHaveLength(1);
+  });
+
+  it("does not mutate warm route, order, trace or audit when the visit transaction rolls back", async () => {
+    const {
+      service,
+      taskId,
+      booking,
+      repository,
+      state,
+      durable,
+      auditNotificationService,
+    } = await databaseJourney();
+    const before = structuredClone({
+      task: service.getDriverTask(taskId),
+      order: service.getOrder(booking.orderId),
+      traces: service.listDispatchTrace(booking.orderId),
+    });
+    const auditCount =
+      auditNotificationService.recordAuditLog.mock.calls.length;
+    state.failCommit = true;
+    await expect(service.arrivedPickup(taskId, arrive(1, 4))).rejects.toThrow(
+      "SIM commit rejected",
+    );
+    expect(repository.persistOrderWorkflow).toHaveBeenCalledTimes(1);
+    expect({
+      task: service.getDriverTask(taskId),
+      order: service.getOrder(booking.orderId),
+      traces: service.listDispatchTrace(booking.orderId),
+    }).toEqual(before);
+    expect(durable().task.waypoints[1]?.arrivedAt).toBeNull();
+    expect(state.traces).toHaveLength(0);
+    expect(auditNotificationService.recordAuditLog.mock.calls.length).toBe(
+      auditCount,
+    );
+  });
+
+  it("rejects corrupt canonical places or assignment/order links within the locked bundle", async () => {
+    const { service, taskId, repository, durable } = await databaseJourney();
+    const original = structuredClone(durable());
+    for (const corrupt of [
+      () => {
+        durable().task.waypoints[1]!.address = "SIM different stop";
+      },
+      () => {
+        durable().task.waypoints[1]!.lat = 90;
+      },
+      () => {
+        durable().assignment.orderId = "SIM-other-order";
+      },
+      () => {
+        durable().assignment.driverId = "SIM-other-driver";
+      },
+      () => {
+        durable().dispatchJob.orderId = "SIM-other-order";
+      },
+    ]) {
+      Object.assign(durable(), structuredClone(original));
+      corrupt();
+      await expect(
+        service.arrivedPickup(taskId, arrive(1, 4)),
+      ).rejects.toBeInstanceOf(ApiRequestError);
+    }
+    expect(repository.persistOrderWorkflow).not.toHaveBeenCalled();
+    expect(service.getDriverTask(taskId).waypoints[1]?.arrivedAt).toBeNull();
+  });
+
+  it("guards database completion before proof or settlement writes when required stops are missing", async () => {
+    const { service, taskId, repository } = await databaseJourney();
+    await expect(
+      service.completeDriverTask(taskId, {
+        completedAt: "2026-04-29T12:10:00.000Z",
+        actualDistanceKm: 5,
+        actualDurationSec: 420,
+        proof: { photos: [SAMPLE_PROOF_PHOTO] },
+      }),
+    ).rejects.toMatchObject({ code: "TRAVEL_WAYPOINTS_INCOMPLETE" });
+    expect(
+      repository.loadDriverTaskCompletionBundleForUpdate,
+    ).toHaveBeenCalledTimes(1);
+    expect(repository.persistOrderWorkflow).not.toHaveBeenCalled();
+    expect(service.getDriverTask(taskId).status).toBe("on_trip");
+  });
+
+  it("keeps the normal controller refresh and driver ownership guard before local waypoint commands", async () => {
+    const { service, taskId, repository, durable } = await databaseJourney();
+    const controller = new OwnedMobilityController(service, {} as never);
+    const wrong = {
+      realm: "driver",
+      actorType: "driver_user",
+      actorId: "SIM-other-driver",
+    } as BootstrapRequestIdentity;
+    await expect(
+      controller.arrivePickup(taskId, arrive(1, 4), wrong),
+    ).rejects.toMatchObject({ code: "DRIVER_IDENTITY_MISMATCH" });
+    expect(repository.persistOrderWorkflow).not.toHaveBeenCalled();
+    const warm = (service as any).driverTasks.find(
+      (x: DriverTaskRecord) => x.taskId === taskId,
+    );
+    warm.waypoints = [];
+    const warmOrder = (service as any).orders.find(
+      (x: any) => x.orderId === durable().order.orderId,
+    );
+    warmOrder.partnerBookingDetails = undefined;
+    const actor = {
+      realm: "driver",
+      actorType: "driver_user",
+      actorId: durable().task.driverId,
+    } as BootstrapRequestIdentity;
+    const result = await controller.arrivePickup(taskId, arrive(1, 4), actor);
+    expect(repository.loadOrderActionContext).toHaveBeenCalledWith({ taskId });
+    expect(result.data.waypoints[1]?.arrivedAt).toBe(arrive(1, 4).arrivedAt);
   });
 });

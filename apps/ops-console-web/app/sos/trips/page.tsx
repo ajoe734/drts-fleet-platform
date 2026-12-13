@@ -13,6 +13,7 @@ import {
   createOpsDispatchEventSource,
 } from "../../../lib/api-client";
 import { useTranslation } from "../../../lib/i18n";
+import { SosLoadError } from "../load-error";
 
 const theme = buildCanvasTheme({
   surface: "ops",
@@ -34,9 +35,11 @@ export default function SosTripsPage() {
   const { locale, t } = useTranslation();
   const [trips, setTrips] = useState<TripRow[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [hasLoadError, setHasLoadError] = useState(false);
   const intlLocale = (locale ?? "zh") === "en" ? "en-US" : "zh-TW";
 
   const fetchTrips = async () => {
+    setLoading(true);
     try {
       const client = getOpsClient();
       const res = await client.get<any>("/api/orders");
@@ -57,7 +60,9 @@ export default function SosTripsPage() {
           new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
       );
       setTrips(mapped);
+      setHasLoadError(false);
     } catch (err) {
+      setHasLoadError(true);
       console.error("Failed to fetch trips:", err);
     } finally {
       setLoading(false);
@@ -106,24 +111,39 @@ export default function SosTripsPage() {
       />
 
       <div style={{ padding: 24 }}>
-        <Card
-          theme={theme}
-          padding={0}
-          title={loading ? t("sos.common.loading") : t("sos.trips.tableTitle")}
-        >
-          <Table
-            theme={theme}
-            columns={[
-              { h: t("sos.field.tripId"), k: "id", w: 150, mono: true },
-              { h: t("sos.field.orderId"), k: "orderId", w: 160, mono: true },
-              { h: t("sos.field.status"), k: "status", w: 110 },
-              { h: t("sos.field.pickup"), k: "start", w: 220 },
-              { h: t("sos.field.dropoff"), k: "end", w: 220 },
-              { h: t("sos.field.triggeredAt"), k: "time", w: 120, mono: true },
-            ]}
-            rows={renderedTrips}
+        {hasLoadError ? (
+          <SosLoadError
+            messageKey="sos.trips.loadError"
+            retrying={loading}
+            onRetry={() => void fetchTrips()}
           />
-        </Card>
+        ) : (
+          <Card
+            theme={theme}
+            padding={0}
+            title={
+              loading ? t("sos.common.loading") : t("sos.trips.tableTitle")
+            }
+          >
+            <Table
+              theme={theme}
+              columns={[
+                { h: t("sos.field.tripId"), k: "id", w: 150, mono: true },
+                { h: t("sos.field.orderId"), k: "orderId", w: 160, mono: true },
+                { h: t("sos.field.status"), k: "status", w: 110 },
+                { h: t("sos.field.pickup"), k: "start", w: 220 },
+                { h: t("sos.field.dropoff"), k: "end", w: 220 },
+                {
+                  h: t("sos.field.triggeredAt"),
+                  k: "time",
+                  w: 120,
+                  mono: true,
+                },
+              ]}
+              rows={renderedTrips}
+            />
+          </Card>
+        )}
       </div>
     </div>
   );

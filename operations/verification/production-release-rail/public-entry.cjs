@@ -6,7 +6,60 @@ function blocked(detail) {
     `Missing or invalid production configuration: F-PUBLIC-ENTRY deployment blocker: ${detail}`,
   );
 }
-function publicEntryConfig(raw) {
+// Staging phase 1 serves these two hosts directly from public Cloud Run URLs
+// (no load balancer yet). Production keeps the reviewed LB/IAP policy.
+function stagingPublicEntryConfig(raw) {
+  let entries;
+  try {
+    entries = JSON.parse(raw);
+  } catch {
+    blocked(
+      "STAGING_PUBLIC_ENTRY_CONFIG_JSON (run-app-public entries required)",
+    );
+  }
+  if (
+    !entries ||
+    typeof entries !== "object" ||
+    Array.isArray(entries) ||
+    Object.keys(entries).length !== PUBLIC_IDS.length ||
+    Object.keys(entries).some((id) => !PUBLIC_IDS.includes(id))
+  )
+    blocked(
+      "STAGING_PUBLIC_ENTRY_CONFIG_JSON must cover only referral and passenger entry",
+    );
+  for (const id of PUBLIC_IDS) {
+    const entry = entries[id];
+    if (entry?.mode !== "run-app-public")
+      blocked(
+        `${id}: staging entry mode must be run-app-public (no load-balancer IAP policy in staging)`,
+      );
+    if (id === "passenger-app-web") {
+      // Staging may not enable any customer login provider yet; an empty list
+      // is then asserted exactly instead of pretending a provider exists.
+      const providers = entry.expectedProviders;
+      if (
+        !Array.isArray(providers) ||
+        new Set(providers).size !== providers.length ||
+        providers.some(
+          (p) => !["phone", "email", "facebook", "line", "google"].includes(p),
+        )
+      )
+        blocked(
+          `${id}: expectedProviders must list only real enabled customer login methods`,
+        );
+    } else if (
+      // String checks first: RegExp#test(undefined) matches "undefined".
+      typeof entry.entrySlug !== "string" ||
+      typeof entry.entryHost !== "string" ||
+      !/^[a-z0-9][a-z0-9-]{0,127}$/.test(entry.entrySlug) ||
+      !/^[a-z0-9]+(?:[.-][a-z0-9]+)+$/.test(entry.entryHost)
+    )
+      blocked(`${id}: canonical entrySlug and entryHost required`);
+  }
+  return entries;
+}
+function publicEntryConfig(raw, tier = "production") {
+  if (tier === "staging") return stagingPublicEntryConfig(raw);
   let entries;
   try {
     entries = JSON.parse(raw);
@@ -69,6 +122,7 @@ function publicEntryConfig(raw) {
 // This rail supports a global LB with one regional serverless NEG per surface.
 // Other approved topologies require an explicit reviewed adapter, never fallback.
 function checkPublicEntryPolicies(plan, cloud) {
+  if (plan.tier === "staging") return checkStagingPublicPolicies(plan, cloud);
   const records = [];
   for (const service of plan.services.filter((s) => s.publicEntry)) {
     const entry = service.publicEntry;
@@ -188,6 +242,71 @@ function checkPublicEntryPolicies(plan, cloud) {
       approvalRef: entry.approvalRef,
       policySha256: createHash("sha256")
         .update(JSON.stringify({ backend, neg, iap, iam }))
+        .digest("hex"),
+    });
+  }
+  return records;
+}
+// Staging has no LB: read only each public Cloud Run service's own IAM and
+// IAP state. Never read compute backends or the project.
+function checkStagingPublicPolicies(plan, cloud) {
+  const records = [];
+  for (const service of plan.services.filter((s) => s.access === "public")) {
+    const read = (args) => {
+      try {
+        return JSON.parse(
+          cloud([...args, "--project", plan.project, "--format=json"]),
+        );
+      } catch {
+        blocked(
+          `${service.id}: staging public Run IAM/IAP read unavailable (${args.slice(0, 3).join(" ")})`,
+        );
+      }
+    };
+    const iam = read([
+      "run",
+      "services",
+      "get-iam-policy",
+      service.name,
+      "--region",
+      plan.region,
+    ]);
+    if (
+      !iam.bindings?.some(
+        (b) =>
+          b.role === "roles/run.invoker" &&
+          !b.condition &&
+          b.members?.includes("allUsers"),
+      )
+    )
+      blocked(
+        `${service.id}: staging public Run IAM must grant allUsers roles/run.invoker`,
+      );
+    const run = read([
+      "run",
+      "services",
+      "describe",
+      service.name,
+      "--region",
+      plan.region,
+    ]);
+    if (
+      run.metadata?.name !== service.name ||
+      run.metadata?.annotations?.["run.googleapis.com/iap-enabled"] === "true"
+    )
+      blocked(`${service.id}: staging public service must not use IAP`);
+    records.push({
+      service: service.id,
+      mode: "run-app-public",
+      policySha256: createHash("sha256")
+        .update(
+          JSON.stringify({
+            iam,
+            iapEnabled:
+              run.metadata.annotations?.["run.googleapis.com/iap-enabled"] ??
+              null,
+          }),
+        )
         .digest("hex"),
     });
   }

@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { logoutFromAccount } from "../../e2e/pax-bureau-acceptance/otp-consent-journey";
+import {
+  logoutFromAccount,
+  reviewPhoneTarget,
+} from "../../e2e/pax-bureau-acceptance/otp-consent-journey";
 import {
   rehearsalPhones,
   signInBookablePassenger,
@@ -18,12 +21,27 @@ const FAILED_RUN = "42008798116";
 const DISPATCH_TIMEOUT_OFFSET = 88;
 const SPEC_OFFSETS = [0, 50, 77, 88, 89];
 
-const pageReading = (...answers: { status?: number; canBook?: unknown }[]) => {
+/** `verified` answers the `/me` read-back `verifyRehearsalContactPhone` makes
+ * right after a `canBook: true` answer, so the account already looks
+ * contact-phone-verified and the step is a no-op (no OTP calls queued here). */
+const pageReading = (
+  ...answers: { status?: number; canBook?: unknown; verified?: string }[]
+) => {
   const get = vi.fn(async () => {
-    const { status = 200, canBook } = answers.shift()!;
+    const { status = 200, canBook, verified } = answers.shift()!;
     return {
       status: () => status,
-      json: async () => ({ data: { can_book: canBook } }),
+      json: async () => ({
+        data:
+          verified === undefined
+            ? { can_book: canBook }
+            : {
+                account: {
+                  contact_phone_verified: true,
+                  contact_phone: verified,
+                },
+              },
+      }),
     };
   });
   return { request: { get } } as never;
@@ -41,7 +59,10 @@ test("a bookable first phone is the same phone the run id always drew", async ()
   const signIn = signInStub();
 
   const phone = await signInBookablePassenger(
-    pageReading({ canBook: true }),
+    pageReading(
+      { canBook: true },
+      { verified: reviewPhoneTarget("0900000004") },
+    ),
     DISPATCH_TIMEOUT_OFFSET,
     signIn,
   );
@@ -58,7 +79,11 @@ test("a phone that cannot book is signed out before the next phone signs in", as
   });
 
   const phone = await signInBookablePassenger(
-    pageReading({ canBook: false }, { canBook: true }),
+    pageReading(
+      { canBook: false },
+      { canBook: true },
+      { verified: reviewPhoneTarget("0900000009") },
+    ),
     DISPATCH_TIMEOUT_OFFSET,
     async (candidate) => {
       order.push(candidate);

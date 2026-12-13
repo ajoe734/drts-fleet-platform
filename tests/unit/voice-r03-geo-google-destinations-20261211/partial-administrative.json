@@ -1,0 +1,40 @@
+{
+  "results": [
+    {
+      "address_components": [
+        {
+          "long_name": "永康區",
+          "short_name": "永康區",
+          "types": ["administrative_area_level_2", "political"]
+        },
+        {
+          "long_name": "臺南市",
+          "short_name": "臺南市",
+          "types": ["administrative_area_level_1", "political"]
+        },
+        {
+          "long_name": "台灣",
+          "short_name": "TW",
+          "types": ["country", "political"]
+        },
+        {
+          "long_name": "710",
+          "short_name": "710",
+          "types": ["postal_code"]
+        }
+      ],
+      "formatted_address": "710台灣臺南市永康區",
+      "geometry": {
+        "location": {
+          "lat": 23.0,
+          "lng": 120.2
+        },
+        "location_type": "APPROXIMATE"
+      },
+      "partial_match": true,
+      "place_id": "fixture-administrative-0",
+      "types": ["administrative_area_level_2", "political"]
+    }
+  ],
+  "status": "OK"
+}

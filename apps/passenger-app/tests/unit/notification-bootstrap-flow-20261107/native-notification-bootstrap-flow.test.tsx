@@ -450,7 +450,11 @@ async function configured(f: ReturnType<typeof httpBoundary>) {
 function present(tree: Renderer, id: string) {
   return tree.root.findAllByProps({ testID: id }).length > 0;
 }
-function requireConfiguredNotifications(tree: Renderer) {
+async function openNotificationSettings(tree: Renderer) {
+  expect(present(tree, "app-enable-notifications")).toBe(false);
+  expect(present(tree, "app-push-status")).toBe(false);
+  if (present(tree, "app-ride")) await press(tree, "app-nav-home");
+  await press(tree, "app-nav-account");
   expect(
     present(tree, "app-enable-notifications"),
     "configured native notifications must expose the existing enable action",
@@ -571,7 +575,7 @@ describe("configured native notifications with actual bootstrap, owner clients a
   it("requests iOS permission only from the existing action, persists real device acknowledgements, rotates the token and unregisters before rendered logout clears auth", async () => {
     const f = httpBoundary();
     const { tree, runtime } = await configured(f);
-    requireConfiguredNotifications(tree);
+    await openNotificationSettings(tree);
     expect(external.requestPermission).not.toHaveBeenCalled();
     expect(external.getToken).not.toHaveBeenCalled();
     expect(f.posts()).toHaveLength(0);
@@ -621,7 +625,8 @@ describe("configured native notifications with actual bootstrap, owner clients a
       accountId: ACCOUNT_A.drtsPassengerId,
       appId: external.appId,
     });
-    await press(tree, "app-nav-account");
+    if (present(tree, "app-ride")) await press(tree, "app-nav-home");
+    if (!present(tree, "account-logout")) await press(tree, "app-nav-account");
     await press(tree, "account-logout");
     expect(f.deletes()).toHaveLength(1);
     expect(f.deletes()[0]?.path).toBe(`${DEVICES}/sim-device-2`);
@@ -663,7 +668,6 @@ describe("configured native notifications with actual bootstrap, owner clients a
     };
     const f = httpBoundary();
     const { tree, runtime } = await configured(f);
-    requireConfiguredNotifications(tree);
     expect(external.getInitial).toHaveBeenCalledTimes(1);
     expect(
       f
@@ -682,6 +686,7 @@ describe("configured native notifications with actual bootstrap, owner clients a
     expect(external.requestPermission).not.toHaveBeenCalled();
     expect(external.requestAndroid).not.toHaveBeenCalled();
     expect(f.posts()).toHaveLength(0);
+    await openNotificationSettings(tree);
     await press(tree, "app-enable-notifications");
     expect(external.checkAndroid).toHaveBeenCalledWith(
       "android.permission.POST_NOTIFICATIONS",
@@ -814,7 +819,7 @@ describe("configured native notifications with actual bootstrap, owner clients a
     external.initialPromise = initial.promise;
     const f = httpBoundary();
     const { tree, runtime } = await configured(f);
-    requireConfiguredNotifications(tree);
+    await openNotificationSettings(tree);
     expect(f.posts()).toHaveLength(1);
     const oldToken = external.tokenHistory[0]!;
     const oldOpen = external.openedHistory[0]!;
@@ -862,7 +867,8 @@ describe("configured native notifications with actual bootstrap, owner clients a
     );
     const currentAlert = alertView();
     f.state.unregisterSuccess = false;
-    await press(tree, "app-nav-account");
+    if (present(tree, "app-ride")) await press(tree, "app-nav-home");
+    if (!present(tree, "account-logout")) await press(tree, "app-nav-account");
     await press(tree, "account-logout");
     expect(runtime.getSnapshot().phase).toBe("signed_out");
     expect(runtime.getSnapshot().message).toContain("推播裝置註銷尚未確認。");
@@ -904,7 +910,7 @@ describe("configured native notifications with actual bootstrap, owner clients a
     );
     const late = httpBoundary();
     const next = await configured(late);
-    requireConfiguredNotifications(next.tree);
+    await openNotificationSettings(next.tree);
     let permissionRequest!: Promise<void>;
     await nativeWork(() => {
       permissionRequest = (
@@ -912,7 +918,6 @@ describe("configured native notifications with actual bootstrap, owner clients a
           .props as { onPress(): Promise<void> }
       ).onPress();
     });
-    await press(next.tree, "app-nav-account");
     await press(next.tree, "account-logout");
     const beforePermissionResolves = late.calls.length;
     await nativeWork(async () => {
@@ -962,7 +967,9 @@ describe("configured native notifications with actual bootstrap, owner clients a
         runtime.options.notifications?.status,
         "missing actual native configuration must be unavailable",
       ).toBe("unavailable");
-      expect(present(tree, "app-push-skipped")).toBe(true);
+      expect(present(tree, "app-push-skipped")).toBe(false);
+      await press(tree, "app-nav-account");
+      expect(present(tree, "app-push-status")).toBe(false);
       expect(present(tree, "app-enable-notifications")).toBe(false);
       expect(external.getMessaging).not.toHaveBeenCalled();
       expect(external.getToken).not.toHaveBeenCalled();
@@ -980,7 +987,7 @@ describe("configured native notifications with actual bootstrap, owner clients a
     });
     const f = httpBoundary();
     const { tree, runtime } = await configured(f);
-    requireConfiguredNotifications(tree);
+    await openNotificationSettings(tree);
     expect(external.getMessaging).toHaveBeenCalled();
     expect(runtime.getSnapshot().pushMessage).toBe(
       "推播裝置設定尚未完成，請重試。",

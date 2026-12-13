@@ -2,7 +2,13 @@ import { Injectable, Logger, Optional } from "@nestjs/common";
 
 import { ApiRequestError } from "../../common/api-envelope";
 import { LlmGatewayService } from "../../common/llm-gateway";
+import {
+  loadVoiceCallResources,
+  mapVoiceConversationModeToAssist,
+  mergeUniqueStrings,
+} from "../callcenter/voice-call-resources";
 import { VoiceHandoffQueueService } from "../callcenter/voice-handoff-queue.service";
+import { VoiceBookingRepository } from "../voice-booking/voice-booking.repository";
 import {
   ASSIST_FIELDS,
   type AssistDraftSource,
@@ -206,6 +212,7 @@ export class CallcenterAssistService {
     private readonly repository: CallcenterAssistRepository,
     @Optional() private readonly llm?: LlmGatewayService,
     @Optional() private readonly handoffQueue?: VoiceHandoffQueueService,
+    @Optional() private readonly voiceBookingRepository?: VoiceBookingRepository,
   ) {}
 
   retentionDays(env: NodeJS.ProcessEnv = process.env): number {
@@ -216,7 +223,71 @@ export class CallcenterAssistService {
   }
 
   async getDraft(callId: string): Promise<CallcenterAssistDraft | null> {
-    return this.repository.findDraft(callId);
+    const draft = await this.repository.findDraft(callId);
+    if (!draft) {
+      return null;
+    }
+
+    const voiceResources = await loadVoiceCallResources(
+      this.voiceBookingRepository,
+      callId,
+    );
+    const handoffSessionId =
+      voiceResources?.voiceSessionId ?? draft.voiceSessionId;
+    const handoffItem =
+      draft.handoffId && this.handoffQueue
+        ? await this.handoffQueue.getHandoffItem(draft.handoffId)
+        : handoffSessionId && this.handoffQueue
+          ? await this.handoffQueue.findActiveForSession(handoffSessionId)
+          : null;
+
+    const submittedOrderIds = mergeUniqueStrings([
+      draft.submittedOrderId,
+      ...(draft.submittedOrderIds ?? []),
+      ...(voiceResources?.linkedOrderIds ?? []),
+    ]);
+    const submittedCaseIds = mergeUniqueStrings([
+      ...(draft.submittedCaseIds ?? []),
+      ...(voiceResources?.linkedCaseNos ?? []),
+    ]);
+    const conversationMode =
+      mapVoiceConversationModeToAssist(voiceResources?.conversationMode) ??
+      draft.conversationMode;
+    const authoritativeReceipts =
+      voiceResources && voiceResources.voiceTaskReceipts.length > 0
+        ? voiceResources.voiceTaskReceipts.map((receipt) => ({
+            operationRef: receipt.operationRef,
+            taskRef: receipt.taskRef,
+            effect: receipt.effect,
+            status: receipt.status,
+            resourceRef: receipt.resourceRef,
+          }))
+        : draft.authoritativeReceipts;
+
+    return {
+      ...draft,
+      voiceSessionId:
+        draft.voiceSessionId ?? voiceResources?.voiceSessionId ?? null,
+      submittedOrderId: draft.submittedOrderId ?? submittedOrderIds[0] ?? null,
+      ...(submittedOrderIds.length > 0
+        ? {
+            submittedOrderIds,
+            linkedOrderIds: submittedOrderIds,
+          }
+        : {}),
+      ...(submittedCaseIds.length > 0
+        ? {
+            submittedCaseIds,
+            linkedCaseNos: submittedCaseIds,
+          }
+        : {}),
+      ...(conversationMode ? { conversationMode } : {}),
+      // Never infer media ACK from queue status; only `mediaAckAt` proves ACK.
+      ...(handoffItem || draft.handoffId
+        ? { handoffMediaAcked: Boolean(handoffItem?.mediaAckAt) }
+        : {}),
+      ...(authoritativeReceipts ? { authoritativeReceipts } : {}),
+    };
   }
 
   /** The voice AI handed the call to a human: prefill from its dialogue. */

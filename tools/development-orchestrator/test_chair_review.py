@@ -94,6 +94,41 @@ class ChairmanFlowTests(unittest.TestCase):
         parent["external_gate"] = False
         self.assertEqual(supervisor.blocked_task_triage_action({"tasks": [parent]}, parent), ("create_unblock_task", None))
 
+    def test_unchanged_owner_wait_reaches_chair_once_until_scope_or_dependency_changes(self) -> None:
+        task = {"id": "WAIT-13", "status": "in_progress", "owner": "Codex", "reviewer": "Claude",
+                "write_scopes": ["src/a"], "depends_on": ["FIX-13"]}
+        upstream = {"id": "FIX-13", "status": "done"}
+        status = {"tasks": [task, upstream]}
+        entry = {"agent_id": "codex", "task_id": task["id"], "count": 2,
+                 "fingerprint": supervisor.material_task_fingerprint(task, {"FIX-13": upstream})}
+        state = {"progress_streaks": {"WAIT-13:codex": entry}}
+
+        def digest():
+            return supervisor.operational_review_fingerprint(status, {}, state)
+
+        def message():
+            return supervisor.build_chair_review_message(
+                {"paths": {}}, reason="operational_review", markdown_path=Path("review.md"),
+                json_path=Path("review.json"), approval_state={}, state=state, status=status,
+            )
+
+        baseline = digest()
+        self.assertNotIn("WAIT-13", message())
+        entry["count"] = 3
+        escalated = digest()
+        self.assertNotEqual(baseline, escalated)
+        self.assertIn("WAIT-13", message())
+        task["next"] = "Waiting again"
+        entry["count"] = 26
+        self.assertEqual(digest(), escalated)
+        task["write_scopes"].append("src/b")
+        self.assertEqual(digest(), baseline)
+        self.assertNotIn("WAIT-13", message())
+        task["write_scopes"].pop()
+        upstream["status"] = "review"
+        entry["fingerprint"] = supervisor.material_task_fingerprint(task, {"FIX-13": upstream})
+        self.assertNotIn("WAIT-13", message())
+
     def test_chair_review_message_includes_provider_health_context(self) -> None:
         message = supervisor.build_chair_review_message(
             {
@@ -252,7 +287,7 @@ class ChairmanFlowTests(unittest.TestCase):
             state={"failure_streaks": {}, "provider_pauses": {}, "dispatch_pauses": []},
         )
 
-        self.assertIn("每一個 pending approval 都必須在 `approval_actions` 中明確", message)
+        self.assertIn("列出的每一個 approval 都必須在 `approval_actions` 中明確", message)
         self.assertIn("description=Review settlement matrix code", message)
 
     def test_validate_chair_review_context_requires_pending_approval_resolution(self) -> None:
@@ -376,7 +411,7 @@ class ChairmanFlowTests(unittest.TestCase):
             state={"failure_streaks": {}, "provider_pauses": {}, "dispatch_pauses": []},
         )
 
-        self.assertIn("每一個 pending approval 都必須在 `approval_actions` 中明確", message)
+        self.assertIn("列出的每一個 approval 都必須在 `approval_actions` 中明確", message)
         self.assertIn("description=Review settlement matrix code", message)
 
     def test_validate_chair_review_context_requires_pending_approval_resolution(self) -> None:
@@ -977,6 +1012,54 @@ class ChairmanFlowTests(unittest.TestCase):
             supervisor.chair_review_needs_immediate_attention(state, {"tasks": []})
         )
 
+    def test_seen_repeated_failure_respects_chair_cooldown(self) -> None:
+        state = {
+            "failure_streaks": {
+                "TASK-001:owner": {
+                    "task_id": "TASK-001",
+                    "awaiting_chair": True,
+                    "last_failure_at": "2026-04-30T12:51:53Z",
+                },
+            },
+            "chair_review": {
+                "last_attempt_at": "2026-04-30T12:52:00Z",
+                "cooldown_until": "2099-01-01T00:00:00Z",
+            },
+        }
+
+        with (
+            mock.patch.object(supervisor, "safe_load_approval_state", return_value={"pending": []}),
+            mock.patch.object(supervisor, "choose_chair_reviewer", return_value=None) as choose_reviewer,
+            mock.patch.object(supervisor, "write_activity_log"),
+        ):
+            queued = supervisor.queue_chair_review(
+                {"chair_review": {"enabled": True}},
+                state,
+                {"tasks": []},
+                provider_report={},
+            )
+
+        self.assertFalse(queued)
+        choose_reviewer.assert_not_called()
+        self.assertEqual(
+            supervisor.chair_review_reason(state, {"pending": []}),
+            "reassignment_triage",
+        )
+
+    def test_new_repeated_failure_remains_urgent(self) -> None:
+        state = {
+            "failure_streaks": {
+                "TASK-001:owner": {
+                    "task_id": "TASK-001",
+                    "awaiting_chair": True,
+                    "last_failure_at": "2026-04-30T13:10:00Z",
+                },
+            },
+            "chair_review": {"last_attempt_at": "2026-04-30T12:52:00Z"},
+        }
+
+        self.assertTrue(supervisor.chair_review_needs_immediate_attention(state))
+
     def test_dependency_ready_blocked_task_does_not_bypass_cooldown(self) -> None:
         status = {
             "tasks": [
@@ -1189,6 +1272,139 @@ class ChairmanFlowTests(unittest.TestCase):
                 )
 
         self.assertEqual(chosen, [("codex", "Codex")] * 4)
+
+    def _idle_pi_busy_claude_env(self, root: Path) -> tuple[dict, dict, dict]:
+        """Pi idle, Claude busy on a task: the 2026-12-05..08 chair line-up."""
+        (root / "event-queue.jsonl").write_text("", encoding="utf-8")
+        status = {"agents": [{"name": "Pi"}, {"name": "Claude"}], "tasks": []}
+        (root / "ai-status.json").write_text(json.dumps(status), encoding="utf-8")
+        config = {
+            "agents": {
+                "pi": {"id": "pi", "display_name": "Pi", "provider": "pi"},
+                "claude": {"id": "claude", "display_name": "Claude", "provider": "claude"},
+            },
+            "paths": {
+                "event_queue": str(root / "event-queue.jsonl"),
+                "status_file": str(root / "ai-status.json"),
+                "activity_log": str(root / "activity-log.jsonl"),
+            },
+            "ready_dispatcher": {
+                "active_worker_statuses": ["running"],
+                "max_tasks_per_agent_by_lane": {"pi": 1, "claude": 6},
+            },
+        }
+        provider_report = {
+            "agent_adapters": {
+                "pi": {"supported": True, "can_auto_deliver": True},
+                "claude": {"supported": True, "can_auto_deliver": True},
+            }
+        }
+        return config, status, provider_report
+
+    @staticmethod
+    def _state_with_busy_claude(chair_review: dict) -> dict:
+        return {
+            "workers": {
+                "run-claude": {"run_id": "run-claude", "agent_id": "claude", "provider": "claude",
+                               "task_id": "TASK-1", "status": "running"},
+            },
+            "queue": {"events": {}},
+            "provider_pauses": {},
+            "chair_review": chair_review,
+        }
+
+    def test_chair_reviewer_demotes_lane_whose_last_chair_review_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, status, provider_report = self._idle_pi_busy_claude_env(Path(tmpdir))
+
+            def choose(chair_review: dict, *, allow: bool):
+                state = self._state_with_busy_claude(chair_review)
+                return supervisor.choose_chair_reviewer(
+                    config, state, status, provider_report, allow_primary_work_fallback=allow
+                )
+
+            # The old line-up: the idle lane always wins, even with Claude free to help.
+            self.assertEqual(choose({}, allow=True), ("pi", "Pi"))
+            failed = {"lane_failures": {"pi": {"count": 89, "last_failure": "chair_review_missing_output"}}}
+            for rotation_index in range(3):
+                chosen = choose({**failed, "rotation_index": rotation_index}, allow=True)
+                self.assertEqual(chosen, ("claude", "Claude"))
+            # With nobody else allowed, the failed lane is still the last resort,
+            # so a lane that recovered can clear its record by succeeding.
+            self.assertEqual(choose(dict(failed), allow=False), ("pi", "Pi"))
+
+    def test_refresh_records_chair_lane_failure_and_success_clears_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, state = self._chair_seam_env(tmpdir)
+            with mock.patch.object(supervisor, "safe_load_approval_state", return_value={"pending": [], "history": []}):
+                self.assertTrue(supervisor.refresh_chair_review_state(config, state, provider_report={}))
+            record = state["chair_review"]["lane_failures"]["gemini2"]
+            self.assertEqual(record["count"], 1)
+            self.assertEqual(record["last_failure"], "chair_review_missing_output")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, state, markdown_path, _json_path = self._live_chair_worker_with_json_only(tmpdir)
+            state["chair_review"]["lane_failures"] = {
+                "gemini2": {"count": 2, "last_failure": "chair_review_missing_output"},
+                "pi": {"count": 5, "last_failure": "chair_review_missing_output"},
+            }
+            markdown_path.write_text("# review\n", encoding="utf-8")
+            with (
+                mock.patch.object(supervisor, "pid_is_alive", return_value=True),
+                mock.patch.object(supervisor, "safe_load_approval_state", return_value={"pending": [], "history": []}),
+                mock.patch.object(supervisor, "terminate_worker_pid", return_value=True),
+            ):
+                self.assertTrue(supervisor.refresh_chair_review_state(config, state, provider_report={}))
+            # Only the lane that just succeeded is cleared.
+            self.assertEqual(set(state["chair_review"]["lane_failures"]), {"pi"})
+
+    @mock.patch.object(supervisor, "write_activity_log")
+    @mock.patch.object(supervisor, "console_log")
+    @mock.patch.object(supervisor, "finalize_queue_event_record")
+    def test_pi_chair_run_on_usage_limit_pauses_pi_and_chair_moves_on(self, *_mocks) -> None:
+        """Real 2026-12-08 Pi chair log: pi's openai-codex provider reports the
+        ChatGPT wall as "Codex error: The usage limit has been reached". It was
+        classified terminal, never paused Pi, and Pi stayed the idle chair pick."""
+        from control_plane.infra.worker_failure_detector import detect_failure_signal_in_lines
+
+        reason = "Codex error: The usage limit has been reached"
+        lines = [
+            json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "content": [], "stopReason": "error", "errorMessage": reason}}),
+            json.dumps({"type": "agent_end", "messages": [], "willRetry": False}),
+            json.dumps({"type": "agent_settled"}),
+        ]
+        signal = detect_failure_signal_in_lines(lines)
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.source, "pi_assistant_error")
+        self.assertTrue(signal.provider_pause_authorized)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, status, provider_report = self._idle_pi_busy_claude_env(Path(tmpdir))
+            config["paths"]["activity_log"] = "/dev/null"
+            config["paths"]["evidence_dir"] = str(Path(tmpdir) / "evidence")
+            state = self._state_with_busy_claude({})
+            worker = {
+                "run_id": "pi-chair", "task_id": None, "provider": "pi", "agent_id": "pi",
+                "queue_event_id": "evt-chair", "status": "running", "retry_count": 0,
+                "identity": {"fingerprint": "f7fe", "quota_pool": "codex:f7fe:gpt-6-sol"},
+                "request_snapshot": {"agent_id": "pi", "provider": "pi", "delivery_mode": "pi",
+                                     "reason": "chair_review:approval_triage", "message": "review"},
+            }
+            state["workers"]["pi-chair"] = worker
+            handled, _changed = supervisor.handle_worker_failure_signal(
+                config, state, provider_report, worker, signal, current_mode="coordination", live=False
+            )
+            self.assertTrue(handled)
+            pause = state["provider_pauses"]["pool:codex:f7fe:gpt-6-sol"]
+            self.assertEqual((pause["kind"], pause["lane_id"]), ("quota", "pi"))
+            self.assertTrue(supervisor.is_agent_dispatch_paused(config, state, "pi", provider_report=provider_report))
+            self.assertEqual(
+                supervisor.choose_chair_reviewer(
+                    config, state, status, provider_report, allow_primary_work_fallback=True
+                ),
+                ("claude", "Claude"),
+            )
 
     def test_urgent_chair_review_can_recover_busy_lane_when_capacity_available(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -3598,6 +3814,69 @@ class ChairmanFlowTests(unittest.TestCase):
         self.assertEqual(expired, ["codex2"])
         self.assertNotIn("codex2", state["provider_pauses"])
 
+    def test_shared_quota_reset_releases_existing_owner_dispatch(self) -> None:
+        reset = datetime(2026, 12, 2, 20, tzinfo=timezone.utc)
+        before = datetime(2026, 12, 2, 19, 59, 59, tzinfo=timezone.utc)
+        agents = {"claude": "Claude", "claude2": "Claude2", "codex": "Codex"}
+        config = {
+            "agents": {
+                lane: {"id": lane, "display_name": agent, "provider": lane}
+                for lane, agent in agents.items()
+            },
+            "ready_dispatcher": {"helper_claim": {"enabled": False}},
+        }
+        pool = "claude:account-a:sonnet"
+        pool_key = f"pool:{pool}"
+        report = {"providers": {
+            lane: {"auth_ready": True, "identity": {"quota_pool": pool}}
+            for lane in ("claude", "claude2")
+        }}
+        tasks = [
+            {"id": "PBX-001", "owner": "Claude", "reviewer": "Claude2", "status": "in_progress"},
+            {"id": "VOICE-002", "owner": "Claude2", "reviewer": "Codex", "status": "in_progress"},
+        ]
+
+        def failure(agent: str, kind: str, at: str = "2026-12-02T19:15:00Z") -> dict:
+            return {"agent": agent, "last_failure_kind": kind, "last_failure_at": at, "awaiting_chair": True}
+
+        untouched = {
+            "UNRELATED:owner": failure("Codex", "quota_terminal"),
+            "NEWER:owner": failure("Claude2", "quota_terminal", "2026-12-02T20:01:00Z"),
+            "AUTH:owner": failure("Claude", "auth"),
+            "TERMINAL:reviewer": failure("Claude2", "terminal"),
+            "UNKNOWN:owner": failure("Claude", "quota_terminal", ""),
+        }
+        state = {
+            "provider_pauses": {pool_key: {
+                "kind": "quota", "scope": "quota_pool", "lane_id": "claude2",
+                "quota_pool": pool, "resume_at": reset.timestamp(), "resume_at_source": "reason_hint",
+            }},
+            "failure_streaks": {
+                **untouched,
+                "PBX-001:owner": failure("Claude", "quota_terminal"),
+                "VOICE-002:owner": failure("Claude2", "quota_terminal"),
+            },
+        }
+        with (
+            mock.patch.object(supervisor, "datetime", wraps=datetime) as clock,
+            mock.patch.object(supervisor, "load_status", return_value={"tasks": tasks}),
+            mock.patch.object(supervisor, "load_event_queue", return_value=[]),
+            mock.patch.object(supervisor, "queue_delivery_event", return_value=True) as queue,
+        ):
+            clock.now.return_value = before
+            self.assertEqual(supervisor.expire_provider_pauses(config, state, report), [])
+            self.assertFalse(supervisor.dispatch_ready_tasks(config, state, provider_report=report))
+            queue.assert_not_called()
+
+            clock.now.return_value = reset
+            self.assertEqual(supervisor.expire_provider_pauses(config, state, report), [pool_key])
+            self.assertTrue(supervisor.dispatch_ready_tasks(config, state, provider_report=report))
+            self.assertCountEqual(
+                [(call.args[1]["task_id"], call.args[1]["target_agent"]) for call in queue.call_args_list],
+                [("PBX-001", "Claude"), ("VOICE-002", "Claude2")],
+            )
+        self.assertEqual(state["failure_streaks"], untouched)
+
     def test_reason_hint_pause_stays_paused_until_probe_clears_it(self) -> None:
         config = {"agents": {"codex2": {"display_name": "Codex2", "provider": "codex2"}}}
         state: dict[str, object] = {}
@@ -3961,10 +4240,131 @@ class CandidateCiResumeTests(unittest.TestCase):
         import copy
         return copy.deepcopy(self.pr if argv[0] == "pr" else [{"workflow_runs": [self.run]}])
 
+    def block_ci_candidate_beyond_chair_window(self) -> dict:
+        from control_plane.domain.chair_policy import open_blocker_fingerprint
+        from control_plane.usecases.task_board_commands import run_task_board_command
+
+        self.task["status"] = "in_progress"
+        ordinary_tasks = [
+            {"id": f"ORDINARY-{index}", "status": "blocked", "phase": self.task["phase"],
+             "owner": "Pi", "reviewer": "Codex", "depends_on": []}
+            for index in range(supervisor.CHAIR_BLOCKED_TASK_WINDOW)
+        ]
+        self.board.update(tasks=[*ordinary_tasks, self.task], blockers=[])
+        self.path.write_text(json.dumps(self.board))
+        result = run_task_board_command(
+            self.config, "blocker", [self.task["id"], "Waiting for the Actions rerun", "Codex", "--candidate-ci"],
+            environ={"AI_NAME": "Pi"},
+        )
+        self.assertTrue(result.ok, result.error)
+        board = supervisor.load_status(self.config)
+        fingerprint = open_blocker_fingerprint(board["blockers"], self.task["id"])[0]
+        return {**self.action, "blocker_fingerprint": fingerprint}
+
+    def test_foreign_pr_green_never_qualifies_for_ci_recovery(self) -> None:
+        import github_bus
+
+        action = self.block_ci_candidate_beyond_chair_window()
+        with mock.patch.object(github_bus, "gh_json", side_effect=self.observe):
+            self.run["pull_requests"] = [{"number": 32}]
+            board = supervisor.load_status(self.config)
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, {}, board, "acme/fleet"))
+            board = supervisor.load_status(self.config)
+            self.assertEqual(board["tasks"][-1]["ci_status"], "success")
+            self.assertNotIn(self.task["id"], {
+                row["task_id"] for row in supervisor.chair_blocked_task_selection(self.config, board)
+            })
+            for prs in ([{"number": 32}], []):
+                with self.subTest(pull_requests=prs):
+                    self.run["pull_requests"] = prs
+                    self.assertFalse(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+            self.assertEqual(supervisor.load_status(self.config), board)
+            self.assertEqual(board["tasks"][-1]["status"], "blocked")
+            self.assertEqual(board["blockers"][0]["status"], "open")
+
+            self.run["pull_requests"] = [{"number": 31}]
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, {}, board, "acme/fleet"))
+            board = supervisor.load_status(self.config)
+            self.assertIn(self.task["id"], {
+                row["task_id"] for row in supervisor.chair_blocked_task_selection(self.config, board)
+            })
+            self.assertTrue(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+
+        board = supervisor.load_status(self.config)
+        self.assertEqual(board["tasks"][-1]["status"], "review")
+        self.assertEqual(board["blockers"][0]["status"], "resolved")
+
+    def test_blocked_candidate_is_observed_again_after_transient_merge_conflict(self) -> None:
+        import github_bus
+
+        action = self.block_ci_candidate_beyond_chair_window()
+        bus_state = {}
+
+        def poll():
+            changed = github_bus.reconcile_candidate_lifecycle(
+                self.config, bus_state, supervisor.load_status(self.config), "acme/fleet",
+            )
+            board = supervisor.load_status(self.config)
+            selected = supervisor.chair_blocked_task_selection(self.config, board)
+            admitted = any(row["task_id"] == self.task["id"] for row in selected)
+            return changed, board, admitted
+
+        with mock.patch.object(github_bus, "gh_json", side_effect=self.observe) as reads:
+            changed, board, admitted = poll()
+            self.assertTrue(changed)
+            self.assertTrue(admitted)
+            original_blocker = board["blockers"][0]
+
+            self.pr["mergeStateStatus"] = "DIRTY"
+            self.assertFalse(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+            changed, board, admitted = poll()
+            self.assertTrue(changed)
+            self.assertFalse(admitted)
+            self.assertEqual(board["tasks"][-1]["ci_status"], "merge_conflict")
+            self.assertEqual(board["tasks"][-1]["status"], "blocked")
+            self.assertEqual(board["blockers"][0], original_blocker)
+            self.assertFalse(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+
+            self.pr["mergeStateStatus"] = "CLEAN"
+            reads.reset_mock()
+            changed, board, admitted = poll()
+            self.assertGreater(reads.call_count, 0)
+            self.assertTrue(changed)
+            self.assertTrue(admitted)
+            self.assertEqual(board["tasks"][-1]["candidate_review_handoff"], self.task["candidate_review_handoff"])
+            self.assertEqual(board["blockers"][0], original_blocker)
+            self.assertTrue(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+
+        board = supervisor.load_status(self.config)
+        task = board["tasks"][-1]
+        self.assertEqual((task["status"], task["ci_status"]), ("review", "success"))
+        self.assertNotIn("reviewed_sha", task)
+        self.assertEqual(board["blockers"][0]["status"], "resolved")
+
     def assert_untouched(self, before: bytes) -> None:
         self.assertEqual(self.path.read_bytes(), before)
         self.assertFalse(self.runtime_log.exists(), "rejected recovery wrote a Supervisor activity log")
         self.assertFalse(self.board_log.exists(), "rejected recovery wrote a board activity log")
+
+    def test_chair_context_keeps_unrelated_or_stale_blockers_open(self) -> None:
+        from control_plane.domain.chair_policy import candidate_ci_recovery_identity
+        from control_plane.runtime.supervisor_runtime import candidate_ci_recovery_context
+
+        identity = candidate_ci_recovery_identity(self.task)
+        typed = {"kind": "candidate_ci", "candidate_ci_identity": identity}
+        original = self.board["blockers"][0]
+        self.board["blockers"] = [{**original, **typed}, {**original, **typed, "message": "Second CI observation"}]
+        self.assertEqual(candidate_ci_recovery_context(self.board, self.task)["open_blockers"], 2)
+        for additional in (
+            original,
+            {**original, "kind": "external_gate"},
+            {**original, **typed, "candidate_ci_identity": {**identity, "candidate_generation": "old"}},
+        ):
+            with self.subTest(additional=additional):
+                two_ci_rows = self.board["blockers"]
+                self.board["blockers"] = [*two_ci_rows, additional]
+                self.assertIsNone(candidate_ci_recovery_context(self.board, self.task))
+                self.board["blockers"] = two_ci_rows
 
     def test_actual_chair_path_uses_real_GH_classifier_and_temp_board_writer(self) -> None:
         import github_bus
@@ -3989,6 +4389,153 @@ class CandidateCiResumeTests(unittest.TestCase):
         runtime_rows = [json.loads(line) for line in self.runtime_log.read_text().splitlines()]
         self.assertEqual([(row["type"], row["resume_basis"]) for row in runtime_rows],
                          [("chair_parent_resume_applied", "candidate_ci_recovered")])
+
+    def test_new_cli_scope_blocker_stays_open_after_candidate_ci_succeeds(self) -> None:
+        import github_bus
+        from control_plane.domain.chair_policy import candidate_ci_recovery_identity, open_blocker_fingerprint
+        from control_plane.usecases.task_board_commands import run_task_board_command
+
+        task_id = self.task["id"]
+        message = "Missing write scope for tools/new_file.py"
+        self.task["status"] = "in_progress"
+        self.board["blockers"] = []
+        self.path.write_text(json.dumps(self.board))
+        result = run_task_board_command(self.config, "blocker", [task_id, message, "Codex"],
+                                        environ={"AI_NAME": "Pi"})
+        self.assertTrue(result.ok, result.error)
+
+        board = supervisor.load_status(self.config)
+        task = board["tasks"][0]
+        fingerprint = open_blocker_fingerprint(board["blockers"], task_id)[0]
+        action = {**self.action, "blocker_fingerprint": fingerprint}
+        before = self.path.read_bytes()
+        before_log = self.board_log.read_bytes()
+        with mock.patch.object(github_bus, "gh_json", side_effect=self.observe) as reads:
+            observation = github_bus.candidate_pr_observation("acme/fleet", 31)
+            self.assertTrue(github_bus.candidate_ci_recovery_observation_succeeded(observation)[0])
+            reads.reset_mock()
+            self.assertFalse(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+            self.assertFalse(github_bus.reconcile_candidate_lifecycle(self.config, {}, board, "acme/fleet"))
+            reads.assert_not_called()
+
+        record = supervisor.chair_blocked_task_selection(self.config, board)[0]
+        self.assertIsNone(record["candidate_ci_recovery"])
+        # The board transaction must also reject a decision that reaches it
+        # with matching candidate, blocker snapshot and positive CI evidence.
+        result = run_task_board_command(
+            self.config, "resume-blocked", [task_id, "in_progress", action["reason"]],
+            environ={
+                "AI_NAME": "Supervisor",
+                "TASK_RESUME_BASIS": action["resume_basis"],
+                "TASK_RESUME_CANDIDATE_IDENTITY_JSON": json.dumps(candidate_ci_recovery_identity(task)),
+                "TASK_RESUME_BLOCKER_FINGERPRINT": fingerprint,
+                "TASK_RESUME_CHAIR_PR_URL": task["pr_url"],
+                "TASK_RESUME_DEPENDS_ON_JSON": "[]",
+                "TASK_RESUME_DEPENDENCY_DONE_STATUSES": '["done"]',
+                "CANDIDATE_HEAD_SHA": task["candidate_sha"],
+                "CANDIDATE_BRANCH": task["candidate_branch"],
+                "PR_URL": task["pr_url"],
+                "CANDIDATE_CI_STATUS": "success",
+            },
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("Candidate CI recovery requires", result.error)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.board_log.read_bytes(), before_log)
+        self.assertFalse(self.runtime_log.exists())
+        blocker = board["blockers"][0]
+        self.assertEqual((task["status"], blocker["status"], blocker["kind"], blocker["message"]),
+                         ("blocked", "open", "general", message))
+
+    def test_recovery_reserve_admits_own_workflow_success_past_skipped_and_neutral(self) -> None:
+        import github_bus
+        from control_plane.domain.chair_policy import open_blocker_fingerprint
+        from control_plane.usecases.task_board_commands import run_task_board_command
+
+        window = [f"ORDINARY-{index}" for index in range(supervisor.CHAIR_BLOCKED_TASK_WINDOW)]
+        self.board["tasks"] = [{"id": task_id, "status": "blocked", "phase": self.task["phase"],
+                                "owner": "Pi", "reviewer": "Codex", "depends_on": []}
+                               for task_id in window]
+        self.board["blockers"] = []
+        fixtures = {}
+        for number, conclusion in enumerate(("skipped", "neutral", "success"), start=31):
+            task_id = f"CI-{conclusion.upper()}"
+            sha = f"{number:040x}"
+            branch = f"pi/{task_id.lower()}"
+            url = f"https://github.com/acme/fleet/pull/{number}"
+            task = {**self.task, "id": task_id, "status": "in_progress", "candidate_sha": sha,
+                    "ci_sha": sha, "candidate_branch": branch, "pr_url": url}
+            task["candidate_review_handoff"] = {key: task[key] for key in self.task["candidate_review_handoff"]}
+            self.board["tasks"].append(task)
+            check = {**self.pr["statusCheckRollup"][0], "conclusion": conclusion.upper(),
+                     "detailsUrl": f"https://github.com/acme/fleet/actions/runs/{number}/job/12"}
+            pr = {**self.pr, "headRefOid": sha, "headRefName": branch, "url": url, "statusCheckRollup": [check]}
+            run = {**self.run, "id": number, "head_sha": sha, "head_branch": branch,
+                   "pull_requests": [{"number": number}], "conclusion": conclusion}
+            fixtures[number] = pr, run
+        self.path.write_text(json.dumps(self.board))
+        for task in self.board["tasks"][-3:]:
+            result = run_task_board_command(self.config, "blocker",
+                                            [task["id"], "Waiting for the Actions rerun", "Codex", "--candidate-ci"],
+                                            environ={"AI_NAME": "Pi"})
+            self.assertTrue(result.ok, result.error)
+
+        def gh_fixture(argv):
+            if argv[0] == "pr":
+                return dict(fixtures[int(argv[2])][0])
+            sha = argv[1].partition("head_sha=")[2].split("&")[0]
+            return [{"workflow_runs": [fixtures[int(sha, 16)][1]]}]
+
+        def selected(board):
+            return [row["task_id"] for row in supervisor.chair_blocked_task_selection(self.config, board)]
+
+        def resume_action(board, task):
+            return {
+                **self.action,
+                **{key: task[key] for key in ("candidate_sha", "candidate_generation", "pr_url")},
+                "task_id": task["id"],
+                "blocker_fingerprint": open_blocker_fingerprint(board["blockers"], task["id"])[0],
+            }
+
+        bus_state = {}
+        with mock.patch.object(github_bus, "gh_json", side_effect=gh_fixture):
+            board = supervisor.load_status(self.config)
+            self.assertEqual(selected(board), window)
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, bus_state, board, "acme/fleet"))
+            board = supervisor.load_status(self.config)
+            self.assertEqual([task["ci_status"] for task in board["tasks"][-3:]], ["success"] * 3)
+            self.assertEqual(selected(board), [*window, "CI-SUCCESS"])
+            self.assertFalse(github_bus.reconcile_candidate_lifecycle(self.config, bus_state, board, "acme/fleet"))
+            success_run = fixtures[33][1]
+            # The newer observation can invalidate strict evidence while
+            # the generic candidate status still reads success.
+            success_run["conclusion"] = "neutral"
+            self.assertFalse(supervisor.apply_chair_parent_resume_action(
+                self.config, {}, resume_action(board, board["tasks"][-1])))
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, bus_state, board, "acme/fleet"))
+            board = supervisor.load_status(self.config)
+            self.assertEqual(selected(board), window)
+            self.assertEqual(board["tasks"][-1]["ci_status"], "success")
+            success_run["conclusion"] = "success"
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, bus_state, board, "acme/fleet"))
+            board = supervisor.load_status(self.config)
+            self.assertEqual(selected(board), [*window, "CI-SUCCESS"])
+            success_pr = fixtures[33][0]
+            success_pr["state"] = "CLOSED"
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, bus_state, board, "acme/fleet"))
+            board = supervisor.load_status(self.config)
+            self.assertEqual(selected(board), window)
+            self.assertEqual(board["tasks"][-1]["ci_status"], "success")
+            success_pr["state"] = "OPEN"
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self.config, bus_state, board, "acme/fleet"))
+            board = supervisor.load_status(self.config)
+            for task in board["tasks"][-3:]:
+                self.assertEqual(supervisor.apply_chair_parent_resume_action(self.config, {}, resume_action(board, task)),
+                                 task["id"] == "CI-SUCCESS")
+
+        applied = supervisor.load_status(self.config)
+        self.assertEqual([task["status"] for task in applied["tasks"][-3:]], ["blocked", "blocked", "review"])
+        self.assertEqual([row["status"] for row in applied["blockers"]], ["open", "open", "resolved"])
 
     def test_pending_failure_foreign_provenance_head_branch_and_PR_do_not_resume(self) -> None:
         import github_bus
@@ -4725,6 +5272,7 @@ class CandidateCiResumeTests(unittest.TestCase):
                          ci_status="success",
                          candidate_generation="62efb825eb934848bf16327124af1ba1", pr_url=pr_url,
                          candidate_branch="pi/pax-ops-prepare-error-diagnostic")
+        self.task["ci_recovery_generation"] = self.task["candidate_generation"]
         self.task["candidate_review_handoff"] = {k: self.task[k] for k in (
             "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")}
         def row(task_id, **changes):
@@ -5199,6 +5747,23 @@ class SupervisorMergedAcceptanceResumeTests(unittest.TestCase):
         self.assertIsNone(supervisor.merged_acceptance_resume_context(self.board, ci_task))
         self.assertIsNotNone(supervisor.candidate_ci_recovery_context(self.board, ci_task))
 
+    def test_context_mirrors_the_board_on_reopened_review_history(self) -> None:
+        # Shown to the Chair only when the board would admit it: a reopened request for an
+        # earlier, replaced candidate is history; one for this candidate, or without identity, is not.
+        this = {key: self.task[key] for key in ("candidate_sha", "candidate_generation", "merge_sha")}
+        cases = {
+            "earlier_candidate": ({**this, "state": "reopened", "candidate_sha": "b" * 40,
+                                   "candidate_generation": "earlier-generation"}, True),
+            "this_candidate": ({**this, "state": "reopened"}, False),
+            "without_identity": ({"state": "reopened"}, False),
+            "pending_earlier_candidate": ({**this, "state": "pending", "candidate_sha": "b" * 40}, False),
+        }
+        for kind, (request, shown) in cases.items():
+            with self.subTest(kind=kind):
+                task = {**self.task, "acceptance_review_request": request}
+                context = supervisor.merged_acceptance_resume_context(self.board, task)
+                self.assertEqual(context is not None, shown)
+
     def chair_action(self, board: dict | None = None, **changes) -> dict:
         from control_plane.domain.chair_policy import open_blocker_fingerprint
 
@@ -5665,7 +6230,7 @@ class ChairBlockedSelectionReachabilityTests(unittest.TestCase):
             "status": "blocked", "waiting_for": "Gemini", "depends_on": [], "next": "Blocked",
             "candidate_sha": "a" * 40, "candidate_generation": "generation-one",
             "candidate_branch": "pi/existing-candidate", "pr_url": "https://github.com/acme/fleet/pull/31",
-            "ci_status": "success", "ci_sha": "a" * 40,
+            "ci_status": "success", "ci_sha": "a" * 40, "ci_recovery_generation": "generation-one",
         }
         target["candidate_review_handoff"] = {k: target[k] for k in (
             "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")}
@@ -5740,6 +6305,8 @@ class ChairBlockedSelectionReachabilityTests(unittest.TestCase):
             "ci_failure": {"ci_status": "failure"},
             "ci_for_other_candidate": {"ci_sha": "b" * 40},
             "ci_missing": {"ci_status": None},
+            "no_own_ci_observation": {"ci_recovery_generation": None},
+            "stale_own_ci_observation": {"ci_recovery_generation": "previous-generation"},
             "two_open_blockers": {"_extra_blockers": 1},
             "handoff_missing": {"candidate_review_handoff": None},
             "pr_missing": {"pr_url": None},
@@ -5933,7 +6500,7 @@ class ExistingMergedAcceptanceBoundedAdmissionTests(unittest.TestCase):
                 "status": "blocked", "waiting_for": "Gemini", "depends_on": [], "artifacts": [], "acceptance": [],
                 "next": "Blocked", "candidate_sha": "a" * 40, "candidate_generation": "generation-one",
                 "candidate_branch": "pi/existing-candidate", "pr_url": "https://github.com/acme/fleet/pull/31",
-                "ci_status": "success", "ci_sha": "a" * 40}
+                "ci_status": "success", "ci_sha": "a" * 40, "ci_recovery_generation": "generation-one"}
         task["candidate_review_handoff"] = {k: task[k] for k in (
             "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")}
         task.update(changes)
@@ -6513,11 +7080,9 @@ class ExistingMergedAcceptanceBoundedAdmissionTests(unittest.TestCase):
         self.assertEqual(len(opened), len(board["blockers"]) - 1)
 
 
-class ExistingApprovalSuccessCooldownFairnessTests(unittest.TestCase):
-    """A successful approval_triage must neither extend nor clear the shared
-    cooldown. Extending it let back-to-back approvals (each a fresh signal that
-    bypasses the cooldown) push an already-due blocked_task_triage, which may
-    not bypass, out of reach across every pending-empty gap."""
+class ApprovalTriageHarness(unittest.TestCase):
+    """Runs the real chair scheduler and refresh against a stubbed clock,
+    approval store, lane selection and queue writer. Holds no tests itself."""
 
     START = datetime(2026, 10, 29, 9, 0, 0, tzinfo=timezone.utc)
 
@@ -6626,7 +7191,11 @@ class ExistingApprovalSuccessCooldownFairnessTests(unittest.TestCase):
         self.assertTrue(self.queue())
         self.assertEqual(self.active_reason(), "approval_triage")
 
-    # Tests --------------------------------------------------------------
+class ExistingApprovalSuccessCooldownFairnessTests(ApprovalTriageHarness):
+    """A successful approval_triage must neither extend nor clear the shared
+    cooldown. Extending it let back-to-back approvals (each a fresh signal that
+    bypasses the cooldown) push an already-due blocked_task_triage, which may
+    not bypass, out of reach across every pending-empty gap."""
 
     def test_existing_approval_success_preserves_due_blocked_cadence_and_original_failure_priority_controls(self) -> None:
         status_bytes = self.status_path.read_bytes()
@@ -6752,3 +7321,159 @@ class ExistingApprovalSuccessCooldownFairnessTests(unittest.TestCase):
             self.state, {"pending": []}, status=idle, config=self.config))
         self.assertFalse(self.queue())
         self.assertEqual(self.enqueue.call_count, 1)
+
+
+class BriefedApprovalTriageTests(ApprovalTriageHarness):
+    """approval_triage answers for the approvals it was shown, not for every
+    approval pending when its packet comes back. On 2026-12-08 approvals kept
+    arriving while Claude2 and then Claude reviewed, and seven were pending
+    against a six-item briefing; both correct packets were rejected and a
+    six-hour failure cooldown left all seven unanswered."""
+
+    def actions_for(self, approval_ids) -> dict:
+        payload = self.payload("approval_triage")
+        payload["approval_actions"] = [
+            {"approval_id": approval_id, "decision": "deny", "reason": "r"} for approval_id in approval_ids
+        ]
+        return payload
+
+    def test_approval_arriving_mid_review_does_not_void_the_packet(self) -> None:
+        self.dispatch_approval()
+        briefed = list(self.state["chair_review"]["active_review"]["briefed_approval_ids"])
+        self.assertEqual(briefed, [self.pending[0]["approval_id"]])
+        self.advance(60)
+        late = self.add_approval()
+
+        self.assertTrue(self.complete(self.actions_for(briefed)))
+
+        self.assertEqual(self.state["chair_review"]["failure_streak"], 0)
+        self.assertEqual(self.state["chair_review"]["last_reason"], "approval_triage")
+        self.assertEqual([item["approval_id"] for item in self.pending], [late])
+        # The late approval is still news to the chair and gets the next round.
+        self.assertTrue(supervisor.chair_review_needs_immediate_attention(
+            self.state, supervisor.load_status(self.config), {"pending": self.pending}))
+        self.assertTrue(self.queue())
+        self.assertEqual(self.state["chair_review"]["active_review"]["briefed_approval_ids"], [late])
+
+    def test_approvals_past_the_briefing_limit_go_to_the_next_round(self) -> None:
+        # A blocked_task_triage review just set the ordinary cooldown.
+        self.state["chair_review"]["cooldown_until"] = "2099-01-01T00:00:00Z"
+        for _ in range(supervisor.CHAIR_BRIEFED_APPROVAL_LIMIT + 1):
+            self.add_approval()
+        all_ids = [item["approval_id"] for item in self.pending]
+        self.advance(1)
+        self.assertTrue(self.queue())
+        briefed = self.state["chair_review"]["active_review"]["briefed_approval_ids"]
+        self.assertEqual(briefed, all_ids[: supervisor.CHAIR_BRIEFED_APPROVAL_LIMIT])
+
+        self.advance(120)
+        self.assertTrue(self.complete(self.actions_for(briefed)))
+        self.assertEqual(self.state["chair_review"]["failure_streak"], 0)
+        self.assertEqual([item["approval_id"] for item in self.pending], all_ids[-1:])
+
+        # Older than the watermark, but never shown: urgent, past the cooldown.
+        self.advance(1)
+        self.assertTrue(supervisor.chair_review_needs_immediate_attention(
+            self.state, supervisor.load_status(self.config), {"pending": self.pending}))
+        self.assertTrue(self.queue())
+        self.assertEqual(self.state["chair_review"]["active_review"]["briefed_approval_ids"], all_ids[-1:])
+
+    def test_unshown_approval_does_not_bypass_a_failure_cooldown(self) -> None:
+        for _ in range(supervisor.CHAIR_BRIEFED_APPROVAL_LIMIT + 1):
+            self.add_approval()
+        self.advance(1)
+        self.assertTrue(self.queue())
+        self.advance(120)
+        self.assertTrue(self.complete(None))  # the run produced nothing
+        self.assertEqual(self.state["chair_review"]["failure_streak"], 1)
+        self.advance(1)
+        self.assertFalse(supervisor.chair_review_needs_immediate_attention(
+            self.state, supervisor.load_status(self.config), {"pending": self.pending}))
+        self.assertFalse(self.queue())
+
+    def test_validation_without_a_recorded_briefing_keeps_the_all_pending_rule(self) -> None:
+        payload = self.actions_for(["apr-a"])
+        approval_state = {"pending": [{"approval_id": "apr-a", "status": "pending"},
+                                      {"approval_id": "apr-b", "status": "pending"}]}
+        self.assertIn("apr-b", supervisor.validate_chair_review_context(
+            payload, reason="approval_triage", approval_state=approval_state))
+        self.assertIsNone(supervisor.validate_chair_review_context(
+            payload, reason="approval_triage", approval_state=approval_state, briefed_approval_ids=["apr-a"]))
+        # A briefed approval that is no longer pending is not owed an action.
+        self.assertIsNone(supervisor.validate_chair_review_context(
+            self.actions_for([]), reason="approval_triage",
+            approval_state={"pending": [{"approval_id": "apr-b", "status": "pending"}]},
+            briefed_approval_ids=["apr-a"]))
+        # One that is still pending is.
+        self.assertIn("apr-a", supervisor.validate_chair_review_context(
+            self.actions_for([]), reason="approval_triage", approval_state=approval_state,
+            briefed_approval_ids=["apr-a"]))
+
+
+class ChairOwnApprovalTests(ApprovalTriageHarness):
+    """A chair that asks for approval waits on itself: only a chair resolves the
+    queue and one chair review runs at a time. On 2026-12-08 an approval_triage
+    chair's own `ls`/`git status` probe held 24 approvals behind it."""
+
+    def chair_run(self, status: str = "waiting_approval") -> str:
+        active = self.state["chair_review"]["active_review"]
+        self.state["workers"]["chair-run"] = {
+            "run_id": "chair-run", "agent_id": "claude", "provider": "claude", "task_id": None,
+            "queue_event_id": active["queue_event_id"], "status": status, "pid": None,
+        }
+        return "chair-run"
+
+    def own_request(self, run_id: str, command: str) -> str:
+        approval_id = f"apr-own-{len(self.pending)}"
+        self.pending.append({
+            "approval_id": approval_id, "status": "pending", "created_at": self.iso(self.clock[0]),
+            "worker_run_id": run_id, "task_id": None, "tool_name": "Bash",
+            "tool_input": {"command": command}, "risk_class": "needs_review",
+        })
+        return approval_id
+
+    def test_approval_triage_chair_is_not_left_waiting_on_its_own_request(self) -> None:
+        self.dispatch_approval()
+        worker_request = self.pending[0]["approval_id"]
+        run_id = self.chair_run()
+        self.advance(50)
+        probe = self.own_request(
+            run_id,
+            "cd .artifacts/worktrees/auto/claude-vcs-eval-001 2>/dev/null && "
+            "{ ls -la .scratch 2>&1 | head -20; git status --short | head -30; } || echo missing",
+        )
+        with mock.patch.object(supervisor, "resolve_approval", side_effect=self.resolve) as resolve:
+            supervisor.refresh_chair_review_state(self.config, self.state, provider_report={})
+
+        resolve.assert_called_once()
+        self.assertEqual(resolve.call_args.args[1], probe)
+        self.assertEqual(resolve.call_args.kwargs["decision"], "deny")
+        self.assertIn("cannot wait on its own approval", resolve.call_args.kwargs["note"])
+        # The worker's request is the chair's to decide and stays queued for it.
+        self.assertEqual([item["approval_id"] for item in self.pending], [worker_request])
+        self.assertEqual(self.active_reason(), "approval_triage")
+        rows = [json.loads(line) for line in (self.root / "activity-log.jsonl").read_text().splitlines() if line]
+        self.assertEqual([row["approval_id"] for row in rows if row["type"] == "chair_own_approval_denied"], [probe])
+
+    def test_own_request_does_not_preempt_a_non_approval_review(self) -> None:
+        active = {
+            "agent_id": "claude", "agent": "Claude", "reason": "blocked_task_triage",
+            "requested_at": self.iso(self.clock[0]), "queue_event_id": "evt-blocked",
+            "markdown_path": str(self.root / "chair-reviews" / "b.md"),
+            "json_path": str(self.root / "chair-reviews" / "b.json"),
+        }
+        self.state["chair_review"]["active_review"] = active
+        self.state["queue"]["events"]["evt-blocked"] = {"status": "started"}
+        run_id = self.chair_run()
+        self.own_request(run_id, "git -C .artifacts/worktrees/auto/x log --oneline -5 | cat")
+
+        supervisor.refresh_chair_review_state(self.config, self.state, provider_report={})
+        self.assertEqual(self.pending, [])
+        self.assertEqual(self.active_reason(), "blocked_task_triage")
+
+        # A worker's approval still preempts it, exactly as before.
+        self.add_approval()
+        with mock.patch.object(supervisor, "terminate_worker_pid", return_value=True):
+            supervisor.refresh_chair_review_state(self.config, self.state, provider_report={})
+        self.assertIsNone(self.state["chair_review"]["active_review"])
+

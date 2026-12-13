@@ -970,6 +970,302 @@ async function runTimingBoundaryScenario(options: {
   }
 }
 
+interface NeverReadyVirtualClockDelayOptions {
+  delayedInvocation?: number | number[];
+  preSampleDelaySeconds?: string;
+  preExitDelaySeconds?: string;
+}
+
+interface NeverReadyVirtualClockResult {
+  checkpointReached: boolean;
+  scriptAlive: boolean;
+  totalPingCalls: number;
+  virtualSecondAtCheckpoint: number;
+  freshclamEvents: Array<{ invocation: number; virtual_second: number }>;
+  readyMarkerExists: boolean;
+  expectedVersionFileExists: boolean;
+  expectedVersion: string | null;
+}
+
+async function runNeverReadyVirtualClockScenario(
+  scriptPath: string,
+  options: { dirPrefix: string } & NeverReadyVirtualClockDelayOptions,
+): Promise<NeverReadyVirtualClockResult> {
+  const dir = mkdtempSync(join(tmpdir(), options.dirPrefix));
+  const binDir = join(dir, "bin");
+  const dbDir = join(dir, "db");
+  const stateDir = join(dir, "state");
+  const readyMarker = join(dir, "ready", "ready");
+  const readyVersionFile = `${readyMarker}.version`;
+  mkdirSync(binDir);
+  mkdirSync(dbDir);
+  mkdirSync(stateDir);
+  writeFileSync(join(stateDir, "virtual_seconds"), "0\n");
+
+  const delayedInvocationsCsv = Array.isArray(options.delayedInvocation)
+    ? options.delayedInvocation.join(",")
+    : options.delayedInvocation !== undefined
+      ? String(options.delayedInvocation)
+      : "";
+
+  writeMock(
+    join(binDir, "freshclam"),
+    [
+      `if [ -f "$DRTS_TIMING_STATE/freshclam_active_pid" ]; then`,
+      `  active_pid=""`,
+      `  read -r active_pid < "$DRTS_TIMING_STATE/freshclam_active_pid" 2>/dev/null || true`,
+      `  if [ -n "$active_pid" ] && kill -0 "$active_pid" 2>/dev/null && [ -r "/proc/$active_pid/stat" ]; then`,
+      `    active_stat=""`,
+      `    read -r active_stat < "/proc/$active_pid/stat" 2>/dev/null || true`,
+      `    case "$active_stat" in`,
+      `      *"(freshclam) Z "* | *"(freshclam) X "* | *"(freshclam) x "*) ;;`,
+      `      *"(freshclam) "*)`,
+      `        printf 'overlapping freshclam invocation while pid=%s is still active\\n' "$active_pid" > "$DRTS_TIMING_STATE/handshake_error.tmp"`,
+      `        mv "$DRTS_TIMING_STATE/handshake_error.tmp" "$DRTS_TIMING_STATE/handshake_error"`,
+      `        exit 1`,
+      `        ;;`,
+      `    esac`,
+      `  fi`,
+      `fi`,
+      `printf '%s\\n' "$$" > "$DRTS_TIMING_STATE/freshclam_active_pid.tmp"`,
+      `mv "$DRTS_TIMING_STATE/freshclam_active_pid.tmp" "$DRTS_TIMING_STATE/freshclam_active_pid"`,
+      `n=0`,
+      `if [ -f "$DRTS_TIMING_STATE/freshclam_count" ]; then`,
+      `  read -r n < "$DRTS_TIMING_STATE/freshclam_count" || true`,
+      `fi`,
+      `n=$((n + 1))`,
+      `printf '%s\\n' "$n" > "$DRTS_TIMING_STATE/freshclam_count.tmp"`,
+      `mv "$DRTS_TIMING_STATE/freshclam_count.tmp" "$DRTS_TIMING_STATE/freshclam_count"`,
+      `is_delayed_invocation=0`,
+      `case ",$DRTS_N1_DELAYED_INVOCATION," in`,
+      `  *",$n,"*) is_delayed_invocation=1 ;;`,
+      `esac`,
+      `if [ "$is_delayed_invocation" -eq 1 ] && [ -n "$DRTS_N1_PRE_SAMPLE_DELAY_SECONDS" ]; then`,
+      `  /bin/sleep "$DRTS_N1_PRE_SAMPLE_DELAY_SECONDS"`,
+      `fi`,
+      `read -r t < "$DRTS_TIMING_STATE/virtual_seconds" || true`,
+      `printf '%s %s %s\\n' "$n" "$$" "$t" > "$DRTS_TIMING_STATE/freshclam_start_$n.tmp"`,
+      `mv "$DRTS_TIMING_STATE/freshclam_start_$n.tmp" "$DRTS_TIMING_STATE/freshclam_start_$n"`,
+      `printf '%s %s\\n' "$n" "$t" >> "$DRTS_TIMING_STATE/freshclam_events"`,
+      `printf 'ClamAV-VDB:2026-10-21:27315:1:1:fixture:fixture:fixture:fixture\\n' > "$CLAMAV_DB_DIR/daily.cvd"`,
+      `printf 'daily.cvd database is up-to-date (version: 27315, sigs: 1, f-level: 1, builder: fixture)\\n'`,
+      `rm -f "$DRTS_TIMING_STATE/freshclam_active_pid"`,
+      `printf '%s %s %s\\n' "$n" "$$" "$t" > "$DRTS_TIMING_STATE/freshclam_done_$n.tmp"`,
+      `mv "$DRTS_TIMING_STATE/freshclam_done_$n.tmp" "$DRTS_TIMING_STATE/freshclam_done_$n"`,
+      `if [ "$is_delayed_invocation" -eq 1 ] && [ -n "$DRTS_N1_PRE_EXIT_DELAY_SECONDS" ]; then`,
+      `  /bin/sleep "$DRTS_N1_PRE_EXIT_DELAY_SECONDS"`,
+      `fi`,
+    ].join("\n"),
+  );
+  writeMock(
+    join(binDir, "clamd"),
+    `trap 'exit 0' TERM INT\nwhile true; do /bin/sleep 0.02; done`,
+  );
+  writeMock(
+    join(binDir, "clamdscan"),
+    [
+      `n=0`,
+      `if [ -f "$DRTS_TIMING_STATE/ping_count" ]; then`,
+      `  read -r n < "$DRTS_TIMING_STATE/ping_count" || true`,
+      `fi`,
+      `n=$((n + 1)); printf '%s\\n' "$n" > "$DRTS_TIMING_STATE/ping_count"`,
+      `exit 1`,
+    ].join("\n"),
+  );
+  writeMock(
+    join(binDir, "sleep"),
+    [
+      `fail_handshake() {`,
+      `  printf '%s\\n' "$1" > "$DRTS_TIMING_STATE/handshake_error.tmp"`,
+      `  mv "$DRTS_TIMING_STATE/handshake_error.tmp" "$DRTS_TIMING_STATE/handshake_error"`,
+      `  while true; do /bin/sleep 0.02; done`,
+      `}`,
+      `if [ -f "$DRTS_TIMING_STATE/handshake_error" ]; then`,
+      `  while true; do /bin/sleep 0.02; done`,
+      `fi`,
+      `read -r old < "$DRTS_TIMING_STATE/virtual_seconds" || true`,
+      `expected_inv=""`,
+      `expected_completed_inv=""`,
+      `case "$old" in`,
+      `  0) expected_inv=1; expected_completed_inv=1 ;;`,
+      `  62) expected_inv=2; expected_completed_inv=2 ;;`,
+      `  64) expected_inv=3; expected_completed_inv=3 ;;`,
+      `  66) expected_inv=4; expected_completed_inv=4 ;;`,
+      `  68) expected_inv=5; expected_completed_inv=5 ;;`,
+      `  70) expected_inv=6; expected_completed_inv=6 ;;`,
+      `  63) expected_completed_inv=2 ;;`,
+      `  65) expected_completed_inv=3 ;;`,
+      `  67) expected_completed_inv=4 ;;`,
+      `  69) expected_completed_inv=5 ;;`,
+      `  71) expected_completed_inv=6 ;;`,
+      `  *)`,
+      `    if [ "$old" -ge 1 ] && [ "$old" -le 61 ]; then`,
+      `      expected_completed_inv=1`,
+      `    fi`,
+      `    ;;`,
+      `esac`,
+      `if [ -n "$expected_inv" ]; then`,
+      `  wait_ticks=0`,
+      `  while [ ! -f "$DRTS_TIMING_STATE/freshclam_start_$expected_inv" ] || [ ! -f "$DRTS_TIMING_STATE/freshclam_done_$expected_inv" ]; do`,
+      `    if [ -f "$DRTS_TIMING_STATE/handshake_error" ]; then`,
+      `      while true; do /bin/sleep 0.02; done`,
+      `    fi`,
+      `    if [ "$wait_ticks" -ge 200 ]; then`,
+      `      if [ ! -f "$DRTS_TIMING_STATE/freshclam_start_$expected_inv" ]; then`,
+      `        fail_handshake "missing freshclam_start_$expected_inv before leaving virtual_second=$old"`,
+      `      fi`,
+      `      fail_handshake "missing freshclam_done_$expected_inv before leaving virtual_second=$old"`,
+      `    fi`,
+      `    /bin/sleep 0.01`,
+      `    wait_ticks=$((wait_ticks + 1))`,
+      `  done`,
+      `  read -r start_inv start_pid start_sec < "$DRTS_TIMING_STATE/freshclam_start_$expected_inv"`,
+      `  read -r done_inv done_pid done_sec < "$DRTS_TIMING_STATE/freshclam_done_$expected_inv"`,
+      `  if [ "$start_inv" != "$expected_inv" ] || [ "$done_inv" != "$expected_inv" ] || [ "$start_pid" != "$done_pid" ] || [ "$start_sec" != "$old" ] || [ "$done_sec" != "$old" ]; then`,
+      `    fail_handshake "freshclam handshake mismatch at virtual_second=$old: start=($start_inv,$start_pid,$start_sec) done=($done_inv,$done_pid,$done_sec)"`,
+      `  fi`,
+      `  proc_completed=0`,
+      `  wait_ticks=0`,
+      `  while [ "$wait_ticks" -lt 200 ]; do`,
+      `    if ! kill -0 "$done_pid" 2>/dev/null || [ ! -e "/proc/$done_pid/stat" ]; then`,
+      `      proc_completed=1`,
+      `      break`,
+      `    fi`,
+      `    proc_stat=""`,
+      `    if read -r proc_stat < "/proc/$done_pid/stat" 2>/dev/null; then`,
+      `      case "$proc_stat" in`,
+      `        *"(freshclam) Z "* | *"(freshclam) X "* | *"(freshclam) x "*)`,
+      `          proc_completed=1`,
+      `          reap_ticks=0`,
+      `          while [ "$reap_ticks" -lt 5 ] && [ -e "/proc/$done_pid/stat" ]; do`,
+      `            /bin/sleep 0.01`,
+      `            reap_ticks=$((reap_ticks + 1))`,
+      `          done`,
+      `          break`,
+      `          ;;`,
+      `        *"(freshclam) "*)`,
+      `          ;;`,
+      `        *)`,
+      `          proc_completed=1`,
+      `          break`,
+      `          ;;`,
+      `      esac`,
+      `    else`,
+      `      proc_completed=1`,
+      `      break`,
+      `    fi`,
+      `    /bin/sleep 0.01`,
+      `    wait_ticks=$((wait_ticks + 1))`,
+      `  done`,
+      `  if [ "$proc_completed" -ne 1 ]; then`,
+      `    fail_handshake "freshclam pid=$done_pid did not complete for invocation=$expected_inv at virtual_second=$old"`,
+      `  fi`,
+      `fi`,
+      `if [ -n "$expected_completed_inv" ]; then`,
+      `  current_count=0`,
+      `  if [ -f "$DRTS_TIMING_STATE/freshclam_count" ]; then`,
+      `    read -r current_count < "$DRTS_TIMING_STATE/freshclam_count" || true`,
+      `  fi`,
+      `  if [ "$current_count" != "$expected_completed_inv" ]; then`,
+      `    fail_handshake "unexpected freshclam_count=$current_count (expected $expected_completed_inv) before leaving virtual_second=$old"`,
+      `  fi`,
+      `fi`,
+      `new=$((old + $1))`,
+      `printf '%s %s %s\\n' "$1" "$old" "$new" >> "$DRTS_TIMING_STATE/sleep_events"`,
+      `printf '%s\\n' "$new" > "$DRTS_TIMING_STATE/virtual_seconds.tmp"`,
+      `mv "$DRTS_TIMING_STATE/virtual_seconds.tmp" "$DRTS_TIMING_STATE/virtual_seconds"`,
+      `if [ "$new" -ge 72 ]; then`,
+      `  : > "$DRTS_TIMING_STATE/reached_poststartup_grace"`,
+      `  while true; do /bin/sleep 0.02; done`,
+      `fi`,
+      `exec /bin/sleep 0.001`,
+    ].join("\n"),
+  );
+
+  const child = spawn("sh", [scriptPath], {
+    env: {
+      ...process.env,
+      PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      CLAMAV_READY_MARKER: readyMarker,
+      CLAMAV_READY_VERSION_FILE: readyVersionFile,
+      CLAMAV_DB_DIR: dbDir,
+      FRESHCLAM_INTERVAL_SECONDS: "2",
+      DRTS_TIMING_STATE: stateDir,
+      DRTS_N1_DELAYED_INVOCATION: delayedInvocationsCsv,
+      DRTS_N1_PRE_SAMPLE_DELAY_SECONDS: options.preSampleDelaySeconds ?? "",
+      DRTS_N1_PRE_EXIT_DELAY_SECONDS: options.preExitDelaySeconds ?? "",
+    },
+    detached: true,
+    stdio: "ignore",
+  });
+
+  try {
+    const checkpointReached = await waitUntil(
+      () =>
+        existsSync(join(stateDir, "reached_poststartup_grace")) ||
+        existsSync(join(stateDir, "handshake_error")),
+      5000,
+    );
+    const handshakeError = existsSync(join(stateDir, "handshake_error"))
+      ? readFileSync(join(stateDir, "handshake_error"), "utf8").trim()
+      : null;
+    expect(handshakeError).toBeNull();
+    expect(checkpointReached).toBe(true);
+
+    let scriptAlive = false;
+    if (child.pid) {
+      try {
+        process.kill(child.pid, 0);
+        scriptAlive = true;
+      } catch {
+        scriptAlive = false;
+      }
+    }
+
+    const totalPingCalls = Number(
+      readFileSync(join(stateDir, "ping_count"), "utf8").trim(),
+    );
+    const virtualSecondAtCheckpoint = Number(
+      readFileSync(join(stateDir, "virtual_seconds"), "utf8").trim(),
+    );
+    const freshclamEvents = readFileSync(
+      join(stateDir, "freshclam_events"),
+      "utf8",
+    )
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        const [invocation, virtualSecond] = line.trim().split(/\s+/);
+        return {
+          invocation: Number(invocation),
+          virtual_second: Number(virtualSecond),
+        };
+      });
+
+    return {
+      checkpointReached,
+      scriptAlive,
+      totalPingCalls,
+      virtualSecondAtCheckpoint,
+      freshclamEvents,
+      readyMarkerExists: existsSync(readyMarker),
+      expectedVersionFileExists: existsSync(readyVersionFile),
+      expectedVersion: existsSync(readyVersionFile)
+        ? readFileSync(readyVersionFile, "utf8").trim()
+        : null,
+    };
+  } finally {
+    if (child.pid) {
+      try {
+        process.kill(-child.pid, "SIGTERM");
+      } catch {
+        // already exited
+      }
+    }
+  }
+}
+
 describe("clamd-entrypoint.sh late-ready marker recovery after startup probe ceiling", () => {
   it("proves original cf134 entrypoint is red on the 60-failed-probes-then-ready boundary while the candidate entrypoint recovers green before the 3600s sleep", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "clamd-cf134-compare-"));
@@ -1098,123 +1394,21 @@ describe("clamd-entrypoint.sh late-ready marker recovery after startup probe cei
   }, 15000);
 
   it("continues periodic freshclam refresh on each configured interval even when clamd stays alive and ping never succeeds across virtual seconds 0..72", async () => {
-    async function runNeverReadyPeriodicRefreshScenario(scriptPath: string) {
-      const dir = mkdtempSync(
-        join(tmpdir(), "clamd-never-ready-periodic-virtual-"),
-      );
-      const binDir = join(dir, "bin");
-      const dbDir = join(dir, "db");
-      const stateDir = join(dir, "state");
-      const readyMarker = join(dir, "ready", "ready");
-      mkdirSync(binDir);
-      mkdirSync(dbDir);
-      mkdirSync(stateDir);
-      writeFileSync(join(stateDir, "virtual_seconds"), "0");
-
-      writeMock(
-        join(binDir, "freshclam"),
-        [
-          `n=0; [ ! -f "$DRTS_TIMING_STATE/freshclam_count" ] || n=$(cat "$DRTS_TIMING_STATE/freshclam_count")`,
-          `n=$((n + 1)); printf '%s' "$n" > "$DRTS_TIMING_STATE/freshclam_count"`,
-          `t=$(cat "$DRTS_TIMING_STATE/virtual_seconds"); printf '%s %s\\n' "$n" "$t" >> "$DRTS_TIMING_STATE/freshclam_events"`,
-          `printf 'ClamAV-VDB:2026-10-21:27315:1:1:fixture:fixture:fixture:fixture\\n' > "$CLAMAV_DB_DIR/daily.cvd"`,
-          `printf 'daily.cvd database is up-to-date (version: 27315, sigs: 1, f-level: 1, builder: fixture)\\n'`,
-        ].join("\n"),
-      );
-      writeMock(
-        join(binDir, "clamd"),
-        `trap 'exit 0' TERM INT\nwhile true; do /bin/sleep 0.02; done`,
-      );
-      writeMock(
-        join(binDir, "clamdscan"),
-        [
-          `n=0; [ ! -f "$DRTS_TIMING_STATE/ping_count" ] || n=$(cat "$DRTS_TIMING_STATE/ping_count")`,
-          `n=$((n + 1)); printf '%s' "$n" > "$DRTS_TIMING_STATE/ping_count"`,
-          `exit 1`,
-        ].join("\n"),
-      );
-      writeMock(
-        join(binDir, "sleep"),
-        [
-          `old=$(cat "$DRTS_TIMING_STATE/virtual_seconds")`,
-          `new=$((old + $1))`,
-          `printf '%s %s %s\\n' "$1" "$old" "$new" >> "$DRTS_TIMING_STATE/sleep_events"`,
-          `printf '%s' "$new" > "$DRTS_TIMING_STATE/virtual_seconds"`,
-          `if [ "$new" -ge 72 ]; then`,
-          `  : > "$DRTS_TIMING_STATE/reached_poststartup_grace"`,
-          `  while true; do /bin/sleep 0.02; done`,
-          `fi`,
-          `exec /bin/sleep 0.001`,
-        ].join("\n"),
-      );
-
-      const child = spawn("sh", [scriptPath], {
-        env: {
-          ...process.env,
-          PATH: `${binDir}:${process.env.PATH ?? ""}`,
-          CLAMAV_READY_MARKER: readyMarker,
-          CLAMAV_DB_DIR: dbDir,
-          FRESHCLAM_INTERVAL_SECONDS: "2",
-          DRTS_TIMING_STATE: stateDir,
-        },
-        detached: true,
-        stdio: "ignore",
+    async function runNeverReadyPeriodicRefreshScenario(
+      scriptPath: string,
+      options?: NeverReadyVirtualClockDelayOptions,
+    ) {
+      const result = await runNeverReadyVirtualClockScenario(scriptPath, {
+        dirPrefix: "clamd-never-ready-periodic-virtual-",
+        ...options,
       });
-
-      try {
-        const checkpointReached = await waitUntil(
-          () => existsSync(join(stateDir, "reached_poststartup_grace")),
-          5000,
-        );
-        expect(checkpointReached).toBe(true);
-
-        let scriptAlive = false;
-        if (child.pid) {
-          try {
-            process.kill(child.pid, 0);
-            scriptAlive = true;
-          } catch {
-            scriptAlive = false;
-          }
-        }
-
-        const totalPingCalls = Number(
-          readFileSync(join(stateDir, "ping_count"), "utf8").trim(),
-        );
-        const virtualSecondAtCheckpoint = Number(
-          readFileSync(join(stateDir, "virtual_seconds"), "utf8").trim(),
-        );
-        const freshclamEvents = readFileSync(
-          join(stateDir, "freshclam_events"),
-          "utf8",
-        )
-          .trim()
-          .split("\n")
-          .filter(Boolean)
-          .map((line) => {
-            const [invocation, virtualSecond] = line.trim().split(/\s+/);
-            return {
-              invocation: Number(invocation),
-              virtual_second: Number(virtualSecond),
-            };
-          });
-
-        return {
-          checkpointReached,
-          scriptAlive,
-          totalPingCalls,
-          virtualSecondAtCheckpoint,
-          freshclamEvents,
-        };
-      } finally {
-        if (child.pid) {
-          try {
-            process.kill(-child.pid, "SIGTERM");
-          } catch {
-            // already exited
-          }
-        }
-      }
+      return {
+        checkpointReached: result.checkpointReached,
+        scriptAlive: result.scriptAlive,
+        totalPingCalls: result.totalPingCalls,
+        virtualSecondAtCheckpoint: result.virtualSecondAtCheckpoint,
+        freshclamEvents: result.freshclamEvents,
+      };
     }
 
     const tempDir = mkdtempSync(
@@ -1244,6 +1438,25 @@ describe("clamd-entrypoint.sh late-ready marker recovery after startup probe cei
     const candidateResult =
       await runNeverReadyPeriodicRefreshScenario(ENTRYPOINT);
     expect(candidateResult).toEqual({
+      checkpointReached: true,
+      scriptAlive: true,
+      totalPingCalls: 72,
+      virtualSecondAtCheckpoint: 72,
+      freshclamEvents: expectedFreshclamSchedule,
+    });
+
+    // Determinism probe: when invocations 5 (t=68) and 6 (t=70) are delayed
+    // past start_periodic_freshclam_refresh's 5x10ms initial wait window and
+    // exit while the watchdog is blocked in mock sleep, the shared virtual-clock
+    // handshake ensures invocation 5 finishes before t=70 and invocation 6
+    // finishes at t=70 before the t=72 checkpoint is reached:
+    const delayedTailRefreshesResult =
+      await runNeverReadyPeriodicRefreshScenario(ENTRYPOINT, {
+        delayedInvocation: [5, 6],
+        preSampleDelaySeconds: "0.09",
+        preExitDelaySeconds: "0.02",
+      });
+    expect(delayedTailRefreshesResult).toEqual({
       checkpointReached: true,
       scriptAlive: true,
       totalPingCalls: 72,
@@ -1653,265 +1866,20 @@ describe("clamd-entrypoint.sh late-ready marker recovery after startup probe cei
   it("proves 760260 is red by falsely publishing marker/version on periodic freshclam refresh when clamd never answers ping across virtual seconds 0..72 while the candidate keeps periodic refresh running without publishing marker or version (N1)", async () => {
     async function runNeverReadyMarkerScenario(
       scriptPath: string,
-      options?: {
-        delayedInvocation?: number;
-        preSampleDelaySeconds?: string;
-        preExitDelaySeconds?: string;
-      },
+      options?: NeverReadyVirtualClockDelayOptions,
     ) {
-      const dir = mkdtempSync(join(tmpdir(), "clamd-n1-never-ready-marker-"));
-      const binDir = join(dir, "bin");
-      const dbDir = join(dir, "db");
-      const stateDir = join(dir, "state");
-      const readyMarker = join(dir, "ready", "ready");
-      const readyVersionFile = `${readyMarker}.version`;
-      mkdirSync(binDir);
-      mkdirSync(dbDir);
-      mkdirSync(stateDir);
-      writeFileSync(join(stateDir, "virtual_seconds"), "0\n");
-
-      writeMock(
-        join(binDir, "freshclam"),
-        [
-          `if [ -f "$DRTS_TIMING_STATE/freshclam_active_pid" ]; then`,
-          `  active_pid=""`,
-          `  read -r active_pid < "$DRTS_TIMING_STATE/freshclam_active_pid" 2>/dev/null || true`,
-          `  if [ -n "$active_pid" ] && kill -0 "$active_pid" 2>/dev/null && [ -r "/proc/$active_pid/stat" ]; then`,
-          `    active_stat=""`,
-          `    read -r active_stat < "/proc/$active_pid/stat" 2>/dev/null || true`,
-          `    case "$active_stat" in`,
-          `      *"(freshclam) Z "* | *"(freshclam) X "* | *"(freshclam) x "*) ;;`,
-          `      *"(freshclam) "*)`,
-          `        printf 'overlapping freshclam invocation while pid=%s is still active\\n' "$active_pid" > "$DRTS_TIMING_STATE/handshake_error.tmp"`,
-          `        mv "$DRTS_TIMING_STATE/handshake_error.tmp" "$DRTS_TIMING_STATE/handshake_error"`,
-          `        exit 1`,
-          `        ;;`,
-          `    esac`,
-          `  fi`,
-          `fi`,
-          `printf '%s\\n' "$$" > "$DRTS_TIMING_STATE/freshclam_active_pid.tmp"`,
-          `mv "$DRTS_TIMING_STATE/freshclam_active_pid.tmp" "$DRTS_TIMING_STATE/freshclam_active_pid"`,
-          `n=0`,
-          `if [ -f "$DRTS_TIMING_STATE/freshclam_count" ]; then`,
-          `  read -r n < "$DRTS_TIMING_STATE/freshclam_count" || true`,
-          `fi`,
-          `n=$((n + 1))`,
-          `printf '%s\\n' "$n" > "$DRTS_TIMING_STATE/freshclam_count.tmp"`,
-          `mv "$DRTS_TIMING_STATE/freshclam_count.tmp" "$DRTS_TIMING_STATE/freshclam_count"`,
-          `if [ -n "$DRTS_N1_DELAYED_INVOCATION" ] && [ "$n" = "$DRTS_N1_DELAYED_INVOCATION" ] && [ -n "$DRTS_N1_PRE_SAMPLE_DELAY_SECONDS" ]; then`,
-          `  /bin/sleep "$DRTS_N1_PRE_SAMPLE_DELAY_SECONDS"`,
-          `fi`,
-          `read -r t < "$DRTS_TIMING_STATE/virtual_seconds" || true`,
-          `printf '%s %s %s\\n' "$n" "$$" "$t" > "$DRTS_TIMING_STATE/freshclam_start_$n.tmp"`,
-          `mv "$DRTS_TIMING_STATE/freshclam_start_$n.tmp" "$DRTS_TIMING_STATE/freshclam_start_$n"`,
-          `printf '%s %s\\n' "$n" "$t" >> "$DRTS_TIMING_STATE/freshclam_events"`,
-          `printf 'ClamAV-VDB:2026-10-21:27315:1:1:fixture:fixture:fixture:fixture\\n' > "$CLAMAV_DB_DIR/daily.cvd"`,
-          `printf 'daily.cvd database is up-to-date (version: 27315, sigs: 1, f-level: 1, builder: fixture)\\n'`,
-          `rm -f "$DRTS_TIMING_STATE/freshclam_active_pid"`,
-          `printf '%s %s %s\\n' "$n" "$$" "$t" > "$DRTS_TIMING_STATE/freshclam_done_$n.tmp"`,
-          `mv "$DRTS_TIMING_STATE/freshclam_done_$n.tmp" "$DRTS_TIMING_STATE/freshclam_done_$n"`,
-          `if [ -n "$DRTS_N1_DELAYED_INVOCATION" ] && [ "$n" = "$DRTS_N1_DELAYED_INVOCATION" ] && [ -n "$DRTS_N1_PRE_EXIT_DELAY_SECONDS" ]; then`,
-          `  /bin/sleep "$DRTS_N1_PRE_EXIT_DELAY_SECONDS"`,
-          `fi`,
-        ].join("\n"),
-      );
-      writeMock(
-        join(binDir, "clamd"),
-        `trap 'exit 0' TERM INT\nwhile true; do /bin/sleep 0.02; done`,
-      );
-      writeMock(
-        join(binDir, "clamdscan"),
-        [
-          `n=0`,
-          `if [ -f "$DRTS_TIMING_STATE/ping_count" ]; then`,
-          `  read -r n < "$DRTS_TIMING_STATE/ping_count" || true`,
-          `fi`,
-          `n=$((n + 1)); printf '%s\\n' "$n" > "$DRTS_TIMING_STATE/ping_count"`,
-          `exit 1`,
-        ].join("\n"),
-      );
-      writeMock(
-        join(binDir, "sleep"),
-        [
-          `fail_handshake() {`,
-          `  printf '%s\\n' "$1" > "$DRTS_TIMING_STATE/handshake_error.tmp"`,
-          `  mv "$DRTS_TIMING_STATE/handshake_error.tmp" "$DRTS_TIMING_STATE/handshake_error"`,
-          `  while true; do /bin/sleep 0.02; done`,
-          `}`,
-          `if [ -f "$DRTS_TIMING_STATE/handshake_error" ]; then`,
-          `  while true; do /bin/sleep 0.02; done`,
-          `fi`,
-          `read -r old < "$DRTS_TIMING_STATE/virtual_seconds" || true`,
-          `expected_inv=""`,
-          `expected_completed_inv=""`,
-          `case "$old" in`,
-          `  0) expected_inv=1; expected_completed_inv=1 ;;`,
-          `  62) expected_inv=2; expected_completed_inv=2 ;;`,
-          `  64) expected_inv=3; expected_completed_inv=3 ;;`,
-          `  66) expected_inv=4; expected_completed_inv=4 ;;`,
-          `  68) expected_inv=5; expected_completed_inv=5 ;;`,
-          `  70) expected_inv=6; expected_completed_inv=6 ;;`,
-          `  63) expected_completed_inv=2 ;;`,
-          `  65) expected_completed_inv=3 ;;`,
-          `  67) expected_completed_inv=4 ;;`,
-          `  69) expected_completed_inv=5 ;;`,
-          `  71) expected_completed_inv=6 ;;`,
-          `  *)`,
-          `    if [ "$old" -ge 1 ] && [ "$old" -le 61 ]; then`,
-          `      expected_completed_inv=1`,
-          `    fi`,
-          `    ;;`,
-          `esac`,
-          `if [ -n "$expected_inv" ]; then`,
-          `  wait_ticks=0`,
-          `  while [ ! -f "$DRTS_TIMING_STATE/freshclam_start_$expected_inv" ] || [ ! -f "$DRTS_TIMING_STATE/freshclam_done_$expected_inv" ]; do`,
-          `    if [ -f "$DRTS_TIMING_STATE/handshake_error" ]; then`,
-          `      while true; do /bin/sleep 0.02; done`,
-          `    fi`,
-          `    if [ "$wait_ticks" -ge 200 ]; then`,
-          `      if [ ! -f "$DRTS_TIMING_STATE/freshclam_start_$expected_inv" ]; then`,
-          `        fail_handshake "missing freshclam_start_$expected_inv before leaving virtual_second=$old"`,
-          `      fi`,
-          `      fail_handshake "missing freshclam_done_$expected_inv before leaving virtual_second=$old"`,
-          `    fi`,
-          `    /bin/sleep 0.01`,
-          `    wait_ticks=$((wait_ticks + 1))`,
-          `  done`,
-          `  read -r start_inv start_pid start_sec < "$DRTS_TIMING_STATE/freshclam_start_$expected_inv"`,
-          `  read -r done_inv done_pid done_sec < "$DRTS_TIMING_STATE/freshclam_done_$expected_inv"`,
-          `  if [ "$start_inv" != "$expected_inv" ] || [ "$done_inv" != "$expected_inv" ] || [ "$start_pid" != "$done_pid" ] || [ "$start_sec" != "$old" ] || [ "$done_sec" != "$old" ]; then`,
-          `    fail_handshake "freshclam handshake mismatch at virtual_second=$old: start=($start_inv,$start_pid,$start_sec) done=($done_inv,$done_pid,$done_sec)"`,
-          `  fi`,
-          `  proc_completed=0`,
-          `  wait_ticks=0`,
-          `  while [ "$wait_ticks" -lt 200 ]; do`,
-          `    if ! kill -0 "$done_pid" 2>/dev/null || [ ! -e "/proc/$done_pid/stat" ]; then`,
-          `      proc_completed=1`,
-          `      break`,
-          `    fi`,
-          `    proc_stat=""`,
-          `    if read -r proc_stat < "/proc/$done_pid/stat" 2>/dev/null; then`,
-          `      case "$proc_stat" in`,
-          `        *"(freshclam) Z "* | *"(freshclam) X "* | *"(freshclam) x "*)`,
-          `          proc_completed=1`,
-          `          reap_ticks=0`,
-          `          while [ "$reap_ticks" -lt 5 ] && [ -e "/proc/$done_pid/stat" ]; do`,
-          `            /bin/sleep 0.01`,
-          `            reap_ticks=$((reap_ticks + 1))`,
-          `          done`,
-          `          break`,
-          `          ;;`,
-          `        *"(freshclam) "*)`,
-          `          ;;`,
-          `        *)`,
-          `          proc_completed=1`,
-          `          break`,
-          `          ;;`,
-          `      esac`,
-          `    else`,
-          `      proc_completed=1`,
-          `      break`,
-          `    fi`,
-          `    /bin/sleep 0.01`,
-          `    wait_ticks=$((wait_ticks + 1))`,
-          `  done`,
-          `  if [ "$proc_completed" -ne 1 ]; then`,
-          `    fail_handshake "freshclam pid=$done_pid did not complete for invocation=$expected_inv at virtual_second=$old"`,
-          `  fi`,
-          `fi`,
-          `if [ -n "$expected_completed_inv" ]; then`,
-          `  current_count=0`,
-          `  if [ -f "$DRTS_TIMING_STATE/freshclam_count" ]; then`,
-          `    read -r current_count < "$DRTS_TIMING_STATE/freshclam_count" || true`,
-          `  fi`,
-          `  if [ "$current_count" != "$expected_completed_inv" ]; then`,
-          `    fail_handshake "unexpected freshclam_count=$current_count (expected $expected_completed_inv) before leaving virtual_second=$old"`,
-          `  fi`,
-          `fi`,
-          `new=$((old + $1))`,
-          `printf '%s %s %s\\n' "$1" "$old" "$new" >> "$DRTS_TIMING_STATE/sleep_events"`,
-          `printf '%s\\n' "$new" > "$DRTS_TIMING_STATE/virtual_seconds.tmp"`,
-          `mv "$DRTS_TIMING_STATE/virtual_seconds.tmp" "$DRTS_TIMING_STATE/virtual_seconds"`,
-          `if [ "$new" -ge 72 ]; then`,
-          `  : > "$DRTS_TIMING_STATE/reached_poststartup_grace"`,
-          `  while true; do /bin/sleep 0.02; done`,
-          `fi`,
-          `exec /bin/sleep 0.001`,
-        ].join("\n"),
-      );
-
-      const child = spawn("sh", [scriptPath], {
-        env: {
-          ...process.env,
-          PATH: `${binDir}:${process.env.PATH ?? ""}`,
-          CLAMAV_READY_MARKER: readyMarker,
-          CLAMAV_READY_VERSION_FILE: readyVersionFile,
-          CLAMAV_DB_DIR: dbDir,
-          FRESHCLAM_INTERVAL_SECONDS: "2",
-          DRTS_TIMING_STATE: stateDir,
-          DRTS_N1_DELAYED_INVOCATION:
-            options?.delayedInvocation !== undefined
-              ? String(options.delayedInvocation)
-              : "",
-          DRTS_N1_PRE_SAMPLE_DELAY_SECONDS:
-            options?.preSampleDelaySeconds ?? "",
-          DRTS_N1_PRE_EXIT_DELAY_SECONDS: options?.preExitDelaySeconds ?? "",
-        },
-        detached: true,
-        stdio: "ignore",
+      const result = await runNeverReadyVirtualClockScenario(scriptPath, {
+        dirPrefix: "clamd-n1-never-ready-marker-",
+        ...options,
       });
-
-      try {
-        const checkpointReached = await waitUntil(
-          () =>
-            existsSync(join(stateDir, "reached_poststartup_grace")) ||
-            existsSync(join(stateDir, "handshake_error")),
-          5000,
-        );
-        const handshakeError = existsSync(join(stateDir, "handshake_error"))
-          ? readFileSync(join(stateDir, "handshake_error"), "utf8").trim()
-          : null;
-        expect(handshakeError).toBeNull();
-        expect(checkpointReached).toBe(true);
-
-        const freshclamEvents = readFileSync(
-          join(stateDir, "freshclam_events"),
-          "utf8",
-        )
-          .trim()
-          .split("\n")
-          .filter(Boolean)
-          .map((line) => {
-            const [invocation, virtualSecond] = line.trim().split(/\s+/);
-            return {
-              invocation: Number(invocation),
-              virtual_second: Number(virtualSecond),
-            };
-          });
-
-        return {
-          totalFailedPings: Number(
-            readFileSync(join(stateDir, "ping_count"), "utf8").trim(),
-          ),
-          virtualSecond: Number(
-            readFileSync(join(stateDir, "virtual_seconds"), "utf8").trim(),
-          ),
-          freshclamEvents,
-          readyMarkerExists: existsSync(readyMarker),
-          expectedVersionFileExists: existsSync(readyVersionFile),
-          expectedVersion: existsSync(readyVersionFile)
-            ? readFileSync(readyVersionFile, "utf8").trim()
-            : null,
-        };
-      } finally {
-        if (child.pid) {
-          try {
-            process.kill(-child.pid, "SIGTERM");
-          } catch {
-            // already exited
-          }
-        }
-      }
+      return {
+        totalFailedPings: result.totalPingCalls,
+        virtualSecond: result.virtualSecondAtCheckpoint,
+        freshclamEvents: result.freshclamEvents,
+        readyMarkerExists: result.readyMarkerExists,
+        expectedVersionFileExists: result.expectedVersionFileExists,
+        expectedVersion: result.expectedVersion,
+      };
     }
 
     const tempDir = mkdtempSync(join(tmpdir(), "clamd-n1-760260-compare-"));

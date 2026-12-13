@@ -55,6 +55,10 @@ const context = {
   },
   issues: [],
   fallbackEntry: null,
+  // This file exercises quote/booking wiring, not the no-session-data
+  // prefill behavior (covered by referral-embed-no-hardcoded-resident-data),
+  // so it keeps demo mode on to get a populated starting form.
+  demoTrip: true,
 };
 let root: Root | undefined;
 afterEach(() => {
@@ -681,7 +685,11 @@ for (const locale of ["zh", "en"] as const) {
       const host = mount(
         <LanguageProvider defaultLocale={locale}>
           <PassengerEmbed
-            context={{ ...context, screen: "trip" } as never}
+            // demoTrip off: this block asserts the real trip card against
+            // controlled liveData and that no network call happens on mount;
+            // the demo trip heartbeat/controls (gated by demoTrip) are a
+            // separate concern covered elsewhere and would call fetch().
+            context={{ ...context, screen: "trip", demoTrip: false } as never}
             liveData={{
               activeTrip: { active: true, trip },
               selectedOrderId: trip.orderId,
@@ -1043,6 +1051,13 @@ function stubFeeAwareFetch(_name: "fetch", port: unknown) {
   vi.stubGlobal(
     "fetch",
     async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (
+        String(input) === "/api/referral/history" &&
+        (init?.method ?? "GET") === "GET" &&
+        init?.body == null
+      ) {
+        return ok({ items: [] });
+      }
       if (String(input) === "/api/referral/fees")
         return Response.json({
           ok: true,

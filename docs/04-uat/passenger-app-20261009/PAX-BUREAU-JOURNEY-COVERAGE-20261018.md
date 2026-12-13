@@ -77,7 +77,7 @@ Supervisor 正常補配兩個 API 原檔後，`passenger-booking.service.ts` 用
 - VM 僅 socket-free lint／unit／typecheck；不開產品、browser、HTTP、Postgres、Compose 或 Expo runtime。
 - config 延用原 hosted job／正式 migrations／disposable database，保留舊 suite。bureau job 的原五 OTP 加新多角色案例；40 分鐘 job budget 與每案例等待分開，業務 OTP300000／resend60000／quote15min／acceptance60／matching90 不縮短。新增跨角色案例包含正常完程與兩條 CRM 旅程，case budget 八分鐘，仍待自己的 hosted 實測時長。
 - shared `webServer=[]`；Driver 用 `PAX_REVIEW_DRIVER_ORIGIN/review-driver`（目前 private Ops mount），非 shared 用原3101 standalone。Ops／Driver 分別沿 `PAX_REVIEW_OPS_ID_TOKEN`／`PAX_REVIEW_DRIVER_ID_TOKEN` 正確 audience；public Passenger context 不附 GCP token，僅非 public Passenger 沿其原 token。app OTP/session/Driver JWT 全保留。
-- shared fresh identities 由 `PAX_BUREAU_PHONES` JSON 明示分配既有 `09000000xx` 合成池，keys 為 consent／wrong／resend／expiry／returning／trip／reliability／matching。各 case 分配號碼不可重複；wrong-code 案分配的帳戶亦供真跨帳戶拒絕驗證，其首次合法 OTP 仍須實際看見 first-consent gate；不假設兩案先後順序。沒有清使用者、偽造驗證或注入 storageState。
+- shared fresh identities 由 `PAX_BUREAU_PHONES` JSON 明示分配 bureau-reserved `0900000100`–`0900000999` 合成池（PAX-BUREAU-SYNTHETIC-POOL-20261209 起；原 `09000000xx`／`0900000000`–`0900000099` 保留給 deploy-dev rehearsal，`shared-runtime-check.py`／`review-runtime.ts`的`bureauPhone`唯讀拒絕該舊區段，兩池不再互相碰撞），keys 為 consent／wrong／resend／expiry／returning／trip／reliability／matching。各 case 分配號碼不可重複；wrong-code 案分配的帳戶亦供真跨帳戶拒絕驗證，其首次合法 OTP 仍須實際看見 first-consent gate；不假設兩案先後順序。沒有清使用者、偽造驗證或注入 storageState。分配規則與已耗用區段見下方「bureau-reserved 門號分配規則」。
 - 用原 `recordOrderEvidence` 保存正式 PG joins／共享 owned readback 與原圖；不開 trace/video 記錄 OTP、Driver registration 或 headers。失敗仍失敗；原 interrupted recovery 只處置自身新單，on_trip／proof_pending 不強制取消。UC08 僅 hosted external supply row 精確復原，不刪資料。
 
 ### 可執行的 shared hosted 入口
@@ -442,3 +442,24 @@ Reviewer Gemini2 先核准候選 `86df25c6abb885418457ad46955f2cace95e85b1`（`r
 其他必要檢查（修正後）：`pnpm exec vitest run tests/unit/pax-bureau-journey-coverage-20261018/` exit0（12 檔 PASS／1 skip，103 PASS／4 skip；skip 為需原生 PostgreSQL 的 `booking-replay.native-postgres.test.ts`）；同樣 import `ride-controls` 的 `tests/unit/pax-review-shared-order-demo-20261015/` exit0（27 檔 PASS／3 skip，178 PASS／3 skip）；`pnpm exec eslint --max-warnings=0`（`ride-controls.tsx`、`ride-controls-authority-sync.test.tsx`）exit0；`node tools/ci/i18n-guard.mjs` exit0（714 檔／96 baseline 豁免，無新 UI 文案）；Passenger app `pnpm typecheck` 先因未建置 `@drts/control-plane-auth` dist 回 exit2，`pnpm --filter @drts/control-plane-auth run build` 後 exit0；`pnpm run typecheck:root` 以預設 heap 於雲端 session OOM（exit134），以 `NODE_OPTIONS=--max-old-space-size=8192` 重跑 exit0。`pnpm install --frozen-lockfile --config.engine-strict=false` exit0，lockfile 未變。
 
 未執行／需人處理：Playwright／E2E 與 `pax-bureau-coverage_same-release-hosted-journeys` 需新不可變候選、自身完整 CI 與 hosted 環境，本輪未執行亦不宣稱通過；`pax-bureau-coverage_each-finding-real-evidence-and-applicability` 本輪以上表 source 行號與修正前／後 unit 對照提供此 reopen finding 的證據。
+
+## 2026-12-09 PAX-BUREAU-SYNTHETIC-POOL-20261209：為 bureau shared run 保留獨立合成門號區段
+
+11-28 shared run `46132725001` 因 bureau 分配與 deploy-dev rehearsal（`rehearsal-passenger.ts` 的 `rehearsalPhones`）共用同一個 `0900000000`–`0900000099` 合成池而互相碰撞；12-08 `PAX-REHEARSAL-VERIFIED-CONTACT-PHONE-20261208`（#3689）已修復 rehearsal 側在 `REQUIRE_SMS_VERIFICATION=true` 下的 contact-phone 驗證，但未解決兩池共用的碰撞根因。本輪只新開一個與 rehearsal 互斥的區段供 bureau 專用，原 rehearsal 區段、`REQUIRE_SMS_VERIFICATION` 開關語意與其餘 UC01–16 範圍不變。
+
+### bureau-reserved 門號分配規則
+
+- `0900000000`–`0900000099`：保留給 deploy-dev rehearsal 專用（`rehearsal-passenger.ts` 的 `rehearsalPhones`），bureau 不得分配。`shared-runtime-check.py`、`review-runtime.ts` 的 `bureauPhone` 均唯讀檢查並拒絕此區段用於 `PAX_BUREAU_PHONES`。
+- `0900000100`–`0900000999`：新保留給 bureau shared run 專用（`PAX_BUREAU_PHONES` 的 consent／wrong／resend／expiry／returning／trip／reliability／matching 八個 keys）。兩區段互斥，故 bureau 與同時進行的 rehearsal 不再共用帳戶狀態（OTP 嘗試次數、first-consent、contactPhoneVerified 等皆為逐號碼累積）。
+- review-demo OTP 入口（`review-demo.config.ts` 的 `isSyntheticReviewMobile`、`review-demo.controller.ts` 的 OTP 路由）放寬為同時接受上述兩區段的聯集 `0900000000`–`0900000999`；`reviewDemoEnabled` 的正式環境拒絕與既有非正式環境放行不變，故此聯集僅在 review demo 啟用且非 production 時才生效。
+- 已耗用區段（bureau 專用池內，依實際觸發的 shared run 記錄；尚未有任何 run 使用新區段觸發，故目前為空）：
+
+  | 日期 | run ID | 分配（consent/wrong/resend/expiry/returning/trip/reliability/matching） |
+  | ---- | ------ | ------------------------------------------------------------------------ |
+  | （尚無） | — | — |
+
+  觸發新的 `shared_bureau=true` 前，先在此表新增一列記錄本輪選用的八個號碼與對應 run ID，避免與其他尚未結束或未來的 run 重複分配同一帳戶；不得回收仍可能被其他 in-flight run 引用的號碼。
+
+其他必要檢查：`pnpm --filter @drts/api exec vitest run tests/unit/passenger-review-demo-otp.test.ts tests/unit/passenger-review-demo-synthetic-pool.test.ts` exit0（2 檔／14 pass）；`pnpm exec vitest run tests/unit/pax-bureau-journey-coverage-20261018/review-runtime.test.ts` exit0（4 pass）；`python3 -B -m unittest discover -s tests/unit/pax-bureau-journey-coverage-20261018 -p test_shared_runtime_check.py` exit0（8 pass）；`pnpm exec eslint --max-warnings=0` 針對本輪改動檔案 exit0；`pnpm --filter @drts/contracts run build` 後 `pnpm --filter @drts/api run typecheck` 僅餘與本輪無關的既有 VM 環境缺口（`express`／`otplib`／`nodemailer`／`@drts/control-plane-auth` 型別於本機 node_modules 缺失、`voice-booking` 對 `@drts/contracts` 舊型別名稱的既有落差），皆與 `review-demo`／bureau 測試檔案無關，非本輪改動引入。
+
+未執行／需人處理：Playwright／E2E 與 hosted `shared-bureau-acceptance` job 本輪僅改 source／單元測試／本文件，尚未在任何不可變候選上觸發；merge 後的 CI、reviewer 核准與 deploy-dev 綠燈皆待走 candidate lifecycle。

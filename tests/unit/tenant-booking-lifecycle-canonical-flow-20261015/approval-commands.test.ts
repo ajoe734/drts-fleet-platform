@@ -14,6 +14,10 @@ import {
   tenantId,
   clone,
 } from "./fixtures";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 const requestTable = "core.phase1_tenant_approval_requests";
 const decisionTable = "core.phase1_tenant_approval_decisions";
@@ -60,6 +64,18 @@ async function approvalHarness(
         : [{ kind: "tenant_finance_admin" }, { kind: "tenant_admin" }],
   });
   const h = harness(order(), undefined, tenant);
+  (
+    h.service as unknown as {
+      passengerRouteGeoService: unknown;
+      referralFareRepository: unknown;
+    }
+  ).passengerRouteGeoService = createEnterpriseGeoServiceStub();
+  (
+    h.service as unknown as {
+      passengerRouteGeoService: unknown;
+      referralFareRepository: unknown;
+    }
+  ).referralFareRepository = createEnterpriseFareRepositoryStub();
   const booking = await h.service.createTenantBooking(
     {
       businessDispatchSubtype: "enterprise_dispatch",
@@ -350,9 +366,15 @@ describe("original mounted approval → request/decision/order/quota canonical c
   );
   it("moves original period reserve with release+reserve, retries unchanged input without double count", async () => {
     const h = await approvalHarness();
-    const next = new Date(Date.now());
-    next.setUTCMonth(next.getUTCMonth() + 1);
-    next.setUTCHours(14, 0, 0, 0);
+    // A fixed +45d offset from the booking's own window (not "now") avoids a
+    // false same-period result when UTC and the Asia/Taipei quota period
+    // clock straddle a month boundary.
+    const next = new Date(
+      new Date(
+        h.service.getOrder(h.booking.orderId).reservationWindowStart!,
+      ).getTime() +
+        45 * 24 * 3600_000,
+    );
     const command = { reservationWindowStart: next.toISOString() };
     await h.service.updateTenantBooking(tenantId, h.booking.bookingId, command);
     const ledger = clone(h.db.tables[ledgerTable]!);
@@ -404,8 +426,14 @@ describe("original mounted approval → request/decision/order/quota canonical c
     const before = h.tenant.createGovernanceMutationSnapshot();
     const beforeOrder = h.service.getOrder(h.booking.orderId);
     h.db.failTable = ledgerTable;
-    const next = new Date(Date.now());
-    next.setUTCMonth(next.getUTCMonth() + 1);
+    // See the +45d note above: this must land in a different quota period
+    // than the booking's own window, not just a different UTC calendar month.
+    const next = new Date(
+      new Date(
+        h.service.getOrder(h.booking.orderId).reservationWindowStart!,
+      ).getTime() +
+        45 * 24 * 3600_000,
+    );
     await expect(
       h.service.updateTenantBooking(tenantId, h.booking.bookingId, {
         reservationWindowStart: next.toISOString(),
@@ -450,9 +478,14 @@ describe("original mounted approval → request/decision/order/quota canonical c
   });
   it("can move back to an original period and reject the current request without stranded/double release", async () => {
     const h = await approvalHarness();
-    const later = new Date(Date.now());
-    later.setUTCMonth(later.getUTCMonth() + 1);
-    later.setUTCHours(14, 0, 0, 0);
+    // See the +45d note above: this must land in a different quota period
+    // than the booking's own window, not just a different UTC calendar month.
+    const later = new Date(
+      new Date(
+        h.service.getOrder(h.booking.orderId).reservationWindowStart!,
+      ).getTime() +
+        45 * 24 * 3600_000,
+    );
     await h.service.updateTenantBooking(tenantId, h.booking.bookingId, {
       reservationWindowStart: later.toISOString(),
     });

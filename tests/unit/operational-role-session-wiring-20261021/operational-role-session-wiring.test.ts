@@ -792,7 +792,7 @@ function createStandardMockFetch(
       return jsonResponse(
         {
           data: {
-            registrationCode: SIM_DRIVER_INVITE_CODE,
+            activationToken: SIM_DRIVER_INVITE_CODE,
             driverId: SEEDED_MAP_DRIVER_ID,
           },
         },
@@ -804,8 +804,8 @@ function createStandardMockFetch(
       method === "POST" &&
       url === `${API_ORIGIN}/api/auth/driver/device/register`
     ) {
-      const payload = body as { registrationCode?: string; deviceId?: string };
-      expect(payload.registrationCode).toBe(SIM_DRIVER_INVITE_CODE);
+      const payload = body as { activationToken?: string; deviceId?: string };
+      expect(payload.activationToken).toBe(SIM_DRIVER_INVITE_CODE);
       expect(payload.deviceId).toMatch(/^operational-c125-run-/);
       return jsonResponse(
         {
@@ -882,8 +882,8 @@ function createStandardMockFetch(
         );
       }
       expect(headers.authorization).toBe(`Bearer ${SIM_SYSTEM_SESSION_TOKEN}`);
-      const payload = body as { registrationCode?: string };
-      expect(payload.registrationCode).toBe(SIM_DRIVER_INVITE_CODE);
+      const payload = body as { activationToken?: string };
+      expect(payload.activationToken).toBe(SIM_DRIVER_INVITE_CODE);
       return jsonResponse(
         {
           data: {
@@ -3220,7 +3220,7 @@ process.exit(99);
             );
             return jsonResponse({
               data: {
-                registrationCode: SIM_DRIVER_INVITE_CODE,
+                activationToken: SIM_DRIVER_INVITE_CODE,
                 driverId: SEEDED_MAP_DRIVER_ID,
               },
             });
@@ -3231,10 +3231,10 @@ process.exit(99);
             url === `${API_ORIGIN}/api/auth/driver/device/register`
           ) {
             const payload = body as {
-              registrationCode?: string;
+              activationToken?: string;
               deviceId?: string;
             };
-            expect(payload.registrationCode).toBe(SIM_DRIVER_INVITE_CODE);
+            expect(payload.activationToken).toBe(SIM_DRIVER_INVITE_CODE);
             return jsonResponse({
               data: {
                 accessToken: SIM_DRIVER_SESSION_TOKEN,
@@ -3498,6 +3498,40 @@ process.exit(99);
       };
     }
 
+    const ISSUED_PARTNER_PLAINTEXT_KEY_PATTERN = /^pk_[0-9a-f]{36}$/;
+
+    function extractUniqueIssuedPlaintextKey(
+      maskedValues: readonly string[],
+    ): string {
+      const uniqueKeys = [
+        ...new Set(
+          maskedValues.filter((value) =>
+            ISSUED_PARTNER_PLAINTEXT_KEY_PATTERN.test(value),
+          ),
+        ),
+      ];
+      expect(
+        uniqueKeys.length,
+        "expected exactly one unique masked pk_[0-9a-f]{36} plaintext partner key in the run",
+      ).toBe(1);
+      return uniqueKeys[0]!;
+    }
+
+    function assertIssuedPlaintextKeyAbsent(
+      serializedPayload: string,
+      issuedPlaintextKey: string,
+      surfaceLabel: string,
+    ): void {
+      expect(
+        ISSUED_PARTNER_PLAINTEXT_KEY_PATTERN.test(issuedPlaintextKey),
+        "expected captured issued plaintext partner key to match pk_[0-9a-f]{36}",
+      ).toBe(true);
+      expect(
+        serializedPayload.includes(issuedPlaintextKey),
+        `expected ${surfaceLabel} not to contain the issued plaintext partner key`,
+      ).toBe(false);
+    }
+
     it("creates caller-owned canonical foreign Fleet, partner entry, API key, and durable partner session via real services when no external fixture is provided, satisfies C125 consumers, and tears down in reverse order while preserving pre-existing data", async () => {
       const env = createNoProvidedForeignFleetEnv();
       const exported: Record<string, string> = {};
@@ -3561,10 +3595,25 @@ process.exit(99);
       // Plaintext key must be masked in memory and never written to evidence or exported env
       const serializedEvidence = JSON.stringify(savedEvidence);
       const serializedExports = JSON.stringify(exported);
-      expect(serializedEvidence).not.toContain("pk_");
-      expect(serializedExports).not.toContain("pk_");
-      expect(masked.some((m) => m.startsWith("pk_"))).toBe(true);
-      expect(masked).toContain(createdKeyId);
+      const issuedPlaintextKey = extractUniqueIssuedPlaintextKey(masked);
+      assertIssuedPlaintextKeyAbsent(
+        serializedEvidence,
+        issuedPlaintextKey,
+        "savedEvidence",
+      );
+      assertIssuedPlaintextKeyAbsent(
+        serializedExports,
+        issuedPlaintextKey,
+        "exported env",
+      );
+      expect(
+        masked.includes(issuedPlaintextKey),
+        "expected issued plaintext partner key to be passed to mask callback",
+      ).toBe(true);
+      expect(
+        masked.includes(createdKeyId),
+        "expected issued partner keyId to be passed to mask callback",
+      ).toBe(true);
 
       // Admin session must only be minted ONCE and retained alive until teardown
       const adminTokenCalls = harness.calls.filter(
@@ -3641,6 +3690,16 @@ process.exit(99);
         admin_session_revoked: true,
       });
       expect(savedCleanup?.status).toBe("passed");
+      assertIssuedPlaintextKeyAbsent(
+        JSON.stringify(savedCleanup),
+        issuedPlaintextKey,
+        "cleanup evidence",
+      );
+      assertIssuedPlaintextKeyAbsent(
+        JSON.stringify(exported),
+        issuedPlaintextKey,
+        "post-teardown exported env",
+      );
 
       const teardownCalls = harness.calls.slice(callCountBeforeTeardown);
       const teardownOrder = teardownCalls.map((c) => {
@@ -3736,6 +3795,152 @@ process.exit(99);
         .find((e) => e.entrySlug === "yuhe-residence");
       expect(preExistingEntry?.status).toBe("active");
       expect(preExistingEntry?.activeFlag).toBe(true);
+    });
+
+    it("ignores unrelated pk_ fragments while still detecting deliberate full issued plaintext key injection without leaking key material", async () => {
+      const env = createNoProvidedForeignFleetEnv();
+      const exported: Record<string, string> = {};
+      const masked: string[] = [];
+      const savedEvidence: Record<string, OperationalRoleSessionsEvidence> = {};
+      const harness = await createOwnedForeignFleetRealServiceHarness();
+
+      const evidence = await prepareOperationalRoleSessions(env, {
+        fetch: harness.fetchImpl,
+        mask: (secret) => masked.push(secret),
+        exportSession: (name, value) => {
+          exported[name] = value;
+          env[name] = value;
+        },
+        save: (name, data) => {
+          savedEvidence[name] = data;
+        },
+      });
+      expect(evidence.status).toBe("passed");
+
+      const issuedPlaintextKey = extractUniqueIssuedPlaintextKey(masked);
+      const serializedEvidence = JSON.stringify(savedEvidence);
+      const serializedExports = JSON.stringify(exported);
+      assertIssuedPlaintextKeyAbsent(
+        serializedEvidence,
+        issuedPlaintextKey,
+        "savedEvidence",
+      );
+      assertIssuedPlaintextKeyAbsent(
+        serializedExports,
+        issuedPlaintextKey,
+        "exported env",
+      );
+
+      // Unrelated opaque token suffixes containing "pk_" must not false-positive
+      const unrelatedExportsPayload = JSON.stringify({
+        ...exported,
+        DRTS_OPERATIONAL_FOREIGN_FLEET_SESSION_TOKEN: `${exported.DRTS_OPERATIONAL_FOREIGN_FLEET_SESSION_TOKEN ?? "sim-jwt"}.opaque_pk_fragment`,
+      });
+      const unrelatedEvidencePayload = JSON.stringify({
+        ...savedEvidence,
+        unrelated_opaque_probe: "opaque_pk_fragment_not_issued_key",
+      });
+      expect(unrelatedExportsPayload.includes("pk_")).toBe(true);
+      expect(unrelatedEvidencePayload.includes("pk_")).toBe(true);
+      assertIssuedPlaintextKeyAbsent(
+        unrelatedExportsPayload,
+        issuedPlaintextKey,
+        "exported env",
+      );
+      assertIssuedPlaintextKeyAbsent(
+        unrelatedEvidencePayload,
+        issuedPlaintextKey,
+        "savedEvidence",
+      );
+
+      // Deliberate injection of the actual issued plaintext key must fail with a safe message
+      const injectedExportsPayload = JSON.stringify({
+        ...exported,
+        DRTS_OPERATIONAL_FOREIGN_FLEET_SESSION_TOKEN: issuedPlaintextKey,
+      });
+      const injectedEvidencePayload = JSON.stringify({
+        ...savedEvidence,
+        injected_plaintext_probe: issuedPlaintextKey,
+      });
+
+      let exportsFailureMessage = "";
+      try {
+        assertIssuedPlaintextKeyAbsent(
+          injectedExportsPayload,
+          issuedPlaintextKey,
+          "exported env",
+        );
+      } catch (err) {
+        exportsFailureMessage =
+          err instanceof Error ? err.message : String(err);
+      }
+      expect(exportsFailureMessage).toContain(
+        "expected exported env not to contain the issued plaintext partner key",
+      );
+      expect(exportsFailureMessage.includes(issuedPlaintextKey)).toBe(false);
+
+      let evidenceFailureMessage = "";
+      try {
+        assertIssuedPlaintextKeyAbsent(
+          injectedEvidencePayload,
+          issuedPlaintextKey,
+          "savedEvidence",
+        );
+      } catch (err) {
+        evidenceFailureMessage =
+          err instanceof Error ? err.message : String(err);
+      }
+      expect(evidenceFailureMessage).toContain(
+        "expected savedEvidence not to contain the issued plaintext partner key",
+      );
+      expect(evidenceFailureMessage.includes(issuedPlaintextKey)).toBe(false);
+
+      // Missing or ambiguous masked plaintext keys must also fail closed without leaking secrets
+      const syntheticAlternateKey =
+        issuedPlaintextKey === `pk_${"a".repeat(36)}`
+          ? `pk_${"b".repeat(36)}`
+          : `pk_${"a".repeat(36)}`;
+      let missingKeyFailureMessage = "";
+      try {
+        extractUniqueIssuedPlaintextKey(["partner_key_demo", "opaque_pk_frag"]);
+      } catch (err) {
+        missingKeyFailureMessage =
+          err instanceof Error ? err.message : String(err);
+      }
+      expect(missingKeyFailureMessage).toContain(
+        "expected exactly one unique masked pk_[0-9a-f]{36} plaintext partner key in the run",
+      );
+
+      let duplicateKeyFailureMessage = "";
+      try {
+        extractUniqueIssuedPlaintextKey([
+          issuedPlaintextKey,
+          syntheticAlternateKey,
+        ]);
+      } catch (err) {
+        duplicateKeyFailureMessage =
+          err instanceof Error ? err.message : String(err);
+      }
+      expect(duplicateKeyFailureMessage).toContain(
+        "expected exactly one unique masked pk_[0-9a-f]{36} plaintext partner key in the run",
+      );
+      expect(duplicateKeyFailureMessage.includes(issuedPlaintextKey)).toBe(
+        false,
+      );
+      expect(duplicateKeyFailureMessage.includes(syntheticAlternateKey)).toBe(
+        false,
+      );
+
+      const teardownResult = await teardownOperationalRoleSessions(env, {
+        fetch: harness.fetchImpl,
+        mask: (secret) => masked.push(secret),
+        exportSession: (name, value) => {
+          exported[name] = value;
+          env[name] = value;
+        },
+        save: () => {},
+      });
+      expect(teardownResult.status).toBe("passed");
     });
 
     it("accepts the normal onboarding producer's manifest tenant and dedicated opaque programme, preserving its resources during owned foreign cleanup", async () => {

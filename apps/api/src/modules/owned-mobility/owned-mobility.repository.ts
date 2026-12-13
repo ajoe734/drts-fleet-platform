@@ -292,6 +292,42 @@ export class OwnedMobilityRepository {
       : null;
   }
 
+  /**
+   * Looks up the order a voice-linked create collided with (SD §7.2/§7.5
+   * `OwnedOrderDuplicateVoiceLinkError`: another writer already holds this
+   * `voice_intent_id` or, failing that, this `call_id` -- at most one row
+   * per non-null value of either, per the V0088 partial unique indexes).
+   * Lets a retried confirmation recover the existing order instead of
+   * failing permanently on a conflict it itself caused.
+   */
+  async findOrderByVoiceIntentOrCallId(
+    voiceIntentId: string | null,
+    callId: string | null,
+    executor: OwnedMobilityQueryExecutor = this.databaseService!,
+  ): Promise<OwnedOrderRecord | null> {
+    if (!this.isEnabled() || (!voiceIntentId && !callId)) {
+      return null;
+    }
+    const result = await executor.query<JsonRecordRow>(
+      `
+        SELECT record
+        FROM ops.phase1_owned_orders
+        WHERE ($1::uuid IS NOT NULL AND voice_intent_id = $1)
+           OR ($2::varchar IS NOT NULL AND call_id = $2)
+        ORDER BY (voice_intent_id = $1) DESC, created_at DESC
+        LIMIT 1
+      `,
+      [voiceIntentId, callId],
+    );
+    const row = result.rows[0];
+    return row
+      ? this.parseRecord<OwnedOrderRecord>(
+          row.record,
+          "ops.phase1_owned_orders",
+        )
+      : null;
+  }
+
   private requireReferralStorage() {
     if (!this.isEnabled())
       throw new ApiRequestError(
@@ -574,10 +610,11 @@ export class OwnedMobilityRepository {
     );
   }
 
-  async listDriverTasksForRead(): Promise<DriverTaskRecord[]> {
+  async listDriverTasksForRead(orderId?: string): Promise<DriverTaskRecord[]> {
     if (!this.isEnabled()) return [];
     const result = await this.databaseService!.query<JsonRecordRow>(
-      `SELECT record FROM ops.phase1_driver_tasks ORDER BY created_at DESC, task_id`,
+      `SELECT record FROM ops.phase1_driver_tasks ${orderId !== undefined ? "WHERE order_id = $1" : ""} ORDER BY created_at DESC, task_id`,
+      orderId !== undefined ? [orderId] : [],
     );
     return result.rows.map((row) =>
       this.parseRecord<DriverTaskRecord>(row.record, "ops.phase1_driver_tasks"),
@@ -602,21 +639,29 @@ export class OwnedMobilityRepository {
 
   async listDispatchJobsForRead(
     window?: OpenOrRecentWindow,
+    orderId?: string,
   ): Promise<DispatchJobRecord[]> {
     if (!this.isEnabled()) return [];
     // A job is in the window when its order is, so the dispatch board never
     // shows an order without its jobs or a job without its order.
-    const where = window
-      ? `WHERE order_id IN (
+    const where =
+      orderId !== undefined
+        ? "WHERE order_id = $1"
+        : window
+          ? `WHERE order_id IN (
            SELECT order_id FROM ops.phase1_owned_orders
            WHERE ${openOrRecentOrderPredicate("$1")}
          )`
-      : "";
+          : "";
     const result = await this.databaseService!.query<JsonRecordRow>(
       `SELECT record FROM ops.phase1_dispatch_jobs
        ${where}
        ORDER BY created_at DESC, dispatch_job_id`,
-      window ? [window.createdSince.toISOString()] : [],
+      orderId !== undefined
+        ? [orderId]
+        : window
+          ? [window.createdSince.toISOString()]
+          : [],
     );
     return result.rows.map((row) =>
       this.parseRecord<DispatchJobRecord>(
@@ -1115,7 +1160,35 @@ export class OwnedMobilityRepository {
     }
   }
 
-  async withTransaction<T>(work: (executor: PoolClient) => Promise<T>) {
+  /**
+   * `executor` lets a caller that already holds an open transaction (e.g.
+   * the voice confirmation flow's `voice.session FOR UPDATE` lock in
+   * VOICE-R03-CONFIRM-TX-DISPATCH-20261210) run this unit of work on that
+   * same connection via `SAVEPOINT` instead of opening a second connection.
+   * A second connection would have to wait on locks the first one already
+   * holds -- the self-deadlock this task fixes -- and the two writes would
+   * commit independently instead of atomically. Only this call's own
+   * savepoint is rolled back on failure; the caller's outer transaction
+   * keeps running and decides for itself whether to commit or roll back.
+   */
+  async withTransaction<T>(
+    work: (executor: PoolClient) => Promise<T>,
+    executor?: OwnedMobilityQueryExecutor,
+  ): Promise<T> {
+    if (executor) {
+      const savepointName = `sp_voice_${randomUUID().replace(/-/g, "")}`;
+      await executor.query(`SAVEPOINT ${savepointName}`);
+      try {
+        const result = await work(executor as PoolClient);
+        await executor.query(`RELEASE SAVEPOINT ${savepointName}`);
+        return result;
+      } catch (error) {
+        await executor.query(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+        await executor.query(`RELEASE SAVEPOINT ${savepointName}`);
+        throw error;
+      }
+    }
+
     if (!this.isEnabled()) {
       throw new Error("DATABASE_URL is not configured");
     }
@@ -1608,6 +1681,7 @@ export class OwnedMobilityRepository {
         : null;
     return {
       order: current.order,
+      aggregateVersion: current.aggregateVersion,
       assignmentVersion: Number(versions.rows[0]!.count),
       referralPassengerSubjectRef:
         referralRoute?.rows[0]?.passenger_subject_ref ?? null,
@@ -1875,9 +1949,11 @@ export class OwnedMobilityRepository {
       "ops.phase1_dispatch_jobs",
     );
 
-    const orderResult = await executor.query<JsonRecordRow>(
+    const orderResult = await executor.query<
+      JsonRecordRow & { aggregate_version?: number }
+    >(
       `
-        SELECT record
+        SELECT record, aggregate_version
         FROM ops.phase1_owned_orders
         WHERE order_id = $1
         LIMIT 1
@@ -1891,10 +1967,14 @@ export class OwnedMobilityRepository {
         `Owned order ${task.orderId} missing for driver task ${taskId}.`,
       );
     }
-    const order = this.parseRecord<OwnedOrderRecord>(
+    const parsedOrder = this.parseRecord<OwnedOrderRecord>(
       orderRow.record,
       "ops.phase1_owned_orders",
     );
+    const order =
+      orderRow.aggregate_version != null
+        ? { ...parsedOrder, aggregateVersion: orderRow.aggregate_version }
+        : parsedOrder;
 
     if (
       order.orderId !== assignment.orderId ||

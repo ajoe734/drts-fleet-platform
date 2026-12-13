@@ -17,6 +17,7 @@ import type {
   DriverFeePlanRecord,
   PlatformPricingRuleRecord,
   ProductRuleCatalog,
+  PublishDriverFeePlanCommand,
   PublishPlatformPricingRuleCommand,
 } from "@drts/contracts";
 import {
@@ -450,6 +451,67 @@ function buildPricingRows(
   }));
 }
 
+type StagedDriverFeePlanDraft = PublishDriverFeePlanCommand & {
+  scope: string;
+};
+
+function resolveDriverPlanScope(planName: string, t: TranslateFn): string {
+  return planName.toLowerCase().includes("business")
+    ? t("pricing.scope.business")
+    : t("pricing.scope.standard");
+}
+
+function buildDriverFeePlanCommand(input: {
+  planName: string;
+  version: string;
+  serviceFeeBps: string;
+  reimbursementMode: "platform_funded" | "mixed";
+}):
+  | { ok: true; command: PublishDriverFeePlanCommand }
+  | { ok: false; errorKey: string } {
+  const trimmedPlanName = input.planName.trim();
+  const trimmedVersion = input.version.trim();
+  if (!trimmedPlanName || !trimmedVersion) {
+    return { ok: false, errorKey: "pricing.driverModal.validationRequired" };
+  }
+
+  const trimmedBps = input.serviceFeeBps.trim();
+  const parsedFeeBps = Number(trimmedBps);
+  if (
+    !trimmedBps ||
+    !Number.isFinite(parsedFeeBps) ||
+    !Number.isInteger(parsedFeeBps) ||
+    parsedFeeBps < 0 ||
+    parsedFeeBps > 10000
+  ) {
+    return { ok: false, errorKey: "pricing.driverModal.validationFeeBps" };
+  }
+
+  return {
+    ok: true,
+    command: {
+      planName: trimmedPlanName,
+      version: trimmedVersion,
+      serviceFeeBps: parsedFeeBps,
+      reimbursementMode:
+        input.reimbursementMode === "mixed" ? "mixed" : "platform_funded",
+    },
+  };
+}
+
+function isDriverFeePlanRecord(value: unknown): value is DriverFeePlanRecord {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  const candidate = value as Partial<DriverFeePlanRecord>;
+  return (
+    typeof candidate.feePlanId === "string" &&
+    typeof candidate.planName === "string" &&
+    typeof candidate.version === "string" &&
+    typeof candidate.serviceFeeBps === "number"
+  );
+}
+
 function buildFeePlanRows(
   plans: DriverFeePlanRecord[],
   t: TranslateFn,
@@ -458,9 +520,7 @@ function buildFeePlanRows(
     ...plan,
     from: plan.publishedAt ? plan.publishedAt.slice(0, 10) : "2026-04-01",
     to: t("pricing.value.open"),
-    scope: plan.planName.toLowerCase().includes("business")
-      ? t("pricing.scope.business")
-      : t("pricing.scope.standard"),
+    scope: resolveDriverPlanScope(plan.planName, t),
   }));
 }
 
@@ -873,6 +933,194 @@ function ReasonModal({
   );
 }
 
+function DriverFeePlanModal({
+  mode,
+  planName,
+  onPlanNameChange,
+  version,
+  onVersionChange,
+  serviceFeeBps,
+  onServiceFeeBpsChange,
+  reimbursementMode,
+  onReimbursementModeChange,
+  duplicateWarning,
+  error,
+  submitting,
+  onClose,
+  onSubmit,
+  t,
+}: {
+  mode: "draft" | "publish" | null;
+  planName: string;
+  onPlanNameChange: (value: string) => void;
+  version: string;
+  onVersionChange: (value: string) => void;
+  serviceFeeBps: string;
+  onServiceFeeBpsChange: (value: string) => void;
+  reimbursementMode: "platform_funded" | "mixed";
+  onReimbursementModeChange: (value: "platform_funded" | "mixed") => void;
+  duplicateWarning: string | null;
+  error: string | null;
+  submitting: boolean;
+  onClose: () => void;
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  t: TranslateFn;
+}) {
+  if (!mode) {
+    return null;
+  }
+
+  const isPublish = mode === "publish";
+  const submitDisabled =
+    submitting ||
+    !planName.trim() ||
+    !version.trim() ||
+    !serviceFeeBps.trim();
+
+  return (
+    <div style={modalBackdropStyle}>
+      <form style={modalCardStyle} onSubmit={onSubmit}>
+        <div style={{ display: "grid", gap: 6 }}>
+          <h2 style={{ margin: 0, fontSize: 18, color: theme.text }}>
+            {isPublish
+              ? t("pricing.driverModal.publishTitle")
+              : t("pricing.driverModal.draftTitle")}
+          </h2>
+          <p style={helperStyle}>
+            {isPublish
+              ? t("pricing.driverModal.publishBody")
+              : t("pricing.driverModal.draftBody")}
+          </p>
+        </div>
+
+        {duplicateWarning ? (
+          <CanvasBanner
+            theme={theme}
+            tone="warn"
+            icon="warn"
+            title={t("pricing.driverModal.duplicateWarningTitle")}
+            body={duplicateWarning}
+          />
+        ) : null}
+
+        <div style={fieldGridStyle}>
+          <CanvasField
+            theme={theme}
+            label={t("pricing.form.planName")}
+            required
+          >
+            <input
+              type="text"
+              aria-label={t("pricing.form.planName")}
+              value={planName}
+              onChange={(event) => onPlanNameChange(event.target.value)}
+              style={inputStyle}
+              required
+            />
+          </CanvasField>
+          <CanvasField theme={theme} label={t("pricing.form.version")} required>
+            <input
+              type="text"
+              aria-label={t("pricing.form.version")}
+              value={version}
+              onChange={(event) => onVersionChange(event.target.value)}
+              style={inputStyle}
+              required
+            />
+          </CanvasField>
+        </div>
+
+        <div style={fieldGridStyle}>
+          <CanvasField
+            theme={theme}
+            label={t("pricing.form.serviceFeeBps")}
+            required
+          >
+            <input
+              type="number"
+              min={0}
+              max={10000}
+              step={1}
+              aria-label={t("pricing.form.serviceFeeBps")}
+              value={serviceFeeBps}
+              onChange={(event) => onServiceFeeBpsChange(event.target.value)}
+              style={inputStyle}
+              required
+            />
+          </CanvasField>
+          <CanvasField
+            theme={theme}
+            label={t("pricing.form.reimbMode")}
+            required
+          >
+            <select
+              aria-label={t("pricing.form.reimbMode")}
+              value={reimbursementMode}
+              onChange={(event) =>
+                onReimbursementModeChange(
+                  event.target.value === "mixed" ? "mixed" : "platform_funded",
+                )
+              }
+              style={inputStyle}
+            >
+              <option value="platform_funded">
+                {t("pricing.platformFunded")}
+              </option>
+              <option value="mixed">{t("pricing.mixed")}</option>
+            </select>
+          </CanvasField>
+        </div>
+
+        {error ? (
+          <CanvasBanner
+            theme={theme}
+            tone="danger"
+            icon="warn"
+            title={
+              isPublish
+                ? t("pricing.driverModal.errorTitle")
+                : t("pricing.driverModal.draftErrorTitle")
+            }
+            body={error}
+          />
+        ) : null}
+
+        <div style={buttonRowStyle}>
+          <CanvasBtn theme={theme} onClick={onClose} disabled={submitting}>
+            {t("common.cancel")}
+          </CanvasBtn>
+          <button
+            type="submit"
+            disabled={submitDisabled}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "5px 10px",
+              fontSize: 12,
+              height: 28,
+              fontWeight: 500,
+              background: theme.accent,
+              color: "#ffffff",
+              border: `1px solid ${theme.accent}`,
+              borderRadius: 7,
+              cursor: submitDisabled ? "not-allowed" : "pointer",
+              opacity: submitDisabled ? 0.55 : 1,
+              fontFamily: theme.fontFamily,
+            }}
+          >
+            {isPublish
+              ? submitting
+                ? t("pricing.publishing")
+                : t("pricing.confirmPublish")
+              : t("pricing.driverModal.stageAction")}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 export default function PricingPage() {
   const { t } = useTranslation();
   const authority = usePlatformAdminAuthority();
@@ -904,6 +1152,21 @@ export default function PricingPage() {
   const [publishError, setPublishError] = useState<string | null>(null);
   const [publishing, setPublishing] = useState(false);
   const [publishReceipt, setPublishReceipt] = useState<string | null>(null);
+  const [stagedDriverDraft, setStagedDriverDraft] =
+    useState<PublishDriverFeePlanCommand | null>(null);
+  const [driverModalMode, setDriverModalMode] = useState<
+    "draft" | "publish" | null
+  >(null);
+  const [driverPlanName, setDriverPlanName] = useState(
+    "Standard Driver Fee Plan",
+  );
+  const [driverPlanVersion, setDriverPlanVersion] = useState("");
+  const [driverPlanFeeBps, setDriverPlanFeeBps] = useState("1500");
+  const [driverPlanReimbMode, setDriverPlanReimbMode] = useState<
+    "platform_funded" | "mixed"
+  >("platform_funded");
+  const [driverPlanError, setDriverPlanError] = useState<string | null>(null);
+  const [publishingDriverPlan, setPublishingDriverPlan] = useState(false);
   const [historyTypeFilter, setHistoryTypeFilter] = useState<
     "all" | HistoryRow["type"]
   >("all");
@@ -987,9 +1250,12 @@ export default function PricingPage() {
     draftRules[0] ??
     null;
   const activePlan = plans[0] ?? null;
-  const draftPlan =
-    feePlanRows.find((plan) => plan.version.toLowerCase().includes("draft")) ??
-    null;
+  const draftPlan: StagedDriverFeePlanDraft | null = stagedDriverDraft
+    ? {
+        ...stagedDriverDraft,
+        scope: resolveDriverPlanScope(stagedDriverDraft.planName, t),
+      }
+    : null;
   const selectedFeePlan = draftPlan ?? activePlan;
   const manualOverrideActors = catalog?.pricingAuthority
     .manualOverrideActorTypes ?? ["platform_admin", "ops_user"];
@@ -1048,7 +1314,24 @@ export default function PricingPage() {
       : activeTab === "subsidy"
         ? t("pricing.action.publishSubsidyRule")
         : t("common.publish");
-  const publishSupported = activeTab === "passenger";
+  const publishSupported =
+    activeTab === "passenger" || activeTab === "driver";
+  const publishDisabled =
+    !publishSupported || (activeTab === "passenger" && !selectedDraft);
+  const duplicateDriverPlanWarning =
+    driverModalMode &&
+    driverPlanName.trim() &&
+    driverPlanVersion.trim() &&
+    plans.some(
+      (plan) =>
+        plan.planName === driverPlanName.trim() &&
+        plan.version === driverPlanVersion.trim(),
+    )
+      ? t("pricing.driverModal.duplicateWarningBody", {
+          planName: driverPlanName.trim(),
+          version: driverPlanVersion.trim(),
+        })
+      : null;
 
   useEffect(() => {
     if (!selectedDraft) {
@@ -1360,6 +1643,97 @@ export default function PricingPage() {
     }
   }
 
+  function openDriverModal(mode: "draft" | "publish") {
+    setDriverPlanError(null);
+    if (stagedDriverDraft) {
+      setDriverPlanName(stagedDriverDraft.planName);
+      setDriverPlanVersion(stagedDriverDraft.version);
+      setDriverPlanFeeBps(String(stagedDriverDraft.serviceFeeBps));
+      setDriverPlanReimbMode(stagedDriverDraft.reimbursementMode);
+    } else {
+      setDriverPlanName(activePlan?.planName ?? "Standard Driver Fee Plan");
+      setDriverPlanVersion("");
+      setDriverPlanFeeBps(String(activePlan?.serviceFeeBps ?? 1500));
+      setDriverPlanReimbMode(
+        activePlan?.reimbursementMode ?? "platform_funded",
+      );
+    }
+    setDriverModalMode(mode);
+  }
+
+  async function handleDriverFeePlanSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!driverModalMode) {
+      return;
+    }
+
+    const built = buildDriverFeePlanCommand({
+      planName: driverPlanName,
+      version: driverPlanVersion,
+      serviceFeeBps: driverPlanFeeBps,
+      reimbursementMode: driverPlanReimbMode,
+    });
+    if (!built.ok) {
+      setDriverPlanError(t(built.errorKey));
+      return;
+    }
+
+    if (driverModalMode === "draft") {
+      setStagedDriverDraft(built.command);
+      setDriverPlanError(null);
+      setDriverModalMode(null);
+      return;
+    }
+
+    setPublishingDriverPlan(true);
+    setDriverPlanError(null);
+
+    try {
+      const rawPublished = await client.publishDriverFeePlan(built.command);
+      const publishedRecord = isDriverFeePlanRecord(rawPublished)
+        ? rawPublished
+        : null;
+      const [nextRules, nextPlans, nextCatalog] = await Promise.all([
+        client.listPlatformPricingRules(),
+        client.listDriverFeePlans(),
+        client.getProductRuleCatalog(),
+      ]);
+      const canonicalPublished =
+        (nextPlans ?? []).find(
+          (plan) =>
+            (publishedRecord && plan.feePlanId === publishedRecord.feePlanId) ||
+            (plan.planName === built.command.planName &&
+              plan.version === built.command.version),
+        ) ?? publishedRecord;
+      setRules(nextRules ?? []);
+      setPlans(nextPlans ?? []);
+      setCatalog(nextCatalog);
+      setStagedDriverDraft(null);
+      setDriverModalMode(null);
+      setPublishReceipt(
+        t("pricing.driverPublishReceipt", {
+          planName: canonicalPublished?.planName ?? built.command.planName,
+          version: canonicalPublished?.version ?? built.command.version,
+          serviceFeeBps:
+            canonicalPublished?.serviceFeeBps ?? built.command.serviceFeeBps,
+          reimbursementMode:
+            canonicalPublished?.reimbursementMode ??
+            built.command.reimbursementMode,
+          timestamp:
+            canonicalPublished?.publishedAt ?? new Date().toISOString(),
+        }),
+      );
+    } catch (publishFailure) {
+      setDriverPlanError(
+        publishFailure instanceof Error
+          ? publishFailure.message
+          : String(publishFailure),
+      );
+    } finally {
+      setPublishingDriverPlan(false);
+    }
+  }
+
   if (loading) {
     return <div style={loadingStyle}>{t("pricing.loadingWorkspace")}</div>;
   }
@@ -1375,6 +1749,7 @@ export default function PricingPage() {
             <CanvasBtn
               theme={theme}
               icon="plus"
+              disabled={activeTab === "subsidy"}
               onClick={() => {
                 if (activeTab === "passenger") {
                   setCreateError(null);
@@ -1391,6 +1766,10 @@ export default function PricingPage() {
                   setCreateModalOpen(true);
                   return;
                 }
+                if (activeTab === "driver") {
+                  openDriverModal("draft");
+                  return;
+                }
                 handleTabChange(
                   activeTab === "history" ? "passenger" : activeTab,
                 );
@@ -1402,9 +1781,13 @@ export default function PricingPage() {
               theme={theme}
               variant="primary"
               icon="check"
-              disabled={!publishSupported || !selectedDraft}
+              disabled={publishDisabled}
               onClick={() => {
                 if (!publishSupported) {
+                  return;
+                }
+                if (activeTab === "driver") {
+                  openDriverModal("publish");
                   return;
                 }
                 setPublishModalOpen(true);
@@ -1881,31 +2264,65 @@ export default function PricingPage() {
                   <div
                     style={comparisonPanelStyle(draftPlan ? "warn" : "neutral")}
                   >
-                    <h3 style={sectionTitleStyle}>
-                      {t("pricing.card.driverComparison.draftQueue")}
-                    </h3>
-                    {draftPlan ? (
-                      <CanvasDL
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
+                      <h3 style={sectionTitleStyle}>
+                        {t("pricing.card.driverComparison.draftQueue")}
+                      </h3>
+                      <CanvasPill
                         theme={theme}
-                        items={[
-                          {
-                            label: t("pricing.col.versionUpper"),
-                            value: draftPlan.version,
-                          },
-                          {
-                            label: t("pricing.col.planUpper"),
-                            value: draftPlan.planName,
-                          },
-                          {
-                            label: t("pricing.col.serviceFeeUpper"),
-                            value: `${draftPlan.serviceFeeBps} bps`,
-                          },
-                          {
-                            label: t("pricing.col.scopeUpper"),
-                            value: draftPlan.scope,
-                          },
-                        ]}
-                      />
+                        tone={draftPlan ? "warn" : "neutral"}
+                        dot
+                      >
+                        {draftPlan
+                          ? t("pricing.state.publishCandidate")
+                          : t("pricing.state.empty")}
+                      </CanvasPill>
+                    </div>
+                    {draftPlan ? (
+                      <>
+                        <CanvasDL
+                          theme={theme}
+                          items={[
+                            {
+                              label: t("pricing.col.versionUpper"),
+                              value: draftPlan.version,
+                            },
+                            {
+                              label: t("pricing.col.planUpper"),
+                              value: draftPlan.planName,
+                            },
+                            {
+                              label: t("pricing.col.serviceFeeUpper"),
+                              value: `${draftPlan.serviceFeeBps} bps`,
+                            },
+                            {
+                              label: t("pricing.col.reimbursementModeUpper"),
+                              value: draftPlan.reimbursementMode,
+                            },
+                            {
+                              label: t("pricing.col.scopeUpper"),
+                              value: draftPlan.scope,
+                            },
+                          ]}
+                        />
+                        <p style={helperStyle}>
+                          {t("pricing.driverDraft.localNote")}
+                        </p>
+                        <div style={buttonRowStyle}>
+                          <CanvasBtn
+                            theme={theme}
+                            onClick={() => setStagedDriverDraft(null)}
+                          >
+                            {t("pricing.driverDraft.clear")}
+                          </CanvasBtn>
+                        </div>
+                      </>
                     ) : (
                       <p style={helperStyle}>
                         {t("pricing.empty.driverDraft")}
@@ -2162,6 +2579,27 @@ export default function PricingPage() {
           t={t}
         />
       ) : null}
+
+      <DriverFeePlanModal
+        mode={driverModalMode}
+        planName={driverPlanName}
+        onPlanNameChange={setDriverPlanName}
+        version={driverPlanVersion}
+        onVersionChange={setDriverPlanVersion}
+        serviceFeeBps={driverPlanFeeBps}
+        onServiceFeeBpsChange={setDriverPlanFeeBps}
+        reimbursementMode={driverPlanReimbMode}
+        onReimbursementModeChange={setDriverPlanReimbMode}
+        duplicateWarning={duplicateDriverPlanWarning}
+        error={driverPlanError}
+        submitting={publishingDriverPlan}
+        onClose={() => {
+          setDriverModalMode(null);
+          setDriverPlanError(null);
+        }}
+        onSubmit={handleDriverFeePlanSubmit}
+        t={t}
+      />
     </>
   );
 }

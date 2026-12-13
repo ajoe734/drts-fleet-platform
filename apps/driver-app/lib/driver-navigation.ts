@@ -3,9 +3,15 @@ import {
   type AddressPayload,
   type DriverTaskRecord,
   type OwnedOrderRecord,
+  type WaypointRecord,
+  type WaypointRouteRevision,
 } from "@drts/contracts";
+import { driverMessage } from "./locale-presentation";
 
-export type DriverNavigationTarget = "pickup" | "dropoff";
+export type DriverNavigationTarget =
+  | "pickup"
+  | "dropoff"
+  | `waypoint-${number}`;
 export type DriverNavigationProvider = "apple" | "google" | "system";
 export type DriverNavigationPlatform = "ios" | "android" | "web" | string;
 
@@ -16,6 +22,7 @@ export type DriverNavigationCoordinate = {
 
 export type DriverNavigationStop = {
   target: DriverNavigationTarget;
+  sequence: number | null;
   label: string;
   address: string;
   coordinate: DriverNavigationCoordinate | null;
@@ -40,11 +47,22 @@ export const DRIVER_FORWARDED_ROUTE_COPY =
   "此單路線由平台決定，要改路線請先聯絡派車台。";
 
 export type DriverTripNavigationModel = {
-  stops: Record<DriverNavigationTarget, DriverNavigationStop>;
+  stops: Record<"pickup" | "dropoff", DriverNavigationStop>;
+  orderedStops: DriverNavigationStop[];
   authority: DriverRouteAuthorityCopy;
   hasPickupCoordinate: boolean;
   hasDropoffCoordinate: boolean;
   hasNavigableRoute: boolean;
+  waypointProgress: {
+    required: boolean;
+    complete: boolean;
+    unavailable: boolean;
+    next: {
+      sequence: number;
+      action: "arrived" | "depart";
+      stop: DriverNavigationStop;
+    } | null;
+  };
 };
 
 export type DriverNavigationUrlCandidate = {
@@ -183,7 +201,7 @@ export function formatDriverCoordinate(
   coordinate: DriverNavigationCoordinate | null,
 ): string {
   if (!isValidDriverCoordinate(coordinate)) {
-    return "座標缺失";
+    return driverMessage("m1068");
   }
 
   return `${coordinate.latitude.toFixed(6)}, ${coordinate.longitude.toFixed(6)}`;
@@ -329,7 +347,7 @@ export async function openDriverNavigation({
     return {
       status: "missing_coordinates",
       provider,
-      message: DRIVER_MISSING_COORDINATE_COPY,
+      message: driverMessage("m1751"),
     };
   }
 
@@ -362,24 +380,56 @@ export async function openDriverNavigation({
   return {
     status: "unavailable",
     provider,
-    message:
-      "無法開啟導航 App，請把畫面上的座標輸入地圖 App，或聯絡派車台協助。",
+    message: driverMessage("m1753"),
     attemptedUrls,
   };
 }
 
+export function formatDriverNavigationStopLabel(
+  stop: Pick<DriverNavigationStop, "target" | "label">,
+): string {
+  if (stop.target === "pickup" || stop.label === "上車點") {
+    return driverMessage("m0082");
+  }
+  if (stop.target === "dropoff" || stop.label === "下車點") {
+    return driverMessage("m0101");
+  }
+  const match = /^waypoint-(\d+)$/.exec(stop.target);
+  if (match && stop.label === `停靠點 ${Number(match[1]) + 1}`) {
+    return driverMessage("m1135", [Number(match[1]) + 1]);
+  }
+  return stop.label;
+}
+
 function buildStop(
-  target: DriverNavigationTarget,
+  target: "pickup" | "dropoff",
   address: AddressPayload | null | undefined,
 ): DriverNavigationStop {
   const coordinate = readDriverNavigationCoordinate(address);
 
   return {
     target,
-    label: target === "pickup" ? "上車點" : "下車點",
+    sequence: null,
+    label: target === "pickup" ? driverMessage("m0082") : driverMessage("m0101"),
     address:
       address?.address?.trim() ||
-      (target === "pickup" ? "待確認上車點" : "待確認下車點"),
+      (target === "pickup" ? driverMessage("m0968") : driverMessage("m0969")),
+    coordinate,
+    coordinateLabel: formatDriverCoordinate(coordinate),
+  };
+}
+
+function buildWaypointStop(
+  waypoint: WaypointRecord,
+  index: number,
+): DriverNavigationStop {
+  const coordinate = readDriverNavigationCoordinate(waypoint);
+
+  return {
+    target: `waypoint-${index}`,
+    sequence: waypoint.sequence,
+    label: waypoint.label?.trim() || driverMessage("m1135", [index + 1]),
+    address: waypoint.address?.trim() || driverMessage("m0970"),
     coordinate,
     coordinateLabel: formatDriverCoordinate(coordinate),
   };
@@ -401,8 +451,140 @@ export function getDriverRouteAuthorityCopy(
     locked:
       readOptionalBoolean((task as { routeLocked?: unknown }).routeLocked) ??
       true,
-    notice: DRIVER_FORWARDED_ROUTE_COPY,
+    notice: driverMessage("m1752"),
   };
+}
+
+function matchesOwnedTravelRoute(
+  task: DriverTaskRecord | null,
+  waypoints: WaypointRecord[],
+  places: Array<AddressPayload | undefined>,
+  canonicalOrder: OwnedOrderRecord | null,
+): boolean {
+  const samePlace = (
+    point: Pick<WaypointRecord, "address" | "lat" | "lng">,
+    place:
+      | AddressPayload
+      | Pick<WaypointRecord, "address" | "lat" | "lng">
+      | undefined,
+  ) =>
+    place != null &&
+    point.address === place.address &&
+    point.lat === place.lat &&
+    point.lng === place.lng;
+
+  const hasHistory =
+    task?.routeRevision !== undefined ||
+    task?.routeHistory !== undefined ||
+    waypoints.some((point) => point?.routeRevision !== undefined) ||
+    canonicalOrder?.routeRevision !== undefined ||
+    canonicalOrder?.routeHistory !== undefined;
+  if (!hasHistory) {
+    // Legacy tasks retain their original exact-current-route reconciliation.
+    return (
+      waypoints.length === places.length &&
+      waypoints.every(
+        (point, index) =>
+          point.sequence === index && samePlace(point, places[index]),
+      )
+    );
+  }
+  const revision = task?.routeRevision;
+  const history = task?.routeHistory;
+  if (
+    !task?.routeProvided ||
+    !Number.isSafeInteger(revision) ||
+    revision == null ||
+    revision < 1 ||
+    !Array.isArray(history) ||
+    history.length !== revision ||
+    waypoints.length !== places.length
+  ) {
+    return false;
+  }
+
+  const completeSnapshot = (snapshot: WaypointRouteRevision, index: number) =>
+    snapshot?.revision === index + 1 &&
+    Array.isArray(snapshot.waypoints) &&
+    snapshot.waypoints.length === places.length &&
+    snapshot.waypoints.every(
+      (point, sequence) =>
+        point != null &&
+        point.sequence === sequence &&
+        typeof point.label === "string" &&
+        typeof point.address === "string" &&
+        typeof point.lat === "number" &&
+        Number.isFinite(point.lat) &&
+        Math.abs(point.lat) <= 90 &&
+        typeof point.lng === "number" &&
+        Number.isFinite(point.lng) &&
+        Math.abs(point.lng) <= 180,
+    );
+  if (!history.every(completeSnapshot)) return false;
+
+  if (
+    (canonicalOrder?.routeRevision !== undefined) !==
+    (canonicalOrder?.routeHistory !== undefined)
+  ) {
+    return false;
+  }
+  if (
+    canonicalOrder?.routeRevision !== undefined &&
+    canonicalOrder.routeRevision !== revision
+  ) {
+    return false;
+  }
+  if (canonicalOrder?.routeHistory !== undefined) {
+    if (
+      !Array.isArray(canonicalOrder.routeHistory) ||
+      canonicalOrder.routeHistory.length !== history.length ||
+      canonicalOrder.routeHistory.some(
+        (entry, index) =>
+          !entry ||
+          entry.revision !== history[index]!.revision ||
+          !Array.isArray(entry.waypoints) ||
+          entry.waypoints.length !== history[index]!.waypoints.length ||
+          entry.waypoints.some(
+            (point, seq) =>
+              !point ||
+              point.sequence !== history[index]!.waypoints[seq]!.sequence ||
+              point.label !== history[index]!.waypoints[seq]!.label ||
+              !samePlace(point, history[index]!.waypoints[seq]),
+          ),
+      )
+    ) {
+      return false;
+    }
+  }
+
+  const latest = history[history.length - 1];
+  if (
+    !latest ||
+    !latest.waypoints.every((point, index) => samePlace(point, places[index]))
+  ) {
+    return false;
+  }
+
+  return waypoints.every((point, index) => {
+    const boundRevision = point?.routeRevision;
+    if (
+      !point ||
+      point.sequence !== index ||
+      !Number.isSafeInteger(boundRevision) ||
+      boundRevision == null ||
+      boundRevision < 1 ||
+      boundRevision > revision
+    ) {
+      return false;
+    }
+    const visited = point.arrivedAt != null || point.departedAt != null;
+    if (!visited && boundRevision !== revision) return false;
+    const snapshot = visited ? history[boundRevision - 1] : latest;
+    const place = snapshot?.waypoints[index];
+    return (
+      place != null && point.label === place.label && samePlace(point, place)
+    );
+  });
 }
 
 export function buildDriverTripNavigationModel({
@@ -412,19 +594,121 @@ export function buildDriverTripNavigationModel({
   task: DriverTaskRecord | null;
   order: OwnedOrderRecord | null;
 }): DriverTripNavigationModel {
-  const pickup = buildStop("pickup", order?.pickup);
-  const dropoff = buildStop("dropoff", order?.dropoff);
+  const waypoints = task?.waypoints ?? [];
+  const canonicalOrder =
+    task &&
+    task.sourcePlatform == null &&
+    order?.orderDomain === "owned" &&
+    order.orderId === task.orderId
+      ? order
+      : null;
+  const routeStops =
+    canonicalOrder?.businessDispatchSubtype === "travel_agency_transfer" &&
+    canonicalOrder.partnerBookingDetails?.subtype === "travel_agency_transfer"
+      ? canonicalOrder.partnerBookingDetails.routeStops
+      : undefined;
+  const sortedWaypoints = task?.sourcePlatform
+    ? waypoints
+    : [...waypoints].sort((left, right) => left.sequence - right.sequence);
+  // A task waypoint list already contains the complete route. Do not append
+  // order endpoints or deduplicate repeated visits to the same place.
+  const orderedStops = waypoints.length
+    ? sortedWaypoints.map((waypoint, index) =>
+        buildWaypointStop(waypoint, index),
+      )
+    : [
+        buildStop("pickup", order?.pickup),
+        buildStop("dropoff", order?.dropoff),
+      ];
+  const pickup = orderedStops[0] ?? buildStop("pickup", order?.pickup);
+  const dropoff =
+    orderedStops[orderedStops.length - 1] ??
+    buildStop("dropoff", order?.dropoff);
+
+  const waypointProgress: DriverTripNavigationModel["waypointProgress"] = {
+    required: Boolean(routeStops?.length),
+    complete: !routeStops?.length,
+    unavailable: false,
+    next: null,
+  };
+  if (waypointProgress.required) {
+    const places = [
+      canonicalOrder?.pickup,
+      ...(routeStops ?? []),
+      canonicalOrder?.dropoff,
+    ];
+    const routeMatches = matchesOwnedTravelRoute(
+      task,
+      sortedWaypoints,
+      places,
+      canonicalOrder,
+    );
+    waypointProgress.unavailable = !routeMatches;
+    if (routeMatches && task?.status === "on_trip") {
+      const pickupWaypoint = sortedWaypoints[0];
+      if (!pickupWaypoint?.arrivedAt || !pickupWaypoint.departedAt) {
+        waypointProgress.unavailable = true;
+      } else {
+        for (let index = 1; index < sortedWaypoints.length; index += 1) {
+          const waypoint = sortedWaypoints[index]!;
+          const last = index === sortedWaypoints.length - 1;
+          if (
+            (!waypoint.arrivedAt && waypoint.departedAt) ||
+            (last && waypoint.departedAt)
+          ) {
+            waypointProgress.unavailable = true;
+            break;
+          }
+          const action = !waypoint.arrivedAt
+            ? "arrived"
+            : !last && !waypoint.departedAt
+              ? "depart"
+              : null;
+          if (action) {
+            if (
+              sortedWaypoints
+                .slice(index + 1)
+                .some((later) => later.arrivedAt || later.departedAt)
+            ) {
+              waypointProgress.unavailable = true;
+            } else {
+              waypointProgress.next = {
+                sequence: waypoint.sequence,
+                action,
+                stop: orderedStops[index]!,
+              };
+            }
+            break;
+          }
+          if (last) waypointProgress.complete = true;
+        }
+      }
+    } else if (
+      routeMatches &&
+      (task?.status === "proof_pending" || task?.status === "completed")
+    ) {
+      waypointProgress.complete = sortedWaypoints.every(
+        (waypoint, index) =>
+          Boolean(waypoint.arrivedAt) &&
+          (index === sortedWaypoints.length - 1
+            ? waypoint.departedAt == null
+            : Boolean(waypoint.departedAt)),
+      );
+      waypointProgress.unavailable = !waypointProgress.complete;
+    }
+  }
 
   return {
     stops: {
       pickup,
       dropoff,
     },
+    orderedStops,
     authority: getDriverRouteAuthorityCopy(task),
     hasPickupCoordinate: pickup.coordinate !== null,
     hasDropoffCoordinate: dropoff.coordinate !== null,
-    hasNavigableRoute:
-      pickup.coordinate !== null && dropoff.coordinate !== null,
+    hasNavigableRoute: orderedStops.every((stop) => stop.coordinate !== null),
+    waypointProgress,
   };
 }
 
@@ -442,16 +726,16 @@ export function getDriverLocationFixState({
   if (task && DRIVER_TASK_TRANSITIONS[task.status].length === 0) {
     return {
       state: "stopped",
-      label: "本任務定位已停止",
-      detail: "任務已結束，不再回報你的位置。",
+      label: driverMessage("m0408"),
+      detail: driverMessage("m1754"),
     };
   }
 
   if (!location || !isValidDriverCoordinate(location)) {
     return {
       state: "missing",
-      label: "GPS 尚未回報",
-      detail: "還沒收到你的位置；開啟定位權限後會自動更新。",
+      label: driverMessage("m1687"),
+      detail: driverMessage("m1755"),
     };
   }
 
@@ -465,16 +749,16 @@ export function getDriverLocationFixState({
     : null;
   const accuracy =
     typeof location.accuracyM === "number"
-      ? `；誤差約 ${Math.round(location.accuracyM)} 公尺`
+      ? driverMessage("m1756", [Math.round(location.accuracyM)])
       : "";
 
   return {
     state: stale ? "stale" : "fresh",
-    label: stale ? "GPS 可能過期" : "GPS 即時回報",
+    label: stale ? driverMessage("m1685") : driverMessage("m1686"),
     detail:
       ageSeconds == null
-        ? `定位時間無法判讀${accuracy}。`
-        : `最後定位 ${ageSeconds} 秒前${accuracy}。`,
+        ? driverMessage("m1757", [accuracy])
+        : driverMessage("m1266", [ageSeconds, accuracy]),
   };
 }
 

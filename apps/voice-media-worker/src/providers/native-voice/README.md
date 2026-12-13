@@ -37,6 +37,34 @@ Neither OpenAI nor carrier SIP trunks have production credentials configured in 
 - `isProductionCapable = false` and `mode = "fixture"` are strictly hardcoded.
 - Invoking `connect()` with `production: true` immediately throws `VoiceMediaProviderError("voice_fixture_forbidden")`, preventing unauthorized execution or forged production capabilities.
 
+## 4a. UV-NATIVE-001: provider-neutral duplex session contract
+
+`OpenAiRealtimeFixtureAdapter` above implements `VoiceDialogueProvider`
+(`../../dialogue/voice-dialogue-provider.ts`) -- a transcript-in /
+text-and-tools-out, one-shot `propose()` contract -- so it can stand in for a
+text dialogue provider in the UV-EXEC-026 comparison harness. That is not the
+shape of a real native speech-to-speech session: duplex audio frames,
+optional input transcription, tool proposals, usage, ordering, cancel/
+truncate, reconnect and termination all happen independently of any single
+"turn".
+
+`duplex-transport.ts` defines that session shape without assuming any one
+vendor's wire protocol (`NativeAudioDuplexSession`, `NativeVoiceDuplexEvent`,
+and the injectable `NativeVoiceTransportLike`/`NativeVoiceTransportFactory`
+transport seam -- the same shape as `../twm/twm-network-client.ts`'s
+`TwmWebSocketLike`/`TwmWebSocketFactory`, kept independent since the two
+provider integrations are peers with separate ownership).
+`openai-realtime-duplex-session.ts` is the first concrete implementation,
+over the OpenAI Realtime protocol in `./types.ts`; it reuses this directory's
+tool-catalog mapping and barge-in fencing (`shared-gate-bridge.ts`) unchanged.
+Every test in `tests/unit/voice-native-sip-gcp/uv-native-001.test.ts` drives
+it through an in-memory transport double -- a real network transport
+(a WebSocket client able to send the `Authorization` header the protocol
+requires, which the platform `WebSocket` global cannot do) is deferred to the
+task that wires a verified OpenAI account (see that file's module doc for why
+building one with no live endpoint to verify it against would not be tested
+behavior).
+
 ## 4. Retained Unknowns
 
 The following attributes are explicitly recorded as `unknown_pending_live` in accordance with acceptance criterion 3:

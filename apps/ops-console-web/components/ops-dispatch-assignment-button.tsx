@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState, useTransition } from "react";
-import { useRouter } from "next/navigation";
+import { useDispatchRefresh } from "./dispatch-auto-refresh";
 import {
   REASSIGN_REASON_CODES,
   type AssignDispatchCommand,
@@ -35,7 +35,7 @@ export function OpsDispatchAssignmentButton({
   reassign?: boolean;
   locale: Locale;
 }) {
-  const router = useRouter();
+  const refresh = useDispatchRefresh();
   const [isPending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
   const [selection, setSelection] = useState("");
@@ -54,6 +54,7 @@ export function OpsDispatchAssignmentButton({
   const awaitingAcknowledgement = pending.current?.scope === scope;
 
   function assignCandidate() {
+    const endMutation = refresh.beginMutation();
     startTransition(async () => {
       try {
         setError(null);
@@ -89,7 +90,7 @@ export function OpsDispatchAssignmentButton({
           );
         else await client.assignDispatch(pending.current.body, options);
         pending.current = null;
-        router.refresh();
+        refresh.refresh();
       } catch (cause) {
         // Match the existing Ops command contract: retry an unknown response
         // with the original body/key; permit correction after a domain refusal.
@@ -102,6 +103,8 @@ export function OpsDispatchAssignmentButton({
         )
           pending.current = null;
         setError(cause instanceof Error ? cause.message : String(cause));
+      } finally {
+        endMutation();
       }
     });
   }

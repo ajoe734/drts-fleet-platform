@@ -12,12 +12,12 @@ export async function revokeMapInvitation(
   env: LiveEnv,
   fetcher: typeof fetch,
   provisionerToken: string,
-  registrationCode: string,
+  activationToken: string,
 ) {
   const config = validateCoverageTargets(env);
   try {
     assert(provisionerToken && !/\s/.test(provisionerToken));
-    assert(registrationCode && !/\s/.test(registrationCode));
+    assert(activationToken && !/\s/.test(activationToken));
     const url = `${config.apiOrigin}/api/auth/driver/device/invite/revoke`;
     assertAllowedUrl(url, config.allowedTargets);
     const response = await fetcher(url, {
@@ -28,7 +28,7 @@ export async function revokeMapInvitation(
         "content-type": "application/json",
         authorization: `Bearer ${provisionerToken}`,
       },
-      body: JSON.stringify({ registrationCode }),
+      body: JSON.stringify({ activationToken }),
     });
     assert.equal(
       response.headers.get("x-drts-candidate-sha"),

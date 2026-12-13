@@ -5,6 +5,10 @@ import { AuditNotificationService } from "../../../../apps/api/src/modules/audit
 import { OwnedMobilityTaskEventsService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
 import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { TenantPartnerService } from "../../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 // SR-QA-BOOKING-001-FIX-QUOTA-RELEASE / C028:
 // 租戶訂單取消時釋放已預留額度（quota release fix）。
@@ -58,6 +62,11 @@ function createQuotaHarness(
     opsDispatchEventsService,
     undefined,
     tenantPartnerService,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
 
   tenantPartnerService.registerOrderFeedProvider(() => service.listOrders());
@@ -336,7 +345,11 @@ describe("SR-QA-BOOKING-001-FIX-QUOTA-RELEASE: 租戶取消訂單配額釋放驗
         e.dimension === "amount_minor",
     );
     expect(releaseCostCenterAmount).toBeDefined();
-    expect(releaseCostCenterAmount?.amount).toBe(150_000);
+    // ENTERPRISE_QUOTE_FARE_TARIFF priced at RESERVATION_WINDOW_START
+    // (14:00Z == 22:00 Taipei, exactly the tariff's night-surcharge start):
+    // baseFare(100) + ceil((50000-1)/1000)*20 + nightSurcharge(30) = 1,130
+    // TWD -> 113,000 minor.
+    expect(releaseCostCenterAmount?.amount).toBe(113_000);
 
     const releaseTenantWideCount = cancelledLedger.find(
       (e) =>

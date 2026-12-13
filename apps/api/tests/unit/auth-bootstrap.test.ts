@@ -2946,11 +2946,11 @@ describe("driver device-session auth controller", () => {
     process.env.JWT_ISSUER = "drts-tests";
     process.env.JWT_AUDIENCE = "drts-api";
 
-    const { controller, jwtAuthService } = createAuthFixture();
+    const { driverDeviceSessionService, controller, jwtAuthService } = createAuthFixture();
 
     const response = await controller.issueDriverDeviceSession(
       {
-        registrationCode: "demo-driver",
+        activationToken: (await driverDeviceSessionService.issueRegistrationInvitation({ driverId: "drv-demo-001" })).activationToken,
         deviceId: "device-test-001",
         deviceLabel: "Pixel QA",
       },
@@ -2993,7 +2993,7 @@ describe("driver device-session auth controller", () => {
     const firstSession = (
       await controller.issueDriverDeviceSession(
         {
-          registrationCode: "demo-driver",
+          activationToken: (await driverDeviceSessionService.issueRegistrationInvitation({ driverId: "drv-demo-001" })).activationToken,
           deviceId: "device-test-002",
         },
         "req-driver-device-002",
@@ -3058,12 +3058,12 @@ describe("driver device-session auth controller", () => {
   it("allows platform admins to revoke a driver device binding for operational recovery", async () => {
     process.env.JWT_SECRET = "test-secret";
 
-    const { controller, driverProfileService } = createAuthFixture();
+    const { driverDeviceSessionService, controller, driverProfileService } = createAuthFixture();
 
     const session = (
       await controller.issueDriverDeviceSession(
         {
-          registrationCode: "demo-driver",
+          activationToken: (await driverDeviceSessionService.issueRegistrationInvitation({ driverId: "drv-demo-001" })).activationToken,
           deviceId: "device-test-admin-revoke-001",
           deviceLabel: "QA iPhone",
         },
@@ -3116,12 +3116,12 @@ describe("driver device-session auth controller", () => {
   it("rejects unauthenticated driver device binding revoke attempts", async () => {
     process.env.JWT_SECRET = "test-secret";
 
-    const { controller } = createAuthFixture();
+    const { driverDeviceSessionService, controller } = createAuthFixture();
 
     const session = (
       await controller.issueDriverDeviceSession(
         {
-          registrationCode: "demo-driver",
+          activationToken: (await driverDeviceSessionService.issueRegistrationInvitation({ driverId: "drv-demo-001" })).activationToken,
           deviceId: "device-test-anon-revoke-001",
         },
         "req-driver-device-anon-revoke-001",
@@ -3154,13 +3154,13 @@ describe("driver device-session auth controller", () => {
   it("rebinds a device by revoking the prior binding before issuing the replacement session", async () => {
     process.env.JWT_SECRET = "test-secret";
 
-    const { controller, driverProfileService, auditNotificationService } =
+    const { driverDeviceSessionService, controller, driverProfileService, auditNotificationService } =
       createAuthFixture();
 
     const firstSession = (
       await controller.issueDriverDeviceSession(
         {
-          registrationCode: "demo-driver",
+          activationToken: (await driverDeviceSessionService.issueRegistrationInvitation({ driverId: "drv-demo-001" })).activationToken,
           deviceId: "device-test-rebind-001",
           deviceLabel: "Shared Tablet",
         },
@@ -3171,7 +3171,7 @@ describe("driver device-session auth controller", () => {
     const secondSession = (
       await controller.issueDriverDeviceSession(
         {
-          registrationCode: "drv-demo-002",
+          activationToken: (await driverDeviceSessionService.issueRegistrationInvitation({ driverId: "drv-demo-002" })).activationToken,
           deviceId: "device-test-rebind-001",
           deviceLabel: "Shared Tablet",
         },
@@ -3212,13 +3212,13 @@ describe("driver device-session auth controller", () => {
   it("rejects device registration when the driver certifications are invalid", async () => {
     process.env.JWT_SECRET = "test-secret";
 
-    const { controller } = createAuthFixture();
+    const { driverDeviceSessionService, controller } = createAuthFixture();
 
     await expectApiRequestError(
-      () =>
+      async () =>
         controller.issueDriverDeviceSession(
           {
-            registrationCode: "drv-demo-003",
+            activationToken: (await driverDeviceSessionService.issueRegistrationInvitation({ driverId: "drv-demo-003" })).activationToken,
             deviceId: "device-test-invalid-cert-001",
           },
           "req-driver-device-005",
@@ -3251,7 +3251,7 @@ describe("driver device-session auth controller", () => {
     const session = (
       await controller.issueDriverDeviceSession(
         {
-          registrationCode: "demo-driver",
+          activationToken: (await driverDeviceSessionService.issueRegistrationInvitation({ driverId: "drv-demo-001" })).activationToken,
           deviceId: "device-test-003",
         },
         "req-driver-device-006",
@@ -3295,12 +3295,12 @@ describe("driver device-session auth controller", () => {
   it("rejects refresh immediately after the driver is suspended", async () => {
     process.env.JWT_SECRET = "test-secret";
 
-    const { controller, regulatoryRegistryService } = createAuthFixture();
+    const { driverDeviceSessionService, controller, regulatoryRegistryService } = createAuthFixture();
 
     const session = (
       await controller.issueDriverDeviceSession(
         {
-          registrationCode: "demo-driver",
+          activationToken: (await driverDeviceSessionService.issueRegistrationInvitation({ driverId: "drv-demo-001" })).activationToken,
           deviceId: "device-test-suspended-refresh-001",
         },
         "req-driver-device-suspended-refresh-001",

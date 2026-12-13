@@ -1,5 +1,9 @@
 # SD-DP-20261111-001 語音 AI 一般對話改用自然回覆
 
+> **2026-12-07 目標設計更新：** 本文的「模型一般回覆的費用／承諾限制、歷史資料不可見及舊工具權限」不再作為新版語音客服的設計依據。
+> 已確認方向見 [SD-DP-20261207-001](../01-decisions/SD-DP-20261207-001-llm-voice-customer-service.md)，完整設計由[目標架構](../02-architecture/target-voice-customer-service-architecture.md)統一導覽。
+> 本文保留為原設計／原驗收的追溯；仍適用的 PBX、交易、去重、資料歸屬與稽核基礎繼續沿用。新文件不表示新版已實作或部署，原有通過紀錄也不等於新目標驗收通過。
+
 ## Decision Record
 
 - `decision_id`: `SD-DP-20261111-001`

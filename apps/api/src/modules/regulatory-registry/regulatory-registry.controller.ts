@@ -179,7 +179,22 @@ export class RegulatoryRegistryController {
   }
 
   @Get("drivers")
-  listDrivers(@Headers("x-request-id") requestId?: string) {
+  listDrivers(
+    @Headers("x-request-id") requestId?: string,
+    @Query("driverIds") driverIds?: string,
+  ) {
+    if (driverIds !== undefined) {
+      if (typeof driverIds !== "string") {
+        throw new ApiRequestError(
+          HttpStatus.BAD_REQUEST,
+          "INVALID_DRIVER_IDS",
+          "driverIds must be a comma-separated string.",
+        );
+      }
+      return this.regulatoryRegistryService
+        .listDriversByIdsForRead(driverIds.split(","))
+        .then((items) => toApiSuccessEnvelope({ items }, requestId));
+    }
     const respond = () =>
       toApiSuccessEnvelope(
         {

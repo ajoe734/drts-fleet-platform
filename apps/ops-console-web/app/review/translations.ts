@@ -16,11 +16,11 @@ const zh = {
   trialInvitationNotice:
     "試乘司機由乘客的「派一台測試車」流程準備。選擇該趟行程的司機發出註冊碼，再到司機視窗完成裝置註冊；暫停與恢復供給仍只作用於原有兩組演練司機。",
   driverWindow: "開啟司機視窗（裝置註冊）",
-  invite: "發出既有司機裝置註冊碼",
-  registrationNotice: "單次註冊碼（交給本場司機視窗，不納入證據）",
-  registrationLabel: "演練裝置註冊碼",
-  copyCode: "複製註冊碼",
-  hideCode: "隱藏註冊碼",
+  invite: "發出司機裝置啟用連結",
+  registrationNotice: "單次啟用連結（交給本場司機視窗，不納入證據）",
+  registrationLabel: "演練裝置啟用連結",
+  copyCode: "複製啟用連結",
+  hideCode: "隱藏啟用連結",
   supplyNotice:
     "無車情境只切換這兩位演練司機的既有供給狀態；有進行中任務時請先完成或取消。",
   supplyPaused: "演練供給已離線；新派遣走真正無車流程。",
@@ -62,12 +62,12 @@ const en: Record<keyof typeof zh, string> = {
   trialInvitationNotice:
     'Trial drivers are prepared by the passenger’s "Send a test car" flow. Invite the driver assigned to that ride and register the device in the Driver window. Pause and restore still affect only the original two review drivers.',
   driverWindow: "Open Driver window (device registration)",
-  invite: "Issue an existing driver device registration code",
+  invite: "Issue a driver device activation link",
   registrationNotice:
-    "Single-use registration code (share with this rehearsal's driver window; exclude from evidence)",
-  registrationLabel: "Rehearsal device registration code",
-  copyCode: "Copy registration code",
-  hideCode: "Hide registration code",
+    "Single-use activation link (share with this rehearsal's driver window; exclude from evidence)",
+  registrationLabel: "Rehearsal device activation link",
+  copyCode: "Copy activation link",
+  hideCode: "Hide activation link",
   supplyNotice:
     "The no-supply scenario changes only these two rehearsal drivers' existing supply states. Finish or cancel active tasks first.",
   supplyPaused:

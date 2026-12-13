@@ -55,21 +55,17 @@ describe("guardSpokenReply", () => {
     });
   });
 
-  it("refuses numbers and addresses the caller never said", () => {
+  it("allows natural clarifying questions while continuing to accept verified facts", () => {
     expect(
-      guardSpokenReply("請問是中山北路二段100號嗎？", evidence("我在中山北路")),
-    ).toEqual({ ok: false, reason: "unverified_number" });
-    expect(
-      guardSpokenReply("請問是忠孝東路嗎？", evidence("我在中山北路")),
-    ).toEqual({ ok: false, reason: "unverified_address" });
-    // …but accepts them once the caller said them earlier in the call.
+      guardSpokenReply("請問是中山北路二段100號嗎？", evidence("我在中山北路"))
+        .ok,
+    ).toBe(true);
     expect(
       guardSpokenReply(
         "請問是中山北路二段100號嗎？",
         evidence("對", ["中山北路二段100號"]),
       ).ok,
     ).toBe(true);
-    // Spoken digits count as said: 零九一二三四五六七八 → 0912345678.
     expect(
       guardSpokenReply(
         "好的，電話是0912345678，對嗎？",
@@ -108,11 +104,16 @@ describe("guardSpokenReply", () => {
 });
 
 describe("toolResultPrompt", () => {
-  const resolve = (query: string): VoiceDialogueOutput => ({
+  const resolve = (description: string): VoiceDialogueOutput => ({
     intent: "book",
     text: "",
     slots: [],
-    tools: [{ name: "resolve_location", args: { query } }],
+    tools: [
+      {
+        name: "resolve_location",
+        args: { mode: "search", field: "pickup", description },
+      },
+    ],
     usage: { inputTokens: null, outputTokens: null },
     terminal: "tool_required",
   });
@@ -129,30 +130,32 @@ describe("toolResultPrompt", () => {
         },
       ]),
     ).toBe(
-      "請問是「台北車站東三門」、「台北車站北一門」，還是「台北轉運站」？如果都不是，請再說一次。",
+      "請問是「台北車站東三門」、「台北車站北一門」，還是「台北轉運站」？",
     );
     expect(
       toolResultPrompt(resolve("台大醫院"), [
         { candidates: [{ label: "台大醫院" }] },
       ]),
     ).toBe("請問是「台大醫院」嗎？");
-    expect(toolResultPrompt(resolve("某地"), [{ candidates: [] }])).toContain(
-      "找不到這個地點",
-    );
+    expect(toolResultPrompt(resolve("某地"), [{ candidates: [] }])).toBeNull();
   });
 
   it("reads the verified order status and stays silent for read-back plans", () => {
     const status: VoiceDialogueOutput = {
       ...resolve("x"),
       intent: "status",
-      tools: [{ name: "get_bound_booking_status", args: {} }],
+      tools: [{ name: "get_booking", args: { booking_ref: "order-1" } }],
     };
     expect(
-      toolResultPrompt(status, [{ orderId: "o", status: "司機已出發。" }]),
+      toolResultPrompt(status, [
+        { data: { dispatch_announcement: "司機已出發。" } },
+      ]),
     ).toBe("司機已出發。");
     const readback: VoiceDialogueOutput = {
       ...resolve("x"),
-      tools: [{ name: "prepare_booking_readback", args: {} }],
+      tools: [
+        { name: "present_confirmation", args: { proposal_ref: "prop-1" } },
+      ],
     };
     expect(toolResultPrompt(readback, [{}])).toBeNull();
   });
@@ -207,7 +210,7 @@ describe("VoiceDialogueEngine speaks guarded model replies", () => {
       () => 1,
       ports(),
     );
-    expect(result.prompt).toBe("請說明上車地點的縣市、道路與門牌或入口。");
+    expect(result.prompt).toBe("請說明您的上車地點或附近地標。");
   });
 });
 
@@ -242,8 +245,9 @@ describe("the model knows the call's progress and the reply rules", () => {
 
   it("states the spoken-reply rules once for every voice model", () => {
     const rules = VOICE_SPOKEN_REPLY_RULES.join("\n");
-    expect(rules).toContain("spoken to the caller");
-    expect(rules).toContain("Never state a fare or price");
-    expect(rules).toContain("Do not mention stored or previous trips");
+    expect(rules).toContain("不要求選數字類別");
+    expect(rules).toContain("定位工具");
+    expect(rules).toContain("present_confirmation");
+    expect(rules).toContain("request_handoff");
   });
 });

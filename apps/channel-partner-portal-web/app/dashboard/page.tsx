@@ -49,7 +49,9 @@ function deltaOf(
 export default async function ReferralDashboardPage(props: {
   searchParams?: Promise<{ period?: string }>;
 }) {
-  const searchParams = props.searchParams ? await props.searchParams : undefined;
+  const searchParams = props.searchParams
+    ? await props.searchParams
+    : undefined;
   const requestedPeriod = searchParams?.period?.trim();
   const locale = await getServerLocale();
   const theme = buildFleetTheme();
@@ -69,6 +71,40 @@ export default async function ReferralDashboardPage(props: {
   );
   const evidenceMarker = formatReferralPortalEvidence(combinedEvidence);
   const { summary, periods } = dashboard;
+
+  if (!summary) {
+    return (
+      <>
+        <CanvasPageHeader
+          theme={theme}
+          title={t("referral.dashboard.title", locale)}
+          subtitle={t("referral.dashboard.subtitle", locale)}
+        />
+        <div
+          style={{
+            padding: 24,
+            display: "flex",
+            flexDirection: "column",
+            gap: 16,
+          }}
+        >
+          <span hidden data-testid="drts-runtime-evidence">
+            {evidenceMarker}
+          </span>
+          <CanvasCard theme={theme}>
+            <CanvasBanner
+              theme={theme}
+              tone="danger"
+              icon="warn"
+              title={t("referral.error.dashboardTitle", locale)}
+              body={t("referral.error.dashboardBody", locale)}
+            />
+          </CanvasCard>
+        </div>
+      </>
+    );
+  }
+
   const currentPeriod = summary.period;
   const latestRevenue = revenue.rows[0] ?? null;
   const statementStatus =
@@ -142,6 +178,12 @@ export default async function ReferralDashboardPage(props: {
     </>
   );
 
+  const noticeBody = dashboard.demoMode
+    ? t("referral.demoNotice", locale)
+    : revenue.error
+      ? t("referral.error.revenueBody", locale)
+      : t("data.fixtureNotice", locale);
+
   return (
     <>
       <CanvasPageHeader
@@ -170,7 +212,7 @@ export default async function ReferralDashboardPage(props: {
         <DataSourceNotice
           theme={theme}
           source={combinedEvidence.source}
-          body={t("data.fixtureNotice", locale)}
+          body={noticeBody}
           evidenceMarker={evidenceMarker}
         />
 

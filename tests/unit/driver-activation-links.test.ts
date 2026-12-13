@@ -12,7 +12,7 @@ describe("Driver activation HTTPS association", () => {
       "DRIVER_ONBOARDING_IOS_APP_ID",
       "ABCDEFGHIJ.com.cctechsupport.drts.driver",
     );
-    expect(controller.appleAssociation()).toEqual({
+    expect(JSON.parse(controller.appleAssociation())).toEqual({
       applinks: {
         details: [
           {

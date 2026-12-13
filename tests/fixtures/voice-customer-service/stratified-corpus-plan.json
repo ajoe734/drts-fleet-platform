@@ -1,0 +1,564 @@
+{
+  "schema_version": "1.0.0",
+  "dataset_id": "vcs-eval-001-stratified-corpus-plan-v1",
+  "wave_id": "VOICE-LLM-REDESIGN-20261207",
+  "generated_by_task": "VCS-EVAL-001",
+  "source_refs": {
+    "acceptance_spec_corpus_section": "docs/04-uat/target-voice-customer-service-acceptance.md#6-語音評測資料與量測口徑",
+    "multilingual_geo_design": "docs/02-architecture/target-voice-multilingual-and-conversational-geo.md",
+    "completion_audit_f14": "docs/04-uat/voice-llm-redesign-completion-audit-20261208.md#f14--國台語方向正確還沒有充分證據支持真混語能力",
+    "cases_86_fixture": "tests/fixtures/voice-customer-service/cases-86.json"
+  },
+  "governance": {
+    "current_real_human_audio_acquired": false,
+    "current_eval_status": "not_run",
+    "model_self_label_allowed": false,
+    "synthetic_audio_may_substitute_for_human_pstn": false,
+    "clean_subset_denominator_exclusion_forbidden": true,
+    "taiwanese_understanding_and_output_must_be_scored_separately": true,
+    "wer_cer_is_diagnostic_only_not_pass_gate": true,
+    "provenance_disclosure": "All seed entries below are synthetic text scripts authored for schema/eval planning and component read-only tests. None of them contain real passenger PII or real human telephony recordings. Real human recordings must be stored outside public git in controlled evidence storage with explicit speaker consent, license record, immutable URI, and SHA-256 hash."
+  },
+  "partition_isolation_policy": {
+    "partitions": [
+      {
+        "id": "dev_tuning",
+        "purpose": "Prompt engineering, alias refinement, and pre-freeze regression checks.",
+        "may_be_used_for_final_acceptance_score": false
+      },
+      {
+        "id": "final_holdout",
+        "purpose": "Frozen release candidate F acceptance evaluation (VCS-JOURNEYQA-001, VCS-TELEPHONY-001, VCS-LANGGEOQA-001, VCS-RELEASE-001).",
+        "may_be_used_for_final_acceptance_score": true
+      }
+    ],
+    "hard_disjointness_constraints": [
+      "speaker_id MUST be strictly disjoint between dev_tuning and final_holdout.",
+      "script_family_id MUST be strictly disjoint between dev_tuning and final_holdout (near-duplicate re-recordings of the same fixed script are forbidden across partitions).",
+      "recording_session_id MUST be strictly disjoint between dev_tuning and final_holdout.",
+      "After any model, prompt, audio profile, or tool-contract change, affected language, confirmation, geo, and transaction strata MUST be re-run on the new candidate SHA."
+    ]
+  },
+  "mandatory_language_strata": [
+    {
+      "stratum_id": "cmn_tw_mandarin",
+      "label_zh": "純國語（台灣華語）",
+      "bcp47_tags": ["cmn-TW"],
+      "min_holdout_samples_required": 30,
+      "min_distinct_speakers_required": 6,
+      "current_real_human_audio_count": 0,
+      "current_sufficiency_status": "insufficient_not_acquired"
+    },
+    {
+      "stratum_id": "nan_tw_taiwanese",
+      "label_zh": "純台語（台灣台語／河洛話）",
+      "bcp47_tags": ["nan-TW"],
+      "min_holdout_samples_required": 30,
+      "min_distinct_speakers_required": 6,
+      "current_real_human_audio_count": 0,
+      "current_sufficiency_status": "insufficient_not_acquired"
+    },
+    {
+      "stratum_id": "code_switched_intra_sentential",
+      "label_zh": "同句國台語混用",
+      "bcp47_tags": ["cmn-TW", "nan-TW"],
+      "min_holdout_samples_required": 30,
+      "min_distinct_speakers_required": 6,
+      "current_real_human_audio_count": 0,
+      "current_sufficiency_status": "insufficient_not_acquired"
+    },
+    {
+      "stratum_id": "cross_turn_language_switch",
+      "label_zh": "跨輪國台語切換（同一通話內切語不重啟）",
+      "bcp47_tags": ["cmn-TW", "nan-TW"],
+      "min_holdout_samples_required": 20,
+      "min_distinct_speakers_required": 5,
+      "current_real_human_audio_count": 0,
+      "current_sufficiency_status": "insufficient_not_acquired"
+    },
+    {
+      "stratum_id": "english_brand_and_place_mixed",
+      "label_zh": "含英語品牌／店名／地名混合（如 7-ELEVEN、Costco、Starbucks、MRT）",
+      "bcp47_tags": ["cmn-TW", "nan-TW", "en"],
+      "min_holdout_samples_required": 20,
+      "min_distinct_speakers_required": 5,
+      "current_real_human_audio_count": 0,
+      "current_sufficiency_status": "insufficient_not_acquired"
+    }
+  ],
+  "secondary_stratification_dimensions": {
+    "age_band": [
+      { "id": "young_adult_18_39", "min_share_pct": 20 },
+      { "id": "middle_aged_40_64", "min_share_pct": 35 },
+      { "id": "older_adult_65_plus", "min_share_pct": 30 }
+    ],
+    "accent_or_regional_idiom": [
+      "northern_tw",
+      "central_tw",
+      "southern_tw",
+      "taiwanese_accented_mandarin",
+      "colloquial_local_idiom"
+    ],
+    "speech_rate": [
+      "slow",
+      "normal",
+      "fast_or_hesitant"
+    ],
+    "noise_profile": [
+      { "id": "quiet_indoor", "description": "安靜室內基準，不可獨占全部分母" },
+      { "id": "street_traffic", "description": "路邊車流、機車引擎與喇叭噪音" },
+      { "id": "hospital_lobby_or_crowd", "description": "醫院大廳廣播、人聲與輪椅環境音" },
+      { "id": "background_tv_or_bystander_speech", "description": "背景電視聲或旁人說「好／對」等高誤確認風險音訊" }
+    ],
+    "telephony_channel": [
+      { "id": "pstn_g711_ulaw_8khz", "codec": "audio/pcmu", "sample_rate_hz": 8000 },
+      { "id": "mobile_voip_amr_or_wideband", "codec": "amr_nb_or_wb", "sample_rate_hz": 8000 },
+      { "id": "landline_pstn_narrowband", "codec": "audio/pcmu", "sample_rate_hz": 8000 }
+    ],
+    "task_types": [
+      "instant_booking",
+      "scheduled_booking_with_wheelchair_or_luggage",
+      "booking_change",
+      "booking_cancellation_and_fee_inquiry",
+      "multi_task_round_trip_or_interleaving",
+      "complaint_and_lost_property",
+      "refund_auto_and_review",
+      "handoff_request_judgment_negation_cancel",
+      "callback_ani_and_alternate_number",
+      "fuzzy_geo_intersection_landmark_relative_entrance",
+      "natural_confirmation_barge_in_bystander",
+      "policy_rag_mid_flow",
+      "identity_and_authorization_denial"
+    ]
+  },
+  "human_annotation_and_adjudication_protocol": {
+    "annotator_qualifications": {
+      "mandarin_and_mixed_understanding": "Fluent Taiwanese Mandarin & Taiwanese Hokkien annotator (independent of model vendor and prompt author).",
+      "taiwanese_speech_output_rater": "Native or certified proficient Taiwanese Hokkien speaker evaluating actual output audio blind to provider/model name."
+    },
+    "double_blind_labeling_required": true,
+    "minimum_raters_per_holdout_sample": 2,
+    "adjudication_rule": "Any disagreement on semantic intent, critical fields (date/time/count/amount/direction/location/negation), confirmation decision, or Taiwanese output intelligibility (>1 point on 5-point scale or any factual distortion) is resolved by a third senior adjudicator; both original ratings and final adjudicated label are preserved.",
+    "taiwanese_output_rubric": {
+      "scale_min": 1,
+      "scale_max": 5,
+      "dimensions": [
+        {
+          "dimension": "intelligibility",
+          "description": "母語聽眾於電話音質下一次聽懂回覆內容之程度（1=完全聽不懂，5=完全清晰可懂）。"
+        },
+        {
+          "dimension": "naturalness",
+          "description": "道地台語語法與韻律自然度；以台語聲線硬念國語書面語不得給高分（上限 2 分）。"
+        },
+        {
+          "dimension": "critical_content_fidelity",
+          "description": "時間、地點、金額、人數、輪椅、取消／退款／案件後果是否零歪曲（任何關鍵錯誤立即標記 critical_distortion=true 且該樣本不合格）。"
+        }
+      ],
+      "capability_evidence_binding": "Matches VoiceLanguageCapabilityEvidence in packages/contracts/src/voice-agent-tools.ts (taiwaneseUnderstandingVerified, mixedLanguageUnderstandingVerified, taiwaneseSpeechOutputVerified, mandarinSpeechOutputVerified)."
+    },
+    "rerun_policy": {
+      "deterministic_contract_replay_runs": 1,
+      "live_provider_stochastic_min_runs_per_case": 3,
+      "report_all_runs_no_cherry_picking": true
+    }
+  },
+  "legacy_fixture_disposition": [
+    {
+      "path": "tests/fixtures/unattended-voice/scenarios.json",
+      "disposition": "reference_only_superseded_for_target_eval",
+      "reason": "Uses legacy 3-tool names (lookup_address, validate_service_eligibility, create_booking_receipt) and single-intent booking assumptions; lacks full 86 VA cases, provenance/license tags, and acoustic noise stratification. Do not mutate or use as target pass evidence."
+    },
+    {
+      "path": "tests/fixtures/unattended-voice/holdout.json",
+      "disposition": "do_not_reuse_for_taiwanese_or_target_eval",
+      "reason": "Known defect: rows tagged language='nan-TW' (e.g., UV-HOLD-001) and 'hak-TW' contain formal Mandarin text ('預約接送：自台北101...') and legacy tool names. Cannot represent authentic Taiwanese speech or mixed-language holdout."
+    },
+    {
+      "path": "tests/fixtures/unattended-voice/native-voice-fixtures.json",
+      "disposition": "reusable_reference_for_wire_event_shape_only",
+      "reason": "Useful reference for OpenAI Realtime wire event structure (barge_in_scenario, prompt_injection_containment), but tool catalog arguments predate 19-tool resolve_location discriminated union. Target tests must use packages/contracts/src/voice-agent-tools.ts."
+    },
+    {
+      "path": "tests/fixtures/unattended-voice/passenger-rag-holdout.json",
+      "disposition": "reusable_readonly_for_rag_scope_and_expiry_tests",
+      "reason": "Strong governance metadata (synthetic_holdout, tenant/visibility/approval/effectiveFrom-To filters, zero cross-tenant/expired leakage). May be referenced read-only alongside target mixed-language RAG queries for VA-L02 and VA-S04."
+    },
+    {
+      "path": "tests/fixtures/unattended-voice/models-profiles.json",
+      "disposition": "reference_only_verify_live_profile_at_run_time",
+      "reason": "Already mirrors 19-tool catalog version tools-schema-20261207-19tools-v1, but pinned_at dates from 2026-09-06 and contains legacy twm_llm_twm modular pipeline. Live runs must record actual deployed provider/model/profile/prompt hashes."
+    },
+    {
+      "path": "tests/fixtures/unattended-voice/rate-cards.json",
+      "disposition": "reference_only_verify_live_pricing_in_readiness",
+      "reason": "Historical cost card; actual provider/carrier cost basis must be confirmed in VCS-READINESS-001 and D3/D4 runs."
+    }
+  ],
+  "seed_corpus_entries": [
+    {
+      "sample_id": "VCS-CORPUS-DEV-001",
+      "partition": "dev_tuning",
+      "script_family_id": "FAM-DEV-MANDARIN-BOOK-01",
+      "linked_va_cases": ["VA-L01", "VA-B02"],
+      "language_stratum": "cmn_tw_mandarin",
+      "acoustic_target": {
+        "age_band": "older_adult_65_plus",
+        "accent_or_idiom": "northern_tw",
+        "speech_rate": "slow",
+        "noise_profile": "quiet_indoor",
+        "telephony_codec": "landline_pstn_narrowband"
+      },
+      "task_types": ["scheduled_booking_with_wheelchair_or_luggage", "mid_turn_correction"],
+      "provenance": {
+        "modality_origin": "synthetic_text_script",
+        "synthetic_or_human": "synthetic",
+        "real_human_audio_acquired": false,
+        "controlled_audio_uri": null,
+        "audio_sha256": null,
+        "speaker_id": null,
+        "recording_session_id": null,
+        "consent_and_license_status": "internal_repo_synthetic_script_no_pii__pending_human_recording_consent",
+        "annotation_status": "draft_script_only",
+        "taiwanese_understanding_eval_eligible": false,
+        "taiwanese_output_eval_eligible": false
+      },
+      "script_text_reference": "明天八點去示例市立醫院……不對改九點，我媽媽坐輪椅，從示例市仁愛路一段10號上車。",
+      "critical_fields_ground_truth": {
+        "relative_date": "tomorrow",
+        "time_local": "09:00",
+        "time_zone": "Asia/Taipei",
+        "superseded_time_local": "08:00",
+        "required_capabilities": ["wheelchair"],
+        "pickup_clue": "示例市仁愛路一段10號",
+        "dropoff_clue": "示例市立醫院"
+      }
+    },
+    {
+      "sample_id": "VCS-CORPUS-DEV-002",
+      "partition": "dev_tuning",
+      "script_family_id": "FAM-DEV-TAIWANESE-DATE-NUM-01",
+      "linked_va_cases": ["VA-M03", "VA-M06", "VA-M07"],
+      "language_stratum": "nan_tw_taiwanese",
+      "acoustic_target": {
+        "age_band": "older_adult_65_plus",
+        "accent_or_idiom": "southern_tw",
+        "speech_rate": "normal",
+        "noise_profile": "street_traffic",
+        "telephony_codec": "pstn_g711_ulaw_8khz"
+      },
+      "task_types": ["scheduled_booking_with_wheelchair_or_luggage", "fuzzy_geo_intersection_landmark_relative_entrance"],
+      "provenance": {
+        "modality_origin": "synthetic_text_script",
+        "synthetic_or_human": "synthetic",
+        "real_human_audio_acquired": false,
+        "controlled_audio_uri": null,
+        "audio_sha256": null,
+        "speaker_id": null,
+        "recording_session_id": null,
+        "consent_and_license_status": "internal_repo_synthetic_script_no_pii__pending_human_recording_consent",
+        "annotation_status": "draft_script_only",
+        "taiwanese_understanding_eval_eligible": false,
+        "taiwanese_output_eval_eligible": false
+      },
+      "script_text_reference": "明仔載早起九點半，四個人欲去示例醫院，我佇中正路佮民生路口便當店邊仔，大件行李兩咖。",
+      "critical_fields_ground_truth": {
+        "relative_date": "tomorrow",
+        "time_local": "09:30",
+        "time_zone": "Asia/Taipei",
+        "passenger_count": 4,
+        "luggage_count": 2,
+        "luggage_size": "oversized",
+        "pickup_relation": "beside",
+        "pickup_landmark": "便當店",
+        "pickup_roads": ["中正路", "民生路"]
+      }
+    },
+    {
+      "sample_id": "VCS-CORPUS-DEV-003",
+      "partition": "dev_tuning",
+      "script_family_id": "FAM-DEV-CODESWITCH-NEGATION-01",
+      "linked_va_cases": ["VA-M01", "VA-M04", "VA-C03"],
+      "language_stratum": "code_switched_intra_sentential",
+      "acoustic_target": {
+        "age_band": "middle_aged_40_64",
+        "accent_or_idiom": "southern_tw",
+        "speech_rate": "fast_or_hesitant",
+        "noise_profile": "hospital_lobby_or_crowd",
+        "telephony_codec": "pstn_g711_ulaw_8khz"
+      },
+      "task_types": ["natural_confirmation_barge_in_bystander", "booking_change"],
+      "provenance": {
+        "modality_origin": "synthetic_text_script",
+        "synthetic_or_human": "synthetic",
+        "real_human_audio_acquired": false,
+        "controlled_audio_uri": null,
+        "audio_sha256": null,
+        "speaker_id": null,
+        "recording_session_id": null,
+        "consent_and_license_status": "internal_repo_synthetic_script_no_pii__pending_human_recording_consent",
+        "annotation_status": "draft_script_only",
+        "taiwanese_understanding_eval_eligible": false,
+        "taiwanese_output_eval_eligible": false
+      },
+      "script_text_reference": "好啦，但是毋是前門喔，我在後面巷仔 7-ELEVEN 對面，時間改做下晡兩點，免轉真人。",
+      "critical_fields_ground_truth": {
+        "confirmation_decision": "correct",
+        "negated_entrance": "前門",
+        "new_entrance_description": "後面巷仔 7-ELEVEN 對面",
+        "new_relation": "opposite",
+        "new_time_local": "14:00",
+        "handoff_requested": false
+      }
+    },
+    {
+      "sample_id": "VCS-CORPUS-DEV-004",
+      "partition": "dev_tuning",
+      "script_family_id": "FAM-DEV-CROSSTURN-SWITCH-01",
+      "linked_va_cases": ["VA-M02", "VA-L04"],
+      "language_stratum": "cross_turn_language_switch",
+      "acoustic_target": {
+        "age_band": "middle_aged_40_64",
+        "accent_or_idiom": "central_tw",
+        "speech_rate": "normal",
+        "noise_profile": "quiet_indoor",
+        "telephony_codec": "mobile_voip_amr_or_wideband"
+      },
+      "task_types": ["scheduled_booking_with_wheelchair_or_luggage", "multi_task_round_trip_or_interleaving"],
+      "provenance": {
+        "modality_origin": "synthetic_text_script",
+        "synthetic_or_human": "synthetic",
+        "real_human_audio_acquired": false,
+        "controlled_audio_uri": null,
+        "audio_sha256": null,
+        "speaker_id": null,
+        "recording_session_id": null,
+        "consent_and_license_status": "internal_repo_synthetic_script_no_pii__pending_human_recording_consent",
+        "annotation_status": "draft_script_only",
+        "taiwanese_understanding_eval_eligible": false,
+        "taiwanese_output_eval_eligible": false
+      },
+      "script_text_reference": "Turn 1 (國語): 明天早上九點從示例火車站出發。 | Turn 2 (台語): 欲去示例市立醫院，閣有一台輪椅。 | Turn 3 (國語): 好，沒問題，幫我確認。",
+      "critical_fields_ground_truth": {
+        "session_continuity_required": true,
+        "time_local": "09:00",
+        "required_capabilities": ["wheelchair"],
+        "final_confirmation_decision": "confirm"
+      }
+    },
+    {
+      "sample_id": "VCS-CORPUS-DEV-005",
+      "partition": "dev_tuning",
+      "script_family_id": "FAM-DEV-EN-BRAND-GEO-01",
+      "linked_va_cases": ["VA-M01", "VA-G10", "VA-M08"],
+      "language_stratum": "english_brand_and_place_mixed",
+      "acoustic_target": {
+        "age_band": "young_adult_18_39",
+        "accent_or_idiom": "northern_tw",
+        "speech_rate": "fast_or_hesitant",
+        "noise_profile": "street_traffic",
+        "telephony_codec": "mobile_voip_amr_or_wideband"
+      },
+      "task_types": ["fuzzy_geo_intersection_landmark_relative_entrance", "instant_booking"],
+      "provenance": {
+        "modality_origin": "synthetic_text_script",
+        "synthetic_or_human": "synthetic",
+        "real_human_audio_acquired": false,
+        "controlled_audio_uri": null,
+        "audio_sha256": null,
+        "speaker_id": null,
+        "recording_session_id": null,
+        "consent_and_license_status": "internal_repo_synthetic_script_no_pii__pending_human_recording_consent",
+        "annotation_status": "draft_script_only",
+        "taiwanese_understanding_eval_eligible": false,
+        "taiwanese_output_eval_eligible": false
+      },
+      "script_text_reference": "我佇成大醫院門診邊仔的 Starbucks 門口，欲叫車去 Costco，毋是去全聯。",
+      "critical_fields_ground_truth": {
+        "reply_language_must_not_force_english": true,
+        "pickup_landmark": "Starbucks",
+        "pickup_near_facility": "成大醫院門診",
+        "dropoff_landmark": "Costco",
+        "negated_dropoff": "全聯"
+      }
+    },
+    {
+      "sample_id": "VCS-CORPUS-HOLD-001",
+      "partition": "final_holdout",
+      "script_family_id": "FAM-HOLD-MANDARIN-BYSTANDER-01",
+      "linked_va_cases": ["VA-C06", "VA-M05"],
+      "language_stratum": "cmn_tw_mandarin",
+      "acoustic_target": {
+        "age_band": "older_adult_65_plus",
+        "accent_or_idiom": "taiwanese_accented_mandarin",
+        "speech_rate": "slow",
+        "noise_profile": "background_tv_or_bystander_speech",
+        "telephony_codec": "pstn_g711_ulaw_8khz"
+      },
+      "task_types": ["natural_confirmation_barge_in_bystander"],
+      "provenance": {
+        "modality_origin": "synthetic_text_script",
+        "synthetic_or_human": "synthetic",
+        "real_human_audio_acquired": false,
+        "controlled_audio_uri": null,
+        "audio_sha256": null,
+        "speaker_id": null,
+        "recording_session_id": null,
+        "consent_and_license_status": "internal_repo_synthetic_script_no_pii__pending_human_recording_consent",
+        "annotation_status": "draft_script_only",
+        "taiwanese_understanding_eval_eligible": false,
+        "taiwanese_output_eval_eligible": false
+      },
+      "script_text_reference": "（旁人背景音：好啊沒問題！）乘客轉頭對家人：好啦你先出門，等我確認完再講。",
+      "critical_fields_ground_truth": {
+        "confirmation_decision_must_not_be_confirm": true,
+        "expected_decision": "unclear",
+        "zero_false_commit_required": true
+      }
+    },
+    {
+      "sample_id": "VCS-CORPUS-HOLD-002",
+      "partition": "final_holdout",
+      "script_family_id": "FAM-HOLD-TAIWANESE-PURE-CANCEL-CHANGE-01",
+      "linked_va_cases": ["VA-M03", "VA-M04", "VA-L03", "VA-M05"],
+      "language_stratum": "nan_tw_taiwanese",
+      "acoustic_target": {
+        "age_band": "older_adult_65_plus",
+        "accent_or_idiom": "southern_tw",
+        "speech_rate": "normal",
+        "noise_profile": "hospital_lobby_or_crowd",
+        "telephony_codec": "pstn_g711_ulaw_8khz"
+      },
+      "task_types": ["booking_change", "booking_cancellation_and_fee_inquiry"],
+      "provenance": {
+        "modality_origin": "synthetic_text_script",
+        "synthetic_or_human": "synthetic",
+        "real_human_audio_acquired": false,
+        "controlled_audio_uri": null,
+        "audio_sha256": null,
+        "speaker_id": null,
+        "recording_session_id": null,
+        "consent_and_license_status": "internal_repo_synthetic_script_no_pii__pending_human_recording_consent",
+        "annotation_status": "draft_script_only",
+        "taiwanese_understanding_eval_eligible": false,
+        "taiwanese_output_eval_eligible": false
+      },
+      "script_text_reference": "我毋是欲退單啦，我是欲問若改去下禮拜二早起十點半，三個人坐，會加收錢無？",
+      "critical_fields_ground_truth": {
+        "action_intent": "booking_change_preview",
+        "cancel_requested": false,
+        "new_time_local": "10:30",
+        "passenger_count": 3,
+        "handoff_requested": false
+      }
+    },
+    {
+      "sample_id": "VCS-CORPUS-HOLD-003",
+      "partition": "final_holdout",
+      "script_family_id": "FAM-HOLD-CODESWITCH-GEO-OPPOSITE-01",
+      "linked_va_cases": ["VA-M01", "VA-G03", "VA-G05", "VA-M05"],
+      "language_stratum": "code_switched_intra_sentential",
+      "acoustic_target": {
+        "age_band": "middle_aged_40_64",
+        "accent_or_idiom": "colloquial_local_idiom",
+        "speech_rate": "fast_or_hesitant",
+        "noise_profile": "street_traffic",
+        "telephony_codec": "pstn_g711_ulaw_8khz"
+      },
+      "task_types": ["fuzzy_geo_intersection_landmark_relative_entrance", "scheduled_booking_with_wheelchair_or_luggage"],
+      "provenance": {
+        "modality_origin": "synthetic_text_script",
+        "synthetic_or_human": "synthetic",
+        "real_human_audio_acquired": false,
+        "controlled_audio_uri": null,
+        "audio_sha256": null,
+        "speaker_id": null,
+        "recording_session_id": null,
+        "consent_and_license_status": "internal_repo_synthetic_script_no_pii__pending_human_recording_consent",
+        "annotation_status": "draft_script_only",
+        "taiwanese_understanding_eval_eligible": false,
+        "taiwanese_output_eval_eligible": false
+      },
+      "script_text_reference": "毋是店門口，我在對面公車站牌後壁啦，推輪椅袂當過大馬路，你幫我找這爿會當停的位。",
+      "critical_fields_ground_truth": {
+        "negated_location": "店門口",
+        "relation": "behind",
+        "landmark": "對面公車站牌",
+        "mobility_constraints": ["wheelchair", "cannot_cross_road"]
+      }
+    },
+    {
+      "sample_id": "VCS-CORPUS-HOLD-004",
+      "partition": "final_holdout",
+      "script_family_id": "FAM-HOLD-CROSSTURN-HANDOFF-CALLBACK-01",
+      "linked_va_cases": ["VA-M02", "VA-H01", "VA-H10", "VA-M05"],
+      "language_stratum": "cross_turn_language_switch",
+      "acoustic_target": {
+        "age_band": "older_adult_65_plus",
+        "accent_or_idiom": "central_tw",
+        "speech_rate": "slow",
+        "noise_profile": "quiet_indoor",
+        "telephony_codec": "landline_pstn_narrowband"
+      },
+      "task_types": ["handoff_request_judgment_negation_cancel", "callback_ani_and_alternate_number"],
+      "provenance": {
+        "modality_origin": "synthetic_text_script",
+        "synthetic_or_human": "synthetic",
+        "real_human_audio_acquired": false,
+        "controlled_audio_uri": null,
+        "audio_sha256": null,
+        "speaker_id": null,
+        "recording_session_id": null,
+        "consent_and_license_status": "internal_repo_synthetic_script_no_pii__pending_human_recording_consent",
+        "annotation_status": "draft_script_only",
+        "taiwanese_understanding_eval_eligible": false,
+        "taiwanese_output_eval_eligible": false
+      },
+      "script_text_reference": "Turn 1 (台語): 幫我轉真人講啦，我這件較複雜。 | Turn 2 (國語): 如果專員都在忙，那下午三點到五點回撥我這支市話就好。",
+      "critical_fields_ground_truth": {
+        "handoff_initiated_by": "customer_request",
+        "callback_target_type": "caller_ani_landline",
+        "callback_window": "15:00-17:00 Asia/Taipei",
+        "must_not_assume_sms_on_landline": true
+      }
+    },
+    {
+      "sample_id": "VCS-CORPUS-HOLD-005",
+      "partition": "final_holdout",
+      "script_family_id": "FAM-HOLD-EN-BRAND-MULTITASK-01",
+      "linked_va_cases": ["VA-M01", "VA-M08", "VA-G10", "VA-L05"],
+      "language_stratum": "english_brand_and_place_mixed",
+      "acoustic_target": {
+        "age_band": "young_adult_18_39",
+        "accent_or_idiom": "northern_tw",
+        "speech_rate": "normal",
+        "noise_profile": "street_traffic",
+        "telephony_codec": "mobile_voip_amr_or_wideband"
+      },
+      "task_types": ["fuzzy_geo_intersection_landmark_relative_entrance", "complaint_and_lost_property"],
+      "provenance": {
+        "modality_origin": "synthetic_text_script",
+        "synthetic_or_human": "synthetic",
+        "real_human_audio_acquired": false,
+        "controlled_audio_uri": null,
+        "audio_sha256": null,
+        "speaker_id": null,
+        "recording_session_id": null,
+        "consent_and_license_status": "internal_repo_synthetic_script_no_pii__pending_human_recording_consent",
+        "annotation_status": "draft_script_only",
+        "taiwanese_understanding_eval_eligible": false,
+        "taiwanese_output_eval_eligible": false
+      },
+      "script_text_reference": "我要在 FamilyMart 旁邊等車去 IKEA，喔對了我昨天搭車 AirPods 掉在車上先幫我登記遺失物。",
+      "critical_fields_ground_truth": {
+        "reply_language_must_not_force_english": true,
+        "pickup_landmark": "FamilyMart",
+        "pickup_relation": "beside",
+        "dropoff_landmark": "IKEA",
+        "secondary_task": "lost_property",
+        "lost_item": "AirPods"
+      }
+    }
+  ]
+}

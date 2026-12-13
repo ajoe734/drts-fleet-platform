@@ -198,7 +198,58 @@ describe("Native login rendered actions with real shared clients and injected ex
       r.root.findByProps({ testID: "auth-oauth-google" }).props
         .accessibilityLabel,
     ).toBe("Google 登入");
+    expect(present(r, "auth-reload-providers")).toBe(false);
+    expect(present(r, "auth-quick-rehearsal-login")).toBe(false);
+    expect(present(r, "auth-target")).toBe(false);
     expect(f.calls).toHaveLength(1);
+  });
+
+  it("shows a retry only when no login method is available", async () => {
+    const f = fixture([]);
+    const r = await mount(f);
+    expect(text(r, "auth-unavailable")).toBe("登入服務暫時無法使用");
+    expect(present(r, "auth-reload-providers")).toBe(true);
+    expect(present(r, "auth-target")).toBe(false);
+  });
+
+  it("masks the destination and waits 60 seconds before requesting a fresh code", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture(["email", "phone"]);
+      const r = await mount(f);
+      await press(r, "auth-channel-phone");
+      await enter(r, "auth-target", "123");
+      expect(
+        r.root.findByProps({ testID: "auth-request-otp" }).props.disabled,
+      ).toBe(true);
+      await press(r, "auth-choose-method");
+      await press(r, "auth-channel-email");
+      expect(r.root.findByProps({ testID: "auth-target" }).props.value).toBe(
+        "",
+      );
+      await enter(r, "auth-target", "demo@example.invalid");
+      await press(r, "auth-request-otp");
+      expect(text(r, "auth-otp-destination")).toContain("d•••@example.invalid");
+      const resend = () =>
+        r.root.findByProps({ testID: "auth-request-otp" }).props;
+      expect(resend().disabled).toBe(true);
+      expect(resend().accessibilityLabel).toBe("60 秒後可重新傳送");
+      await press(r, "auth-request-otp");
+      expect(
+        f.calls.filter(({ url }) => url.endsWith("/otp/request")),
+      ).toHaveLength(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(resend().disabled).toBe(false);
+      await press(r, "auth-request-otp");
+      expect(
+        f.calls.filter(({ url }) => url.endsWith("/otp/request")),
+      ).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each(["phone", "email"] as const)(
@@ -223,6 +274,12 @@ describe("Native login rendered actions with real shared clients and injected ex
       const r = await mount(f);
       const target =
         provider === "phone" ? "+886900000000" : "demo@example.invalid";
+      await press(r, `auth-channel-${provider}`);
+      const targetInput = r.root.findByProps({ testID: "auth-target" });
+      expect(targetInput.props.placeholder).toBe(
+        provider === "phone" ? "0912 345 678" : "name@example.com",
+      );
+      expect(targetInput.props.style.minHeight).toBeGreaterThan(0);
       await enter(r, "auth-target", ` ${target} `);
       await press(r, "auth-request-otp");
       const request = f.calls.find((call) =>
@@ -277,6 +334,7 @@ describe("Native login rendered actions with real shared clients and injected ex
         : undefined,
     );
     const r = await mount(f);
+    await press(r, "auth-channel-email");
     await enter(r, "auth-target", "demo@example.invalid");
     await press(r, "auth-request-otp");
     await enter(r, "auth-code", "999999");
@@ -370,10 +428,11 @@ describe("Native login rendered actions with real shared clients and injected ex
       r.root.findByProps({ testID: "auth-oauth-google" }).props
         .accessibilityLabel,
     ).toBe("模擬Google 登入");
+    await press(r, "auth-channel-email");
     expect(
       r.root.findByProps({ testID: "auth-request-otp" }).props
         .accessibilityLabel,
-    ).toBe("模擬取得驗證碼");
+    ).toBe("模擬傳送驗證碼");
     await enter(r, "auth-target", "demo@example.invalid");
     await press(r, "auth-request-otp");
     expect(text(r, "auth-demo-otp-hint")).toBe("示意驗證碼：123456");
@@ -404,6 +463,7 @@ describe("Native login rendered actions with real shared clients and injected ex
         : undefined,
     );
     const r = await mount(f);
+    await press(r, "auth-channel-email");
     await enter(r, "auth-target", "demo@example.invalid");
     await press(r, "auth-request-otp");
     await enter(r, "auth-code", "123456");

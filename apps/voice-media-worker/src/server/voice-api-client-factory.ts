@@ -1,4 +1,4 @@
-import { VoiceApiClient } from "./voice-api-client";
+import { VoiceApiClient, type VoiceApiClientConfig } from "./voice-api-client";
 import { GoogleMetadataIdentityTokenSource } from "./workload-identity-token-source";
 
 /**
@@ -17,11 +17,15 @@ import { GoogleMetadataIdentityTokenSource } from "./workload-identity-token-sou
  */
 export function createVoiceApiClient(
   env: NodeJS.ProcessEnv = process.env,
+  onPbxRecordingAuthority?: VoiceApiClientConfig["onPbxRecordingAuthority"],
 ): VoiceApiClient | undefined {
   const baseUrl = env.VOICE_API_BASE_URL?.trim();
   if (!baseUrl) return undefined;
 
   const audience = env.VOICE_API_WORKLOAD_AUDIENCE?.trim() || baseUrl;
   const tokenSource = new GoogleMetadataIdentityTokenSource({ audience });
-  return new VoiceApiClient({ baseUrl }, tokenSource);
+  return new VoiceApiClient({
+    baseUrl,
+    ...(onPbxRecordingAuthority ? { onPbxRecordingAuthority } : {}),
+  }, tokenSource);
 }

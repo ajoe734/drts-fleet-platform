@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  copyFileSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -46,9 +48,13 @@ const localPsqlPath = (() => {
   }
 })();
 
-function bash(command: string, env: NodeJS.ProcessEnv = {}) {
+function bash(
+  command: string,
+  env: NodeJS.ProcessEnv = {},
+  cwd = repoRoot,
+) {
   return execFileSync("bash", ["-lc", command], {
-    cwd: repoRoot,
+    cwd,
     env: {
       ...process.env,
       PATH: `${toolDir}:${process.env.PATH ?? ""}`,
@@ -57,6 +63,42 @@ function bash(command: string, env: NodeJS.ProcessEnv = {}) {
     encoding: "utf8",
     stdio: "pipe",
   });
+}
+
+function bootstrapLegacyMigrationLedger(databaseUrl: string) {
+  const fixtureRoot = mkdtempSync(path.join(toolDir, "legacy-migrations-"));
+  const scriptsDir = path.join(fixtureRoot, "operations/database");
+  const migrationsDir = path.join(fixtureRoot, "infra/migrations");
+  mkdirSync(scriptsDir, { recursive: true });
+  mkdirSync(migrationsDir, { recursive: true });
+
+  for (const name of ["db-apply.sh", "db-common.sh"]) {
+    copyFileSync(
+      path.join(repoRoot, "operations/database", name),
+      path.join(scriptsDir, name),
+    );
+  }
+
+  copyFileSync(
+    path.join(repoRoot, "docker-compose.dev.yml"),
+    path.join(fixtureRoot, "docker-compose.dev.yml"),
+  );
+
+  // Seed the historical ledger before newer tables can reference the
+  // service-area tables this test drops. Replay still uses every migration.
+  const sourceDir = path.join(repoRoot, "infra/migrations");
+  for (const name of readdirSync(sourceDir)) {
+    const version = name.split("__", 1)[0]!;
+    if (/^V[0-9A-Z]+__.+\.sql$/.test(name) && version <= "V0050") {
+      copyFileSync(path.join(sourceDir, name), path.join(migrationsDir, name));
+    }
+  }
+
+  bash(
+    "bash ./operations/database/db-apply.sh",
+    { DATABASE_URL: databaseUrl },
+    fixtureRoot,
+  );
 }
 
 function checksum(relativePath: string) {
@@ -166,9 +208,7 @@ describe("db-apply legacy migration canonicalization", () => {
       ].join("\n"),
     );
 
-    bash("./operations/database/db-apply.sh", {
-      DATABASE_URL: databaseUrl,
-    });
+    bootstrapLegacyMigrationLedger(databaseUrl);
 
     bash(
       psqlCommand(

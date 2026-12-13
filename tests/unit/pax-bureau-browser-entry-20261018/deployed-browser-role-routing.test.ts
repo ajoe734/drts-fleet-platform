@@ -46,8 +46,23 @@ function factory(
   visit(ast);
   if (!declaration)
     throw new Error(`Missing original browser role factory: ${path}`);
+  // The isolated factory also executes its original timeout constants.
+  const timeoutConstants = ast.statements
+    .filter(
+      (statement) =>
+        ts.isVariableStatement(statement) &&
+        statement.declarationList.declarations.some(
+          (variable) =>
+            ts.isIdentifier(variable.name) &&
+            ["ACTION_TIMEOUT_MS", "NAVIGATION_TIMEOUT_MS"].includes(
+              variable.name.text,
+            ),
+        ),
+    )
+    .map((statement) => statement.getText(ast))
+    .join("\n");
   const executable = ts.transpileModule(
-    `${declaration.getText(ast)}; ${symbol};`,
+    `${timeoutConstants}\n${declaration.getText(ast)}; ${symbol};`,
     {
       compilerOptions: {
         target: ts.ScriptTarget.ES2022,
@@ -59,6 +74,8 @@ function factory(
     void options;
     return {
       route: vi.fn(),
+      setDefaultTimeout: vi.fn(),
+      setDefaultNavigationTimeout: vi.fn(),
       newPage: async () => ({ on: vi.fn() }),
     };
   });

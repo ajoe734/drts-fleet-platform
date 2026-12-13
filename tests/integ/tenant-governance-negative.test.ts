@@ -7,6 +7,10 @@ import { OwnedMobilityService } from "../../apps/api/src/modules/owned-mobility/
 import { PlatformTenantGovernanceService } from "../../apps/api/src/modules/platform-admin/tenant-governance.service";
 import { TenantsService } from "../../apps/api/src/modules/platform-admin/tenants.service";
 import { TenantPartnerService } from "../../apps/api/src/modules/tenant-partner/tenant-partner.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 const TENANT_ID = "tenant-demo-001";
 const OTHER_TENANT_ID = "tenant-demo-002";
@@ -51,6 +55,11 @@ function createHarness() {
     } as never,
     undefined,
     tenantPartnerService,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
   const platformTenantGovernanceService = new PlatformTenantGovernanceService(
     tenantsService,

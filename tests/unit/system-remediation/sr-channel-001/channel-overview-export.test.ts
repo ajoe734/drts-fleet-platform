@@ -54,7 +54,7 @@ describe("SR-CHANNEL-001: overview export and reconciliation", () => {
     expect(dashboard.estimatedShareAmount).toEqual(statement.totals.shareTotal);
   });
 
-  it("passes the dashboard period to the authoritative API and reports an empty fallback honestly", async () => {
+  it("passes the dashboard period to the authoritative API and reports an explicit error on failure without fabricating figures", async () => {
     const fetchMock = vi.fn().mockImplementation((url: string | URL) => {
       if (url.toString().includes("/dashboard")) {
         return Promise.resolve(
@@ -99,14 +99,12 @@ describe("SR-CHANNEL-001: overview export and reconciliation", () => {
     });
 
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
-    const empty = await loadReferralDashboard("2026-09");
-    expect(empty.source).toBe("fallback");
-    expect(empty.summary).toMatchObject({
-      period: "2026-09",
-      trips: "0",
-      gmv: "NT$ 0",
-      estimatedShare: "NT$ 0",
-    });
+    const failed = await loadReferralDashboard("2026-09");
+    expect(failed.source).toBe("fallback");
+    expect(failed.summary).toBeNull();
+    expect(failed.periods).toEqual([]);
+    expect(failed.error).toBeTruthy();
+    expect(failed.demoMode).toBe(false);
   });
 
   it("wires the visible overview action to the selected statement CSV without exposing artifact IDs in the list", async () => {

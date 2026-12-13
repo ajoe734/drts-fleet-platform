@@ -15,6 +15,7 @@ import {
 import { bureauPhone } from "./review-runtime";
 import { roleBrowser } from "./role-browser";
 import { loginPassenger } from "./otp-consent-journey";
+import { verifyRehearsalContactPhone } from "../pax-review-shared-order/rehearsal-passenger";
 
 async function methods(page: Page) {
   const response = await page.request.get(
@@ -43,6 +44,19 @@ test("original drafts, lost acknowledgement, payment methods and a second device
       "UC01 ordinary first consent for the dedicated reliability account",
       () => loginPassenger(pax, phone),
     );
+    // Shared runs set REQUIRE_SMS_VERIFICATION=true; booking needs a verified
+    // contact phone, not just a logged-in session. Idempotent: a no-op once
+    // this account already holds it verified.
+    await step("Passenger verifies contact phone before booking", () =>
+      verifyRehearsalContactPhone(pax, phone),
+    );
+    // This just issued (or found already pending) an OTP to `phone`, which
+    // sets the server's unchanged real 60s per-target resendAfter cooldown
+    // (passenger-otp.service.ts) regardless of purpose. UC02 below signs the
+    // same phone in again from a second device; without this wait that login
+    // OTP request lands inside the cooldown and the UI has no retry for a
+    // genuine 429, unlike verifyRehearsalContactPhone's own request.
+    const contactPhoneVerifiedAt = Date.now();
     if (sharedDev) {
       await info.attach("UC09-external-provider-fault-unexecuted", {
         body: JSON.stringify({
@@ -405,6 +419,8 @@ test("original drafts, lost acknowledgement, payment methods and a second device
     await step(
       "UC02 a separate device performs real OTP and recovers the original account, methods and order",
       async () => {
+        const cooldownRemaining = contactPhoneVerifiedAt + 60_000 - Date.now();
+        if (cooldownRemaining > 0) await pax.waitForTimeout(cooldownRemaining);
         const device = await roleBrowser(
           browser,
           "pax",
@@ -447,13 +463,20 @@ test("original drafts, lost acknowledgement, payment methods and a second device
           "IDEMPOTENCY_KEY_REUSED",
         );
         const other = await roleBrowser(browser, "pax", contexts, progress);
-        // The wrong-code account has never verified a code or agreed to terms.
-        // Its first legitimate login still uses ordinary OTP and real consent.
-        const otherPassengerId = await loginPassenger(
-          other,
-          bureauPhone("wrong"),
-        );
+        const otherPhone = bureauPhone("crossAccount");
+        // This case needs its own dedicated identity: it previously reused
+        // the OTP-lockout case's "wrong" phone, which raced that case's
+        // resend-cooldown OTP request and failed with 429 (shared run
+        // 48748650488). This account has never verified a code or agreed to
+        // terms; its first legitimate login still uses ordinary OTP and real
+        // consent.
+        const otherPassengerId = await loginPassenger(other, otherPhone);
         expect(otherPassengerId).not.toBe(passengerId);
+        // Shared runs set REQUIRE_SMS_VERIFICATION=true; without a verified
+        // contact phone the booking attempt below fails closed with 400
+        // PASSENGER_PHONE_REQUIRED before it ever reaches the real
+        // cross-account quote-ownership check (shared run 48748650488).
+        await verifyRehearsalContactPhone(other, otherPhone);
         const refused = await other.request.post(
           `${PAX}/api/passenger-app/rides`,
           {

@@ -26,7 +26,9 @@ import {
 } from "react";
 import { usePathname } from "next/navigation";
 import type { UiHealthEnvelope } from "@drts/contracts";
-import { useTranslation } from "@/lib/i18n";
+import { useTranslation } from "../../lib/i18n";
+import { getRuntimeApiBaseUrl } from "../../lib/runtime-config";
+import { probeOpsAssistantHealth } from "./assistant-stream";
 import type {
   AssistantActionBridge,
   AssistantScope,
@@ -92,6 +94,40 @@ export function OpsAssistantContextProvider({
   const [actionBridge, setActionBridge] = useState<AssistantActionBridge | null>(
     null,
   );
+
+  useEffect(() => {
+    if (typeof fetch !== "function") {
+      return;
+    }
+
+    let active = true;
+    let activeController: AbortController | null = null;
+    const apiBaseUrl = getRuntimeApiBaseUrl();
+
+    async function refreshHealth() {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      const result = await probeOpsAssistantHealth(
+        apiBaseUrl,
+        controller.signal,
+      );
+      if (active && !controller.signal.aborted) {
+        setHealth(result.envelope);
+      }
+    }
+
+    void refreshHealth();
+    const timer = window.setInterval(() => {
+      void refreshHealth();
+    }, 15_000);
+
+    return () => {
+      active = false;
+      activeController?.abort();
+      window.clearInterval(timer);
+    };
+  }, []);
 
   const actions = useMemo<OpsAssistantContextActions>(
     () => ({

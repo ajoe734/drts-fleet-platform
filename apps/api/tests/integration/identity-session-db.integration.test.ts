@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
   CanonicalIdentitySessionRecord,
@@ -85,6 +85,7 @@ describe("Identity Session and Refresh Family Postgres Integration", () => {
   const createdDriverIds = new Set<string>();
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     if (
       DATABASE_URL &&
       (createdSessionIds.size > 0 ||
@@ -462,6 +463,10 @@ describe("Identity Session and Refresh Family Postgres Integration", () => {
   it("revokes prior driver device binding, refresh family, and canonical JWT session in PostgreSQL when replacing with a new handset, surviving restart", async () => {
     expect(DATABASE_URL).toBeTruthy();
 
+    vi.stubEnv(
+      "DRIVER_ONBOARDING_CODE_PEPPER",
+      "synthetic-driver-onboarding-pg-test-pepper",
+    );
     const db = new DatabaseService();
     databases.push(db);
 
@@ -489,15 +494,25 @@ describe("Identity Session and Refresh Family Postgres Integration", () => {
     );
     await deviceService.onModuleInit();
 
-    const inviteA = await deviceService.issueRegistrationInvitation({
-      driverId,
-    });
+    const inviteA = await db.withTransaction((executor) =>
+      deviceService.issueOnboardingInvitation(
+        { driverId, mobile: "+886900000001" },
+        executor,
+      ),
+    );
     const sessionA = await deviceService.register({
       registrationCode: inviteA.registrationCode,
+      registrationContact: "0900 000 001",
       deviceId: `pg-device-a-${randomUUID()}`,
       deviceLabel: "Primary Handset A",
     });
     createdSessionIds.add(sessionA.bindingId);
+    await expect(
+      deviceService.register({
+        activationToken: inviteA.activationToken,
+        deviceId: `pg-device-replay-${randomUUID()}`,
+      }),
+    ).rejects.toMatchObject({ code: "DRIVER_REGISTRATION_INVALID" });
 
     expect(
       await deviceService.isBindingActive(
@@ -519,7 +534,7 @@ describe("Identity Session and Refresh Family Postgres Integration", () => {
       driverId,
     });
     const sessionB = await deviceService.register({
-      registrationCode: inviteB.registrationCode,
+      activationToken: inviteB.activationToken,
       deviceId: `pg-device-b-${randomUUID()}`,
       deviceLabel: "Replacement Handset B",
     });
@@ -674,11 +689,11 @@ describe("Identity Session and Refresh Family Postgres Integration", () => {
 
     const [regA, regB] = await Promise.all([
       serviceA.register({
-        registrationCode: inviteA.registrationCode,
+        activationToken: inviteA.activationToken,
         deviceId: `pg-conc-device-a-${randomUUID()}`,
       }),
       serviceB.register({
-        registrationCode: inviteB.registrationCode,
+        activationToken: inviteB.activationToken,
         deviceId: `pg-conc-device-b-${randomUUID()}`,
       }),
     ]);
@@ -813,11 +828,11 @@ describe("Identity Session and Refresh Family Postgres Integration", () => {
 
       const [regA, regB] = await Promise.all([
         serviceA.register({
-          registrationCode: inviteA.registrationCode,
+          activationToken: inviteA.activationToken,
           deviceId: `pg-pool1-device-a-${randomUUID()}`,
         }),
         serviceB.register({
-          registrationCode: inviteB.registrationCode,
+          activationToken: inviteB.activationToken,
           deviceId: `pg-pool1-device-b-${randomUUID()}`,
         }),
       ]);
@@ -890,7 +905,7 @@ describe("Identity Session and Refresh Family Postgres Integration", () => {
 
       await expect(
         serviceA.register({
-          registrationCode: inviteRollback.registrationCode,
+          activationToken: inviteRollback.activationToken,
           deviceId: `pg-pool1-device-rollback-${randomUUID()}`,
         }),
       ).rejects.toThrow("simulated pool1 refresh family failure");

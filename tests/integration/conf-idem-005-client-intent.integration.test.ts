@@ -36,6 +36,10 @@ import { FareAnomalyController } from "../../apps/api/src/modules/product-rule/f
 import { FareAnomalyRepository } from "../../apps/api/src/modules/product-rule/fare-anomaly.repository";
 import { FareAnomalyService } from "../../apps/api/src/modules/product-rule/fare-anomaly.service";
 import type { FareQuoteRecoveryPort } from "../../apps/api/src/modules/product-rule/fare-quote-recovery.port";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 function fakeResponse() {
   const headers: Record<string, string> = {};
@@ -104,6 +108,10 @@ function createOwnedMobilityHarness() {
     undefined,
     undefined,
     idempotencyService,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
 
   ownedMobilityService.registerCallRecordingListeners();

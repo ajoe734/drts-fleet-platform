@@ -1,7 +1,8 @@
 import {
-  voiceToolProposalSchema,
+  buildProviderToolCatalog,
+  voiceAgentToolCallSchema,
+  type VoiceAgentToolCall,
   type VoiceDialogueOutput,
-  type VoiceToolProposal,
 } from "@drts/contracts";
 import type {
   RealtimeToolDefinition,
@@ -12,112 +13,52 @@ import type { VoiceMediaOutputFence } from "../../media/output-fence";
 import type { VoiceConfirmationController } from "../../dialogue/confirmation/confirmation-controller";
 
 /**
- * Maps the canonical DRTS voice tools into the OpenAI Realtime function calling schema.
- * Only these whitelisted tools can be called by the native voice model.
+ * Single authoritative 19-tool realtime catalog projected from `@drts/contracts`
+ * (`VOICE_AGENT_TOOL_REGISTRY`). Replaces the legacy 5-tool `DRTS_REALTIME_TOOLS`.
  */
-export const DRTS_REALTIME_TOOLS: RealtimeToolDefinition[] = [
-  {
+export function getRealtimeVoiceTools(): RealtimeToolDefinition[] {
+  return buildProviderToolCatalog().map((entry) => ({
     type: "function",
-    name: "resolve_location",
-    description: "Geocode and normalize an address or landmark within supported service areas.",
-    parameters: {
-      type: "object",
-      properties: {
-        query: {
-          type: "string",
-          description: "Raw address or landmark spoken by the caller.",
-        },
-      },
-      required: ["query"],
-      additionalProperties: false,
-    },
-  },
-  {
-    type: "function",
-    name: "check_booking_eligibility",
-    description: "Check booking qualification and product availability for collected details.",
-    parameters: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-  },
-  {
-    type: "function",
-    name: "prepare_booking_readback",
-    description: "Prepare deterministic readback script and snapshot hash before asking confirmation.",
-    parameters: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-  },
-  {
-    type: "function",
-    name: "get_bound_booking_status",
-    description: "Query current status of an already bound booking order for this caller.",
-    parameters: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-  },
-  {
-    type: "function",
-    name: "request_handoff",
-    description: "Transfer call to human operator queue upon failure or customer request.",
-    parameters: {
-      type: "object",
-      properties: {
-        reason: {
-          type: "string",
-          enum: [
-            "customer_requested",
-            "location_unresolved",
-            "service_unsupported",
-            "urgent_safety",
-            "provider_unavailable",
-            "speech_not_understood",
-          ],
-        },
-      },
-      required: ["reason"],
-      additionalProperties: false,
-    },
-  },
-];
+    name: entry.name,
+    description: entry.description,
+    parameters: entry.parameters,
+  }));
+}
 
 /**
- * Validates and maps a Realtime function call event into a canonical VoiceToolProposal.
- * Fails closed if the tool name is unknown or arguments fail Zod parsing.
+ * Validates and maps a Realtime function call event into a canonical
+ * `VoiceAgentToolCall`. Fails closed if the tool name is unknown or args fail
+ * strict Zod parsing.
  */
 export function parseRealtimeFunctionCall(
   event: RealtimeFunctionCallArgumentsDoneEvent,
-): VoiceToolProposal {
+): VoiceAgentToolCall {
   let parsedArgs: unknown;
   try {
     parsedArgs = JSON.parse(event.arguments || "{}");
   } catch {
-    throw new Error(`Invalid JSON in Realtime function call arguments: ${event.arguments}`);
+    throw new Error(
+      `Invalid JSON in Realtime function call arguments: ${event.arguments}`,
+    );
   }
 
-  const proposal = voiceToolProposalSchema.safeParse({
+  const parsed = voiceAgentToolCallSchema.safeParse({
     name: event.name,
     args: parsedArgs,
   });
 
-  if (!proposal.success) {
+  if (!parsed.success) {
     throw new Error(
-      `Realtime function call violates tool proposal schema: ${proposal.error.message}`,
+      `Realtime function call violates 19-tool schema: ${parsed.error.message}`,
     );
   }
 
-  return proposal.data;
+  return parsed.data;
 }
 
 /**
- * Enforces the shared cancellation and timing fence for caller barge-in.
- * Truncates model audio playback, invalidates in-flight readbacks, and increments output generation.
+ * Enforces cancellation and timing fence on caller barge-in without disarming
+ * an already-completed readback that is waiting for the caller's spoken answer.
  */
 export class RealtimeSharedGateBridge {
   private truncationHistory: NativeVoiceTruncationRecord[] = [];
@@ -127,11 +68,10 @@ export class RealtimeSharedGateBridge {
     private readonly confirmationController?: VoiceConfirmationController,
   ) {}
 
-  /**
-   * Called when server VAD detects caller speech onset (input_audio_buffer.speech_started).
-   * Immediately clears the output sink and invalidates active readback.
-   */
-  async handleBargeIn(itemId: string, audioEndMs: number): Promise<NativeVoiceTruncationRecord> {
+  async handleBargeIn(
+    itemId: string,
+    audioEndMs: number,
+  ): Promise<NativeVoiceTruncationRecord> {
     const record: NativeVoiceTruncationRecord = {
       itemId,
       audioEndMs,
@@ -140,30 +80,32 @@ export class RealtimeSharedGateBridge {
     };
     this.truncationHistory.push(record);
 
-    // 1. Synchronously halt audio playback and advance generation in OutputFence
+    // 1. Always clear unplayed outbound audio frames synchronously.
     if (this.fence) {
       this.fence.localClear();
     }
 
-    // 2. Invalidate active readback plan in VoiceConfirmationController
-    if (this.confirmationController) {
+    // 2. Interrupt readback ONLY while readback is still playing; if playback has
+    // already completed and we are awaiting the caller's spoken answer, caller
+    // speech onset IS the answer (do NOT disarm confirmation!).
+    if (
+      this.confirmationController &&
+      !this.confirmationController.isAwaitingAnswer()
+    ) {
       await this.confirmationController.interrupt("unknown_input");
     }
 
     return record;
   }
 
-  /**
-   * Verifies that the model output does not bypass the transaction confirmation gate.
-   * Model output can never directly create an order without passing through the transactional
-   * receipt service guarded by verified confirmation proof.
-   */
   validateNoBypassedMutations(output: VoiceDialogueOutput): void {
     for (const tool of output.tools) {
-      // Disallowed mutation tools that must only be called via transactional service
-      if ((tool.name as string) === "create_booking_receipt" || (tool.name as string) === "create_order") {
+      if (
+        (tool.name as string) === "create_booking_receipt" ||
+        (tool.name as string) === "create_order"
+      ) {
         throw new Error(
-          "Direct booking mutation tool forbidden from dialogue proposal; must pass through confirmation gate.",
+          "Direct booking mutation tool forbidden; must pass through prepare -> present_confirmation -> respond_to_confirmation.",
         );
       }
     }

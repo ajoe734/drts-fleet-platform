@@ -79,23 +79,35 @@ export class ReviewDemoController {
 
   @Post("otp")
   @OpenRoute()
-  async requestOtp(@Body() body: unknown, @Req() request: OtpHttpRequest) {
+  async requestOtp(
+    @Body() body: unknown,
+    @Req() request: OtpHttpRequest,
+    @CurrentIdentity() identity: RequestIdentity | null = null,
+  ) {
     this.enabled();
-    const target = (body as { target?: unknown } | null)?.target;
+    const fields = body as { target?: unknown; purpose?: unknown } | null;
+    const target = fields?.target;
+    const purpose = fields?.purpose ?? "login";
     if (
       typeof target !== "string" ||
-      !/^09000000[0-9]{2}$/.test(target) ||
-      Object.keys(body as object).some((key) => key !== "target")
+      !/^0900000[0-9]{3}$/.test(target) ||
+      (purpose !== "login" && purpose !== "verify_contact_phone") ||
+      Object.keys(body as object).some(
+        (key) => key !== "target" && key !== "purpose",
+      )
     )
       throw new ApiRequestError(
         400,
         "validation_error",
         "Choose a rehearsal phone.",
       );
-    // Use the ordinary OTP entry, not an account/session shortcut.
+    // Use the ordinary OTP entry, not an account/session shortcut. For
+    // "login" the service ignores identity; "verify_contact_phone" relies on
+    // the same session binding (and unauthorized() rejection) as the real
+    // /passenger-app/auth/otp/request path.
     const result = await this.otp.request(
-      { provider: "phone", purpose: "login", target },
-      null,
+      { provider: "phone", purpose, target },
+      identity,
       otpClientIp(
         request,
         Number(process.env.PASSENGER_OTP_TRUSTED_PROXY_HOPS ?? 0),

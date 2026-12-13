@@ -13,7 +13,7 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
-from approval_queue import create_approval, wait_for_decision
+from approval_queue import approval_denial_message, create_approval, wait_for_decision
 from common import load_config, write_activity_log
 from permission_broker import evaluate_tool_request
 
@@ -170,8 +170,7 @@ def handle_tool_call(config: dict[str, Any], args: dict[str, Any]) -> dict[str, 
     resolved = wait_for_decision(config, approval["approval_id"], timeout_seconds=timeout)
     if resolved.get("decision") == "allow":
         return text_result({"behavior": "allow", "updatedInput": tool_input})
-    message = resolved.get("note") or "Approval was denied or timed out."
-    return text_result({"behavior": "deny", "message": message})
+    return text_result({"behavior": "deny", "message": approval_denial_message(resolved)})
 
 
 def main() -> int:

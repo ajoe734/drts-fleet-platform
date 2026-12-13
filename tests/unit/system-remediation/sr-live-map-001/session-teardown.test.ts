@@ -79,7 +79,7 @@ function harness(
       `Bearer ${options.expired ? "new-session" : "cached-session"}`,
     );
     expect(JSON.parse(String(init?.body))).toEqual({
-      registrationCode: "private-code",
+      activationToken: "private-code",
     });
     return reply({ data: { revoked: !options.fail } });
   });

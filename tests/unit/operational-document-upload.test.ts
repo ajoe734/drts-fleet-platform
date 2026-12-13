@@ -17,6 +17,8 @@ import {
   OPERATIONAL_PNG_BYTES,
   OPERATIONAL_JPEG_BYTES,
   installOperationalBrowserHeaders,
+  finishOperationalBrowserRequests,
+  operationalBrowserResponseTimeout,
   fetchOperationalSurface,
   prepareOperationalFleetSession,
   type PreparedOperationalFleetSession,
@@ -1647,6 +1649,10 @@ describe("runSetup execution with actual manifest", () => {
     expect(server.calls[0]?.pathname).toBe(
       "/control-plane-proxy/fleet-partner/supply-submissions/drivers",
     );
+    expect(server.calls[0]?.data).toMatchObject({
+      email: "operational-fleet-driver@reserved.invalid",
+      mobile: "0900000001",
+    });
     expect(server.calls[7]?.ioBoundary).toBe("raw-fetch");
     expect(server.calls[7]?.pathname).toBe(
       "/control-plane-proxy/fleet-partner/supply-submissions/sub-setup-123",
@@ -1685,6 +1691,10 @@ describe("runSetup execution with actual manifest", () => {
         server.expectedApplicationAuth,
       );
     }
+    expect(server.calls[0]?.data).toMatchObject({
+      email: "operational-admin-driver@reserved.invalid",
+      mobile: "0900000002",
+    });
   });
 
   it("executes shared-executor-explicit-authorization successfully", async () => {
@@ -1778,6 +1788,90 @@ describe("runSetup execution with actual manifest", () => {
     ).rejects.toThrow(/exact credential-free origin/);
     expect(server.calls).toHaveLength(0);
   });
+
+  it.each([
+    {
+      label: "fleet-submit-read-withdraw-resubmit",
+      load: () =>
+        structuredClone(
+          journeysData.journeys.find(
+            (j) => j.id === "fleet-submit-read-withdraw-resubmit",
+          )!,
+        ) as unknown as Journey,
+    },
+    {
+      label: "admin-review-approve-readback",
+      load: () =>
+        structuredClone(
+          journeysData.journeys.find(
+            (j) => j.id === "admin-review-approve-readback",
+          )!,
+        ) as unknown as Journey,
+    },
+    {
+      label: "c125-document-storage-scan-readback-role-matrix",
+      load: () =>
+        ({
+          id: journeysData.documentAcceptance.id,
+          surface: journeysData.documentAcceptance.surface,
+          baseUrlEnv: journeysData.documentAcceptance.baseUrlEnv,
+          route: "/cases",
+          actorScope: journeysData.documentAcceptance.actorScope,
+          setup: structuredClone(journeysData.documentAcceptance.setup),
+        }) as unknown as Journey,
+    },
+  ])(
+    "$label fails closed before any HTTP request when driver fixture email is missing or unsafe",
+    async ({ load }) => {
+      const missingEmailJourney = load();
+      const firstMissing = missingEmailJourney.setup?.[0];
+      if (!firstMissing || !("body" in firstMissing)) {
+        throw new Error("Expected driver create setup step");
+      }
+      delete (firstMissing.body as Record<string, unknown>).email;
+      await expect(
+        runSetup(
+          { request: mockRequest, record: vi.fn() },
+          missingEmailJourney,
+          { runId: "socket-free-missing-email" },
+        ),
+      ).rejects.toThrow(
+        /missing required safe driver onboarding fixture email/,
+      );
+      expect(server.calls).toHaveLength(0);
+
+      const unsafeEmailJourney = load();
+      const firstUnsafe = unsafeEmailJourney.setup?.[0];
+      if (!firstUnsafe || !("body" in firstUnsafe)) {
+        throw new Error("Expected driver create setup step");
+      }
+      (firstUnsafe.body as Record<string, unknown>).email =
+        "real-driver@example.com";
+      await expect(
+        runSetup(
+          { request: mockRequest, record: vi.fn() },
+          unsafeEmailJourney,
+          { runId: "socket-free-unsafe-email" },
+        ),
+      ).rejects.toThrow(/non-routable RFC 2606 \*\.invalid/);
+      expect(server.calls).toHaveLength(0);
+
+      const unsafeMobileJourney = load();
+      const firstUnsafeMobile = unsafeMobileJourney.setup?.[0];
+      if (!firstUnsafeMobile || !("body" in firstUnsafeMobile)) {
+        throw new Error("Expected driver create setup step");
+      }
+      (firstUnsafeMobile.body as Record<string, unknown>).mobile = "0912345678";
+      await expect(
+        runSetup(
+          { request: mockRequest, record: vi.fn() },
+          unsafeMobileJourney,
+          { runId: "socket-free-unsafe-mobile" },
+        ),
+      ).rejects.toThrow(/authorized synthetic 09000000xx Taiwan mobile pool/);
+      expect(server.calls).toHaveLength(0);
+    },
+  );
 });
 
 describe("origin-bound operational application proof", () => {
@@ -1801,6 +1895,7 @@ describe("origin-bound operational application proof", () => {
     vi.stubEnv("DRTS_DEV_PLATFORM_ADMIN_ID_TOKEN", "admin-invocation-dummy");
   });
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
   });
@@ -1938,6 +2033,142 @@ describe("origin-bound operational application proof", () => {
     expect(page.route).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { stage: "headers", deadline: false },
+    { stage: "body", deadline: false },
+    { stage: "headers", deadline: true },
+    { stage: "body", deadline: true },
+  ])(
+    "settles native $stage I/O before page teardown (deadline=$deadline) without a late fulfill",
+    async ({ stage, deadline }) => {
+      vi.useFakeTimers();
+      let handler!: (route: Route) => Promise<void>;
+      const page = {
+        route: async (_pattern: string, callback: typeof handler) => {
+          handler = callback;
+        },
+        unroute: vi.fn(),
+      } as unknown as Page;
+      const events: unknown[] = [];
+      const relay = await installOperationalBrowserHeaders(page, fleetEnv);
+      relay!.recordPhases((phase) => events.push(phase));
+      expect(operationalBrowserResponseTimeout(page, 10_000)).toBe(30_000);
+      let signal!: AbortSignal;
+      const nativeFetch = vi.fn(
+        async (_url: unknown, options?: RequestInit) => {
+          signal = options!.signal!;
+          const waitForAbort = () =>
+            new Promise<never>((_resolve, reject) =>
+              signal.addEventListener(
+                "abort",
+                () => reject(new Error("secret signed-url-cookie-identity")),
+                { once: true },
+              ),
+            );
+          if (stage === "headers") return waitForAbort();
+          return {
+            status: 201,
+            arrayBuffer: waitForAbort,
+          } as unknown as Response;
+        },
+      );
+      vi.stubGlobal("fetch", nativeFetch);
+      const route = {
+        request: () => ({
+          url: () => `${origin}/private-document-id/submit?signature=secret`,
+          method: () => "POST",
+          headers: () => ({}),
+          postDataBuffer: () => Buffer.from("document-contents"),
+        }),
+        fulfill: vi.fn(),
+        abort: vi.fn(),
+      };
+      const pending = handler(route as unknown as Route);
+      await vi.advanceTimersByTimeAsync(deadline ? 30_001 : 1);
+      const cleanup = finishOperationalBrowserRequests(page);
+      if (deadline)
+        await expect(cleanup).rejects.toThrow(
+          "Fleet operational browser transport failed",
+        );
+      else await cleanup;
+      await pending;
+      expect(signal.aborted).toBe(true);
+      expect(route.fulfill).not.toHaveBeenCalled();
+      expect(route.abort).toHaveBeenCalledExactlyOnceWith("failed");
+      expect(page.unroute).toHaveBeenCalledExactlyOnceWith("**/*", handler);
+      expect(operationalBrowserResponseTimeout(page, 10_000)).toBe(10_000);
+      expect(events).toContainEqual(
+        expect.objectContaining({ phase: deadline ? "failed" : "cancelled" }),
+      );
+      expect(JSON.stringify(events)).not.toMatch(
+        /secret|signed-url|cookie|identity|private-document|signature|document-contents|dummy/,
+      );
+      for (const event of events)
+        expect(Object.keys(event as object).sort()).toEqual(
+          stage === "body" && (event as { phase: string }).phase !== "request"
+            ? [
+                "elapsedMs",
+                "kind",
+                "method",
+                "phase",
+                "requestSequence",
+                "status",
+              ]
+            : ["elapsedMs", "kind", "method", "phase", "requestSequence"],
+        );
+      await finishOperationalBrowserRequests(page);
+    },
+  );
+
+  it("joins a fulfill already in progress before allowing page teardown", async () => {
+    let handler!: (route: Route) => Promise<void>;
+    const page = {
+      route: async (_pattern: string, callback: typeof handler) => {
+        handler = callback;
+      },
+      unroute: vi.fn(),
+    } as unknown as Page;
+    await installOperationalBrowserHeaders(page, fleetEnv);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("delivered bytes")),
+    );
+    let started!: () => void;
+    const fulfilling = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let delivered!: () => void;
+    const route = {
+      request: () => ({
+        url: () => origin,
+        method: () => "GET",
+        headers: () => ({}),
+        postDataBuffer: () => null,
+      }),
+      fulfill: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            delivered = resolve;
+            started();
+          }),
+      ),
+      abort: vi.fn(),
+    };
+    const pending = handler(route as unknown as Route);
+    await fulfilling;
+    let finished = false;
+    const cleanup = finishOperationalBrowserRequests(page).then(() => {
+      finished = true;
+    });
+    await Promise.resolve();
+    expect(finished).toBe(false);
+    delivered();
+    await cleanup;
+    await pending;
+    expect(finished).toBe(true);
+    expect(route.abort).not.toHaveBeenCalled();
+  });
+
   it("keeps Admin browser identity without a Fleet application header or route interceptor", async () => {
     const setExtraHTTPHeaders = vi.fn();
     const page = {
@@ -1952,6 +2183,8 @@ describe("origin-bound operational application proof", () => {
       Authorization: "Bearer admin-invocation-dummy",
     });
     expect(page.route).not.toHaveBeenCalled();
+    expect(operationalBrowserResponseTimeout(page, 10_000)).toBe(10_000);
+    await finishOperationalBrowserRequests(page);
   });
 
   it("keeps Fleet readback/download proof out of Playwright API calls while preserving the Admin request rail", async () => {

@@ -118,10 +118,13 @@ class SubprocessTransportTests(unittest.TestCase):
                 payloads = [json.loads(r["result"]["content"][0]["text"]) for r in responses]
                 self.assertEqual([p["behavior"] for p in payloads], ["allow", "deny", "deny"])
                 self.assertEqual(payloads[0]["updatedInput"], {"file_path": "測試.txt"})
-                self.assertEqual(payloads[2]["message"], "Approval timed out")
                 queued = json.loads((self.root / "queue.json").read_text())["pending"]
                 self.assertEqual(len(queued), 1 + int(legacy))
                 self.assertTrue(all(not item["remember"] for item in queued))
+                self.assertEqual(
+                    payloads[2]["message"],
+                    f"Orchestrator approval {queued[-1]['approval_id']} timed out before the tool ran.",
+                )
 
     def test_malformed_or_truncated_input_fails_closed(self):
         for data in (b"{oops}\n", b"\xff\n", b"[]\n", b"null\n",
@@ -207,20 +210,28 @@ class PermissionDecisionTests(unittest.TestCase):
                             self.assertEqual(payload["updatedInput"], tool_input)
                         wait.assert_not_called()
                 self.assertFalse((Path(tmp) / "queue.json").exists())
-                for resolution, expected in (({"decision": "allow"}, "allow"),
-                                              ({"decision": "deny", "note": "operator拒絕"}, "deny"),
-                                              ({"status": "timeout"}, "deny")):
-                    with mock.patch.object(bridge, "wait_for_decision", return_value=resolution) as wait:
+                cases = (
+                    ({"decision": "allow"}, None),
+                    ({"decision": "deny", "note": "operator拒絕"},
+                     "denied the request before the tool ran.\nThe approval queue recorded this reason.\noperator拒絕"),
+                    ({"status": "timeout"}, "timed out before the tool ran."),
+                    ({"status": "missing"}, "could not be found. The tool did not run."),
+                )
+                for resolution, denial in cases:
+                    with mock.patch.object(bridge, "wait_for_decision") as wait:
+                        wait.side_effect = lambda _config, approval_id, **_: {
+                            **resolution, "approval_id": approval_id,
+                        }
                         result = bridge.handle_tool_call(config, {"tool_name": "UnknownTool",
                                                                  "input": {"value": "一次性"}})
                         payload = json.loads(result["content"][0]["text"])
-                        self.assertEqual(payload["behavior"], expected)
-                        if expected == "allow":
+                        queued = json.loads((Path(tmp) / "queue.json").read_text())["pending"][-1]
+                        if denial is None:
+                            self.assertEqual(payload["behavior"], "allow")
                             self.assertEqual(payload["updatedInput"], {"value": "一次性"})
                         else:
-                            self.assertEqual(payload["message"], resolution.get("note")
-                                             or "Approval was denied or timed out.")
-                        queued = json.loads((Path(tmp) / "queue.json").read_text())["pending"][-1]
+                            self.assertEqual(payload["behavior"], "deny")
+                            self.assertEqual(payload["message"], f"Orchestrator approval {queued['approval_id']} {denial}")
                         self.assertFalse(queued["remember"])
                         self.assertEqual((queued["task_id"], queued["worker_run_id"], queued["session_id"]),
                                          ("TEST", "run-test", "session-test"))

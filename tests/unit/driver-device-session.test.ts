@@ -98,7 +98,7 @@ describe("DriverDeviceSessionService (IAM-DRV-001)", () => {
     });
 
     const session = await sessionService.register({
-      registrationCode: issued.registrationCode,
+      activationToken: issued.activationToken,
       deviceId: "device-restart-001",
       deviceLabel: "Driver Phone",
     });
@@ -146,7 +146,7 @@ describe("DriverDeviceSessionService (IAM-DRV-001)", () => {
 
     // First registration succeeds
     const session1 = await sessionService.register({
-      registrationCode: issued.registrationCode,
+      activationToken: issued.activationToken,
       deviceId: "device-singleuse-001",
     });
     expect(session1.bindingId).toBeTruthy();
@@ -154,7 +154,7 @@ describe("DriverDeviceSessionService (IAM-DRV-001)", () => {
     // Re-using the same registration code must be rejected
     await expect(
       sessionService.register({
-        registrationCode: issued.registrationCode,
+        activationToken: issued.activationToken,
         deviceId: "device-singleuse-002",
       }),
     ).rejects.toThrowError(ApiRequestError);
@@ -167,7 +167,7 @@ describe("DriverDeviceSessionService (IAM-DRV-001)", () => {
 
     await expect(
       sessionService.register({
-        registrationCode: expired.registrationCode,
+        activationToken: expired.activationToken,
         deviceId: "device-expired-001",
       }),
     ).rejects.toThrowError(ApiRequestError);
@@ -178,7 +178,7 @@ describe("DriverDeviceSessionService (IAM-DRV-001)", () => {
     await sessionService.onModuleInit();
 
     const session = await sessionService.register({
-      registrationCode: "driver-demo-001",
+      activationToken: (await sessionService.issueRegistrationInvitation({ driverId: "drv-demo-001" })).activationToken,
       deviceId: "device-hash-001",
     });
 
@@ -216,7 +216,7 @@ describe("DriverDeviceSessionService (IAM-DRV-001)", () => {
     await sessionService.onModuleInit();
 
     const session = await sessionService.register({
-      registrationCode: "driver-demo-001",
+      activationToken: (await sessionService.issueRegistrationInvitation({ driverId: "drv-demo-001" })).activationToken,
       deviceId: "device-reuse-001",
     });
 
@@ -260,7 +260,7 @@ describe("DriverDeviceSessionService (IAM-DRV-001)", () => {
       driverId: "drv-demo-001",
     });
     const session1 = await sessionService.register({
-      registrationCode: issued1.registrationCode,
+      activationToken: issued1.activationToken,
       deviceId: "device-rebind-001",
       deviceLabel: "Device 1",
     });
@@ -271,7 +271,7 @@ describe("DriverDeviceSessionService (IAM-DRV-001)", () => {
       driverId: "drv-demo-001",
     });
     const session2 = await sessionService.register({
-      registrationCode: issued2.registrationCode,
+      activationToken: issued2.activationToken,
       deviceId: "device-rebind-001",
       deviceLabel: "Device 1 Rebound",
     });
@@ -342,7 +342,7 @@ describe("DriverDeviceSessionService (IAM-DRV-001)", () => {
       driverId: "drv-demo-001",
     });
     const sessionA = await sessionService.register({
-      registrationCode: inviteA.registrationCode,
+      activationToken: inviteA.activationToken,
       deviceId: "device-replace-old-a",
       deviceLabel: "Old Phone A",
     });
@@ -351,7 +351,7 @@ describe("DriverDeviceSessionService (IAM-DRV-001)", () => {
       driverId: "drv-demo-001",
     });
     const sessionB = await sessionService.register({
-      registrationCode: inviteB.registrationCode,
+      activationToken: inviteB.activationToken,
       deviceId: "device-replace-new-b",
       deviceLabel: "New Phone B",
     });
@@ -441,11 +441,11 @@ describe("DriverDeviceSessionService (IAM-DRV-001)", () => {
 
     const [reg1, reg2] = await Promise.all([
       sessionService.register({
-        registrationCode: invite1.registrationCode,
+        activationToken: invite1.activationToken,
         deviceId: "device-concurrent-a",
       }),
       sessionService.register({
-        registrationCode: invite2.registrationCode,
+        activationToken: invite2.activationToken,
         deviceId: "device-concurrent-b",
       }),
     ]);
@@ -653,7 +653,7 @@ describe("DriverDeviceSessionService (IAM-DRV-001)", () => {
       driverId: "drv-demo-001",
     });
     const sessionA = await sessionService.register({
-      registrationCode: inviteA.registrationCode,
+      activationToken: inviteA.activationToken,
       deviceId: "device-rollback-old-a",
       deviceLabel: "Old Phone A",
     });
@@ -675,7 +675,7 @@ describe("DriverDeviceSessionService (IAM-DRV-001)", () => {
 
     await expect(
       sessionService.register({
-        registrationCode: inviteB.registrationCode,
+        activationToken: inviteB.activationToken,
         deviceId: "device-rollback-new-b",
         deviceLabel: "New Phone B",
       }),
@@ -852,6 +852,31 @@ describe("Driver onboarding six-digit and app-link proofs", () => {
     },
   );
 
+  it("cannot redeem an invitation stored using the retired registration code format", async () => {
+    const { sessionService, sessionRepository } = setupServices();
+    const retiredCode = "123456";
+    const now = new Date().toISOString();
+    await sessionRepository.saveInvitation({
+      invitationId: "retired-invitation",
+      driverId: "drv-demo-001",
+      registrationCodeHash: sessionService.hashToken(retiredCode),
+      status: "pending",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      createdAt: now,
+      updatedAt: now,
+      acceptedAt: null,
+      revokedAt: null,
+    });
+
+    await expect(
+      sessionService.register({
+        registrationCode: retiredCode,
+        registrationContact: mobile,
+        deviceId: "retired-code-device",
+      }),
+    ).rejects.toMatchObject({ code: "DRIVER_REGISTRATION_INVALID" });
+  });
+
   it("rejects unscoped codes and commits the attempt limit without disabling the activation link", async () => {
     const { sessionService, sessionRepository } = setupServices();
     const issued = await sessionService.issueOnboardingInvitation({
@@ -863,7 +888,7 @@ describe("Driver onboarding six-digit and app-link proofs", () => {
       sessionService.register({
         registrationCode: issued.registrationCode,
         deviceId,
-      }),
+      } as Parameters<DriverDeviceSessionService["register"]>[0]),
     ).rejects.toMatchObject({ code: "DRIVER_REGISTRATION_INVALID" });
     await expect(
       sessionService.register({

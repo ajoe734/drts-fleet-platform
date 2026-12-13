@@ -59,6 +59,12 @@ describe.skipIf(!hostedPaymentEnabled)(
     afterAll(() => h.close(), 30000);
 
     async function setup() {
+      // UV-PBX-004-BOOKING-COMMAND-STOP: VoiceBookingCommandService.acceptNew
+      // now reads the shared `voice.admissionStopped` flag before writing a
+      // new command. The full migration this harness applies seeds it
+      // stopped; opt in explicitly against this case's own disposable
+      // database only -- every product/cloud environment stays stopped.
+      await h.allowVoiceCommandMutations();
       const fixture = await seedVoiceDispatchWorkFixture(h.pool!);
       const a = new VoiceCallbackService(undefined, h.database);
       const b = new VoiceCallbackService(undefined, h.peerDatabase());

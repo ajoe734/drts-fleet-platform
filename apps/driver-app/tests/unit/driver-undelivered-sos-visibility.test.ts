@@ -149,10 +149,12 @@ vi.mock("@/lib/api-client", async (importOriginal) => ({
 import * as SecureStore from "expo-secure-store";
 
 import {
+  API_URL,
   clearDriverProvisioning,
   getSignedInDriverSosState,
   hasUndeliveredSosAfterSessionLost,
   hasUndeliveredSosOfSignedInDriver,
+  isDriverIdentityProvisioned,
   recoverDriverSessionFromApiError,
   registerDriverDevice,
 } from "../../lib/api-client";
@@ -204,31 +206,43 @@ function storedSos() {
   return JSON.parse(h.store.get(SOS_KEY)!) as Record<string, unknown>;
 }
 
-async function signIn(driverId: string) {
-  const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-    new Response(
-      JSON.stringify({
-        data: {
-          accessToken: `access-${driverId}`,
-          refreshToken: `refresh-${driverId}`,
-          tokenType: "Bearer",
-          expiresIn: 900,
-          refreshExpiresIn: 2592000,
-          driverId,
-          deviceId: "device-test-001",
-          bindingId: `binding-${driverId}`,
-          issuedAt: new Date().toISOString(),
-        },
-        meta: { requestId: "register", timestamp: new Date().toISOString() },
-      }),
-      { status: 200, headers: { "Content-Type": "application/json" } },
-    ),
+// Fresh bearer clients (including revoke) bypass fakeClient. Keep fetch isolated
+// for the whole test, and grant each expected SDK request one response only.
+const fetchMock = vi.fn<typeof fetch>();
+const unexpectedRequests: Parameters<typeof fetch>[] = [];
+
+function apiResponse(data: unknown) {
+  return new Response(
+    JSON.stringify({
+      data,
+      meta: {
+        requestId: "driver-sos-test",
+        timestamp: new Date().toISOString(),
+      },
+    }),
+    { status: 200, headers: { "Content-Type": "application/json" } },
   );
-  try {
-    await registerDriverDevice("REG-CODE-0001");
-  } finally {
-    fetchMock.mockRestore();
-  }
+}
+
+async function signIn(driverId: string) {
+  fetchMock.mockResolvedValueOnce(
+    apiResponse({
+      accessToken: `access-${driverId}`,
+      refreshToken: `refresh-${driverId}`,
+      tokenType: "Bearer",
+      expiresIn: 900,
+      refreshExpiresIn: 2592000,
+      driverId,
+      deviceId: "device-test-001",
+      bindingId: `binding-${driverId}`,
+      issuedAt: new Date().toISOString(),
+    }),
+  );
+  await registerDriverDevice("012345", "0912345678");
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    `${API_URL}/api/auth/driver/device/register`,
+    expect.objectContaining({ method: "POST" }),
+  );
 }
 
 /** Signed out by an expired session while the stored SOS was unsent. */
@@ -266,13 +280,26 @@ beforeEach(async () => {
   h.hangSosReads = false;
   h.focus = null;
   vi.clearAllMocks();
+  unexpectedRequests.length = 0;
+  fetchMock.mockReset().mockImplementation(async (...request) => {
+    unexpectedRequests.push(request);
+    throw new Error("Unexpected driver SOS test transport request");
+  });
+  vi.stubGlobal("fetch", fetchMock);
   await clearDriverProvisioning();
 });
 
 afterEach(() => {
-  vi.useRealTimers();
-  act(() => renderer?.unmount());
-  renderer = null;
+  try {
+    vi.useRealTimers();
+    act(() => renderer?.unmount());
+    renderer = null;
+    // Remote revoke failures are caught by production logout. Still fail the
+    // test if any unconfigured transport call was swallowed along that path.
+    expect(unexpectedRequests).toEqual([]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 describe("stored SOS checks (read only)", () => {
@@ -468,11 +495,35 @@ describe("settings: 登出並撤銷裝置", () => {
     expect(message).toContain("有立即危險請撥 110 或 119");
     // Logging out still works and still deletes it.
     const logout = buttons.find((b: any) => b.text === "登出");
+    fetchMock.mockResolvedValueOnce(
+      apiResponse({
+        bindingId: `binding-${OWNER}`,
+        deviceId: "device-test-001",
+        driverId: OWNER,
+        revokedAt: new Date().toISOString(),
+      }),
+    );
     await act(async () => {
       await logout.onPress();
     });
+    expect(fetchMock).toHaveBeenCalledTimes(2); // registration, then revoke
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      `${API_URL}/api/auth/driver/device/revoke`,
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          bindingId: `binding-${OWNER}`,
+          deviceId: "device-test-001",
+        }),
+        headers: expect.objectContaining({
+          Authorization: `Bearer access-${OWNER}`,
+        }),
+      }),
+    );
     expect(h.replace).toHaveBeenCalledWith("/onboarding");
     expect(h.store.has(SOS_KEY)).toBe(false);
+    expect(h.store.has("drts.driver.session")).toBe(false);
+    expect(isDriverIdentityProvisioned()).toBe(false);
   });
 
   it("also warns for an SOS saved without an owner", async () => {
@@ -545,6 +596,36 @@ describe("settings: 登出並撤銷裝置", () => {
 });
 
 describe("sign-in screen", () => {
+  it("submits a six-digit code with the registered phone from the only registration form", async () => {
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ error: { code: "DRIVER_REGISTRATION_INVALID" } }, { status: 403 }),
+    );
+    await mount(React.createElement(OnboardingScreen));
+    const field = (label: string) =>
+      renderer.root
+        .findAllByType("TextInput" as never)
+        .find(({ props }: { props: { accessibilityLabel?: string } }) => props.accessibilityLabel === label)!;
+    const submit = () =>
+      renderer.root
+        .findAllByType("TouchableOpacity" as never)
+        .find(({ props }: { props: { accessibilityLabel?: string } }) => props.accessibilityLabel === "註冊此裝置")!
+        .props.onPress();
+    expect(screenText()).not.toContain("使用舊版註冊碼");
+
+    await act(async () => field("裝置註冊碼").props.onChangeText("012345"));
+    await act(async () => submit());
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(screenText()).toContain("請輸入在車隊登記的手機號碼");
+
+    await act(async () => field("登記手機號碼").props.onChangeText("0912 345 678"));
+    await act(async () => submit());
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({
+      registrationCode: "012345",
+      registrationContact: "0912345678",
+    });
+  });
+
   it("shows a danger notice when the session ended before the SOS was sent", async () => {
     await loseSessionWithSos();
 

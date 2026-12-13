@@ -6,6 +6,9 @@ const external = vi.hoisted(() => ({
   write: vi.fn(async () => {}),
   clear: vi.fn(async () => {}),
 }));
+vi.mock("react-native-safe-area-context", () => ({
+  SafeAreaView: "SafeAreaView",
+}));
 vi.mock("react-native", () => ({
   Platform: { OS: "web", Version: 0 },
   View: "View",
@@ -96,6 +99,38 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 describe("Expo bootstrap with the actual Native Application and Runtime", () => {
+  it("retries a failed SecureStore read and opens login when no session is saved", async () => {
+    vi.stubEnv("EXPO_PUBLIC_PASSENGER_MODE", "configured");
+    vi.stubEnv(
+      "EXPO_PUBLIC_PASSENGER_API_BASE_URL",
+      "https://bootstrap.example.invalid",
+    );
+    vi.stubEnv(
+      "EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI",
+      "drtspassenger://auth/callback",
+    );
+    external.read.mockRejectedValueOnce(
+      new Error("Keychain temporarily unavailable"),
+    );
+    const fetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ data: { providers: ["email"] } }), {
+          status: 200,
+        }),
+    );
+    vi.stubGlobal("fetch", fetch);
+
+    const tree = await mount();
+    expect(present(tree, "app-start-error")).toBe(true);
+    expect(fetch).not.toHaveBeenCalled();
+
+    await press(tree, "app-retry-start");
+    expect(external.read).toHaveBeenCalledTimes(2);
+    expect(present(tree, "app-start-error")).toBe(false);
+    expect(present(tree, "app-login")).toBe(true);
+    expect(present(tree, "auth-channel-email")).toBe(true);
+  });
+
   it("renders a missing-configuration state without starting a runtime or external IO", async () => {
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);

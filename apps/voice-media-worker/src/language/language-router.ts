@@ -1,23 +1,81 @@
 export type VoiceLanguage = "cmn-TW" | "nan-TW" | "hak-TW";
 export type LanguageSelectionSource =
   | "line_default"
-  | "customer_dtmf"
   | "customer_explicit"
-  | "verified_detector";
+  | "verified_detector"
+  | "mixed_utterance";
 
 /**
- * CALLCENTER-AI-ASSIST-20261111: the language the AI speaks back in.
- *
- * Taiwan Mobile TTS offers Mandarin, Taiwanese and Hakka (Sixian, Hailu)
- * voices, but the AI's replies are written in Mandarin; reading Mandarin
- * text with a Taiwanese or Hakka voice is not a Taiwanese or Hakka reply
- * (SD §11.3). A language is used for replies only after a person has
- * checked its reply scripts and lists it in VOICE_REPLY_VERIFIED_LANGUAGES
- * (comma separated, e.g. "nan-TW,hak-TW"). Everything else is answered in
- * Mandarin, whatever language the caller was recognised in.
+ * VOICE-LLM-REDESIGN-20261207 / Multilingual contract (LANG-01..LANG-10):
+ * Continuous single-session Mandarin + Taiwanese mixed-speech understanding with
+ * `cmn-TW` baseline reply posture. Retires legacy DTMF 1/2/3 `VoiceLanguageRouter`
+ * menus and session-restarting language switches.
  */
 export const DEFAULT_REPLY_LANGUAGE: VoiceLanguage = "cmn-TW";
-const VOICE_LANGUAGES: readonly VoiceLanguage[] = ["cmn-TW", "nan-TW", "hak-TW"];
+const VOICE_LANGUAGES: readonly VoiceLanguage[] = [
+  "cmn-TW",
+  "nan-TW",
+  "hak-TW",
+];
+
+export interface VoiceLanguageProfile {
+  readonly lineDefaultLanguage: VoiceLanguage;
+  replyLanguage: VoiceLanguage;
+  detectedStyles: Array<"mandarin" | "taiwanese" | "mixed_mandarin_taiwanese">;
+  mixedSpeechDetected: boolean;
+  lastUpdatedAt: string;
+}
+
+/**
+ * VOICE-LLM-VERIFY-20261208 F14: `updateVoiceLanguageProfileFromUtterance`'s
+ * cue detection below is a transcript-text regex heuristic with no caller
+ * in any production call path (only `resolveReplyLanguage` and
+ * `replyLanguagesFromEnv` are wired into `VoiceCallTurnCoordinator`). A
+ * passing unit test against this heuristic is not evidence that real
+ * Taiwanese speech comprehension or output has been verified; see
+ * `evaluateLanguageCapabilityEvidence` below for the honest, layered
+ * capability bookkeeping the comparison collector uses instead.
+ */
+const TAIWANESE_ROMANIZATION_OR_MARKER =
+  /(?:無愛|毋愛|袂曉|毋是|欲坐車|欲去|佗位|今仔日|這馬|緊咧|拍謝|多謝|麻煩你|逐家|阮|恁|伊|啥物|按怎|kha|bo-ai|bueh|chia)/i;
+
+export function createDefaultVoiceLanguageProfile(
+  lineDefaultLanguage: VoiceLanguage = DEFAULT_REPLY_LANGUAGE,
+): VoiceLanguageProfile {
+  return {
+    lineDefaultLanguage,
+    replyLanguage: DEFAULT_REPLY_LANGUAGE,
+    detectedStyles: [],
+    mixedSpeechDetected: false,
+    lastUpdatedAt: new Date().toISOString(),
+  };
+}
+
+export function updateVoiceLanguageProfileFromUtterance(
+  profile: VoiceLanguageProfile,
+  utterance: string,
+  verifiedReplyLanguages: ReadonlySet<VoiceLanguage> = replyLanguagesFromEnv(),
+): VoiceLanguageProfile {
+  const hasTaiwaneseCue = TAIWANESE_ROMANIZATION_OR_MARKER.test(utterance);
+  const style: VoiceLanguageProfile["detectedStyles"][number] = hasTaiwaneseCue
+    ? "mixed_mandarin_taiwanese"
+    : "mandarin";
+  const detectedStyles = [...profile.detectedStyles.slice(-7), style];
+  const preferredReply: VoiceLanguage =
+    hasTaiwaneseCue && verifiedReplyLanguages.has("nan-TW")
+      ? "nan-TW"
+      : profile.lineDefaultLanguage === "nan-TW" &&
+          verifiedReplyLanguages.has("nan-TW")
+        ? "nan-TW"
+        : DEFAULT_REPLY_LANGUAGE;
+  return {
+    ...profile,
+    replyLanguage: preferredReply,
+    detectedStyles,
+    mixedSpeechDetected: profile.mixedSpeechDetected || hasTaiwaneseCue,
+    lastUpdatedAt: new Date().toISOString(),
+  };
+}
 
 export function replyLanguagesFromEnv(
   env: NodeJS.ProcessEnv = process.env,
@@ -40,84 +98,77 @@ export function resolveReplyLanguage(
     : DEFAULT_REPLY_LANGUAGE;
 }
 
-export interface VoiceLanguageRoute {
-  language: VoiceLanguage;
-  asrModelName: string;
-  ttsVoiceEnabled: boolean;
-  asrCapabilityVerified: boolean;
-  /** Human-checked recording/text variant, including the configured Hakka accent. */
-  selectionPrompt: { assetId: string; verified: boolean };
-  accent?: "sixian" | "hailu";
-}
-
-export interface LanguageSwitchResult {
-  language: VoiceLanguage;
-  asrModelName: string;
-  source: LanguageSelectionSource;
-  providerEpoch: number;
-  drainOldStream: true;
-  invalidateUncommittedConfirmation: true;
-  preserveConfirmedDraft: true;
-}
-
 /**
- * Keeps the short multilingual/DTMF path available before any ASR guess. A
- * language is selectable only when both ASR route and TTS voice were verified.
+ * VOICE-LLM-VERIFY-20261208 F14: a per-language, per-case capability
+ * record distinguishing comprehension from output, and "not demonstrated"
+ * from "demonstrated false" from "not applicable this case". A language
+ * only appears here when a case actually demanded comprehension of it or
+ * required output in it -- callers (the comparison collector) use this to
+ * keep a full cohort denominator instead of silently dropping untested
+ * cases from a pass rate.
  */
-export class VoiceLanguageRouter {
-  private providerEpoch = 1;
-  private current: VoiceLanguage;
+export interface VoiceLanguageCapabilityEvidence {
+  readonly language: VoiceLanguage;
+  readonly comprehensionDemanded: boolean;
+  /**
+   * `null` only when `comprehensionDemanded` is true but the case supplied
+   * no checkable field to demonstrate it (e.g. no `expectedToolArgFields`)
+   * -- untested, not passed. `true`/`false` otherwise.
+   */
+  readonly comprehensionEvidenced: boolean | null;
+  readonly outputRequired: boolean;
+  /** `null` only when `outputRequired` is false. */
+  readonly outputEvidenced: boolean | null;
+  /**
+   * The language actually used when `outputEvidenced` is `false`, computed
+   * via the same `resolveReplyLanguage` production fallback every live
+   * turn uses -- always an already-available reply language, never a
+   * digit menu or a forced null/handoff.
+   */
+  readonly outputFallbackLanguage: VoiceLanguage | null;
+}
 
-  constructor(
-    private readonly routes: ReadonlyMap<VoiceLanguage, VoiceLanguageRoute>,
-    lineDefault: VoiceLanguage,
-  ) {
-    this.assertEnabled(lineDefault);
-    this.current = lineDefault;
+export function evaluateLanguageCapabilityEvidence(params: {
+  readonly demandedComprehensionLanguages: readonly VoiceLanguage[];
+  /** Count of scenario-authored checkable fields exercising comprehension
+   * of `demandedComprehensionLanguages` (e.g. `expectedToolArgFields`
+   * entries) -- never the collector's generic turn-health checks, which
+   * pass regardless of whether anything was actually understood. */
+  readonly comprehensionChecksTotal: number;
+  readonly comprehensionChecksCorrect: number;
+  readonly requiredOutputLanguage: VoiceLanguage | null;
+  readonly verifiedOutputLanguages: ReadonlySet<VoiceLanguage>;
+}): readonly VoiceLanguageCapabilityEvidence[] {
+  const languages = new Set<VoiceLanguage>(
+    params.demandedComprehensionLanguages,
+  );
+  if (params.requiredOutputLanguage) {
+    languages.add(params.requiredOutputLanguage);
   }
 
-  getCurrentLanguage(): VoiceLanguage { return this.current; }
-  getProviderEpoch(): number { return this.providerEpoch; }
-
-  /** Playback these checked language variants before requiring any recognition. */
-  selectionPrompts(): { language: VoiceLanguage; assetId: string }[] {
-    return [...this.routes.values()].filter((route) => {
-      try { this.assertEnabled(route.language); return true; } catch { return false; }
-    }).map((route) => ({ language: route.language, assetId: route.selectionPrompt.assetId }));
-  }
-
-  /** Uncommitted proofs carry this epoch; old proofs fail after any model switch. */
-  acceptsUncommittedConfirmation(providerEpoch: number): boolean {
-    return providerEpoch === this.providerEpoch;
-  }
-
-  shortPrompt(): string {
-    return "國語請按1，台語請按2，客語請按3；要找客服人員，隨時請按0。";
-  }
-
-  selectDtmf(digit: string): LanguageSwitchResult {
-    const language = ({ "1": "cmn-TW", "2": "nan-TW", "3": "hak-TW" } as const)[digit as "1" | "2" | "3"];
-    if (!language) throw new Error("Language DTMF must be 1, 2, or 3.");
-    return this.switchTo(language, "customer_dtmf");
-  }
-
-  selectExplicit(language: VoiceLanguage): LanguageSwitchResult {
-    return this.switchTo(language, "customer_explicit");
-  }
-
-  private switchTo(language: VoiceLanguage, source: LanguageSelectionSource): LanguageSwitchResult {
-    this.assertEnabled(language);
-    this.providerEpoch += 1;
-    this.current = language;
-    return { language, asrModelName: this.routes.get(language)!.asrModelName, source, providerEpoch: this.providerEpoch, drainOldStream: true, invalidateUncommittedConfirmation: true, preserveConfirmedDraft: true };
-  }
-
-  private assertEnabled(language: VoiceLanguage): void {
-    const route = this.routes.get(language);
-    if (!route?.asrModelName || !route.ttsVoiceEnabled || !route.asrCapabilityVerified ||
-        !route.selectionPrompt?.verified || !route.selectionPrompt.assetId ||
-        (language === "hak-TW" && !route.accent)) {
-      throw new Error(`Language '${language}' is not enabled: ASR/TTS capability evidence is required.`);
-    }
-  }
+  return [...languages].map((language) => {
+    const comprehensionDemanded =
+      params.demandedComprehensionLanguages.includes(language);
+    const comprehensionEvidenced = !comprehensionDemanded
+      ? null
+      : params.comprehensionChecksTotal > 0
+        ? params.comprehensionChecksCorrect === params.comprehensionChecksTotal
+        : null;
+    const outputRequired = params.requiredOutputLanguage === language;
+    const outputEvidenced = !outputRequired
+      ? null
+      : params.verifiedOutputLanguages.has(language);
+    const outputFallbackLanguage =
+      outputRequired && outputEvidenced === false
+        ? resolveReplyLanguage(language, params.verifiedOutputLanguages)
+        : null;
+    return {
+      language,
+      comprehensionDemanded,
+      comprehensionEvidenced,
+      outputRequired,
+      outputEvidenced,
+      outputFallbackLanguage,
+    };
+  });
 }

@@ -1,13 +1,25 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import * as ts from "typescript";
 import {
   PASSENGER_FEE_DISCLOSURE_VERSION,
   PASSENGER_FEE_CONTENT_HASH,
+  type SupplyDocumentRecord,
 } from "@drts/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  normalizeDriverOnboardingEmail,
+  normalizeDriverOnboardingMobile,
+} from "../../apps/api/src/common/driver-onboarding-contact";
+import { AuditNotificationService } from "../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { SupplySubmissionRepository } from "../../apps/api/src/modules/fleet-partner/supply-submission.repository";
+import { SupplySubmissionService } from "../../apps/api/src/modules/fleet-partner/supply-submission.service";
+import type { RegulatoryRegistryService } from "../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
+import {
+  assertSafeOperationalDriverContactFixture,
+  isOperationalDriverCreateSetup,
+  materializeValue,
   operationalRequestHeaders,
   prepareOperationalReferralHandoff,
   observeOperationalReferralZeroOrders,
@@ -1875,5 +1887,283 @@ describe("actual original first-visit refusal chain", () => {
     expect(records.some((r) => r.kind === "referral-first-refusal")).toBe(
       false,
     );
+  });
+});
+
+describe("operational driver onboarding contact fixture contract", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  function createSupplySubmissionService() {
+    const repository = new SupplySubmissionRepository();
+    const regulatoryRegistryService = {
+      listVehicles: () => [],
+      listDrivers: () => [],
+    } as unknown as RegulatoryRegistryService;
+    const auditNotificationService = new AuditNotificationService();
+    const service = new SupplySubmissionService(
+      repository,
+      regulatoryRegistryService,
+      auditNotificationService,
+    );
+    return { service, repository, auditNotificationService };
+  }
+
+  async function seedDriverRequiredDocuments(
+    repository: SupplySubmissionRepository,
+    fleetPartnerId: string,
+    submissionId: string,
+  ) {
+    const documents: SupplyDocumentRecord[] = (
+      ["professional_driver_license", "taxi_driver_registration"] as const
+    ).map((documentType) => ({
+      documentId: randomUUID(),
+      fleetPartnerId,
+      submissionId,
+      documentType,
+      fileObjectKey: `unit-test/${submissionId}/${documentType}.pdf`,
+      originalFileName: `${documentType}.pdf`,
+      contentType: "application/pdf",
+      fileSize: 1,
+      checksumSha256: "a".repeat(64),
+      effectiveFrom: null,
+      effectiveUntil: null,
+      reviewStatus: "pending",
+      reviewComment: null,
+      uploadedBy: "fleet-operational-unit",
+      uploadedAt: "2026-12-04T05:00:00.000Z",
+    }));
+    await repository.persistChanges({ documents });
+  }
+
+  it("proves all three manifest driver fixture paths satisfy the enabled onboarding contact contract, reproduce 409 without email, and use reserved non-routable contacts", async () => {
+    vi.stubEnv("DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED", "true");
+    const manifest = JSON.parse(
+      readFileSync(
+        path.join(
+          process.cwd(),
+          "tests/e2e/fixtures/operational-browser-journeys.json",
+        ),
+        "utf8",
+      ),
+    );
+
+    const driverPaths = [
+      {
+        id: manifest.journeys[2].id as string,
+        expectedEmail: "operational-fleet-driver@reserved.invalid",
+        expectedMobile: "+886900000001",
+        step: manifest.journeys[2].setup[0],
+        exerciseWithdrawResubmit: true,
+      },
+      {
+        id: manifest.journeys[3].id as string,
+        expectedEmail: "operational-admin-driver@reserved.invalid",
+        expectedMobile: "+886900000002",
+        step: manifest.journeys[3].setup[0],
+        exerciseWithdrawResubmit: false,
+      },
+      {
+        id: manifest.documentAcceptance.id as string,
+        expectedEmail: "operational-c125-driver@reserved.invalid",
+        expectedMobile: "+886900000003",
+        step: manifest.documentAcceptance.setup[0],
+        exerciseWithdrawResubmit: false,
+      },
+    ];
+
+    expect(driverPaths.map((p) => p.id)).toEqual([
+      "fleet-submit-read-withdraw-resubmit",
+      "admin-review-approve-readback",
+      "c125-document-storage-scan-readback-role-matrix",
+    ]);
+
+    for (const entry of driverPaths) {
+      expect(
+        isOperationalDriverCreateSetup(entry.step.method, entry.step.path),
+      ).toBe(true);
+      const runId = `${entry.id}-${Date.now().toString(36)}`;
+      const materializedBody = materializeValue(entry.step.body, {
+        runId,
+      }) as Record<string, unknown>;
+
+      // Safe fixture contract matches production API normalizers and reserved conventions.
+      const safeContact = assertSafeOperationalDriverContactFixture(
+        materializedBody,
+        `${entry.id} manifest fixture`,
+      );
+      expect(safeContact).toEqual({
+        email: entry.expectedEmail,
+        mobile: entry.expectedMobile,
+      });
+      expect(safeContact.email.endsWith("@reserved.invalid")).toBe(true);
+      expect(safeContact.mobile).toMatch(/^\+8869000000[0-9]{2}$/);
+      expect(normalizeDriverOnboardingEmail(materializedBody.email)).toBe(
+        entry.expectedEmail,
+      );
+      expect(normalizeDriverOnboardingMobile(materializedBody.mobile)).toBe(
+        entry.expectedMobile,
+      );
+
+      // Source-derived pre-fix defect reproduction: omitting email creates a
+      // draft with email=null and fails submit with HTTP 409 DRIVER_ONBOARDING_EMAIL_INVALID.
+      const preFixBody = { ...materializedBody };
+      delete preFixBody.email;
+      const before = createSupplySubmissionService();
+      const createdBefore = await before.service.createDriverDraft(
+        "fleet-demo-001",
+        "fleet-operational-unit",
+        preFixBody as never,
+      );
+      expect(createdBefore.driverDraft?.email).toBeNull();
+      await seedDriverRequiredDocuments(
+        before.repository,
+        "fleet-demo-001",
+        createdBefore.submission.submissionId,
+      );
+      await expect(
+        before.service.submitSupplySubmission(
+          "fleet-demo-001",
+          createdBefore.submission.submissionId,
+          "fleet-operational-unit",
+          { expectedRevisionNo: 1 },
+        ),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "DRIVER_ONBOARDING_EMAIL_INVALID",
+      });
+
+      // Repaired manifest payload succeeds under the enabled contract.
+      const after = createSupplySubmissionService();
+      const createdAfter = await after.service.createDriverDraft(
+        "fleet-demo-001",
+        "fleet-operational-unit",
+        materializedBody as never,
+      );
+      expect(createdAfter.driverDraft).toMatchObject({
+        email: entry.expectedEmail,
+        mobile: entry.expectedMobile,
+      });
+      await seedDriverRequiredDocuments(
+        after.repository,
+        "fleet-demo-001",
+        createdAfter.submission.submissionId,
+      );
+      const submitted = await after.service.submitSupplySubmission(
+        "fleet-demo-001",
+        createdAfter.submission.submissionId,
+        "fleet-operational-unit",
+        { expectedRevisionNo: 1 },
+      );
+      expect(submitted.submission.status).toBe("submitted");
+
+      if (entry.exerciseWithdrawResubmit) {
+        const withdrawn = await after.service.withdrawSupplySubmission(
+          "fleet-demo-001",
+          createdAfter.submission.submissionId,
+          "fleet-operational-unit",
+          { expectedRevisionNo: submitted.submission.revisionNo },
+        );
+        expect(withdrawn.submission.status).toBe("withdrawn");
+        const resubmitted = await after.service.submitSupplySubmission(
+          "fleet-demo-001",
+          createdAfter.submission.submissionId,
+          "fleet-operational-unit",
+          { expectedRevisionNo: withdrawn.submission.revisionNo },
+        );
+        expect(resubmitted.submission.status).toBe("submitted");
+      }
+
+      const auditSnapshot = JSON.stringify(
+        after.auditNotificationService.getAuditLogsSnapshot(),
+      );
+      expect(auditSnapshot).not.toContain(entry.expectedEmail);
+      expect(auditSnapshot).not.toContain(entry.expectedMobile);
+    }
+  });
+
+  it.each([
+    {
+      label: "missing body",
+      body: undefined,
+      pattern: /missing required driver onboarding fixture body/i,
+      forbidden: "",
+    },
+    {
+      label: "omitted email",
+      body: { mobile: "0900000001" },
+      pattern: /missing required safe driver onboarding fixture email/i,
+      forbidden: "",
+    },
+    {
+      label: "blank email",
+      body: { mobile: "0900000001", email: "   " },
+      pattern: /missing required safe driver onboarding fixture email/i,
+      forbidden: "",
+    },
+    {
+      label: "malformed email",
+      body: { mobile: "0900000001", email: "bad@@reserved.invalid" },
+      pattern: /non-routable RFC 2606 \*\.invalid/i,
+      forbidden: "bad@@reserved.invalid",
+    },
+    {
+      label: "real routable email domain",
+      body: { mobile: "0900000001", email: "private-person@example.com" },
+      pattern: /non-routable RFC 2606 \*\.invalid/i,
+      forbidden: "private-person@example.com",
+    },
+    {
+      label: "omitted mobile",
+      body: { email: "operational-fleet-driver@reserved.invalid" },
+      pattern: /missing required safe driver onboarding fixture mobile/i,
+      forbidden: "",
+    },
+    {
+      label: "non-synthetic Taiwan mobile",
+      body: {
+        email: "operational-fleet-driver@reserved.invalid",
+        mobile: "0912345678",
+      },
+      pattern: /authorized synthetic 09000000xx Taiwan mobile pool/i,
+      forbidden: "0912345678",
+    },
+    {
+      label: "non-Taiwan phone",
+      body: {
+        email: "operational-fleet-driver@reserved.invalid",
+        mobile: "+15005550006",
+      },
+      pattern: /authorized synthetic 09000000xx Taiwan mobile pool/i,
+      forbidden: "+15005550006",
+    },
+  ])(
+    "fails closed explicitly on $label without echoing raw input",
+    ({ body, pattern, forbidden }) => {
+      let caught: Error | undefined;
+      try {
+        assertSafeOperationalDriverContactFixture(body, "unit-probe");
+      } catch (error) {
+        caught = error as Error;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught!.message).toMatch(pattern);
+      if (forbidden) {
+        expect(caught!.message).not.toContain(forbidden);
+      }
+    },
+  );
+
+  it("enforces driver contact fixture validation in operational-browser-acceptance.spec.ts manifest preflight", () => {
+    const specSource = readFileSync(
+      path.join(
+        process.cwd(),
+        "tests/e2e/operational-browser-acceptance.spec.ts",
+      ),
+      "utf8",
+    );
+    expect(specSource).toContain("assertSafeOperationalDriverContactFixture");
+    expect(specSource).toContain("isOperationalDriverCreateSetup");
   });
 });

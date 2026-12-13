@@ -166,7 +166,7 @@ it("registers a real driver session and refreshes it through the last valid mill
   await sessions.onModuleInit();
   const issued = await sessions.issueRegistrationInvitation({ driverId });
   const session = await sessions.register({
-    registrationCode: issued.registrationCode,
+    activationToken: issued.activationToken,
     deviceId: "r14-date-only-synthetic-device",
   });
   expect(session.driverId).toBe(driverId);

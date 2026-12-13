@@ -13,6 +13,7 @@ import type {
   ReverseGeocodeCommand,
   ApiSuccessEnvelope,
   BookingRecord,
+  CancelOwnedOrderCommand,
   TenantBookingListQuery,
   TenantBookingsPageRecord,
   CreatePartnerIngressHandoffCommand,
@@ -170,6 +171,50 @@ export function createPartnerSessionFromIngressHandoff(
     expiresIn: handoff.expiresIn,
     partnerEntry,
     identity: normalizePartnerIngressIdentity(handoff.identity),
+  };
+}
+
+/**
+ * PARTNER-BOOKING-CANCEL-20261209 (R1): rebuilds a session around an
+ * already-issued handoff accessToken instead of minting a new one. The
+ * accessToken is a server-signed Bearer JWT the API re-verifies on every
+ * call; nothing here is trusted locally. The identity fields below are not
+ * read back from the token -- callers never send anything but
+ * `Authorization` and `x-tenant-id` (a resource selector, not proof of
+ * identity -- the API's own auth extractor documents this) built from
+ * this object, and `tenantId` must match `partnerEntry.tenantId` for this to
+ * route correctly, so no decoding is needed. This lets read, the cancel
+ * action, and a reload/retry of the same page reuse one real session
+ * instead of each re-presenting the bank's single-use `issuerSession` and
+ * racing its replay guard.
+ */
+export function createPartnerSessionFromAccessToken(
+  accessToken: string,
+  partnerEntry: PartnerChannelEntryRecord,
+): PartnerSessionRecord {
+  return {
+    accessToken,
+    expiresIn: "15m",
+    partnerEntry,
+    identity: {
+      actorType: "referral_passenger",
+      actorId: null,
+      realm: "partner",
+      authMode: "jwt_bearer",
+      roleFamilies: ["partner"],
+      roles: ["referral_passenger"],
+      scopes: [
+        "partner:handoff",
+        "partner:eligibility:read",
+        "partner:eligibility:write",
+        "partner:book",
+      ],
+      tenantId: partnerEntry.tenantId,
+      partnerId: partnerEntry.partnerId || null,
+      partnerProgramId: partnerEntry.programId || null,
+      partnerEntrySlug: partnerEntry.entrySlug,
+      supportedExecutionModes: [...SUPERVISOR_EXECUTION_MODES],
+    },
   };
 }
 
@@ -719,6 +764,76 @@ export async function listPartnerBookings(
   );
 }
 
+export type PartnerBookingCollection = {
+  items: BookingRecord[];
+  totalItems: number;
+  pagesRead: number;
+  complete: boolean;
+  issues: Array<
+    "pagination_changed" | "duplicate_booking" | "item_count_mismatch"
+  >;
+};
+
+/** Read every original scoped page; pagination drift keeps the summary partial. */
+export async function listAllPartnerBookings(
+  session: PartnerSessionRecord,
+  currentPage?: TenantBookingsPageRecord,
+): Promise<PartnerBookingCollection> {
+  const pageSize = 20;
+  const first =
+    currentPage?.pagination.page === 1 &&
+    currentPage.pagination.pageSize === pageSize
+      ? currentPage
+      : await listPartnerBookings(session, { page: 1, pageSize });
+  const { totalItems, totalPages } = first.pagination;
+  const items = new Map<string, BookingRecord>();
+  const orderBookings = new Map<string, string>();
+  const issues = new Set<PartnerBookingCollection["issues"][number]>();
+  let pagesRead = 0;
+  const append = (result: TenantBookingsPageRecord, page: number) => {
+    pagesRead += 1;
+    const info = result.pagination;
+    if (
+      info.page !== page ||
+      info.pageSize !== pageSize ||
+      info.totalItems !== totalItems ||
+      info.totalPages !== totalPages ||
+      !Number.isSafeInteger(totalItems) ||
+      totalItems < 0 ||
+      totalPages !== Math.ceil(totalItems / pageSize)
+    ) {
+      issues.add("pagination_changed");
+    }
+    for (const booking of result.items) {
+      if (items.has(booking.bookingId)) issues.add("duplicate_booking");
+      else items.set(booking.bookingId, booking);
+      const previousBooking = orderBookings.get(booking.orderId);
+      if (previousBooking && previousBooking !== booking.bookingId)
+        issues.add("duplicate_booking");
+      orderBookings.set(booking.orderId, booking.bookingId);
+    }
+    const expectedItems = Math.min(
+      pageSize,
+      Math.max(0, totalItems - (page - 1) * pageSize),
+    );
+    if (result.items.length !== expectedItems)
+      issues.add("item_count_mismatch");
+  };
+  append(first, 1);
+  // Freeze the initial page range rather than following an ever-growing list.
+  for (let page = 2; page <= totalPages && issues.size === 0; page += 1) {
+    append(await listPartnerBookings(session, { page, pageSize }), page);
+  }
+  if (items.size !== totalItems) issues.add("item_count_mismatch");
+  return {
+    items: [...items.values()],
+    totalItems,
+    pagesRead,
+    complete: issues.size === 0,
+    issues: [...issues],
+  };
+}
+
 export async function getPartnerConfirmation(
   session: PartnerSessionRecord,
   bookingId: string,
@@ -728,6 +843,25 @@ export async function getPartnerConfirmation(
     {
       method: "GET",
       headers: buildPartnerHeaders(session),
+    },
+  );
+}
+
+export async function cancelPartnerBooking(
+  session: PartnerSessionRecord,
+  bookingId: string,
+  command: CancelOwnedOrderCommand = {},
+  idempotencyKey?: string,
+): Promise<BookingRecord> {
+  return requestAuthority<BookingRecord>(
+    `/api/partner/bookings/${encodeURIComponent(bookingId)}/cancel`,
+    {
+      method: "POST",
+      headers: {
+        ...buildPartnerHeaders(session),
+        ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}),
+      },
+      body: JSON.stringify(command),
     },
   );
 }

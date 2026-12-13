@@ -4,6 +4,11 @@ import {
   getDriverClient,
   registerProtectedCacheClearHandler,
 } from "../lib/api-client";
+import { useDriverLocale } from "../lib/driver-locale-context";
+import {
+  driverMessage,
+  localizeDriverText,
+} from "../lib/locale-presentation";
 
 type Notice = {
   noticeId: string;
@@ -24,6 +29,7 @@ type Notice = {
 const READ_FAILED_MESSAGE = "無法標示已讀，請稍後再試";
 
 export function PlatformNoticeBanner() {
+  useDriverLocale();
   const [notices, setNotices] = useState<Notice[]>([]);
   const [readError, setReadError] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
@@ -95,8 +101,10 @@ export function PlatformNoticeBanner() {
     };
   }, []);
   return (
-    <View accessibilityLabel="平台公告">
-      {readError && <Text accessibilityRole="alert">{readError}</Text>}
+    <View accessibilityLabel={driverMessage("m0319")}>
+      {readError && (
+        <Text accessibilityRole="alert">{localizeDriverText(readError)}</Text>
+      )}
       {notices.map((n) => (
         <View
           key={n.noticeId}
@@ -119,7 +127,11 @@ export function PlatformNoticeBanner() {
             disabled={Boolean(pending) || Boolean(n.outcome.readAt)}
             onPress={() => void observer.current?.read(n)}
           >
-            <Text>{n.outcome.readAt ? "已讀" : "標示已讀"}</Text>
+            <Text>
+              {n.outcome.readAt
+                ? driverMessage("m0196")
+                : driverMessage("m1537")}
+            </Text>
           </Pressable>
         </View>
       ))}

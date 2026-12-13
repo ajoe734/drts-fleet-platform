@@ -121,7 +121,7 @@ describe("DRV-AUTH-001: Driver Token Lifecycle Authority & Single-Flight Refresh
     it("preserves leading zeroes and sends a six-digit proof with its mobile scope", async () => {
       const fetchSpy = mockSuccessfulRegistration();
 
-      await registerDriverDevice("012345", "Test device", "0912345678");
+      await registerDriverDevice("012345", "0912345678", "Test device");
 
       const [, options] = fetchSpy.mock.calls[0];
       expect(JSON.parse(String(options?.body))).toEqual({

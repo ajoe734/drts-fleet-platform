@@ -1,5 +1,5 @@
 import { EventEmitter2 } from "@nestjs/event-emitter";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiRequestError } from "../../src/common/api-envelope";
 import { OpsDispatchEventsService } from "../../src/common/ops-dispatch-events.service";
@@ -216,7 +216,13 @@ function createHarness() {
 }
 
 describe("MTX-CORE-001 runtime authority integration", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("passes canonical platform-reserved intake and persisted readback after restart", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const harness = createHarness();
     const first = await harness.createServices();
     const authorization = first.multiTaxiService.activateAuthorization(
@@ -260,7 +266,7 @@ describe("MTX-CORE-001 runtime authority integration", () => {
           name: "預約乘客",
           phone: "0911333444",
         },
-        requestedPickupAt: "2026-12-01T10:00:00.000Z",
+        requestedPickupAt: new Date(Date.now() + 2 * 3600_000).toISOString(),
         timingMode: "scheduled",
         paymentMethodTokenRef: null,
       },

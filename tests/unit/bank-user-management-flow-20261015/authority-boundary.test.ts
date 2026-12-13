@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextRequest, NextResponse } from "next/server";
 import jwt from "jsonwebtoken";
+import * as contracts from "../../../packages/contracts/src/index";
 import * as controlPlaneAuth from "../../../packages/control-plane-auth/src/index";
 import { BootstrapAuthGuard } from "../../../apps/api/src/common/auth/bootstrap-auth.guard";
 import { JwtAuthService } from "../../../apps/api/src/common/auth/jwt-auth.service";
@@ -9,6 +10,7 @@ import { createUiModuleLoader } from "../system-remediation/sr-wire-001/ui-modul
 
 const appRoot = resolve("apps/bank-console-web");
 const load = createUiModuleLoader(appRoot, {
+  "@drts/contracts": contracts,
   "@drts/control-plane-auth": controlPlaneAuth,
   "next/server": { NextRequest, NextResponse },
 });

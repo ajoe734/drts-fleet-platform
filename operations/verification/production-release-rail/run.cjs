@@ -2,7 +2,13 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
-const { deployArgs, reject } = require("./rail.cjs");
+const {
+  deployArgs,
+  reject,
+  railTier,
+  railFiles,
+  iapAuthorizedMembers,
+} = require("./rail.cjs");
 const {
   checkPublicEntryPolicies,
   verifyPublicEntry,
@@ -94,9 +100,94 @@ function migrate(plan, images, cloud = sdk) {
     "--quiet",
   ]);
 }
-function deploy(plan, images, cloud = sdk) {
+const IAP_ACCESSOR_ROLE = "roles/iap.httpsResourceAccessor";
+// Make the console's unconditional IAP accessor `user:` members exactly the
+// configured list: add the missing ones, then revoke the rest. Service agents,
+// groups, other roles and other member types are never touched. A conditional
+// accessor binding for a user cannot be reconciled safely, so it fails closed.
+// Commands and failures never echo a member (sdk prints only the verb).
+function reconcileIapAccessors(plan, service, accessors, cloud) {
+  const scope = [
+    "--resource-type=cloud-run",
+    `--service=${service.name}`,
+    "--region",
+    plan.region,
+    "--project",
+    plan.project,
+  ];
+  let policy;
+  try {
+    policy = JSON.parse(
+      cloud(["iap", "web", "get-iam-policy", ...scope, "--format=json"]),
+    );
+  } catch {
+    reject(`${service.id} IAP accessor policy read`);
+  }
+  const bindings = (policy?.bindings || []).filter(
+    (binding) => binding.role === IAP_ACCESSOR_ROLE,
+  );
+  const isUser = (member) =>
+    typeof member === "string" && member.startsWith("user:");
+  if (bindings.some((b) => b.condition && (b.members || []).some(isUser)))
+    reject(`${service.id} conditional IAP accessor binding`);
+  const key = (member) => member.toLowerCase();
+  const current = [
+    ...new Map(
+      bindings
+        .filter((binding) => !binding.condition)
+        .flatMap((binding) => binding.members || [])
+        .filter(isUser)
+        .map((member) => [key(member), member]),
+    ).values(),
+  ];
+  const wanted = new Set(accessors.map(key));
+  const present = new Set(current.map(key));
+  const change = (verb, member) =>
+    cloud([
+      "iap",
+      "web",
+      verb,
+      ...scope,
+      "--member",
+      member,
+      "--role",
+      IAP_ACCESSOR_ROLE,
+      "--condition=None",
+      "--quiet",
+    ]);
+  for (const member of accessors)
+    if (!present.has(key(member))) change("add-iam-policy-binding", member);
+  for (const member of current)
+    if (!wanted.has(key(member))) change("remove-iam-policy-binding", member);
+}
+function deploy(plan, images, cloud = sdk, { iapMembers } = {}) {
+  const staging = plan.tier === "staging";
+  // Validate staging IAP accessors before the first mutation; never log them.
+  const accessors = staging ? iapAuthorizedMembers(iapMembers) : [];
+  if (staging && !/^[1-9][0-9]{5,19}$/.test(String(plan.projectNumber)))
+    reject("staging project number");
   for (const service of plan.services) {
     cloud(deployArgs(plan, service, images[service.id]));
+    if (staging && service.access === "iap") {
+      // Cloud Run direct IAP forwards through its service agent; staff reach
+      // the console only through explicit per-service IAP access.
+      cloud([
+        "run",
+        "services",
+        "add-iam-policy-binding",
+        service.name,
+        "--region",
+        plan.region,
+        "--project",
+        plan.project,
+        "--member",
+        `serviceAccount:service-${plan.projectNumber}@gcp-sa-iap.iam.gserviceaccount.com`,
+        "--role",
+        "roles/run.invoker",
+        "--quiet",
+      ]);
+      reconcileIapAccessors(plan, service, accessors, cloud);
+    }
     if (service.id !== "api") continue;
     // Preserve invoker and IAP gates, with failures visible instead of waived.
     cloud([
@@ -114,6 +205,8 @@ function deploy(plan, images, cloud = sdk) {
       "roles/run.invoker",
       "--quiet",
     ]);
+    // The staging api is private Cloud Run IAM only; it has no IAP resource.
+    if (staging) continue;
     cloud([
       "iap",
       "web",
@@ -264,6 +357,47 @@ async function verifyAgencyEntry(service, request, transportToken) {
   }
   return records;
 }
+// Staging without smoke fixtures: anonymous requests only, asserting what the
+// front door and the Next.js header config actually return. No credentials.
+async function verifyAnonymousBoundary(plan, service, request) {
+  const response = await request(`${service.origin}/`, {
+    method: "GET",
+    headers: {},
+    redirect: "manual",
+    signal: AbortSignal.timeout(30000),
+  });
+  await response.text();
+  const status = response.status;
+  const candidate = response.headers?.get("x-drts-candidate-sha") ?? null;
+  let kind;
+  if (service.access === "public") {
+    // Every web app sets x-drts-candidate-sha on /:path* pages; a redirect or
+    // not-found answer may come without it but must never carry another SHA.
+    if (
+      !(status < 500) ||
+      (candidate !== null && candidate !== plan.sha) ||
+      (status === 200 && candidate !== plan.sha)
+    )
+      reject(`${service.id} anonymous public entry status/candidate SHA`);
+    kind = "anonymous-public-entry";
+  } else if (service.access === "iap") {
+    if (![302, 401].includes(status))
+      reject(`${service.id} anonymous request must be stopped by IAP`);
+    kind = "anonymous-iap-denied";
+  } else if (service.access === "private") {
+    if (![401, 403].includes(status))
+      reject(`${service.id} anonymous request must be denied by Cloud Run IAM`);
+    kind = "anonymous-invoker-denied";
+  } else reject(`staging service access ${service.id}`);
+  return { path: "/", status, kind, credentials: "none", result: "pass" };
+}
+function assertStagingAccess(service, description) {
+  const iap =
+    description.metadata?.annotations?.["run.googleapis.com/iap-enabled"] ===
+    "true";
+  if (iap !== (service.access === "iap"))
+    reject(`${service.id} staging IAP state`);
+}
 async function verify(
   plan,
   images,
@@ -274,22 +408,29 @@ async function verify(
   } = {},
 ) {
   const { validateSmokeHeaders } = require("./preflight.cjs");
-  const [secret, version] = plan.smokeSecret.split(":");
-  const headers = validateSmokeHeaders(
-    plan,
-    cloud([
-      "secrets",
-      "versions",
-      "access",
-      version,
-      "--secret",
-      secret,
-      "--project",
-      plan.project,
-    ]),
-  );
+  const staging = plan.tier === "staging";
+  // Only staging may omit authenticated smoke fixtures.
+  if (!plan.smokeSecret && !staging) reject("release smoke configuration");
+  let headers = null;
+  if (plan.smokeSecret) {
+    const [secret, version] = plan.smokeSecret.split(":");
+    headers = validateSmokeHeaders(
+      plan,
+      cloud([
+        "secrets",
+        "versions",
+        "access",
+        version,
+        "--secret",
+        secret,
+        "--project",
+        plan.project,
+      ]),
+    );
+  }
   const evidence = {
     schema: 1,
+    tier: plan.tier || "production",
     sourceSha: plan.sha,
     tag: plan.tag,
     runId: process.env.GITHUB_RUN_ID,
@@ -300,8 +441,9 @@ async function verify(
       process.env.SKIP_MIGRATION === "true" ? "operator-skipped" : "completed",
     services: [],
     publicEntryPolicies: checkPublicEntryPolicies(plan, cloud),
-    limits:
-      "Deployment smoke only. No device, provider, legal/manual, restore, or complete end-to-end acceptance.",
+    limits: headers
+      ? "Deployment smoke only. No device, provider, legal/manual, restore, or complete end-to-end acceptance."
+      : "Staging deployment check only: exact revisions, IAP state and anonymous boundary responses. No authenticated smoke, device, provider, legal/manual, restore, or end-to-end acceptance.",
   };
   for (const service of plan.services) {
     let description;
@@ -349,6 +491,21 @@ async function verify(
       description,
       revision,
     );
+    if (staging) assertStagingAccess(service, description);
+    if (!headers) {
+      const anonymous = await verifyAnonymousBoundary(plan, service, request);
+      // The Agency entry/denial contract needs no credentials on a public host.
+      const agencyEntry =
+        service.id === "agency-portal-web"
+          ? await verifyAgencyEntry(service, request, null)
+          : undefined;
+      evidence.services.push({
+        ...record,
+        anonymous,
+        ...(agencyEntry ? { agencyEntry } : {}),
+      });
+      continue;
+    }
     const publicEntry = service.publicEntry
       ? await verifyPublicEntry(service, request)
       : undefined;
@@ -359,7 +516,9 @@ async function verify(
       ? description.status.url
       : service.transportAudience;
     const publicTransport =
-      service.publicEntry || (agency && service.allowUnauthenticated);
+      service.publicEntry ||
+      (agency && service.allowUnauthenticated) ||
+      service.access === "public";
     const token = publicTransport
       ? null
       : cloud([
@@ -401,18 +560,29 @@ async function verify(
   return evidence;
 }
 async function main() {
-  const plan = JSON.parse(fs.readFileSync("production-plan.json", "utf8"));
+  const tier = railTier(process.env.RAIL_TIER);
+  const files = railFiles(tier);
+  const plan = JSON.parse(fs.readFileSync(files.plan, "utf8"));
+  if ((plan.tier || "production") !== tier) reject("release tier");
   const sha = execFileSync("git", ["rev-parse", "HEAD"], {
     encoding: "utf8",
   }).trim();
   if (sha !== plan.sha || sha !== process.env.SOURCE_SHA)
     reject("checked-out source identity");
-  const images = imageManifest(plan, "production-images");
+  const images = imageManifest(plan, files.images);
   if (process.argv[2] === "migrate") migrate(plan, images);
-  else if (process.argv[2] === "deploy") deploy(plan, images);
+  else if (process.argv[2] === "deploy")
+    deploy(
+      plan,
+      images,
+      sdk,
+      tier === "staging"
+        ? { iapMembers: process.env.STAGING_IAP_AUTHORIZED_EMAILS }
+        : {},
+    );
   else if (process.argv[2] === "verify")
     fs.writeFileSync(
-      "production-evidence.json",
+      files.evidence,
       JSON.stringify(await verify(plan, images), null, 2),
     );
   else reject("release phase");
@@ -433,5 +603,6 @@ module.exports = {
   assertRevision,
   assertProbe,
   verifyAgencyEntry,
+  verifyAnonymousBoundary,
   verify,
 };

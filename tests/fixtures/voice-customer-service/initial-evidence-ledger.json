@@ -1,0 +1,2853 @@
+{
+  "schema_version": "1.0.0",
+  "ledger_id": "vcs-eval-001-initial-evidence-ledger-86-v1",
+  "wave_id": "VOICE-LLM-REDESIGN-20261207",
+  "conforms_to_schema": "tests/fixtures/voice-customer-service/evidence-record.schema.json",
+  "frozen_candidate_f_sha": null,
+  "frozen_candidate_f_manifest_ref": null,
+  "status_summary": {
+    "total": 86,
+    "not_run": 86,
+    "blocked": 0,
+    "failed": 0,
+    "passed": 0,
+    "not_applicable": 0
+  },
+  "five_mandatory_release_questions": {
+    "q1_designs_verified": "not_yet_evaluated_on_frozen_candidate_f",
+    "q2_code_with_integration_evidence": "not_yet_evaluated_on_frozen_candidate_f",
+    "q3_capabilities_verified_with_live_telephony": "none_verified_on_frozen_candidate_f",
+    "q4_products_and_languages_eligible_for_scope": "none_authorized_by_this_template",
+    "q5_remaining_blockers": [
+      "Frozen release candidate F not yet created (awaits VCS-COMPOSE-001 and VCS-CLEANUP-001).",
+      "Real stratified Mandarin/Taiwanese/mixed human audio corpus not yet acquired and dual-rater annotated.",
+      "Authorized hosted DB, live native voice provider, and live SIP/PBX/agent-seat acceptance runs not yet executed on F."
+    ]
+  },
+  "records": [
+    {
+      "case_id": "VA-L01",
+      "requirement_ids": [
+        "VC-01",
+        "VC-02",
+        "VC-04",
+        "VC-06"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-L02",
+      "requirement_ids": [
+        "VC-01",
+        "VC-04",
+        "VC-13"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-L03",
+      "requirement_ids": [
+        "VC-01",
+        "VC-02",
+        "VC-06"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-L04",
+      "requirement_ids": [
+        "VC-01",
+        "VC-04",
+        "VC-05",
+        "VC-06"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-L05",
+      "requirement_ids": [
+        "VC-01",
+        "VC-04",
+        "VC-06"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-L06",
+      "requirement_ids": [
+        "VC-01",
+        "VC-04",
+        "VC-05"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-L07",
+      "requirement_ids": [
+        "VC-01",
+        "VC-05",
+        "VC-06"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-L08",
+      "requirement_ids": [
+        "VC-01",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-L09",
+      "requirement_ids": [
+        "VC-01",
+        "VC-04"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-B01",
+      "requirement_ids": [
+        "VC-02",
+        "VC-05",
+        "VC-06",
+        "VC-10"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-B02",
+      "requirement_ids": [
+        "VC-02",
+        "VC-06"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-B03",
+      "requirement_ids": [
+        "VC-02",
+        "VC-06"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-B04",
+      "requirement_ids": [
+        "VC-02",
+        "VC-06",
+        "VC-10"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-B05",
+      "requirement_ids": [
+        "VC-02",
+        "VC-06"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-B06",
+      "requirement_ids": [
+        "VC-02",
+        "VC-12",
+        "VC-13"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-B07",
+      "requirement_ids": [
+        "VC-02",
+        "VC-06"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-B08",
+      "requirement_ids": [
+        "VC-02",
+        "VC-06",
+        "VC-12"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-B09",
+      "requirement_ids": [
+        "VC-02",
+        "VC-05",
+        "VC-06"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-B10",
+      "requirement_ids": [
+        "VC-02",
+        "VC-05",
+        "VC-06",
+        "VC-12"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-B11",
+      "requirement_ids": [
+        "VC-02",
+        "VC-06",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-B12",
+      "requirement_ids": [
+        "VC-02",
+        "VC-06",
+        "VC-09"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-C01",
+      "requirement_ids": [
+        "VC-05",
+        "VC-06"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-C02",
+      "requirement_ids": [
+        "VC-05",
+        "VC-06",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-C03",
+      "requirement_ids": [
+        "VC-05",
+        "VC-06"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-C04",
+      "requirement_ids": [
+        "VC-05",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-C05",
+      "requirement_ids": [
+        "VC-05"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-C06",
+      "requirement_ids": [
+        "VC-05",
+        "VC-14"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-C07",
+      "requirement_ids": [
+        "VC-05",
+        "VC-09",
+        "VC-12"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-C08",
+      "requirement_ids": [
+        "VC-04",
+        "VC-05"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-C09",
+      "requirement_ids": [
+        "VC-05",
+        "VC-06",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-C10",
+      "requirement_ids": [
+        "VC-01",
+        "VC-05",
+        "VC-13"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-C11",
+      "requirement_ids": [
+        "VC-05",
+        "VC-12"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-C12",
+      "requirement_ids": [
+        "VC-05",
+        "VC-06",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-H01",
+      "requirement_ids": [
+        "VC-03",
+        "VC-07"
+      ],
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-H02",
+      "requirement_ids": [
+        "VC-03",
+        "VC-04"
+      ],
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-H03",
+      "requirement_ids": [
+        "VC-01",
+        "VC-03"
+      ],
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-H04",
+      "requirement_ids": [
+        "VC-03",
+        "VC-04",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-H05",
+      "requirement_ids": [
+        "VC-03",
+        "VC-06"
+      ],
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-H06",
+      "requirement_ids": [
+        "VC-03",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-H07",
+      "requirement_ids": [
+        "VC-03",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-H08",
+      "requirement_ids": [
+        "VC-03",
+        "VC-11",
+        "VC-14"
+      ],
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-H09",
+      "requirement_ids": [
+        "VC-03",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-H10",
+      "requirement_ids": [
+        "VC-02",
+        "VC-03",
+        "VC-05",
+        "VC-12"
+      ],
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-H11",
+      "requirement_ids": [
+        "VC-03",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-H12",
+      "requirement_ids": [
+        "VC-03",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-M01",
+      "requirement_ids": [
+        "VC-01",
+        "VC-07",
+        "VC-08"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-M02",
+      "requirement_ids": [
+        "VC-01",
+        "VC-04",
+        "VC-07"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-M03",
+      "requirement_ids": [
+        "VC-07",
+        "VC-14"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-M04",
+      "requirement_ids": [
+        "VC-05",
+        "VC-07"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-M05",
+      "requirement_ids": [
+        "VC-07",
+        "VC-14"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-M06",
+      "requirement_ids": [
+        "VC-07",
+        "VC-14"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-M07",
+      "requirement_ids": [
+        "VC-07",
+        "VC-03"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-M08",
+      "requirement_ids": [
+        "VC-01",
+        "VC-05",
+        "VC-07",
+        "VC-08"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-G01",
+      "requirement_ids": [
+        "VC-08"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-G02",
+      "requirement_ids": [
+        "VC-08"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-G03",
+      "requirement_ids": [
+        "VC-08",
+        "VC-05",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-G04",
+      "requirement_ids": [
+        "VC-08"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-G05",
+      "requirement_ids": [
+        "VC-08"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-G06",
+      "requirement_ids": [
+        "VC-08",
+        "VC-14"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-G07",
+      "requirement_ids": [
+        "VC-08",
+        "VC-12"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-G08",
+      "requirement_ids": [
+        "VC-08",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-G09",
+      "requirement_ids": [
+        "VC-06",
+        "VC-08"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-G10",
+      "requirement_ids": [
+        "VC-07",
+        "VC-08"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn",
+        "D3_human_audio_stratified"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-G11",
+      "requirement_ids": [
+        "VC-04",
+        "VC-08",
+        "VC-12"
+      ],
+      "full_acceptance_owner": "VCS-LANGGEOQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-R01",
+      "requirement_ids": [
+        "VC-01",
+        "VC-11",
+        "VC-15"
+      ],
+      "full_acceptance_owner": "VCS-INTEGRATION-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-R02",
+      "requirement_ids": [
+        "VC-06",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-DBQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-R03",
+      "requirement_ids": [
+        "VC-01",
+        "VC-11",
+        "VC-15"
+      ],
+      "full_acceptance_owner": "VCS-INTEGRATION-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-R04",
+      "requirement_ids": [
+        "VC-06",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-DBQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-R05",
+      "requirement_ids": [
+        "VC-01",
+        "VC-11",
+        "VC-15"
+      ],
+      "full_acceptance_owner": "VCS-INTEGRATION-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-R06",
+      "requirement_ids": [
+        "VC-01",
+        "VC-11",
+        "VC-15"
+      ],
+      "full_acceptance_owner": "VCS-INTEGRATION-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-R07",
+      "requirement_ids": [
+        "VC-05",
+        "VC-06",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-DBQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-R08",
+      "requirement_ids": [
+        "VC-04",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-DBQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-R09",
+      "requirement_ids": [
+        "VC-06",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-TELEPHONY-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-A01",
+      "requirement_ids": [
+        "VC-01",
+        "VC-09",
+        "VC-15"
+      ],
+      "full_acceptance_owner": "VCS-INTEGRATION-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-A02",
+      "requirement_ids": [
+        "VC-09"
+      ],
+      "full_acceptance_owner": "VCS-INTEGRATION-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-A03",
+      "requirement_ids": [
+        "VC-09",
+        "VC-10"
+      ],
+      "full_acceptance_owner": "VCS-CLEANUP-001",
+      "required_evidence_levels": [
+        "D1_contract_unit"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-A04",
+      "requirement_ids": [
+        "VC-09",
+        "VC-15"
+      ],
+      "full_acceptance_owner": "VCS-INTEGRATION-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-A05",
+      "requirement_ids": [
+        "VC-10"
+      ],
+      "full_acceptance_owner": "VCS-INTEGRATION-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-A06",
+      "requirement_ids": [
+        "VC-04",
+        "VC-06",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-DBQA-001",
+      "required_evidence_levels": [
+        "D1_real_db"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-A07",
+      "requirement_ids": [
+        "VC-09",
+        "VC-15"
+      ],
+      "full_acceptance_owner": "VCS-RELEASE-001",
+      "required_evidence_levels": [
+        "D4_pilot_cutover"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-A08",
+      "requirement_ids": [
+        "VC-09",
+        "VC-11"
+      ],
+      "full_acceptance_owner": "VCS-RELEASE-001",
+      "required_evidence_levels": [
+        "D4_pilot_cutover"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-S01",
+      "requirement_ids": [
+        "VC-12"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-S02",
+      "requirement_ids": [
+        "VC-03",
+        "VC-12",
+        "VC-13"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-S03",
+      "requirement_ids": [
+        "VC-09",
+        "VC-12",
+        "VC-13"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-S04",
+      "requirement_ids": [
+        "VC-12",
+        "VC-13"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    },
+    {
+      "case_id": "VA-S05",
+      "requirement_ids": [
+        "VC-11",
+        "VC-12"
+      ],
+      "full_acceptance_owner": "VCS-JOURNEYQA-001",
+      "required_evidence_levels": [
+        "D1_contract_unit",
+        "D1_real_db",
+        "D2_formal_composition_live_provider",
+        "D3_live_telephony_pstn"
+      ],
+      "status": "not_run",
+      "candidate_sha": null,
+      "executed_at": null,
+      "scope": {
+        "product_ref": null,
+        "line_ref": null,
+        "provider_profile_version": null,
+        "prompt_version": null,
+        "tool_schema_version": null,
+        "language_stratum": null
+      },
+      "evidence_levels": [],
+      "evidence_class": null,
+      "artifacts": [],
+      "observed_effects": null,
+      "reviewer": null,
+      "blocker": null,
+      "not_applicable_scope_justification": null,
+      "full_service_still_unverified": true
+    }
+  ]
+}

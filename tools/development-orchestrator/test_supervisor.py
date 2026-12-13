@@ -649,6 +649,40 @@ class ExecutionWorkspaceTests(unittest.TestCase):
             self.assertEqual(base_branch, "dev")
             self.assertEqual(source, "existing_worktree")
 
+    def test_recreated_worktree_uses_remote_continuation_without_moving_diverged_work(self) -> None:
+        for relation in ("behind", "diverged"):
+            with self.subTest(relation=relation), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir) / "repo"
+                root.mkdir()
+                self._init_repo(root)
+                branch = "codex2/pbk-ui-003"
+                _git(root, "branch", branch)
+                if relation == "diverged":
+                    _git(root, "switch", branch)
+                    _git(root, "commit", "--allow-empty", "-m", "local work")
+                    _git(root, "switch", "dev")
+                local_tip = _git(root, "rev-parse", branch).stdout.strip()
+                _git(root, "commit", "--allow-empty", "-m", "remote continuation")
+                remote_tip = _git(root, "rev-parse", "HEAD").stdout.strip()
+                _git(root, "update-ref", f"refs/remotes/origin/{branch}", remote_tip)
+
+                request = supervisor.DeliveryRequest(
+                    agent_id="codex2",
+                    provider="codex2",
+                    delivery_mode="codex",
+                    message="wake",
+                    task_id="PBK-UI-003",
+                    metadata={"mode": "execution"},
+                )
+                workspace, actual_branch, _, source = supervisor.ensure_execution_workspace(
+                    self._repo_config(root), request, supervisor.route_task("PBK-UI-003"),
+                )
+
+                self.assertEqual(actual_branch, branch)
+                self.assertEqual(source, "created_worktree")
+                expected_tip = remote_tip if relation == "behind" else local_tip
+                self.assertEqual(_git(workspace, "rev-parse", "HEAD").stdout.strip(), expected_tip)
+
     def test_reuses_existing_worktree_for_execution_branch_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "repo"
@@ -3107,6 +3141,33 @@ class ProgressRedispatchBackoffTests(unittest.TestCase):
         resume_at = supervisor.parse_runtime_timestamp(worker["redispatch_after"])
         return int((resume_at - now).total_seconds())
 
+    def test_corrected_scope_or_completed_dependency_releases_only_matching_wait(self) -> None:
+        state: dict[str, Any] = {"workers": {}, "queue": {"events": {}}}
+        config = {"ready_dispatcher": {"enabled": True}, "agents": {
+            "codex": {"id": "codex", "display_name": "Codex", "provider": "codex"}}}
+        task = self._task(status="in_progress", write_scopes=["one", "two"])
+        now = datetime.now(timezone.utc)
+        worker = self._attempt(state, 0, task, now)
+        state["workers"]["done"] = worker
+        upstream = {"id": "NAV", "status": "in_progress", "owner": "Claude"}
+        with (
+            mock.patch.object(supervisor, "load_status", return_value={"tasks": [task, upstream]}),
+            mock.patch.object(supervisor, "load_event_queue", return_value=[]),
+            mock.patch.object(supervisor, "queue_delivery_event", return_value=True) as wake,
+        ):
+            task.update(next="another summary", write_scopes=["two", "one"])
+            self.assertFalse(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
+            wake.assert_not_called()
+            task["write_scopes"].append("three")
+            self.assertTrue(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
+            wake.assert_called_once()
+            task["depends_on"] = ["NAV"]
+            state["workers"]["second"] = self._attempt(state, 1, task, now + timedelta(seconds=1))
+            self.assertFalse(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
+            upstream["status"] = "done"
+            self.assertTrue(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
+            self.assertEqual(wake.call_count, 2)
+
     def test_unchanged_progress_doubles_the_wait(self) -> None:
         state: dict[str, Any] = {}
         now = self.START
@@ -3123,6 +3184,24 @@ class ProgressRedispatchBackoffTests(unittest.TestCase):
             self.assertEqual(worker["progress_streak"], index + 1)
             now += timedelta(seconds=waits[-1])
         self.assertEqual(waits, [120, 240, 480, 960])
+
+    def test_unchanged_progress_backs_off_across_runtime_ticks(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            state_path = Path(temporary_directory) / "state.json"
+            config = {
+                "paths": {
+                    "state_file": str(state_path),
+                    "event_queue": str(state_path.with_name("queue.jsonl")),
+                }
+            }
+            state = supervisor.load_runtime_state(config)
+            now = self.START
+            for index, delay in enumerate((120, 240, 480)):
+                worker = self._attempt(state, index, self._task(), now, config)
+                self.assertEqual(self._wait_seconds(worker, now), delay)
+                supervisor.save_runtime_state(config, state)
+                state = supervisor.load_runtime_state(config)
+                now += timedelta(seconds=delay)
 
     def test_material_change_starts_over(self) -> None:
         state: dict[str, Any] = {}

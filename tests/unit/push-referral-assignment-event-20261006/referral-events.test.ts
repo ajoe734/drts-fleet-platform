@@ -96,8 +96,21 @@ function harness(routed = true) {
       };
     if (sql.includes("FROM ops.phase1_owned_orders"))
       return {
-        rows: [{ record: structuredClone(order), aggregate_version: 1 }],
+        rows: [
+          {
+            record: structuredClone(order),
+            aggregate_version: order.aggregateVersion ?? 1,
+          },
+        ],
       };
+    if (sql.includes("UPDATE ops.phase1_owned_orders SET")) {
+      const current = order.aggregateVersion ?? 1;
+      if (v[0] !== order.orderId || v[14] !== current) return { rows: [] };
+      const updatedOrder = JSON.parse(String(v[13]));
+      expect(updatedOrder.aggregateVersion).toBe(current + 1);
+      order = updatedOrder;
+      return { rows: [{ aggregate_version: order.aggregateVersion }] };
+    }
     if (sql.includes("FROM mobility.phase1_order_partner_notification_routes"))
       return { rows: routed ? [{ passenger_subject_ref: "passenger-1" }] : [] };
     if (sql.includes("INSERT INTO ops.phase1_owned_orders"))

@@ -97,6 +97,7 @@ FORBIDDEN_SECRET_KEYS = frozenset({
     "plaintextKey",
     "invitation",
     "registrationCode",
+    "activationToken",
     "cookie",
     "authorization",
     "x-drts-authorization",

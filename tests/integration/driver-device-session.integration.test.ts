@@ -52,7 +52,7 @@ describe("Driver Device Session Integration (IAM-DRV-001)", () => {
 
     // 1. Register
     const session = await sessionService.register({
-      registrationCode: invitation.registrationCode,
+      activationToken: invitation.activationToken,
       deviceId: "integ-device-001",
       deviceLabel: "Integration Test Device",
     });

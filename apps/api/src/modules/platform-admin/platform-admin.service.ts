@@ -56,6 +56,7 @@ import type {
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
+import { detectAuthEnvironment } from "../../config/auth-startup-config";
 import {
   DEFAULT_CONTROLLED_DOWNLOAD_HOST,
   DEFAULT_CONTROLLED_DOWNLOAD_KEY_ID,
@@ -87,6 +88,17 @@ import {
   type PublicInfoVersionMutationResult,
 } from "./platform-admin.repository";
 import { buildMinimalPdf, buildPlacardPdfRows } from "./placard-pdf.renderer";
+import {
+  CONTROL_PLANE_REALMS,
+  CONTROL_PLANE_SCOPE_REF,
+  buildPlatformAdminMembershipRecord,
+  buildPlatformAdminPrincipalRecord,
+  buildPlatformAdminRoleBindingRecord,
+  createPlatformAdminStableId,
+  isControlPlaneMembership,
+  type ControlPlaneRealm,
+  type InternalPlatformUserRoleCode,
+} from "./platform-admin-workforce-records";
 
 /**
  * Warning window for adapter credential expiry (SR-ADMIN-ADAPTER-001):
@@ -287,6 +299,60 @@ const PLATFORM_ADAPTERS_SEED: PlatformAdapter[] = [
   },
 ];
 
+const DEMO_ADAPTER_SEED_ENV_FLAG = "PLATFORM_ADMIN_DEMO_ADAPTER_SEED_ENABLED";
+const FICTIONAL_ADAPTER_SEED_IDS = new Set(["cityride-forwarder"]);
+const FICTIONAL_ADAPTER_SEED_WEBHOOK_URLS = new Set([
+  "https://cityride.example.com/webhooks/drts",
+]);
+const FICTIONAL_ADAPTER_SEED_CREDENTIAL_REFS = new Set([
+  "cityride-oauth-client-2026-09",
+]);
+
+/**
+ * Only opt-in demo development (`PLATFORM_ADMIN_DEMO_ADAPTER_SEED_ENABLED=true`)
+ * and default unit-test runs (`detectAuthEnvironment === "test"` unless opted
+ * out with `false`) seed the demo adapter fixtures. Production and staging
+ * always fail closed regardless of env flags, and non-demo development boots
+ * without seeding fictional partners into `admin.phase1_platform_adapters`.
+ */
+function isDemoAdapterSeedEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const environment = detectAuthEnvironment(env);
+  if (environment === "production" || environment === "staging") {
+    return false;
+  }
+  const flag = (env[DEMO_ADAPTER_SEED_ENV_FLAG] ?? "").trim().toLowerCase();
+  if (environment === "test") {
+    return flag !== "false";
+  }
+  return flag === "true";
+}
+
+function isFictionalAdapterSeedRecord(adapter: PlatformAdapter): boolean {
+  const normalizedId = adapter.id?.trim().toLowerCase();
+  if (normalizedId && FICTIONAL_ADAPTER_SEED_IDS.has(normalizedId)) {
+    return true;
+  }
+  const normalizedWebhookUrl = adapter.webhookStatus?.url?.trim().toLowerCase();
+  if (
+    normalizedWebhookUrl &&
+    FICTIONAL_ADAPTER_SEED_WEBHOOK_URLS.has(normalizedWebhookUrl)
+  ) {
+    return true;
+  }
+  const normalizedCredentialRef = adapter.credentialExpiry?.reference
+    ?.trim()
+    .toLowerCase();
+  if (
+    normalizedCredentialRef &&
+    FICTIONAL_ADAPTER_SEED_CREDENTIAL_REFS.has(normalizedCredentialRef)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 const PLATFORM_ADMIN_USERS_SEED: PlatformAdminUserRecord[] = [
   {
     userId: "pa-admin-001",
@@ -359,16 +425,6 @@ const PLATFORM_PRICING_RULES_SEED: PlatformPricingRuleRecord[] = [
   },
 ];
 
-const CONTROL_PLANE_SCOPE_REF = "platform:control_plane";
-const CONTROL_PLANE_REALMS = ["platform", "ops"] as const;
-const PLATFORM_ADMIN_PLACEHOLDER_ISSUER = "platform_admin_email";
-
-type ControlPlaneRealm = (typeof CONTROL_PLANE_REALMS)[number];
-type InternalPlatformUserRoleCode =
-  | PlatformAdminUserRole
-  | "platform_admin"
-  | "ops_user";
-
 type PlatformAdminUserSnapshot = {
   principal: CanonicalIdentityPrincipalRecord;
   membership: CanonicalIdentityMembershipRecord;
@@ -426,9 +482,7 @@ export class PlatformAdminService implements OnModuleInit {
    */
   private readonly placardPublishQueue = new Map<string, Promise<unknown>>();
 
-  private adapters: PlatformAdapter[] = PLATFORM_ADAPTERS_SEED.map((adapter) =>
-    this.clonePlatformAdapter(adapter),
-  );
+  private adapters: PlatformAdapter[] = this.createInitialPlatformAdapters();
 
   private readonly noticeLifecycle: PlatformNoticeLifecycle;
 
@@ -543,18 +597,19 @@ export class PlatformAdminService implements OnModuleInit {
         }
 
         if (persistedAdapters.length === 0) {
-          this.persistChanges(
-            {
-              platformAdapters: this.adapters.map((adapter) =>
-                this.clonePlatformAdapter(adapter),
-              ),
-            },
-            "module init bootstrap adapters",
-          );
+          this.adapters = this.createInitialPlatformAdapters();
+          if (this.adapters.length > 0) {
+            this.persistChanges(
+              {
+                platformAdapters: this.adapters.map((adapter) =>
+                  this.clonePlatformAdapter(adapter),
+                ),
+              },
+              "module init bootstrap adapters",
+            );
+          }
         } else {
-          this.adapters = persistedAdapters.map((adapter) =>
-            this.clonePlatformAdapter(adapter),
-          );
+          this.adapters = this.sanitizePersistedAdapters(persistedAdapters);
         }
       } catch (error) {
         this.platformAdminRepository.reportPersistenceFailure(
@@ -1521,9 +1576,10 @@ export class PlatformAdminService implements OnModuleInit {
       );
     }
 
-    const memberships = await this.identityRepository.findMembershipsByPrincipalId(
-      principal.principalId,
-    );
+    const memberships =
+      await this.identityRepository.findMembershipsByPrincipalId(
+        principal.principalId,
+      );
     const membership = memberships.find(
       (candidate) =>
         (candidate.realm === "tenant" ||
@@ -1545,14 +1601,15 @@ export class PlatformAdminService implements OnModuleInit {
       await this.identityRepository.createPasswordResetToken(
         principal.principalId,
       );
-    const delivery = await this.resolvePasswordResetDelivery().sendPasswordReset({
-      dedupeKey: `${principal.principalId}:${randomUUID()}`,
-      realm,
-      tenantId: realm === "tenant" ? membership.tenantId : null,
-      recipientEmail: principal.email,
-      expiresAt,
-      rawToken,
-    });
+    const delivery =
+      await this.resolvePasswordResetDelivery().sendPasswordReset({
+        dedupeKey: `${principal.principalId}:${randomUUID()}`,
+        realm,
+        tenantId: realm === "tenant" ? membership.tenantId : null,
+        recipientEmail: principal.email,
+        expiresAt,
+        rawToken,
+      });
 
     this.recordAudit(
       {
@@ -1600,6 +1657,26 @@ export class PlatformAdminService implements OnModuleInit {
   }
 
   // ── Platform Adapters ───────────────────────────────────────────────────
+
+  private createInitialPlatformAdapters(): PlatformAdapter[] {
+    if (!isDemoAdapterSeedEnabled()) {
+      return [];
+    }
+    return PLATFORM_ADAPTERS_SEED.map((adapter) =>
+      this.clonePlatformAdapter(adapter),
+    );
+  }
+
+  private sanitizePersistedAdapters(
+    persistedAdapters: readonly PlatformAdapter[],
+  ): PlatformAdapter[] {
+    const visibleAdapters = isDemoAdapterSeedEnabled()
+      ? persistedAdapters
+      : persistedAdapters.filter(
+          (adapter) => !isFictionalAdapterSeedRecord(adapter),
+        );
+    return visibleAdapters.map((adapter) => this.clonePlatformAdapter(adapter));
+  }
 
   listPlatformAdapters(): PlatformAdapter[] {
     return this.adapters.map((adapter) =>
@@ -2744,19 +2821,7 @@ export class PlatformAdminService implements OnModuleInit {
     createdAt: string;
     updatedAt: string;
   }): CanonicalIdentityPrincipalRecord {
-    return {
-      principalId: this.createStableId("principal_platform_user", input.email),
-      sourceRef: this.buildPlatformAdminPrincipalSourceRef(input.email),
-      issuer: PLATFORM_ADMIN_PLACEHOLDER_ISSUER,
-      subject: this.buildPlatformAdminPlaceholderSubject(input.email),
-      principalType: "human",
-      email: input.email,
-      emailVerified: false,
-      displayName: input.displayName,
-      status: input.status,
-      createdAt: input.createdAt,
-      updatedAt: input.updatedAt,
-    };
+    return buildPlatformAdminPrincipalRecord(input);
   }
 
   private buildPlatformAdminMembership(input: {
@@ -2768,26 +2833,7 @@ export class PlatformAdminService implements OnModuleInit {
     createdAt: string;
     updatedAt: string;
   }): CanonicalIdentityMembershipRecord {
-    return {
-      membershipId: this.createStableId(
-        "membership_platform_user",
-        `${input.email}:${input.realm}`,
-      ),
-      sourceRef: this.buildPlatformAdminMembershipSourceRef(
-        input.email,
-        input.realm,
-      ),
-      principalId: input.principalId,
-      realm: input.realm,
-      scopeRef: CONTROL_PLANE_SCOPE_REF,
-      tenantId: null,
-      partnerId: null,
-      status: input.status,
-      invitedByPrincipalId: input.invitedByPrincipalId,
-      invitationId: null,
-      createdAt: input.createdAt,
-      updatedAt: input.updatedAt,
-    };
+    return buildPlatformAdminMembershipRecord(input);
   }
 
   private buildPlatformAdminRoleBinding(input: {
@@ -2800,24 +2846,7 @@ export class PlatformAdminService implements OnModuleInit {
     updatedAt: string;
     validFrom: string;
   }): CanonicalIdentityRoleBindingRecord {
-    return {
-      roleBindingId: this.createStableId(
-        "role_binding_platform_user",
-        `${input.email}:${input.realm}`,
-      ),
-      sourceRef: this.buildPlatformAdminRoleBindingSourceRef(
-        input.email,
-        input.realm,
-      ),
-      membershipId: input.membershipId,
-      roleCode: input.roleCode,
-      grantedByPrincipalId: input.actorPrincipalId,
-      approvalId: null,
-      validFrom: input.validFrom,
-      validTo: null,
-      createdAt: input.createdAt,
-      updatedAt: input.updatedAt,
-    };
+    return buildPlatformAdminRoleBindingRecord(input);
   }
 
   private resolveRealmForPlatformAdminRole(
@@ -2967,36 +2996,11 @@ export class PlatformAdminService implements OnModuleInit {
   private isControlPlaneMembership(
     membership: CanonicalIdentityMembershipRecord,
   ) {
-    return (
-      membership.scopeRef === CONTROL_PLANE_SCOPE_REF &&
-      CONTROL_PLANE_REALMS.includes(membership.realm as ControlPlaneRealm)
-    );
-  }
-
-  private buildPlatformAdminPrincipalSourceRef(email: string) {
-    return `platform_admin_user:${email}:principal`;
-  }
-
-  private buildPlatformAdminMembershipSourceRef(
-    email: string,
-    realm: ControlPlaneRealm,
-  ) {
-    return `platform_admin_user:${email}:${realm}:membership`;
-  }
-
-  private buildPlatformAdminRoleBindingSourceRef(
-    email: string,
-    realm: ControlPlaneRealm,
-  ) {
-    return `platform_admin_user:${email}:${realm}:role_binding`;
-  }
-
-  private buildPlatformAdminPlaceholderSubject(email: string) {
-    return `platform_user_email:${email}`;
+    return isControlPlaneMembership(membership);
   }
 
   private createStableId(prefix: string, seed: string) {
-    return `${prefix}_${createHash("sha256").update(seed).digest("hex").slice(0, 24)}`;
+    return createPlatformAdminStableId(prefix, seed);
   }
 
   private maxTimestamp(...timestamps: string[]) {

@@ -1,4 +1,9 @@
-import { expect, test, type BrowserContext } from "@playwright/test";
+import {
+  expect,
+  test,
+  type BrowserContext,
+  type Request,
+} from "@playwright/test";
 import { createJourneyProgress } from "./pax-review-shared-order/progress";
 import { trackInterruptedRehearsal } from "./pax-review-shared-order/interrupted-rehearsal-finalizer";
 import { recordOrderEvidence } from "./pax-review-shared-order/evidence";
@@ -15,6 +20,8 @@ import {
   registerDriver,
   bind,
   book,
+  fillBookingForm,
+  confirmBooking,
   opsRead,
   readCompletedByOps,
   createDispatch,
@@ -263,8 +270,60 @@ test("additional real orders cover booking prerequisites, contact fallback, acce
       info,
     );
     const completed = await step(
-      "E actual Passenger books a different order",
-      () => book(pax, method),
+      "E actual Passenger rebooks from cancelled ride history",
+      async () => {
+        const bookingRequests: Request[] = [];
+        const observeBooking = (request: Request) => {
+          if (
+            request.method() === "POST" &&
+            new URL(request.url()).pathname === "/api/passenger-app/rides"
+          ) {
+            bookingRequests.push(request);
+          }
+        };
+        pax.on("request", observeBooking);
+        try {
+          await pax.goto(new URL("/rides", PAX).href);
+          await pax.locator(`a[href="/rides/${cancelled}"]`).click();
+          await expect(pax).toHaveURL(new URL(`/rides/${cancelled}`, PAX).href);
+          await expect(pax.getByTestId("review-order-id")).toHaveText(
+            cancelled,
+          );
+          await expect(
+            pax.getByText("此行程已取消", { exact: false }).first(),
+          ).toBeVisible();
+
+          const rebook = pax.getByRole("link", {
+            name: "預約叫車",
+            exact: true,
+          });
+          await rebook.click();
+          await expect(pax).toHaveURL(new URL("/", PAX).href);
+          expect(bookingRequests).toHaveLength(0);
+          await fillBookingForm(pax, method);
+          const requestsBeforeConfirmation = bookingRequests.length;
+          expect(requestsBeforeConfirmation).toBe(0);
+
+          const newOrderId = await confirmBooking(pax);
+          expect(bookingRequests).toHaveLength(1);
+          expect(newOrderId).not.toBe(cancelled);
+          const original = await authority(pax, cancelled);
+          expect(original.order.status).toBe("cancelled");
+          await info.attach("E-cancelled-history-rebooking-facts", {
+            body: JSON.stringify({
+              originalOrderId: cancelled,
+              originalOrderStatus: original.order.status,
+              newOrderId,
+              requestsBeforeConfirmation,
+              requestsAfterConfirmation: bookingRequests.length,
+            }),
+            contentType: "application/json",
+          });
+          return newOrderId;
+        } finally {
+          pax.off("request", observeBooking);
+        }
+      },
     );
     expect(new Set([cancelled, arrivalCancelled.orderId, completed]).size).toBe(
       3,

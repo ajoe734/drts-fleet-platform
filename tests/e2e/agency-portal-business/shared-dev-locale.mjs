@@ -17,6 +17,25 @@ import {
   taipeiTime,
   visit,
 } from "./shared-dev-trip-record.mjs";
+import {
+  AUTHENTICATED_PATHS,
+  MATRIX_COPY,
+  MISSING_RECORD_ID,
+  authenticatedNarrowShellViewports,
+  crossTabLocalePersistence,
+  exportForbiddenForViewer,
+  illegalLocaleCookieFallback,
+  inviteTokenPreservedAcrossLocale,
+  loginRedirectUriPreservedAcrossLocale,
+  pagerQueryPreservation,
+  pathApplicable,
+  pathRouteStateReceipt,
+  postLogoutLocalePersistence,
+  publicRouteStateReceipt,
+  redirectUriBounce,
+  tripExportsRouteStateReceipt,
+  tripRecordDetailRouteStateReceipt,
+} from "./shared-dev-locale-matrix.mjs";
 
 export const COPY = {
   en: {
@@ -156,6 +175,52 @@ async function publicEntries(browser, cfg, record) {
             reloadPersisted: true,
           };
         });
+      }
+    }
+  } finally {
+    await context.close();
+  }
+}
+
+// Unauthenticated-only matrix additions (no session needed): #3.2 permission
+// bounces for the 8 newly-covered paths, the illegal-locale-cookie fallback
+// and the invite-token query preservation. Shares one throwaway context so
+// the probe opens a single extra browser context, not one per path.
+async function unauthenticatedPathMatrix(browser, cfg, record) {
+  const context = await openContext(browser, cfg);
+  try {
+    const page = await context.newPage();
+    for (const entry of AUTHENTICATED_PATHS) {
+      await record(`matrix:redirect-uri-bounce:${entry.key}`, () =>
+        redirectUriBounce(page, cfg, entry.path),
+      );
+    }
+    await record("matrix:redirect-uri-bounce:tripRecordDetail", () =>
+      redirectUriBounce(page, cfg, `/trip-records/${MISSING_RECORD_ID}`),
+    );
+    await record("matrix:illegal-locale-cookie-fallback", () =>
+      illegalLocaleCookieFallback(page, cfg, "/login"),
+    );
+    await record(
+      "matrix:login-redirect-uri-preserved-across-locale",
+      async () => {
+        const { expect } = await import("@playwright/test");
+        return loginRedirectUriPreservedAcrossLocale(page, cfg, expect);
+      },
+    );
+    await record("matrix:invite-token-preserved-across-locale", async () => {
+      const { expect } = await import("@playwright/test");
+      return inviteTokenPreservedAcrossLocale(page, cfg, expect);
+    });
+    // §3.2 structured route-state receipts for the two public entries (#1 /login
+    // and #2 /invite), bound to the same-run recorder outcomes while keeping
+    // real OAuth/invite/SMTP requirements pending.
+    for (const routeKey of ["login", "invite"]) {
+      for (const locale of ["zh", "en"]) {
+        await record(
+          `anonymous:matrix:route-state:${routeKey}:${locale}`,
+          async () => publicRouteStateReceipt(routeKey, locale, record),
+        );
       }
     }
   } finally {
@@ -402,6 +467,23 @@ async function rejection(page, cfg, kind, locale) {
 export async function main() {
   await probe("locale", async (browser, cfg, record) => {
     await publicEntries(browser, cfg, record);
+    await unauthenticatedPathMatrix(browser, cfg, record);
+    // §3.6 audit read-back needs a platform-admin account bound to
+    // agency:access_audit:read (platform realm, not Ops); §3.7 needs a real
+    // Google OIDC agency account and a deliverable invite mailbox. Neither is
+    // available to this probe, so both stay pending rather than faked; the
+    // existing password-login fixture accounts remain the authorized
+    // substitute for every session-bound check above.
+    await record("matrix:platform-admin-audit-chain", async () => ({
+      status: "pending",
+      reason:
+        "no platform-admin account bound to agency:access_audit:read scope available to this probe; cannot call GET /api/platform-admin/agency-access-logs",
+    }));
+    await record("matrix:real-oauth-invite-smtp-round-trip", async () => ({
+      status: "pending",
+      reason:
+        "no real Google OIDC agency account or deliverable invite mailbox available to this probe",
+    }));
     for (const role of ["viewer", "exporter"]) {
       let opened;
       await record(`${role}:locale-normal-ui-login`, async () => {
@@ -509,6 +591,133 @@ export async function main() {
           );
           return { queryPreserved: true };
         });
+        // Remaining 11-path matrix: the 8 authenticated entries not already
+        // covered above, each bilingual + narrow (360/768) width.
+        for (const entry of AUTHENTICATED_PATHS) {
+          for (const locale of ["zh", "en"]) {
+            await record(`${role}:matrix:${entry.key}:${locale}`, async () => {
+              const { expect } = await import("@playwright/test");
+              const applicable = await pathApplicable(
+                page,
+                cfg,
+                entry,
+                locale,
+                expect,
+              );
+              const narrow = await authenticatedNarrowShellViewports(page);
+              return { ...applicable, ...narrow };
+            });
+            // §3.2 explicit per-state receipt (normal/empty/error/permission),
+            // named individually so confirmed headings/layout above stay pass
+            // while any pending or not-applicable state is preserved verbatim.
+            if (entry.key !== "tripExports") {
+              await record(
+                `${role}:matrix:route-state:${entry.key}:${locale}`,
+                async () => {
+                  const { expect } = await import("@playwright/test");
+                  return pathRouteStateReceipt(
+                    page,
+                    cfg,
+                    entry,
+                    locale,
+                    expect,
+                    role,
+                    record,
+                  );
+                },
+              );
+            }
+          }
+        }
+        // §3.2 #10 (/trip-records/[recordId]) and #11 (/trip-records/exports)
+        // structured route-state receipts.
+        for (const locale of ["zh", "en"]) {
+          await record(
+            `${role}:matrix:route-state:tripRecordDetail:${locale}`,
+            async () => {
+              const { expect } = await import("@playwright/test");
+              return tripRecordDetailRouteStateReceipt(
+                page,
+                cfg,
+                role,
+                locale,
+                expect,
+                record,
+              );
+            },
+          );
+          if (role === "viewer") {
+            await record(
+              `viewer:matrix:tripExports-forbidden:${locale}`,
+              async () => {
+                const { expect } = await import("@playwright/test");
+                return exportForbiddenForViewer(page, cfg, locale, expect);
+              },
+            );
+          }
+          await record(
+            `${role}:matrix:route-state:tripExports:${locale}`,
+            async () => {
+              const { expect } = await import("@playwright/test");
+              return tripExportsRouteStateReceipt(
+                page,
+                cfg,
+                role,
+                locale,
+                expect,
+                record,
+              );
+            },
+          );
+        }
+        // §3.4 item 8 (Pager) for the two paths newly covered here.
+        await record(
+          `${role}:matrix:drivers-pager-query-preserved`,
+          async () => {
+            const { expect } = await import("@playwright/test");
+            return pagerQueryPreservation(page, cfg, {
+              apiPath: "qualifications/drivers",
+              uiPath: "/qualifications/drivers",
+              titleKey: "drivers",
+              locale: "zh",
+              nextLocale: "en",
+              expectImpl: expect,
+            });
+          },
+        );
+        await record(
+          `${role}:matrix:vehicles-pager-query-preserved`,
+          async () => {
+            const { expect } = await import("@playwright/test");
+            return pagerQueryPreservation(page, cfg, {
+              apiPath: "qualifications/vehicles",
+              uiPath: "/qualifications/vehicles",
+              titleKey: "vehicles",
+              locale: "zh",
+              nextLocale: "en",
+              expectImpl: expect,
+            });
+          },
+        );
+        // §3.4 item 6 (cross-tab half): same-context second page/tab.
+        await record(
+          `${role}:matrix:cross-tab-locale-persistence`,
+          async () => {
+            const { expect } = await import("@playwright/test");
+            await visit(page, "/", cfg);
+            await language(page, "en", MATRIX_COPY.en.home, expect);
+            return crossTabLocalePersistence(page, cfg, "/", "en");
+          },
+        );
+        // §3.4 item 6 (logout half); ends this role's session on purpose, so
+        // it stays the last check before this role's context closes.
+        await record(
+          `${role}:matrix:post-logout-locale-persistence`,
+          async () => {
+            const { expect } = await import("@playwright/test");
+            return postLogoutLocalePersistence(page, cfg, expect);
+          },
+        );
       } finally {
         await opened.context.close();
       }

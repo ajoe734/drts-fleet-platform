@@ -22,6 +22,7 @@ const external = vi.hoisted(() => ({
     | null
     | ((url: string, callback: string) => Promise<unknown>),
 }));
+vi.mock("react-native-safe-area-context", () => ({ SafeAreaView: "SafeAreaView" }));
 vi.mock("react-native", () => ({
   Platform: { OS: "android", Version: 34 },
   View: "View",
@@ -536,6 +537,10 @@ describe("actual native OAuth browser return and Expo Router event ownership", (
     ).toBe(`Bearer ${PAIR.accessToken}`);
     expect(present(tree, "native-passenger-application")).toBe(true);
     await act(async () => {
+      await onPress(tree, "app-nav-account")();
+      await flush();
+    });
+    await act(async () => {
       await onPress(tree, "app-nav-history")();
       await flush();
     });
@@ -643,6 +648,10 @@ describe("actual native OAuth browser return and Expo Router event ownership", (
     expect(actions).toEqual([]);
 
     // 2. Navigate to payment methods screen in the same authenticated session
+    await act(async () => {
+      await onPress(tree, "app-nav-account")();
+      await flush();
+    });
     await act(async () => {
       await onPress(tree, "app-nav-payment")();
       await flush();

@@ -9,6 +9,7 @@ import {
   View,
 } from "react-native";
 import {
+  PASSENGER_SUPPORT_PHONE,
   PassengerApiError,
   type AuthProvider,
   type PassengerAccount,
@@ -16,6 +17,9 @@ import {
   type PassengerNativeAuthClient,
   type NativePassengerSession,
 } from "@drts/passenger-client";
+import { PASSENGER_P5_COLORS as p5 } from "@drts/ui-tokens";
+import { PassengerScreenHeader } from "../application/passenger-screen-header";
+import { readWithTimeout } from "../../lib/native/read-with-timeout";
 
 /** The App adapter opens the API authUrl in the system browser. */
 export interface PassengerOAuthBrowserPort {
@@ -28,11 +32,13 @@ export interface PassengerLoginScreenProps {
   auth: PassengerNativeAuthClient;
   session: NativePassengerSession;
   passenger: PassengerClient;
-  browser: PassengerOAuthBrowserPort;
+  browser?: PassengerOAuthBrowserPort;
   callbackUri: string;
   mode: "configured" | "demo";
   /** Synthetic fixture hint, visible only in explicit demo mode. */
   demoOtpHint?: string;
+  sessionMessage?: string;
+  onSupport?: () => void | Promise<void>;
   onAuthenticated(account: PassengerAccount): void | Promise<void>;
 }
 type Busy =
@@ -44,6 +50,7 @@ type Busy =
   | "account"
   | null;
 type OtpProvider = "phone" | "email";
+const OTP_RESEND_SECONDS = 60;
 const providerLabels = { google: "Google", facebook: "Facebook", line: "LINE" };
 const progress: Record<Exclude<Busy, null>, string> = {
   providers: "正在讀取登入方式…",
@@ -63,6 +70,11 @@ function failureMessage(error: unknown): string {
     if (error.code === "invalid_grant") return "第三方登入未完成，請重新嘗試。";
   }
   return "登入流程暫時無法完成，請重試。";
+}
+function maskOtpTarget(provider: OtpProvider, target: string): string {
+  if (provider === "phone") return `•••• ${target.slice(-3)}`;
+  const separator = target.lastIndexOf("@");
+  return separator > 0 ? `${target[0]}•••${target.slice(separator)}` : "••••";
 }
 const SUPPORTED_NATIVE_PASSENGER_OAUTH_CALLBACK_PATTERN =
   /^drtspassenger:\/\/(?:auth|oauth)(?:\/callback)?$/;
@@ -107,11 +119,13 @@ function Action({
   id,
   label,
   disabled,
+  variant = "secondary",
   onPress,
 }: {
   id: string;
   label: string;
-  disabled: boolean;
+  disabled?: boolean;
+  variant?: "primary" | "secondary" | "link";
   onPress(): void | Promise<void>;
 }) {
   return (
@@ -122,9 +136,18 @@ function Action({
       accessibilityState={{ disabled }}
       disabled={disabled}
       onPress={onPress}
-      style={[styles.button, disabled && styles.disabled]}
+      style={[styles.button, styles[variant], disabled && styles.disabled]}
     >
-      <Text>{label}</Text>
+      <Text
+        style={[
+          styles.buttonText,
+          variant === "primary" && styles.primaryText,
+          variant === "link" && styles.linkText,
+          disabled && styles.disabledText,
+        ]}
+      >
+        {label}
+      </Text>
     </Pressable>
   );
 }
@@ -141,14 +164,17 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
     onAuthenticated,
   } = props;
   const [providers, setProviders] = useState<AuthProvider[]>([]);
-  const [provider, setProvider] = useState<OtpProvider>("email");
+  const [provider, setProvider] = useState<OtpProvider | null>(null);
   const [target, setTarget] = useState("");
+  const [targetBlurred, setTargetBlurred] = useState(false);
   const [code, setCode] = useState("");
   const [challenge, setChallenge] = useState<{
     id: string;
     target: string;
     provider: OtpProvider;
+    resendAt: number;
   } | null>(null);
+  const [resendSeconds, setResendSeconds] = useState(0);
   const [busy, setBusy] = useState<Busy>("providers");
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
@@ -160,10 +186,10 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
     setBusy("providers");
     setError(null);
     try {
-      const result = await auth.getProviders();
+      const result = await readWithTimeout(auth.getProviders());
       setProviders(result.providers);
-      setProvider(result.providers.includes("email") ? "email" : "phone");
     } catch {
+      setProviders([]);
       setError("無法讀取登入方式，請重試。");
     } finally {
       setBusy(null);
@@ -172,6 +198,18 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
   useEffect(() => {
     void loadProviders();
   }, [loadProviders]);
+  useEffect(() => {
+    if (!challenge) return;
+    const timer = setInterval(() => {
+      const remaining = Math.max(
+        0,
+        Math.ceil((challenge.resendAt - Date.now()) / 1000),
+      );
+      setResendSeconds(remaining);
+      if (remaining === 0) clearInterval(timer);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [challenge]);
 
   async function readAccount() {
     setBusy("account");
@@ -181,12 +219,18 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
     setInfo(demo ? "示意登入完成。" : "登入成功。");
   }
   async function requestOtp() {
-    if (busy || !target.trim()) return;
+    if (
+      busy ||
+      !provider ||
+      !validTarget ||
+      (challenge && Date.now() < challenge.resendAt)
+    )
+      return;
     setBusy("request");
     setError(null);
     setInfo(null);
     try {
-      const submitted = { target: target.trim(), provider };
+      const submitted = { target: submittedTarget, provider };
       const result = await session.requestOtp({
         ...submitted,
         purpose: "login",
@@ -195,11 +239,13 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
         setError("驗證碼尚未寄出，請重試。");
         return;
       }
-      setChallenge({ id: result.challenge, ...submitted });
+      setChallenge({
+        id: result.challenge,
+        ...submitted,
+        resendAt: Date.now() + OTP_RESEND_SECONDS * 1000,
+      });
+      setResendSeconds(OTP_RESEND_SECONDS);
       setCode("");
-      setInfo(
-        demo ? "示意驗證碼已準備好。" : "驗證碼已送出，請輸入六位數驗證碼。",
-      );
     } catch (cause) {
       setError(failureMessage(cause));
     } finally {
@@ -207,7 +253,7 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
     }
   }
   async function verifyOtp() {
-    if (busy || !challenge || code.trim().length !== 6) return;
+    if (busy || !challenge || !/^\d{6}$/.test(code)) return;
     setBusy("verify");
     setError(null);
     setInfo(null);
@@ -216,7 +262,7 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
         target: challenge.target,
         provider: challenge.provider,
         challenge: challenge.id,
-        code: code.trim(),
+        code,
       });
       if (result.result !== "logged_in") {
         setError("尚未完成登入，請重新嘗試。");
@@ -232,7 +278,7 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
     }
   }
   async function oauth(provider: "google" | "facebook" | "line") {
-    if (busy) return;
+    if (busy || !browser) return;
     setError(null);
     setInfo(null);
     if (!isSupportedNativePassengerOAuthCallbackUri(callbackUri)) {
@@ -289,135 +335,334 @@ export function PassengerLoginScreen(props: PassengerLoginScreenProps) {
       setBusy(null);
     }
   }
-  function chooseProvider(next: OtpProvider) {
+  function chooseProvider(next: OtpProvider | null) {
     setProvider(next);
+    setTarget("");
+    setTargetBlurred(false);
     setChallenge(null);
     setCode("");
     setError(null);
     setInfo(null);
   }
+  const submittedTarget =
+    provider === "phone" ? target.replace(/[\s-]/g, "") : target.trim();
+  const validTarget =
+    provider === "phone"
+      ? /^(?:09\d{8}|8869\d{8}|\+[1-9]\d{7,14})$/.test(submittedTarget)
+      : /^[^\s@]+@[^\s@]+$/.test(submittedTarget);
+  const otpProviders = (["phone", "email"] as const).filter((item) =>
+    providers.includes(item),
+  );
+  const oauthProviders =
+    browser && isSupportedNativePassengerOAuthCallbackUri(callbackUri)
+      ? (["google", "facebook", "line"] as const).filter((item) =>
+          providers.includes(item),
+        )
+      : [];
+  const unavailable =
+    busy === null && otpProviders.length === 0 && oauthProviders.length === 0;
+  const targetLabel = provider === "phone" ? "手機號碼" : "Email";
+  const title = challenge
+    ? "輸入驗證碼"
+    : provider
+      ? provider === "phone"
+        ? "手機號碼登入"
+        : "Email 登入"
+      : "登入或註冊";
+  const canGoBack = provider !== null && !busy && !needsAccount;
 
-  const hasOtp = providers.includes("phone") || providers.includes("email");
+  async function contactSupport() {
+    try {
+      await props.onSupport?.();
+    } catch {
+      setInfo(`請撥打客服 ${PASSENGER_SUPPORT_PHONE}。`);
+    }
+  }
+
   return (
-    <ScrollView
-      testID="passenger-login-screen"
-      contentContainerStyle={styles.screen}
-    >
-      <Text accessibilityRole="header" style={styles.title}>
-        乘客登入
-      </Text>
-      {demo && (
-        <Text testID="auth-demo-banner" style={styles.notice}>
-          示意模式：外部登入、簡訊與寄信使用模擬資料；不是正式帳號或真實訊息。
-        </Text>
-      )}
-      {busy && (
-        <View testID="auth-loading" accessibilityRole="progressbar">
-          <ActivityIndicator />
-          <Text testID="auth-progress">{progress[busy]}</Text>
-        </View>
-      )}
-      {error && (
-        <Text testID="auth-error" accessibilityRole="alert">
-          {error}
-        </Text>
-      )}
-      {info && <Text testID="auth-info">{info}</Text>}
-      <Action
-        id="auth-reload-providers"
-        label="重新載入登入方式"
-        disabled={busy !== null}
-        onPress={loadProviders}
+    <View style={styles.screen}>
+      <PassengerScreenHeader
+        title={title}
+        {...(canGoBack ? { onBack: () => chooseProvider(null) } : {})}
       />
-      {busy === null && providers.length === 0 && (
-        <Text testID="auth-unavailable">目前沒有已設定的登入方式。</Text>
-      )}
-      {hasOtp && (
-        <View testID="auth-otp-form">
-          {providers.includes("phone") && (
-            <Action
-              id="auth-channel-phone"
-              label={label("手機登入")}
-              disabled={busy !== null}
-              onPress={() => chooseProvider("phone")}
-            />
+      <ScrollView
+        testID="passenger-login-screen"
+        style={styles.screen}
+        contentContainerStyle={styles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+      >
+        <View style={styles.content}>
+          {demo && (
+            <Text testID="auth-demo-banner" style={styles.notice}>
+              模擬登入使用測試資料，不是正式帳號或真實訊息。
+            </Text>
           )}
-          {providers.includes("email") && (
-            <Action
-              id="auth-channel-email"
-              label={label("Email 登入")}
-              disabled={busy !== null}
-              onPress={() => chooseProvider("email")}
-            />
+          {!!props.sessionMessage && (
+            <Text testID="app-session-message" style={styles.note}>
+              {props.sessionMessage}
+            </Text>
           )}
-          <TextInput
-            testID="auth-target"
-            accessibilityLabel={provider === "phone" ? "手機號碼" : "Email"}
-            value={target}
-            onChangeText={setTarget}
-            editable={busy === null && !challenge}
-            autoCapitalize="none"
-            keyboardType={provider === "phone" ? "phone-pad" : "email-address"}
-          />
-          <Action
-            id="auth-request-otp"
-            label={label(challenge ? "重寄驗證碼" : "取得驗證碼")}
-            disabled={busy !== null || !target.trim()}
-            onPress={requestOtp}
-          />
-          {challenge && (
-            <View testID="auth-challenge">
-              <Text>驗證 {challenge.target}</Text>
-              {demo && props.demoOtpHint && (
-                <Text testID="auth-demo-otp-hint">
-                  示意驗證碼：{props.demoOtpHint}
-                </Text>
-              )}
-              <TextInput
-                testID="auth-code"
-                accessibilityLabel="六位數驗證碼"
-                keyboardType="number-pad"
-                value={code}
-                onChangeText={setCode}
-                maxLength={6}
-                editable={busy === null}
-              />
-              <Action
-                id="auth-verify-otp"
-                label={label("驗證並登入")}
-                disabled={busy !== null || code.trim().length !== 6}
-                onPress={verifyOtp}
-              />
+          {busy && (
+            <View
+              testID="auth-loading"
+              accessibilityRole="progressbar"
+              style={styles.progress}
+            >
+              <ActivityIndicator color={p5.brand} />
+              <Text testID="auth-progress" style={styles.note}>
+                {progress[busy]}
+              </Text>
             </View>
           )}
+          {error && (
+            <Text
+              testID="auth-error"
+              accessibilityRole="alert"
+              style={styles.error}
+            >
+              {error}
+            </Text>
+          )}
+          {info && (
+            <Text testID="auth-info" style={styles.note}>
+              {info}
+            </Text>
+          )}
+          {needsAccount ? (
+            <Action
+              id="auth-retry-account"
+              label="重新讀取帳號"
+              disabled={busy !== null}
+              variant="primary"
+              onPress={retryAccount}
+            />
+          ) : provider ? (
+            <View testID="auth-otp-form" style={styles.form}>
+              {challenge ? (
+                <View testID="auth-challenge" style={styles.form}>
+                  <Text testID="auth-otp-destination" style={styles.note}>
+                    驗證碼已傳送至{" "}
+                    {maskOtpTarget(challenge.provider, challenge.target)}。
+                  </Text>
+                  {demo && props.demoOtpHint && (
+                    <Text testID="auth-demo-otp-hint" style={styles.notice}>
+                      示意驗證碼：{props.demoOtpHint}
+                    </Text>
+                  )}
+                  <View style={styles.field}>
+                    <Text style={styles.fieldLabel}>驗證碼（6 位數）</Text>
+                    <TextInput
+                      testID="auth-code"
+                      accessibilityLabel="六位數驗證碼"
+                      placeholder="000000"
+                      placeholderTextColor={p5.mut}
+                      keyboardType="number-pad"
+                      autoComplete="one-time-code"
+                      value={code}
+                      onChangeText={(value) =>
+                        setCode(value.replace(/\D/g, ""))
+                      }
+                      maxLength={6}
+                      editable={busy === null}
+                      style={styles.input}
+                    />
+                  </View>
+                  <Action
+                    id="auth-verify-otp"
+                    label={label("驗證並登入")}
+                    disabled={busy !== null || !/^\d{6}$/.test(code)}
+                    variant="primary"
+                    onPress={verifyOtp}
+                  />
+                  <Action
+                    id="auth-request-otp"
+                    label={
+                      resendSeconds > 0
+                        ? `${resendSeconds} 秒後可重新傳送`
+                        : label("重新傳送驗證碼")
+                    }
+                    disabled={busy !== null || resendSeconds > 0}
+                    variant="link"
+                    onPress={requestOtp}
+                  />
+                </View>
+              ) : (
+                <>
+                  <Text style={styles.note}>
+                    輸入{targetLabel}，我們會傳送 6 位數驗證碼給您。
+                  </Text>
+                  <View style={styles.field}>
+                    <Text style={styles.fieldLabel}>{targetLabel}</Text>
+                    <TextInput
+                      testID="auth-target"
+                      accessibilityLabel={targetLabel}
+                      placeholder={
+                        provider === "phone"
+                          ? "0912 345 678"
+                          : "name@example.com"
+                      }
+                      placeholderTextColor={p5.mut}
+                      value={target}
+                      onChangeText={setTarget}
+                      onBlur={() => setTargetBlurred(true)}
+                      editable={busy === null}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      autoComplete={provider === "phone" ? "tel" : "email"}
+                      keyboardType={
+                        provider === "phone" ? "phone-pad" : "email-address"
+                      }
+                      style={styles.input}
+                    />
+                    {targetBlurred && !!submittedTarget && !validTarget && (
+                      <Text style={styles.error} accessibilityRole="alert">
+                        {provider === "phone"
+                          ? "請輸入 09 開頭的 10 位手機號碼，或含國碼的號碼。"
+                          : "請輸入正確的 Email，例如 name@example.com。"}
+                      </Text>
+                    )}
+                  </View>
+                  <Action
+                    id="auth-request-otp"
+                    label={label("傳送驗證碼")}
+                    disabled={busy !== null || !validTarget}
+                    variant="primary"
+                    onPress={requestOtp}
+                  />
+                </>
+              )}
+              {canGoBack && (
+                <Action
+                  id="auth-choose-method"
+                  label="改用其他方式登入"
+                  variant="link"
+                  onPress={() => chooseProvider(null)}
+                />
+              )}
+            </View>
+          ) : unavailable ? (
+            <View style={styles.form}>
+              <Text testID="auth-unavailable" style={styles.welcome}>
+                登入服務暫時無法使用
+              </Text>
+              <Text style={styles.note}>
+                請稍後再試。需要預約叫車，可聯絡客服。
+              </Text>
+              <Action
+                id="auth-reload-providers"
+                label="重新整理"
+                onPress={loadProviders}
+              />
+            </View>
+          ) : (
+            (otpProviders.length > 0 || oauthProviders.length > 0) && (
+              <View style={styles.methods}>
+                <Text style={styles.welcome}>歡迎使用智行叫車</Text>
+                <Text style={styles.note}>
+                  選擇一種方式繼續。第一次登入會自動建立帳號。
+                </Text>
+                {otpProviders.map((item) => (
+                  <Action
+                    key={item}
+                    id={`auth-channel-${item}`}
+                    label={label(
+                      item === "phone" ? "使用手機號碼登入" : "使用 Email 登入",
+                    )}
+                    disabled={busy !== null}
+                    onPress={() => chooseProvider(item)}
+                  />
+                ))}
+                {otpProviders.length > 0 && oauthProviders.length > 0 && (
+                  <Text style={styles.alternative}>或使用以下帳號</Text>
+                )}
+                {oauthProviders.map((item) => (
+                  <Action
+                    key={item}
+                    id={`auth-oauth-${item}`}
+                    label={label(`${providerLabels[item]} 登入`)}
+                    disabled={busy !== null}
+                    onPress={() => oauth(item)}
+                  />
+                ))}
+              </View>
+            )
+          )}
         </View>
-      )}
-      {(["google", "facebook", "line"] as const)
-        .filter((item) => providers.includes(item))
-        .map((item) => (
-          <Action
-            key={item}
-            id={`auth-oauth-${item}`}
-            label={label(`${providerLabels[item]} 登入`)}
-            disabled={busy !== null}
-            onPress={() => oauth(item)}
-          />
-        ))}
-      {needsAccount && (
-        <Action
-          id="auth-retry-account"
-          label="重新讀取帳號"
-          disabled={busy !== null}
-          onPress={retryAccount}
-        />
-      )}
-    </ScrollView>
+        <View style={styles.footer}>
+          {props.onSupport ? (
+            <Action
+              id="auth-support"
+              label={`客服 ${PASSENGER_SUPPORT_PHONE}`}
+              variant="link"
+              onPress={contactSupport}
+            />
+          ) : (
+            <Text style={styles.note}>客服 {PASSENGER_SUPPORT_PHONE}</Text>
+          )}
+          <Text style={styles.note}>本服務僅提供預約叫車。</Text>
+        </View>
+      </ScrollView>
+    </View>
   );
 }
 const styles = StyleSheet.create({
-  screen: { padding: 20, gap: 12 },
-  title: { fontSize: 24, fontWeight: "600" },
-  notice: { padding: 12, backgroundColor: "#fff4cc" },
-  button: { padding: 12, borderWidth: 1, borderRadius: 8 },
-  disabled: { opacity: 0.5 },
+  screen: { flex: 1, backgroundColor: p5.bg },
+  scrollContent: { flexGrow: 1, paddingHorizontal: 20, paddingVertical: 24 },
+  content: { gap: 14 },
+  methods: { gap: 10 },
+  form: { gap: 16 },
+  field: { gap: 6 },
+  welcome: { color: p5.ink, fontSize: 22, fontWeight: "800" },
+  note: { color: p5.mut, fontSize: 14, lineHeight: 22 },
+  alternative: {
+    color: p5.mut,
+    fontSize: 13,
+    textAlign: "center",
+    paddingVertical: 4,
+  },
+  error: { color: p5.danger, fontSize: 14 },
+  progress: { flexDirection: "row", alignItems: "center", gap: 8 },
+  notice: {
+    color: p5.ink,
+    backgroundColor: p5.brandBg,
+    padding: 12,
+    borderRadius: 10,
+  },
+  fieldLabel: { color: p5.ink, fontSize: 14, fontWeight: "700" },
+  input: {
+    minHeight: 50,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: "#8794A3",
+    borderRadius: 10,
+    backgroundColor: p5.surface,
+    color: p5.ink,
+    fontSize: 17,
+  },
+  button: {
+    minHeight: 48,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  primary: { backgroundColor: p5.brand },
+  secondary: {
+    backgroundColor: p5.surface,
+    borderWidth: 1,
+    borderColor: "#C9D2DC",
+  },
+  link: { alignSelf: "center" },
+  disabled: { backgroundColor: p5.line, borderColor: p5.line },
+  buttonText: {
+    color: p5.ink,
+    fontSize: 15,
+    fontWeight: "700",
+    textAlign: "center",
+  },
+  primaryText: { color: p5.surface },
+  linkText: { color: p5.brand },
+  disabledText: { color: p5.mut },
+  footer: { marginTop: "auto", paddingTop: 24, alignItems: "center" },
 });

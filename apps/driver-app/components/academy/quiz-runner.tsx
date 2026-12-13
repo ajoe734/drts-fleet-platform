@@ -2,6 +2,11 @@ import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { Tokens } from "@/components/ui/tokens";
 import { ActionButton } from "@/components/ui/ActionButton";
+import { useDriverLocale } from "@/lib/driver-locale-context";
+import {
+  driverMessage,
+  localizeDriverText,
+} from "@/lib/locale-presentation";
 import {
   ACADEMY_NO_QUIZ_HINT,
   type AcademyCourseDetail,
@@ -22,6 +27,7 @@ export function QuizRunner({
   onCancel,
   isSubmitting = false,
 }: QuizRunnerProps) {
+  useDriverLocale();
   const [currentIndex, setCurrentIndex] = useState(0);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -56,9 +62,7 @@ export function QuizRunner({
     const unansweredQuestions = questions.filter((q) => !answers[q.questionId]);
 
     if (unansweredQuestions.length > 0) {
-      setValidationError(
-        `尚有 ${unansweredQuestions.length} 題未作答，請完成所有題目後再提交。`,
-      );
+      setValidationError(driverMessage("m0875", [unansweredQuestions.length]));
       return;
     }
 
@@ -76,8 +80,14 @@ export function QuizRunner({
   if (!currentQuestion) {
     return (
       <View style={styles.emptyContainer}>
-        <Text style={styles.emptyText}>{ACADEMY_NO_QUIZ_HINT}</Text>
-        <ActionButton title="返回" variant="secondary" onPress={onCancel} />
+        <Text style={styles.emptyText}>
+          {localizeDriverText(ACADEMY_NO_QUIZ_HINT)}
+        </Text>
+        <ActionButton
+          title={driverMessage("m0906")}
+          variant="secondary"
+          onPress={onCancel}
+        />
       </View>
     );
   }
@@ -88,13 +98,15 @@ export function QuizRunner({
       <View style={styles.headerCard}>
         <View style={styles.topRow}>
           <Text style={styles.progressText}>
-            作答進度：{answeredCount} / {totalQuestions}
+            {driverMessage("m1729", [answeredCount, totalQuestions])}
           </Text>
         </View>
 
-        <Text style={styles.courseTitle}>{course.title} · 結訓測驗</Text>
+        <Text style={styles.courseTitle}>
+          {driverMessage("m1730", [course.title])}
+        </Text>
         <Text style={styles.passingRequirement}>
-          及格分數：{course.passingScore} 分
+          {driverMessage("m1731", [course.passingScore])}
         </Text>
 
         {/* Question jumper indicators */}
@@ -129,7 +141,9 @@ export function QuizRunner({
 
       {validationError && (
         <View style={styles.errorCard}>
-          <Text style={styles.errorText}>{validationError}</Text>
+          <Text style={styles.errorText}>
+            {localizeDriverText(validationError)}
+          </Text>
         </View>
       )}
 
@@ -138,7 +152,7 @@ export function QuizRunner({
         <View style={styles.questionHeader}>
           <View style={styles.questionBadge}>
             <Text style={styles.questionBadgeText}>
-              第 {currentIndex + 1} 題
+              {driverMessage("m1726", [currentIndex + 1])}
             </Text>
           </View>
         </View>
@@ -186,7 +200,7 @@ export function QuizRunner({
       {/* Navigation & Submit Buttons */}
       <View style={styles.buttonRow}>
         <ActionButton
-          title="上一題"
+          title={driverMessage("m0081")}
           variant="secondary"
           disabled={currentIndex === 0 || isSubmitting}
           onPress={handlePrevious}
@@ -194,14 +208,16 @@ export function QuizRunner({
 
         {currentIndex < totalQuestions - 1 ? (
           <ActionButton
-            title="下一題"
+            title={driverMessage("m0099")}
             variant="primary"
             disabled={isSubmitting}
             onPress={handleNext}
           />
         ) : (
           <ActionButton
-            title={isSubmitting ? "交卷評分中..." : "確認交卷"}
+            title={
+              isSubmitting ? driverMessage("m0531") : driverMessage("m1544")
+            }
             variant="primary"
             disabled={isSubmitting}
             onPress={handleSubmit}

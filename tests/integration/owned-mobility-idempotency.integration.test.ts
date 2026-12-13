@@ -31,6 +31,10 @@ import { OwnedMobilityTaskEventsService } from "../../apps/api/src/modules/owned
 import { OwnedMobilityService } from "../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { RegulatoryRegistryService } from "../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 import { TenantPartnerService } from "../../apps/api/src/modules/tenant-partner/tenant-partner.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 function createHarness() {
   const auditService = new AuditNotificationService();
@@ -62,6 +66,10 @@ function createHarness() {
     undefined,
     undefined,
     idempotencyService,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
 
   ownedMobilityService.registerCallRecordingListeners();

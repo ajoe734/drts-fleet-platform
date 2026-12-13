@@ -1,0 +1,11 @@
+; DRTS Voice PBX pilot — HTTP server bind for ARI + chan_websocket media
+; transport (offline render template). This bind address controls the
+; control-plane surface, not the carrier SIP/RTP transport; it must stay
+; private/localhost per runbook §3 ("ARI/chan_websocket admin 不可暴露公網").
+
+[general]
+enabled = yes
+bindaddr = {{ARI_BIND_ADDRESS}}
+bindport = {{ARI_BIND_PORT}}
+prefix =
+tlsenable = no

@@ -347,4 +347,85 @@ describe("PassengerAppModule SMS_PORT and PassengerOtpService Twilio integration
     expect(records).toHaveLength(1);
     expect(records[0]!.invalidatedAt).not.toBeNull();
   });
+
+  it("keeps synthetic review phones in ReviewSmsPort inbox even when Twilio is configured", async () => {
+    const sms = await resolveModuleSmsPort({
+      DRTS_ENV: "test",
+      PAX_REVIEW_DEMO_ENABLED: "true",
+      TWILIO_ACCOUNT_SID: VALID_ACCOUNT_SID,
+      TWILIO_API_KEY_SID: VALID_API_KEY_SID,
+      TWILIO_API_KEY_SECRET: VALID_API_KEY_SECRET,
+      TWILIO_FROM_NUMBER: "+15551234567",
+      PASSENGER_OTP_PEPPER: VALID_PEPPER,
+    });
+    expect(sms).toBeInstanceOf(ReviewSmsPort);
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const expiresAt = new Date(Date.now() + 300_000).toISOString();
+    const result = await sms.sendOtp("+886900000012", "654321", expiresAt);
+
+    expect(result).toEqual({ status: "sent" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect((sms as ReviewSmsPort).collect("+886900000012")).toBe("654321");
+  });
+
+  it("delegates real phone numbers from ReviewSmsPort to Twilio when PAX_REVIEW_DEMO_ENABLED=true", async () => {
+    const sms = await resolveModuleSmsPort({
+      DRTS_ENV: "test",
+      PAX_REVIEW_DEMO_ENABLED: "true",
+      TWILIO_ACCOUNT_SID: VALID_ACCOUNT_SID,
+      TWILIO_API_KEY_SID: VALID_API_KEY_SID,
+      TWILIO_API_KEY_SECRET: VALID_API_KEY_SECRET,
+      TWILIO_FROM_NUMBER: "+15551234567",
+      PASSENGER_OTP_PEPPER: VALID_PEPPER,
+    });
+    expect(sms).toBeInstanceOf(ReviewSmsPort);
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          sid: TEST_MESSAGE_SID,
+          status: "queued",
+          error_code: null,
+        }),
+        { status: 201 },
+      ),
+    );
+    const expiresAt = new Date(Date.now() + 300_000).toISOString();
+    const result = await sms.sendOtp(TEST_PHONE, "246810", expiresAt);
+
+    expect(result).toMatchObject({
+      status: "sent",
+      provider: "twilio",
+      messageSid: TEST_MESSAGE_SID,
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [calledUrl, calledInit] = fetchSpy.mock.calls[0]!;
+    expect(String(calledUrl)).toBe(
+      `https://api.twilio.com/2010-04-01/Accounts/${VALID_ACCOUNT_SID}/Messages.json`,
+    );
+    const params = new URLSearchParams(String(calledInit?.body ?? ""));
+    expect(params.get("To")).toBe(TEST_PHONE);
+    expect(params.get("From")).toBe("+15551234567");
+    expect(params.get("Body")).toContain("246810");
+  });
+
+  it("returns failed from ReviewSmsPort for real phone numbers when Twilio env is absent", async () => {
+    const sms = await resolveModuleSmsPort({
+      DRTS_ENV: "test",
+      PAX_REVIEW_DEMO_ENABLED: "true",
+      TWILIO_ACCOUNT_SID: undefined,
+      TWILIO_API_KEY_SID: undefined,
+      TWILIO_API_KEY_SECRET: undefined,
+      TWILIO_FROM_NUMBER: undefined,
+    });
+    expect(sms).toBeInstanceOf(ReviewSmsPort);
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const expiresAt = new Date(Date.now() + 300_000).toISOString();
+    const result = await sms.sendOtp(TEST_PHONE, "246810", expiresAt);
+
+    expect(result).toEqual({ status: "failed" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });

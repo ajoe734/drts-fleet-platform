@@ -1,6 +1,10 @@
 import type {
   BookingRecord,
   CreateTenantBookingCommand,
+  MoneyAmount,
+  TenantApprovalEvaluationResult,
+  TenantBookingQuotaImpactPreview,
+  TenantCostCenterQuotaSummary,
   UpdateTenantBookingCommand,
 } from "@drts/contracts";
 import { t as translate, type Locale } from "./translations";
@@ -68,18 +72,6 @@ export type EnterpriseBookingDraftForm = {
 
 type SearchParamRecord = Record<string, string | string[] | undefined>;
 
-export type EnterpriseBookingPreview = {
-  estimatedFare: number;
-  estimatedFareLabel: string;
-  remainingBudgetLabel: string;
-  quotaImpactLabel: string;
-  approvalRequired: boolean;
-  approvalLabel: string;
-  bannerTone: "success" | "warn";
-  bannerBody: string;
-  reservationWindowLabel: string;
-};
-
 export const MIN_LEAD_TIME_MINUTES = 15;
 
 const QUERY_KEYS = {
@@ -105,9 +97,6 @@ const QUERY_KEYS = {
   placard: "placard",
 } as const;
 
-const DISPLAY_BUDGET_TOTAL = 60_000;
-const DISPLAY_BUDGET_AVAILABLE = 31_000;
-const APPROVAL_THRESHOLD = 1_500;
 const DEFAULT_TIMEZONE_OFFSET = "+08:00";
 const DEFAULT_TIMEZONE_OFFSET_MS = 8 * 60 * 60 * 1000;
 
@@ -132,47 +121,6 @@ function parseEditableText(
   }
 
   return firstParam(params[key])?.trim() ?? "";
-}
-
-function formatCurrency(amount: number) {
-  return `NT$ ${amount.toLocaleString("en-US")}`;
-}
-
-function hasAirportContext(value: string) {
-  return /airport|機場|terminal|航廈|taoyuan|songshan/i.test(value);
-}
-
-function estimateFare(draft: EnterpriseBookingDraftForm) {
-  // Stage 1 has no enterprise quote API yet; this is display-only preview logic.
-  let amount = 620;
-  const routeText = `${draft.pickup} ${draft.dropoff}`;
-
-  if (hasAirportContext(routeText)) {
-    amount += 560;
-  }
-
-  if (/hsinchu|新竹/i.test(routeText)) {
-    amount += 980;
-  }
-
-  if (draft.vehicle === "business") {
-    amount += 0;
-  } else if (draft.vehicle === "van") {
-    amount += 420;
-  } else {
-    amount -= 80;
-  }
-
-  if (draft.airportDirection === "dropoff") {
-    amount += 120;
-  }
-
-  const luggageCount = Number.parseInt(draft.luggageCount, 10);
-  if (!Number.isNaN(luggageCount) && luggageCount > 2) {
-    amount += (luggageCount - 2) * 60;
-  }
-
-  return Math.max(480, Math.round(amount / 10) * 10);
 }
 
 export function formatDefaultPlacard(passenger: string): string {
@@ -571,38 +519,136 @@ export function serializeEnterpriseBookingDraft(
   return params;
 }
 
+/** Fallback for the legacy form renderer, which has no authenticated preview. */
 export function getEnterpriseBookingPreview(
   draft: EnterpriseBookingDraftForm,
   locale: Locale,
-): EnterpriseBookingPreview {
-  const estimatedFare = estimateFare(draft);
-  const approvalRequired =
-    estimatedFare > APPROVAL_THRESHOLD || draft.vehicle === "van";
-  const remainingBudget = Math.max(0, DISPLAY_BUDGET_AVAILABLE - estimatedFare);
-  const isZh = locale === "zh";
-
+) {
   return {
-    estimatedFare,
-    estimatedFareLabel: `${isZh ? "約 " : "≈ "}${formatCurrency(estimatedFare)}`,
-    remainingBudgetLabel: `${formatCurrency(remainingBudget)} / ${DISPLAY_BUDGET_TOTAL.toLocaleString("en-US")}`,
-    quotaImpactLabel: isZh ? "本趟預扣 1 趟" : "Reserves 1 ride this trip",
-    approvalRequired,
-    approvalLabel: approvalRequired
-      ? isZh
-        ? "需主管審批"
-        : "Manager approval needed"
-      : isZh
-        ? "免審批"
-        : "No approval",
-    bannerTone: approvalRequired ? "warn" : "success",
-    bannerBody: approvalRequired
-      ? isZh
-        ? `預估金額 ${formatCurrency(estimatedFare)} 已達審批門檻（NT$ 1,500），送出後會先進入待審批。`
-        : `Estimated fare ${formatCurrency(estimatedFare)} reaches the NT$ 1,500 threshold, so submission will enter approval first.`
-      : isZh
-        ? `預估金額 ${formatCurrency(estimatedFare)} 未達審批門檻（NT$ 1,500），送出後可直接派車。`
-        : `Estimated fare ${formatCurrency(estimatedFare)} stays below the NT$ 1,500 approval threshold, so dispatch can proceed directly.`,
+    estimatedFare: null,
+    estimatedFareLabel: translate(
+      "review.preview.fareUnavailable",
+      undefined,
+      locale,
+    ),
+    remainingBudgetLabel: translate(
+      "review.quota.unavailable",
+      undefined,
+      locale,
+    ),
+    quotaImpactLabel: translate(
+      "review.preview.quotaUnavailable",
+      undefined,
+      locale,
+    ),
+    approvalRequired: false,
+    approvalLabel: translate(
+      "review.preview.approvalUnavailable",
+      undefined,
+      locale,
+    ),
+    bannerTone: "warn" as const,
+    bannerBody: translate(
+      "review.preview.approvalUnavailable",
+      undefined,
+      locale,
+    ),
     reservationWindowLabel: formatReservationWindowLabel(draft),
+  };
+}
+
+export function formatEnterpriseMoney(money: MoneyAmount, locale: "en" | "zh") {
+  return new Intl.NumberFormat(locale === "en" ? "en-TW" : "zh-TW", {
+    style: "currency",
+    currency: money.currency,
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  }).format(money.amountMinor / 100);
+}
+
+export type EnterpriseBookingPreviewRequest = {
+  costCenterCode: string | null;
+  command: CreateTenantBookingCommand | null;
+};
+
+export type EnterpriseBookingPolicyPreview = {
+  quota: TenantCostCenterQuotaSummary | null;
+  fare: MoneyAmount | null;
+  impact: TenantBookingQuotaImpactPreview | null;
+  decision:
+    | NonNullable<TenantApprovalEvaluationResult["outcome"]>["decision"]
+    | null;
+};
+
+export function formatEnterpriseBookingPolicyPreview(
+  preview: EnterpriseBookingPolicyPreview | null | undefined,
+  locale: Locale,
+) {
+  const { quota, fare, impact, decision } = preview ?? {};
+  const tr = (
+    key: Parameters<typeof translate>[0],
+    params?: Record<string, string | number>,
+  ) => translate(key, params, locale);
+  const balance = quota
+    ? tr("review.quota.currentBalance", {
+        period: quota.periodKey,
+        amount:
+          quota.usage.amountMinorRemaining === null
+            ? tr("review.quota.noAmountLimit")
+            : formatEnterpriseMoney(
+                {
+                  currency: quota.limit.currency,
+                  amountMinor: quota.usage.amountMinorRemaining,
+                },
+                locale,
+              ),
+      })
+    : tr("review.quota.unavailable");
+
+  const scope = impact?.impacts.some((row) => row.scope === "cost_center")
+    ? "cost_center"
+    : "tenant";
+  const amount = impact?.impacts.find(
+    (row) => row.scope === scope && row.dimension === "amount_minor",
+  );
+  const rides = impact?.impacts.find(
+    (row) => row.scope === scope && row.dimension === "booking_count",
+  );
+  const quotaImpact =
+    fare && impact && amount && rides
+      ? tr("review.preview.quotaImpact", {
+          period: impact.periodKey,
+          amount:
+            amount.remainingAfter === null
+              ? tr("review.quota.noAmountLimit")
+              : formatEnterpriseMoney(
+                  {
+                    currency: fare.currency,
+                    amountMinor: amount.remainingAfter,
+                  },
+                  locale,
+                ),
+          rides:
+            rides.remainingAfter === null
+              ? tr("review.preview.noRideLimit")
+              : rides.remainingAfter,
+        })
+      : tr("review.preview.quotaUnavailable");
+  return {
+    balance,
+    fare: fare
+      ? formatEnterpriseMoney(fare, locale)
+      : tr("review.preview.fareUnavailable"),
+    quotaImpact,
+    approval: decision
+      ? tr(`review.preview.decision.${decision}`)
+      : tr("review.preview.approvalUnavailable"),
+    approvalTone:
+      decision === "allow"
+        ? ("success" as const)
+        : decision === "block"
+          ? ("danger" as const)
+          : ("warn" as const),
   };
 }
 
@@ -627,6 +673,34 @@ export function formatBookingNotesWithPlacard(
   }
 
   return `${cleanNotes} · ${placardText}`;
+}
+
+function splitStoredBookingNotes(storedNotes: string | null | undefined) {
+  // The API stores a custom placard as a trailing instruction in the notes.
+  const match = /^(?:(.*) · )?需舉牌「(.+)」$/s.exec(storedNotes?.trim() ?? "");
+  const placard = match?.[2]?.trim();
+  return {
+    notes: placard ? (match?.[1] ?? "") : (storedNotes ?? ""),
+    placard,
+  };
+}
+
+export function formatBookingNotesForDisplay(
+  storedNotes: string | null | undefined,
+  locale: Locale,
+): string | undefined {
+  const notes = storedNotes?.trim();
+  if (!notes || locale === "zh") return notes;
+
+  const { notes: userNotes, placard } = splitStoredBookingNotes(notes);
+  if (!placard) return notes;
+
+  const instruction = translate(
+    "submitted.notes.placardInstruction",
+    { placard },
+    locale,
+  );
+  return userNotes ? `${userNotes} · ${instruction}` : instruction;
 }
 
 export function isCustomPlacard(draft: EnterpriseBookingDraftForm): boolean {
@@ -671,7 +745,6 @@ export function buildEnterpriseBookingCommand(
   const reservationWindowEnd = new Date(
     reservationWindowStart.getTime() + 30 * 60 * 1000,
   );
-  const preview = getEnterpriseBookingPreview(draft, "zh");
   const luggageCount = Number.parseInt(draft.luggageCount, 10);
   const passengerName =
     draft.passengerMode === "self"
@@ -719,12 +792,41 @@ export function buildEnterpriseBookingCommand(
     },
     costCenter: draft.costCenterCode,
     vehiclePreference: draft.vehicle,
-    signoffRequired: preview.approvalRequired,
     direction: draft.airportDirection,
     ...(draft.flight.trim() ? { flightNo: draft.flight.trim() } : {}),
     ...(draft.terminal.trim() ? { terminal: draft.terminal.trim() } : {}),
     ...(!Number.isNaN(luggageCount) ? { luggageCount } : {}),
     ...(finalNotes ? { notes: finalNotes } : {}),
+  };
+}
+
+export function buildEnterpriseBookingPreviewCommand(
+  draft: EnterpriseBookingDraftForm,
+  now = new Date(),
+): CreateTenantBookingCommand {
+  const command = buildEnterpriseBookingCommand(draft, now, {
+    validateTime: false,
+  });
+  return {
+    businessDispatchSubtype: command.businessDispatchSubtype,
+    pickup: command.pickup,
+    dropoff: command.dropoff,
+    ...(command.pickupAddressId
+      ? { pickupAddressId: command.pickupAddressId }
+      : {}),
+    ...(command.dropoffAddressId
+      ? { dropoffAddressId: command.dropoffAddressId }
+      : {}),
+    passenger: command.passenger,
+    ...(command.passengerId ? { passengerId: command.passengerId } : {}),
+    reservationWindowStart: command.reservationWindowStart,
+    reservationWindowEnd: command.reservationWindowEnd,
+    ...(command.costCenter ? { costCenter: command.costCenter } : {}),
+    ...(command.vehiclePreference
+      ? { vehiclePreference: command.vehiclePreference }
+      : {}),
+    ...(command.signoffRequired ? { signoffRequired: true } : {}),
+    ...(command.expenseProofRequired ? { expenseProofRequired: true } : {}),
   };
 }
 
@@ -735,7 +837,9 @@ export function buildEnterpriseBookingUpdateCommand(
 ): UpdateTenantBookingCommand {
   if (options?.originalBooking) {
     const original = options.originalBooking;
-    const previous = createEnterpriseBookingDraftFromRecord(original);
+    const previous = createEnterpriseBookingDraftFromRecord(original, {
+      separatePlacard: true,
+    });
     const update: UpdateTenantBookingCommand = {};
     // This editor has no service/program selector. In particular, its create
     // defaults must never turn an existing Partner booking into enterprise.
@@ -824,11 +928,18 @@ export function buildEnterpriseBookingUpdateCommand(
       const luggageCount = Number.parseInt(draft.luggageCount, 10);
       update.luggageCount = Number.isNaN(luggageCount) ? null : luggageCount;
     }
-    const notes = formatBookingNotesWithPlacard(
-      draft.notes,
-      isCustomPlacard(draft) ? draft.placard?.trim() : undefined,
-    );
-    if ((notes ?? "") !== (original.notes ?? "")) update.notes = notes ?? null;
+    const placardChanged = draft.placard?.trim() !== previous.placard;
+    if (draft.notes.trim() !== previous.notes.trim() || placardChanged) {
+      const placard = placardChanged
+        ? isCustomPlacard(draft)
+          ? draft.placard
+          : undefined
+        : splitStoredBookingNotes(original.notes).placard;
+      const notes = formatBookingNotesWithPlacard(draft.notes, placard);
+      if ((notes ?? "") !== (original.notes?.trim() ?? "")) {
+        update.notes = notes ?? null;
+      }
+    }
     return update;
   }
   const command = buildEnterpriseBookingCommand(draft, now, {
@@ -847,6 +958,7 @@ export function buildEnterpriseBookingUpdateCommand(
 
 export function createEnterpriseBookingDraftFromRecord(
   record: BookingRecord,
+  options?: { separatePlacard?: boolean },
 ): EnterpriseBookingDraftForm {
   const { date, time } = getReservationWallClockFields(
     record.reservationWindowStart,
@@ -854,7 +966,9 @@ export function createEnterpriseBookingDraftFromRecord(
 
   const passengerMode =
     record.bookedBy?.name === record.passenger.name ? "self" : "other";
-  const defaultPlacard = formatDefaultPlacard(record.passenger.name);
+  const { notes, placard } = options?.separatePlacard
+    ? splitStoredBookingNotes(record.notes)
+    : { notes: record.notes ?? "", placard: undefined };
 
   return {
     passengerMode,
@@ -880,12 +994,12 @@ export function createEnterpriseBookingDraftFromRecord(
       record.vehiclePreference ?? undefined,
       "business",
     ),
-    notes: record.notes ?? "",
+    notes,
     airportDirection: record.direction === "dropoff" ? "dropoff" : "pickup",
     terminal: record.terminal ?? "",
     flight: record.flightNo ?? "",
     luggageCount: record.luggageCount?.toString() ?? "",
-    placard: defaultPlacard,
+    placard: placard ?? formatDefaultPlacard(record.passenger.name),
   };
 }
 

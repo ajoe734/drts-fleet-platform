@@ -19,7 +19,10 @@ import type {
 import { getServerOpsClient } from "@/lib/api-client.server";
 import { OpsDispatchAssignmentButton } from "@/components/ops-dispatch-assignment-button";
 import { OpsDispatchCreateButton } from "@/components/ops-dispatch-create-button";
-import { DispatchAutoRefresh } from "@/components/dispatch-auto-refresh";
+import {
+  DispatchAutoRefresh,
+  DispatchRefreshProvider,
+} from "@/components/dispatch-auto-refresh";
 import { formatOpsCodeLabel } from "@/lib/localized-labels";
 import { formatMinorCurrency } from "@/lib/ops-analytics";
 import { getServerLocale } from "@/lib/server-locale";
@@ -41,11 +44,13 @@ import {
   type CanvasTone,
 } from "@drts/ui-web";
 import { getCandidateLocationState } from "../location-state";
+import { OwnedOrderWriteActions } from "./owned-order-write-actions";
 
 type DispatchDetailPageProps = {
   params: Promise<{
     dispatchId: string;
   }>;
+  searchParams?: Promise<Record<string, string | string[] | undefined>>;
 };
 
 type CandidateRow = Record<string, unknown> & {
@@ -302,6 +307,10 @@ function getOwnedFulfillmentItems(
         row("groupSize", count(details?.groupSize)),
         row("meetingPoint", text(details?.meetingPoint)),
         row("itineraryLink", text(details?.itineraryLink)),
+        row("guideName", text(order.onsiteContact?.name)),
+        row("guidePhone", text(order.onsiteContact?.phone)),
+        row("plannedStops", text((details?.viaStops ?? []).join(" → "))),
+        row("signage", text(details?.signage)),
         row(
           "rosterPassengers",
           text((details?.rosterPassengers ?? []).join("、")),
@@ -497,6 +506,13 @@ function getCandidateGate(
   driver: DriverRegistryRecord | null,
 ) {
   const locationState = getCandidateLocationState(candidate);
+
+  if (!driver) {
+    return {
+      label: tr(locale, "dispatch.detail.manualReview"),
+      tone: "warn" as const,
+    };
+  }
 
   if (driver && !driver.licensesValid) {
     return {
@@ -1392,6 +1408,7 @@ function synthesizeOwnedActions(
 
   const actions: ResourceActionDescriptor[] = [
     { action: "contact_passenger", enabled: true, riskLevel: "low" },
+    { action: "cancel", enabled: true, riskLevel: "high" },
   ];
 
   if (!job)
@@ -1442,12 +1459,49 @@ function synthesizeOwnedActions(
   }
 
   if (job && job.status !== "assigned") {
-    actions.push({ action: "redispatch", enabled: true, riskLevel: "medium" });
+    actions.push({
+      action: "redispatch",
+      enabled: !blockedByHold,
+      riskLevel: "medium",
+      ...(blockedByHold ? { disabledReasonCode: "exception_hold_active" } : {}),
+    });
   }
 
   const semantics = resolveQueueSemantics(order, locale);
   if (semantics.isStatutoryRefusal) {
     return actions.filter((a) => !isForbiddenStatutoryOverrideAction(a.action));
+  }
+
+  if (blockedByHold) {
+    const overrideRequest = order.exceptionHold?.overrideRequest;
+    if (overrideRequest && overrideRequest.status === "pending_approval") {
+      actions.push({
+        action: "approve_exception_override",
+        enabled: true,
+        requiresReason: true,
+        riskLevel: "high",
+      });
+      actions.push({
+        action: "reject_exception_override",
+        enabled: true,
+        requiresReason: true,
+        riskLevel: "high",
+      });
+    } else if (order.exceptionHold?.overrideAllowed === true) {
+      actions.push({
+        action: "resolve_hold",
+        enabled: true,
+        requiresReason: true,
+        riskLevel: "high",
+      });
+    } else {
+      actions.push({
+        action: "request_exception_override",
+        enabled: true,
+        requiresReason: true,
+        riskLevel: "high",
+      });
+    }
   }
 
   actions.push({
@@ -1974,12 +2028,21 @@ function toneColor(tone: CanvasTone) {
 
 export default async function DispatchDetailPage({
   params,
+  searchParams,
 }: DispatchDetailPageProps) {
   const { dispatchId } = await params;
-  const [client, locale] = await Promise.all([
+  const [client, locale, resolvedSearchParams] = await Promise.all([
     getServerOpsClient(),
     getServerLocale(),
+    (searchParams ??
+      Promise.resolve(
+        {} as Record<string, string | string[] | undefined>,
+      )) as Promise<Record<string, string | string[] | undefined>>,
   ]);
+  const focusActionParam = resolvedSearchParams.action;
+  const focusAction = Array.isArray(focusActionParam)
+    ? focusActionParam[0]
+    : focusActionParam;
   if (dispatchId === SMOKE_DISPATCH_ID) {
     return renderSmokeDispatchWorkspace(locale, dispatchId);
   }
@@ -2009,6 +2072,7 @@ export default async function DispatchDetailPage({
       generatedAt,
       ordersFailed: ordersResult.failed,
       client,
+      focusAction,
     });
   }
 
@@ -2065,19 +2129,25 @@ async function renderOwnedWorkspace({
   generatedAt,
   ordersFailed,
   client,
+  focusAction,
 }: {
   order: OwnedOrderRecord;
   locale: Locale;
   generatedAt: string;
   ordersFailed: boolean;
   client: Awaited<ReturnType<typeof getServerOpsClient>>;
+  focusAction?: string | undefined;
 }) {
-  const [dispatchJobsResult, driverTasksResult, driversResult] =
-    await Promise.all([
-      load(() => client.listDispatchJobs(), [] as DispatchJobRecord[]),
-      load(() => client.listDriverTasks(), [] as DriverTaskRecord[]),
-      load(() => client.listDrivers(), [] as DriverRegistryRecord[]),
-    ]);
+  const [dispatchJobsResult, driverTasksResult] = await Promise.all([
+    load(
+      () => client.listDispatchJobs({ orderId: order.orderId }),
+      [] as DispatchJobRecord[],
+    ),
+    load(
+      () => client.listDriverTasks({ orderId: order.orderId }),
+      [] as DriverTaskRecord[],
+    ),
+  ]);
 
   const dispatchJob = dispatchJobsResult.data.find(
     (job) => job.orderId === order.orderId,
@@ -2086,16 +2156,28 @@ async function renderOwnedWorkspace({
     (task) => task.orderId === order.orderId,
   );
   const currentTask = pickCurrentTask(orderTasks);
-  const driverById = new Map(
-    driversResult.data.map((driver) => [driver.driverId, driver]),
-  );
-
   const candidatesResult = dispatchJob
     ? await load(
         () => client.listDispatchCandidates(dispatchJob.dispatchJobId),
         [] as DispatchCandidate[],
       )
     : { data: [] as DispatchCandidate[], failed: false };
+  const driverIds = [
+    ...new Set([
+      ...candidatesResult.data.map((candidate) => candidate.driverId),
+      ...(currentTask ? [currentTask.driverId] : []),
+    ]),
+  ];
+  const driversResult =
+    driverIds.length > 0
+      ? await load(
+          () => client.listDrivers({ driverIds }),
+          [] as DriverRegistryRecord[],
+        )
+      : { data: [] as DriverRegistryRecord[], failed: false };
+  const driverById = new Map(
+    driversResult.data.map((driver) => [driver.driverId, driver]),
+  );
   const dispatchTrace = await resolveOrFallback(
     () => client.getOrderDispatchTrace(order.orderId),
     [] as DispatchTraceLogRecord[],
@@ -2167,7 +2249,7 @@ async function renderOwnedWorkspace({
   );
   const currentState = getVisibleStateCode(order, dispatchJob, locale);
   const licenseClearCount = candidateRows.filter(
-    (row) => row.driver?.licensesValid !== false,
+    (row) => row.driver?.licensesValid === true,
   ).length;
   const eligibleCandidateCount = candidateRows.filter(
     (row) => row.driver?.dispatchEligible,
@@ -2200,7 +2282,8 @@ async function renderOwnedWorkspace({
     ordersFailed ||
     dispatchJobsResult.failed ||
     driverTasksResult.failed ||
-    candidatesResult.failed;
+    candidatesResult.failed ||
+    driversResult.failed;
   const refresh = synthesizeRefreshMetadata(
     generatedAt,
     loadFailed ? "degraded" : "fresh",
@@ -2243,7 +2326,7 @@ async function renderOwnedWorkspace({
   const fulfillmentItems = getOwnedFulfillmentItems(order, locale);
 
   return (
-    <>
+    <DispatchRefreshProvider key={order.orderId}>
       <DispatchAutoRefresh
         intervalMs={REFRESH_STALE_AFTER_MS}
         enabled={!terminal}
@@ -2266,7 +2349,7 @@ async function renderOwnedWorkspace({
         actions={renderHeaderActions(
           availableActions,
           locale,
-          dispatchJob && sortedCandidates[0]
+          !loadFailed && dispatchJob && sortedCandidates[0]
             ? {
                 dispatchJobId: dispatchJob.dispatchJobId,
                 candidate: sortedCandidates[0],
@@ -2283,6 +2366,15 @@ async function renderOwnedWorkspace({
           terminal,
         )}
       />
+
+      {!terminal ? (
+        <OwnedOrderWriteActions
+          orderId={order.orderId}
+          actions={availableActions}
+          locale={locale}
+          focusAction={focusAction}
+        />
+      ) : null}
 
       {renderRefreshRow(
         refresh,
@@ -2537,7 +2629,7 @@ async function renderOwnedWorkspace({
           </Card>
         </div>
       </div>
-    </>
+    </DispatchRefreshProvider>
   );
 }
 

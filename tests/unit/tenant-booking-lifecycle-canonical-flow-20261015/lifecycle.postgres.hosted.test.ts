@@ -12,6 +12,10 @@ import { TenantPartnerService } from "../../../apps/api/src/modules/tenant-partn
 import { TenantPartnerRepository } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.repository";
 import { TenantPartnerController } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.controller";
 import { harness, order, deferred } from "./fixtures";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 // Existing mandatory ci-integ root shards apply the official migrations.
 // This opens no PG connection on the VM; actual execution is hosted only.
@@ -98,6 +102,18 @@ async function approval(
     approvers: [{ kind: "tenant_finance_admin" }],
   });
   const h = harness(order({ tenantId }), undefined, tenant);
+  (
+    h.service as unknown as {
+      passengerRouteGeoService: unknown;
+      referralFareRepository: unknown;
+    }
+  ).passengerRouteGeoService = createEnterpriseGeoServiceStub();
+  (
+    h.service as unknown as {
+      passengerRouteGeoService: unknown;
+      referralFareRepository: unknown;
+    }
+  ).referralFareRepository = createEnterpriseFareRepositoryStub();
   const booking = await h.service.createTenantBooking(
     {
       businessDispatchSubtype: "enterprise_dispatch",
@@ -374,9 +390,15 @@ describe.skipIf(!hosted)(
           [tenantId],
         );
         expect(Number(same.rows[0]!.count)).toBe(1);
-        const next = new Date(Date.now());
-        next.setUTCMonth(next.getUTCMonth() + 1);
-        next.setUTCHours(14, 0, 0, 0);
+        // A fixed +45d offset from the booking's own window (not "now") avoids
+        // a false same-period result when UTC and the Asia/Taipei quota
+        // period clock straddle a month boundary.
+        const next = new Date(
+          new Date(
+            h.service.getOrder(h.booking.orderId).reservationWindowStart!,
+          ).getTime() +
+            45 * 24 * 3600_000,
+        );
         const command = { reservationWindowStart: next.toISOString() };
         await h.service.updateTenantBooking(
           tenantId,

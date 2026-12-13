@@ -9,6 +9,10 @@ import { ControlledDownloadController } from "../../../../apps/api/src/modules/c
 import { OwnedMobilityTaskEventsService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
 import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { TenantPartnerService } from "../../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 // SR-RELEASE-001 / C118: 同一訂單跨角色的完整業務閉環。
 //
@@ -79,6 +83,11 @@ function createHarness(tenantId: string) {
     opsDispatchEventsService,
     undefined,
     tenantPartnerService,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
 
   tenantPartnerService.registerOrderFeedProvider(() =>

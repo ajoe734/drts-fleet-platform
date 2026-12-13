@@ -31,6 +31,10 @@ import { ServiceProductService } from "../../../apps/api/src/modules/service-pro
 import { EligibilityContextResolver } from "../../../apps/api/src/modules/vehicle-eligibility/eligibility-context-resolver.service";
 import { RuntimeEligibilityEvaluator } from "../../../apps/api/src/modules/vehicle-eligibility/runtime-eligibility-evaluator.service";
 import { DriverProfileService } from "../../../apps/api/src/modules/driver-profile/driver-profile.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 function lastIndexWhere<T>(
   items: readonly T[],
@@ -441,6 +445,12 @@ describe("actual healthy candidate and offered assignment boundary", () => {
       audit,
       new CallcenterService(audit),
       new OwnedMobilityTaskEventsService(new EventEmitter2()),
+      undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined,
+      createEnterpriseGeoServiceStub(),
+      createEnterpriseFareRepositoryStub(),
     );
     const booking = await owned.createTenantBooking(
       {
@@ -495,6 +505,12 @@ async function enabledAssignment() {
     audit,
     new CallcenterService(audit),
     new OwnedMobilityTaskEventsService(new EventEmitter2()),
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
   const booking = await fixture.createTenantBooking(
     {

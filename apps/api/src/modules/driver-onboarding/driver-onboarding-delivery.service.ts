@@ -218,7 +218,8 @@ export class DriverOnboardingDeliveryService {
     } catch {
       return this.finish(claim, "failed", "encrypted_payload_invalid");
     }
-    if (Date.parse(payload.expiresAt) <= Date.now()) {
+    const expiresAt = Date.parse(payload.expiresAt);
+    if (expiresAt <= Date.now()) {
       return this.finish(claim, "expired", "invitation_expired");
     }
     let eligible: boolean;
@@ -228,6 +229,10 @@ export class DriverOnboardingDeliveryService {
       );
     } catch {
       return this.retryOrFail(claim, "eligibility_check_unavailable");
+    }
+    // The asynchronous eligibility lookup can finish at or after the deadline.
+    if (expiresAt <= Date.now()) {
+      return this.finish(claim, "expired", "invitation_expired");
     }
     if (!eligible)
       return this.finish(claim, "skipped", "invitation_ineligible");

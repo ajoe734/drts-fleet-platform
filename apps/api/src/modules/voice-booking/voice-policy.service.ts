@@ -1,10 +1,119 @@
 import { Injectable, Logger, Optional } from "@nestjs/common";
 
 import { ApiRequestError } from "../../common/api-envelope";
-import { VoiceBookingRepository } from "./voice-booking.repository";
+import { DatabaseService } from "../../common/db";
+import {
+  VoiceBookingRepository,
+  type VoiceLineBindingRecord,
+  type VoiceQueryExecutor,
+  type VoiceResourceScopeRecord,
+} from "./voice-booking.repository";
 import { voiceAlertMetrics } from "../../observability/voice-alert-metrics";
 
 export const DEFAULT_VOICE_POLICY_VERSION = "uv-policy-20260906-v1";
+/** Managed by the existing platform /admin/flags route; tenant overrides cannot
+ * reopen a globally stopped admission path. Missing state is not permission. */
+export const VOICE_ADMISSION_STOP_FLAG = "voice.admissionStopped";
+export const VOICE_SCOPED_KILL_SWITCH_PREFIX = "voice.killSwitch.";
+export const DEFAULT_VOICE_PBX_ROUTE_PROFILE_ID =
+  "00000000-0000-4000-8000-000000000001";
+export const DEFAULT_VOICE_PBX_ROUTE_PROFILE_VERSION = 1;
+
+/**
+ * Only scopes actually read on the production PBX admission / command mutation
+ * path (`assertPbxAdmissionAllowed` / `assertCommandMutationAllowed`) are
+ * writable through the governance control plane. Language-scoped switches have
+ * no PBX admission-time reader and are therefore rejected on write.
+ */
+export const RUNTIME_ENFORCED_KILL_SWITCH_SCOPES = [
+  "global",
+  "brand",
+  "line",
+] as const;
+
+export type RuntimeEnforcedKillSwitchScope =
+  (typeof RUNTIME_ENFORCED_KILL_SWITCH_SCOPES)[number];
+
+const KILL_SWITCH_SCOPE_ID_PATTERN = /^[A-Za-z0-9_.:+-]{1,100}$/;
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface DurableKillSwitchRecord {
+  flagKey: string;
+  scope: KillSwitchScope;
+  scopeId: string;
+  active: boolean;
+  description: string;
+  updatedAt: string;
+  runtimeEnforced: boolean;
+}
+
+export interface ActiveVoiceRouteProfileTarget {
+  profileId: string;
+  version: number;
+}
+
+export function resolveActiveVoiceRouteProfileTarget(
+  env: NodeJS.ProcessEnv = process.env,
+): ActiveVoiceRouteProfileTarget {
+  const profileId =
+    env.VOICE_PBX_ROUTE_PROFILE_ID?.trim() ||
+    DEFAULT_VOICE_PBX_ROUTE_PROFILE_ID;
+  const parsedVersion = Number(env.VOICE_PBX_ROUTE_PROFILE_VERSION);
+  const version =
+    Number.isInteger(parsedVersion) && parsedVersion > 0
+      ? parsedVersion
+      : DEFAULT_VOICE_PBX_ROUTE_PROFILE_VERSION;
+  return { profileId, version };
+}
+
+export function isRuntimeEnforcedKillSwitchScope(
+  scope: string,
+): scope is RuntimeEnforcedKillSwitchScope {
+  return scope === "global" || scope === "brand" || scope === "line";
+}
+
+export function voiceKillSwitchFlagKey(
+  scope: KillSwitchScope,
+  scopeId?: string,
+): string {
+  if (scope === "global") {
+    return VOICE_ADMISSION_STOP_FLAG;
+  }
+  const normalizedId = scopeId?.trim() ?? "";
+  if (!KILL_SWITCH_SCOPE_ID_PATTERN.test(normalizedId)) {
+    throw new ApiRequestError(
+      400,
+      "VOICE_KILL_SWITCH_INVALID_SCOPE",
+      `Invalid kill switch scopeId for scope '${scope}'.`,
+      { scope, scopeId },
+    );
+  }
+  return `${VOICE_SCOPED_KILL_SWITCH_PREFIX}${scope}.${normalizedId}`;
+}
+
+export function parseVoiceKillSwitchFlagKey(
+  flagKey: string,
+): { scope: KillSwitchScope; scopeId: string } | null {
+  if (flagKey === VOICE_ADMISSION_STOP_FLAG) {
+    return { scope: "global", scopeId: "all" };
+  }
+  if (!flagKey.startsWith(VOICE_SCOPED_KILL_SWITCH_PREFIX)) {
+    return null;
+  }
+  const remainder = flagKey.slice(VOICE_SCOPED_KILL_SWITCH_PREFIX.length);
+  const dotIdx = remainder.indexOf(".");
+  if (dotIdx <= 0) return null;
+  const scope = remainder.slice(0, dotIdx);
+  const scopeId = remainder.slice(dotIdx + 1);
+  if (
+    (scope === "brand" || scope === "line" || scope === "language") &&
+    KILL_SWITCH_SCOPE_ID_PATTERN.test(scopeId)
+  ) {
+    return { scope, scopeId };
+  }
+  return null;
+}
 
 export interface DisclosurePolicy {
   policyVersion: string;
@@ -128,6 +237,8 @@ export class VoicePolicyService {
   constructor(
     @Optional()
     private readonly repository?: VoiceBookingRepository,
+    @Optional()
+    private readonly databaseService?: DatabaseService,
   ) {
     // Default provider registrations
     this.registerProviderCompliance({
@@ -301,9 +412,11 @@ export class VoicePolicyService {
       masked = masked.replace(pinRegex, "密碼: [REDACTED_SECRET]");
     }
 
-    // 5. One-time verification passwords (OTP)
+    // 5. One-time verification passwords (OTP). "簡訊" is optional so a
+    // plain "我的驗證碼是..." is masked the same as an explicit
+    // "簡訊驗證碼是..." -- the spoken digits are the secret either way.
     const otpRegex =
-      /(?:otp|動態密碼|簡訊驗證碼)(?:是|為|[:：\s])*([0-9]{4,8})\b/gi;
+      /(?:otp|動態密碼|(?:簡訊)?驗證碼)(?:是|為|[:：\s])*([0-9]{4,8})\b/gi;
     if (otpRegex.test(masked)) {
       detectedTypes.push("otp_code");
       masked = masked.replace(otpRegex, "驗證碼: [REDACTED_OTP]");
@@ -515,10 +628,14 @@ export class VoicePolicyService {
 
     const unverified: string[] = [];
     if (!status.verified) unverified.push("unverified_general_terms");
-    if (!status.dataResidencyVerified) unverified.push("unverified_data_residency");
-    if (!status.trainingOptOutVerified) unverified.push("unverified_training_opt_out");
-    if (!status.slaAgreementVerified) unverified.push("unverified_sla_agreement");
-    if (!status.dataRetentionCompliant) unverified.push("unverified_retention_compliance");
+    if (!status.dataResidencyVerified)
+      unverified.push("unverified_data_residency");
+    if (!status.trainingOptOutVerified)
+      unverified.push("unverified_training_opt_out");
+    if (!status.slaAgreementVerified)
+      unverified.push("unverified_sla_agreement");
+    if (!status.dataRetentionCompliant)
+      unverified.push("unverified_retention_compliance");
 
     if (unverified.length > 0) {
       throw new ApiRequestError(
@@ -535,6 +652,91 @@ export class VoicePolicyService {
   // ============================================================================
   // 5. Admission Kill Switch & Emergency Suspension (SD §13.2, §15.2, §15.4, UV-AC-030)
   // ============================================================================
+
+  /** Shared by admission and by an already-admitted session's new command
+   * mutation: both read the same row with FOR SHARE, so either orders
+   * correctly against the admin flag's UPDATE. Never falls back to an
+   * in-memory/default value, and never leaks SQL, connection details, or
+   * caller identifiers from a failed read. */
+  private async readAdmissionStopFlag(
+    tx: VoiceQueryExecutor,
+    unavailable: { code: string; message: string },
+  ): Promise<boolean> {
+    let enabled: unknown;
+    try {
+      const result = await tx.query<{ enabled: boolean }>(
+        `SELECT enabled FROM admin.feature_flags
+         WHERE flag_key = $1 AND tenant_id IS NULL FOR SHARE`,
+        [VOICE_ADMISSION_STOP_FLAG],
+      );
+      if (result.rows.length === 1) enabled = result.rows[0]?.enabled;
+    } catch {
+      throw new ApiRequestError(503, unavailable.code, unavailable.message);
+    }
+    if (typeof enabled !== "boolean")
+      throw new ApiRequestError(503, unavailable.code, unavailable.message);
+    return enabled;
+  }
+
+  /** Called only before creating a NEW PBX session. The shared flag is read
+   * through the admission transaction, not a replica's cache. FOR SHARE orders
+   * admission against the existing admin flag UPDATE: an admitted transaction
+   * finishes before a stop commits, or observes the committed stop and rejects.
+   * Existing authorized sessions/receipt readers deliberately do not use this.
+   */
+  async assertPbxAdmissionAllowed(
+    tx: VoiceQueryExecutor,
+    input: { brandId: string; lineId: string; dnis: string },
+  ): Promise<void> {
+    const unavailable = {
+      code: "VOICE_PBX_STOP_STATE_UNAVAILABLE",
+      message: "Voice admission control is unavailable.",
+    };
+    const stopped = {
+      code: "VOICE_PBX_ADMISSION_STOPPED",
+      message: "New voice admission is stopped.",
+    };
+    if (this.isKillSwitchActive(input).active)
+      throw new ApiRequestError(503, stopped.code, stopped.message);
+    const enabled = await this.readAdmissionStopFlag(tx, unavailable);
+    if (enabled || this.isKillSwitchActive(input).active)
+      throw new ApiRequestError(503, stopped.code, stopped.message);
+    await this.assertScopedKillSwitchesAllowed(tx, input, {
+      unavailable,
+      stopped,
+    });
+  }
+
+  /** Called inside an already-admitted AI session's own command transaction,
+   * after its receipt-replay branch is handled and before the first new
+   * mutation (UV-PBX-004-BOOKING-COMMAND-STOP). Reuses the same global stop
+   * flag and FOR SHARE read as `assertPbxAdmissionAllowed`, so one authority
+   * stops both a fresh admission and a fresh command from an already-admitted
+   * session. Existing accepted receipts, their replay, and human/callback
+   * handling never call this and are never blocked by it. */
+  async assertCommandMutationAllowed(
+    tx: VoiceQueryExecutor,
+    input: { brandId: string },
+  ): Promise<void> {
+    const unavailable = {
+      code: "VOICE_COMMAND_STOP_STATE_UNAVAILABLE",
+      message: "Voice command control is unavailable.",
+    };
+    const stopped = {
+      code: "VOICE_COMMAND_MUTATION_STOPPED",
+      message: "New voice command mutation is stopped.",
+    };
+    if (this.isKillSwitchActive(input).active)
+      throw new ApiRequestError(503, stopped.code, stopped.message);
+    const enabled = await this.readAdmissionStopFlag(tx, unavailable);
+    if (enabled || this.isKillSwitchActive(input).active)
+      throw new ApiRequestError(503, stopped.code, stopped.message);
+    await this.assertScopedKillSwitchesAllowed(
+      tx,
+      { brandId: input.brandId },
+      { unavailable, stopped },
+    );
+  }
 
   activateKillSwitch(params: {
     scope: KillSwitchScope;
@@ -557,7 +759,7 @@ export class VoicePolicyService {
 
     this.killSwitches.set(key, entry);
     this.logger.warn(
-      `[AdmissionKillSwitch] Activated kill switch for scope=${params.scope} id=${id}. Reason: ${params.reason}`,
+      `[AdmissionKillSwitch] Activated kill switch for scope=${params.scope}.`,
     );
     return entry;
   }
@@ -566,7 +768,7 @@ export class VoicePolicyService {
     const key = `${scope}:${scopeId}`;
     this.killSwitches.delete(key);
     this.logger.log(
-      `[AdmissionKillSwitch] Deactivated kill switch for scope=${scope} id=${scopeId}`,
+      `[AdmissionKillSwitch] Deactivated kill switch for scope=${scope}.`,
     );
   }
 
@@ -615,6 +817,554 @@ export class VoicePolicyService {
     return { active: false };
   }
 
+  private resolveDbExecutor(executor?: VoiceQueryExecutor): VoiceQueryExecutor {
+    if (executor) return executor;
+    if (this.databaseService?.isEnabled()) {
+      return this.databaseService;
+    }
+    throw new ApiRequestError(
+      503,
+      "VOICE_GOVERNANCE_DB_UNAVAILABLE",
+      "Voice governance database is unavailable.",
+    );
+  }
+
+  async setKillSwitchDurable(
+    tx: VoiceQueryExecutor | undefined,
+    params: {
+      scope: KillSwitchScope;
+      scopeId?: string | undefined;
+      active: boolean;
+      reason: string;
+      actorId: string;
+    },
+  ): Promise<DurableKillSwitchRecord> {
+    if (!isRuntimeEnforcedKillSwitchScope(params.scope)) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_KILL_SWITCH_SCOPE_NOT_RUNTIME_ENFORCED",
+        `Kill switch scope '${params.scope}' has no production voice runtime reader and cannot be modified. Supported runtime-enforced scopes: global, brand, line.`,
+        { scope: params.scope },
+      );
+    }
+
+    const reason = params.reason.trim();
+    if (!reason) {
+      throw new ApiRequestError(
+        400,
+        "VALIDATION_ERROR",
+        "A non-empty reason is required to update a voice kill switch.",
+      );
+    }
+    const actorId = params.actorId.trim();
+    if (!actorId) {
+      throw new ApiRequestError(
+        401,
+        "VOICE_GOVERNANCE_ACTOR_REQUIRED",
+        "Authenticated operator identity is required.",
+      );
+    }
+
+    const flagKey = voiceKillSwitchFlagKey(params.scope, params.scopeId);
+    const parsed = parseVoiceKillSwitchFlagKey(flagKey)!;
+    const description = `[${actorId}] ${reason}`;
+    const db = this.resolveDbExecutor(tx);
+
+    const result = await db.query<{
+      flag_key: string;
+      enabled: boolean;
+      description: string;
+      updated_at: string | Date;
+    }>(
+      `INSERT INTO admin.feature_flags (flag_key, enabled, description, tenant_id, updated_at)
+       VALUES ($1, $2, $3, NULL, NOW())
+       ON CONFLICT (flag_key) WHERE tenant_id IS NULL
+       DO UPDATE SET
+         enabled = EXCLUDED.enabled,
+         description = EXCLUDED.description,
+         updated_at = NOW()
+       RETURNING flag_key, enabled, description, updated_at`,
+      [flagKey, params.active, description],
+    );
+
+    const row = result.rows[0];
+    if (!row) {
+      throw new ApiRequestError(
+        500,
+        "VOICE_KILL_SWITCH_PERSIST_FAILED",
+        "Failed to persist voice kill switch state.",
+      );
+    }
+
+    if (parsed.scope !== "global") {
+      if (row.enabled) {
+        this.activateKillSwitch({
+          scope: parsed.scope,
+          scopeId: parsed.scopeId,
+          reason,
+          activatedBy: actorId,
+        });
+      } else {
+        this.deactivateKillSwitch(parsed.scope, parsed.scopeId);
+      }
+    }
+
+    return {
+      flagKey: row.flag_key,
+      scope: parsed.scope,
+      scopeId: parsed.scopeId,
+      active: Boolean(row.enabled),
+      description: row.description,
+      updatedAt: new Date(row.updated_at).toISOString(),
+      runtimeEnforced: true,
+    };
+  }
+
+  async listKillSwitchesDurable(
+    tx?: VoiceQueryExecutor,
+  ): Promise<DurableKillSwitchRecord[]> {
+    const db = this.resolveDbExecutor(tx);
+    const result = await db.query<{
+      flag_key: string;
+      enabled: boolean;
+      description: string;
+      updated_at: string | Date;
+    }>(
+      `SELECT flag_key, enabled, description, updated_at
+       FROM admin.feature_flags
+       WHERE tenant_id IS NULL
+         AND (flag_key = $1 OR flag_key LIKE $2)
+       ORDER BY flag_key ASC`,
+      [VOICE_ADMISSION_STOP_FLAG, `${VOICE_SCOPED_KILL_SWITCH_PREFIX}%`],
+    );
+
+    const records: DurableKillSwitchRecord[] = [];
+    for (const row of result.rows) {
+      const parsed = parseVoiceKillSwitchFlagKey(row.flag_key);
+      if (!parsed) continue;
+      records.push({
+        flagKey: row.flag_key,
+        scope: parsed.scope,
+        scopeId: parsed.scopeId,
+        active: Boolean(row.enabled),
+        description: row.description,
+        updatedAt: new Date(row.updated_at).toISOString(),
+        runtimeEnforced: isRuntimeEnforcedKillSwitchScope(parsed.scope),
+      });
+    }
+    return records;
+  }
+
+  async syncScopedKillSwitchesDurable(
+    tx?: VoiceQueryExecutor,
+  ): Promise<DurableKillSwitchRecord[]> {
+    const records = await this.listKillSwitchesDurable(tx);
+    for (const key of Array.from(this.killSwitches.keys())) {
+      if (!key.startsWith("global:")) {
+        this.killSwitches.delete(key);
+      }
+    }
+    for (const record of records) {
+      if (
+        record.scope !== "global" &&
+        record.runtimeEnforced &&
+        record.active
+      ) {
+        this.killSwitches.set(`${record.scope}:${record.scopeId}`, {
+          scope: record.scope,
+          scopeId: record.scopeId,
+          active: true,
+          reason: record.description,
+          activatedAt: record.updatedAt,
+          activatedBy: "durable-sync",
+          fallbackRoute: "backup_human_queue",
+        });
+      }
+    }
+    return records;
+  }
+
+  async assertScopedKillSwitchesAllowed(
+    tx: VoiceQueryExecutor,
+    input: {
+      brandId?: string | undefined;
+      lineId?: string | undefined;
+      dnis?: string | undefined;
+      language?: string | undefined;
+    },
+    errors?: {
+      unavailable: { code: string; message: string };
+      stopped: { code: string; message: string };
+    },
+  ): Promise<void> {
+    const unavailable = errors?.unavailable ?? {
+      code: "VOICE_PBX_STOP_STATE_UNAVAILABLE",
+      message: "Voice admission control is unavailable.",
+    };
+    const stopped = errors?.stopped ?? {
+      code: "VOICE_PBX_ADMISSION_STOPPED",
+      message: "New voice admission is stopped.",
+    };
+
+    if (this.isKillSwitchActive(input).active) {
+      throw new ApiRequestError(503, stopped.code, stopped.message);
+    }
+
+    const candidates = [
+      input.brandId?.trim()
+        ? `${VOICE_SCOPED_KILL_SWITCH_PREFIX}brand.${input.brandId.trim()}`
+        : null,
+      input.lineId?.trim()
+        ? `${VOICE_SCOPED_KILL_SWITCH_PREFIX}line.${input.lineId.trim()}`
+        : null,
+      input.dnis?.trim()
+        ? `${VOICE_SCOPED_KILL_SWITCH_PREFIX}line.${input.dnis.trim()}`
+        : null,
+      input.language?.trim()
+        ? `${VOICE_SCOPED_KILL_SWITCH_PREFIX}language.${input.language.trim()}`
+        : null,
+    ].filter((value): value is string => value !== null);
+
+    const keys = Array.from(new Set(candidates));
+    if (keys.length === 0) return;
+
+    let rows: Array<{ flag_key?: string; enabled: boolean }>;
+    try {
+      const result = await tx.query<{ flag_key?: string; enabled: boolean }>(
+        `SELECT flag_key, enabled
+         FROM admin.feature_flags
+         WHERE flag_key = ANY($1::text[]) AND tenant_id IS NULL FOR SHARE`,
+        [keys],
+      );
+      rows = result.rows;
+    } catch {
+      throw new ApiRequestError(503, unavailable.code, unavailable.message);
+    }
+
+    for (const row of rows) {
+      if (typeof row.enabled !== "boolean") {
+        throw new ApiRequestError(503, unavailable.code, unavailable.message);
+      }
+      if (row.enabled) {
+        throw new ApiRequestError(503, stopped.code, stopped.message);
+      }
+    }
+  }
+
+  // ============================================================================
+  // 6. Durable Line Bindings, Resource Scopes & Route Profiles (V0086)
+  // ============================================================================
+
+  async listLineBindingsDurable(
+    tx?: VoiceQueryExecutor,
+  ): Promise<VoiceLineBindingRecord[]> {
+    const db = this.resolveDbExecutor(tx);
+    const result = await db.query<{
+      line_binding_id: string;
+      provider_account_id: string;
+      dnis: string;
+      brand_id: string;
+      operating_profile_id: string;
+      queue_id: string | null;
+      enabled: boolean;
+      version: number;
+    }>(
+      `SELECT line_binding_id, provider_account_id, dnis, brand_id,
+              operating_profile_id, queue_id, enabled, version
+       FROM voice.line_binding
+       ORDER BY updated_at DESC, dnis ASC`,
+    );
+    return result.rows.map((row) => ({
+      lineBindingId: String(row.line_binding_id),
+      providerAccountId: String(row.provider_account_id),
+      dnis: String(row.dnis),
+      brandId: String(row.brand_id),
+      operatingProfileId: String(row.operating_profile_id),
+      queueId: row.queue_id ? String(row.queue_id) : null,
+      enabled: Boolean(row.enabled),
+      version: Number(row.version),
+    }));
+  }
+
+  async upsertLineBindingDurable(
+    tx: VoiceQueryExecutor | undefined,
+    input: {
+      providerAccountId: string;
+      dnis: string;
+      brandId: string;
+      operatingProfileId: string;
+      queueId?: string | null;
+      enabled?: boolean;
+    },
+  ): Promise<VoiceLineBindingRecord> {
+    const providerAccountId = input.providerAccountId.trim();
+    const dnis = input.dnis.trim();
+    const brandId = input.brandId.trim();
+    const operatingProfileId = input.operatingProfileId.trim();
+    if (!providerAccountId || !dnis || !brandId || !operatingProfileId) {
+      throw new ApiRequestError(
+        400,
+        "VALIDATION_ERROR",
+        "providerAccountId, dnis, brandId, and operatingProfileId are required.",
+      );
+    }
+    const db = this.resolveDbExecutor(tx);
+    const enabled = input.enabled ?? true;
+    const result = await db.query<{
+      line_binding_id: string;
+      provider_account_id: string;
+      dnis: string;
+      brand_id: string;
+      operating_profile_id: string;
+      queue_id: string | null;
+      enabled: boolean;
+      version: number;
+    }>(
+      `INSERT INTO voice.line_binding (
+         provider_account_id, dnis, brand_id, operating_profile_id, queue_id, enabled, version
+       ) VALUES ($1, $2, $3, $4, $5, $6, 1)
+       ON CONFLICT (provider_account_id, dnis) WHERE enabled
+       DO UPDATE SET
+         brand_id = EXCLUDED.brand_id,
+         operating_profile_id = EXCLUDED.operating_profile_id,
+         queue_id = EXCLUDED.queue_id,
+         enabled = EXCLUDED.enabled,
+         version = voice.line_binding.version + 1,
+         updated_at = NOW()
+       RETURNING line_binding_id, provider_account_id, dnis, brand_id,
+                 operating_profile_id, queue_id, enabled, version`,
+      [
+        providerAccountId,
+        dnis,
+        brandId,
+        operatingProfileId,
+        input.queueId?.trim() || null,
+        enabled,
+      ],
+    );
+    const row = result.rows[0]!;
+    return {
+      lineBindingId: String(row.line_binding_id),
+      providerAccountId: String(row.provider_account_id),
+      dnis: String(row.dnis),
+      brandId: String(row.brand_id),
+      operatingProfileId: String(row.operating_profile_id),
+      queueId: row.queue_id ? String(row.queue_id) : null,
+      enabled: Boolean(row.enabled),
+      version: Number(row.version),
+    };
+  }
+
+  async setLineBindingEnabledDurable(
+    tx: VoiceQueryExecutor | undefined,
+    lineBindingId: string,
+    enabled: boolean,
+  ): Promise<VoiceLineBindingRecord | null> {
+    const normalizedId = lineBindingId.trim();
+    if (!UUID_PATTERN.test(normalizedId)) {
+      throw new ApiRequestError(
+        400,
+        "VALIDATION_ERROR",
+        "lineBindingId must be a valid UUID.",
+      );
+    }
+    const db = this.resolveDbExecutor(tx);
+    const result = await db.query<{
+      line_binding_id: string;
+      provider_account_id: string;
+      dnis: string;
+      brand_id: string;
+      operating_profile_id: string;
+      queue_id: string | null;
+      enabled: boolean;
+      version: number;
+    }>(
+      `UPDATE voice.line_binding
+       SET enabled = $2, version = version + 1, updated_at = NOW()
+       WHERE line_binding_id = $1
+       RETURNING line_binding_id, provider_account_id, dnis, brand_id,
+                 operating_profile_id, queue_id, enabled, version`,
+      [normalizedId, enabled],
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    return {
+      lineBindingId: String(row.line_binding_id),
+      providerAccountId: String(row.provider_account_id),
+      dnis: String(row.dnis),
+      brandId: String(row.brand_id),
+      operatingProfileId: String(row.operating_profile_id),
+      queueId: row.queue_id ? String(row.queue_id) : null,
+      enabled: Boolean(row.enabled),
+      version: Number(row.version),
+    };
+  }
+
+  async listResourceScopesDurable(
+    tx?: VoiceQueryExecutor,
+  ): Promise<VoiceResourceScopeRecord[]> {
+    const db = this.resolveDbExecutor(tx);
+    const result = await db.query<{
+      scope_id: string;
+      brand_id: string;
+      operating_unit_id: string | null;
+      runtime_mapping: Record<string, unknown> | null;
+      granted_by: string;
+      status: string;
+      version: number;
+    }>(
+      `SELECT scope_id, brand_id, operating_unit_id, runtime_mapping,
+              granted_by, status, version
+       FROM voice.resource_scope
+       ORDER BY created_at DESC`,
+    );
+    return result.rows.map((row) => ({
+      scopeId: String(row.scope_id),
+      brandId: String(row.brand_id),
+      operatingUnitId: row.operating_unit_id
+        ? String(row.operating_unit_id)
+        : null,
+      runtimeMapping: (row.runtime_mapping ?? {}) as Record<string, unknown>,
+      grantedBy: String(row.granted_by),
+      status: String(row.status),
+      version: Number(row.version),
+    }));
+  }
+
+  async listRouteProfilesDurable(
+    tx?: VoiceQueryExecutor,
+  ): Promise<VoiceRouteProfileRecord[]> {
+    const db = this.resolveDbExecutor(tx);
+    const result = await db.query<{
+      profile_id: string;
+      version: number;
+      models: Record<string, unknown> | null;
+      languages: unknown;
+      retry_policy: Record<string, unknown> | null;
+      capabilities: Record<string, unknown> | null;
+      recording_policy: Record<string, unknown> | null;
+      human_fallback: Record<string, unknown> | null;
+      created_at: string | Date;
+    }>(
+      `SELECT profile_id, version, models, languages, retry_policy,
+              capabilities, recording_policy, human_fallback, created_at
+       FROM voice.route_profile
+       ORDER BY created_at DESC, version DESC`,
+    );
+    return result.rows.map((row) => ({
+      profileId: String(row.profile_id),
+      version: Number(row.version),
+      models: (row.models ?? {}) as Record<string, unknown>,
+      languages: Array.isArray(row.languages)
+        ? row.languages.map((item) => String(item))
+        : [],
+      retryPolicy: (row.retry_policy ?? {}) as Record<string, unknown>,
+      capabilities: (row.capabilities ?? {}) as Record<string, unknown>,
+      recordingPolicy: (row.recording_policy ?? {}) as Record<string, unknown>,
+      humanFallback: (row.human_fallback ?? {}) as Record<string, unknown>,
+      createdAt: new Date(row.created_at).toISOString(),
+    }));
+  }
+
+  async publishRouteProfileDurable(
+    tx: VoiceQueryExecutor | undefined,
+    profile: Omit<VoiceRouteProfileRecord, "createdAt">,
+  ): Promise<VoiceRouteProfileRecord> {
+    const profileId = profile.profileId?.trim() ?? "";
+    if (!UUID_PATTERN.test(profileId)) {
+      throw new ApiRequestError(
+        400,
+        "VALIDATION_ERROR",
+        "profileId must be a valid UUID.",
+      );
+    }
+    if (!Number.isSafeInteger(profile.version) || profile.version < 1) {
+      throw new ApiRequestError(
+        400,
+        "VALIDATION_ERROR",
+        "version must be a positive integer.",
+      );
+    }
+    const languages = Array.isArray(profile.languages)
+      ? profile.languages.map((item) => String(item).trim()).filter(Boolean)
+      : [];
+    if (languages.length === 0) {
+      throw new ApiRequestError(
+        400,
+        "VALIDATION_ERROR",
+        "languages must include at least one language code.",
+      );
+    }
+
+    const db = this.resolveDbExecutor(tx);
+    try {
+      const result = await db.query<{
+        profile_id: string;
+        version: number;
+        models: Record<string, unknown> | null;
+        languages: unknown;
+        retry_policy: Record<string, unknown> | null;
+        capabilities: Record<string, unknown> | null;
+        recording_policy: Record<string, unknown> | null;
+        human_fallback: Record<string, unknown> | null;
+        created_at: string | Date;
+      }>(
+        `INSERT INTO voice.route_profile (
+           profile_id, version, models, languages, retry_policy,
+           capabilities, recording_policy, human_fallback
+         ) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb)
+         RETURNING profile_id, version, models, languages, retry_policy,
+                   capabilities, recording_policy, human_fallback, created_at`,
+        [
+          profileId,
+          profile.version,
+          JSON.stringify(profile.models ?? {}),
+          JSON.stringify(languages),
+          JSON.stringify(profile.retryPolicy ?? {}),
+          JSON.stringify(profile.capabilities ?? {}),
+          JSON.stringify(profile.recordingPolicy ?? {}),
+          JSON.stringify(profile.humanFallback ?? {}),
+        ],
+      );
+      const row = result.rows[0]!;
+      const record: VoiceRouteProfileRecord = {
+        profileId: String(row.profile_id),
+        version: Number(row.version),
+        models: (row.models ?? {}) as Record<string, unknown>,
+        languages: Array.isArray(row.languages)
+          ? row.languages.map((item) => String(item))
+          : languages,
+        retryPolicy: (row.retry_policy ?? {}) as Record<string, unknown>,
+        capabilities: (row.capabilities ?? {}) as Record<string, unknown>,
+        recordingPolicy: (row.recording_policy ?? {}) as Record<
+          string,
+          unknown
+        >,
+        humanFallback: (row.human_fallback ?? {}) as Record<string, unknown>,
+        createdAt: new Date(row.created_at).toISOString(),
+      };
+      this.routeProfiles.set(`${record.profileId}:${record.version}`, record);
+      this.logger.log(
+        `Published durable immutable voice route profile: ${record.profileId} version ${record.version}`,
+      );
+      return record;
+    } catch (error) {
+      const pgCode =
+        typeof error === "object" && error !== null && "code" in error
+          ? String((error as { code?: unknown }).code)
+          : "";
+      if (pgCode === "23505") {
+        throw new ApiRequestError(
+          409,
+          "ROUTE_PROFILE_IMMUTABLE",
+          `Voice route profile ${profileId} version ${profile.version} is immutable and already published. Create a new version instead.`,
+          { profileId, version: profile.version },
+        );
+      }
+      throw error;
+    }
+  }
+
   /**
    * SD §13.2 & SD §15.4 / UV-AC-030:
    * "切換版本、限流或緊急停用新的 AI 受理: 已提交交易可查明及交接，新來電有可用路由，所有通話保留版本"
@@ -651,7 +1401,10 @@ export class VoicePolicyService {
         provider: input.providerAccountId || "unknown",
         route_profile_version: 1,
       });
-      if (this.repository && typeof this.repository.insertCallAdmission === "function") {
+      if (
+        this.repository &&
+        typeof this.repository.insertCallAdmission === "function"
+      ) {
         await this.repository
           .insertCallAdmission({
             providerAccountId: input.providerAccountId,
@@ -663,7 +1416,9 @@ export class VoicePolicyService {
             lineBindingId: input.lineId ?? null,
           })
           .catch((err) => {
-            this.logger.warn(`Failed to insert call admission overflow: ${err}`);
+            this.logger.warn(
+              `Failed to insert call admission overflow: ${err}`,
+            );
           });
       }
       return {
@@ -685,7 +1440,10 @@ export class VoicePolicyService {
       };
     }
 
-    if (this.repository && typeof this.repository.insertCallAdmission === "function") {
+    if (
+      this.repository &&
+      typeof this.repository.insertCallAdmission === "function"
+    ) {
       await this.repository
         .insertCallAdmission({
           providerAccountId: input.providerAccountId,
@@ -744,7 +1502,8 @@ export class VoicePolicyService {
         return {
           commandId: cmd.commandId,
           reconciled: true,
-          orderId: cmd.orderId ?? `reconciled-order-${cmd.commandId.slice(0, 8)}`,
+          orderId:
+            cmd.orderId ?? `reconciled-order-${cmd.commandId.slice(0, 8)}`,
           status: "succeeded",
           note: "Pending command reconciled and preserved during admission suspension.",
         };

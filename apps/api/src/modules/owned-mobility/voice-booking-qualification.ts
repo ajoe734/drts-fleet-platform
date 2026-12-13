@@ -20,21 +20,30 @@ export function applyVoiceBookingQualification(
   snapshot: QualifiedVoiceBookingSnapshot,
 ): OwnedOrderRecord {
   const qualification = snapshot.bookingQualification;
+  const isRealtime =
+    order.dispatchSemantics === "realtime" &&
+    (!order.serviceProductCode ||
+      order.serviceProductCode === "taxi_realtime") &&
+    qualification.serviceProductCode === "taxi_realtime" &&
+    qualification.timingMode === "on_demand" &&
+    !order.reservationWindowStart &&
+    !order.reservationWindowEnd;
+  const isScheduledReservation =
+    order.dispatchSemantics === "reservation" &&
+    (!order.serviceProductCode ||
+      order.serviceProductCode === "taxi_reservation") &&
+    qualification.serviceProductCode === "taxi_reservation" &&
+    qualification.timingMode === "scheduled" &&
+    Number.isFinite(Date.parse(qualification.requestedAt));
   if (
     order.orderDomain !== "owned" ||
     order.orderSource !== "phone" ||
     order.serviceBucket !== "standard_taxi" ||
-    order.dispatchSemantics !== "realtime" ||
-    order.reservationWindowStart ||
-    order.reservationWindowEnd ||
     order.operatingAuthorizationId ||
     (order.runtimeProfileCode &&
       order.runtimeProfileCode !== "ordinary_taxi") ||
-    (order.serviceProductCode &&
-      order.serviceProductCode !== "taxi_realtime") ||
     qualification.runtimeProfileCode !== "ordinary_taxi" ||
-    qualification.serviceProductCode !== "taxi_realtime" ||
-    qualification.timingMode !== "on_demand"
+    (!isRealtime && !isScheduledReservation)
   ) {
     throw new ApiRequestError(
       409,
@@ -60,8 +69,8 @@ export function applyVoiceBookingQualification(
     bookingRequirements,
     bookingQualification: structuredClone(qualification),
     runtimeProfileCode: "ordinary_taxi",
-    serviceProductCode: "taxi_realtime",
-    timingMode: "on_demand",
+    serviceProductCode: qualification.serviceProductCode,
+    timingMode: qualification.timingMode,
     pickup: structuredClone(qualification.pickup.address),
     dropoff: structuredClone(qualification.dropoff.address),
     passenger: { ...bookingRequirements.passengerContact },

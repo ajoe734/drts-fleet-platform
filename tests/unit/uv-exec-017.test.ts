@@ -59,18 +59,22 @@ function createSessionRecord(
   };
 }
 
-function buildTestHarness(options: {
-  sessionOverrides?: Partial<VoiceSessionRecord>;
-  pendingReceipts?: VoiceCommandReceiptRecord[];
-  activeConfirmation?: VoiceConfirmationRecord | null;
-} = {}) {
+function buildTestHarness(
+  options: {
+    sessionOverrides?: Partial<VoiceSessionRecord>;
+    pendingReceipts?: VoiceCommandReceiptRecord[];
+    activeConfirmation?: VoiceConfirmationRecord | null;
+  } = {},
+) {
   let currentSession = createSessionRecord(options.sessionOverrides);
   const pendingReceipts = options.pendingReceipts ?? [];
   let activeConf = options.activeConfirmation ?? null;
 
   const sessionRepository = {
     findSessionById: vi.fn(async (id: string) => {
-      return id === currentSession.voiceSessionId ? { ...currentSession } : null;
+      return id === currentSession.voiceSessionId
+        ? { ...currentSession }
+        : null;
     }),
     casUpdateSessionControl: vi.fn(
       async (
@@ -78,7 +82,10 @@ function buildTestHarness(options: {
         expectedVersion: number,
         patch: Partial<VoiceSessionRecord>,
       ) => {
-        if (id !== currentSession.voiceSessionId || currentSession.sessionVersion !== expectedVersion) {
+        if (
+          id !== currentSession.voiceSessionId ||
+          currentSession.sessionVersion !== expectedVersion
+        ) {
           return null;
         }
         currentSession = {
@@ -216,7 +223,9 @@ describe("UV-EXEC-017: 真人轉接 coordinator 與排隊控制權移交", () =>
       expect(result.coordinatorClaims.scopes).toContain("session_execute");
       expect(result.coordinatorClaims.scopes).toContain("order_read_bound");
       expect(result.coordinatorClaims.scopes).toContain("handoff_request");
-      expect(result.coordinatorClaims.scopes).not.toContain("order_create_bound");
+      expect(result.coordinatorClaims.scopes).not.toContain(
+        "order_create_bound",
+      );
     });
 
     it("enforces mutual exclusion: stale AI write using superseded lease or version is rejected", async () => {
@@ -267,7 +276,8 @@ describe("UV-EXEC-017: 真人轉接 coordinator 與排隊控制權移交", () =>
       };
 
       // Before handoff: tool result from current owner/lease is accepted
-      const beforeHandoff = await h.handoffService.handleLateAiToolResult(toolCommand);
+      const beforeHandoff =
+        await h.handoffService.handleLateAiToolResult(toolCommand);
       expect(beforeHandoff.accepted).toBe(true);
       expect(beforeHandoff.audited).toBe(false);
 
@@ -280,7 +290,8 @@ describe("UV-EXEC-017: 真人轉接 coordinator 與排隊控制權移交", () =>
       });
 
       // Another late AI tool result from epoch 1 arrives after handoff
-      const afterHandoff = await h.handoffService.handleLateAiToolResult(toolCommand);
+      const afterHandoff =
+        await h.handoffService.handleLateAiToolResult(toolCommand);
 
       // Result must NOT be accepted for state execution, but audited for compliance
       expect(afterHandoff.accepted).toBe(false);
@@ -439,15 +450,74 @@ describe("UV-EXEC-017: 真人轉接 coordinator 與排隊控制權移交", () =>
 
       // Agent is assigned
       await h.handoffQueueService.assignAgent(queueItem.handoffId, "agent-007");
-      expect((await h.handoffQueueService.getHandoffItem(queueItem.handoffId))?.status).toBe("assigned");
+      expect(
+        (await h.handoffQueueService.getHandoffItem(queueItem.handoffId))
+          ?.status,
+      ).toBe("assigned");
 
       // Request CTI bridge: even when accepted, status must remain "bridging" (pending)
-      await h.handoffQueueService.requestBridge(queueItem.handoffId, ctiAdapter, "sandbox");
-      expect((await h.handoffQueueService.getHandoffItem(queueItem.handoffId))?.status).toBe("bridging");
+      await h.handoffQueueService.requestBridge(
+        queueItem.handoffId,
+        ctiAdapter,
+        "sandbox",
+      );
+      expect(
+        (await h.handoffQueueService.getHandoffItem(queueItem.handoffId))
+          ?.status,
+      ).toBe("bridging");
 
       // Only upon explicit confirmation does it become connected
       await h.handoffQueueService.confirmBridge(queueItem.handoffId);
-      expect((await h.handoffQueueService.getHandoffItem(queueItem.handoffId))?.status).toBe("connected");
+      expect(
+        (await h.handoffQueueService.getHandoffItem(queueItem.handoffId))
+          ?.status,
+      ).toBe("connected");
+    });
+
+    it("never advances ownership using another session's handoff", async () => {
+      const h = buildTestHarness();
+      await h.handoffService.initiateHandoff({
+        voiceSessionId: VOICE_SESSION_ID,
+        expectedSessionVersion: 1,
+        expectedLeaseEpoch: 1,
+        reason: "customer_requested",
+      });
+      const foreign = await h.handoffQueueService.enqueue({
+        voiceSessionId: "33333333-3333-4333-8333-333333333333",
+        callId: "other-call",
+        resourceScopeId: RESOURCE_SCOPE_ID,
+        reason: "fixture",
+      });
+      await h.handoffQueueService.assignAgent(foreign.handoffId, "agent-007");
+      const awaiting = await h.handoffQueueService.requestBridge(
+        foreign.handoffId,
+      );
+      const command = {
+        voiceSessionId: VOICE_SESSION_ID,
+        handoffId: foreign.handoffId,
+        expectedSessionVersion: 2,
+        expectedLeaseEpoch: 2,
+        agentId: "agent-007",
+        resourceScopeId: RESOURCE_SCOPE_ID,
+        expectedBridgeAttempt: awaiting.bridgeAttempts,
+      };
+      const rejected = await h.handoffService
+        .completeHandoffToHuman(command)
+        .then(
+          () => false,
+          () => true,
+        );
+      expect({
+        rejected,
+        owner: h.getSession().controlOwner,
+        foreignStatus: (
+          await h.handoffQueueService.getHandoffItem(foreign.handoffId)
+        )?.status,
+      }).toEqual({
+        rejected: true,
+        owner: "coordinator",
+        foreignStatus: "bridging",
+      });
     });
 
     it("handles unanswered queue timeout (未接) properly", async () => {
@@ -468,6 +538,70 @@ describe("UV-EXEC-017: 真人轉接 coordinator 與排隊控制權移交", () =>
       expect(unanswered.lastError).toBe("queue_wait_timeout_exceeded");
     });
 
+    it("keeps a connected call and unrelated queue item intact on a foreign hangup", async () => {
+      const h = buildTestHarness();
+      const init = await h.handoffService.initiateHandoff({
+        voiceSessionId: VOICE_SESSION_ID,
+        expectedSessionVersion: 1,
+        expectedLeaseEpoch: 1,
+        reason: "customer_requested",
+      });
+      await h.handoffQueueService.assignAgent(init.handoffId, "agent-007");
+      const bridge = await h.handoffQueueService.requestBridge(init.handoffId);
+      await h.handoffService.completeHandoffToHuman({
+        voiceSessionId: VOICE_SESSION_ID,
+        handoffId: init.handoffId,
+        expectedSessionVersion: 2,
+        expectedLeaseEpoch: 2,
+        agentId: "agent-007",
+        resourceScopeId: RESOURCE_SCOPE_ID,
+        expectedBridgeAttempt: bridge.bridgeAttempts,
+      });
+      const foreign = await h.handoffQueueService.enqueue({
+        voiceSessionId: "33333333-3333-4333-8333-333333333333",
+        callId: "foreign-call",
+        resourceScopeId: RESOURCE_SCOPE_ID,
+        reason: "fixture",
+      });
+      const command = {
+        voiceSessionId: VOICE_SESSION_ID,
+        handoffId: foreign.handoffId,
+        hangupReason: "caller_hangup" as const,
+        callerStillConnected: false,
+        expectedSessionVersion: 3,
+        expectedLeaseEpoch: 3,
+        resourceScopeId: RESOURCE_SCOPE_ID,
+        expectedBridgeAttempt: bridge.bridgeAttempts,
+      };
+      const rejected = await h.handoffService
+        .handlePostBridgeDrop(command)
+        .then(
+          () => false,
+          () => true,
+        );
+      expect({
+        rejected,
+        mediaState: h.getSession().mediaState,
+        otherQueue: (
+          await h.handoffQueueService.getHandoffItem(foreign.handoffId)
+        )?.status,
+      }).toEqual({
+        rejected: true,
+        mediaState: "active",
+        otherQueue: "queued",
+      });
+
+      // A stale event for this call is rejected as well.
+      await expect(
+        h.handoffService.handlePostBridgeDrop({
+          ...command,
+          handoffId: init.handoffId,
+          expectedLeaseEpoch: 2,
+        }),
+      ).rejects.toMatchObject({ code: "VOICE_SESSION_NOT_OWNER" });
+      expect(h.getSession().mediaState).toBe("active");
+    });
+
     it("handles post-bridge drop: closes session on caller drop, but redispatches on agent drop (接後掉線及重新分派)", async () => {
       const h = buildTestHarness();
       const init = await h.handoffService.initiateHandoff({
@@ -477,14 +611,23 @@ describe("UV-EXEC-017: 真人轉接 coordinator 與排隊控制權移交", () =>
         reason: "customer_requested",
       });
 
-      // Complete handoff to human
-      await h.handoffService.completeHandoffToHuman({
+      await h.handoffQueueService.assignAgent(init.handoffId, "agent-007");
+      const bridging = await h.handoffQueueService.requestBridge(
+        init.handoffId,
+      );
+      const completion = {
         voiceSessionId: VOICE_SESSION_ID,
         handoffId: init.handoffId,
         expectedSessionVersion: 2,
         expectedLeaseEpoch: 2,
         agentId: "agent-007",
-      });
+        resourceScopeId: RESOURCE_SCOPE_ID,
+        expectedBridgeAttempt: bridging.bridgeAttempts,
+      };
+      const human = await h.handoffService.completeHandoffToHuman(completion);
+      expect(await h.handoffService.completeHandoffToHuman(completion)).toEqual(
+        human,
+      );
 
       expect(h.getSession().controlOwner).toBe("human");
       expect(h.getSession().leaseEpoch).toBe(3);
@@ -492,12 +635,23 @@ describe("UV-EXEC-017: 真人轉接 coordinator 與排隊控制權移交", () =>
       expect(h.getSession().dialogState).toBe("human_controlled");
 
       // Case A: Agent drops (callee_hangup), but caller is still on the line
-      const agentDropResult = await h.handoffService.handlePostBridgeDrop({
+      const agentDrop = {
         voiceSessionId: VOICE_SESSION_ID,
         handoffId: init.handoffId,
-        hangupReason: "callee_hangup",
+        hangupReason: "callee_hangup" as const,
         callerStillConnected: true,
         expectedSessionVersion: 3,
+        expectedLeaseEpoch: 3,
+        resourceScopeId: RESOURCE_SCOPE_ID,
+        expectedBridgeAttempt: bridging.bridgeAttempts,
+        agentId: "agent-007",
+      };
+      const agentDropResult =
+        await h.handoffService.handlePostBridgeDrop(agentDrop);
+      await expect(
+        h.handoffService.handlePostBridgeDrop(agentDrop),
+      ).rejects.toMatchObject({
+        code: "VOICE_HANDOFF_INVALID_STATE",
       });
 
       // Verify re-dispatch: control returns to coordinator with incremented leaseEpoch, queue item re-enqueued
@@ -508,19 +662,29 @@ describe("UV-EXEC-017: 真人轉接 coordinator 與排隊控制權移交", () =>
       expect(agentDropResult.session?.leaseEpoch).toBe(4);
       expect(agentDropResult.session?.dialogState).toBe("handoff_pending");
 
-      const requeuedItem = await h.handoffQueueService.getHandoffItem(init.handoffId);
+      const requeuedItem = await h.handoffQueueService.getHandoffItem(
+        init.handoffId,
+      );
       expect(requeuedItem?.status).toBe("queued");
       expect(requeuedItem?.redispatchCount).toBe(1);
       expect(requeuedItem?.assignedAgentId).toBeNull();
 
       // Case B: Caller hangs up (caller_hangup)
-      const callerDropResult = await h.handoffService.handlePostBridgeDrop({
+      const callerDrop = {
         voiceSessionId: VOICE_SESSION_ID,
         handoffId: init.handoffId,
-        hangupReason: "caller_hangup",
+        hangupReason: "caller_hangup" as const,
         callerStillConnected: false,
         expectedSessionVersion: 4,
-      });
+        expectedLeaseEpoch: 4,
+        resourceScopeId: RESOURCE_SCOPE_ID,
+        expectedBridgeAttempt: bridging.bridgeAttempts,
+      };
+      const callerDropResult =
+        await h.handoffService.handlePostBridgeDrop(callerDrop);
+      await expect(
+        h.handoffService.handlePostBridgeDrop(callerDrop),
+      ).resolves.toEqual(callerDropResult);
 
       // Session is closed
       expect(callerDropResult.callerStillConnected).toBe(false);
@@ -528,7 +692,9 @@ describe("UV-EXEC-017: 真人轉接 coordinator 與排隊控制權移交", () =>
       expect(callerDropResult.sessionClosed).toBe(true);
       expect(h.getSession().dialogState).toBe("closed");
       expect(h.getSession().mediaState).toBe("ended");
-      expect((await h.handoffQueueService.getHandoffItem(init.handoffId))?.status).toBe("caller_dropped");
+      expect(
+        (await h.handoffQueueService.getHandoffItem(init.handoffId))?.status,
+      ).toBe("caller_dropped");
     });
   });
 
@@ -715,16 +881,17 @@ describe("UV-EXEC-017: 真人轉接 coordinator 與排隊控制權移交", () =>
         speechText: "我不要叫車了",
       };
 
-      const inputResult = await h.handoffService.recordCustomerInputDuringHandoff(inputCmd);
+      const inputResult =
+        await h.handoffService.recordCustomerInputDuringHandoff(inputCmd);
 
       // Confirmation is invalidated, inputEpoch incremented, pendingInput is true
       expect(inputResult.invalidatedConfirmation).toBe(true);
       expect(inputResult.inputEpoch).toBe(2);
       expect(inputResult.session.confirmationState).toBe("invalidated");
       expect(inputResult.session.pendingInput).toBe(true);
-      expect(h.sessionRepository.invalidateActiveConfirmationForSession).toHaveBeenCalledWith(
-        VOICE_SESSION_ID,
-      );
+      expect(
+        h.sessionRepository.invalidateActiveConfirmationForSession,
+      ).toHaveBeenCalledWith(VOICE_SESSION_ID);
 
       // Coordinator does NOT create any order; commitStatus remains none
       expect(inputResult.session.commitStatus).toBe("none");

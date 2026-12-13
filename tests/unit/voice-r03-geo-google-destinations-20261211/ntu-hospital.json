@@ -1,0 +1,151 @@
+{
+  "destinations": [
+    {
+      "primary": {
+        "place": "places/fixture-place-3",
+        "placeId": "fixture-place-3",
+        "displayName": {
+          "text": "國立臺灣大學醫學院附設醫院",
+          "languageCode": "zh-TW"
+        },
+        "primaryType": "hospital",
+        "types": [
+          "hospital",
+          "establishment",
+          "general_hospital",
+          "health",
+          "point_of_interest",
+          "service"
+        ],
+        "formattedAddress": "100臺北市中正區東門里中山南路7號國立臺灣大學醫學院附設醫院",
+        "postalAddress": {
+          "regionCode": "TW",
+          "languageCode": "zh-TW",
+          "postalCode": "100",
+          "administrativeArea": "臺北市",
+          "locality": "中正區",
+          "addressLines": ["中山南路7號"]
+        },
+        "structureType": "POINT",
+        "location": {
+          "latitude": 25.00001,
+          "longitude": 121.00001
+        },
+        "addressComponents": [
+          {
+            "longText": "國立臺灣大學醫學院附設醫院",
+            "shortText": "國立臺灣大學醫學院附設醫院",
+            "types": ["point_of_interest", "establishment"],
+            "languageCode": "zh-TW"
+          },
+          {
+            "longText": "7號",
+            "shortText": "7號",
+            "types": ["street_number"],
+            "languageCode": "zh-TW"
+          },
+          {
+            "longText": "中山南路",
+            "shortText": "中山南路",
+            "types": ["route"],
+            "languageCode": "zh-TW"
+          },
+          {
+            "longText": "東門里",
+            "shortText": "東門里",
+            "types": ["administrative_area_level_3", "political"],
+            "languageCode": "zh-TW"
+          },
+          {
+            "longText": "中正區",
+            "shortText": "中正區",
+            "types": ["administrative_area_level_2", "political"],
+            "languageCode": "zh-TW"
+          },
+          {
+            "longText": "臺北市",
+            "shortText": "臺北市",
+            "types": ["administrative_area_level_1", "political"],
+            "languageCode": "zh-TW"
+          },
+          {
+            "longText": "台灣",
+            "shortText": "TW",
+            "types": ["country", "political"],
+            "languageCode": "zh-TW"
+          },
+          {
+            "longText": "100",
+            "shortText": "100",
+            "types": ["postal_code"],
+            "languageCode": "zh-TW"
+          }
+        ]
+      },
+      "navigationPoints": [
+        {
+          "navigationPointToken": "fixture-nav-24",
+          "location": {
+            "latitude": 25.00002,
+            "longitude": 121.00002
+          },
+          "travelModes": ["DRIVE", "WALK"],
+          "usages": ["PARKING"]
+        },
+        {
+          "navigationPointToken": "fixture-nav-25",
+          "displayName": {
+            "text": "臺大醫院訪客停車場",
+            "languageCode": "zh-TW"
+          },
+          "location": {
+            "latitude": 25.00003,
+            "longitude": 121.00003
+          },
+          "travelModes": ["DRIVE", "WALK"],
+          "usages": ["PARKING"]
+        },
+        {
+          "navigationPointToken": "fixture-nav-26",
+          "displayName": {
+            "text": "台大醫院國際會議中心停車場",
+            "languageCode": "zh-TW"
+          },
+          "location": {
+            "latitude": 25.00004,
+            "longitude": 121.00004
+          },
+          "travelModes": ["DRIVE", "WALK"],
+          "usages": ["PARKING"]
+        },
+        {
+          "navigationPointToken": "fixture-nav-27",
+          "location": {
+            "latitude": 25.00005,
+            "longitude": 121.00005
+          },
+          "travelModes": ["DRIVE", "WALK"],
+          "usages": ["DROPOFF", "PICKUP", "PARKING"]
+        },
+        {
+          "navigationPointToken": "fixture-nav-28",
+          "location": {
+            "latitude": 25.00006,
+            "longitude": 121.00006
+          },
+          "travelModes": ["DRIVE", "WALK"],
+          "usages": ["DROPOFF", "PICKUP", "PARKING"]
+        },
+        {
+          "navigationPointToken": "fixture-nav-29",
+          "location": {
+            "latitude": 25.00007,
+            "longitude": 121.00007
+          },
+          "travelModes": ["DRIVE", "WALK"],
+          "usages": ["DROPOFF", "PICKUP", "PARKING"]
+        }
+      ]
+    }
+  ]
+}

@@ -25,6 +25,9 @@
     "configured-preview": {
       "extends": "preview",
       "environment": "preview",
+      "ios": {
+        "autoIncrement": "buildNumber"
+      },
       "env": {
         "EXPO_PUBLIC_PASSENGER_MODE": "configured",
         "PASSENGER_IOS_APS_ENVIRONMENT": "production"

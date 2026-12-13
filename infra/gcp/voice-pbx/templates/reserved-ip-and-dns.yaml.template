@@ -1,0 +1,18 @@
+# DRTS Voice PBX pilot — reserved external IP + DNS plan (offline render template)
+# Static validation only; rendering this file does not reserve any address
+# or create/modify any Cloud DNS record.
+reservedAddress:
+  name: {{STATIC_IP_NAME}}
+  address: {{STATIC_IP_ADDRESS}}
+  project: {{PROJECT_ID}}
+  region: {{REGION}}
+  # addressType EXTERNAL has no "purpose" field: GCE_ENDPOINT (and every
+  # other compute addresses --purpose value) is valid only for INTERNAL
+  # addresses. https://docs.cloud.google.com/sdk/gcloud/reference/compute/addresses/create
+  addressType: EXTERNAL
+dnsRecord:
+  present: {{DNS_RECORD_PRESENT}}
+  name: {{DNS_RECORD_NAME}}
+  managedZone: {{DNS_MANAGED_ZONE}}
+  type: A
+  rrdatas: [{{STATIC_IP_ADDRESS}}]

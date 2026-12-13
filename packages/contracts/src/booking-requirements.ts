@@ -39,10 +39,10 @@ export interface BookingQualification {
   resourceScopeId: string;
   scopeVersion: number;
   runtimeProfileCode: "ordinary_taxi";
-  serviceProductCode: "taxi_realtime";
+  serviceProductCode: "taxi_realtime" | "taxi_reservation";
   requestedAt: string;
   timeZone: "Asia/Taipei";
-  timingMode: "on_demand";
+  timingMode: "on_demand" | "scheduled";
   pickup: VoiceResolvedLocation;
   dropoff: VoiceResolvedLocation;
   serviceArea: ServiceAreaEvaluationResult;
@@ -56,6 +56,6 @@ export const voiceAbsoluteTimeSchema = z
 export const voiceOrdinaryRuntimeMappingSchema = z
   .object({
     runtimeProfileCode: z.literal("ordinary_taxi"),
-    serviceProductCode: z.literal("taxi_realtime"),
+    serviceProductCode: z.enum(["taxi_realtime", "taxi_reservation"]),
   })
   .strict();

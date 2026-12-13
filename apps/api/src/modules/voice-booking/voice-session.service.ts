@@ -10,6 +10,7 @@ import {
 import { ApiRequestError } from "../../common/api-envelope";
 import type {
   VoiceCommandReceiptRecord,
+  VoiceSessionEventRecord,
   VoiceSessionRecord,
 } from "./voice-booking.repository";
 import {
@@ -33,6 +34,10 @@ import {
   encryptDialogueSnapshotContent,
   resolveDialogueSnapshotEncryptionKey,
 } from "./voice-dialogue-snapshot-crypto";
+import {
+  PBX_RECORDING_EVIDENCE_SOURCE,
+  isPbxRecordingConsentEvent,
+} from "./voice-evidence.service";
 
 /**
  * SD §5: the session state machine, ordered-event application and
@@ -64,11 +69,22 @@ export type RecordControlEventResult = {
   deduped: boolean;
   /** True if this event advanced the session's applied watermark. */
   applied: boolean;
-  /** True if the event is durably buffered but blocked behind a gap. */
+  /** True if the event could not apply at the current sequence or epoch. */
   gap: boolean;
   appliedThroughSequence: number;
+  /** The attempted dialogue event may retry after an applied PBX opening. */
+  retryAtSequence?: number;
   session: VoiceSessionRecord;
 };
+
+function isPbxOpeningEvent(
+  event: Pick<RecordControlEventCommand, "source" | "eventType">,
+): boolean {
+  return (
+    event.source === PBX_RECORDING_EVIDENCE_SOURCE &&
+    isPbxRecordingConsentEvent(event.eventType)
+  );
+}
 
 export type ControlCutoff = {
   mediaEpoch: number;
@@ -110,29 +126,108 @@ const PURGE_RECEIPT_SCAN_PAGE_LIMIT = 200;
  */
 const MAX_PURGE_RECEIPT_SCAN_PAGES = 50;
 
-const DIALOG_STATE_TRANSITIONS: Readonly<Record<string, readonly string[]>> = {
-  admitted: ["greeting", "handoff_pending", "closed"],
-  greeting: ["collecting", "handoff_pending", "closed"],
-  collecting: ["resolving", "handoff_pending", "closed"],
+export const DIALOG_STATE_TRANSITIONS: Readonly<
+  Record<string, readonly string[]>
+> = {
+  admitted: [
+    "greeting",
+    "collecting",
+    "handoff_wait",
+    "handoff_pending",
+    "closed",
+  ],
+  greeting: [
+    "collecting",
+    "resolving",
+    "reporting",
+    "handoff_wait",
+    "handoff_pending",
+    "closed",
+  ],
+  collecting: [
+    "resolving",
+    "confirming",
+    "reporting",
+    "handoff_wait",
+    "handoff_pending",
+    "closed",
+  ],
   resolving: [
     "collecting",
     "confirming",
     "reporting",
+    "handoff_wait",
     "handoff_pending",
     "closed",
   ],
-  confirming: ["collecting", "committing", "handoff_pending", "closed"],
+  confirming: [
+    "collecting",
+    "resolving",
+    "committing",
+    "reporting",
+    "handoff_wait",
+    "handoff_pending",
+    "closed",
+  ],
   committing: [
     "awaiting_dispatch",
     "reconciling",
+    "reporting",
+    "handoff_wait",
     "handoff_pending",
     "collecting",
     "closed",
   ],
-  reconciling: ["awaiting_dispatch", "handoff_pending", "closed"],
-  awaiting_dispatch: ["reporting", "handoff_pending", "closed"],
-  reporting: ["closed", "handoff_pending"],
-  handoff_pending: ["human_controlled", "callback_pending", "closed"],
+  reconciling: [
+    "awaiting_dispatch",
+    "reporting",
+    "handoff_wait",
+    "handoff_pending",
+    "collecting",
+    "closed",
+  ],
+  awaiting_dispatch: [
+    "reporting",
+    "collecting",
+    "handoff_wait",
+    "handoff_pending",
+    "closed",
+  ],
+  reporting: [
+    "collecting",
+    "resolving",
+    "confirming",
+    "handoff_wait",
+    "handoff_pending",
+    "closed",
+  ],
+  handoff_wait: [
+    "collecting",
+    "resolving",
+    "confirming",
+    "connecting",
+    "handoff_pending",
+    "human_controlled",
+    "callback_pending",
+    "closed",
+  ],
+  handoff_pending: [
+    "collecting",
+    "resolving",
+    "confirming",
+    "reporting",
+    "connecting",
+    "human_controlled",
+    "callback_pending",
+    "closed",
+  ],
+  connecting: [
+    "human_controlled",
+    "handoff_wait",
+    "collecting",
+    "callback_pending",
+    "closed",
+  ],
   human_controlled: ["handoff_pending", "closed"],
   callback_pending: ["closed"],
   closed: [],
@@ -142,6 +237,7 @@ export interface CloseSessionWithFinalizeRecordingCommand {
   voiceSessionId: string;
   expectedSessionVersion: number;
   expectedLeaseEpoch?: number | undefined;
+  pbxCarrierLegId?: string | undefined;
   closeEvent?:
     | {
         source?: string | undefined;
@@ -389,7 +485,124 @@ export class VoiceSessionService {
   async recordControlEvent(
     command: RecordControlEventCommand,
   ): Promise<RecordControlEventResult> {
-    const session = await this.requireSession(command.voiceSessionId);
+    if (
+      isPbxOpeningEvent(command) &&
+      typeof this.repository.withTransaction === "function"
+    ) {
+      return this.repository.withTransaction((tx) =>
+        this.applyControlEvent(command, tx),
+      );
+    }
+    return this.applyControlEvent(command);
+  }
+
+  async recordPbxDisclosureEvent(
+    expectedSessionVersion: number,
+    command: RecordControlEventCommand,
+  ) {
+    return this.repository.withTransaction(async (tx) => {
+      const session = await this.requireSession(
+        command.voiceSessionId,
+        tx,
+        true,
+      );
+      const conflict = () =>
+        new ApiRequestError(
+          409,
+          "VOICE_DRAFT_STALE",
+          "The PBX disclosure no longer matches the session.",
+        );
+      if (session.controlOwner !== "ai" || session.dialogState === "closed")
+        throw conflict();
+      const replay =
+        session.sessionVersion === expectedSessionVersion + 1 &&
+        session.lastAppliedControlSequence === command.sequence;
+      if (
+        !replay &&
+        (session.sessionVersion !== expectedSessionVersion ||
+          session.lastAppliedControlSequence !== command.sequence - 1)
+      )
+        throw conflict();
+      const result = await this.applyControlEvent(command, tx, true);
+      if (
+        result.gap ||
+        result.appliedThroughSequence !== command.sequence ||
+        (replay ? !result.deduped : !result.applied)
+      )
+        throw conflict();
+      return result;
+    });
+  }
+
+  /** Record a verified PBX readback and its later caller answer together.
+   * A conflicting control event rolls back both rows. Only exact retries
+   * of an already applied pair may reuse the original session version. */
+  async recordPbxReadbackEvents(
+    expected: { sessionVersion: number; inputEpoch: number },
+    events: readonly [RecordControlEventCommand, RecordControlEventCommand],
+  ): Promise<RecordControlEventResult> {
+    const [playback, answer] = events;
+    return this.repository.withTransaction(async (tx) => {
+      const session = await this.requireSession(
+        playback.voiceSessionId,
+        tx,
+        true,
+      );
+      const conflict = () =>
+        new ApiRequestError(
+          409,
+          "VOICE_DRAFT_STALE",
+          "The PBX readback no longer matches the session.",
+        );
+      if (
+        session.controlOwner !== "ai" ||
+        session.dialogState === "closed" ||
+        session.confirmationState !== "readback_playing" ||
+        session.pendingInput ||
+        session.inputEpoch !== expected.inputEpoch ||
+        session.lastResolvedInputEpoch !== expected.inputEpoch
+      )
+        throw conflict();
+      const replay =
+        session.lastAppliedControlSequence === answer.sequence &&
+        session.sessionVersion === expected.sessionVersion + 2;
+      if (
+        !replay &&
+        (session.lastAppliedControlSequence !== playback.sequence - 1 ||
+          session.sessionVersion !== expected.sessionVersion)
+      )
+        throw conflict();
+
+      const played = await this.applyControlEvent(playback, tx, true);
+      if (
+        played.gap ||
+        (replay
+          ? !played.deduped
+          : !played.applied ||
+            played.appliedThroughSequence !== playback.sequence)
+      )
+        throw conflict();
+      const answered = await this.applyControlEvent(answer, tx, true);
+      if (
+        answered.gap ||
+        answered.appliedThroughSequence !== answer.sequence ||
+        (replay ? !answered.deduped : !answered.applied)
+      )
+        throw conflict();
+      return answered;
+    });
+  }
+
+  private async applyControlEvent(
+    command: RecordControlEventCommand,
+    tx?: VoiceQueryExecutor,
+    strictSourceIdentity = false,
+  ): Promise<RecordControlEventResult> {
+    const session = await this.requireSession(
+      command.voiceSessionId,
+      tx,
+      tx !== undefined,
+    );
 
     // SD §5.3 fencing applies to control-event ingestion too: a worker whose
     // lease has already been superseded (handoff/reclaim advanced
@@ -404,6 +617,33 @@ export class VoiceSessionService {
       );
     }
 
+    // A timed-out opening call can still reach this endpoint after dialogue
+    // starts. Only the next slot or an exact replay may affect the ledger.
+    if (
+      isPbxOpeningEvent(command) &&
+      command.sequence > session.lastAppliedControlSequence
+    ) {
+      const appliedEpoch =
+        session.lastAppliedControlSequence > 0
+          ? await this.repository.findAppliedMediaEpoch(
+              command.voiceSessionId,
+              tx,
+            )
+          : null;
+      if (
+        command.sequence !== session.lastAppliedControlSequence + 1 ||
+        (appliedEpoch !== null && command.mediaEpoch !== appliedEpoch)
+      ) {
+        return {
+          deduped: false,
+          applied: false,
+          gap: true,
+          appliedThroughSequence: session.lastAppliedControlSequence,
+          session,
+        };
+      }
+    }
+
     // AUDIT-VOICE-APPLICATION-WIRING-20261003 R4-control dedup/application
     // correlation (Codex reopen, canonical 2026-10-03T19:24:15Z): `deduped`
     // only tells us the INSERT hit ONE of two independent unique indexes --
@@ -416,21 +656,24 @@ export class VoiceSessionService {
     // sequence/epoch/payload than `command` claims (a reused sourceEventId
     // pointed at new content). `command.*` must never again drive gap/apply
     // decisions below -- only `event`, the row actually proven durable, may.
-    const { event, deduped } = await this.repository.insertControlEvent({
-      voiceSessionId: command.voiceSessionId,
-      legId: command.legId ?? null,
-      source: command.source,
-      providerAccountId: command.providerAccountId ?? null,
-      sourceEventId: command.sourceEventId ?? null,
-      occurredAt: command.occurredAt,
-      sequence: command.sequence,
-      mediaEpoch: command.mediaEpoch,
-      inputEpoch: session.inputEpoch,
-      leaseEpoch: command.leaseEpoch,
-      eventType: command.eventType,
-      payload: command.payload,
-      payloadRef: command.payloadRef ?? null,
-    });
+    const { event, deduped } = await this.repository.insertControlEvent(
+      {
+        voiceSessionId: command.voiceSessionId,
+        legId: command.legId ?? null,
+        source: command.source,
+        providerAccountId: command.providerAccountId ?? null,
+        sourceEventId: command.sourceEventId ?? null,
+        occurredAt: command.occurredAt,
+        sequence: command.sequence,
+        mediaEpoch: command.mediaEpoch,
+        inputEpoch: session.inputEpoch,
+        leaseEpoch: command.leaseEpoch,
+        eventType: command.eventType,
+        payload: command.payload,
+        payloadRef: command.payloadRef ?? null,
+      },
+      tx,
+    );
 
     if (event.voiceSessionId !== command.voiceSessionId) {
       // The source identity this command claims is already durable under a
@@ -446,10 +689,22 @@ export class VoiceSessionService {
     if (
       deduped &&
       (event.sequence !== command.sequence ||
+        event.source !== command.source ||
+        ((strictSourceIdentity ||
+          isPbxOpeningEvent(event) ||
+          isPbxOpeningEvent(command)) &&
+          (event.sourceEventId ?? null) !== (command.sourceEventId ?? null)) ||
+        (strictSourceIdentity &&
+          (event.legId !== command.legId ||
+            event.providerAccountId !== command.providerAccountId ||
+            event.leaseEpoch !== command.leaseEpoch ||
+            Date.parse(event.occurredAt) !== Date.parse(command.occurredAt))) ||
         event.mediaEpoch !== command.mediaEpoch ||
         event.eventType !== command.eventType ||
         !isDeepStrictEqual(event.payload ?? null, command.payload ?? null))
     ) {
+      const retry = await this.retryAfterPbxOpening(command, event);
+      if (retry) return retry;
       // Same session, but this dedup hit resolved to a row that does not
       // match what `command` claims (a reused sourceEventId now pointing at
       // a different sequence/epoch, or the same (session, sequence) slot
@@ -468,7 +723,10 @@ export class VoiceSessionService {
     // hit -- so every gap/apply decision uses `event`'s own stored fields.
     const appliedEpoch =
       session.lastAppliedControlSequence > 0
-        ? await this.repository.findAppliedMediaEpoch(command.voiceSessionId)
+        ? await this.repository.findAppliedMediaEpoch(
+            command.voiceSessionId,
+            tx,
+          )
         : null;
 
     const isBootstrap = appliedEpoch === null;
@@ -584,6 +842,8 @@ export class VoiceSessionService {
       command.voiceSessionId,
       event.mediaEpoch,
       appliedThrough,
+      undefined,
+      tx,
     );
     for (const bufferedEvent of buffered) {
       if (bufferedEvent.sequence !== appliedThrough + 1) {
@@ -609,6 +869,7 @@ export class VoiceSessionService {
       command.voiceSessionId,
       session.sessionVersion,
       patch,
+      tx,
     );
     if (!updated) {
       throw new ApiRequestError(
@@ -624,6 +885,55 @@ export class VoiceSessionService {
       gap: false,
       appliedThroughSequence: appliedThrough,
       session: updated,
+    };
+  }
+
+  private async retryAfterPbxOpening(
+    command: RecordControlEventCommand,
+    occupied: VoiceSessionEventRecord,
+  ): Promise<RecordControlEventResult | undefined> {
+    if (
+      command.source !== "voice_media_worker" ||
+      !command.sourceEventId ||
+      !isPbxOpeningEvent(occupied) ||
+      occupied.sequence !== command.sequence ||
+      occupied.mediaEpoch !== command.mediaEpoch ||
+      occupied.leaseEpoch !== command.leaseEpoch
+    )
+      return undefined;
+
+    const session = await this.requireSession(command.voiceSessionId);
+    const appliedThrough = session.lastAppliedControlSequence;
+    const skipped = appliedThrough - command.sequence + 1;
+    // The opening contributes at most a disclosure and its answer. Every
+    // skipped position must belong to that opening in the same ownership
+    // epoch. Keep the ordinary conflict behavior for any dialogue event.
+    if (session.leaseEpoch !== command.leaseEpoch || skipped < 1 || skipped > 2)
+      return undefined;
+    const events = await this.repository.findControlEventsAfter(
+      command.voiceSessionId,
+      command.mediaEpoch,
+      command.sequence - 1,
+      skipped,
+    );
+    if (
+      events.length !== skipped ||
+      !events.every(
+        (event, offset) =>
+          isPbxOpeningEvent(event) &&
+          event.sequence === command.sequence + offset &&
+          event.leaseEpoch === command.leaseEpoch &&
+          event.legId === occupied.legId,
+      )
+    )
+      return undefined;
+    return {
+      deduped: false,
+      applied: false,
+      gap: true,
+      appliedThroughSequence: appliedThrough,
+      retryAtSequence: appliedThrough + 1,
+      session,
     };
   }
 
@@ -828,6 +1138,10 @@ export class VoiceSessionService {
    */
   async closeSessionWithFinalizeRecording(
     command: CloseSessionWithFinalizeRecordingCommand,
+    transaction?: {
+      executor?: VoiceQueryExecutor | undefined;
+      afterCommit: (callback: () => void) => void;
+    },
   ): Promise<CloseSessionWithFinalizeRecordingResult> {
     const runWork = async (tx?: VoiceQueryExecutor) => {
       const session = await this.repository.findSessionById(
@@ -929,6 +1243,36 @@ export class VoiceSessionService {
       const payload = closeEvent?.payload ?? null;
       const payloadRef = closeEvent?.payloadRef ?? null;
 
+      if (command.pbxCarrierLegId) {
+        if (!tx)
+          throw new ApiRequestError(
+            503,
+            "VOICE_API_UNREACHABLE",
+            "Closing a PBX leg requires durable storage.",
+          );
+        const leg = await tx.query<{ leg_id: string }>(
+          `UPDATE voice.call_leg
+             SET ended_at = GREATEST(started_at, $5::timestamptz)
+           WHERE leg_id = $1 AND voice_session_id = $2 AND provider_account_id = $3
+             AND provider_leg_id = $4 AND leg_role = 'inbound_carrier' AND ended_at IS NULL
+           RETURNING leg_id`,
+          [
+            command.pbxCarrierLegId,
+            session.voiceSessionId,
+            session.providerAccountId,
+            session.providerCallId,
+            occurredAt,
+          ],
+        );
+        if (leg.rows[0]?.leg_id !== command.pbxCarrierLegId) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_SESSION_NOT_OWNER",
+            "The exact inbound PBX carrier leg could not be closed.",
+          );
+        }
+      }
+
       // 1. Insert session event
       if (tx?.query) {
         await tx.query(
@@ -939,7 +1283,7 @@ export class VoiceSessionService {
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
           [
             session.voiceSessionId,
-            null,
+            command.pbxCarrierLegId ?? null,
             source,
             session.providerAccountId,
             sourceEventId,
@@ -999,11 +1343,20 @@ export class VoiceSessionService {
       return { session: updated, workItemEnqueued: true, deduped: false };
     };
 
-    const result =
-      typeof this.repository.withTransaction === "function"
+    const result = transaction
+      ? await runWork(transaction.executor)
+      : typeof this.repository.withTransaction === "function"
         ? await this.repository.withTransaction(runWork)
         : await runWork();
+    const emitMetrics = () => this.emitSessionCloseMetrics(result);
+    if (transaction) transaction.afterCommit(emitMetrics);
+    else emitMetrics();
+    return result;
+  }
 
+  private emitSessionCloseMetrics(
+    result: CloseSessionWithFinalizeRecordingResult,
+  ): void {
     if (this.usageService && result.workItemEnqueued) {
       try {
         const durationSec = Math.max(
@@ -1033,8 +1386,6 @@ export class VoiceSessionService {
         this.logger.warn(`Failed to record session metric on close: ${err}`);
       }
     }
-
-    return result;
   }
 
   /**

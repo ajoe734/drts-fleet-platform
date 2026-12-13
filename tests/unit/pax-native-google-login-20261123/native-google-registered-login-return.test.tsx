@@ -113,7 +113,21 @@ function loadNativeLoginScreenModule() {
       TextInput: "TextInput",
       View: "View",
     },
-    "@drts/passenger-client": { PassengerApiError },
+    "@drts/passenger-client": {
+      PassengerApiError,
+      PASSENGER_SUPPORT_PHONE: "",
+    },
+    // Screen styling and layout helpers are irrelevant to the callback
+    // parsers under test; stub them so the module can load outside React Native.
+    "@drts/ui-tokens": {
+      PASSENGER_P5_COLORS: new Proxy({}, { get: () => "#000000" }),
+    },
+    "../application/passenger-screen-header": {
+      PassengerScreenHeader: () => null,
+    },
+    "../../lib/native/read-with-timeout": {
+      readWithTimeout: <T,>(read: () => Promise<T>) => read(),
+    },
   };
   new Function("exports", "require", transpiled)(
     exportsObj,
@@ -500,9 +514,7 @@ describe("PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123: Google web-client 
     expect(link.getAttribute("href")).toBe(expectedNativeUrl);
     // Web BFF must not be called for a native-initiated transaction
     expect(env.bffCalls).toEqual([]);
-    expect(
-      env.oauthStore.rows.get(start.transactionId)?.consumedAt,
-    ).toBeNull();
+    expect(env.oauthStore.rows.get(start.transactionId)?.consumedAt).toBeNull();
 
     // 4. System browser hands the drtspassenger://auth/callback URL back to the same mobile session
     const fields = callbackFields(expectedNativeUrl, start.state);
@@ -560,9 +572,9 @@ describe("PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123: Google web-client 
     await waitFor(() =>
       expect(redirectSpy).toHaveBeenCalledExactlyOnceWith(expectedCancelUrl),
     );
-    expect(screen.getByTestId("native-oauth-return-status").textContent).toContain(
-      "您已取消社群帳號授權",
-    );
+    expect(
+      screen.getByTestId("native-oauth-return-status").textContent,
+    ).toContain("您已取消社群帳號授權");
     expect(env.bffCalls).toEqual([]);
     expect(callbackFields(expectedCancelUrl, start.state)).toBeNull();
     expect(env.googleTokenRequests).toHaveLength(0);

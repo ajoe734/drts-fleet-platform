@@ -112,19 +112,19 @@ function checkRail() {
   for (const [file, expected] of [
     [
       "rail.cjs",
-      "382a4658194a4aa9bfb6c182da72fbcaaf6cc7ad9aa216a689be4b17cfc7d8a3",
+      "df8d53d3a4ce26f7b2f2ee4a815f80f9b435cff697f4f4f14161fd0582d8f74c",
     ],
     [
       "run.cjs",
-      "0066f0089089aeae8be1f514d35ac5eaab9990b92d8ae2e5419eb882929d142a",
+      "630251e6f23a9aa837cd1acbb8be02a049baefce328ec57f515f217571833df8",
     ],
     [
       "preflight.cjs",
-      "ef4de5e235e2b3ebe208990fc022711eb3ac3b6fc2ed636c51ab7bdf6007a65d",
+      "3af0835384a24d1c878056442c783cd1dc968f941c02ddecb8b78a8b48408f49",
     ],
     [
       "driver-onboarding.cjs",
-      "63e0a238a2acc8545d740530b499989eb9707463cec86ed32d376ce4c7b304cc",
+      "75e8f0b8237a36a407cf055d2b3c97723ec09262ee3fe1a8d5fe01870627d0d2",
     ],
   ]) {
     if (

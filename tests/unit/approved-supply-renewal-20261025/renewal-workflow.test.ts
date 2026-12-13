@@ -18,7 +18,7 @@ const { EventEmitter2 } = createRequire(
   new URL("../../../apps/api/package.json", import.meta.url),
 )("@nestjs/event-emitter");
 
-function createRenewalTestContext() {
+export function createRenewalTestContext() {
   const audit = new AuditNotificationService();
   const events = new OpsDispatchEventsService(new EventEmitter2());
   const driverProfile = new DriverProfileService(audit);
@@ -35,10 +35,7 @@ function createRenewalTestContext() {
     registry,
     audit,
   );
-  const reviewService = new SupplyReviewService(
-    registry,
-    submissionRepository,
-  );
+  const reviewService = new SupplyReviewService(registry, submissionRepository);
   const fleetPartnerServiceStub = {
     getFleetPartner: async (fleetPartnerId: string) => ({
       fleetPartnerId,
@@ -87,7 +84,7 @@ function createRenewalTestContext() {
   };
 }
 
-async function onboardAndApproveFleetSupply(
+export async function onboardAndApproveFleetSupply(
   ctx: ReturnType<typeof createRenewalTestContext>,
   options?: {
     fleetPartnerId?: string;
@@ -95,6 +92,8 @@ async function onboardAndApproveFleetSupply(
     driverLicenseNo?: string;
     driverRegNo?: string;
     exclusiveOperatorId?: string;
+    businessDispatch?: boolean;
+    vehicleRegistrationUntil?: string;
   },
 ) {
   const fleetPartnerId = options?.fleetPartnerId ?? "fleet-ren-001";
@@ -118,7 +117,9 @@ async function onboardAndApproveFleetSupply(
       taxiDriverRegistrationNo: driverRegNo,
       taxiDriverRegistrationArea: "台北市",
       taxiDriverRegistrationExpiry: "2028-12-31",
-      supportedServiceProductCodes: ["taxi_realtime"],
+      supportedServiceProductCodes: options?.businessDispatch
+        ? ["enterprise_dispatch"]
+        : ["taxi_realtime"],
       preferredVehicleSubmissionId: null,
     },
   );
@@ -173,10 +174,11 @@ async function onboardAndApproveFleetSupply(
     "2025-01-01",
     "2028-12-31",
   );
-  const driverBeforeSubmit = await ctx.submissionService.getSupplySubmissionDetail(
-    fleetPartnerId,
-    driverSubId,
-  );
+  const driverBeforeSubmit =
+    await ctx.submissionService.getSupplySubmissionDetail(
+      fleetPartnerId,
+      driverSubId,
+    );
   await ctx.submissionService.submitSupplySubmission(
     fleetPartnerId,
     driverSubId,
@@ -211,14 +213,16 @@ async function onboardAndApproveFleetSupply(
     "fleet-manager-1",
     {
       plateNo,
-      licenseType: "taxi",
+      licenseType: options?.businessDispatch ? "business_vehicle" : "taxi",
       brand: "Toyota",
       model: "RAV4 Hybrid",
       modelYear: 2024,
       seatCount: 4,
       luggageCapacity: 2,
       businessArea: "台北市",
-      supportedServiceProductCodes: ["taxi_realtime"],
+      supportedServiceProductCodes: options?.businessDispatch
+        ? ["enterprise_dispatch"]
+        : ["taxi_realtime"],
       airportTransferEligible: true,
       fixedFareAllowed: true,
       currentDriverSubmissionId: driverSubId,
@@ -232,7 +236,7 @@ async function onboardAndApproveFleetSupply(
     vehicleSubId,
     "vehicle_registration",
     "2025-01-01",
-    "2029-12-31",
+    options?.vehicleRegistrationUntil ?? "2029-12-31",
   );
   await addVerifiedDoc(
     vehicleSubId,
@@ -438,7 +442,8 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025: approved supply rene
       );
     const initialVehicleReadiness = initialReadiness.find(
       (r) =>
-        r.subjectType === "vehicle" && r.subjectId === seeded.canonicalVehicleId,
+        r.subjectType === "vehicle" &&
+        r.subjectId === seeded.canonicalVehicleId,
     );
     expect(initialVehicleReadiness?.state).toBe("ready");
 
@@ -473,7 +478,8 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025: approved supply rene
       );
     const expiredVehicleReadiness = expiredReadiness.find(
       (r) =>
-        r.subjectType === "vehicle" && r.subjectId === seeded.canonicalVehicleId,
+        r.subjectType === "vehicle" &&
+        r.subjectId === seeded.canonicalVehicleId,
     )!;
     expect(expiredVehicleReadiness.state).toBe("not_ready");
     expect(expiredVehicleReadiness.reasonCodes).toContain("INSURANCE_EXPIRED");
@@ -716,7 +722,8 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025: approved supply rene
       );
     const restoredVehicleReadiness = restoredReadiness.find(
       (r) =>
-        r.subjectType === "vehicle" && r.subjectId === seeded.canonicalVehicleId,
+        r.subjectType === "vehicle" &&
+        r.subjectId === seeded.canonicalVehicleId,
     )!;
     expect(restoredVehicleReadiness.state).toBe("ready");
     expect(restoredVehicleReadiness.reasonCodes).toEqual([]);
@@ -1196,7 +1203,9 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025: approved supply rene
       .listPolicies()
       .filter((p) => p.vehicleId === seeded.canonicalVehicleId);
     expect(policiesAfterVolatileFail).toHaveLength(1);
-    expect(policiesAfterVolatileFail[0]?.supersededByPolicyId ?? null).toBeNull();
+    expect(
+      policiesAfterVolatileFail[0]?.supersededByPolicyId ?? null,
+    ).toBeNull();
     const activeVolatileEvents =
       await ctx.registryRepository.findActiveExpiryEventsForEntity(
         "policy",
@@ -1225,10 +1234,9 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025: approved supply rene
         }
       },
     );
-    vi.spyOn(
-      ctx.submissionRepository,
-      "lockSubmission",
-    ).mockResolvedValue({ ...inReview });
+    vi.spyOn(ctx.submissionRepository, "lockSubmission").mockResolvedValue({
+      ...inReview,
+    });
     vi.spyOn(
       ctx.submissionRepository,
       "loadApprovalArtifacts",

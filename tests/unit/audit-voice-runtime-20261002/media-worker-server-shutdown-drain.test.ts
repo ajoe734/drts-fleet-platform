@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { MediaWorkerServer } from "../../../apps/voice-media-worker/src/server/media-worker-server";
 import type { VoiceSessionComposer } from "../../../apps/voice-media-worker/src/server/session-composer";
 
@@ -74,6 +74,56 @@ describe("AUDIT-VOICE-RUNTIME-20261002: MediaWorkerServer.stop()/drain() await t
     resolveClose();
     await drainPromise;
     expect(drained).toBe(true);
+  });
+
+  it.each(["provider drain", "pending close"] as const)("reports the configured deadline when %s stalls", async (stage) => {
+    vi.useFakeTimers();
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { composer, resolveClose } = pendingCloseComposer();
+    if (stage === "pending close") composer.drain = async () => {};
+    const server = new MediaWorkerServer({ sessionComposer: composer });
+    const onDrained = vi.fn();
+    const drainPromise = server.drain(25).then(onDrained);
+
+    try {
+      await vi.advanceTimersByTimeAsync(24);
+      expect(onDrained).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onDrained).toHaveBeenCalledExactlyOnceWith({ drainedSessions: 0, timedOut: true });
+      expect(warning).toHaveBeenCalledExactlyOnceWith(
+        "[voice-media-worker] Graceful drain reached its deadline",
+        { mediaTimedOut: true, pbxTimedOut: false },
+      );
+    } finally {
+      resolveClose();
+      await drainPromise;
+      warning.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses one carrier drain for the authenticated HTTP route and an overlapping shutdown", async () => {
+    let finishCarrierDrain!: (timedOut: boolean) => void;
+    const result = new Promise<boolean>((resolve) => { finishCarrierDrain = resolve; });
+    const drainPbx = vi.fn(() => result);
+    const server = new MediaWorkerServer({ internalKey: "fixture-key", drainPbx });
+    function request(method: string, url: string, key = "fixture-key"): number {
+      const response = { statusCode: 0, setHeader() {}, end() {} };
+      server.httpServer.emit(
+        "request", { method, url, headers: { "x-drts-internal-key": key } }, response,
+      );
+      return response.statusCode;
+    }
+
+    expect(request("POST", "/drain", "wrong-key")).toBe(401);
+    expect(drainPbx).not.toHaveBeenCalled();
+    expect(request("POST", "/drain")).toBe(202);
+    expect(request("GET", "/ready")).toBe(503);
+    expect(request("GET", "/health")).toBe(200);
+    const shutdown = server.drain(5);
+    expect(drainPbx).toHaveBeenCalledOnce();
+    finishCarrierDrain(true);
+    await expect(shutdown).resolves.toMatchObject({ timedOut: true });
   });
 
   it("stop() still resolves promptly when no session composer is configured at all", async () => {

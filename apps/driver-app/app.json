@@ -1,6 +1,7 @@
 {
   "expo": {
-    "name": "DRTS Driver App",
+    "name": "智行司機",
+    "icon": "./assets/icon.png",
     "slug": "drts-driver-app",
     "scheme": "drts-driver",
     "version": "0.1.0",
@@ -15,16 +16,16 @@
       [
         "expo-image-picker",
         {
-          "photosPermission": "Allow DRTS Driver App to access your photos so you can attach delivery proof images.",
-          "cameraPermission": "Allow DRTS Driver App to access your camera so you can capture delivery proof images.",
+          "photosPermission": "智行司機需要存取您的照片，讓您附上行程證明照片。",
+          "cameraPermission": "智行司機需要使用相機，讓您拍攝行程證明照片。",
           "microphonePermission": false
         }
       ],
       [
         "expo-location",
         {
-          "locationWhenInUsePermission": "Allow DRTS Driver App to access your location while a trip is active so it can calculate trip distance and duration.",
-          "locationAlwaysAndWhenInUsePermission": "Allow DRTS Driver App to keep using your location for active-trip heartbeat updates even when the app is backgrounded.",
+          "locationWhenInUsePermission": "智行司機需要在行程進行中取得您的位置，以計算行程距離與時間。",
+          "locationAlwaysAndWhenInUsePermission": "行程進行中，即使 App 在背景，智行司機也需要持續取得您的位置，向派車中心回報行程位置。",
           "isAndroidBackgroundLocationEnabled": true,
           "isIosBackgroundLocationEnabled": true
         }
@@ -61,7 +62,11 @@
         "FOREGROUND_SERVICE",
         "FOREGROUND_SERVICE_LOCATION"
       ],
-      "softwareKeyboardLayoutMode": "pan"
+      "softwareKeyboardLayoutMode": "pan",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#131B35"
+      }
     },
     "extra": {
       "apiBaseUrl": "https://api.smarttransport.tw"

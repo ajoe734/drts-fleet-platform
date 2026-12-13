@@ -47,7 +47,7 @@ export async function teardownMapSessions(env: LiveEnv, deps: TeardownDeps) {
       evidence.status = "passed";
       return;
     }
-    const registrationCode = required(env, "DRTS_LIVE_MAP_INVITE_CODE");
+    const activationToken = required(env, "DRTS_LIVE_MAP_INVITE_CODE");
     await verifyLiveDeployment(env, deps.fetch, () => {});
     const request = createMapSessionRequest(config, deps.fetch);
     let token = env.DRTS_LIVE_MAP_PROVISIONER_SESSION_TOKEN;
@@ -62,7 +62,7 @@ export async function teardownMapSessions(env: LiveEnv, deps: TeardownDeps) {
     token ??= (
       await issueMapProvisioningSession(config.driverId, request, deps)
     ).token;
-    await revokeMapInvitation(env, deps.fetch, token, registrationCode);
+    await revokeMapInvitation(env, deps.fetch, token, activationToken);
     evidence.revoked = true;
     evidence.status = "passed";
   } catch {

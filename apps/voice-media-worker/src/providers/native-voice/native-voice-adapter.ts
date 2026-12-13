@@ -1,10 +1,13 @@
 import {
-  VOICE_SPOKEN_REPLY_RULES,
+  VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
   voiceDialogueOutputSchema,
   type VoiceDialogueOutput,
-  type VoiceToolProposal,
+  type VoiceAgentToolCall,
 } from "@drts/contracts";
-import type { VoiceDialogueProvider, VoiceDialogueRequest } from "../../dialogue/voice-dialogue-provider";
+import type {
+  VoiceDialogueProvider,
+  VoiceDialogueRequest,
+} from "../../dialogue/voice-dialogue-provider";
 import { VoiceMediaProviderError } from "../../media-provider";
 import {
   OPENAI_REALTIME_DOCS_REF,
@@ -23,7 +26,7 @@ import {
 } from "./types";
 import {
   RealtimeSharedGateBridge,
-  DRTS_REALTIME_TOOLS,
+  getRealtimeVoiceTools,
 } from "./shared-gate-bridge";
 import type { VoiceMediaOutputFence } from "../../media/output-fence";
 import type { VoiceConfirmationController } from "../../dialogue/confirmation/confirmation-controller";
@@ -56,7 +59,7 @@ export const DEFAULT_OPENAI_REALTIME_PROFILE: NativeVoiceProfile = {
 
 /**
  * Fixture adapter for the OpenAI Realtime native speech-to-speech candidate (SD §14).
- * 
+ *
  * - Encapsulates bidirectional WebSocket wire protocol events.
  * - Bridges tool proposals to the shared DRTS tool gateway.
  * - Handles caller barge-in by emitting truncation events and invalidating active readbacks.
@@ -105,7 +108,7 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
       throw new VoiceMediaProviderError(
         "voice_fixture_forbidden",
         "OpenAI Realtime candidate adapter is running in fixture mode. " +
-        "Real production account, SIP trunks and credentials are gated at UV-EXEC-027 and UV-EXEC-028.",
+          "Real production account, SIP trunks and credentials are gated at UV-EXEC-027 and UV-EXEC-028.",
         {
           candidateId: this.profile.candidateId,
           modelId: this.profile.modelId,
@@ -115,7 +118,9 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
     }
 
     if (!authorizationToken || !authorizationToken.trim()) {
-      throw new Error("Authorization token is required to establish Realtime session.");
+      throw new Error(
+        "Authorization token is required to establish Realtime session.",
+      );
     }
 
     this.connected = true;
@@ -125,10 +130,8 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
       input_audio_format: this.profile.inputAudioFormat,
       output_audio_format: this.profile.outputAudioFormat,
       turn_detection: this.profile.turnDetection,
-      tools: DRTS_REALTIME_TOOLS,
-      // CALLCENTER-AI-ASSIST-20261111: same spoken-reply rules as the text
-      // dialogue model, so the comparison candidates behave alike.
-      instructions: VOICE_SPOKEN_REPLY_RULES.join("\n"),
+      tools: getRealtimeVoiceTools(),
+      instructions: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
     };
 
     const sessionCreated: RealtimeSessionCreatedEvent = {
@@ -149,7 +152,9 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
    */
   sendClientEvent(event: RealtimeClientEvent): void {
     if (!this.connected) {
-      throw new Error("Cannot send Realtime client event: connection not established.");
+      throw new Error(
+        "Cannot send Realtime client event: connection not established.",
+      );
     }
     this.clientEvents.push(event);
 
@@ -210,8 +215,12 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
     };
     this.serverEvents.push(speechStarted);
 
-    const itemIdToTruncate = this.activeAssistantItemId || `item_assistant_readback`;
-    const truncation = await this.bridge.handleBargeIn(itemIdToTruncate, this.sentAudioDurationMs);
+    const itemIdToTruncate =
+      this.activeAssistantItemId || `item_assistant_readback`;
+    const truncation = await this.bridge.handleBargeIn(
+      itemIdToTruncate,
+      this.sentAudioDurationMs,
+    );
 
     // Formally emit conversation.item.truncate client event as required by Realtime spec
     const truncateEvent: RealtimeConversationItemTruncateEvent = {
@@ -228,7 +237,11 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
   /**
    * Sets assistant speech state for simulation of active playback.
    */
-  simulateAssistantSpeaking(responseId: string, itemId: string, durationMs: number): void {
+  simulateAssistantSpeaking(
+    responseId: string,
+    itemId: string,
+    durationMs: number,
+  ): void {
     this.activeResponseId = responseId;
     this.activeAssistantItemId = itemId;
     this.isAssistantSpeaking = true;
@@ -250,7 +263,11 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
     const primarySegmentId = segmentIds[0] || "seg-1";
 
     // 1. Detect Emergency or Handoff requests
-    if (transcript.includes("救命") || transcript.includes("緊急") || transcript.includes("報警")) {
+    if (
+      transcript.includes("救命") ||
+      transcript.includes("緊急") ||
+      transcript.includes("報警")
+    ) {
       const output: VoiceDialogueOutput = {
         intent: "emergency",
         text: "偵測到緊急狀況，正在為您接聽救援服務。",
@@ -258,7 +275,11 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
         tools: [
           {
             name: "request_handoff",
-            args: { reason: "urgent_safety" },
+            args: {
+              initiated_by: "assistant_judgment",
+              reason_summary: "urgent_safety",
+              customer_goal: transcript.slice(0, 120),
+            },
           },
         ],
         usage: { inputTokens: 42, outputTokens: 18 },
@@ -267,7 +288,11 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
       return voiceDialogueOutputSchema.parse(output);
     }
 
-    if (transcript.includes("轉真人") || transcript.includes("客服") || transcript.includes("找專人")) {
+    if (
+      transcript.includes("轉真人") ||
+      transcript.includes("客服") ||
+      transcript.includes("找專人")
+    ) {
       const output: VoiceDialogueOutput = {
         intent: "human",
         text: "好的，為您轉接客服人員，請稍候。",
@@ -275,7 +300,11 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
         tools: [
           {
             name: "request_handoff",
-            args: { reason: "customer_requested" },
+            args: {
+              initiated_by: "customer_request",
+              reason_summary: "customer_requested",
+              customer_goal: transcript.slice(0, 120),
+            },
           },
         ],
         usage: { inputTokens: 35, outputTokens: 15 },
@@ -286,16 +315,21 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
 
     // 2. Detect Confirmation affirmation ("對", "沒錯", "確認", "可以")
     if (
-      (transcript.includes("對") || transcript.includes("沒錯") || transcript.includes("確認") || transcript.includes("好的")) &&
-      !transcript.includes("不對") && !transcript.includes("不是") && !transcript.includes("改去")
+      (transcript.includes("對") ||
+        transcript.includes("沒錯") ||
+        transcript.includes("確認") ||
+        transcript.includes("好的")) &&
+      !transcript.includes("不對") &&
+      !transcript.includes("不是") &&
+      !transcript.includes("改去")
     ) {
       const output: VoiceDialogueOutput = {
         intent: "book",
-        text: "已收到您的確認，正在為您送出叫車派遣。",
+        text: "已收到您的確認，我會先確認您的行程資料。",
         slots: [],
         tools: [
           {
-            name: "prepare_booking_readback",
+            name: "list_bookings",
             args: {},
           },
         ],
@@ -308,11 +342,12 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
 
     // 3. Detect In-flight Correction or Location details
     const slots: VoiceDialogueOutput["slots"] = [];
-    const tools: VoiceToolProposal[] = [];
+    const tools: VoiceAgentToolCall[] = [];
 
     // Check for destination / dropoff
     if (transcript.includes("改去")) {
-      const target = transcript.split("改去")[1]?.split("，")[0]?.trim() || "台北車站";
+      const target =
+        transcript.split("改去")[1]?.split("，")[0]?.trim() || "台北車站";
       slots.push({
         field: "dropoff",
         rawText: `改去${target}`,
@@ -322,7 +357,7 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
       });
       tools.push({
         name: "resolve_location",
-        args: { query: target },
+        args: { mode: "search", field: "dropoff", description: target },
       });
     } else if (transcript.includes("到") || transcript.includes("去")) {
       const match = transcript.match(/(?:到|去)([^，。 ]+)/);
@@ -337,7 +372,7 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
         });
         tools.push({
           name: "resolve_location",
-          args: { query: dropoffText },
+          args: { mode: "search", field: "dropoff", description: dropoffText },
         });
       }
     }
@@ -356,7 +391,7 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
         });
         tools.push({
           name: "resolve_location",
-          args: { query: pickupText },
+          args: { mode: "search", field: "pickup", description: pickupText },
         });
       }
     }
@@ -368,19 +403,20 @@ export class OpenAiRealtimeFixtureAdapter implements VoiceDialogueProvider {
         rawText: transcript,
         candidate: transcript,
         sourceSegmentIds: [primarySegmentId],
-        providerConfidence: 0.90,
+        providerConfidence: 0.9,
       });
       tools.push({
         name: "resolve_location",
-        args: { query: transcript },
+        args: { mode: "search", field: "pickup", description: transcript },
       });
     }
 
     const output: VoiceDialogueOutput = {
       intent: "book",
-      text: slots.length > 0
-        ? `好的，為您查詢乘車資訊：${slots.map(s => s.candidate).join("，")}。`
-        : "您好，請問您今天想從哪裡出發？",
+      text:
+        slots.length > 0
+          ? `好的，為您查詢乘車資訊：${slots.map((s) => s.candidate).join("，")}。`
+          : "您好，請問您今天想從哪裡出發？",
       slots,
       tools: tools.slice(0, 3),
       usage: {

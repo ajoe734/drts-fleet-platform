@@ -21,6 +21,7 @@ const external = vi.hoisted(() => ({
     | null
     | ((url: string, callback: string) => Promise<unknown>),
 }));
+vi.mock("react-native-safe-area-context", () => ({ SafeAreaView: "SafeAreaView" }));
 vi.mock("react-native", () => ({
   Platform: { OS: "ios", Version: "18.0" },
   View: "View",
@@ -926,11 +927,8 @@ describe("Native PassengerAppEntry with real PassengerOAuthService Google HTTPS 
     mounted.push(tree);
     expect(present(tree, "app-login")).toBe(true);
 
-    await act(async () => {
-      await onPress(tree, "auth-oauth-google")();
-      await flush();
-    });
-    expect(present(tree, "auth-error")).toBe(true);
+    expect(present(tree, "auth-oauth-google")).toBe(false);
+    expect(present(tree, "auth-unavailable")).toBe(true);
     expect(startCalls).toEqual([]);
     expect(external.browserCalls).toEqual([]);
   });

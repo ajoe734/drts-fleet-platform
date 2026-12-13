@@ -43,8 +43,6 @@ import {
   EDGE_GAP,
   MOVE_STEP,
   RESIZE_STEP,
-  STREAM_TICK_MS,
-  STREAM_PAUSE_MS,
   PORTAL_ROOT_ATTR,
   getViewportRect,
   buildDefaultState,
@@ -55,11 +53,14 @@ import {
   isAssistantEnabled,
   isForcedDegraded,
 } from "./assistant-layout";
+import {
+  ensureAssistantConversation,
+  isUnverifiedHealthEnvelope,
+  probeOpsAssistantAvailability,
+  streamAssistantConversationTurn,
+} from "./assistant-stream";
 
-type StreamState = {
-  activeIndex: number;
-  visibleChars: number;
-};
+type SessionHealthStatus = "checking" | "healthy" | "degraded" | "down";
 
 type ConversationEntry = {
   id: string;
@@ -120,10 +121,6 @@ function ActionButton({
 }
 
 export function OpsAssistantWidget() {
-  if (!isAssistantEnabled()) {
-    return null;
-  }
-
   const router = useRouter();
   const { locale, t } = useTranslation();
   const context = useOpsAssistantContext();
@@ -134,6 +131,8 @@ export function OpsAssistantWidget() {
   const launcherRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
   const dragHandleRef = useRef<HTMLDivElement | null>(null);
+  const conversationIdRef = useRef<string | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
   const dragStateRef = useRef<{
     startX: number;
     startY: number;
@@ -144,28 +143,21 @@ export function OpsAssistantWidget() {
     startY: number;
     rect: Rect;
   } | null>(null);
+  const [availability, setAvailability] = useState<
+    "checking" | "enabled" | "disabled"
+  >("checking");
+  const [runtimeTools, setRuntimeTools] = useState<string[]>([]);
   const [portalNode, setPortalNode] = useState<HTMLElement | null>(null);
   const [widget, setWidget] = useState<WidgetState>(() => buildDefaultState());
-  const [stream, setStream] = useState<StreamState>({
-    activeIndex: 0,
-    visibleChars: 0,
-  });
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [streamingText, setStreamingText] = useState("");
+  const [activeToolName, setActiveToolName] = useState<string | null>(null);
   const [conversation, setConversation] = useState<ConversationEntry[]>([]);
   const [pendingIntent, setPendingIntent] = useState<ActionIntent | null>(null);
   const [isProposing, setIsProposing] = useState(false);
   const [isExecutingIntent, setIsExecutingIntent] = useState(false);
   const [draft, setDraft] = useState("");
   const actions = useMemo(() => buildAssistantActions(context), [context]);
-  const streamMessages = useMemo(
-    () => [
-      t("opsAssistant.stream.0"),
-      t("opsAssistant.stream.1"),
-      t("opsAssistant.stream.2"),
-    ],
-    [t],
-  );
-
-  const activeMessage = streamMessages[stream.activeIndex] ?? "";
 
   const handleCloseWidget = () => {
     setWidget((current) => ({ ...current, closed: true }));
@@ -215,31 +207,62 @@ export function OpsAssistantWidget() {
   });
 
   useEffect(() => {
-    const node = document.createElement("div");
-    node.setAttribute(PORTAL_ROOT_ATTR, "true");
-    node.style.pointerEvents = "none";
-    document.body.appendChild(node);
-    setPortalNode(node);
+    if (!isAssistantEnabled()) {
+      setAvailability("disabled");
+      return;
+    }
 
-    const stored = readStoredState();
-    const nextState = stored ?? buildDefaultState();
-    const dockedRect = resolveDockedPosition(nextState.docked, nextState);
-    setWidget({
-      ...nextState,
-      ...dockedRect,
-    });
+    let active = true;
+    let createdPortalNode: HTMLElement | null = null;
+    const controller = new AbortController();
+
+    async function verifyAvailability() {
+      const result = await probeOpsAssistantAvailability(controller.signal);
+      if (!active || controller.signal.aborted) {
+        return;
+      }
+      if (!result.available) {
+        setAvailability("disabled");
+        return;
+      }
+
+      const node = document.createElement("div");
+      node.setAttribute(PORTAL_ROOT_ATTR, "true");
+      node.style.pointerEvents = "none";
+      document.body.appendChild(node);
+      createdPortalNode = node;
+
+      const stored = readStoredState();
+      const nextState = stored ?? buildDefaultState();
+      const dockedRect = resolveDockedPosition(nextState.docked, nextState);
+      setRuntimeTools(result.toolNames);
+      setWidget({
+        ...nextState,
+        ...dockedRect,
+      });
+      setPortalNode(node);
+      setAvailability("enabled");
+    }
+
+    void verifyAvailability();
 
     return () => {
-      document.body.removeChild(node);
+      active = false;
+      controller.abort();
+      streamAbortRef.current?.abort();
+      streamAbortRef.current = null;
+      if (createdPortalNode && createdPortalNode.parentNode) {
+        createdPortalNode.parentNode.removeChild(createdPortalNode);
+      }
     };
   }, []);
 
   useEffect(() => {
-    if (!portalNode) {
+    if (availability !== "enabled" || !portalNode) {
       return;
     }
     writeStoredState(widget);
-  }, [portalNode, widget]);
+  }, [availability, portalNode, widget]);
 
   useEffect(() => {
     const handleResize = () => {
@@ -260,31 +283,6 @@ export function OpsAssistantWidget() {
     window.addEventListener("resize", handleResize);
     return () => window.removeEventListener("resize", handleResize);
   }, []);
-
-  useEffect(() => {
-    const timeout = window.setTimeout(
-      () => {
-        setStream((current) => {
-          const message = streamMessages[current.activeIndex] ?? "";
-          if (current.visibleChars < message.length) {
-            return {
-              ...current,
-              visibleChars: current.visibleChars + 1,
-            };
-          }
-          return {
-            activeIndex: (current.activeIndex + 1) % streamMessages.length,
-            visibleChars: 0,
-          };
-        });
-      },
-      stream.visibleChars < activeMessage.length
-        ? STREAM_TICK_MS
-        : STREAM_PAUSE_MS,
-    );
-
-    return () => window.clearTimeout(timeout);
-  }, [activeMessage.length, stream, streamMessages.length]);
 
   const clearPointerInteraction = useEffectEvent(() => {
     dragStateRef.current = null;
@@ -525,9 +523,13 @@ export function OpsAssistantWidget() {
       : t("opsAssistant.meta.noAlternatives");
   };
 
-  const handleSubmitPrompt = () => {
+  const handleCancelStream = () => {
+    streamAbortRef.current?.abort();
+  };
+
+  async function handleSubmitPrompt() {
     const query = draft.trim();
-    if (!query) {
+    if (!query || isStreaming) {
       return;
     }
 
@@ -537,40 +539,125 @@ export function OpsAssistantWidget() {
       tone: "neutral",
       message: query,
     });
+    setDraft("");
 
-    const scoped = buildTier1ScopedResult(context, actionBridge);
-    const lowerQuery = query.toLowerCase();
-    const wantsScopedAnswer =
-      /scope|selected|current|available|action|actions|can i|what can/i.test(
-        lowerQuery,
-      );
+    if (isForcedDegraded()) {
+      const scoped = buildTier1ScopedResult(context, actionBridge);
+      const lowerQuery = query.toLowerCase();
+      const wantsScopedAnswer =
+        /scope|selected|current|available|action|actions|can i|what can/i.test(
+          lowerQuery,
+        );
+      if (wantsScopedAnswer && scoped) {
+        appendConversation({
+          id: `${Date.now()}-scoped-answer`,
+          author: "assistant",
+          tone: "neutral",
+          message: t("opsAssistant.message.degradedFallback", {
+            message: scoped.message,
+          }),
+          meta: scoped.meta,
+        });
+        return;
+      }
 
-    if (wantsScopedAnswer && scoped) {
+      const help = buildTier0HelpResult(query, context?.locale ?? locale);
       appendConversation({
-        id: `${Date.now()}-scoped-answer`,
+        id: `${Date.now()}-tier0-answer`,
         author: "assistant",
-        tone: "accent",
-        message: scoped.message,
-        meta: scoped.meta,
+        tone: "neutral",
+        message: t("opsAssistant.message.degradedFallback", {
+          message: help.message,
+        }),
+        meta: help.meta,
       });
-      setDraft("");
       return;
     }
 
-    const help = buildTier0HelpResult(query, context?.locale ?? locale);
-    appendConversation({
-      id: `${Date.now()}-tier0-answer`,
-      author: "assistant",
-      tone: isForcedDegraded() ? "neutral" : "accent",
-      message: isForcedDegraded()
-        ? t("opsAssistant.message.degradedFallback", {
-            message: help.message,
-          })
-        : help.message,
-      meta: help.meta,
-    });
-    setDraft("");
-  };
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    setIsStreaming(true);
+    setStreamingText("");
+    setActiveToolName(null);
+
+    try {
+      const conversationId = await ensureAssistantConversation(
+        conversationIdRef.current,
+        context?.route ? `Ops Assistant (${context.route})` : "Ops Assistant",
+        controller.signal,
+      );
+      conversationIdRef.current = conversationId;
+
+      const result = await streamAssistantConversationTurn({
+        conversationId,
+        content: query,
+        signal: controller.signal,
+        onToken: (accumulated) => {
+          setStreamingText(accumulated);
+        },
+        onToolCall: (toolName) => {
+          setActiveToolName(toolName);
+        },
+        onActionIntent: (intent) => {
+          setPendingIntent(intent);
+        },
+      });
+
+      if (result.errorMessage) {
+        appendConversation({
+          id: `${Date.now()}-stream-error`,
+          author: "system",
+          tone: "danger",
+          message: t("opsAssistant.message.streamFailed", {
+            reason: result.errorMessage,
+          }),
+        });
+      } else if (result.content) {
+        appendConversation({
+          id: `${Date.now()}-assistant-reply`,
+          author: "assistant",
+          tone: "accent",
+          message: result.content,
+          ...(result.toolNames.length > 0
+            ? {
+                meta: t("opsAssistant.meta.toolsUsed", {
+                  tools: result.toolNames.join(", "),
+                }),
+              }
+            : {}),
+        });
+      }
+    } catch (error) {
+      if (controller.signal.aborted) {
+        appendConversation({
+          id: `${Date.now()}-stream-cancelled`,
+          author: "system",
+          tone: "neutral",
+          message: t("opsAssistant.message.streamCancelled"),
+        });
+      } else {
+        conversationIdRef.current = null;
+        appendConversation({
+          id: `${Date.now()}-stream-error`,
+          author: "system",
+          tone: "danger",
+          message: t("opsAssistant.message.streamFailed", {
+            reason:
+              error instanceof Error
+                ? error.message
+                : t("opsAssistant.message.actionFailed"),
+          }),
+        });
+      }
+    } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
+      setIsStreaming(false);
+      setStreamingText("");
+      setActiveToolName(null);
+    }
+  }
 
   async function handleProposeAction(action: ResourceActionDescriptor) {
     if (!actionBridge || isProposing) {
@@ -722,11 +809,59 @@ export function OpsAssistantWidget() {
     },
   );
 
-  if (!portalNode) {
+  if (availability !== "enabled" || !portalNode) {
     return null;
   }
 
   const dash = t("common.dash");
+  const sessionHealthStatus: SessionHealthStatus = isUnverifiedHealthEnvelope(
+    context?.health,
+  )
+    ? "checking"
+    : context!.health.status;
+
+  const healthBadgeMeta: Record<
+    SessionHealthStatus,
+    { label: string; color: string; background: string; border: string }
+  > = {
+    checking: {
+      label: t("opsAssistant.session.checking"),
+      color: theme.textMuted,
+      background: theme.neutralBg,
+      border: theme.neutralBorder,
+    },
+    healthy: {
+      label: t("opsAssistant.session.healthy"),
+      color: theme.success,
+      background: theme.successBg,
+      border: theme.successBorder,
+    },
+    degraded: {
+      label: t("opsAssistant.session.degraded"),
+      color: theme.warn,
+      background: theme.warnBg,
+      border: theme.warnBorder,
+    },
+    down: {
+      label: t("opsAssistant.session.down"),
+      color: theme.danger,
+      background: theme.dangerBg,
+      border: theme.dangerBorder,
+    },
+  };
+  const activeHealthBadge = healthBadgeMeta[sessionHealthStatus];
+  const sessionStatusMessage =
+    sessionHealthStatus === "checking"
+      ? t("opsAssistant.session.checkingMessage")
+      : sessionHealthStatus === "healthy"
+        ? t("opsAssistant.session.ready", {
+            count: String(runtimeTools.length),
+          })
+        : sessionHealthStatus === "degraded"
+          ? t("opsAssistant.session.degradedStatus")
+          : t("opsAssistant.session.downStatus");
+  const sessionStatusTone: "neutral" | "danger" =
+    sessionHealthStatus === "down" ? "danger" : "neutral";
 
   const shellStyle: CSSProperties = {
     position: "fixed",
@@ -915,31 +1050,54 @@ export function OpsAssistantWidget() {
                     {t("opsAssistant.session.title")}
                   </span>
                   <span
+                    data-testid="ops-assistant-health-badge"
+                    data-health-status={sessionHealthStatus}
                     style={{
                       fontSize: 10,
                       fontWeight: 700,
-                      color: theme.success,
-                      background: theme.successBg,
-                      border: `1px solid ${theme.successBorder}`,
+                      color: activeHealthBadge.color,
+                      background: activeHealthBadge.background,
+                      border: `1px solid ${activeHealthBadge.border}`,
                       borderRadius: 999,
                       padding: "2px 8px",
                     }}
                   >
-                    {t("opsAssistant.session.online")}
+                    {activeHealthBadge.label}
                   </span>
                 </div>
                 <div style={{ display: "grid", gap: 8 }}>
                   <MessageBubble
-                    tone="neutral"
+                    tone={sessionStatusTone}
                     author={t("opsAssistant.session.systemAuthor")}
-                    message={t("opsAssistant.session.initialMessage")}
+                    message={sessionStatusMessage}
                   />
-                  <MessageBubble
-                    tone="accent"
-                    author={t("opsAssistant.session.assistantAuthor")}
-                    message={activeMessage.slice(0, stream.visibleChars)}
-                    liveRegionId={liveRegionId}
-                  />
+                  {isStreaming ? (
+                    <div style={{ display: "grid", gap: 6 }}>
+                      <MessageBubble
+                        tone="accent"
+                        author={t("opsAssistant.session.assistantAuthor")}
+                        message={
+                          streamingText ||
+                          (activeToolName
+                            ? t("opsAssistant.session.runningTool", {
+                                tool: activeToolName,
+                              })
+                            : t("opsAssistant.session.streaming"))
+                        }
+                        liveRegionId={liveRegionId}
+                      />
+                      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                        <button
+                          type="button"
+                          data-testid="ops-assistant-cancel-stream"
+                          onClick={handleCancelStream}
+                          style={secondaryAssistButtonStyle}
+                        >
+                          {t("opsAssistant.session.cancelStream")}
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               </div>
 
@@ -1138,10 +1296,13 @@ export function OpsAssistantWidget() {
                     <button
                       type="button"
                       data-testid="ops-assistant-send"
-                      onClick={handleSubmitPrompt}
+                      disabled={isStreaming}
+                      onClick={() => void handleSubmitPrompt()}
                       style={primaryAssistButtonStyle}
                     >
-                      {t("opsAssistant.actions.ask")}
+                      {isStreaming
+                        ? t("opsAssistant.actions.sending")
+                        : t("opsAssistant.actions.ask")}
                     </button>
                   </div>
                   {actions.length > 0 ? (

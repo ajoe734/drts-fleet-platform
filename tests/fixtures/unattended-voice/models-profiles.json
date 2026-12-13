@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "pinned_at": "2026-09-06T00:00:00Z",
   "route_profile_version": "route-profile-20260906-v1",
-  "tool_data_version": "tools-schema-20260906-v2",
+  "tool_data_version": "tools-schema-20261207-19tools-v1",
   "codecs": {
     "telephony_g711u": {
       "mime": "audio/pcmu",
@@ -26,12 +26,7 @@
       "asr": {
         "provider": "twm",
         "model_id": "bronci-live-asr-tw-v3",
-        "supported_languages": [
-          "zh-TW",
-          "nan-TW",
-          "hak-TW",
-          "en-mixed"
-        ],
+        "supported_languages": ["zh-TW", "nan-TW", "hak-TW", "en-mixed"],
         "codec": "audio/pcmu",
         "sample_rate_hz": 8000,
         "frame_size_ms": 20
@@ -81,55 +76,604 @@
     }
   },
   "tools_catalog": {
-    "version": "tools-schema-20260906-v2",
+    "version": "tools-schema-20261207-19tools-v1",
+    "note": "tools below mirror buildProviderToolCatalog() from @drts/contracts (VOICE_AGENT_TOOL_REGISTRY, 19 tools) byte-for-byte.",
     "tools": [
       {
-        "name": "lookup_address",
-        "description": "Geocoding and landmark resolution within supported service areas",
+        "type": "function",
+        "name": "resolve_location",
+        "description": "Search, refine with typed clues, or select a candidate location/pickup point using authoritative geo data. Never invent coordinates.",
         "parameters": {
-          "raw_query": "string",
-          "city_hint": "string?",
-          "district_hint": "string?"
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["search", "refine", "select"]
+            },
+            "field": {
+              "type": "string",
+              "enum": ["pickup", "dropoff"]
+            },
+            "task_ref": {
+              "type": "string"
+            },
+            "location_task_ref": {
+              "type": "string"
+            },
+            "expected_resolution_version": {
+              "type": "integer"
+            },
+            "description": {
+              "type": "string"
+            },
+            "clues": {
+              "type": "object",
+              "properties": {
+                "locality": {
+                  "type": "string"
+                },
+                "road_names": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "landmark": {
+                  "type": "string"
+                },
+                "relation": {
+                  "type": "string",
+                  "enum": [
+                    "near",
+                    "beside",
+                    "opposite",
+                    "behind",
+                    "at_entrance"
+                  ]
+                },
+                "entrance_description": {
+                  "type": "string"
+                },
+                "mobility_constraints": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "additionalProperties": false
+            },
+            "clue_updates": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "enum": ["set", "remove"]
+                  },
+                  "field": {
+                    "type": "string",
+                    "enum": [
+                      "locality",
+                      "road_names",
+                      "landmark",
+                      "relation",
+                      "entrance_description",
+                      "mobility_constraints"
+                    ]
+                  },
+                  "value": {},
+                  "clue_ref": {
+                    "type": "string"
+                  }
+                },
+                "required": ["op"],
+                "additionalProperties": false
+              }
+            },
+            "reject_candidate_refs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "candidate_ref": {
+              "type": "string"
+            },
+            "pickup_point_ref": {
+              "type": "string"
+            }
+          },
+          "required": ["mode", "field"],
+          "additionalProperties": false
         }
       },
       {
-        "name": "validate_service_eligibility",
-        "description": "Validates service product availability, passenger count, and special requirements",
+        "type": "function",
+        "name": "search_service_knowledge",
+        "description": "Look up approved passenger service policies, rules, and fare/service disclosures scoped to this call.",
         "parameters": {
-          "service_product": "string",
-          "passenger_count": "number",
-          "pickup_area_id": "string",
-          "special_needs": "array?"
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string"
+            }
+          },
+          "required": ["query"],
+          "additionalProperties": false
         }
       },
       {
-        "name": "create_booking_receipt",
-        "description": "Atomic booking creation and dispatch initiation guarded by confirmation proof",
+        "type": "function",
+        "name": "begin_identity_verification",
+        "description": "Start an identity or callback-contact verification challenge using backend-supported methods.",
         "parameters": {
-          "session_id": "string",
-          "confirmation_token": "string",
-          "pickup": "object",
-          "dropoff": "object",
-          "passenger_phone": "string",
-          "service_product": "string"
+          "type": "object",
+          "properties": {
+            "purpose": {
+              "type": "string",
+              "enum": [
+                "booking_access",
+                "case_access",
+                "refund_access",
+                "callback_contact"
+              ]
+            },
+            "method": {
+              "type": "string",
+              "enum": ["sms_otp", "voice_otp", "callback_otp", "agent_assisted"]
+            },
+            "target": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": ["contact_ref", "claimed_contact"]
+                },
+                "contact_ref": {
+                  "type": "string"
+                },
+                "phone": {
+                  "type": "string"
+                }
+              },
+              "required": ["kind"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["purpose", "method", "target"],
+          "additionalProperties": false
         }
       },
       {
-        "name": "handoff_to_human",
-        "description": "Transfers call to human agent with context summary",
+        "type": "function",
+        "name": "complete_identity_verification",
+        "description": "Submit passenger verification response for an active verification challenge_ref.",
         "parameters": {
-          "reason": "string",
-          "collected_draft": "object?",
-          "failed_field": "string?"
+          "type": "object",
+          "properties": {
+            "challenge_ref": {
+              "type": "string"
+            },
+            "code": {
+              "type": "string"
+            }
+          },
+          "required": ["challenge_ref", "code"],
+          "additionalProperties": false
         }
       },
       {
-        "name": "create_callback_request",
-        "description": "Registers callback request after explicit customer consent",
+        "type": "function",
+        "name": "list_bookings",
+        "description": "List bookings visible under the caller's current call-bound receipts or active identity grant.",
         "parameters": {
-          "target_phone": "string",
-          "preferred_window": "string",
-          "intent_summary": "string"
+          "type": "object",
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string"
+            },
+            "hint": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "get_booking",
+        "description": "Get authoritative order, dispatch, ETA, fare/payment projection, and allowed operations for a booking_ref.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "booking_ref": {
+              "type": "string"
+            }
+          },
+          "required": ["booking_ref"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "prepare_booking",
+        "description": "Validate serviceability, capacity, and pricing to build a non-mutating booking proposal (on-demand or scheduled). Does not create an order or start confirmation.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "task_ref": {
+              "type": "string"
+            },
+            "pickup_location_ref": {
+              "type": "string"
+            },
+            "dropoff_location_ref": {
+              "type": "string"
+            },
+            "pickup_point_ref": {
+              "type": "string"
+            },
+            "timing": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": ["on_demand", "scheduled"]
+                },
+                "pickup_at": {
+                  "type": "string"
+                },
+                "time_zone": {
+                  "type": "string"
+                }
+              },
+              "required": ["mode"],
+              "additionalProperties": false
+            },
+            "passenger_count": {
+              "type": "integer"
+            },
+            "luggage_count": {
+              "type": "integer"
+            },
+            "luggage_size": {
+              "type": "string",
+              "enum": ["standard", "oversized"]
+            },
+            "required_capabilities": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": ["wheelchair", "child_seat"]
+              }
+            },
+            "product_preference": {
+              "type": "string"
+            },
+            "passenger_instructions": {
+              "type": "string"
+            },
+            "booker_contact_ref": {
+              "type": "string"
+            },
+            "passenger_contact_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pickup_location_ref",
+            "dropoff_location_ref",
+            "timing",
+            "passenger_count"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "prepare_booking_change",
+        "description": "Preview typed changes (pickup, dropoff, time, passenger count, luggage, capabilities, instructions) and their fare/dispatch impact. Does not mutate the booking.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "task_ref": {
+              "type": "string"
+            },
+            "booking_ref": {
+              "type": "string"
+            },
+            "changes": {
+              "type": "object",
+              "properties": {
+                "pickup_location_ref": {
+                  "type": "string"
+                },
+                "dropoff_location_ref": {
+                  "type": "string"
+                },
+                "pickup_point_ref": {
+                  "type": "string"
+                },
+                "timing": {
+                  "type": "object",
+                  "properties": {
+                    "mode": {
+                      "type": "string",
+                      "enum": ["on_demand", "scheduled"]
+                    },
+                    "pickup_at": {
+                      "type": "string"
+                    },
+                    "time_zone": {
+                      "type": "string"
+                    }
+                  },
+                  "required": ["mode"],
+                  "additionalProperties": false
+                },
+                "passenger_count": {
+                  "type": "integer"
+                },
+                "luggage_count": {
+                  "type": "integer"
+                },
+                "luggage_size": {
+                  "type": "string",
+                  "enum": ["standard", "oversized"]
+                },
+                "required_capabilities": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": ["wheelchair", "child_seat"]
+                  }
+                },
+                "passenger_instructions": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": ["booking_ref", "changes"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "prepare_booking_cancellation",
+        "description": "Preview applicable cancellation terms, fee, and cancellation proposal for a booking. Does not cancel the booking.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "task_ref": {
+              "type": "string"
+            },
+            "booking_ref": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": ["booking_ref"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "present_confirmation",
+        "description": "Present the authoritative readback summary for a prepared proposal so the caller can confirm, reject, or correct it.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "proposal_ref": {
+              "type": "string"
+            }
+          },
+          "required": ["proposal_ref"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "respond_to_confirmation",
+        "description": "Submit the model's semantic interpretation of the caller's natural reply after present_confirmation completed.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "proposal_ref": {
+              "type": "string"
+            },
+            "decision": {
+              "type": "string",
+              "enum": ["confirm", "reject", "correct", "unclear"]
+            }
+          },
+          "required": ["proposal_ref", "decision"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "get_operation_status",
+        "description": "Reconcile and retrieve the authoritative receipt and status for an operation_ref after pending execution, timeout, or reconnect.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "operation_ref": {
+              "type": "string"
+            }
+          },
+          "required": ["operation_ref"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "prepare_customer_case",
+        "description": "Prepare a proposal to create a customer case (complaint, lost property, general inquiry) or append details to an existing case.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "task_ref": {
+              "type": "string"
+            },
+            "mode": {
+              "type": "string",
+              "enum": ["create", "append"]
+            },
+            "category": {
+              "type": "string",
+              "enum": ["complaint", "lost_property", "general_inquiry"]
+            },
+            "booking_ref": {
+              "type": "string"
+            },
+            "case_ref": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "contact_ref": {
+              "type": "string"
+            }
+          },
+          "required": ["mode", "category", "description"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "get_customer_case",
+        "description": "Retrieve passenger-visible case status, public replies, missing details, and linked refund progress.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "case_ref": {
+              "type": "string"
+            },
+            "hint": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "prepare_refund",
+        "description": "Evaluate refund eligibility under policy (eligible_auto, review_required, or ineligible) and build an explicit refund or review proposal.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "task_ref": {
+              "type": "string"
+            },
+            "booking_ref": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "requested_amount_minor": {
+              "type": "integer"
+            }
+          },
+          "required": ["booking_ref", "reason"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "request_handoff",
+        "description": "請真人客服接續目前通話。乘客要求真人時直接使用；你也可以依整段對話判斷需要人工裁量、協調或有效協助時主動使用。一般預約、改單、取消、客訴與遺失物通報應使用可用業務工具，不因類別本身強制轉接。先簡短告知正在聯繫專員。申請或排隊不等於已接通，依工具與後續事件回報實際狀態。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "initiated_by": {
+              "type": "string",
+              "enum": ["customer_request", "assistant_judgment"]
+            },
+            "reason_summary": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 600
+            },
+            "customer_goal": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 600
+            }
+          },
+          "required": ["initiated_by", "reason_summary", "customer_goal"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "get_handoff_status",
+        "description": "Query real handoff queue/ringing/connecting/connected/cancelled/unavailable state for handoff_ref.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "handoff_ref": {
+              "type": "string"
+            }
+          },
+          "required": ["handoff_ref"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "cancel_handoff",
+        "description": "Cancel a queued/ringing handoff before media takeover starts so AI can resume full self-service. Never cancels any booking.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "handoff_ref": {
+              "type": "string"
+            }
+          },
+          "required": ["handoff_ref"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "prepare_callback",
+        "description": "Prepare a callback proposal using a trusted contact_ref and optional replace_handoff_ref. Does not schedule a callback until confirmed.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "task_ref": {
+              "type": "string"
+            },
+            "contact_ref": {
+              "type": "string"
+            },
+            "callback_window": {
+              "type": "string"
+            },
+            "pending_goal": {
+              "type": "string"
+            },
+            "replace_handoff_ref": {
+              "type": "string"
+            }
+          },
+          "required": ["contact_ref", "callback_window", "pending_goal"],
+          "additionalProperties": false
         }
       }
     ]

@@ -652,6 +652,19 @@ export class PaymentPostgresHarness {
     }
   }
 
+  /** UV-PBX-004-BOOKING-COMMAND-STOP: VoiceBookingCommandService.acceptNew
+   * now reads the shared `voice.admissionStopped` flag inside its own
+   * transaction before writing a new command. The full production migration
+   * runner this harness applies (V0146) seeds it stopped by default, same as
+   * every real product/cloud environment. A case that needs a voice command
+   * to actually commit opts in explicitly, only against its own disposable
+   * per-case database -- this never touches shared dev. */
+  async allowVoiceCommandMutations(): Promise<void> {
+    await this.pool!.query(
+      "UPDATE admin.feature_flags SET enabled = false WHERE flag_key = 'voice.admissionStopped'",
+    );
+  }
+
   async account(): Promise<string> {
     const id = `drts_passenger_${randomUUID()}`;
     await this.accountStore.transaction((tx) =>

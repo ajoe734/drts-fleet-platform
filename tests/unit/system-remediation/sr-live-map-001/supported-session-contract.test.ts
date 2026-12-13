@@ -79,11 +79,8 @@ function driverFixture() {
 
 it("registers the untouched offline profile, refreshes and revokes the actual device session", async () => {
   const f = driverFixture();
-  expect(f.profiles.resolveProvisionableDriverId("drv-demo-002")).toBe(
-    "drv-demo-002",
-  );
   const { data: registered } = await f.controller.issueDriverDeviceSession({
-    registrationCode: "drv-demo-002",
+    activationToken: (await f.devices.issueRegistrationInvitation({ driverId: "drv-demo-002" })).activationToken,
     deviceId: "unit-c114-first-device",
   });
   expect(registered.expiresIn).toBe("15m");
@@ -132,10 +129,11 @@ it("registers the untouched offline profile, refreshes and revokes the actual de
   expect(f.emit).not.toHaveBeenCalled();
 });
 
-it("cannot reuse the profile registration code after cleanup, even on a new device", async () => {
+it("cannot reuse the activation token after cleanup, even on a new device", async () => {
   const f = driverFixture();
+  const { activationToken } = await f.devices.issueRegistrationInvitation({ driverId: "drv-demo-002" });
   const { data: registered } = await f.controller.issueDriverDeviceSession({
-    registrationCode: "drv-demo-002",
+    activationToken,
     deviceId: "unit-c114-run-one",
   });
   const verified = await f.tokens.verifyAccessToken(registered.accessToken);
@@ -145,16 +143,16 @@ it("cannot reuse the profile registration code after cleanup, even on a new devi
   );
   await expect(
     f.controller.issueDriverDeviceSession({
-      registrationCode: "drv-demo-002",
+      activationToken,
       deviceId: "unit-c114-run-two",
     }),
   ).rejects.toMatchObject({ code: "DRIVER_REGISTRATION_INVALID" });
   // Changing a device ID or inventing a code cannot replenish the invitation.
   await expect(
     f.controller.issueDriverDeviceSession({
-      registrationCode: "unit-c114-unissued-invitation",
+      registrationCode: "drv-demo-002",
       deviceId: "unit-c114-run-two",
-    }),
+    } as Parameters<typeof f.controller.issueDriverDeviceSession>[0]),
   ).rejects.toMatchObject({ code: "DRIVER_REGISTRATION_INVALID" });
   expect(f.emit).not.toHaveBeenCalled();
 });
@@ -162,11 +160,11 @@ it("cannot reuse the profile registration code after cleanup, even on a new devi
 it("rejects refresh from another device and revocation by another real driver", async () => {
   const f = driverFixture();
   const { data: own } = await f.controller.issueDriverDeviceSession({
-    registrationCode: "drv-demo-002",
+    activationToken: (await f.devices.issueRegistrationInvitation({ driverId: "drv-demo-002" })).activationToken,
     deviceId: "unit-c114-owned",
   });
   const { data: other } = await f.controller.issueDriverDeviceSession({
-    registrationCode: "drv-demo-001",
+    activationToken: (await f.devices.issueRegistrationInvitation({ driverId: "drv-demo-001" })).activationToken,
     deviceId: "unit-c114-other",
   });
   await expect(
@@ -427,7 +425,7 @@ it.each(["success", "lost-response", "invalid-session", "cleanup-retry"])(
         );
       if (url.pathname === "/api/auth/driver/device/register") {
         // Recovery state is already available to always() teardown before mutation.
-        expect(env.DRTS_LIVE_MAP_INVITE_CODE).toBe(command.registrationCode);
+        expect(env.DRTS_LIVE_MAP_INVITE_CODE).toBe(command.activationToken);
         expect(env.DRTS_LIVE_MAP_PROVISIONER_SESSION_TOKEN).toBe(
           "unit-provisioner-token",
         );

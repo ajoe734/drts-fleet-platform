@@ -132,7 +132,7 @@ export function redactExecutionLogText(text, secrets = []) {
   return sanitized
     .replace(/::add-mask::[^\r\n]*/g, '::add-mask::[REDACTED]')
     .replace(
-      /("(?:token|access_token|accessToken|refresh_token|refreshToken|registration_code|registrationCode|id_token|idToken|session_cookie|sessionCookie|cookie)"\s*:\s*)"[^"]*"/gi,
+      /("(?:token|access_token|accessToken|refresh_token|refreshToken|registration_code|registrationCode|activation_token|activationToken|id_token|idToken|session_cookie|sessionCookie|cookie)"\s*:\s*)"[^"]*"/gi,
       '$1"[REDACTED]"'
     )
     .replace(
@@ -741,7 +741,7 @@ export async function runSharedDevArtifactRoundtrip(options = {}) {
   let opsToken = preSuppliedOpsToken || null;
   let issuedOpsSessionId = null;
   let driverToken = preSuppliedDriverToken || null;
-  let issuedDriverRegistrationCode = null;
+  let issuedDriverActivationToken = null;
   let observedRuntimeSha = null;
 
   try {
@@ -906,19 +906,19 @@ export async function runSharedDevArtifactRoundtrip(options = {}) {
         const { json: inviteBodyRaw, text: inviteText } =
           await readResponseJsonOrText(inviteResp);
         const inviteBody = unwrapEnvelope(inviteBodyRaw);
-        const registrationCode =
-          inviteBody?.registrationCode ?? inviteBody?.registration_code ?? null;
+        const activationToken =
+          inviteBody?.activationToken ?? inviteBody?.activation_token ?? null;
         if (
           (inviteResp.status !== 200 && inviteResp.status !== 201) ||
-          !registrationCode
+          !activationToken
         ) {
           evidence.missing.push(`driver_device_invitation:${driverId}`);
           throw new Error(
             `Failed to issue driver device invitation for ${driverId}: status=${inviteResp.status} body=${sanitizeText(inviteText)}`
           );
         }
-        issuedDriverRegistrationCode = String(registrationCode).trim();
-        mask(issuedDriverRegistrationCode);
+        issuedDriverActivationToken = String(activationToken).trim();
+        mask(issuedDriverActivationToken);
 
         // Note: /api/auth/driver/device/register is @OpenRoute(); never pass Google ID token in Authorization.
         const deviceId = `sr-live-doc-roundtrip-${randomUUID().slice(0, 8)}`;
@@ -931,7 +931,7 @@ export async function runSharedDevArtifactRoundtrip(options = {}) {
               extraHeaders: { 'Content-Type': 'application/json' },
             }),
             body: JSON.stringify({
-              registrationCode: issuedDriverRegistrationCode,
+              activationToken: issuedDriverActivationToken,
               deviceId,
             }),
           });
@@ -2577,7 +2577,7 @@ export async function runSharedDevArtifactRoundtrip(options = {}) {
     throw new Error(evidence.error);
   } finally {
     // Revoke temporary driver invitation / device session before revoking Ops session
-    if (issuedDriverRegistrationCode && opsToken) {
+    if (issuedDriverActivationToken && opsToken) {
       try {
         const revokeDriverResp = await fetchImpl(
           `${apiOrigin}/api/auth/driver/device/invite/revoke`,
@@ -2589,7 +2589,7 @@ export async function runSharedDevArtifactRoundtrip(options = {}) {
               extraHeaders: { 'Content-Type': 'application/json' },
             }),
             body: JSON.stringify({
-              registrationCode: issuedDriverRegistrationCode,
+              activationToken: issuedDriverActivationToken,
             }),
           }
         );

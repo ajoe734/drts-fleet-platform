@@ -577,25 +577,34 @@ async function loadCoreBankData(
       "api/tenant/service-programs",
       tenantId,
       actorId,
+      role,
     ),
     bankApiGetList<TenantProgramUsageRecord>(
       "api/tenant/program-usage",
       tenantId,
       actorId,
+      role,
     ),
     bankApiGetList<OwnedOrderRecord>(
       "api/tenant/orders?serviceProduct=credit_card_airport_transfer",
       tenantId,
       actorId,
+      role,
     ),
-    bankApiGetList<unknown>("api/tenant/contracts", tenantId, actorId),
+    bankApiGetList<unknown>("api/tenant/contracts", tenantId, actorId, role),
     bankApiGetList<ApiSettlementStatementRecord>(
       "api/tenant/settlement-statements",
       tenantId,
       actorId,
+      role,
     ),
     includeAudit
-      ? bankApiGetList<AuditLogRecord>("api/tenant/audit", tenantId, actorId)
+      ? bankApiGetList<AuditLogRecord>(
+          "api/tenant/audit",
+          tenantId,
+          actorId,
+          role,
+        )
       : Promise.resolve([] as AuditLogRecord[]),
   ]);
 
@@ -817,11 +826,13 @@ export async function loadBankStatementsData(
         "api/tenant/program-usage",
         tenantId,
         actorId,
+        role,
       ),
       bankApiGetList<ApiSettlementStatementRecord>(
         "api/tenant/settlement-statements",
         tenantId,
         actorId,
+        role,
       ),
     ]);
     const failures: string[] = [];
@@ -894,6 +905,7 @@ export async function loadBankProgramsData(
       "api/tenant/service-programs",
       tenantId,
       actorId,
+      role,
     ).then((records) =>
       records.map(normalizeBankProgramRecord<TenantServiceProgramRecord>),
     ),
@@ -901,6 +913,7 @@ export async function loadBankProgramsData(
       "api/tenant/program-usage",
       tenantId,
       actorId,
+      role,
     ).then((records) =>
       records.map(normalizeBankProgramRecord<TenantProgramUsageRecord>),
     ),

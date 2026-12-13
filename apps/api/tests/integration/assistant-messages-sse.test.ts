@@ -1,10 +1,14 @@
 import type { AddressInfo } from "node:net";
 
-import { Controller, Module, Post } from "@nestjs/common";
+import { Controller, Module, Post, Provider } from "@nestjs/common";
 import { APP_GUARD, NestFactory, Reflector } from "@nestjs/core";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { BootstrapAuthGuard } from "../../src/common/auth";
+import {
+  LlmGatewayService,
+  type LlmGatewayFetch,
+} from "../../src/common/llm-gateway";
 import { AssistantController } from "../../src/modules/assistant/assistant.controller";
 import { AssistantGuardrailService } from "../../src/modules/assistant/assistant.guardrail.service";
 import { AssistantLlmGatewayService } from "../../src/modules/assistant/assistant-llm-gateway.service";
@@ -29,6 +33,45 @@ function parseSsePayload(payload: string) {
       };
     });
 }
+
+function createOpenAiResponse(content: string) {
+  return new Response(
+    JSON.stringify({
+      model: "gpt-4.1-mini",
+      choices: [{ message: { content } }],
+      usage: { prompt_tokens: 25, completion_tokens: 15, total_tokens: 40 },
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+}
+
+const readToolRegistryProvider: Provider = {
+  provide: AssistantReadToolRegistry,
+  useValue: {
+    listDefinitions: () => [
+      {
+        name: "list_dispatch_jobs",
+        description: "List dispatch jobs visible to the caller scope.",
+        inputSchema: {
+          type: "object",
+          properties: {},
+          additionalProperties: false,
+        },
+      },
+    ],
+    hasTool: (toolName: string) => toolName === "list_dispatch_jobs",
+    execute: () => ({
+      toolName: "list_dispatch_jobs",
+      output: [
+        {
+          dispatchJobId: "job-001",
+          orderId: "order-sse-001",
+          status: "pending",
+        },
+      ],
+    }),
+  },
+};
 
 @Controller("test-bootstrap")
 class TestBootstrapController {
@@ -55,49 +98,29 @@ class TestBootstrapController {
   }
 }
 
-@Module({
-  controllers: [AssistantController, TestBootstrapController],
-  providers: [
-    AssistantGuardrailService,
-    AssistantLlmGatewayService,
-    AssistantService,
-    {
-      provide: AssistantReadToolRegistry,
-      useValue: {
-        listDefinitions: () => [
-          {
-            name: "list_dispatch_jobs",
-            description: "List dispatch jobs visible to the caller scope.",
-            inputSchema: {
-              type: "object",
-              properties: {},
-              additionalProperties: false,
-            },
-          },
-        ],
-        execute: () => ({
-          toolName: "list_dispatch_jobs",
-          output: [
-            {
-              dispatchJobId: "job-001",
-              orderId: "order-sse-001",
-              status: "pending",
-            },
-          ],
-        }),
+function buildAssistantSseModule(gatewayProvider: Provider | null) {
+  @Module({
+    controllers: [AssistantController, TestBootstrapController],
+    providers: [
+      AssistantGuardrailService,
+      AssistantLlmGatewayService,
+      AssistantService,
+      readToolRegistryProvider,
+      ...(gatewayProvider ? [gatewayProvider] : []),
+      {
+        provide: APP_GUARD,
+        useFactory: (reflector: Reflector) => new BootstrapAuthGuard(reflector),
+        inject: [Reflector],
       },
-    },
-    {
-      provide: APP_GUARD,
-      useFactory: (reflector: Reflector) => new BootstrapAuthGuard(reflector),
-      inject: [Reflector],
-    },
-  ],
-})
-class AssistantSseTestModule {}
+    ],
+  })
+  class AssistantSseTestModule {}
 
-async function createTestApp() {
-  const app = await NestFactory.create(AssistantSseTestModule, {
+  return AssistantSseTestModule;
+}
+
+async function createTestApp(moduleCls: ReturnType<typeof buildAssistantSseModule>) {
+  const app = await NestFactory.create(moduleCls, {
     logger: false,
   });
   app.setGlobalPrefix("api");
@@ -114,48 +137,94 @@ async function createTestApp() {
   };
 }
 
+async function createConversationAndSendMessage(
+  baseUrl: string,
+  content: string,
+) {
+  const createConversationResponse = await fetch(
+    `${baseUrl}/api/test-bootstrap/conversation`,
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-actor-type": "tenant_admin",
+        "x-actor-id": "tenant-admin-test",
+        "x-realm": "tenant",
+        "x-tenant-id": "tenant-sse",
+        "x-scopes": "assistant:write",
+      },
+      body: "{}",
+    },
+  );
+  const createdConversation =
+    (await createConversationResponse.json()) as Record<string, unknown>;
+  const conversationId = (
+    createdConversation.conversation as { conversationId: string }
+  ).conversationId;
+
+  return fetch(`${baseUrl}/api/assistant/conversations/${conversationId}/messages`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-actor-type": "tenant_admin",
+      "x-actor-id": "tenant-admin-test",
+      "x-realm": "tenant",
+      "x-tenant-id": "tenant-sse",
+      "x-scopes": "assistant:write",
+    },
+    body: JSON.stringify({ content }),
+  });
+}
+
 describe("assistant message SSE endpoint", () => {
-  it("streams token and final events over POST SSE within caller scope", async () => {
-    const { app, baseUrl } = await createTestApp();
+  it("streams tool_call, tool_result, action_intent, and final events over POST SSE when the LLM gateway is configured", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        createOpenAiResponse(
+          JSON.stringify({
+            type: "tool_call",
+            toolName: "list_dispatch_jobs",
+            arguments: {},
+          }),
+        ),
+      )
+      .mockResolvedValueOnce(
+        createOpenAiResponse(
+          JSON.stringify({
+            type: "final",
+            reply: "Dispatch job-001 is pending for order-sse-001.",
+            actionIntents: [
+              {
+                intent: "open_dispatch_console",
+                label: "Open dispatch console",
+                confidence: 0.93,
+              },
+            ],
+          }),
+        ),
+      );
+    const configuredGateway = new LlmGatewayService({
+      env: {
+        NODE_ENV: "production",
+        PLATFORM_ADMIN_ASSISTANT_ENABLED: "true",
+        LLM_GATEWAY_PROVIDER: "openai",
+        LLM_GATEWAY_API_KEY: "sk-openai-test",
+      },
+      fetchImpl: fetchMock as unknown as LlmGatewayFetch,
+    });
+
+    const { app, baseUrl } = await createTestApp(
+      buildAssistantSseModule({
+        provide: LlmGatewayService,
+        useValue: configuredGateway,
+      }),
+    );
 
     try {
-      const createConversationResponse = await fetch(
-        `${baseUrl}/api/test-bootstrap/conversation`,
-        {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-actor-type": "tenant_admin",
-            "x-actor-id": "tenant-admin-test",
-            "x-realm": "tenant",
-            "x-tenant-id": "tenant-sse",
-            "x-scopes": "assistant:write",
-          },
-          body: "{}",
-        },
-      );
-      const createdConversation =
-        (await createConversationResponse.json()) as Record<string, unknown>;
-      const conversationId = (
-        createdConversation.conversation as { conversationId: string }
-      ).conversationId;
-
-      const response = await fetch(
-        `${baseUrl}/api/assistant/conversations/${conversationId}/messages`,
-        {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-actor-type": "tenant_admin",
-            "x-actor-id": "tenant-admin-test",
-            "x-realm": "tenant",
-            "x-tenant-id": "tenant-sse",
-            "x-scopes": "assistant:write",
-          },
-          body: JSON.stringify({
-            content: "dispatch status please",
-          }),
-        },
+      const response = await createConversationAndSendMessage(
+        baseUrl,
+        "dispatch status please",
       );
 
       expect(response.status).toBe(200);
@@ -180,7 +249,33 @@ describe("assistant message SSE endpoint", () => {
       }
       expect(events.at(-1)?.event).toBe("final");
       expect(events.at(-1)?.data.type).toBe("final");
-      expect(events.at(-1)?.data.data.content).toEqual(expect.any(String));
+      expect(events.at(-1)?.data.data.content).toBe(
+        "Dispatch job-001 is pending for order-sse-001.",
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("returns a 503 ASSISTANT_LLM_UNAVAILABLE error instead of a fabricated reply when the LLM gateway is not configured", async () => {
+    const { app, baseUrl } = await createTestApp(buildAssistantSseModule(null));
+
+    try {
+      const response = await createConversationAndSendMessage(
+        baseUrl,
+        "dispatch status please",
+      );
+
+      expect(response.status).toBe(503);
+      expect(response.headers.get("content-type")).not.toContain(
+        "text/event-stream",
+      );
+
+      const body = (await response.json()) as {
+        error: { code: string; message: string };
+      };
+      expect(body.error.code).toBe("ASSISTANT_LLM_UNAVAILABLE");
     } finally {
       await app.close();
     }

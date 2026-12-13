@@ -1,3 +1,4 @@
+import { setDriverLocaleOwner } from "./driver-locale";
 /**
  * Driver App API client factory and token lifecycle authority.
  *
@@ -140,6 +141,7 @@ function applySession(session: DriverDeviceProvisioningSession | null) {
     : DEV_DRIVER_ID
       ? createDriverClient(API_URL, DEV_DRIVER_ID)
       : null;
+  setDriverLocaleOwner(session?.driverId ?? DEV_DRIVER_ID ?? null);
 }
 
 function setDriverIdentityIssue(message: string | null) {
@@ -175,15 +177,15 @@ export function sanitizeLogMessage(message: unknown): string | null {
       "[REDACTED_JWT]",
     )
     .replace(
-      /(["']?(?:accessToken|access_token|refreshToken|refresh_token|idToken|id_token|authToken|auth_token|deviceToken|device_token|registrationCode|registration_code|secret|clientSecret|client_secret|token)["']?\s*:\s*["'])([^"']+)(["'])/gi,
+      /(["']?(?:accessToken|access_token|refreshToken|refresh_token|idToken|id_token|authToken|auth_token|deviceToken|device_token|activationToken|activation_token|registrationCode|registration_code|registrationContact|registration_contact|secret|clientSecret|client_secret|token)["']?\s*:\s*["'])([^"']+)(["'])/gi,
       "$1[REDACTED]$3",
     )
     .replace(
-      /(["']?(?:accessToken|access_token|refreshToken|refresh_token|idToken|id_token|authToken|auth_token|deviceToken|device_token|registrationCode|registration_code|secret|clientSecret|client_secret|token)["']?\s*:\s*)([^\s,{}'"]+)/gi,
+      /(["']?(?:accessToken|access_token|refreshToken|refresh_token|idToken|id_token|authToken|auth_token|deviceToken|device_token|activationToken|activation_token|registrationCode|registration_code|registrationContact|registration_contact|secret|clientSecret|client_secret|token)["']?\s*:\s*)([^\s,{}'"]+)/gi,
       "$1[REDACTED]",
     )
     .replace(
-      /((?:accessToken|access_token|refreshToken|refresh_token|idToken|id_token|authToken|auth_token|deviceToken|device_token|registrationCode|registration_code|secret|clientSecret|client_secret|token)=)([^&\s"']+)/gi,
+      /((?:accessToken|access_token|refreshToken|refresh_token|idToken|id_token|authToken|auth_token|deviceToken|device_token|activationToken|activation_token|registrationCode|registration_code|registrationContact|registration_contact|secret|clientSecret|client_secret|token)=)([^&\s"']+)/gi,
       "$1[REDACTED]",
     );
 }
@@ -817,7 +819,7 @@ export function isDriverIdentityProvisioned(): boolean {
 
 async function registerDriverDeviceWithProof(
   proof:
-    | { registrationCode: string; registrationContact?: string }
+    | { registrationCode: string; registrationContact: string }
     | { activationToken: string },
   deviceLabel?: string,
 ): Promise<DriverDeviceProvisioningSession> {
@@ -837,14 +839,11 @@ async function registerDriverDeviceWithProof(
 
 export async function registerDriverDevice(
   registrationCode: string,
+  registrationContact: string,
   deviceLabel?: string,
-  registrationContact?: string,
 ): Promise<DriverDeviceProvisioningSession> {
   return registerDriverDeviceWithProof(
-    {
-      registrationCode,
-      ...(registrationContact ? { registrationContact } : {}),
-    },
+    { registrationCode, registrationContact },
     deviceLabel,
   );
 }
@@ -862,21 +861,16 @@ export async function activateDriverDevice(
 export function formatDriverRegistrationError(error: unknown): string {
   switch (parseApiError(error).code) {
     case "DRIVER_REGISTRATION_INVALID":
-      return "註冊碼或啟用連結無效、過期或已使用。請確認資料，或聯絡車隊重新發送。";
+      return "無法驗證裝置。手動註冊請核對車隊登記手機和最新的六位數註冊碼。啟用連結或註冊碼若已過期或使用過，請聯絡車隊。";
     case "DRIVER_AUTH_SUSPENDED":
     case "DRIVER_AUTH_REVOKED":
     case "DRIVER_CERT_INVALID":
       return getDriverIdentityIssueMessage(error);
+    case "DRIVER_ONBOARDING_UNAVAILABLE":
+      return "註冊服務暫時無法使用，請稍後再試。";
     default:
       return "裝置驗證失敗。請稍後再試，或聯絡車隊。";
   }
-}
-
-export async function rebindDriverDevice(
-  registrationCode: string,
-  deviceLabel?: string,
-): Promise<DriverDeviceProvisioningSession> {
-  return registerDriverDevice(registrationCode, deviceLabel);
 }
 
 export async function clearDriverProvisioning(): Promise<void> {

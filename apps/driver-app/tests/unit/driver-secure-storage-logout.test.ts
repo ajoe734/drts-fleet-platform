@@ -352,7 +352,7 @@ describe("Driver Secure Storage & Remote Logout UX (IAM-DRV-002)", () => {
         ),
       );
       try {
-        await registerDriverDevice("REG-CODE-0001");
+        await registerDriverDevice("012345", "0912345678");
       } finally {
         fetchMock.mockRestore();
       }

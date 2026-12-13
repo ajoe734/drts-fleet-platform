@@ -34,14 +34,17 @@ async function readyCreateButton() {
 }
 
 function success(responseOrderId = orderId) {
-  return Response.json({
-    success: true,
-    data: {
-      dispatchJobId: "actual-response-job",
-      orderId: responseOrderId,
-      status: "reserved",
+  return Response.json(
+    {
+      success: true,
+      data: {
+        dispatchJobId: "actual-response-job",
+        orderId: responseOrderId,
+        status: "reserved",
+      },
     },
-  });
+    { status: 201 },
+  );
 }
 
 beforeEach(() => {
@@ -109,6 +112,9 @@ it.each([
     expect(commands[0].key).toBeTruthy();
     expect(commands[0].alternate).toBe(commands[0].key);
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button").hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("button"));
+    expect(commands).toHaveLength(1);
   },
 );
 

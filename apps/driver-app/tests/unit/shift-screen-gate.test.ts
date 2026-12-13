@@ -78,7 +78,8 @@ vi.mock("@/lib/driver-location-heartbeat", () => ({
   syncDriverOnlineAvailableHeartbeat: vi.fn(),
 }));
 
-vi.mock("@/lib/strings", () => ({
+vi.mock("@/lib/strings", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/strings")>()),
   driverStrings: {
     shift: {
       title: "班次",

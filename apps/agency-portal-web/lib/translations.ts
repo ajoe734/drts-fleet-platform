@@ -9,6 +9,8 @@ const en = {
   "shell.readOnly": "Read-only",
   "shell.masked": "PII Masked",
   "shell.navAriaLabel": "Main navigation",
+  "shell.nav.open": "Open navigation menu",
+  "shell.nav.close": "Close navigation menu",
   "shell.auditBanner":
     "This portal is strictly read-only. Every query and export is recorded in an immutable access audit log (query filters, row count, timestamp, account) reviewed by platform administrators.",
   "shell.logout": "Sign out",
@@ -395,6 +397,8 @@ const zh: Record<TranslationKey, string> = {
   "shell.readOnly": "唯讀",
   "shell.masked": "個資已遮罩",
   "shell.navAriaLabel": "主要導覽",
+  "shell.nav.open": "開啟導覽選單",
+  "shell.nav.close": "關閉導覽選單",
   "shell.auditBanner":
     "本系統僅供唯讀查詢；每一次查詢與匯出皆留存不可竄改的存取紀錄（查詢條件、筆數、時間、帳號），由平台管理者檢閱。",
   "shell.logout": "登出",

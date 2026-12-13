@@ -44,6 +44,11 @@ import {
   registerProtectedCacheClearHandler,
 } from "@/lib/api-client";
 import { resetDriverAppToOnboarding } from "@/lib/driver-identity-routing";
+import { getDriverLocale } from "@/lib/driver-locale";
+import {
+  useDriverLocale,
+  useDriverStringResources,
+} from "@/lib/driver-locale-context";
 import {
   applyDriverSosAttachmentSyncResult,
   applyDriverSosDutyReadback,
@@ -78,12 +83,13 @@ import {
   isUnifiedTaskPlatformClosed,
   summarizeWorkspaceTasks,
 } from "@/lib/driver-workspace-cockpit";
-import { formatDriverTaskStatusLabel } from "@/lib/operational-labels";
 import {
-  driverForwardedTaskStatusLabels,
-  driverIncidentSituations,
-  driverRouteTitles,
-} from "@/lib/strings";
+  driverMessage,
+  getDriverLocaleTag,
+  localizeDriverText,
+} from "@/lib/locale-presentation";
+import { formatDriverTaskStatusLabel } from "@/lib/operational-labels";
+import { getDriverStringResources } from "@/lib/strings";
 
 const THEME = driverCanvasTheme;
 const HOLD_DURATION_MS = 2_000;
@@ -92,14 +98,22 @@ const MAX_ATTACHMENTS = 4;
 // A stalled photo read or upload must not hold the single SOS send slot.
 const ATTACHMENT_READ_TIMEOUT_MS = 30_000;
 const ATTACHMENT_UPLOAD_TIMEOUT_MS = 60_000;
-const CALL_NOW_ADVICE = "請直接打電話聯絡派車台；有立即危險請撥 110 或 119。";
+function getCallNowAdvice() {
+  return driverMessage("m1904");
+}
 // The SOS tab stays mounted: resends continue after the driver switches to
 // the phone app and resume when the app is back in the foreground.
-const RESUME_AFTER_CALL_ADVICE = "打完電話請回到這個畫面，App 會繼續自動再送。";
+function getResumeAfterCallAdvice() {
+  return driverMessage("m1905");
+}
 // Loading the stored SOS is local and quick; never hold the SOS button longer.
 const STORED_CASE_LOAD_LIMIT_MS = 2_000;
-const SESSION_LOST_SOS_TITLE = "SOS 尚未送達";
-const SESSION_LOST_SOS_BODY = `登入已失效，這筆 SOS 沒有送到車隊。${CALL_NOW_ADVICE}重新登入後打開 SOS 頁面，會再送出。`;
+function getSessionLostSosTitle() {
+  return driverMessage("m1774");
+}
+function getSessionLostSosBody() {
+  return driverMessage("m1906", [getCallNowAdvice()]);
+}
 // An undelivered SOS older than this is not sent automatically: the driver
 // is asked first (送出 / 不用了).
 const STALE_SOS_AGE_MS = 30 * 60_000;
@@ -160,10 +174,11 @@ function formatPlatformStatusLabel(status: string | null) {
   }
 
   const normalized = status.trim().toLowerCase();
+  const labels =
+    getDriverStringResources(getDriverLocale()).driverForwardedTaskStatusLabels;
   return (
-    driverForwardedTaskStatusLabels[
-      normalized as keyof typeof driverForwardedTaskStatusLabels
-    ] ?? formatDriverTaskStatusLabel(status)
+    labels[normalized as keyof typeof labels] ??
+    formatDriverTaskStatusLabel(status)
   );
 }
 
@@ -284,7 +299,7 @@ function formatAt(value: string | null) {
     return "—";
   }
 
-  return new Date(parsed).toLocaleString("zh-TW", {
+  return new Date(parsed).toLocaleString(getDriverLocaleTag(), {
     timeZone: "Asia/Taipei",
     month: "numeric",
     day: "numeric",
@@ -306,7 +321,7 @@ async function withTimeout<T>(
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
       controller.abort();
-      reject(new Error("附件處理逾時。"));
+      reject(new Error(driverMessage("m1907")));
     }, timeoutMs);
   });
   try {
@@ -362,9 +377,9 @@ function markSendFailed(
   const detail =
     options.timelineDetail ??
     (options.blocked
-      ? `${message} 不會自動再送。`
+      ? driverMessage("m1908", [message])
       : isStaleUndelivered(failed)
-        ? `${message} 已超過 30 分鐘，不會自動再送。`
+        ? driverMessage("m1909", [message])
         : null);
   const [newestEntry, ...olderEntries] = failed.timeline;
   return {
@@ -452,7 +467,7 @@ function formatClock(value: string | null) {
     return null;
   }
 
-  return new Date(parsed).toLocaleTimeString("zh-TW", {
+  return new Date(parsed).toLocaleTimeString(getDriverLocaleTag(), {
     timeZone: "Asia/Taipei",
     hour: "2-digit",
     minute: "2-digit",
@@ -468,7 +483,7 @@ function describeNextResend(activeCase: DriverSosActiveCase): string | null {
     return null;
   }
   const clock = formatClock(activeCase.nextAttemptAt);
-  return clock ? `下次自動重送：${clock}` : null;
+  return clock ? driverMessage("m1910", [clock]) : null;
 }
 
 // A case stored as "sending" means the app stopped mid-send (closed, killed or
@@ -503,16 +518,16 @@ function getSyncChipModel(
     if (browserOnline === false) {
       return {
         tone: "warn",
-        label: "離線",
-        detail: "SOS 會先保存起來，連線後自動送出。",
+        label: driverMessage("m1640"),
+        detail: driverMessage("m1911"),
       };
     }
 
     if (browserOnline === true) {
       return {
         tone: "info",
-        label: "連線正常",
-        detail: "SOS 會直接送到車隊值班人員。",
+        label: driverMessage("m1245"),
+        detail: driverMessage("m1912"),
       };
     }
 
@@ -520,34 +535,34 @@ function getSyncChipModel(
     // connection, say what happens either way.
     return {
       tone: "info",
-      label: "可送出 SOS",
-      detail: "沒有網路時會先保存起來，稍後自動再送。",
+      label: driverMessage("m1913"),
+      detail: driverMessage("m1914"),
     };
   }
 
   if (activeCase.falseAlarm.dismissed && activeCase.cancelledByDriver) {
     return {
       tone: "info",
-      label: "已取消",
-      detail: "這筆 SOS 不會再送出。",
+      label: driverMessage("m0139"),
+      detail: driverMessage("m1915"),
     };
   }
 
   if (activeCase.falseAlarm.dismissed) {
     return {
       tone: "info",
-      label: "已標記誤觸",
+      label: driverMessage("m0191"),
       detail: activeCase.receipt
-        ? "車隊不會自動收到這個標記，請打電話告知派車台。"
-        : "這筆 SOS 不會再送出。",
+        ? driverMessage("m1916")
+        : driverMessage("m1915"),
     };
   }
 
   if (activeCase.syncState === "sending") {
     return {
       tone: "info",
-      label: "送出中",
-      detail: "正在通知車隊值班人員，請稍候。",
+      label: driverMessage("m1110"),
+      detail: driverMessage("m1917"),
     };
   }
 
@@ -557,50 +572,51 @@ function getSyncChipModel(
   ) {
     return {
       tone: "success",
-      label: "已送達",
-      detail: "SOS 已通報車隊值班。",
+      label: driverMessage("m0159"),
+      detail: driverMessage("m1918"),
     };
   }
 
   if (activeCase.syncState === "attachment_pending") {
     return {
       tone: "warn",
-      label: "附件待補送",
-      detail: "SOS 已通報車隊值班，部分附件還沒傳出。",
+      label: driverMessage("m1919"),
+      detail: driverMessage("m1920"),
     };
   }
 
   if (activeCase.autoResendBlocked) {
     return {
       tone: "danger",
-      label: "無法送出",
-      detail: "不會自動再送，可按「重新送出」再試。",
+      label: driverMessage("m1921"),
+      detail: driverMessage("m1922"),
     };
   }
 
   if (isStaleUndelivered(activeCase)) {
     return {
       tone: "warn",
-      label: "尚未送達",
-      detail: "已超過 30 分鐘，不會自動送出。",
+      label: driverMessage("m1923"),
+      detail: driverMessage("m1924"),
     };
   }
 
+  const savedHere = localizeDriverText(sosSavedHereLabel());
   if (browserOnline === false) {
     return {
       tone: "warn",
-      label: "尚未送達",
-      detail: `${sosSavedHereLabel()}，連線後會自動送出。`,
+      label: driverMessage("m1923"),
+      detail: driverMessage("m1925", [savedHere]),
     };
   }
 
   const nextResend = describeNextResend(activeCase);
   return {
     tone: "warn",
-    label: "尚未送達",
+    label: driverMessage("m1923"),
     detail: nextResend
-      ? `${nextResend}，也可按「重新送出」。`
-      : `${sosSavedHereLabel()}，正在自動再送，也可按「重新送出」。`,
+      ? driverMessage("m1926", [nextResend])
+      : driverMessage("m1927", [savedHere]),
   };
 }
 
@@ -611,6 +627,7 @@ function StatusChip({
   activeCase: DriverSosActiveCase | null;
   browserOnline: boolean | null;
 }) {
+  useDriverLocale();
   const chip = getSyncChipModel(activeCase, browserOnline);
   return (
     <View style={styles.statusChipRow}>
@@ -625,15 +642,15 @@ function StatusChip({
 function formatUploadStateLabel(state: string): string {
   switch (state) {
     case "confirmed":
-      return "已確認";
+      return driverMessage("m0192");
     case "uploading":
-      return "上傳中";
+      return driverMessage("m0087");
     case "unavailable":
-      return "稍後補送";
+      return driverMessage("m1928");
     case "failed_retryable":
-      return "待重試";
+      return driverMessage("m0955");
     default:
-      return "本機保存";
+      return driverMessage("m0422");
   }
 }
 
@@ -641,11 +658,11 @@ function formatScanStatusLabel(status: string | null): string {
   if (!status) return "";
   switch (status) {
     case "clean":
-      return " · 掃描通過";
+      return driverMessage("m0002");
     case "pending":
-      return " · 掃描中";
+      return driverMessage("m0001");
     case "infected":
-      return " · 檔案異常";
+      return driverMessage("m0003");
     default:
       return "";
   }
@@ -660,8 +677,11 @@ function AttachmentList({
   emptyLabel: string;
   onRemove?: (attachmentId: string) => void;
 }) {
+  useDriverLocale();
   if (attachments.length === 0) {
-    return <Text style={styles.emptyCopy}>{emptyLabel}</Text>;
+    return (
+      <Text style={styles.emptyCopy}>{localizeDriverText(emptyLabel)}</Text>
+    );
   }
 
   return (
@@ -675,7 +695,8 @@ function AttachmentList({
             </Text>
             {attachment.uploadState !== "local" ? (
               <Text style={styles.attachmentMeta}>
-                上傳狀態：{formatUploadStateLabel(attachment.uploadState)}
+                {driverMessage("m0088")}
+                {formatUploadStateLabel(attachment.uploadState)}
                 {formatScanStatusLabel(attachment.scanStatus)}
               </Text>
             ) : null}
@@ -687,7 +708,7 @@ function AttachmentList({
               size="sm"
               onPress={() => onRemove(attachment.id)}
             >
-              移除
+              {driverMessage("m1208")}
             </Btn>
           ) : null}
         </View>
@@ -711,10 +732,11 @@ function SosHoldButton({
   onPressIn: () => void;
   onPressOut: () => void;
 }) {
+  useDriverLocale();
   return (
     <Pressable
-      accessibilityLabel="長按確認求援"
-      accessibilityHint="需長按 2 秒才會正式送出 SOS"
+      accessibilityLabel={driverMessage("m0922")}
+      accessibilityHint={driverMessage("m1497")}
       accessibilityRole="button"
       delayLongPress={HOLD_DURATION_MS}
       disabled={disabled}
@@ -735,12 +757,12 @@ function SosHoldButton({
       />
       <View style={styles.holdButtonContent}>
         <Text style={styles.holdButtonLabel}>
-          {submitting ? "送出中…" : "長按 2 秒確認求援"}
+          {submitting ? driverMessage("m1111") : driverMessage("m0921")}
         </Text>
         <Text style={styles.holdButtonHint}>
           {submitting
-            ? "正在通報車隊安全值班"
-            : `目前進度 ${Math.round(holdProgress * 100)}%`}
+            ? driverMessage("m0431")
+            : driverMessage("m0523", [Math.round(holdProgress * 100)])}
         </Text>
       </View>
     </Pressable>
@@ -754,6 +776,7 @@ function FalseAlarmSlider({
   disabled: boolean;
   onComplete: () => Promise<void> | void;
 }) {
+  useDriverLocale();
   const [trackWidth, setTrackWidth] = useState(0);
   const [offsetX, setOffsetX] = useState(0);
   const maxOffset = Math.max(0, trackWidth - 52);
@@ -803,7 +826,7 @@ function FalseAlarmSlider({
           },
         ]}
       />
-      <Text style={styles.falseAlarmText}>向右滑，標記為誤觸</Text>
+      <Text style={styles.falseAlarmText}>{driverMessage("m1929")}</Text>
       <View
         {...responder.panHandlers}
         style={[
@@ -820,6 +843,9 @@ function FalseAlarmSlider({
 }
 
 export default function DriverSosScreen() {
+  const locale = useDriverLocale();
+  const { driverIncidentSituations, driverRouteTitles } =
+    useDriverStringResources();
   const router = useRouter();
   const progressIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
     null,
@@ -885,8 +911,12 @@ export default function DriverSosScreen() {
   const [falseAlarmNote, setFalseAlarmNote] = useState("");
   const [holdProgress, setHoldProgress] = useState(0);
   const [submitting, setSubmitting] = useState(false);
-  const [screenError, setScreenError] = useState<string | null>(null);
-  const [uiNotice, setUiNotice] = useState<string | null>(null);
+  const [screenError, setScreenError] = useState<
+    string | (() => string) | null
+  >(null);
+  const [uiNotice, setUiNotice] = useState<string | (() => string) | null>(
+    null,
+  );
 
   const isProvisioned = isDriverIdentityProvisioned();
 
@@ -1113,7 +1143,7 @@ export default function DriverSosScreen() {
     } catch (error) {
       console.warn(
         "Driver SOS case could not be saved on this device",
-        formatDriverError(error, "儲存失敗"),
+        formatDriverError(error, driverMessage("m1622")),
       );
     }
   }
@@ -1176,7 +1206,7 @@ export default function DriverSosScreen() {
         clientEventId: baseCase.clientEventId,
         sessionLostAt,
       };
-      Alert.alert(SESSION_LOST_SOS_TITLE, SESSION_LOST_SOS_BODY);
+      Alert.alert(getSessionLostSosTitle(), getSessionLostSosBody());
     }
   }
 
@@ -1229,7 +1259,9 @@ export default function DriverSosScreen() {
       );
       setSubmitting(true);
       setScreenError(null);
-      setUiNotice(manualRetry ? "重新送出 SOS…" : "正在送出 SOS…");
+      setUiNotice(() =>
+        manualRetry ? driverMessage("m1930") : driverMessage("m1931"),
+      );
       await save(sendingCase);
 
       const result = await getDriverClient().submitDriverSosEvent(
@@ -1260,7 +1292,7 @@ export default function DriverSosScreen() {
         ),
       ];
       if (attachments.length === 0) {
-        setUiNotice(`SOS ${result.receipt.eventNo} 已送達安全值班。`);
+        setUiNotice(() => driverMessage("m1701", [result.receipt.eventNo]));
         return;
       }
 
@@ -1279,7 +1311,7 @@ export default function DriverSosScreen() {
                 "image/jpeg";
               const fileSize = attachment.fileSize ?? body.size;
               if (!Number.isSafeInteger(fileSize) || fileSize <= 0) {
-                throw new Error("無法讀取附件大小，附件保留於本機等待重試。");
+                throw new Error(driverMessage("m1304"));
               }
               return { body, contentType, fileSize };
             });
@@ -1299,7 +1331,7 @@ export default function DriverSosScreen() {
                 signal,
               });
               if (!response.ok) {
-                throw new Error(`附件上傳失敗 (${response.status})。`);
+                throw new Error(driverMessage("m0924", [response.status]));
               }
             });
           },
@@ -1323,10 +1355,14 @@ export default function DriverSosScreen() {
         ),
       );
       await save(completedCase);
-      setUiNotice(
+      const savedHere = sosSavedHereLabel();
+      setUiNotice(() =>
         attachmentSync.unavailableCount + attachmentSync.failedCount > 0
-          ? `SOS ${result.receipt.eventNo} 已送達；附件暫時傳不出去，${sosSavedHereLabel()}，可稍後按「重新送出」。`
-          : `SOS ${result.receipt.eventNo} 與附件都已送達。`,
+          ? driverMessage("m1932", [
+              result.receipt.eventNo,
+              localizeDriverText(savedHere),
+            ])
+          : driverMessage("m1933", [result.receipt.eventNo]),
       );
     } catch (error) {
       let sessionEnded = false;
@@ -1343,10 +1379,9 @@ export default function DriverSosScreen() {
         const keptCase: DriverSosActiveCase = {
           ...markSendFailed(
             latestCopyOf(sendingCase),
-            "登入已失效，SOS 還沒送到。",
+            driverMessage("m1934"),
             {
-              timelineDetail:
-                "登入已失效，SOS 還沒送到。重新登入後打開 SOS 頁面會再送出。",
+              timelineDetail: driverMessage("m1935"),
             },
           ),
           nextAttemptAt: new Date().toISOString(),
@@ -1359,10 +1394,7 @@ export default function DriverSosScreen() {
         setUiNotice(null);
         return;
       }
-      const sanitizedError = formatDriverError(
-        error,
-        "SOS 送出失敗，請稍後再試。",
-      );
+      const sanitizedError = formatDriverError(error, driverMessage("m1708"));
       const failedCase = markSendFailed(
         latestCopyOf(sendingCase),
         sanitizedError,
@@ -1371,9 +1403,10 @@ export default function DriverSosScreen() {
       await save(failedCase);
       // An undelivered SOS gets the "SOS 尚未送達" banner (call-now advice,
       // retry status); the reason stays in the progress list.
+      const savedHere = sosSavedHereLabel();
       setUiNotice(
         failedCase.receipt
-          ? `附件還沒傳出，${sosSavedHereLabel()}，可稍後按「重新送出」。`
+          ? () => driverMessage("m1936", [localizeDriverText(savedHere)])
           : null,
       );
     } finally {
@@ -1409,8 +1442,8 @@ export default function DriverSosScreen() {
       MAX_ATTACHMENTS - committedAttachmentCount - existing.length;
     if (remaining <= 0) {
       Alert.alert(
-        "已達附件上限",
-        `每筆 SOS 合計最多附上 ${MAX_ATTACHMENTS} 件附件。`,
+        driverMessage("m0185"),
+        driverMessage("m0745", [MAX_ATTACHMENTS]),
       );
       return;
     }
@@ -1445,7 +1478,7 @@ export default function DriverSosScreen() {
 
     const existingCase = latestCaseRef.current ?? activeCase;
     if (existingCase && !existingCase.falseAlarm.dismissed) {
-      setScreenError("目前已有一筆進行中的 SOS，請改用補充區更新資訊。");
+      setScreenError(() => driverMessage("m0450"));
       resetHoldProgress();
       return;
     }
@@ -1481,10 +1514,11 @@ export default function DriverSosScreen() {
     clearSessionLoss();
     // UI resets first: the auto-resend effect may start sending this case
     // while it is being saved, and its notices/errors must not be overwritten.
-    setUiNotice(
+    const savedHere = sosSavedHereLabel();
+    setUiNotice(() =>
       isOffline
-        ? `裝置離線，SOS ${sosSavedHereLabel()}，連線後自動送出。`
-        : "正在送出 SOS…",
+        ? driverMessage("m1937", [localizeDriverText(savedHere)])
+        : driverMessage("m1931"),
     );
     setDraftAttachments([]);
     setDetails("");
@@ -1526,10 +1560,10 @@ export default function DriverSosScreen() {
       falseAlarm: {
         dismissed: true,
         dismissedAt: new Date().toISOString(),
-        note: "司機選擇不送出這筆較早的 SOS。",
+        note: driverMessage("m1938"),
       },
     });
-    setUiNotice("這筆 SOS 不會再送出。");
+    setUiNotice(() => driverMessage("m1915"));
   }
 
   // Supplements are photos only. The server has no endpoint for supplement
@@ -1537,11 +1571,11 @@ export default function DriverSosScreen() {
   // the dispatcher instead.
   async function handleQueueSupplement() {
     if (!activeCase) {
-      setScreenError("請先建立 SOS，再加入補充照片。");
+      setScreenError(() => driverMessage("m1939"));
       return;
     }
     if (supplementAttachments.length === 0) {
-      setScreenError("請先加入照片。");
+      setScreenError(() => driverMessage("m1940"));
       return;
     }
 
@@ -1558,12 +1592,13 @@ export default function DriverSosScreen() {
         : queuedCase;
     await persistActiveCase(nextCase);
     setSupplementAttachments([]);
-    setUiNotice(
+    const savedHere = sosSavedHereLabel();
+    setUiNotice(() =>
       !nextCase.receipt
-        ? `補充照片${sosSavedHereLabel()}，SOS 送達後會一起上傳。`
+        ? driverMessage("m1941", [localizeDriverText(savedHere)])
         : browserOnline !== false
-          ? "補充照片已加入，正在上傳。"
-          : `補充照片${sosSavedHereLabel()}，連線後按「重新送出」上傳。`,
+          ? driverMessage("m1942")
+          : driverMessage("m1943", [localizeDriverText(savedHere)]),
     );
     setScreenError(null);
     if (browserOnline !== false && nextCase.receipt) {
@@ -1576,33 +1611,29 @@ export default function DriverSosScreen() {
       return;
     }
 
-    Alert.alert(
-      "二次確認誤觸",
-      "標記誤觸後，這筆 SOS 不會再自動送出。車隊不會自動收到這個標記，若 SOS 已送達，請打電話告知派車台。確定要繼續嗎？",
-      [
-        { text: "取消", style: "cancel" },
-        {
-          text: "確認標記誤觸",
-          style: "destructive",
-          onPress: () => {
-            void (async () => {
-              const nextCase = markDriverSosFalseAlarm(
-                latestCopyOf(activeCase),
-                falseAlarmNote,
-              );
-              clearSessionLoss();
-              await persistActiveCase(nextCase);
-              setFalseAlarmNote("");
-              setUiNotice(
-                nextCase.receipt
-                  ? "已標記誤觸。車隊不會自動收到這個標記，請打電話告知派車台。"
-                  : "已標記誤觸，這筆 SOS 不會再送出。",
-              );
-            })();
-          },
+    Alert.alert(driverMessage("m0079"), driverMessage("m1944"), [
+      { text: driverMessage("m0839"), style: "cancel" },
+      {
+        text: driverMessage("m1551"),
+        style: "destructive",
+        onPress: () => {
+          void (async () => {
+            const nextCase = markDriverSosFalseAlarm(
+              latestCopyOf(activeCase),
+              falseAlarmNote,
+            );
+            clearSessionLoss();
+            await persistActiveCase(nextCase);
+            setFalseAlarmNote("");
+            setUiNotice(() =>
+              nextCase.receipt
+                ? driverMessage("m1945")
+                : driverMessage("m1946"),
+            );
+          })();
         },
-      ],
-    );
+      },
+    ]);
   }
 
   function startHoldProgress() {
@@ -1639,7 +1670,10 @@ export default function DriverSosScreen() {
   }
 
   const loading = loadingCase || loadingContext;
-  const selectedSituationLabel = getSituationLabel(selectedSituation);
+  const selectedSituationLabel = localizeDriverText(
+    getSituationLabel(selectedSituation),
+    locale,
+  );
   const currentLocation = getDriverSosLocationSnapshot();
   const undeliveredCase =
     activeCase && isUndelivered(activeCase) ? activeCase : null;
@@ -1647,15 +1681,23 @@ export default function DriverSosScreen() {
     undeliveredCase && isStaleUndelivered(undeliveredCase)
       ? undeliveredCase
       : null;
+  const callNowAdvice = getCallNowAdvice();
+  const resumeAfterCallAdvice = getResumeAfterCallAdvice();
   // From the first failed send on, the driver is told to phone as well.
   let undeliveredAdvice: string | null = null;
   if (undeliveredCase && !staleCase) {
     if (undeliveredCase.autoResendBlocked) {
-      undeliveredAdvice = `這筆 SOS 送不出去。${CALL_NOW_ADVICE}可以按「重新送出」再試一次。`;
+      undeliveredAdvice = driverMessage("m1947", [callNowAdvice]);
     } else if (undeliveredCase.sessionLostAt) {
-      undeliveredAdvice = `登入曾失效，這筆 SOS 還沒送到。${CALL_NOW_ADVICE}${RESUME_AFTER_CALL_ADVICE}`;
+      undeliveredAdvice = driverMessage("m1948", [
+        callNowAdvice,
+        resumeAfterCallAdvice,
+      ]);
     } else if (undeliveredCase.attemptCount > 0 || browserOnline === false) {
-      undeliveredAdvice = `${CALL_NOW_ADVICE}${RESUME_AFTER_CALL_ADVICE}`;
+      undeliveredAdvice =
+        locale === "en"
+          ? `${callNowAdvice} ${resumeAfterCallAdvice}`
+          : `${callNowAdvice}${resumeAfterCallAdvice}`;
     }
   }
   const showResendButton = Boolean(
@@ -1666,6 +1708,8 @@ export default function DriverSosScreen() {
       activeCase.syncState === "failed_retryable" ||
       activeCase.syncState === "attachment_pending"),
   );
+  const resolvedUiNotice = localizeDriverText(uiNotice, locale);
+  const resolvedScreenError = localizeDriverText(screenError, locale);
 
   if (!isProvisioned) {
     if (sessionLostWithSos || hasUndeliveredSosKeptThroughSignOut()) {
@@ -1680,7 +1724,7 @@ export default function DriverSosScreen() {
                 size="md"
                 onPress={() => resetDriverAppToOnboarding(router)}
               >
-                重新登入
+                {driverMessage("m1949")}
               </Btn>
             </View>
           }
@@ -1689,8 +1733,8 @@ export default function DriverSosScreen() {
           <Banner
             theme={THEME}
             tone="danger"
-            title={SESSION_LOST_SOS_TITLE}
-            body={SESSION_LOST_SOS_BODY}
+            title={getSessionLostSosTitle()}
+            body={getSessionLostSosBody()}
           />
         </Shell>
       );
@@ -1709,7 +1753,7 @@ export default function DriverSosScreen() {
             size="md"
             onPress={() => router.back()}
           >
-            返回
+            {driverMessage("m0906")}
           </Btn>
           {showResendButton ? (
             <Btn
@@ -1720,7 +1764,7 @@ export default function DriverSosScreen() {
               disabled={browserOnline === false || submitting}
               onPress={() => void handleRetry()}
             >
-              重新送出
+              {driverMessage("m1017")}
             </Btn>
           ) : (
             <SosHoldButton
@@ -1741,7 +1785,7 @@ export default function DriverSosScreen() {
       <PageHeader
         theme={THEME}
         title={driverRouteTitles.sos}
-        subtitle="緊急求援 · 2 秒長按 · 離線自動保存與補送"
+        subtitle={driverMessage("m1484")}
         actions={
           activeCase?.falseAlarm.dismissed ? (
             <Btn
@@ -1750,7 +1794,7 @@ export default function DriverSosScreen() {
               size="sm"
               onPress={() => void persistActiveCase(null)}
             >
-              清除這筆紀錄
+              {driverMessage("m1950")}
             </Btn>
           ) : null
         }
@@ -1762,26 +1806,26 @@ export default function DriverSosScreen() {
         <Banner
           theme={THEME}
           tone="danger"
-          title={SESSION_LOST_SOS_TITLE}
+          title={getSessionLostSosTitle()}
           body={undeliveredAdvice}
         />
       ) : null}
 
-      {uiNotice ? (
+      {resolvedUiNotice ? (
         <Banner
           theme={THEME}
           tone={syncChip.tone}
-          title="狀態"
-          body={uiNotice}
+          title={driverMessage("m0902")}
+          body={resolvedUiNotice}
         />
       ) : null}
 
       {staleCase ? (
-        <Card theme={THEME} title="尚未送達的 SOS">
+        <Card theme={THEME} title={driverMessage("m1951")}>
           <Text style={styles.staleCopy}>
-            {`這筆 SOS 是 ${formatAt(staleCase.originalTriggeredAt)} 建立的，還沒送達。仍要送出嗎？`}
+            {driverMessage("m1952", [formatAt(staleCase.originalTriggeredAt)])}
           </Text>
-          <Text style={styles.callDispatchCopy}>{CALL_NOW_ADVICE}</Text>
+          <Text style={styles.callDispatchCopy}>{callNowAdvice}</Text>
           <View style={styles.sectionActions}>
             <Btn
               theme={THEME}
@@ -1791,7 +1835,7 @@ export default function DriverSosScreen() {
               disabled={browserOnline === false || submitting}
               onPress={() => void handleRetry()}
             >
-              送出
+              {driverMessage("m1953")}
             </Btn>
             <Btn
               theme={THEME}
@@ -1800,18 +1844,18 @@ export default function DriverSosScreen() {
               disabled={submitting}
               onPress={() => void handleDismissStaleSos()}
             >
-              不用了
+              {driverMessage("m1954")}
             </Btn>
           </View>
         </Card>
       ) : null}
 
-      {screenError ? (
+      {resolvedScreenError ? (
         <Banner
           theme={THEME}
           tone="danger"
-          title="SOS 需要處理"
-          body={screenError}
+          title={driverMessage("m1711")}
+          body={resolvedScreenError}
         />
       ) : null}
 
@@ -1821,23 +1865,25 @@ export default function DriverSosScreen() {
             <Ionicons name="warning-outline" size={22} color="#FFFFFF" />
           </View>
           <View style={styles.heroCopy}>
-            <Text style={styles.heroTitle}>緊急求援</Text>
-            <Text style={styles.heroSubtitle}>
-              送出後將立即通報車隊值班人員並建立安全事件。
-            </Text>
+            <Text style={styles.heroTitle}>{driverMessage("m1483")}</Text>
+            <Text style={styles.heroSubtitle}>{driverMessage("m1123")}</Text>
           </View>
         </View>
       </Card>
 
       {loading ? (
-        <Card theme={THEME} title="載入中">
-          <Text style={styles.emptyCopy}>正在讀取目前行程…</Text>
+        <Card theme={THEME} title={driverMessage("m1451")}>
+          <Text style={styles.emptyCopy}>{driverMessage("m1955")}</Text>
         </Card>
       ) : null}
 
       {!activeCase ? (
         <>
-          <Card theme={THEME} title="情況" subtitle="請選擇目前狀況">
+          <Card
+            theme={THEME}
+            title={driverMessage("m1163")}
+            subtitle={driverMessage("m1956")}
+          >
             <View style={styles.situationGrid}>
               {driverIncidentSituations.map((situation) => {
                 const selected = selectedSituation === situation.id;
@@ -1866,7 +1912,7 @@ export default function DriverSosScreen() {
                           styles.situationMetaSelected,
                         ]}
                       >
-                        目前選取
+                        {driverMessage("m0529")}
                       </Text>
                     ) : null}
                   </Pressable>
@@ -1875,7 +1921,7 @@ export default function DriverSosScreen() {
             </View>
           </Card>
 
-          <Card theme={THEME} title="當前訂單情境">
+          <Card theme={THEME} title={driverMessage("m1390")}>
             {context ? (
               <View style={styles.contextStack}>
                 <View style={styles.contextPills}>
@@ -1884,7 +1930,9 @@ export default function DriverSosScreen() {
                     tone={context.crossPlatform ? "warn" : "info"}
                     dot
                   >
-                    {context.crossPlatform ? "聚合行程" : "本平台行程"}
+                    {context.crossPlatform
+                      ? driverMessage("m1489")
+                      : driverMessage("m0407")}
                   </Pill>
                   {selectedSituationLabel ? (
                     <Pill theme={THEME} tone="danger">
@@ -1899,21 +1947,21 @@ export default function DriverSosScreen() {
                     // Owned-domain rows, per the S3-03 canvas
                     // (docs/05-ui/drts-design-canvas/driver-sos.jsx SosCtx).
                     {
-                      label: "行程編號",
+                      label: driverMessage("m0696"),
                       value: context.orderId ?? "—",
                       mono: true,
                     },
                     {
-                      label: "任務編號",
+                      label: driverMessage("m0566"),
                       value: context.taskId ?? "—",
                       mono: true,
                     },
                     {
-                      label: "目前狀態",
+                      label: driverMessage("m0501"),
                       value: formatDriverTaskStatusLabel(context.localStatus),
                     },
                     {
-                      label: "目前位置",
+                      label: driverMessage("m0468"),
                       value: currentLocation
                         ? `${currentLocation.lat.toFixed(5)}, ${currentLocation.lng.toFixed(5)}`
                         : "—",
@@ -1927,20 +1975,24 @@ export default function DriverSosScreen() {
                     ...(context.crossPlatform
                       ? [
                           {
-                            label: "來源平台",
-                            value: context.crossPlatform.platformLabel,
+                            label: driverMessage("m0789"),
+                            value: localizeDriverText(
+                              context.crossPlatform.platformLabel,
+                              locale,
+                            ),
                           },
                           {
-                            label: "平台狀態",
+                            label: driverMessage("m0339"),
                             value:
                               formatPlatformStatusLabel(
                                 context.crossPlatform.platformStatus,
-                              ) ?? "未提供",
+                              ) ?? driverMessage("m0396"),
                           },
                           {
-                            label: "平台訂單編號",
+                            label: driverMessage("m0345"),
                             value:
-                              context.crossPlatform.externalOrderId ?? "未提供",
+                              context.crossPlatform.externalOrderId ??
+                              driverMessage("m0396"),
                             mono: Boolean(
                               context.crossPlatform.externalOrderId,
                             ),
@@ -1951,22 +2003,20 @@ export default function DriverSosScreen() {
                 />
               </View>
             ) : (
-              <Text style={styles.emptyCopy}>
-                目前沒有進行中的行程，仍可直接送出 SOS。
-              </Text>
+              <Text style={styles.emptyCopy}>{driverMessage("m1957")}</Text>
             )}
           </Card>
 
-          <Card theme={THEME} title="補充說明與附件">
+          <Card theme={THEME} title={driverMessage("m1401")}>
             <Field
               theme={THEME}
-              label="補充說明"
-              hint="可選填，例如乘客衝突、追撞、醫療急症或路線威脅。"
+              label={driverMessage("m1398")}
+              hint={driverMessage("m0270")}
             >
               <TextInput
                 multiline
                 onChangeText={setDetails}
-                placeholder="簡述現場狀況與立即需要的支援…"
+                placeholder={driverMessage("m1636")}
                 placeholderTextColor={THEME.textDim}
                 style={styles.multilineInput}
                 value={details}
@@ -1982,17 +2032,16 @@ export default function DriverSosScreen() {
                   void pickAttachments("initial", draftAttachments)
                 }
               >
-                加入附件
+                {driverMessage("m0241")}
               </Btn>
               <Text style={styles.supportingCopy}>
-                每筆 SOS 合計最多 {MAX_ATTACHMENTS}{" "}
-                件。附件會跟著本機紀錄一起保留。
+                {driverMessage("m1958", [MAX_ATTACHMENTS])}
               </Text>
             </View>
 
             <AttachmentList
               attachments={draftAttachments}
-              emptyLabel="尚未附上附件。"
+              emptyLabel={driverMessage("m0855")}
               onRemove={(attachmentId) =>
                 setDraftAttachments((current) =>
                   current.filter(
@@ -2007,12 +2056,12 @@ export default function DriverSosScreen() {
         <>
           <Card
             theme={THEME}
-            title="本次 SOS"
+            title={driverMessage("m1959")}
             actions={
               activeCase.receipt ? (
                 <>
                   <Pill theme={THEME} tone="success" dot>
-                    事件編號 {activeCase.receipt.eventNo}
+                    {driverMessage("m0778")} {activeCase.receipt.eventNo}
                   </Pill>
                   <Pill
                     theme={THEME}
@@ -2024,8 +2073,8 @@ export default function DriverSosScreen() {
                     dot
                   >
                     {activeCase.dutyAcknowledgement.acknowledgedByActorId
-                      ? "值班人員已收到"
-                      : "等待值班人員回應"}
+                      ? driverMessage("m1961")
+                      : driverMessage("m1962")}
                   </Pill>
                 </>
               ) : null
@@ -2036,17 +2085,17 @@ export default function DriverSosScreen() {
               cols={2}
               items={[
                 {
-                  label: "觸發時間",
+                  label: driverMessage("m1667"),
                   value: formatAt(activeCase.originalTriggeredAt),
                   mono: true,
                 },
                 {
-                  label: "任務編號",
+                  label: driverMessage("m0566"),
                   value: activeCase.taskId ?? context?.taskId ?? "—",
                   mono: Boolean(activeCase.taskId ?? context?.taskId),
                 },
                 {
-                  label: "行程編號",
+                  label: driverMessage("m0696"),
                   value: activeCase.orderId ?? context?.orderId ?? "—",
                   mono: Boolean(activeCase.orderId ?? context?.orderId),
                 },
@@ -2059,17 +2108,17 @@ export default function DriverSosScreen() {
             ) : null}
             <AttachmentList
               attachments={activeCase.attachments}
-              emptyLabel="初始 SOS 未附帶附件。"
+              emptyLabel={driverMessage("m0708")}
             />
           </Card>
 
           <Card
             theme={THEME}
-            title="補充照片"
-            subtitle="照片會先保存起來，再上傳給車隊。"
+            title={driverMessage("m1963")}
+            subtitle={driverMessage("m1964")}
           >
             <Text style={styles.callDispatchCopy}>
-              要補充說明請直接打電話給派車台。
+              {driverMessage("m1965")}
             </Text>
             <View style={styles.sectionActions}>
               <Btn
@@ -2080,7 +2129,7 @@ export default function DriverSosScreen() {
                   void pickAttachments("supplement", supplementAttachments)
                 }
               >
-                加入照片
+                {driverMessage("m1966")}
               </Btn>
               <Btn
                 theme={THEME}
@@ -2089,12 +2138,12 @@ export default function DriverSosScreen() {
                 disabled={supplementAttachments.length === 0}
                 onPress={() => void handleQueueSupplement()}
               >
-                送出照片
+                {driverMessage("m1967")}
               </Btn>
             </View>
             <AttachmentList
               attachments={supplementAttachments}
-              emptyLabel="尚未加入照片。"
+              emptyLabel={driverMessage("m1968")}
               onRemove={(attachmentId) =>
                 setSupplementAttachments((current) =>
                   current.filter(
@@ -2112,11 +2161,15 @@ export default function DriverSosScreen() {
                   .map((supplement) => (
                     <View key={supplement.id} style={styles.supplementRow}>
                       <Text style={styles.supplementTitle}>
-                        {`補充照片 ${supplement.attachments.length} 張`}
+                        {driverMessage("m1969", [
+                          supplement.attachments.length,
+                        ])}
                       </Text>
                       <Text style={styles.supplementMeta}>
                         {formatAt(supplement.createdAt)} ·{" "}
-                        {supplement.state === "complete" ? "已上傳" : "待上傳"}
+                        {supplement.state === "complete"
+                          ? driverMessage("m1970")
+                          : driverMessage("m1971")}
                       </Text>
                     </View>
                   ))}
@@ -2126,17 +2179,17 @@ export default function DriverSosScreen() {
 
           <Card
             theme={THEME}
-            title="誤觸處理"
-            subtitle="向右滑到底，再按一次確認。"
+            title={driverMessage("m1491")}
+            subtitle={driverMessage("m1972")}
           >
             <Field
               theme={THEME}
-              label="誤觸備註"
-              hint="例如：口袋誤觸、裝置滑落、非真實危急情況。"
+              label={driverMessage("m1492")}
+              hint={driverMessage("m0827")}
             >
               <TextInput
                 onChangeText={setFalseAlarmNote}
-                placeholder="補充誤觸原因"
+                placeholder={driverMessage("m1397")}
                 placeholderTextColor={THEME.textDim}
                 style={styles.singleLineInput}
                 value={falseAlarmNote}
@@ -2148,14 +2201,16 @@ export default function DriverSosScreen() {
             />
             {activeCase.falseAlarm.dismissed ? (
               <Text style={styles.supportingCopy}>
-                已於 {formatAt(activeCase.falseAlarm.dismissedAt)} 標記誤觸。
+                {driverMessage("m1973", [
+                  formatAt(activeCase.falseAlarm.dismissedAt),
+                ])}
               </Text>
             ) : null}
           </Card>
 
-          <Card theme={THEME} title="求援進度紀錄">
+          <Card theme={THEME} title={driverMessage("m0746")}>
             {activeCase.timeline.length === 0 ? (
-              <Text style={styles.emptyCopy}>目前還沒有進度。</Text>
+              <Text style={styles.emptyCopy}>{driverMessage("m1974")}</Text>
             ) : (
               <View style={styles.timelineList}>
                 {activeCase.timeline.map((entry) => (
@@ -2175,8 +2230,20 @@ export default function DriverSosScreen() {
                       />
                     </View>
                     <View style={styles.timelineCopy}>
-                      <Text style={styles.timelineTitle}>{entry.title}</Text>
-                      <Text style={styles.timelineDetail}>{entry.detail}</Text>
+                      <Text style={styles.timelineTitle}>
+                        {localizeDriverText(entry.title, locale)}
+                      </Text>
+                      <Text style={styles.timelineDetail}>
+                        {entry.kind === "false_alarm_dismissed" &&
+                        activeCase.falseAlarm.note?.trim()
+                          ? entry.detail
+                          : entry.kind === "supplement_added"
+                            ? entry.detail
+                                .split("，")
+                                .map((part) => localizeDriverText(part, locale))
+                                .join(locale === "en" ? ", " : "，")
+                            : localizeDriverText(entry.detail, locale)}
+                      </Text>
                       <Text style={styles.timelineMeta}>
                         {formatAt(entry.occurredAt)}
                       </Text>

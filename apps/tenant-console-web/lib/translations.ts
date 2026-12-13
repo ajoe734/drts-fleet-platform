@@ -90,7 +90,7 @@ const en = {
   "shell.breadcrumb.home": "Home",
   "shell.search": "Search bookings, passengers, statements, reports...",
   "shell.brand.sub": "TENANT CONSOLE",
-  "shell.context": "YAMATO Business Group",
+  "shell.context": "Tenant workspace",
   "shell.env": resolveAuthoritativeShellEnv("en"),
   "shell.env.production": "production",
   "shell.env.staging": "staging",
@@ -106,7 +106,7 @@ const en = {
   "app.environment.dev": "development",
   "app.environment.mock": "mock data",
   "app.environment.unknown": "unknown",
-  "shell.identity.actor": "Yamato",
+  "shell.identity.actor": "—",
   "shell.language.en": "English",
   "shell.language.zh": "繁體中文",
   "shell.language.switch": "Switch language",
@@ -1118,6 +1118,69 @@ const en = {
   "users.refresh.freshness.unknown": "unknown",
   "users.value.runtimeUnavailable": "runtime_unavailable",
   "users.value.none": "none",
+  "users.mutation.validation.emailRequired": "Email address is required.",
+  "users.mutation.validation.emailInvalid": "Enter a valid email address.",
+  "users.mutation.validation.displayNameRequired": "Display name is required.",
+  "users.mutation.validation.roleRequired": "Select a tenant role.",
+  "users.mutation.validation.userRequired": "Target user is required.",
+  "users.mutation.success.invite": "Invitation sent to {email}.",
+  "users.mutation.success.updateRole": "Role updated to {roleCode}. Active sessions for this user have been revoked.",
+  "users.mutation.success.suspend": "User {email} has been suspended and active sessions were revoked.",
+  "users.mutation.success.resendInvite": "Replacement invitation issued and queued for delivery.",
+  "users.mutation.error.duplicateInvite":
+    "A tenant user with this email already exists. Use Resend invite for pending invitations or update their existing account.",
+  "users.mutation.error.lastAdminRequired":
+    "Cannot demote or suspend the last active tenant administrator. Assign another active tenant admin first.",
+  "users.mutation.error.selfRoleChangeDenied":
+    "You cannot change your own role or account status. Ask another tenant administrator to perform this change.",
+  "users.mutation.error.selfElevationForbidden":
+    "Self-elevation of roles is not permitted.",
+  "users.mutation.error.stepUpRequired":
+    "Recent step-up authentication is required before performing this privileged user action.",
+  "users.mutation.error.permissionDenied":
+    "You do not have permission to manage tenant users.",
+  "users.mutation.error.authRequired":
+    "Your session is no longer authenticated. Sign in again and retry.",
+  "users.mutation.error.invitationNotPending":
+    "Only users with a pending invitation can receive a resent invitation.",
+  "users.mutation.error.identityAuthorityUnavailable":
+    "Invitation delivery is temporarily unavailable because the identity authority could not be reached.",
+  "users.mutation.error.userNotFound":
+    "The selected user was not found in this tenant.",
+  "users.mutation.error.roleUnsupported":
+    "The selected role is not supported or assignable for this tenant.",
+  "users.mutation.error.validationFailed":
+    "Check the submitted user fields and try again.",
+  "users.mutation.error.validationDetail":
+    "Invalid user management input: {detail}",
+  "users.mutation.error.actionFailedDetail": "{action} failed: {detail}",
+  "users.mutation.error.generic":
+    "Unable to complete the user management action. Please try again.",
+  "users.modal.submitting": "Submitting…",
+  "users.modal.submit.invite": "Send invite",
+  "users.modal.submit.updateRole": "Save role",
+  "users.modal.submit.suspend": "Confirm suspend",
+  "users.modal.submit.resendInvite": "Resend invitation",
+  "users.modal.close": "Close",
+  "users.modal.cancel": "Cancel",
+  "users.modal.guard.lastAdmin":
+    "This account is currently the only active tenant administrator. Demoting or suspending it will be rejected by backend guardrails.",
+  "users.modal.guard.selfChange":
+    "This is your own account. Changing your own role or account status is blocked by backend guardrails.",
+  "users.modal.field.email": "Work email",
+  "users.modal.field.emailPlaceholder": "member@company.com",
+  "users.modal.field.displayName": "Display name",
+  "users.modal.field.displayNamePlaceholder": "Full name",
+  "users.modal.field.role": "Role",
+  "users.modal.field.newRole": "New role",
+  "users.modal.confirm.updateRole":
+    "Changing a user's role revokes their active sessions so the new permissions take effect immediately.",
+  "users.modal.confirm.suspend":
+    "Suspend {name} ({email})? Active sessions will be revoked immediately and any pending invitation will be cancelled.",
+  "users.modal.confirm.resendInvite":
+    "Issue a new invitation for {email}? Any previous pending invitation link will be invalidated.",
+  "users.modal.invitationDeliveryMeta":
+    "Delivery: {status} · Expires: {expiresAt}",
 
   "newBooking.program.creditCard": "Credit-card airport transfer",
   "newBooking.program.enterprise": "Enterprise dispatch",
@@ -1156,6 +1219,8 @@ const en = {
     "Reservation window start and end must be valid date-time values.",
   "newBooking.validation.reservationWindowOrder":
     "Reservation window end must be after the reservation window start.",
+  "newBooking.validation.directionRequired":
+    "Choose pickup or dropoff for airport transfer bookings.",
   "newBooking.validation.flightNoRequired":
     "Flight number is required for airport pickup bookings.",
   "newBooking.validation.bookedByPairRequired":
@@ -1992,6 +2057,8 @@ const en = {
   "webhooks.metric.readiness": "Readiness",
   "webhooks.readiness.unavailable":
     "Integration readiness summary is not currently available.",
+  "webhooks.readiness.noDetail":
+    "No additional detail reported for this subsystem.",
   "webhooks.card.policyTitle": "Governance policy",
   "webhooks.card.policySubtitle":
     "Retry / verification policy comes from the governance package.",
@@ -3207,15 +3274,6 @@ const en = {
   "audit.filters.auditIdLabel": "Audit receipt",
   "audit.filters.auditIdHint": "Supports action receipt deep links.",
   "audit.filters.auditIdPlaceholder": "audit_...",
-  "audit.filters.emptyReasonLabel": "Empty state demo",
-  "audit.filters.emptyReasonHint": "Validate all 6 distinct states.",
-  "audit.filters.emptyReason.live": "Live data",
-  "audit.filters.emptyReason.noData": "No data",
-  "audit.filters.emptyReason.notProvisioned": "Not provisioned",
-  "audit.filters.emptyReason.fetchFailed": "Fetch failed",
-  "audit.filters.emptyReason.permissionDenied": "Permission denied",
-  "audit.filters.emptyReason.externalUnavailable": "External unavailable",
-  "audit.filters.emptyReason.filteredEmpty": "Filtered empty",
   "audit.filters.apply": "Apply filters",
   "audit.filters.refresh": "Manual refresh",
   "audit.filters.export": "Export filtered results",
@@ -4279,6 +4337,47 @@ const en = {
 
   // ── formatters (i18n-fullsweep 20260614 finish) ──
   "formatters.notAvailable": "Not available",
+
+  // ── approval-requests detail (TENANT-NAV-MODULE-GATING-AND-APPROVAL-DETAIL-20261209) ──
+  "approvalRequestDetail.header.title": "Approval request {id}",
+  "approvalRequestDetail.header.subtitle":
+    "Status, approvers, decision history, and available actions from the tenant approval-request API.",
+  "approvalRequestDetail.error.title": "Could not load this approval request",
+  "approvalRequestDetail.error.body":
+    "The tenant approval-request API returned an error. Try again later.",
+  "approvalRequestDetail.timeout.breached": "Timeout breached",
+  "approvalRequestDetail.summary.title": "Summary",
+  "approvalRequestDetail.summary.booking": "Booking",
+  "approvalRequestDetail.summary.order": "Order",
+  "approvalRequestDetail.summary.created": "Created",
+  "approvalRequestDetail.summary.timeout": "Timeout at",
+  "approvalRequestDetail.summary.escalatedAt": "Escalated at",
+  "approvalRequestDetail.summary.resolved": "Resolved at",
+  "approvalRequestDetail.summary.escalationTarget": "Escalation target",
+  "approvalRequestDetail.summary.ruleIds": "Matched rule IDs",
+  "approvalRequestDetail.approvers.title": "Approvers",
+  "approvalRequestDetail.approvers.resolved": "resolved",
+  "approvalRequestDetail.approvers.empty": "No approvers are assigned.",
+  "approvalRequestDetail.decisions.title": "Decision history",
+  "approvalRequestDetail.decisions.empty": "No decisions recorded yet.",
+  "approvalRequestDetail.actions.title": "Actions",
+  "approvalRequestDetail.actions.none":
+    "No actions are available while the request is {status}.",
+  "approvalRequestDetail.action.approve": "Approve",
+  "approvalRequestDetail.action.reject": "Reject",
+  "approvalRequestDetail.action.escalate": "Escalate",
+  "approvalRequestDetail.action.unsupported": "Unsupported action: {action}",
+  "approvalRequestDetail.action.highRisk": "This action is high risk",
+  "approvalRequestDetail.action.reasonRequiredHint":
+    "A reason note is required and is recorded on the audit trail.",
+  "approvalRequestDetail.action.optionalNote": "Optional note",
+  "approvalRequestDetail.action.optionalNoteHint":
+    "The reason note is optional and is recorded on the audit trail.",
+  "approvalRequestDetail.action.reasonLabel": "Reason note",
+  "approvalRequestDetail.action.cancel": "Cancel",
+  "approvalRequestDetail.action.working": "Working…",
+  "approvalRequestDetail.action.confirm": "Confirm",
+  "approvalRequestDetail.action.failed": "Action failed: {message}",
 } as const;
 
 const zh: Record<keyof typeof en, string> = {
@@ -4357,7 +4456,7 @@ const zh: Record<keyof typeof en, string> = {
   "shell.breadcrumb.home": "首頁",
   "shell.search": "搜尋叫車、乘客、對帳單、報表…",
   "shell.brand.sub": "租戶後台",
-  "shell.context": "YAMATO 大和商務集團",
+  "shell.context": "租戶工作台",
   "shell.env": resolveAuthoritativeShellEnv("zh"),
   "shell.env.production": "正式環境",
   "shell.env.staging": "預發環境",
@@ -4373,7 +4472,7 @@ const zh: Record<keyof typeof en, string> = {
   "app.environment.dev": "開發環境",
   "app.environment.mock": "模擬資料",
   "app.environment.unknown": "未知環境",
-  "shell.identity.actor": "大和",
+  "shell.identity.actor": "—",
   "shell.language.en": "English",
   "shell.language.zh": "繁體中文",
   "shell.language.switch": "切換語系",
@@ -5313,6 +5412,69 @@ const zh: Record<keyof typeof en, string> = {
   "users.refresh.freshness.unknown": "未知",
   "users.value.runtimeUnavailable": "runtime_unavailable",
   "users.value.none": "無",
+  "users.mutation.validation.emailRequired": "請填寫電子郵件地址。",
+  "users.mutation.validation.emailInvalid": "請輸入有效的電子郵件地址。",
+  "users.mutation.validation.displayNameRequired": "請填寫顯示名稱。",
+  "users.mutation.validation.roleRequired": "請選擇租戶角色。",
+  "users.mutation.validation.userRequired": "缺少目標使用者。",
+  "users.mutation.success.invite": "已發送邀請給 {email}。",
+  "users.mutation.success.updateRole": "角色已更新為 {roleCode}，該使用者的既有連線已撤銷。",
+  "users.mutation.success.suspend": "已停用使用者 {email} 並撤銷其既有連線。",
+  "users.mutation.success.resendInvite": "已重新產生邀請並排入寄送。",
+  "users.mutation.error.duplicateInvite":
+    "此電子郵件已存在於本租戶中。若尚未接受邀請請改用「重送邀請」，或直接管理既有帳號。",
+  "users.mutation.error.lastAdminRequired":
+    "無法降級或停用最後一位啟用中的租戶管理員。請先指派另一位啟用中的租戶管理員。",
+  "users.mutation.error.selfRoleChangeDenied":
+    "無法變更自己的角色或帳號狀態，請由另一位租戶管理員執行此操作。",
+  "users.mutation.error.selfElevationForbidden":
+    "不允許自行提升角色權限。",
+  "users.mutation.error.stepUpRequired":
+    "此高權限使用者操作需要完成最新的二次驗證（Step-up）。",
+  "users.mutation.error.permissionDenied":
+    "您沒有管理租戶使用者的權限。",
+  "users.mutation.error.authRequired":
+    "登入工作階段已失效，請重新登入後再試。",
+  "users.mutation.error.invitationNotPending":
+    "僅限待接受邀請狀態的使用者才能重送邀請。",
+  "users.mutation.error.identityAuthorityUnavailable":
+    "身分驗證服務暫時無法連線，目前無法寄送邀請。",
+  "users.mutation.error.userNotFound":
+    "找不到指定的租戶使用者。",
+  "users.mutation.error.roleUnsupported":
+    "所選角色不受支援或不可指派給本租戶。",
+  "users.mutation.error.validationFailed":
+    "請確認輸入的使用者欄位後再試。",
+  "users.mutation.error.validationDetail":
+    "使用者管理輸入無效：{detail}",
+  "users.mutation.error.actionFailedDetail": "{action}失敗：{detail}",
+  "users.mutation.error.generic":
+    "無法完成使用者管理操作，請稍後再試。",
+  "users.modal.submitting": "送出中…",
+  "users.modal.submit.invite": "發送邀請",
+  "users.modal.submit.updateRole": "儲存角色",
+  "users.modal.submit.suspend": "確認停用",
+  "users.modal.submit.resendInvite": "確認重送邀請",
+  "users.modal.close": "關閉",
+  "users.modal.cancel": "取消",
+  "users.modal.guard.lastAdmin":
+    "此帳號是目前唯一啟用中的租戶管理員，後端防呆機制會拒絕降級或停用。",
+  "users.modal.guard.selfChange":
+    "此為您目前的登入帳號，後端防呆機制禁止變更自己的角色或狀態。",
+  "users.modal.field.email": "公司電子郵件",
+  "users.modal.field.emailPlaceholder": "member@company.com",
+  "users.modal.field.displayName": "顯示名稱",
+  "users.modal.field.displayNamePlaceholder": "請輸入姓名",
+  "users.modal.field.role": "角色",
+  "users.modal.field.newRole": "新角色",
+  "users.modal.confirm.updateRole":
+    "變更角色會立即撤銷該使用者的作用中工作階段，讓新權限生效。",
+  "users.modal.confirm.suspend":
+    "確定要停用 {name}（{email}）嗎？此動作會立即撤銷所有作用中工作階段並取消待接受邀請。",
+  "users.modal.confirm.resendInvite":
+    "確定要重新發送邀請給 {email} 嗎？先前的邀請連結將會失效。",
+  "users.modal.invitationDeliveryMeta":
+    "投遞狀態：{status} · 到期時間：{expiresAt}",
 
   "newBooking.program.creditCard": "信用卡／保險機場接送",
   "newBooking.program.enterprise": "企業派車",
@@ -5349,6 +5511,7 @@ const zh: Record<keyof typeof en, string> = {
     "預約時窗開始與結束必須是有效日期時間。",
   "newBooking.validation.reservationWindowOrder":
     "預約時窗結束必須晚於開始時間。",
+  "newBooking.validation.directionRequired": "機場接送訂單請選擇接機或送機。",
   "newBooking.validation.flightNoRequired": "機場接機訂單需要填寫航班號碼。",
   "newBooking.validation.bookedByPairRequired":
     "代訂人姓名與 Email 需同時填寫，或兩者都留空。",
@@ -6131,6 +6294,7 @@ const zh: Record<keyof typeof en, string> = {
   "webhooks.metric.scopeAllEndpoints": "所有 endpoint + delivery 可視性",
   "webhooks.metric.readiness": "就緒度",
   "webhooks.readiness.unavailable": "目前無法取得整合就緒度摘要。",
+  "webhooks.readiness.noDetail": "此子系統目前沒有其他詳細說明。",
   "webhooks.card.policyTitle": "治理政策",
   "webhooks.card.policySubtitle": "重試／驗證政策來自治理套件。",
   "webhooks.policy.testEvent": "測試事件",
@@ -7268,15 +7432,6 @@ const zh: Record<keyof typeof en, string> = {
   "audit.filters.auditIdLabel": "稽核回執",
   "audit.filters.auditIdHint": "支援 action receipt deep link。",
   "audit.filters.auditIdPlaceholder": "audit_...",
-  "audit.filters.emptyReasonLabel": "空狀態示範",
-  "audit.filters.emptyReasonHint": "驗證全部 6 種 distinct states。",
-  "audit.filters.emptyReason.live": "即時資料",
-  "audit.filters.emptyReason.noData": "無資料",
-  "audit.filters.emptyReason.notProvisioned": "尚未啟用",
-  "audit.filters.emptyReason.fetchFailed": "讀取失敗",
-  "audit.filters.emptyReason.permissionDenied": "權限不足",
-  "audit.filters.emptyReason.externalUnavailable": "外部不可用",
-  "audit.filters.emptyReason.filteredEmpty": "篩選為空",
   "audit.filters.apply": "套用篩選",
   "audit.filters.refresh": "手動刷新",
   "audit.filters.export": "匯出篩選結果",
@@ -8270,6 +8425,46 @@ const zh: Record<keyof typeof en, string> = {
 
   // ── formatters (i18n-fullsweep 20260614 finish) ──
   "formatters.notAvailable": "無資料",
+
+  // ── approval-requests detail (TENANT-NAV-MODULE-GATING-AND-APPROVAL-DETAIL-20261209) ──
+  "approvalRequestDetail.header.title": "簽核單 {id}",
+  "approvalRequestDetail.header.subtitle":
+    "狀態、簽核人、決議紀錄與租戶 approval-request API 提供的可用動作。",
+  "approvalRequestDetail.error.title": "無法載入此簽核單",
+  "approvalRequestDetail.error.body":
+    "租戶 approval-request API 回應錯誤，請稍後再試。",
+  "approvalRequestDetail.timeout.breached": "已逾時",
+  "approvalRequestDetail.summary.title": "摘要",
+  "approvalRequestDetail.summary.booking": "訂單（Booking）",
+  "approvalRequestDetail.summary.order": "訂單（Order）",
+  "approvalRequestDetail.summary.created": "建立時間",
+  "approvalRequestDetail.summary.timeout": "逾時時間",
+  "approvalRequestDetail.summary.escalatedAt": "升級時間",
+  "approvalRequestDetail.summary.resolved": "結案時間",
+  "approvalRequestDetail.summary.escalationTarget": "升級對象",
+  "approvalRequestDetail.summary.ruleIds": "命中規則 ID",
+  "approvalRequestDetail.approvers.title": "簽核人",
+  "approvalRequestDetail.approvers.resolved": "已解析",
+  "approvalRequestDetail.approvers.empty": "尚未指派簽核人。",
+  "approvalRequestDetail.decisions.title": "決議紀錄",
+  "approvalRequestDetail.decisions.empty": "尚無決議紀錄。",
+  "approvalRequestDetail.actions.title": "可用動作",
+  "approvalRequestDetail.actions.none": "此簽核單目前狀態為 {status}，沒有可用動作。",
+  "approvalRequestDetail.action.approve": "核准",
+  "approvalRequestDetail.action.reject": "拒絕",
+  "approvalRequestDetail.action.escalate": "升級",
+  "approvalRequestDetail.action.unsupported": "不支援的動作：{action}",
+  "approvalRequestDetail.action.highRisk": "此動作風險等級較高",
+  "approvalRequestDetail.action.reasonRequiredHint":
+    "必須填寫原因說明，將記錄於稽核紀錄。",
+  "approvalRequestDetail.action.optionalNote": "選填備註",
+  "approvalRequestDetail.action.optionalNoteHint":
+    "原因說明為選填，仍會記錄於稽核紀錄。",
+  "approvalRequestDetail.action.reasonLabel": "原因說明",
+  "approvalRequestDetail.action.cancel": "取消",
+  "approvalRequestDetail.action.working": "處理中…",
+  "approvalRequestDetail.action.confirm": "確認",
+  "approvalRequestDetail.action.failed": "動作失敗：{message}",
 };
 
 export const translations = { en, zh } as const;

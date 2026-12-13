@@ -13,6 +13,10 @@ import { OwnedMobilityTaskEventsService } from "../../../apps/api/src/modules/ow
 import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
 import { TenantPartnerService } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 const cookieMap = new Map<string, string>();
 const routerPushMock = vi.fn();
@@ -197,6 +201,11 @@ function createAuthoritativeBackendHarness() {
     tenantPartnerService,
     undefined,
     serviceProductService,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
   tenantPartnerService.registerOrderFeedProvider(() =>
     ownedMobilityService.listOrders(),

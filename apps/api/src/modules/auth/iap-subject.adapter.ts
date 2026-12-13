@@ -15,6 +15,10 @@ import {
 } from "@drts/control-plane-auth";
 
 import { ApiRequestError } from "../../common/api-envelope";
+import {
+  isAcceptedIapAudienceList,
+  type IapExpectedAudience,
+} from "../../common/auth/iap-expected-audience";
 import { IdentityRepository } from "../identity/identity.repository";
 import { SecurityEventsService } from "../security-events/security-events.service";
 
@@ -52,7 +56,8 @@ export const DEFAULT_ROLE_SCOPES: Record<string, readonly string[]> = {
 };
 
 export interface ResolveIapSubjectOptions {
-  expectedAudience?: string;
+  /** One exact audience, or a list from a comma-separated IAP_EXPECTED_AUDIENCE. */
+  expectedAudience?: IapExpectedAudience;
   expectedIssuer?: string;
   jwtSecretOrPublicKey?: string;
   strictIapMode?: boolean;
@@ -147,11 +152,23 @@ export class IAPSubjectAdapter {
       const verificationKey =
         options.jwtSecretOrPublicKey ??
         (await resolveGoogleIapJwtVerificationKey(rawAssertion));
+      // A single audience keeps the shared exact-match check; a list is
+      // matched here after the same signature/issuer/expiry verification.
+      const expected = options.expectedAudience;
+      const audienceList = typeof expected === "string" ? null : expected;
       payload = verifyIapJwtAssertion(rawAssertion, {
-        expectedAudience: options.expectedAudience,
+        expectedAudience: typeof expected === "string" ? expected : undefined,
         expectedIssuer: options.expectedIssuer,
         jwtSecretOrPublicKey: verificationKey,
       });
+      if (
+        audienceList &&
+        !isAcceptedIapAudienceList(audienceList, payload.aud)
+      ) {
+        const mismatch = new Error("IAP JWT assertion audience mismatch");
+        (mismatch as Error & { code?: string }).code = "IAP_AUDIENCE_MISMATCH";
+        throw mismatch;
+      }
     } catch (err: any) {
       if (
         err?.code === "IAP_AUDIENCE_MISMATCH" ||

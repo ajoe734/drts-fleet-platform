@@ -2,7 +2,9 @@ import { expect, type Page } from "@playwright/test";
 import {
   PAX,
   camel,
+  directOtpVerify,
   logoutFromAccount,
+  reviewPhoneTarget,
 } from "../pax-bureau-acceptance/otp-consent-journey";
 
 /** Phones signed in before giving up; the public trial allows the same. */
@@ -33,6 +35,67 @@ async function accountCanBook(page: Page) {
   return canBook as boolean;
 }
 
+/** True unless the account already holds a verified contact phone matching
+ * this target, so a retried sign-in never re-sends/re-verifies an OTP. */
+export function needsContactPhoneVerification(
+  account:
+    | { contactPhoneVerified?: boolean; contactPhone?: string | null }
+    | null
+    | undefined,
+  canonicalTarget: string,
+): boolean {
+  return !(
+    account?.contactPhoneVerified && account.contactPhone === canonicalTarget
+  );
+}
+
+/** The real OTP service holds a 60s resend cooldown per target phone,
+ * regardless of purpose (`passenger-otp.service.ts`'s `resendAfter`), so the
+ * login OTP just used to sign in this phone in still blocks a same-phone
+ * verify_contact_phone OTP for a few seconds after. Poll past that cooldown
+ * rather than changing the real rate limit. */
+async function requestContactPhoneOtp(page: Page, phone: string) {
+  const deadline = Date.now() + 65_000;
+  for (;;) {
+    const requested = await page.request.post(
+      `${PAX}/api/passenger-app/review-demo/otp`,
+      {
+        data: { target: phone, purpose: "verify_contact_phone" },
+        headers: { "Content-Type": "application/json", Origin: PAX },
+      },
+    );
+    if (requested.status() === 201) return requested;
+    if (requested.status() !== 429 || Date.now() >= deadline) {
+      expect(requested.status(), "Rehearsal contact-phone OTP").toBe(201);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+  }
+}
+
+/**
+ * Verifies the signed-in rehearsal passenger's contact phone through the real
+ * verify_contact_phone OTP path (review-demo's /otp for the simulated SMS,
+ * then the real /auth/otp/verify to consume it), so booking succeeds once
+ * REQUIRE_SMS_VERIFICATION is on. Idempotent: a no-op once this phone is
+ * already the account's verified contact phone.
+ */
+export async function verifyRehearsalContactPhone(page: Page, phone: string) {
+  const target = reviewPhoneTarget(phone);
+  const me = await page.request.get(`${PAX}/api/passenger-app/me`);
+  expect(me.status(), "Rehearsal contact-phone readiness").toBe(200);
+  const { account } = camel(await me.json()).data;
+  if (!needsContactPhoneVerification(account, target)) return;
+  const requested = await requestContactPhoneOtp(page, phone);
+  const { challenge, code } = camel(await requested.json()).data;
+  const verified = await directOtpVerify(page, {
+    target,
+    provider: "phone",
+    code,
+    challenge,
+  });
+  expect(verified.status(), "Rehearsal contact-phone verify").toBe(201);
+}
+
 /**
  * A rehearsal phone whose earlier charge ended in manual_recovery can never
  * book again, and nothing in the product clears it. Asks the read-only check
@@ -48,7 +111,10 @@ export async function signInBookablePassenger(
   const phones = rehearsalPhones(offset);
   for (const phone of phones) {
     await signIn(phone);
-    if (await accountCanBook(page)) return phone;
+    if (await accountCanBook(page)) {
+      await verifyRehearsalContactPhone(page, phone);
+      return phone;
+    }
     console.log(
       `[shared-order] rehearsal phone ${phone} cannot book; trying the next one`,
     );

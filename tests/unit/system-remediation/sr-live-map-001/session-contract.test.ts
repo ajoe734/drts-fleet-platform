@@ -195,7 +195,7 @@ it("auth/driver/device/invite and revoke controller routes do not require idempo
   const mockDriverDeviceSessionService = {
     issueRegistrationInvitation: vi
       .fn()
-      .mockResolvedValue({ registrationCode: "1234" }),
+      .mockResolvedValue({ activationToken: "1234" }),
     revokeInvitation: vi.fn().mockResolvedValue({ revoked: true }),
   };
 
@@ -228,7 +228,7 @@ it("auth/driver/device/invite and revoke controller routes do not require idempo
   expect(issueResult.data).toBeDefined();
 
   const revokeResult = await controller.revokeDriverDeviceInvitation(
-    { registrationCode: "abc" },
+    { activationToken: "abc" },
     undefined,
     "req-456",
   );
@@ -415,9 +415,9 @@ it("Driver revoke failure records durable retryable recovery and cleanup is idem
     driverId: "drv-demo-002",
   });
 
-  const inviteCode = issueResult.registrationCode;
+  const inviteCode = issueResult.activationToken;
   const registerResult = await deviceService.register({
-    registrationCode: inviteCode,
+    activationToken: inviteCode,
     deviceId: "device-xyz",
   });
 
@@ -430,7 +430,7 @@ it("Driver revoke failure records durable retryable recovery and cleanup is idem
 
   // Attempt revoke - it should fail due to simulated error
   await expect(
-    deviceService.revokeInvitation({ registrationCode: inviteCode }),
+    deviceService.revokeInvitation({ activationToken: inviteCode }),
   ).rejects.toThrow("Simulated JWT revoke failure");
 
   // Because it failed, the JWT session is still active
@@ -439,7 +439,7 @@ it("Driver revoke failure records durable retryable recovery and cleanup is idem
   // Second attempt - this time it will succeed
   revokeFail = false;
   const secondRevoke = await deviceService.revokeInvitation({
-    registrationCode: inviteCode,
+    activationToken: inviteCode,
   });
 
   // The cleanup should have retried and completed successfully
@@ -465,7 +465,7 @@ it("Driver revoke failure records durable retryable recovery and cleanup is idem
 
   // Third attempt should be idempotent
   const thirdRevoke = await deviceService.revokeInvitation({
-    registrationCode: inviteCode,
+    activationToken: inviteCode,
   });
   expect(thirdRevoke.revoked).toBe(true); // already revoked state is true
 });

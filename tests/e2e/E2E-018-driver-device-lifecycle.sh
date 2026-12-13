@@ -5,7 +5,7 @@
 # refresh-token rotation -> driver self-service route -> device revoke.
 #
 # Verifies:
-#   1. A provisionable registration code issues a driver-bound access token,
+#   1. A single-use activation token issues a driver-bound access token,
 #      refresh token, and binding id.
 #   2. The access token can read the driver self-service profile via the JWT
 #      fast-path, not bootstrap headers.
@@ -28,11 +28,11 @@ echo -e "${BOLD}═════════════════════�
 TMP_DIR="$(mktemp -d /tmp/drts-e2e-018-XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-REGISTRATION_CODE="${E2E_018_REGISTRATION_CODE:-driver-demo-001}"
 EXPECTED_DRIVER_ID="${E2E_018_DRIVER_ID:-drv-demo-001}"
 DEVICE_ID="${E2E_018_DEVICE_ID:-e2e-device-${_E2E_RUN_ID}}"
 DEVICE_LABEL="${E2E_018_DEVICE_LABEL:-E2E lifecycle device ${_E2E_RUN_ID}}"
 
+INVITE_FIXTURE="${TMP_DIR}/invite.json"
 REGISTER_FIXTURE="${TMP_DIR}/register.json"
 REFRESH_FIXTURE="${TMP_DIR}/refresh.json"
 OLD_REFRESH_FIXTURE="${TMP_DIR}/refresh-old.json"
@@ -109,12 +109,21 @@ write_refresh_fixture() {
 
 log_surface "Driver App — device onboarding"
 
+ACTIVATION_TOKEN="${E2E_018_ACTIVATION_TOKEN:-}"
+if [[ -z "$ACTIVATION_TOKEN" ]]; then
+  jq -n --arg driverId "$EXPECTED_DRIVER_ID" '{driverId: $driverId}' > "$INVITE_FIXTURE"
+  http_call POST "/auth/driver/device/invite" "$INVITE_FIXTURE"
+  assert_status "200|201"
+  ACTIVATION_TOKEN=$(json_get_first ".data.activationToken" ".data.activation_token")
+  require_non_empty "$ACTIVATION_TOKEN" "activationToken"
+fi
+
 jq -n \
-  --arg registrationCode "$REGISTRATION_CODE" \
+  --arg activationToken "$ACTIVATION_TOKEN" \
   --arg deviceId "$DEVICE_ID" \
   --arg deviceLabel "$DEVICE_LABEL" \
   '{
-    registrationCode: $registrationCode,
+    activationToken: $activationToken,
     deviceId: $deviceId,
     deviceLabel: $deviceLabel
   }' > "$REGISTER_FIXTURE"

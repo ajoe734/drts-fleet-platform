@@ -1,3 +1,4 @@
+import { useDriverLocale } from "@/lib/driver-locale-context";
 import type { ReactNode } from "react";
 import type { StyleProp, TextStyle, ViewStyle } from "react-native";
 import {
@@ -139,6 +140,7 @@ export function Shell({
   footer,
   contentContainerStyle,
 }: ShellProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const insets = useSafeAreaInsets();
 
@@ -200,6 +202,7 @@ export function PageHeader({
   activeTab,
   style,
 }: PageHeaderProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
 
   return (
@@ -271,6 +274,7 @@ export function Btn({
   onPress,
   style,
 }: BtnProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const sizing =
     size === "xs"
@@ -332,6 +336,7 @@ export function Pill({
   dot = false,
   style,
 }: PillProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const toneSet = toToneSet(theme, tone);
 
@@ -376,6 +381,7 @@ export function Card({
   padding,
   style,
 }: CardProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const bodyPadding = padding ?? theme.cardPad;
 
@@ -458,6 +464,7 @@ export function Table<Row extends Record<string, unknown>>({
   rows,
   dense = true,
 }: TableProps<Row>) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const verticalPadding = dense ? theme.cellY : theme.cellY + 3;
 
@@ -573,6 +580,7 @@ export function Banner({
   body,
   actions,
 }: BannerProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const toneSet = toToneSet(theme, tone);
 
@@ -625,6 +633,7 @@ export function KPI({
   sub,
   hint,
 }: KPIProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const deltaColor =
     deltaTone === "up"
@@ -696,6 +705,7 @@ export function DL({
   cols = 2,
   monoVal = false,
 }: DLProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
   const multiColumn = cols > 1;
 
@@ -747,6 +757,7 @@ export function Field({
   children,
   required = false,
 }: FieldProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
 
   return (
@@ -803,6 +814,7 @@ export function Input({
   autoCapitalize = "sentences",
   autoCorrect = true,
 }: InputProps) {
+  useDriverLocale();
   const theme = resolveTheme(providedTheme);
 
   return (

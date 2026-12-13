@@ -65,12 +65,14 @@ from control_plane.domain.resource_admission import decide as resource_admission
 from control_plane.domain.lane_health import pause_matches_lane
 from control_plane.domain.unblock_resolution import (
     MERGED_RUNTIME_ACCEPTANCE_READY,
+    acceptance_review_request_blocks_resume,
     merged_acceptance_resume_identity,
     parent_resume_blocker,
 )
 from control_plane.domain.chair_policy import (
     CANDIDATE_CI_RECOVERED,
     MERGED_ACCEPTANCE_RESUME_ACTION_KEYS,
+    candidate_ci_blockers_recoverable,
     candidate_ci_recovery_identity,
     normalize_review_defaults as normalize_domain_review_defaults,
     open_blocker_fingerprint,
@@ -217,13 +219,10 @@ from common import (
 )
 from github_bus import (
     GitHubBusError,
-    action_run_id,
     bound_task_pr,
-    candidate_ci_status,
+    candidate_ci_recovery_observation_succeeded,
     candidate_pr_observation,
     infer_repo_slug,
-    latest_check_runs,
-    latest_workflow_checks,
     sync_github_bus,
 )
 from provider_permissions import provider_capabilities as build_provider_capabilities, write_provider_capabilities
@@ -1421,7 +1420,8 @@ def ensure_execution_workspace(
         return destination.resolve(), branch, base_branch, "existing_path"
 
     branch_checked_out = _worktree_for_branch(repo_root, branch) is not None
-    if _branch_exists(repo_root, branch):
+    local_branch_exists = _branch_exists(repo_root, branch)
+    if local_branch_exists:
         command = ["worktree", "add"]
         if branch_checked_out:
             command.append("--force")
@@ -1446,6 +1446,25 @@ def ensure_execution_workspace(
             },
         )
         return repo_root, branch, base_branch, "fallback_canonical"
+    # An inactive branch can be behind a verified continuation already
+    # observed from origin. This new, unshared worktree is safe to advance
+    # before we deliver it. Leave existing worktrees and diverged refs alone.
+    if local_branch_exists and not branch_checked_out:
+        remote = _git_capture(
+            repo_root, ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}^{{commit}}"],
+        )
+        if remote.returncode == 0:
+            tip = remote.stdout.strip()
+            ancestor = _git_capture(destination, ["merge-base", "--is-ancestor", "HEAD", tip])
+            if ancestor.returncode == 0:
+                merge = _git_capture(destination, ["merge", "--ff-only", "--quiet", tip])
+                if merge.returncode != 0:
+                    write_activity_log(config, {
+                        "type": "worker_workspace_fast_forward_failed",
+                        "task_id": request.task_id,
+                        "target_agent": display_name_for(config, request.agent_id),
+                        "message": f"Could not fast-forward the new worker worktree to {tip}.",
+                    })
     _provision_worktree_node_modules(repo_root, destination)
     return destination.resolve(), branch, base_branch, "created_worktree"
 
@@ -3321,6 +3340,7 @@ def expire_provider_pauses(
 ) -> list[str]:
     pauses = provider_pause_registry(state)
     expired: list[str] = []
+    quota_resets_by_lane: dict[str, float] = {}
     now_ts = datetime.now(timezone.utc).timestamp()
     for pause_key, entry in list(pauses.items()):
         agent_id = str(entry.get("lane_id") or pause_key)
@@ -3334,10 +3354,28 @@ def expire_provider_pauses(
         resume_at = entry.get("resume_at")
         if resume_at is None:
             resume_at = _hydrate_reason_hint_resume_at(state, agent_id, entry)
-        if resume_at is not None and float(resume_at) <= now_ts:
+        if resume_at is not None:
+            resume_at = float(resume_at)
+        if resume_at is not None and resume_at <= now_ts:
             pauses.pop(pause_key, None)
             expired.append(pause_key)
+            if kind == "quota":
+                for lane in lanes_covered_by_pause(config, provider_report, entry):
+                    quota_resets_by_lane[lane] = max(resume_at, quota_resets_by_lane.get(lane, resume_at))
             console_log(f"provider pause expired: scope={pause_key} now available", quiet=SUPERVISOR_LOG_QUIET)
+
+    # A quota failure also holds the task for reassignment. Remove failures from
+    # the expired quota period so normal dispatch can retry the current assignment.
+    if quota_resets_by_lane:
+        failures = failure_streak_registry(state)
+        for key, failure in list(failures.items()):
+            if not isinstance(failure, dict) or failure.get("last_failure_kind") != "quota_terminal":
+                continue
+            lane = normalize_agent_id(str(failure.get("agent") or ""))
+            reset_at = quota_resets_by_lane.get(lane)
+            failed_at = parse_runtime_timestamp(str(failure.get("last_failure_at") or ""))
+            if reset_at is not None and failed_at is not None and failed_at.timestamp() < reset_at:
+                failures.pop(key)
     return expired
 
 
@@ -3689,19 +3727,34 @@ def chair_review_needs_immediate_attention(
     status: dict[str, Any] | None = None,
     approval_state: dict[str, Any] | None = None,
 ) -> bool:
-    # Failure streaks carry an awaiting_chair flag that the chair clears, so a
-    # streak that is still awaiting review is always new information.
-    if repeated_failure_records(state, status):
-        return True
+    watermark = chair_attention_watermark(state)
+    # A reviewed streak can remain open while its lane is quota-paused or no
+    # eligible replacement exists. Only newer failures bypass the cooldown.
+    for failure in repeated_failure_records(state, status):
+        failed_at = parse_runtime_timestamp(failure.get("last_failure_at"))
+        if watermark is None or (failed_at is not None and failed_at > watermark):
+            return True
     # Approvals and pauses both persist until something else resolves them, so
     # both are judged against the same watermark: only a signal recorded since
     # the chair last looked is new information. Pending approvals previously had
     # no watermark at all, which made their bypass permanent while one sat in
     # the queue.
-    watermark = chair_attention_watermark(state)
+    chair_state = state.get("chair_review") or {}
+    briefed = chair_state.get("last_briefed_approval_ids")
+    briefed_ids = {str(value) for value in briefed} if isinstance(briefed, list) else None
+    chair_failing = int(chair_state.get("failure_streak") or 0) > 0
     for item in pending_approval_items(approval_state or {}):
         created_at = parse_runtime_timestamp(str(item.get("created_at") or ""))
         if watermark is None or created_at is None or created_at > watermark:
+            return True
+        # Older than the watermark but never listed to the chair (it was past
+        # the briefing limit). Unseen, so urgent -- unless the chair is failing,
+        # where the ordinary failure cooldown must keep governing retries.
+        if (
+            briefed_ids is not None
+            and not chair_failing
+            and str(item.get("approval_id") or "") not in briefed_ids
+        ):
             return True
     for pause in (
         *actionable_dispatch_pause_records(state, status, limit=1),
@@ -4875,7 +4928,9 @@ def consume_progress_outcome(
     )
     # Only a first consumption extends the streak; an exact replay must not.
     if consumed and state is not None and task:
-        streak = record_progress_streak(state, worker, material_task_fingerprint(task, task_map or {}), current)
+        fingerprint = outcome.get("progress_fingerprint") or material_task_fingerprint(task, task_map or {})
+        worker["progress_fingerprint"] = fingerprint
+        streak = record_progress_streak(state, worker, fingerprint, current)
         delay = min(worker_progress_retry_max_seconds(config), delay * 2 ** min(streak - 1, 16))
         retry_after = current + timedelta(seconds=delay)
         worker["progress_streak"] = streak
@@ -5701,7 +5756,8 @@ def poll_workers(
             and not worker_matches_current_assignment(config, worker, task_map)
         )
         priority_escalation = (
-            worker.get("queue_event_id")
+            alive
+            and worker.get("queue_event_id")
             and current_mode == "execution"
             and worker.get("status") in active_worker_statuses
             and higher_priority_ready_task_exists(config, worker, task_map, state=state, active_statuses=active_worker_statuses)
@@ -6199,6 +6255,12 @@ def higher_priority_ready_task_exists(
     agent_id = normalize_agent_id(str(worker.get("agent_id") or worker.get("provider") or ""))
     agent_name = display_name_for(config, agent_id)
     current_task_id = str(worker.get("task_id") or "")
+    # A review takes the next free slot. Killing an owner between push
+    # and handoff loses the review request. Read the live task because
+    # the owner may have started from todo since the dispatch snapshot.
+    current_task = task_map.get(current_task_id) or {}
+    if worker.get("status") == "running" and current_task.get("status") == "in_progress":
+        return False
     settings = ready_dispatch_settings(config)
     policy = ReadyDispatchPolicy.from_config(config)
     schema = config.get("schema", {})
@@ -6236,6 +6298,10 @@ def higher_priority_ready_task_exists(
         if candidate_priority is None or candidate_priority >= current_priority:
             continue
         if not task_is_dispatch_eligible_for_agent(task, agent_name):
+            continue
+        if state is not None and redispatch_is_deferred(
+            state.get("workers", {}), task_id, agent_name, task=task, tasks_by_id=task_map
+        ):
             continue
         if state is not None and task_waiting_on_chair_reassignment(
             state,
@@ -6400,11 +6466,10 @@ def candidate_ci_recovery_context(status: dict[str, Any], task: dict[str, Any]) 
     identity = candidate_ci_recovery_identity(task)
     if identity is None:
         return None
-    fingerprint, open_count = open_blocker_fingerprint(status.get("blockers"), str(task.get("id") or ""))
-    # Narrow variant: exactly one open blocker. With 0 or 2+ the task has no
-    # explicit CI-recovery route (blockers carry no typed kind to pick from).
-    if open_count != 1:
+    blockers = status.get("blockers")
+    if not candidate_ci_blockers_recoverable(blockers, task, identity):
         return None
+    fingerprint, open_count = open_blocker_fingerprint(blockers, str(task.get("id") or ""))
     return {**identity, "blocker_fingerprint": fingerprint, "open_blockers": open_count}
 
 
@@ -6455,15 +6520,14 @@ CHAIR_CI_RECOVERY_RESERVE = 2
 
 
 def candidate_ci_recovery_ready(record: dict[str, Any]) -> bool:
-    """Structurally explicit-positive: eligible recovery context (identity,
-    retained handoff, exactly one open blocker) whose board CI evidence is
-    success for that exact candidate. No free text is inspected."""
+    """Require a recoverable blocker set and verified own-workflow CI evidence."""
     recovery = record.get("candidate_ci_recovery")
     task = record.get("task") or {}
     return (
         isinstance(recovery, dict)
         and str(task.get("ci_status") or "").lower() == "success"
         and task.get("ci_sha") == recovery["candidate_sha"]
+        and task.get("ci_recovery_generation") == recovery["candidate_generation"]
     )
 
 
@@ -6776,6 +6840,32 @@ def synthesize_reassignment_followup_task_actions(
     return synthesized
 
 
+# The briefing lists at most this many pending approvals. approval_triage is
+# held to exactly the approvals it was shown (see chair_briefed_approval_ids);
+# the rest wait for the next round.
+CHAIR_BRIEFED_APPROVAL_LIMIT = 6
+
+
+def chair_briefed_approval_ids(approval_state: dict[str, Any]) -> list[str]:
+    """The approval ids a chair briefing built from approval_state lists.
+
+    Validation used to demand every approval pending when the packet came back,
+    while the briefing listed only the first six pending at dispatch. With seven
+    pending, or one more arriving during a 2-3 minute review, no chair output
+    could pass: on 2026-12-08 Claude2 and Claude each produced a correct packet
+    for the approvals they were shown and both were thrown away, and a six-hour
+    failure cooldown left seven approvals unanswered.
+    """
+    return [
+        approval_id
+        for approval_id in (
+            str(item.get("approval_id") or "").strip()
+            for item in pending_approval_items(approval_state)[:CHAIR_BRIEFED_APPROVAL_LIMIT]
+        )
+        if approval_id
+    ]
+
+
 def _chair_review_summary_lines(
     config: dict[str, Any],
     approval_state: dict[str, Any],
@@ -6784,7 +6874,7 @@ def _chair_review_summary_lines(
     status: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[str], list[str], list[str], list[str], list[str]]:
     approval_lines: list[str] = []
-    for item in pending_approval_items(approval_state)[:6]:
+    for item in pending_approval_items(approval_state)[:CHAIR_BRIEFED_APPROVAL_LIMIT]:
         tool_input = item.get("tool_input") if isinstance(item.get("tool_input"), dict) else {}
         description = tool_input.get("description") or item.get("suggested_rule") or ""
         description_text = f" description={brief_reason_text(description, max_length=120)}" if description else ""
@@ -6890,6 +6980,32 @@ def _chair_review_summary_lines(
     return approval_lines, failure_lines, provider_lines, dispatchable_provider_lines, dispatch_pause_lines, blocked_task_lines
 
 
+def repeated_owner_waits(
+    status: dict[str, Any] | None, state: dict[str, Any],
+) -> list[tuple[str, str]]:
+    """Surface a stable wait once per material state through ordinary chair review."""
+    records = state.get("progress_streaks") or {}
+    if not records:
+        return []
+    tasks = {row["id"]: row for row in (status or {}).get("tasks", [])
+             if isinstance(row, dict) and row.get("id")}
+    waits = []
+    for entry in records.values():
+        if not isinstance(entry, dict) or int(entry.get("count") or 0) < 3:
+            continue
+        task = tasks.get(entry.get("task_id"))
+        if not task or task.get("status") != "in_progress" or task.get("external_gate"):
+            continue
+        if not task.get("owner") or normalize_agent_id(task["owner"]) != entry.get("agent_id"):
+            continue
+        if not dependencies_satisfied(task, tasks, {"done"}):
+            continue
+        fingerprint = material_task_fingerprint(task, tasks)
+        if fingerprint == entry.get("fingerprint"):
+            waits.append((task["id"], fingerprint))
+    return sorted(waits)
+
+
 def build_chair_review_message(
     config: dict[str, Any],
     *,
@@ -6915,6 +7031,14 @@ def build_chair_review_message(
         provider_report=provider_report,
         status=status,
     )
+    waits = repeated_owner_waits(status, state)
+    wait_notice = ""
+    if waits:
+        wait_notice = (
+            "\n\nRepeated owner progress with unchanged task state (3+):\n"
+            + ", ".join(task_id for task_id, _ in waits)
+            + "\n請查核最新回報、寫入範圍與上游修復。列出具體待解事項，勿僅憑次數改派、擴權或放行。"
+        )
     machine_truth_lines: list[str] = []
     for label, key in (
         ("ai-status", "status_file"),
@@ -6981,7 +7105,7 @@ def build_chair_review_message(
         "- `dispatch_now` 只能對 machine truth 已符合派工條件的非 blocked 任務觸發。\n"
         "- `create_unblock_task` 只能用在下方 Dependency-ready blocked tasks；它會建立 task-scoped unblock child task，不會直接把 parent 從 blocked 改成 todo/done。\n"
         "- `resume_parent_task` 一般只能用在已經有 completed unblock child 的 blocked parent；它會把 parent 轉回可派工狀態，讓 owner 繼續主線執行。\n"
-        "- 唯一例外：摘要標示 `ci_recovery=eligible` 的 blocked task（僅限剛好一個 open blocker），若你實際確認唯一剩餘阻礙是原交審 candidate 的 CI 且已恢復，可明確輸出 `resume_parent_task` 並附 `resume_basis=candidate_ci_recovered`、`resume_status=in_progress`、摘要中的完整 `candidate_sha` / `candidate_generation` / `pr_url` / `blocker_fingerprint` 與具體 reason，不需新 helper。Supervisor 會重讀同 PR/head/branch 的 own-workflow CI 並比對 open blocker 集合，只沿原 handoff 恢復獨立 review；這不批准 Source、不適用仍有其他未解 blocker，普通 note 不會執行此動作。\n"
+        "- 唯一例外：摘要標示 `ci_recovery=eligible` 的 blocked task（單一舊格式 open blocker，或所有 open blockers 都明確綁在同一 candidate 的 CI），若你實際確認所有剩餘阻礙只涉及原交審 candidate 的 CI 且已恢復，可明確輸出 `resume_parent_task` 並附 `resume_basis=candidate_ci_recovered`、`resume_status=in_progress`、摘要中的完整 `candidate_sha` / `candidate_generation` / `pr_url` / `blocker_fingerprint` 與具體 reason，不需新 helper。Supervisor 會重讀同 PR/head/branch 的 own-workflow CI 並比對 open blocker 集合，只沿原 handoff 恢復獨立 review；這不批准 Source、不適用仍有其他未解 blocker，普通 note 不會執行此動作。\n"
         "- 另一對等例外：摘要標示 `merged_acceptance=eligible` 的 blocked task（該行帶 `open_blockers=0` 或 `open_blockers=1`、已獨立 review、同 SHA own CI 成功、已 merge、仍有 outstanding required acceptance keys）。若 `open_blockers=1`，你必須實際確認那一個 open blocker 是唯一剩餘阻礙；若 `open_blockers=0`，代表這個已 merge 的任務目前沒有任何 open blocker（原 blocker 已 resolved 或原本就沒有），不需要、也不要去確認或捏造一個不存在的 blocker，`blocker_fingerprint` 在這種情況下就是既有的空集合 fingerprint，照樣原樣抄錄即可。兩種 open_blockers 值都可明確輸出 `resume_parent_task` 並附 `resume_basis=merged_runtime_acceptance_ready`、`resume_status=acceptance`、以及摘要中那一行完整的 `candidate_sha` / `candidate_generation` / `merge_sha` / `candidate_branch` / `owner` / `reviewer` / `required_acceptance`（字串陣列）/ `depends_on`（字串陣列，可為空）/ `blocker_fingerprint` 與具體 reason，不需新 helper、不要附 `pr_url`、`helper` 或 `open_blockers`。這九項必須原樣抄自同一行摘要，任何一項與 Supervisor 重讀的現況不符都會整個拒絕、零殘留，不會改用重讀到的新值。Supervisor 會在既有 taskboard lock 下重新核對這個完整快照，只讓原 owner/reviewer 繼續記錄 required acceptance；這不核准任何 acceptance key、不寫 evidence、不適用 `open_blockers` 為 2 或以上（仍有其他未解 blocker）或尚未 merge 的任務。\n"
         "- `wait_for_parent_resolution` 表示 helper 明確保留 blocked，或主任务又回報了更新的阻塞；舊 helper done 不能再次恢復派工。保留阻塞與 next，具體落實剩餘 routing/產品修復後由 Supervisor 明確 resume，不要重建同一 helper 或只重試 owner。若同一行另有 `merged_acceptance=eligible`，舊 helper 歷史照舊不動，唯一可選的是上述明確 merged acceptance resume（不建新 helper、不經舊 helper resume）；不選則保持原狀。\n"
         "- 理由延期（不建 helper、也不給該任務任何 action）只限下方摘要中預期 `action=create_unblock_task`、且本輪沒有自己 `task_actions` 的被選中 blocked task，並且必須符合下列其一：(1) governance artifact 或 lineage 深度已達上限、recursion guard 會拒絕替它建 child 的既有 helper/治理列；(2) 它預設的穩定 helper ID（`<TASK-ID>-UNBLOCK-<KIND>`）已保留在 board 上或 archive 裡；(3) 其他一般任務，只有在同一份 JSON 同時帶有一個與某個被選中任務現況完全吻合的明確 `resume_parent_task`（`resume_basis=candidate_ci_recovered` 或 `merged_runtime_acceptance_ready`）的 mixed batch 裡才可延期。此外的一般任務（包括看起來只差真人 operator、已有人追蹤或已在 blocked_by / recommended_focus 評論過的）都不構成豁免，仍須輸出 `create_unblock_task`。這不是「所有 blocked 列都可延期」，也不要為此新建 helper-of-helper、history 或 archive 任務。mixed batch 裡的明確 resume 只要與現況不符（stale 或 malformed），整批會在任何動作前被拒絕，其中的延期一併失效。\n"
@@ -6990,7 +7114,7 @@ def build_chair_review_message(
         "- 若 Chair review reason 是 `reassignment_triage`，且 `blocked_by` / `recommended_focus` 已明確指出某個 dependency-ready blocked task 的 unblock route，請直接輸出對應 `task_actions` (`create_unblock_task` 或 `resume_parent_task`)，不要只留在 `recommended_focus`。\n"
         "- 若 Chair review reason 是 `blocked_task_triage`，對摘要中的 actionable blocked task 採取 `create_unblock_task` 或 `resume_parent_task`；`wait_for_parent_resolution` 只供追蹤剩餘阻塞，不能把舊證據當成新修復。\n"
         "- `provider_actions` 目前只允許 `pause` / `clear_pause`，只針對 exact lane 生效；暫停原因必須具體；不要重複 pause 已在 Provider lane pauses 列出的 lane，除非你要改變其狀態。\n"
-        "- 若 Chair review reason 是 `approval_triage`，Pending approvals 不可只評論；每一個 pending approval 都必須在 `approval_actions` 中明確 `allow` 或 `deny`，並寫具體 reason。\n"
+        "- 若 Chair review reason 是 `approval_triage`，Pending approvals 不可只評論；上方 Pending approvals 列出的每一個 approval 都必須在 `approval_actions` 中明確 `allow` 或 `deny`，並寫具體 reason。未列出的 approval（超過列表上限或派發後才出現）由下一輪 `approval_triage` 處理。\n"
         "- `approval_actions` 必須使用 `decision` 欄位，不要用 `action`；格式是 `{\"approval_id\":\"...\",\"decision\":\"allow|deny\",\"reason\":\"...\"}`。\n"
         "- `approval_triage` 只處理 approval；不要輸出 `provider_actions`。Provider 狀態放在 recommended_focus，等 `provider_health_triage` 再改 lane。\n"
         "- `recommended_focus` 只保留監看、待外部條件、或目前無法由 machine truth 直接執行的事項；已經能執行的 follow-up 一律寫進 action arrays。\n"
@@ -7005,6 +7129,7 @@ def build_chair_review_message(
         + "\n".join(approval_lines)
         + "\n\nRepeated failure loops:\n"
         + "\n".join(failure_lines)
+        + wait_notice
         + "\n\nProvider lane pauses / degraded lanes:\n"
         + "\n".join(provider_lines)
         + "\n\nDispatch-capable lanes (not paused; may still be busy):\n"
@@ -7074,6 +7199,7 @@ def operational_review_fingerprint(
     )
     payload = json.dumps(
         {
+            "repeated_owner_waits": repeated_owner_waits(status, state),
             "tasks": tasks,
             "approvals": sorted(
                 str(item.get("id") or item.get("task_id") or "")
@@ -7161,6 +7287,14 @@ def choose_chair_reviewer(
     candidates: list[tuple[str, str]] = []
     primary_work_candidates: list[tuple[str, str]] = []
     active_recovery_candidates: list[tuple[str, str]] = []
+    # A lane whose last chair review failed goes behind every other option,
+    # busy lanes included, and is used only when nothing else can take the
+    # review. An idle lane that fails fast is the one that always looks free:
+    # Pi failed 89 chair reviews in a row from 2026-12-05 while Claude and
+    # Claude2, busy with primary work, were never considered.
+    failed_lanes = chair_failed_lanes(state)
+    demoted_candidates: list[tuple[str, str]] = []
+    demoted_fallback_candidates: list[tuple[str, str]] = []
     for agent_id, agent in (config.get("agents", {}) or {}).items():
         configured_display_name = str(agent.get("display_name") or agent.get("name") or agent_id).strip()
         display_name = task_agent_display_name(config, status, agent_id)
@@ -7185,7 +7319,10 @@ def choose_chair_reviewer(
             lane_capacity = max_tasks_per_agent_for_lane(settings, normalized)
             lane_load = active_agent_counts.get(normalized, 0) + pending_agent_counts.get(normalized, 0)
             if lane_load < lane_capacity:
-                active_recovery_candidates.append((normalized, display_name))
+                if normalized in failed_lanes:
+                    demoted_fallback_candidates.append((normalized, display_name))
+                else:
+                    active_recovery_candidates.append((normalized, display_name))
             continue
         if is_agent_dispatch_paused(config, state, agent_id, provider_report=provider_report):
             continue
@@ -7193,11 +7330,21 @@ def choose_chair_reviewer(
             continue
         if agent_has_dispatchable_primary_work(config, status, display_name, task_map):
             if allow_primary_work_fallback:
-                primary_work_candidates.append((normalized, display_name))
+                if normalized in failed_lanes:
+                    demoted_fallback_candidates.append((normalized, display_name))
+                else:
+                    primary_work_candidates.append((normalized, display_name))
+            continue
+        if normalized in failed_lanes:
+            demoted_candidates.append((normalized, display_name))
             continue
         candidates.append((normalized, display_name))
     if not candidates and allow_primary_work_fallback:
         candidates = primary_work_candidates or active_recovery_candidates
+    if not candidates:
+        # Last resort, so a lane that has recovered still gets the chance to
+        # clear its record by succeeding.
+        candidates = demoted_candidates or demoted_fallback_candidates
     if not candidates:
         return None
     rotation_index = int(state.setdefault("chair_review", {}).get("rotation_index", 0) or 0)
@@ -7331,6 +7478,10 @@ def queue_chair_review(
             status, approval_state, state
         )
         chair_state["last_operational_review_at"] = utc_now()
+    briefed_approval_ids = chair_briefed_approval_ids(approval_state)
+    # Part of the watermark: a pending approval this briefing did not list has
+    # not been looked at yet, however old it is.
+    chair_state["last_briefed_approval_ids"] = briefed_approval_ids
     chair_state["active_review"] = {
         "agent_id": agent_id,
         "agent": display_name,
@@ -7340,6 +7491,7 @@ def queue_chair_review(
         "markdown_path": str(markdown_path),
         "json_path": str(json_path),
         "target_files": list(queue_payload["target_files"]),
+        "briefed_approval_ids": briefed_approval_ids,
     }
     write_activity_log(
         config,
@@ -7388,6 +7540,7 @@ def validate_chair_review_context(
     approval_state: dict[str, Any],
     config: dict[str, Any] | None = None,
     status: dict[str, Any] | None = None,
+    briefed_approval_ids: Iterable[str] | None = None,
 ) -> str | None:
     if reason == "approval_triage":
         if payload.get("provider_actions"):
@@ -7397,6 +7550,12 @@ def validate_chair_review_context(
             for item in pending_approval_items(approval_state)
             if str(item.get("approval_id") or "").strip()
         ]
+        if briefed_approval_ids is not None:
+            # Only what the chair was shown and is still pending. Approvals that
+            # arrived after dispatch, or past the briefing limit, belong to the
+            # next round; demanding them here rejected every packet under load.
+            briefed = {str(approval_id).strip() for approval_id in briefed_approval_ids}
+            pending_ids = [approval_id for approval_id in pending_ids if approval_id in briefed]
         if pending_ids:
             action_ids = {
                 str(action.get("approval_id") or "").strip()
@@ -8363,43 +8522,6 @@ def apply_chair_parent_resume_action(
     return True
 
 
-def candidate_ci_recovery_observation_succeeded(observation: dict[str, Any]) -> tuple[bool, str]:
-    """Stricter than candidate_ci_status, for explicit CI recovery only.
-
-    candidate_ci_status maps MERGED to success and accepts SKIPPED/NEUTRAL
-    workflow runs; it also passes when no Actions run exists at all. Recovery
-    needs an OPEN PR whose own workflow runs each completed with SUCCESS and
-    produced at least one SUCCESS job row for this head.
-    """
-    if str(observation.get("state") or "").upper() != "OPEN":
-        return False, ""
-    ci_status, ci_url = candidate_ci_status(observation)
-    if ci_status != "success":
-        return False, ""
-    try:
-        checks, workflow_runs = latest_workflow_checks(observation)
-    except (ValueError, TypeError):
-        return False, ""
-    if not workflow_runs:
-        return False, ""
-    rows = latest_check_runs(checks, separate_runs=True)
-    for row in rows:
-        if (
-            str(row.get("status") or "").upper() != "COMPLETED"
-            or str(row.get("conclusion") or "").upper() not in {"SUCCESS", "SKIPPED", "NEUTRAL"}
-        ):
-            return False, ""
-    for run in workflow_runs:
-        if str(run.get("status") or "").upper() != "COMPLETED" or str(run.get("conclusion") or "").upper() != "SUCCESS":
-            return False, ""
-        if not any(
-            action_run_id(row) == run.get("id") and str(row.get("conclusion") or "").upper() == "SUCCESS"
-            for row in rows
-        ):
-            return False, ""
-    return True, ci_url
-
-
 def apply_chair_candidate_ci_resume_action(
     config: dict[str, Any],
     status: dict[str, Any],
@@ -8424,9 +8546,10 @@ def apply_chair_candidate_ci_resume_action(
     # Bind the Chair's observation: the same candidate on the same PR it saw.
     if any(action.get(key) != identity[key] for key in ("candidate_sha", "candidate_generation", "pr_url")):
         return False
-    fingerprint, open_count = open_blocker_fingerprint(status.get("blockers"), task_id)
-    if open_count != 1 or action.get("blocker_fingerprint") != fingerprint:
+    recovery = candidate_ci_recovery_context(status, parent)
+    if recovery is None or action.get("blocker_fingerprint") != recovery["blocker_fingerprint"]:
         return False
+    fingerprint = recovery["blocker_fingerprint"]
     repo = infer_repo_slug(config, {})
     pr = bound_task_pr(parent, identity["candidate_branch"], identity["candidate_sha"])
     if not repo or not pr:
@@ -8500,8 +8623,7 @@ def merged_acceptance_resume_context(status: dict[str, Any], task: dict[str, Any
     # outstanding required keys, no live acceptance-review request, no open helper.
     if not set(identity["required_acceptance"]) - set(identity["recorded_acceptance"]):
         return None
-    request = task.get("acceptance_review_request")
-    if request is not None and (not isinstance(request, dict) or request.get("state") != "declined"):
+    if acceptance_review_request_blocks_resume(task.get("acceptance_review_request"), identity):
         return None
     task_id = str(task.get("id") or "")
     if any(
@@ -8513,7 +8635,7 @@ def merged_acceptance_resume_context(status: dict[str, Any], task: dict[str, Any
     # Zero or one open blocker: a merged candidate whose runtime evidence has
     # landed may carry no open blocker at all. The exact fingerprint (the
     # empty-set digest for zero) still binds the Chair's view to both rereads;
-    # two or more stay rejected. candidate_ci_recovery_context keeps exactly one.
+    # two or more stay rejected for this acceptance route.
     fingerprint, open_count = open_blocker_fingerprint(status.get("blockers"), task_id)
     if open_count > 1:
         return None
@@ -8635,6 +8757,10 @@ def apply_supervisor_merged_acceptance_resume(
             "TASK_RESUME_BLOCKER_FINGERPRINT": context["blocker_fingerprint"],
             "TASK_RESUME_DEPENDS_ON_JSON": json.dumps(list(task.get("depends_on") or [])),
             "TASK_RESUME_DEPENDENCY_DONE_STATUSES": json.dumps(sorted(dependency_done_statuses)),
+            # The Chair route never declares a multi-blocker count; blank any
+            # value inherited from the supervisor process so it cannot refuse
+            # (or widen) a zero-or-one resume.
+            "TASK_RESUME_OPEN_BLOCKER_COUNT": "",
         },
     )
     if not result.ok:
@@ -8897,6 +9023,101 @@ def _chair_review_active_worker(
     return None
 
 
+CHAIR_OWN_APPROVAL_NOTE = (
+    "Denied automatically: a chair review cannot wait on its own approval. Only a chair "
+    "resolves the approval queue and one chair review runs at a time, so the request would "
+    "never be answered. Continue without this command; use read-only tools (Read, Grep, "
+    "Glob) or a single plain read command instead."
+)
+
+
+def deny_chair_own_approvals(config: dict[str, Any], state: dict[str, Any], queue_event_id: str) -> int:
+    """Deny every pending approval raised by the active chair run.
+
+    Only a chair resolves the approval queue, and only one chair review runs at
+    a time, so a chair that asks for approval waits on itself. On 2026-12-08 an
+    approval_triage chair asked to run an `ls` / `git status` probe inside a
+    worker worktree, sat in waiting_approval, and 24 approvals from ten workers
+    queued behind it. Nothing could release it: approvals bound to a worker never
+    go stale, and approval_triage is not preempted by newer approvals.
+
+    Deny rather than allow. A request reaches the queue only after the permission
+    broker could not certify it as a safe read, and allowing it here would be the
+    chair approving its own command -- with a routine-allow scope wide enough to
+    include deletes inside the workspace. Denied, the chair learns why and
+    carries on with the read-only tools that never need approval.
+    """
+    if not queue_event_id:
+        return 0
+    run_ids = {
+        str(worker.get("run_id") or key)
+        for key, worker in (state.get("workers") or {}).items()
+        if isinstance(worker, dict) and str(worker.get("queue_event_id") or "") == queue_event_id
+    }
+    if not run_ids:
+        return 0
+    denied = 0
+    for item in pending_approval_items(safe_load_approval_state(config)):
+        approval_id = str(item.get("approval_id") or "").strip()
+        if not approval_id or str(item.get("worker_run_id") or "") not in run_ids:
+            continue
+        try:
+            resolve_approval(config, approval_id, decision="deny", note=CHAIR_OWN_APPROVAL_NOTE, remember=False)
+        except KeyError:
+            continue
+        denied += 1
+        write_activity_log(
+            config,
+            {
+                "type": "chair_own_approval_denied",
+                "message": CHAIR_OWN_APPROVAL_NOTE,
+                "approval_id": approval_id,
+                "worker_run_id": item.get("worker_run_id"),
+                "queue_event_id": queue_event_id,
+            },
+        )
+    return denied
+
+
+def record_chair_lane_failure(chair_state: dict[str, Any], agent_id: str, event_type: str) -> None:
+    """Remember which lane a failed chair review ran on.
+
+    failure_streak counts failures of the chair as a whole, so it can only slow
+    retries down; it cannot steer them. choose_chair_reviewer reads this record
+    to stop handing the next review to the lane that just failed one.
+    """
+    normalized = normalize_agent_id(agent_id) or agent_id.strip()
+    if not normalized:
+        return
+    failures = chair_state.get("lane_failures")
+    if not isinstance(failures, dict):
+        failures = chair_state["lane_failures"] = {}
+    previous = failures.get(normalized) if isinstance(failures.get(normalized), dict) else {}
+    failures[normalized] = {
+        "count": int(previous.get("count") or 0) + 1,
+        "last_failed_at": utc_now(),
+        "last_failure": event_type,
+    }
+
+
+def clear_chair_lane_failure(chair_state: dict[str, Any], agent_id: str) -> None:
+    failures = chair_state.get("lane_failures")
+    if not isinstance(failures, dict):
+        return
+    failures.pop(normalize_agent_id(agent_id) or agent_id.strip(), None)
+
+
+def chair_failed_lanes(state: dict[str, Any]) -> set[str]:
+    failures = (state.get("chair_review") or {}).get("lane_failures")
+    if not isinstance(failures, dict):
+        return set()
+    return {
+        str(lane)
+        for lane, record in failures.items()
+        if isinstance(record, dict) and int(record.get("count") or 0) > 0
+    }
+
+
 def refresh_chair_review_state(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -8915,6 +9136,9 @@ def refresh_chair_review_state(
     json_path = Path(str(active.get("json_path") or ""))
     now = utc_now()
 
+    # First, before anything reads the queue: the chair's own requests are not
+    # work waiting for a chair, and must not preempt the review that raised them.
+    deny_chair_own_approvals(config, state, queue_event_id)
     current_pending_approvals = pending_approval_items(safe_load_approval_state(config))
     if str(active.get("reason") or "") != "approval_triage" and current_pending_approvals:
         message = "Chair review preempted because pending approvals require immediate approval_triage."
@@ -8943,6 +9167,7 @@ def refresh_chair_review_state(
         streak = int(chair_state.get("failure_streak") or 0) + 1
         chair_state["failure_streak"] = streak
         chair_state["active_review"] = None
+        record_chair_lane_failure(chair_state, str(active.get("agent_id") or ""), event_type)
         # A failed review still consumed a cadence slot, and the watermark set at
         # dispatch already records that the chair looked. Setting the ordinary
         # cooldown here rather than clearing it is what governs retries: the
@@ -9012,6 +9237,9 @@ def refresh_chair_review_state(
                 approval_state=safe_load_approval_state(config),
                 config=config,
                 status=load_status(config),
+                # Absent on reviews queued before this field existed; those keep
+                # the old all-pending rule rather than guessing what was shown.
+                briefed_approval_ids=active.get("briefed_approval_ids"),
             )
         missing_outputs = missing_declared_outputs(active.get("target_files") or [markdown_path, json_path])
         if missing_outputs:
@@ -9064,6 +9292,7 @@ def refresh_chair_review_state(
         chair_state["last_reason"] = active.get("reason")
         chair_state["last_decision"] = payload
         chair_state["failure_streak"] = 0
+        clear_chair_lane_failure(chair_state, str(active.get("agent_id") or ""))
         # Approvals bypass the cooldown as fresh signals, so a successful one must
         # neither extend nor clear it: extending let back-to-back approvals starve
         # an already-due blocked_task_triage, and clearing would drop a live failure backoff.
@@ -9193,7 +9422,9 @@ def dispatch_ready_tasks(
                 task_id = str(task.get(task_id_field) or "")
                 if not task_id:
                     continue
-                if redispatch_is_deferred(state.get("workers", {}), task_id, target_agent):
+                if redispatch_is_deferred(
+                    state.get("workers", {}), task_id, target_agent, task=task, tasks_by_id=task_map
+                ):
                     continue
                 task_status = str(task.get("status") or "").lower()
                 task_owner = task.get(owner_field)

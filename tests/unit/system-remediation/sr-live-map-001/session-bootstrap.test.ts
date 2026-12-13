@@ -112,13 +112,13 @@ function harness(
       const body = JSON.parse(String(init?.body));
       expect(body.driverId).toBe("drv-demo-002");
       return reply({
-        data: { registrationCode: "test-reg-code" },
+        data: { activationToken: "test-reg-code" },
       });
     }
 
     if (url.pathname === "/api/auth/driver/device/register") {
       const body = JSON.parse(String(init?.body));
-      expect(body.registrationCode).toBe("test-reg-code");
+      expect(body.activationToken).toBe("test-reg-code");
       expect(typeof body.deviceId).toBe("string");
       return reply({
         data: {

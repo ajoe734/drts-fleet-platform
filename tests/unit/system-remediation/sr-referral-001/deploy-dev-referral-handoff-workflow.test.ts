@@ -63,6 +63,9 @@ curl() {
       if [[ "$FIXTURE_ROLLOUT_APPLIED" != "true" ]]; then
         printf '{"error":{"code":"%s","message":"denied"}}' "$FIXTURE_PENDING_CODE" > "$output_file"
         echo "403"
+      elif [[ "$issue_count" == "1" && "\${FIXTURE_ISSUANCE_STATUS:-201}" != "201" ]]; then
+        printf '{"error":{"code":"%s","message":"denied"}}' "\${FIXTURE_ISSUANCE_CODE:-}" > "$output_file"
+        echo "\${FIXTURE_ISSUANCE_STATUS}"
       elif [[ "$issue_count" == "1" ]]; then
         printf '{"data":{"artifact":"probe-artifact-main"}}' > "$output_file"
         echo "201"
@@ -127,6 +130,8 @@ type FixtureOptions = {
   pendingCode?: string;
   consumeOk?: boolean;
   signedCookie?: boolean;
+  issuanceStatus?: string;
+  issuanceCode?: string;
 };
 
 function runBlock(
@@ -172,6 +177,8 @@ function runBlock(
             options.pendingCode ?? "WORKLOAD_ROUTE_SCOPE_DENIED",
           FIXTURE_CONSUME_OK: String(options.consumeOk ?? true),
           FIXTURE_SIGNED_COOKIE: String(options.signedCookie ?? true),
+          FIXTURE_ISSUANCE_STATUS: options.issuanceStatus ?? "201",
+          FIXTURE_ISSUANCE_CODE: options.issuanceCode ?? "",
         },
       },
     );
@@ -344,6 +351,22 @@ describe("deploy-dev referral handoff session lifecycle smoke test", () => {
       "test-id-token",
     ])
       expect(result.stderr).not.toContain(secret);
+  });
+
+  // DEPLOY-DEV-REFERRAL-HANDOFF-ISSUANCE-403-20261208: the live deploy-dev
+  // failures were masked as "code=unavailable" because the old masking
+  // only allow-listed three specific constants. This is old-red/new-green:
+  // under the previous fixed allowlist, WORKLOAD_AUDIENCE_MISMATCH would
+  // have been replaced with "unavailable" and this assertion would fail.
+  it("surfaces an UPPER_SNAKE issuance denial code outside the old fixed allowlist instead of masking it as 'unavailable'", () => {
+    const { result } = runBlock("true", {
+      issuanceStatus: "403",
+      issuanceCode: "WORKLOAD_AUDIENCE_MISMATCH",
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("phase=issuance");
+    expect(result.stderr).toContain("HTTP 403");
+    expect(result.stderr).toContain("code=WORKLOAD_AUDIENCE_MISMATCH");
   });
 
   it.each([

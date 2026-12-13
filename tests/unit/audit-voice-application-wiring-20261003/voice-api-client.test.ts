@@ -122,11 +122,18 @@ describe("GoogleMetadataIdentityTokenSource", () => {
    * previously had no cancellation/deadline of its own -- a turn aborted
    * while this call was outstanding left it running regardless.
    */
-  it("forwards a caller-supplied signal to the metadata-server fetch, and rejects immediately on an already-aborted one without fetching at all", async () => {
+  it("cancels an in-flight metadata request on caller abort and skips the fetch when already aborted", async () => {
     let observedSignal: AbortSignal | null | undefined;
-    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
-      observedSignal = init?.signal;
-      return new Response(tokenWithExp(600));
+    const fetchImpl = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
+      const signal = init?.signal;
+      observedSignal = signal;
+      return new Promise<Response>((_resolve, reject) => {
+        if (!signal) {
+          reject(new Error("metadata request has no cancellation signal"));
+          return;
+        }
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
     });
     const source = new GoogleMetadataIdentityTokenSource({
       audience: "https://api.example.test",
@@ -134,8 +141,14 @@ describe("GoogleMetadataIdentityTokenSource", () => {
     });
     const controller = new AbortController();
 
-    await source.getToken(controller.signal);
-    expect(observedSignal).toBe(controller.signal);
+    const pending = source.getToken(controller.signal);
+    const rejection = expect(pending).rejects.toThrow("caller cancelled metadata request");
+    expect(observedSignal?.aborted).toBe(false);
+    const reason = new Error("caller cancelled metadata request");
+    controller.abort(reason);
+    await rejection;
+    expect(observedSignal?.aborted).toBe(true);
+    expect(observedSignal?.reason).toBe(reason);
 
     const abortedController = new AbortController();
     abortedController.abort();

@@ -75,7 +75,7 @@ on:
         default: false
         type: boolean
       bureau_phones:
-        description: "JSON: eight distinct allocated fresh synthetic identities, consent/wrong/resend/expiry/returning/trip/reliability/matching"
+        description: "JSON: nine distinct allocated fresh synthetic identities, consent/wrong/resend/expiry/returning/trip/reliability/matching/crossAccount"
         required: false
         default: ""
         type: string
@@ -89,6 +89,11 @@ on:
         required: false
         default: ""
         type: string
+      fleet_human_roles:
+        description: "Verify the three managed Fleet staff roles (admin/ops/finance) on a disposable own Fleet partner; never deploys, never touches another partner"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -522,6 +527,149 @@ jobs:
             .artifacts/agency-shared/temporary-refs.json
             .artifacts/agency-shared/trip-record.json
             .artifacts/agency-shared/locale.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Independent opt-in: creates and cleans up its own disposable Fleet
+  # partner/entries; never touches fleet-demo-001 or any real partner.
+  fleet-human-role-hosted:
+    if: github.event_name == 'workflow_dispatch' && inputs.fleet_human_roles == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: shared-dev-fleet-human-role-hosted
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      EXPECTED_DEFINITION_SHA: ${{ inputs.ref }}
+      EXPECTED_RUNTIME_SHA: ${{ inputs.expected_runtime_sha }}
+      DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
+      DEV_GCP_REGION: ${{ vars.DEV_GCP_REGION }}
+      # Repository secrets, not a workflow_dispatch input: the runner
+      # auto-masks every secrets-context value in all logs (including each
+      # step's own env header) from job start, before any step's own code
+      # could run `::add-mask::` -- a plain job-level env sourced from
+      # `inputs.*`/`vars.*` has no such protection and would print the raw
+      # pre-approved second Fleet/driver reference in every step header and
+      # in workflow_dispatch run metadata. The original authority owns
+      # creating/populating these two secrets; this job only reads them.
+      FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID: ${{ secrets.FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID }}
+      FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID: ${{ secrets.FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID }}
+    steps:
+      - name: Validate immutable definition and current dev target before authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_DEFINITION_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXPECTED_RUNTIME_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXPECTED_DEFINITION_SHA" == "$GITHUB_SHA" ]]
+          [[ "$DEV_GCP_PROJECT_ID" == drts-dev-devcc-20260825 ]]
+          [[ "$DEV_GCP_REGION" == us-central1 ]]
+          # Fail closed before checkout, GCP auth or any Fleet/SMTP work: the
+          # cross-fleet negative control needs both pre-approved fixture ids
+          # from outside this run (see protocol.ts resolveSecondFleetFixtureRefs),
+          # never a fabricated id.
+          [[ -n "${FLEET_HUMAN_ROLE_SECOND_FLEET_PARTNER_ID:-}" ]]
+          [[ -n "${FLEET_HUMAN_ROLE_SECOND_FLEET_READINESS_DRIVER_ID:-}" ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify actual consumer checkout
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_DEFINITION_SHA"
+      - name: Verify socket-free parsing, masking and evidence controls
+        timeout-minutes: 2
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest discover -s tests/unit/fleet-human-role-hosted -p 'test_*.py' -v
+      - name: Authenticate existing hosted verification identity
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Bind the three live services before any Fleet staff data operation
+        id: runtime_before
+        run: python3 tests/e2e/fleet-human-role-hosted/runtime-check.py --phase before
+      - uses: pnpm/action-setup@v4
+        with: { version: 10.33.0, run_install: false }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Verify the shared protocol helpers against their real contract shapes
+        run: pnpm exec vitest run tests/unit/fleet-human-role-hosted
+      - name: Mint existing API audience proof
+        id: api_token
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ steps.runtime_before.outputs.api_origin }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Mint existing private Admin audience proof
+        id: admin_token
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ steps.runtime_before.outputs.admin_origin }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Invite, accept, verify role differences and lifecycle, then clean up
+        env:
+          DRTS_CANDIDATE_SHA: ${{ inputs.expected_runtime_sha }}
+          FLEET_HUMAN_ROLE_API_ORIGIN: ${{ steps.runtime_before.outputs.api_origin }}
+          FLEET_HUMAN_ROLE_API_ID_TOKEN: ${{ steps.api_token.outputs.id_token }}
+          FLEET_HUMAN_ROLE_ADMIN_ORIGIN: ${{ steps.runtime_before.outputs.admin_origin }}
+          FLEET_HUMAN_ROLE_ADMIN_ID_TOKEN: ${{ steps.admin_token.outputs.id_token }}
+        run: pnpm exec tsx tests/e2e/fleet-human-role-hosted/fleet-human-roles.ts
+      - name: Register this run's masked secrets from its own evidence file
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f .artifacts/fleet-human-role-hosted/mask-registration.txt ]; then
+            python3 tests/e2e/fleet-human-role-hosted/register-masks.py \
+              < .artifacts/fleet-human-role-hosted/mask-registration.txt
+          fi
+      - name: Verify no email or token leaked into this run's public evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          for file in .artifacts/fleet-human-role-hosted/journey-evidence.json .artifacts/fleet-human-role-hosted/findings.json; do
+            if [ -f "$file" ]; then
+              if grep -qE '@|eyJ' "$file"; then
+                echo "::error::$file carries an '@' character or a JWT-shaped token"
+                exit 1
+              fi
+            fi
+          done
+      - name: Verify all three runtime revisions stayed unchanged
+        if: always() && steps.runtime_before.outcome == 'success'
+        run: python3 tests/e2e/fleet-human-role-hosted/runtime-check.py --phase after
+      - name: Preserve only this run's allowlisted evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fleet-human-role-hosted-${{ inputs.expected_runtime_sha }}-${{ github.run_id }}
+          path: |
+            .artifacts/fleet-human-role-hosted/runtime-before.json
+            .artifacts/fleet-human-role-hosted/runtime-after.json
+            .artifacts/fleet-human-role-hosted/journey-evidence.json
+            .artifacts/fleet-human-role-hosted/findings.json
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
@@ -974,6 +1122,8 @@ jobs:
         run: python3 -m unittest discover -s tests/unit/system-remediation/sr-live-mail-001 -p 'test_*.py' -v
       - name: Verify live invoice mail Python unit tests
         run: python3 -m unittest discover -s tests/unit/system-remediation/sr-live-invoice-mail-20261007 -p 'test_*.py' -v
+      - name: Verify linked PBX ELF inspector unit tests
+        run: timeout --signal=TERM --kill-after=10s 180s python3 -m unittest discover -s tests/unit/voice-pbx-release-build -p 'test_*.py' -v
       - name: Verify every test file is on a path CI runs
         run: python3 tools/ci/check_test_coverage.py
       - id: filter
@@ -1388,6 +1538,157 @@ jobs:
           name: unattended-voice-postgres-${{ github.sha }}
           path: .artifacts/unattended-voice-postgres/postgres-results.json
           if-no-files-found: warn
+      - name: Run VCS-COMPOSE-001 voice customer-service hosted cutover suite
+        env:
+          UV_BOOKING_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          pnpm --filter @drts/contracts build
+          mkdir -p .artifacts/voice-customer-service-compose
+          pnpm exec vitest run tests/integration/voice-customer-service/compose.integration.test.ts \
+            --no-file-parallelism --maxConcurrency=1 \
+            --reporter=default --reporter=json \
+            --outputFile.json=.artifacts/voice-customer-service-compose/postgres-results.json
+          python3 - <<'PY_GATE'
+          import json
+          from pathlib import Path
+          report = json.loads(Path('.artifacts/voice-customer-service-compose/postgres-results.json').read_text())
+          total = report.get('numTotalTests', 0)
+          passed = report.get('numPassedTests', 0)
+          pending = report.get('numPendingTests', 0)
+          if total < 3 or passed != total or pending or not report.get('success'):
+              raise SystemExit(f'VCS-COMPOSE-001 hosted cutover suite incomplete: total={total}, passed={passed}, pending={pending}')
+          print(f'VCS-COMPOSE-001 hosted cutover suite: {passed} passed, none skipped')
+          PY_GATE
+      - name: Upload VCS-COMPOSE-001 hosted cutover evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-customer-service-compose-${{ github.sha }}
+          path: .artifacts/voice-customer-service-compose/postgres-results.json
+          if-no-files-found: warn
+      - name: Run VCS-DBQA-001 real PostgreSQL V0147 acceptance suite
+        env:
+          UV_BOOKING_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          pnpm --filter @drts/contracts build
+          mkdir -p .artifacts/voice-customer-service-dbqa
+          pnpm exec vitest run tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts \
+            --no-file-parallelism --maxConcurrency=1 \
+            --reporter=default --reporter=json \
+            --outputFile.json=.artifacts/voice-customer-service-dbqa/postgres-results.json
+          python3 - <<'PY_GATE'
+          import json
+          from pathlib import Path
+          report = json.loads(Path('.artifacts/voice-customer-service-dbqa/postgres-results.json').read_text())
+          total = report.get('numTotalTests', 0)
+          passed = report.get('numPassedTests', 0)
+          pending = report.get('numPendingTests', 0)
+          if total < 5 or passed != total or pending or not report.get('success'):
+              raise SystemExit(f'VCS-DBQA-001 suite incomplete: total={total}, passed={passed}, pending={pending}')
+          print(f'VCS-DBQA-001 real PostgreSQL suite: {passed} passed, none skipped')
+          PY_GATE
+      - name: Upload VCS-DBQA-001 PostgreSQL evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-customer-service-dbqa-${{ github.sha }}
+          path: .artifacts/voice-customer-service-dbqa
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+      - name: Run VOICE-R03 real PostgreSQL regression suite (no-skip gate)
+        env:
+          UV_BOOKING_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          pnpm --filter @drts/contracts build
+          mkdir -p .artifacts/voice-r03-postgres
+          shopt -s nullglob
+          files=(tests/integration/voice-customer-service/*r03-*.integration.test.ts)
+          shopt -u nullglob
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "VOICE-R03 PostgreSQL gate: no tests/integration/voice-customer-service/*r03-*.integration.test.ts files found" >&2
+            exit 1
+          fi
+          printf '%s\n' "${files[@]}"
+          printf '%s\n' "${files[@]}" > .artifacts/voice-r03-postgres/expected-files.txt
+          pnpm exec vitest run "${files[@]}" \
+            --no-file-parallelism --maxConcurrency=1 \
+            --reporter=default --reporter=json \
+            --outputFile.json=.artifacts/voice-r03-postgres/postgres-results.json
+          python3 - <<'PY_GATE'
+          import json
+          from pathlib import Path
+
+          expected = [
+              line.strip()
+              for line in Path(".artifacts/voice-r03-postgres/expected-files.txt").read_text().splitlines()
+              if line.strip()
+          ]
+          if not expected:
+              raise SystemExit("VOICE-R03 PostgreSQL gate: expected file list is empty")
+
+          report = json.loads(Path(".artifacts/voice-r03-postgres/postgres-results.json").read_text())
+          total = report.get("numTotalTests", 0)
+          pending = report.get("numPendingTests", 0)
+          if total <= 0 or pending or not report.get("success"):
+              raise SystemExit(
+                  f'VOICE-R03 PostgreSQL gate: total={total}, pending={pending}, success={report.get("success")}'
+              )
+
+          test_results = report.get("testResults")
+          if not isinstance(test_results, list):
+              raise SystemExit("VOICE-R03 PostgreSQL gate: missing testResults array")
+
+          def normalize(name):
+              return name.replace("\\", "/") if isinstance(name, str) else name
+
+          actual_by_file = {}
+          for suite in test_results:
+              if not isinstance(suite, dict):
+                  raise SystemExit("VOICE-R03 PostgreSQL gate: malformed testResults entry")
+              name = normalize(suite.get("name"))
+              matched = [
+                  path for path in expected
+                  if isinstance(name, str) and (name == path or name.endswith("/" + path))
+              ]
+              if len(matched) != 1:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: unexpected or ambiguous suite name {name!r}")
+              if matched[0] in actual_by_file:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: duplicate suite for {matched[0]!r}")
+              actual_by_file[matched[0]] = suite
+
+          missing = sorted(set(expected) - set(actual_by_file))
+          extra = sorted(set(actual_by_file) - set(expected))
+          if missing or extra:
+              raise SystemExit(f"VOICE-R03 PostgreSQL gate: file list mismatch, missing={missing}, extra={extra}")
+
+          for path in expected:
+              suite = actual_by_file[path]
+              cases = suite.get("assertionResults")
+              if not isinstance(cases, list) or not cases:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: {path} ran zero tests")
+              non_passed = [
+                  case.get("status") if isinstance(case, dict) else case
+                  for case in cases
+                  if not isinstance(case, dict) or case.get("status") != "passed"
+              ]
+              if non_passed:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: {path} has non-passed case status {non_passed}")
+
+          summary = ", ".join(
+              f'{path}: {len(actual_by_file[path]["assertionResults"])} passed' for path in expected
+          )
+          print(f"VOICE-R03 PostgreSQL gate: {len(expected)} file(s) executed, zero skipped/pending -- {summary}")
+          PY_GATE
+      - name: Upload VOICE-R03 PostgreSQL evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-r03-postgres-${{ github.sha }}
+          path: .artifacts/voice-r03-postgres
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
       - name: Apply migrations
         run: pnpm db:migrate
       - name: Run integration tests
@@ -1702,6 +2003,22 @@ jobs:
   # ui-bureau-acceptance-e2e; this does not fix the underlying
   # mirror/network transfer speed. Both jobs remain required by the
   # original E2E aggregate below.
+  #
+  # PAX-REHEARSAL-VERIFIED-CONTACT-PHONE-20261208: rehearsal passengers now
+  # verify their contact phone through the real verify_contact_phone OTP
+  # path right after signing in. That OTP request shares the same per-target
+  # 60s resendAfter cooldown as the login OTP just consumed for the same
+  # phone (passenger-otp.service.ts; a real rate limit this task does not
+  # change), so each first-time rehearsal phone in a run pays a real ~61s
+  # wait (polled in tests/e2e/pax-review-shared-order/rehearsal-passenger.ts'
+  # requestContactPhoneOtp). This job onboards 3 such fresh phones (two in
+  # pax-review-shared-order-demo.spec.ts, one in
+  # pax-review-additional-branches.spec.ts), adding ~3m of required wait on
+  # top of the prior ~34m42s observed total; run 48226938944 then hit the
+  # 40-minute cap and was cancelled right after both suites had actually
+  # passed. timeout-minutes is raised 40->48 for headroom over that added
+  # wait plus runner variance; this is a CI budget change only, not a
+  # product, auth-policy or deploy-dev env change.
   ui-shared-order-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
@@ -1709,7 +2026,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: 40
+    timeout-minutes: 48
     services:
       postgres:
         image: postgis/postgis:16-3.4
@@ -1939,6 +2256,18 @@ jobs:
           sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
             \( -iname "*google*" -o -iname "*chrome*" \) \
             -exec mv "{}" "{}.disabled" \; || true
+          # ubuntu-24.04 hosted runners ship packages.microsoft.com/ubuntu/24.04/prod,
+          # which can return 403 Forbidden during apt-get update. Isolate only that
+          # unrelated external APT source so Playwright installs Chromium deps from
+          # Ubuntu packages without altering any Ubuntu repository or test step.
+          for src in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            if [ -e "$src" ] && sudo grep -qF "packages.microsoft.com/ubuntu/24.04/prod" "$src"; then
+              sudo mv "$src" "${src}.disabled"
+            fi
+          done
+          if [ -f /etc/apt/sources.list ] && sudo grep -qE '^[^#]*packages\.microsoft\.com/ubuntu/24\.04/prod' /etc/apt/sources.list; then
+            sudo sed -i -E '/^[^#]*packages\.microsoft\.com\/ubuntu\/24\.04\/prod/s/^/# /' /etc/apt/sources.list
+          fi
           pnpm exec playwright install --with-deps chromium
       - name: Run OTP, cancellation, reliability, aftercare and matching bureau branches
         run: pnpm exec playwright test -c playwright.pax-bureau-acceptance.config.ts
@@ -2085,20 +2414,28 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "DRTS_GOOGLE_WORKLOAD_IDENTITY_TOKEN=${ID_TOKEN}" >> "$GITHUB_ENV"
 
-      - name: Prepare the normal airport same-order journeys
+      # Keep costly Prepare operations in separate Actions records so the
+      # Jobs API identifies the last started phase even if runner logs are lost.
+      - name: Create the normal airport journey database
         run: |
           PGPASSWORD=postgres psql \
             postgresql://postgres:postgres@localhost:5432/postgres \
             -v ON_ERROR_STOP=1 \
             -c 'DROP DATABASE IF EXISTS drts_route_suite;' \
             -c 'CREATE DATABASE drts_route_suite;'
-          pnpm db:migrate
-          pnpm db:seed
+      - name: Migrate the normal airport journey database
+        run: pnpm db:migrate
+      - name: Seed the normal airport journey database
+        run: pnpm db:seed
+      - name: Install Chromium and system dependencies for normal airport journeys
+        run: |
           mkdir -p .artifacts/pax-review-airport-shared-order
           sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
             \( -iname "*google*" -o -iname "*chrome*" \) \
             -exec mv "{}" "{}.disabled" \; || true
           pnpm exec playwright install --with-deps chromium
+      - name: Export and mount Driver Web for normal airport journeys
+        run: |
           # Build the exact production Driver mount plus the existing standalone
           # Driver Web surface. Neither export starts a dev server on this VM.
           EXPO_PUBLIC_API_URL=/api/review-driver-api \
@@ -2106,14 +2443,21 @@ jobs:
             pnpm --filter @drts/driver-app exec expo export -p web --output-dir dist
           mkdir -p apps/passenger-app-web/public/review-driver
           cp -R apps/driver-app/dist/. apps/passenger-app-web/public/review-driver/
-          pnpm --filter @drts/passenger-app-web... build
-          DRTS_API_URL=http://127.0.0.1:3001 pnpm --filter @drts/partner-booking-web... build
-          DRTS_API_URL=http://127.0.0.1:3001 NEXT_PUBLIC_API_URL=/control-plane-proxy pnpm --filter @drts/tenant-console-web... build
+      - name: Build Passenger Web for normal airport journeys
+        run: pnpm --filter @drts/passenger-app-web... build
+      - name: Build Partner Booking Web for normal airport journeys
+        run: DRTS_API_URL=http://127.0.0.1:3001 pnpm --filter @drts/partner-booking-web... build
+      - name: Build Tenant Console Web for normal airport journeys
+        run: DRTS_API_URL=http://127.0.0.1:3001 NEXT_PUBLIC_API_URL=/control-plane-proxy pnpm --filter @drts/tenant-console-web... build
+      - name: Export standalone Driver Web for normal airport journeys
+        run: |
           EXPO_PUBLIC_API_URL=http://127.0.0.1:3001 \
             EXPO_PUBLIC_REVIEW_DEMO=true EXPO_PUBLIC_REVIEW_BASE_PATH= \
             pnpm --filter @drts/driver-app exec expo export -p web --output-dir dist
-          pnpm exec tsc -p tests/unit/pax-review-shared-order-demo-20261015/tsconfig.driver-tests.json --noEmit
-          pnpm exec vitest run --config tests/unit/pax-review-shared-order-demo-20261015/driver-vitest.config.ts
+      - name: Typecheck Driver tests for normal airport journeys
+        run: pnpm exec tsc -p tests/unit/pax-review-shared-order-demo-20261015/tsconfig.driver-tests.json --noEmit
+      - name: Run Driver unit tests for normal airport journeys
+        run: pnpm exec vitest run --config tests/unit/pax-review-shared-order-demo-20261015/driver-vitest.config.ts
       # GITHUB_ENV is applied only to subsequent Actions steps, not the
       # shell that just ran the seed. Keep setup fresh and visible to Playwright.
       - name: Seed normal tenant sessions immediately before shared-order acceptance
