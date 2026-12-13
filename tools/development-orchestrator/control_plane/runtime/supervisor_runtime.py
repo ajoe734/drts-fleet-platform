@@ -7491,6 +7491,17 @@ def operational_review_is_redundant(
     return ((now or datetime.now(timezone.utc)) - last_review).total_seconds() < floor
 
 
+def _chair_launch_available(config: dict[str, Any], agent_id: str) -> bool:
+    """Check a replacement's effective launch before giving up the original event."""
+    agent = agent_config_for(config, agent_id)
+    if agent.get("adapter") != "codex":
+        return True
+    settings = config.get("providers", {}).get(agent.get("provider", "codex"), {}).get("codex", {})
+    model = resolve_codex_model(settings, resolve_agent_model_preference(config, agent))
+    _, _, _, error = preflight(settings, model, config_path(config, "status_file").parent)
+    return not error
+
+
 def choose_chair_reviewer(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -7498,6 +7509,7 @@ def choose_chair_reviewer(
     provider_report: dict[str, Any],
     *,
     allow_primary_work_fallback: bool = False,
+    verify_launch: bool = False,
 ) -> tuple[str, str] | None:
     settings = ready_dispatch_settings(config)
     active_statuses = {str(value) for value in settings.get("active_worker_statuses", [])}
@@ -7565,20 +7577,21 @@ def choose_chair_reviewer(
             demoted_candidates.append((normalized, display_name))
             continue
         candidates.append((normalized, display_name))
-    if not candidates and allow_primary_work_fallback:
-        candidates = primary_work_candidates or active_recovery_candidates
-    if not candidates:
-        # Last resort, so a lane that has recovered still gets the chance to
-        # clear its record by succeeding.
-        candidates = demoted_candidates or demoted_fallback_candidates
-    if not candidates:
-        return None
-    rotation_index = int(state.setdefault("chair_review", {}).get("rotation_index", 0) or 0)
-    rotation_index %= len(candidates)
-    ordered = candidates[rotation_index:] + candidates[:rotation_index]
-    chosen = ordered[0]
-    state.setdefault("chair_review", {})["rotation_index"] = (rotation_index + 1) % len(candidates)
-    return chosen
+    # Try replacements in normal priority and rotation order. Only probe
+    # eligible lanes, stopping at the first viable one. Failed chair lanes
+    # remain a last resort. An unsuccessful search consumes no rotation.
+    chair_state = state.setdefault("chair_review", {})
+    rotation_index = int(chair_state.get("rotation_index", 0) or 0)
+    for group in (candidates, primary_work_candidates, active_recovery_candidates,
+                  demoted_candidates, demoted_fallback_candidates):
+        for offset in range(len(group)):
+            index = (rotation_index + offset) % len(group)
+            chosen = group[index]
+            if verify_launch and not _chair_launch_available(config, chosen[0]):
+                continue
+            chair_state["rotation_index"] = (index + 1) % len(group)
+            return chosen
+    return None
 
 
 def queue_chair_review(
@@ -7591,14 +7604,26 @@ def queue_chair_review(
     if not settings.get("enabled", True):
         return False
     chair_state = state.setdefault("chair_review", {})
-    if chair_state.get("active_review"):
-        return False
+    active = chair_state.get("active_review")
+    if active:
+        if not isinstance(active, dict) or active.get("reason") != "approval_triage":
+            return False
+        event_id = active.get("queue_event_id")
+        record = state.get("queue", {}).get("events", {}).get(event_id, {})
+        if (
+            record.get("status") != "waiting_capacity"
+            or not str(record.get("blocked_reason") or "").startswith(PREFLIGHT_PREFIX)
+            or _chair_review_active_worker(state, event_id, set(ACTIVE_RUNTIME_STATUSES))
+        ):
+            return False
     approval_state = safe_load_approval_state(config)
     ready_blocked_tasks = dependency_ready_blocked_task_records(config, status, limit=1)
     reason = chair_review_reason(state, approval_state, status=status, config=config)
-    if reason is None:
+    if reason is None or (active and reason != "approval_triage"):
         return False
-    needs_immediate_attention = chair_review_needs_immediate_attention(state, status, approval_state)
+    # Continue an already admitted approval even though its IDs have been
+    # briefed. The pending event still excludes its lane from selection.
+    needs_immediate_attention = bool(active) or chair_review_needs_immediate_attention(state, status, approval_state)
     immediate_attention = bool(needs_immediate_attention or ready_blocked_tasks)
     # A dependency-ready blocked task stays listed until the parent is actually
     # unblocked, which the chair's own repair action cannot do on its own. It
@@ -7618,8 +7643,11 @@ def queue_chair_review(
         status,
         provider_report,
         allow_primary_work_fallback=immediate_attention,
+        verify_launch=bool(active),
     )
     if chosen is None:
+        if active:
+            return False  # Keep the original event and retry deadline.
         blocked = chair_state.setdefault("blocked", {})
         signature = f"{reason}:{utc_now()[:13]}"
         if blocked.get("signature") == signature:
@@ -7690,6 +7718,9 @@ def queue_chair_review(
         },
     }
     enqueue_event(config, queue_payload)
+    if active:
+        finalize_queue_event_record(config, state, active, "completed",
+                                    f"Approval review reassigned to {display_name} after Codex launch deferral.")
     record = queue_event_record(state, queue_payload["event_id"])
     record["status"] = "queued"
     record["attempt_count"] = 0

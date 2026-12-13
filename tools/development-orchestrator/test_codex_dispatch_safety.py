@@ -283,6 +283,8 @@ class DispatchSafetyTests(unittest.TestCase):
         Path(active["markdown_path"]).write_text("# Approval review")
         Path(active["json_path"]).write_text(json.dumps({
             "version": 1, "decision": "approval_triage", "reason": "reviewed",
+            "blocked_by": [], "provider_actions": [], "reassignment_actions": [],
+            "task_actions": [], "recommended_focus": [],
             "approval_actions": [{"approval_id": "A", "decision": "deny", "reason": "not routine"}],
         }))
         self.alive.side_effect = None
