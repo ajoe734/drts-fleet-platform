@@ -166,6 +166,99 @@ class DiskGuardTests(unittest.TestCase):
             self.assertFalse(completed.exists())
             self.assertTrue(running.exists())
 
+    def test_archive_roundtrips_git_bytes_and_literal_untracked_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            self._init_repo(root)
+            dirty = root / "dirty"
+            _git(root, "worktree", "add", "--detach", str(dirty), "dev")
+            staged, final = b"added \xff\r\n", b"edited \xfe\r\n"
+            (dirty / "README.md").write_bytes(staged)
+            _git(dirty, "add", "README.md")
+            (dirty / "README.md").write_bytes(final)
+            _git(dirty, "config", "core.quotePath", "false")
+            names = ("中文 乘客.txt", " padded ", "two\nlines", 'a"b', os.fsdecode(b"name-\xff"))
+            for name in names:
+                (dirty / name).write_bytes(os.fsencode(name))
+            result = worktree_maintenance._cleanup_registered_worktree(
+                root, dirty, {"archive_root": str(Path(tmpdir) / "archive")}
+            )
+            self.assertTrue(result["removed"], result)
+            archive = Path(result["archived"])
+            manifest = json.loads((archive / "manifest.json").read_text())
+            paths = {item["path"] for item in manifest["copied_files"]}
+            for name in names:
+                self.assertIn(name, paths)
+                self.assertEqual((archive / "files" / name).read_bytes(), os.fsencode(name))
+            restored = root / "restore"
+            _git(root, "worktree", "add", "--detach", str(restored), "dev")
+            _git(restored, "apply", "--whitespace=nowarn", "--index", str(archive / "git-diff-cached.patch"))
+            self.assertEqual((restored / "README.md").read_bytes(), staged)
+            _git(restored, "apply", "--whitespace=nowarn", str(archive / "git-diff.patch"))
+            self.assertEqual((restored / "README.md").read_bytes(), final)
+            self.assertEqual(subprocess.check_output(["git", "show", ":README.md"], cwd=restored), staged)
+
+    def test_missing_untracked_payload_prevents_forced_removal(self) -> None:
+        for limit in ("max_copied_file_bytes", "max_copied_bytes_per_archive", "max_copied_files_per_archive"):
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir) / "repo"
+                root.mkdir()
+                self._init_repo(root)
+                dirty = root / "dirty"
+                _git(root, "worktree", "add", "--detach", str(dirty), "dev")
+                for name in ("a", "b"):
+                    (dirty / name).write_bytes(b"not in Git")
+                result = worktree_maintenance._cleanup_registered_worktree(
+                    root, dirty, {"archive_root": str(Path(tmpdir) / "archive"), limit: 1}
+                )
+                self.assertFalse(result["removed"], result)
+                self.assertIn("untracked", result["error"])
+                self.assertEqual(list((Path(tmpdir) / "archive").iterdir()), [])
+                self.assertEqual((dirty / "b").read_bytes(), b"not in Git")
+
+    def test_tracked_deletions_and_budgeted_patch_remain_recoverable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            self._init_repo(root)
+            dirty = root / "dirty"
+            _git(root, "worktree", "add", "--detach", str(dirty), "dev")
+            (dirty / "README.md").unlink()
+            (dirty / "new").write_bytes(b"staged data")
+            _git(dirty, "add", "new")
+            result = worktree_maintenance._cleanup_registered_worktree(
+                root, dirty, {"archive_root": str(Path(tmpdir) / "archive"), "max_copied_file_bytes": 1}
+            )
+            self.assertTrue(result["removed"], result)
+            archive = Path(result["archived"])
+            restored = root / "restore"
+            _git(root, "worktree", "add", "--detach", str(restored), "dev")
+            _git(restored, "apply", "--whitespace=nowarn", "--index", str(archive / "git-diff-cached.patch"))
+            _git(restored, "apply", "--whitespace=nowarn", str(archive / "git-diff.patch"))
+            self.assertFalse((restored / "README.md").exists())
+            self.assertEqual((restored / "new").read_bytes(), b"staged data")
+
+
+    def test_untracked_replacement_takes_priority_over_optional_tracked_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            self._init_repo(root)
+            dirty = root / "dirty"
+            _git(root, "worktree", "add", "--detach", str(dirty), "dev")
+            _git(dirty, "rm", "README.md")
+            (dirty / "README.md").write_bytes(b"local replacement")
+            (dirty / "A").write_bytes(b"staged")
+            _git(dirty, "add", "A")
+            result = worktree_maintenance._cleanup_registered_worktree(
+                root, dirty, {"archive_root": str(Path(tmpdir) / "archive"), "max_copied_files_per_archive": 1}
+            )
+            self.assertTrue(result["removed"], result)
+            archive = Path(result["archived"])
+            self.assertEqual((archive / "files" / "README.md").read_bytes(), b"local replacement")
+            self.assertIn(b"+staged", (archive / "git-diff-cached.patch").read_bytes())
+
     def _locked_marker(self, root: Path, worktree: Path) -> Path:
         gitdir = (worktree / ".git").read_text(encoding="utf-8").strip()
         return Path(gitdir[len("gitdir:"):].strip()) / "locked"
@@ -249,11 +342,12 @@ class DiskGuardTests(unittest.TestCase):
 
             for error, failure in (
                 ("git-diff-cached.patch", fail_git_command("diff", "--cached", "--binary", "--full-index")),
-                ("--name-only", fail_git_command("diff", "--name-only")),
+                ("--name-only", fail_git_command("diff", "--name-only", "-z")),
                 ("copy failed", mock.patch.object(
                     worktree_maintenance.shutil, "copy2", side_effect=OSError("copy failed"),
                 )),
                 ("manifest failed", mock.patch.object(Path, "write_text", side_effect=OSError("manifest failed"))),
+                ("encode", mock.patch.object(Path, "write_text", side_effect=UnicodeError("encode failed"))),
             ):
                 with self.subTest(error=error), failure:
                     outcome = worktree_maintenance._cleanup_registered_worktree(root, dirty, settings)
@@ -285,7 +379,7 @@ class DiskGuardTests(unittest.TestCase):
             self.assertEqual((root / "scratch").read_bytes(), b"retry")
 
     @unittest.skipUnless(os.name == "posix", "requires byte-valued symlink targets")
-    def test_manifest_encoding_error_discards_only_the_partial_archive(self) -> None:
+    def test_manifest_roundtrips_byte_valued_symlink_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "repo"
             root.mkdir()
@@ -297,11 +391,11 @@ class DiskGuardTests(unittest.TestCase):
             outcome = worktree_maintenance._cleanup_registered_worktree(
                 root, dirty, {"archive_root": str(archive_root)},
             )
-            self.assertFalse(outcome["removed"])
-            self.assertIsNone(outcome["archived"])
-            self.assertIn("encode", outcome["error"])
-            self.assertEqual(os.readlink(os.fsencode(dirty / "link")), b"target-\xff")
-            self.assertEqual(list(archive_root.iterdir()), [])
+            self.assertTrue(outcome["removed"], outcome)
+            manifest = json.loads((Path(outcome["archived"]) / "manifest.json").read_text())
+            link, = manifest["copied_files"]
+            self.assertEqual((link["path"], link["kind"]), ("link", "symlink"))
+            self.assertEqual(os.fsencode(link["target"]), b"target-\xff")
 
     def test_release_skips_worktree_whose_add_is_still_in_progress(self) -> None:
         """A live `git worktree add` holds `initializing`; do not race it."""
