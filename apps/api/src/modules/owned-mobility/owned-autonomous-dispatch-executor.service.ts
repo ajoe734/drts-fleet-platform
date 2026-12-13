@@ -388,11 +388,19 @@ export class OwnedAutonomousDispatchExecutorService {
         // Only a new offer may trigger acceptance. Use this executor's
         // reservation ledger and write the final status to both receipts.
         await this.tryAutoAcceptOffer(offerResult, options?.requestId);
-        if (
-          this.getReceipt(`assignment:${assignment.assignmentId}:accept`)
-            ?.status === "succeeded"
-        ) {
+        // A direct driver/ops command may have won during the authority
+        // reads. Reconcile only this assignment, never its replacement.
+        const outcome = this.ownedMobilityService
+          .getDispatchAssignmentsForOrder(orderId)
+          .find((row) => row.assignmentId === assignment.assignmentId)?.status;
+        if (outcome === "accepted") {
           offerResult.status = "already_assigned";
+          if (provisionalReservation) this.occupyInMem(assignment.assignmentId);
+        } else if (
+          provisionalReservation &&
+          (outcome === "rejected" || outcome === "cancelled")
+        ) {
+          this.releaseInMem(assignment.assignmentId);
         }
 
         this.recordReceipt(

@@ -9572,10 +9572,16 @@ export class OwnedMobilityService
             driverTasks: [updatedTask],
             dispatchTraceLogs: [traceLog],
           });
-          await repository.occupyDispatchResourceReservations(
+          const occupied = await repository.occupyDispatchResourceReservations(
             lockedAssignment.assignmentId,
             tx,
           );
+          if (auto && occupied !== 2)
+            throw new ApiRequestError(
+              HttpStatus.CONFLICT,
+              "AUTO_ACCEPT_INELIGIBLE",
+              "Automatic acceptance requires both driver and vehicle reservations.",
+            );
           return {
             updatedTask,
             updatedAssignment,

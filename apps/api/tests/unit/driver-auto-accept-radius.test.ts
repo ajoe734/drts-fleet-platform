@@ -595,7 +595,7 @@ describe("automatic acceptance revalidates the exact offer", () => {
   it.each(["reject", "cancel", "replace", "manual"] as const)(
     "does not undo a winning %s command",
     async (action) => {
-      const { mobility, orderId, offer, taskId, audit, finish } =
+      const { mobility, orderId, offer, taskId, audit, finish, executor } =
         await pendingOffer();
       if (action === "reject")
         await mobility.rejectDriverTask(taskId, { reasonCode: "unavailable" });
@@ -612,9 +612,17 @@ describe("automatic acceptance revalidates the exact offer", () => {
         });
       const before = mobility.getOrder(orderId);
       const tasks = mobility.getDriverTasksForOrder(orderId);
-      await finish();
+      const result = await finish();
       expect(mobility.getDriverTasksForOrder(orderId)).toEqual(tasks);
       expect(mobility.getOrder(orderId)).toEqual(before);
+      expect(await executor.requestDispatch(orderId)).toEqual(result);
+      if (action === "manual") expect(result.status).toBe("already_assigned");
+      const expected = action === "manual" ? "occupied" : "released";
+      expect(executor.getInMemReservations().map((r) => r.status)).toEqual([
+        expected,
+        expected,
+      ]);
+      expect(executor.getOutboxRecords()).toHaveLength(1);
       expect(
         audit
           .listAuditLogs()
