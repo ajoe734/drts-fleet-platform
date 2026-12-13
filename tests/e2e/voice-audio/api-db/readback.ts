@@ -56,6 +56,7 @@ interface CreatedBooking {
       | "proposalVersion"
       | "payload"
       | "payloadHash"
+      | "policyVersion"
       | "readbackVersion"
       | "authoritativeReadback"
     >;
@@ -95,6 +96,7 @@ function verifyConfirmation(
         proposal.taskRef === prepared.taskRef &&
         proposal.proposalVersion === prepared.proposalVersion &&
         proposal.payloadHash === prepared.payloadHash &&
+        proposal.policyVersion === prepared.policyVersion &&
         isDeepStrictEqual(proposal.payload, prepared.payload) &&
         proposal.readbackVersion === prepared.readbackVersion &&
         proposal.authoritativeReadback === prepared.authoritativeReadback &&
@@ -171,11 +173,14 @@ function matchesVoiceOrder(
   fixture: VoiceAudioFixture,
   input: CreatedBooking,
   callId: string,
+  proposal: VoiceProposalRecord,
 ) {
   return (
     order.callId === callId &&
     order.voiceIntentId === input.intentId &&
     order.customerConfirmationId === input.confirmationId &&
+    order.bookingRequirements?.validationReference === proposal.proposalRef &&
+    order.bookingRequirements.policyVersion === proposal.policyVersion &&
     order.brandId === fixture.brandId &&
     order.resourceScopeId === fixture.scopeId &&
     order.bookingActor?.type === "voice_agent" &&
@@ -566,7 +571,13 @@ export function bindVoiceAudioReadback(
         requireState(
           dispatch &&
             order &&
-            matchesVoiceOrder(order, fixture, input, session.callId) &&
+            matchesVoiceOrder(
+              order,
+              fixture,
+              input,
+              session.callId,
+              proposal,
+            ) &&
             order.aggregateVersion &&
             order.aggregateVersion >= receipt.resultVersion,
           "Owned order is missing or outside the run scope or service area",
