@@ -29,6 +29,7 @@ import {
   rebookRefs,
   rebookSeal,
   requestProjection,
+  requiresReplacement,
   verifiedBinding,
   type RebookBinding,
   type RebookRequest,
@@ -1797,16 +1798,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_booking_change",
         corr,
       );
-    // Time-only edits stay on the existing change path. Requests beyond the
-    // ordinary vehicle class cannot be edited in place even without a hint.
+    // A correction to this order supersedes its pending replacement even
+    // if the model drops task_ref or changes only an ordinary field.
+    const sid = context.claims.voiceSessionId;
     if (
       isReplacementTask(args.task_ref) ||
-      (args.changes.passenger_count ?? 0) > 4 ||
-      (order.serviceBucket === "business_dispatch" &&
-        (args.changes.passenger_count !== undefined ||
-          args.changes.required_capabilities !== undefined))
+      requiresReplacement(order, args.changes) ||
+      (typeof repo.listApplicationEvents === "function" &&
+        (await latestRequest(repo, sid, { bookingRef: args.booking_ref })))
     ) {
-      const sid = context.claims.voiceSessionId;
       const session = await repo.findSessionById(sid);
       if (
         !session ||

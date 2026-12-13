@@ -176,17 +176,24 @@ describe("Codex review of 8ddf5b137", () => {
     expect(h.order.status).toBe("created");
   });
 
-  it("invalidates an armed cancellation on correction without task_ref", async () => {
-    const h = fixture();
-    const { oldRef } = await h.pair();
-    await h.arm(oldRef);
-    await h.run("prepare_booking_change", {
-      booking_ref: "original",
-      changes: { luggage_size: "oversized" },
-    });
-    expect.soft((await h.confirm(oldRef)).outcome).toBe("rejected");
-    expect(h.cancel).not.toHaveBeenCalled();
-  });
+  it.each([
+    { luggage_size: "oversized" },
+    { timing: { mode: "on_demand" } },
+    { dropoff_location_ref: "other" },
+  ])(
+    "invalidates an armed cancellation on correction without task_ref %j",
+    async (changes) => {
+      const h = fixture();
+      const { oldRef } = await h.pair();
+      await h.arm(oldRef);
+      await h.run("prepare_booking_change", {
+        booking_ref: "original",
+        changes,
+      });
+      expect.soft((await h.confirm(oldRef)).outcome).toBe("rejected");
+      expect(h.cancel).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(["before gateway", "at cancellation", "at creation", "never"])(
     "checks grant revocation %s",

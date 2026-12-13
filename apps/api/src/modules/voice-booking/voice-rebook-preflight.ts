@@ -33,6 +33,23 @@ export function isReplacementTask(taskRef?: string) {
   return taskRef?.startsWith("task_rebook_") === true;
 }
 
+// Keep the vehicle limits aligned with validateBookingRequirements. Any
+// non-empty capability list needs evidence that ordinary taxis cannot supply.
+export function requiresReplacement(order: OwnedOrderRecord, changes: Changes) {
+  const base = order.bookingRequirements;
+  return (
+    (changes.passenger_count ?? base?.passengerCount ?? 0) > 4 ||
+    (changes.luggage_size ?? base?.luggageSize) === "oversized" ||
+    (changes.required_capabilities ?? base?.requiredCapabilities ?? []).length >
+      0 ||
+    (order.serviceBucket === "business_dispatch" &&
+      (changes.passenger_count !== undefined ||
+        changes.luggage_size !== undefined ||
+        changes.luggage_count !== undefined ||
+        changes.required_capabilities !== undefined))
+  );
+}
+
 export function originalConditions(order: OwnedOrderRecord) {
   return computePayloadHash({
     booking: order.orderId,
