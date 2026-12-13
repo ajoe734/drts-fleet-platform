@@ -443,7 +443,7 @@ def _codex_startup_failure(lines: list[str]) -> WorkerFailureSignal | None:
     if not lines:
         return None
     first = lines[0]
-    if re.match(r"(?i)^error: (unknown configuration field |unexpected argument )", first) or re.fullmatch(
+    if re.match(r"(?i)^error: (unknown configuration field(?: |$)|unexpected argument )", first) or re.fullmatch(
         r"error: invalid value '[^']*' for '--(?:ask-for-approval <APPROVAL_POLICY>|sandbox <SANDBOX_MODE>)'",
         first,
     ):
