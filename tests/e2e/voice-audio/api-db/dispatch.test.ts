@@ -46,6 +46,9 @@ const input = {
     callId: "call",
     principalId: "voice-principal",
     playbackId: "playback",
+    playbackSequence: 1,
+    playbackGeneration: 1,
+    sourceUtteranceRefs: ["utterance"],
     proposal: {
       proposalId: "proposal-id",
       taskRef: "task-ref",
@@ -135,6 +138,7 @@ function booking({ missingCommand = false } = {}) {
     payload_hash:
       "ba8adf2c397134ce120106b4b6d1bafe9b318123334d91f7a19d031d423f5b46",
   };
+  const receipts = [receipt];
   const operation = {
     ...row,
     receipt_status: receipt.status,
@@ -302,6 +306,10 @@ function booking({ missingCommand = false } = {}) {
       case "confirmation":
         return result(confirmation);
       case "command_receipt":
+        if (sql.includes("WHERE intent_id = $1")) {
+          expect(args).toEqual([input.intentId]);
+          return { rows: receipts.map(({ command_id }) => ({ command_id })) };
+        }
         expect(args).toEqual([
           fixture.brandId,
           row.call_id,
@@ -330,6 +338,7 @@ function booking({ missingCommand = false } = {}) {
     evidence,
     confirmation,
     receipt,
+    receipts,
     operation,
     actor: order.bookingActor,
     work,
@@ -394,7 +403,10 @@ describe("confirmed booking ownership (offline PG row boundary)", () => {
     ["confirmation", { consumed_command_id: "other" }],
     ["confirmation", { readback_playback_id: "other" }],
     ["confirmation", { armed_after_playback_seq: null }],
+    ["confirmation", { armed_after_playback_seq: "2" }],
+    ["confirmation", { playback_generation: 2 }],
     ["confirmation", { source_utterance_refs: [] }],
+    ["confirmation", { source_utterance_refs: ["other"] }],
     ["evidence", { proposalRef: "other" }],
     ["evidence", { proposalVersion: 2 }],
     ["evidence", { effect: "cancel_booking" }],
@@ -448,6 +460,22 @@ describe("confirmed booking ownership (offline PG row boundary)", () => {
     const b = booking();
     b.proposal.payload_hash = b.confirmation.snapshot_hash = "b".repeat(64);
     await expect(b.read()).rejects.toThrow("confirmation");
+  });
+
+  it("rejects a second receipt even when the operation projects the same intent action and timestamp", async () => {
+    const b = booking();
+    await b.readInitial();
+    b.hangup();
+    await b.readInitial();
+    const second = {
+      ...b.receipt,
+      command_id: "second",
+      action: "cancel_booking",
+    };
+    b.receipts.push(second);
+    // The production join selects i.action and exposes no commandId in its view.
+    b.operation.command_id = second.command_id;
+    await expect(b.readInitial()).rejects.toThrow("receipt");
   });
 });
 

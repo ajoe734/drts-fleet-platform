@@ -46,6 +46,9 @@ interface CreatedBooking {
     callId: string;
     principalId: string;
     playbackId: string;
+    playbackGeneration: number;
+    playbackSequence: number;
+    sourceUtteranceRefs: string[];
     proposal: Pick<
       VoiceProposalRecord,
       | "proposalId"
@@ -95,7 +98,13 @@ function verifyConfirmation(
         isDeepStrictEqual(proposal.payload, prepared.payload) &&
         proposal.readbackVersion === prepared.readbackVersion &&
         proposal.authoritativeReadback === prepared.authoritativeReadback &&
-        confirmation.readbackPlaybackId === presentation.playbackId,
+        confirmation.readbackPlaybackId === presentation.playbackId &&
+        confirmation.playbackGeneration === presentation.playbackGeneration &&
+        confirmation.armedAfterPlaybackSeq === presentation.playbackSequence &&
+        isDeepStrictEqual(
+          confirmation.sourceUtteranceRefs,
+          presentation.sourceUtteranceRefs,
+        ),
       "Persisted confirmation differs from the presented proposal",
     );
   }
@@ -505,8 +514,7 @@ export function bindVoiceAudioReadback(
           input.sessionId,
           input.operationRef,
         );
-        // The confirmation tool hashes these references in this order, not
-        // the proposal body or the checkpoint-based command's request.
+        // executeConfirmedProposalEffect hashes these references in this order.
         const receiptHash = createHash("sha256")
           .update(
             JSON.stringify({
@@ -538,6 +546,17 @@ export function bindVoiceAudioReadback(
             operation.updatedAt === receipt.updatedAt &&
             operation.receiptVersion === receipt.resultVersion,
           "Action and execution readbacks disagree with the committed receipt",
+        );
+        // The operation view takes action from the intent and omits command_id.
+        // A second receipt can therefore project the same key and version.
+        const { rows: commands } = await tx.query<{ command_id: string }>(
+          "SELECT command_id FROM voice.command_receipt WHERE intent_id = $1",
+          [intent.intentId],
+        );
+        requireState(
+          commands.length === 1 &&
+            commands[0]?.command_id === receipt.commandId,
+          "Expected one command receipt for the confirmed booking intent",
         );
 
         const dispatch = await owned.loadOrderActionContext({

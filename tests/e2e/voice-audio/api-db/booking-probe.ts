@@ -283,7 +283,10 @@ export async function verifyBooking(
     undefined,
     { ownedMobility: mobility },
   );
-  const callTool = async (toolCall: VoiceAgentToolCall) => {
+  const callTool = async (
+    toolCall: VoiceAgentToolCall,
+    sourceUtteranceRefs = [randomUUID()],
+  ) => {
     const current = await sessionService.getSession(sessionId);
     const gateway = new VoiceToolGatewayService(guard, voice, auth, ports, {
       headers,
@@ -303,7 +306,7 @@ export async function verifyBooking(
         providerResponseId: randomUUID(),
         providerCallId: session.providerCallId,
         executionRef: randomUUID(),
-        sourceUtteranceRefs: [randomUUID()],
+        sourceUtteranceRefs,
         inputEpoch: current.inputEpoch,
         lastProcessedInputSequence: current.lastAppliedControlSequence,
       },
@@ -392,22 +395,31 @@ export async function verifyBooking(
   expect(
     await commands.query(headers.authorization, sessionId, intent.intentId),
   ).toBeNull();
+  const playback = { playbackSequence: 1, playbackGeneration: 1 };
   expect(
     await confirmation.markProposalReadbackCompleted({
       voiceSessionId: sessionId,
       confirmationId,
-      playbackSequence: 1,
-      playbackGeneration: 1,
+      ...playback,
     }),
   ).toBe(true);
 
-  const booked = await callTool(confirm);
+  const sourceUtteranceRefs = [randomUUID()];
+  const booked = await callTool(confirm, sourceUtteranceRefs);
   const orderId = booked.data.booking_ref;
   if (booked.outcome !== "ok" || typeof orderId !== "string") {
     throw new Error(
       `Formal confirmed booking failed (${booked.error_code ?? "missing ID"})`,
     );
   }
+  const expectedBooking = {
+    effect: "create_booking",
+    task_ref: taskRef,
+    operation_ref: operationRef,
+    booking_ref: orderId,
+    receipt_status: "succeeded",
+  };
+  expect(booked.data).toMatchObject(expectedBooking);
   const readback = bindVoiceAudioReadback(run, fixture);
   const input = {
     sessionId,
@@ -415,6 +427,8 @@ export async function verifyBooking(
       callId: session.callId,
       principalId: admission.lineCapability.claims.servicePrincipalId,
       playbackId,
+      ...playback,
+      sourceUtteranceRefs,
       proposal,
     },
     intentId: intent.intentId,
@@ -430,8 +444,7 @@ export async function verifyBooking(
   });
   expect(bookedSnapshot.dispatchWorkStatus).toBe("pending");
   expect((await callTool(confirm)).data).toMatchObject({
-    booking_ref: orderId,
-    receipt_status: "succeeded",
+    ...expectedBooking,
     idempotent_replay: true,
   });
   expect(
@@ -501,8 +514,16 @@ export async function verifyBooking(
     sessionId,
     intent.intentId,
   );
-  expect(reconciled?.commandId).toBe(before.receiptId);
-  expect(reconciled?.orderId).toBe(orderId);
+  expect(reconciled).toMatchObject({
+    commandId: before.receiptId,
+    action: before.action,
+    intentId: before.intentId,
+    brandId: fixture.brandId,
+    callId: session.callId,
+    orderId,
+    resultVersion: before.receiptVersion,
+    status: "succeeded",
+  });
   const after = await readback.createdBooking(closedInput);
   assertHangupReplay(before, closed, after);
   return {
