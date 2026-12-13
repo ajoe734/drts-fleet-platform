@@ -1,7 +1,9 @@
-import { EmbedSubmitted } from "@/components/ent-embed-screens";
-import { getServerLocale } from "@/lib/server-locale";
+import { renderBookingStatus, type BookingQuery } from "../booking-status";
 
-export default async function EmbedSubmittedPage() {
-  const locale = await getServerLocale();
-  return <EmbedSubmitted locale={locale} />;
+export default async function EmbedSubmittedPage({
+  searchParams,
+}: {
+  searchParams?: Promise<BookingQuery>;
+}) {
+  return renderBookingStatus("submitted", (await searchParams) ?? {});
 }

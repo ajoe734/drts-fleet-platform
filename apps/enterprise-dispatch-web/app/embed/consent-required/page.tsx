@@ -1,5 +1,6 @@
-import { EnterpriseEmbedStatePage } from "@/components/enterprise-state-page";
+import { EmbedGate } from "@/components/ent-embed-screens";
+import { getServerLocale } from "@/lib/server-locale";
 
-export default function EmbedConsentRequiredPage() {
-  return <EnterpriseEmbedStatePage kind="consent-required" />;
+export default async function EmbedStatePage() {
+  return <EmbedGate locale={await getServerLocale()} kind="consent-required" />;
 }
