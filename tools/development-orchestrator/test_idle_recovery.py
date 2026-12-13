@@ -1,6 +1,7 @@
 """Regression checks for idle recovery and reviewed tooling activation."""
 import fcntl
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -9,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch, Mock
 
+import github_bus
 from control_plane.runtime import supervisor_runtime as rt
 from control_plane.infra import reviewed_release as rel
 from control_plane.domain.unblock_resolution import approved_scope_path
@@ -169,6 +171,51 @@ class Idle(unittest.TestCase):
                 self.assertTrue(offer())
                 self.assertFalse(offer())
                 run.assert_called_once()
+
+
+class IdleCI(unittest.TestCase):
+    def setUp(self):
+        from test_chair_review import CandidateCiResumeTests
+
+        self.fixture = CandidateCiResumeTests()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp()
+        self.action = self.fixture.block_ci_candidate_beyond_chair_window()
+        self.config = self.fixture.config
+        self.state = {"workers": {}, "queue": {"events": {}}, "provider_pauses": {},
+                      "supervisor": {"focus_mode": "execution"},
+                      "deadlock_recovery": {"idle": {"since": past(301)}}}
+        self.config["supervisor"] = {"auto_activate_reviewed_tooling": True}
+        self.board = rt.load_status(self.config)
+        for ctx in (patch.dict(os.environ, PATH=os.defpath),
+                    patch.object(rt, "load_approval_state", return_value={"pending": []}),
+                    patch.object(rt, "REPO_ROOT", self.fixture.root / ".artifacts/releases/active")):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+
+    def check(self):
+        self.state["deadlock_recovery"]["idle"]["checked_at"] = past(301)
+        return rt.idle_recovery(self.config, self.state, self.board, {}, busy=False)
+
+    def check_offers(self, failure=None):
+        a, b = Idle.release(), Idle.release()
+        b.update(id="ORCH-SECOND", merge_sha="c" * 40)
+        b["acceptance_evidence"]["review_ci_merge"]["merge_sha"] = b["merge_sha"]
+        self.board["tasks"].extend([a, b, dict(a, id="ORCH-DUPLICATE")])
+        self.fixture.pr["mergeStateStatus"] = "DIRTY"
+        with patch.object(rt.subprocess, "run", side_effect=failure) as run, patch.object(
+                github_bus, "gh_json", side_effect=self.fixture.observe) as reads:
+            for _ in range(5):
+                self.check()
+        offers = [call.args[0][-3] for call in run.call_args_list]
+        polls = [call for call in reads.call_args_list if call.args[0][0] == "pr"]
+        self.assertEqual((offers, len(polls)), (["ORCH-REPAIR", "ORCH-SECOND"], 5))
+
+    def test_deferred_releases_do_not_alternate_or_starve_ci(self):
+        self.check_offers()
+
+    def test_launch_failures_do_not_alternate_or_starve_ci(self):
+        self.check_offers(subprocess.CalledProcessError(1, "systemd-run"))
 
 
 class DispatchClock(unittest.TestCase):

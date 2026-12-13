@@ -9891,14 +9891,18 @@ def offer_tooling_release(config, state, status, approvals):
     root = config_path(config, "status_file").parent.resolve()
     if (root / ".artifacts/releases/active").resolve() != REPO_ROOT:
         return False
+    recovery = state.setdefault("deadlock_recovery", {})
+    attempts = recovery.setdefault("release_attempts", {})
+    previous = recovery.pop("release_attempt", None)
+    if previous:
+        attempts[previous] = None
     for task in status.get("tasks", []):
         sha = reviewed_release(task)
-        if not sha or REPO_ROOT.name == "orchestrator-" + sha[:12]:
+        if not sha or sha in attempts or REPO_ROOT.name == "orchestrator-" + sha[:12]:
             continue
-        rec = state.setdefault("deadlock_recovery", {})
-        if rec.get("release_attempt") == sha:
-            continue
-        rec["release_attempt"] = sha
+        # A timeout can mean the transient unit already started. A retry
+        # for any deferred SHA is coordinated by the operator.
+        attempts[sha] = task["id"]
         try:
             subprocess.run([
                 "systemd-run", "--user", "--collect", "--quiet", "--unit=drts-tooling-activation",
@@ -9908,9 +9912,9 @@ def offer_tooling_release(config, state, status, approvals):
                 "reviewed", task["id"], "--pid", str(os.getpid()),
             ], check=True, capture_output=True, timeout=10)
         except (OSError, subprocess.SubprocessError) as exc:
-            write_activity_log(config, {"type": "tooling_release_deferred", "task_id": task["id"],
+            write_activity_log(config, {"type": "tooling_release_deferred", "task_id": task["id"], "sha": sha,
                                         "message": type(exc).__name__})
-            return True
+            return False
         write_activity_log(config, {"type": "tooling_release_requested", "task_id": task["id"], "sha": sha})
         return True
     return False
@@ -9951,8 +9955,7 @@ def idle_recovery(config: dict, state: dict, status: dict, report: dict, *, busy
     if pending_approval_items(approvals):
         reset_idle_clock(state)
         return False
-    if offer_tooling_release(config, state, status, approvals):
-        return True
+    offered = offer_tooling_release(config, state, status, approvals)
     records = dependency_ready_blocked_task_records(config, status, limit=None)
     done = set(ReadyDispatchPolicy.from_config(config).dependency_done_statuses)
     eligible = []
@@ -9994,7 +9997,7 @@ def idle_recovery(config: dict, state: dict, status: dict, report: dict, *, busy
             chair.pop("cooldown_until", None)
             chair.pop("blocked", None)
             return True
-    return False
+    return offered
 
 
 def dispatch_ready_tasks(
