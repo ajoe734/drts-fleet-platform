@@ -709,9 +709,10 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
       orderId: "ord_unscoped",
       brandId: null,
       resourceScopeId: null,
-      bookingQualification: undefined,
       tenantId: "tenant-a",
     });
+    delete (unscopedOrder as { bookingQualification?: unknown })
+      .bookingQualification;
 
     expect(
       isOrderWithinVoiceScope(unscopedOrder, {

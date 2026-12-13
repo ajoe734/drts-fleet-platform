@@ -22,6 +22,7 @@ import { createRequire } from "node:module";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   voiceAgentToolCallSchema,
+  type BookingQualification,
   type OwnedOrderRecord,
   type TrustedExecutionContext,
   type VoiceAgentToolCall,
@@ -373,6 +374,9 @@ describe.skipIf(!connectionString)(
     }): Promise<OwnedOrderRecord> {
       const now = input.createdAt ?? new Date().toISOString();
       const updatedAt = input.updatedAt ?? now;
+      const qualificationValidUntil = new Date(
+        Date.now() + 10 * 60_000,
+      ).toISOString();
       const commandId = input.orderId
         ? input.orderId.replace(/^voice-/, "")
         : randomUUID();
@@ -380,7 +384,7 @@ describe.skipIf(!connectionString)(
       const intentId = randomUUID();
       const passengerName = "測試乘客";
       const bookerPhone = input.bookerPhone ?? input.passengerPhone;
-      const qualification = {
+      const qualification: BookingQualification = {
         resourceScopeId: input.scopeId,
         scopeVersion: 1,
         runtimeProfileCode: "ordinary_taxi" as const,
@@ -394,11 +398,15 @@ describe.skipIf(!connectionString)(
           entranceId: null,
           address: {
             address: "台北市信義區市府路1號",
+            normalizedAddress: "台北市信義區市府路1號",
             lat: 25.0375,
             lng: 121.5637,
+            geocodeConfidence: "exact" as const,
+            resolvedAt: now,
+            coordinateSource: "provider_candidate" as const,
           },
           resolutionVersion: "v1",
-          validUntil: now,
+          validUntil: qualificationValidUntil,
         },
         dropoff: {
           rawText: "台北車站東三門",
@@ -406,24 +414,32 @@ describe.skipIf(!connectionString)(
           entranceId: null,
           address: {
             address: "台北車站東三門",
+            normalizedAddress: "台北車站東三門",
             lat: 25.0478,
             lng: 121.5191,
+            geocodeConfidence: "exact" as const,
+            resolvedAt: now,
+            coordinateSource: "provider_candidate" as const,
           },
           resolutionVersion: "v1",
-          validUntil: now,
+          validUntil: qualificationValidUntil,
         },
         serviceArea: {
           decision: "serviceable" as const,
           serviceProductType: "taxi_realtime" as const,
           evaluatedAt: now,
-          stops: [],
+          stops: [
+            {
+              decision: "serviceable",
+            } as BookingQualification["serviceArea"]["stops"][number],
+          ],
           serviceAreaCodes: ["taipei-metro"],
           geometryVersionRefs: ["v1"],
           reasonCodes: [],
           reasonMessages: [],
         },
         validatedAt: now,
-        validUntil: now,
+        validUntil: qualificationValidUntil,
       };
       const bookingRequirements = {
         passengerCount: 1,
