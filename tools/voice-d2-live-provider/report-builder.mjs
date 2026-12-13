@@ -1,11 +1,11 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  D2_CASE_IDS,
   buildNotRunCaseResults,
   parseDispatchInputs,
   validateEvidenceEvent,
 } from "./offline-contract.mjs";
+import { PREPARED_CASE_IDS } from "./prepared-case-requirements.mjs";
 import { scanObjectForDeniedPatterns } from "./budget-and-privacy.mjs";
 
 export const COHORT_LANGUAGE_STRATA = Object.freeze([
@@ -256,6 +256,14 @@ export function buildManifest({
     gcp_region: region,
     dry_run: parsed.dry_run,
     selected_cases: parsed.cases,
+    ...(parsed.prepared_case_requirements
+      ? {
+          prepared_case_requirements: parsed.prepared_case_requirements,
+          ...(parsed.prepared_budget
+            ? { approval_sha256: parsed.prepared_budget.approval_sha256 }
+            : {}),
+        }
+      : {}),
     profile_identity,
     budget_reservation,
     iam_preflight,
@@ -283,10 +291,15 @@ export function buildCaseResultsReport({
     };
   }
 
-  const case_results = D2_CASE_IDS.map((case_id) => {
-    const baseRow = base.case_results.find((row) => row.case_id === case_id);
+  const case_results = base.case_results.map((baseRow) => {
+    const { case_id } = baseRow;
     const evaluated = evaluatedCases[case_id];
-    if (!evaluated) {
+    if (
+      !evaluated ||
+      base.dry_run ||
+      baseRow.reason === "not_selected" ||
+      (PREPARED_CASE_IDS.includes(case_id) && evaluated.status === "pass")
+    ) {
       return {
         ...baseRow,
         subchecks: [],
@@ -519,7 +532,7 @@ export function buildCohortReport({
         "Reviewed D2 live-provider harness design (PR #3752) separates synthetic loopback transport verification from PSTN and F14 human audio acceptance.",
       q2_code_with_integration_evidence: case_results_report.dry_run
         ? "Dry-run only: 0 live provider sessions opened; companion case-results.json records all cases not_run."
-        : `Synthetic live-provider run recorded pass=${passedCount}, fail=${failedCount}, not_run=${unexecutedCount} across 8 VCS-INTEGRATION-001 cases (see companion case-results.json).`,
+        : `Synthetic live-provider run recorded pass=${passedCount}, fail=${failedCount}, not_run=${unexecutedCount} across ${rows.length} cases (see companion case-results.json).`,
       q3_capabilities_verified_with_live_telephony:
         "None: this harness replaces only the PBX/telephony boundary with a Job-local loopback synthetic audio leg and provides zero live PSTN or human handoff proof.",
       q4_products_and_languages_eligible_for_scope:

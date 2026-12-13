@@ -300,6 +300,7 @@ function dockerCopySources(line) {
 
 function validateDockerBoundaries(manifest, files) {
   const forbidden = manifest.dockerPolicy?.forbiddenCopyPrefixes ?? [];
+  const exceptions = manifest.dockerPolicy?.copyExceptions ?? [];
   for (const file of files.filter((candidate) =>
     path.basename(candidate).startsWith("Dockerfile"),
   )) {
@@ -308,7 +309,47 @@ function validateDockerBoundaries(manifest, files) {
       continue;
     }
     const lines = readFileSync(absoluteFile, "utf8").split(/\r?\n/);
-    lines.forEach((line, index) => {
+    const fileExceptions = exceptions.filter(
+      ({ dockerfile }) => dockerfile === file,
+    );
+    // Heredocs and custom escape characters can make apparent FROM lines
+    // part of another instruction. Keep prefix enforcement in those files.
+    const canTrackStages =
+      fileExceptions.length > 0 &&
+      !lines.some((line) => {
+        const instruction = line.trimStart();
+        return instruction.startsWith("#")
+          ? /^#\s*escape\s*=/i.test(instruction)
+          : instruction.includes("<<");
+      });
+    let stage;
+    let continued = false;
+    for (const [index, line] of lines.entries()) {
+      const instruction = line.trim();
+      if (canTrackStages && instruction && !instruction.startsWith("#")) {
+        const startsInstruction = !continued;
+        continued = instruction.endsWith("\\");
+        if (/^FROM(?:\s|$)/i.test(instruction)) {
+          stage = startsInstruction
+            ? instruction.match(
+                /^FROM\s+(?:--\S+\s+)*\S+(?:\s+AS\s+([\w.-]+))?$/i,
+              )?.[1]
+            : undefined;
+        }
+        // Match the entire instruction so flags, additional sources and ADD
+        // still go through the forbidden-prefix check.
+        if (
+          startsInstruction &&
+          fileExceptions.some(
+            (exception) =>
+              stage === exception.stage &&
+              instruction ===
+                `COPY ${exception.source} ${exception.destination}`,
+          )
+        ) {
+          continue;
+        }
+      }
       for (const source of dockerCopySources(line)) {
         const normalized = source.replace(/^\.\//, "").replace(/\/$/, "");
         if (
@@ -322,7 +363,7 @@ function validateDockerBoundaries(manifest, files) {
           );
         }
       }
-    });
+    }
   }
 }
 

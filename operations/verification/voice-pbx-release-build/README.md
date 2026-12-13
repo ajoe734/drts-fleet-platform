@@ -1,10 +1,11 @@
 # Linked PBX staging package
 
-Task: `UV-PBX-LINKED-PACKAGE-20261212`; reviewer: Claude2.
+Tasks: `UV-PBX-LINKED-PACKAGE-20261212`, `UV-PBX-PACKAGE-TIMING-20261213`.
+Reviewer: Claude2.
 
 This builds the pinned Asterisk 22.12.0 daemon, bundled pjproject 2.17,
-libsrtp 2.6.0, all 38 upstream pilot modules and both DRTS modules into
-`WORK/stage/opt/drts-pbx`. It never runs Asterisk, loads its modules, installs
+libsrtp 2.6.0, the upstream and DRTS pilot catalogs, and the Linux timing
+backend into `WORK/stage/opt/drts-pbx`. It never runs Asterisk, loads its modules, installs
 into the host, creates services, calls a phone number, or builds a cloud image.
 Only compiler/configure probes execute during building. Verification reads ELF
 files directly; it does not use `ldd`, `dlopen` or an ELF loader.
@@ -85,6 +86,24 @@ and restore their exact bytes in `finally` blocks.
 
 ## What is checked
 
+The Linux staging profile requires `res_timing_timerfd.so` for duplex
+`chan_websocket`. Upstream `chan_websocket` calls `ast_timer_open()` and the
+timing core uses an interface registered by a loaded backend. The channel's
+`.requires` names its WebSocket dependencies and leaves the choice of timing
+backend to the package. The builder selects timerfd with native menuselect
+from the same pinned Asterisk archive. Asterisk's `timerfd` configure check
+controls whether the module can build on this profile.
+
+The two pinned catalog arrays remain the source of the pilot requirements.
+The report and `share/drts-build.json` record `requiredTimingModule` alongside
+the catalog. Upstream `.requires` expands the build selection and provides
+the module dependency closure. The verifier requires a regular timerfd ELF
+inside the stage, checks its build-option ABI with the daemon, checks the
+channel and backend imports against the timing core, and includes the timerfd
+library dependencies and module digest in the ELF closure. The checked archive
+can be passed to the #3850 SIP-UA package preflight with its recorded SHA-256.
+The hosted runner still needs to demonstrate `timing test` and duplex SIP media.
+
 `verify.py` binds the catalog to the reviewed files, checks the staged daemon's
 version and patched exports, and reads each module's `__mod_info`, defined self
 function (upstream may localize it) and registration API imports from ELF.
@@ -108,9 +127,11 @@ absolute dependency paths; only normalized identities enter the archive.
 
 The Python suite first compiles small ELF inspector fixtures. With
 `PBX_STAGED_BUILD` and `PBX_LIBRARY_DIRS` set (as `check.py` does), it also verifies
-the real staged build and removes each required module in turn, rejects source
-text substituted for a module, and rejects changed daemon/PJ/SRTP versions,
-module ABI, ELF machine, DT_NEEDED, symbol version and patched daemon export.
+the real staged build and removes each required module in turn, including the
+timerfd backend. It rejects timerfd with a mismatched build-option ABI or missing
+Linux timerfd linkage. It also rejects source text substituted for a module and
+changed daemon/PJ/SRTP versions, module ABI, ELF machine, DT_NEEDED, symbol
+version and patched daemon export.
 It also rejects a changed catalog, unresolved strong module import and changed
 dependency SONAME.
 Without those variables, full-build tests are explicitly skipped; a fixture-only

@@ -1,3 +1,4 @@
+import { projectPreparedOperation } from "./prepared-case-caller.mjs";
 import { createServer } from "node:http";
 import { hashOpaqueId } from "./budget-and-privacy.mjs";
 
@@ -27,6 +28,7 @@ const ALLOWED_OUTCOMES = new Set([
   "ok",
   "accepted",
   "pending",
+  "needs_input",
   "rejected",
   "unavailable",
   "failed",
@@ -199,6 +201,7 @@ export function projectToolExecutionObservation({
   elapsedMs,
   sessionId,
   caseId,
+  g11Descriptions,
 }) {
   const reqMeta = projectToolExecutionRequest({
     requestBodyText,
@@ -208,6 +211,7 @@ export function projectToolExecutionObservation({
 
   let outcome = "unknown";
   let errorCode;
+  let operation;
   let hasReceipt = false;
   let receiptHash;
   try {
@@ -223,6 +227,13 @@ export function projectToolExecutionObservation({
         ? resJson.data
         : resJson;
 
+    operation = projectPreparedOperation(
+      caseId,
+      JSON.parse(requestBodyText),
+      payload,
+      sessionId,
+      g11Descriptions,
+    );
     const rawOutcome =
       typeof payload?.outcome === "string"
         ? payload.outcome.trim().toLowerCase()
@@ -282,6 +293,7 @@ export function projectToolExecutionObservation({
 
   return {
     ...reqMeta,
+    ...(operation ? { operation } : {}),
     status_code: statusCode,
     elapsed_ms: Math.max(0, Math.round(elapsedMs)),
     outcome,
@@ -367,6 +379,9 @@ export function createApiObserverCore({
   let activeCaseId = null;
   let activeFaultProfile = faultProfile;
   let activeOnBeforeDelayed = onBeforeDelayedResponse;
+  let activeG08Fixture = null;
+  let activeC07Fixture = null;
+  let activeG11Descriptions = null;
   let inFlightCount = 0;
   const idleWaiters = new Set();
 
@@ -386,6 +401,9 @@ export function createApiObserverCore({
     const requestCaseId = activeCaseId;
     const requestFaultProfile = activeFaultProfile;
     const requestOnBeforeDelayed = activeOnBeforeDelayed;
+    const requestG08Fixture = activeG08Fixture;
+    const requestC07Fixture = activeC07Fixture;
+    const requestG11Descriptions = activeG11Descriptions;
     const startedAt = Date.now();
 
     try {
@@ -480,6 +498,7 @@ export function createApiObserverCore({
               elapsedMs,
               sessionId: classification.session_id,
               caseId: requestCaseId,
+              g11Descriptions: requestG11Descriptions,
             })
           : {
               kind: classification.kind,
@@ -492,6 +511,28 @@ export function createApiObserverCore({
                 ? { session_sha256: hashOpaqueId(classification.session_id) }
                 : {}),
             };
+
+      const fixture =
+        requestCaseId === "VA-C07"
+          ? requestC07Fixture
+          : requestCaseId === "VA-G08"
+            ? requestG08Fixture
+            : null;
+      if (fixture && (obs.kind === "pbx_admission" || obs.operation)) {
+        try {
+          const evidence = await fixture.observe({
+            observation: obs,
+            requestBodyText: reqBodyText,
+            responseBodyText: resBytes.toString("utf8"),
+            startedAt,
+          });
+          if (evidence)
+            obs[requestCaseId === "VA-C07" ? "c07_readback" : "g08_readback"] =
+              evidence;
+        } catch {
+          // Keep the upstream response intact and the fixture unverified.
+        }
+      }
 
       const delayMs = computeBoundaryDelayMs(requestFaultProfile, obs);
       if (delayMs > 0) {
@@ -531,12 +572,18 @@ export function createApiObserverCore({
       {
         faultProfile: nextFaultProfile = null,
         onBeforeDelayedResponse: nextHook = null,
+        g08Fixture = null,
+        c07Fixture = null,
+        g11Descriptions = null,
       } = {},
     ) {
       activeCaseId =
         typeof caseId === "string" && caseId.length > 0 ? caseId : null;
       activeFaultProfile = nextFaultProfile;
       activeOnBeforeDelayed = nextHook;
+      activeG08Fixture = g08Fixture;
+      activeC07Fixture = c07Fixture;
+      activeG11Descriptions = g11Descriptions;
     },
     getActiveCase: () => activeCaseId,
     async waitForIdle(timeoutMs = 5_000) {

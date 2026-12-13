@@ -19,6 +19,7 @@ LOCK = json.loads((HERE / "inputs.lock.json").read_text())
 SOURCE_PATHS = ["infra/gcp/voice-pbx/asterisk-modules", "infra/gcp/voice-pbx/lib/constants.ts",
                 "infra/gcp/voice-pbx/templates/asterisk-build-manifest.yaml.template"]
 PREFIX = "/opt/drts-pbx"
+LINUX_TIMING_MODULE = "res_timing_timerfd.so"
 
 
 def digest(path):
@@ -145,7 +146,8 @@ def main():
     metadata = {"lock": LOCK, "archives": archives, "sourceInputs": source_inputs,
                 "sysroot": str(sysroot), "pkgConfig": identity(pkgconfig), "jobs": args.jobs,
                 "environment": {k: env[k] for k in ("LC_ALL", "TZ", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE")},
-                "catalog": catalogs, "hostPackages": packages, "invocation": sys.argv,
+                "catalog": catalogs, "requiredTimingModule": LINUX_TIMING_MODULE,
+                "hostPackages": packages, "invocation": sys.argv,
                 "hostLibraries": [identity(p) for p in host_libraries.values()],
                 "runtimeExecuted": False, "hostInstall": False}
     (args.work / "inputs.json").write_text(json.dumps(metadata, indent=2) + "\n")
@@ -175,10 +177,13 @@ def main():
                "--with-srtp=" + str(stage) + PREFIX, "--with-externals-cache=" + str(cache),
                "--disable-xmldoc", "--without-libjwt"], source, timeout=600)
     runner.run("menuselect", ["make", "menuselect.makeopts"], source, timeout=120)
-    # Select all transitive .requires dependencies from source as a build hint.
-    # The independent verifier later reads that closure from actual staged ELF.
-    required = {n[:-3] for n in catalogs["ASTERISK_REQUIRED_MODULES"]}
-    pending = list(required)
+    # chan_websocket opens a timing interface without naming a backend in
+    # .requires. This Linux staging profile must supply the timerfd backend.
+    build_modules = {n.removesuffix(".so") for n in catalogs["ASTERISK_REQUIRED_MODULES"]}
+    build_modules.add(LINUX_TIMING_MODULE.removesuffix(".so"))
+    # Expand upstream .requires as build dependencies. The verifier reads
+    # that closure independently from the actual staged ELF metadata.
+    pending = list(build_modules)
     builtins = set()
     while pending:
         name = pending.pop()
@@ -192,14 +197,14 @@ def main():
         for value in re.findall(r'\.requires\s*=\s*"([^"]*)"', file.read_text()):
             for dep in value.split(","):
                 dep = dep.strip()
-                if dep and dep not in required:
-                    required.add(dep)
+                if dep and dep not in build_modules:
+                    build_modules.add(dep)
                     pending.append(dep)
     select = [str(source / "menuselect/menuselect"), "--disable-all"]
     # The paired pilot patch uses Asterisk's optional API for recorder hooks.
     # --disable-all also disables compiler features, not only modules.
     select.extend(["--enable", "OPTIONAL_API"])
-    for name in sorted(required - builtins):
+    for name in sorted(build_modules - builtins):
         select.extend(["--enable", name])
     for name in ("DONT_OPTIMIZE", "BUILD_NATIVE", "BETTER_BACKTRACES", "COMPILE_DOUBLE"):
         select.extend(["--disable", name])

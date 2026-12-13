@@ -19,7 +19,8 @@ def pack(stage, snapshot, library_dirs, output):
     metadata = {"lock": LOCK, "asteriskVersion": report["asteriskVersionFromElf"],
                 "pjprojectVersion": report["pjprojectVersionFromElf"],
                 "srtpVersion": report["srtpVersionFromElf"], "buildoptSum": report["buildoptSum"],
-                "catalog": report["requiredCatalog"], "runtimeExecuted": False,
+                "catalog": report["requiredCatalog"], "requiredTimingModule": report["requiredTimingModule"],
+                "runtimeExecuted": False,
                 "elf": [{k: e[k] for k in ("sha256", "bytes", "soname", "needed", "versionNeeds")}
                         | {"file": str(Path(e["path"]).relative_to(stage))
                            if Path(e["path"]).is_relative_to(stage) else Path(e["path"]).name,

@@ -80,9 +80,17 @@ export class AriLoopbackProtocolCore extends EventEmitter {
    * with an isolated synthetic DNIS. Worker's formal StasisCallController will
    * then call the real apps/api admission webhook.
    */
-  triggerSyntheticInboundCall({ dnis, ani = "synthetic-caller" }) {
+  triggerSyntheticInboundCall({
+    dnis,
+    ani = "synthetic-caller",
+    fixtureChannelId,
+  }) {
     this.channelSeq += 1;
-    const channelId = `d2-carrier-${this.channelSeq}-${randomUUID().slice(0, 8)}`;
+    const channelId =
+      fixtureChannelId ??
+      `d2-carrier-${this.channelSeq}-${randomUUID().slice(0, 8)}`;
+    if (this.channels.has(channelId))
+      throw new Error("duplicate_fixture_channel");
     const channelName = `PJSIP/${this.carrierEndpointName}-${String(
       this.channelSeq,
     ).padStart(8, "0")}`;
@@ -453,7 +461,10 @@ export async function startAriLoopbackServer(config) {
       if (!ws) return;
       core.mediaSockets.set(connectionId, ws);
       ws.sendText(greeting);
-      core.emit("media_ws_connected", { connectionId });
+      core.emit("media_ws_connected", {
+        connectionId,
+        sessionId: core.externalMediaByConnId.get(connectionId).sessionId,
+      });
       ws.on("message", (frame) => {
         const reply = core.handleWorkerMediaFrame(connectionId, frame);
         if (reply) ws.sendText(reply);

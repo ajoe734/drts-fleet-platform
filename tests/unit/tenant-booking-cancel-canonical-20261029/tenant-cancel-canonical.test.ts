@@ -91,6 +91,17 @@ class SqlTransport {
     values: readonly unknown[],
     orders: Map<string, OwnedOrderRecord>,
   ) {
+    if (sql.startsWith("UPDATE ops.phase1_owned_orders SET")) {
+      const current = orders.get(String(values[0]));
+      if (!current || (current.aggregateVersion ?? 1) !== values[14])
+        return { rows: [], rowCount: 0 };
+      const order = JSON.parse(String(values[13])) as OwnedOrderRecord;
+      orders.set(order.orderId, order);
+      return {
+        rows: [{ aggregate_version: order.aggregateVersion }],
+        rowCount: 1,
+      };
+    }
     if (sql.startsWith("INSERT INTO ops.phase1_owned_orders")) {
       const order = JSON.parse(String(values[14])) as OwnedOrderRecord;
       orders.set(order.orderId, structuredClone(order));
@@ -286,6 +297,9 @@ describe("normal tenant list to same canonical booking cancellation", () => {
     expect(result.orderId).toBe(order.orderId);
     expect(result.status).toBe("cancelled");
     expect(sql.orders.get(order.orderId)?.status).toBe("cancelled");
+    expect(sql.orders.get(order.orderId)?.aggregateVersion).toBe(
+      (order.aggregateVersion ?? 1) + 1,
+    );
     expect(sql.orders.get(order.orderId)?.cancelReason).toBe(
       "Schedule changed",
     );

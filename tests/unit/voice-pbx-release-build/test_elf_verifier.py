@@ -100,6 +100,22 @@ int fixture_entry(void) { return fixture_api() + missing_strong() + (missing_wea
         with self.assertRaisesRegex(ValueError, "Invalid module catalog"):
             catalog(text.replace('"chan_pjsip.so"', '"chan_pjsip.so", "chan_pjsip.so"'))
 
+    def test_websocket_catalog_stage_without_timing_is_rejected(self):
+        # The presence check must fail even when every catalog filename exists.
+        # Placeholder files suffice here. The real-stage suite exercises their ELF.
+        stage = self.root / "catalog-only-stage"
+        moddir = stage / "opt/drts-pbx/lib/asterisk/modules"
+        moddir.mkdir(parents=True)
+        names = catalog((ROOT / SOURCE_PATHS[1]).read_text())
+        for name in sum(names.values(), []):
+            (moddir / name).touch()
+        with self.assertRaisesRegex(Invalid, r"Missing required staged module: res_timing_timerfd\.so"):
+            verify(stage, ROOT, [])
+
+        (moddir / "res_timing_timerfd.so").symlink_to(moddir / "chan_websocket.so")
+        with self.assertRaisesRegex(Invalid, "Timing backend must be a regular staged module"):
+            verify(stage, ROOT, [])
+
 
 @unittest.skipUnless(os.environ.get("PBX_STAGED_BUILD"), "PBX_STAGED_BUILD absent: full-build artifact tests not run")
 class RealStagedPackageTests(unittest.TestCase):
@@ -137,10 +153,14 @@ class RealStagedPackageTests(unittest.TestCase):
         report = self.inspect()
         self.assertFalse(report["runtimeExecuted"])
         self.assertGreaterEqual(len(report["modules"]), 40)
+        self.assertEqual(report["requiredTimingModule"], "res_timing_timerfd.so")
+        timer = self.moddir / report["requiredTimingModule"]
+        timing_elf = next(entry for entry in report["dependencyClosure"] if entry["path"] == str(timer))
+        self.assertEqual(timing_elf["sha256"], digest(timer))
 
     def test_each_required_module_is_mandatory(self):
         report = self.inspect()
-        names = sum(report["requiredCatalog"].values(), [])
+        names = [*sum(report["requiredCatalog"].values(), []), report["requiredTimingModule"]]
         for name in names:
             with self.subTest(name=name):
                 file = self.moddir / name
@@ -174,6 +194,19 @@ class RealStagedPackageTests(unittest.TestCase):
         report = self.inspect()
         old = report["buildoptSum"].encode()
         self.reject_edit(self.moddir / "chan_pjsip.so", old, b"f" * 32, "ABI mismatch")
+
+    def test_timing_backend_build_option_abi_mismatch(self):
+        report = self.inspect()
+        self.reject_edit(self.moddir / report["requiredTimingModule"], report["buildoptSum"].encode(),
+                         b"f" * 32, "ABI mismatch")
+
+    def test_missing_linux_timerfd_import(self):
+        self.reject_edit(self.moddir / "res_timing_timerfd.so", b"timerfd_create\x00",
+                         b"missing_create\x00", "Missing Linux timerfd linkage")
+
+    def test_missing_timing_registration_import(self):
+        self.reject_edit(self.moddir / "res_timing_timerfd.so", b"_ast_register_timing_interface\x00",
+                         b"_bad_register_timing_interface\x00", "Missing key linked symbol: _ast_register_timing_interface")
 
     def test_wrong_elf_machine(self):
         self.reject_edit(self.moddir / "chan_pjsip.so", b"\x03\x00\x3e\x00\x01\x00\x00\x00",
