@@ -108,7 +108,9 @@ function createFakeDuplexSession() {
   const appendedEvents: Array<Record<string, unknown>> = [];
   const requestResponse = vi.fn();
 
+  const confirmations: string[] = [];
   const session: NativeAudioDuplexSession = {
+    requestConfirmationDecision: ({ requestId }) => { confirmations.push(requestId); },
     candidateId: "cand-f02-test",
     supportsInputTranscript: true,
     isConnected: () => true,
@@ -141,6 +143,7 @@ function createFakeDuplexSession() {
 
   return {
     session,
+    confirmations,
     submittedResults,
     appendedEvents,
     requestResponse,
@@ -653,7 +656,11 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
       kind: "input_speech_started",
       itemId: "item_caller_yes_1",
     });
+    for (let frame = 0; frame < 15; frame++) {
+      route.handleInboundAudio(new Uint8Array(160).fill(0xff));
+    }
     duplex.emit({
+      confirmationRequestId: duplex.confirmations[0]!,
       kind: "tool_proposal",
       responseId: "resp_3",
       itemId: "item_tool_3",

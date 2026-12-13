@@ -238,7 +238,7 @@ export async function captureR03CallerEvidence(
   let captured:
     | Pick<
         import("@drts/contracts").TrustedExecutionContext,
-        "sourceUtteranceRefs" | "confirmationUtterance"
+        "sourceUtteranceRefs" | "confirmationUtterance" | "providerCallId" | "providerResponseId"
       >
     | undefined;
   const api: Parameters<typeof createR03Bridge>[1] = {
@@ -275,6 +275,8 @@ export async function captureR03CallerEvidence(
       captured = {
         sourceUtteranceRefs: [...req.trustedContext.sourceUtteranceRefs],
         confirmationUtterance: req.trustedContext.confirmationUtterance,
+        providerCallId: req.trustedContext.providerCallId,
+        providerResponseId: req.trustedContext.providerResponseId,
       };
       return {
         tool: req.toolCall.name,

@@ -550,6 +550,8 @@ describe.skipIf(!connectionString)(
           (await repository.findProposalByRef(f.p.proposalRef))?.status,
         ).toBe("awaiting_confirmation");
         f.mutate();
+        f.bridge.speech();
+        f.bridge.silence();
         expect((await f.respond()).outcome).toBe("ok");
         expect(await f.count()).toBe(1);
       },

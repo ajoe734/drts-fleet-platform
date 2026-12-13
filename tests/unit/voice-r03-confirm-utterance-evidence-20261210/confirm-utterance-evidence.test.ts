@@ -78,7 +78,9 @@ function createFakeDuplexSession() {
   }> = [];
   const appendedEvents: Array<Record<string, unknown>> = [];
 
+  const confirmations: string[] = [];
   const session: NativeAudioDuplexSession = {
+    requestConfirmationDecision: ({ requestId }) => { confirmations.push(requestId); },
     candidateId: "cand-r03-f02-test",
     supportsInputTranscript: true,
     isConnected: () => true,
@@ -111,6 +113,7 @@ function createFakeDuplexSession() {
 
   return {
     session,
+    confirmations,
     submittedResults,
     appendedEvents,
     emit(event: NativeVoiceDuplexEvent) {
@@ -655,7 +658,11 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     duplex.emit({ kind: "input_speech_started", itemId: "item_caller_yes_1" });
     expect(stack.getSessionState().inputEpoch).toBe(0);
 
+    for (let frame = 0; frame < 15; frame++) {
+      route.handleInboundAudio(new Uint8Array(160).fill(0xff));
+    }
     duplex.emit({
+      confirmationRequestId: duplex.confirmations[0]!,
       kind: "tool_proposal",
       responseId: "resp_3",
       itemId: "item_tool_3",
@@ -1228,6 +1235,8 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
           "awaiting_confirmation",
         );
         mutate = false;
+        bridge.speech();
+        bridge.silence();
         expect((await respond()).outcome).toBe("ok");
       } finally {
         bridge.close();
@@ -1320,7 +1329,11 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       sessionId: SESSION_ID,
       chunk: makeSpeechMuLawFrame(),
     });
+    for (let frame = 0; frame < 15; frame++) {
+      source.emit("audio.inbound", { sessionId: SESSION_ID, chunk: new Uint8Array(160).fill(0xff) });
+    }
     duplex.emit({
+      confirmationRequestId: duplex.confirmations[0]!,
       kind: "tool_proposal",
       responseId: "resp_3",
       itemId: "item_tool_3",
