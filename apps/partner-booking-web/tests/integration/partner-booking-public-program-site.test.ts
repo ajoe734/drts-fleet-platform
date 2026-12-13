@@ -1,6 +1,8 @@
 /** @vitest-environment jsdom */
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import Selector from "@/app/[tenantSlug]/program/page";
+import Embed from "@/app/[tenantSlug]/program/embed/page";
 import ProgramSite from "@/app/[tenantSlug]/program/site/page";
 import SiteScreen from "@/app/[tenantSlug]/program/site/[screen]/page";
 import { clearPartnerEntryAuthorityCacheForTests } from "@/lib/api-client";
@@ -24,7 +26,7 @@ it.each([
   async (tenantSlug, subtype) => {
     const mode =
       tenantSlug === "acme" ? "bank_card_inline" : "reference_required";
-    const fetch = vi.fn(async () =>
+    const fetch = vi.fn(async (_url: string) =>
       Response.json({
         data: {
           entrySlug: tenantSlug,
@@ -81,7 +83,51 @@ it.each([
       expect(screen.queryByRole("button")).toBeNull();
       unmount();
     }
-    for (const call of fetch.mock.calls as unknown as [string, RequestInit][]) {
+    const params = Promise.resolve({ tenantSlug });
+    const selector = render(await Selector({ params }));
+    expect(selector.container.textContent).toContain("SIM persisted partner");
+    expect(
+      selector.container.querySelector('a[href$="/program/site"]'),
+    ).toBeTruthy();
+    expect(
+      Boolean(selector.container.querySelector('a[href$="/program/embed"]')),
+    ).toBe(tenantSlug === "acme");
+    selector.unmount();
+    if (tenantSlug === "acme") {
+      const embed = render(
+        await Embed({ params, searchParams: Promise.resolve({}) }),
+      );
+      expect(
+        embed.container.querySelector('[data-program-surface="embed"]')
+          ?.textContent,
+      ).toContain("未偵測到銀行登入");
+      embed.unmount();
+    } else if (tenantSlug === "tailspin") {
+      for (const segment of [
+        "insurance_policy",
+        "insurance_replacement_vehicle",
+        "insurance_roster",
+        "insurance_pending",
+        "insurance_missing",
+        "insurance_expired",
+        "insurance_cancelled",
+      ]) {
+        const view = render(
+          await SiteScreen({
+            params: Promise.resolve({ tenantSlug, screen: segment }),
+          }),
+        );
+        expect(
+          view.container.querySelector('[data-program-state="' + segment + '"]')
+            ?.textContent,
+        ).toContain("此連結無法顯示個人資格結果");
+        expect(view.container.innerHTML).not.toMatch(
+          /POL-558|CLM-2026|<form|預約成功/,
+        );
+        view.unmount();
+      }
+    }
+    for (const call of fetch.mock.calls) {
       expect(new URL(call[0]).pathname).toBe(
         "/api/partner/entries/" + tenantSlug,
       );

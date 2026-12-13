@@ -19,14 +19,8 @@ import {
   type AirportBank,
 } from "@/lib/airport-site-data";
 import { useTranslation } from "@/lib/i18n";
-import "./airport-transfer-site.css";
-
-// Faithful React port of the design canvas
-// docs/05-ui/drts-design-canvas/bank-sites (機場接送 Bank Sites.html + at-app.js).
-// `mode="site"` = the per-bank official airport-transfer website (desktop).
-// `mode="embed"` = the same site inside the bank's online-banking app webview.
-
 import { t as translate, type Locale } from "@/lib/translations";
+import "./airport-transfer-site.css";
 
 export type AirportTransferBookingSubmission = {
   address: string;

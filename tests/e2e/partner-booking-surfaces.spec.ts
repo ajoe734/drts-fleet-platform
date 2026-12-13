@@ -15,41 +15,13 @@ const usesLocalPartnerBookingAuthority = (() => {
 })();
 
 const insuranceBlockedStates = [
-  {
-    segment: "insurance_policy",
-    code: "insurance_policy",
-    copy: "保單資格不符",
-  },
-  {
-    segment: "insurance_replacement_vehicle",
-    code: "insurance_replacement_vehicle",
-    copy: "代步車權益未核定",
-  },
-  {
-    segment: "insurance_roster",
-    code: "insurance_roster",
-    copy: "乘客名單不一致",
-  },
-  {
-    segment: "insurance_pending",
-    code: "insurance_pending",
-    copy: "理賠審核中",
-  },
-  {
-    segment: "insurance_missing",
-    code: "insurance_missing",
-    copy: "查無理賠案件",
-  },
-  {
-    segment: "insurance_expired",
-    code: "insurance_expired",
-    copy: "代步期間已結束",
-  },
-  {
-    segment: "insurance_cancelled",
-    code: "insurance_cancelled",
-    copy: "理賠案件已結案",
-  },
+  ["insurance_policy", "保單驗證"],
+  ["insurance_replacement_vehicle", "代步車權益"],
+  ["insurance_roster", "乘客名單"],
+  ["insurance_pending", "理賠審核中"],
+  ["insurance_missing", "查無案件"],
+  ["insurance_expired", "保障已逾期"],
+  ["insurance_cancelled", "案件已結案"],
 ] as const;
 
 const cardAirportEmbedIssuers = [
@@ -155,7 +127,15 @@ test.describe("partner booking program surfaces", () => {
   }) => {
     const siteResponse = await page.goto("/acme/program/site");
     expect(siteResponse?.status()).toBe(200);
-    await expect(page.getByText("世界卡禮賓，從家門到登機門。")).toBeVisible();
+    const site = page.locator(
+      "[data-program-surface='site'][data-program-kind='card']",
+    );
+    await expect(site).toContainText("信用卡機場接送");
+    await expect(site).toContainText(/請回到合作夥伴登入|尚未開放線上預約/);
+    await expect(site).not.toContainText(
+      /8842|陳〇明|全年 12 趟|BR198|0912-555-401/,
+    );
+    await expect(site.getByRole("button")).toHaveCount(0);
     await expect(page.getByText("網銀 APP 內嵌 webview")).toHaveCount(0);
     await expect(page.getByText("ref_token")).toHaveCount(0);
 
@@ -269,31 +249,38 @@ test.describe("partner booking program surfaces", () => {
     await expect(page.getByText("must-not-leak")).toHaveCount(0);
   });
 
-  test("keeps insurance and travel on site funnel states while blocking embed", async ({
+  test("keeps direct program links closed without authentication and blocks non-card embeds", async ({
     page,
   }) => {
-    const insuranceReview = await page.goto("/tailspin/program/site/review");
-    expect(insuranceReview?.status()).toBe(200);
-    await expect(page.locator("[data-program-kind='insurance']")).toBeVisible();
-    await expect(page.getByText("program: insurance · site")).toBeVisible();
-    await expect(page.getByText("保險理賠代步")).toBeVisible();
-    await expect(page.getByText("ref_token")).toHaveCount(0);
-
-    const insurancePending = await page.goto(
-      "/tailspin/program/site/insurance_pending",
-    );
-    expect(insurancePending?.status()).toBe(200);
-    await expect(page.getByText("insurance_pending")).toBeVisible();
-    await expect(page.getByText("理賠額度")).toBeVisible();
-
-    const travelManualReview = await page.goto(
-      "/adventureworks/program/site/manual-review",
-    );
-    expect(travelManualReview?.status()).toBe(200);
-    await expect(page.locator("[data-program-kind='travel']")).toBeVisible();
-    await expect(page.getByText("program: travel · site")).toBeVisible();
-    await expect(page.getByText("旅行社團體接送")).toBeVisible();
-    await expect(page.getByText("團體席次")).toBeVisible();
+    for (const slug of ["tailspin", "adventureworks"]) {
+      for (const segment of [
+        "review",
+        "success",
+        "tracking",
+        "manual-review",
+      ]) {
+        const response = await page.goto(
+          `/${slug}/program/site/${segment}?partnerUserRef=untrusted&eligibilityVerificationId=forged`,
+        );
+        expect(response?.status()).toBe(200);
+        const main = page.getByRole("main");
+        // The map authority fixture has legacy subtype names. Only canonical
+        // registry entries can show an authentication prompt or state guidance.
+        await expect(main).toContainText(
+          usesLocalPartnerBookingAuthority
+            ? "尚未開放線上預約"
+            : /請回到合作夥伴登入|尚未開放線上預約|此連結無法顯示個人資格結果/,
+        );
+        await expect(main).not.toContainText(
+          /預約成功|需求送至派車中心|untrusted|forged|ADVENTURE-TPE|CLM-2026/,
+        );
+        await expect(
+          main.locator(
+            "form, a[href$='/success'], [data-testid='partner-booking-confirmation']",
+          ),
+        ).toHaveCount(0);
+      }
+    }
 
     const tailspinEmbed = await page.goto("/tailspin/program/embed");
     expect(tailspinEmbed?.status()).toBe(404);
@@ -307,30 +294,24 @@ test.describe("partner booking program surfaces", () => {
   test("renders every insurance eligibility state as a site-only blocked surface", async ({
     page,
   }) => {
-    for (const state of insuranceBlockedStates) {
-      const response = await page.goto(
-        `/tailspin/program/site/${state.segment}`,
+    for (const [segment, topic] of insuranceBlockedStates) {
+      const response = await page.goto(`/tailspin/program/site/${segment}`);
+      expect(response?.status(), segment).toBe(200);
+      const main = page.getByRole("main");
+      if (usesLocalPartnerBookingAuthority) {
+        await expect(main).toContainText("尚未開放線上預約");
+      } else {
+        await expect(
+          main.locator(
+            `[data-program-kind='insurance'] [data-program-state='${segment}']`,
+          ),
+        ).toContainText(topic);
+        await expect(main).toContainText("此連結無法顯示個人資格結果");
+      }
+      await expect(main).not.toContainText(
+        /POL-558|CLM-2026|ref_token|預約成功/,
       );
-      expect(response?.status(), state.segment).toBe(200);
-      await expect(
-        page.locator("[data-program-kind='insurance']"),
-        state.segment,
-      ).toBeVisible();
-      await expect(page.locator("body"), state.segment).toContainText(
-        "program: insurance · site",
-      );
-      await expect(page.locator("body"), state.segment).toContainText(
-        state.code,
-      );
-      await expect(page.locator("body"), state.segment).toContainText(
-        state.copy,
-      );
-      await expect(page.locator("body"), state.segment).toContainText(
-        "理賠額度",
-      );
-      await expect(page.locator("body"), state.segment).not.toContainText(
-        "ref_token",
-      );
+      await expect(main.locator("form, a[href$='/success']")).toHaveCount(0);
       await expect(page.locator("[data-program-surface='embed']")).toHaveCount(
         0,
       );
