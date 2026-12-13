@@ -370,6 +370,88 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertFalse(any(w["request_snapshot"]["reason"] == "chair_review:approval_triage"
                              for w in state["workers"].values()))
 
+    def _assert_retired_approval(self, state, event_id, starts):
+        launches = [call.args[1] for call in self.activity.call_args_list
+                    if call.args[1].get("queue_event_id") == event_id
+                    and call.args[1]["type"] in {"worker_started", "worker_retried"}]
+        self.assertEqual(len(launches), starts)
+        self.assertNotIn(event_id, state["queue"]["events"])
+        self.assertNotEqual((state["chair_review"]["active_review"] or {}).get("queue_event_id"), event_id)
+        self.assertFalse(state["chair_review"].get("failure_streak"))
+        approvals = approval_repo.load_approval_state(self.config)
+        self.assertFalse(approvals["pending"])
+        self.assertEqual([(item["approval_id"], item["decision"]) for item in approvals["history"]], [("A", "deny")])
+
+    def _check_resolved_after_deferral(self, guard):
+        self.config["supervisor"]["disk_guard"] = {"enabled": True}
+        self._chair_setup(secondary="old")
+        state = self._chair_tick(0, approval=True)
+        event_id = state["chair_review"]["active_review"]["queue_event_id"]
+        if guard == "quota":
+            self._pause_new_pool(state, 180)
+            self.config = self._reload_primary()
+        else:
+            state["resource_guard"]["memory_pressure_some_avg10"] = 90 if guard == "memory" else 0
+            state["disk_guard"]["dispatch_blocked"] = guard == "disk"
+            runtime.save_runtime_state(self.config, state)
+        state = self._chair_tick(65, paused=guard == "quota")
+        record = state["queue"]["events"][event_id]
+        if guard == "disk":
+            self.assertEqual((record["status"], record["deferred_reason"]), ("queued", "disk_guard"))
+        elif guard == "memory":
+            self.assertTrue(record["blocked_reason"].startswith("resource_admission:"))
+        else:
+            self.assertEqual(record["blocked_reason"], runtime.CODEX_DISPATCH_PAUSED)
+        self.spawn.assert_not_called()
+        runtime.resolve_approval(self.config, "A", decision="deny")
+        if guard != "quota":
+            self.config = self._reload_primary()
+        for seconds in (67, 130):
+            state = self._chair_tick(seconds, paused=guard == "quota")
+        state["resource_guard"]["memory_pressure_some_avg10"] = 0
+        state["disk_guard"]["dispatch_blocked"] = False
+        runtime.save_runtime_state(self.config, state)
+        for seconds in (185, 245):
+            state = self._chair_tick(seconds)
+        self._assert_retired_approval(state, event_id, 0)
+
+    def test_chair_approval_resolved_during_resource_wait(self):
+        self._check_resolved_after_deferral("memory")
+
+    def test_chair_approval_resolved_during_disk_wait(self):
+        self._check_resolved_after_deferral("disk")
+
+    def test_chair_approval_resolved_during_quota_wait(self):
+        self._check_resolved_after_deferral("quota")
+
+    def _chair_scheduled_retry(self):
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 2}
+        self._chair_setup(secondary="old")
+        original = self._chair_tick(0, approval=True)["chair_review"]["active_review"]
+        self.config = self._reload_primary()
+        state = self._chair_tick(65)
+        self.assertEqual(state["chair_review"]["active_review"], original)
+        self._assert_approval_worker(state, "codex", 1)
+        worker, = state["workers"].values()
+        runtime.schedule_worker_retry(self.config, worker, "transient")
+        runtime.save_runtime_state(self.config, state)
+        self.alive.side_effect = lambda pid: pid != worker["pid"]
+        return original
+
+    def test_chair_approval_resolved_before_due_retry(self):
+        original = self._chair_scheduled_retry()
+        runtime.resolve_approval(self.config, "A", decision="deny")
+        for seconds in (130, 132):
+            state = self._chair_tick(seconds)
+        self._assert_retired_approval(state, original["queue_event_id"], 1)
+
+    def test_chair_approval_pending_at_due_retry(self):
+        original = self._chair_scheduled_retry()
+        for seconds in (130, 132):
+            state = self._chair_tick(seconds)
+            self.assertEqual(state["chair_review"]["active_review"], original)
+            self._assert_approval_worker(state, "codex", 2)
+
     def test_chair_approval_rotates_when_due_retry_fails_preflight(self):
         self._chair_setup(models=("old", "new"))
         self.config["ready_dispatcher"] = {"max_tasks_per_agent": 2}
