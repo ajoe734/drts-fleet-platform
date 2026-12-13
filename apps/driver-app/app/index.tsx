@@ -21,6 +21,7 @@ import {
   type DriverTaskAction,
   type EmptyStateEnvelope,
   type NotificationRecord,
+  PLATFORM_CODE_FORWARDER_SANDBOX,
   PLATFORM_CODE_REGISTRY,
   type RefreshTier,
   type ResourceActionDescriptor,
@@ -560,6 +561,10 @@ function getPlatformTone(
     adapterStatus?.status === "degraded" ||
     adapterStatus?.status === "down"
   ) {
+    return "warn";
+  }
+
+  if (record.status === "busy") {
     return "warn";
   }
 
@@ -1659,10 +1664,20 @@ export default function WorkspaceIndex() {
   const externalPresences = useMemo(
     () =>
       (workspace.platformSummary?.presences ?? []).filter(
-        (record) => record.bindingState !== "not_bound",
+        (record) =>
+          record.bindingState !== "not_bound" || record.status === "busy",
       ),
     [workspace.platformSummary?.presences],
   );
+  const hasBindablePlatforms = useMemo(() => {
+    const catalog = workspace.platformSummary?.bindablePlatforms ?? [];
+    if (catalog.length > 0) {
+      return true;
+    }
+    return (workspace.platformSummary?.presences ?? []).some(
+      (record) => record.platformCode === PLATFORM_CODE_FORWARDER_SANDBOX,
+    );
+  }, [workspace.platformSummary]);
   const adapterStatuses = workspace.platformSummary?.adapterStatuses ?? [];
   const adapterStatusByCode = useMemo(
     () =>
@@ -1709,15 +1724,17 @@ export default function WorkspaceIndex() {
           name: getPlatformName(record.platformCode),
           summary: record.reauthRequired
             ? driverMessage("m1513")
-            : record.eligibility === "pending"
-              ? driverMessage("m1439")
-              : record.eligibility === "ineligible"
-                ? driverMessage("m0451")
-                : `${
-                    record.status === "online"
-                      ? driverMessage("m0118")
-                      : driverMessage("m1640")
-                  } · ${formatClockLabel(latestAt ?? record.updatedAt)}`,
+            : record.status === "busy"
+              ? driverMessage("m1742")
+              : record.eligibility === "pending"
+                ? driverMessage("m1439")
+                : record.eligibility === "ineligible"
+                  ? driverMessage("m0451")
+                  : `${
+                      record.status === "online"
+                        ? driverMessage("m0118")
+                        : driverMessage("m1640")
+                    } · ${formatClockLabel(latestAt ?? record.updatedAt)}`,
           meta:
             adapter?.status === "degraded" || adapter?.status === "down"
               ? driverMessage("m1878")
@@ -1894,11 +1911,13 @@ export default function WorkspaceIndex() {
     if (externalPresences.length === 0) {
       return {
         tone: "info",
-        // Nothing can bind an external platform account today (not the app,
-        // not the fleet), so this card only says so and offers no button.
-        // Same copy as the platform page.
+        // When no platform can be bound in-app (older API), explain that
+        // fleet dispatch needs no binding; when a bindable platform such as
+        // the test platform exists, scope the explanation accordingly.
         title: driverMessage("m1880"),
-        body: driverMessage("m1869"),
+        body: hasBindablePlatforms
+          ? driverMessage("m2034")
+          : driverMessage("m1869"),
         action: null,
         envelope: createEmptyStateEnvelope("not_provisioned"),
       };
@@ -1970,6 +1989,7 @@ export default function WorkspaceIndex() {
     return null;
   }, [
     externalPresences,
+    hasBindablePlatforms,
     locale,
     onlinePlatformCount,
     degradedPlatformCount,
@@ -2217,8 +2237,14 @@ export default function WorkspaceIndex() {
         // 打卡 sentence is left out when the shift feature is off.
         title: driverMessage("m1889"),
         detail: workspace.shiftFeatureEnabled
-          ? driverMessage("m1890", [driverMessage("m1869")])
-          : driverMessage("m1891"),
+          ? driverMessage("m1890", [
+              hasBindablePlatforms
+                ? driverMessage("m2034")
+                : driverMessage("m1869"),
+            ])
+          : hasBindablePlatforms
+            ? driverMessage("m2035")
+            : driverMessage("m1891"),
         meta: "",
         primaryAction: createWorkspaceAction(
           "/platform-presence",
@@ -2258,6 +2284,7 @@ export default function WorkspaceIndex() {
       secondaryAction: createWorkspaceAction("/earnings", "open_earnings"),
     };
   }, [
+    hasBindablePlatforms,
     isDriverOnShift,
     locale,
     onlinePlatformCount,

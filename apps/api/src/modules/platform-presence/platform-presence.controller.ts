@@ -151,7 +151,7 @@ export class PlatformPresenceController {
     const rec = await this.service.setOnline(
       driverId,
       body.platformCode,
-      body.tokenExpiresAt ?? null,
+      body.tokenExpiresAt,
     );
     return toApiSuccessEnvelope(rec, requestId);
   }

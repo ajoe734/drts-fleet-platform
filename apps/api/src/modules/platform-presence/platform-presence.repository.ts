@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Injectable, Optional } from "@nestjs/common";
 import { DatabaseService } from "../../common/db";
 import type {
@@ -6,6 +7,11 @@ import type {
   PlatformPresenceRecord,
   PlatformPresenceStatus,
 } from "@drts/contracts";
+
+export interface PresenceConcurrencyToken {
+  bindingEpoch: string | null;
+  rowVersion: number | null;
+}
 
 interface PresenceRow {
   driver_id: string;
@@ -24,7 +30,18 @@ interface PresenceRow {
 
 @Injectable()
 export class PlatformPresenceRepository {
+  private readonly rowTokens = new WeakMap<
+    PlatformPresenceRecord,
+    PresenceConcurrencyToken
+  >();
+
   constructor(@Optional() private readonly db?: DatabaseService) {}
+
+  getConcurrencyToken(
+    record: PlatformPresenceRecord,
+  ): PresenceConcurrencyToken | undefined {
+    return this.rowTokens.get(record);
+  }
 
   isEnabled() {
     return this.db?.isEnabled() ?? false;
@@ -105,21 +122,29 @@ export class PlatformPresenceRepository {
   /**
    * Atomically binds an account only when no account is currently bound on
    * this (driver_id, platform_code) row. Protects first-bind from racing with
-   * another instance's bind or inheriting stale unbound rows.
+   * another instance's bind or inheriting stale unbound rows, and assigns a
+   * fresh binding epoch + row version so delayed writes from prior bindings
+   * cannot mutate the newly bound account even if the same accountId returns.
    */
   async bindIfUnbound(
     record: PlatformPresenceRecord,
   ): Promise<PlatformPresenceRecord | null> {
     if (!this.isEnabled()) return record;
 
-    const jsonRecord = { ...record };
+    const bindingEpoch = randomUUID();
+    const rowVersion = 1;
+    const jsonRecord = JSON.stringify({
+      ...record,
+      _bindingEpoch: bindingEpoch,
+      _rowVersion: rowVersion,
+    });
     const result = await this.db!.query<PresenceRow>(
       `INSERT INTO ops.phase1_platform_presence (
          driver_id, platform_code, account_id, online_status, eligibility,
          token_expires_at, reauth_required, last_online_at, last_offline_at,
          last_heartbeat_at, updated_at, record
        ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), $11
+         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), $11::jsonb
        )
        ON CONFLICT (driver_id, platform_code)
        DO UPDATE SET
@@ -159,17 +184,20 @@ export class PlatformPresenceRepository {
 
   /**
    * Atomically updates status/heartbeat/expiry only while `expectedAccountId`
-   * remains the currently bound account. Never updates `account_id`, so a
-   * delayed cross-instance online/offline/busy/heartbeat write can never
-   * resurrect a concurrently unbound account.
+   * and `expectedToken.bindingEpoch` remain the currently bound binding.
+   * Never updates `account_id`, so a delayed cross-instance write can never
+   * resurrect an unbound account or overwrite a subsequent rebind of the same
+   * accountId.
    */
   async updateWhileBound(
     record: PlatformPresenceRecord,
     expectedAccountId: string,
+    expectedToken?: PresenceConcurrencyToken,
   ): Promise<PlatformPresenceRecord | null> {
     if (!this.isEnabled()) return record;
 
-    const jsonRecord = { ...record };
+    const expectedBindingEpoch = expectedToken?.bindingEpoch ?? null;
+    const jsonRecord = JSON.stringify({ ...record });
     const result = await this.db!.query<PresenceRow>(
       `UPDATE ops.phase1_platform_presence
        SET
@@ -181,12 +209,16 @@ export class PlatformPresenceRepository {
          last_offline_at = $9,
          last_heartbeat_at = $10,
          updated_at = NOW(),
-         record = $11
+         record = $11::jsonb || jsonb_build_object(
+           '_bindingEpoch', $12::text,
+           '_rowVersion', COALESCE((record->>'_rowVersion')::int, 0) + 1
+         )
        WHERE driver_id = $1
          AND platform_code = $2
          AND account_id = $3
          AND account_id IS NOT NULL
          AND BTRIM(account_id) <> ''
+         AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $12::text)
        RETURNING driver_id, platform_code, account_id, online_status, eligibility,
                  token_expires_at, reauth_required, last_online_at, last_offline_at,
                  last_heartbeat_at, updated_at, record`,
@@ -202,6 +234,7 @@ export class PlatformPresenceRepository {
         record.lastOfflineAt ? new Date(record.lastOfflineAt) : null,
         record.lastHeartbeatAt ? new Date(record.lastHeartbeatAt) : null,
         jsonRecord,
+        expectedBindingEpoch,
       ],
     );
 
@@ -210,16 +243,83 @@ export class PlatformPresenceRepository {
   }
 
   /**
-   * Atomically clears a bound account only if `expectedAccountId` is still
-   * bound, forcing the row offline with cleared token/heartbeat fields.
+   * Atomically updates only heartbeat timestamp and live reauth flag while
+   * both `_bindingEpoch` and `_rowVersion` match the snapshot read before
+   * writing. Never writes `online_status`, `eligibility`, `token_expires_at`,
+   * `last_online_at`, or `last_offline_at`, so a delayed heartbeat can neither
+   * restore pre-offline/pre-unbind state nor revert a concurrent rebind.
+   */
+  async updateHeartbeatWhileBound(input: {
+    driverId: string;
+    platformCode: PlatformCode;
+    expectedAccountId: string;
+    expectedToken?: PresenceConcurrencyToken | undefined;
+    heartbeatAt: string;
+    reauthRequired: boolean;
+  }): Promise<PlatformPresenceRecord | null> {
+    if (!this.isEnabled()) return null;
+
+    const expectedBindingEpoch = input.expectedToken?.bindingEpoch ?? null;
+    const expectedRowVersion =
+      input.expectedToken?.rowVersion != null
+        ? String(input.expectedToken.rowVersion)
+        : null;
+    const result = await this.db!.query<PresenceRow>(
+      `UPDATE ops.phase1_platform_presence
+       SET
+         last_heartbeat_at = $4,
+         reauth_required = (reauth_required OR $5),
+         updated_at = NOW(),
+         record = record || jsonb_build_object(
+           'lastHeartbeatAt', $6::text,
+           'reauthRequired', (reauth_required OR $5),
+           'updatedAt', $6::text,
+           '_rowVersion', COALESCE((record->>'_rowVersion')::int, 0) + 1
+         )
+       WHERE driver_id = $1
+         AND platform_code = $2
+         AND account_id = $3
+         AND account_id IS NOT NULL
+         AND BTRIM(account_id) <> ''
+         AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $7::text)
+         AND (record->>'_rowVersion' IS NOT DISTINCT FROM $8::text)
+       RETURNING driver_id, platform_code, account_id, online_status, eligibility,
+                 token_expires_at, reauth_required, last_online_at, last_offline_at,
+                 last_heartbeat_at, updated_at, record`,
+      [
+        input.driverId,
+        input.platformCode,
+        input.expectedAccountId,
+        new Date(input.heartbeatAt),
+        input.reauthRequired,
+        input.heartbeatAt,
+        expectedBindingEpoch,
+        expectedRowVersion,
+      ],
+    );
+
+    const row = result.rows[0];
+    return row ? this.mapRow(row) : null;
+  }
+
+  /**
+   * Atomically clears a bound account only if `expectedAccountId` and
+   * `expectedToken.bindingEpoch` are still bound, forcing the row offline
+   * with cleared token/heartbeat fields.
    */
   async unbindBoundAccount(
     record: PlatformPresenceRecord,
     expectedAccountId: string,
+    expectedToken?: PresenceConcurrencyToken,
   ): Promise<PlatformPresenceRecord | null> {
     if (!this.isEnabled()) return record;
 
-    const jsonRecord = { ...record };
+    const expectedBindingEpoch = expectedToken?.bindingEpoch ?? null;
+    const jsonRecord = JSON.stringify({
+      ...record,
+      _bindingEpoch: null,
+      _rowVersion: 0,
+    });
     const result = await this.db!.query<PresenceRow>(
       `UPDATE ops.phase1_platform_presence
        SET
@@ -232,12 +332,13 @@ export class PlatformPresenceRepository {
          last_offline_at = $7,
          last_heartbeat_at = NULL,
          updated_at = NOW(),
-         record = $8
+         record = $8::jsonb
        WHERE driver_id = $1
          AND platform_code = $2
          AND account_id = $3
          AND account_id IS NOT NULL
          AND BTRIM(account_id) <> ''
+         AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $9::text)
        RETURNING driver_id, platform_code, account_id, online_status, eligibility,
                  token_expires_at, reauth_required, last_online_at, last_offline_at,
                  last_heartbeat_at, updated_at, record`,
@@ -250,6 +351,7 @@ export class PlatformPresenceRepository {
         record.lastOnlineAt ? new Date(record.lastOnlineAt) : null,
         record.lastOfflineAt ? new Date(record.lastOfflineAt) : null,
         jsonRecord,
+        expectedBindingEpoch,
       ],
     );
 
@@ -288,7 +390,7 @@ export class PlatformPresenceRepository {
           ? v.toISOString()
           : new Date(v).toISOString();
 
-    return {
+    const mapped: PlatformPresenceRecord = {
       driverId: row.driver_id,
       platformCode: row.platform_code as PlatformCode,
       accountId: row.account_id,
@@ -301,5 +403,35 @@ export class PlatformPresenceRepository {
       lastHeartbeatAt: toIso(row.last_heartbeat_at),
       updatedAt: toIso(row.updated_at)!,
     };
+
+    const rawRecord =
+      typeof row.record === "string"
+        ? (() => {
+            try {
+              return JSON.parse(row.record) as Record<string, unknown>;
+            } catch {
+              return null;
+            }
+          })()
+        : row.record && typeof row.record === "object"
+          ? (row.record as Record<string, unknown>)
+          : null;
+
+    const bindingEpoch =
+      rawRecord &&
+      typeof rawRecord._bindingEpoch === "string" &&
+      rawRecord._bindingEpoch.trim()
+        ? rawRecord._bindingEpoch
+        : null;
+    const rawVersion = rawRecord?._rowVersion;
+    const rowVersion =
+      typeof rawVersion === "number" && Number.isFinite(rawVersion)
+        ? rawVersion
+        : typeof rawVersion === "string" && /^\d+$/.test(rawVersion)
+          ? Number(rawVersion)
+          : null;
+
+    this.rowTokens.set(mapped, { bindingEpoch, rowVersion });
+    return mapped;
   }
 }

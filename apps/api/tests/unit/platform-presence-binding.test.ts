@@ -37,8 +37,11 @@ describe("Driver platform binding gap at the origin/dev baseline", () => {
     // Before this change, PlatformPresenceService.summary() only ever
     // returned rows the driver already had presence data for: a brand new
     // driver got `presences: []`, with no way to see or act on the
-    // sandbox platform at all.
-    expect(summary.data.presences).toContainEqual(
+    // sandbox platform at all. Now `presences` stays empty (so shift/home
+    // availability never treats an unbound catalog entry as pending), while
+    // `bindablePlatforms` advertises the self-service bindable catalog.
+    expect(summary.data.presences).toEqual([]);
+    expect(summary.data.bindablePlatforms).toContainEqual(
       expect.objectContaining({
         platformCode: "forwarder_sandbox",
         accountId: null,
@@ -269,7 +272,8 @@ describe("PlatformPresenceService account binding", () => {
     }
 
     const summary = await controller.getSummary(driver);
-    const record = summary.data.presences.find(
+    expect(summary.data.presences).toEqual([]);
+    const record = summary.data.bindablePlatforms?.find(
       (p: { platformCode: string }) => p.platformCode === platformCode,
     );
     expect(record).toMatchObject({
@@ -411,7 +415,8 @@ describe("PlatformPresenceController.getSummary ops/driver differentiation", () 
       undefined,
       undefined,
     );
-    expect(driverView.data.presences).toContainEqual(
+    expect(driverView.data.presences).toEqual([]);
+    expect(driverView.data.bindablePlatforms).toContainEqual(
       expect.objectContaining({
         platformCode: "forwarder_sandbox",
         bindingState: "not_bound",
@@ -424,6 +429,7 @@ describe("PlatformPresenceController.getSummary ops/driver differentiation", () 
       undefined,
     );
     expect(opsView.data.presences).toEqual([]);
+    expect(opsView.data.bindablePlatforms).toBeUndefined();
   });
 
   it("keeps ops summary empty after bindAccount -> unbindAccount instead of returning an unbound row", async () => {
@@ -749,7 +755,9 @@ describe("PR #3875 review findings regression suite", () => {
     ]);
     expect(u1.status).toBe("fulfilled");
     expect(on2.status).toBe("rejected");
-    expect((await c1.getSummary(driver)).data.presences[0]).toMatchObject({
+    const summaryAfterOnRace = await c1.getSummary(driver);
+    expect(summaryAfterOnRace.data.presences).toEqual([]);
+    expect(summaryAfterOnRace.data.bindablePlatforms?.[0]).toMatchObject({
       accountId: null,
       status: "offline",
       bindingState: "not_bound",
@@ -763,7 +771,7 @@ describe("PR #3875 review findings regression suite", () => {
     ]);
     expect(u2.status).toBe("fulfilled");
     expect(off2.status).toBe("rejected");
-    expect((await c1.getSummary(driver)).data.presences[0]).toMatchObject({
+    expect((await c1.getSummary(driver)).data.bindablePlatforms?.[0]).toMatchObject({
       accountId: null,
       status: "offline",
       bindingState: "not_bound",
@@ -777,7 +785,7 @@ describe("PR #3875 review findings regression suite", () => {
     ]);
     expect(u3.status).toBe("fulfilled");
     expect(busy2.status).toBe("rejected");
-    expect((await c1.getSummary(driver)).data.presences[0]).toMatchObject({
+    expect((await c1.getSummary(driver)).data.bindablePlatforms?.[0]).toMatchObject({
       accountId: null,
       status: "offline",
       bindingState: "not_bound",
@@ -794,7 +802,7 @@ describe("PR #3875 review findings regression suite", () => {
     if (hb2.status === "fulfilled") {
       expect(hb2.value.data).toBeNull();
     }
-    expect((await c1.getSummary(driver)).data.presences[0]).toMatchObject({
+    expect((await c1.getSummary(driver)).data.bindablePlatforms?.[0]).toMatchObject({
       accountId: null,
       status: "offline",
       bindingState: "not_bound",
@@ -998,5 +1006,385 @@ describe("PR #3875 review findings regression suite", () => {
       { op: "update_unbind", accountId: null, status: "offline", rowCount: 1 },
       { op: "update_bound", accountId: "acct-cross-001", status: "online", rowCount: 0 },
     ]);
+  });
+
+  it("Re-review Finding 1: setOnline without tokenExpiresAt (or null) preserves existing tokenExpiresAt and reauth_required", async () => {
+    vi.useFakeTimers();
+    try {
+      const start = new Date("2026-12-01T00:00:00Z");
+      vi.setSystemTime(start);
+      const { controller } = makeController(new SandboxAdapter());
+      const b = { platformCode: "forwarder_sandbox" as const };
+      const expiresAt = new Date(start.getTime() + 73 * 60 * 60 * 1000).toISOString();
+
+      await controller.bindAccount(driver, b);
+      await controller.setOnline(driver, { ...b, tokenExpiresAt: expiresAt });
+
+      // Advance T+2h into the 72h reauth window.
+      vi.setSystemTime(new Date(start.getTime() + 2 * 60 * 60 * 1000));
+      const beforeRetry = (await controller.getSummary(driver)).data.presences.find(
+        (p) => p.platformCode === "forwarder_sandbox",
+      );
+      expect(beforeRetry).toMatchObject({
+        bindingState: "reauth_required",
+        canReceiveOrders: false,
+        tokenExpiresAt: expiresAt,
+      });
+
+      // Retry setOnline omitting tokenExpiresAt -> must NOT clear tokenExpiresAt or reauth_required.
+      const retryOmitted = await controller.setOnline(driver, b);
+      expect(retryOmitted.data).toMatchObject({
+        bindingState: "reauth_required",
+        canReceiveOrders: false,
+        tokenExpiresAt: expiresAt,
+        reauthRequired: true,
+      });
+
+      // Retry setOnline with explicit null -> must also preserve existing tokenExpiresAt and reauth_required.
+      const retryNull = await controller.setOnline(driver, {
+        ...b,
+        tokenExpiresAt: null,
+      });
+      expect(retryNull.data).toMatchObject({
+        bindingState: "reauth_required",
+        canReceiveOrders: false,
+        tokenExpiresAt: expiresAt,
+        reauthRequired: true,
+      });
+
+      // Advance past T+75h (token expired) -> still reauth_required & cannot receive orders.
+      vi.setSystemTime(new Date(start.getTime() + 75 * 60 * 60 * 1000));
+      const expiredSummary = (await controller.getSummary(driver)).data.presences.find(
+        (p) => p.platformCode === "forwarder_sandbox",
+      );
+      expect(expiredSummary).toMatchObject({
+        bindingState: "reauth_required",
+        canReceiveOrders: false,
+        tokenExpiresAt: expiresAt,
+      });
+
+      // Only a genuine non-empty new tokenExpiresAt beyond 72h restores bound_online.
+      const renewedExpiry = new Date(start.getTime() + 200 * 60 * 60 * 1000).toISOString();
+      const renewed = await controller.setOnline(driver, {
+        ...b,
+        tokenExpiresAt: renewedExpiry,
+      });
+      expect(renewed.data).toMatchObject({
+        bindingState: "bound_online",
+        canReceiveOrders: true,
+        tokenExpiresAt: renewedExpiry,
+        reauthRequired: false,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Re-review Finding 2: delayed cross-instance heartbeat cannot revert unbind + same-account rebind back to online/old expiry", async () => {
+    type StoredRow = {
+      driver_id: string;
+      platform_code: string;
+      account_id: string | null;
+      online_status: string;
+      eligibility: string;
+      token_expires_at: Date | null;
+      reauth_required: boolean;
+      last_online_at: Date | null;
+      last_offline_at: Date | null;
+      last_heartbeat_at: Date | null;
+      updated_at: Date;
+      record: Record<string, unknown>;
+    };
+
+    const rows = new Map<string, StoredRow>();
+    const interceptedSql: string[] = [];
+
+    function parseJsonRecord(val: unknown): Record<string, unknown> {
+      if (typeof val === "string") {
+        return JSON.parse(val) as Record<string, unknown>;
+      }
+      return (val as Record<string, unknown>) ?? {};
+    }
+
+    function executeSql(sql: string, values: readonly unknown[] = []) {
+      const normalized = sql.replace(/\s+/g, " ").trim();
+      if (normalized.startsWith("SELECT") && normalized.includes("FROM ops.phase1_platform_presence")) {
+        const driverId = String(values[0]);
+        const matched = [...rows.values()].filter((r) => r.driver_id === driverId);
+        return { rows: matched, rowCount: matched.length };
+      }
+      if (normalized.startsWith("INSERT INTO ops.phase1_platform_presence")) {
+        const key = `${values[0]}:${values[1]}`;
+        const existing = rows.get(key);
+        const requiresUnbound = normalized.includes("WHERE ops.phase1_platform_presence.account_id IS NULL");
+        if (existing && requiresUnbound && existing.account_id?.trim()) {
+          return { rows: [], rowCount: 0 };
+        }
+        const recObj = parseJsonRecord(values[10]);
+        const next: StoredRow = {
+          driver_id: String(values[0]),
+          platform_code: String(values[1]),
+          account_id: (values[2] as string | null) ?? null,
+          online_status: String(values[3]),
+          eligibility: String(values[4]),
+          token_expires_at: (values[5] as Date | null) ?? null,
+          reauth_required: Boolean(values[6]),
+          last_online_at: (values[7] as Date | null) ?? null,
+          last_offline_at: (values[8] as Date | null) ?? null,
+          last_heartbeat_at: (values[9] as Date | null) ?? null,
+          updated_at: new Date(),
+          record: recObj,
+        };
+        rows.set(key, next);
+        return { rows: [next], rowCount: 1 };
+      }
+      if (normalized.startsWith("UPDATE ops.phase1_platform_presence")) {
+        interceptedSql.push(normalized);
+        const key = `${values[0]}:${values[1]}`;
+        const existing = rows.get(key);
+        const expectedAccountId = String(values[2]);
+        const isUnbind = normalized.includes("account_id = NULL");
+        if (!existing || !existing.account_id?.trim() || existing.account_id !== expectedAccountId) {
+          return { rows: [], rowCount: 0 };
+        }
+        const existingEpoch = (existing.record._bindingEpoch as string | null | undefined) ?? null;
+        const existingVer = existing.record._rowVersion != null ? String(existing.record._rowVersion) : null;
+
+        if (isUnbind) {
+          if (normalized.includes("_bindingEpoch")) {
+            const expectedEpoch = (values[8] as string | null) ?? null;
+            if (existingEpoch !== expectedEpoch) return { rows: [], rowCount: 0 };
+          }
+          const recObj = parseJsonRecord(values[7]);
+          const next: StoredRow = {
+            ...existing,
+            account_id: null,
+            online_status: String(values[3]),
+            eligibility: String(values[4]),
+            token_expires_at: null,
+            reauth_required: false,
+            last_online_at: (values[5] as Date | null) ?? null,
+            last_offline_at: (values[6] as Date | null) ?? null,
+            last_heartbeat_at: null,
+            updated_at: new Date(),
+            record: recObj,
+          };
+          rows.set(key, next);
+          return { rows: [next], rowCount: 1 };
+        }
+
+        const isHeartbeatOnly = !normalized.includes("online_status =");
+        if (isHeartbeatOnly) {
+          const expectedEpoch = (values[6] as string | null) ?? null;
+          const expectedVer = (values[7] as string | null) ?? null;
+          if (existingEpoch !== expectedEpoch || existingVer !== expectedVer) {
+            return { rows: [], rowCount: 0 };
+          }
+          const nextVer = (Number(existing.record._rowVersion ?? 0)) + 1;
+          const next: StoredRow = {
+            ...existing,
+            last_heartbeat_at: (values[3] as Date | null) ?? null,
+            reauth_required: existing.reauth_required || Boolean(values[4]),
+            updated_at: new Date(),
+            record: {
+              ...existing.record,
+              lastHeartbeatAt: values[5],
+              reauthRequired: existing.reauth_required || Boolean(values[4]),
+              updatedAt: values[5],
+              _rowVersion: nextVer,
+            },
+          };
+          rows.set(key, next);
+          return { rows: [next], rowCount: 1 };
+        }
+
+        if (normalized.includes("_bindingEpoch")) {
+          const expectedEpoch = (values[11] as string | null) ?? null;
+          if (existingEpoch !== expectedEpoch) return { rows: [], rowCount: 0 };
+        }
+        const recObj = parseJsonRecord(values[10]);
+        const nextVer = (Number(existing.record._rowVersion ?? 0)) + 1;
+        const next: StoredRow = {
+          ...existing,
+          online_status: String(values[3]),
+          eligibility: String(values[4]),
+          token_expires_at: (values[5] as Date | null) ?? null,
+          reauth_required: Boolean(values[6]),
+          last_online_at: (values[7] as Date | null) ?? null,
+          last_offline_at: (values[8] as Date | null) ?? null,
+          last_heartbeat_at: (values[9] as Date | null) ?? null,
+          updated_at: new Date(),
+          record: {
+            ...recObj,
+            _bindingEpoch: existingEpoch,
+            _rowVersion: nextVer,
+          },
+        };
+        rows.set(key, next);
+        return { rows: [next], rowCount: 1 };
+      }
+      if (normalized.includes("FROM ops.phase1_driver_matching_suppressions")) {
+        return { rows: [{ held: false }], rowCount: 1 };
+      }
+      throw new Error(`Unexpected SQL: ${normalized}`);
+    }
+
+    let delayNextInstance2Heartbeat = false;
+    let hbArrived!: () => void;
+    const hbArrivedPromise = new Promise<void>((r) => { hbArrived = r; });
+    let releaseHb!: () => void;
+    const releaseHbPromise = new Promise<void>((r) => { releaseHb = r; });
+
+    const db1 = {
+      isEnabled: () => true,
+      query: async (sql: string, values?: readonly unknown[]) => executeSql(sql, values),
+    } as unknown as DatabaseService;
+    const db2 = {
+      isEnabled: () => true,
+      query: async (sql: string, values?: readonly unknown[]) => {
+        if (
+          delayNextInstance2Heartbeat &&
+          sql.includes("UPDATE ops.phase1_platform_presence")
+        ) {
+          delayNextInstance2Heartbeat = false;
+          hbArrived();
+          await releaseHbPromise;
+        }
+        return executeSql(sql, values);
+      },
+    } as unknown as DatabaseService;
+
+    const adapter = new SandboxAdapter();
+    const s1 = new PlatformPresenceService(new PlatformPresenceRepository(db1), undefined, undefined, adapter);
+    const s2 = new PlatformPresenceService(new PlatformPresenceRepository(db2), undefined, undefined, adapter);
+    const b = { platformCode: "forwarder_sandbox" as const };
+    const raceDriver = "driver-rebind-hb-race-001";
+    const expiry = new Date(Date.now() + 90 * 60 * 60 * 1000).toISOString();
+
+    await s1.bindAccount(raceDriver, b.platformCode, null);
+    await s1.setOnline(raceDriver, b.platformCode, expiry);
+
+    delayNextInstance2Heartbeat = true;
+    const hbPromise = s2.recordHeartbeat(raceDriver, b.platformCode);
+    await hbArrivedPromise;
+
+    // Instance 1 unbinds then immediately rebinds with the same default sandbox-<driverId> account.
+    await s1.unbindAccount(raceDriver, b.platformCode);
+    const rebound = await s1.bindAccount(raceDriver, b.platformCode, null);
+    expect(rebound.accountId).toBe(`sandbox-${raceDriver}`);
+    expect(rebound.bindingState).toBe("bound_offline");
+
+    releaseHb();
+    const hbResult = await hbPromise;
+    expect(hbResult).toBeNull();
+
+    const finalRow = rows.get(`${raceDriver}:forwarder_sandbox`)!;
+    expect(finalRow.online_status).toBe("offline");
+    expect(finalRow.token_expires_at).toBeNull();
+    expect(finalRow.last_heartbeat_at).toBeNull();
+    expect(finalRow.last_online_at).toBeNull();
+
+    // Also verify delayed heartbeat across setOffline cannot resurrect online status.
+    await s1.setOnline(raceDriver, b.platformCode, expiry);
+    let hb2Arrived!: () => void;
+    const hb2ArrivedPromise = new Promise<void>((r) => { hb2Arrived = r; });
+    let releaseHb2!: () => void;
+    const releaseHb2Promise = new Promise<void>((r) => { releaseHb2 = r; });
+    (db2 as unknown as { query: typeof db2.query }).query = async (
+      sql: string,
+      values?: readonly unknown[],
+    ) => {
+      if (sql.includes("UPDATE ops.phase1_platform_presence")) {
+        hb2Arrived();
+        await releaseHb2Promise;
+      }
+      return executeSql(sql, values);
+    };
+    const hbPromise2 = s2.recordHeartbeat(raceDriver, b.platformCode);
+    await hb2ArrivedPromise;
+    await s1.setOffline(raceDriver, b.platformCode);
+    releaseHb2();
+    expect(await hbPromise2).toBeNull();
+    expect(rows.get(`${raceDriver}:forwarder_sandbox`)!.online_status).toBe("offline");
+
+    // Verify delayed setOnline across unbind + same-account rebind is rejected with 409 and leaves fresh bind untouched.
+    await s1.setOnline(raceDriver, b.platformCode, expiry);
+    let onArrived!: () => void;
+    const onArrivedPromise = new Promise<void>((r) => { onArrived = r; });
+    let releaseOn!: () => void;
+    const releaseOnPromise = new Promise<void>((r) => { releaseOn = r; });
+    (db2 as unknown as { query: typeof db2.query }).query = async (
+      sql: string,
+      values?: readonly unknown[],
+    ) => {
+      if (sql.includes("UPDATE ops.phase1_platform_presence")) {
+        onArrived();
+        await releaseOnPromise;
+      }
+      return executeSql(sql, values);
+    };
+    const delayedOnPromise = s2.setOnline(raceDriver, b.platformCode, expiry);
+    await onArrivedPromise;
+    await s1.unbindAccount(raceDriver, b.platformCode);
+    await s1.bindAccount(raceDriver, b.platformCode, null);
+    releaseOn();
+    await expect(delayedOnPromise).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_ACCOUNT_NOT_BOUND",
+    });
+    const afterOnRebindRow = rows.get(`${raceDriver}:forwarder_sandbox`)!;
+    expect(afterOnRebindRow.online_status).toBe("offline");
+    expect(afterOnRebindRow.token_expires_at).toBeNull();
+    expect(afterOnRebindRow.last_heartbeat_at).toBeNull();
+  });
+
+  it("Re-review Finding 6: pre-write suspension query failure fails bind and unbind cleanly without persisting state", async () => {
+    let failHoldCheck = false;
+    const repo = {
+      isEnabled: () => false,
+      hasActiveIncidentHold: async () => {
+        if (failHoldCheck) {
+          failHoldCheck = false;
+          throw new Error("incident suppression query failed");
+        }
+        return false;
+      },
+    };
+    const service = new PlatformPresenceService(
+      repo as never,
+      undefined,
+      undefined,
+      new SandboxAdapter(),
+    );
+    const controller = new PlatformPresenceController(service);
+    const b = { platformCode: "forwarder_sandbox" as const };
+
+    // 1) Failure during bindAccount must not persist bound_offline.
+    failHoldCheck = true;
+    await expect(controller.bindAccount(driver, b)).rejects.toThrow(
+      /incident suppression query failed/,
+    );
+    const afterFailedBindSummary = await controller.getSummary(driver);
+    expect(afterFailedBindSummary.data.presences).toEqual([]);
+    expect(afterFailedBindSummary.data.bindablePlatforms?.[0]?.accountId ?? null).toBeNull();
+
+    // Retry bind succeeds cleanly.
+    const bound = await controller.bindAccount(driver, b);
+    expect(bound.data.bindingState).toBe("bound_offline");
+
+    // 2) Failure during unbindAccount must not persist accountId=null.
+    failHoldCheck = true;
+    await expect(controller.unbindAccount(driver, b)).rejects.toThrow(
+      /incident suppression query failed/,
+    );
+    const afterFailedUnbind = (await controller.getSummary(driver)).data.presences.find(
+      (p) => p.platformCode === "forwarder_sandbox",
+    );
+    expect(afterFailedUnbind?.bindingState).toBe("bound_offline");
+    expect(afterFailedUnbind?.accountId).toBe(`sandbox-${driver.actorId}`);
+
+    // Retry unbind succeeds cleanly without 409.
+    const unbound = await controller.unbindAccount(driver, b);
+    expect(unbound.data.bindingState).toBe("not_bound");
   });
 });

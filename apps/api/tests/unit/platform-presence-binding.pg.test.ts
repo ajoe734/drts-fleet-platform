@@ -124,14 +124,31 @@ describe.skipIf(!process.env.DATABASE_URL)(
       const service2 = makeService(database);
       const driverId = trackDriver(freshId("drv_pg_race"));
 
-      // First: concurrent Promise.allSettled across two separate service instances
+      // First: concurrent Promise.allSettled across two separate service instances.
+      // Either ordering on the DB pool is valid (online-then-unbind or
+      // unbind-then-online-rejected-409), and the final DB row must be unbound
+      // and offline without resurrection.
       await service1.bindAccount(driverId, "forwarder_sandbox", null);
       const [unbindResult, onlineResult] = await Promise.allSettled([
         service1.unbindAccount(driverId, "forwarder_sandbox"),
         service2.setOnline(driverId, "forwarder_sandbox"),
       ]);
       expect(unbindResult.status).toBe("fulfilled");
-      expect(onlineResult.status).toBe("rejected");
+      if (onlineResult.status === "rejected") {
+        expect(onlineResult.reason).toMatchObject({
+          status: 409,
+          code: "PLATFORM_ACCOUNT_NOT_BOUND",
+        });
+      }
+      const afterConcurrent = await makeService(database).summary(driverId);
+      expect(afterConcurrent.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          accountId: null,
+          status: "offline",
+          bindingState: "not_bound",
+        }),
+      );
 
       // Second: deterministic cross-instance interleaving where service2 reads
       // the bound row, then its conditional UPDATE is delayed until service1's
@@ -201,6 +218,119 @@ describe.skipIf(!process.env.DATABASE_URL)(
           }),
         );
       }
+    });
+
+    it("does not let delayed cross-instance heartbeat or online revert a same-account rebind or offline transition on real PG", async () => {
+      const database = new DatabaseService();
+      databases.push(database);
+      const service1 = makeService(database);
+      const service2 = makeService(database);
+      const driverId = trackDriver(freshId("drv_pg_rebind_hb"));
+      const expiry = new Date(Date.now() + 90 * 60 * 60 * 1000).toISOString();
+
+      function interceptNextPresenceUpdate() {
+        const originalQuery = database.query.bind(database);
+        let delayNext = true;
+        let arrived!: () => void;
+        const arrivedPromise = new Promise<void>((resolve) => {
+          arrived = resolve;
+        });
+        let release!: () => void;
+        const releasePromise = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        (database as unknown as { query: typeof database.query }).query = (async (
+          text: string,
+          values?: readonly unknown[],
+        ) => {
+          if (
+            delayNext &&
+            typeof text === "string" &&
+            text.includes("UPDATE ops.phase1_platform_presence")
+          ) {
+            delayNext = false;
+            (database as unknown as { query: typeof database.query }).query =
+              originalQuery;
+            arrived();
+            await releasePromise;
+          }
+          return originalQuery(text, values);
+        }) as typeof database.query;
+        return { arrivedPromise, release };
+      }
+
+      // 1) Delayed heartbeat across unbind + immediate same-account rebind (sandbox-<driverId>)
+      await service1.bindAccount(driverId, "forwarder_sandbox", null);
+      await service1.setOnline(driverId, "forwarder_sandbox", expiry);
+
+      const hbIntercept = interceptNextPresenceUpdate();
+      const delayedHb = service2.recordHeartbeat(driverId, "forwarder_sandbox");
+      await hbIntercept.arrivedPromise;
+
+      await service1.unbindAccount(driverId, "forwarder_sandbox");
+      const rebound = await service1.bindAccount(driverId, "forwarder_sandbox", null);
+      expect(rebound.accountId).toBe(`sandbox-${driverId}`);
+      expect(rebound.bindingState).toBe("bound_offline");
+
+      hbIntercept.release();
+      await expect(delayedHb).resolves.toBeNull();
+
+      let reread = await makeService(database).summary(driverId);
+      expect(reread.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          accountId: `sandbox-${driverId}`,
+          status: "offline",
+          bindingState: "bound_offline",
+          tokenExpiresAt: null,
+          lastHeartbeatAt: null,
+          lastOnlineAt: null,
+        }),
+      );
+
+      // 2) Delayed heartbeat across setOffline must not restore online status
+      await service1.setOnline(driverId, "forwarder_sandbox", expiry);
+      const hbOfflineIntercept = interceptNextPresenceUpdate();
+      const delayedHbOffline = service2.recordHeartbeat(driverId, "forwarder_sandbox");
+      await hbOfflineIntercept.arrivedPromise;
+      await service1.setOffline(driverId, "forwarder_sandbox");
+      hbOfflineIntercept.release();
+      await expect(delayedHbOffline).resolves.toBeNull();
+
+      reread = await makeService(database).summary(driverId);
+      expect(reread.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          status: "offline",
+          bindingState: "bound_offline",
+        }),
+      );
+
+      // 3) Delayed setOnline across unbind + same-account rebind must reject 409
+      await service1.setOnline(driverId, "forwarder_sandbox", expiry);
+      const onlineIntercept = interceptNextPresenceUpdate();
+      const delayedOnline = service2.setOnline(driverId, "forwarder_sandbox", expiry);
+      await onlineIntercept.arrivedPromise;
+      await service1.unbindAccount(driverId, "forwarder_sandbox");
+      await service1.bindAccount(driverId, "forwarder_sandbox", null);
+      onlineIntercept.release();
+      await expect(delayedOnline).rejects.toMatchObject({
+        status: 409,
+        code: "PLATFORM_ACCOUNT_NOT_BOUND",
+      });
+
+      reread = await makeService(database).summary(driverId);
+      expect(reread.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          accountId: `sandbox-${driverId}`,
+          status: "offline",
+          bindingState: "bound_offline",
+          tokenExpiresAt: null,
+          lastHeartbeatAt: null,
+          lastOnlineAt: null,
+        }),
+      );
     });
 
     it("fails the bind instead of reporting success when the persistence write fails", async () => {

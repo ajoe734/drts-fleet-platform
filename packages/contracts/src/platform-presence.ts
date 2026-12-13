@@ -70,6 +70,11 @@ export interface PlatformPresenceAdapterStatusRecord {
 export interface PlatformPresenceSummary {
   driverId: string;
   presences: PlatformPresenceRecord[];
+  /** Backend-advertised self-service bindable platforms for Driver App
+   * bind/unbind UI. Separated from `presences` so general availability
+   * callers (Shift, Onboarding, Home, Ops) never evaluate synthetic or
+   * post-unbind `not_bound` rows as pending/ineligible platforms. */
+  bindablePlatforms?: PlatformPresenceRecord[];
   adapterStatuses?: PlatformPresenceAdapterStatusRecord[];
   notes?: string[];
 }

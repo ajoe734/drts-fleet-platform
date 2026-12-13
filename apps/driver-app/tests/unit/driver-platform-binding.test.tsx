@@ -435,4 +435,229 @@ describe("PlatformBinding", () => {
       await act(async () => screen.unmount());
     }
   });
+
+  it("Re-review Finding 3: does not show '目前無法在 App 內綁定外部平台' alongside a bindable sandbox button, reads bindablePlatforms, and preserves fallback note when no bindable platform exists", async () => {
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [
+        {
+          driverId: "driver-binding-001",
+          platformCode: "uber",
+          status: "online",
+          bindingState: "bound_online",
+          accountId: "acct-uber-001",
+          eligibility: "eligible",
+          reauthRequired: false,
+          tokenExpiresAt: null,
+          lastOnlineAt: "2026-12-12T08:00:00Z",
+          lastOfflineAt: null,
+          lastHeartbeatAt: "2026-12-12T08:00:00Z",
+          updatedAt: "2026-12-12T08:00:00Z",
+        },
+      ],
+      bindablePlatforms: [notBoundSandbox],
+      adapterStatuses: [],
+    });
+
+    const screen = await mount();
+    try {
+      const texts = allTexts(screen);
+      expect(findBindButton(screen)).toHaveLength(1);
+      expect(texts.some((t) => t.includes("目前無法在 App 內綁定外部平台"))).toBe(
+        false,
+      );
+      expect(texts.some((t) => t.includes("其他外部平台目前無法在 App 內綁定"))).toBe(
+        true,
+      );
+    } finally {
+      await act(async () => screen.unmount());
+    }
+
+    // Without any bindable platform, the fallback note is preserved.
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [
+        {
+          driverId: "driver-binding-001",
+          platformCode: "uber",
+          status: "online",
+          bindingState: "bound_online",
+          accountId: "acct-uber-001",
+          eligibility: "eligible",
+          reauthRequired: false,
+          tokenExpiresAt: null,
+          lastOnlineAt: "2026-12-12T08:00:00Z",
+          lastOfflineAt: null,
+          lastHeartbeatAt: "2026-12-12T08:00:00Z",
+          updatedAt: "2026-12-12T08:00:00Z",
+        },
+      ],
+      adapterStatuses: [],
+    });
+    const nonBindableOnly = await mount();
+    try {
+      const texts = allTexts(nonBindableOnly);
+      expect(findBindButton(nonBindableOnly)).toHaveLength(0);
+      expect(texts.some((t) => t.includes("目前無法在 App 內綁定外部平台"))).toBe(
+        true,
+      );
+    } finally {
+      await act(async () => nonBindableOnly.unmount());
+    }
+  });
+
+  it("Re-review Finding 4a: shows unbound busy platform with dispatch-blocking reason while hiding unbound online/offline", async () => {
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [
+        notBoundSandbox,
+        {
+          driverId: "driver-binding-001",
+          platformCode: "uber",
+          status: "busy",
+          bindingState: "not_bound",
+          accountId: null,
+          eligibility: "eligible",
+          reauthRequired: false,
+          tokenExpiresAt: null,
+          lastOnlineAt: null,
+          lastOfflineAt: null,
+          lastHeartbeatAt: null,
+          updatedAt: "2026-12-12T08:00:00Z",
+        },
+        {
+          driverId: "driver-binding-001",
+          platformCode: "grab",
+          status: "online",
+          bindingState: "not_bound",
+          accountId: null,
+          eligibility: "eligible",
+          reauthRequired: false,
+          tokenExpiresAt: null,
+          lastOnlineAt: null,
+          lastOfflineAt: null,
+          lastHeartbeatAt: null,
+          updatedAt: "2026-12-12T08:00:00Z",
+        },
+      ],
+      adapterStatuses: [],
+    });
+
+    const screen = await mount();
+    try {
+      const texts = allTexts(screen);
+      expect(texts).toContain("Uber");
+      expect(texts).toContain("暫停接單");
+      expect(texts).toContain("載客中");
+      expect(texts.some((t) => t.includes("正在這個平台載客"))).toBe(true);
+      expect(texts).not.toContain("Grab");
+    } finally {
+      await act(async () => screen.unmount());
+    }
+  });
+
+  it("Re-review Finding 4b: uses neutral copy for suspended (e.g. on leave) instead of '帳號已停權' and restores when lifted", async () => {
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [
+        {
+          ...boundSandbox,
+          status: "online",
+          bindingState: "suspended",
+          eligibility: "ineligible",
+          canReceiveOrders: false,
+        },
+      ],
+      adapterStatuses: [],
+    });
+
+    const screen = await mount();
+    try {
+      const texts = allTexts(screen);
+      expect(texts.some((t) => t.includes("停權"))).toBe(false);
+      expect(texts).toContain("暫停派單中");
+    } finally {
+      await act(async () => screen.unmount());
+    }
+
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [
+        {
+          ...boundSandbox,
+          status: "online",
+          bindingState: "bound_online",
+          eligibility: "eligible",
+          canReceiveOrders: true,
+        },
+      ],
+      adapterStatuses: [],
+    });
+
+    const restored = await mount();
+    try {
+      const texts = allTexts(restored);
+      expect(texts).toContain("可接單");
+      expect(texts).toContain("已綁定．上線");
+      expect(texts).not.toContain("暫停派單中");
+    } finally {
+      await act(async () => restored.unmount());
+    }
+  });
+
+  it("Re-review Finding 5: ignores stale pre-unbind GET response delivered after unbind and fresh GET", async () => {
+    let resolveStaleBindGet!: (val: unknown) => void;
+    const staleBindGet = new Promise((r) => {
+      resolveStaleBindGet = r;
+    });
+
+    // Initial mount GET -> not_bound
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [notBoundSandbox],
+      adapterStatuses: [],
+    });
+    // First action: bind -> returns bound_offline, but its follow-up GET hangs!
+    post.mockResolvedValueOnce(boundSandbox);
+    getPlatformPresence.mockImplementationOnce(() => staleBindGet);
+
+    const screen = await mount();
+    try {
+      const [bindBtn] = findBindButton(screen);
+      await act(async () => {
+        (bindBtn.props.onPress as () => void)();
+      });
+      // Button is already open & says "解除綁定" from reconcilePresenceRecord.
+      expect(allTexts(screen)).toContain("解除綁定");
+
+      // Second action: unbind -> returns not_bound and its fresh GET completes immediately.
+      post.mockResolvedValueOnce(notBoundSandbox);
+      getPlatformPresence.mockResolvedValueOnce({
+        driverId: "driver-binding-001",
+        presences: [notBoundSandbox],
+        adapterStatuses: [],
+      });
+      const [unbindBtn] = findBindButton(screen);
+      await act(async () => {
+        (unbindBtn.props.onPress as () => void)();
+      });
+      expect(allTexts(screen)).toContain("綁定帳號");
+
+      // Now deliver the stale post-bind GET (`bound_offline`). Must be ignored!
+      await act(async () => {
+        resolveStaleBindGet({
+          driverId: "driver-binding-001",
+          presences: [boundSandbox],
+          adapterStatuses: [],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const texts = allTexts(screen);
+      expect(texts).toContain("綁定帳號");
+      expect(texts).not.toContain("解除綁定");
+    } finally {
+      await act(async () => screen.unmount());
+    }
+  });
 });

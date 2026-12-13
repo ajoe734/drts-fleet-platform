@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Ionicons } from "@expo/vector-icons";
 import * as Linking from "expo-linking";
 import { Redirect } from "expo-router";
@@ -186,6 +186,30 @@ function isBindablePlatform(platformCode: PlatformCode): boolean {
   return platformCode === PLATFORM_CODE_FORWARDER_SANDBOX;
 }
 
+function filterVisiblePresences(
+  records: PlatformPresenceRecord[],
+): PlatformPresenceRecord[] {
+  return records.filter(
+    (record) =>
+      isRealPlatformPresence(record) ||
+      (record.bindingState === "not_bound" &&
+        isBindablePlatform(record.platformCode)),
+  );
+}
+
+function mergeVisiblePresences(
+  summary: PlatformPresenceViewSummary,
+): PlatformPresenceRecord[] {
+  const byCode = new Map<PlatformCode, PlatformPresenceRecord>();
+  for (const record of summary.bindablePlatforms ?? []) {
+    byCode.set(record.platformCode, record);
+  }
+  for (const record of summary.presences ?? []) {
+    byCode.set(record.platformCode, record);
+  }
+  return filterVisiblePresences(Array.from(byCode.values()));
+}
+
 function canAcceptOrders(
   record: PlatformPresenceViewRecord,
   adapterStatus?: PlatformPresenceAdapterStatusRecord,
@@ -204,7 +228,10 @@ function canAcceptOrders(
 }
 
 function getStatusLabel(item: EnrichedPresence): string {
-  if (item.record.bindingState === "not_bound") {
+  if (
+    item.record.bindingState === "not_bound" &&
+    item.record.status !== "busy"
+  ) {
     return driverMessage("m2028");
   }
   if (item.record.bindingState === "incident_hold") {
@@ -249,7 +276,10 @@ function getStatusLabel(item: EnrichedPresence): string {
 }
 
 function getStatusTone(item: EnrichedPresence): EnrichedPresence["statusTone"] {
-  if (item.record.bindingState === "not_bound") {
+  if (
+    item.record.bindingState === "not_bound" &&
+    item.record.status !== "busy"
+  ) {
     return "neutral";
   }
   if (
@@ -626,28 +656,31 @@ export default function PlatformPresenceScreen() {
   const [actionError, setActionError] = useState<string | (() => string) | null>(
     null,
   );
+  const mountedRef = useRef(true);
+  const requestEpochRef = useRef(0);
+  const manualRefreshRef = useRef(0);
 
   const isProvisioned = isDriverIdentityProvisioned();
 
   useEffect(() => {
+    mountedRef.current = true;
     const unregister = registerProtectedCacheClearHandler(() => {
+      ++requestEpochRef.current;
       setSummary(null);
     });
-    return () => unregister();
+    return () => {
+      mountedRef.current = false;
+      ++requestEpochRef.current;
+      unregister();
+    };
   }, []);
-
-  const filterVisiblePresences = (records: PlatformPresenceRecord[]) =>
-    records.filter(
-      (record) =>
-        isRealPlatformPresence(record) ||
-        (record.bindingState === "not_bound" &&
-          isBindablePlatform(record.platformCode)),
-    );
 
   const loadPresence = async ({
     silent = false,
   }: { silent?: boolean } = {}) => {
+    const requestId = ++requestEpochRef.current;
     if (!isDriverIdentityProvisioned()) {
+      if (!mountedRef.current || requestId !== requestEpochRef.current) return;
       setSummary(null);
       setLoading(false);
       return;
@@ -658,18 +691,24 @@ export default function PlatformPresenceScreen() {
     try {
       const nextSummary =
         (await client.getPlatformPresence()) as PlatformPresenceViewSummary;
+      if (!mountedRef.current || requestId !== requestEpochRef.current) {
+        return;
+      }
       setSummary({
         ...nextSummary,
         // Unbound leftovers from the old in-app bind form are not bindings,
         // but a backend-synthesized `not_bound` row for a bindable platform
         // is kept so the driver can still be offered the bind action.
-        presences: filterVisiblePresences(nextSummary.presences ?? []),
+        presences: mergeVisiblePresences(nextSummary),
         refreshTier: nextSummary.refreshTier ?? "medium",
       });
       setError(null);
       setStalePlatformCode(null);
       setLastLoadedAt(new Date().toISOString());
     } catch (loadError) {
+      if (!mountedRef.current || requestId !== requestEpochRef.current) {
+        return;
+      }
       setError(() => () =>
         driverMessage("m0355", [toErrorMessage(loadError)]),
       );
@@ -677,7 +716,9 @@ export default function PlatformPresenceScreen() {
         setSummary(null);
       }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && requestId === requestEpochRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -694,9 +735,15 @@ export default function PlatformPresenceScreen() {
   }, [isProvisioned]);
 
   const onRefresh = async () => {
+    const refreshId = ++manualRefreshRef.current;
     setRefreshing(true);
-    await loadPresence();
-    setRefreshing(false);
+    try {
+      await loadPresence();
+    } finally {
+      if (mountedRef.current && refreshId === manualRefreshRef.current) {
+        setRefreshing(false);
+      }
+    }
   };
 
   const enrichedPresences = useMemo<EnrichedPresence[]>(() => {
@@ -720,7 +767,8 @@ export default function PlatformPresenceScreen() {
       .map<EnrichedPresence>((rawRecord) => {
         const record = rawRecord as PlatformPresenceViewRecord;
         const adapterStatus = adapterMap.get(record.platformCode);
-        const isNotBound = record.bindingState === "not_bound";
+        const isNotBound =
+          record.bindingState === "not_bound" && record.status !== "busy";
         const isIncidentHold = record.bindingState === "incident_hold";
         const canReceive = canAcceptOrders(record, adapterStatus);
         const blockingReasons = isNotBound
@@ -906,6 +954,7 @@ export default function PlatformPresenceScreen() {
     failureMessageKey: "m2026" | "m2027",
   ) => {
     const platformCode = item.record.platformCode;
+    ++requestEpochRef.current;
     setPendingPlatformCode(platformCode);
     setActionError(null);
     let updated: PlatformPresenceRecord | undefined;
@@ -915,6 +964,7 @@ export default function PlatformPresenceScreen() {
         { body: { platformCode } },
       );
     } catch (mutationError) {
+      if (!mountedRef.current) return;
       setActionError(() => () =>
         driverMessage(failureMessageKey, [toErrorMessage(mutationError)]),
       );
@@ -922,6 +972,8 @@ export default function PlatformPresenceScreen() {
       return;
     }
 
+    if (!mountedRef.current) return;
+    ++requestEpochRef.current;
     reconcilePresenceRecord(updated, platformCode);
     setPendingPlatformCode(null);
     await loadPresence({ silent: true });

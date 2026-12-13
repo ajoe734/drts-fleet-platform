@@ -8120,8 +8120,8 @@ export const DRIVER_UI_MESSAGES = {
     en: "Bound · Online",
   },
   m2031: {
-    zhTW: "帳號已停權",
-    en: "Account suspended",
+    zhTW: "暫停派單中",
+    en: "Dispatch paused",
   },
   m2032: {
     zhTW: "事故暫停中",
@@ -8130,6 +8130,18 @@ export const DRIVER_UI_MESSAGES = {
   m2033: {
     zhTW: "平台連線不穩定",
     en: "Platform connection degraded",
+  },
+  m2034: {
+    zhTW: "目前僅支援在 App 內綁定測試平台，其他外部平台尚無法於 App 內綁定。車隊派單不用綁定，上班打卡後就能接單。",
+    en: "Only supported test platforms can be bound in the app right now; other external platforms cannot be bound in-app yet. Fleet dispatch needs no binding—clock in to accept tasks.",
+  },
+  m2035: {
+    zhTW: "新的派單暫時不會送達。目前僅支援在 App 內綁定測試平台，其他外部平台尚無法於 App 內綁定。",
+    en: "New dispatches will not arrive right now. Only supported test platforms can be bound in the app right now; other external platforms cannot be bound in-app yet.",
+  },
+  m2036: {
+    zhTW: "其他外部平台目前無法在 App 內綁定，僅提供狀態檢視。車隊派單不用綁定，上班打卡後就能接單。",
+    en: "Other external platforms cannot be bound in the app yet and are view-only here. Fleet dispatch needs no binding—clock in to accept tasks.",
   },
 } as const;
 

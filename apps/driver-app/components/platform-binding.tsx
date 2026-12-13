@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   StyleSheet,
@@ -50,6 +50,19 @@ function getPlatformDisplayName(record: PlatformPresenceRecord): string {
 // stay read-only here.
 function isBindablePlatform(platformCode: PlatformCode): boolean {
   return platformCode === PLATFORM_CODE_FORWARDER_SANDBOX;
+}
+
+function mergeSummaryPresences(
+  summary: PlatformPresenceSummary,
+): PlatformPresenceRecord[] {
+  const byCode = new Map<PlatformCode, PlatformPresenceRecord>();
+  for (const record of summary.bindablePlatforms ?? []) {
+    byCode.set(record.platformCode, record);
+  }
+  for (const record of summary.presences ?? []) {
+    byCode.set(record.platformCode, record);
+  }
+  return Array.from(byCode.values());
 }
 
 function getBindingStateLabel(
@@ -122,35 +135,42 @@ export function PlatformBinding({
   const [actionError, setActionError] = useState<
     string | (() => string) | null
   >(null);
+  const mountedRef = useRef(true);
+  const requestEpochRef = useRef(0);
 
-  const loadSummary = async () => {
-    const summary = await getDriverClient().getPlatformPresence();
-    setPresences(summary.presences ?? []);
-    setAdapterStatuses(summary.adapterStatuses ?? []);
-    setStalePlatformCode(null);
+  const refreshSummary = async () => {
+    const requestId = ++requestEpochRef.current;
+    try {
+      const summary = await getDriverClient().getPlatformPresence();
+      if (!mountedRef.current || requestId !== requestEpochRef.current) {
+        return;
+      }
+      setPresences(mergeSummaryPresences(summary));
+      setAdapterStatuses(summary.adapterStatuses ?? []);
+      setStalePlatformCode(null);
+      setLoadError(null);
+    } catch (error) {
+      if (!mountedRef.current || requestId !== requestEpochRef.current) {
+        return;
+      }
+      setLoadError(() => () =>
+        driverMessage("m1736", [
+          formatDriverError(error, driverMessage("m1010")),
+        ]),
+      );
+    } finally {
+      if (mountedRef.current && requestId === requestEpochRef.current) {
+        setLoading(false);
+      }
+    }
   };
 
   useEffect(() => {
-    let active = true;
-    const load = async () => {
-      try {
-        await loadSummary();
-        if (!active) return;
-        setLoadError(null);
-      } catch (error) {
-        if (!active) return;
-        setLoadError(() => () =>
-          driverMessage("m1736", [
-            formatDriverError(error, driverMessage("m1010")),
-          ]),
-        );
-      } finally {
-        if (active) setLoading(false);
-      }
-    };
-    void load();
+    mountedRef.current = true;
+    void refreshSummary();
     return () => {
-      active = false;
+      mountedRef.current = false;
+      ++requestEpochRef.current;
     };
   }, []);
 
@@ -181,6 +201,7 @@ export function PlatformBinding({
     endpoint: "/api/platform-presence/bind" | "/api/platform-presence/unbind",
     failureMessageKey: "m2026" | "m2027",
   ) => {
+    ++requestEpochRef.current;
     setPendingPlatformCode(platformCode);
     setActionError(null);
     let updated: PlatformPresenceRecord | undefined;
@@ -190,6 +211,7 @@ export function PlatformBinding({
         { body: { platformCode } },
       );
     } catch (error) {
+      if (!mountedRef.current) return;
       setActionError(() => () =>
         driverMessage(failureMessageKey, [
           formatDriverError(error, driverMessage("m1010")),
@@ -199,19 +221,11 @@ export function PlatformBinding({
       return;
     }
 
+    if (!mountedRef.current) return;
+    ++requestEpochRef.current;
     reconcilePresenceRecord(updated, platformCode);
     setPendingPlatformCode(null);
-
-    try {
-      await loadSummary();
-      setLoadError(null);
-    } catch (refreshError) {
-      setLoadError(() => () =>
-        driverMessage("m1736", [
-          formatDriverError(refreshError, driverMessage("m1010")),
-        ]),
-      );
-    }
+    await refreshSummary();
   };
 
   const handleBind = (platformCode: PlatformCode) =>
@@ -241,7 +255,8 @@ export function PlatformBinding({
     )
     .map((record) => {
       const adapterStatus = adapterStatusMap.get(record.platformCode);
-      const isNotBound = record.bindingState === "not_bound";
+      const isBusy = record.status === "busy";
+      const isNotBound = record.bindingState === "not_bound" && !isBusy;
       const isIncidentHold = record.bindingState === "incident_hold";
       const canReceive = canAcceptOrders(record, adapterStatus);
       const bound = Boolean(record.accountId?.trim());
@@ -259,7 +274,10 @@ export function PlatformBinding({
         canReceive,
         isNotBound,
         reasons,
-        bindingLabel: getBindingStateLabel(record.bindingState),
+        bindingLabel:
+          isBusy && record.bindingState === "not_bound"
+            ? driverMessage("m1789")
+            : getBindingStateLabel(record.bindingState),
         bindable: isBindablePlatform(record.platformCode),
         bound,
       };
@@ -270,6 +288,7 @@ export function PlatformBinding({
         getDriverLocaleTag(locale),
       ),
     );
+  const hasBindablePlatform = rows.some((row) => row.bindable);
   const hasNonBindablePlatform = rows.some((row) => !row.bindable);
 
   return (
@@ -369,7 +388,9 @@ export function PlatformBinding({
 
       {hasNonBindablePlatform ? (
         <Text style={styles.contactNote}>
-          {driverStrings.platformPresence.noInAppBinding}
+          {hasBindablePlatform
+            ? driverMessage("m2036")
+            : driverStrings.platformPresence.noInAppBinding}
         </Text>
       ) : null}
     </View>

@@ -449,4 +449,202 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
       await act(async () => screen.unmount());
     }
   });
+
+  it("Re-review Finding 4a: shows unbound busy platform as needing attention with busy reason while hiding unbound online/offline", async () => {
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-screen-001",
+      presences: [
+        notBoundSandbox,
+        {
+          ...notBoundSandbox,
+          platformCode: "uber",
+          status: "busy",
+          bindingState: "not_bound",
+          accountId: null,
+          eligibility: "eligible",
+        },
+        {
+          ...notBoundSandbox,
+          platformCode: "grab",
+          status: "online",
+          bindingState: "not_bound",
+          accountId: null,
+          eligibility: "eligible",
+        },
+      ],
+      adapterStatuses: [],
+    });
+
+    const screen = await mount();
+    try {
+      const texts = visibleText(screen);
+      expect(texts).toContain("2 個平台 · 0 可接單 · 1 需處理");
+      expect(texts).toContain("Uber");
+      expect(texts).toContain("載客中");
+      expect(texts.some((t) => t.includes("正在這個平台載客"))).toBe(true);
+      expect(texts).not.toContain("Grab");
+    } finally {
+      await act(async () => screen.unmount());
+    }
+  });
+
+  it("Re-review Finding 3: renders bindablePlatforms catalog row without ineligible/under-review banner", async () => {
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-screen-001",
+      presences: [],
+      bindablePlatforms: [notBoundSandbox],
+      adapterStatuses: [
+        {
+          platformCode: "forwarder_sandbox",
+          status: "healthy",
+          blockingReason: null,
+          lastSyncAt: null,
+        },
+      ],
+    });
+
+    const screen = await mount();
+    try {
+      const texts = visibleText(screen);
+      expect(texts).toContain("尚未綁定");
+      expect(texts).toContain("綁定帳號");
+      expect(texts.some((t) => t.includes("目前不符合派單資格"))).toBe(false);
+      expect(texts.some((t) => t.includes("資格審核中"))).toBe(false);
+    } finally {
+      await act(async () => screen.unmount());
+    }
+  });
+
+  it("Re-review Finding 4b: uses neutral copy for suspended (e.g. on leave) instead of '帳號已停權' and restores when lifted", async () => {
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-screen-001",
+      presences: [
+        {
+          ...notBoundSandbox,
+          status: "online",
+          bindingState: "suspended",
+          accountId: "sandbox-driver-screen-001",
+          eligibility: "ineligible",
+          canReceiveOrders: false,
+        },
+      ],
+      adapterStatuses: [],
+    });
+
+    const screen = await mount();
+    try {
+      const texts = visibleText(screen);
+      expect(texts.some((t) => t.includes("停權"))).toBe(false);
+      expect(texts).toContain("暫停派單中");
+    } finally {
+      await act(async () => screen.unmount());
+    }
+
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-screen-001",
+      presences: [
+        {
+          ...notBoundSandbox,
+          status: "online",
+          bindingState: "bound_online",
+          accountId: "sandbox-driver-screen-001",
+          eligibility: "eligible",
+          canReceiveOrders: true,
+        },
+      ],
+      adapterStatuses: [],
+    });
+
+    const restored = await mount();
+    try {
+      const texts = visibleText(restored);
+      expect(texts).toContain("可以接單");
+      expect(texts).not.toContain("暫停派單中");
+    } finally {
+      await act(async () => restored.unmount());
+    }
+  });
+
+  it("Re-review Finding 5: ignores stale pre-unbind GET and superseded manual refresh responses delivered out of order", async () => {
+    const boundSandbox = {
+      ...notBoundSandbox,
+      bindingState: "bound_offline",
+      accountId: "sandbox-driver-screen-001",
+      eligibility: "eligible",
+      canReceiveOrders: false,
+    };
+    let resolveStaleBindGet!: (val: unknown) => void;
+    const staleBindGet = new Promise((r) => {
+      resolveStaleBindGet = r;
+    });
+    let resolveStaleManualRefresh!: (val: unknown) => void;
+    const staleManualRefresh = new Promise((r) => {
+      resolveStaleManualRefresh = r;
+    });
+
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-screen-001",
+      presences: [],
+      bindablePlatforms: [notBoundSandbox],
+      adapterStatuses: [],
+    });
+    post.mockResolvedValueOnce(boundSandbox);
+    getPlatformPresence.mockImplementationOnce(() => staleBindGet);
+
+    const screen = await mount();
+    try {
+      const bindBtns = findActionButtons(screen);
+      await act(async () => {
+        (bindBtns[bindBtns.length - 1]!.props.onPress as () => void)();
+      });
+      expect(visibleText(screen)).toContain("解除綁定");
+
+      // Also start a manual refresh while bound, and let it hang before unbind.
+      getPlatformPresence.mockImplementationOnce(() => staleManualRefresh);
+      const refreshBtn = findActionButtons(screen).find((btn) =>
+        visibleText({ root: btn } as unknown as Renderer).some((t) =>
+          t.includes("重新整理"),
+        ),
+      );
+      if (refreshBtn) {
+        await act(async () => {
+          (refreshBtn.props.onPress as () => void)();
+        });
+      }
+
+      post.mockResolvedValueOnce(notBoundSandbox);
+      getPlatformPresence.mockResolvedValueOnce({
+        driverId: "driver-screen-001",
+        presences: [],
+        bindablePlatforms: [notBoundSandbox],
+        adapterStatuses: [],
+      });
+      const unbindBtns = findActionButtons(screen);
+      await act(async () => {
+        (unbindBtns[unbindBtns.length - 1]!.props.onPress as () => void)();
+      });
+      expect(visibleText(screen)).toContain("綁定帳號");
+
+      await act(async () => {
+        resolveStaleBindGet({
+          driverId: "driver-screen-001",
+          presences: [boundSandbox],
+          adapterStatuses: [],
+        });
+        resolveStaleManualRefresh({
+          driverId: "driver-screen-001",
+          presences: [boundSandbox],
+          adapterStatuses: [],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const texts = visibleText(screen);
+      expect(texts).toContain("綁定帳號");
+      expect(texts).not.toContain("解除綁定");
+    } finally {
+      await act(async () => screen.unmount());
+    }
+  });
 });

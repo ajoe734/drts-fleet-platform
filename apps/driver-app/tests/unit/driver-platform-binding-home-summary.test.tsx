@@ -340,4 +340,105 @@ describe("DriverHomeScreen externalPresences filtering for not_bound", () => {
       await act(async () => screen.unmount());
     }
   });
+
+  it("Re-review Finding 3: scopes home explanation when bindablePlatforms exists while preserving legacy copy when no bindable platform exists", async () => {
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-home-001",
+      presences: [],
+      bindablePlatforms: [
+        {
+          driverId: "driver-home-001",
+          platformCode: "forwarder_sandbox",
+          status: "offline",
+          bindingState: "not_bound",
+          accountId: null,
+          eligibility: "pending",
+          reauthRequired: false,
+          tokenExpiresAt: null,
+          lastOnlineAt: null,
+          lastOfflineAt: null,
+          lastHeartbeatAt: null,
+          updatedAt: "2026-12-13T08:00:00Z",
+        },
+      ],
+      adapterStatuses: [],
+    });
+
+    const screen = await mountHome();
+    try {
+      const texts = visibleText(screen);
+      expect(texts.some((t) => t.includes("目前無法在 App 內綁定外部平台"))).toBe(
+        false,
+      );
+      expect(texts.some((t) => t.includes("僅支援在 App 內綁定測試平台"))).toBe(
+        true,
+      );
+    } finally {
+      await act(async () => screen.unmount());
+    }
+
+    // Legacy API (no bindablePlatforms, presences: []) preserves original fallback copy.
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-home-001",
+      presences: [],
+      adapterStatuses: [],
+    });
+
+    const legacyScreen = await mountHome();
+    try {
+      const texts = visibleText(legacyScreen);
+      expect(texts.some((t) => t.includes("目前無法在 App 內綁定外部平台"))).toBe(
+        true,
+      );
+    } finally {
+      await act(async () => legacyScreen.unmount());
+    }
+  });
+
+  it("Re-review Finding 4a: shows unbound busy platform with busy reason on Home while hiding unbound online/offline", async () => {
+    getPlatformPresence.mockResolvedValue({
+      driverId: "driver-home-001",
+      presences: [
+        {
+          driverId: "driver-home-001",
+          platformCode: "uber",
+          status: "busy",
+          bindingState: "not_bound",
+          accountId: null,
+          eligibility: "eligible",
+          reauthRequired: false,
+          tokenExpiresAt: null,
+          lastOnlineAt: null,
+          lastOfflineAt: null,
+          lastHeartbeatAt: null,
+          updatedAt: "2026-12-13T08:00:00Z",
+        },
+        {
+          driverId: "driver-home-001",
+          platformCode: "grab",
+          status: "online",
+          bindingState: "not_bound",
+          accountId: null,
+          eligibility: "eligible",
+          reauthRequired: false,
+          tokenExpiresAt: null,
+          lastOnlineAt: null,
+          lastOfflineAt: null,
+          lastHeartbeatAt: null,
+          updatedAt: "2026-12-13T08:00:00Z",
+        },
+      ],
+      adapterStatuses: [],
+    });
+
+    const screen = await mountHome();
+    try {
+      const texts = visibleText(screen);
+      expect(texts).toContain("Uber");
+      expect(texts).toContain("正在這個平台載客");
+      expect(texts).not.toContain("Grab");
+    } finally {
+      await act(async () => screen.unmount());
+    }
+  });
 });
