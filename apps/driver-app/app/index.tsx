@@ -1837,18 +1837,67 @@ export default function WorkspaceIndex() {
     workspace.shiftLoadError,
   ]);
 
+  const ownedDispatchBlock =
+    workspace.platformSummary?.ownedDispatchBlock ?? null;
+  const isExternalPresenceLiveOnline = useCallback(
+    (record: PlatformPresenceRecord): boolean => {
+      if (
+        record.status !== "online" ||
+        record.reauthRequired ||
+        record.eligibility === "ineligible" ||
+        record.bindingState === "incident_hold" ||
+        record.bindingState === "suspended" ||
+        record.bindingState === "degraded" ||
+        record.canReceiveOrders === false ||
+        adapterStatusByCode[record.platformCode]?.status === "down"
+      ) {
+        return false;
+      }
+      if (
+        ownedDispatchBlock?.reason === "heartbeat_expired" &&
+        record.platformCode !== PLATFORM_CODE_FORWARDER_SANDBOX &&
+        (record.platformCode === ownedDispatchBlock.platformCode ||
+          Boolean(record.accountId?.trim()))
+      ) {
+        return false;
+      }
+      return true;
+    },
+    [adapterStatusByCode, ownedDispatchBlock],
+  );
+
   const onlinePlatformCount = useMemo(
     () =>
-      externalPresences.filter(
-        (record) =>
-          record.status === "online" &&
-          !record.reauthRequired &&
-          record.eligibility !== "ineligible" &&
-          record.bindingState !== "incident_hold" &&
-          record.bindingState !== "suspended",
+      externalPresences.filter((record) =>
+        isExternalPresenceLiveOnline(record),
       ).length + (isDriverOnShift && !hasDriverDispatchSuppression ? 1 : 0),
-    [externalPresences, hasDriverDispatchSuppression, isDriverOnShift],
+    [
+      externalPresences,
+      hasDriverDispatchSuppression,
+      isDriverOnShift,
+      isExternalPresenceLiveOnline,
+    ],
   );
+
+  // Authoritative dispatch readiness excludes test-only forwarder_sandbox and
+  // any backend-suppressed state so home prompts never advertise fleet standby
+  // or incoming dispatch while owned-fleet dispatch is blocked.
+  const dispatchReadyPlatformCount = useMemo(() => {
+    if (hasDriverDispatchSuppression) {
+      return 0;
+    }
+    const liveRealPlatformCount = externalPresences.filter(
+      (record) =>
+        record.platformCode !== PLATFORM_CODE_FORWARDER_SANDBOX &&
+        isExternalPresenceLiveOnline(record),
+    ).length;
+    return liveRealPlatformCount + (isDriverOnShift ? 1 : 0);
+  }, [
+    externalPresences,
+    hasDriverDispatchSuppression,
+    isDriverOnShift,
+    isExternalPresenceLiveOnline,
+  ]);
 
   const degradedPlatformCount = useMemo(
     () =>
@@ -2022,7 +2071,8 @@ export default function WorkspaceIndex() {
     if (
       taskSummary.pendingCount === 0 &&
       taskSummary.orderedTasks.length === 0 &&
-      onlinePlatformCount > 0
+      !hasDriverDispatchSuppression &&
+      dispatchReadyPlatformCount > 0
     ) {
       return {
         tone: "info",
@@ -2061,6 +2111,7 @@ export default function WorkspaceIndex() {
     hasDriverDispatchSuppression,
     locale,
     onlinePlatformCount,
+    dispatchReadyPlatformCount,
     degradedPlatformCount,
     taskSummary.activeTripTask,
     taskSummary.actionRequiredTask,
@@ -2335,34 +2386,35 @@ export default function WorkspaceIndex() {
       };
     }
 
-    if (onlinePlatformCount === 0) {
-      if (hasDriverDispatchSuppression) {
-        return {
-          state: "go_online",
-          tone: driverIncidentHeld ? "danger" : "warn",
-          eyebrow: driverMessage("m0944"),
-          title: driverIncidentHeld
-            ? driverMessage("m2032")
-            : driverMessage("m2031"),
-          detail: driverIncidentHeld
-            ? driverMessage("m2037")
-            : driverOnLeave
-              ? driverMessage("m2045")
-              : realBusyOwnedBlock
-                ? driverMessage("m2039")
-                : isDriverOnShift
-                  ? driverMessage("m2041")
-                  : driverMessage("m2046"),
-          meta: "",
-          primaryAction: createWorkspaceAction(
-            "/platform-presence",
-            "open_platform_presence",
-          ),
-          secondaryAction: workspace.shiftFeatureEnabled
-            ? createWorkspaceAction("/shift", "open_shift")
-            : null,
-        };
-      }
+    if (hasDriverDispatchSuppression) {
+      return {
+        state: "go_online",
+        tone: driverIncidentHeld ? "danger" : "warn",
+        eyebrow: driverMessage("m0944"),
+        title: driverIncidentHeld
+          ? driverMessage("m2032")
+          : driverMessage("m2031"),
+        detail: driverIncidentHeld
+          ? driverMessage("m2037")
+          : driverOnLeave
+            ? driverMessage("m2045")
+            : realBusyOwnedBlock
+              ? driverMessage("m2039")
+              : isDriverOnShift
+                ? driverMessage("m2041")
+                : driverMessage("m2046"),
+        meta: "",
+        primaryAction: createWorkspaceAction(
+          "/platform-presence",
+          "open_platform_presence",
+        ),
+        secondaryAction: workspace.shiftFeatureEnabled
+          ? createWorkspaceAction("/shift", "open_shift")
+          : null,
+      };
+    }
+
+    if (dispatchReadyPlatformCount === 0) {
       return {
         state: "go_online",
         tone: "info",
@@ -2403,6 +2455,7 @@ export default function WorkspaceIndex() {
       secondaryAction: createWorkspaceAction("/earnings", "open_earnings"),
     };
   }, [
+    dispatchReadyPlatformCount,
     driverIncidentHeld,
     driverOnLeave,
     hasBindablePlatforms,
@@ -2410,7 +2463,6 @@ export default function WorkspaceIndex() {
     isDriverOnShift,
     locale,
     offShiftDispatchNote,
-    onlinePlatformCount,
     realBusyOwnedBlock,
     reauthPlatforms,
     taskSummary.actionRequiredTask,
