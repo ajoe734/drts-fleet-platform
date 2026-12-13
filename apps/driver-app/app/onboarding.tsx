@@ -1415,7 +1415,16 @@ export default function OnboardingScreen() {
     ) {
       return {
         title: driverMessage("m1359"),
-        meta: driverMessage("m1848"),
+        meta:
+          ownedDispatchBlock === "incident_hold"
+            ? driverMessage("m2037")
+            : platformSummary?.driverSuppression?.onLeave === true
+              ? driverMessage("m2045")
+              : ownedDispatchBlock === "busy_real_platform"
+                ? driverMessage("m2039")
+                : ownedDispatchBlock === "presence_blocked"
+                  ? driverMessage("m2046")
+                  : driverMessage("m1848"),
         primaryLabel: driverMessage("m0939"),
         primaryRoute: "/shift" as WorkspaceRoute,
         secondaryLabel: driverMessage("m0979"),
@@ -1460,6 +1469,8 @@ export default function OnboardingScreen() {
     isDriverOnShift,
     loadingShiftData,
     locale,
+    ownedDispatchBlock,
+    platformSummary?.driverSuppression?.onLeave,
     readyExternalCount,
     reauthPlatforms.length,
     shiftFeatureEnabled,

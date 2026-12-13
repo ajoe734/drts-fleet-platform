@@ -1072,3 +1072,435 @@ describe("Round 10 Finding 2: out-of-order cross-tab POST responses and uncertai
     }
   });
 });
+
+describe("Round 10b Finding 2: uncertain POST transport failure & 409-with-GET-failure recovery", () => {
+  function hasEnabledButton(screen: Renderer, label: string): boolean {
+    return (
+      screen.root.findAll(
+        (node) =>
+          (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+          typeof node.props.onPress === "function" &&
+          !node.props.disabled &&
+          flattenChildren(node.props.children).includes(label),
+      ).length > 0
+    );
+  }
+
+  function hasDisabledButton(screen: Renderer, label: string): boolean {
+    return (
+      screen.root.findAll(
+        (node) =>
+          (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+          Boolean(node.props.disabled) &&
+          flattenChildren(node.props.children).includes(label),
+      ).length > 0
+    );
+  }
+
+  it("single-mounted PlatformBinding: bind timeout after backend write disables action, does not retry POST, and recovers via GET (both failed-first-GET and immediate-GET)", async () => {
+    // Sub-case A: bind committed on backend, transport throws timeout, immediate recovery GET fails once, then 15s/30s retry GET succeeds.
+    mockState.accountsByDriver.set("driver-sync-001", null);
+    let settingsBinding!: Renderer;
+    await act(async () => {
+      settingsBinding = create(<PlatformBinding />) as Renderer;
+    });
+    await flush();
+
+    try {
+      expect(visibleTexts(settingsBinding)).toContain("綁定帳號");
+      post.mockImplementationOnce(async () => {
+        mockState.bindCalls += 1;
+        mockState.accountsByDriver.set("driver-sync-001", "sandbox-driver-sync-001");
+        throw new Error("Request timeout");
+      });
+      getPlatformPresence.mockRejectedValueOnce(new Error("transient GET failure"));
+
+      await act(async () => {
+        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
+      });
+      await flush();
+
+      expect(mockState.bindCalls).toBe(1);
+      expect(mockState.accountsByDriver.get("driver-sync-001")).toBe("sandbox-driver-sync-001");
+      expect(hasEnabledButton(settingsBinding, "綁定帳號")).toBe(false);
+      expect(hasDisabledButton(settingsBinding, "綁定帳號")).toBe(true);
+
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      await flush();
+
+      expect(mockState.bindCalls).toBe(1);
+      expect(visibleTexts(settingsBinding)).toContain("已綁定．離線");
+      expect(hasEnabledButton(settingsBinding, "解除綁定")).toBe(true);
+      expect(visibleTexts(settingsBinding).join("\n")).not.toContain("綁定失敗");
+    } finally {
+      await act(async () => {
+        settingsBinding.unmount();
+      });
+    }
+
+    // Sub-case B: bind committed on backend, transport throws timeout, immediate recovery GET succeeds.
+    mockState.accountsByDriver.set("driver-sync-001", null);
+    mockState.bindCalls = 0;
+    await act(async () => {
+      settingsBinding = create(<PlatformBinding />) as Renderer;
+    });
+    await flush();
+
+    try {
+      post.mockImplementationOnce(async () => {
+        mockState.bindCalls += 1;
+        mockState.accountsByDriver.set("driver-sync-001", "sandbox-driver-sync-001");
+        throw new Error("Request timeout");
+      });
+
+      await act(async () => {
+        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
+      });
+      await flush();
+
+      expect(mockState.bindCalls).toBe(1);
+      expect(visibleTexts(settingsBinding)).toContain("已綁定．離線");
+      expect(hasEnabledButton(settingsBinding, "解除綁定")).toBe(true);
+      expect(visibleTexts(settingsBinding).join("\n")).not.toContain("綁定失敗");
+    } finally {
+      await act(async () => {
+        settingsBinding.unmount();
+      });
+    }
+  });
+
+  it("bidirectional unbind timeout with both tabs mounted disables uncertain actions and recovers to not_bound within 30s without retrying POST", async () => {
+    for (const initiator of ["settings", "presence"] as const) {
+      mockState.unbindCalls = 0;
+      mockState.accountsByDriver.set("driver-sync-001", "sandbox-driver-sync-001");
+      let settingsBinding!: Renderer;
+      let presenceScreen!: Renderer;
+      await act(async () => {
+        settingsBinding = create(<PlatformBinding />) as Renderer;
+        presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+      });
+      await flush();
+
+      try {
+        const activeTab = initiator === "settings" ? settingsBinding : presenceScreen;
+        post.mockImplementationOnce(async () => {
+          mockState.unbindCalls += 1;
+          mockState.accountsByDriver.set("driver-sync-001", null);
+          throw new Error("Request timeout");
+        });
+        getPlatformPresence
+          .mockRejectedValueOnce(new Error("transient GET failure 1"))
+          .mockRejectedValueOnce(new Error("transient GET failure 2"));
+
+        await act(async () => {
+          (findButtonByText(activeTab, "解除綁定").props.onPress as () => void)();
+        });
+        await flush();
+
+        expect(mockState.unbindCalls).toBe(1);
+        expect(mockState.accountsByDriver.get("driver-sync-001")).toBeNull();
+        expect(hasEnabledButton(settingsBinding, "解除綁定")).toBe(false);
+        expect(hasEnabledButton(presenceScreen, "解除綁定")).toBe(false);
+        expect(hasDisabledButton(settingsBinding, "解除綁定")).toBe(true);
+        expect(hasDisabledButton(presenceScreen, "解除綁定")).toBe(true);
+
+        await act(async () => {
+          vi.advanceTimersByTime(30_000);
+        });
+        await flush();
+
+        expect(mockState.unbindCalls).toBe(1);
+        expect(visibleTexts(settingsBinding)).toContain("尚未綁定");
+        expect(visibleTexts(presenceScreen)).toContain("尚未綁定");
+        expect(hasEnabledButton(settingsBinding, "綁定帳號")).toBe(true);
+        expect(hasEnabledButton(presenceScreen, "綁定帳號")).toBe(true);
+        expect(visibleTexts(settingsBinding).join("\n")).not.toContain("解除綁定失敗");
+        expect(visibleTexts(presenceScreen).join("\n")).not.toContain("解除綁定失敗");
+      } finally {
+        await act(async () => {
+          settingsBinding.unmount();
+          presenceScreen.unmount();
+        });
+      }
+    }
+  });
+
+  it("409 conflict (NOT_BOUND and ALREADY_BOUND) + first recovery GET failure disables stale action and recovers via automatic retry", async () => {
+    // 1) 409 PLATFORM_ACCOUNT_NOT_BOUND on unbind when first recovery GET fails
+    mockState.accountsByDriver.set("driver-sync-001", "sandbox-driver-sync-001");
+    let settingsBinding!: Renderer;
+    let presenceScreen!: Renderer;
+    await act(async () => {
+      settingsBinding = create(<PlatformBinding />) as Renderer;
+      presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+    });
+    await flush();
+
+    try {
+      mockState.accountsByDriver.set("driver-sync-001", null);
+      getPlatformPresence
+        .mockRejectedValueOnce(new Error("transient GET failure 1"))
+        .mockRejectedValueOnce(new Error("transient GET failure 2"));
+
+      await act(async () => {
+        (findButtonByText(settingsBinding, "解除綁定").props.onPress as () => void)();
+      });
+      await flush();
+
+      expect(hasEnabledButton(settingsBinding, "解除綁定")).toBe(false);
+      expect(hasDisabledButton(settingsBinding, "解除綁定")).toBe(true);
+      expect(hasEnabledButton(presenceScreen, "解除綁定")).toBe(false);
+
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      await flush();
+
+      expect(visibleTexts(settingsBinding)).toContain("尚未綁定");
+      expect(visibleTexts(presenceScreen)).toContain("尚未綁定");
+      expect(hasEnabledButton(settingsBinding, "綁定帳號")).toBe(true);
+      expect(hasEnabledButton(presenceScreen, "綁定帳號")).toBe(true);
+      expect(visibleTexts(settingsBinding).join("\n")).not.toContain("解除綁定失敗");
+    } finally {
+      await act(async () => {
+        settingsBinding.unmount();
+        presenceScreen.unmount();
+      });
+    }
+
+    // 2) Reverse: 409 PLATFORM_ACCOUNT_ALREADY_BOUND on bind when first recovery GET fails
+    mockState.accountsByDriver.set("driver-sync-001", null);
+    await act(async () => {
+      settingsBinding = create(<PlatformBinding />) as Renderer;
+      presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+    });
+    await flush();
+
+    try {
+      mockState.accountsByDriver.set("driver-sync-001", "sandbox-driver-sync-001");
+      getPlatformPresence
+        .mockRejectedValueOnce(new Error("transient GET failure 1"))
+        .mockRejectedValueOnce(new Error("transient GET failure 2"));
+
+      await act(async () => {
+        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
+      });
+      await flush();
+
+      expect(hasEnabledButton(settingsBinding, "綁定帳號")).toBe(false);
+      expect(hasDisabledButton(settingsBinding, "綁定帳號")).toBe(true);
+      expect(hasEnabledButton(presenceScreen, "綁定帳號")).toBe(false);
+
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      await flush();
+
+      expect(visibleTexts(settingsBinding)).toContain("已綁定．離線");
+      expect(visibleTexts(presenceScreen)).toContain("離線");
+      expect(hasEnabledButton(settingsBinding, "解除綁定")).toBe(true);
+      expect(hasEnabledButton(presenceScreen, "解除綁定")).toBe(true);
+      expect(visibleTexts(settingsBinding).join("\n")).not.toContain("綁定失敗");
+    } finally {
+      await act(async () => {
+        settingsBinding.unmount();
+        presenceScreen.unmount();
+      });
+    }
+  });
+
+  it("overlapping unbind race: presence unbind held -> settings unbind gets 409 held -> deliver presence success then settings 409 + 1 failed GET recovers to not_bound", async () => {
+    mockState.accountsByDriver.set("driver-sync-001", "sandbox-driver-sync-001");
+    let settingsBinding!: Renderer;
+    let presenceScreen!: Renderer;
+    await act(async () => {
+      settingsBinding = create(<PlatformBinding />) as Renderer;
+      presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+    });
+    await flush();
+
+    try {
+      let resolvePresenceUnbind!: (val: unknown) => void;
+      let rejectSettings409!: (err: unknown) => void;
+      post
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              mockState.unbindCalls += 1;
+              mockState.accountsByDriver.set("driver-sync-001", null);
+              resolvePresenceUnbind = resolve;
+            }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              mockState.unbindCalls += 1;
+              rejectSettings409 = reject;
+            }),
+        );
+
+      await act(async () => {
+        (findButtonByText(presenceScreen, "解除綁定").props.onPress as () => void)();
+        (findButtonByText(settingsBinding, "解除綁定").props.onPress as () => void)();
+      });
+
+      // Deliver presence unbind success first, then settings 409 + fail the follow-up GETs once.
+      getPlatformPresence
+        .mockRejectedValueOnce(new Error("transient GET failure 1"))
+        .mockRejectedValueOnce(new Error("transient GET failure 2"));
+      await act(async () => {
+        resolvePresenceUnbind(makeRecord("driver-sync-001", null));
+        rejectSettings409(
+          makeConflictError(
+            409,
+            "PLATFORM_ACCOUNT_NOT_BOUND",
+            "No forwarder_sandbox account is bound",
+          ),
+        );
+      });
+      await flush();
+
+      expect(hasEnabledButton(settingsBinding, "解除綁定")).toBe(false);
+      expect(hasEnabledButton(presenceScreen, "解除綁定")).toBe(false);
+
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      await flush();
+
+      expect(mockState.unbindCalls).toBe(2);
+      expect(visibleTexts(settingsBinding)).toContain("尚未綁定");
+      expect(visibleTexts(presenceScreen)).toContain("尚未綁定");
+      expect(hasEnabledButton(settingsBinding, "綁定帳號")).toBe(true);
+      expect(hasEnabledButton(presenceScreen, "綁定帳號")).toBe(true);
+    } finally {
+      await act(async () => {
+        settingsBinding.unmount();
+        presenceScreen.unmount();
+      });
+    }
+  });
+
+  it("definite 400/403 pre-write rejections surface error, keep buttons enabled, and do not mark sibling tab stale", async () => {
+    for (const err of [
+      makeConflictError(400, "PLATFORM_BINDING_UNSUPPORTED", "Unsupported platform"),
+      makeConflictError(403, "FORBIDDEN", "Forbidden"),
+    ]) {
+      mockState.accountsByDriver.set("driver-sync-001", null);
+      let settingsBinding!: Renderer;
+      let presenceScreen!: Renderer;
+      await act(async () => {
+        settingsBinding = create(<PlatformBinding />) as Renderer;
+        presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+      });
+      await flush();
+
+      try {
+        const getsBefore = getPlatformPresence.mock.calls.length;
+        post.mockRejectedValueOnce(err);
+
+        await act(async () => {
+          (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
+        });
+        await flush();
+
+        expect(getPlatformPresence.mock.calls.length).toBe(getsBefore);
+        expect(visibleTexts(settingsBinding).join("\n")).toContain("綁定失敗");
+        expect(hasEnabledButton(settingsBinding, "綁定帳號")).toBe(true);
+        expect(hasEnabledButton(presenceScreen, "綁定帳號")).toBe(true);
+      } finally {
+        await act(async () => {
+          settingsBinding.unmount();
+          presenceScreen.unmount();
+        });
+      }
+    }
+  });
+
+  it("isolates logout cache-clear and cross-driver views when a timeout or 409 occurs", async () => {
+    // 1) Logout cache-clear isolation: Driver A's POST times out after cache-clear -> Driver B stays enabled & clean
+    mockState.currentDriverId = "driver-A";
+    mockState.accountsByDriver.set("driver-A", null);
+    mockState.accountsByDriver.set("driver-B", null);
+    let settingsBinding!: Renderer;
+    await act(async () => {
+      settingsBinding = create(<PlatformBinding />) as Renderer;
+    });
+    await flush();
+
+    try {
+      let rejectDriverA!: (err: unknown) => void;
+      post.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectDriverA = reject;
+          }),
+      );
+      await act(async () => {
+        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
+      });
+
+      mockState.currentDriverId = "driver-B";
+      await act(async () => {
+        for (const handler of cacheClearHandlers) {
+          handler();
+        }
+      });
+      await act(async () => {
+        for (const cb of focusCallbacks) cb();
+      });
+      await flush();
+
+      const getsBeforeLateReject = getPlatformPresence.mock.calls.length;
+      await act(async () => {
+        rejectDriverA(new Error("Request timeout"));
+      });
+      await flush();
+
+      expect(getPlatformPresence.mock.calls.length).toBe(getsBeforeLateReject);
+      expect(hasEnabledButton(settingsBinding, "綁定帳號")).toBe(true);
+      expect(visibleTexts(settingsBinding).join("\n")).not.toContain("綁定失敗");
+    } finally {
+      await act(async () => {
+        settingsBinding.unmount();
+      });
+    }
+
+    // 2) Cross-driver isolation: Driver A and Driver B mounted concurrently -> Driver A timeout + failed GET only disables Driver A
+    mockState.currentDriverId = "driver-A";
+    let screenA!: Renderer;
+    await act(async () => {
+      screenA = create(<PlatformBinding />) as Renderer;
+    });
+    await flush();
+
+    mockState.currentDriverId = "driver-B";
+    let screenB!: Renderer;
+    await act(async () => {
+      screenB = create(<PlatformBinding />) as Renderer;
+    });
+    await flush();
+
+    try {
+      mockState.currentDriverId = "driver-A";
+      post.mockRejectedValueOnce(new Error("Request timeout"));
+      getPlatformPresence.mockRejectedValueOnce(new Error("transient GET failure"));
+
+      await act(async () => {
+        (findButtonByText(screenA, "綁定帳號").props.onPress as () => void)();
+      });
+      await flush();
+
+      expect(hasEnabledButton(screenA, "綁定帳號")).toBe(false);
+      expect(hasEnabledButton(screenB, "綁定帳號")).toBe(true);
+      expect(visibleTexts(screenB).join("\n")).not.toContain("綁定失敗");
+    } finally {
+      await act(async () => {
+        screenA.unmount();
+        screenB.unmount();
+      });
+    }
+  });
+});

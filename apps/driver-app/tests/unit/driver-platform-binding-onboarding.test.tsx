@@ -1319,4 +1319,73 @@ describe("OnboardingScreen platform readiness, 7 binding states, and bindable em
     expect(enUncertainText).not.toContain("clock in to accept tasks");
     expect(enUncertainText).not.toMatch(/[\u3400-\u9fff]/u);
   });
+
+  it("Round 10b Finding 1: suppresses off-shift m1848 clock-in dispatch guarantee under incidentHeld, onLeave, and real-platform busy, and restores when cleared", async () => {
+    ports.language = "zh-TW";
+    commitDriverLocale("zh-TW", ports.driverId);
+    ports.listShifts.mockResolvedValue([]);
+    const unboundBindable = makePresence({
+      platformCode: "forwarder_sandbox",
+      accountId: null,
+      status: "offline",
+      eligibility: "pending",
+      bindingState: "not_bound",
+      canReceiveOrders: false,
+    });
+
+    ports.getPlatformPresence
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [],
+          bindablePlatforms: [unboundBindable],
+          driverSuppression: { incidentHeld: true, onLeave: false },
+          ownedDispatchBlock: null,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [],
+          bindablePlatforms: [unboundBindable],
+          driverSuppression: { incidentHeld: false, onLeave: true },
+          ownedDispatchBlock: null,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [
+            makePresence({
+              platformCode: "uber",
+              accountId: null,
+              status: "busy",
+              eligibility: "eligible",
+              bindingState: "not_bound",
+              canReceiveOrders: false,
+            }),
+          ],
+          bindablePlatforms: [unboundBindable],
+          driverSuppression: { incidentHeld: false, onLeave: false },
+          ownedDispatchBlock: { platformCode: "uber", reason: "busy" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [],
+          bindablePlatforms: [unboundBindable],
+          driverSuppression: { incidentHeld: false, onLeave: false },
+          ownedDispatchBlock: null,
+        }),
+      );
+
+    const screen = await mountOnboarding();
+    expect(collectTextNodes(screen).join("\n")).not.toMatch(/上班打卡後就能接/);
+
+    await pressRefreshButton(screen);
+    expect(collectTextNodes(screen).join("\n")).not.toMatch(/上班打卡後就能接/);
+
+    await pressRefreshButton(screen);
+    expect(collectTextNodes(screen).join("\n")).not.toMatch(/上班打卡後就能接/);
+
+    await pressRefreshButton(screen);
+    expect(collectTextNodes(screen).join("\n")).toContain("上班打卡後就能接車隊派單。");
+  });
 });

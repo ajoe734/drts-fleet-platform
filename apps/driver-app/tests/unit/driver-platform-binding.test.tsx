@@ -2,9 +2,10 @@ import React from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { getPlatformPresence, post } = vi.hoisted(() => ({
+const { getPlatformPresence, post, localeState } = vi.hoisted(() => ({
   getPlatformPresence: vi.fn(),
   post: vi.fn(),
+  localeState: { locale: "zh-TW" as "zh-TW" | "en" },
 }));
 
 vi.mock("react-native", () => ({
@@ -25,12 +26,14 @@ vi.mock("@/lib/api-client", () => ({
 vi.mock("@/lib/driver-locale-context", async () => {
   const { getDriverStringResources } = await import("../../lib/strings");
   return {
-    useDriverLocale: () => "zh-TW",
-    useDriverStringResources: () => getDriverStringResources("zh-TW"),
+    useDriverLocale: () => localeState.locale,
+    useDriverStringResources: () =>
+      getDriverStringResources(localeState.locale),
   };
 });
 
 import { PlatformBinding } from "../../components/platform-binding";
+import { commitDriverLocale } from "../../lib/driver-locale";
 
 type TestNode = {
   type: unknown;
@@ -103,9 +106,13 @@ function findBindButton(screen: Renderer) {
 beforeEach(() => {
   getPlatformPresence.mockReset();
   post.mockReset();
+  localeState.locale = "zh-TW";
+  commitDriverLocale("zh-TW", "driver-binding-001");
 });
 
 afterEach(() => {
+  localeState.locale = "zh-TW";
+  commitDriverLocale("zh-TW", "driver-binding-001");
   vi.clearAllMocks();
 });
 
@@ -659,6 +666,170 @@ describe("PlatformBinding", () => {
       expect(texts).not.toContain("解除綁定");
     } finally {
       await act(async () => screen.unmount());
+    }
+  });
+
+  it("Round 10b Finding 1: suppresses 'clock in to accept tasks' note under real-platform busy, incident_hold, and onLeave, restores on clear, isolates sandbox, and checks en locale", async () => {
+    const uberBusy = {
+      driverId: "driver-binding-001",
+      platformCode: "uber",
+      status: "busy",
+      bindingState: "not_bound",
+      accountId: null,
+      eligibility: "eligible",
+      reauthRequired: false,
+      tokenExpiresAt: null,
+      lastOnlineAt: null,
+      lastOfflineAt: null,
+      lastHeartbeatAt: null,
+      updatedAt: "2026-12-13T08:00:00Z",
+      canReceiveOrders: false,
+    };
+    const uberOnline = {
+      ...uberBusy,
+      status: "online",
+      bindingState: "bound_online",
+      accountId: "acct-uber-001",
+      canReceiveOrders: true,
+    };
+
+    // 1) Mixed catalog (uber busy + not_bound sandbox, ownedDispatchBlock busy) -> never guarantees clock-in dispatch, keeps sandbox not_bound
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [notBoundSandbox, uberBusy],
+      bindablePlatforms: [notBoundSandbox],
+      adapterStatuses: [],
+      driverSuppression: { incidentHeld: false, onLeave: false },
+      ownedDispatchBlock: { platformCode: "uber", reason: "busy" },
+    });
+    const busyScreen = await mount();
+    try {
+      const joined = allTexts(busyScreen).join("\n");
+      expect(joined).toContain("Uber");
+      expect(joined).toContain("載客中");
+      expect(joined).toContain("尚未綁定");
+      expect(joined).toContain("新的派單暫時不會送達");
+      expect(joined).not.toMatch(/上班打卡後就能接/);
+    } finally {
+      await act(async () => busyScreen.unmount());
+    }
+
+    // 2) Mixed catalog under incidentHeld and onLeave -> suppresses clock-in promise
+    for (const suppression of [
+      { incidentHeld: true, onLeave: false },
+      { incidentHeld: false, onLeave: true },
+    ]) {
+      getPlatformPresence.mockResolvedValueOnce({
+        driverId: "driver-binding-001",
+        presences: [notBoundSandbox, uberOnline],
+        bindablePlatforms: [notBoundSandbox],
+        adapterStatuses: [],
+        driverSuppression: suppression,
+        ownedDispatchBlock: null,
+      });
+      const heldMixed = await mount();
+      try {
+        const joined = allTexts(heldMixed).join("\n");
+        expect(joined).toContain("新的派單暫時不會送達");
+        expect(joined).not.toMatch(/上班打卡後就能接/);
+      } finally {
+        await act(async () => heldMixed.unmount());
+      }
+
+      // Non-bindable-only catalog under suppression -> uses m1891, never noInAppBinding
+      getPlatformPresence.mockResolvedValueOnce({
+        driverId: "driver-binding-001",
+        presences: [uberOnline],
+        adapterStatuses: [],
+        driverSuppression: suppression,
+        ownedDispatchBlock: null,
+      });
+      const heldNonBindable = await mount();
+      try {
+        const joined = allTexts(heldNonBindable).join("\n");
+        expect(joined).toContain("新的派單暫時不會送達");
+        expect(joined).not.toMatch(/上班打卡後就能接/);
+      } finally {
+        await act(async () => heldNonBindable.unmount());
+      }
+    }
+
+    // 3) Recovery when busy/suppression cleared -> restores m2036
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [notBoundSandbox, uberOnline],
+      bindablePlatforms: [notBoundSandbox],
+      adapterStatuses: [],
+      driverSuppression: { incidentHeld: false, onLeave: false },
+      ownedDispatchBlock: null,
+    });
+    const clearedScreen = await mount();
+    try {
+      const joined = allTexts(clearedScreen).join("\n");
+      expect(joined).toContain("車隊派單不用綁定，上班打卡後就能接單。");
+    } finally {
+      await act(async () => clearedScreen.unmount());
+    }
+
+    // 4) Sandbox isolation: forwarder_sandbox busy does NOT suppress m2036 when uber is bound_online & ownedDispatchBlock is null
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [
+        {
+          ...boundSandbox,
+          status: "busy",
+          bindingState: "bound_online",
+          canReceiveOrders: false,
+        },
+        uberOnline,
+      ],
+      bindablePlatforms: [boundSandbox],
+      adapterStatuses: [],
+      driverSuppression: { incidentHeld: false, onLeave: false },
+      ownedDispatchBlock: null,
+    });
+    const sandboxBusyScreen = await mount();
+    try {
+      const joined = allTexts(sandboxBusyScreen).join("\n");
+      expect(joined).toContain("車隊派單不用綁定，上班打卡後就能接單。");
+    } finally {
+      await act(async () => sandboxBusyScreen.unmount());
+    }
+
+    // 5) English locale check
+    localeState.locale = "en";
+    commitDriverLocale("en", "driver-binding-001");
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [notBoundSandbox, uberBusy],
+      bindablePlatforms: [notBoundSandbox],
+      adapterStatuses: [],
+      driverSuppression: { incidentHeld: false, onLeave: false },
+      ownedDispatchBlock: { platformCode: "uber", reason: "busy" },
+    });
+    const enSuppressed = await mount();
+    try {
+      const joined = allTexts(enSuppressed).join("\n");
+      expect(joined).toContain("New dispatches will not arrive right now.");
+      expect(joined).not.toMatch(/clock in to accept/i);
+    } finally {
+      await act(async () => enSuppressed.unmount());
+    }
+
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [notBoundSandbox, uberOnline],
+      bindablePlatforms: [notBoundSandbox],
+      adapterStatuses: [],
+      driverSuppression: { incidentHeld: false, onLeave: false },
+      ownedDispatchBlock: null,
+    });
+    const enCleared = await mount();
+    try {
+      const joined = allTexts(enCleared).join("\n");
+      expect(joined).toContain("clock in to accept tasks");
+    } finally {
+      await act(async () => enCleared.unmount());
     }
   });
 });

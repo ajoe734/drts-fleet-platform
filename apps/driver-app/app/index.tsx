@@ -1678,11 +1678,46 @@ export default function WorkspaceIndex() {
       (record) => record.platformCode === PLATFORM_CODE_FORWARDER_SANDBOX,
     );
   }, [workspace.platformSummary]);
-  const hasDriverDispatchSuppression = Boolean(
+  const driverIncidentHeld = Boolean(
     workspace.platformSummary?.driverSuppression?.incidentHeld ||
-      workspace.platformSummary?.driverSuppression?.onLeave ||
-      workspace.platformSummary?.ownedDispatchBlock,
+      (workspace.platformSummary?.driverSuppression === undefined &&
+        externalPresences.some(
+          (record) => record.bindingState === "incident_hold",
+        )),
   );
+  const driverOnLeave = Boolean(
+    workspace.platformSummary?.driverSuppression?.onLeave,
+  );
+  const realBusyOwnedBlock = Boolean(
+    (workspace.platformSummary?.ownedDispatchBlock?.reason === "busy" &&
+      workspace.platformSummary.ownedDispatchBlock.platformCode !==
+        PLATFORM_CODE_FORWARDER_SANDBOX) ||
+      externalPresences.some(
+        (record) =>
+          record.platformCode !== PLATFORM_CODE_FORWARDER_SANDBOX &&
+          record.status === "busy",
+      ),
+  );
+  const hasOtherOwnedDispatchBlock = Boolean(
+    workspace.platformSummary?.ownedDispatchBlock &&
+      workspace.platformSummary.ownedDispatchBlock.platformCode !==
+        PLATFORM_CODE_FORWARDER_SANDBOX,
+  );
+  const hasDriverDispatchSuppression = Boolean(
+    driverIncidentHeld ||
+      driverOnLeave ||
+      realBusyOwnedBlock ||
+      hasOtherOwnedDispatchBlock,
+  );
+  const offShiftDispatchNote = driverIncidentHeld
+    ? driverMessage("m2037")
+    : driverOnLeave
+      ? driverMessage("m2045")
+      : realBusyOwnedBlock
+        ? driverMessage("m2039")
+        : hasOtherOwnedDispatchBlock || Boolean(workspace.platformLoadError)
+          ? driverMessage("m2046")
+          : driverMessage("m1848");
   const adapterStatuses = workspace.platformSummary?.adapterStatuses ?? [];
   const adapterStatusByCode = useMemo(
     () =>
@@ -2082,7 +2117,9 @@ export default function WorkspaceIndex() {
         key: "off-shift-pending",
         tone: "info",
         title: driverMessage("m0850"),
-        body: driverMessage("m1886"),
+        body: hasDriverDispatchSuppression
+          ? offShiftDispatchNote
+          : driverMessage("m1886"),
         action: createWorkspaceAction("/shift", "open_shift"),
         iconName: "time-outline",
       });
@@ -2090,8 +2127,10 @@ export default function WorkspaceIndex() {
 
     return items.slice(0, 3);
   }, [
+    hasDriverDispatchSuppression,
     isDriverOnShift,
     locale,
+    offShiftDispatchNote,
     reauthPlatforms,
     taskSummary.actionRequiredTask,
     taskSummary.pendingCount,
@@ -2224,11 +2263,15 @@ export default function WorkspaceIndex() {
     ) {
       return {
         state: "off_shift",
-        tone: "accent",
+        tone: driverIncidentHeld
+          ? "danger"
+          : hasDriverDispatchSuppression
+            ? "warn"
+            : "accent",
         eyebrow: driverMessage("m0944"),
         title: driverMessage("m0572"),
         detail: driverMessage("m0863"),
-        meta: driverMessage("m1848"),
+        meta: offShiftDispatchNote,
         primaryAction: createWorkspaceAction("/shift", "start_shift"),
         secondaryAction: createWorkspaceAction(
           "/platform-presence",
@@ -2298,10 +2341,12 @@ export default function WorkspaceIndex() {
       secondaryAction: createWorkspaceAction("/earnings", "open_earnings"),
     };
   }, [
+    driverIncidentHeld,
     hasBindablePlatforms,
     hasDriverDispatchSuppression,
     isDriverOnShift,
     locale,
+    offShiftDispatchNote,
     onlinePlatformCount,
     reauthPlatforms,
     taskSummary.actionRequiredTask,

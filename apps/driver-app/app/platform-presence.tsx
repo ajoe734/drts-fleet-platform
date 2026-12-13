@@ -245,6 +245,39 @@ function isBindingConflictError(error: unknown): boolean {
   );
 }
 
+function extractMutationErrorStatus(error: unknown): number | null {
+  if (error && typeof error === "object") {
+    const candidate = error as { status?: unknown; statusCode?: unknown };
+    if (typeof candidate.statusCode === "number") return candidate.statusCode;
+    if (typeof candidate.status === "number") return candidate.status;
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  const match = /\bAPI error (\d{3})\b/.exec(message);
+  return match ? Number.parseInt(match[1], 10) : null;
+}
+
+function isDefinitePreWriteRejection(error: unknown): boolean {
+  if (isBindingConflictError(error)) {
+    return false;
+  }
+  const status = extractMutationErrorStatus(error);
+  // Explicit 4xx rejections (except 408 Request Timeout and 409 Conflict)
+  // mean the backend definitively rejected the request without mutating
+  // binding state or signaling local state drift.
+  return (
+    status !== null &&
+    status >= 400 &&
+    status < 500 &&
+    status !== 408 &&
+    status !== 409
+  );
+}
+
 function getOptionalFocusEffect(): (effect: () => void | (() => void)) => void {
   try {
     const candidate = (ExpoRouter as Record<string, unknown>)["useFocusEffect"];
@@ -540,7 +573,10 @@ function matchesFilter(
   }
 }
 
-function emptyStateCopy(reason: EmptyReason): {
+function emptyStateCopy(
+  reason: EmptyReason,
+  dispatchSuppressed = false,
+): {
   title: string;
   body: string;
   tone: "info" | "warn" | "danger";
@@ -551,7 +587,9 @@ function emptyStateCopy(reason: EmptyReason): {
       // There is no way to bind a platform in the app.
       return {
         title: driverMessage("m1790"),
-        body: driverStrings.platformPresence.noInAppBinding,
+        body: dispatchSuppressed
+          ? driverMessage("m1891")
+          : driverStrings.platformPresence.noInAppBinding,
         tone: "info",
       };
     case "fetch_failed":
@@ -877,6 +915,10 @@ export default function PlatformPresenceScreen() {
   const mutatingRef = useRef(false);
   const activeMutationTokenRef = useRef<number | null>(null);
   const pendingMutationCleanupsRef = useRef<Set<() => void>>(new Set());
+  const pendingOutcomeCheckRef = useRef<{
+    platformCode: PlatformCode;
+    expectedBound: boolean;
+  } | null>(null);
 
   const isProvisioned = isDriverIdentityProvisioned();
 
@@ -918,17 +960,29 @@ export default function PlatformPresenceScreen() {
         nextSummary.presences?.[0]?.driverId ??
         nextSummary.bindablePlatforms?.[0]?.driverId ??
         currentDriverIdRef.current;
+      const mergedRecords = mergeVisiblePresences(nextSummary);
       setSummary({
         ...nextSummary,
         // Unbound leftovers from the old in-app bind form are not bindings,
         // but a backend-synthesized `not_bound` row for a bindable platform
         // is kept so the driver can still be offered the bind action.
-        presences: mergeVisiblePresences(nextSummary),
+        presences: mergedRecords,
         refreshTier: nextSummary.refreshTier ?? "medium",
       });
       setError(null);
       setStalePlatformCode(null);
       setLastLoadedAt(new Date().toISOString());
+      if (pendingOutcomeCheckRef.current) {
+        const check = pendingOutcomeCheckRef.current;
+        pendingOutcomeCheckRef.current = null;
+        const matched = mergedRecords.find(
+          (entry) => entry.platformCode === check.platformCode,
+        );
+        const isNowBound = Boolean(matched?.accountId?.trim());
+        if (isNowBound === check.expectedBound) {
+          setActionError(null);
+        }
+      }
     } catch (loadError) {
       if (
         !mountedRef.current ||
@@ -970,6 +1024,7 @@ export default function PlatformPresenceScreen() {
       ++manualRefreshRef.current;
       mutatingRef.current = false;
       activeMutationTokenRef.current = null;
+      pendingOutcomeCheckRef.current = null;
       for (const cleanup of [...pendingMutationCleanupsRef.current]) {
         cleanup();
       }
@@ -1063,6 +1118,7 @@ export default function PlatformPresenceScreen() {
       ++requestEpochRef.current;
       ++mutationSeqRef.current;
       activeMutationTokenRef.current = null;
+      pendingOutcomeCheckRef.current = null;
       for (const cleanup of [...pendingMutationCleanupsRef.current]) {
         cleanup();
       }
@@ -1080,7 +1136,13 @@ export default function PlatformPresenceScreen() {
       });
       void loadPresenceRef.current();
       const timer = setInterval(() => {
-        void loadPresenceRef.current({ silent: true });
+        if (
+          mountedRef.current &&
+          !mutatingRef.current &&
+          !inFlightGetRef.current
+        ) {
+          void loadPresenceRef.current({ silent: true });
+        }
       }, REFRESH_INTERVAL_MS);
       return () => clearInterval(timer);
     } else {
@@ -1333,6 +1395,7 @@ export default function PlatformPresenceScreen() {
         ...(nextBindable ? { bindablePlatforms: nextBindable } : {}),
       };
     });
+    pendingOutcomeCheckRef.current = null;
     setStalePlatformCode(null);
   };
   reconcileRef.current = reconcilePresenceRecord;
@@ -1365,6 +1428,7 @@ export default function PlatformPresenceScreen() {
     mutatingRef.current = true;
     activeMutationTokenRef.current = mutationToken;
     setPendingPlatformCode(platformCode);
+    pendingOutcomeCheckRef.current = null;
     setActionError(null);
     let updated: PlatformPresenceRecord | undefined;
     try {
@@ -1395,9 +1459,16 @@ export default function PlatformPresenceScreen() {
           mutationToken,
         )
       ) {
-        if (!mutatingRef.current) {
+        if (!mutatingRef.current && !isDefinitePreWriteRejection(mutationError)) {
           setStalePlatformCode(platformCode);
           ++requestEpochRef.current;
+          lastAppliedSyncSeqRef.current = publishPlatformPresenceSync({
+            type: "sync_uncertain",
+            driverId: targetDriverId,
+            platformCode,
+            sourceId: instanceIdRef.current!,
+            mutationToken,
+          });
           await loadPresence({ silent: true });
         }
         return;
@@ -1405,7 +1476,20 @@ export default function PlatformPresenceScreen() {
       setActionError(() => () =>
         driverMessage(failureMessageKey, [toErrorMessage(mutationError)]),
       );
-      if (isBindingConflictError(mutationError) || hadOverlap) {
+      if (!isDefinitePreWriteRejection(mutationError) || hadOverlap) {
+        pendingOutcomeCheckRef.current = {
+          platformCode,
+          expectedBound: endpoint === "/api/platform-presence/bind",
+        };
+        setStalePlatformCode(platformCode);
+        ++requestEpochRef.current;
+        lastAppliedSyncSeqRef.current = publishPlatformPresenceSync({
+          type: "sync_uncertain",
+          driverId: targetDriverId,
+          platformCode,
+          sourceId: instanceIdRef.current!,
+          mutationToken,
+        });
         await loadPresence({ silent: true });
       }
       return;
@@ -1475,7 +1559,16 @@ export default function PlatformPresenceScreen() {
     return <Redirect href="/onboarding" />;
   }
 
-  const emptyState = emptyReason ? emptyStateCopy(emptyReason) : null;
+  const hasDriverDispatchSuppression = Boolean(
+    summary?.driverSuppression?.incidentHeld ||
+      summary?.driverSuppression?.onLeave ||
+      (summary?.ownedDispatchBlock &&
+        summary.ownedDispatchBlock.platformCode !==
+          PLATFORM_CODE_FORWARDER_SANDBOX),
+  );
+  const emptyState = emptyReason
+    ? emptyStateCopy(emptyReason, hasDriverDispatchSuppression)
+    : null;
 
   if (loading && !summary && !emptyState) {
     return (

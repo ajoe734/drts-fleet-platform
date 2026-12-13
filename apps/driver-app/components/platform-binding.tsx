@@ -290,6 +290,39 @@ function isBindingConflictError(error: unknown): boolean {
   );
 }
 
+function extractMutationErrorStatus(error: unknown): number | null {
+  if (error && typeof error === "object") {
+    const candidate = error as { status?: unknown; statusCode?: unknown };
+    if (typeof candidate.statusCode === "number") return candidate.statusCode;
+    if (typeof candidate.status === "number") return candidate.status;
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  const match = /\bAPI error (\d{3})\b/.exec(message);
+  return match ? Number.parseInt(match[1], 10) : null;
+}
+
+function isDefinitePreWriteRejection(error: unknown): boolean {
+  if (isBindingConflictError(error)) {
+    return false;
+  }
+  const status = extractMutationErrorStatus(error);
+  // Explicit 4xx rejections (except 408 Request Timeout and 409 Conflict)
+  // mean the backend definitively rejected the request without mutating
+  // binding state or signaling local state drift.
+  return (
+    status !== null &&
+    status >= 400 &&
+    status < 500 &&
+    status !== 408 &&
+    status !== 409
+  );
+}
+
 function getOptionalFocusEffect(): (effect: () => void | (() => void)) => void {
   try {
     const candidate = (ExpoRouter as Record<string, unknown>)["useFocusEffect"];
@@ -333,6 +366,12 @@ export function PlatformBinding({
   const [adapterStatuses, setAdapterStatuses] = useState<
     PlatformPresenceSummary["adapterStatuses"]
   >([]);
+  const [driverSuppression, setDriverSuppression] = useState<
+    PlatformPresenceSummary["driverSuppression"] | null
+  >(null);
+  const [ownedDispatchBlock, setOwnedDispatchBlock] = useState<
+    PlatformPresenceSummary["ownedDispatchBlock"]
+  >(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | (() => string) | null>(
     null,
@@ -359,6 +398,10 @@ export function PlatformBinding({
   const mutatingRef = useRef(false);
   const activeMutationTokenRef = useRef<number | null>(null);
   const pendingMutationCleanupsRef = useRef<Set<() => void>>(new Set());
+  const pendingOutcomeCheckRef = useRef<{
+    platformCode: PlatformCode;
+    expectedBound: boolean;
+  } | null>(null);
 
   const reconcilePresenceRecord = (
     updated: PlatformPresenceRecord | undefined,
@@ -389,6 +432,7 @@ export function PlatformBinding({
       next[index] = updated;
       return next;
     });
+    pendingOutcomeCheckRef.current = null;
     setStalePlatformCode(null);
   };
 
@@ -410,10 +454,24 @@ export function PlatformBinding({
         summary.presences?.[0]?.driverId ??
         summary.bindablePlatforms?.[0]?.driverId ??
         currentDriverIdRef.current;
-      setPresences(mergeSummaryPresences(summary));
+      const mergedRecords = mergeSummaryPresences(summary);
+      setPresences(mergedRecords);
       setAdapterStatuses(summary.adapterStatuses ?? []);
+      setDriverSuppression(summary.driverSuppression ?? null);
+      setOwnedDispatchBlock(summary.ownedDispatchBlock ?? null);
       setStalePlatformCode(null);
       setLoadError(null);
+      if (pendingOutcomeCheckRef.current) {
+        const check = pendingOutcomeCheckRef.current;
+        pendingOutcomeCheckRef.current = null;
+        const matched = mergedRecords.find(
+          (entry) => entry.platformCode === check.platformCode,
+        );
+        const isNowBound = Boolean(matched?.accountId?.trim());
+        if (isNowBound === check.expectedBound) {
+          setActionError(null);
+        }
+      }
     } catch (error) {
       if (
         !mountedRef.current ||
@@ -452,6 +510,7 @@ export function PlatformBinding({
       ++mutationSeqRef.current;
       mutatingRef.current = false;
       activeMutationTokenRef.current = null;
+      pendingOutcomeCheckRef.current = null;
       for (const cleanup of [...pendingMutationCleanupsRef.current]) {
         cleanup();
       }
@@ -461,6 +520,8 @@ export function PlatformBinding({
       lastAppliedSyncSeqRef.current = getPlatformPresenceSyncBus().nextSeq;
       setPresences([]);
       setAdapterStatuses([]);
+      setDriverSuppression(null);
+      setOwnedDispatchBlock(null);
       setPendingPlatformCode(null);
       setStalePlatformCode(null);
       setActionError(null);
@@ -545,6 +606,7 @@ export function PlatformBinding({
       ++requestEpochRef.current;
       ++mutationSeqRef.current;
       activeMutationTokenRef.current = null;
+      pendingOutcomeCheckRef.current = null;
       for (const cleanup of [...pendingMutationCleanupsRef.current]) {
         cleanup();
       }
@@ -601,6 +663,7 @@ export function PlatformBinding({
     mutatingRef.current = true;
     activeMutationTokenRef.current = mutationToken;
     setPendingPlatformCode(platformCode);
+    pendingOutcomeCheckRef.current = null;
     setActionError(null);
     let updated: PlatformPresenceRecord | undefined;
     try {
@@ -628,9 +691,16 @@ export function PlatformBinding({
           mutationToken,
         )
       ) {
-        if (!mutatingRef.current) {
+        if (!mutatingRef.current && !isDefinitePreWriteRejection(error)) {
           setStalePlatformCode(platformCode);
           ++requestEpochRef.current;
+          lastAppliedSyncSeqRef.current = publishPlatformPresenceSync({
+            type: "sync_uncertain",
+            driverId: targetDriverId,
+            platformCode,
+            sourceId: instanceIdRef.current!,
+            mutationToken,
+          });
           await refreshSummary();
         }
         return;
@@ -640,7 +710,20 @@ export function PlatformBinding({
           formatDriverError(error, driverMessage("m1010")),
         ]),
       );
-      if (isBindingConflictError(error) || hadOverlap) {
+      if (!isDefinitePreWriteRejection(error) || hadOverlap) {
+        pendingOutcomeCheckRef.current = {
+          platformCode,
+          expectedBound: endpoint === "/api/platform-presence/bind",
+        };
+        setStalePlatformCode(platformCode);
+        ++requestEpochRef.current;
+        lastAppliedSyncSeqRef.current = publishPlatformPresenceSync({
+          type: "sync_uncertain",
+          driverId: targetDriverId,
+          platformCode,
+          sourceId: instanceIdRef.current!,
+          mutationToken,
+        });
         await refreshSummary();
       }
       return;
@@ -759,6 +842,22 @@ export function PlatformBinding({
     );
   const hasBindablePlatform = rows.some((row) => row.bindable);
   const hasNonBindablePlatform = rows.some((row) => !row.bindable);
+  const hasRealBusyPresence = presences.some(
+    (record) =>
+      record.platformCode !== PLATFORM_CODE_FORWARDER_SANDBOX &&
+      record.status === "busy",
+  );
+  const hasLegacyIncidentHold =
+    driverSuppression === null &&
+    presences.some((record) => record.bindingState === "incident_hold");
+  const hasDriverDispatchSuppression = Boolean(
+    driverSuppression?.incidentHeld ||
+      driverSuppression?.onLeave ||
+      (ownedDispatchBlock &&
+        ownedDispatchBlock.platformCode !== PLATFORM_CODE_FORWARDER_SANDBOX) ||
+      hasRealBusyPresence ||
+      hasLegacyIncidentHold,
+  );
 
   return (
     <View>
@@ -857,9 +956,13 @@ export function PlatformBinding({
 
       {hasNonBindablePlatform ? (
         <Text style={styles.contactNote}>
-          {hasBindablePlatform
-            ? driverMessage("m2036")
-            : driverStrings.platformPresence.noInAppBinding}
+          {hasDriverDispatchSuppression
+            ? hasBindablePlatform
+              ? driverMessage("m2047")
+              : driverMessage("m1891")
+            : hasBindablePlatform
+              ? driverMessage("m2036")
+              : driverStrings.platformPresence.noInAppBinding}
         </Text>
       ) : null}
     </View>

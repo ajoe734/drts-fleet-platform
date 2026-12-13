@@ -2,8 +2,9 @@ import React from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { getPlatformPresence } = vi.hoisted(() => ({
+const { getPlatformPresence, localeState } = vi.hoisted(() => ({
   getPlatformPresence: vi.fn(),
+  localeState: { locale: "zh-TW" as "zh-TW" | "en" },
 }));
 
 vi.mock("react-native", () => {
@@ -70,12 +71,14 @@ vi.mock("@/lib/api-client", () => ({
 vi.mock("@/lib/driver-locale-context", async () => {
   const { getDriverStringResources } = await import("../../lib/strings");
   return {
-    useDriverLocale: () => "zh-TW",
-    useDriverStringResources: () => getDriverStringResources("zh-TW"),
+    useDriverLocale: () => localeState.locale,
+    useDriverStringResources: () =>
+      getDriverStringResources(localeState.locale),
   };
 });
 
 import DriverHomeScreen from "../../app/index";
+import { commitDriverLocale } from "../../lib/driver-locale";
 
 type TestNode = {
   type: unknown;
@@ -121,9 +124,13 @@ function visibleText(screen: Renderer): string[] {
 
 beforeEach(() => {
   getPlatformPresence.mockReset();
+  localeState.locale = "zh-TW";
+  commitDriverLocale("zh-TW", "driver-home-001");
 });
 
 afterEach(() => {
+  localeState.locale = "zh-TW";
+  commitDriverLocale("zh-TW", "driver-home-001");
   vi.clearAllMocks();
 });
 
@@ -480,8 +487,233 @@ describe("DriverHomeScreen externalPresences filtering for not_bound", () => {
       const joined = visibleText(screen).join("\n");
       expect(joined).toContain("新的派單暫時不會送達");
       expect(joined).not.toContain("上班打卡後就能接單");
+      expect(joined).not.toMatch(/上班打卡後就能接/);
+      expect(joined).toContain("目前因事故暫停配對與車隊派單");
     } finally {
       await act(async () => screen.unmount());
+    }
+  });
+
+  it("Round 10b Finding 1: suppresses off-shift fleet-dispatch guarantees under incident_hold (after bind/unbind), onLeave, and real-platform busy, and restores on clear + isolates sandbox + en locale", async () => {
+    const sandboxNotBound = {
+      driverId: "driver-home-001",
+      platformCode: "forwarder_sandbox",
+      status: "offline",
+      bindingState: "not_bound",
+      accountId: null,
+      eligibility: "pending",
+      reauthRequired: false,
+      tokenExpiresAt: null,
+      lastOnlineAt: null,
+      lastOfflineAt: null,
+      lastHeartbeatAt: null,
+      updatedAt: "2026-12-13T08:00:00Z",
+      canReceiveOrders: false,
+    };
+    const healthySandboxAdapter = [
+      {
+        platformCode: "forwarder_sandbox",
+        status: "healthy",
+        blockingReason: null,
+        lastSyncAt: null,
+      },
+    ];
+
+    // 1) After bind -> unbind sandbox while incident hold persists -> stays not_bound & never promises clock-in dispatch
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-home-001",
+      presences: [],
+      bindablePlatforms: [sandboxNotBound],
+      adapterStatuses: healthySandboxAdapter,
+      driverSuppression: { incidentHeld: true, onLeave: false },
+      ownedDispatchBlock: null,
+    });
+    const unboundHeldAfterUnbind = await mountHome();
+    try {
+      const joined = visibleText(unboundHeldAfterUnbind).join("\n");
+      expect(joined).not.toMatch(/上班打卡後就能接/);
+      expect(joined).toContain("新的派單暫時不會送達");
+      expect(joined).toContain("目前因事故暫停配對與車隊派單");
+      expect(joined).toContain("尚未綁定外部平台");
+    } finally {
+      await act(async () => unboundHeldAfterUnbind.unmount());
+    }
+
+    // 2) onLeave: true (no incident hold) -> suppresses off-shift m1848 & m2034
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-home-001",
+      presences: [],
+      bindablePlatforms: [sandboxNotBound],
+      adapterStatuses: healthySandboxAdapter,
+      driverSuppression: { incidentHeld: false, onLeave: true },
+      ownedDispatchBlock: null,
+    });
+    const onLeaveScreen = await mountHome();
+    try {
+      const joined = visibleText(onLeaveScreen).join("\n");
+      expect(joined).not.toMatch(/上班打卡後就能接/);
+      expect(joined).toContain("目前請假中");
+      expect(joined).toContain("新的派單暫時不會送達");
+    } finally {
+      await act(async () => onLeaveScreen.unmount());
+    }
+
+    // 3) Real platform uber busy (ownedDispatchBlock busy) -> suppresses off-shift m1848
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-home-001",
+      presences: [
+        {
+          driverId: "driver-home-001",
+          platformCode: "uber",
+          status: "busy",
+          bindingState: "not_bound",
+          accountId: null,
+          eligibility: "eligible",
+          reauthRequired: false,
+          tokenExpiresAt: null,
+          lastOnlineAt: null,
+          lastOfflineAt: null,
+          lastHeartbeatAt: null,
+          updatedAt: "2026-12-13T08:00:00Z",
+          canReceiveOrders: false,
+        },
+      ],
+      bindablePlatforms: [sandboxNotBound],
+      adapterStatuses: healthySandboxAdapter,
+      driverSuppression: { incidentHeld: false, onLeave: false },
+      ownedDispatchBlock: { platformCode: "uber", reason: "busy" },
+    });
+    const busyScreen = await mountHome();
+    try {
+      const joined = visibleText(busyScreen).join("\n");
+      expect(joined).not.toMatch(/上班打卡後就能接/);
+      expect(joined).toContain("您目前在其他外部平台載客中");
+    } finally {
+      await act(async () => busyScreen.unmount());
+    }
+
+    // 4) Recovery when suppression / busy cleared -> restores m1848 and m2034
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-home-001",
+      presences: [],
+      bindablePlatforms: [sandboxNotBound],
+      adapterStatuses: healthySandboxAdapter,
+      driverSuppression: { incidentHeld: false, onLeave: false },
+      ownedDispatchBlock: null,
+    });
+    const recoveredScreen = await mountHome();
+    try {
+      const joined = visibleText(recoveredScreen).join("\n");
+      expect(joined).toContain("上班打卡後就能接車隊派單。");
+      expect(joined).toContain("上班打卡後就能接單");
+    } finally {
+      await act(async () => recoveredScreen.unmount());
+    }
+
+    // 5) Sandbox isolation: forwarder_sandbox busy/offline does NOT suppress owned-fleet dispatch
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-home-001",
+      presences: [
+        {
+          ...sandboxNotBound,
+          status: "busy",
+          bindingState: "bound_online",
+          accountId: "sandbox-driver-home-001",
+          eligibility: "eligible",
+          canReceiveOrders: false,
+        },
+      ],
+      bindablePlatforms: [
+        {
+          ...sandboxNotBound,
+          status: "busy",
+          bindingState: "bound_online",
+          accountId: "sandbox-driver-home-001",
+          eligibility: "eligible",
+          canReceiveOrders: false,
+        },
+      ],
+      adapterStatuses: healthySandboxAdapter,
+      driverSuppression: { incidentHeld: false, onLeave: false },
+      ownedDispatchBlock: null,
+    });
+    const sandboxIsolatedScreen = await mountHome();
+    try {
+      const joined = visibleText(sandboxIsolatedScreen).join("\n");
+      expect(joined).toContain("上班打卡後就能接車隊派單。");
+    } finally {
+      await act(async () => sandboxIsolatedScreen.unmount());
+    }
+
+    // 6) English locale check under incidentHeld, onLeave, uber busy, and recovery
+    localeState.locale = "en";
+    commitDriverLocale("en", "driver-home-001");
+    for (const payload of [
+      {
+        driverId: "driver-home-001",
+        presences: [],
+        bindablePlatforms: [sandboxNotBound],
+        adapterStatuses: healthySandboxAdapter,
+        driverSuppression: { incidentHeld: true, onLeave: false },
+        ownedDispatchBlock: null,
+      },
+      {
+        driverId: "driver-home-001",
+        presences: [],
+        bindablePlatforms: [sandboxNotBound],
+        adapterStatuses: healthySandboxAdapter,
+        driverSuppression: { incidentHeld: false, onLeave: true },
+        ownedDispatchBlock: null,
+      },
+      {
+        driverId: "driver-home-001",
+        presences: [
+          {
+            driverId: "driver-home-001",
+            platformCode: "uber",
+            status: "busy",
+            bindingState: "not_bound",
+            accountId: null,
+            eligibility: "eligible",
+            reauthRequired: false,
+            tokenExpiresAt: null,
+            lastOnlineAt: null,
+            lastOfflineAt: null,
+            lastHeartbeatAt: null,
+            updatedAt: "2026-12-13T08:00:00Z",
+            canReceiveOrders: false,
+          },
+        ],
+        bindablePlatforms: [sandboxNotBound],
+        adapterStatuses: healthySandboxAdapter,
+        driverSuppression: { incidentHeld: false, onLeave: false },
+        ownedDispatchBlock: { platformCode: "uber", reason: "busy" },
+      },
+    ]) {
+      getPlatformPresence.mockResolvedValueOnce(payload);
+      const enSuppressed = await mountHome();
+      try {
+        const joined = visibleText(enSuppressed).join("\n");
+        expect(joined).not.toMatch(/clock in to accept/i);
+      } finally {
+        await act(async () => enSuppressed.unmount());
+      }
+    }
+
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-home-001",
+      presences: [],
+      bindablePlatforms: [sandboxNotBound],
+      adapterStatuses: healthySandboxAdapter,
+      driverSuppression: { incidentHeld: false, onLeave: false },
+      ownedDispatchBlock: null,
+    });
+    const enRecovered = await mountHome();
+    try {
+      const joined = visibleText(enRecovered).join("\n");
+      expect(joined).toContain("Clock in to accept fleet dispatches.");
+    } finally {
+      await act(async () => enRecovered.unmount());
     }
   });
 });
