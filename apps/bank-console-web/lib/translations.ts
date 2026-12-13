@@ -466,6 +466,9 @@ const en = {
   "statements.unauthorized.title": "Role Access Restriction (Ops Viewer)",
   "statements.unauthorized.description":
     "The Ops Viewer role is restricted to read-only operational monitoring and cannot export statements or download financial artifacts.",
+  "statements.tenantMismatch.title": "Tenant Scope Mismatch",
+  "statements.tenantMismatch.description":
+    "Your authenticated bank session does not match the requested bank tenant. Cross-tenant statement access is denied.",
   "statements.empty": "No statements match the current filters.",
   "statements.detail.eyebrow": "Statement detail",
   "statements.detail.title": "Statement {period}",
@@ -477,6 +480,17 @@ const en = {
   "statements.detail.artifactLabel": "Artifact status",
   "statements.detail.artifactReady": "Signed artifact ready",
   "statements.detail.artifactExpired": "Artifact expired, re-issue required",
+  "statements.detail.artifactUnavailable": "Signed artifact unavailable",
+  "statements.dispute.reasonLabel": "Dispute reason",
+  "statements.dispute.reasonPlaceholder":
+    "Describe the discrepancy for DRTS settlement",
+  "statements.dispute.detailLabel": "Additional detail (optional)",
+  "statements.dispute.submit": "Submit to DRTS",
+  "statements.dispute.submitting": "Submitting...",
+  "statements.dispute.cancel": "Cancel",
+  "statements.dispute.submitted": "Flagged for DRTS settlement ({issueId})",
+  "statements.dispute.reasonRequired": "Please enter a dispute reason.",
+  "statements.dispute.failed": "Dispute submission failed.",
   "statements.detail.callout.title": "Masked references only",
   "statements.detail.callout.body":
     "Cardholder, benefit, and card references stay masked across line items, downloads, and dispute handoff. Any raw reference here is a release defect.",
@@ -1209,6 +1223,9 @@ const zh: Record<keyof typeof en, string> = {
   "statements.unauthorized.title": "角色權限限制 (營運檢視)",
   "statements.unauthorized.description":
     "營運檢視角色僅能進行營運查看，無權限匯出對帳單或下載金流簽名檔。",
+  "statements.tenantMismatch.title": "租戶權限不符",
+  "statements.tenantMismatch.description":
+    "目前已驗證的銀行登入工作階段與請求的銀行租戶不一致，系統已拒絕跨行對帳單讀取。",
   "statements.empty": "目前篩選沒有符合的對帳單。",
   "statements.detail.eyebrow": "對帳單明細",
   "statements.detail.title": "{period} 對帳單",
@@ -1220,6 +1237,17 @@ const zh: Record<keyof typeof en, string> = {
   "statements.detail.artifactLabel": "簽名檔狀態",
   "statements.detail.artifactReady": "簽名檔可下載",
   "statements.detail.artifactExpired": "簽名檔已過期，需重新開立",
+  "statements.detail.artifactUnavailable": "尚未產生簽名檔",
+  "statements.dispute.reasonLabel": "爭議原因",
+  "statements.dispute.reasonPlaceholder":
+    "請說明對帳異常原因以提報 DRTS 結算維運",
+  "statements.dispute.detailLabel": "補充說明（選填）",
+  "statements.dispute.submit": "送出提報",
+  "statements.dispute.submitting": "提報中...",
+  "statements.dispute.cancel": "取消",
+  "statements.dispute.submitted": "已提報 DRTS 結算維運（{issueId}）",
+  "statements.dispute.reasonRequired": "請輸入爭議原因。",
+  "statements.dispute.failed": "爭議提報失敗。",
   "statements.detail.callout.title": "僅允許遮罩參考",
   "statements.detail.callout.body":
     "逐筆資料、下載檔與爭議提報都只能顯示遮罩後的卡友、benefit 與卡號參考；任何 raw reference 都屬 release defect。",

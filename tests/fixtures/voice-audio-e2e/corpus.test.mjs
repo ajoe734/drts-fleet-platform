@@ -1,0 +1,567 @@
+import assert from "node:assert/strict";
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { synthesisInput } from "./sources.mjs";
+import { sha256, validateCorpus } from "./validate.mjs";
+import { inspectWav, transcodeWavToPcmu } from "./wav.mjs";
+
+const here = new URL(".", import.meta.url);
+const checkedIn = () =>
+  JSON.parse(readFileSync(new URL("manifest.json", here), "utf8"));
+const bucket = "voice-corpus-unit-test";
+const license = "voice_e2e_internal_evaluation";
+const manifestFor = (...utterances) => ({
+  schema_version: "1.0.0",
+  utterances,
+});
+const opaque = (prefix, serial) =>
+  `${prefix}_${sha256(String(serial)).slice(0, 32)}`;
+
+function wavFor(sample, { frames = 481, rate = 8000, channels = 1 } = {}) {
+  const audio = Buffer.alloc(44 + frames * channels * 2);
+  audio.write("RIFF", 0);
+  audio.writeUInt32LE(audio.length - 8, 4);
+  audio.write("WAVEfmt ", 8);
+  audio.writeUInt32LE(16, 16);
+  audio.writeUInt16LE(1, 20);
+  audio.writeUInt16LE(channels, 22);
+  audio.writeUInt32LE(rate, 24);
+  audio.writeUInt32LE(rate * channels * 2, 28);
+  audio.writeUInt16LE(channels * 2, 32);
+  audio.writeUInt16LE(16, 34);
+  audio.write("data", 36);
+  audio.writeUInt32LE(audio.length - 44, 40);
+  for (let i = 0; i < frames * channels; i += 1) {
+    audio.writeInt16LE(sample(i), 44 + i * 2);
+  }
+  return audio;
+}
+
+function controlledFixture({ isConsentCurrent = () => true } = {}) {
+  const objects = new Map();
+  const reads = [];
+  const controlledStore = {
+    bucket,
+    isConsentCurrent,
+    read(location) {
+      reads.push(location);
+      return objects.get(location);
+    },
+  };
+  function store(bytes, ext) {
+    const hash = sha256(bytes);
+    const location = `gs://${bucket}/voice-audio-e2e/${hash}.${ext}#1`;
+    objects.set(location, bytes);
+    return { location, sha256: hash };
+  }
+  function entry(serial, overrides = {}, wavBytes) {
+    // Generated tones exercise the validator with no recordings or storage I/O.
+    const original =
+      wavBytes ??
+      wavFor((sample) => ((sample * (serial + 17)) % 2000) * 16 - 16000);
+    const { bytes, originalFormat, transcodedFormat } =
+      transcodeWavToPcmu(original);
+    const identity = {
+      utterance_id: opaque("utt", serial),
+      speaker_id: opaque("spk", serial),
+      script_family_id: opaque("script", serial),
+      recording_session_id: opaque("rec", serial),
+      language_stratum: "cmn_tw_mandarin",
+      case_id: "VA-L01",
+      turn_id: "utt_l01_01",
+      partition: "final_holdout",
+      ...overrides,
+    };
+    const wav = { ...originalFormat, ...store(original, "wav") };
+    const pcmu = { ...transcodedFormat, ...store(bytes, "ulaw") };
+    const claims = Buffer.from(
+      JSON.stringify({
+        ...identity,
+        original_sha256: wav.sha256,
+        transcoded_sha256: pcmu.sha256,
+        status: "granted",
+        license,
+        scope: "voice_audio_e2e",
+      }),
+    );
+    return {
+      ...identity,
+      source_type: "human_consented",
+      source_ref: "controlled_recording_registry",
+      synthesis: null,
+      rights: {
+        status: "granted",
+        license,
+        consent_evidence: store(claims, "json"),
+      },
+      speech_rate: "normal",
+      accent: "northern_tw",
+      noise_profile: "quiet_indoor",
+      original: wav,
+      transcoded: pcmu,
+      scoring_only: { semantic_tags: ["time"] },
+    };
+  }
+  return { entry, controlledStore, reads, objects };
+}
+
+test("checked-in speech and noise validate and release only playback fields", async () => {
+  const { playbackAssets, humanHoldout } = await validateCorpus(checkedIn());
+  assert.deepEqual(
+    playbackAssets.map(({ source_type }) => source_type),
+    ["synthetic_tts", "synthetic_tts", "noise_overlay"],
+  );
+  for (const asset of playbackAssets) {
+    assert.equal(asset.transcoded.frame_count % 160, 0);
+    for (const key of ["scoring_only", "rights", "speaker_id", "synthesis"]) {
+      assert.equal(Object.hasOwn(asset, key), false);
+    }
+  }
+  assert.equal(humanHoldout.min_samples, 130);
+  assert.equal(humanHoldout.human_samples, 0);
+  assert.equal(humanHoldout.all_strata_meet_minima, false);
+  await assert.rejects(
+    validateCorpus(checkedIn(), { requireHumanHoldout: true }),
+    /human_holdout_minima_unmet/,
+  );
+  const relabeled = checkedIn();
+  for (const entry of relabeled.utterances) entry.partition = "final_holdout";
+  assert.equal((await validateCorpus(relabeled)).humanHoldout.human_samples, 0);
+});
+
+const metadataRejections = [
+  [
+    "unknown case",
+    (entry) => {
+      entry.case_id = "VA-Z99";
+    },
+    /unknown_case/,
+  ],
+  [
+    "different case's turn",
+    (entry) => {
+      entry.turn_id = "utt_r05_01";
+    },
+    /unknown_audio_turn/,
+  ],
+  [
+    "original SHA-256 mismatch",
+    (entry) => {
+      entry.original.sha256 = "0".repeat(64);
+    },
+    /asset_sha256_mismatch/,
+  ],
+  [
+    "unrelated synthesis input hash",
+    (entry) => {
+      entry.synthesis.input_sha256 = sha256("unrelated input");
+    },
+    /synthesis_input_sha256_mismatch/,
+  ],
+  [
+    "unapproved TTS command",
+    (entry) => {
+      entry.synthesis.command = entry.synthesis.command.replace(
+        "-s 165",
+        "-s 180",
+      );
+    },
+    /manifest_schema_invalid/,
+  ],
+  [
+    "unapproved TTS version",
+    (entry) => {
+      entry.synthesis.version = "espeak-ng 1.52";
+    },
+    /manifest_schema_invalid/,
+  ],
+  [
+    "TTS for an unregistered turn even with its correct script hash",
+    (entry) => {
+      entry.turn_id = "utt_l01_02";
+      entry.synthesis.input_sha256 = sha256(
+        synthesisInput(entry.source_ref, entry.case_id, entry.turn_id),
+      );
+    },
+    /tts_recipe_audio_mismatch/,
+  ],
+  [
+    "false measured duration",
+    (entry) => {
+      entry.original.duration_ms += 1;
+    },
+    /original_format_mismatch/,
+  ],
+  [
+    "human classification with synthetic provenance",
+    (entry) => {
+      entry.source_type = "human_consented";
+    },
+    /manifest_schema_invalid/,
+  ],
+  [
+    "noise classification with speech synthesis",
+    (entry) => {
+      entry.source_type = "noise_overlay";
+    },
+    /manifest_schema_invalid/,
+  ],
+  [
+    "scoring transcript",
+    (entry) => {
+      entry.scoring_only.transcript = "fixture";
+    },
+    /manifest_schema_invalid/,
+  ],
+];
+
+for (const [label, mutate, error] of metadataRejections) {
+  test(`rejects ${label}`, async () => {
+    const manifest = checkedIn();
+    mutate(manifest.utterances[0]);
+    await assert.rejects(validateCorpus(manifest), error);
+  });
+}
+
+test("still rejects invalid audio when the manifest hash matches the bytes", async (t) => {
+  const assetRoot = mkdtempSync(join(tmpdir(), "voice-corpus-test-"));
+  t.after(() => rmSync(assetRoot, { recursive: true, force: true }));
+  mkdirSync(join(assetRoot, "seeds"));
+  const entry = checkedIn().utterances[0];
+  const target = readFileSync(new URL(entry.transcoded.location, here));
+  const targetPath = join(assetRoot, entry.transcoded.location);
+  const originalPath = join(assetRoot, entry.original.location);
+  writeFileSync(targetPath, target);
+  for (const [bytes, error] of [
+    [Buffer.alloc(0), /empty_asset/],
+    [wavFor(() => 0, { frames: 0 }), /empty_wav_audio/],
+    [wavFor(() => 0), /empty_wav_audio/],
+    [wavFor((i) => (i === 0 ? -32768 : i)), /clipped_wav_audio/],
+    [wavFor((i) => (i === 0 ? 32766 : i)), /clipped_pcmu_audio/],
+    [wavFor((i) => i).subarray(0, -1), /invalid_riff_wave/],
+  ]) {
+    writeFileSync(originalPath, bytes);
+    entry.original.sha256 = sha256(bytes);
+    await assert.rejects(
+      validateCorpus(manifestFor(entry), { assetRoot }),
+      error,
+    );
+  }
+  const original = readFileSync(new URL(entry.original.location, here));
+  writeFileSync(originalPath, original);
+  entry.original.sha256 = sha256(original);
+  target[0] ^= 1;
+  writeFileSync(targetPath, target);
+  entry.transcoded.sha256 = sha256(target);
+  await assert.rejects(
+    validateCorpus(manifestFor(entry), { assetRoot }),
+    /transcode_bytes_mismatch/,
+  );
+});
+
+test("converts 16k stereo to 8k mono and pads only the last packet", () => {
+  const source = wavFor((i) => (i < 320 ? 1000 : -1000), {
+    frames: 482,
+    rate: 16000,
+    channels: 2,
+  });
+  const { bytes, originalFormat, transcodedFormat } =
+    transcodeWavToPcmu(source);
+  assert.equal(originalFormat.sample_rate_hz, 16000);
+  assert.equal(originalFormat.channels, 2);
+  assert.equal(transcodedFormat.channels, 1);
+  assert.equal(transcodedFormat.duration_ms, 40);
+  assert.equal(bytes.length, 320);
+  assert.notEqual(bytes[0], bytes[80]);
+  assert.equal(bytes[240], bytes[80]);
+  assert.ok(bytes.subarray(241).every((value) => value === 0xff));
+});
+
+for (const [label, index] of [
+  ["other-case speech", 1],
+  ["procedural noise", 2],
+]) {
+  test(`rejects ${label} substituted for booking TTS with matching WAV and PCMU metadata`, async () => {
+    const manifest = checkedIn();
+    const { original, transcoded } = manifest.utterances[index];
+    manifest.utterances[0] = {
+      ...manifest.utterances[0],
+      original,
+      transcoded,
+    };
+    await assert.rejects(
+      validateCorpus(manifest),
+      /utterances\[0\]: tts_recipe_audio_mismatch/,
+    );
+  });
+}
+
+test("rejects a rehashed TTS WAV even when filenames, format and PCMU are unchanged", async (t) => {
+  const assetRoot = mkdtempSync(join(tmpdir(), "voice-corpus-test-"));
+  t.after(() => rmSync(assetRoot, { recursive: true, force: true }));
+  mkdirSync(join(assetRoot, "seeds"));
+  const entry = checkedIn().utterances[1];
+  const wav = readFileSync(new URL(entry.original.location, here));
+  // A one-bit PCM change can disappear in the lossy transcode.
+  inspectWav(wav).pcm[0] ^= 1;
+  const { bytes } = transcodeWavToPcmu(wav);
+  assert.equal(sha256(bytes), entry.transcoded.sha256);
+  writeFileSync(join(assetRoot, entry.original.location), wav);
+  writeFileSync(join(assetRoot, entry.transcoded.location), bytes);
+  entry.original.sha256 = sha256(wav);
+  await assert.rejects(
+    validateCorpus(manifestFor(entry), { assetRoot }),
+    /tts_recipe_audio_mismatch/,
+  );
+});
+
+test("rejects speech labeled as procedural noise even with matching audio metadata", async () => {
+  const [speech, , noise] = checkedIn().utterances;
+  await assert.rejects(
+    validateCorpus(
+      manifestFor({
+        ...noise,
+        original: speech.original,
+        transcoded: speech.transcoded,
+      }),
+    ),
+    /noise_recipe_audio_mismatch/,
+  );
+});
+
+test("human consent must be controlled, hash-bound, current and specific to the utterance and stratum", async () => {
+  const fixture = controlledFixture({
+    isConsentCurrent(evidence, claims) {
+      assert.match(evidence.location, /\.json#1$/);
+      assert.equal(claims.status, "granted");
+      assert.equal(claims.scope, "voice_audio_e2e");
+      return true;
+    },
+  });
+  const entry = fixture.entry(1);
+  const validate = (candidate, controlledStore = fixture.controlledStore) =>
+    validateCorpus(manifestFor(candidate), { controlledStore });
+  assert.equal((await validate(entry)).humanHoldout.human_samples, 1);
+  await assert.rejects(
+    validate(entry, {}),
+    /human_controlled_store_and_consent_required/,
+  );
+  await assert.rejects(
+    validate(entry, {
+      ...fixture.controlledStore,
+      bucket: "different-test-bucket",
+    }),
+    /unapproved_controlled_bucket/,
+  );
+
+  fixture.reads.length = 0;
+  await assert.rejects(
+    validate(entry, {
+      ...fixture.controlledStore,
+      isConsentCurrent: () => false,
+    }),
+    /human_consent_not_current/,
+  );
+  assert.deepEqual(fixture.reads, [entry.rights.consent_evidence.location]);
+  await assert.rejects(
+    validate({ ...entry, language_stratum: "nan_tw_taiwanese" }),
+    /consent_claims_mismatch/,
+  );
+  await assert.rejects(
+    validate({ ...entry, utterance_id: opaque("utt", 2) }),
+    /consent_claims_mismatch/,
+  );
+  await assert.rejects(
+    validate({
+      ...entry,
+      original: { ...entry.original, location: "seeds/private.wav" },
+    }),
+    /human_audio_requires_controlled_uri/,
+  );
+  await assert.rejects(
+    validate({
+      ...entry,
+      rights: { ...entry.rights, consent_evidence: null },
+    }),
+    /manifest_schema_invalid/,
+  );
+
+  fixture.objects.set(
+    entry.rights.consent_evidence.location,
+    Buffer.from("{}"),
+  );
+  await assert.rejects(validate(entry), /asset_sha256_mismatch/);
+});
+
+test("speaker, script family, session and audio digests cannot cross partitions", async () => {
+  const { controlledStore, entry, reads } = controlledFixture();
+  const tuning = entry(1, { partition: "dev_tuning" });
+  const holdout = entry(2);
+  for (const field of [
+    "speaker_id",
+    "script_family_id",
+    "recording_session_id",
+  ]) {
+    await assert.rejects(
+      validateCorpus(
+        manifestFor(tuning, { ...holdout, [field]: tuning[field] }),
+        { controlledStore },
+      ),
+      new RegExp(`partition_overlap:${field}`),
+    );
+  }
+  for (const field of ["original", "transcoded"]) {
+    await assert.rejects(
+      validateCorpus(
+        manifestFor(tuning, { ...holdout, [field]: tuning[field] }),
+        { controlledStore },
+      ),
+      new RegExp(`partition_overlap:${field}_sha256`),
+    );
+  }
+  assert.deepEqual(reads, []);
+  await assert.rejects(
+    validateCorpus(
+      manifestFor(holdout, { ...holdout, utterance_id: opaque("utt", 3) }),
+      { controlledStore },
+    ),
+    /duplicate_human_audio/,
+  );
+  assert.deepEqual(reads, []);
+});
+
+const minima = [
+  ["cmn_tw_mandarin", 30, 6],
+  ["nan_tw_taiwanese", 30, 6],
+  ["code_switched_intra_sentential", 30, 6],
+  ["cross_turn_language_switch", 20, 5],
+  ["english_brand_and_place_mixed", 20, 5],
+];
+
+function holdoutAtMinima(entry) {
+  let serial = 0;
+  return minima.flatMap(([language_stratum, samples, speakers]) =>
+    Array.from({ length: samples }, (_, i) =>
+      entry(++serial, {
+        language_stratum,
+        speaker_id: opaque("spk", `${language_stratum}:${i % speakers}`),
+      }),
+    ),
+  );
+}
+
+test("strict holdout requires all five strata and speaker minima independently", async () => {
+  const { entry, controlledStore } = controlledFixture();
+  const options = { controlledStore, requireHumanHoldout: true };
+  const utterances = holdoutAtMinima(entry);
+  const { humanHoldout } = await validateCorpus(
+    manifestFor(...utterances),
+    options,
+  );
+  assert.equal(humanHoldout.human_samples, 130);
+  assert.deepEqual(
+    humanHoldout.strata.map((s) => [
+      s.stratum_id,
+      s.human_samples,
+      s.distinct_speakers,
+    ]),
+    minima,
+  );
+  await assert.rejects(
+    validateCorpus(manifestFor(...utterances.slice(0, -1)), options),
+    /human_holdout_minima_unmet/,
+  );
+
+  // Keep the total and per-stratum sample counts while reducing one stratum to one speaker.
+  const underrepresented = utterances.slice(0, -20);
+  for (let i = 0; i < 20; i += 1) {
+    underrepresented.push(
+      entry(utterances.length + i + 1, {
+        language_stratum: "english_brand_and_place_mixed",
+        speaker_id: opaque("spk", "one-speaker"),
+      }),
+    );
+  }
+  await assert.rejects(
+    validateCorpus(manifestFor(...underrepresented), options),
+    /human_holdout_minima_unmet/,
+  );
+});
+
+for (const seed of checkedIn().utterances) {
+  for (const rewrap of [false, true]) {
+    const digest = rewrap ? "transcoded_sha256" : "original_sha256";
+    test(`rejects human claims matching ${seed.case_id} ${seed.source_type} ${digest} even as sample 130`, async () => {
+      const { entry, controlledStore } = controlledFixture();
+      let wav = readFileSync(new URL(seed.original.location, here));
+      if (rewrap) {
+        wav = Buffer.concat([wav, Buffer.from("JUNK"), Buffer.alloc(4)]);
+        wav.writeUInt32LE(wav.length - 8, 4);
+      }
+      // The mock registry binds the actual WAV and its transcode to a current grant.
+      const claimed = entry(
+        131,
+        { case_id: seed.case_id, turn_id: seed.turn_id },
+        wav,
+      );
+      assert.equal(claimed.original.sha256 === seed.original.sha256, !rewrap);
+      assert.equal(claimed.transcoded.sha256, seed.transcoded.sha256);
+      const synthetic = { ...seed, partition: claimed.partition };
+      const conflict = new RegExp(`human_audio_matches_synthetic:${digest}`);
+      for (const rows of [
+        [claimed],
+        [claimed, synthetic],
+        [synthetic, claimed],
+      ]) {
+        await assert.rejects(
+          validateCorpus(manifestFor(...rows), { controlledStore }),
+          conflict,
+        );
+      }
+
+      // Leave one Mandarin slot open, with all speaker minima still satisfied.
+      const base = holdoutAtMinima(entry).slice(1);
+      const options = { controlledStore, requireHumanHoldout: true };
+      await assert.rejects(
+        validateCorpus(manifestFor(...base), options),
+        /human_holdout_minima_unmet/,
+      );
+      await assert.rejects(
+        validateCorpus(manifestFor(...base, claimed), options),
+        conflict,
+      );
+    });
+  }
+}
+
+test("checks both manifest digests in either order without excluding unrelated controlled audio", async () => {
+  const { entry, controlledStore } = controlledFixture();
+  const human = entry(1);
+  const synthetic = {
+    ...checkedIn().utterances[0],
+    partition: human.partition,
+  };
+  const validate = (...rows) =>
+    validateCorpus(manifestFor(...rows), { controlledStore });
+  for (const key of ["original", "transcoded"]) {
+    // A conflict outside the pinned seeds must be caught before any file reads.
+    const conflicting = {
+      ...synthetic,
+      [key]: { ...synthetic[key], sha256: human[key].sha256 },
+    };
+    const conflict = new RegExp(`human_audio_matches_synthetic:${key}_sha256`);
+    await assert.rejects(validate(human, conflicting), conflict);
+    await assert.rejects(validate(conflicting, human), conflict);
+  }
+  const { playbackAssets, humanHoldout } = await validate(synthetic, human);
+  assert.equal(playbackAssets.length, 2);
+  assert.equal(humanHoldout.human_samples, 1);
+});
