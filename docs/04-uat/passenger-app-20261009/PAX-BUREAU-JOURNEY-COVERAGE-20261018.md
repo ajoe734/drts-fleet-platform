@@ -77,31 +77,33 @@ Supervisor 正常補配兩個 API 原檔後，`passenger-booking.service.ts` 用
 - VM 僅 socket-free lint／unit／typecheck；不開產品、browser、HTTP、Postgres、Compose 或 Expo runtime。
 - config 延用原 hosted job／正式 migrations／disposable database，保留舊 suite。bureau job 的原五 OTP 加新多角色案例；40 分鐘 job budget 與每案例等待分開，業務 OTP300000／resend60000／quote15min／acceptance60／matching90 不縮短。新增跨角色案例包含正常完程與兩條 CRM 旅程，case budget 八分鐘，仍待自己的 hosted 實測時長。
 - shared `webServer=[]`；Driver 用 `PAX_REVIEW_DRIVER_ORIGIN/review-driver`（目前 private Ops mount），非 shared 用原3101 standalone。Ops／Driver 分別沿 `PAX_REVIEW_OPS_ID_TOKEN`／`PAX_REVIEW_DRIVER_ID_TOKEN` 正確 audience；public Passenger context 不附 GCP token，僅非 public Passenger 沿其原 token。app OTP/session/Driver JWT 全保留。
-- shared fresh identities 由 `PAX_BUREAU_PHONES` JSON 明示分配 bureau-reserved `0900000100`–`0900000999` 合成池（PAX-BUREAU-SYNTHETIC-POOL-20261209 起；原 `09000000xx`／`0900000000`–`0900000099` 保留給 deploy-dev rehearsal，`shared-runtime-check.py`／`review-runtime.ts`的`bureauPhone`唯讀拒絕該舊區段，兩池不再互相碰撞），keys 為 consent／wrong／resend／expiry／returning／trip／reliability／matching。各 case 分配號碼不可重複；wrong-code 案分配的帳戶亦供真跨帳戶拒絕驗證，其首次合法 OTP 仍須實際看見 first-consent gate；不假設兩案先後順序。沒有清使用者、偽造驗證或注入 storageState。分配規則與已耗用區段見下方「bureau-reserved 門號分配規則」。
+- 共享驗收的 `bureau_phones` 會傳入 `PAX_BUREAU_PHONES`。`shared-runtime-check.py` 要求 JSON 物件恰有下列九鍵，值為互異的十碼字串，限 `0900000100`–`0900000999`。`review-runtime.ts` 的 `bureauPhone` 按鍵取號並檢查區段與重號。`0900000000`–`0900000099` 留給 deploy-dev rehearsal，隔離測試的 `disposablePhones` 也不可當作共享分配。
+- UC01 的 `wrong` 專供五次錯誤 OTP 鎖定。UC10 的 `reliability` 建立原單，`reliability.spec.ts` 以獨立的 `crossAccount` 完成首次 OTP、條款同意與聯絡手機驗證，確認乘客 ID 不同，再用原 `x-request-id` 與原內容重送。預期為 `404 FARE_QUOTE_NOT_FOUND`、第二帳號訂單清單為空、原帳號仍可讀回同一 UUID。共用號碼造成的 429 或未驗證手機的 `400 PASSENGER_PHONE_REQUIRED` 都未驗到報價歸屬。
 - 用原 `recordOrderEvidence` 保存正式 PG joins／共享 owned readback 與原圖；不開 trace/video 記錄 OTP、Driver registration 或 headers。失敗仍失敗；原 interrupted recovery 只處置自身新單，on_trip／proof_pending 不強制取消。UC08 僅 hosted external supply row 精確復原，不刪資料。
 
 ### 可執行的 shared hosted 入口
 
 原 `deploy-dev` 只執行 core／additional／quote／60 秒／decline，沒有新增 bureau suite。新增入口是**既有** `ci-integ.yml` 的 opt-in `shared-bureau-acceptance` job；原完整 CI jobs、門檻與 deadline 均保留。此 job 不部署，不變更 IAM／API enable／runtime；只沿用既有 WIF 身分、固定 `drts-dev-devcc-20260825/us-central1` 三個現存 Cloud Run service，並執行普通產品旅程。不得與 Root 正在進行的 shared acceptance 競跑。
 
-由 Root 正常接受並部署這批 Source 後，在有此 workflow 的完整不可變 definition SHA 上觸發。`EXPECTED_RUNTIME_SHA` 是實際部署後的新完整 SHA；normal squash 後須用該 accepted SHA，不能拿舊 checkpoint 的 checks 或 61fa 當本批通過。先分配八個互異且仍可實際出現首次條款的既有合成池帳戶，再執行：
+由原卡主控確認含 [#3786](https://github.com/ajoe734/drts-fleet-platform/pull/3786) 的快照已正常部署，再核對[門號清冊（#3800，`781e8da2a`）](https://github.com/ajoe734/drts-fleet-platform/blob/781e8da2a5ff79cbec87d9dbd178843fae7041eb/docs/04-uat/passenger-app-20261009/PAX-BUREAU-JOURNEY-COVERAGE-20261018.md#2026-12-11-共享開發環境驗收門號紀錄)及進行中的工作。**`0900000100`–`0900000115` 已耗用，不可重用。`0900000116`–`0900000124` 已保留，尚未派送。** 依下列九鍵順序遞增分配，`wrong` 為 `0900000117`，`crossAccount` 為 `0900000124`。開始旅程即視整段已耗用，派送後在原清冊補 run ID。
+
+原卡的同版驗收使用不可變的 `publish/v…` 分支作為 `PUBLISH_REF`，將該分支與部署收據核對過的同一個完整 40 位 SHA 作為 `RELEASE_SHA`。以下命令僅供原卡主控執行。
 
 ```bash
-# 三個值先由該輪接受／部署與正常合成身分分配收據取得。
-# DEFINITION_SHA、RUNTIME_SHA 都是完整40位SHA；PAX_BUREAU_PHONES 是JSON字串，
-# 必含 consent/wrong/resend/expiry/returning/trip/reliability/matching 八個 keys。
-gh workflow run ci-integ.yml --ref "$DEFINITION_SHA" \
-  -f ref="$DEFINITION_SHA" \
+# PAX_BUREAU_PHONES 由本輪分配收據取得，JSON 僅含九鍵
+# consent/wrong/resend/expiry/returning/trip/reliability/matching/crossAccount
+gh workflow run ci-integ.yml --ref "$PUBLISH_REF" \
+  -f ref="$RELEASE_SHA" \
   -f shared_bureau=true \
-  -f expected_runtime_sha="$RUNTIME_SHA" \
+  -f expected_runtime_sha="$RELEASE_SHA" \
   -f bureau_phones="$PAX_BUREAU_PHONES"
 ```
 
 job 首先驗 definition／實際 checkout 完整 SHA、現行 project／region；再唯讀核 API／Ops／Passenger 都將 100% traffic 指向 ready revision，且各 `DRTS_CANDIDATE_SHA` 符合 runtime SHA。Ops 必須仍 private、Passenger 必須仍 public-only。之後只 mint Ops origin audience，供 Ops／private Driver；匿名 Passenger `/login` 與帶各自 credential 的 Ops／Driver 入口都須真 HTTP200 且 `x-drts-candidate-sha` 相符，才執行 suite。Passenger request 與 browser context 都不附 GCP token。
 
-shared config 的 `webServer=[]`，不啟本機產品或 PG。Google 外部故障／disclosure fixture 如無 shared 控制則保留具體未執行 attachment，ordinary90 只有 live 設定已驗90秒才執行，其他設定明示 skip；供給缺漏或背景排程失敗保留真失敗，不能因其他案例成功授予這些分支信用。八個分配不是 fresh 的證明，實際 first-consent gate 缺少仍直接失敗，不清帳戶。
+shared config 的 `webServer=[]`，不啟本機產品或 PG。Google 外部故障／disclosure fixture 如無 shared 控制則保留具體未執行 attachment，ordinary90 只有 live 設定已驗90秒才執行，其他設定明示 skip；供給缺漏或背景排程失敗保留真失敗，不能因其他案例成功授予這些分支信用。九號互異只證明分配未重複。需要首次同意的案例必須實際看到條款，缺少就記失敗，不清帳戶、不偽造驗證或注入 storageState。
 
-結束後再核三端 revisions 未變；artifact `shared-pax-bureau-<runtimeSHA>-<runId>` 保存 before／after runtime manifest、served-entry 事實、Playwright report、原圖、readback 與未執行原因。definition／runtime 不符、途中換版、產品斷言失敗都是真失敗。此入口已寫 Source，尚未觸發或取得 hosted／shared 綠燈。
+結束後再核三端 revisions 未變；artifact `shared-pax-bureau-<runtimeSHA>-<runId>` 保存 before／after runtime manifest、served-entry 事實、Playwright report、原圖、readback 與未執行原因。definition／runtime 不符、途中換版、產品斷言失敗都是真失敗。原卡仍需逐案保存原單 UUID、畫面、讀回與通過／失敗／未執行原因。舊版共享與新版隔離結果分列。
 
 實際本機證據位於 `.local/passenger-bureau-gap-correction-20261018/journey-normal-fallback-20261019/source-checks/`。`booking-remount-before.json` 保存原4264 caller exit1及 fixed 檔 byte 還原 hash；`booking-401-before.json` 保存真 401 原 caller 的 1 pass／2 fail；`server-booking-before-61fa.json` 保存真正 production caller 的五項語意失敗。第一次135pass／1測試準備失敗、修後單案pass、舊136pass、並行負載下135pass／3原5秒timeout、修後138pass、早期SQL wire fixture失敗及修後結果皆保留，沒有把測試準備錯誤稱產品修前。
 
@@ -448,6 +450,8 @@ Reviewer Gemini2 先核准候選 `86df25c6abb885418457ad46955f2cace95e85b1`（`r
 11-28 shared run `46132725001` 因 bureau 分配與 deploy-dev rehearsal（`rehearsal-passenger.ts` 的 `rehearsalPhones`）共用同一個 `0900000000`–`0900000099` 合成池而互相碰撞；12-08 `PAX-REHEARSAL-VERIFIED-CONTACT-PHONE-20261208`（#3689）已修復 rehearsal 側在 `REQUIRE_SMS_VERIFICATION=true` 下的 contact-phone 驗證，但未解決兩池共用的碰撞根因。本輪只新開一個與 rehearsal 互斥的區段供 bureau 專用，原 rehearsal 區段、`REQUIRE_SMS_VERIFICATION` 開關語意與其餘 UC01–16 範圍不變。
 
 ### bureau-reserved 門號分配規則
+
+> 本節保留 12 月 9 日分池時的背景。#3786 起請依上方[共享驗收入口](#可執行的-shared-hosted-入口)的九鍵與最新清冊分配。早期八鍵、當時的耗用狀態和派送示例僅供追溯。
 
 - `0900000000`–`0900000099`：保留給 deploy-dev rehearsal 專用（`rehearsal-passenger.ts` 的 `rehearsalPhones`），bureau 不得分配。`shared-runtime-check.py`、`review-runtime.ts` 的 `bureauPhone` 均唯讀檢查並拒絕此區段用於 `PAX_BUREAU_PHONES`。
 - `0900000100`–`0900000999`：新保留給 bureau shared run 專用（`PAX_BUREAU_PHONES` 的 consent／wrong／resend／expiry／returning／trip／reliability／matching 八個 keys）。兩區段互斥，故 bureau 與同時進行的 rehearsal 不再共用帳戶狀態（OTP 嘗試次數、first-consent、contactPhoneVerified 等皆為逐號碼累積）。
