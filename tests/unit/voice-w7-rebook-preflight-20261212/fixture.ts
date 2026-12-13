@@ -45,6 +45,7 @@ export function fixture() {
     orderId: "original",
     status: "created",
     aggregateVersion: 3,
+    serviceBucket: "business_dispatch",
     serviceProductCode: "enterprise_dispatch",
     runtimeProfileCode: "business_dispatch",
     dispatchSemantics: "reservation",
@@ -296,7 +297,10 @@ export function fixture() {
         leaseEpoch: session.leaseEpoch,
         inputEpoch: 1,
         lastProcessedInputSequence: sequence,
-        providerConnectionGeneration: 2,
+        // NativeVoiceRoute.handleBargeIn clears the output fence when
+        // the caller starts speaking after the completed playback.
+        providerConnectionGeneration:
+          name === "respond_to_confirmation" ? 3 : 2,
       } as never,
       authorizedOrderIds: authorized,
       signal: new AbortController().signal,
@@ -319,10 +323,10 @@ export function fixture() {
       dropoff_location_ref: "dropoff",
       ...overrides,
     });
-  const cancellation = (proposalRef?: unknown, booking_ref = "original") =>
+  const cancellation = (taskRef?: unknown, booking_ref = "original") =>
     run("prepare_booking_cancellation", {
       booking_ref,
-      task_ref: proposalRef,
+      task_ref: taskRef,
     });
   async function pair() {
     const request = await change();

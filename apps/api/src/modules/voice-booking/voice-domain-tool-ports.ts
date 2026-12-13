@@ -1801,7 +1801,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     // ordinary vehicle class cannot be edited in place even without a hint.
     if (
       isReplacementTask(args.task_ref) ||
-      (args.changes.passenger_count ?? 0) > 4
+      (args.changes.passenger_count ?? 0) > 4 ||
+      (order.serviceBucket === "business_dispatch" &&
+        (args.changes.passenger_count !== undefined ||
+          args.changes.required_capabilities !== undefined))
     ) {
       const sid = context.claims.voiceSessionId;
       const session = await repo.findSessionById(sid);
@@ -3534,7 +3537,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           message: "OwnedMobilityService unavailable.",
         };
       }
-      const bookingRef = String(proposal.payload.bookingRef);
+      const bookingRef = proposal.payload.bookingRef;
+      if (typeof bookingRef !== "string" || !bookingRef) {
+        return {
+          ok: false,
+          errorCode: "RESOURCE_NOT_ACCESSIBLE",
+          message: "取消提案缺少原訂單參照。",
+        };
+      }
       const reason = String(proposal.payload.reason ?? "passenger_requested");
       const mobilityRead = this.domain.ownedMobility as unknown as {
         getOrderForRead?: (

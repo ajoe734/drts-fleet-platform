@@ -58,7 +58,14 @@ export async function canConfirmRebookStep(
   active?: VoiceConfirmationRecord,
 ) {
   const replacing = isRebook(proposal);
-  if (!replacing && proposal.effect !== "cancel_booking") return true;
+  // Unbound summaries cannot target an order. The domain effect also
+  // requires a concrete bookingRef before it can read or cancel anything.
+  if (
+    !replacing &&
+    (proposal.effect !== "cancel_booking" ||
+      typeof proposal.payload.bookingRef !== "string")
+  )
+    return true;
   const sid = session.voiceSessionId;
   const request = await latestRequest(
     repo,
@@ -97,7 +104,12 @@ export async function canConfirmRebookStep(
     if (
       !matchesPlayback(active, proposal, b.lease) ||
       session.activeConfirmationId !== active.confirmationId ||
-      active.playbackGeneration !==
+      // NativeVoiceRoute clears the output generation at speech onset.
+      // An answer may be newer than playback, never older.
+      !Number.isSafeInteger(
+        context.trustedContext.providerConnectionGeneration,
+      ) ||
+      active.playbackGeneration! >
         context.trustedContext.providerConnectionGeneration ||
       !lastAnswer ||
       !Array.isArray(prior) ||

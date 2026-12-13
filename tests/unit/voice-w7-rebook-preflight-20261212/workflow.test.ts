@@ -73,6 +73,9 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
 
   it("preserves ordinary edits and standalone cancellations and isolates other orders", async () => {
     const h = fixture();
+    h.order.serviceBucket = "standard_taxi";
+    h.order.serviceProductCode = "taxi_realtime";
+    h.order.runtimeProfileCode = "ordinary_taxi";
     const edit = await h.run("prepare_booking_change", {
       booking_ref: "original",
       changes: { passenger_count: 2 },
@@ -94,8 +97,22 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
     ).toBe("cancelled");
   });
 
+  it("routes a business vehicle change to preflight even without a task hint", async () => {
+    const h = fixture();
+    const result = await h.run("prepare_booking_change", {
+      booking_ref: "original",
+      changes: { passenger_count: 3 },
+    });
+    expect(result.data.requires_rebooking).toBe(true);
+    expect(result.data.proposal_ref).toBeUndefined();
+    expect((await h.cancellation(result.data.task_ref)).error_code).toBe(
+      "CAPABILITY_UNAVAILABLE",
+    );
+  });
+
   it("refuses the actual six-person accessible van and any attempted downgrade", async () => {
     const h = fixture();
+    h.order.serviceBucket = "standard_taxi";
     h.order.serviceProductCode = "taxi_realtime";
     h.order.runtimeProfileCode = "ordinary_taxi";
     const changes = {
@@ -184,6 +201,8 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
   it.each([
     "readback",
     "snapshot",
+    "older answer",
+    "stale readback",
     "proposal version",
     "intent",
     "other call",
@@ -205,6 +224,12 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
     switch (mode) {
       case "readback":
         slot.evidence = {};
+        break;
+      case "older answer":
+        slot.playback_generation = 4;
+        break;
+      case "stale readback":
+        h.proposals.get(oldRef)!.authoritativeReadback = "取消這張訂單嗎？";
         break;
       case "snapshot":
         slot.snapshot_hash = "wrong";
