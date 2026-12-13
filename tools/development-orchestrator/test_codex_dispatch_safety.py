@@ -5,7 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -209,7 +209,8 @@ class DispatchSafetyTests(unittest.TestCase):
 
     def _enqueue_owned_job(self):
         self.task = {"id": "T", "owner": "Codex", "status": "in_progress"}
-        self.enterContext(mock.patch.object(runtime, "load_status", return_value={"tasks": [self.task]}))
+        self.board = {"tasks": [self.task]}
+        self.enterContext(mock.patch.object(runtime, "load_status", return_value=self.board))
         event = {"event_id": "job", "target_agent": "codex", "task_id": "T", "message": "work",
                  "context_files": ["x"], "reason": "owned_in_progress_dispatch"}
         event["event_key"] = runtime.current_dispatch_event_key(self.config, event, {"T": self.task})
@@ -247,6 +248,182 @@ class DispatchSafetyTests(unittest.TestCase):
     def _paused_lanes(self, config, state, report):
         return [runtime.is_agent_dispatch_paused(config, state, lane, provider_report=report)
                 for lane in ("codex", "codex2")]
+
+    def _quota_job(self, secondary_model):
+        self._mock_shared_login()
+        self.config["providers"]["codex2"]["codex"]["model"] = secondary_model
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 3, "helper_claim": {"enabled": False}}
+        self.config["chair_review"] = {"enabled": True}
+        self.config["worker_reassignment"] = {"enabled": True}
+        self.base.write_text(json.dumps(self.config))
+        self.reload = runtime.ModelReload(str(self.base))
+        self._enqueue_owned_job()
+        self.enterContext(mock.patch.object(watch_events, "load_status", return_value=self.board))
+        self.enterContext(mock.patch.object(watch_events, "render_wakeup_message", return_value="work"))
+        self.enterContext(mock.patch.object(watch_events, "selected_shared_files", return_value=[self.base]))
+        self.enterContext(mock.patch.object(watch_events, "write_activity_log"))
+        return runtime.load_runtime_state(self.config), runtime.load_provider_report(self.config)
+
+    def _quota_tick(self, config, state):
+        state = self._next_tick(config, state)
+        report = runtime.load_provider_report(config)
+        runtime.expire_provider_pauses(config, state, report)
+        runtime.prune_unmatched_provider_pauses(config, config, state, report)
+        runtime.prune_failure_streaks(state, self.board)
+        return state, report
+
+    def _dispatch_twice(self, config, state, report):
+        for _ in range(2):
+            runtime.dispatch_ready_tasks(config, state, report)
+            runtime.process_queue(config, state, report)
+
+    def _leave_paused_pool(self):
+        state, report = self._quota_job("new")
+        old = report["providers"]["codex"]["identity"]
+        runtime.pause_provider(state, "codex", "quota", kind="quota", reset_seconds=3600, identity=old)
+        resume_at = state["provider_pauses"]["pool:" + old["quota_pool"]]["resume_at"]
+        runtime.process_queue(self.config, state, report)
+        record = runtime.queue_status(state, "job")
+        self.assertEqual((record["status"], record["attempt_count"]), ("waiting_capacity", 0))
+        config = self._reload_primary()
+        state, report = self._quota_tick(config, state)
+        self.assertEqual(self._paused_lanes(config, state, report), [False, False])
+        self.assertEqual(runtime.active_provider_pause_records(state), [])
+        self.assertFalse(runtime.lane_has_recorded_pause(state, "codex"))
+        return config, state, old, datetime.fromtimestamp(resume_at, timezone.utc)
+
+    def test_quota_survives_model_round_trip_until_reset(self):
+        config, state, old, reset = self._leave_paused_pool()
+        self.local.write_text("{}")
+        self.assertIs(self.reload.poll(config), config)
+        config = self.reload.poll(config)
+        state, report = self._quota_tick(config, state)
+        self.assertEqual(report["providers"]["codex"]["identity"], old)
+        record = runtime.queue_status(state, "job")
+        with mock.patch.object(runtime, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = runtime.parse_runtime_timestamp(record["next_retry_at"]) + timedelta(seconds=1)
+            self.assertLess(clock.now.return_value, reset)
+            self.assertEqual(runtime.expire_provider_pauses(config, state, report), [])
+            self._dispatch_twice(config, state, report)
+            self.assertEqual((self.spawn.call_count, record["status"], record["attempt_count"]),
+                             (0, "waiting_capacity", 0))
+            self.assertEqual(self._paused_lanes(config, state, report), [True, False])
+            self.assertEqual(len(runtime.active_provider_pause_records(state)), 1)
+            clock.now.return_value = reset + timedelta(seconds=1)
+            state, report = self._quota_tick(config, state)
+            self._dispatch_twice(config, state, report)
+        self.spawn.assert_called_once()
+        record = runtime.queue_status(state, "job")
+        self.assertEqual((record["status"], record["attempt_count"]), ("started", 1))
+        self.assertEqual(state["workers"][record["run_id"]]["identity"], old)
+
+    def test_quota_stops_late_override_while_new_pool_runs(self):
+        config, state, old, reset = self._leave_paused_pool()
+        state, report = self._quota_tick(config, state)
+        with mock.patch.object(runtime, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = reset - timedelta(minutes=30)
+            self._dispatch_twice(config, state, report)
+            worker = state["workers"][runtime.queue_status(state, "job")["run_id"]]
+            self.assertEqual(worker["metadata"]["codex_model"], "new")
+            runtime.enqueue_event(config, {"event_id": "late", "target_agent": "codex2", "message": "work",
+                                           "context_files": ["x"], "metadata": {"model_preference": "old"}})
+            runtime.process_queue(config, state, report)
+            record = runtime.queue_status(state, "late")
+            self.assertEqual((self.spawn.call_count, record["status"], record["attempt_count"]),
+                             (1, "waiting_capacity", 0))
+            self.assertEqual(self._paused_lanes(config, state, report), [False, False])
+            clock.now.return_value = reset + timedelta(seconds=1)
+            state, report = self._quota_tick(config, state)
+            self._dispatch_twice(config, state, report)
+        self.assertEqual(self.spawn.call_count, 2)
+        self.assertEqual(state["workers"][runtime.queue_status(state, "late")["run_id"]]["identity"], old)
+
+    def test_quota_is_retired_after_actual_account_change(self):
+        config, state, old, _ = self._leave_paused_pool()
+        (self.root / "auth.json").write_text('{"tokens":{"account_id":"other-login"}}')
+        runtime.write_provider_capabilities(config)
+        state, report = self._quota_tick(config, state)
+        self.assertNotEqual(report["providers"]["codex"]["identity"]["fingerprint"], old["fingerprint"])
+        self.assertEqual(state["provider_pauses"], {})
+
+    def _failed_quota_job(self, secondary_model="old"):
+        state, report = self._quota_job(secondary_model)
+        runtime.process_queue(self.config, state, report)
+        self.spawn.assert_called_once()
+        self.spawn.reset_mock()
+        worker = state["workers"][runtime.queue_status(state, "job")["run_id"]]
+        Path(worker["log_path"]).write_text(json.dumps({"type": "turn.failed", "error": {
+            "message": "You've hit your usage limit. Resets in 6h."}}))
+        signal = runtime.detect_worker_failure_signal(worker)
+        self.assertEqual(runtime.handle_worker_failure_signal(
+            self.config, state, report, worker, signal, current_mode="execution", live=False), (True, True))
+        self.assertEqual(state["failure_streaks"]["T:owner"]["last_failure_kind"], "quota_terminal")
+        pause = state["provider_pauses"]["pool:" + worker["identity"]["quota_pool"]]
+        return state, datetime.fromtimestamp(pause["resume_at"], timezone.utc)
+
+    def _check_quota_reset(self, *, reload_model, secondary_model="old"):
+        state, reset = self._failed_quota_job(secondary_model)
+        config = self._reload_primary() if reload_model else self.config
+        state, report = self._quota_tick(config, state)
+        waiting = {"reason": "owned_in_progress_dispatch", "target_agent": "Codex"}
+        self.assertTrue(runtime.task_waiting_on_chair_reassignment(state, self.task, **waiting))
+        self._dispatch_twice(config, state, report)
+        self.spawn.assert_not_called()
+        with mock.patch.object(runtime, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = reset + timedelta(seconds=1)
+            state, report = self._quota_tick(config, state)
+            self.assertEqual(state["provider_pauses"], {})
+            self.assertEqual(self._paused_lanes(config, state, report), [False, False])
+            self._dispatch_twice(config, state, report)
+        self.assertEqual((self.spawn.call_count, runtime.task_waiting_on_chair_reassignment(
+            state, self.task, **waiting)), (1, False))
+        self.assertEqual([(w["task_id"], w["metadata"]["codex_model"]) for w in state["workers"].values()],
+                         [("T", "new" if reload_model else "old")])
+
+    def test_quota_reset_releases_unchanged_owner(self):
+        self._check_quota_reset(reload_model=False)
+
+    def test_quota_reset_releases_owner_after_lane_moves(self):
+        self._check_quota_reset(reload_model=True)
+
+    def test_quota_reset_releases_owner_after_both_lanes_leave_pool(self):
+        self._check_quota_reset(reload_model=True, secondary_model="new")
+
+    def test_quota_reset_matches_failed_workers_across_lanes_and_preserves_other_waits(self):
+        state, report = self._quota_job("old")
+        for task, model in (("peer", "old"), ("other", "new")):
+            self.board["tasks"].append({"id": task, "owner": "Codex2", "status": "in_progress"})
+            runtime.enqueue_event(self.config, {"event_id": task, "task_id": task, "target_agent": "codex2",
+                                                "message": "work", "context_files": ["x"],
+                                                "metadata": {"model_preference": model}})
+        runtime.process_queue(self.config, state, report)
+        workers = {w["task_id"]: w for w in state["workers"].values()}
+        old, new = workers["peer"]["identity"], workers["other"]["identity"]
+        self.assertEqual(workers["T"]["identity"], old)
+        self.assertNotEqual(old["quota_pool"], new["quota_pool"])
+        runtime.pause_provider(state, "codex2", "quota", kind="quota", reset_seconds=3600, identity=old)
+        runtime.pause_provider(state, "codex2", "quota", kind="quota", reset_seconds=7200, identity=new)
+        reset = datetime.fromtimestamp(state["provider_pauses"]["pool:" + old["quota_pool"]]["resume_at"],
+                                       timezone.utc)
+        for task in ("newer", "auth"):
+            self.board["tasks"].append({"id": task, "owner": "Codex2", "status": "in_progress"})
+            workers[task] = dict(workers["peer"], task_id=task)
+        for task, worker in workers.items():
+            reason = "authentication failed" if task == "auth" else "You've hit your usage limit."
+            failure = runtime.register_worker_failure_streak(self.config, state, worker, reason, terminal=True)
+            self.assertTrue(failure["awaiting_chair"])
+            if task == "newer":
+                failure["last_failure_at"] = (reset + timedelta(seconds=1)).isoformat()
+        config = self._reload_primary()
+        state, report = self._quota_tick(config, state)
+        with mock.patch.object(runtime, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = reset + timedelta(seconds=2)
+            self.assertEqual(runtime.expire_provider_pauses(config, state, report), ["pool:" + old["quota_pool"]])
+            self.assertEqual(set(state["provider_pauses"]), {"pool:" + new["quota_pool"]})
+            self.assertEqual(set(state["failure_streaks"]), {"other:owner", "newer:owner", "auth:owner"})
+            clock.now.return_value = reset + timedelta(hours=2)
+            self.assertEqual(runtime.expire_provider_pauses(config, state, report), ["pool:" + new["quota_pool"]])
+            self.assertEqual(set(state["failure_streaks"]), {"newer:owner", "auth:owner"})
 
     def _check_paused_reload(self, source, *, pause_old=False):
         self._mock_shared_login(models=("new",) if source == "preflight" else ("old", "new"))
