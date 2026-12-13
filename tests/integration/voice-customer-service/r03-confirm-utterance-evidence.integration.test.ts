@@ -899,6 +899,9 @@ describe.skipIf(!connectionString)(
           outcome: "pending",
           error_code: "OPERATION_PENDING",
         });
+        if (trigger === "replay") {
+          await f.bridge.played(2);
+        }
         expect(
           (await repository.findActiveSessionConfirmation(f.sid))?.state,
         ).toBe("awaiting_answer");
@@ -928,16 +931,42 @@ describe.skipIf(!connectionString)(
           });
           expect(await f.count()).toBe(1);
         }
+        if (trigger === "replay") {
+          expect(f.bridge.events[1]?.event_type).toBe(
+            "confirmation_readback_completed",
+          );
+          expect(
+            (await repository.findActiveSessionConfirmation(f.sid))
+              ?.armedAfterPlaybackSeq,
+          ).toBe(2);
+          f.bridge.speech(329);
+          f.bridge.silence();
+          expect(f.bridge.requests).toHaveLength(2);
+          const second = await f.bridge.tool(
+            {
+              name: "respond_to_confirmation",
+              args: { proposal_ref: f.p.proposalRef, decision: "confirm" },
+            } satisfies VoiceAgentToolCall,
+            f.bridge.requests[1]!.requestId,
+          );
+          expect(second.outcome).toBe("ok");
+          expect(
+            (await repository.findProposalByRef(f.p.proposalRef))?.status,
+          ).toBe("consumed");
+          expect(await f.count()).toBe(1);
+        }
       },
     );
 
     it("preserves durable PG receipt when HTTP aborts after API commit without rolling back", async () => {
+      let abortedOnce = false;
       const f = await fixture(
         undefined,
         false,
         async (req, signal, deliver) => {
           const data = await deliver();
-          if (req.toolCall.name === "respond_to_confirmation") {
+          if (req.toolCall.name === "respond_to_confirmation" && !abortedOnce) {
+            abortedOnce = true;
             f.bridge.speech(329);
             f.bridge.silence();
             signal?.throwIfAborted();
