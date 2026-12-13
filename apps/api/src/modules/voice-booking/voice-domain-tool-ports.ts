@@ -3765,16 +3765,25 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         },
         tx,
       );
-      await repo.upsertCallResourceLink(
-        {
-          voiceSessionId: sid,
-          callId,
-          intentId: proposal.intentId,
-          resourceType: "order",
-          resourceRef: bookingRef,
-        },
-        tx,
-      );
+      // The upsert fills a null intent on conflict. Keep a historical link
+      // independent of this cancellation so the next step can still use it.
+      const alreadyLinked =
+        rebook &&
+        (await repo.listCallResourceLinks(sid, "order", tx)).some(
+          (link) => link.resourceRef === bookingRef && link.callId === callId,
+        );
+      if (!alreadyLinked) {
+        await repo.upsertCallResourceLink(
+          {
+            voiceSessionId: sid,
+            callId,
+            intentId: proposal.intentId,
+            resourceType: "order",
+            resourceRef: bookingRef,
+          },
+          tx,
+        );
+      }
       return {
         ok: true,
         resourceVersion: String(
