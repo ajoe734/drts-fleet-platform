@@ -338,29 +338,10 @@ export class GoogleGeoProvider implements GeoProvider {
       if (!reserved) return;
       await Promise.all(
         eligible.slice(0, reserved).map(async (candidate) => {
+          const placeId = candidate.placeId!;
           try {
             const payload = await Promise.race([
-              (async () => {
-                const response = await this.fetcher(DESTINATIONS_URL, {
-                  method: "POST",
-                  headers: {
-                    "Content-Type": "application/json",
-                    "X-Goog-Api-Key": this.requiredKey(
-                      "GOOGLE_MAPS_GEOCODING_API_KEY",
-                    ),
-                    "X-Goog-FieldMask":
-                      "destinations.primary,destinations.entrances,destinations.navigationPoints",
-                  },
-                  body: JSON.stringify({
-                    place: `places/${candidate.placeId}`,
-                    languageCode: "zh-TW",
-                    regionCode: "TW",
-                  }),
-                  signal: controller.signal,
-                });
-                if (!response.ok) throw new Error("destinations_http_error");
-                return this.record(await response.json());
-              })(),
+              this.requestDestination(placeId, controller.signal),
               timeout,
             ]);
             const destinations = Array.isArray(payload?.destinations)
@@ -371,15 +352,12 @@ export class GoogleGeoProvider implements GeoProvider {
               .find((item) => {
                 const primary = this.record(item?.primary);
                 return (
-                  primary?.placeId === candidate.placeId ||
-                  primary?.place === `places/${candidate.placeId}`
+                  primary?.placeId === placeId ||
+                  primary?.place === `places/${placeId}`
                 );
               });
             if (!destination) return;
-            const options = this.destinationOptions(
-              destination,
-              candidate.placeId!,
-            );
+            const options = this.destinationOptions(destination, placeId);
             if (options.length === 0) return;
             candidate.metadata = {
               ...candidate.metadata,
@@ -397,6 +375,26 @@ export class GoogleGeoProvider implements GeoProvider {
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
+  }
+
+  private async requestDestination(placeId: string, signal: AbortSignal) {
+    const response = await this.fetcher(DESTINATIONS_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": this.requiredKey("GOOGLE_MAPS_GEOCODING_API_KEY"),
+        "X-Goog-FieldMask":
+          "destinations.primary,destinations.entrances,destinations.navigationPoints",
+      },
+      body: JSON.stringify({
+        place: `places/${placeId}`,
+        languageCode: "zh-TW",
+        regionCode: "TW",
+      }),
+      signal,
+    });
+    if (!response.ok) throw new Error("destinations_http_error");
+    return this.record(await response.json());
   }
 
   private destinationOptions(
