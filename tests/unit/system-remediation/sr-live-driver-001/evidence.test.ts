@@ -94,6 +94,7 @@ function makeBuildEntry(
     },
     artifactReadback: {
       status: "verified",
+      httpStatus: 200,
       sizeBytes,
       sha256: artifactSha256,
       signedRedirectUrlRecorded: false,
@@ -326,6 +327,9 @@ function makeAttachmentPayload(
   scenario: DriverScenarioRecordInput,
 ): Record<string, unknown> {
   return {
+    evidenceOrigin: "physical_device_live",
+    isSynthetic: false,
+    offlineSimulation: false,
     platform: scenario.platform,
     scenario: scenario.scenario,
     outcome: scenario.outcome,
@@ -334,16 +338,52 @@ function makeAttachmentPayload(
     build_receipt_ref: scenario.build_receipt_ref,
     source_SHA: scenario.source_SHA,
     observed_runtime_SHA: scenario.observed_runtime_SHA,
+    UTC_start: scenario.UTC_start,
+    UTC_end: scenario.UTC_end,
     synthetic_task_event_ref: scenario.synthetic_task_event_ref,
     observed_server_or_recipient: scenario.observed_server_or_recipient,
+    server_readback: {
+      source: "cloud_run_api_readback",
+      receipt_id: `SR-${scenario.platform}-${scenario.scenario.toUpperCase()}-001`,
+      event_ref: scenario.synthetic_task_event_ref,
+      status:
+        scenario.scenario === "offline_sos_recovery_and_settlement"
+          ? "acked_and_settled"
+          : "confirmed",
+      readback_observed: true,
+      observed_at_utc: scenario.UTC_end,
+      ...(scenario.sos_detail
+        ? { recipient_ref: scenario.sos_detail.isolated_recipient_ref }
+        : {}),
+    },
+    ...(scenario.permissions_detail
+      ? { permissions_detail: scenario.permissions_detail }
+      : {}),
+    ...(scenario.auth_keyboard_detail
+      ? { auth_keyboard_detail: scenario.auth_keyboard_detail }
+      : {}),
+    ...(scenario.navigation_detail
+      ? { navigation_detail: scenario.navigation_detail }
+      : {}),
+    ...(scenario.proof_detail ? { proof_detail: scenario.proof_detail } : {}),
+    ...(scenario.lifecycle_detail
+      ? { lifecycle_detail: scenario.lifecycle_detail }
+      : {}),
     ...(scenario.push_detail
-      ? { push_event_id: scenario.push_detail.push_event_id }
+      ? {
+          push_event_id: scenario.push_detail.push_event_id,
+          push_detail: scenario.push_detail,
+        }
       : {}),
     ...(scenario.sos_detail
       ? {
           sos_event_id: scenario.sos_detail.sos_event_id,
           isolated_recipient_ref: scenario.sos_detail.isolated_recipient_ref,
+          sos_detail: scenario.sos_detail,
         }
+      : {}),
+    ...(scenario.cleanup_detail
+      ? { cleanup_detail: scenario.cleanup_detail }
       : {}),
   };
 }
@@ -1460,6 +1500,497 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
       expect(multiRedacted).not.toContain("112233");
       expect(multiRedacted).not.toContain("445566");
       expect(detectSensitiveDataLeaks(multiRedacted)).toEqual([]);
+    });
+  });
+
+  describe("round-2 hardening: attachment synthetic/readback isolation, camelCase redaction, artifact schema, auth windows, and lifecycle chronology", () => {
+    it("rejects synthetic flags inside attachments, negative readback phrases, swapped readback across platforms, attachment detail drift, and missing server_readback", () => {
+      const attachmentCases: Array<{
+        name: string;
+        mutatePre?: (bundle: DriverLiveEvidenceBundleInput) => void;
+        mutatePost?: (
+          bundle: DriverLiveEvidenceBundleInput,
+          evidenceRoot: string,
+        ) => void;
+        assertFn: (res: ReturnType<typeof evaluateLiveDriverEvidence>) => void;
+      }> = [
+        {
+          name: "attachment[0] isSynthetic=true",
+          mutatePost: (bundle, evidenceRoot) => {
+            const s0 = bundle.scenarios[0]!;
+            const p0 = path.join(evidenceRoot, s0.redacted_evidence_path);
+            const obj = JSON.parse(fs.readFileSync(p0, "utf8")) as Record<
+              string,
+              unknown
+            >;
+            obj.isSynthetic = true;
+            const updated = JSON.stringify(obj);
+            fs.writeFileSync(p0, updated, "utf8");
+            s0.redacted_evidence_sha256 = sha256Hex(updated);
+          },
+          assertFn: (res) => {
+            expect(res.passed).toBe(false);
+            expect(res.liveAcceptanceEligible).toBe(false);
+            expect(res.errors.map((e) => e.code)).toContain(
+              "SYNTHETIC_EVIDENCE_REJECTED",
+            );
+            for (const key of ORIGINAL_REQUIRED_ACCEPTANCE_KEYS) {
+              expect(res.gates[key]).toBe("fail");
+            }
+          },
+        },
+        {
+          name: "attachment[0] offlineSimulation=true",
+          mutatePost: (bundle, evidenceRoot) => {
+            const s0 = bundle.scenarios[0]!;
+            const p0 = path.join(evidenceRoot, s0.redacted_evidence_path);
+            const obj = JSON.parse(fs.readFileSync(p0, "utf8")) as Record<
+              string,
+              unknown
+            >;
+            obj.offlineSimulation = true;
+            const updated = JSON.stringify(obj);
+            fs.writeFileSync(p0, updated, "utf8");
+            s0.redacted_evidence_sha256 = sha256Hex(updated);
+          },
+          assertFn: (res) => {
+            expect(res.passed).toBe(false);
+            expect(res.liveAcceptanceEligible).toBe(false);
+            expect(res.errors.map((e) => e.code)).toContain(
+              "SYNTHETIC_EVIDENCE_REJECTED",
+            );
+          },
+        },
+        {
+          name: "attachment[0] evidenceOrigin=synthetic_unit_fixture",
+          mutatePost: (bundle, evidenceRoot) => {
+            const s0 = bundle.scenarios[0]!;
+            const p0 = path.join(evidenceRoot, s0.redacted_evidence_path);
+            const obj = JSON.parse(fs.readFileSync(p0, "utf8")) as Record<
+              string,
+              unknown
+            >;
+            obj.evidenceOrigin = "synthetic_unit_fixture";
+            const updated = JSON.stringify(obj);
+            fs.writeFileSync(p0, updated, "utf8");
+            s0.redacted_evidence_sha256 = sha256Hex(updated);
+          },
+          assertFn: (res) => {
+            expect(res.passed).toBe(false);
+            expect(res.liveAcceptanceEligible).toBe(false);
+            expect(res.errors.map((e) => e.code)).toContain(
+              "NON_LIVE_EVIDENCE_REJECTED",
+            );
+          },
+        },
+        {
+          name: "all 22 observed_server_or_recipient set to No readback available",
+          mutatePre: (bundle) => {
+            for (const s of bundle.scenarios) {
+              s.observed_server_or_recipient = "No readback available";
+            }
+          },
+          assertFn: (res) => {
+            expect(res.passed).toBe(false);
+            expect(res.liveAcceptanceEligible).toBe(false);
+            expect(res.errors.map((e) => e.code)).toContain(
+              "MISSING_OR_NEGATIVE_READBACK_TEXT",
+            );
+          },
+        },
+        {
+          name: "Android SOS attachment[18] observed_server_or_recipient replaced with iOS[19]",
+          mutatePost: (bundle, evidenceRoot) => {
+            const s18 = bundle.scenarios[18]!;
+            const s19 = bundle.scenarios[19]!;
+            const p18 = path.join(evidenceRoot, s18.redacted_evidence_path);
+            const p19 = path.join(evidenceRoot, s19.redacted_evidence_path);
+            const o18 = JSON.parse(fs.readFileSync(p18, "utf8")) as Record<
+              string,
+              unknown
+            >;
+            const o19 = JSON.parse(fs.readFileSync(p19, "utf8")) as Record<
+              string,
+              unknown
+            >;
+            o18.observed_server_or_recipient = o19.observed_server_or_recipient;
+            const updated = JSON.stringify(o18);
+            fs.writeFileSync(p18, updated, "utf8");
+            s18.redacted_evidence_sha256 = sha256Hex(updated);
+          },
+          assertFn: (res) => {
+            expect(res.passed).toBe(false);
+            expect(res.liveAcceptanceEligible).toBe(false);
+            expect(res.errors.map((e) => e.code)).toContain(
+              "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+            );
+          },
+        },
+        {
+          name: "attachment[10] lifecycle_detail has recovery_same_order_readback_observed=false",
+          mutatePost: (bundle, evidenceRoot) => {
+            const s10 = bundle.scenarios[10]!;
+            const p10 = path.join(evidenceRoot, s10.redacted_evidence_path);
+            const o10 = JSON.parse(fs.readFileSync(p10, "utf8")) as Record<
+              string,
+              unknown
+            >;
+            o10.lifecycle_detail = {
+              ...s10.lifecycle_detail!,
+              recovery_same_order_readback_observed: false,
+            };
+            const updated = JSON.stringify(o10);
+            fs.writeFileSync(p10, updated, "utf8");
+            s10.redacted_evidence_sha256 = sha256Hex(updated);
+          },
+          assertFn: (res) => {
+            expect(res.passed).toBe(false);
+            expect(res.liveAcceptanceEligible).toBe(false);
+            expect(res.errors.map((e) => e.code)).toContain(
+              "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+            );
+          },
+        },
+        {
+          name: "attachment missing structured server_readback blocks as unverified",
+          mutatePost: (bundle, evidenceRoot) => {
+            const s0 = bundle.scenarios[0]!;
+            const p0 = path.join(evidenceRoot, s0.redacted_evidence_path);
+            const o0 = JSON.parse(fs.readFileSync(p0, "utf8")) as Record<
+              string,
+              unknown
+            >;
+            delete o0.server_readback;
+            const updated = JSON.stringify(o0);
+            fs.writeFileSync(p0, updated, "utf8");
+            s0.redacted_evidence_sha256 = sha256Hex(updated);
+          },
+          assertFn: (res) => {
+            expect(res.passed).toBe(false);
+            expect(res.liveAcceptanceEligible).toBe(false);
+            expect(res.gates.background_offline_sos_evidence).toBe(
+              "unverified",
+            );
+            expect(res.unverifiedItems).toEqual(
+              expect.arrayContaining([
+                expect.objectContaining({
+                  code: "REFERENCED_EVIDENCE_READBACK_UNVERIFIABLE",
+                  blocksLiveAcceptance: true,
+                }),
+              ]),
+            );
+          },
+        },
+      ];
+
+      for (const tc of attachmentCases) {
+        const tmpDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), "sr-live-driver-r2-f1-"),
+        );
+        try {
+          const bundle = makeValidBundle();
+          tc.mutatePre?.(bundle);
+          const { evidenceRoot, bundlePath, env } = materializeEvidenceBundle(
+            bundle,
+            tmpDir,
+          );
+          if (tc.mutatePost) {
+            tc.mutatePost(bundle, evidenceRoot);
+            fs.writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+          }
+          const res = loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+          tc.assertFn(res);
+        } finally {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      }
+    });
+
+    it("detects and redacts canonical camelCase & snake_case driver fields in bundle, attachments, objects, and unverified failure summaries while preserving redacted positives", () => {
+      const tmpDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "sr-live-driver-r2-f2-"),
+      );
+      try {
+        // 1. Main bundle scenarios[2] with registrationCode="998877"
+        const mainLeak = makeValidBundle();
+        (mainLeak.scenarios[2] as unknown as Record<string, unknown>)[
+          "registrationCode"
+        ] = "998877";
+        const mainDir = path.join(tmpDir, "main");
+        const mainMat = materializeEvidenceBundle(mainLeak, mainDir);
+        const mainRes = loadAndEvaluateLiveDriverEvidenceFromEnv(mainMat.env);
+        expect(mainRes.passed).toBe(false);
+        expect(mainRes.sensitiveLeaks.map((l) => l.category)).toContain(
+          "forbidden_key:registration_code",
+        );
+
+        // 2. Attachment[0] with registrationCode="998877"
+        const attRegBundle = makeValidBundle();
+        const attRegDir = path.join(tmpDir, "att-reg");
+        const attRegMat = materializeEvidenceBundle(attRegBundle, attRegDir);
+        const s0 = attRegBundle.scenarios[0]!;
+        const p0 = path.join(attRegMat.evidenceRoot, s0.redacted_evidence_path);
+        const o0 = JSON.parse(fs.readFileSync(p0, "utf8")) as Record<
+          string,
+          unknown
+        >;
+        o0.registrationCode = "998877";
+        const o0Str = JSON.stringify(o0);
+        fs.writeFileSync(p0, o0Str, "utf8");
+        s0.redacted_evidence_sha256 = sha256Hex(o0Str);
+        fs.writeFileSync(
+          attRegMat.bundlePath,
+          JSON.stringify(attRegBundle),
+          "utf8",
+        );
+        const attRegRes = loadAndEvaluateLiveDriverEvidenceFromEnv(
+          attRegMat.env,
+        );
+        expect(attRegRes.passed).toBe(false);
+        expect(attRegRes.sensitiveLeaks.map((l) => l.category)).toContain(
+          "forbidden_key:registration_code",
+        );
+
+        // 3. Attachment[2] with accessToken="offline-fixture-opaque"
+        const attTokBundle = makeValidBundle();
+        const attTokDir = path.join(tmpDir, "att-tok");
+        const attTokMat = materializeEvidenceBundle(attTokBundle, attTokDir);
+        const s2 = attTokBundle.scenarios[2]!;
+        const p2 = path.join(attTokMat.evidenceRoot, s2.redacted_evidence_path);
+        const o2 = JSON.parse(fs.readFileSync(p2, "utf8")) as Record<
+          string,
+          unknown
+        >;
+        o2.accessToken = "offline-fixture-opaque";
+        const o2Str = JSON.stringify(o2);
+        fs.writeFileSync(p2, o2Str, "utf8");
+        s2.redacted_evidence_sha256 = sha256Hex(o2Str);
+        fs.writeFileSync(
+          attTokMat.bundlePath,
+          JSON.stringify(attTokBundle),
+          "utf8",
+        );
+        const attTokRes = loadAndEvaluateLiveDriverEvidenceFromEnv(
+          attTokMat.env,
+        );
+        expect(attTokRes.passed).toBe(false);
+        expect(attTokRes.sensitiveLeaks.map((l) => l.category)).toContain(
+          "forbidden_key:access_token",
+        );
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+
+      // 4. redactDriverEvidenceObject masks camelCase fields & preserves already-redacted positives
+      const redactedObj = redactDriverEvidenceObject({
+        registrationCode: "998877",
+        registrationContact: "0912345678",
+        accessToken: "offline-fixture-opaque",
+        refreshToken: "refresh-opaque-123",
+        activationToken: "act-opaque-456",
+        alreadyRedacted: "[REDACTED]",
+        tokenAlreadyRedacted: "[REDACTED_TOKEN]",
+      });
+      expect(redactedObj.registrationCode).toBe("[REDACTED]");
+      expect(redactedObj.registrationContact).toBe("[REDACTED]");
+      expect(redactedObj.accessToken).toBe("[REDACTED]");
+      expect(redactedObj.refreshToken).toBe("[REDACTED]");
+      expect(redactedObj.activationToken).toBe("[REDACTED]");
+      expect(redactedObj.alreadyRedacted).toBe("[REDACTED]");
+      expect(redactedObj.tokenAlreadyRedacted).toBe("[REDACTED_TOKEN]");
+      expect(detectSensitiveDataLeaks(redactedObj)).toEqual([]);
+
+      // 5. Already-redacted positive camelCase keys & text must not false-positive
+      expect(
+        detectSensitiveDataLeaks({
+          registrationCode: "[REDACTED]",
+          accessToken: "[REDACTED_TOKEN]",
+          note: 'registrationCode="[REDACTED]" accessToken=[REDACTED]',
+        }),
+      ).toEqual([]);
+
+      // 6. unverifiedDeclarations[0] message="registrationCode=998877" must not echo 998877 in summary
+      const unvLeak = makeValidBundle();
+      unvLeak.unverifiedDeclarations = [
+        {
+          code: "NO_PROOF",
+          gate: "bundle",
+          path: "$",
+          message: "registrationCode=998877",
+          blocksLiveAcceptance: true,
+        },
+      ];
+      const unvRes = evaluateLiveDriverEvidence(unvLeak);
+      expect(unvRes.passed).toBe(false);
+      expect(unvRes.sensitiveLeaks.map((l) => l.category)).toContain(
+        "labeled_device_or_auth_secret",
+      );
+      const unvSummary = formatEvaluationFailureSummary(unvRes);
+      expect(unvSummary).not.toContain("998877");
+      expect(unvSummary).toContain("registrationCode=[REDACTED]");
+    });
+
+    it("rejects non-boolean or missing isForIosSimulator, incomplete iOS inspection, and conflicting embedded vs external buildReceipt", () => {
+      const simStr = makeValidBundle();
+      (
+        simStr.buildReceipt!.builds![1]!.metadataComparison!
+          .profileAndDistribution as unknown as Record<string, unknown>
+      ).isForIosSimulator = "true";
+      expect(
+        evaluateLiveDriverEvidence(simStr).errors.map((e) => e.code),
+      ).toContain("INVALID_IOS_SIMULATOR_FLAG");
+
+      const simDel = makeValidBundle();
+      delete simDel.buildReceipt!.builds![1]!.metadataComparison!
+        .profileAndDistribution!.isForIosSimulator;
+      expect(
+        evaluateLiveDriverEvidence(simDel).errors.map((e) => e.code),
+      ).toContain("INVALID_IOS_SIMULATOR_FLAG");
+
+      const minInsp = makeValidBundle();
+      minInsp.buildReceipt!.builds![1]!.artifactReadback!.inspection = {
+        platform: "IOS",
+        signature_verified: true,
+      };
+      expect(
+        evaluateLiveDriverEvidence(minInsp).errors.map((e) => e.code),
+      ).toContain("ARTIFACT_INSPECTION_INCOMPLETE");
+
+      const tmpDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "sr-live-driver-r2-f3-"),
+      );
+      try {
+        const bundle = makeValidBundle();
+        const conflictingReceipt = JSON.parse(
+          JSON.stringify(bundle.buildReceipt),
+        ) as BuildReceiptInput;
+        conflictingReceipt.status = "verified_terminal_with_build_error";
+        const { bundlePath, env } = materializeEvidenceBundle(bundle, tmpDir);
+        bundle.buildReceipt = conflictingReceipt;
+        fs.writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+
+        const conflictRes = loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+        expect(conflictRes.passed).toBe(false);
+        expect(conflictRes.liveAcceptanceEligible).toBe(false);
+        expect(conflictRes.errors.map((e) => e.code)).toContain(
+          "CONFLICTING_BUILD_RECEIPT",
+        );
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it("rejects single-character refs, missing expected SHAs, all-zero checkerSha, and observedAtUtc in disjoint window gaps while allowing valid platformObservedAtUtc", () => {
+      const badWinRef = makeValidBundle();
+      badWinRef.devices[0]!.authorization_window_ref = "x";
+      expect(
+        evaluateLiveDriverEvidence(badWinRef).errors.map((e) => e.code),
+      ).toContain("INVALID_DEVICE_METADATA");
+
+      const badConsentRef = makeValidBundle();
+      badConsentRef.testEnvironment.isolatedSosRecipientConsentRef = "x";
+      expect(
+        evaluateLiveDriverEvidence(badConsentRef).errors.map((e) => e.code),
+      ).toContain("INVALID_TEST_ENVIRONMENT_REF");
+
+      const badReleaseRef = makeValidBundle();
+      badReleaseRef.versionBinding.releaseControlRef = "x";
+      expect(
+        evaluateLiveDriverEvidence(badReleaseRef).errors.map((e) => e.code),
+      ).toContain("INVALID_RELEASE_CONTROL_REF");
+
+      const tmpDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "sr-live-driver-r2-f4-"),
+      );
+      try {
+        const zeroBundle = makeValidBundle();
+        zeroBundle.versionBinding.checkerSha = "0".repeat(40);
+        const { env } = materializeEvidenceBundle(zeroBundle, tmpDir);
+        delete env[ENV_VARS.EXPECTED_CHECKER_SHA];
+        const zeroRes = loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+        expect(zeroRes.passed).toBe(false);
+        expect(zeroRes.liveAcceptanceEligible).toBe(false);
+        expect(zeroRes.errors.map((e) => e.code)).toContain(
+          "INVALID_CHECKER_SHA",
+        );
+        expect(zeroRes.unverifiedItems.map((u) => u.code)).toContain(
+          "EXPECTED_CHECKER_SHA_UNSPECIFIED",
+        );
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+
+      // Disjoint windows: Android ends 10:21Z, iOS starts 10:24Z, observedAtUtc=10:22Z (in gap)
+      const gapBundle = makeValidBundle();
+      gapBundle.devices[0]!.authorized_window_end_utc = "2026-12-13T10:21:00Z";
+      gapBundle.devices[1]!.authorized_window_start_utc =
+        "2026-12-13T10:24:00Z";
+      gapBundle.versionBinding.observedAtUtc = "2026-12-13T10:22:00Z";
+      gapBundle.versionBinding.backendVersionReadback!.observedAtUtc =
+        "2026-12-13T10:22:00Z";
+      expect(
+        evaluateLiveDriverEvidence(gapBundle).errors.map((e) => e.code),
+      ).toContain("OBSERVED_AT_OUTSIDE_AUTH_WINDOW");
+
+      // Positive case with disjoint windows using explicit per-platform observed timestamps
+      const disjointValid = makeValidBundle();
+      disjointValid.devices[0]!.authorized_window_end_utc =
+        "2026-12-13T10:21:00Z";
+      disjointValid.devices[1]!.authorized_window_start_utc =
+        "2026-12-13T10:24:00Z";
+      disjointValid.versionBinding.observedAtUtc = "2026-12-13T10:20:30Z";
+      disjointValid.versionBinding.backendVersionReadback!.observedAtUtc =
+        "2026-12-13T10:20:30Z";
+      disjointValid.versionBinding.platformObservedAtUtc = {
+        ANDROID: "2026-12-13T10:20:30Z",
+        IOS: "2026-12-13T10:24:30Z",
+      };
+      const disjointRes = evaluateLiveDriverEvidence(disjointValid, {
+        expectedLiveCandidateSha: LIVE_RUNTIME_SHA,
+        expectedCheckerSha: CHECKER_SHA,
+      });
+      expect(disjointRes.errors).toEqual([]);
+      expect(disjointRes.structuralValid).toBe(true);
+    });
+
+    it("rejects offline_no_recovery, cleanup preceding platform scenarios, and same-platform SOS/push event ref reuse while preserving same-order sharing", () => {
+      const noRecovery = makeValidBundle();
+      noRecovery.scenarios[10]!.lifecycle_detail!.network_state =
+        "offline_no_recovery";
+      expect(
+        evaluateLiveDriverEvidence(noRecovery).errors.map((e) => e.code),
+      ).toContain("INVALID_OFFLINE_NETWORK_STATE");
+
+      const earlyCleanup = makeValidBundle();
+      earlyCleanup.scenarios[20]!.UTC_start = "2026-12-13T09:31:00Z";
+      earlyCleanup.scenarios[20]!.UTC_end = "2026-12-13T09:32:00Z";
+      expect(
+        evaluateLiveDriverEvidence(earlyCleanup).errors.map((e) => e.code),
+      ).toContain("INVALID_SCENARIO_CHRONOLOGY");
+
+      const reusePushInSos = makeValidBundle();
+      const androidPushId =
+        reusePushInSos.scenarios[16]!.push_detail!.push_event_id;
+      reusePushInSos.scenarios[18]!.sos_detail!.sos_event_id = androidPushId;
+      reusePushInSos.scenarios[18]!.synthetic_task_event_ref = androidPushId;
+      expect(
+        evaluateLiveDriverEvidence(reusePushInSos).errors.map((e) => e.code),
+      ).toContain("SAME_PLATFORM_EVENT_REF_REUSE");
+
+      // Control: same-order sharing across order_accept, proof, and recovery scenarios passes
+      const tmpDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "sr-live-driver-r2-f5-"),
+      );
+      try {
+        const valid = makeValidBundle();
+        const { env } = materializeEvidenceBundle(valid, tmpDir);
+        const validRes = loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+        expect(validRes.passed).toBe(true);
+        expect(validRes.liveAcceptanceEligible).toBe(true);
+        expect(validRes.canAutoRecordAcceptance).toBe(false);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     });
   });
 });

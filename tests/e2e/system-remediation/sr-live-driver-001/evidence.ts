@@ -91,6 +91,16 @@ export interface SensitiveLeakFinding {
   category: string;
 }
 
+export interface ScenarioServerReadbackInput {
+  source: string;
+  receipt_id: string;
+  event_ref: string;
+  status: string;
+  readback_observed: boolean;
+  observed_at_utc: string;
+  recipient_ref?: string | undefined;
+}
+
 export interface BackendVersionReadbackInput {
   source: string;
   observedVersion: string;
@@ -105,6 +115,7 @@ export interface VersionBindingInput {
   observedRuntimeSha: string;
   observedBackendVersion: string;
   observedAtUtc: string;
+  platformObservedAtUtc?: Partial<Record<NativePlatform, string>> | undefined;
   liveCandidateSha: string;
   releaseControlRef: string;
   backendVersionReadback?: BackendVersionReadbackInput | undefined;
@@ -178,6 +189,7 @@ export interface BuildEntryReceiptInput {
   artifactReadback?:
     | {
         status?: string | null | undefined;
+        httpStatus?: number | undefined;
         sizeBytes?: number | undefined;
         sha256?: string | null | undefined;
         signedRedirectUrlRecorded?: boolean | undefined;
@@ -485,14 +497,21 @@ const FORBIDDEN_SENSITIVE_KEY_NAMES = new Set([
   "fcm_token",
   "expo_push_token",
   "registration_code",
+  "registration_contact",
+  "onboarding_contact",
   "activation_code",
+  "activation_token",
   "otp",
   "password",
   "secret",
+  "client_secret",
+  "api_key",
   "token",
   "access_token",
   "refresh_token",
+  "id_token",
   "auth_token",
+  "device_token",
   "authorization",
   "cookie",
   "private_key",
@@ -509,6 +528,62 @@ const FORBIDDEN_SENSITIVE_KEY_NAMES = new Set([
   "raw_trajectory",
   "waypoints",
 ]);
+
+const SENSITIVE_INLINE_KEY_PATTERN = [
+  "imei",
+  "udid",
+  "deviceSerial",
+  "device_serial",
+  "serialNumber",
+  "serial_number",
+  "iccid",
+  "pushToken",
+  "push_token",
+  "apnsToken",
+  "apns_token",
+  "fcmToken",
+  "fcm_token",
+  "expoPushToken",
+  "expo_push_token",
+  "registrationCode",
+  "registration_code",
+  "registrationContact",
+  "registration_contact",
+  "onboardingContact",
+  "onboarding_contact",
+  "activationCode",
+  "activation_code",
+  "activationToken",
+  "activation_token",
+  "otp",
+  "password",
+  "secret",
+  "clientSecret",
+  "client_secret",
+  "apiKey",
+  "api_key",
+  "token",
+  "accessToken",
+  "access_token",
+  "refreshToken",
+  "refresh_token",
+  "idToken",
+  "id_token",
+  "authToken",
+  "auth_token",
+  "deviceToken",
+  "device_token",
+  "authorization",
+  "cookie",
+  "privateKey",
+  "private_key",
+  "phone",
+  "phoneNumber",
+  "phone_number",
+  "mobile",
+  "nationalId",
+  "national_id",
+].join("|");
 
 const FORBIDDEN_RAW_URL_REGEX = /https?:\/\/[^\s"'<>]+/i;
 const FORBIDDEN_RAW_URL_GLOBAL_REGEX = /https?:\/\/[^\s"'<>]+/gi;
@@ -534,10 +609,22 @@ const FORBIDDEN_FCM_TOKEN_GLOBAL_REGEX =
   /[A-Za-z0-9_-]{12,}:APA91b[A-Za-z0-9_-]{10,}/g;
 const FORBIDDEN_APPLE_UDID_REGEX = /\b00008\d{3}-[0-9A-Fa-f]{16}\b/;
 const FORBIDDEN_APPLE_UDID_GLOBAL_REGEX = /\b00008\d{3}-[0-9A-Fa-f]{16}\b/gi;
-const FORBIDDEN_LABELED_DEVICE_SECRET_REGEX =
-  /(?:["']?\b(?:imei|udid|registration_code|activation_code|otp|push_token|apns_token|fcm_token)\b["']?)\s*[:=]\s*(?:["']\s*)?(?!\[REDACTED(?:_[A-Z0-9_]+)?\])[A-Za-z0-9_+.-]{4,}/i;
-const FORBIDDEN_LABELED_DEVICE_SECRET_GLOBAL_REGEX =
-  /(["']?\b(?:imei|udid|registration_code|activation_code|otp|push_token|apns_token|fcm_token)\b["']?\s*[:=]\s*["']?)(?!\[REDACTED(?:_[A-Z0-9_]+)?\])([^\s"',;}]+)(["']?)/gi;
+const FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_REGEX = new RegExp(
+  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=]\\s*["'])(?!\\[REDACTED(?:_[A-Z0-9_]+)?\\]["'])([^"'\\r\\n]+)(["'])`,
+  "i",
+);
+const FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_GLOBAL_REGEX = new RegExp(
+  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=]\\s*["'])(?!\\[REDACTED(?:_[A-Z0-9_]+)?\\]["'])([^"'\\r\\n]+)(["'])`,
+  "gi",
+);
+const FORBIDDEN_LABELED_DEVICE_SECRET_UNQUOTED_REGEX = new RegExp(
+  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=]\\s*)(?!["']|\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]])|null\\b|undefined\\b)([^\\s"',;}\\]]+)`,
+  "i",
+);
+const FORBIDDEN_LABELED_DEVICE_SECRET_UNQUOTED_GLOBAL_REGEX = new RegExp(
+  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=]\\s*)(?!["']|\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]])|null\\b|undefined\\b)([^\\s"',;}\\]]+)`,
+  "gi",
+);
 const FORBIDDEN_E164_PHONE_REGEX = /(?<![A-Za-z0-9])\+\d{8,15}\b/;
 const FORBIDDEN_E164_PHONE_GLOBAL_REGEX = /(?<![A-Za-z0-9])\+\d{8,15}\b/g;
 const FORBIDDEN_TAIWAN_MOBILE_INLINE_REGEX = /\b09\d{2}[- ]?\d{3}[- ]?\d{3}\b/;
@@ -569,6 +656,11 @@ const DUMMY_REFERENCE_TOKENS = new Set([
   "bar",
   "123",
   "1234",
+  "ref",
+  "id",
+  "temp",
+  "tmp",
+  "asdf",
 ]);
 
 const RESERVED_NON_VERSIONS = new Set([
@@ -588,6 +680,36 @@ const VALID_BACKGROUND_DELIVERY_STATES = new Set([
   "cannot_send_in_background",
   "queued_pending_recovery",
   "delivered_with_receipt",
+]);
+
+const SAME_ORDER_SCENARIOS = new Set<LifecycleScenarioName>([
+  "order_accept_trip_navigation",
+  "proof_photo_capture_and_readback",
+  "foreground_background_lockscreen",
+  "weak_network_offline_recovery",
+  "process_kill_and_reopen",
+  "device_reboot_recovery",
+]);
+
+const SCENARIO_DETAIL_KEY_MAP: Record<LifecycleScenarioName, string> = {
+  permissions_denied_and_regranted: "permissions_detail",
+  auth_and_keyboard_input: "auth_keyboard_detail",
+  order_accept_trip_navigation: "navigation_detail",
+  proof_photo_capture_and_readback: "proof_detail",
+  foreground_background_lockscreen: "lifecycle_detail",
+  weak_network_offline_recovery: "lifecycle_detail",
+  process_kill_and_reopen: "lifecycle_detail",
+  device_reboot_recovery: "lifecycle_detail",
+  push_notification_delivery: "push_detail",
+  offline_sos_recovery_and_settlement: "sos_detail",
+  post_test_cleanup: "cleanup_detail",
+};
+
+const VALID_SERVER_READBACK_STATUSES = new Set([
+  "confirmed",
+  "verified",
+  "acked_and_settled",
+  "delivered_and_correlated",
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -636,7 +758,51 @@ function isValidReferenceId(value: unknown): value is string {
   if (trimmed.length < 3 || DUMMY_REFERENCE_TOKENS.has(trimmed.toLowerCase())) {
     return false;
   }
-  return !/^(.)\1+$/.test(trimmed);
+  if (/^(.)\1+$/.test(trimmed)) {
+    return false;
+  }
+  const distinctAlphaNum = new Set(
+    trimmed.toLowerCase().replace(/[^a-z0-9]/g, ""),
+  );
+  return distinctAlphaNum.size >= 2;
+}
+
+function isNegativeOrMissingReadbackText(value: unknown): boolean {
+  if (!isNonEmptyString(value)) {
+    return true;
+  }
+  const trimmed = value.trim();
+  const patterns = [
+    /\b(?:no|without|missing|unavailable|none|not|unobserved|unverified|never|absent|pending|skipped|omitted|failed)\b(?:\s+\w+){0,3}\s+\b(?:readback|receipt|ack(?:nowledg(?:e|ed|ement))?|confirm(?:ed|ation)?|server|recipient|correlat(?:ed|ion)|deliver(?:ed|y)|evidence|proof|timeline|log)\b/i,
+    /\b(?:readback|receipt|ack(?:nowledg(?:e|ed|ement))?|confirm(?:ed|ation)?|server|recipient|correlat(?:ed|ion)|deliver(?:ed|y)|evidence|proof|timeline|log)\b(?:\s+\w+){0,3}\s+\b(?:unavailable|missing|not\s+(?:available|observed|verified|received|confirmed|recorded|present|found|performed|run)|absent|none|pending|failed|skipped)\b/i,
+    /\bno\s+(?:readback|receipt|server|recipient|confirmation|delivery|ack|evidence|proof|data|record|log)\b/i,
+    /\bnot\s+(?:available|observed|verified|received|confirmed|recorded|captured|tested|executed|run|applicable)\b/i,
+    /\bunable\s+to\s+(?:verify|confirm|observe|read|correlate)\b/i,
+    /(?:無|缺|未|沒有|無法)(?:法)?(?:讀回|回讀|回執|簽收|驗證|核對|確認|收到|觀測|紀錄|記錄|執行|證據|收據)/,
+  ];
+  return patterns.some((re) => re.test(trimmed));
+}
+
+function normalizeSensitiveKeyName(key: string): string {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/[-\s]+/g, "_")
+    .toLowerCase();
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries
+    .map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`)
+    .join(",")}}`;
 }
 
 function isValidBackendVersion(value: unknown): value is string {
@@ -664,16 +830,32 @@ function isValidWeakNetworkRecoveryState(value: unknown): boolean {
     return false;
   }
   const normalized = (value as string).trim().toLowerCase();
-  if (/\b(?:online_only|always_online|normal_online)\b/.test(normalized)) {
+  if (
+    /(?:^|[\s_-])(?:online_only|always_online|normal_online)(?:$|[\s_-])/.test(
+      normalized,
+    ) ||
+    /(?:no|not|never|without|un|failed|still|stayed|remained|permanently)[\s_-]*(?:recover\w*|restor\w*|reconnect\w*|online)/.test(
+      normalized,
+    ) ||
+    /(?:recover\w*|restor\w*|reconnect\w*)[\s_-]*(?:failed|failure|none|absent|missing|not[\s_-]*observed)/.test(
+      normalized,
+    ) ||
+    /(?:^|[\s_-])(?:offline_only|always_offline|stayed_offline|remained_offline|still_offline)(?:$|[\s_-])/.test(
+      normalized,
+    ) ||
+    /(?:未|無|沒有|無法)(?:恢復|還原|重連|復原)/.test(normalized)
+  ) {
     return false;
   }
   const hasDegradedOrOffline =
     /(?:offline|weak|degraded|loss|airplane|disconnected|2g|3g|throttl|no_network)/.test(
       normalized,
     );
-  const hasRecoveryOrReconnect =
-    /(?:recover|restor|reconnect|4g|5g|lte|wifi|online)/.test(normalized);
-  return hasDegradedOrOffline && hasRecoveryOrReconnect;
+  const hasPositiveRecovery =
+    /(?:recover(?:ed|y)?|restor(?:ed|ation)?|reconnect(?:ed|ion)?|back_online|(?:then|to|->)[\s_-]*(?:4g|5g|lte|wifi|online))/.test(
+      normalized,
+    );
+  return hasDegradedOrOffline && hasPositiveRecovery;
 }
 
 function isKnownHistoricalErroredBuildId(value: unknown): boolean {
@@ -684,11 +866,19 @@ function isKnownHistoricalErroredBuildId(value: unknown): boolean {
 }
 
 function isValidSha40(value: unknown): value is string {
-  return typeof value === "string" && SHA40_REGEX.test(value);
+  return (
+    typeof value === "string" &&
+    SHA40_REGEX.test(value) &&
+    !/^0{40}$/.test(value)
+  );
 }
 
 function isValidSha64(value: unknown): value is string {
-  return typeof value === "string" && SHA64_REGEX.test(value);
+  return (
+    typeof value === "string" &&
+    SHA64_REGEX.test(value) &&
+    !/^0{64}$/.test(value)
+  );
 }
 
 function isValidUuid(value: unknown): value is string {
@@ -746,9 +936,13 @@ export function redactDriverEvidenceText(input: string): string {
   );
   result = result.replace(FORBIDDEN_APPLE_UDID_GLOBAL_REGEX, "[REDACTED_UDID]");
   result = result.replace(
-    FORBIDDEN_LABELED_DEVICE_SECRET_GLOBAL_REGEX,
+    FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_GLOBAL_REGEX,
     (_m, prefix: string, _val: string, suffix: string) =>
       `${prefix}[REDACTED]${suffix}`,
+  );
+  result = result.replace(
+    FORBIDDEN_LABELED_DEVICE_SECRET_UNQUOTED_GLOBAL_REGEX,
+    (_m, prefix: string) => `${prefix}[REDACTED]`,
   );
   result = result.replace(
     FORBIDDEN_E164_PHONE_GLOBAL_REGEX,
@@ -783,8 +977,8 @@ export function redactDriverEvidenceObject<T>(value: T): T {
   if (isRecord(value)) {
     const out: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(value)) {
-      if (FORBIDDEN_SENSITIVE_KEY_NAMES.has(key.toLowerCase())) {
-        out[key] = "[REDACTED]";
+      if (FORBIDDEN_SENSITIVE_KEY_NAMES.has(normalizeSensitiveKeyName(key))) {
+        out[key] = isAllowedRedactedValue(val) ? val : "[REDACTED]";
       } else {
         out[key] = redactDriverEvidenceObject(val);
       }
@@ -807,7 +1001,14 @@ function scanStringForLeaks(
     [FORBIDDEN_EXPO_PUSH_REGEX, "expo_push_token"],
     [FORBIDDEN_FCM_TOKEN_REGEX, "fcm_push_token"],
     [FORBIDDEN_APPLE_UDID_REGEX, "apple_udid"],
-    [FORBIDDEN_LABELED_DEVICE_SECRET_REGEX, "labeled_device_or_auth_secret"],
+    [
+      FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_REGEX,
+      "labeled_device_or_auth_secret",
+    ],
+    [
+      FORBIDDEN_LABELED_DEVICE_SECRET_UNQUOTED_REGEX,
+      "labeled_device_or_auth_secret",
+    ],
     [FORBIDDEN_E164_PHONE_REGEX, "e164_phone"],
     [FORBIDDEN_TAIWAN_MOBILE_INLINE_REGEX, "taiwan_mobile_phone"],
     [FORBIDDEN_TAIWAN_LANDLINE_INLINE_REGEX, "taiwan_landline_phone"],
@@ -905,7 +1106,8 @@ export function detectSensitiveDataLeaks(
             ? `${nodePath}.${key}`
             : `${nodePath}.[REDACTED_KEY]`;
 
-        if (FORBIDDEN_SENSITIVE_KEY_NAMES.has(key.toLowerCase())) {
+        const normalizedKey = normalizeSensitiveKeyName(key);
+        if (FORBIDDEN_SENSITIVE_KEY_NAMES.has(normalizedKey)) {
           if (
             val !== null &&
             val !== undefined &&
@@ -914,7 +1116,7 @@ export function detectSensitiveDataLeaks(
             findings.push({
               code: "SENSITIVE_DATA_LEAK",
               path: childPath,
-              category: `forbidden_key:${key.toLowerCase()}`,
+              category: `forbidden_key:${normalizedKey}`,
             });
           }
           continue;
@@ -1028,6 +1230,498 @@ function failBundleEvaluation(
   };
 }
 
+function inspectSyntheticAndOriginFlags(
+  node: unknown,
+  rootPath: string,
+  requireLiveOriginAtRoot: boolean,
+  pushError: (
+    code: string,
+    gate: OriginalAcceptanceKey | "bundle",
+    fieldPath: string,
+    message: string,
+  ) => void,
+): void {
+  const visit = (cur: unknown, curPath: string, isRoot: boolean): void => {
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i += 1) {
+        visit(cur[i], `${curPath}[${i}]`, false);
+      }
+      return;
+    }
+    if (!isRecord(cur)) {
+      return;
+    }
+    if (cur.isSynthetic !== undefined && typeof cur.isSynthetic !== "boolean") {
+      pushError(
+        "INVALID_SYNTHETIC_FLAG_TYPE",
+        "bundle",
+        `${curPath}.isSynthetic`,
+        "isSynthetic must be a boolean when provided.",
+      );
+    }
+    if (
+      cur.offlineSimulation !== undefined &&
+      typeof cur.offlineSimulation !== "boolean"
+    ) {
+      pushError(
+        "INVALID_OFFLINE_SIMULATION_FLAG_TYPE",
+        "bundle",
+        `${curPath}.offlineSimulation`,
+        "offlineSimulation must be a boolean when provided.",
+      );
+    }
+    if (cur.isSynthetic === true || cur.offlineSimulation === true) {
+      pushError(
+        "SYNTHETIC_EVIDENCE_REJECTED",
+        "bundle",
+        curPath,
+        "Synthetic or offline-simulated fixtures cannot satisfy live physical-device verification.",
+      );
+    }
+    if (
+      (isRoot && requireLiveOriginAtRoot) ||
+      cur.evidenceOrigin !== undefined
+    ) {
+      if (cur.evidenceOrigin !== "physical_device_live") {
+        pushError(
+          "NON_LIVE_EVIDENCE_REJECTED",
+          "bundle",
+          `${curPath}.evidenceOrigin`,
+          'evidenceOrigin must equal "physical_device_live".',
+        );
+      }
+    }
+    for (const [key, val] of Object.entries(cur)) {
+      const childPath = SAFE_OBJECT_KEY_REGEX.test(key)
+        ? `${curPath}.${key}`
+        : `${curPath}.[REDACTED_KEY]`;
+      visit(val, childPath, false);
+    }
+  };
+
+  visit(node, rootPath, true);
+}
+
+interface ScenarioDetailValidationContext {
+  compositeKey: string;
+  scenarioPath: string;
+  taskRef: string;
+  utcStartMs: number | null;
+  utcEndMs: number | null;
+  devWindowStartMs: number;
+  devWindowEndMs: number;
+  isolatedSosRecipientRef: string;
+  pushError: (
+    code: string,
+    gate: OriginalAcceptanceKey | "bundle",
+    fieldPath: string,
+    message: string,
+  ) => void;
+}
+
+function validateScenarioDetail(
+  scenarioName: LifecycleScenarioName,
+  rawContainer: Record<string, unknown>,
+  ctx: ScenarioDetailValidationContext,
+): { pushEventId: string | null; sosEventId: string | null } {
+  const {
+    compositeKey,
+    scenarioPath: sPath,
+    taskRef,
+    utcStartMs,
+    utcEndMs,
+    devWindowStartMs,
+    devWindowEndMs,
+    isolatedSosRecipientRef,
+    pushError,
+  } = ctx;
+  let pushEventId: string | null = null;
+  let sosEventId: string | null = null;
+
+  switch (scenarioName) {
+    case "permissions_denied_and_regranted": {
+      const detail = isRecord(rawContainer.permissions_detail)
+        ? rawContainer.permissions_detail
+        : null;
+      if (!detail) {
+        pushError(
+          "MISSING_PERMISSIONS_DETAIL",
+          "background_offline_sos_evidence",
+          `${sPath}.permissions_detail`,
+          `Scenario ${compositeKey} requires permissions_detail for location, camera, and notifications.`,
+        );
+        break;
+      }
+      for (const perm of REQUIRED_PERMISSIONS) {
+        const entry = isRecord(detail[perm]) ? detail[perm] : null;
+        if (
+          !entry ||
+          entry.denied_observed !== true ||
+          entry.regranted_observed !== true
+        ) {
+          pushError(
+            "INCOMPLETE_PERMISSION_MATRIX",
+            "background_offline_sos_evidence",
+            `${sPath}.permissions_detail.${perm}`,
+            `Scenario ${compositeKey} must prove both denied_observed and regranted_observed for ${perm}.`,
+          );
+        }
+      }
+      break;
+    }
+    case "auth_and_keyboard_input": {
+      const detail = isRecord(rawContainer.auth_keyboard_detail)
+        ? rawContainer.auth_keyboard_detail
+        : null;
+      if (
+        !detail ||
+        detail.registration_or_login_observed !== true ||
+        detail.task_list_reached_observed !== true ||
+        detail.keyboard_input_observed !== true ||
+        detail.server_session_readback_observed !== true ||
+        detail.credentials_and_registration_code_redacted !== true
+      ) {
+        pushError(
+          "INCOMPLETE_AUTH_KEYBOARD_EVIDENCE",
+          "background_offline_sos_evidence",
+          `${sPath}.auth_keyboard_detail`,
+          `Scenario ${compositeKey} must prove login/registration, task list navigation, keyboard input, server session readback, and credential redaction.`,
+        );
+      }
+      break;
+    }
+    case "order_accept_trip_navigation": {
+      const detail = isRecord(rawContainer.navigation_detail)
+        ? rawContainer.navigation_detail
+        : null;
+      if (
+        !detail ||
+        detail.map_ui_observed !== true ||
+        detail.external_navigation_return_observed !== true ||
+        detail.server_order_readback_observed !== true
+      ) {
+        pushError(
+          "INCOMPLETE_NAVIGATION_EVIDENCE",
+          "background_offline_sos_evidence",
+          `${sPath}.navigation_detail`,
+          `Scenario ${compositeKey} must separately prove map UI, external navigation return, and server order readback.`,
+        );
+      }
+      break;
+    }
+    case "proof_photo_capture_and_readback": {
+      const detail = isRecord(rawContainer.proof_detail)
+        ? rawContainer.proof_detail
+        : null;
+      if (
+        !detail ||
+        detail.camera_capture_observed !== true ||
+        detail.non_pii_test_photo !== true ||
+        detail.server_attachment_readback_observed !== true
+      ) {
+        pushError(
+          "INCOMPLETE_PROOF_EVIDENCE",
+          "background_offline_sos_evidence",
+          `${sPath}.proof_detail`,
+          `Scenario ${compositeKey} must prove physical camera capture, non-PII test photo, and server attachment readback.`,
+        );
+      }
+      break;
+    }
+    case "foreground_background_lockscreen": {
+      const detail = isRecord(rawContainer.lifecycle_detail)
+        ? rawContainer.lifecycle_detail
+        : null;
+      if (
+        !detail ||
+        detail.foreground_observed !== true ||
+        detail.background_or_lockscreen_observed !== true ||
+        isPlaceholderValue(detail.network_state) ||
+        isPlaceholderValue(detail.os_permission_state) ||
+        !isNonEmptyString(detail.background_delivery_state) ||
+        !VALID_BACKGROUND_DELIVERY_STATES.has(
+          detail.background_delivery_state,
+        ) ||
+        detail.recovery_same_order_readback_observed !== true ||
+        detail.duplicate_detected !== false ||
+        detail.server_timeline_correlated !== true
+      ) {
+        pushError(
+          "INCOMPLETE_BACKGROUND_EVIDENCE",
+          "background_offline_sos_evidence",
+          `${sPath}.lifecycle_detail`,
+          `Scenario ${compositeKey} must record foreground/background observation, OS/network state, valid delivery classification, same-order readback, duplicate_detected=false, and server timeline correlation.`,
+        );
+      }
+      break;
+    }
+    case "weak_network_offline_recovery": {
+      const detail = isRecord(rawContainer.lifecycle_detail)
+        ? rawContainer.lifecycle_detail
+        : null;
+      if (!detail || !isValidWeakNetworkRecoveryState(detail.network_state)) {
+        pushError(
+          "INVALID_OFFLINE_NETWORK_STATE",
+          "background_offline_sos_evidence",
+          `${sPath}.lifecycle_detail.network_state`,
+          `Scenario ${compositeKey} network_state must show weak-network/offline transition followed by recovery (cannot be online_only or unrecovered).`,
+        );
+      }
+      if (
+        !detail ||
+        isPlaceholderValue(detail.os_permission_state) ||
+        !isNonEmptyString(detail.background_delivery_state) ||
+        !VALID_BACKGROUND_DELIVERY_STATES.has(
+          detail.background_delivery_state,
+        ) ||
+        detail.recovery_same_order_readback_observed !== true ||
+        detail.duplicate_detected !== false ||
+        detail.server_timeline_correlated !== true
+      ) {
+        pushError(
+          "INCOMPLETE_OFFLINE_RECOVERY_EVIDENCE",
+          "background_offline_sos_evidence",
+          `${sPath}.lifecycle_detail`,
+          `Scenario ${compositeKey} must record weak-network/offline state, OS permissions, delivery classification, same-order readback, duplicate_detected=false, and server timeline correlation.`,
+        );
+      }
+      break;
+    }
+    case "process_kill_and_reopen": {
+      const detail = isRecord(rawContainer.lifecycle_detail)
+        ? rawContainer.lifecycle_detail
+        : null;
+      if (
+        !detail ||
+        detail.claimed_continuous_tracking_while_killed !== false
+      ) {
+        pushError(
+          "INVALID_PROCESS_KILL_TRACKING_CLAIM",
+          "background_offline_sos_evidence",
+          `${sPath}.lifecycle_detail.claimed_continuous_tracking_while_killed`,
+          `Scenario ${compositeKey} must explicitly set claimed_continuous_tracking_while_killed=false.`,
+        );
+      }
+      if (
+        !detail ||
+        isPlaceholderValue(detail.network_state) ||
+        isPlaceholderValue(detail.os_permission_state) ||
+        detail.recovery_same_order_readback_observed !== true ||
+        detail.duplicate_detected !== false ||
+        detail.server_timeline_correlated !== true
+      ) {
+        pushError(
+          "INCOMPLETE_PROCESS_KILL_EVIDENCE",
+          "background_offline_sos_evidence",
+          `${sPath}.lifecycle_detail`,
+          `Scenario ${compositeKey} must verify post-kill reopen recovery with same-order readback, server timeline correlation, and no duplicates.`,
+        );
+      }
+      break;
+    }
+    case "device_reboot_recovery": {
+      const detail = isRecord(rawContainer.lifecycle_detail)
+        ? rawContainer.lifecycle_detail
+        : null;
+      if (detail?.claimed_continuous_tracking_while_killed === true) {
+        pushError(
+          "INVALID_PROCESS_KILL_TRACKING_CLAIM",
+          "background_offline_sos_evidence",
+          `${sPath}.lifecycle_detail.claimed_continuous_tracking_while_killed`,
+          `Scenario ${compositeKey} cannot claim continuous tracking across a device reboot.`,
+        );
+      }
+      if (
+        !detail ||
+        isPlaceholderValue(detail.network_state) ||
+        isPlaceholderValue(detail.os_permission_state) ||
+        detail.recovery_same_order_readback_observed !== true ||
+        detail.duplicate_detected !== false ||
+        detail.server_timeline_correlated !== true
+      ) {
+        pushError(
+          "INCOMPLETE_REBOOT_EVIDENCE",
+          "background_offline_sos_evidence",
+          `${sPath}.lifecycle_detail`,
+          `Scenario ${compositeKey} must verify post-reboot recovery with same-order readback, server timeline correlation, and no duplicates.`,
+        );
+      }
+      break;
+    }
+    case "push_notification_delivery": {
+      const detail = isRecord(rawContainer.push_detail)
+        ? rawContainer.push_detail
+        : null;
+      const pushId =
+        detail && isNonEmptyString(detail.push_event_id)
+          ? detail.push_event_id.trim()
+          : "";
+      if (
+        !detail ||
+        !isValidReferenceId(pushId) ||
+        detail.device_receipt_observed !== true ||
+        detail.server_event_correlated !== true
+      ) {
+        pushError(
+          "INCOMPLETE_PUSH_EVIDENCE",
+          "background_offline_sos_evidence",
+          `${sPath}.push_detail`,
+          `Scenario ${compositeKey} must correlate push_event_id across server event and physical device receipt.`,
+        );
+      } else {
+        pushEventId = pushId;
+        if (taskRef && pushId !== taskRef) {
+          pushError(
+            "UNCORRELATED_PUSH_EVENT_REF",
+            "background_offline_sos_evidence",
+            `${sPath}.push_detail.push_event_id`,
+            `Scenario ${compositeKey} push_event_id must match synthetic_task_event_ref.`,
+          );
+        }
+      }
+      break;
+    }
+    case "offline_sos_recovery_and_settlement": {
+      const detail = isRecord(rawContainer.sos_detail)
+        ? rawContainer.sos_detail
+        : null;
+      if (!detail) {
+        pushError(
+          "MISSING_SOS_DETAIL",
+          "background_offline_sos_evidence",
+          `${sPath}.sos_detail`,
+          `Scenario ${compositeKey} requires structured sos_detail.`,
+        );
+        break;
+      }
+      const sosId = isNonEmptyString(detail.sos_event_id)
+        ? detail.sos_event_id.trim()
+        : "";
+      if (!isValidReferenceId(sosId)) {
+        pushError(
+          "INVALID_SOS_EVENT_ID",
+          "background_offline_sos_evidence",
+          `${sPath}.sos_detail.sos_event_id`,
+          "sos_event_id must be a concrete non-placeholder reference.",
+        );
+      } else {
+        sosEventId = sosId;
+        if (taskRef && sosId !== taskRef) {
+          pushError(
+            "UNCORRELATED_SOS_EVENT_REF",
+            "background_offline_sos_evidence",
+            `${sPath}.sos_detail.sos_event_id`,
+            `Scenario ${compositeKey} sos_event_id must match synthetic_task_event_ref.`,
+          );
+        }
+      }
+
+      if (
+        detail.isolated_recipient_authorized !== true ||
+        !isValidReferenceId(detail.isolated_recipient_ref) ||
+        (isolatedSosRecipientRef &&
+          detail.isolated_recipient_ref !== isolatedSosRecipientRef) ||
+        detail.production_emergency_not_triggered !== true
+      ) {
+        pushError(
+          "UNAUTHORIZED_SOS_RECIPIENT",
+          "background_offline_sos_evidence",
+          `${sPath}.sos_detail`,
+          `Scenario ${compositeKey} must prove isolated authorized SOS recipient and production_emergency_not_triggered=true.`,
+        );
+      }
+
+      if (
+        detail.offline_pending_observed !== true ||
+        detail.recipient_unreceived_while_offline_observed !== true ||
+        detail.attachment_or_status_readback_observed !== true
+      ) {
+        pushError(
+          "INCOMPLETE_SOS_OFFLINE_PROOF",
+          "background_offline_sos_evidence",
+          `${sPath}.sos_detail`,
+          `Scenario ${compositeKey} must prove offline pending, recipient unreceived while offline, and post-reconnect status/attachment readback.`,
+        );
+      }
+
+      const emittedMs = parseUtcTimestampMs(detail.emitted_at_utc);
+      const ingestedMs = parseUtcTimestampMs(detail.server_ingested_at_utc);
+      const ackedMs = parseUtcTimestampMs(detail.recipient_acked_at_utc);
+      const settledMs = parseUtcTimestampMs(detail.recipient_settled_at_utc);
+      if (
+        emittedMs === null ||
+        ingestedMs === null ||
+        ackedMs === null ||
+        settledMs === null ||
+        !(
+          emittedMs <= ingestedMs &&
+          ingestedMs <= ackedMs &&
+          ackedMs <= settledMs
+        )
+      ) {
+        pushError(
+          "INVALID_SOS_TIMELINE",
+          "background_offline_sos_evidence",
+          `${sPath}.sos_detail`,
+          `Scenario ${compositeKey} requires ordered UTC timestamps: emitted <= server_ingested <= recipient_acked <= recipient_settled.`,
+        );
+      } else {
+        if (
+          utcStartMs !== null &&
+          utcEndMs !== null &&
+          (emittedMs < utcStartMs || settledMs > utcEndMs)
+        ) {
+          pushError(
+            "SOS_TIMELINE_OUTSIDE_SCENARIO_WINDOW",
+            "background_offline_sos_evidence",
+            `${sPath}.sos_detail`,
+            `Scenario ${compositeKey} SOS timestamps must fall within scenario [UTC_start, UTC_end].`,
+          );
+        }
+        if (
+          Number.isFinite(devWindowStartMs) &&
+          Number.isFinite(devWindowEndMs) &&
+          (emittedMs < devWindowStartMs || settledMs > devWindowEndMs)
+        ) {
+          pushError(
+            "SOS_TIMELINE_OUTSIDE_AUTH_WINDOW",
+            "authorized_android_ios_devices",
+            `${sPath}.sos_detail`,
+            `Scenario ${compositeKey} SOS timestamps fall outside authorized device window.`,
+          );
+        }
+      }
+      break;
+    }
+    case "post_test_cleanup": {
+      const detail = isRecord(rawContainer.cleanup_detail)
+        ? rawContainer.cleanup_detail
+        : null;
+      if (
+        !detail ||
+        detail.logged_out !== true ||
+        detail.session_revoked !== true ||
+        detail.synthetic_order_released !== true ||
+        detail.customer_data_untouched !== true ||
+        !Array.isArray(detail.unresolved_items) ||
+        detail.unresolved_items.length > 0
+      ) {
+        pushError(
+          "INCOMPLETE_CLEANUP_EVIDENCE",
+          "background_offline_sos_evidence",
+          `${sPath}.cleanup_detail`,
+          `Scenario ${compositeKey} must verify logout, session revocation, synthetic order release, customer_data_untouched=true, and zero unresolved cleanup items.`,
+        );
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  return { pushEventId, sosEventId };
+}
+
 /**
  * Evaluates a redacted SR-LIVE-DRIVER-001 evidence bundle strictly fail-closed.
  * Never mutates machine-truth files, never performs network I/O, and always keeps
@@ -1098,51 +1792,22 @@ export function evaluateLiveDriverEvidence(
       `Evidence taskId must equal ${ORIGINAL_TASK_ID}.`,
     );
   }
-  if (
-    input.isSynthetic !== undefined &&
-    typeof input.isSynthetic !== "boolean"
-  ) {
-    pushError(
-      "INVALID_SYNTHETIC_FLAG_TYPE",
-      "bundle",
-      "$.isSynthetic",
-      "isSynthetic must be a boolean when provided.",
-    );
-  }
-  if (
-    input.offlineSimulation !== undefined &&
-    typeof input.offlineSimulation !== "boolean"
-  ) {
-    pushError(
-      "INVALID_OFFLINE_SIMULATION_FLAG_TYPE",
-      "bundle",
-      "$.offlineSimulation",
-      "offlineSimulation must be a boolean when provided.",
-    );
-  }
-  if (input.isSynthetic === true || input.offlineSimulation === true) {
-    pushError(
-      "SYNTHETIC_EVIDENCE_REJECTED",
-      "bundle",
-      "$",
-      "Synthetic or offline-simulated fixtures cannot satisfy live physical-device verification.",
-    );
-  }
-  if (input.evidenceOrigin !== "physical_device_live") {
-    pushError(
-      "NON_LIVE_EVIDENCE_REJECTED",
-      "bundle",
-      "$.evidenceOrigin",
-      'evidenceOrigin must equal "physical_device_live".',
+  inspectSyntheticAndOriginFlags(input, "$", true, pushError);
+  if (options.buildReceiptOverride !== undefined) {
+    inspectSyntheticAndOriginFlags(
+      options.buildReceiptOverride,
+      "$.buildReceiptOverride",
+      false,
+      pushError,
     );
   }
 
-  if (isPlaceholderValue(input.buildReceiptRef)) {
+  if (!isValidReferenceId(input.buildReceiptRef)) {
     pushError(
       "INVALID_BUILD_RECEIPT_REF",
       "native_build_candidate",
       "$.buildReceiptRef",
-      "buildReceiptRef must be a non-placeholder reference.",
+      "buildReceiptRef must be a concrete non-placeholder reference.",
     );
   }
   const bundleBuildReceiptRef = isNonEmptyString(input.buildReceiptRef)
@@ -1258,12 +1923,12 @@ export function evaluateLiveDriverEvidence(
         "observedAtUtc must be a strict UTC ISO-8601 timestamp.",
       );
     }
-    if (isPlaceholderValue(vb.releaseControlRef)) {
+    if (!isValidReferenceId(vb.releaseControlRef)) {
       pushError(
         "INVALID_RELEASE_CONTROL_REF",
         "live_candidate_sha",
         "$.versionBinding.releaseControlRef",
-        "releaseControlRef must be a non-placeholder immutable release reference.",
+        "releaseControlRef must be a concrete non-placeholder immutable release reference.",
       );
     }
     if (
@@ -1278,10 +1943,18 @@ export function evaluateLiveDriverEvidence(
         "liveCandidateSha must match observedRuntimeSha.",
       );
     }
-    if (
-      options.expectedLiveCandidateSha !== undefined &&
-      (!isValidSha40(options.expectedLiveCandidateSha) ||
-        liveCandidateSha !== options.expectedLiveCandidateSha)
+    if (options.expectedLiveCandidateSha === undefined) {
+      unverifiedItems.push({
+        code: "EXPECTED_LIVE_SHA_UNSPECIFIED",
+        gate: "live_candidate_sha",
+        path: "$.versionBinding.liveCandidateSha",
+        message:
+          "SR_LIVE_DRIVER_001_EXPECTED_LIVE_SHA was not supplied; cannot independently verify liveCandidateSha.",
+        blocksLiveAcceptance: true,
+      });
+    } else if (
+      !isValidSha40(options.expectedLiveCandidateSha) ||
+      liveCandidateSha !== options.expectedLiveCandidateSha
     ) {
       pushError(
         "EXPECTED_LIVE_SHA_MISMATCH",
@@ -1290,10 +1963,18 @@ export function evaluateLiveDriverEvidence(
         "liveCandidateSha does not match expected live candidate SHA.",
       );
     }
-    if (
-      options.expectedCheckerSha !== undefined &&
-      (!isValidSha40(options.expectedCheckerSha) ||
-        checkerSha !== options.expectedCheckerSha)
+    if (options.expectedCheckerSha === undefined) {
+      unverifiedItems.push({
+        code: "EXPECTED_CHECKER_SHA_UNSPECIFIED",
+        gate: "live_candidate_sha",
+        path: "$.versionBinding.checkerSha",
+        message:
+          "SR_LIVE_DRIVER_001_EXPECTED_CHECKER_SHA was not supplied; cannot independently verify checkerSha.",
+        blocksLiveAcceptance: true,
+      });
+    } else if (
+      !isValidSha40(options.expectedCheckerSha) ||
+      checkerSha !== options.expectedCheckerSha
     ) {
       pushError(
         "EXPECTED_CHECKER_SHA_MISMATCH",
@@ -1323,12 +2004,12 @@ export function evaluateLiveDriverEvidence(
       "isolatedSosRecipientRef",
       "isolatedSosRecipientConsentRef",
     ] as const) {
-      if (isPlaceholderValue(envInput[field])) {
+      if (!isValidReferenceId(envInput[field])) {
         pushError(
           "INVALID_TEST_ENVIRONMENT_REF",
           "background_offline_sos_evidence",
           `$.testEnvironment.${field}`,
-          `testEnvironment.${field} must be non-placeholder.`,
+          `testEnvironment.${field} must be a concrete non-placeholder reference.`,
         );
       }
     }
@@ -1354,6 +2035,20 @@ export function evaluateLiveDriverEvidence(
   }
 
   // 3. Validate buildReceipt (operations/verification/native-existing-builds/lookup.cjs schema)
+  if (
+    options.buildReceiptOverride !== undefined &&
+    input.buildReceipt !== undefined &&
+    (!isRecord(input.buildReceipt) ||
+      stableStringify(input.buildReceipt) !==
+        stableStringify(options.buildReceiptOverride))
+  ) {
+    pushError(
+      "CONFLICTING_BUILD_RECEIPT",
+      "native_build_candidate",
+      "$.buildReceipt",
+      "Embedded bundle buildReceipt contradicts external buildReceipt override.",
+    );
+  }
   const receiptRaw =
     options.buildReceiptOverride !== undefined
       ? options.buildReceiptOverride
@@ -1671,25 +2366,20 @@ export function evaluateLiveDriverEvidence(
         );
       }
 
-      if (meta && meta.platform !== undefined && meta.platform !== plat) {
+      if (!meta || meta.platform !== plat) {
         pushError(
           "BUILD_ENTRY_PLATFORM_MISMATCH",
           "native_build_candidate",
           `${bPath}.metadataComparison.platform`,
-          `Build ${plat} metadataComparison.platform does not match ${plat}.`,
+          `Build ${plat} metadataComparison.platform must equal ${plat}.`,
         );
       }
-      if (
-        meta &&
-        meta.id !== undefined &&
-        typeof buildId === "string" &&
-        meta.id !== buildId
-      ) {
+      if (!meta || typeof buildId !== "string" || meta.id !== buildId) {
         pushError(
           "INVALID_BUILD_ID",
           "native_build_candidate",
           `${bPath}.metadataComparison.id`,
-          `Build ${plat} metadataComparison.id does not match build id.`,
+          `Build ${plat} metadataComparison.id must match build id.`,
         );
       }
 
@@ -1752,7 +2442,23 @@ export function evaluateLiveDriverEvidence(
         meta && isRecord(meta.profileAndDistribution)
           ? meta.profileAndDistribution
           : null;
-      if (!profileDist || profileDist.isForIosSimulator === true) {
+      if (
+        !profileDist ||
+        typeof profileDist.isForIosSimulator !== "boolean" ||
+        !isNonEmptyString(profileDist.buildProfile) ||
+        isPlaceholderValue(profileDist.buildProfile) ||
+        !isNonEmptyString(profileDist.distribution) ||
+        isPlaceholderValue(profileDist.distribution)
+      ) {
+        pushError(
+          !profileDist || typeof profileDist.isForIosSimulator !== "boolean"
+            ? "INVALID_IOS_SIMULATOR_FLAG"
+            : "INVALID_BUILD_PROFILE_METADATA",
+          "native_build_candidate",
+          `${bPath}.metadataComparison.profileAndDistribution`,
+          `Build ${plat} profileAndDistribution must specify buildProfile, distribution, and boolean isForIosSimulator.`,
+        );
+      } else if (profileDist.isForIosSimulator === true) {
         pushError(
           "IOS_SIMULATOR_BUILD_REJECTED",
           "native_build_candidate",
@@ -1795,11 +2501,7 @@ export function evaluateLiveDriverEvidence(
           `Build ${plat} sourceRevision.expectedSourceSha must match buildReceipt.expectedSourceSha.`,
         );
       }
-      if (
-        srcRev &&
-        srcRev.matchesExpectedSourceSha !== undefined &&
-        srcRev.matchesExpectedSourceSha !== true
-      ) {
+      if (!srcRev || srcRev.matchesExpectedSourceSha !== true) {
         pushError(
           "MIXED_ARTIFACT_SOURCE_VERSION",
           "native_build_candidate",
@@ -1808,16 +2510,16 @@ export function evaluateLiveDriverEvidence(
         );
       }
       if (
-        srcRev &&
-        srcRev.checkedOutHeadSha !== undefined &&
-        isValidSha40(receiptRaw.checkedOutHeadSha) &&
-        srcRev.checkedOutHeadSha !== receiptRaw.checkedOutHeadSha
+        !srcRev ||
+        !isValidSha40(srcRev.checkedOutHeadSha) ||
+        (isValidSha40(receiptRaw.checkedOutHeadSha) &&
+          srcRev.checkedOutHeadSha !== receiptRaw.checkedOutHeadSha)
       ) {
         pushError(
           "BUILD_RECEIPT_HEAD_SHA_MISMATCH",
           "native_build_candidate",
           `${bPath}.metadataComparison.sourceRevision.checkedOutHeadSha`,
-          `Build ${plat} sourceRevision.checkedOutHeadSha does not match buildReceipt.checkedOutHeadSha.`,
+          `Build ${plat} sourceRevision.checkedOutHeadSha must match buildReceipt.checkedOutHeadSha.`,
         );
       }
 
@@ -1879,7 +2581,13 @@ export function evaluateLiveDriverEvidence(
         !art ||
         art.status !== "verified" ||
         typeof art.sizeBytes !== "number" ||
+        !Number.isInteger(art.sizeBytes) ||
         art.sizeBytes <= 0 ||
+        (art.httpStatus !== undefined &&
+          (typeof art.httpStatus !== "number" ||
+            !Number.isInteger(art.httpStatus) ||
+            art.httpStatus < 200 ||
+            art.httpStatus >= 300)) ||
         art.signedRedirectUrlRecorded !== false ||
         art.rawUrlRecorded !== false
       ) {
@@ -1887,7 +2595,7 @@ export function evaluateLiveDriverEvidence(
           "ARTIFACT_READBACK_UNVERIFIED",
           "native_build_candidate",
           `${bPath}.artifactReadback`,
-          `Build ${plat} artifactReadback must be verified with positive size and zero recorded URLs.`,
+          `Build ${plat} artifactReadback must be verified with positive integer sizeBytes and zero recorded URLs.`,
         );
       }
       if (
@@ -1928,6 +2636,47 @@ export function evaluateLiveDriverEvidence(
         );
       }
       const expectedArchiveFormat = plat === "ANDROID" ? "apk" : "ipa";
+      const inspectionProfile =
+        inspection && isRecord(inspection.provisioning_profile)
+          ? inspection.provisioning_profile
+          : null;
+      if (
+        plat === "IOS" &&
+        (inspection?.device_identifiers_recorded === true ||
+          inspectionProfile?.device_identifiers_recorded === true)
+      ) {
+        pushError(
+          "IOS_UDID_RECORDED",
+          "native_build_candidate",
+          `${bPath}.artifactReadback.inspection.device_identifiers_recorded`,
+          "iOS inspection must not record device UDIDs.",
+        );
+      }
+      const hasRequiredInspectionFields = Boolean(
+        inspection &&
+        isNonEmptyString(inspection.archive_format) &&
+        typeof inspection.size_bytes === "number" &&
+        Number.isInteger(inspection.size_bytes) &&
+        inspection.size_bytes > 0 &&
+        isValidSha64(inspection.sha256) &&
+        isNonEmptyString(inspection.app_identifier) &&
+        isNonEmptyString(inspection.app_version) &&
+        isNonEmptyString(inspection.app_build_version) &&
+        (plat !== "IOS" ||
+          (receiptRaw.mode === "lookup-existing"
+            ? inspectionProfile !== null &&
+              inspectionProfile.device_identifiers_recorded === false
+            : inspectionProfile?.device_identifiers_recorded === false ||
+              inspection.device_identifiers_recorded === false)),
+      );
+      if (inspection && !hasRequiredInspectionFields) {
+        pushError(
+          "ARTIFACT_INSPECTION_INCOMPLETE",
+          "native_build_candidate",
+          `${bPath}.artifactReadback.inspection`,
+          `Build ${plat} artifact inspection is missing required inspect-artifacts.py fields (archive_format, size_bytes, sha256, app_identifier, app_version, app_build_version, and redacted iOS provisioning flag).`,
+        );
+      }
       if (
         inspection &&
         ((inspection.archive_format !== undefined &&
@@ -1956,22 +2705,6 @@ export function evaluateLiveDriverEvidence(
           "native_build_candidate",
           `${bPath}.artifactReadback.inspection`,
           `Build ${plat} artifact inspection metadata disagrees with build receipt.`,
-        );
-      }
-      const inspectionProfile =
-        inspection && isRecord(inspection.provisioning_profile)
-          ? inspection.provisioning_profile
-          : null;
-      if (
-        plat === "IOS" &&
-        (inspection?.device_identifiers_recorded === true ||
-          inspectionProfile?.device_identifiers_recorded === true)
-      ) {
-        pushError(
-          "IOS_UDID_RECORDED",
-          "native_build_candidate",
-          `${bPath}.artifactReadback.inspection.device_identifiers_recorded`,
-          "iOS inspection must not record device UDIDs.",
         );
       }
 
@@ -2132,12 +2865,12 @@ export function evaluateLiveDriverEvidence(
       const alias = isNonEmptyString(dev.device_alias)
         ? dev.device_alias.trim()
         : "";
-      if (isPlaceholderValue(alias)) {
+      if (!isValidReferenceId(alias)) {
         pushError(
           "INVALID_DEVICE_ALIAS",
           "authorized_android_ios_devices",
           `${dPath}.device_alias`,
-          "device_alias must be a non-placeholder redacted alias.",
+          "device_alias must be a concrete non-placeholder redacted alias.",
         );
       } else if (seenAliases.has(alias)) {
         pushError(
@@ -2181,12 +2914,12 @@ export function evaluateLiveDriverEvidence(
         "operator_ref",
         "authorization_window_ref",
       ] as const) {
-        if (isPlaceholderValue(dev[reqField])) {
+        if (!isValidReferenceId(dev[reqField])) {
           pushError(
             "INVALID_DEVICE_METADATA",
             "authorized_android_ios_devices",
             `${dPath}.${reqField}`,
-            `Device ${reqField} must be non-placeholder.`,
+            `Device ${reqField} must be a concrete non-placeholder reference.`,
           );
         }
       }
@@ -2269,22 +3002,64 @@ export function evaluateLiveDriverEvidence(
   }
 
   if (observedAtMs !== null && devicesByPlatform.size > 0) {
-    const windowStarts = Array.from(devicesByPlatform.values())
-      .map((d) => d.windowStartMs)
-      .filter((v) => Number.isFinite(v));
-    const windowEnds = Array.from(devicesByPlatform.values())
-      .map((d) => d.windowEndMs)
-      .filter((v) => Number.isFinite(v));
-    if (windowStarts.length > 0 && windowEnds.length > 0) {
-      const minStart = Math.min(...windowStarts);
-      const maxEnd = Math.max(...windowEnds);
-      if (observedAtMs < minStart || observedAtMs > maxEnd) {
+    const platformObservedRaw = vb?.platformObservedAtUtc;
+    if (platformObservedRaw !== undefined) {
+      if (!isRecord(platformObservedRaw)) {
         pushError(
           "OBSERVED_AT_OUTSIDE_AUTH_WINDOW",
           "live_candidate_sha",
-          "$.versionBinding.observedAtUtc",
-          "versionBinding.observedAtUtc falls outside authorized device test windows.",
+          "$.versionBinding.platformObservedAtUtc",
+          "platformObservedAtUtc must map each platform to a UTC timestamp within its authorized device test window.",
         );
+      } else {
+        for (const [plat, devInfo] of devicesByPlatform.entries()) {
+          const platTsMs = parseUtcTimestampMs(platformObservedRaw[plat]);
+          if (
+            platTsMs === null ||
+            (Number.isFinite(devInfo.windowStartMs) &&
+              Number.isFinite(devInfo.windowEndMs) &&
+              (platTsMs < devInfo.windowStartMs ||
+                platTsMs > devInfo.windowEndMs))
+          ) {
+            pushError(
+              "OBSERVED_AT_OUTSIDE_AUTH_WINDOW",
+              "live_candidate_sha",
+              `$.versionBinding.platformObservedAtUtc.${plat}`,
+              `platformObservedAtUtc.${plat} must be a valid UTC timestamp inside ${plat} authorized device test window.`,
+            );
+          }
+        }
+        const inAnyWindow = Array.from(devicesByPlatform.values()).some(
+          (d) =>
+            Number.isFinite(d.windowStartMs) &&
+            Number.isFinite(d.windowEndMs) &&
+            observedAtMs >= d.windowStartMs &&
+            observedAtMs <= d.windowEndMs,
+        );
+        if (!inAnyWindow) {
+          pushError(
+            "OBSERVED_AT_OUTSIDE_AUTH_WINDOW",
+            "live_candidate_sha",
+            "$.versionBinding.observedAtUtc",
+            "versionBinding.observedAtUtc falls outside all authorized device test windows.",
+          );
+        }
+      }
+    } else {
+      for (const [plat, d] of devicesByPlatform.entries()) {
+        if (
+          Number.isFinite(d.windowStartMs) &&
+          Number.isFinite(d.windowEndMs) &&
+          (observedAtMs < d.windowStartMs || observedAtMs > d.windowEndMs)
+        ) {
+          pushError(
+            "OBSERVED_AT_OUTSIDE_AUTH_WINDOW",
+            "live_candidate_sha",
+            "$.versionBinding.observedAtUtc",
+            `versionBinding.observedAtUtc falls outside ${plat} authorized device test window.`,
+          );
+          break;
+        }
       }
     }
   }
@@ -2301,6 +3076,10 @@ export function evaluateLiveDriverEvidence(
     Map<LifecycleScenarioName, string>
   >();
   const allRefsByPlatform = new Map<NativePlatform, Set<string>>();
+  const scenarioWindowsByPlatform = new Map<
+    NativePlatform,
+    Map<LifecycleScenarioName, { startMs: number; endMs: number; path: string }>
+  >();
   const pushEventIds = new Set<string>();
   const sosEventIds = new Set<string>();
   const referencedFilesToCheck: Array<{
@@ -2315,6 +3094,15 @@ export function evaluateLiveDriverEvidence(
     sourceSha: string | null;
     observedRuntimeSha: string | null;
     outcome: string;
+    utcStart: string;
+    utcEnd: string;
+    utcStartMs: number | null;
+    utcEndMs: number | null;
+    deviceWindowStartMs: number;
+    deviceWindowEndMs: number;
+    observedServerOrRecipient: string;
+    detailKey: string;
+    detailValue: unknown;
     syntheticTaskEventRef: string;
     pushEventId: string | null;
     sosEventId: string | null;
@@ -2443,18 +3231,30 @@ export function evaluateLiveDriverEvidence(
           sPath,
           `Scenario ${compositeKey} requires valid UTC_start <= UTC_end.`,
         );
-      } else if (
-        devInfo &&
-        Number.isFinite(devInfo.windowStartMs) &&
-        Number.isFinite(devInfo.windowEndMs) &&
-        (utcStart < devInfo.windowStartMs || utcEnd > devInfo.windowEndMs)
-      ) {
-        pushError(
-          "OUTSIDE_AUTHORIZATION_WINDOW",
-          "authorized_android_ios_devices",
-          sPath,
-          `Scenario ${compositeKey} timestamps fall outside authorized device window.`,
-        );
+      } else {
+        let platWindows = scenarioWindowsByPlatform.get(plat);
+        if (!platWindows) {
+          platWindows = new Map();
+          scenarioWindowsByPlatform.set(plat, platWindows);
+        }
+        platWindows.set(scenarioName as LifecycleScenarioName, {
+          startMs: utcStart,
+          endMs: utcEnd,
+          path: sPath,
+        });
+        if (
+          devInfo &&
+          Number.isFinite(devInfo.windowStartMs) &&
+          Number.isFinite(devInfo.windowEndMs) &&
+          (utcStart < devInfo.windowStartMs || utcEnd > devInfo.windowEndMs)
+        ) {
+          pushError(
+            "OUTSIDE_AUTHORIZATION_WINDOW",
+            "authorized_android_ios_devices",
+            sPath,
+            `Scenario ${compositeKey} timestamps fall outside authorized device window.`,
+          );
+        }
       }
 
       if (!isValidReferenceId(rec.synthetic_task_event_ref)) {
@@ -2478,6 +3278,35 @@ export function evaluateLiveDriverEvidence(
             `${sPath}.${textField}`,
             `Scenario ${compositeKey} field ${textField} must be substantive and non-placeholder.`,
           );
+        } else if (
+          textField !== "expected" &&
+          isNegativeOrMissingReadbackText(rec[textField])
+        ) {
+          pushError(
+            "MISSING_OR_NEGATIVE_READBACK_TEXT",
+            "background_offline_sos_evidence",
+            `${sPath}.${textField}`,
+            `Scenario ${compositeKey} field ${textField} reports missing or negative readback/verification.`,
+          );
+        }
+      }
+      if (isNonEmptyString(rec.observed_server_or_recipient)) {
+        const lowerReadback = rec.observed_server_or_recipient
+          .trim()
+          .toLowerCase();
+        for (const [otherPlat, otherDev] of devicesByPlatform.entries()) {
+          if (
+            otherPlat !== plat &&
+            otherDev.alias.length >= 4 &&
+            lowerReadback.includes(otherDev.alias.toLowerCase())
+          ) {
+            pushError(
+              "CROSS_PLATFORM_READBACK_MISMATCH",
+              "background_offline_sos_evidence",
+              `${sPath}.observed_server_or_recipient`,
+              `Scenario ${compositeKey} observed_server_or_recipient references ${otherPlat} device_alias instead of ${plat}.`,
+            );
+          }
         }
       }
       if (isPlaceholderValue(rec.redacted_evidence_path)) {
@@ -2546,6 +3375,8 @@ export function evaluateLiveDriverEvidence(
         platRefs.add(taskRef);
       }
 
+      const detailKey =
+        SCENARIO_DETAIL_KEY_MAP[scenarioName as LifecycleScenarioName];
       const pushDetailRec = isRecord(rec.push_detail) ? rec.push_detail : null;
       const sosDetailRec = isRecord(rec.sos_detail) ? rec.sos_detail : null;
 
@@ -2568,6 +3399,19 @@ export function evaluateLiveDriverEvidence(
             ? rec.observed_runtime_SHA
             : null,
           outcome: typeof rec.outcome === "string" ? rec.outcome : "",
+          utcStart: isNonEmptyString(rec.UTC_start) ? rec.UTC_start.trim() : "",
+          utcEnd: isNonEmptyString(rec.UTC_end) ? rec.UTC_end.trim() : "",
+          utcStartMs: utcStart,
+          utcEndMs: utcEnd,
+          deviceWindowStartMs: devInfo ? devInfo.windowStartMs : Number.NaN,
+          deviceWindowEndMs: devInfo ? devInfo.windowEndMs : Number.NaN,
+          observedServerOrRecipient: isNonEmptyString(
+            rec.observed_server_or_recipient,
+          )
+            ? rec.observed_server_or_recipient.trim()
+            : "",
+          detailKey,
+          detailValue: rec[detailKey] ?? null,
           syntheticTaskEventRef: taskRef,
           pushEventId:
             pushDetailRec && isNonEmptyString(pushDetailRec.push_event_id)
@@ -2615,411 +3459,51 @@ export function evaluateLiveDriverEvidence(
         );
       }
 
-      // Scenario-specific checks
-      switch (scenarioName) {
-        case "permissions_denied_and_regranted": {
-          const detail = isRecord(rec.permissions_detail)
-            ? rec.permissions_detail
-            : null;
-          if (!detail) {
-            pushError(
-              "MISSING_PERMISSIONS_DETAIL",
-              "background_offline_sos_evidence",
-              `${sPath}.permissions_detail`,
-              `Scenario ${compositeKey} requires permissions_detail for location, camera, and notifications.`,
-            );
-            break;
-          }
-          for (const perm of REQUIRED_PERMISSIONS) {
-            const entry = isRecord(detail[perm]) ? detail[perm] : null;
-            if (
-              !entry ||
-              entry.denied_observed !== true ||
-              entry.regranted_observed !== true
-            ) {
-              pushError(
-                "INCOMPLETE_PERMISSION_MATRIX",
-                "background_offline_sos_evidence",
-                `${sPath}.permissions_detail.${perm}`,
-                `Scenario ${compositeKey} must prove both denied_observed and regranted_observed for ${perm}.`,
-              );
-            }
-          }
-          break;
-        }
-        case "auth_and_keyboard_input": {
-          const detail = isRecord(rec.auth_keyboard_detail)
-            ? rec.auth_keyboard_detail
-            : null;
-          if (
-            !detail ||
-            detail.registration_or_login_observed !== true ||
-            detail.task_list_reached_observed !== true ||
-            detail.keyboard_input_observed !== true ||
-            detail.server_session_readback_observed !== true ||
-            detail.credentials_and_registration_code_redacted !== true
-          ) {
-            pushError(
-              "INCOMPLETE_AUTH_KEYBOARD_EVIDENCE",
-              "background_offline_sos_evidence",
-              `${sPath}.auth_keyboard_detail`,
-              `Scenario ${compositeKey} must prove login/registration, task list navigation, keyboard input, server session readback, and credential redaction.`,
-            );
-          }
-          break;
-        }
-        case "order_accept_trip_navigation": {
-          if (taskRef) {
-            orderRefsByPlatform.set(plat, taskRef);
-          }
-          const detail = isRecord(rec.navigation_detail)
-            ? rec.navigation_detail
-            : null;
-          if (
-            !detail ||
-            detail.map_ui_observed !== true ||
-            detail.external_navigation_return_observed !== true ||
-            detail.server_order_readback_observed !== true
-          ) {
-            pushError(
-              "INCOMPLETE_NAVIGATION_EVIDENCE",
-              "background_offline_sos_evidence",
-              `${sPath}.navigation_detail`,
-              `Scenario ${compositeKey} must separately prove map UI, external navigation return, and server order readback.`,
-            );
-          }
-          break;
-        }
-        case "proof_photo_capture_and_readback": {
-          if (taskRef) {
-            proofRefsByPlatform.set(plat, taskRef);
-          }
-          const detail = isRecord(rec.proof_detail) ? rec.proof_detail : null;
-          if (
-            !detail ||
-            detail.camera_capture_observed !== true ||
-            detail.non_pii_test_photo !== true ||
-            detail.server_attachment_readback_observed !== true
-          ) {
-            pushError(
-              "INCOMPLETE_PROOF_EVIDENCE",
-              "background_offline_sos_evidence",
-              `${sPath}.proof_detail`,
-              `Scenario ${compositeKey} must prove physical camera capture, non-PII test photo, and server attachment readback.`,
-            );
-          }
-          break;
-        }
-        case "foreground_background_lockscreen": {
-          const detail = isRecord(rec.lifecycle_detail)
-            ? rec.lifecycle_detail
-            : null;
-          if (
-            !detail ||
-            detail.foreground_observed !== true ||
-            detail.background_or_lockscreen_observed !== true ||
-            isPlaceholderValue(detail.network_state) ||
-            isPlaceholderValue(detail.os_permission_state) ||
-            !isNonEmptyString(detail.background_delivery_state) ||
-            !VALID_BACKGROUND_DELIVERY_STATES.has(
-              detail.background_delivery_state,
-            ) ||
-            detail.recovery_same_order_readback_observed !== true ||
-            detail.duplicate_detected !== false ||
-            detail.server_timeline_correlated !== true
-          ) {
-            pushError(
-              "INCOMPLETE_BACKGROUND_EVIDENCE",
-              "background_offline_sos_evidence",
-              `${sPath}.lifecycle_detail`,
-              `Scenario ${compositeKey} must record foreground/background observation, OS/network state, valid delivery classification, same-order readback, duplicate_detected=false, and server timeline correlation.`,
-            );
-          }
-          break;
-        }
-        case "weak_network_offline_recovery": {
-          const detail = isRecord(rec.lifecycle_detail)
-            ? rec.lifecycle_detail
-            : null;
-          if (
-            !detail ||
-            !isValidWeakNetworkRecoveryState(detail.network_state)
-          ) {
-            pushError(
-              "INVALID_OFFLINE_NETWORK_STATE",
-              "background_offline_sos_evidence",
-              `${sPath}.lifecycle_detail.network_state`,
-              `Scenario ${compositeKey} network_state must show weak-network/offline transition followed by recovery (cannot be online_only).`,
-            );
-          }
-          if (
-            !detail ||
-            isPlaceholderValue(detail.os_permission_state) ||
-            !isNonEmptyString(detail.background_delivery_state) ||
-            !VALID_BACKGROUND_DELIVERY_STATES.has(
-              detail.background_delivery_state,
-            ) ||
-            detail.recovery_same_order_readback_observed !== true ||
-            detail.duplicate_detected !== false ||
-            detail.server_timeline_correlated !== true
-          ) {
-            pushError(
-              "INCOMPLETE_OFFLINE_RECOVERY_EVIDENCE",
-              "background_offline_sos_evidence",
-              `${sPath}.lifecycle_detail`,
-              `Scenario ${compositeKey} must record weak-network/offline state, OS permissions, delivery classification, same-order readback, duplicate_detected=false, and server timeline correlation.`,
-            );
-          }
-          break;
-        }
-        case "process_kill_and_reopen": {
-          const detail = isRecord(rec.lifecycle_detail)
-            ? rec.lifecycle_detail
-            : null;
-          if (
-            !detail ||
-            detail.claimed_continuous_tracking_while_killed !== false
-          ) {
-            pushError(
-              "INVALID_PROCESS_KILL_TRACKING_CLAIM",
-              "background_offline_sos_evidence",
-              `${sPath}.lifecycle_detail.claimed_continuous_tracking_while_killed`,
-              `Scenario ${compositeKey} must explicitly set claimed_continuous_tracking_while_killed=false.`,
-            );
-          }
-          if (
-            !detail ||
-            isPlaceholderValue(detail.network_state) ||
-            isPlaceholderValue(detail.os_permission_state) ||
-            detail.recovery_same_order_readback_observed !== true ||
-            detail.duplicate_detected !== false ||
-            detail.server_timeline_correlated !== true
-          ) {
-            pushError(
-              "INCOMPLETE_PROCESS_KILL_EVIDENCE",
-              "background_offline_sos_evidence",
-              `${sPath}.lifecycle_detail`,
-              `Scenario ${compositeKey} must verify post-kill reopen recovery with same-order readback, server timeline correlation, and no duplicates.`,
-            );
-          }
-          break;
-        }
-        case "device_reboot_recovery": {
-          const detail = isRecord(rec.lifecycle_detail)
-            ? rec.lifecycle_detail
-            : null;
-          if (detail?.claimed_continuous_tracking_while_killed === true) {
-            pushError(
-              "INVALID_PROCESS_KILL_TRACKING_CLAIM",
-              "background_offline_sos_evidence",
-              `${sPath}.lifecycle_detail.claimed_continuous_tracking_while_killed`,
-              `Scenario ${compositeKey} cannot claim continuous tracking across a device reboot.`,
-            );
-          }
-          if (
-            !detail ||
-            isPlaceholderValue(detail.network_state) ||
-            isPlaceholderValue(detail.os_permission_state) ||
-            detail.recovery_same_order_readback_observed !== true ||
-            detail.duplicate_detected !== false ||
-            detail.server_timeline_correlated !== true
-          ) {
-            pushError(
-              "INCOMPLETE_REBOOT_EVIDENCE",
-              "background_offline_sos_evidence",
-              `${sPath}.lifecycle_detail`,
-              `Scenario ${compositeKey} must verify post-reboot recovery with same-order readback, server timeline correlation, and no duplicates.`,
-            );
-          }
-          break;
-        }
-        case "push_notification_delivery": {
-          const detail = isRecord(rec.push_detail) ? rec.push_detail : null;
-          const pushId =
-            detail && isNonEmptyString(detail.push_event_id)
-              ? detail.push_event_id.trim()
-              : "";
-          if (
-            !detail ||
-            !isValidReferenceId(pushId) ||
-            detail.device_receipt_observed !== true ||
-            detail.server_event_correlated !== true
-          ) {
-            pushError(
-              "INCOMPLETE_PUSH_EVIDENCE",
-              "background_offline_sos_evidence",
-              `${sPath}.push_detail`,
-              `Scenario ${compositeKey} must correlate push_event_id across server event and physical device receipt.`,
-            );
-          } else {
-            if (taskRef && pushId !== taskRef) {
-              pushError(
-                "UNCORRELATED_PUSH_EVENT_REF",
-                "background_offline_sos_evidence",
-                `${sPath}.push_detail.push_event_id`,
-                `Scenario ${compositeKey} push_event_id must match synthetic_task_event_ref.`,
-              );
-            }
-            if (pushEventIds.has(pushId)) {
-              pushError(
-                "REUSED_PUSH_EVENT_REF",
-                "background_offline_sos_evidence",
-                `${sPath}.push_detail.push_event_id`,
-                `push_event_id "${pushId}" reused across platforms.`,
-              );
-            } else {
-              pushEventIds.add(pushId);
-            }
-          }
-          break;
-        }
-        case "offline_sos_recovery_and_settlement": {
-          const detail = isRecord(rec.sos_detail) ? rec.sos_detail : null;
-          if (!detail) {
-            pushError(
-              "MISSING_SOS_DETAIL",
-              "background_offline_sos_evidence",
-              `${sPath}.sos_detail`,
-              `Scenario ${compositeKey} requires structured sos_detail.`,
-            );
-            break;
-          }
-          const sosId = isNonEmptyString(detail.sos_event_id)
-            ? detail.sos_event_id.trim()
-            : "";
-          if (!isValidReferenceId(sosId)) {
-            pushError(
-              "INVALID_SOS_EVENT_ID",
-              "background_offline_sos_evidence",
-              `${sPath}.sos_detail.sos_event_id`,
-              "sos_event_id must be non-placeholder.",
-            );
-          } else {
-            if (taskRef && sosId !== taskRef) {
-              pushError(
-                "UNCORRELATED_SOS_EVENT_REF",
-                "background_offline_sos_evidence",
-                `${sPath}.sos_detail.sos_event_id`,
-                `Scenario ${compositeKey} sos_event_id must match synthetic_task_event_ref.`,
-              );
-            }
-            if (sosEventIds.has(sosId)) {
-              pushError(
-                "REUSED_SOS_EVENT_REF",
-                "background_offline_sos_evidence",
-                `${sPath}.sos_detail.sos_event_id`,
-                `sos_event_id "${sosId}" reused across platforms.`,
-              );
-            } else {
-              sosEventIds.add(sosId);
-            }
-          }
+      if (scenarioName === "order_accept_trip_navigation" && taskRef) {
+        orderRefsByPlatform.set(plat, taskRef);
+      }
+      if (scenarioName === "proof_photo_capture_and_readback" && taskRef) {
+        proofRefsByPlatform.set(plat, taskRef);
+      }
 
-          if (
-            detail.isolated_recipient_authorized !== true ||
-            isPlaceholderValue(detail.isolated_recipient_ref) ||
-            (isolatedSosRecipientRef &&
-              detail.isolated_recipient_ref !== isolatedSosRecipientRef) ||
-            detail.production_emergency_not_triggered !== true
-          ) {
-            pushError(
-              "UNAUTHORIZED_SOS_RECIPIENT",
-              "background_offline_sos_evidence",
-              `${sPath}.sos_detail`,
-              `Scenario ${compositeKey} must prove isolated authorized SOS recipient and production_emergency_not_triggered=true.`,
-            );
-          }
-
-          if (
-            detail.offline_pending_observed !== true ||
-            detail.recipient_unreceived_while_offline_observed !== true ||
-            detail.attachment_or_status_readback_observed !== true
-          ) {
-            pushError(
-              "INCOMPLETE_SOS_OFFLINE_PROOF",
-              "background_offline_sos_evidence",
-              `${sPath}.sos_detail`,
-              `Scenario ${compositeKey} must prove offline pending, recipient unreceived while offline, and post-reconnect status/attachment readback.`,
-            );
-          }
-
-          const emittedMs = parseUtcTimestampMs(detail.emitted_at_utc);
-          const ingestedMs = parseUtcTimestampMs(detail.server_ingested_at_utc);
-          const ackedMs = parseUtcTimestampMs(detail.recipient_acked_at_utc);
-          const settledMs = parseUtcTimestampMs(
-            detail.recipient_settled_at_utc,
+      const detailIds = validateScenarioDetail(
+        scenarioName as LifecycleScenarioName,
+        rec,
+        {
+          compositeKey,
+          scenarioPath: sPath,
+          taskRef,
+          utcStartMs: utcStart,
+          utcEndMs: utcEnd,
+          devWindowStartMs: devInfo ? devInfo.windowStartMs : Number.NaN,
+          devWindowEndMs: devInfo ? devInfo.windowEndMs : Number.NaN,
+          isolatedSosRecipientRef,
+          pushError,
+        },
+      );
+      if (detailIds.pushEventId) {
+        if (pushEventIds.has(detailIds.pushEventId)) {
+          pushError(
+            "REUSED_PUSH_EVENT_REF",
+            "background_offline_sos_evidence",
+            `${sPath}.push_detail.push_event_id`,
+            `push_event_id "${detailIds.pushEventId}" reused across platforms.`,
           );
-          if (
-            emittedMs === null ||
-            ingestedMs === null ||
-            ackedMs === null ||
-            settledMs === null ||
-            !(
-              emittedMs <= ingestedMs &&
-              ingestedMs <= ackedMs &&
-              ackedMs <= settledMs
-            )
-          ) {
-            pushError(
-              "INVALID_SOS_TIMELINE",
-              "background_offline_sos_evidence",
-              `${sPath}.sos_detail`,
-              `Scenario ${compositeKey} requires ordered UTC timestamps: emitted <= server_ingested <= recipient_acked <= recipient_settled.`,
-            );
-          } else {
-            if (
-              utcStart !== null &&
-              utcEnd !== null &&
-              (emittedMs < utcStart || settledMs > utcEnd)
-            ) {
-              pushError(
-                "SOS_TIMELINE_OUTSIDE_SCENARIO_WINDOW",
-                "background_offline_sos_evidence",
-                `${sPath}.sos_detail`,
-                `Scenario ${compositeKey} SOS timestamps must fall within scenario [UTC_start, UTC_end].`,
-              );
-            }
-            if (
-              devInfo &&
-              Number.isFinite(devInfo.windowStartMs) &&
-              Number.isFinite(devInfo.windowEndMs) &&
-              (emittedMs < devInfo.windowStartMs ||
-                settledMs > devInfo.windowEndMs)
-            ) {
-              pushError(
-                "SOS_TIMELINE_OUTSIDE_AUTH_WINDOW",
-                "authorized_android_ios_devices",
-                `${sPath}.sos_detail`,
-                `Scenario ${compositeKey} SOS timestamps fall outside authorized device window.`,
-              );
-            }
-          }
-          break;
+        } else {
+          pushEventIds.add(detailIds.pushEventId);
         }
-        case "post_test_cleanup": {
-          const detail = isRecord(rec.cleanup_detail)
-            ? rec.cleanup_detail
-            : null;
-          if (
-            !detail ||
-            detail.logged_out !== true ||
-            detail.session_revoked !== true ||
-            detail.synthetic_order_released !== true ||
-            detail.customer_data_untouched !== true ||
-            !Array.isArray(detail.unresolved_items) ||
-            detail.unresolved_items.length > 0
-          ) {
-            pushError(
-              "INCOMPLETE_CLEANUP_EVIDENCE",
-              "background_offline_sos_evidence",
-              `${sPath}.cleanup_detail`,
-              `Scenario ${compositeKey} must verify logout, session revocation, synthetic order release, customer_data_untouched=true, and zero unresolved cleanup items.`,
-            );
-          }
-          break;
+      }
+      if (detailIds.sosEventId) {
+        if (sosEventIds.has(detailIds.sosEventId)) {
+          pushError(
+            "REUSED_SOS_EVENT_REF",
+            "background_offline_sos_evidence",
+            `${sPath}.sos_detail.sos_event_id`,
+            `sos_event_id "${detailIds.sosEventId}" reused across platforms.`,
+          );
+        } else {
+          sosEventIds.add(detailIds.sosEventId);
         }
-        default:
-          break;
       }
     }
 
@@ -3028,6 +3512,10 @@ export function evaluateLiveDriverEvidence(
       "weak_network_offline_recovery",
       "process_kill_and_reopen",
       "device_reboot_recovery",
+    ];
+    const orderDependentScenarios: LifecycleScenarioName[] = [
+      "proof_photo_capture_and_readback",
+      ...recoveryScenarios,
     ];
 
     for (const plat of REQUIRED_PLATFORMS) {
@@ -3066,6 +3554,82 @@ export function evaluateLiveDriverEvidence(
             );
           }
         }
+      }
+
+      if (platScenarioRefs) {
+        const refEntries = Array.from(platScenarioRefs.entries());
+        for (let a = 0; a < refEntries.length; a += 1) {
+          for (let b = a + 1; b < refEntries.length; b += 1) {
+            const [s1, ref1] = refEntries[a]!;
+            const [s2, ref2] = refEntries[b]!;
+            if (
+              ref1 === ref2 &&
+              !(SAME_ORDER_SCENARIOS.has(s1) && SAME_ORDER_SCENARIOS.has(s2))
+            ) {
+              pushError(
+                "SAME_PLATFORM_EVENT_REF_REUSE",
+                "background_offline_sos_evidence",
+                "$.scenarios",
+                `Platform ${plat} scenarios ${s1} and ${s2} cannot reuse synthetic_task_event_ref "${ref1}".`,
+              );
+            }
+          }
+        }
+      }
+
+      const platWindows = scenarioWindowsByPlatform.get(plat);
+      if (platWindows) {
+        const cleanupWin = platWindows.get("post_test_cleanup");
+        if (cleanupWin) {
+          for (const [otherScenario, otherWin] of platWindows.entries()) {
+            if (
+              otherScenario !== "post_test_cleanup" &&
+              cleanupWin.startMs < otherWin.endMs
+            ) {
+              pushError(
+                "INVALID_SCENARIO_CHRONOLOGY",
+                "background_offline_sos_evidence",
+                cleanupWin.path,
+                `Platform ${plat} post_test_cleanup must occur after ${otherScenario} ends.`,
+              );
+              break;
+            }
+          }
+        }
+        const authWin = platWindows.get("auth_and_keyboard_input");
+        const orderWin = platWindows.get("order_accept_trip_navigation");
+        if (authWin && orderWin && orderWin.startMs < authWin.startMs) {
+          pushError(
+            "INVALID_SCENARIO_CHRONOLOGY",
+            "background_offline_sos_evidence",
+            orderWin.path,
+            `Platform ${plat} order_accept_trip_navigation cannot precede auth_and_keyboard_input.`,
+          );
+        }
+        if (orderWin) {
+          for (const depScenario of orderDependentScenarios) {
+            const depWin = platWindows.get(depScenario);
+            if (depWin && depWin.startMs < orderWin.startMs) {
+              pushError(
+                "INVALID_SCENARIO_CHRONOLOGY",
+                "background_offline_sos_evidence",
+                depWin.path,
+                `Platform ${plat} ${depScenario} cannot precede order_accept_trip_navigation.`,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    for (const pushId of pushEventIds) {
+      if (sosEventIds.has(pushId)) {
+        pushError(
+          "SAME_PLATFORM_EVENT_REF_REUSE",
+          "background_offline_sos_evidence",
+          "$.scenarios",
+          `Event reference "${pushId}" cannot be reused across push_notification_delivery and offline_sos_recovery_and_settlement.`,
+        );
       }
     }
 
@@ -3211,6 +3775,7 @@ export function evaluateLiveDriverEvidence(
           "evidenceRootDir must point to an existing directory.",
         );
       } else {
+        const seenAttachmentReceiptIds = new Set<string>();
         for (const ref of referencedFilesToCheck) {
           const resolved = resolveContainedEvidencePath(
             options.evidenceRootDir,
@@ -3311,6 +3876,13 @@ export function evaluateLiveDriverEvidence(
               }
             }
 
+            inspectSyntheticAndOriginFlags(
+              parsedArtifact,
+              ref.fieldPath,
+              true,
+              pushError,
+            );
+
             const mismatches: string[] = [];
             if (parsedArtifact.platform !== ref.platform) {
               mismatches.push("platform");
@@ -3343,21 +3915,45 @@ export function evaluateLiveDriverEvidence(
               mismatches.push("observed_runtime_SHA");
             }
             if (
-              !isSubstantiveText(parsedArtifact.observed_server_or_recipient)
+              !isSubstantiveText(parsedArtifact.observed_server_or_recipient) ||
+              isNegativeOrMissingReadbackText(
+                parsedArtifact.observed_server_or_recipient,
+              ) ||
+              (ref.observedServerOrRecipient &&
+                String(parsedArtifact.observed_server_or_recipient).trim() !==
+                  ref.observedServerOrRecipient)
             ) {
               mismatches.push("observed_server_or_recipient");
-            }
-            if (
-              parsedArtifact.OS !== undefined &&
-              parsedArtifact.OS !== ref.os
+            } else if (
+              isNonEmptyString(parsedArtifact.observed_server_or_recipient)
             ) {
+              const lowerAttReadback =
+                parsedArtifact.observed_server_or_recipient
+                  .trim()
+                  .toLowerCase();
+              for (const [otherPlat, otherDev] of devicesByPlatform.entries()) {
+                if (
+                  otherPlat !== ref.platform &&
+                  otherDev.alias.length >= 4 &&
+                  lowerAttReadback.includes(otherDev.alias.toLowerCase())
+                ) {
+                  mismatches.push(
+                    "observed_server_or_recipient_cross_platform",
+                  );
+                }
+              }
+            }
+            if (parsedArtifact.OS !== ref.os) {
               mismatches.push("OS");
             }
-            if (
-              parsedArtifact.build_receipt_ref !== undefined &&
-              parsedArtifact.build_receipt_ref !== ref.buildReceiptRef
-            ) {
+            if (parsedArtifact.build_receipt_ref !== ref.buildReceiptRef) {
               mismatches.push("build_receipt_ref");
+            }
+            if (
+              parsedArtifact.UTC_start !== ref.utcStart ||
+              parsedArtifact.UTC_end !== ref.utcEnd
+            ) {
+              mismatches.push("UTC_window");
             }
             if (
               ref.scenario === "push_notification_delivery" &&
@@ -3375,6 +3971,86 @@ export function evaluateLiveDriverEvidence(
                   ref.isolatedSosRecipientRef)
             ) {
               mismatches.push("sos_detail_binding");
+            }
+
+            if (parsedArtifact[ref.detailKey] === undefined) {
+              unverifiedItems.push({
+                code: "REFERENCED_EVIDENCE_DETAIL_UNVERIFIABLE",
+                gate: "background_offline_sos_evidence",
+                path: ref.fieldPath,
+                message: `Referenced JSON evidence file ${ref.path} is missing structured ${ref.detailKey} for verification.`,
+                blocksLiveAcceptance: true,
+              });
+            } else if (!isRecord(parsedArtifact[ref.detailKey])) {
+              mismatches.push(ref.detailKey);
+            } else {
+              const detailErrors: ValidationIssue[] = [];
+              validateScenarioDetail(ref.scenario, parsedArtifact, {
+                compositeKey: `${ref.platform}:${ref.scenario}`,
+                scenarioPath: ref.fieldPath,
+                taskRef: ref.syntheticTaskEventRef,
+                utcStartMs: ref.utcStartMs,
+                utcEndMs: ref.utcEndMs,
+                devWindowStartMs: ref.deviceWindowStartMs,
+                devWindowEndMs: ref.deviceWindowEndMs,
+                isolatedSosRecipientRef,
+                pushError: (code, gate, fieldPath, message) => {
+                  detailErrors.push({ code, gate, path: fieldPath, message });
+                },
+              });
+              if (detailErrors.length > 0) {
+                mismatches.push(
+                  `${ref.detailKey}(${detailErrors.map((e) => e.code).join("+")})`,
+                );
+              } else if (
+                ref.detailValue !== null &&
+                stableStringify(parsedArtifact[ref.detailKey]) !==
+                  stableStringify(ref.detailValue)
+              ) {
+                mismatches.push(`${ref.detailKey}_divergence`);
+              }
+            }
+
+            if (parsedArtifact.server_readback === undefined) {
+              unverifiedItems.push({
+                code: "REFERENCED_EVIDENCE_READBACK_UNVERIFIABLE",
+                gate: "background_offline_sos_evidence",
+                path: ref.fieldPath,
+                message: `Referenced JSON evidence file ${ref.path} is missing structured server_readback receipt.`,
+                blocksLiveAcceptance: true,
+              });
+            } else if (!isRecord(parsedArtifact.server_readback)) {
+              mismatches.push("server_readback");
+            } else {
+              const sr = parsedArtifact.server_readback;
+              const srAtMs = parseUtcTimestampMs(sr.observed_at_utc);
+              const receiptId = isNonEmptyString(sr.receipt_id)
+                ? sr.receipt_id.trim()
+                : "";
+              const srValid =
+                isValidReferenceId(sr.source) &&
+                isValidReferenceId(receiptId) &&
+                !seenAttachmentReceiptIds.has(receiptId) &&
+                sr.event_ref === ref.syntheticTaskEventRef &&
+                sr.readback_observed === true &&
+                typeof sr.status === "string" &&
+                VALID_SERVER_READBACK_STATUSES.has(sr.status) &&
+                (ref.scenario !== "offline_sos_recovery_and_settlement" ||
+                  (sr.status === "acked_and_settled" &&
+                    sr.recipient_ref === ref.isolatedSosRecipientRef)) &&
+                srAtMs !== null &&
+                (ref.utcStartMs === null ||
+                  ref.utcEndMs === null ||
+                  (srAtMs >= ref.utcStartMs && srAtMs <= ref.utcEndMs)) &&
+                (!Number.isFinite(ref.deviceWindowStartMs) ||
+                  !Number.isFinite(ref.deviceWindowEndMs) ||
+                  (srAtMs >= ref.deviceWindowStartMs &&
+                    srAtMs <= ref.deviceWindowEndMs));
+              if (!srValid) {
+                mismatches.push("server_readback");
+              } else {
+                seenAttachmentReceiptIds.add(receiptId);
+              }
             }
 
             if (mismatches.length > 0) {
