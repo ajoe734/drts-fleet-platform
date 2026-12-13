@@ -131,15 +131,13 @@ def selection_transaction(root):
         yield
 
 
-def check_work(root):
+def check_work(root, state):
     """Independent workers and pending deliveries can outlive MainPID."""
     d = root / ".orchestrator"
-    state = load(d / "state.json")
     require(not control("list-units", "--no-legend", "--plain", "--state=active,activating,deactivating",
                         "drts-worker-*"), "live worker unit")
     require(idle(state, load(d / "approval-queue.json")), "busy")
     require(not (d / "event-queue.jsonl").read_text().strip(), "pending delivery")
-    return state["supervisor"]
 
 
 class SupervisorChanged(RuntimeError):
@@ -160,11 +158,16 @@ def check_stopped_identity(root, live, expected_pid):
 
 
 def check_idle(root, expected_pid, task, *, stopped=False):
-    live = check_work(root)
+    # A busy original service can be restarted after a cancelled switch.
+    # A replacement must never take that recovery path, even when busy.
+    state = load(root / ".orchestrator/state.json")
+    live = state["supervisor"]
     if stopped:
         check_stopped_identity(root, live, expected_pid)
-    elif live["pid"] != expected_pid or pid() != expected_pid:
+    elif (live["pid"] != expected_pid or pid() != expected_pid
+          or recorded_pid(root) not in (None, str(expected_pid))):
         raise SupervisorChanged("different supervisor")
+    check_work(root, state)
     board = load(root / "ai-status.json")
     rows = {row["id"]: row for row in board["tasks"]}
     require(rows.get(task["id"]) == task and all(rows.get(k, {}).get("status") == "done"
@@ -191,6 +194,12 @@ def check_startup_identity(root, live, previous_pids, launched, *, stale_pid=Non
     if recorded not in (None, str(launched)) and not (stale_pid and recorded == str(stale_pid)):
         raise SupervisorChanged("different supervisor PID file")
     return current, current == live["pid"] == launched and recorded == str(launched)
+
+
+def check_rollback(root, old_pid, launched):
+    state = load(root / ".orchestrator/state.json")
+    check_work(root, state)
+    check_startup_identity(root, state["supervisor"], (old_pid,), launched)
 
 
 def check_health(root, old_pid, target, launched, *, failed_pid=None):
@@ -310,6 +319,7 @@ def switch_and_check(args, lifecycle, source, target, lock, detail, task):
             check_idle(root, args.pid, task, stopped=True)
             check_current_tooling(root, task["merge_sha"])
             verify_tree(target, task["merge_sha"])
+            check_stopped_identity(root, load(root / ".orchestrator/state.json")["supervisor"], args.pid)
             lifecycle.select_release(args, target, verified=True, expected=source.name)
             selected = True
         # Type=simple publishes MainPID before the first tick writes state.
@@ -327,14 +337,17 @@ def switch_and_check(args, lifecycle, source, target, lock, detail, task):
         fcntl.flock(lock, fcntl.LOCK_EX)
         if selected:
             require(active.resolve() == target, "selector changed")
-            check_startup_identity(root, check_work(root), (args.pid,), launched)
+            check_rollback(root, args.pid, launched)
             # Cancel a pending systemd restart even if the process has exited.
             control("stop", UNIT)
             with selection_transaction(root):
-                check_startup_identity(root, check_work(root), (args.pid,), launched)
+                check_rollback(root, args.pid, launched)
                 require(pid() == 0 and active.resolve() == target, "supervisor or selector changed")
                 lifecycle.select_release(args, source, verified=False, expected=target.name)
         if active.resolve() == source and not pid():
+            if not selected:
+                # A replacement could have exited during a failed work or Git check.
+                check_stopped_identity(root, load(root / ".orchestrator/state.json")["supervisor"], args.pid)
             fcntl.flock(lock, fcntl.LOCK_UN)
             control("start", UNIT)
             check_health(root, args.pid, source, pid(), failed_pid=launched)

@@ -758,17 +758,77 @@ class Activation(unittest.TestCase):
         self.on_tick = lambda: self.exit_cleanly(4)
         self.assert_operator_required()
 
+    def assert_shutdown_held(self):
+        self.on_tick = self.heartbeat
+        with self.assertRaises(rel.SupervisorChanged):
+            self.activate()
+        self.lifecycle.select_release.assert_not_called()
+        self.assertEqual((self.stops, self.starts), ([1], []))
+        self.assertEqual(self.link.resolve(), self.old)
+
     def test_replacement_stopped_during_initial_shutdown_requires_operator(self):
         def stopped():
             self.exit_cleanly(4)
             self.save()
         self.after_stop = stopped
-        self.on_tick = self.heartbeat
-        with self.assertRaisesRegex(RuntimeError, "different supervisor"):
+        self.assert_shutdown_held()
+
+    def test_shutdown_replacement_with_pending_delivery_never_restarts(self):
+        def stopped():
+            QueueRepository(self.events).enqueue({"event_id": "new"})
+            self.exit_cleanly(4)
+            self.save()
+        self.after_stop = stopped
+        self.assert_shutdown_held()
+        self.assertEqual(QueueRepository(self.events).load(), [{"event_id": "new"}])
+
+    def test_shutdown_replacement_with_worker_never_restarts(self):
+        def stopped():
+            self.state["workers"]["job"] = {"status": "running"}
+            self.state["supervisor"]["pid"] = 4
+            self.save()
+        self.after_stop = stopped
+        self.assert_shutdown_held()
+
+    def test_shutdown_foreign_pid_file_with_busy_unit_never_restarts(self):
+        def stopped():
+            self.units = "drts-worker-other.service"
+            (self.runtime / "supervisor.pid").write_text("4")
+        self.after_stop = stopped
+        self.assert_shutdown_held()
+
+    def test_shutdown_foreign_main_pid_takes_priority_over_pending_delivery(self):
+        def stopped():
+            self.main = 4
+            QueueRepository(self.events).enqueue({"event_id": "new"})
+        self.after_stop = stopped
+        self.assert_shutdown_held()
+
+    def test_foreign_pid_file_before_shutdown_prevents_stop(self):
+        (self.runtime / "supervisor.pid").write_text("4")
+        with self.assertRaises(rel.SupervisorChanged):
             self.activate()
+        self.assertEqual((self.stops, self.starts), ([], []))
         self.lifecycle.select_release.assert_not_called()
-        self.assertEqual((self.stops, self.starts), ([1], []))
-        self.assertEqual(self.link.resolve(), self.old)
+
+    def test_replacement_during_work_check_prevents_restart(self):
+        def control(command, *args):
+            if command == "list-units" and self.stops:
+                self.exit_cleanly(4)
+                self.save()
+                self.units = "drts-worker-other.service"
+            return self.control(command, *args)
+        rel.control.side_effect = control
+        self.assert_shutdown_held()
+
+    def test_replacement_during_tree_check_prevents_selection(self):
+        def git(*args, **kwargs):
+            if self.stops and "status" in args:
+                self.exit_cleanly(4)
+                self.save()
+            return self.git(*args, **kwargs)
+        rel.run.side_effect = git
+        self.assert_shutdown_held()
 
     def test_transient_state_pid_disagreement_requires_operator(self):
         def tick():
