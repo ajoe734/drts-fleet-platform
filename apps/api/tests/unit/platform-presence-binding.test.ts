@@ -2,9 +2,11 @@ import { PATH_METADATA } from "@nestjs/common/constants";
 import { describe, expect, it, vi } from "vitest";
 
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
+import type { DatabaseService } from "../../src/common/db";
 import type { DriverLeaveService } from "../../src/modules/driver-leave/driver-leave.service";
 import { SandboxAdapter } from "../../src/modules/forwarder/sandbox.adapter";
 import { PlatformPresenceController } from "../../src/modules/platform-presence/platform-presence.controller";
+import { PlatformPresenceRepository } from "../../src/modules/platform-presence/platform-presence.repository";
 import { PlatformPresenceService } from "../../src/modules/platform-presence/platform-presence.service";
 
 const driver: BootstrapRequestIdentity = {
@@ -422,5 +424,579 @@ describe("PlatformPresenceController.getSummary ops/driver differentiation", () 
       undefined,
     );
     expect(opsView.data.presences).toEqual([]);
+  });
+
+  it("keeps ops summary empty after bindAccount -> unbindAccount instead of returning an unbound row", async () => {
+    const { controller } = makeController(new SandboxAdapter());
+    const opsIdentity: BootstrapRequestIdentity = {
+      authMode: "bootstrap_headers",
+      actorType: "ops_user",
+      actorId: "ops-002",
+      realm: "ops",
+      tenantId: null,
+      roleFamilies: [],
+      roles: [],
+      scopes: ["driver:read"],
+    };
+
+    await controller.bindAccount(driver, { platformCode: "forwarder_sandbox" });
+    const boundOpsView = await controller.getSummary(
+      opsIdentity,
+      driver.actorId!,
+      undefined,
+    );
+    expect(boundOpsView.data.presences).toHaveLength(1);
+    expect(boundOpsView.data.presences[0]).toMatchObject({
+      platformCode: "forwarder_sandbox",
+      accountId: `sandbox-${driver.actorId}`,
+      bindingState: "bound_offline",
+    });
+
+    await controller.unbindAccount(driver, { platformCode: "forwarder_sandbox" });
+    const unboundOpsView = await controller.getSummary(
+      opsIdentity,
+      driver.actorId!,
+      undefined,
+    );
+    expect(unboundOpsView.data.presences).toEqual([]);
+  });
+});
+
+describe("PR #3875 review findings regression suite", () => {
+  it("Finding 1: blocks order acceptance and unifies eligibility across incident_hold, on-leave suspended, and lift/end", async () => {
+    let incidentHeld = false;
+    let onLeave = false;
+    const repo = {
+      isEnabled: () => false,
+      hasActiveIncidentHold: async () => incidentHeld,
+    };
+    const leaveService = {
+      isDriverOnLeave: async () => onLeave,
+      assertDriverCanGoOnline: async () => {},
+    } as unknown as DriverLeaveService;
+    const service = new PlatformPresenceService(
+      repo as never,
+      undefined,
+      leaveService,
+      new SandboxAdapter(),
+    );
+    const controller = new PlatformPresenceController(service);
+
+    const bound = await controller.bindAccount(driver, {
+      platformCode: "forwarder_sandbox",
+    });
+    expect(bound.data).toMatchObject({
+      bindingState: "bound_offline",
+      eligibility: "eligible",
+      canReceiveOrders: false,
+    });
+
+    const online = await controller.setOnline(driver, {
+      platformCode: "forwarder_sandbox",
+    });
+    expect(online.data).toMatchObject({
+      bindingState: "bound_online",
+      status: "online",
+      eligibility: "eligible",
+      canReceiveOrders: true,
+    });
+
+    // Enable incident hold: must suppress order acceptance and eligibility consistently
+    incidentHeld = true;
+    const heldSummary = await controller.getSummary(driver);
+    const heldRecord = heldSummary.data.presences.find(
+      (p) => p.platformCode === "forwarder_sandbox",
+    );
+    expect(heldRecord).toMatchObject({
+      bindingState: "incident_hold",
+      status: "online",
+      eligibility: "ineligible",
+      canReceiveOrders: false,
+    });
+
+    // Lift incident hold: original eligibility and bound_online state must be restored
+    incidentHeld = false;
+    const liftedSummary = await controller.getSummary(driver);
+    const liftedRecord = liftedSummary.data.presences.find(
+      (p) => p.platformCode === "forwarder_sandbox",
+    );
+    expect(liftedRecord).toMatchObject({
+      bindingState: "bound_online",
+      status: "online",
+      eligibility: "eligible",
+      canReceiveOrders: true,
+    });
+
+    // On leave: bind/mutation response and GET must agree on suspended + ineligible + canReceiveOrders: false
+    onLeave = true;
+    const leaveBind = await controller.bindAccount(driver, {
+      platformCode: "forwarder_sandbox",
+    });
+    const leaveSummary = await controller.getSummary(driver);
+    const leaveRecord = leaveSummary.data.presences.find(
+      (p) => p.platformCode === "forwarder_sandbox",
+    );
+    expect(leaveBind.data).toMatchObject({
+      bindingState: "suspended",
+      eligibility: "ineligible",
+      canReceiveOrders: false,
+    });
+    expect(leaveRecord).toMatchObject({
+      bindingState: "suspended",
+      eligibility: "ineligible",
+      canReceiveOrders: false,
+    });
+
+    // Leave ends: restored without permanent mutation of stored eligibility
+    onLeave = false;
+    const restoredSummary = await controller.getSummary(driver);
+    expect(
+      restoredSummary.data.presences.find(
+        (p) => p.platformCode === "forwarder_sandbox",
+      ),
+    ).toMatchObject({
+      bindingState: "bound_online",
+      eligibility: "eligible",
+      canReceiveOrders: true,
+    });
+  });
+
+  it("Finding 2: isolates unbound setBusy/legacy online rows, rejects un-unbound account switching, preserves ineligible on same-account rebind, and retains reauthRequired without tokenExpiresAt", async () => {
+    // 2a. Unbound sandbox setBusy/setOffline must reject instead of writing a row that pollutes first bind
+    const { service, controller } = makeController(new SandboxAdapter());
+    await expect(
+      controller.setBusy(driver, { platformCode: "forwarder_sandbox" }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_ACCOUNT_NOT_BOUND",
+    });
+    await expect(
+      controller.setOffline(driver, { platformCode: "forwarder_sandbox" }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_ACCOUNT_NOT_BOUND",
+    });
+    const cleanBind = await controller.bindAccount(driver, {
+      platformCode: "forwarder_sandbox",
+    });
+    expect(cleanBind.data).toMatchObject({
+      bindingState: "bound_offline",
+      status: "offline",
+      canReceiveOrders: false,
+    });
+
+    // 2b. Pre-existing legacy unbound online row with stale heartbeat must not make first bind bound_online
+    const legacyDriverId = "driver-legacy-unbound-001";
+    const legacyService = new PlatformPresenceService(
+      undefined,
+      undefined,
+      undefined,
+      new SandboxAdapter(),
+    );
+    const legacyBucket = (
+      legacyService as unknown as {
+        memory: Map<string, Map<string, Record<string, unknown>>>;
+      }
+    ).memory;
+    legacyBucket.set(
+      legacyDriverId,
+      new Map([
+        [
+          "forwarder_sandbox",
+          {
+            driverId: legacyDriverId,
+            platformCode: "forwarder_sandbox",
+            accountId: null,
+            status: "online",
+            eligibility: "eligible",
+            tokenExpiresAt: "2020-01-01T00:00:00Z",
+            reauthRequired: true,
+            lastOnlineAt: "2020-01-01T00:00:00Z",
+            lastOfflineAt: null,
+            lastHeartbeatAt: "2020-01-01T00:00:00Z",
+            updatedAt: "2020-01-01T00:00:00Z",
+          },
+        ],
+      ]),
+    );
+    const legacyBind = await legacyService.bindAccount(
+      legacyDriverId,
+      "forwarder_sandbox",
+      "acct-legacy-001",
+    );
+    expect(legacyBind).toMatchObject({
+      accountId: "acct-legacy-001",
+      status: "offline",
+      bindingState: "bound_offline",
+      lastHeartbeatAt: null,
+      tokenExpiresAt: null,
+      reauthRequired: false,
+      canReceiveOrders: false,
+    });
+
+    // 2c. Switching accounts bind(A) -> online(expiry) -> bind(B) must reject while A is bound,
+    // and after unbind, bind(B) starts fresh without inheriting A's online/heartbeat/expiry
+    const switchDriverId = "driver-switch-001";
+    const futureExpiry = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    await service.bindAccount(switchDriverId, "forwarder_sandbox", "acct-A");
+    await service.setOnline(switchDriverId, "forwarder_sandbox", futureExpiry);
+    await expect(
+      service.bindAccount(switchDriverId, "forwarder_sandbox", "acct-B"),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_ACCOUNT_ALREADY_BOUND",
+    });
+    await service.unbindAccount(switchDriverId, "forwarder_sandbox");
+    const boundB = await service.bindAccount(
+      switchDriverId,
+      "forwarder_sandbox",
+      "acct-B",
+    );
+    expect(boundB).toMatchObject({
+      accountId: "acct-B",
+      status: "offline",
+      bindingState: "bound_offline",
+      tokenExpiresAt: null,
+      lastHeartbeatAt: null,
+      canReceiveOrders: false,
+    });
+
+    // 2d. Same-account rebind must preserve existing ineligible restriction
+    const restrictedDriverId = "driver-restricted-001";
+    await service.bindAccount(
+      restrictedDriverId,
+      "forwarder_sandbox",
+      "acct-restricted",
+    );
+    const restrictedRow = (await service.listForDriver(restrictedDriverId))[0]!;
+    restrictedRow.eligibility = "ineligible";
+    const reboundRestricted = await service.bindAccount(
+      restrictedDriverId,
+      "forwarder_sandbox",
+      "acct-restricted",
+    );
+    expect(reboundRestricted).toMatchObject({
+      accountId: "acct-restricted",
+      eligibility: "ineligible",
+      bindingState: "suspended",
+      canReceiveOrders: false,
+    });
+
+    // 2e. reauthRequired=true with tokenExpiresAt=null must be preserved on read, same-account rebind, and offline/busy/heartbeat
+    const reauthDriverId = "driver-reauth-flag-001";
+    await service.bindAccount(
+      reauthDriverId,
+      "forwarder_sandbox",
+      "acct-reauth-flag",
+    );
+    const reauthRow = (await service.listForDriver(reauthDriverId))[0]!;
+    reauthRow.reauthRequired = true;
+    reauthRow.tokenExpiresAt = null;
+    const readSummary = await service.summary(reauthDriverId);
+    expect(readSummary.presences[0]).toMatchObject({
+      reauthRequired: true,
+      bindingState: "reauth_required",
+      canReceiveOrders: false,
+    });
+    const reboundReauth = await service.bindAccount(
+      reauthDriverId,
+      "forwarder_sandbox",
+      "acct-reauth-flag",
+    );
+    expect(reboundReauth).toMatchObject({
+      reauthRequired: true,
+      bindingState: "reauth_required",
+      canReceiveOrders: false,
+    });
+    const offlineReauth = await service.setOffline(
+      reauthDriverId,
+      "forwarder_sandbox",
+    );
+    expect(offlineReauth).toMatchObject({
+      reauthRequired: true,
+      bindingState: "reauth_required",
+      canReceiveOrders: false,
+    });
+    const refreshedOnline = await service.setOnline(
+      reauthDriverId,
+      "forwarder_sandbox",
+      futureExpiry,
+    );
+    expect(refreshedOnline).toMatchObject({
+      reauthRequired: false,
+      bindingState: "bound_online",
+      canReceiveOrders: true,
+    });
+  });
+
+  it("Finding 3a: prevents cross-instance shared-memory unbind vs setOnline/setOffline/setBusy/recordHeartbeat races", async () => {
+    const adapter = new SandboxAdapter();
+    const s1 = new PlatformPresenceService(undefined, undefined, undefined, adapter);
+    const s2 = new PlatformPresenceService(undefined, undefined, undefined, adapter);
+    (s2 as unknown as { memory: unknown }).memory = (
+      s1 as unknown as { memory: unknown }
+    ).memory;
+
+    const c1 = new PlatformPresenceController(s1);
+    const c2 = new PlatformPresenceController(s2);
+    const body = { platformCode: "forwarder_sandbox" as const };
+
+    // Race unbind vs setOnline
+    await c1.bindAccount(driver, body);
+    const [u1, on2] = await Promise.allSettled([
+      c1.unbindAccount(driver, body),
+      c2.setOnline(driver, body),
+    ]);
+    expect(u1.status).toBe("fulfilled");
+    expect(on2.status).toBe("rejected");
+    expect((await c1.getSummary(driver)).data.presences[0]).toMatchObject({
+      accountId: null,
+      status: "offline",
+      bindingState: "not_bound",
+    });
+
+    // Race unbind vs setOffline
+    await c1.bindAccount(driver, body);
+    const [u2, off2] = await Promise.allSettled([
+      c1.unbindAccount(driver, body),
+      c2.setOffline(driver, body),
+    ]);
+    expect(u2.status).toBe("fulfilled");
+    expect(off2.status).toBe("rejected");
+    expect((await c1.getSummary(driver)).data.presences[0]).toMatchObject({
+      accountId: null,
+      status: "offline",
+      bindingState: "not_bound",
+    });
+
+    // Race unbind vs setBusy
+    await c1.bindAccount(driver, body);
+    const [u3, busy2] = await Promise.allSettled([
+      c1.unbindAccount(driver, body),
+      c2.setBusy(driver, body),
+    ]);
+    expect(u3.status).toBe("fulfilled");
+    expect(busy2.status).toBe("rejected");
+    expect((await c1.getSummary(driver)).data.presences[0]).toMatchObject({
+      accountId: null,
+      status: "offline",
+      bindingState: "not_bound",
+    });
+
+    // Race unbind vs recordHeartbeat
+    await c1.bindAccount(driver, body);
+    const [u4, hb2] = await Promise.allSettled([
+      c1.unbindAccount(driver, body),
+      c2.recordHeartbeat(driver, body),
+    ]);
+    expect(u4.status).toBe("fulfilled");
+    expect(hb2.status).toBe("fulfilled");
+    if (hb2.status === "fulfilled") {
+      expect(hb2.value.data).toBeNull();
+    }
+    expect((await c1.getSummary(driver)).data.presences[0]).toMatchObject({
+      accountId: null,
+      status: "offline",
+      bindingState: "not_bound",
+      lastHeartbeatAt: null,
+    });
+  });
+
+  it("Finding 3b: protects persistence against stale cross-instance writes via conditional SQL when setOnline write is delayed after unbind", async () => {
+    type StoredRow = {
+      driver_id: string;
+      platform_code: string;
+      account_id: string | null;
+      online_status: string;
+      eligibility: string;
+      token_expires_at: Date | null;
+      reauth_required: boolean;
+      last_online_at: Date | null;
+      last_offline_at: Date | null;
+      last_heartbeat_at: Date | null;
+      updated_at: Date;
+      record: unknown;
+    };
+
+    const rows = new Map<string, StoredRow>();
+    const writeEvents: Array<{
+      op: "insert_upsert" | "update_bound" | "update_unbind";
+      accountId: string | null;
+      status: string;
+      rowCount: number;
+    }> = [];
+
+    function executeSql(sql: string, values: readonly unknown[] = []) {
+      const normalized = sql.replace(/\s+/g, " ").trim();
+      if (normalized.startsWith("SELECT") && normalized.includes("FROM ops.phase1_platform_presence")) {
+        const driverId = String(values[0]);
+        const matched = [...rows.values()].filter((r) => r.driver_id === driverId);
+        return { rows: matched, rowCount: matched.length };
+      }
+      if (normalized.startsWith("INSERT INTO ops.phase1_platform_presence")) {
+        const key = `${values[0]}:${values[1]}`;
+        const existing = rows.get(key);
+        const requiresUnbound = normalized.includes("ON CONFLICT (driver_id, platform_code) DO UPDATE") &&
+          normalized.includes("WHERE ops.phase1_platform_presence.account_id IS NULL");
+        if (existing && requiresUnbound && existing.account_id?.trim()) {
+          writeEvents.push({
+            op: "insert_upsert",
+            accountId: (values[2] as string | null) ?? null,
+            status: String(values[3]),
+            rowCount: 0,
+          });
+          return { rows: [], rowCount: 0 };
+        }
+        const next: StoredRow = {
+          driver_id: String(values[0]),
+          platform_code: String(values[1]),
+          account_id: (values[2] as string | null) ?? null,
+          online_status: String(values[3]),
+          eligibility: String(values[4]),
+          token_expires_at: (values[5] as Date | null) ?? null,
+          reauth_required: Boolean(values[6]),
+          last_online_at: (values[7] as Date | null) ?? null,
+          last_offline_at: (values[8] as Date | null) ?? null,
+          last_heartbeat_at: (values[9] as Date | null) ?? null,
+          updated_at: new Date(),
+          record: values[10],
+        };
+        rows.set(key, next);
+        writeEvents.push({
+          op: "insert_upsert",
+          accountId: next.account_id,
+          status: next.online_status,
+          rowCount: 1,
+        });
+        return { rows: [next], rowCount: 1 };
+      }
+      if (normalized.startsWith("UPDATE ops.phase1_platform_presence")) {
+        const key = `${values[0]}:${values[1]}`;
+        const existing = rows.get(key);
+        const expectedAccountId = String(values[2]);
+        const isUnbind = normalized.includes("account_id = NULL");
+        if (!existing || !existing.account_id?.trim() || existing.account_id !== expectedAccountId) {
+          writeEvents.push({
+            op: isUnbind ? "update_unbind" : "update_bound",
+            accountId: expectedAccountId,
+            status: String(values[3]),
+            rowCount: 0,
+          });
+          return { rows: [], rowCount: 0 };
+        }
+        const next: StoredRow = isUnbind
+          ? {
+              ...existing,
+              account_id: null,
+              online_status: String(values[3]),
+              eligibility: String(values[4]),
+              token_expires_at: null,
+              reauth_required: false,
+              last_online_at: (values[5] as Date | null) ?? null,
+              last_offline_at: (values[6] as Date | null) ?? null,
+              last_heartbeat_at: null,
+              updated_at: new Date(),
+              record: values[7],
+            }
+          : {
+              ...existing,
+              online_status: String(values[3]),
+              eligibility: String(values[4]),
+              token_expires_at: (values[5] as Date | null) ?? null,
+              reauth_required: Boolean(values[6]),
+              last_online_at: (values[7] as Date | null) ?? null,
+              last_offline_at: (values[8] as Date | null) ?? null,
+              last_heartbeat_at: (values[9] as Date | null) ?? null,
+              updated_at: new Date(),
+              record: values[10],
+            };
+        rows.set(key, next);
+        writeEvents.push({
+          op: isUnbind ? "update_unbind" : "update_bound",
+          accountId: next.account_id,
+          status: next.online_status,
+          rowCount: 1,
+        });
+        return { rows: [next], rowCount: 1 };
+      }
+      if (normalized.includes("FROM ops.phase1_driver_matching_suppressions")) {
+        return { rows: [{ held: false }], rowCount: 1 };
+      }
+      throw new Error(`Unexpected SQL in probe: ${normalized}`);
+    }
+
+    let delayNextInstance2Write = false;
+    let instance2WriteArrived!: () => void;
+    const instance2WriteArrivedPromise = new Promise<void>((resolve) => {
+      instance2WriteArrived = resolve;
+    });
+    let releaseInstance2Write!: () => void;
+    const releaseInstance2WritePromise = new Promise<void>((resolve) => {
+      releaseInstance2Write = resolve;
+    });
+
+    const db1 = {
+      isEnabled: () => true,
+      query: async (sql: string, values?: readonly unknown[]) =>
+        executeSql(sql, values),
+    } as unknown as DatabaseService;
+
+    const db2 = {
+      isEnabled: () => true,
+      query: async (sql: string, values?: readonly unknown[]) => {
+        const isWrite =
+          sql.includes("INSERT INTO ops.phase1_platform_presence") ||
+          sql.includes("UPDATE ops.phase1_platform_presence");
+        if (isWrite && delayNextInstance2Write) {
+          delayNextInstance2Write = false;
+          instance2WriteArrived();
+          await releaseInstance2WritePromise;
+        }
+        return executeSql(sql, values);
+      },
+    } as unknown as DatabaseService;
+
+    const adapter = new SandboxAdapter();
+    const s1 = new PlatformPresenceService(
+      new PlatformPresenceRepository(db1),
+      undefined,
+      undefined,
+      adapter,
+    );
+    const s2 = new PlatformPresenceService(
+      new PlatformPresenceRepository(db2),
+      undefined,
+      undefined,
+      adapter,
+    );
+
+    const raceDriver = "driver-db-cross-instance-001";
+    await s1.bindAccount(raceDriver, "forwarder_sandbox", "acct-cross-001");
+
+    delayNextInstance2Write = true;
+    const onlinePromise = s2.setOnline(raceDriver, "forwarder_sandbox");
+    await instance2WriteArrivedPromise;
+
+    // Now instance 1 unbinds while instance 2's write is in-flight after reading the bound row
+    const unbound = await s1.unbindAccount(raceDriver, "forwarder_sandbox");
+    expect(unbound).toMatchObject({
+      accountId: null,
+      status: "offline",
+      bindingState: "not_bound",
+    });
+
+    releaseInstance2Write();
+    await expect(onlinePromise).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_ACCOUNT_NOT_BOUND",
+    });
+
+    const finalRow = rows.get(`${raceDriver}:forwarder_sandbox`);
+    expect(finalRow?.account_id).toBeNull();
+    expect(finalRow?.online_status).toBe("offline");
+    expect(writeEvents.slice(-2)).toEqual([
+      { op: "update_unbind", accountId: null, status: "offline", rowCount: 1 },
+      { op: "update_bound", accountId: "acct-cross-001", status: "online", rowCount: 0 },
+    ]);
   });
 });

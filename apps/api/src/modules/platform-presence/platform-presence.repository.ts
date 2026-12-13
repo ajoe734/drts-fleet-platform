@@ -102,6 +102,161 @@ export class PlatformPresenceRepository {
     return this.mapRow(row);
   }
 
+  /**
+   * Atomically binds an account only when no account is currently bound on
+   * this (driver_id, platform_code) row. Protects first-bind from racing with
+   * another instance's bind or inheriting stale unbound rows.
+   */
+  async bindIfUnbound(
+    record: PlatformPresenceRecord,
+  ): Promise<PlatformPresenceRecord | null> {
+    if (!this.isEnabled()) return record;
+
+    const jsonRecord = { ...record };
+    const result = await this.db!.query<PresenceRow>(
+      `INSERT INTO ops.phase1_platform_presence (
+         driver_id, platform_code, account_id, online_status, eligibility,
+         token_expires_at, reauth_required, last_online_at, last_offline_at,
+         last_heartbeat_at, updated_at, record
+       ) VALUES (
+         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), $11
+       )
+       ON CONFLICT (driver_id, platform_code)
+       DO UPDATE SET
+         account_id = EXCLUDED.account_id,
+         online_status = EXCLUDED.online_status,
+         eligibility = EXCLUDED.eligibility,
+         token_expires_at = EXCLUDED.token_expires_at,
+         reauth_required = EXCLUDED.reauth_required,
+         last_online_at = EXCLUDED.last_online_at,
+         last_offline_at = EXCLUDED.last_offline_at,
+         last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+         updated_at = NOW(),
+         record = EXCLUDED.record
+       WHERE ops.phase1_platform_presence.account_id IS NULL
+          OR BTRIM(ops.phase1_platform_presence.account_id) = ''
+       RETURNING driver_id, platform_code, account_id, online_status, eligibility,
+                 token_expires_at, reauth_required, last_online_at, last_offline_at,
+                 last_heartbeat_at, updated_at, record`,
+      [
+        record.driverId,
+        record.platformCode,
+        record.accountId,
+        record.status,
+        record.eligibility,
+        record.tokenExpiresAt ? new Date(record.tokenExpiresAt) : null,
+        record.reauthRequired,
+        record.lastOnlineAt ? new Date(record.lastOnlineAt) : null,
+        record.lastOfflineAt ? new Date(record.lastOfflineAt) : null,
+        record.lastHeartbeatAt ? new Date(record.lastHeartbeatAt) : null,
+        jsonRecord,
+      ],
+    );
+
+    const row = result.rows[0];
+    return row ? this.mapRow(row) : null;
+  }
+
+  /**
+   * Atomically updates status/heartbeat/expiry only while `expectedAccountId`
+   * remains the currently bound account. Never updates `account_id`, so a
+   * delayed cross-instance online/offline/busy/heartbeat write can never
+   * resurrect a concurrently unbound account.
+   */
+  async updateWhileBound(
+    record: PlatformPresenceRecord,
+    expectedAccountId: string,
+  ): Promise<PlatformPresenceRecord | null> {
+    if (!this.isEnabled()) return record;
+
+    const jsonRecord = { ...record };
+    const result = await this.db!.query<PresenceRow>(
+      `UPDATE ops.phase1_platform_presence
+       SET
+         online_status = $4,
+         eligibility = $5,
+         token_expires_at = $6,
+         reauth_required = $7,
+         last_online_at = $8,
+         last_offline_at = $9,
+         last_heartbeat_at = $10,
+         updated_at = NOW(),
+         record = $11
+       WHERE driver_id = $1
+         AND platform_code = $2
+         AND account_id = $3
+         AND account_id IS NOT NULL
+         AND BTRIM(account_id) <> ''
+       RETURNING driver_id, platform_code, account_id, online_status, eligibility,
+                 token_expires_at, reauth_required, last_online_at, last_offline_at,
+                 last_heartbeat_at, updated_at, record`,
+      [
+        record.driverId,
+        record.platformCode,
+        expectedAccountId,
+        record.status,
+        record.eligibility,
+        record.tokenExpiresAt ? new Date(record.tokenExpiresAt) : null,
+        record.reauthRequired,
+        record.lastOnlineAt ? new Date(record.lastOnlineAt) : null,
+        record.lastOfflineAt ? new Date(record.lastOfflineAt) : null,
+        record.lastHeartbeatAt ? new Date(record.lastHeartbeatAt) : null,
+        jsonRecord,
+      ],
+    );
+
+    const row = result.rows[0];
+    return row ? this.mapRow(row) : null;
+  }
+
+  /**
+   * Atomically clears a bound account only if `expectedAccountId` is still
+   * bound, forcing the row offline with cleared token/heartbeat fields.
+   */
+  async unbindBoundAccount(
+    record: PlatformPresenceRecord,
+    expectedAccountId: string,
+  ): Promise<PlatformPresenceRecord | null> {
+    if (!this.isEnabled()) return record;
+
+    const jsonRecord = { ...record };
+    const result = await this.db!.query<PresenceRow>(
+      `UPDATE ops.phase1_platform_presence
+       SET
+         account_id = NULL,
+         online_status = $4,
+         eligibility = $5,
+         token_expires_at = NULL,
+         reauth_required = false,
+         last_online_at = $6,
+         last_offline_at = $7,
+         last_heartbeat_at = NULL,
+         updated_at = NOW(),
+         record = $8
+       WHERE driver_id = $1
+         AND platform_code = $2
+         AND account_id = $3
+         AND account_id IS NOT NULL
+         AND BTRIM(account_id) <> ''
+       RETURNING driver_id, platform_code, account_id, online_status, eligibility,
+                 token_expires_at, reauth_required, last_online_at, last_offline_at,
+                 last_heartbeat_at, updated_at, record`,
+      [
+        record.driverId,
+        record.platformCode,
+        expectedAccountId,
+        record.status,
+        record.eligibility,
+        record.lastOnlineAt ? new Date(record.lastOnlineAt) : null,
+        record.lastOfflineAt ? new Date(record.lastOfflineAt) : null,
+        jsonRecord,
+      ],
+    );
+
+    const row = result.rows[0];
+    return row ? this.mapRow(row) : null;
+  }
+
   // Active, unlifted, unexpired matching suppression for this driver that
   // is NOT the driver-leave authority's own signal (reason_code
   // 'DRIVER_ON_LEAVE', written by DriverLeaveRepository.upsertMatchingSuppression

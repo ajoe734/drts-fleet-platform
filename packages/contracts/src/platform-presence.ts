@@ -35,6 +35,10 @@ export interface PlatformPresenceRecord {
    * not have to be updated to keep compiling. Always present on records
    * returned from the platform-presence summary and bind/unbind endpoints. */
   bindingState?: PlatformBindingState;
+  /** Backend-derived authoritative order-acceptance flag (contract §1/§4).
+   * Always false for not_bound, bound_offline, incident_hold, suspended,
+   * reauth_required, degraded, busy, or non-eligible records. */
+  canReceiveOrders?: boolean;
 }
 
 /** Reason a driver's cross-platform presence blocks a new owned-fleet

@@ -93,13 +93,13 @@ export class PlatformPresenceController {
 
     // The bindable-catalog overlay (a synthesized `not_bound` row for a
     // platform the driver has never touched) is a Driver App self-service
-    // affordance only: ops/system/platform callers must see exactly what is
-    // on file, or a synthesized row reads as a real binding to fallback
-    // logic that only checks `presences.length` (e.g. the ops console's
-    // driver detail action descriptors).
+    // affordance only: ops/system/platform callers must see only real
+    // active/bound presences, not synthesized rows or post-unbind offline
+    // rows without an accountId (which fallback logic that checks
+    // `presences.length` would treat as a bound account).
     const summary = this.isDriverCaller(identity)
       ? await this.service.summaryWithBindableCatalog(driverId)
-      : await this.service.summary(driverId);
+      : await this.service.summaryForNonDriver(driverId);
     return toApiSuccessEnvelope<PlatformPresenceSummary>(summary, requestId);
   }
 

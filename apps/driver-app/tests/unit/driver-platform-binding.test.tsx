@@ -71,6 +71,26 @@ async function mount(): Promise<Renderer> {
   return screen;
 }
 
+function flattenChildren(children: unknown): string {
+  if (children == null || typeof children === "boolean") return "";
+  if (typeof children === "string" || typeof children === "number") {
+    return String(children);
+  }
+  if (Array.isArray(children)) {
+    return children.map(flattenChildren).join("");
+  }
+  if (typeof children === "object" && "props" in (children as object)) {
+    return flattenChildren((children as TestNode).props?.children);
+  }
+  return "";
+}
+
+function allTexts(screen: Renderer): string[] {
+  return screen.root
+    .findAll((node) => node.type === "Text")
+    .map((node) => flattenChildren(node.props.children));
+}
+
 function findBindButton(screen: Renderer) {
   return screen.root.findAll(
     (node) =>
@@ -253,6 +273,164 @@ describe("PlatformBinding", () => {
     const screen = await mount();
     try {
       expect(findBindButton(screen)).toHaveLength(0);
+    } finally {
+      await act(async () => screen.unmount());
+    }
+  });
+
+  it("Finding 1: treats incident_hold as paused instead of available to accept tasks, and restores on lift", async () => {
+    const healthyAdapter = [
+      {
+        platformCode: "forwarder_sandbox",
+        status: "healthy",
+        blockingReason: null,
+        lastSyncAt: null,
+      },
+    ];
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [
+        {
+          ...boundSandbox,
+          status: "online",
+          bindingState: "bound_online",
+          eligibility: "eligible",
+          canReceiveOrders: true,
+        },
+      ],
+      adapterStatuses: healthyAdapter,
+    });
+
+    const screen = await mount();
+    try {
+      expect(allTexts(screen)).toContain("可接單");
+    } finally {
+      await act(async () => screen.unmount());
+    }
+
+    // Backend returns incident_hold while status is still "online" and eligibility was not permanently overwritten.
+    // On fb4fc993 (without backend canReceiveOrders), PlatformBinding renders both "可接單" AND "事故暫停中".
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [
+        {
+          ...boundSandbox,
+          status: "online",
+          bindingState: "incident_hold",
+          eligibility: "eligible",
+        },
+      ],
+      adapterStatuses: healthyAdapter,
+    });
+    const heldScreen = await mount();
+    try {
+      const texts = allTexts(heldScreen);
+      expect(texts).toContain("暫停接單");
+      expect(texts).toContain("事故暫停中");
+      expect(texts).not.toContain("可接單");
+    } finally {
+      await act(async () => heldScreen.unmount());
+    }
+
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [
+        {
+          ...boundSandbox,
+          status: "online",
+          bindingState: "bound_online",
+          eligibility: "eligible",
+          canReceiveOrders: true,
+        },
+      ],
+      adapterStatuses: healthyAdapter,
+    });
+    const liftedScreen = await mount();
+    try {
+      const texts = allTexts(liftedScreen);
+      expect(texts).toContain("可接單");
+      expect(texts).not.toContain("事故暫停中");
+    } finally {
+      await act(async () => liftedScreen.unmount());
+    }
+  });
+
+  it("Finding 4: separates not_bound from eligibility under review while preserving genuine ineligible warnings", async () => {
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [notBoundSandbox],
+      adapterStatuses: [
+        {
+          platformCode: "forwarder_sandbox",
+          status: "healthy",
+          blockingReason: null,
+          lastSyncAt: null,
+        },
+      ],
+    });
+    const screen = await mount();
+    try {
+      const texts = allTexts(screen);
+      expect(texts).toContain("尚未綁定");
+      expect(texts.some((t) => t.includes("資格審核中"))).toBe(false);
+      expect(texts.some((t) => t.includes("審核中"))).toBe(false);
+      expect(texts.some((t) => t.includes("暫停接單"))).toBe(false);
+    } finally {
+      await act(async () => screen.unmount());
+    }
+
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [
+        {
+          driverId: "driver-binding-001",
+          platformCode: "uber",
+          status: "offline",
+          bindingState: "suspended",
+          accountId: "acct-uber-001",
+          eligibility: "ineligible",
+          reauthRequired: false,
+          tokenExpiresAt: null,
+          lastOnlineAt: null,
+          lastOfflineAt: null,
+          lastHeartbeatAt: null,
+          updatedAt: "2026-12-12T08:00:00Z",
+          canReceiveOrders: false,
+        },
+      ],
+      adapterStatuses: [],
+    });
+    const ineligibleScreen = await mount();
+    try {
+      const texts = allTexts(ineligibleScreen);
+      expect(texts.some((t) => t.includes("目前不符合派單資格"))).toBe(true);
+    } finally {
+      await act(async () => ineligibleScreen.unmount());
+    }
+  });
+
+  it("Finding 5: keeps bind/unbind mutation success state when subsequent GET refresh fails, distinct from POST failure", async () => {
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-binding-001",
+      presences: [notBoundSandbox],
+      adapterStatuses: [],
+    });
+    post.mockResolvedValueOnce(boundSandbox);
+    getPlatformPresence.mockRejectedValueOnce(new Error("refresh timeout"));
+
+    const screen = await mount();
+    try {
+      const [bindButton] = findBindButton(screen);
+      await act(async () => {
+        (bindButton.props.onPress as () => void)();
+      });
+
+      const texts = allTexts(screen);
+      // Must NOT misreport the POST as "綁定失敗" and must NOT keep showing stale "綁定帳號"
+      expect(texts.some((t) => t.includes("綁定失敗"))).toBe(false);
+      expect(texts.some((t) => t.includes("refresh timeout"))).toBe(true);
+      expect(texts).toContain("解除綁定");
+      expect(texts).not.toContain("綁定帳號");
     } finally {
       await act(async () => screen.unmount());
     }

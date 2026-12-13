@@ -31,6 +31,7 @@ import {
   canReceiveOrders,
   deriveBlockingReasons,
   isRealPlatformPresence,
+  type PlatformPresenceViewRecord,
 } from "@/lib/platform-presence-view";
 
 interface PlatformBindingProps {
@@ -74,6 +75,26 @@ function getBindingStateLabel(
   }
 }
 
+function canAcceptOrders(
+  record: PlatformPresenceViewRecord,
+  adapterStatus?: { status?: string },
+): boolean {
+  if (
+    record.bindingState === "not_bound" ||
+    record.bindingState === "bound_offline" ||
+    record.bindingState === "incident_hold" ||
+    record.bindingState === "suspended" ||
+    record.bindingState === "reauth_required" ||
+    record.bindingState === "degraded"
+  ) {
+    return false;
+  }
+  return canReceiveOrders(
+    record,
+    adapterStatus as Parameters<typeof canReceiveOrders>[1],
+  );
+}
+
 // Backend-owned binding: the app only asks to bind/unbind and displays the
 // resulting state (docs/02-architecture/driver-platform-binding-and-offline-
 // contract-20260524.md §1). Platforms with nothing bound and no busy report
@@ -96,6 +117,8 @@ export function PlatformBinding({
   );
   const [pendingPlatformCode, setPendingPlatformCode] =
     useState<PlatformCode | null>(null);
+  const [stalePlatformCode, setStalePlatformCode] =
+    useState<PlatformCode | null>(null);
   const [actionError, setActionError] = useState<
     string | (() => string) | null
   >(null);
@@ -104,6 +127,7 @@ export function PlatformBinding({
     const summary = await getDriverClient().getPlatformPresence();
     setPresences(summary.presences ?? []);
     setAdapterStatuses(summary.adapterStatuses ?? []);
+    setStalePlatformCode(null);
   };
 
   useEffect(() => {
@@ -130,45 +154,71 @@ export function PlatformBinding({
     };
   }, []);
 
-  const handleBind = async (platformCode: PlatformCode) => {
+  const reconcilePresenceRecord = (
+    updated: PlatformPresenceRecord | undefined,
+    platformCode: PlatformCode,
+  ) => {
+    if (!updated || typeof updated !== "object" || !updated.platformCode) {
+      setStalePlatformCode(platformCode);
+      return;
+    }
+    setPresences((prev) => {
+      const index = prev.findIndex(
+        (item) => item.platformCode === updated.platformCode,
+      );
+      if (index === -1) {
+        return [...prev, updated];
+      }
+      const next = [...prev];
+      next[index] = updated;
+      return next;
+    });
+    setStalePlatformCode(null);
+  };
+
+  const runPresenceMutation = async (
+    platformCode: PlatformCode,
+    endpoint: "/api/platform-presence/bind" | "/api/platform-presence/unbind",
+    failureMessageKey: "m2026" | "m2027",
+  ) => {
     setPendingPlatformCode(platformCode);
     setActionError(null);
+    let updated: PlatformPresenceRecord | undefined;
     try {
-      await getDriverClient().post<PlatformPresenceRecord>(
-        "/api/platform-presence/bind",
+      updated = await getDriverClient().post<PlatformPresenceRecord>(
+        endpoint,
         { body: { platformCode } },
       );
-      await loadSummary();
     } catch (error) {
       setActionError(() => () =>
-        driverMessage("m2026", [
+        driverMessage(failureMessageKey, [
           formatDriverError(error, driverMessage("m1010")),
         ]),
       );
-    } finally {
       setPendingPlatformCode(null);
+      return;
+    }
+
+    reconcilePresenceRecord(updated, platformCode);
+    setPendingPlatformCode(null);
+
+    try {
+      await loadSummary();
+      setLoadError(null);
+    } catch (refreshError) {
+      setLoadError(() => () =>
+        driverMessage("m1736", [
+          formatDriverError(refreshError, driverMessage("m1010")),
+        ]),
+      );
     }
   };
 
-  const handleUnbind = async (platformCode: PlatformCode) => {
-    setPendingPlatformCode(platformCode);
-    setActionError(null);
-    try {
-      await getDriverClient().post<PlatformPresenceRecord>(
-        "/api/platform-presence/unbind",
-        { body: { platformCode } },
-      );
-      await loadSummary();
-    } catch (error) {
-      setActionError(() => () =>
-        driverMessage("m2027", [
-          formatDriverError(error, driverMessage("m1010")),
-        ]),
-      );
-    } finally {
-      setPendingPlatformCode(null);
-    }
-  };
+  const handleBind = (platformCode: PlatformCode) =>
+    runPresenceMutation(platformCode, "/api/platform-presence/bind", "m2026");
+
+  const handleUnbind = (platformCode: PlatformCode) =>
+    runPresenceMutation(platformCode, "/api/platform-presence/unbind", "m2027");
 
   if (loading) {
     return (
@@ -191,13 +241,24 @@ export function PlatformBinding({
     )
     .map((record) => {
       const adapterStatus = adapterStatusMap.get(record.platformCode);
-      const canReceive = canReceiveOrders(record, adapterStatus);
+      const isNotBound = record.bindingState === "not_bound";
+      const isIncidentHold = record.bindingState === "incident_hold";
+      const canReceive = canAcceptOrders(record, adapterStatus);
       const bound = Boolean(record.accountId?.trim());
+      const reasons =
+        canReceive || isNotBound
+          ? []
+          : isIncidentHold
+            ? deriveBlockingReasons(record, adapterStatus).filter(
+                (reason) => reason !== driverMessage("m0453"),
+              )
+            : deriveBlockingReasons(record, adapterStatus);
       return {
         record,
         displayName: getPlatformDisplayName(record),
         canReceive,
-        reasons: canReceive ? [] : deriveBlockingReasons(record, adapterStatus),
+        isNotBound,
+        reasons,
         bindingLabel: getBindingStateLabel(record.bindingState),
         bindable: isBindablePlatform(record.platformCode),
         bound,
@@ -236,20 +297,41 @@ export function PlatformBinding({
       ) : null}
 
       {rows.map(
-        ({ record, displayName, canReceive, reasons, bindingLabel, bindable, bound }) => {
+        ({
+          record,
+          displayName,
+          canReceive,
+          isNotBound,
+          reasons,
+          bindingLabel,
+          bindable,
+          bound,
+        }) => {
           const pending = pendingPlatformCode === record.platformCode;
+          const buttonDisabled =
+            pending || stalePlatformCode === record.platformCode;
           return (
             <View key={record.platformCode} style={styles.bindingRow}>
               <View style={styles.bindingHeader}>
                 <Text style={styles.bindingName}>{displayName}</Text>
                 <StatusChip
                   label={
-                    canReceive ? driverMessage("m0260") : driverMessage("m1535")
+                    isNotBound
+                      ? driverMessage("m2028")
+                      : canReceive
+                        ? driverMessage("m0260")
+                        : driverMessage("m1535")
                   }
-                  variant={canReceive ? "success" : "warning"}
+                  variant={
+                    isNotBound
+                      ? "default"
+                      : canReceive
+                        ? "success"
+                        : "warning"
+                  }
                 />
               </View>
-              {bindingLabel ? (
+              {bindingLabel && !isNotBound ? (
                 <Text style={styles.bindingStateLabel}>{bindingLabel}</Text>
               ) : null}
               {reasons.length > 0 ? (
@@ -260,13 +342,16 @@ export function PlatformBinding({
               {bindable ? (
                 <TouchableOpacity
                   accessibilityRole="button"
-                  disabled={pending}
+                  disabled={buttonDisabled}
                   onPress={() =>
                     void (bound
                       ? handleUnbind(record.platformCode)
                       : handleBind(record.platformCode))
                   }
-                  style={[styles.bindButton, pending && styles.bindButtonDisabled]}
+                  style={[
+                    styles.bindButton,
+                    buttonDisabled && styles.bindButtonDisabled,
+                  ]}
                 >
                   {pending ? (
                     <ActivityIndicator size="small" />

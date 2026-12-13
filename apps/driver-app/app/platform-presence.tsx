@@ -186,9 +186,43 @@ function isBindablePlatform(platformCode: PlatformCode): boolean {
   return platformCode === PLATFORM_CODE_FORWARDER_SANDBOX;
 }
 
+function canAcceptOrders(
+  record: PlatformPresenceViewRecord,
+  adapterStatus?: PlatformPresenceAdapterStatusRecord,
+): boolean {
+  if (
+    record.bindingState === "not_bound" ||
+    record.bindingState === "bound_offline" ||
+    record.bindingState === "incident_hold" ||
+    record.bindingState === "suspended" ||
+    record.bindingState === "reauth_required" ||
+    record.bindingState === "degraded"
+  ) {
+    return false;
+  }
+  return canReceiveOrders(record, adapterStatus);
+}
+
 function getStatusLabel(item: EnrichedPresence): string {
-  if (item.record.reauthRequired) {
+  if (item.record.bindingState === "not_bound") {
+    return driverMessage("m2028");
+  }
+  if (item.record.bindingState === "incident_hold") {
+    return driverMessage("m2032");
+  }
+  if (item.record.bindingState === "suspended") {
+    return driverMessage("m2031");
+  }
+  if (
+    item.record.bindingState === "reauth_required" ||
+    item.record.reauthRequired
+  ) {
     return driverMessage("m1513");
+  }
+  if (item.record.bindingState === "degraded") {
+    return item.adapterStatus?.status === "down"
+      ? driverMessage("m0584")
+      : driverMessage("m0586");
   }
   if (item.adapterStatus?.status === "down") {
     return driverMessage("m0584");
@@ -215,10 +249,20 @@ function getStatusLabel(item: EnrichedPresence): string {
 }
 
 function getStatusTone(item: EnrichedPresence): EnrichedPresence["statusTone"] {
-  if (item.record.reauthRequired || item.adapterStatus?.status === "down") {
+  if (item.record.bindingState === "not_bound") {
+    return "neutral";
+  }
+  if (
+    item.record.bindingState === "incident_hold" ||
+    item.record.bindingState === "reauth_required" ||
+    item.record.reauthRequired ||
+    item.adapterStatus?.status === "down"
+  ) {
     return "danger";
   }
   if (
+    item.record.bindingState === "suspended" ||
+    item.record.bindingState === "degraded" ||
     item.record.eligibility !== "eligible" ||
     item.adapterStatus?.status === "degraded" ||
     item.blockingReasons.length > 0
@@ -259,7 +303,10 @@ function matchesFilter(
     case "ready":
       return item.canReceive;
     case "reauth":
-      return item.record.reauthRequired;
+      return (
+        item.record.bindingState === "reauth_required" ||
+        item.record.reauthRequired
+      );
     default:
       return true;
   }
@@ -452,9 +499,12 @@ function PlatformCard({
           items={[
             {
               label: driverMessage("m1174"),
-              value: item.canReceive
-                ? driverMessage("m0247")
-                : driverMessage("m1535"),
+              value:
+                item.record.bindingState === "not_bound"
+                  ? driverMessage("m2028")
+                  : item.canReceive
+                    ? driverMessage("m0247")
+                    : driverMessage("m1535"),
             },
             {
               label: driverMessage("m1793"),
@@ -462,7 +512,12 @@ function PlatformCard({
             },
             {
               label: driverMessage("m1433"),
-              value: getEligibilityLabel(item.record.eligibility),
+              value:
+                item.record.bindingState === "not_bound"
+                  ? driverMessage("m2028")
+                  : item.record.bindingState === "incident_hold"
+                    ? driverMessage("m2032")
+                    : getEligibilityLabel(item.record.eligibility),
             },
           ]}
         />
@@ -503,7 +558,8 @@ function PlatformCard({
       {/* Bindings are read-only here: the app does not report platform
           heartbeats, so a status the driver sets goes stale and then blocks
           the driver's own fleet dispatch. */}
-      {item.record.reauthRequired ? (
+      {item.record.bindingState === "reauth_required" ||
+      item.record.reauthRequired ? (
         item.reauthUrl ? (
           <View style={styles.platformActions}>
             <Btn
@@ -565,6 +621,8 @@ export default function PlatformPresenceScreen() {
   const [lastLoadedAt, setLastLoadedAt] = useState<string | null>(null);
   const [pendingPlatformCode, setPendingPlatformCode] =
     useState<PlatformCode | null>(null);
+  const [stalePlatformCode, setStalePlatformCode] =
+    useState<PlatformCode | null>(null);
   const [actionError, setActionError] = useState<string | (() => string) | null>(
     null,
   );
@@ -577,6 +635,14 @@ export default function PlatformPresenceScreen() {
     });
     return () => unregister();
   }, []);
+
+  const filterVisiblePresences = (records: PlatformPresenceRecord[]) =>
+    records.filter(
+      (record) =>
+        isRealPlatformPresence(record) ||
+        (record.bindingState === "not_bound" &&
+          isBindablePlatform(record.platformCode)),
+    );
 
   const loadPresence = async ({
     silent = false,
@@ -597,15 +663,11 @@ export default function PlatformPresenceScreen() {
         // Unbound leftovers from the old in-app bind form are not bindings,
         // but a backend-synthesized `not_bound` row for a bindable platform
         // is kept so the driver can still be offered the bind action.
-        presences: (nextSummary.presences ?? []).filter(
-          (record) =>
-            isRealPlatformPresence(record) ||
-            (record.bindingState === "not_bound" &&
-              isBindablePlatform(record.platformCode)),
-        ),
+        presences: filterVisiblePresences(nextSummary.presences ?? []),
         refreshTier: nextSummary.refreshTier ?? "medium",
       });
       setError(null);
+      setStalePlatformCode(null);
       setLastLoadedAt(new Date().toISOString());
     } catch (loadError) {
       setError(() => () =>
@@ -658,16 +720,34 @@ export default function PlatformPresenceScreen() {
       .map<EnrichedPresence>((rawRecord) => {
         const record = rawRecord as PlatformPresenceViewRecord;
         const adapterStatus = adapterMap.get(record.platformCode);
-        const canReceive = canReceiveOrders(record, adapterStatus);
-        const blockingReasons = deriveBlockingReasons(record, adapterStatus);
+        const isNotBound = record.bindingState === "not_bound";
+        const isIncidentHold = record.bindingState === "incident_hold";
+        const canReceive = canAcceptOrders(record, adapterStatus);
+        const blockingReasons = isNotBound
+          ? []
+          : isIncidentHold
+            ? [
+                driverMessage("m2032"),
+                ...deriveBlockingReasons(record, adapterStatus).filter(
+                  (reason) =>
+                    reason !== driverMessage("m0453") &&
+                    reason !== driverMessage("m2032"),
+                ),
+              ]
+            : deriveBlockingReasons(record, adapterStatus);
         const displayName = getPlatformDisplayName(record);
         const forwarded = !isOwnedPlatform(record);
-        const attention =
-          record.reauthRequired ||
-          record.eligibility !== "eligible" ||
-          adapterStatus?.status === "degraded" ||
-          adapterStatus?.status === "down" ||
-          !canReceive;
+        const attention = isNotBound
+          ? false
+          : isIncidentHold ||
+            record.bindingState === "suspended" ||
+            record.bindingState === "reauth_required" ||
+            record.bindingState === "degraded" ||
+            record.reauthRequired ||
+            record.eligibility !== "eligible" ||
+            adapterStatus?.status === "degraded" ||
+            adapterStatus?.status === "down" ||
+            !canReceive;
 
         const baseItem = {
           record,
@@ -735,14 +815,20 @@ export default function PlatformPresenceScreen() {
   // does not know those rows are synthetic and reads "every row
   // ineligible" as "not eligible for dispatch" -- showing that banner
   // alongside the bind card is wrong: the driver simply has not bound a
-  // platform yet, which is not an eligibility problem.
-  const hasRealPresence = (summary?.presences ?? []).some((record) =>
+  // platform yet, which is not an eligibility problem. Similarly, an active
+  // incident_hold renders its dedicated "事故暫停中" status and panel.
+  const realPresences = (summary?.presences ?? []).filter((record) =>
     isRealPlatformPresence(record),
   );
+  const hasRealPresence = realPresences.length > 0;
+  const allRealIncidentHeld =
+    hasRealPresence &&
+    realPresences.every((record) => record.bindingState === "incident_hold");
   const emptyReason =
-    !hasRealPresence &&
-    (rawEmptyReason === "driver_not_eligible" ||
-      rawEmptyReason === "external_unavailable")
+    (!hasRealPresence &&
+      (rawEmptyReason === "driver_not_eligible" ||
+        rawEmptyReason === "external_unavailable")) ||
+    (allRealIncidentHeld && rawEmptyReason === "driver_not_eligible")
       ? null
       : rawEmptyReason;
 
@@ -788,39 +874,64 @@ export default function PlatformPresenceScreen() {
     }
   };
 
-  const handleBind = async (item: EnrichedPresence) => {
-    setPendingPlatformCode(item.record.platformCode);
-    setActionError(null);
-    try {
-      await getDriverClient().post("/api/platform-presence/bind", {
-        body: { platformCode: item.record.platformCode },
-      });
-      await loadPresence({ silent: true });
-    } catch (bindError) {
-      setActionError(() => () =>
-        driverMessage("m2026", [toErrorMessage(bindError)]),
-      );
-    } finally {
-      setPendingPlatformCode(null);
+  const reconcilePresenceRecord = (
+    updated: PlatformPresenceRecord | undefined,
+    platformCode: PlatformCode,
+  ) => {
+    if (!updated || typeof updated !== "object" || !updated.platformCode) {
+      setStalePlatformCode(platformCode);
+      return;
     }
+    setSummary((prev) => {
+      if (!prev) return prev;
+      const existing = prev.presences ?? [];
+      const index = existing.findIndex(
+        (entry) => entry.platformCode === updated.platformCode,
+      );
+      const nextPresences =
+        index === -1
+          ? [...existing, updated]
+          : existing.map((entry, idx) => (idx === index ? updated : entry));
+      return {
+        ...prev,
+        presences: filterVisiblePresences(nextPresences),
+      };
+    });
+    setStalePlatformCode(null);
   };
 
-  const handleUnbind = async (item: EnrichedPresence) => {
-    setPendingPlatformCode(item.record.platformCode);
+  const runPresenceMutation = async (
+    item: EnrichedPresence,
+    endpoint: "/api/platform-presence/bind" | "/api/platform-presence/unbind",
+    failureMessageKey: "m2026" | "m2027",
+  ) => {
+    const platformCode = item.record.platformCode;
+    setPendingPlatformCode(platformCode);
     setActionError(null);
+    let updated: PlatformPresenceRecord | undefined;
     try {
-      await getDriverClient().post("/api/platform-presence/unbind", {
-        body: { platformCode: item.record.platformCode },
-      });
-      await loadPresence({ silent: true });
-    } catch (unbindError) {
-      setActionError(() => () =>
-        driverMessage("m2027", [toErrorMessage(unbindError)]),
+      updated = await getDriverClient().post<PlatformPresenceRecord>(
+        endpoint,
+        { body: { platformCode } },
       );
-    } finally {
+    } catch (mutationError) {
+      setActionError(() => () =>
+        driverMessage(failureMessageKey, [toErrorMessage(mutationError)]),
+      );
       setPendingPlatformCode(null);
+      return;
     }
+
+    reconcilePresenceRecord(updated, platformCode);
+    setPendingPlatformCode(null);
+    await loadPresence({ silent: true });
   };
+
+  const handleBind = (item: EnrichedPresence) =>
+    runPresenceMutation(item, "/api/platform-presence/bind", "m2026");
+
+  const handleUnbind = (item: EnrichedPresence) =>
+    runPresenceMutation(item, "/api/platform-presence/unbind", "m2027");
 
   if (!isProvisioned) {
     return <Redirect href="/onboarding" />;
@@ -936,7 +1047,10 @@ export default function PlatformPresenceScreen() {
               onReauth={(next) => void handleReauth(next)}
               onBind={(next) => void handleBind(next)}
               onUnbind={(next) => void handleUnbind(next)}
-              pending={pendingPlatformCode === item.record.platformCode}
+              pending={
+                pendingPlatformCode === item.record.platformCode ||
+                stalePlatformCode === item.record.platformCode
+              }
             />
           ))}
         </View>

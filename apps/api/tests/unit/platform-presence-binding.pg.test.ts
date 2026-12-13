@@ -117,29 +117,90 @@ describe.skipIf(!process.env.DATABASE_URL)(
       );
     });
 
-    it("does not let a concurrent online resurrect an unbound account on the real schema", async () => {
+    it("does not let concurrent cross-instance online/offline/busy/heartbeat resurrect an unbound account on the real schema", async () => {
       const database = new DatabaseService();
       databases.push(database);
-      const service = makeService(database);
+      const service1 = makeService(database);
+      const service2 = makeService(database);
       const driverId = trackDriver(freshId("drv_pg_race"));
 
-      await service.bindAccount(driverId, "forwarder_sandbox", null);
+      // First: concurrent Promise.allSettled across two separate service instances
+      await service1.bindAccount(driverId, "forwarder_sandbox", null);
       const [unbindResult, onlineResult] = await Promise.allSettled([
-        service.unbindAccount(driverId, "forwarder_sandbox"),
-        service.setOnline(driverId, "forwarder_sandbox"),
+        service1.unbindAccount(driverId, "forwarder_sandbox"),
+        service2.setOnline(driverId, "forwarder_sandbox"),
       ]);
       expect(unbindResult.status).toBe("fulfilled");
       expect(onlineResult.status).toBe("rejected");
 
-      const reread = await makeService(database).summary(driverId);
-      expect(reread.presences).toContainEqual(
-        expect.objectContaining({
-          platformCode: "forwarder_sandbox",
-          accountId: null,
-          status: "offline",
-          bindingState: "not_bound",
-        }),
-      );
+      // Second: deterministic cross-instance interleaving where service2 reads
+      // the bound row, then its conditional UPDATE is delayed until service1's
+      // unbind commits on real PostgreSQL -- proving SQL atomicity protects
+      // against stale online/offline/busy/heartbeat writes.
+      for (const action of ["online", "offline", "busy", "heartbeat"] as const) {
+        await service1.bindAccount(driverId, "forwarder_sandbox", null);
+        const originalQuery = database.query.bind(database);
+        let delayNextUpdate = true;
+        let updateArrived!: () => void;
+        const updateArrivedPromise = new Promise<void>((resolve) => {
+          updateArrived = resolve;
+        });
+        let releaseUpdate!: () => void;
+        const releaseUpdatePromise = new Promise<void>((resolve) => {
+          releaseUpdate = resolve;
+        });
+
+        (database as unknown as { query: typeof database.query }).query = (async (
+          text: string,
+          values?: readonly unknown[],
+        ) => {
+          if (
+            delayNextUpdate &&
+            typeof text === "string" &&
+            text.includes("UPDATE ops.phase1_platform_presence") &&
+            !text.includes("account_id = NULL")
+          ) {
+            delayNextUpdate = false;
+            (database as unknown as { query: typeof database.query }).query =
+              originalQuery;
+            updateArrived();
+            await releaseUpdatePromise;
+          }
+          return originalQuery(text, values);
+        }) as typeof database.query;
+
+        const delayedPromise =
+          action === "online"
+            ? service2.setOnline(driverId, "forwarder_sandbox")
+            : action === "offline"
+              ? service2.setOffline(driverId, "forwarder_sandbox")
+              : action === "busy"
+                ? service2.setBusy(driverId, "forwarder_sandbox")
+                : service2.recordHeartbeat(driverId, "forwarder_sandbox");
+
+        await updateArrivedPromise;
+        await service1.unbindAccount(driverId, "forwarder_sandbox");
+        releaseUpdate();
+
+        if (action === "heartbeat") {
+          await expect(delayedPromise).resolves.toBeNull();
+        } else {
+          await expect(delayedPromise).rejects.toMatchObject({
+            status: 409,
+            code: "PLATFORM_ACCOUNT_NOT_BOUND",
+          });
+        }
+
+        const reread = await makeService(database).summary(driverId);
+        expect(reread.presences).toContainEqual(
+          expect.objectContaining({
+            platformCode: "forwarder_sandbox",
+            accountId: null,
+            status: "offline",
+            bindingState: "not_bound",
+          }),
+        );
+      }
     });
 
     it("fails the bind instead of reporting success when the persistence write fails", async () => {
@@ -173,7 +234,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         null,
       );
 
-      failNextQueryMatching(database, "INSERT INTO ops.phase1_platform_presence");
+      failNextQueryMatching(database, "UPDATE ops.phase1_platform_presence");
 
       await expect(
         service.unbindAccount(driverId, "forwarder_sandbox"),
