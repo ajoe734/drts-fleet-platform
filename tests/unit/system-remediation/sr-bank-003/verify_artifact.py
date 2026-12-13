@@ -9,6 +9,8 @@ import sys
 import os
 import hashlib
 import base64
+import json
+import re
 import subprocess
 import tempfile
 import argparse
@@ -39,17 +41,62 @@ def parse_artifact(text: str):
     return payload, fields
 
 
-def verify_artifact_file(artifact_path: str, pubkey_path: str = None) -> bool:
-    with open(artifact_path, "r", encoding="utf-8") as f:
-        content = f.read()
+def read_pdf_manifest(path: str):
+    """Only public detached metadata. The trust anchor comes from --public-key."""
+    with open(path, encoding="utf-8") as f:
+        fields = json.load(f)
+    required = {"version", "sha256", "status", "algorithm", "keyId", "signature"}
+    if not isinstance(fields, dict) or set(fields) != required:
+        raise ValueError("Unexpected PDF signature fields")
+    if fields["version"] != "1" or not re.fullmatch(r"[0-9a-fA-F]{64}", fields["sha256"] or ""):
+        raise ValueError("Invalid PDF signature version or SHA-256")
+    if fields["status"] == "UNSIGNED":
+        if fields["algorithm"] != "NONE" or fields["keyId"] != "NONE" or fields["signature"] is not None:
+            raise ValueError("Invalid UNSIGNED metadata")
+    elif (
+        fields["status"] != "SIGNED"
+        or fields["algorithm"] != "RSASSA-PKCS1-v1_5-SHA256"
+        or fields["keyId"] == "NONE"
+        or not re.fullmatch(r"[A-Za-z0-9._:/@-]+", fields["keyId"] or "")
+        or not isinstance(fields["signature"], str)
+        or not fields["signature"]
+    ):
+        raise ValueError("Missing or invalid detached PDF signature")
+    return fields
 
-    payload, manifest = parse_artifact(content)
 
-    manifest_hash_field = manifest.get("Manifest Hash", "")
-    expected_hex = manifest_hash_field.replace("sha256:", "").strip().lower()
+def verify_artifact_file(artifact_path: str, pubkey_path: str = None, pdf_manifest_path: str = None) -> bool:
+    with open(artifact_path, "rb") as f:
+        is_pdf = f.read(5) == b"%PDF-"
+        if is_pdf != (pdf_manifest_path is not None):
+            print("[!] INVALID_PDF_MANIFEST: expected PDF bytes and --pdf-manifest together", file=sys.stderr)
+            return False
+        if is_pdf:
+            f.seek(0)
+            payload_bytes = f.read()
 
-    # 1. Compute SHA-256 of actual UTF-8 payload bytes
-    payload_bytes = payload.encode("utf-8")
+    if is_pdf:
+        try:
+            fields = read_pdf_manifest(pdf_manifest_path)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"[!] INVALID_PDF_MANIFEST: {exc}", file=sys.stderr)
+            return False
+        expected_hex = fields["sha256"].lower()
+        status = fields["status"]
+        algorithm = fields["algorithm"]
+        signature = fields["signature"]
+        key_id = fields["keyId"]
+    else:
+        with open(artifact_path, "r", encoding="utf-8") as f:
+            payload, manifest = parse_artifact(f.read())
+        payload_bytes = payload.encode("utf-8")
+        expected_hex = manifest.get("Manifest Hash", "").replace("sha256:", "").strip().lower()
+        status = manifest.get("Signature Status", "UNSIGNED")
+        algorithm = manifest.get("Signature Algorithm", "NONE")
+        signature = manifest.get("Digital Signature", "")
+        key_id = manifest.get("Key ID", "NONE")
+
+    # Hash and verify exactly the same bytes, including PDF binary data and EOF.
     actual_hex = hashlib.sha256(payload_bytes).hexdigest().lower()
 
     hash_match = actual_hex == expected_hex
@@ -63,16 +110,14 @@ def verify_artifact_file(artifact_path: str, pubkey_path: str = None) -> bool:
         print("[!] Content tampering or corruption detected: payload digest mismatch!")
         return False
 
-    status = manifest.get("Signature Status", "UNSIGNED")
-    algorithm = manifest.get("Signature Algorithm", "NONE")
-    signature = manifest.get("Digital Signature", "")
-    key_id = manifest.get("Key ID", "NONE")
-
     print(f"[*] Signature Status: {status}")
     print(f"[*] Algorithm:        {algorithm}")
     print(f"[*] Key ID:           {key_id}")
 
     if status == "UNSIGNED":
+        if is_pdf:
+            print("[!] PDF is explicitly UNSIGNED.")
+            return False
         if "VALID" in signature or signature.startswith("SIG_"):
             print(f"[!] Defect detected: unsigned artifact contains fake validity marker '{signature}'")
             return False
@@ -90,15 +135,17 @@ def verify_artifact_file(artifact_path: str, pubkey_path: str = None) -> bool:
 
         # Verify signature using OpenSSL dgst
         with tempfile.TemporaryDirectory() as tmpdir:
-            payload_file = os.path.join(tmpdir, "payload.txt")
+            payload_file = os.path.join(tmpdir, "payload.bin")
             sig_file = os.path.join(tmpdir, "sig.bin")
 
             with open(payload_file, "wb") as pf:
                 pf.write(payload_bytes)
 
             try:
-                sig_bytes = base64.b64decode(signature)
-            except Exception as e:
+                sig_bytes = base64.b64decode(signature, validate=True)
+                if base64.b64encode(sig_bytes).decode("ascii") != signature:
+                    raise ValueError("Non-canonical base64 signature")
+            except ValueError as e:
                 print(f"[!] Failed to base64-decode signature: {e}")
                 return False
 
@@ -111,6 +158,8 @@ def verify_artifact_file(artifact_path: str, pubkey_path: str = None) -> bool:
                 "-sha256",
                 "-verify",
                 pubkey_path,
+                "-sigopt",
+                "rsa_padding_mode:pkcs1",
                 "-signature",
                 sig_file,
                 payload_file,
@@ -130,11 +179,12 @@ def verify_artifact_file(artifact_path: str, pubkey_path: str = None) -> bool:
 
 def main():
     parser = argparse.ArgumentParser(description="DRTS Independent Bank Artifact Verifier")
-    parser.add_argument("artifact", help="Path to artifact file (.txt)")
+    parser.add_argument("artifact", help="Path to text artifact or original PDF")
+    parser.add_argument("--pdf-manifest", help="Path to detached v1 PDF signature JSON")
     parser.add_argument("--public-key", dest="pubkey", help="Path to RSA public key (.pem)")
     args = parser.parse_args()
 
-    success = verify_artifact_file(args.artifact, args.pubkey)
+    success = verify_artifact_file(args.artifact, args.pubkey, args.pdf_manifest)
     sys.exit(0 if success else 1)
 
 
