@@ -615,6 +615,44 @@ export class PbxGateway extends EventEmitter {
     return { ...dial, reservation: boundReservation };
   }
 
+  /**
+   * Rebinds a reserved answered leg after `beginPbxHandoffTakeover` advances
+   * `leaseEpoch`, `sessionVersion`, or `bridgeAttempts`, so completion and
+   * recovery verify against the post-takeover attempt/epoch instead of the
+   * pre-takeover `handoff_wait` snapshot.
+   */
+  rebindReservedHumanHandoff(
+    leg: PbxAnsweredAgentLeg,
+    update: {
+      leaseEpoch?: number;
+      expectedSessionVersion?: number;
+      expectedBridgeAttempt?: number;
+    },
+  ): PbxHandoffReservation | undefined {
+    const current = this.reservedAnswers.get(leg);
+    if (!current) return undefined;
+    const next: PbxHandoffReservation = Object.freeze({
+      ...current,
+      ...(typeof update.leaseEpoch === "number" &&
+      Number.isSafeInteger(update.leaseEpoch) &&
+      update.leaseEpoch > 0
+        ? { leaseEpoch: update.leaseEpoch }
+        : {}),
+      ...(typeof update.expectedSessionVersion === "number" &&
+      Number.isSafeInteger(update.expectedSessionVersion) &&
+      update.expectedSessionVersion > 0
+        ? { expectedSessionVersion: update.expectedSessionVersion }
+        : {}),
+      ...(typeof update.expectedBridgeAttempt === "number" &&
+      Number.isSafeInteger(update.expectedBridgeAttempt) &&
+      update.expectedBridgeAttempt > 0
+        ? { expectedBridgeAttempt: update.expectedBridgeAttempt }
+        : {}),
+    });
+    this.reservedAnswers.set(leg, next);
+    return next;
+  }
+
   async collectHandoffCallbackConsent(
     reservation: PbxHandoffReservation,
     prompt: PbxHandoffCallbackPrompt,

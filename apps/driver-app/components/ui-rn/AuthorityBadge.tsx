@@ -1,3 +1,5 @@
+import { useDriverLocale } from "@/lib/driver-locale-context";
+import { localizeDriverText } from "@/lib/locale-presentation";
 import React from "react";
 import { type StyleProp, type TextStyle, type ViewStyle } from "react-native";
 
@@ -17,12 +19,18 @@ type AuthorityBadgeProps = {
 
 export function AuthorityBadge({
   authority,
-  locale = "zhTW",
+  locale,
   ...props
 }: AuthorityBadgeProps) {
+  const selectedLocale = useDriverLocale();
   return (
     <Badge
-      label={resolveAuthorityLabel(authority, locale)}
+      label={localizeDriverText(
+        resolveAuthorityLabel(
+          authority,
+          locale ?? (selectedLocale === "en" ? "en" : "zhTW"),
+        ),
+      )}
       tone={authority}
       {...props}
     />

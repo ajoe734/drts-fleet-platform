@@ -6,6 +6,7 @@ import {
   type WaypointRecord,
   type WaypointRouteRevision,
 } from "@drts/contracts";
+import { driverMessage } from "./locale-presentation";
 
 export type DriverNavigationTarget =
   | "pickup"
@@ -200,7 +201,7 @@ export function formatDriverCoordinate(
   coordinate: DriverNavigationCoordinate | null,
 ): string {
   if (!isValidDriverCoordinate(coordinate)) {
-    return "座標缺失";
+    return driverMessage("m1068");
   }
 
   return `${coordinate.latitude.toFixed(6)}, ${coordinate.longitude.toFixed(6)}`;
@@ -346,7 +347,7 @@ export async function openDriverNavigation({
     return {
       status: "missing_coordinates",
       provider,
-      message: DRIVER_MISSING_COORDINATE_COPY,
+      message: driverMessage("m1751"),
     };
   }
 
@@ -379,10 +380,25 @@ export async function openDriverNavigation({
   return {
     status: "unavailable",
     provider,
-    message:
-      "無法開啟導航 App，請把畫面上的座標輸入地圖 App，或聯絡派車台協助。",
+    message: driverMessage("m1753"),
     attemptedUrls,
   };
+}
+
+export function formatDriverNavigationStopLabel(
+  stop: Pick<DriverNavigationStop, "target" | "label">,
+): string {
+  if (stop.target === "pickup" || stop.label === "上車點") {
+    return driverMessage("m0082");
+  }
+  if (stop.target === "dropoff" || stop.label === "下車點") {
+    return driverMessage("m0101");
+  }
+  const match = /^waypoint-(\d+)$/.exec(stop.target);
+  if (match && stop.label === `停靠點 ${Number(match[1]) + 1}`) {
+    return driverMessage("m1135", [Number(match[1]) + 1]);
+  }
+  return stop.label;
 }
 
 function buildStop(
@@ -394,10 +410,10 @@ function buildStop(
   return {
     target,
     sequence: null,
-    label: target === "pickup" ? "上車點" : "下車點",
+    label: target === "pickup" ? driverMessage("m0082") : driverMessage("m0101"),
     address:
       address?.address?.trim() ||
-      (target === "pickup" ? "待確認上車點" : "待確認下車點"),
+      (target === "pickup" ? driverMessage("m0968") : driverMessage("m0969")),
     coordinate,
     coordinateLabel: formatDriverCoordinate(coordinate),
   };
@@ -412,8 +428,8 @@ function buildWaypointStop(
   return {
     target: `waypoint-${index}`,
     sequence: waypoint.sequence,
-    label: waypoint.label?.trim() || `停靠點 ${index + 1}`,
-    address: waypoint.address?.trim() || "待確認停靠地址",
+    label: waypoint.label?.trim() || driverMessage("m1135", [index + 1]),
+    address: waypoint.address?.trim() || driverMessage("m0970"),
     coordinate,
     coordinateLabel: formatDriverCoordinate(coordinate),
   };
@@ -435,7 +451,7 @@ export function getDriverRouteAuthorityCopy(
     locked:
       readOptionalBoolean((task as { routeLocked?: unknown }).routeLocked) ??
       true,
-    notice: DRIVER_FORWARDED_ROUTE_COPY,
+    notice: driverMessage("m1752"),
   };
 }
 
@@ -710,16 +726,16 @@ export function getDriverLocationFixState({
   if (task && DRIVER_TASK_TRANSITIONS[task.status].length === 0) {
     return {
       state: "stopped",
-      label: "本任務定位已停止",
-      detail: "任務已結束，不再回報你的位置。",
+      label: driverMessage("m0408"),
+      detail: driverMessage("m1754"),
     };
   }
 
   if (!location || !isValidDriverCoordinate(location)) {
     return {
       state: "missing",
-      label: "GPS 尚未回報",
-      detail: "還沒收到你的位置；開啟定位權限後會自動更新。",
+      label: driverMessage("m1687"),
+      detail: driverMessage("m1755"),
     };
   }
 
@@ -733,16 +749,16 @@ export function getDriverLocationFixState({
     : null;
   const accuracy =
     typeof location.accuracyM === "number"
-      ? `；誤差約 ${Math.round(location.accuracyM)} 公尺`
+      ? driverMessage("m1756", [Math.round(location.accuracyM)])
       : "";
 
   return {
     state: stale ? "stale" : "fresh",
-    label: stale ? "GPS 可能過期" : "GPS 即時回報",
+    label: stale ? driverMessage("m1685") : driverMessage("m1686"),
     detail:
       ageSeconds == null
-        ? `定位時間無法判讀${accuracy}。`
-        : `最後定位 ${ageSeconds} 秒前${accuracy}。`,
+        ? driverMessage("m1757", [accuracy])
+        : driverMessage("m1266", [ageSeconds, accuracy]),
   };
 }
 

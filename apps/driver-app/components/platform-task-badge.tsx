@@ -1,5 +1,7 @@
 import React from "react";
 import { AuthorityBanner, PlatformBadge } from "@/components/ui";
+import { useDriverLocale } from "@/lib/driver-locale-context";
+import { driverMessage } from "@/lib/locale-presentation";
 
 const PLATFORM_LABELS: Record<string, string> = {
   direct: "車隊派單",
@@ -31,6 +33,9 @@ export function getPlatformDisplayLabel(
   platformCode: string | null | undefined,
 ) {
   const code = normalizePlatformCode(platformCode);
+  if (code === "direct" || code === "owned") {
+    return driverMessage("m1740");
+  }
   return PLATFORM_LABELS[code] ?? humanizePlatformCode(code);
 }
 
@@ -39,6 +44,7 @@ export function PlatformTaskBadge({
 }: {
   platformCode: string | null;
 }) {
+  useDriverLocale();
   const code = normalizePlatformCode(platformCode);
   const label = getPlatformDisplayLabel(code);
 
@@ -59,14 +65,15 @@ export function PlatformAuthorityBanner({
   platformCode: string | null;
   description: string;
 }) {
+  useDriverLocale();
   const code = normalizePlatformCode(platformCode);
   const label = getPlatformDisplayLabel(code);
 
   if (isOwnedPlatformCode(code)) {
     return (
       <AuthorityBanner
-        title="車隊派單"
-        authorityLabel="本地可操作"
+        title={driverMessage("m1740")}
+        authorityLabel={driverMessage("m0409")}
         description={description}
         tone="owned"
         icon="shield-checkmark"
@@ -76,8 +83,8 @@ export function PlatformAuthorityBanner({
 
   return (
     <AuthorityBanner
-      title={`平台主導 · ${label}`}
-      authorityLabel="來源平台規則生效"
+      title={driverMessage("m0321", [label])}
+      authorityLabel={driverMessage("m0814")}
       description={description}
       tone="platform"
       icon="swap-horizontal"

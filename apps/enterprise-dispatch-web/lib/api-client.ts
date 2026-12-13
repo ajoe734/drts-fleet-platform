@@ -6,18 +6,29 @@ import {
 import type {
   AssignDispatchCommand,
   BookingRecord,
+  MoneyAmount,
+  ReferralPassengerReceiptPdfDocument,
   PassengerRideContactOption,
   CancelOwnedOrderCommand,
   CreateTenantBookingCommand,
   CrossAppResourceLink,
   DispatchOrderCommand,
   ReassignDispatchCommand,
+  TenantBillingProfile,
   TenantBookingListQuery,
   TenantBookingsPageRecord,
   TenantDashboardSummary,
   TenantPassengerRecord,
+  TenantQuotaSummary,
   TenantAddressRecord,
+  TenantApprovalEvaluationInputSnapshot,
+  TenantApprovalEvaluationResult,
+  EvaluateTenantApprovalRuleCommand,
+  TenantBookingQuotaImpactPreview,
+  TenantBookingQuotaImpactQuery,
+  TenantCostCenterQuotaSummary,
   TenantCostCenterRecord,
+  TenantUserRoleRecord,
   UpdateTenantBookingCommand,
 } from "@drts/contracts";
 import {
@@ -28,9 +39,17 @@ import {
 } from "./dispatch-fixture-adapter";
 import type { EnterpriseTenantSession } from "./enterprise-session.server";
 import { getRuntimeApiBaseUrl } from "./runtime-config";
+import type {
+  EnterpriseBookingPolicyPreview,
+  EnterpriseBookingPreviewRequest,
+} from "./enterprise-booking-draft";
 import { ENTERPRISE_DISPATCH_TENANT_API_GAP_MAP } from "./tenant-api-gap-map";
 
 const DEFAULT_ACTOR_ID = "enterprise-dispatch-web";
+
+// Tenant order snapshots store this reason verbatim for outcome readback.
+export const ENTERPRISE_DISPATCH_CANCELLATION_REASON =
+  "Cancelled from Enterprise Dispatch";
 
 // SR-ENTERPRISE-SEARCH-001: the composable, testable search-query builder
 // lives in ./enterprise-booking-search (no @drts/api-client dependency) so
@@ -51,6 +70,14 @@ export type EnterpriseDispatchBookingSubmitResult = {
   status: string;
 };
 
+export type EnterpriseBookingReceipt = {
+  tenantId: string;
+  bookingId: string;
+  orderId: string;
+  completedAt: string;
+  actualFare: MoneyAmount;
+};
+
 export type TenantBookingDriverContactOption = PassengerRideContactOption & {
   bookingId: string;
   orderId: string;
@@ -61,6 +88,35 @@ export interface EnterpriseBookingDirectory {
   passengers: TenantPassengerRecord[];
   addresses: TenantAddressRecord[];
   costCenters: TenantCostCenterRecord[];
+}
+
+export type EnterpriseShellIdentityStatus =
+  | "authenticated"
+  | "unauthenticated"
+  | "error";
+
+export type EnterpriseShellQuotaStatus = "ready" | "unavailable" | "error";
+
+export interface EnterpriseShellQuotaContext {
+  status: EnterpriseShellQuotaStatus;
+  usedRides: number | null;
+  limitRides: number | null;
+  periodKey: string | null;
+  enforcementMode?: "warn_only" | "require_approval" | "hard_block" | null;
+  costCenterWarningCount?: number | null;
+  source: "tenant_quota" | "dashboard_summary" | "none";
+}
+
+export interface EnterpriseShellSessionContext {
+  status: EnterpriseShellIdentityStatus;
+  tenantId: string | null;
+  tenantName: string | null;
+  userName: string | null;
+  userRole: string | null;
+  userEmail?: string | null;
+  actorId?: string | null;
+  supportEmail?: string | null;
+  quota: EnterpriseShellQuotaContext;
 }
 
 export class EnterpriseDispatchTenantClient {
@@ -91,12 +147,106 @@ export class EnterpriseDispatchTenantClient {
     return { passengers, addresses, costCenters };
   }
 
-  async listActiveCostCenters(): Promise<TenantCostCenterRecord[]> {
-    return this.client.listCostCenters({ activeOnly: true });
+  async listCostCenters(): Promise<TenantCostCenterRecord[]> {
+    return this.client.listCostCenters();
+  }
+
+  async getCostCenterQuota(
+    code: string,
+    options?: RequestOptions,
+  ): Promise<TenantCostCenterQuotaSummary> {
+    return this.client.get<TenantCostCenterQuotaSummary>(
+      `/api/tenant/cost-centers/${encodeURIComponent(code)}/quota`,
+      options,
+    );
+  }
+
+  async getBookingPolicyPreview(
+    { command, costCenterCode }: EnterpriseBookingPreviewRequest,
+    options?: RequestOptions,
+  ): Promise<EnterpriseBookingPolicyPreview> {
+    const [quota, quote] = await Promise.all([
+      costCenterCode
+        ? this.getCostCenterQuota(costCenterCode, options).catch(() => null)
+        : null,
+      command
+        ? this.client
+            .post<{
+              quotedFare: MoneyAmount;
+              inputSnapshot: TenantApprovalEvaluationInputSnapshot;
+            }>("/api/tenant/bookings/fare-preview", {
+              ...options,
+              body: command,
+            })
+            .catch(() => null)
+        : null,
+    ]);
+    const fare = quote?.quotedFare ?? null;
+    const inputSnapshot = quote?.inputSnapshot;
+    if (!fare || !inputSnapshot?.reservationWindowStart) {
+      return { quota, fare, impact: null, decision: null };
+    }
+
+    const query: TenantBookingQuotaImpactQuery = {
+      costCenterCode: inputSnapshot.costCenterCode,
+      estimatedAmountMinor: fare.amountMinor,
+      currency: fare.currency,
+      reservationWindowStart: inputSnapshot.reservationWindowStart,
+    };
+    const impact = await this.client
+      .post<TenantBookingQuotaImpactPreview>("/api/tenant/quotas/preview", {
+        ...options,
+        body: query,
+      })
+      .catch(() => null);
+    if (!impact) return { quota, fare, impact: null, decision: null };
+
+    const evaluation: EvaluateTenantApprovalRuleCommand = {
+      subject: {
+        subjectType: "booking",
+        bookingId: null,
+        draftId: null,
+        operation: "dry_run",
+      },
+      inputSnapshot,
+      quotaImpacts: impact.impacts,
+    };
+    const approval = await this.client
+      .post<TenantApprovalEvaluationResult>(
+        "/api/tenant/approval-rules/evaluate",
+        { ...options, body: evaluation },
+      )
+      .catch(() => null);
+    return {
+      quota,
+      fare,
+      impact,
+      decision: approval?.outcome?.decision ?? null,
+    };
   }
 
   async getBooking(bookingId: string): Promise<BookingRecord> {
     return this.client.getTenantBooking(bookingId) as Promise<BookingRecord>;
+  }
+
+  async getOrder(orderId: string) {
+    return this.client.getTenantOrder(orderId);
+  }
+
+  async getBookingReceipt(
+    bookingId: string,
+  ): Promise<EnterpriseBookingReceipt> {
+    return this.client.get<EnterpriseBookingReceipt>(
+      `/api/tenant/bookings/${encodeURIComponent(bookingId)}/receipt`,
+    );
+  }
+
+  async getBookingReceiptPdf(
+    bookingId: string,
+  ): Promise<ReferralPassengerReceiptPdfDocument> {
+    return this.client.get<ReferralPassengerReceiptPdfDocument>(
+      `/api/tenant/bookings/${encodeURIComponent(bookingId)}/receipt/pdf`,
+    );
   }
 
   async getDriverContact(
@@ -109,6 +259,22 @@ export class EnterpriseDispatchTenantClient {
 
   async getDashboardSummary(): Promise<TenantDashboardSummary> {
     return this.client.getTenantDashboardSummary();
+  }
+
+  async getQuotaSummary(): Promise<TenantQuotaSummary> {
+    return this.client.getTenantQuotaSummary();
+  }
+
+  async getBillingProfile(): Promise<TenantBillingProfile> {
+    return this.client.getBillingProfile();
+  }
+
+  async listUsers(): Promise<TenantUserRoleRecord[]> {
+    const response = await this.client.listTenantUsers();
+    if (Array.isArray(response)) {
+      return response;
+    }
+    return Array.isArray(response?.items) ? response.items : [];
   }
 
   async listBookings(): Promise<BookingRecord[]> {

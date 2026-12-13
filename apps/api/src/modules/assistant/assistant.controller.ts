@@ -2,7 +2,7 @@ import { Body, Controller, Get, Headers, Param, Post, Res } from "@nestjs/common
 
 import type { ProposeActionToolInput } from "@drts/contracts";
 
-import { toApiSuccessEnvelope } from "../../common/api-envelope";
+import { ApiRequestError, toApiSuccessEnvelope } from "../../common/api-envelope";
 import {
   CurrentIdentity,
   RequireRealms,
@@ -103,11 +103,18 @@ export class AssistantController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null,
     @Res() response: SseResponseLike,
   ) {
-    response.status(200);
-    response.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-    response.setHeader("Cache-Control", "no-cache, no-transform");
-    response.setHeader("Connection", "keep-alive");
-    response.flushHeaders?.();
+    let streamStarted = false;
+    const ensureStreamStarted = () => {
+      if (streamStarted) {
+        return;
+      }
+      streamStarted = true;
+      response.status(200);
+      response.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      response.setHeader("Cache-Control", "no-cache, no-transform");
+      response.setHeader("Connection", "keep-alive");
+      response.flushHeaders?.();
+    };
 
     try {
       await this.assistantService.streamConversationMessage(
@@ -116,13 +123,24 @@ export class AssistantController {
         identity,
         {
           emit: (event) => {
+            ensureStreamStarted();
             response.write(formatSseEvent(event));
           },
         },
       );
+      ensureStreamStarted();
+      response.end();
     } catch (error) {
+      if (!streamStarted && !response.headersSent) {
+        throw error;
+      }
+
       const message =
         error instanceof Error ? error.message : "Unknown assistant error";
+      const code =
+        error instanceof ApiRequestError
+          ? error.code
+          : "ASSISTANT_STREAM_ERROR";
       response.write(
         formatSseEvent({
           eventId: "evt_error",
@@ -131,11 +149,11 @@ export class AssistantController {
           type: "error",
           createdAt: new Date().toISOString(),
           data: {
+            code,
             message,
           },
         }),
       );
-    } finally {
       response.end();
     }
   }

@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { Injectable, Optional } from "@nestjs/common";
 import {
   voiceDialogueContactCandidateSchema,
-  type VoiceDialogueSnapshotContent,
   type BookingRequirements,
+  type VoiceCallbackContactCandidate,
+  type VoiceDialogueSnapshotContent,
 } from "@drts/contracts";
 import { ApiRequestError } from "../../common/api-envelope";
 import {
@@ -1290,6 +1291,54 @@ export class VoiceContactService {
       callbackRecipientConsentRef,
       callbackRecipientRevisionNumber,
     };
+  }
+
+  /**
+   * Lists bounded callback contact candidates without exposing raw phones or
+   * elevating `caller_ani` into account/booking authority.
+   */
+  listCallbackContactCandidates(
+    voiceSessionId: string,
+    nowMs = Date.now(),
+  ): VoiceCallbackContactCandidate[] {
+    const state = this.states.get(voiceSessionId);
+    if (!state) {
+      throw new ApiRequestError(
+        404,
+        "VOICE_CONTACT_NOT_FOUND",
+        `No contact state found for session '${voiceSessionId}'.`,
+      );
+    }
+    const maskPhone = (phone: string) => {
+      const compact = phone.trim();
+      if (compact.length <= 4) return "****";
+      return `${compact.slice(0, Math.min(4, compact.length - 3))}***${compact.slice(-3)}`;
+    };
+    const defaultExpiry =
+      state.retentionExpiresAt ??
+      new Date(nowMs + 24 * 60 * 60 * 1000).toISOString();
+    const candidates: VoiceCallbackContactCandidate[] = [
+      {
+        contactRef: `ani_${voiceSessionId}`,
+        source: "caller_ani",
+        maskedPhone: maskPhone(state.assertedCallerPhone),
+        callbackOnly: true,
+        identityVerified: false,
+        expiresAt: defaultExpiry,
+      },
+    ];
+    const effective = this.projectContacts(state);
+    if (effective.callbackRecipient.phone !== state.assertedCallerPhone) {
+      candidates.push({
+        contactRef: `cb_${voiceSessionId}_${effective.callbackRecipientRevisionNumber ?? 0}`,
+        source: "claimed_verified",
+        maskedPhone: maskPhone(effective.callbackRecipient.phone),
+        callbackOnly: true,
+        identityVerified: Boolean(effective.callbackRecipientConsentRef),
+        expiresAt: defaultExpiry,
+      });
+    }
+    return candidates;
   }
 
   /**

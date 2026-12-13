@@ -1,6 +1,8 @@
 import { ScrollView, StyleSheet, Text, View } from "react-native";
 import { Tokens } from "@/components/ui/tokens";
 import { ActionButton } from "@/components/ui/ActionButton";
+import { useDriverLocale } from "@/lib/driver-locale-context";
+import { driverMessage } from "@/lib/locale-presentation";
 import type { DriverQuizAttemptDetail, QuizResultRecord } from "./types";
 
 // Taiwan has a fixed UTC+8 offset (no daylight saving), so the attempt time is
@@ -32,6 +34,7 @@ export function QuizResultView({
   onRetake,
   onBackToCourses,
 }: QuizResultViewProps) {
+  useDriverLocale();
   const isPassed = result.passed;
   const answersSummary =
     "answersSummary" in result ? result.answersSummary : [];
@@ -61,7 +64,7 @@ export function QuizResultView({
             },
           ]}
         >
-          {isPassed ? "測驗合格！完訓認證完成" : "未達標準，測驗未通過"}
+          {isPassed ? driverMessage("m1285") : driverMessage("m0401")}
         </Text>
 
         <View style={styles.scoreRow}>
@@ -75,17 +78,18 @@ export function QuizResultView({
           >
             {result.score}
           </Text>
-          <Text style={styles.scoreTotal}>/ 100 分</Text>
+          <Text style={styles.scoreTotal}>{driverMessage("m0070")}</Text>
         </View>
 
         <Text style={styles.scoreSubtext}>
-          及格門檻：{passingScore} 分 · {isPassed ? "合格" : "未通過"}
+          {driverMessage("m1721", [
+            passingScore,
+            isPassed ? driverMessage("m1722") : driverMessage("m0395"),
+          ])}
         </Text>
 
         <Text style={styles.resultMessage}>
-          {isPassed
-            ? "成績已記錄，車行可看到你已完訓。"
-            : "這次成績未達及格分數。請再讀一次教材後重新測驗。"}
+          {isPassed ? driverMessage("m1723") : driverMessage("m1724")}
         </Text>
       </View>
 
@@ -93,14 +97,18 @@ export function QuizResultView({
         <View style={styles.evidenceCard}>
           {attemptedAt ? (
             <View style={styles.evidenceRow}>
-              <Text style={styles.evidenceLabel}>測驗時間：</Text>
+              <Text style={styles.evidenceLabel}>
+                {driverMessage("m1288")}
+              </Text>
               <Text style={styles.evidenceValue}>{attemptedAt}</Text>
             </View>
           ) : null}
 
           {result.feedback ? (
             <View style={styles.feedbackBox}>
-              <Text style={styles.feedbackTitle}>評語：</Text>
+              <Text style={styles.feedbackTitle}>
+                {driverMessage("m1725")}
+              </Text>
               <Text style={styles.feedbackText}>{result.feedback}</Text>
             </View>
           ) : null}
@@ -110,13 +118,13 @@ export function QuizResultView({
       {/* Answers Breakdown if present */}
       {answersSummary && answersSummary.length > 0 && (
         <View style={styles.breakdownCard}>
-          <Text style={styles.breakdownTitle}>題目檢討明細</Text>
+          <Text style={styles.breakdownTitle}>{driverMessage("m1653")}</Text>
           <View style={styles.breakdownList}>
             {answersSummary.map((ans, idx) => (
               <View key={ans.questionId} style={styles.breakdownItem}>
                 <View style={styles.breakdownItemHeader}>
                   <Text style={styles.breakdownQuestionText}>
-                    第 {idx + 1} 題
+                    {driverMessage("m1726", [idx + 1])}
                   </Text>
                   <View
                     style={[
@@ -141,7 +149,9 @@ export function QuizResultView({
                         },
                       ]}
                     >
-                      {ans.isCorrect ? "答對" : "答錯"}
+                      {ans.isCorrect
+                        ? driverMessage("m1727")
+                        : driverMessage("m1728")}
                     </Text>
                   </View>
                 </View>
@@ -156,19 +166,19 @@ export function QuizResultView({
         {!isPassed ? (
           <>
             <ActionButton
-              title="重新測驗"
+              title={driverMessage("m1020")}
               variant="primary"
               onPress={onRetake}
             />
             <ActionButton
-              title="返回課程列表"
+              title={driverMessage("m0916")}
               variant="secondary"
               onPress={onBackToCourses}
             />
           </>
         ) : (
           <ActionButton
-            title="完成並返回課程列表"
+            title={driverMessage("m0716")}
             variant="primary"
             onPress={onBackToCourses}
           />

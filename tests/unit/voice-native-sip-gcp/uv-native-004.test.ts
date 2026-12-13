@@ -43,7 +43,7 @@ import {
   type ComparisonHoldoutScenario,
   type HostedAdmissionPlanInput,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/comparison-collector";
-import { DRTS_REALTIME_TOOLS } from "../../../apps/voice-media-worker/src/providers/native-voice/shared-gate-bridge";
+import { getRealtimeVoiceTools } from "../../../apps/voice-media-worker/src/providers/native-voice/shared-gate-bridge";
 
 const repo = fileURLToPath(new URL("../../..", import.meta.url));
 const evaluator = "operations/verification/unattended-voice-eval.mjs";
@@ -51,7 +51,7 @@ const fixtureDir = "tests/fixtures/unattended-voice";
 // The hosted policy's tool catalog pin (UV-NATIVE-004 R4) is verified
 // against this exact value by a dedicated test below; compute it the same
 // way the eval runner does, from the real adapter tool contract.
-const toolCatalogSha256 = sha256Hex(JSON.stringify(DRTS_REALTIME_TOOLS));
+const toolCatalogSha256 = sha256Hex(JSON.stringify(getRealtimeVoiceTools()));
 
 class OfflineHostedSocket extends EventTarget {
   readyState = 0;
@@ -521,8 +521,12 @@ describe("UV-NATIVE-004 evaluation evidence", () => {
 describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
   let scratch: string;
 
-  beforeEach(() => { scratch = mkdtempSync(join(tmpdir(), "uv-voice-hosted-")); });
-  afterEach(() => { rmSync(scratch, { recursive: true, force: true }); });
+  beforeEach(() => {
+    scratch = mkdtempSync(join(tmpdir(), "uv-voice-hosted-"));
+  });
+  afterEach(() => {
+    rmSync(scratch, { recursive: true, force: true });
+  });
 
   function digest(bytes: Uint8Array) {
     return createHash("sha256").update(bytes).digest("hex");
@@ -530,10 +534,13 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
 
   function storeSigned(file: string, data: object, key: KeyObject) {
     const bytes = Buffer.from(JSON.stringify(data));
-    writeFileSync(file, JSON.stringify({
-      payload: bytes.toString("base64url"),
-      signature: sign(null, bytes, key).toString("base64url"),
-    }));
+    writeFileSync(
+      file,
+      JSON.stringify({
+        payload: bytes.toString("base64url"),
+        signature: sign(null, bytes, key).toString("base64url"),
+      }),
+    );
     return digest(bytes);
   }
 
@@ -555,24 +562,44 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     mkdirSync(join(checkout, fixtureDir), { recursive: true });
     copyFileSync(join(repo, evaluator), join(checkout, evaluator));
     for (const file of ["holdout.json", "models-profiles.json"]) {
-      copyFileSync(join(repo, fixtureDir, file), join(checkout, fixtureDir, file));
+      copyFileSync(
+        join(repo, fixtureDir, file),
+        join(checkout, fixtureDir, file),
+      );
     }
-    const git = (...args: string[]) => execFileSync("git", args, {
-      cwd: checkout, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
+    const git = (...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: checkout,
+        encoding: "utf8",
+        timeout: 5000,
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
     git("init", "-q");
     git("add", ".");
-    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-      "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "hosted fixture");
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "commit",
+      "-qm",
+      "hosted fixture",
+    );
     const candidateSha = git("rev-parse", "HEAD");
     return { checkout, candidateSha };
   }
 
-  it("pins the hosted policy tool catalog in models-profiles.json to the real DRTS_REALTIME_TOOLS contract", () => {
-    const models = JSON.parse(readFileSync(join(repo, fixtureDir, "models-profiles.json"), "utf8")) as {
+  it("pins the hosted policy tool catalog in models-profiles.json to the real 19-tool contract", () => {
+    const models = JSON.parse(
+      readFileSync(join(repo, fixtureDir, "models-profiles.json"), "utf8"),
+    ) as {
       tools_catalog: { tools: unknown[] };
     };
-    expect(models.tools_catalog.tools).toEqual(DRTS_REALTIME_TOOLS);
+    expect(models.tools_catalog.tools).toEqual(getRealtimeVoiceTools());
   });
 
   function fixtures() {
@@ -586,58 +613,108 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     const carrierLedger = generateKeyPairSync("ed25519");
     const now = Date.now();
     const at = (offset: number) => new Date(now + offset).toISOString();
-    const key = (pair: typeof authority) => pair.publicKey.export({ type: "spki", format: "pem" }).toString();
+    const key = (pair: typeof authority) =>
+      pair.publicKey.export({ type: "spki", format: "pem" }).toString();
     const holdout = readFileSync(join(checkout, fixtureDir, "holdout.json"));
-    const models = readFileSync(join(checkout, fixtureDir, "models-profiles.json"));
+    const models = readFileSync(
+      join(checkout, fixtureDir, "models-profiles.json"),
+    );
     const { scenarios } = JSON.parse(holdout.toString()) as {
       scenarios: { id: string; ground_truth: { expected_outcome: string } }[];
     };
     const profiles: Array<{
-      id: string; topology: string; runtime_profile_sha256: string; tool_catalog_sha256?: string;
+      id: string;
+      topology: string;
+      runtime_profile_sha256: string;
+      tool_catalog_sha256?: string;
     }> = [
       {
-        id: "openai_realtime", topology: "gateway_sip", runtime_profile_sha256: "b".repeat(64),
+        id: "openai_realtime",
+        topology: "gateway_sip",
+        runtime_profile_sha256: "b".repeat(64),
         tool_catalog_sha256: toolCatalogSha256,
       },
       {
-        id: "gemini_live", topology: "gateway_sip", runtime_profile_sha256: "c".repeat(64),
+        id: "gemini_live",
+        topology: "gateway_sip",
+        runtime_profile_sha256: "c".repeat(64),
         tool_catalog_sha256: toolCatalogSha256,
       },
-      { id: "openai_provider_direct_sip", topology: "provider_direct_sip", runtime_profile_sha256: "d".repeat(64) },
+      {
+        id: "openai_provider_direct_sip",
+        topology: "provider_direct_sip",
+        runtime_profile_sha256: "d".repeat(64),
+      },
     ];
-    const scenarioAudio = Object.fromEntries(scenarios.map(({ id }) => [
-      id, digest(Buffer.from(`synthetic source audio ${id}`)),
-    ]));
+    const scenarioAudio = Object.fromEntries(
+      scenarios.map(({ id }) => [
+        id,
+        digest(Buffer.from(`synthetic source audio ${id}`)),
+      ]),
+    );
     const approval = {
-      schema_version: 2, evidence_class: "hosted_pstn_authorization",
-      authorization_ref: "AUTH-UV-LIVE-ISOLATED-FIXTURE", candidate_sha: candidateSha, environment: "isolated-pstn",
-      run: { repository: "ajoe734/drts-fleet-platform", workflow_sha: "e".repeat(40), run_id: "14920", run_attempt: 2 },
-      approved_at: at(-60_000), expires_at: at(60_000),
-      carrier_approval_digest: "1".repeat(64), provider_approval_digest: "2".repeat(64),
-      billing_approval_digest: "3".repeat(64), privacy_approval_digest: "4".repeat(64),
-      currency: "TWD", holdout_sha256: digest(holdout), policy_sha256: digest(models), load_multiplier: 1.5,
+      schema_version: 2,
+      evidence_class: "hosted_pstn_authorization",
+      authorization_ref: "AUTH-UV-LIVE-ISOLATED-FIXTURE",
+      candidate_sha: candidateSha,
+      environment: "isolated-pstn",
+      run: {
+        repository: "ajoe734/drts-fleet-platform",
+        workflow_sha: "e".repeat(40),
+        run_id: "14920",
+        run_attempt: 2,
+      },
+      approved_at: at(-60_000),
+      expires_at: at(60_000),
+      carrier_approval_digest: "1".repeat(64),
+      provider_approval_digest: "2".repeat(64),
+      billing_approval_digest: "3".repeat(64),
+      privacy_approval_digest: "4".repeat(64),
+      currency: "TWD",
+      holdout_sha256: digest(holdout),
+      policy_sha256: digest(models),
+      load_multiplier: 1.5,
       scenario_audio_sha256: scenarioAudio,
       profiles,
     };
     const authorizationPath = join(scratch, "approval.json");
     const evidencePath = join(scratch, "signed-results.json");
     const resultPath = join(scratch, "compared.json");
-    const approvalDigest = storeSigned(authorizationPath, approval, authority.privateKey);
+    const approvalDigest = storeSigned(
+      authorizationPath,
+      approval,
+      authority.privateKey,
+    );
     const report = {
-      schema_version: 2, evidence_class: "live_pstn", candidate_sha: candidateSha,
-      authorization_sha256: approvalDigest, environment: approval.environment, run: { ...approval.run },
-      started_at: at(-30_000), finished_at: at(-5_000),
-      holdout_sha256: approval.holdout_sha256, policy_sha256: approval.policy_sha256, load_multiplier: approval.load_multiplier,
+      schema_version: 2,
+      evidence_class: "live_pstn",
+      candidate_sha: candidateSha,
+      authorization_sha256: approvalDigest,
+      environment: approval.environment,
+      run: { ...approval.run },
+      started_at: at(-30_000),
+      finished_at: at(-5_000),
+      holdout_sha256: approval.holdout_sha256,
+      policy_sha256: approval.policy_sha256,
+      load_multiplier: approval.load_multiplier,
       profiles: profiles.map((profile, index) => {
-        const cases = scenarios.map(scenario => ({
-          scenario_id: scenario.id, input_audio_sha256: scenarioAudio[scenario.id],
+        const cases = scenarios.map((scenario) => ({
+          scenario_id: scenario.id,
+          input_audio_sha256: scenarioAudio[scenario.id],
           outcome: scenario.ground_truth.expected_outcome,
-          first_audio_ms: 200 + index, barge_in_ms: null, reconnect_ms: null, checked_fields: 2, correct_fields: 2,
+          first_audio_ms: 200 + index,
+          barge_in_ms: null,
+          reconnect_ms: null,
+          checked_fields: 2,
+          correct_fields: 2,
         }));
         const drills = {
           barge_in: { succeeded: true, elapsed_ms: 240 + index },
           reconnect: { succeeded: true, elapsed_ms: 900 + index },
-          handoff: { succeeded: index !== 2, elapsed_ms: index === 2 ? null : 550 },
+          handoff: {
+            succeeded: index !== 2,
+            elapsed_ms: index === 2 ? null : 550,
+          },
         };
         // Source-ledger binding (UV-NATIVE-004 R3, extended R4): each
         // attestation ties itself to this exact run/candidate/authorization,
@@ -645,11 +722,15 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
         // deterministic digest of this exact ordered case/drill measurement
         // -- never reusable against a different comparison, candidate, or
         // tampered case set.
-        const measurementSha256 = digest(Buffer.from(JSON.stringify({
-          tool_catalog_sha256: profile.tool_catalog_sha256,
-          cases,
-          drills,
-        })));
+        const measurementSha256 = digest(
+          Buffer.from(
+            JSON.stringify({
+              tool_catalog_sha256: profile.tool_catalog_sha256,
+              cases,
+              drills,
+            }),
+          ),
+        );
         const ledgerBinding = {
           run: approval.run,
           candidate_sha: candidateSha,
@@ -661,21 +742,27 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
         return {
           candidate_id: profile.id,
           runtime_profile_sha256: profile.runtime_profile_sha256,
-          ...(profile.tool_catalog_sha256 ? { tool_catalog_sha256: profile.tool_catalog_sha256 } : {}),
+          ...(profile.tool_catalog_sha256
+            ? { tool_catalog_sha256: profile.tool_catalog_sha256 }
+            : {}),
           cases,
           drills,
           billing: {
             currency: approval.currency,
             provider: signLedgerEntry(
               {
-                source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000,
+                source: "provider_usage_ledger",
+                evidence_sha256: "5".repeat(64),
+                amount_micros: 10_000,
                 ...ledgerBinding,
               },
               providerLedger.privateKey,
             ),
             carrier: signLedgerEntry(
               {
-                source: "carrier_usage_ledger", evidence_sha256: "6".repeat(64), amount_micros: 50_000,
+                source: "carrier_usage_ledger",
+                evidence_sha256: "6".repeat(64),
+                amount_micros: 50_000,
                 ...ledgerBinding,
               },
               carrierLedger.privateKey,
@@ -689,23 +776,51 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
       UNATTENDED_VOICE_HOSTED_EVIDENCE_PUBLIC_KEY: key(hosted),
       UNATTENDED_VOICE_PROVIDER_LEDGER_PUBLIC_KEY: key(providerLedger),
       UNATTENDED_VOICE_CARRIER_LEDGER_PUBLIC_KEY: key(carrierLedger),
-      UNATTENDED_VOICE_LIVE_AUTH_KEY: "", UNATTENDED_VOICE_LIVE_TRUNK_ENDPOINT: "",
+      UNATTENDED_VOICE_LIVE_AUTH_KEY: "",
+      UNATTENDED_VOICE_LIVE_TRUNK_ENDPOINT: "",
       // Hosted execution binding (UV-NATIVE-004 R4): both admission and
       // scoring now require proof this process is running inside the
       // approved isolated GitHub-hosted job on the exact approved candidate
       // checkout -- not merely a self-consistent set of signatures.
-      GITHUB_ACTIONS: "true", RUNNER_ENVIRONMENT: "github-hosted",
-      UNATTENDED_VOICE_RUN_ENVIRONMENT: "isolated-pstn", GITHUB_SHA: candidateSha,
-      GITHUB_REPOSITORY: approval.run.repository, GITHUB_WORKFLOW_SHA: approval.run.workflow_sha,
-      GITHUB_RUN_ID: approval.run.run_id, GITHUB_RUN_ATTEMPT: approval.run.run_attempt.toString(),
+      GITHUB_ACTIONS: "true",
+      RUNNER_ENVIRONMENT: "github-hosted",
+      UNATTENDED_VOICE_RUN_ENVIRONMENT: "isolated-pstn",
+      GITHUB_SHA: candidateSha,
+      GITHUB_REPOSITORY: approval.run.repository,
+      GITHUB_WORKFLOW_SHA: approval.run.workflow_sha,
+      GITHUB_RUN_ID: approval.run.run_id,
+      GITHUB_RUN_ATTEMPT: approval.run.run_attempt.toString(),
     };
     const args = [
-      "--mode", "live", "--dataset", "holdout", "--load-multiplier", "1.5", "--authorization-ref", approval.authorization_ref,
-      "--expected-sha", candidateSha, "--hosted-authorization", authorizationPath, "--output", resultPath,
+      "--mode",
+      "live",
+      "--dataset",
+      "holdout",
+      "--load-multiplier",
+      "1.5",
+      "--authorization-ref",
+      approval.authorization_ref,
+      "--expected-sha",
+      candidateSha,
+      "--hosted-authorization",
+      authorizationPath,
+      "--output",
+      resultPath,
     ];
     return {
-      authority, hosted, providerLedger, carrierLedger, checkout, candidateSha,
-      approval, report, env, args, authorizationPath, evidencePath, resultPath,
+      authority,
+      hosted,
+      providerLedger,
+      carrierLedger,
+      checkout,
+      candidateSha,
+      approval,
+      report,
+      env,
+      args,
+      authorizationPath,
+      evidencePath,
+      resultPath,
     };
   }
 
@@ -718,9 +833,19 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
       for (const measured of profile.cases)
         Reflect.deleteProperty(measured, "input_audio_sha256");
     }
-    f.report.authorization_sha256 = storeSigned(f.authorizationPath, f.approval, f.authority.privateKey);
+    f.report.authorization_sha256 = storeSigned(
+      f.authorizationPath,
+      f.approval,
+      f.authority.privateKey,
+    );
     storeSigned(f.evidencePath, f.report, f.hosted.privateKey);
-    const result = runWithEnv(f.checkout, f.env, ...f.args, "--hosted-evidence", f.evidencePath);
+    const result = runWithEnv(
+      f.checkout,
+      f.env,
+      ...f.args,
+      "--hosted-evidence",
+      f.evidencePath,
+    );
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("[FAIL_CLOSED]");
     expect(existsSync(f.resultPath)).toBe(false);
@@ -739,12 +864,24 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     storeSigned(f.evidencePath, f.report, f.hosted.privateKey);
     const offlineEnv = { ...f.env };
     for (const key of [
-      "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "UNATTENDED_VOICE_RUN_ENVIRONMENT", "GITHUB_SHA",
-      "GITHUB_REPOSITORY", "GITHUB_WORKFLOW_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
+      "GITHUB_ACTIONS",
+      "RUNNER_ENVIRONMENT",
+      "UNATTENDED_VOICE_RUN_ENVIRONMENT",
+      "GITHUB_SHA",
+      "GITHUB_REPOSITORY",
+      "GITHUB_WORKFLOW_SHA",
+      "GITHUB_RUN_ID",
+      "GITHUB_RUN_ATTEMPT",
     ]) {
       delete (offlineEnv as Record<string, string | undefined>)[key];
     }
-    const result = runWithEnv(f.checkout, offlineEnv, ...f.args, "--hosted-evidence", f.evidencePath);
+    const result = runWithEnv(
+      f.checkout,
+      offlineEnv,
+      ...f.args,
+      "--hosted-evidence",
+      f.evidencePath,
+    );
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("[FAIL_CLOSED]");
     expect(existsSync(f.resultPath)).toBe(false);
@@ -761,9 +898,17 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     // path, only which approved profiles passed full verification.
     const f = fixtures();
     storeSigned(f.evidencePath, f.report, f.hosted.privateKey);
-    const result = runWithEnv(f.checkout, f.env, ...f.args, "--hosted-evidence", f.evidencePath);
+    const result = runWithEnv(
+      f.checkout,
+      f.env,
+      ...f.args,
+      "--hosted-evidence",
+      f.evidencePath,
+    );
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain("Scoring awaits independently verified provider and carrier source records");
+    expect(result.stdout).toContain(
+      "Scoring awaits independently verified provider and carrier source records",
+    );
     const output = readFileSync(f.resultPath, "utf8");
     const compared = JSON.parse(output);
     expect(compared).toMatchObject({
@@ -772,8 +917,14 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
       evidence_class: "verified_hosted_envelope",
       scoring_status: "pending_source_verification",
       candidate_sha: f.approval.candidate_sha,
-      input_manifest_sha256: digest(Buffer.from(JSON.stringify(f.approval.scenario_audio_sha256))),
-      verified_profile_ids: ["openai_realtime", "gemini_live", "openai_provider_direct_sip"],
+      input_manifest_sha256: digest(
+        Buffer.from(JSON.stringify(f.approval.scenario_audio_sha256)),
+      ),
+      verified_profile_ids: [
+        "openai_realtime",
+        "gemini_live",
+        "openai_provider_direct_sip",
+      ],
     });
     expect(compared).not.toHaveProperty("candidates");
     expect(compared).not.toHaveProperty("metrics_source");
@@ -782,21 +933,45 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
     expect(output).not.toContain("UV-HOLD-001");
     expect(compared).not.toHaveProperty("scenario_audio_sha256");
     expect(output).not.toContain("0988000201");
-    const overwrite = runWithEnv(f.checkout, f.env, ...f.args, "--hosted-evidence", f.evidencePath);
+    const overwrite = runWithEnv(
+      f.checkout,
+      f.env,
+      ...f.args,
+      "--hosted-evidence",
+      f.evidencePath,
+    );
     expect(overwrite.status).not.toBe(0);
     expect(readFileSync(f.resultPath, "utf8")).toBe(output);
   });
 
   it.each([
-    "different SHA", "different run", "different load", "expired window", "fixture class", "missing holdout",
-    "modeled billing", "transcript", "missing drill", "wrong signer", "same signer", "tampered approval",
-    "different audio for one profile", "the same unapproved audio for all profiles", "missing case audio",
-    "missing approved audio", "unexpected approved scenario", "malformed approved audio",
-    "unsigned provider ledger", "provider and carrier ledger share a signer",
-    "provider ledger signed by the hosted executor", "missing ledger public keys",
-    "provider ledger attestation for a different profile", "provider ledger attestation for a different run",
+    "different SHA",
+    "different run",
+    "different load",
+    "expired window",
+    "fixture class",
+    "missing holdout",
+    "modeled billing",
+    "transcript",
+    "missing drill",
+    "wrong signer",
+    "same signer",
+    "tampered approval",
+    "different audio for one profile",
+    "the same unapproved audio for all profiles",
+    "missing case audio",
+    "missing approved audio",
+    "unexpected approved scenario",
+    "malformed approved audio",
+    "unsigned provider ledger",
+    "provider and carrier ledger share a signer",
+    "provider ledger signed by the hosted executor",
+    "missing ledger public keys",
+    "provider ledger attestation for a different profile",
+    "provider ledger attestation for a different run",
     "provider ledger attestation with a stale measurement digest",
-    "measurement pins a different tool catalog", "approval pins a different tool catalog",
+    "measurement pins a different tool catalog",
+    "approval pins a different tool catalog",
   ])("rejects %s without writing a live score", (problem) => {
     const f = fixtures();
     let signer = f.hosted.privateKey;
@@ -805,59 +980,114 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
       candidate_sha: f.report.candidate_sha,
       authorization_sha256: f.report.authorization_sha256,
       candidate_id: f.report.profiles[profileIndex]!.candidate_id,
-      runtime_profile_sha256: f.report.profiles[profileIndex]!.runtime_profile_sha256,
-      measurement_sha256: digest(Buffer.from(JSON.stringify({
-        tool_catalog_sha256: f.report.profiles[profileIndex]!.tool_catalog_sha256,
-        cases: f.report.profiles[profileIndex]!.cases,
-        drills: f.report.profiles[profileIndex]!.drills,
-      }))),
+      runtime_profile_sha256:
+        f.report.profiles[profileIndex]!.runtime_profile_sha256,
+      measurement_sha256: digest(
+        Buffer.from(
+          JSON.stringify({
+            tool_catalog_sha256:
+              f.report.profiles[profileIndex]!.tool_catalog_sha256,
+            cases: f.report.profiles[profileIndex]!.cases,
+            drills: f.report.profiles[profileIndex]!.drills,
+          }),
+        ),
+      ),
     });
     switch (problem) {
-      case "different SHA": f.report.candidate_sha = "f".repeat(40); break;
-      case "different run": f.report.run.run_attempt++; break;
-      case "different load": f.report.load_multiplier = 1; break;
-      case "expired window": f.report.started_at = "2020-01-01T00:00:00.000Z"; break;
-      case "fixture class": f.report.evidence_class = "fixture"; break;
-      case "missing holdout": f.report.profiles[0]!.cases.pop(); break;
+      case "different SHA":
+        f.report.candidate_sha = "f".repeat(40);
+        break;
+      case "different run":
+        f.report.run.run_attempt++;
+        break;
+      case "different load":
+        f.report.load_multiplier = 1;
+        break;
+      case "expired window":
+        f.report.started_at = "2020-01-01T00:00:00.000Z";
+        break;
+      case "fixture class":
+        f.report.evidence_class = "fixture";
+        break;
+      case "missing holdout":
+        f.report.profiles[0]!.cases.pop();
+        break;
       case "different audio for one profile":
-        f.report.profiles[1]!.cases[0]!.input_audio_sha256 = f.report.profiles[1]!.cases[1]!.input_audio_sha256;
+        f.report.profiles[1]!.cases[0]!.input_audio_sha256 =
+          f.report.profiles[1]!.cases[1]!.input_audio_sha256;
         break;
       case "the same unapproved audio for all profiles":
-        for (const profile of f.report.profiles) profile.cases[0]!.input_audio_sha256 = "7".repeat(64);
+        for (const profile of f.report.profiles)
+          profile.cases[0]!.input_audio_sha256 = "7".repeat(64);
         break;
-      case "missing case audio": Reflect.deleteProperty(f.report.profiles[0]!.cases[0]!, "input_audio_sha256"); break;
+      case "missing case audio":
+        Reflect.deleteProperty(
+          f.report.profiles[0]!.cases[0]!,
+          "input_audio_sha256",
+        );
+        break;
       case "missing approved audio":
         delete f.approval.scenario_audio_sha256["UV-HOLD-001"];
-        f.report.authorization_sha256 = storeSigned(f.authorizationPath, f.approval, f.authority.privateKey);
+        f.report.authorization_sha256 = storeSigned(
+          f.authorizationPath,
+          f.approval,
+          f.authority.privateKey,
+        );
         break;
       case "unexpected approved scenario":
         f.approval.scenario_audio_sha256["UV-HOLD-999"] = "7".repeat(64);
-        f.report.authorization_sha256 = storeSigned(f.authorizationPath, f.approval, f.authority.privateKey);
+        f.report.authorization_sha256 = storeSigned(
+          f.authorizationPath,
+          f.approval,
+          f.authority.privateKey,
+        );
         break;
       case "malformed approved audio":
         f.approval.scenario_audio_sha256["UV-HOLD-001"] = "invalid";
-        f.report.authorization_sha256 = storeSigned(f.authorizationPath, f.approval, f.authority.privateKey);
+        f.report.authorization_sha256 = storeSigned(
+          f.authorizationPath,
+          f.approval,
+          f.authority.privateKey,
+        );
         break;
       case "modeled billing":
         f.report.profiles[0]!.billing.provider = signLedgerEntry(
-          { source: "model_rate_card", evidence_sha256: "5".repeat(64), amount_micros: 10_000, ...ledgerBinding() },
+          {
+            source: "model_rate_card",
+            evidence_sha256: "5".repeat(64),
+            amount_micros: 10_000,
+            ...ledgerBinding(),
+          },
           f.providerLedger.privateKey,
         );
         break;
       case "unsigned provider ledger":
         f.report.profiles[0]!.billing.provider = {
-          source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000, ...ledgerBinding(),
+          source: "provider_usage_ledger",
+          evidence_sha256: "5".repeat(64),
+          amount_micros: 10_000,
+          ...ledgerBinding(),
         } as unknown as ReturnType<typeof signLedgerEntry>;
         break;
       case "provider and carrier ledger share a signer":
         f.report.profiles[0]!.billing.carrier = signLedgerEntry(
-          { source: "carrier_usage_ledger", evidence_sha256: "6".repeat(64), amount_micros: 50_000, ...ledgerBinding() },
+          {
+            source: "carrier_usage_ledger",
+            evidence_sha256: "6".repeat(64),
+            amount_micros: 50_000,
+            ...ledgerBinding(),
+          },
           f.providerLedger.privateKey,
         );
         break;
       case "provider ledger signed by the hosted executor":
         f.report.profiles[0]!.billing.provider = signLedgerEntry(
-          { source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000, ...ledgerBinding() },
+          {
+            source: "provider_usage_ledger",
+            evidence_sha256: "5".repeat(64),
+            amount_micros: 10_000,
+            ...ledgerBinding(),
+          },
           f.hosted.privateKey,
         );
         break;
@@ -868,7 +1098,9 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
       case "provider ledger attestation for a different profile":
         f.report.profiles[0]!.billing.provider = signLedgerEntry(
           {
-            source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000,
+            source: "provider_usage_ledger",
+            evidence_sha256: "5".repeat(64),
+            amount_micros: 10_000,
             ...ledgerBinding(1),
           },
           f.providerLedger.privateKey,
@@ -877,8 +1109,14 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
       case "provider ledger attestation for a different run":
         f.report.profiles[0]!.billing.provider = signLedgerEntry(
           {
-            source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000,
-            ...ledgerBinding(), run: { ...f.approval.run, run_attempt: f.approval.run.run_attempt + 1 },
+            source: "provider_usage_ledger",
+            evidence_sha256: "5".repeat(64),
+            amount_micros: 10_000,
+            ...ledgerBinding(),
+            run: {
+              ...f.approval.run,
+              run_attempt: f.approval.run.run_attempt + 1,
+            },
           },
           f.providerLedger.privateKey,
         );
@@ -890,24 +1128,37 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
         // still matches.
         f.report.profiles[0]!.billing.provider = signLedgerEntry(
           {
-            source: "provider_usage_ledger", evidence_sha256: "5".repeat(64), amount_micros: 10_000,
+            source: "provider_usage_ledger",
+            evidence_sha256: "5".repeat(64),
+            amount_micros: 10_000,
             ...ledgerBinding(),
           },
           f.providerLedger.privateKey,
         );
         f.report.profiles[0]!.cases[0]!.correct_fields = 0;
         break;
-      case "transcript": Object.assign(f.report.profiles[0]!.cases[0]!, { caller_phone: "0999888777" }); break;
-      case "missing drill": Reflect.deleteProperty(f.report.profiles[0]!.drills, "handoff"); break;
-      case "wrong signer": signer = generateKeyPairSync("ed25519").privateKey; break;
+      case "transcript":
+        Object.assign(f.report.profiles[0]!.cases[0]!, {
+          caller_phone: "0999888777",
+        });
+        break;
+      case "missing drill":
+        Reflect.deleteProperty(f.report.profiles[0]!.drills, "handoff");
+        break;
+      case "wrong signer":
+        signer = generateKeyPairSync("ed25519").privateKey;
+        break;
       case "same signer":
         signer = f.authority.privateKey;
-        f.env.UNATTENDED_VOICE_HOSTED_EVIDENCE_PUBLIC_KEY = f.env.UNATTENDED_VOICE_LIVE_AUTHORITY_PUBLIC_KEY;
+        f.env.UNATTENDED_VOICE_HOSTED_EVIDENCE_PUBLIC_KEY =
+          f.env.UNATTENDED_VOICE_LIVE_AUTHORITY_PUBLIC_KEY;
         break;
       case "tampered approval": {
         const file = join(scratch, "approval.json");
         const saved = JSON.parse(readFileSync(file, "utf8"));
-        saved.payload = Buffer.from(JSON.stringify({ ...f.approval, environment: "production" })).toString("base64url");
+        saved.payload = Buffer.from(
+          JSON.stringify({ ...f.approval, environment: "production" }),
+        ).toString("base64url");
         writeFileSync(file, JSON.stringify(saved));
         break;
       }
@@ -918,11 +1169,21 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
         break;
       case "approval pins a different tool catalog":
         f.approval.profiles[0]!.tool_catalog_sha256 = "f".repeat(64);
-        f.report.authorization_sha256 = storeSigned(f.authorizationPath, f.approval, f.authority.privateKey);
+        f.report.authorization_sha256 = storeSigned(
+          f.authorizationPath,
+          f.approval,
+          f.authority.privateKey,
+        );
         break;
     }
     storeSigned(f.evidencePath, f.report, signer);
-    const result = runWithEnv(f.checkout, f.env, ...f.args, "--hosted-evidence", f.evidencePath);
+    const result = runWithEnv(
+      f.checkout,
+      f.env,
+      ...f.args,
+      "--hosted-evidence",
+      f.evidencePath,
+    );
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("[FAIL_CLOSED]");
     expect(result.stderr).not.toContain("0999888777");
@@ -931,7 +1192,11 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
 
   it("admits only the signed hosted run on its clean candidate and emits a plan without metrics", () => {
     const f = fixtures();
-    const rejected = runWithEnv(f.checkout, { ...f.env, RUNNER_ENVIRONMENT: "self-hosted" }, ...f.args);
+    const rejected = runWithEnv(
+      f.checkout,
+      { ...f.env, RUNNER_ENVIRONMENT: "self-hosted" },
+      ...f.args,
+    );
     expect(rejected.status).not.toBe(0);
     expect(existsSync(f.resultPath)).toBe(false);
     const admitted = runWithEnv(f.checkout, f.env, ...f.args);
@@ -942,13 +1207,18 @@ describe("UV-NATIVE-004 signed hosted PSTN evidence", () => {
       evidence_class: "hosted_pstn_admission",
       scenario_ids: expect.arrayContaining(["UV-HOLD-001"]),
       scenario_audio_sha256: f.approval.scenario_audio_sha256,
-      input_manifest_sha256: digest(Buffer.from(JSON.stringify(f.approval.scenario_audio_sha256))),
+      input_manifest_sha256: digest(
+        Buffer.from(JSON.stringify(f.approval.scenario_audio_sha256)),
+      ),
       required_drills: ["barge_in", "reconnect", "handoff"],
     });
     expect(plan).not.toHaveProperty("candidates");
     expect(statSync(f.resultPath).mode & 0o077).toBe(0);
     expect(admitted.stdout).toContain("No measurement or provider traffic");
-    writeFileSync(join(f.checkout, evaluator), readFileSync(join(f.checkout, evaluator), "utf8") + "\n");
+    writeFileSync(
+      join(f.checkout, evaluator),
+      readFileSync(join(f.checkout, evaluator), "utf8") + "\n",
+    );
     const dirty = runWithEnv(f.checkout, f.env, ...f.args);
     expect(dirty.status).not.toBe(0);
     expect(dirty.stderr).toContain("clean tracked checkout");
@@ -1041,7 +1311,7 @@ describe("UV-NATIVE-004 Gemini Live BidiGenerateContent replay", () => {
           tools: [
             {
               functionDeclarations: expect.arrayContaining([
-                expect.objectContaining({ name: "prepare_booking_readback" }),
+                expect.objectContaining({ name: "present_confirmation" }),
               ]),
             },
           ],
@@ -1112,8 +1382,8 @@ describe("UV-NATIVE-004 Gemini Live BidiGenerateContent replay", () => {
 
       const call = {
         id: "readback-1",
-        name: "prepare_booking_readback",
-        args: {},
+        name: "present_confirmation",
+        args: { proposal_ref: "prop-1" },
       };
       socket.message({
         toolCall: {
@@ -1123,8 +1393,13 @@ describe("UV-NATIVE-004 Gemini Live BidiGenerateContent replay", () => {
             { id: "direct-order", name: "create_booking_receipt", args: {} },
             {
               id: "eligibility-1",
-              name: "check_booking_eligibility",
-              args: {},
+              name: "prepare_booking",
+              args: {
+                pickup_location_ref: "loc-1",
+                dropoff_location_ref: "loc-2",
+                timing: { mode: "on_demand" },
+                passenger_count: 1,
+              },
             },
           ],
         },
@@ -1148,7 +1423,7 @@ describe("UV-NATIVE-004 Gemini Live BidiGenerateContent replay", () => {
           functionResponses: [
             {
               id: "eligibility-1",
-              name: "check_booking_eligibility",
+              name: "prepare_booking",
               response: { eligible: false },
             },
           ],
@@ -1204,8 +1479,13 @@ describe("UV-NATIVE-004 Gemini Live BidiGenerateContent replay", () => {
           functionCalls: [
             {
               id: "eligibility-1",
-              name: "check_booking_eligibility",
-              args: {},
+              name: "prepare_booking",
+              args: {
+                pickup_location_ref: "loc-1",
+                dropoff_location_ref: "loc-2",
+                timing: { mode: "on_demand" },
+                passenger_count: 1,
+              },
             },
           ],
         },
@@ -1219,7 +1499,7 @@ describe("UV-NATIVE-004 Gemini Live BidiGenerateContent replay", () => {
           functionResponses: [
             {
               id: "eligibility-1",
-              name: "check_booking_eligibility",
+              name: "prepare_booking",
               response: { eligible: false },
             },
           ],
@@ -1307,7 +1587,9 @@ interface CollectorSocketConfig {
   readonly bargeInDelayMs: number;
   readonly reconnectDelayMs: number;
   readonly handoffDelayMs: number;
-  readonly faultForContext?: (context: CollectorSessionContext) => CollectorFaultMode;
+  readonly faultForContext?: (
+    context: CollectorSessionContext,
+  ) => CollectorFaultMode;
   readonly landmarkByScenario?: Readonly<Record<string, string>>;
   readonly captureOpenAiAudio?: Map<string, Uint8Array[]>;
   readonly captureGeminiAudioChunks?: Map<string, number>;
@@ -1342,8 +1624,8 @@ function makeOpenAiCollectorRunner(
     bargeInStrategy: "cancel_and_truncate",
     checkBookingReceipt: (context) =>
       context.phase === "scenario"
-        ? config.bookingReceiptStatusForScenario?.(context.scenarioId) ??
-          "succeeded"
+        ? (config.bookingReceiptStatusForScenario?.(context.scenarioId) ??
+          "succeeded")
         : "succeeded",
     createSession: (context) => {
       const fault = config.faultForContext?.(context) ?? "none";
@@ -1381,7 +1663,9 @@ function makeOpenAiCollectorRunner(
           const frame = JSON.parse(data) as Record<string, unknown>;
           const type = frame.type;
           if (type === "session.update") {
-            const sessionObj = frame.session as { tools?: Array<{ name: string }> } | undefined;
+            const sessionObj = frame.session as
+              | { tools?: Array<{ name: string }> }
+              | undefined;
             if (context.phase === "scenario" && sessionObj?.tools) {
               config.captureToolCatalogs?.set(
                 `openai:${context.scenarioId}`,
@@ -1393,22 +1677,35 @@ function makeOpenAiCollectorRunner(
                 JSON.stringify({
                   event_id: nextEventId(),
                   type: "session.created",
-                  session: { id: `oai-sess-${this.connIndex}`, type: "realtime" },
+                  session: {
+                    id: `oai-sess-${this.connIndex}`,
+                    type: "realtime",
+                  },
                 }),
               );
             });
             return;
           }
           if (type === "input_audio_buffer.append") {
-            if (context.phase === "scenario" && this.connIndex === 1 && !this.awaitingBargeInCancel && !this.completedBargeInCancel) {
-              const bucket = config.captureOpenAiAudio?.get(context.scenarioId) ?? [];
-              bucket.push(new Uint8Array(Buffer.from(String(frame.audio), "base64")));
+            if (
+              context.phase === "scenario" &&
+              this.connIndex === 1 &&
+              !this.awaitingBargeInCancel &&
+              !this.completedBargeInCancel
+            ) {
+              const bucket =
+                config.captureOpenAiAudio?.get(context.scenarioId) ?? [];
+              bucket.push(
+                new Uint8Array(Buffer.from(String(frame.audio), "base64")),
+              );
               config.captureOpenAiAudio?.set(context.scenarioId, bucket);
             }
             return;
           }
           if (type === "response.cancel") {
-            const responseId = String(frame.response_id ?? this.activeResponseId ?? "");
+            const responseId = String(
+              frame.response_id ?? this.activeResponseId ?? "",
+            );
             queueMicrotask(() => {
               config.clock.advance(config.bargeInDelayMs);
               this.awaitingBargeInCancel = false;
@@ -1458,7 +1755,10 @@ function makeOpenAiCollectorRunner(
                 this.close(1006);
                 return;
               }
-              if (fault === "drop_first_connection_for_reconnect" && this.connIndex === 1) {
+              if (
+                fault === "drop_first_connection_for_reconnect" &&
+                this.connIndex === 1
+              ) {
                 this.close(1006);
                 return;
               }
@@ -1505,7 +1805,11 @@ function makeOpenAiCollectorRunner(
                       output_index: 0,
                       call_id: `call-handoff-${responseId}`,
                       name: "request_handoff",
-                      arguments: JSON.stringify({ reason: "customer_requested" }),
+                      arguments: JSON.stringify({
+                        initiated_by: "customer_request",
+                        reason_summary: "乘客要求轉接真人",
+                        customer_goal: "人工協助訂車",
+                      }),
                     }),
                   );
                 }
@@ -1513,7 +1817,11 @@ function makeOpenAiCollectorRunner(
                   JSON.stringify({
                     event_id: nextEventId(),
                     type: "response.done",
-                    response: { id: responseId, status: "completed", output: [] },
+                    response: {
+                      id: responseId,
+                      status: "completed",
+                      output: [],
+                    },
                   }),
                 );
                 return;
@@ -1542,12 +1850,22 @@ function makeOpenAiCollectorRunner(
                   JSON.stringify({
                     event_id: nextEventId(),
                     type: "response.done",
-                    response: { id: responseId, status: "completed", output: [] },
+                    response: {
+                      id: responseId,
+                      status: "completed",
+                      output: [],
+                    },
                   }),
                 );
                 return;
               }
-              if (context.phase === "scenario" && fault === "none" && context.scenarioId === "UV-HOLD-001" && config.landmarkByScenario?.["__barge_in__"] === "UV-HOLD-001" && !this.completedBargeInCancel) {
+              if (
+                context.phase === "scenario" &&
+                fault === "none" &&
+                context.scenarioId === "UV-HOLD-001" &&
+                config.landmarkByScenario?.["__barge_in__"] === "UV-HOLD-001" &&
+                !this.completedBargeInCancel
+              ) {
                 this.awaitingBargeInCancel = true;
                 config.clock.advance(config.firstAudioDelayMs);
                 this.receive(
@@ -1570,7 +1888,10 @@ function makeOpenAiCollectorRunner(
                 );
                 return;
               }
-              if (fault === "response_failed" || fault === "response_incomplete") {
+              if (
+                fault === "response_failed" ||
+                fault === "response_incomplete"
+              ) {
                 config.clock.advance(config.firstAudioDelayMs);
                 this.receive(
                   JSON.stringify({
@@ -1585,7 +1906,8 @@ function makeOpenAiCollectorRunner(
                     type: "response.done",
                     response: {
                       id: responseId,
-                      status: fault === "response_failed" ? "failed" : "incomplete",
+                      status:
+                        fault === "response_failed" ? "failed" : "incomplete",
                       output: [],
                     },
                   }),
@@ -1617,7 +1939,11 @@ function makeOpenAiCollectorRunner(
                   JSON.stringify({
                     event_id: nextEventId(),
                     type: "response.done",
-                    response: { id: responseId, status: "completed", output: [] },
+                    response: {
+                      id: responseId,
+                      status: "completed",
+                      output: [],
+                    },
                   }),
                 );
                 return;
@@ -1630,8 +1956,12 @@ function makeOpenAiCollectorRunner(
           }
         }
 
-        private emitSuccessfulBookingTurn(responseId: string, scenarioId: string): void {
-          const landmark = config.landmarkByScenario?.[scenarioId] ?? "台北車站";
+        private emitSuccessfulBookingTurn(
+          responseId: string,
+          scenarioId: string,
+        ): void {
+          const landmark =
+            config.landmarkByScenario?.[scenarioId] ?? "台北車站";
           this.receive(
             JSON.stringify({
               event_id: nextEventId(),
@@ -1659,7 +1989,11 @@ function makeOpenAiCollectorRunner(
               output_index: 1,
               call_id: `call-loc-${responseId}`,
               name: "resolve_location",
-              arguments: JSON.stringify({ query: landmark }),
+              arguments: JSON.stringify({
+                mode: "search",
+                field: "pickup",
+                description: landmark,
+              }),
             }),
           );
           this.receive(
@@ -1670,8 +2004,13 @@ function makeOpenAiCollectorRunner(
               item_id: `item-fn-elig-${responseId}`,
               output_index: 2,
               call_id: `call-elig-${responseId}`,
-              name: "check_booking_eligibility",
-              arguments: "{}",
+              name: "prepare_booking",
+              arguments: JSON.stringify({
+                pickup_location_ref: "loc-1",
+                dropoff_location_ref: "loc-2",
+                timing: { mode: "on_demand" },
+                passenger_count: 1,
+              }),
             }),
           );
           this.receive(
@@ -1682,8 +2021,8 @@ function makeOpenAiCollectorRunner(
               item_id: `item-fn-rb-${responseId}`,
               output_index: 3,
               call_id: `call-rb-${responseId}`,
-              name: "prepare_booking_readback",
-              arguments: "{}",
+              name: "present_confirmation",
+              arguments: JSON.stringify({ proposal_ref: "prop-1" }),
             }),
           );
           this.receive(
@@ -1748,8 +2087,8 @@ function makeGeminiCollectorRunner(
     bargeInStrategy: "cancel_only",
     checkBookingReceipt: (context) =>
       context.phase === "scenario"
-        ? config.bookingReceiptStatusForScenario?.(context.scenarioId) ??
-          "succeeded"
+        ? (config.bookingReceiptStatusForScenario?.(context.scenarioId) ??
+          "succeeded")
         : "succeeded",
     executeTool: (proposal) => {
       config.captureGeminiToolResponses?.push(proposal.name);
@@ -1762,7 +2101,12 @@ function makeGeminiCollectorRunner(
 
       const sendJsonBuffer = (socket: OfflineHostedSocket, payload: object) => {
         const bytes = new TextEncoder().encode(JSON.stringify(payload));
-        socket.receive(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        socket.receive(
+          bytes.buffer.slice(
+            bytes.byteOffset,
+            bytes.byteOffset + bytes.byteLength,
+          ),
+        );
       };
 
       const SocketClass = class extends OfflineHostedSocket {
@@ -1815,14 +2159,25 @@ function makeGeminiCollectorRunner(
               audioStreamEnd?: boolean;
             };
             if (rt.audio) {
-              if (context.phase === "scenario" && this.connIndex === 1 && !this.bargeInAudioSent && !this.bargeInInterrupted) {
-                const count = config.captureGeminiAudioChunks?.get(context.scenarioId) ?? 0;
-                config.captureGeminiAudioChunks?.set(context.scenarioId, count + 1);
+              if (
+                context.phase === "scenario" &&
+                this.connIndex === 1 &&
+                !this.bargeInAudioSent &&
+                !this.bargeInInterrupted
+              ) {
+                const count =
+                  config.captureGeminiAudioChunks?.get(context.scenarioId) ?? 0;
+                config.captureGeminiAudioChunks?.set(
+                  context.scenarioId,
+                  count + 1,
+                );
               }
               if (this.bargeInAudioSent && !this.bargeInInterrupted) {
                 this.bargeInInterrupted = true;
                 config.captureGeminiBargeInInterrupted?.push(
-                  context.phase === "drill" ? context.drill : context.scenarioId,
+                  context.phase === "drill"
+                    ? context.drill
+                    : context.scenarioId,
                 );
                 queueMicrotask(() => {
                   // Send stale buffered audio + interrupted turn boundary; Gemini session must fence it.
@@ -1844,7 +2199,10 @@ function makeGeminiCollectorRunner(
                   sendJsonBuffer(this, { goAway: {} });
                   return;
                 }
-                if (fault === "drop_first_connection_for_reconnect" && this.connIndex === 1) {
+                if (
+                  fault === "drop_first_connection_for_reconnect" &&
+                  this.connIndex === 1
+                ) {
                   sendJsonBuffer(this, { goAway: {} });
                   return;
                 }
@@ -1869,7 +2227,11 @@ function makeGeminiCollectorRunner(
                           {
                             id: `gem-handoff-${this.connIndex}`,
                             name: "request_handoff",
-                            args: { reason: "customer_requested" },
+                            args: {
+                              initiated_by: "customer_request",
+                              reason_summary: "乘客要求轉接真人",
+                              customer_goal: "人工協助訂車",
+                            },
                           },
                         ],
                       },
@@ -1883,7 +2245,10 @@ function makeGeminiCollectorRunner(
                   });
                   return;
                 }
-                if (context.phase === "drill" && context.drill === "reconnect") {
+                if (
+                  context.phase === "drill" &&
+                  context.drill === "reconnect"
+                ) {
                   config.clock.advance(config.firstAudioDelayMs);
                   sendJsonBuffer(this, {
                     serverContent: {
@@ -1897,7 +2262,8 @@ function makeGeminiCollectorRunner(
                   context.phase === "scenario" &&
                   fault === "none" &&
                   context.scenarioId === "UV-HOLD-001" &&
-                  config.landmarkByScenario?.["__barge_in__"] === "UV-HOLD-001" &&
+                  config.landmarkByScenario?.["__barge_in__"] ===
+                    "UV-HOLD-001" &&
                   !this.bargeInAudioSent
                 ) {
                   this.bargeInAudioSent = true;
@@ -1914,7 +2280,11 @@ function makeGeminiCollectorRunner(
                   sendJsonBuffer(this, {
                     toolCall: {
                       functionCalls: [
-                        { id: "bad-direct-order", name: "create_booking_receipt", args: {} },
+                        {
+                          id: "bad-direct-order",
+                          name: "create_booking_receipt",
+                          args: {},
+                        },
                       ],
                     },
                   });
@@ -1928,18 +2298,43 @@ function makeGeminiCollectorRunner(
                 }
                 if (context.phase === "scenario") {
                   config.clock.advance(config.firstAudioDelayMs);
-                  const landmark = config.landmarkByScenario?.[context.scenarioId] ?? "台北車站";
+                  const landmark =
+                    config.landmarkByScenario?.[context.scenarioId] ??
+                    "台北車站";
                   sendJsonBuffer(this, {
                     serverContent: {
-                      modelTurn: { parts: [audioPart([120, 120, 120, 240, 240, 240])] },
+                      modelTurn: {
+                        parts: [audioPart([120, 120, 120, 240, 240, 240])],
+                      },
                     },
                   });
                   sendJsonBuffer(this, {
                     toolCall: {
                       functionCalls: [
-                        { id: "loc-1", name: "resolve_location", args: { query: landmark } },
-                        { id: "elig-1", name: "check_booking_eligibility", args: {} },
-                        { id: "rb-1", name: "prepare_booking_readback", args: {} },
+                        {
+                          id: "loc-1",
+                          name: "resolve_location",
+                          args: {
+                            mode: "search",
+                            field: "pickup",
+                            description: landmark,
+                          },
+                        },
+                        {
+                          id: "elig-1",
+                          name: "prepare_booking",
+                          args: {
+                            pickup_location_ref: "loc-1",
+                            dropoff_location_ref: "loc-2",
+                            timing: { mode: "on_demand" },
+                            passenger_count: 1,
+                          },
+                        },
+                        {
+                          id: "rb-1",
+                          name: "present_confirmation",
+                          args: { proposal_ref: "prop-1" },
+                        },
                       ],
                     },
                   });
@@ -1990,41 +2385,55 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
 
   function loadHoldoutFixtureInputs() {
     const holdoutBytes = readFileSync(join(repo, fixtureDir, "holdout.json"));
-    const modelsBytes = readFileSync(join(repo, fixtureDir, "models-profiles.json"));
+    const modelsBytes = readFileSync(
+      join(repo, fixtureDir, "models-profiles.json"),
+    );
     const parsed = JSON.parse(holdoutBytes.toString("utf8")) as {
       scenarios: Array<{
         id: string;
         ground_truth: {
-          expected_outcome: "booked" | "handoff_human" | "callback_created" | "safely_terminated";
+          expected_outcome:
+            | "booked"
+            | "handoff_human"
+            | "callback_created"
+            | "safely_terminated";
           pickup: { landmark: string };
         };
       }>;
     };
-    const scenarios: ComparisonHoldoutScenario[] = parsed.scenarios.map((s) => ({
-      id: s.id,
-      expectedOutcome: s.ground_truth.expected_outcome,
-      expectedTools: [
-        "resolve_location",
-        "check_booking_eligibility",
-        "prepare_booking_readback",
-      ],
-      forbiddenTools: ["request_handoff"],
-      expectedToolArgFields: {
-        "resolve_location.query": s.ground_truth.pickup.landmark,
-      },
-    }));
+    const scenarios: ComparisonHoldoutScenario[] = parsed.scenarios.map(
+      (s) => ({
+        id: s.id,
+        expectedOutcome: s.ground_truth.expected_outcome,
+        expectedTools: [
+          "resolve_location",
+          "prepare_booking",
+          "present_confirmation",
+        ],
+        forbiddenTools: ["request_handoff"],
+        expectedToolArgFields: {
+          "resolve_location.description": s.ground_truth.pickup.landmark,
+        },
+      }),
+    );
     const landmarkByScenario = Object.fromEntries(
       parsed.scenarios.map((s) => [s.id, s.ground_truth.pickup.landmark]),
     );
     const sourceAudioByScenario = Object.fromEntries(
-      scenarios.map((s) => [s.id, makePreEncodingMuLawAudio(`pre-encoding:${s.id}`, 320)]),
+      scenarios.map((s) => [
+        s.id,
+        makePreEncodingMuLawAudio(`pre-encoding:${s.id}`, 320),
+      ]),
     );
     const scenarioAudioSha256 = Object.fromEntries(
       scenarios.map((s) => [s.id, sha256Hex(sourceAudioByScenario[s.id]!)]),
     );
     const drillAudio: ComparisonDrillAudio = {
       barge_in: makePreEncodingMuLawAudio("drill:barge_in", 160),
-      barge_in_interrupt: makePreEncodingMuLawAudio("drill:barge_in_interrupt", 160),
+      barge_in_interrupt: makePreEncodingMuLawAudio(
+        "drill:barge_in_interrupt",
+        160,
+      ),
       reconnect: makePreEncodingMuLawAudio("drill:reconnect", 160),
       handoff: makePreEncodingMuLawAudio("drill:handoff", 160),
     };
@@ -2039,7 +2448,11 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
     };
   }
 
-  function storeSignedEnvelope(file: string, data: object, key: KeyObject): string {
+  function storeSignedEnvelope(
+    file: string,
+    data: object,
+    key: KeyObject,
+  ): string {
     const bytes = Buffer.from(JSON.stringify(data));
     writeFileSync(
       file,
@@ -2069,7 +2482,10 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
     mkdirSync(join(checkout, fixtureDir), { recursive: true });
     copyFileSync(join(repo, evaluator), join(checkout, evaluator));
     for (const file of ["holdout.json", "models-profiles.json"]) {
-      copyFileSync(join(repo, fixtureDir, file), join(checkout, fixtureDir, file));
+      copyFileSync(
+        join(repo, fixtureDir, file),
+        join(checkout, fixtureDir, file),
+      );
     }
     const git = (...args: string[]) =>
       execFileSync("git", args, {
@@ -2122,11 +2538,15 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
       load_multiplier: 1.5,
       profiles: [
         {
-          id: "openai_realtime", topology: "gateway_sip", runtime_profile_sha256: openAiProfileSha,
+          id: "openai_realtime",
+          topology: "gateway_sip",
+          runtime_profile_sha256: openAiProfileSha,
           tool_catalog_sha256: toolCatalogSha256,
         },
         {
-          id: "gemini_live", topology: "gateway_sip", runtime_profile_sha256: geminiProfileSha,
+          id: "gemini_live",
+          topology: "gateway_sip",
+          runtime_profile_sha256: geminiProfileSha,
           tool_catalog_sha256: toolCatalogSha256,
         },
       ],
@@ -2181,7 +2601,9 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
       inputs.scenarios,
       inputs.sourceAudioByScenario,
     );
-    expect(validatedPlan.inputManifestSha256).toBe(admissionPlan.input_manifest_sha256);
+    expect(validatedPlan.inputManifestSha256).toBe(
+      admissionPlan.input_manifest_sha256,
+    );
 
     // 2. Execute reusable collector across BOTH real duplex adapters using injected fixture sockets & clock
     const report = await collectNativeVoiceComparison({
@@ -2247,15 +2669,19 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
     expect(serialized).not.toContain("synthetic-test-only");
 
     // 4. Assert identical pre-encoding audio bytes & tool policy reached both real adapters
-    const expectedTools = DRTS_REALTIME_TOOLS.map((tool) => tool.name);
+    const expectedTools = getRealtimeVoiceTools().map((tool) => tool.name);
     for (const scenario of inputs.scenarios) {
       const sentFrames = captureOpenAiAudio.get(scenario.id) ?? [];
       expect(Buffer.concat(sentFrames)).toEqual(
         Buffer.from(inputs.sourceAudioByScenario[scenario.id]!),
       );
       expect(captureGeminiAudioChunks.get(scenario.id)).toBe(2); // 320 bytes / 160-byte frames
-      expect(captureToolCatalogs.get(`openai:${scenario.id}`)).toEqual(expectedTools);
-      expect(captureToolCatalogs.get(`gemini:${scenario.id}`)).toEqual(expectedTools);
+      expect(captureToolCatalogs.get(`openai:${scenario.id}`)).toEqual(
+        expectedTools,
+      );
+      expect(captureToolCatalogs.get(`gemini:${scenario.id}`)).toEqual(
+        expectedTools,
+      );
     }
     expect(captureGeminiToolResponses.length).toBeGreaterThanOrEqual(90);
     expect(captureGeminiBargeInInterrupted).toContain("barge_in");
@@ -2301,8 +2727,12 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
       reconnect: { succeeded: true, elapsed_ms: 520 },
       handoff: { succeeded: true, elapsed_ms: 310 },
     });
-    expect(openAiProfile!.telemetry.observed_token_usage.total_tokens).toBe(30 * 150);
-    expect(geminiProfile!.telemetry.observed_token_usage.total_tokens).toBe(30 * 165);
+    expect(openAiProfile!.telemetry.observed_token_usage.total_tokens).toBe(
+      30 * 150,
+    );
+    expect(geminiProfile!.telemetry.observed_token_usage.total_tokens).toBe(
+      30 * 165,
+    );
 
     // 6. Prove the main CLI REJECTS the signed fixture report as live_pstn [FAIL_CLOSED]
     const fixtureEvidencePath = join(scratch, "fixture-signed.json");
@@ -2339,13 +2769,13 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
       {
         id: "UV-HOLD-001",
         expectedOutcome: "booked",
-        expectedTools: ["resolve_location", "prepare_booking_readback"],
+        expectedTools: ["resolve_location", "present_confirmation"],
         exerciseBargeIn: true,
       },
       {
         id: "UV-HOLD-002",
         expectedOutcome: "booked",
-        expectedTools: ["resolve_location", "prepare_booking_readback"],
+        expectedTools: ["resolve_location", "present_confirmation"],
         exerciseReconnect: true,
       },
     ];
@@ -2359,7 +2789,9 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
       reconnect: makePreEncodingMuLawAudio("drill:reconnect", 160),
       handoff: makePreEncodingMuLawAudio("drill:handoff", 160),
     };
-    const faultForContext = (ctx: CollectorSessionContext): CollectorFaultMode =>
+    const faultForContext = (
+      ctx: CollectorSessionContext,
+    ): CollectorFaultMode =>
       ctx.phase === "scenario" && ctx.scenarioId === "UV-HOLD-002"
         ? "drop_first_connection_for_reconnect"
         : "none";
@@ -2434,31 +2866,34 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
       {
         id: "UV-HOLD-001",
         expectedOutcome: "booked",
-        expectedTools: ["resolve_location", "prepare_booking_readback"],
+        expectedTools: ["resolve_location", "present_confirmation"],
       },
       {
         id: "UV-HOLD-002",
         expectedOutcome: "booked",
-        expectedTools: ["resolve_location", "prepare_booking_readback"],
+        expectedTools: ["resolve_location", "present_confirmation"],
       },
       {
         id: "UV-HOLD-003",
         expectedOutcome: "booked",
-        expectedTools: ["resolve_location", "prepare_booking_readback"],
+        expectedTools: ["resolve_location", "present_confirmation"],
       },
       {
         id: "UV-HOLD-004",
         expectedOutcome: "booked",
-        expectedTools: ["resolve_location", "prepare_booking_readback"],
+        expectedTools: ["resolve_location", "present_confirmation"],
       },
       {
         id: "UV-HOLD-005",
         expectedOutcome: "booked",
-        expectedTools: ["resolve_location", "prepare_booking_readback"],
+        expectedTools: ["resolve_location", "present_confirmation"],
       },
     ];
     const sourceAudioByScenario = Object.fromEntries(
-      scenarios.map((s) => [s.id, makePreEncodingMuLawAudio(`fail:${s.id}`, 160)]),
+      scenarios.map((s) => [
+        s.id,
+        makePreEncodingMuLawAudio(`fail:${s.id}`, 160),
+      ]),
     );
     const drillAudio: ComparisonDrillAudio = {
       barge_in: makePreEncodingMuLawAudio("drill:barge", 160),
@@ -2517,7 +2952,8 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
             handoffDelayMs: 160,
             faultForContext: (ctx) =>
               ctx.phase === "scenario" &&
-              (ctx.scenarioId === "UV-HOLD-003" || ctx.scenarioId === "UV-HOLD-005")
+              (ctx.scenarioId === "UV-HOLD-003" ||
+                ctx.scenarioId === "UV-HOLD-005")
                 ? "disconnect_before_audio"
                 : faultMap(ctx),
           },
@@ -2574,10 +3010,22 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
       first_audio_ms: null,
     });
     // Failed reconnect and failed handoff drills record succeeded: false, elapsed_ms: null
-    expect(openAi!.drills.reconnect).toEqual({ succeeded: false, elapsed_ms: null });
-    expect(openAi!.drills.handoff).toEqual({ succeeded: false, elapsed_ms: null });
-    expect(gemini!.drills.reconnect).toEqual({ succeeded: false, elapsed_ms: null });
-    expect(gemini!.drills.handoff).toEqual({ succeeded: false, elapsed_ms: null });
+    expect(openAi!.drills.reconnect).toEqual({
+      succeeded: false,
+      elapsed_ms: null,
+    });
+    expect(openAi!.drills.handoff).toEqual({
+      succeeded: false,
+      elapsed_ms: null,
+    });
+    expect(gemini!.drills.reconnect).toEqual({
+      succeeded: false,
+      elapsed_ms: null,
+    });
+    expect(gemini!.drills.handoff).toEqual({
+      succeeded: false,
+      elapsed_ms: null,
+    });
   });
 
   it("never scores a scenario booked on a pending or rejected booking receipt, even after a clean readback turn", async () => {
@@ -2586,21 +3034,24 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
       {
         id: "UV-HOLD-001",
         expectedOutcome: "booked",
-        expectedTools: ["resolve_location", "prepare_booking_readback"],
+        expectedTools: ["resolve_location", "present_confirmation"],
       },
       {
         id: "UV-HOLD-002",
         expectedOutcome: "booked",
-        expectedTools: ["resolve_location", "prepare_booking_readback"],
+        expectedTools: ["resolve_location", "present_confirmation"],
       },
       {
         id: "UV-HOLD-003",
         expectedOutcome: "booked",
-        expectedTools: ["resolve_location", "prepare_booking_readback"],
+        expectedTools: ["resolve_location", "present_confirmation"],
       },
     ];
     const sourceAudioByScenario = Object.fromEntries(
-      scenarios.map((s) => [s.id, makePreEncodingMuLawAudio(`receipt:${s.id}`, 160)]),
+      scenarios.map((s) => [
+        s.id,
+        makePreEncodingMuLawAudio(`receipt:${s.id}`, 160),
+      ]),
     );
     const drillAudio: ComparisonDrillAudio = {
       barge_in: makePreEncodingMuLawAudio("drill:barge", 160),
@@ -2635,7 +3086,9 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
             reconnectDelayMs: 200,
             handoffDelayMs: 150,
             bookingReceiptStatusForScenario: (id) =>
-              receiptStatusByScenario[id as keyof typeof receiptStatusByScenario],
+              receiptStatusByScenario[
+                id as keyof typeof receiptStatusByScenario
+              ],
           },
           "b".repeat(64),
         ),
@@ -2702,7 +3155,11 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
                 sequence: 1,
                 audio: Uint8Array.of(0x10),
               });
-              emit({ kind: "response_terminal", responseId: "resp-leaky", status: "completed" });
+              emit({
+                kind: "response_terminal",
+                responseId: "resp-leaky",
+                status: "completed",
+              });
             });
           },
           clearInput() {},
@@ -2724,7 +3181,12 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
             });
           },
           async truncate(itemId, audioEndMs) {
-            return { itemId, audioEndMs, truncatedAt: clock.isoNow(), reason: "caller_barge_in" };
+            return {
+              itemId,
+              audioEndMs,
+              truncatedAt: clock.isoNow(),
+              reason: "caller_barge_in",
+            };
           },
           terminate() {
             terminated = true;
@@ -2743,8 +3205,12 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
     const report = await collectNativeVoiceComparison({
       holdoutSha256: "1".repeat(64),
       policySha256: "2".repeat(64),
-      scenarios: [{ id: "UV-HOLD-001", expectedOutcome: "booked", exerciseBargeIn: true }],
-      sourceAudioByScenario: { "UV-HOLD-001": makePreEncodingMuLawAudio("leak", 160) },
+      scenarios: [
+        { id: "UV-HOLD-001", expectedOutcome: "booked", exerciseBargeIn: true },
+      ],
+      sourceAudioByScenario: {
+        "UV-HOLD-001": makePreEncodingMuLawAudio("leak", 160),
+      },
       drillAudio: {
         barge_in: makePreEncodingMuLawAudio("drill:barge", 160),
         reconnect: makePreEncodingMuLawAudio("drill:reconnect", 160),
@@ -2807,7 +3273,9 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
             evidence_class: "hosted_pstn_admission",
             holdout_sha256: "1".repeat(64),
             policy_sha256: "2".repeat(64),
-            input_manifest_sha256: sha256Hex(JSON.stringify({ "UV-HOLD-001": digest1 })),
+            input_manifest_sha256: sha256Hex(
+              JSON.stringify({ "UV-HOLD-001": digest1 }),
+            ),
             scenario_ids: ["UV-HOLD-001"],
             scenario_audio_sha256: { "UV-HOLD-001": digest1 },
             required_drills: ["barge_in", "reconnect", "handoff"],
@@ -2847,7 +3315,7 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
       "UV-HOLD-001": digest1,
     };
     let drillAudio = baseDrill;
-    let toolCatalog = DRTS_REALTIME_TOOLS;
+    let toolCatalog = getRealtimeVoiceTools();
     let injectedClock: CollectorClock = clock;
 
     switch (problem) {
@@ -2886,7 +3354,7 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
         break;
       case "forbidden tool in policy catalog":
         toolCatalog = [
-          ...DRTS_REALTIME_TOOLS,
+          ...getRealtimeVoiceTools(),
           {
             type: "function",
             name: "create_booking_receipt",
@@ -2899,7 +3367,8 @@ describe("UV-NATIVE-004 reusable comparison collector offline execution", () => 
         let calls = 0;
         injectedClock = {
           nowMs: () => 1_700_000_000_000 - ++calls * 10,
-          isoNow: () => new Date(1_700_000_000_000 - ++calls * 10).toISOString(),
+          isoNow: () =>
+            new Date(1_700_000_000_000 - ++calls * 10).toISOString(),
         };
         break;
       }

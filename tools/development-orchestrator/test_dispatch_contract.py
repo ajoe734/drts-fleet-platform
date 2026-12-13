@@ -11,10 +11,155 @@ from pathlib import Path
 from unittest import mock
 
 from common import build_task_brief, _merge_task_payload
+from control_plane.domain.dispatch_policy import material_task_fingerprint
 from control_plane.domain.task_records import task_is_dispatch_eligible_for_agent, validate_task_eligibility
 from control_plane.domain.worker_lifecycle import worker_reported_outcome
-from control_plane.usecases.task_board_commands import TaskBoardCommandExecutor, TaskBoardCommandRuntime
 from control_plane.runtime import supervisor_runtime as runtime
+from control_plane.tests.acceptance_review_routing.fixtures import acceptance_task
+from control_plane.usecases.task_board_commands import (
+    TaskBoardCommandExecutor, TaskBoardCommandRuntime, run_task_board_command,
+)
+from orchestrator_test_support import DispatchEnvironmentIsolation
+
+
+class AcceptanceWorkerReceiptTests(DispatchEnvironmentIsolation, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "ai-status.json"
+        self.config = {"paths": {"status_file": str(self.path)}}
+        self.original = acceptance_task()
+        self.env = {
+            "AI_NAME": self.original["owner"], "ORCH_DISPATCH_AGENT": self.original["owner"],
+            "ORCH_RUN_ID": "run-1", "ORCH_DISPATCH_ROLE": "owner", "ORCH_DISPATCH_TASK_ID": self.original["id"],
+            "ORCH_DISPATCH_CANDIDATE_SHA": self.original["candidate_sha"],
+            "ORCH_DISPATCH_CANDIDATE_GENERATION": self.original["candidate_generation"],
+            "ACCEPTANCE_EVIDENCE_JSON": '{"full900":"verified"}',
+        }
+        self.write_board()
+
+    def write_board(self):
+        self.path.write_text(json.dumps({"sprint": "test", "objective": "Acceptance", "tasks": [self.original]}))
+
+    def task(self):
+        return json.loads(self.path.read_text())["tasks"][0]
+
+    def command(self, name="record-acceptance", message="Verified gate"):
+        return run_task_board_command(self.config, name, [self.original["id"], message], environ=self.env)
+
+    def assert_gate_recorded(self, status):
+        task = self.task()
+        self.assertEqual(task["status"], status)
+        self.assertEqual(task["acceptance_evidence"], {**self.original["acceptance_evidence"], "full900": "verified"})
+        for key in self.original.keys() - {"status", "acceptance_evidence", "last_update", "next"}:
+            self.assertEqual(task[key], self.original[key], key)
+        return task
+
+    def finalize(self, run_id="run-1", expected="completed"):
+        task = self.task()
+        worker = {"run_id": run_id, "task_id": task["id"], "agent_id": task["owner"].lower(),
+                  "status": "running", "queue_event_id": "event",
+                  "request_snapshot": {"reason": "acceptance_ready_dispatch", "metadata": {"dispatch_role": "owner"}}}
+        event = {"status": "running", "run_id": run_id}
+        state = {"workers": {run_id: worker}, "queue": {"events": {"event": event}}}
+        args = dict(current_mode="execution", task_status=task["status"], now=datetime.now(timezone.utc),
+                    expected_completion_statuses=runtime.worker_expected_completion_statuses(self.config, worker, task))
+        with (mock.patch.object(runtime, "write_activity_log") as log,
+              mock.patch.object(runtime, "record_worker_evidence", return_value="fixture"),
+              mock.patch.object(runtime, "maybe_reassign_task_after_worker_failure", return_value=None),
+              mock.patch.object(runtime, "maybe_pause_provider_for_terminal_failure"),
+              mock.patch.object(runtime, "maybe_autopause_unhealthy_lane")):
+            self.assertTrue(runtime.finalize_exited_worker(self.config, state, worker, **args))
+            self.assertFalse(runtime.finalize_exited_worker(self.config, state, worker, **args))
+        log.assert_called_once()
+        self.assertEqual(log.call_args.args[1]["type"], "worker_" + expected)
+        self.assertEqual(worker["status"], expected)
+        self.assertEqual(event["status"], expected)
+        return worker
+
+    def test_final_acceptance_advances_with_or_without_prior_progress(self):
+        for prior_progress in (False, True):
+            with self.subTest(prior_progress=prior_progress):
+                self.write_board()
+                if prior_progress:
+                    result = self.command("progress", "Checking gate")
+                    self.assertTrue(result.ok, result.error)
+                result = self.command()
+                self.assertTrue(result.ok, result.error)
+                task = self.assert_gate_recorded("done")
+                worker = self.finalize()
+                self.assertEqual(worker["terminal_outcome"], "advanced")
+                self.assertNotIn("redispatch_after", worker)
+                self.assertEqual(task["worker_outcomes"]["run-1"], {
+                    "command": "record-acceptance", "outcome": "advanced", "agent": task["owner"], "role": "owner",
+                    "candidate_sha": task["candidate_sha"], "candidate_generation": task["candidate_generation"],
+                    "summary": "Verified gate", "at": task["last_update"],
+                })
+
+    def test_partial_acceptance_fingerprints_committed_evidence(self):
+        self.original["required_acceptance"].append("pending")
+        self.write_board()
+        result = self.command()
+        self.assertTrue(result.ok, result.error)
+        task = self.assert_gate_recorded("acceptance")
+        worker = self.finalize()
+        receipt = task["worker_outcomes"]["run-1"]
+        self.assertEqual(receipt["command"], "record-acceptance")
+        self.assertEqual(receipt["progress_fingerprint"], material_task_fingerprint(task, {task["id"]: task}))
+        self.assertEqual(worker["terminal_outcome"], "progress")
+        self.assertEqual(worker["progress_fingerprint"], receipt["progress_fingerprint"])
+
+    def test_same_run_can_finish_partial_acceptance_without_downgrading_on_late_progress(self):
+        self.original["required_acceptance"].append("pending")
+        self.write_board()
+        result = self.command()
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(self.task()["worker_outcomes"]["run-1"]["outcome"], "progress")
+        self.env["ACCEPTANCE_EVIDENCE_JSON"] = '{"pending":"last proof"}'
+        result = self.command(message="Verified last gate")
+        self.assertTrue(result.ok, result.error)
+        final = self.task()
+        self.assertEqual(final["status"], "done")
+        self.assertEqual(final["worker_outcomes"]["run-1"]["outcome"], "advanced")
+        result = self.command("progress", "Late note")
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(self.task()["worker_outcomes"], final["worker_outcomes"])
+        self.assertEqual(self.finalize()["terminal_summary"], "Verified last gate")
+
+    def test_acceptance_without_run_id_leaves_no_receipt(self):
+        del self.env["ORCH_RUN_ID"]
+        result = self.command()
+        self.assertTrue(result.ok, result.error)
+        self.assertNotIn("worker_outcomes", self.assert_gate_recorded("done"))
+
+    def test_failed_projection_rolls_back_acceptance_and_receipt(self):
+        # Fail after the handler logs acceptance and sync_all saves the board.
+        self.path.with_name("current-work.md").mkdir()
+        result = self.command()
+        self.assertFalse(result.ok)
+        self.assertIn("current-work.md", result.error)
+        self.assertIn("acceptance_recorded", self.path.with_name("ai-activity-log.jsonl").read_text())
+        self.assertEqual(self.task(), self.original)
+        self.finalize(expected="failed")
+
+    def test_stale_run_cannot_claim_another_runs_acceptance(self):
+        result = self.command()
+        self.assertTrue(result.ok, result.error)
+        before = self.task()
+        self.env["ORCH_RUN_ID"] = "stale"
+        rejected = self.command()
+        self.assertIn("not awaiting acceptance", rejected.error)
+        self.assertEqual(self.task(), before)
+        self.finalize("stale", expected="failed")
+
+    def test_reassigned_acceptance_worker_cannot_leave_a_receipt(self):
+        self.original["owner"] = "Gemini"
+        self.original["eligible_agents"]["owner"].append("Gemini")
+        self.write_board()
+        result = self.command()
+        self.assertIn("assignment changed", result.error)
+        self.assertEqual(self.task(), self.original)
 
 
 class DispatchContractTests(unittest.TestCase):

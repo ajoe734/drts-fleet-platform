@@ -1,3 +1,15 @@
+import type { SmsPort } from "./sms-common";
+
+export {
+  classifyMitakeStatusCode,
+  DEFAULT_MITAKE_API_URL,
+  MitakeSmsAdapter,
+  mitakeSmsConfigFromEnv,
+  normalizeMitakeTaiwanMobile,
+  parseMitakeSendResponse,
+  type MitakeSendResponse,
+  type MitakeSmsConfig,
+} from "./mitake-sms.adapter";
 export {
   classifyTwilioError,
   createSmsPortFromEnv,
@@ -18,16 +30,7 @@ export {
 
 export const SMS_PORT = Symbol("PASSENGER_SMS_PORT");
 
-export interface SmsPort {
-  availability(): "available" | "not_configured";
-  sendOtp(
-    target: string,
-    code: string,
-    expiresAt: string,
-  ): Promise<{
-    status: "sent" | "not_configured" | "failed";
-  }>;
-}
+export type { SmsPort };
 
 /** A provider adapter must explicitly replace this port; credentials alone cannot enable it. */
 export class UnconfiguredSmsPort implements SmsPort {

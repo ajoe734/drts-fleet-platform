@@ -176,6 +176,17 @@ function DriverContactCard({ actions }: { actions: NativeP5ScreenActions }) {
   );
 }
 
+const RATING_STAR_LABELS = [
+  "很差",
+  "不滿意",
+  "普通",
+  "滿意",
+  "非常滿意",
+] as const;
+
+const RATING_PRIVACY_NOTICE =
+  "評分送出後不可修改；評分以匿名方式提供駕駛，並用於駕駛服務品質管理";
+
 function RatingCard({
   presentation,
   actions,
@@ -185,7 +196,9 @@ function RatingCard({
   const [tags, setTags] = useState<string[]>([]);
   const [comment, setComment] = useState("");
   const [contactRequested, setContactRequested] = useState(true);
-  const [submittedScore, setSubmittedScore] = useState<number | null>(null);
+  const [submittedScore, setSubmittedScore] = useState<
+    1 | 2 | 3 | 4 | 5 | null
+  >(null);
   const feedback = useActionFeedback();
 
   if (
@@ -196,6 +209,9 @@ function RatingCard({
       <View style={styles.card}>
         <Text style={styles.heading}>評價已送出</Text>
         <Text style={styles.text}>{fixture.ratingSummary?.scoreText}</Text>
+        <Text testID="native-rating-notice" style={styles.muted}>
+          {RATING_PRIVACY_NOTICE}
+        </Text>
       </View>
     );
   }
@@ -204,7 +220,12 @@ function RatingCard({
     return (
       <View style={styles.card}>
         <Text style={styles.heading}>評價已送出</Text>
-        <Text style={styles.text}>{submittedScore} 星</Text>
+        <Text style={styles.text}>
+          {submittedScore} 星 {RATING_STAR_LABELS[submittedScore - 1]}
+        </Text>
+        <Text testID="native-rating-notice" style={styles.muted}>
+          {RATING_PRIVACY_NOTICE}
+        </Text>
       </View>
     );
   }
@@ -224,24 +245,32 @@ function RatingCard({
     <View testID="native-rating-card" style={styles.card}>
       <Text style={styles.heading}>請為本趟服務評分</Text>
       <View style={styles.row}>
-        {([1, 2, 3, 4, 5] as const).map((value) => (
-          <Pressable
-            key={value}
-            testID={"native-score-" + value}
-            accessibilityRole="radio"
-            accessibilityLabel={value + " 星"}
-            accessibilityState={{
-              selected: score === value,
-              disabled: feedback.busy,
-            }}
-            disabled={feedback.busy}
-            onPress={() => setScore(value)}
-            style={styles.choice}
-          >
-            <Text style={styles.text}>{value} 星</Text>
-          </Pressable>
-        ))}
+        {([1, 2, 3, 4, 5] as const).map((value) => {
+          const starLabel = RATING_STAR_LABELS[value - 1];
+          return (
+            <Pressable
+              key={value}
+              testID={"native-score-" + value}
+              accessibilityRole="radio"
+              accessibilityLabel={`${value} 星 ${starLabel}`}
+              accessibilityState={{
+                selected: score === value,
+                disabled: feedback.busy,
+              }}
+              disabled={feedback.busy}
+              onPress={() => setScore(value)}
+              style={styles.choice}
+            >
+              <Text style={styles.text}>
+                {value} 星 {starLabel}
+              </Text>
+            </Pressable>
+          );
+        })}
       </View>
+      <Text testID="native-rating-score-label" style={styles.muted}>
+        {score} {RATING_STAR_LABELS[score - 1]}
+      </Text>
       {(fixture.ratingSummary.chips || []).map((tag) => (
         <Pressable
           key={tag}
@@ -268,6 +297,7 @@ function RatingCard({
       <TextInput
         testID="native-rating-comment"
         accessibilityLabel="評價內容"
+        placeholder="補充意見（選填）"
         value={comment}
         onChangeText={setComment}
         editable={!feedback.busy}
@@ -278,8 +308,8 @@ function RatingCard({
       {score <= 2 ? (
         <Pressable
           testID="native-rating-contact"
-          accessibilityRole="checkbox"
-          accessibilityLabel="希望客服聯絡我"
+          accessibilityRole="switch"
+          accessibilityLabel="需要客服與您聯繫嗎？"
           accessibilityState={{
             checked: contactRequested,
             disabled: feedback.busy,
@@ -288,7 +318,8 @@ function RatingCard({
           onPress={() => setContactRequested((current) => !current)}
           style={styles.choice}
         >
-          <Text style={styles.text}>希望客服聯絡我</Text>
+          <Text style={styles.text}>需要客服與您聯繫嗎？</Text>
+          <Text style={styles.muted}>開啟後送出將自動建立客訴案件</Text>
         </Pressable>
       ) : null}
       <ErrorFeedback message={feedback.error} />
@@ -298,6 +329,9 @@ function RatingCard({
         onPress={submit}
         disabled={feedback.busy}
       />
+      <Text testID="native-rating-notice" style={styles.muted}>
+        {RATING_PRIVACY_NOTICE}
+      </Text>
     </View>
   );
 }

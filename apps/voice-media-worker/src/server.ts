@@ -1,11 +1,17 @@
 import { MediaWorkerServer } from "./server/media-worker-server";
 import { isStrictVoiceMediaEnvironment } from "./server/environment";
-import { composeVoiceMediaProviders } from "./server/provider-composition";
+import {
+  composeConfirmationTtsProvider,
+  composeVoiceMediaProviders,
+} from "./server/provider-composition";
 import { VoiceSessionComposer } from "./server/session-composer";
 import { VoiceCallTurnCoordinator } from "./dialogue/call-turn-coordinator";
 import {
   composeVoiceDialogueProvider,
   composeNativeVoiceDuplexSessionFactory,
+  createRuntimeHostedNativeVoiceAccess,
+  nativeVoiceProviderSupportsDuplexReadback,
+  resolveConfiguredNativeVoiceProvider,
 } from "./dialogue/dialogue-provider-composition";
 import { createVoiceRecordingContinuation } from "./recording/recording-adapter-factory";
 import { createPbxRecordingContinuationSource } from "./recording/pbx-recording-source";
@@ -22,18 +28,29 @@ import { attachPbxHandoffWorker } from "./handoff/pbx-handoff-worker";
 import { createVoiceRecordingAdapter } from "./recording/recording-adapter-factory";
 import { createVoiceApiClient } from "./server/voice-api-client-factory";
 import {
+  createConfirmationTtsWavRenderer,
+  createNativeConfirmationReadbackPlayer,
+  createNativeDuplexConfirmationReadbackAudioPlayer,
+  createNativeToolCallExecutor,
+  createPbxConfirmationReadbackAudioPlayer,
+  createRuntimeConfirmationWavRenderer,
+  type NativeConfirmationReadbackAudioPlayer,
+} from "./server/native-confirmation-wiring";
+import {
   createNativeBookingEligibilityAuthority,
   createNativeBookingReadbackAuthority,
   createNativeBookingReceiptRenderer,
   createNativeBookingStatusAuthority,
-  createNativePassengerNarrationRenderer,
   type NativeBookingWavRenderer,
 } from "./server/native-booking-output";
 import { createNativeDialogueInputStarter } from "./server/native-dialogue-input";
 import type { VoiceDialogueProvider } from "./dialogue/voice-dialogue-provider";
 import { createPbxBookingReadbackPlayer } from "./server/pbx-booking-readback";
 import { createPbxBookingCompleter } from "./server/pbx-booking-completion";
-import { attachPbxRecordingConsent, createPbxCallbackPort } from "./server/pbx-recording-consent";
+import {
+  attachPbxRecordingConsent,
+  createPbxCallbackPort,
+} from "./server/pbx-recording-consent";
 import type { VoiceSessionBindingResolver } from "./dialogue/voice-session-binding";
 import {
   attachNativeVoiceCallBridge,
@@ -47,6 +64,8 @@ import type {
   NativeAudioDuplexSession,
   NativeVoiceTransportFactory,
 } from "./providers/native-voice/duplex-transport";
+
+export { createRuntimeHostedNativeVoiceAccess };
 
 /** The same canonical resolver consumed by main and socket-free composition. */
 export function createVoiceSessionBindingResolver(
@@ -95,6 +114,7 @@ async function main(
     nativeVoiceOutputAuthority?: NativeVoiceOutputAuthority;
     nativeVoiceReadbackPlayer?: NativeVoiceReadbackPlayer;
     nativeBookingWavRenderer?: NativeBookingWavRenderer;
+    nativeConfirmationReadbackAudioPlayer?: NativeConfirmationReadbackAudioPlayer;
     nativeDialogueProvider?: () => VoiceDialogueProvider;
     /** Builds this call's own native (speech-to-speech) duplex session
      * for `attachNativeVoiceCallBridge` below. Absent in every real
@@ -284,28 +304,30 @@ async function main(
   // events onto a per-session `NativeVoiceCallRoute` (see
   // ./server/native-voice-route.ts's own doc). `options.
   // nativeVoiceDuplexSessionFactory` is `undefined` in every real
-  // invocation of `main()` today, so `attachNativeVoiceCallBridge` always
-  // returns its no-op bridge here regardless of
-  // `nativeVoiceRouteDecision.enabled` -- the existing ASR/TTS
-  // `VoiceSessionComposer` path above stays the only route for every
-  // session.
+  // invocation of `main()` today, but (VOICE-LLM-REDESIGN-20261207 F01)
+  // `composeNativeVoiceDuplexSessionFactory` below falls back to the
+  // `hostedAccess` it builds from `createRuntimeHostedNativeVoiceAccess`, so
+  // `attachNativeVoiceCallBridge` only returns its no-op bridge when neither
+  // an injected factory nor a configured hosted provider account
+  // (`VOICE_NATIVE_ROUTE_ENABLED`/`VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED`
+  // plus the matching provider key) is present -- the existing ASR/TTS
+  // `VoiceSessionComposer` path above is the fallback route whenever that
+  // native composition is unavailable, not unconditionally.
   const nativeVoiceRouteDecision = composeNativeVoiceRoute();
-  // UV-NATIVE-002 review r4: this call site previously supplied no factory
-  // of its own at all -- `options.nativeVoiceDuplexSessionFactory` stayed
-  // `undefined` in every real invocation, so the native route had no way
-  // to ever actually create a session even if an operator set
-  // `VOICE_NATIVE_ROUTE_ENABLED=true`. `composeNativeVoiceDuplexSessionFactory`
-  // is this entry point's own explicit, testable composition seam instead
-  // -- still `undefined` in every real invocation today (no
-  // `nativeVoiceTransportFactory` is ever passed to `main()` outside a
-  // test), preserving the exact same unconfigured/unverified default.
+  const hostedAccessAbortController = new AbortController();
+  const hostedAccess = createRuntimeHostedNativeVoiceAccess(
+    process.env,
+    hostedAccessAbortController.signal,
+  );
   const nativeVoiceDuplexSessionFactory =
     options.nativeVoiceDuplexSessionFactory ??
-    composeNativeVoiceDuplexSessionFactory(
-      options.nativeVoiceTransportFactory
+    composeNativeVoiceDuplexSessionFactory({
+      ...(options.nativeVoiceTransportFactory
         ? { transportFactory: options.nativeVoiceTransportFactory }
-        : {},
-    );
+        : hostedAccess
+          ? { hostedAccess }
+          : {}),
+    });
   const recordingConfirmationLedger =
     options.recordingConfirmationLedger ??
     (voiceApiClient
@@ -374,15 +396,11 @@ async function main(
           renderBookingWav,
         )
       : undefined;
-  const renderPassengerNarration =
-    voiceApiClient && renderBookingWav && beginNativeDialogue
-      ? createNativePassengerNarrationRenderer(voiceApiClient, renderBookingWav)
-      : undefined;
   const nativeOutput: NativeVoiceOutputAuthority | undefined = fallbackOutput
     ? async (request, signal) => {
         if (
           request.proposals.some(
-            ({ proposal }) => proposal.name === "prepare_booking_readback",
+            ({ proposal }) => proposal.name === "present_confirmation",
           )
         ) {
           if (
@@ -394,14 +412,16 @@ async function main(
         }
         if (
           request.proposals.some(
-            ({ proposal }) => proposal.name === "check_booking_eligibility",
+            ({ proposal }) => proposal.name === "prepare_booking",
           )
         ) {
           return eligibilityAuthority?.(request, signal);
         }
         if (
           request.proposals.some(
-            ({ proposal }) => proposal.name === "get_bound_booking_status",
+            ({ proposal }) =>
+              proposal.name === "list_bookings" ||
+              proposal.name === "get_booking",
           )
         ) {
           return statusAuthority?.(request, signal);
@@ -409,16 +429,105 @@ async function main(
         return fallbackOutput(request, signal);
       }
     : undefined;
+  const confirmationReadbackMode =
+    process.env.VOICE_CONFIRMATION_READBACK_MODE?.trim().toLowerCase() ||
+    "auto";
+  const confirmationReadbackModeValid =
+    confirmationReadbackMode === "auto" ||
+    confirmationReadbackMode === "tts_only" ||
+    confirmationReadbackMode === "native_duplex" ||
+    confirmationReadbackMode === "disabled";
+  const explicitConfirmationTtsProvider =
+    process.env.VOICE_CONFIRMATION_TTS_PROVIDER?.trim().toLowerCase();
+  const explicitConfirmationTtsRequested =
+    Boolean(
+      explicitConfirmationTtsProvider &&
+      explicitConfirmationTtsProvider !== "auto",
+    ) || Boolean(process.env.VOICE_CONFIRMATION_TTS_URL?.trim());
+  const confirmationTtsComposition = composeConfirmationTtsProvider({
+    env: process.env,
+  });
+  const explicitConfirmationTtsFailed =
+    confirmationReadbackMode !== "native_duplex" &&
+    explicitConfirmationTtsRequested &&
+    !confirmationTtsComposition.productionCapable;
+  const effectiveConfirmationWavRenderer =
+    renderBookingWav ??
+    (explicitConfirmationTtsRequested
+      ? confirmationTtsComposition.adapter &&
+        confirmationTtsComposition.productionCapable
+        ? createConfirmationTtsWavRenderer(confirmationTtsComposition.adapter)
+        : undefined
+      : (createRuntimeConfirmationWavRenderer(
+          composition.providerFactory,
+          composition.productionCapable,
+        ) ??
+        (confirmationTtsComposition.adapter &&
+        confirmationTtsComposition.productionCapable
+          ? createConfirmationTtsWavRenderer(confirmationTtsComposition.adapter)
+          : undefined)));
+  const configuredNativeProvider = resolveConfiguredNativeVoiceProvider(
+    process.env,
+  );
+  const canUseNativeDuplexReadback =
+    confirmationReadbackModeValid &&
+    confirmationReadbackMode !== "disabled" &&
+    confirmationReadbackMode !== "tts_only" &&
+    !explicitConfirmationTtsFailed &&
+    nativeVoiceRouteDecision.enabled &&
+    Boolean(nativeVoiceDuplexSessionFactory) &&
+    (Boolean(options.nativeVoiceDuplexSessionFactory) ||
+      nativeVoiceProviderSupportsDuplexReadback(configuredNativeProvider));
+  const confirmationReadbackAudioPlayer =
+    options.nativeConfirmationReadbackAudioPlayer ??
+    (confirmationReadbackModeValid &&
+    confirmationReadbackMode !== "disabled" &&
+    confirmationReadbackMode !== "native_duplex" &&
+    !explicitConfirmationTtsFailed &&
+    pbxGateway &&
+    effectiveConfirmationWavRenderer
+      ? createPbxConfirmationReadbackAudioPlayer(
+          pbxGateway,
+          effectiveConfirmationWavRenderer,
+        )
+      : pbxGateway &&
+          canUseNativeDuplexReadback &&
+          nativeVoiceDuplexSessionFactory
+        ? createNativeDuplexConfirmationReadbackAudioPlayer(
+            pbxGateway,
+            nativeVoiceDuplexSessionFactory,
+          )
+        : undefined);
+  const playNativeConfirmationReadback =
+    voiceApiClient && confirmationReadbackAudioPlayer
+      ? createNativeConfirmationReadbackPlayer({
+          voiceApiClient,
+          playAudio: confirmationReadbackAudioPlayer,
+        })
+      : undefined;
+  const confirmationReadbackUnavailableReason = playNativeConfirmationReadback
+    ? undefined
+    : !confirmationReadbackModeValid
+      ? (confirmationTtsComposition.notCapableReason ??
+        `Unsupported VOICE_CONFIRMATION_READBACK_MODE '${confirmationReadbackMode}'.`)
+      : confirmationReadbackMode === "native_duplex" &&
+          !canUseNativeDuplexReadback
+        ? "Confirmation readback is set to native_duplex, but the configured native voice provider does not support programmatic duplex readback; configure OpenAI Realtime or a confirmation TTS provider."
+        : (confirmationTtsComposition.notCapableReason ??
+          "Native voice route is enabled, but confirmation readback playback is not configured; transactional confirmations cannot be armed.");
+  const executeNativeToolCall = voiceApiClient
+    ? createNativeToolCallExecutor(voiceApiClient, {
+        confirmationReadbackAvailable: Boolean(playNativeConfirmationReadback),
+        ...(confirmationReadbackUnavailableReason
+          ? {
+              confirmationReadbackUnavailableReason,
+            }
+          : {}),
+      })
+    : undefined;
   const nativeVoiceBridge = pbxGateway
     ? attachNativeVoiceCallBridge(pbxGateway, {
-        decision:
-          nativeVoiceRouteDecision.enabled && !nativeOutput
-            ? {
-                enabled: false,
-                reason:
-                  "Native output requires the application's authoritative audio renderer.",
-              }
-            : nativeVoiceRouteDecision,
+        decision: nativeVoiceRouteDecision,
         ...(nativeOutput ? { outputAuthority: nativeOutput } : {}),
         ...(bookingReadbackPlayer
           ? { playReadback: bookingReadbackPlayer }
@@ -426,7 +535,12 @@ async function main(
         ...(beginNativeDialogue
           ? { beginDialogueInput: beginNativeDialogue }
           : {}),
-        ...(renderPassengerNarration ? { renderPassengerNarration } : {}),
+        ...(executeNativeToolCall
+          ? { executeToolCall: executeNativeToolCall }
+          : {}),
+        ...(playNativeConfirmationReadback
+          ? { playConfirmationReadback: playNativeConfirmationReadback }
+          : {}),
         ...(beforeNativeAttach ? { beforeAttach: beforeNativeAttach } : {}),
         ...(nativeVoiceDuplexSessionFactory
           ? { createDuplexSession: nativeVoiceDuplexSessionFactory }
@@ -434,10 +548,32 @@ async function main(
       })
     : undefined;
   const callbackDirectory = process.env.VOICE_PBX_CALLBACK_NOTICE_DIR?.trim();
-  const closeHandoffWorker = pbxGateway && voiceApiClient
-    ? attachPbxHandoffWorker(pbxGateway, voiceApiClient,
-        callbackDirectory ? createPbxCallbackPort(voiceApiClient, callbackDirectory) : undefined)
-    : undefined;
+  const closeHandoffWorker =
+    pbxGateway && voiceApiClient
+      ? attachPbxHandoffWorker(
+          pbxGateway,
+          voiceApiClient,
+          callbackDirectory
+            ? createPbxCallbackPort(voiceApiClient, callbackDirectory)
+            : undefined,
+        )
+      : undefined;
+
+  const runtimeReadiness = computeVoiceRuntimeReadiness({
+    legacyCompositionCapable: composition.productionCapable,
+    legacyNotCapableReason: composition.notCapableReason,
+    nativeRouteEnabled: nativeVoiceRouteDecision.enabled,
+    hasNativeDuplexSessionFactory: Boolean(nativeVoiceDuplexSessionFactory),
+    hasPbxGateway: Boolean(pbxGateway),
+    hasVoiceApiClient: Boolean(voiceApiClient),
+    hasConfirmationReadbackPlayer: Boolean(playNativeConfirmationReadback),
+    ...(confirmationReadbackUnavailableReason
+      ? {
+          confirmationReadbackNotCapableReason:
+            confirmationReadbackUnavailableReason,
+        }
+      : {}),
+  });
 
   const server = new MediaWorkerServer({
     pbxStatus: pbxGateway
@@ -477,8 +613,8 @@ async function main(
     recordingCheckpointPublisher: voiceApiClient,
     recordingConfirmationLedger,
     callAuthorityVerifier,
-    voiceRuntimeProductionCapable: composition.productionCapable,
-    voiceRuntimeNotCapableReason: composition.notCapableReason,
+    voiceRuntimeProductionCapable: runtimeReadiness.productionCapable,
+    voiceRuntimeNotCapableReason: runtimeReadiness.notCapableReason,
     // The configured continuation above consumes real fork/closure events,
     // durable journal metadata and immutable S3 readback. The legacy adapter
     // preserves the original unconfigured-source denial when no upstream
@@ -495,9 +631,14 @@ async function main(
         "/drain, /sessions, /recording/finalize and the WebSocket upgrade will refuse every request until it is configured.",
     );
   }
-  console.warn(
-    `[voice-media-worker] ${composition.notCapableReason} /ready will report not-ready in a staging/production environment.`,
-  );
+  if (
+    !runtimeReadiness.productionCapable &&
+    runtimeReadiness.notCapableReason
+  ) {
+    console.warn(
+      `[voice-media-worker] ${runtimeReadiness.notCapableReason} /ready will report not-ready in a staging/production environment.`,
+    );
+  }
   if (isStrictVoiceMediaEnvironment()) {
     console.warn(
       `[voice-media-worker] ${dialogueComposition.notCapableReason} Every attach() will fail closed in this staging/production environment.`,
@@ -525,6 +666,10 @@ async function main(
     console.warn(
       "[voice-media-worker] VOICE_NATIVE_ROUTE_ENABLED is 'true' but no native voice duplex-session factory is configured; the native audio route stays off until a verified provider account and real transport are wired (UV-EXEC-027/028).",
     );
+  } else if (pbxGateway && voiceApiClient && !playNativeConfirmationReadback) {
+    console.warn(
+      `[voice-media-worker] Confirmation readback playback is not configured (${confirmationReadbackUnavailableReason}); transactional intents will fail closed and recommend human handoff.`,
+    );
   }
   console.warn(
     "[voice-media-worker] Bound dialogue turns use the first-party API for durable snapshots, ordered control events, location, qualification and immutable readback. " +
@@ -535,6 +680,7 @@ async function main(
   const handleShutdown = async (signal: string) => {
     if (draining) return;
     draining = true;
+    hostedAccessAbortController.abort();
     console.log(
       `[voice-media-worker] Received ${signal}, starting graceful drain...`,
     );
@@ -562,6 +708,41 @@ async function main(
 
 if (require.main === module) {
   void main();
+}
+
+export function computeVoiceRuntimeReadiness(input: {
+  legacyCompositionCapable: boolean;
+  legacyNotCapableReason: string;
+  nativeRouteEnabled: boolean;
+  hasNativeDuplexSessionFactory: boolean;
+  hasPbxGateway: boolean;
+  hasVoiceApiClient: boolean;
+  hasConfirmationReadbackPlayer?: boolean;
+  confirmationReadbackNotCapableReason?: string;
+}): {
+  productionCapable: boolean;
+  notCapableReason: string | undefined;
+} {
+  const hasConfirmationReadback = input.hasConfirmationReadbackPlayer !== false;
+  const nativeVoiceCoreConfigured = Boolean(
+    input.nativeRouteEnabled &&
+    input.hasNativeDuplexSessionFactory &&
+    input.hasPbxGateway &&
+    input.hasVoiceApiClient,
+  );
+  const nativeVoiceProductionCapable =
+    nativeVoiceCoreConfigured && hasConfirmationReadback;
+  const productionCapable =
+    input.legacyCompositionCapable || nativeVoiceProductionCapable;
+  const notCapableReason = productionCapable
+    ? undefined
+    : input.nativeRouteEnabled
+      ? !nativeVoiceCoreConfigured
+        ? "Native voice route is enabled, but required hosted native session factory, PBX gateway, or Voice API client is not configured."
+        : (input.confirmationReadbackNotCapableReason ??
+          "Native voice route is enabled, but confirmation readback playback is not configured; transactional confirmations cannot be armed.")
+      : input.legacyNotCapableReason;
+  return { productionCapable, notCapableReason };
 }
 
 export { main };

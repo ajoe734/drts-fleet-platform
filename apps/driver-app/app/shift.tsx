@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -9,6 +9,7 @@ import {
   View,
 } from "react-native";
 import { useRouter } from "expo-router";
+import * as Location from "expo-location";
 import type { PlatformPresenceSummary, ShiftRecord } from "@drts/contracts";
 import {
   assessPlatformHealth,
@@ -45,7 +46,16 @@ import {
   Tokens,
 } from "@/components/ui";
 import { getDriverPlatformName } from "@/lib/platform-display-name";
-import { driverStrings } from "@/lib/strings";
+import {
+  useDriverLocale,
+  useDriverStringResources,
+} from "@/lib/driver-locale-context";
+import {
+  driverMessage,
+  formatDriverDate,
+  getDriverLocaleTag,
+  localizeDriverText,
+} from "@/lib/locale-presentation";
 
 const ODOMETER_PATTERN = /^\d+$/;
 const TAIPEI_TIME_ZONE = "Asia/Taipei";
@@ -57,29 +67,29 @@ function getOdometerValidationMessage(value: string): string | null {
   }
 
   if (!ODOMETER_PATTERN.test(trimmed)) {
-    return "里程表只能輸入 0-9 整數。";
+    return driverMessage("m0768");
   }
 
   const parsed = Number(trimmed);
   if (!Number.isSafeInteger(parsed)) {
-    return "里程數值過大，請重新確認。";
+    return driverMessage("m0770");
   }
 
   return null;
 }
 
 function formatShiftDateTime(value: string) {
-  return new Date(value).toLocaleString("zh-TW", {
+  return formatDriverDate(value, {
     timeZone: TAIPEI_TIME_ZONE,
   });
 }
 
 function formatCompactDateTime(value: string | null) {
   if (!value) {
-    return "尚無更新";
+    return driverMessage("m0881");
   }
 
-  return new Date(value).toLocaleString("zh-TW", {
+  return formatDriverDate(value, {
     timeZone: TAIPEI_TIME_ZONE,
     month: "numeric",
     day: "numeric",
@@ -89,7 +99,7 @@ function formatCompactDateTime(value: string | null) {
 }
 
 function formatClockLabel(value: string) {
-  return new Date(value).toLocaleTimeString("zh-TW", {
+  return new Date(value).toLocaleTimeString(getDriverLocaleTag(), {
     timeZone: TAIPEI_TIME_ZONE,
     hour: "2-digit",
     minute: "2-digit",
@@ -97,7 +107,7 @@ function formatClockLabel(value: string) {
 }
 
 function formatOdometer(value: number) {
-  return `${value.toLocaleString("zh-TW")} km`;
+  return `${value.toLocaleString(getDriverLocaleTag())} km`;
 }
 
 function getErrorMessage(error: unknown, fallback: string): string {
@@ -130,40 +140,37 @@ function formatElapsedSentence(shift: ShiftRecord, now: number) {
   const parts = [];
 
   if (hours > 0) {
-    parts.push(`${hours} 小時`);
+    parts.push(driverMessage("m0019", [hours]));
   }
-  parts.push(`${minutes} 分`);
+  parts.push(driverMessage("m0023", [minutes]));
 
   return parts.join(" ");
 }
-
-// The shared health assessment names connection problems in operator terms;
-// drivers see the same plain wording as the home screen.
-const PLAIN_BLOCKER_WORDING: Record<string, string> = {
-  平台轉接器降級: "連線不穩",
-  平台轉接器中斷: "暫時無法連線",
-};
 
 function getReadinessText(assessment: ReturnType<typeof assessPlatformHealth>) {
   if (assessment.canReceiveOrders) {
     return assessment.readinessLabel;
   }
-  const blockers = (assessment.blockers ?? []).map(
-    (blocker) => PLAIN_BLOCKER_WORDING[blocker] ?? blocker,
-  );
-  return `目前無法接單：${blockers.join("、")}`;
+  const degradedLabel = driverMessage("m0372");
+  const downLabel = driverMessage("m0371");
+  const blockers = (assessment.blockers ?? []).map((blocker) => {
+    if (blocker === degradedLabel) return driverMessage("m1783");
+    if (blocker === downLabel) return driverMessage("m1784");
+    return blocker;
+  });
+  return driverMessage("m0515", [blockers.join(driverMessage("m1739"))]);
 }
 
 function getConnectionLabel(status: string | undefined) {
   switch (status) {
     case "healthy":
-      return "連線正常";
+      return driverMessage("m1245");
     case "degraded":
-      return "連線不穩";
+      return driverMessage("m1783");
     case "down":
-      return "暫時無法連線";
+      return driverMessage("m1784");
     default:
-      return "尚未同步";
+      return driverMessage("m0851");
   }
 }
 
@@ -213,7 +220,47 @@ function SectionCard({
   );
 }
 
+type DeviceLocationCaptureResult =
+  | { status: "captured"; text: string }
+  | { status: "denied" }
+  | { status: "unavailable" };
+
+function formatDeviceLocationText(latitude: number, longitude: number): string {
+  return `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`;
+}
+
+// Clock-in/out location (MOB-APP: DRIVER-SHIFT-GPS-LOCATION-20261209): reuses
+// the same foreground-permission flow as driver-online-gate/driver-location-
+// heartbeat instead of asking the driver to type the location by hand. A
+// denied or unavailable reading falls back to the existing free-text field.
+async function captureDeviceLocationText(): Promise<DeviceLocationCaptureResult> {
+  try {
+    const existing = await Location.getForegroundPermissionsAsync();
+    const granted = existing.granted
+      ? true
+      : (await Location.requestForegroundPermissionsAsync()).granted;
+    if (!granted) {
+      return { status: "denied" };
+    }
+
+    const position = await Location.getCurrentPositionAsync({
+      accuracy: Location.Accuracy.Balanced,
+    });
+    return {
+      status: "captured",
+      text: formatDeviceLocationText(
+        position.coords.latitude,
+        position.coords.longitude,
+      ),
+    };
+  } catch {
+    return { status: "unavailable" };
+  }
+}
+
 export default function ShiftScreen() {
+  useDriverLocale();
+  const { driverStrings } = useDriverStringResources();
   const router = useRouter();
   const isProvisioned = isDriverIdentityProvisioned();
 
@@ -223,13 +270,27 @@ export default function ShiftScreen() {
   const [activeShift, setActiveShift] = useState<ShiftRecord | null>(null);
   const [vehicleId, setVehicleId] = useState("");
   const [location, setLocation] = useState("");
+  const [locationCapturePending, setLocationCapturePending] = useState(true);
+  const [locationPermissionDenied, setLocationPermissionDenied] =
+    useState(false);
+  // Tracks whether the driver has typed over the device-captured location, so
+  // a later capture (e.g. the app returning to the foreground) never clobbers
+  // a manual edit. A ref, not state, so the AppState listener (registered
+  // once) always reads the latest value.
+  const locationIsManualRef = useRef(false);
   const [odometer, setOdometer] = useState("");
   const [shiftEnabled, setShiftEnabled] = useState<boolean | null>(null);
-  const [screenError, setScreenError] = useState<string | null>(null);
-  const [submissionError, setSubmissionError] = useState<string | null>(null);
+  const [screenError, setScreenError] = useState<
+    string | (() => string) | null
+  >(null);
+  const [submissionError, setSubmissionError] = useState<
+    string | (() => string) | null
+  >(null);
   const [presenceSummary, setPresenceSummary] =
     useState<PlatformPresenceSummary | null>(null);
-  const [presenceError, setPresenceError] = useState<string | null>(null);
+  const [presenceError, setPresenceError] = useState<
+    string | (() => string) | null
+  >(null);
   const [now, setNow] = useState(() => Date.now());
   const [gate, setGate] = useState<DriverOnlineGateResult | null>(null);
 
@@ -295,6 +356,60 @@ export default function ShiftScreen() {
     return () => subscription.remove();
   }, []);
 
+  const hasActiveShift = Boolean(activeShift);
+  const canCaptureLocation =
+    isProvisioned && shiftEnabled === true && !loading && !screenError;
+  const waitingForLocation =
+    canCaptureLocation && locationCapturePending && !location.trim();
+
+  // Capture for the displayed punch, and retry if the driver returns from OS
+  // settings. A reading can finish after the driver types or changes punches.
+  useEffect(() => {
+    if (!canCaptureLocation) {
+      return;
+    }
+
+    let currentPunch = true;
+    let capturePending = false;
+    locationIsManualRef.current = false;
+    setLocationPermissionDenied(false);
+
+    const captureLocation = async () => {
+      if (capturePending || locationIsManualRef.current) {
+        return;
+      }
+      capturePending = true;
+      setLocationCapturePending(true);
+      const result = await captureDeviceLocationText();
+      capturePending = false;
+      if (!currentPunch) {
+        return;
+      }
+      setLocationCapturePending(false);
+      if (locationIsManualRef.current) {
+        return;
+      }
+      if (result.status === "captured") {
+        setLocationPermissionDenied(false);
+        setLocation(result.text);
+      } else if (result.status === "denied") {
+        setLocationPermissionDenied(true);
+      }
+    };
+
+    void captureLocation();
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        void captureLocation();
+      }
+    });
+
+    return () => {
+      currentPunch = false;
+      subscription.remove();
+    };
+  }, [canCaptureLocation, hasActiveShift]);
+
   const handleGateResolution = async (reason: DriverOnlineGateReason) => {
     if (reason.resolution === "onboarding") {
       router.push("/onboarding");
@@ -304,7 +419,7 @@ export default function ShiftScreen() {
     try {
       await openDriverPermissionSettings();
     } catch {
-      Alert.alert("無法開啟設定", "請手動前往系統設定開啟此 App 的定位權限。");
+      Alert.alert(driverMessage("m1299"), driverMessage("m1561"));
     }
   };
 
@@ -362,26 +477,28 @@ export default function ShiftScreen() {
         client.listShifts(driverId),
         client
           .getPlatformPresence()
-          .then((summary) => ({ summary, error: null as string | null }))
+          .then((summary) => ({
+            summary,
+            error: null as string | (() => string) | null,
+          }))
           .catch((error: unknown) => ({
             summary: null,
-            error: getErrorMessage(
-              error,
-              "平台可接單狀態暫時無法同步，請稍後再試。",
-            ),
+            error: () => getErrorMessage(error, driverMessage("m0326")),
           })),
       ]);
       const active = shifts.find((shift) => shift.status === "active");
       setActiveShift(active ?? null);
       void syncShiftAvailabilityTracking(active ?? null);
       setPresenceSummary(platformPresenceResult.summary);
-      setPresenceError(platformPresenceResult.error);
+      setPresenceError(() => platformPresenceResult.error);
       setScreenError(null);
       setNow(Date.now());
     } catch (error: unknown) {
       setActiveShift(null);
       setPresenceSummary(null);
-      setScreenError(getErrorMessage(error, "班次資料載入失敗，請稍後再試。"));
+      setScreenError(() => () =>
+        getErrorMessage(error, driverMessage("m1090")),
+      );
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -404,20 +521,27 @@ export default function ShiftScreen() {
       <AppScreen scrollable={false}>
         <PageHeader
           title={driverStrings.shift.title}
-          subtitle={gateReason?.title ?? "需要完成裝置配置"}
+          subtitle={
+            localizeDriverText(gateReason?.title) ?? driverMessage("m1502")
+          }
         />
         <EmptyState
-          title={gateReason?.title ?? "尚未完成裝置配置"}
+          title={
+            localizeDriverText(gateReason?.title) ?? driverMessage("m0853")
+          }
           description={
-            gateReason?.description ??
-            "完成裝置綁定後，才能查看班表與進行上下線打卡。"
+            localizeDriverText(gateReason?.description) ??
+            driverMessage("m0719")
           }
           icon={
             gateReason?.check === "identity"
               ? "alert-circle-outline"
               : "lock-closed-outline"
           }
-          actionTitle={gateReason?.actionLabel ?? "前往配置裝置"}
+          actionTitle={
+            localizeDriverText(gateReason?.actionLabel) ??
+            driverMessage("m0940")
+          }
           onAction={() =>
             gateReason
               ? void handleGateResolution(gateReason)
@@ -429,9 +553,14 @@ export default function ShiftScreen() {
     );
   }
 
+  const handleLocationChange = (text: string) => {
+    locationIsManualRef.current = true;
+    setLocation(text);
+  };
+
   const handleClockIn = async () => {
     if (odometerError) {
-      Alert.alert("輸入錯誤", odometerError);
+      Alert.alert(driverMessage("m1612"), odometerError);
       return;
     }
 
@@ -442,8 +571,8 @@ export default function ShiftScreen() {
     setGate(currentGate);
     if (!currentGate.canGoOnline && currentGate.blockingReason) {
       Alert.alert(
-        currentGate.blockingReason.title,
-        currentGate.blockingReason.description,
+        localizeDriverText(currentGate.blockingReason.title),
+        localizeDriverText(currentGate.blockingReason.description),
       );
       return;
     }
@@ -460,6 +589,10 @@ export default function ShiftScreen() {
         location: location.trim() || undefined,
         odometer: trimmedOdometer ? Number(trimmedOdometer) : undefined,
       });
+      setVehicleId("");
+      setLocation("");
+      setLocationCapturePending(true);
+      setOdometer("");
       setActiveShift(result);
       setScreenError(null);
       setNow(Date.now());
@@ -468,18 +601,14 @@ export default function ShiftScreen() {
         tracking?.status === "permission_denied" &&
         tracking.reason === "BACKGROUND_LOCATION_REQUIRED"
       ) {
-        Alert.alert(
-          "需要背景定位",
-          "已完成上線打卡，但尚未取得背景定位權限，系統無法將你列入可派遣司機。請於系統設定開啟「永遠允許」定位。",
-        );
+        Alert.alert(driverMessage("m1506"), driverMessage("m0130"));
       } else {
-        Alert.alert("成功", "已完成上線打卡。");
+        Alert.alert(driverMessage("m0615"), driverMessage("m0131"));
       }
-      setVehicleId("");
-      setLocation("");
-      setOdometer("");
     } catch (error: unknown) {
-      setSubmissionError(getErrorMessage(error, "上線打卡失敗，請稍後再試。"));
+      setSubmissionError(() => () =>
+        getErrorMessage(error, driverMessage("m0090")),
+      );
     } finally {
       setSubmitting(false);
     }
@@ -487,7 +616,7 @@ export default function ShiftScreen() {
 
   const handleClockOut = async () => {
     if (odometerError) {
-      Alert.alert("輸入錯誤", odometerError);
+      Alert.alert(driverMessage("m1612"), odometerError);
       return;
     }
 
@@ -502,14 +631,17 @@ export default function ShiftScreen() {
         location: location.trim() || undefined,
         odometer: trimmedOdometer ? Number(trimmedOdometer) : undefined,
       });
+      setLocation("");
+      setLocationCapturePending(true);
+      setOdometer("");
       setActiveShift(null);
       setScreenError(null);
       await syncShiftAvailabilityTracking(null);
-      Alert.alert("成功", "已完成下線打卡。");
-      setLocation("");
-      setOdometer("");
+      Alert.alert(driverMessage("m0615"), driverMessage("m0132"));
     } catch (error: unknown) {
-      setSubmissionError(getErrorMessage(error, "下線打卡失敗，請稍後再試。"));
+      setSubmissionError(() => () =>
+        getErrorMessage(error, driverMessage("m0103")),
+      );
     } finally {
       setSubmitting(false);
     }
@@ -520,11 +652,11 @@ export default function ShiftScreen() {
       <AppScreen scrollable={false}>
         <PageHeader
           title={driverStrings.shift.title}
-          subtitle="載入今日打卡記錄"
+          subtitle={driverMessage("m1453")}
         />
         <View style={styles.center}>
           <ActivityIndicator size="large" color={Tokens.colors.primary} />
-          <Text style={styles.loadingLabel}>載入班次資料中…</Text>
+          <Text style={styles.loadingLabel}>{driverMessage("m1460")}</Text>
         </View>
       </AppScreen>
     );
@@ -535,13 +667,13 @@ export default function ShiftScreen() {
       <AppScreen scrollable={false}>
         <PageHeader
           title={driverStrings.shift.title}
-          subtitle="班次功能未啟用"
+          subtitle={driverMessage("m1081")}
         />
         <EmptyState
-          title="班表追蹤暫停提供"
-          description="此功能目前未啟用，請稍後再試或先返回工作台。"
+          title={driverMessage("m1094")}
+          description={driverMessage("m0628")}
           icon="calendar-outline"
-          actionTitle="返回工作台"
+          actionTitle={driverMessage("m0907")}
           onAction={() => router.replace("/")}
           style={styles.fillState}
         />
@@ -554,7 +686,7 @@ export default function ShiftScreen() {
       <AppScreen scrollable={false}>
         <PageHeader
           title={driverStrings.shift.title}
-          subtitle="班次資料暫時無法載入"
+          subtitle={driverMessage("m1091")}
           rightElement={
             <IconButton
               icon="refresh"
@@ -562,15 +694,15 @@ export default function ShiftScreen() {
                 setLoading(true);
                 void loadShifts();
               }}
-              accessibilityLabel="重新整理班次資料"
+              accessibilityLabel={driverMessage("m1032")}
             />
           }
         />
         <EmptyState
-          title="班次資料暫時無法載入"
-          description={screenError}
+          title={driverMessage("m1091")}
+          description={localizeDriverText(screenError)}
           icon="alert-circle-outline"
-          actionTitle="重新整理"
+          actionTitle={driverMessage("m1030")}
           onAction={() => {
             setLoading(true);
             void loadShifts();
@@ -615,10 +747,11 @@ export default function ShiftScreen() {
           <BottomActionBar
             notice={
               activeShift
-                ? "完成下線打卡前，可先更新里程與位置。"
+                ? driverMessage("m0713")
                 : gateBlocked
-                  ? (gate?.blockingReason?.title ?? "尚未符合上線條件。")
-                  : "上線打卡後才會建立班次紀錄。"
+                  ? (localizeDriverText(gate?.blockingReason?.title) ??
+                    driverMessage("m0858"))
+                  : driverMessage("m0091")
             }
           >
             {activeShift ? (
@@ -626,7 +759,7 @@ export default function ShiftScreen() {
                 title={driverStrings.shift.punchOut}
                 onPress={handleClockOut}
                 variant="secondary"
-                loading={submitting}
+                loading={submitting || waitingForLocation}
                 disabled={hasValidationError}
                 style={[styles.bottomAction, styles.bottomDangerAction]}
                 textStyle={styles.bottomDangerText}
@@ -636,7 +769,7 @@ export default function ShiftScreen() {
                 title={driverStrings.shift.punchIn}
                 onPress={handleClockIn}
                 variant="primary"
-                loading={submitting}
+                loading={submitting || waitingForLocation}
                 disabled={hasValidationError || gateBlocked}
                 style={styles.bottomAction}
               />
@@ -646,61 +779,76 @@ export default function ShiftScreen() {
       >
         <PageHeader
           title={driverStrings.shift.title}
-          subtitle={activeShift ? "今日打卡記錄" : "準備開始班次"}
+          subtitle={
+            activeShift ? driverMessage("m0205") : driverMessage("m1386")
+          }
           rightElement={
             <IconButton
               icon="refresh"
               onPress={() => void loadShifts({ manual: true })}
               disabled={loading || submitting || refreshing}
-              accessibilityLabel="重新整理班次資料"
+              accessibilityLabel={driverMessage("m1032")}
             />
           }
         />
 
         {screenError ? (
-          <ErrorBanner message={`資料同步異常：${screenError}`} />
+          <ErrorBanner
+            message={driverMessage("m1428", [localizeDriverText(screenError)])}
+          />
         ) : null}
-        {submissionError ? <ErrorBanner message={submissionError} /> : null}
+        {submissionError ? (
+          <ErrorBanner message={localizeDriverText(submissionError)} />
+        ) : null}
 
         {activeShift ? (
           <View style={styles.heroCard}>
             <View style={styles.heroStatusRow}>
-              <StatusChip label="上班中" variant="success" dot />
+              <StatusChip label={driverMessage("m0083")} variant="success" dot />
             </View>
 
             <Text style={styles.heroValue}>
               {formatElapsedDuration(activeShift, now)}
             </Text>
             <Text style={styles.heroSubtitle}>
-              {`已工作 ${formatElapsedSentence(activeShift, now)} · 自 ${formatClockLabel(activeShift.clockedInAt)} 起`}
+              {driverMessage("m0120", [
+                formatElapsedSentence(activeShift, now),
+                formatClockLabel(activeShift.clockedInAt),
+              ])}
             </Text>
 
             <View style={styles.heroGrid}>
               {activeShift.vehicleId ? (
-                <HeroField label="車輛" value={activeShift.vehicleId} />
+                <HeroField
+                  label={driverMessage("m0762")}
+                  value={activeShift.vehicleId}
+                />
               ) : null}
               {activeShift.startOdometer != null ? (
                 <HeroField
-                  label="起始里程"
+                  label={driverMessage("m1104")}
                   value={formatOdometer(activeShift.startOdometer)}
                 />
               ) : null}
               {activeShift.startLocation ? (
-                <HeroField label="起始位置" value={activeShift.startLocation} />
+                <HeroField
+                  label={driverMessage("m1103")}
+                  value={activeShift.startLocation}
+                />
               ) : null}
               <HeroField
-                label="開始時間"
+                label={driverMessage("m1357")}
                 value={formatShiftDateTime(activeShift.clockedInAt)}
               />
             </View>
           </View>
         ) : (
           <SectionCard
-            title="上線前檢查"
+            title={driverMessage("m0093")}
             subtitle={
               gate?.canGoOnline
-                ? "已符合上線條件，可開始上線打卡。"
-                : "上線需通過定位權限、裝置與身分檢查。"
+                ? driverMessage("m0171")
+                : driverMessage("m0096")
             }
           >
             {gate ? (
@@ -709,11 +857,19 @@ export default function ShiftScreen() {
                   {gate.checks.map((check) => (
                     <View key={check.key} style={styles.gateCheckRow}>
                       <StatusChip
-                        label={check.satisfied ? "通過" : "未通過"}
+                        label={
+                          check.satisfied
+                            ? driverMessage("m1243")
+                            : driverMessage("m0395")
+                        }
                         variant={check.satisfied ? "success" : "danger"}
                       />
-                      <Text style={styles.gateCheckLabel}>{check.label}</Text>
-                      <Text style={styles.gateCheckDetail}>{check.detail}</Text>
+                      <Text style={styles.gateCheckLabel}>
+                        {localizeDriverText(check.label)}
+                      </Text>
+                      <Text style={styles.gateCheckDetail}>
+                        {localizeDriverText(check.detail)}
+                      </Text>
                     </View>
                   ))}
                 </View>
@@ -721,13 +877,15 @@ export default function ShiftScreen() {
                 {gate.blockingReason ? (
                   <View style={styles.gateReason}>
                     <Text style={styles.gateReasonTitle}>
-                      {gate.blockingReason.title}
+                      {localizeDriverText(gate.blockingReason.title)}
                     </Text>
                     <Text style={styles.gateReasonDescription}>
-                      {gate.blockingReason.description}
+                      {localizeDriverText(gate.blockingReason.description)}
                     </Text>
                     <ActionButton
-                      title={gate.blockingReason.actionLabel}
+                      title={localizeDriverText(
+                        gate.blockingReason.actionLabel,
+                      )}
                       onPress={() =>
                         void handleGateResolution(gate.blockingReason!)
                       }
@@ -738,59 +896,65 @@ export default function ShiftScreen() {
                 ) : null}
               </View>
             ) : (
-              <Text style={styles.gateChecking}>檢查上線條件中…</Text>
+              <Text style={styles.gateChecking}>{driverMessage("m1625")}</Text>
             )}
           </SectionCard>
         )}
 
         <SectionCard
-          title={activeShift ? "班次更新" : "上線設定"}
+          title={activeShift ? driverMessage("m1084") : driverMessage("m0094")}
           subtitle={
-            activeShift ? "下線前可補充目前里程與位置。" : "以下都可以不填。"
+            activeShift ? driverMessage("m0104") : driverMessage("m1785")
           }
         >
           {activeShift ? (
             <View>
               <FormField
-                label="目前里程表（選填）"
+                label={driverMessage("m0492")}
                 value={odometer}
                 onChangeText={setOdometer}
-                placeholder="例如 50000"
+                placeholder={driverMessage("m0822")}
                 keyboardType="numeric"
-                helpText="若需更新里程，請於下線前填寫。"
+                helpText={driverMessage("m1009")}
                 error={odometerError ?? undefined}
               />
 
               <FormField
-                label="目前位置（選填）"
+                label={driverMessage("m0469")}
                 value={location}
-                onChangeText={setLocation}
-                placeholder="例如 營運據點 B"
+                onChangeText={handleLocationChange}
+                placeholder={driverMessage("m0824")}
+                helpText={
+                  locationPermissionDenied ? driverMessage("m2022") : undefined
+                }
               />
             </View>
           ) : (
             <View>
               <FormField
-                label="車輛編號（選填）"
+                label={driverMessage("m0766")}
                 value={vehicleId}
                 onChangeText={setVehicleId}
-                placeholder="例如 ABC-1234"
+                placeholder={driverMessage("m0825")}
               />
 
               <FormField
-                label="位置（選填）"
+                label={driverMessage("m0703")}
                 value={location}
-                onChangeText={setLocation}
-                placeholder="例如 營運據點 A"
+                onChangeText={handleLocationChange}
+                placeholder={driverMessage("m0823")}
+                helpText={
+                  locationPermissionDenied ? driverMessage("m2022") : undefined
+                }
               />
 
               <FormField
-                label="里程表（選填）"
+                label={driverMessage("m0767")}
                 value={odometer}
                 onChangeText={setOdometer}
-                placeholder="例如 50000"
+                placeholder={driverMessage("m0822")}
                 keyboardType="numeric"
-                helpText="僅接受整數數字，留白則不送出里程資料。"
+                helpText={driverMessage("m1378")}
                 error={odometerError ?? undefined}
               />
             </View>
@@ -799,14 +963,16 @@ export default function ShiftScreen() {
 
         {activeShift ? (
           <SectionCard
-            title="平台可接單狀態"
+            title={driverMessage("m0325")}
             subtitle={
               availabilityItems.length > 0
-                ? `${onlinePlatforms} 個平台上線中，${readyPlatforms} 個平台目前可接單。`
-                : "目前沒有平台資料。"
+                ? driverMessage("m0049", [onlinePlatforms, readyPlatforms])
+                : driverMessage("m1786")
             }
           >
-            {presenceError ? <ErrorBanner message={presenceError} /> : null}
+            {presenceError ? (
+              <ErrorBanner message={localizeDriverText(presenceError)} />
+            ) : null}
 
             {availabilityItems.length > 0 ? (
               <View style={styles.availabilityList}>
@@ -818,7 +984,9 @@ export default function ShiftScreen() {
                     >
                       <View style={styles.availabilityTopRow}>
                         <Text style={styles.availabilityTitle}>
-                          {getDriverPlatformName(record.platformCode)}
+                          {localizeDriverText(
+                            getDriverPlatformName(record.platformCode),
+                          )}
                         </Text>
                         <StatusChip
                           label={assessment.statusLabel}
@@ -828,7 +996,11 @@ export default function ShiftScreen() {
 
                       <View style={styles.availabilityChipRow}>
                         <StatusChip
-                          label={record.status === "online" ? "已上線" : "離線"}
+                          label={
+                            record.status === "online"
+                              ? driverMessage("m0118")
+                              : driverMessage("m1640")
+                          }
                           variant={
                             record.status === "online" ? "success" : "default"
                           }
@@ -836,10 +1008,10 @@ export default function ShiftScreen() {
                         <StatusChip
                           label={
                             record.eligibility === "eligible"
-                              ? "資格正常"
+                              ? driverMessage("m1436")
                               : record.eligibility === "pending"
-                                ? "資格審核中"
-                                : "資格受限"
+                                ? driverMessage("m1444")
+                                : driverMessage("m1437")
                           }
                           variant={
                             record.eligibility === "eligible"
@@ -869,10 +1041,11 @@ export default function ShiftScreen() {
 
                       <View style={styles.availabilityMetaRow}>
                         <Text style={styles.availabilityMetaText}>
-                          最近同步{" "}
-                          {formatCompactDateTime(
-                            adapterStatus?.lastSyncAt ?? record.updatedAt,
-                          )}
+                          {driverMessage("m1259", [
+                            formatCompactDateTime(
+                              adapterStatus?.lastSyncAt ?? record.updatedAt,
+                            ),
+                          ])}
                         </Text>
                       </View>
                     </View>
@@ -883,7 +1056,7 @@ export default function ShiftScreen() {
               // Platform accounts are bound by the fleet, not in the app, so
               // the only next step a driver has is to contact dispatch.
               <Text style={styles.availabilitySummary}>
-                平台狀態有問題時請聯絡派車台。
+                {driverMessage("m1787")}
               </Text>
             )}
           </SectionCard>

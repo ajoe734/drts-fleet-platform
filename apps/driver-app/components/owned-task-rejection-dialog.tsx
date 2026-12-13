@@ -1,3 +1,6 @@
+import { localizeDriverText } from "@/lib/locale-presentation";
+import { driverMessage } from "@/lib/locale-presentation";
+import { useDriverLocale } from "@/lib/driver-locale-context";
 import { useEffect, useState } from "react";
 import {
   KeyboardAvoidingView,
@@ -30,6 +33,8 @@ export function OwnedTaskRejectionDialog({
   onCancel: () => void;
   onConfirm: (reasonNote?: string) => void;
 }) {
+  useDriverLocale();
+
   const [reasonNote, setReasonNote] = useState("");
   useEffect(() => setReasonNote(""), [taskId, visible]);
   if (!visible) return null;
@@ -49,15 +54,13 @@ export function OwnedTaskRejectionDialog({
         <View style={styles.dialog} accessibilityViewIsModal>
           <Card theme={driverCanvasTheme}>
             <Text style={styles.title} accessibilityRole="header">
-              婉拒此任務
+              {driverMessage("m1147")}
             </Text>
-            <Text style={styles.description}>
-              婉拒後，這筆訂單會交回調度重新派遣。
-            </Text>
-            <Field label="原因補充（選填）">
+            <Text style={styles.description}>{driverMessage("m1148")}</Text>
+            <Field label={driverMessage("m1060")}>
               <Input
                 theme={driverCanvasTheme}
-                ph="可補充婉拒原因"
+                ph={driverMessage("m0267")}
                 value={reasonNote}
                 onChangeText={setReasonNote}
                 editable={!busy}
@@ -65,10 +68,12 @@ export function OwnedTaskRejectionDialog({
             </Field>
             {error ? (
               <Text style={styles.error} accessibilityRole="alert">
-                {error}
+                {localizeDriverText(error)}
               </Text>
             ) : null}
-            {busy ? <Text style={styles.description}>婉拒送出中…</Text> : null}
+            {busy ? (
+              <Text style={styles.description}>{driverMessage("m1149")}</Text>
+            ) : null}
             <View style={styles.actions}>
               <Btn
                 theme={driverCanvasTheme}
@@ -76,14 +81,14 @@ export function OwnedTaskRejectionDialog({
                 onPress={onCancel}
                 disabled={busy}
               >
-                保留任務
+                {driverMessage("m0929")}
               </Btn>
               <Btn
                 theme={driverCanvasTheme}
                 onPress={() => onConfirm(reasonNote.trim() || undefined)}
                 disabled={busy}
               >
-                確認婉拒
+                {driverMessage("m1549")}
               </Btn>
             </View>
           </Card>

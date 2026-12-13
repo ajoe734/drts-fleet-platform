@@ -1,3 +1,4 @@
+import { driverMessage } from "@/lib/locale-presentation";
 import { Linking } from "react-native";
 import type { AcademyCourseDetail, AcademyModule } from "./types";
 
@@ -58,11 +59,11 @@ export interface AcademyMaterialOpenedSession extends AcademyMaterialOpenRequest
 export function getModuleTypeLabel(type: AcademyModule["type"]): string {
   switch (type) {
     case "video":
-      return "教學影片";
+      return driverMessage("m1195");
     case "sop":
-      return "SOP 指引";
+      return driverMessage("m1698");
     case "article":
-      return "專業講義";
+      return driverMessage("m1151");
     default:
       return type;
   }
@@ -74,13 +75,13 @@ export function getMaterialActionLabel(
 ): string {
   switch (type) {
     case "video":
-      return reopened ? "重新播放教學影片" : "播放教學影片";
+      return reopened ? driverMessage("m1028") : driverMessage("m1532");
     case "sop":
-      return reopened ? "重新開啟 SOP 教材" : "開啟 SOP 教材";
+      return reopened ? driverMessage("m1021") : driverMessage("m1368");
     case "article":
-      return reopened ? "重新閱讀專業講義" : "閱讀專業講義";
+      return reopened ? driverMessage("m1029") : driverMessage("m1601");
     default:
-      return reopened ? "重新開啟教材" : "開啟教材";
+      return reopened ? driverMessage("m1022") : driverMessage("m1373");
   }
 }
 
@@ -89,26 +90,26 @@ export function getMaterialActiveStatusLabel(
 ): string {
   switch (type) {
     case "video":
-      return "已啟動教學影片播放";
+      return driverMessage("m0169");
     case "sop":
-      return "已開啟 SOP 指引教材";
+      return driverMessage("m0176");
     case "article":
-      return "已開啟專業講義教材";
+      return driverMessage("m0177");
     default:
-      return "已開啟教材資源";
+      return driverMessage("m0178");
   }
 }
 
 export function getMaterialReadinessHint(type: AcademyModule["type"]): string {
   switch (type) {
     case "video":
-      return "請點擊下方按鈕啟動播放器觀看本單元教學影片。";
+      return driverMessage("m1594");
     case "sop":
-      return "請點擊下方按鈕開啟並研讀本單元 SOP 標準作業指引。";
+      return driverMessage("m1596");
     case "article":
-      return "請點擊下方按鈕開啟並閱讀本單元專業知識講義。";
+      return driverMessage("m1597");
     default:
-      return "請點擊下方按鈕開啟本單元教材資源。";
+      return driverMessage("m1595");
   }
 }
 
@@ -195,7 +196,7 @@ export function resolveAcademyMaterialResource(
 
 export function formatAcademyMaterialError(
   error: unknown,
-  fallback = "開啟教材資源失敗，請確認網路或閱讀器狀態後重試。",
+  fallback = driverMessage("m1374"),
 ): string {
   if (error instanceof Error && error.message.trim()) {
     return error.message.trim();
@@ -247,13 +248,11 @@ export async function openAcademyMaterialResource(
     if (typeof linking?.canOpenURL === "function") {
       const supported = await linking.canOpenURL(resolution.url);
       if (!supported) {
-        throw new Error(
-          "裝置目前無法開啟此教材連結，請確認外部播放器或閱讀器設定。",
-        );
+        throw new Error(driverMessage("m1406"));
       }
     }
     if (typeof linking?.openURL !== "function") {
-      throw new Error("教材開啟介面不可用，請稍後重試。");
+      throw new Error(driverMessage("m1189"));
     }
     outcome = await linking.openURL(resolution.url);
   }

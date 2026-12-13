@@ -12,6 +12,62 @@ function configuredGoogleServicesFile(value: string | undefined) {
   }
 }
 
+function firstNonEmpty(...values: Array<string | undefined>) {
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
+function isHttpsUrl(value: string) {
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function configuredLegalPolicy() {
+  const termsUrl = firstNonEmpty(
+    process.env.EXPO_PUBLIC_PASSENGER_TERMS_URL,
+    process.env.EXPO_PUBLIC_TERMS_URL,
+    process.env.NEXT_PUBLIC_TERMS_URL,
+  );
+  const privacyUrl = firstNonEmpty(
+    process.env.EXPO_PUBLIC_PASSENGER_PRIVACY_URL,
+    process.env.EXPO_PUBLIC_PRIVACY_URL,
+    process.env.NEXT_PUBLIC_PRIVACY_URL,
+  );
+  const termsVersion = firstNonEmpty(
+    process.env.EXPO_PUBLIC_PASSENGER_TERMS_VERSION,
+    process.env.EXPO_PUBLIC_TERMS_VERSION,
+    process.env.NEXT_PUBLIC_TERMS_VERSION,
+  );
+  const privacyVersion = firstNonEmpty(
+    process.env.EXPO_PUBLIC_PASSENGER_PRIVACY_VERSION,
+    process.env.EXPO_PUBLIC_PRIVACY_VERSION,
+    process.env.NEXT_PUBLIC_PRIVACY_VERSION,
+  );
+  if (
+    !termsUrl ||
+    !privacyUrl ||
+    !termsVersion ||
+    !privacyVersion ||
+    !isHttpsUrl(termsUrl) ||
+    !isHttpsUrl(privacyUrl)
+  ) {
+    return { configured: false as const };
+  }
+  return {
+    configured: true as const,
+    termsUrl,
+    privacyUrl,
+    termsVersion,
+    privacyVersion,
+  };
+}
+
 /** Primary temporary identifiers; original Store/signing decision is external. */
 export default function passengerAppConfig(): ExpoConfig {
   const androidGoogleServicesFile = configuredGoogleServicesFile(
@@ -73,6 +129,7 @@ export default function passengerAppConfig(): ExpoConfig {
       passengerNativeMaps: {
         androidApiKeyConfigured: Boolean(androidApiKey),
       },
+      passengerLegalPolicy: configuredLegalPolicy(),
     },
   };
 }

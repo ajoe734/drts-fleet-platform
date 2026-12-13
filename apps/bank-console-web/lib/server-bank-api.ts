@@ -1,6 +1,19 @@
 import "server-only";
 
 import type { ApiListData, ApiSuccessEnvelope } from "@drts/contracts";
+import {
+  getBankConsoleApiRoleCode,
+  getBankConsoleApiScopes,
+  type BankConsoleRole,
+} from "./session";
+
+// Callers that have not yet been updated to pass the actual signed-in bank
+// role (see verifyAuthenticatedIdentityAndRole in ./session) must not fall
+// back to the broadest tenant_admin scope set -- that was this module's old
+// unconditional default. bank_ops_viewer has no write scopes at all, so
+// defaulting to it here can only make an unmigrated call stricter than
+// before, never looser.
+const DEFAULT_BANK_API_ROLE: BankConsoleRole = "bank_ops_viewer";
 
 const DEFAULT_API_BASE_URL = "http://localhost:3001";
 const METADATA_IDENTITY_TOKEN_URL =
@@ -31,12 +44,18 @@ async function mintMetadataIdentityToken(
   }
 }
 
-async function buildDefaultHeaders(tenantId: string, actorId: string) {
+async function buildDefaultHeaders(
+  tenantId: string,
+  actorId: string,
+  role: BankConsoleRole,
+) {
   const headers: Record<string, string> = {
     "x-actor-type": "tenant_admin",
     "x-actor-id": actorId,
     "x-realm": "tenant",
     "x-tenant-id": tenantId,
+    "x-roles": getBankConsoleApiRoleCode(role),
+    "x-scopes": getBankConsoleApiScopes(role).join(","),
   };
   const apiUrl = resolveServerApiBaseUrl();
   const protectedAudience = process.env.DRTS_API_AUTH_AUDIENCE?.trim();
@@ -58,11 +77,59 @@ async function buildDefaultHeaders(tenantId: string, actorId: string) {
 
 const DEFAULT_API_TIMEOUT_MS = 5000;
 
+export class BankApiHttpError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly apiMessage: string;
+  readonly bodyText: string;
+
+  constructor(
+    status: number,
+    statusText: string,
+    bodyText: string,
+    code = "UPSTREAM_ERROR",
+    apiMessage?: string,
+  ) {
+    super(`Bank API ${status} ${statusText}: ${bodyText.slice(0, 240)}`);
+    this.name = "BankApiHttpError";
+    this.status = status;
+    this.code = code;
+    this.apiMessage = apiMessage || bodyText.slice(0, 240) || statusText;
+    this.bodyText = bodyText;
+  }
+}
+
+function parseApiErrorBody(bodyText: string): {
+  code?: string;
+  message?: string;
+} {
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      error?: { code?: unknown; message?: unknown };
+    };
+    return {
+      ...(typeof parsed?.error?.code === "string"
+        ? { code: parsed.error.code }
+        : {}),
+      ...(typeof parsed?.error?.message === "string"
+        ? { message: parsed.error.message }
+        : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 async function unwrap<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const message = await response.text().catch(() => "");
-    throw new Error(
-      `Bank API ${response.status} ${response.statusText}: ${message.slice(0, 240)}`,
+    const parsed = parseApiErrorBody(message);
+    throw new BankApiHttpError(
+      response.status,
+      response.statusText,
+      message,
+      parsed.code,
+      parsed.message,
     );
   }
 
@@ -80,10 +147,11 @@ export async function bankApiGet<T>(
   path: string,
   tenantId: string,
   actorId: string,
+  role: BankConsoleRole = DEFAULT_BANK_API_ROLE,
 ): Promise<T> {
   const timeoutMs =
     Number(process.env.BANK_API_TIMEOUT_MS) || DEFAULT_API_TIMEOUT_MS;
-  const headers = await buildDefaultHeaders(tenantId, actorId);
+  const headers = await buildDefaultHeaders(tenantId, actorId, role);
   const response = await fetch(new URL(path, `${resolveServerApiBaseUrl()}/`), {
     cache: "no-store",
     headers,
@@ -92,12 +160,64 @@ export async function bankApiGet<T>(
   return unwrap<T>(response);
 }
 
+export async function bankApiPost<T>(
+  path: string,
+  tenantId: string,
+  actorId: string,
+  role: BankConsoleRole = DEFAULT_BANK_API_ROLE,
+  body: unknown,
+  options: { idempotencyKey?: string | null } = {},
+): Promise<T> {
+  const timeoutMs =
+    Number(process.env.BANK_API_TIMEOUT_MS) || DEFAULT_API_TIMEOUT_MS;
+  const headers = await buildDefaultHeaders(tenantId, actorId, role);
+  headers["content-type"] = "application/json";
+  if (options.idempotencyKey?.trim()) {
+    headers["idempotency-key"] = options.idempotencyKey.trim();
+  }
+  const response = await fetch(new URL(path, `${resolveServerApiBaseUrl()}/`), {
+    method: "POST",
+    cache: "no-store",
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  return unwrap<T>(response);
+}
+
+export async function bankApiFetchRaw(
+  path: string,
+  tenantId: string,
+  actorId: string,
+  role: BankConsoleRole = DEFAULT_BANK_API_ROLE,
+  options: { accept?: string } = {},
+): Promise<Response> {
+  const timeoutMs =
+    Number(process.env.BANK_API_TIMEOUT_MS) || DEFAULT_API_TIMEOUT_MS;
+  const headers = await buildDefaultHeaders(tenantId, actorId, role);
+  if (options.accept) {
+    headers.accept = options.accept;
+  }
+  return fetch(new URL(path, `${resolveServerApiBaseUrl()}/`), {
+    method: "GET",
+    cache: "no-store",
+    headers,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+}
+
 export async function bankApiGetList<T>(
   path: string,
   tenantId: string,
   actorId: string,
+  role: BankConsoleRole = DEFAULT_BANK_API_ROLE,
 ): Promise<T[]> {
-  const data = await bankApiGet<ApiListData<T> | T[]>(path, tenantId, actorId);
+  const data = await bankApiGet<ApiListData<T> | T[]>(
+    path,
+    tenantId,
+    actorId,
+    role,
+  );
   if (Array.isArray(data)) {
     return data;
   }

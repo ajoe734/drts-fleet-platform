@@ -27,6 +27,8 @@ from control_plane.runtime.supervisor_runtime import summarize_command_for_activ
 
 
 CHATGPT_USAGE_LIMIT = "You have hit your ChatGPT usage limit (plus plan). Try again in ~42 min."
+# pi's openai-codex provider, verbatim from a 2026-12-08 Pi chair run.
+CODEX_USAGE_LIMIT_REACHED = "Codex error: The usage limit has been reached"
 
 
 def _config(tmp: Path, pi_settings: dict) -> dict:
@@ -160,6 +162,19 @@ class PiStreamFailureDetectionTests(unittest.TestCase):
         self.assertEqual(signal.reason, CHATGPT_USAGE_LIMIT)
         self.assertEqual(signal.source, "pi_assistant_error")
         self.assertTrue(signal.provider_pause_authorized)
+
+    def test_codex_usage_limit_reached_is_an_authorized_quota_wall(self) -> None:
+        lines = [
+            _assistant_end("error", CODEX_USAGE_LIMIT_REACHED),
+            json.dumps({"type": "agent_end", "messages": [], "willRetry": False}),
+            json.dumps({"type": "agent_settled"}),
+        ]
+        signal = detect_failure_signal_in_lines(lines)
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.source, "pi_assistant_error")
+        self.assertTrue(signal.provider_pause_authorized)
+        decision = classify_failure({}, {"provider": "pi"}, CODEX_USAGE_LIMIT_REACHED)
+        self.assertEqual(decision.kind, FailureKind.QUOTA_TERMINAL)
 
     def test_run_that_pi_is_still_retrying_is_left_alone(self) -> None:
         failed_attempt = [

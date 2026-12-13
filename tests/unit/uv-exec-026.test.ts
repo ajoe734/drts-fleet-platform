@@ -15,9 +15,7 @@ import {
   runVoiceDialogue,
   type ControlledReadback,
 } from "../../apps/voice-media-worker/src";
-import {
-  voiceToolProposalSchema,
-} from "@drts/contracts";
+import { voiceToolProposalSchema } from "@drts/contracts";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -56,9 +54,15 @@ describe("UV-EXEC-026: OpenAI Realtime Single Candidate Selection & Protocol Fix
     });
 
     // 3. Official documentation citations
-    expect(OPENAI_REALTIME_DOCS_REF).toBe("https://developers.openai.com/api/docs/guides/realtime");
-    expect(OPENAI_REALTIME_SIP_REF).toBe("https://developers.openai.com/api/docs/guides/realtime-sip");
-    expect(OPENAI_REALTIME_COSTS_REF).toBe("https://developers.openai.com/api/docs/guides/realtime-costs");
+    expect(OPENAI_REALTIME_DOCS_REF).toBe(
+      "https://developers.openai.com/api/docs/guides/realtime",
+    );
+    expect(OPENAI_REALTIME_SIP_REF).toBe(
+      "https://developers.openai.com/api/docs/guides/realtime-sip",
+    );
+    expect(OPENAI_REALTIME_COSTS_REF).toBe(
+      "https://developers.openai.com/api/docs/guides/realtime-costs",
+    );
   });
 
   it("fails closed in production mode: rejects unverified account credentials with voice_fixture_forbidden", () => {
@@ -87,7 +91,7 @@ describe("UV-EXEC-026: OpenAI Realtime Single Candidate Selection & Protocol Fix
     expect(created.type).toBe("session.created");
     expect(created.session.modalities).toEqual(["text", "audio"]);
     expect(created.session.voice).toBe("shimmer");
-    expect(created.session.tools).toHaveLength(5);
+    expect(created.session.tools).toHaveLength(19);
 
     // Client event: session.update
     adapter.sendClientEvent({
@@ -132,9 +136,12 @@ describe("UV-EXEC-026: Shared Gate Fencing, Cancellation & Truncation", () => {
       },
     });
 
-    const adapter = new OpenAiRealtimeFixtureAdapter(DEFAULT_OPENAI_REALTIME_PROFILE, {
-      fence,
-    });
+    const adapter = new OpenAiRealtimeFixtureAdapter(
+      DEFAULT_OPENAI_REALTIME_PROFILE,
+      {
+        fence,
+      },
+    );
     adapter.connect("fixture-token");
 
     // Assistant is speaking readback audio
@@ -192,11 +199,18 @@ describe("UV-EXEC-026: Shared Gate Fencing, Cancellation & Truncation", () => {
     // Start readback
     await controller.readback(readbackPlan);
 
-    const adapter = new OpenAiRealtimeFixtureAdapter(DEFAULT_OPENAI_REALTIME_PROFILE, {
-      confirmationController: controller,
-    });
+    const adapter = new OpenAiRealtimeFixtureAdapter(
+      DEFAULT_OPENAI_REALTIME_PROFILE,
+      {
+        confirmationController: controller,
+      },
+    );
     adapter.connect("fixture-token");
-    adapter.simulateAssistantSpeaking("resp-readback", "item-readback-001", 850);
+    adapter.simulateAssistantSpeaking(
+      "resp-readback",
+      "item-readback-001",
+      850,
+    );
 
     // Barge-in occurs while readback is active
     await adapter.handleBargeIn(850);
@@ -206,7 +220,11 @@ describe("UV-EXEC-026: Shared Gate Fencing, Cancellation & Truncation", () => {
 
     // Attempting to request confirmation proof must be rejected
     await expect(
-      controller.requestConfirmation("play-readback-123", false, async () => ({})),
+      controller.requestConfirmation(
+        "play-readback-123",
+        false,
+        async () => ({}),
+      ),
     ).rejects.toThrow("voice_confirmation_reask");
   });
 });
@@ -221,12 +239,20 @@ describe("UV-EXEC-026: Tool Gateway, In-Flight Correction & Transaction Proof", 
       output_index: 0,
       call_id: "call_geo_123",
       name: "resolve_location",
-      arguments: JSON.stringify({ query: "台北市信義區市府路1號" }),
+      arguments: JSON.stringify({
+        mode: "search",
+        field: "pickup",
+        description: "台北市信義區市府路1號",
+      }),
     };
 
     const proposal = parseRealtimeFunctionCall(rawEvent);
     expect(proposal.name).toBe("resolve_location");
-    expect(proposal.args).toEqual({ query: "台北市信義區市府路1號" });
+    expect(proposal.args).toEqual({
+      mode: "search",
+      field: "pickup",
+      description: "台北市信義區市府路1號",
+    });
 
     // Validate that the proposal conforms to @drts/contracts schema
     expect(voiceToolProposalSchema.safeParse(proposal).success).toBe(true);
@@ -245,7 +271,7 @@ describe("UV-EXEC-026: Tool Gateway, In-Flight Correction & Transaction Proof", 
         name: "unauthorized_admin_tool",
         arguments: "{}",
       }),
-    ).toThrow("violates tool proposal schema");
+    ).toThrow("violates 19-tool schema");
 
     // 2. Missing required parameters
     expect(() =>
@@ -259,7 +285,7 @@ describe("UV-EXEC-026: Tool Gateway, In-Flight Correction & Transaction Proof", 
         name: "resolve_location",
         arguments: "{}",
       }),
-    ).toThrow("violates tool proposal schema");
+    ).toThrow("violates 19-tool schema");
   });
 
   it("prevents direct database mutation: forbids model proposal from creating orders without confirmation gate", () => {
@@ -315,7 +341,10 @@ describe("UV-EXEC-026: Tool Gateway, In-Flight Correction & Transaction Proof", 
     });
     expect(output.tools).toHaveLength(1);
     expect(output.tools[0]?.name).toBe("resolve_location");
-    expect((output.tools[0]?.args as { query?: string } | undefined)?.query).toBe("西門町");
+    expect(
+      (output.tools[0]?.args as { description?: string } | undefined)
+        ?.description,
+    ).toBe("西門町");
   });
 
   it("handles emergency safety intent and triggers handoff with urgent_safety reason", async () => {
@@ -332,18 +361,16 @@ describe("UV-EXEC-026: Tool Gateway, In-Flight Correction & Transaction Proof", 
       signal: new AbortController().signal,
     };
 
-    const output = await runVoiceDialogue(
-      adapter,
-      request,
-      () => 1,
-      false,
-    );
+    const output = await runVoiceDialogue(adapter, request, () => 1, false);
 
     expect(output.intent).toBe("emergency");
     expect(output.terminal).toBe("handoff");
     expect(output.tools[0]).toMatchObject({
       name: "request_handoff",
-      args: { reason: "urgent_safety" },
+      args: {
+        initiated_by: "assistant_judgment",
+        reason_summary: "urgent_safety",
+      },
     });
   });
 

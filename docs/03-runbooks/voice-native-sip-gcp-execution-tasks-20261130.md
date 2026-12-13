@@ -1,5 +1,9 @@
 # 原生語音叫車、SIP 與 GCP 執行任務
 
+> **2026-12-07 目標設計更新：** 本文的「工作包所依據的對話、工具、確認與轉接設計」不再作為新版語音客服的設計依據。
+> 已確認方向見 [SD-DP-20261207-001](../01-decisions/SD-DP-20261207-001-llm-voice-customer-service.md)，完整設計由[目標架構](../02-architecture/target-voice-customer-service-architecture.md)統一導覽。
+> 本文保留為原設計／原驗收的追溯；仍適用的 PBX、交易、去重、資料歸屬與稽核基礎繼續沿用。新文件不表示新版已實作或部署，原有通過紀錄也不等於新目標驗收通過。
+
 本波涵蓋 15 項可在版本庫內完成的工作及 2 項需外部授權的工作。各項的負責人、跨模型家族審查人、依賴、可寫範圍、驗收、測試指令與證據交付均以任務清單為準。實際派工狀態由 supervisor 的正式任務板管理。[任務清單](../../tools/task-dispatch/manifests/voice-native-sip-gcp-20261130.json)
 
 依據 PR #3502 的固定版本 `abcf338b646fece884647c396a51e9271786ce1e`。架構審查有條件同意設計方向，外部資源、試點與正式服務須取得各自的授權。[架構](https://github.com/ajoe734/drts-fleet-platform/blob/abcf338b646fece884647c396a51e9271786ce1e/docs/02-architecture/voice-native-sip-gcp-architecture-20261130.md) · [對話治理](https://github.com/ajoe734/drts-fleet-platform/blob/abcf338b646fece884647c396a51e9271786ce1e/docs/02-architecture/voice-rag-and-dialogue-governance-20261130.md) · [實作計畫](https://github.com/ajoe734/drts-fleet-platform/blob/abcf338b646fece884647c396a51e9271786ce1e/docs/03-runbooks/voice-native-sip-gcp-implementation-plan-20261130.md) · [建置手冊](https://github.com/ajoe734/drts-fleet-platform/blob/abcf338b646fece884647c396a51e9271786ce1e/docs/03-runbooks/voice-sip-trunk-gcp-provisioning-runbook-20261130.md) · [審查紀錄](https://github.com/ajoe734/drts-fleet-platform/blob/abcf338b646fece884647c396a51e9271786ce1e/docs/04-uat/voice-native-sip-gcp-architecture-review-20261130.md)

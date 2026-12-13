@@ -84,7 +84,13 @@ import {
   subscribeTrackingDiagnostic,
   type TrackingDiagnosticState,
 } from "@/lib/driver-tracking-recovery";
+import { getDriverLocale } from "@/lib/driver-locale";
+import {
+  useDriverLocale,
+  useDriverStringResources,
+} from "@/lib/driver-locale-context";
 import { resetDriverAppToOnboarding } from "@/lib/driver-identity-routing";
+import { driverMessage, localizeDriverText } from "@/lib/locale-presentation";
 import { formatMoney } from "@/lib/money";
 import {
   actualFareFields,
@@ -95,6 +101,7 @@ import {
 import {
   formatDriverServiceProductLabel,
   formatDriverTaskStatusLabel,
+  formatForwardedDriverActionMessage,
   readDriverServiceProductCode,
 } from "@/lib/operational-labels";
 import {
@@ -104,13 +111,12 @@ import {
   type TripExperienceState,
   type TripPrimaryActionKey,
 } from "@/lib/trip-workflow";
-import {
-  driverStrings,
-  driverTaskActionLabels,
-  driverTripActionSuccessLabels,
-} from "@/lib/strings";
+import { getDriverStringResources } from "@/lib/strings";
 import { usePendingCompletionReplay } from "@/lib/use-pending-completion-replay";
-import { buildDriverTripNavigationModel } from "@/lib/driver-navigation";
+import {
+  buildDriverTripNavigationModel,
+  formatDriverNavigationStopLabel,
+} from "@/lib/driver-navigation";
 
 function ActionButton({
   label,
@@ -238,6 +244,7 @@ function StatusDot({
 }
 
 function RouteLockedBadge() {
+  const { driverStrings } = useDriverStringResources();
   return (
     <Pill theme={driverCanvasTheme} tone="warn" dot>
       {driverStrings.trip.routeLocked}
@@ -258,11 +265,12 @@ const HEARTBEAT_TRACKED_TASK_STATUSES = new Set([
 ]);
 
 function formatTripActionSuccessLabel(action: TripPrimaryActionKey): string {
-  return driverTripActionSuccessLabels[action];
+  return getDriverStringResources(getDriverLocale())
+    .driverTripActionSuccessLabels[action];
 }
 
 function getErrorMessage(error: unknown): string {
-  return formatDriverError(error, "發生未知錯誤。");
+  return formatDriverError(error, driverMessage("m1311"));
 }
 
 function getCanvasToneSet(tone: CanvasTone) {
@@ -368,7 +376,9 @@ function formatTimestamp(value: string | null | undefined): string | null {
 }
 
 /** One fixed line; raw platform sync text is ops wording, not driver copy. */
-const PLATFORM_SYNC_PROBLEM_COPY = "平台同步有問題，請聯絡派車台。";
+function getPlatformSyncProblemCopy(): string {
+  return driverMessage("m1982");
+}
 
 // Fulfillment facts come from the selected task's existing owned-order read.
 // These are booking details, not a claim of external program verification.
@@ -376,7 +386,8 @@ function getPartnerFulfillmentRows(
   order: OwnedOrderRecord | null,
 ): { label: string; value: string }[] | null {
   if (!order || order.serviceBucket !== "business_dispatch") return null;
-  const copy = driverStrings.trip.fulfillment;
+  const copy =
+    getDriverStringResources(getDriverLocale()).driverStrings.trip.fulfillment;
   const text = (value: string | null | undefined) =>
     typeof value === "string" && value.trim() ? value.trim() : copy.notProvided;
   const count = (value: number | null | undefined) =>
@@ -456,7 +467,8 @@ function getPhoneFulfillmentRows(
     task?.orderId === order.orderId
       ? (task.bookingRequirements ?? order.bookingRequirements)
       : order.bookingRequirements;
-  const copy = driverStrings.trip.fulfillment;
+  const copy =
+    getDriverStringResources(getDriverLocale()).driverStrings.trip.fulfillment;
   const text = (value: string | null | undefined) =>
     typeof value === "string" && value.trim() ? value.trim() : copy.notProvided;
   const count = (value: number | null | undefined) =>
@@ -496,18 +508,18 @@ function getPhoneFulfillmentRows(
 
 function formatPickupStopTime(order: OwnedOrderRecord | null): string {
   const start = formatShortTime(order?.reservationWindowStart);
-  return start ? `預計 ${start}` : "時間待同步";
+  return start ? driverMessage("m1467", [start]) : driverMessage("m1073");
 }
 
 function formatDropoffStopTime(order: OwnedOrderRecord | null): string {
   const end = formatShortTime(order?.reservationWindowEnd);
   if (end) {
-    return `預計 ${end}`;
+    return driverMessage("m1467", [end]);
   }
   if (order?.etaSnapshot?.etaMinutes != null) {
-    return `約 ${order.etaSnapshot.etaMinutes} 分後`;
+    return driverMessage("m1004", [order.etaSnapshot.etaMinutes]);
   }
-  return "時間待同步";
+  return driverMessage("m1073");
 }
 
 function getTrackingDescriptor(
@@ -517,43 +529,44 @@ function getTrackingDescriptor(
   recordingActive: boolean,
   taskStatus: string | null | undefined,
 ) {
+  const localizedTrackingMessage = localizeDriverText(locationTrackingMessage);
   if (isForwardedTrip) {
     return {
-      label: "未啟用",
+      label: driverMessage("m0392"),
       tone: "neutral" as const,
-      detail: "平台訂單不記錄里程。",
+      detail: driverMessage("m1983"),
     };
   }
 
   if (recordingActive) {
     return {
-      label: "錄製中",
+      label: driverMessage("m1617"),
       tone: "danger" as const,
-      detail: locationTrackingMessage ?? "里程與時長正在即時更新。",
+      detail: localizedTrackingMessage ?? driverMessage("m0769"),
     };
   }
 
   if (taskStatus === "completed") {
     return {
-      label: "已結束",
+      label: driverMessage("m0175"),
       tone: "neutral" as const,
-      detail: "追蹤已結束，不再更新里程與時長。",
+      detail: driverMessage("m1984"),
     };
   }
 
   if (taskStatus === "cancelled" || taskStatus === "rejected") {
     return {
-      label: "已停止",
+      label: driverMessage("m0163"),
       tone: "neutral" as const,
-      detail: "此任務已結束，追蹤已停止，不再更新里程與時長。",
+      detail: driverMessage("m0637"),
     };
   }
 
   if (locationTrackingState === "requesting_permission") {
     return {
-      label: "等待授權",
+      label: driverMessage("m1323"),
       tone: "warning" as const,
-      detail: "定位權限確認後，才會開始記錄實際里程與時長。",
+      detail: driverMessage("m0848"),
     };
   }
 
@@ -562,18 +575,16 @@ function getTrackingDescriptor(
     locationTrackingState === "error"
   ) {
     return {
-      label: "需處理",
+      label: driverMessage("m1517"),
       tone: "warning" as const,
-      detail:
-        locationTrackingMessage ??
-        "定位追蹤暫時不可用，恢復後才能完整寫入行程資料。",
+      detail: localizedTrackingMessage ?? driverMessage("m0846"),
     };
   }
 
   return {
-    label: "待開始",
+    label: driverMessage("m0960"),
     tone: "neutral" as const,
-    detail: "開始行程後會開始記錄里程與時長。",
+    detail: driverMessage("m1985"),
   };
 }
 
@@ -638,25 +649,26 @@ function describeForwardedActionOutcome(
 ): { title: string; tone: StatusTone } {
   switch (outcome) {
     case "accept_pending":
-      return { title: "已送出接單，等待平台確認", tone: "warning" };
+      return { title: driverMessage("m0155"), tone: "warning" };
     case "confirmed_by_platform":
-      return { title: "平台已確認接單", tone: "success" };
+      return { title: driverMessage("m0316"), tone: "success" };
     case "completed_synced":
-      return { title: "平台已同步此訂單完成", tone: "neutral" };
+      return { title: driverMessage("m0309"), tone: "neutral" };
     case "lost_race":
-      return { title: "其他司機已被平台確認", tone: "neutral" };
+      return { title: driverMessage("m0834"), tone: "neutral" };
     case "cancelled_by_platform":
-      return { title: "來源平台已取消此訂單", tone: "neutral" };
+      return { title: driverMessage("m0795"), tone: "neutral" };
     case "sync_failed":
-      return { title: "平台同步異常，需派車台處理", tone: "danger" };
+      return { title: driverMessage("m0331"), tone: "danger" };
     case "rejected":
       return {
-        title: action === "reject" ? "已婉拒此平台訂單" : "此訂單已不再可接單",
+        title:
+          action === "reject" ? driverMessage("m0165") : driverMessage("m0645"),
         tone: "neutral",
       };
   }
 
-  return { title: "平台同步結果已更新", tone: "neutral" };
+  return { title: driverMessage("m0332"), tone: "neutral" };
 }
 
 function getTripStatusPresentation(
@@ -669,107 +681,108 @@ function getTripStatusPresentation(
   tone: StatusTone;
   detail: string;
 } {
+  const localizedTrackingMessage = localizeDriverText(locationTrackingMessage);
   switch (state) {
     case "forwarded_offered":
       return {
-        label: "平台訂單可接單",
+        label: driverMessage("m0344"),
         tone: "warning",
-        detail: "接受後將送交平台確認，可能被其他司機搶走。",
+        detail: driverMessage("m1172"),
       };
     case "forwarded_pending":
       return {
-        label: "等待平台確認",
+        label: driverMessage("m1317"),
         tone: "warning",
-        detail: "已送出接單，請暫勿開始行程。",
+        detail: driverMessage("m0156"),
       };
     case "forwarded_confirmed":
       return {
-        label: "平台已確認",
+        label: driverMessage("m0313"),
         tone: "success",
-        detail: "可以繼續這趟行程，請遵守平台規則。",
+        detail: driverMessage("m1986"),
       };
     case "forwarded_completed":
       return {
-        label: "平台已完成",
+        label: driverMessage("m0310"),
         tone: "neutral",
-        detail: "這筆平台訂單已完成，不需要再操作。",
+        detail: driverMessage("m1987"),
       };
     case "forwarded_lost":
       return {
-        label: "其他司機已接",
+        label: driverMessage("m0833"),
         tone: "neutral",
-        detail: "這筆平台訂單已結束，不需要再操作。",
+        detail: driverMessage("m1988"),
       };
     case "forwarded_cancelled":
       return {
-        label: "平台取消",
+        label: driverMessage("m0338"),
         tone: "neutral",
-        detail: "來源平台已取消訂單，請等待下一筆任務。",
+        detail: driverMessage("m0797"),
       };
     case "sync_failed":
       return {
-        label: "同步異常",
+        label: driverMessage("m0588"),
         tone: "danger",
-        detail: "需派車台處理，請等待指示。",
+        detail: driverMessage("m1500"),
       };
     case "owned_active":
     default:
       switch (task?.status) {
         case "pending_acceptance":
           return {
-            label: "待確認接單",
+            label: driverMessage("m0971"),
             tone: "warning",
-            detail: "請先確認任務，接著前往上車點。",
+            detail: driverMessage("m1989"),
           };
         case "accepted":
         case "enroute_pickup":
           return {
-            label: "前往上車點",
+            label: driverMessage("m0933"),
             tone: "success",
-            detail: "請依路線前往乘客或指定接送地點。",
+            detail: driverMessage("m1577"),
           };
         case "arrived_pickup":
           return {
-            label: "已抵達上車點",
+            label: driverMessage("m0140"),
             tone: "success",
-            detail: "確認乘客上車後即可開始行程。",
+            detail: driverMessage("m1548"),
           };
         case "on_trip":
           if (locationTrackingState === "active") {
             return {
-              label: "行程錄製中",
+              label: driverMessage("m0697"),
               tone: "success",
-              detail: locationTrackingMessage ?? "里程與時長正在即時更新。",
+              detail: localizedTrackingMessage ?? driverMessage("m0769"),
             };
           }
           return {
-            label: "行程進行中",
+            label: driverMessage("m0690"),
             tone: "success",
-            detail: "定位追蹤啟用後，會持續寫入里程與時長。",
+            detail: driverMessage("m0845"),
           };
         case "proof_pending":
           return {
-            label: "待補完單佐證",
+            label: driverMessage("m0961"),
             tone: "warning",
-            detail: "完單前需補齊照片、簽收或費用佐證。",
+            detail: driverMessage("m0725"),
           };
         case "cancelled":
           return {
-            label: "任務已取消",
+            label: driverMessage("m0550"),
             tone: "neutral",
-            detail: "此任務已取消，請勿繼續接送。原訂單與任務紀錄仍可查閱。",
+            detail: driverMessage("m0636"),
           };
         case "rejected":
           return {
-            label: "已婉拒任務",
+            label: driverMessage("m0164"),
             tone: "neutral",
-            detail: "已送出婉拒，此任務不再需要接送。請等待新的派遣任務。",
+            detail: driverMessage("m0154"),
           };
         case "completed":
           return {
-            label: "行程已完成",
+            label: driverMessage("m0682"),
             tone: "neutral",
-            detail: "任務已完成，等待同步最新結果。",
+            detail: driverMessage("m0549"),
           };
         default:
           return {
@@ -780,7 +793,7 @@ function getTripStatusPresentation(
               String(task?.status ?? "") === "pending_acceptance"
                 ? "warning"
                 : "success",
-            detail: "請依行程步驟完成操作與完單佐證。",
+            detail: driverMessage("m1990"),
           };
       }
   }
@@ -795,32 +808,32 @@ function getTripLockBody(state: TripExperienceState | null): {
     case "forwarded_pending":
       return {
         icon: "time-outline",
-        title: "正在等待平台確認…",
-        detail: "平台回應前，請勿開始行程或手動變更狀態。",
+        title: driverMessage("m0433"),
+        detail: driverMessage("m0333"),
       };
     case "forwarded_completed":
       return {
         icon: "checkmark-done-outline",
-        title: "平台訂單已完成",
-        detail: "這筆訂單已完成，不需要再操作。",
+        title: driverMessage("m0343"),
+        detail: driverMessage("m1991"),
       };
     case "forwarded_lost":
       return {
         icon: "close-circle-outline",
-        title: "未取得此訂單",
-        detail: "平台已把訂單交給其他司機，不需要再操作。",
+        title: driverMessage("m0388"),
+        detail: driverMessage("m1992"),
       };
     case "forwarded_cancelled":
       return {
         icon: "ban-outline",
-        title: "平台已取消",
-        detail: "此訂單不再有效，若資訊異常請聯繫派車台。",
+        title: driverMessage("m0311"),
+        detail: driverMessage("m0646"),
       };
     case "sync_failed":
       return {
         icon: "alert-circle-outline",
-        title: "同步異常",
-        detail: "派車台正在處理平台同步，請等待進一步指示。",
+        title: driverMessage("m0588"),
+        detail: driverMessage("m0997"),
       };
     default:
       return null;
@@ -830,19 +843,19 @@ function getTripLockBody(state: TripExperienceState | null): {
 function getIdleBottomActionLabel(state: TripExperienceState | null) {
   switch (state) {
     case "forwarded_pending":
-      return "等待平台確認";
+      return driverMessage("m1317");
     case "forwarded_confirmed":
-      return "來源平台已確認";
+      return driverMessage("m0800");
     case "forwarded_completed":
-      return "來源平台已完成";
+      return driverMessage("m0791");
     case "forwarded_lost":
-      return "平台已交給其他司機";
+      return driverMessage("m0308");
     case "forwarded_cancelled":
-      return "來源平台已取消";
+      return driverMessage("m0794");
     case "sync_failed":
-      return "等待派車台處理";
+      return driverMessage("m1321");
     default:
-      return "目前沒有可執行動作";
+      return driverMessage("m0473");
   }
 }
 
@@ -864,87 +877,89 @@ function getTripAuthorityBannerProps(
       const completed = task.status === "completed";
       // The header and status card already state the result.
       return {
-        title: "車隊派單",
+        title: driverMessage("m1740"),
         authorityLabel: null,
         description: completed
-          ? "行程已結束，保留原訂單與任務紀錄供查閱。"
-          : "此任務已結束，請勿繼續接送。原訂單與任務紀錄保留；後續派車請等候新任務。",
+          ? driverMessage("m0684")
+          : driverMessage("m0638"),
         tone: "info",
         icon: completed ? "checkmark-done-outline" : "close-circle-outline",
       };
     }
     return {
-      title: "車隊派單",
+      title: driverMessage("m1740"),
       authorityLabel: null,
-      description: "請依步驟完成接單、接送與完單。",
+      description: driverMessage("m1993"),
       tone: "accent",
       icon: "shield-checkmark",
     };
   }
 
+  const platformAuthorityLabel = driverMessage("m0305", [
+    getPlatformDisplayLabel(task.sourcePlatform),
+  ]);
   switch (state) {
     case "forwarded_offered":
       return {
-        title: "來源平台派單",
-        authorityLabel: `平台 ${getPlatformDisplayLabel(task.sourcePlatform)}`,
-        description:
-          "此訂單由來源平台主導。接受後只會送出平台請求，仍可能被其他司機搶先確認。",
+        title: driverMessage("m0812"),
+        authorityLabel: platformAuthorityLabel,
+        description: driverMessage("m0647"),
         tone: "info",
         icon: "swap-horizontal-outline",
       };
     case "forwarded_pending":
       return {
-        title: "等待來源平台確認",
-        authorityLabel: `平台 ${getPlatformDisplayLabel(task.sourcePlatform)}`,
-        description: "已送出接單要求。平台回覆前，暫時不能操作。",
+        title: driverMessage("m1319"),
+        authorityLabel: platformAuthorityLabel,
+        description: driverMessage("m1994"),
         tone: "warn",
         icon: "time-outline",
       };
     case "forwarded_confirmed":
       return {
-        title: "來源平台已確認",
-        authorityLabel: `平台 ${getPlatformDisplayLabel(task.sourcePlatform)}`,
-        description: "平台已確認此單，可以繼續行程，請遵守平台規則。",
+        title: driverMessage("m0800"),
+        authorityLabel: platformAuthorityLabel,
+        description: driverMessage("m1995"),
         tone: "success",
         icon: "checkmark-circle-outline",
       };
     case "forwarded_completed":
       return {
-        title: "來源平台已完成",
-        authorityLabel: `平台 ${getPlatformDisplayLabel(task.sourcePlatform)}`,
-        description: "來源平台已完成此訂單，不需要再操作。",
+        title: driverMessage("m0791"),
+        authorityLabel: platformAuthorityLabel,
+        description: driverMessage("m1996"),
         tone: "info",
         icon: "checkmark-done-outline",
       };
     case "forwarded_lost":
       return {
-        title: "平台已分配給其他司機",
-        authorityLabel: `平台 ${getPlatformDisplayLabel(task.sourcePlatform)}`,
-        description: "這筆平台訂單已結束，不需要再操作。",
+        title: driverMessage("m0307"),
+        authorityLabel: platformAuthorityLabel,
+        description: driverMessage("m1988"),
         tone: "warn",
         icon: "close-circle-outline",
       };
     case "forwarded_cancelled":
       return {
-        title: "來源平台已取消",
-        authorityLabel: `平台 ${getPlatformDisplayLabel(task.sourcePlatform)}`,
-        description: "來源平台已取消訂單，請勿繼續接送。",
+        title: driverMessage("m0794"),
+        authorityLabel: platformAuthorityLabel,
+        description: driverMessage("m1997"),
         tone: "warn",
         icon: "ban-outline",
       };
     case "sync_failed":
       return {
-        title: "平台同步異常",
-        authorityLabel: `平台 ${getPlatformDisplayLabel(task.sourcePlatform)}`,
-        description: "暫時不能操作，請等派車台處理。",
+        title: driverMessage("m0330"),
+        authorityLabel: platformAuthorityLabel,
+        description: driverMessage("m1998"),
         tone: "danger",
         icon: "alert-circle-outline",
       };
     default:
       return {
-        title: "平台訂單",
-        authorityLabel: `平台 ${getPlatformDisplayLabel(task.sourcePlatform)}`,
-        description: "這是平台派來的訂單，請依平台規則操作。",
+        title: driverMessage("m1999"),
+        authorityLabel: platformAuthorityLabel,
+        description: driverMessage("m2000"),
         tone: "info",
         icon: "swap-horizontal-outline",
       };
@@ -994,6 +1009,8 @@ function acceptsOwnedTripRoutePair(
 }
 
 export default function TripScreen() {
+  const locale = useDriverLocale();
+  const { driverStrings, driverTaskActionLabels } = useDriverStringResources();
   const { taskId } = useLocalSearchParams<{ taskId?: string | string[] }>();
   const selectedTaskId = Array.isArray(taskId) ? taskId[0] : taskId;
   const selectedTaskIdRef = useRef(selectedTaskId);
@@ -1027,7 +1044,7 @@ export default function TripScreen() {
   const [expenseAmount, setExpenseAmount] = useState("");
   const [expenseAttachmentRef, setExpenseAttachmentRef] = useState("");
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | (() => string) | null>(null);
   const [submittingAction, setSubmittingActionState] = useState<string | null>(
     null,
   );
@@ -1038,9 +1055,9 @@ export default function TripScreen() {
   }
   const waypointActionInFlightRef = useRef<string | null>(null);
   const [ownedRejectionOpen, setOwnedRejectionOpen] = useState(false);
-  const [ownedRejectionError, setOwnedRejectionError] = useState<string | null>(
-    null,
-  );
+  const [ownedRejectionError, setOwnedRejectionError] = useState<
+    string | (() => string) | null
+  >(null);
   const ownedRejectionInFlight = useRef(false);
   const [forwardedActionResult, setForwardedActionResult] =
     useState<ForwardedDriverActionResponse | null>(null);
@@ -1093,7 +1110,7 @@ export default function TripScreen() {
     !completionOrder.fixedPrice &&
     ["on_trip", "proof_pending"].includes(taskDetail?.status ?? "");
   const actualFareHint = requiresCompletionFare
-    ? "本行程完單需填齊四項車資與實際總額；未發生的項目請填 0。"
+    ? driverMessage("m0415")
     : driverStrings.trip.actualFare.hint;
   const actualFareInput = readActualFareInput(
     actualFareDraft,
@@ -1161,15 +1178,27 @@ export default function TripScreen() {
     basePrimaryTripAction?.action === "complete" && nextWaypointVisit
       ? {
           action: nextWaypointVisit.action,
-          label:
-            (nextWaypointVisit.action === "arrived"
+          label: `${
+            nextWaypointVisit.action === "arrived"
               ? driverStrings.trip.waypointVisits.arrive
-              : driverStrings.trip.waypointVisits.depart) +
-            nextWaypointVisit.stop.label,
+              : driverStrings.trip.waypointVisits.depart
+          }${locale === "en" ? " " : ""}${formatDriverNavigationStopLabel(
+            nextWaypointVisit.stop,
+          )}`,
           title: driverStrings.trip.waypointVisits.title,
           helperText: driverStrings.trip.waypointVisits.hint,
         }
-      : basePrimaryTripAction;
+      : basePrimaryTripAction
+        ? {
+            ...basePrimaryTripAction,
+            label: localizeDriverText(basePrimaryTripAction.label, locale),
+            title: localizeDriverText(basePrimaryTripAction.title, locale),
+            helperText: localizeDriverText(
+              basePrimaryTripAction.helperText,
+              locale,
+            ),
+          }
+        : null;
   const tripStatusPresentation = getTripStatusPresentation(
     tripExperienceState,
     taskDetail,
@@ -1211,8 +1240,8 @@ export default function TripScreen() {
       forwardedActionResult?.taskView?.externalOrderId ??
       taskViewDetail?.externalOrderId
     )?.trim() || null;
-  const pickupAddress = orderDetail?.pickup.address ?? "待確認上車點";
-  const dropoffAddress = orderDetail?.dropoff.address ?? "待確認下車點";
+  const pickupAddress = orderDetail?.pickup.address ?? driverMessage("m0968");
+  const dropoffAddress = orderDetail?.dropoff.address ?? driverMessage("m0969");
   const pickupTimeLabel = formatPickupStopTime(orderDetail);
   const dropoffTimeLabel = formatDropoffStopTime(orderDetail);
   const platformLabel = getPlatformDisplayLabel(taskDetail?.sourcePlatform);
@@ -1255,26 +1284,30 @@ export default function TripScreen() {
   const disabledForwardedAcceptReason = !isForwardedOffer
     ? null
     : forwardedOfferOfflineBlocked
-      ? "平台目前離線，暫時不能接這筆訂單。"
+      ? driverMessage("m2001")
       : !forwardedAcceptAllowed
         ? platformSyncIssue
-          ? PLATFORM_SYNC_PROBLEM_COPY
-          : "這個平台不能在 App 接單。"
+          ? getPlatformSyncProblemCopy()
+          : driverMessage("m2002")
         : null;
   const disabledForwardedRejectReason = !isForwardedOffer
     ? null
     : forwardedOfferOfflineBlocked
-      ? "平台目前離線，暫時不能婉拒這筆訂單。"
+      ? driverMessage("m2003")
       : !forwardedRejectAllowed
         ? platformSyncIssue
-          ? PLATFORM_SYNC_PROBLEM_COPY
-          : "這個平台不能在 App 婉拒。"
+          ? getPlatformSyncProblemCopy()
+          : driverMessage("m2004")
         : null;
   const queuedCompletionSavedAt = formatTimestamp(queuedCompletionUpdatedAt);
   const offlineBannerBody = queuedCompletionForActiveTask
-    ? `完單資料已存在手機，連線後自動送出。${queuedCompletionSavedAt ? `（${queuedCompletionSavedAt} 存入）` : ""}`
+    ? driverMessage("m2005", [
+        queuedCompletionSavedAt
+          ? driverMessage("m2006", [queuedCompletionSavedAt])
+          : "",
+      ])
     : sourcePlatformOffline
-      ? `${platformLabel} 目前離線，暫時不能接或婉拒這個平台的訂單。請先到平台頁重新上線。`
+      ? driverMessage("m2007", [platformLabel])
       : null;
   const isOwnedTaskTerminal =
     !isForwardedTrip &&
@@ -1298,58 +1331,65 @@ export default function TripScreen() {
     trackingDiagnostic?.gap &&
     (trackingDiagnostic.gap.lastTaskId == null ||
       trackingDiagnostic.gap.lastTaskId === taskDetail?.taskId)
-      ? formatTrackingGapNotice(trackingDiagnostic.gap)
+      ? localizeDriverText(
+          formatTrackingGapNotice(trackingDiagnostic.gap),
+          locale,
+        )
       : null;
   const routeMetricDistance = showTripMetrics
     ? formatTripDistance(liveDistanceKm)
     : taskDetail?.actualDistanceKm != null
       ? formatTripDistance(taskDetail.actualDistanceKm)
-      : "待同步";
+      : driverMessage("m0949");
   const routeMetricDuration = showTripMetrics
     ? formatTripDuration(liveDurationSec)
     : orderDetail?.etaSnapshot?.etaMinutes != null
-      ? `${orderDetail.etaSnapshot.etaMinutes} 分`
+      ? driverMessage("m0023", [orderDetail.etaSnapshot.etaMinutes])
       : isForwardedTrip
-        ? "平台決定"
-        : "開始行程後更新";
+        ? driverMessage("m0337")
+        : driverMessage("m1353");
   const routeMetricFare = taskDetail?.fare
     ? formatMoney(taskDetail.fare)
     : orderDetail?.quotedFare
       ? formatMoney(orderDetail.quotedFare)
       : orderDetail?.fixedPrice
-        ? "固定車資"
-        : "金額待確認";
+        ? driverMessage("m0841")
+        : driverMessage("m0919");
   const serviceProductLabel = formatDriverServiceProductLabel({
     serviceProductCode: readDriverServiceProductCode(orderDetail),
     serviceBucket: orderDetail?.serviceBucket ?? null,
     businessDispatchSubtype: orderDetail?.businessDispatchSubtype ?? null,
     dispatchSemantics: orderDetail?.dispatchSemantics ?? null,
   });
+  const localizedTrackingMessage = localizeDriverText(
+    locationTrackingMessage,
+    locale,
+  );
   const footerNotice =
     (waypointProgress.unavailable && isTripInProgress
       ? driverStrings.trip.waypointVisits.unavailable
       : null) ??
     actualFareError ??
     (completionSubmitBlocker === "proof_requirements_unavailable"
-      ? "完單前需先載入訂單佐證需求，請重新整理後再送出。"
+      ? driverMessage("m0724")
       : completionSubmitBlocker === "expense_amount_invalid"
-        ? "費用金額格式無效，請輸入有效的正數後再完成行程。"
+        ? driverMessage("m1342")
         : completionSubmitBlocker === "tracking_unavailable"
-          ? (locationTrackingMessage ??
-            "請先恢復定位追蹤，再完成行程並寫入距離與時長。")
+          ? (localizedTrackingMessage ?? driverMessage("m1564"))
           : proofRequirements.minPhotoCount > 0 && missingRequiredPhotos > 0
-            ? `完單前仍需補上 ${missingRequiredPhotos} 張佐證照片。`
+            ? driverMessage("m0723", [missingRequiredPhotos])
             : signoffRequirementMissing
-              ? "此行程仍缺少簽收識別資料。"
+              ? driverMessage("m0643")
               : expenseRequirementMissing
-                ? "此行程仍缺少完整費用佐證。"
+                ? driverMessage("m0642")
                 : disabledForwardedAcceptReason
                   ? disabledForwardedAcceptReason
                   : disabledForwardedRejectReason
                     ? disabledForwardedRejectReason
                     : forwardedOutcomeSummary
-                      ? (forwardedActionResult?.driverMessage ??
-                        forwardedOutcomeSummary.title)
+                      ? (formatForwardedDriverActionMessage(
+                          forwardedActionResult,
+                        ) ?? forwardedOutcomeSummary.title)
                       : tripExperienceState === "forwarded_offered"
                         ? tripAuthorityBanner.description
                         : primaryTripAction
@@ -1374,7 +1414,7 @@ export default function TripScreen() {
         title:
           submittingAction === primaryTripAction.action &&
           primaryTripAction.action === "complete"
-            ? "完成中…"
+            ? driverMessage("m0714")
             : primaryTripAction.label,
         onPress: () => void handleAction(primaryTripAction.action),
         loading:
@@ -1388,7 +1428,7 @@ export default function TripScreen() {
     : tripExperienceState === "forwarded_offered" &&
         forwardedActionResult === null
       ? {
-          title: "接受平台訂單",
+          title: driverMessage("m1170"),
           onPress: () => void handleForwardedAccept(),
           loading: submittingAction === "forwarded_accept",
           disabled:
@@ -1411,7 +1451,7 @@ export default function TripScreen() {
         forwardedActionResult === null &&
         forwardedRejectAllowed
       ? {
-          title: "婉拒平台訂單",
+          title: driverMessage("m1145"),
           onPress: () => void handleForwardedReject(),
           variant: "secondary" as const,
           loading: submittingAction === "forwarded_reject",
@@ -1423,34 +1463,43 @@ export default function TripScreen() {
       : undefined;
   const trackingPillTone = toCanvasTone(trackingDescriptor.tone);
   const trackingLabel = isForwardedTrip
-    ? "追蹤 · 未啟用"
+    ? driverMessage("m1106")
     : recordingActive
-      ? "追蹤 · 開啟"
-      : `追蹤 · ${trackingDescriptor.label}`;
+      ? driverMessage("m1107")
+      : driverMessage("m1105", [trackingDescriptor.label]);
   const proofSummaryItems = [
     {
-      label: "照片需求",
+      label: driverMessage("m1389"),
       // The minimum comes from the order; until it loads it is unknown.
       value: proofRequirementsUnavailable
-        ? "待載入"
+        ? driverMessage("m2008")
         : proofRequirements.minPhotoCount > 0
-          ? `${proofPhotos.length}/${proofRequirements.minPhotoCount} 張`
-          : "免附",
+          ? driverMessage("m0066", [
+              proofPhotos.length,
+              proofRequirements.minPhotoCount,
+            ])
+          : driverMessage("m0707"),
       mono:
         !proofRequirementsUnavailable && proofRequirements.minPhotoCount > 0,
     },
     {
-      label: "簽收識別",
-      value: proofRequirements.signoffRequired ? "需要" : "免附",
+      label: driverMessage("m1655"),
+      value: proofRequirements.signoffRequired
+        ? driverMessage("m1501")
+        : driverMessage("m0707"),
     },
     {
-      label: "費用佐證",
-      value: proofRequirements.expenseProofRequired ? "需要" : "免附",
+      label: driverMessage("m1338"),
+      value: proofRequirements.expenseProofRequired
+        ? driverMessage("m1501")
+        : driverMessage("m0707"),
     },
     {
-      label: "送出狀態",
+      label: driverMessage("m1119"),
       value:
-        completionSubmitBlocker || actualFareError ? "仍有缺口" : "可完成行程",
+        completionSubmitBlocker || actualFareError
+          ? driverMessage("m0211")
+          : driverMessage("m0251"),
     },
   ];
 
@@ -1517,7 +1566,7 @@ export default function TripScreen() {
     let cancelled = false;
     initializeDriverIdentity()
       .catch((identityError: unknown) => {
-        if (!cancelled) setError(getErrorMessage(identityError));
+        if (!cancelled) setError(() => () => getErrorMessage(identityError));
       })
       .finally(() => {
         if (!cancelled) setIdentityReady(true);
@@ -1595,7 +1644,7 @@ export default function TripScreen() {
         ? (tasks.find((task) => task.taskId === selectedTaskId) ?? null)
         : (tasks[0] ?? null);
       if (selectedTaskId && !firstTask) {
-        throw new Error("找不到所選任務，請返回任務清單重新整理。");
+        throw new Error(driverMessage("m0735"));
       }
       const [pendingCompletion, unifiedTasks, presenceSummary] =
         await Promise.all([
@@ -1643,7 +1692,7 @@ export default function TripScreen() {
       };
       const waitForTripPair = () => {
         if (!hasPreviousPair) clearTripPair();
-        setError("行程資料暫時無法更新，請稍後重新整理。");
+        setError(() => () => driverMessage("m0692"));
       };
       try {
         const order = forwarded
@@ -1669,8 +1718,8 @@ export default function TripScreen() {
           if (!isTemporaryTripRefreshError(orderError)) clearTripPair();
           setError(
             isTemporaryTripRefreshError(orderError)
-              ? "行程資料暫時無法更新，請稍後重新整理。"
-              : getErrorMessage(orderError),
+              ? () => driverMessage("m0692")
+              : () => getErrorMessage(orderError),
           );
           return;
         }
@@ -1682,7 +1731,7 @@ export default function TripScreen() {
             waitForTripPair();
           } else {
             clearTripPair();
-            setError(getErrorMessage(orderError));
+            setError(() => () => getErrorMessage(orderError));
           }
           return;
         }
@@ -1693,12 +1742,12 @@ export default function TripScreen() {
             : null,
         );
         if (temporaryFailure) {
-          setError("行程資料暫時無法更新，請稍後重新整理。");
+          setError(() => () => driverMessage("m0692"));
         }
       }
     } catch (loadError) {
       if (!isCurrentSelection()) return;
-      setError(getErrorMessage(loadError));
+      setError(() => () => getErrorMessage(loadError));
       if (!background || !isTemporaryTripRefreshError(loadError)) {
         setTaskDetail(null);
         setTaskViewDetail(null);
@@ -1927,8 +1976,8 @@ export default function TripScreen() {
       await loadTrip(false);
     },
     onIdentityFailure: routeToOnboardingAfterSessionFailure,
-    onReplayError: (error) => {
-      setError(getErrorMessage(error));
+    onReplayError: (replayError) => {
+      setError(() => () => getErrorMessage(replayError));
     },
   });
 
@@ -1948,10 +1997,8 @@ export default function TripScreen() {
     }
 
     Alert.alert(
-      "需要權限",
-      source === "camera"
-        ? "需要相機權限才能拍攝行程佐證照片。"
-        : "需要相簿權限才能附加行程佐證照片。",
+      driverMessage("m1510"),
+      source === "camera" ? driverMessage("m1504") : driverMessage("m1505"),
     );
     return false;
   }
@@ -1967,8 +2014,8 @@ export default function TripScreen() {
       completionDraftGenerationRef.current === draftGeneration;
     if (remainingSlots <= 0) {
       Alert.alert(
-        "已達照片上限",
-        `最多只能附加 ${MAX_COMPLETION_PROOF_PHOTOS} 張佐證照片。`,
+        driverMessage("m0186"),
+        driverMessage("m1255", [MAX_COMPLETION_PROOF_PHOTOS]),
       );
       return;
     }
@@ -2001,7 +2048,7 @@ export default function TripScreen() {
     setProofPhotos(photos);
 
     if (rejected.length > 0) {
-      Alert.alert("部分照片已略過", rejected.join("\n"));
+      Alert.alert(driverMessage("m1249"), rejected.join("\n"));
     }
   }
 
@@ -2081,28 +2128,22 @@ export default function TripScreen() {
           break;
         case "complete":
           if (completionSubmitBlocker === "proof_requirements_unavailable") {
-            Alert.alert(
-              "行程資料暫時無法使用",
-              "目前無法載入行程佐證需求，請先重新整理行程，再完成任務。",
-            );
+            Alert.alert(driverMessage("m0693"), driverMessage("m0516"));
             return;
           }
 
           if (completionSubmitBlocker === "expense_amount_invalid") {
-            Alert.alert(
-              "費用金額無效",
-              "請先輸入有效的正數費用金額，再完成此行程。",
-            );
+            Alert.alert(driverMessage("m1343"), driverMessage("m1572"));
             return;
           }
 
           if (completionSubmitBlocker === "tracking_unavailable") {
             Alert.alert(
-              "暫時無法記錄里程",
-              locationTrackingMessage ??
+              driverMessage("m2009"),
+              localizedTrackingMessage ??
                 (locationTrackingState === "requesting_permission"
-                  ? "定位追蹤仍在啟動中，請稍候再試。"
-                  : "請先啟用定位追蹤，再完成行程，才能記錄距離與時長。"),
+                  ? driverMessage("m0844")
+                  : driverMessage("m1567")),
             );
             return;
           }
@@ -2150,8 +2191,12 @@ export default function TripScreen() {
       }
 
       Alert.alert(
-        "成功",
-        `已完成操作：${waypointVisit ? primaryTripAction?.label : formatTripActionSuccessLabel(action)}`,
+        driverMessage("m0615"),
+        driverMessage("m0134", [
+          waypointVisit
+            ? primaryTripAction?.label
+            : formatTripActionSuccessLabel(action),
+        ]),
       );
       await loadTrip(false);
     } catch (actionError) {
@@ -2170,13 +2215,13 @@ export default function TripScreen() {
         } catch (reloadError) {
           console.warn(
             "Failed to refresh trip after a completion error.",
-            formatDriverError(reloadError, "重新載入行程失敗"),
+            formatDriverError(reloadError, driverMessage("m1026")),
           );
         }
       }
 
       if (!isCurrentTask()) return;
-      Alert.alert("錯誤", actionErrorMessage);
+      Alert.alert(driverMessage("m1618"), actionErrorMessage);
     } finally {
       if (waypointActionInFlightRef.current === actionTaskId)
         waypointActionInFlightRef.current = null;
@@ -2203,13 +2248,13 @@ export default function TripScreen() {
       });
       setOwnedRejectionOpen(false);
       await loadTrip(false);
-      Alert.alert("婉拒已送出", "任務結果已儲存，可由調度重新派遣。");
+      Alert.alert(driverMessage("m1144"), driverMessage("m0565"));
     } catch (actionError) {
       if (getDriverIdentityIssue()) {
         await routeToOnboardingAfterSessionFailure();
         return;
       }
-      setOwnedRejectionError(getErrorMessage(actionError));
+      setOwnedRejectionError(() => () => getErrorMessage(actionError));
       await loadTrip(false);
     } finally {
       ownedRejectionInFlight.current = false;
@@ -2231,7 +2276,10 @@ export default function TripScreen() {
       const result = await acceptForwardedDriverOffer(taskDetail.taskId);
       setForwardedActionResult(result);
       const summary = describeForwardedActionOutcome(result.outcome, "accept");
-      Alert.alert(summary.title, result.driverMessage);
+      Alert.alert(
+        summary.title,
+        formatForwardedDriverActionMessage(result) ?? result.driverMessage,
+      );
       await loadTrip(false);
     } catch (acceptError) {
       if (getDriverIdentityIssue()) {
@@ -2239,7 +2287,7 @@ export default function TripScreen() {
         return;
       }
 
-      Alert.alert("錯誤", getErrorMessage(acceptError));
+      Alert.alert(driverMessage("m1618"), getErrorMessage(acceptError));
     } finally {
       setSubmittingAction(null);
     }
@@ -2262,7 +2310,10 @@ export default function TripScreen() {
       );
       setForwardedActionResult(result);
       const summary = describeForwardedActionOutcome(result.outcome, "reject");
-      Alert.alert(summary.title, result.driverMessage);
+      Alert.alert(
+        summary.title,
+        formatForwardedDriverActionMessage(result) ?? result.driverMessage,
+      );
       await loadTrip(false);
     } catch (rejectError) {
       if (getDriverIdentityIssue()) {
@@ -2270,7 +2321,7 @@ export default function TripScreen() {
         return;
       }
 
-      Alert.alert("錯誤", getErrorMessage(rejectError));
+      Alert.alert(driverMessage("m1618"), getErrorMessage(rejectError));
     } finally {
       setSubmittingAction(null);
     }
@@ -2286,16 +2337,25 @@ export default function TripScreen() {
         theme={driverCanvasTheme}
         contentContainerStyle={styles.shellContent}
       >
-        <PageHeader title="進行中行程" subtitle="載入目前任務與路線狀態" />
+        <PageHeader
+          title={driverMessage("m1350")}
+          subtitle={driverMessage("m1456")}
+        />
         <Card theme={driverCanvasTheme}>
           <View style={styles.loadingState}>
             <ActivityIndicator size="large" color={driverCanvasTheme.accent} />
-            <Text style={styles.loadingLabel}>載入行程中…</Text>
+            <Text style={styles.loadingLabel}>{driverMessage("m1459")}</Text>
           </View>
         </Card>
       </Shell>
     );
   }
+
+  const resolvedError = localizeDriverText(error, locale);
+  const resolvedOwnedRejectionError = localizeDriverText(
+    ownedRejectionError,
+    locale,
+  );
 
   return (
     <Shell
@@ -2344,7 +2404,7 @@ export default function TripScreen() {
         taskId={taskDetail?.taskId ?? null}
         visible={ownedRejectionOpen && ownedRejectAllowed}
         busy={submittingAction === "owned_reject"}
-        error={ownedRejectionError}
+        error={resolvedOwnedRejectionError}
         onCancel={() => setOwnedRejectionOpen(false)}
         onConfirm={(reasonNote) => void handleOwnedReject(reasonNote)}
       />
@@ -2381,18 +2441,14 @@ export default function TripScreen() {
               size="sm"
               danger
               onPress={() =>
-                Alert.alert(
-                  "SOS 保護入口",
-                  "進入後仍需長按 2 秒才會送出 SOS。請只在緊急情況下開啟。",
-                  [
-                    { text: "取消", style: "cancel" },
-                    {
-                      text: "前往 SOS",
-                      style: "destructive",
-                      onPress: () => router.push("/sos"),
-                    },
-                  ],
-                )
+                Alert.alert(driverMessage("m1707"), driverMessage("m1347"), [
+                  { text: driverMessage("m0839"), style: "cancel" },
+                  {
+                    text: driverMessage("m0932"),
+                    style: "destructive",
+                    onPress: () => router.push("/sos"),
+                  },
+                ])
               }
               icon={
                 <Ionicons name="warning-outline" size={14} color="#FFFFFF" />
@@ -2404,7 +2460,7 @@ export default function TripScreen() {
         }
       />
 
-      {error ? (
+      {resolvedError ? (
         <Banner
           theme={driverCanvasTheme}
           tone="danger"
@@ -2415,8 +2471,8 @@ export default function TripScreen() {
               color={driverCanvasTheme.danger}
             />
           }
-          title="資料同步異常"
-          body={error}
+          title={driverMessage("m1427")}
+          body={resolvedError}
         />
       ) : null}
 
@@ -2440,7 +2496,9 @@ export default function TripScreen() {
             />
           }
           title={
-            queuedCompletionForActiveTask ? "完單資料待送出" : "平台目前離線"
+            queuedCompletionForActiveTask
+              ? driverMessage("m2010")
+              : driverMessage("m2011")
           }
           body={offlineBannerBody}
         />
@@ -2474,7 +2532,7 @@ export default function TripScreen() {
                 {(taskDetail.serviceSelection ?? orderDetail?.serviceSelection)
                   ?.accessible ? (
                   <Pill theme={driverCanvasTheme} tone="info">
-                    輪椅需求
+                    {driverMessage("m1600")}
                   </Pill>
                 ) : null}
               </View>
@@ -2493,7 +2551,7 @@ export default function TripScreen() {
                   color={driverCanvasTheme.warn}
                 />
               }
-              title={PLATFORM_SYNC_PROBLEM_COPY}
+              title={getPlatformSyncProblemCopy()}
             />
           ) : null}
 
@@ -2516,13 +2574,13 @@ export default function TripScreen() {
                 }
               >
                 <RouteStop
-                  label="上車點"
+                  label={driverMessage("m0082")}
                   address={pickupAddress}
                   time={pickupTimeLabel}
                   tone="pickup"
                 />
                 <RouteStop
-                  label="下車點"
+                  label={driverMessage("m0101")}
                   address={dropoffAddress}
                   time={dropoffTimeLabel}
                   tone="dropoff"
@@ -2531,9 +2589,19 @@ export default function TripScreen() {
               </View>
 
               <View style={styles.routeMetricRow}>
-                <RouteMetricChip label="距離" value={routeMetricDistance} />
-                <RouteMetricChip label="時長" value={routeMetricDuration} />
-                <RouteMetricChip label="車資" value={routeMetricFare} mono />
+                <RouteMetricChip
+                  label={driverMessage("m1345")}
+                  value={routeMetricDistance}
+                />
+                <RouteMetricChip
+                  label={driverMessage("m1072")}
+                  value={routeMetricDuration}
+                />
+                <RouteMetricChip
+                  label={driverMessage("m0760")}
+                  value={routeMetricFare}
+                  mono
+                />
               </View>
             </View>
           </Card>
@@ -2587,7 +2655,9 @@ export default function TripScreen() {
                 theme={driverCanvasTheme}
                 tone={isForwardedTrip ? "info" : "accent"}
               >
-                {isForwardedTrip ? `平台 ${platformLabel}` : "車隊派單"}
+                {isForwardedTrip
+                  ? driverMessage("m0305", [platformLabel])
+                  : driverMessage("m1740")}
               </Pill>
               <Pill theme={driverCanvasTheme} tone="neutral">
                 {serviceProductLabel}
@@ -2595,7 +2665,7 @@ export default function TripScreen() {
               {isForwardedTrip ? <RouteLockedBadge /> : null}
               {recordingActive ? (
                 <Pill theme={driverCanvasTheme} tone="danger" dot>
-                  錄製中
+                  {driverMessage("m1617")}
                 </Pill>
               ) : null}
             </View>
@@ -2614,7 +2684,7 @@ export default function TripScreen() {
               locationTrackingState === "error") ? (
               <View style={styles.inlineActionRow}>
                 <ActionButton
-                  label="重試追蹤"
+                  label={driverMessage("m1040")}
                   onPress={() => setTrackingRetryKey((current) => current + 1)}
                   disabled={submittingAction !== null}
                   variant="secondary"
@@ -2654,11 +2724,13 @@ export default function TripScreen() {
               body={
                 <View style={styles.bannerBodyStack}>
                   <Text style={styles.bannerBodyText}>
-                    {forwardedActionResult?.driverMessage}
+                    {formatForwardedDriverActionMessage(
+                      forwardedActionResult,
+                    ) ?? forwardedActionResult?.driverMessage}
                   </Text>
                   {externalPlatformOrderNo ? (
                     <Text selectable style={styles.bannerMetaText}>
-                      平台訂單編號：{externalPlatformOrderNo}
+                      {driverMessage("m2012", [externalPlatformOrderNo])}
                     </Text>
                   ) : null}
                 </View>
@@ -2740,14 +2812,14 @@ export default function TripScreen() {
             <Card
               theme={driverCanvasTheme}
               title={driverStrings.trip.sections.completionProof}
-              subtitle="照片、簽收與費用佐證"
+              subtitle={driverMessage("m1388")}
             >
               {proofRequirementsUnavailable ? (
                 <Banner
                   theme={driverCanvasTheme}
                   tone="danger"
-                  title="需先載入訂單詳情"
-                  body="確認完單所需資料前，請先重新整理行程。"
+                  title={driverMessage("m1494")}
+                  body={driverMessage("m1545")}
                 />
               ) : null}
 
@@ -2761,11 +2833,13 @@ export default function TripScreen() {
                 <Banner
                   theme={driverCanvasTheme}
                   tone={missingRequiredPhotos > 0 ? "warn" : "success"}
-                  title={`至少需要 ${proofRequirements.minPhotoCount} 張照片`}
+                  title={driverMessage("m0670", [
+                    proofRequirements.minPhotoCount,
+                  ])}
                   body={
                     missingRequiredPhotos > 0
-                      ? `完成前仍需補上 ${missingRequiredPhotos} 張佐證照片。`
-                      : "已達照片需求。"
+                      ? driverMessage("m0717", [missingRequiredPhotos])
+                      : driverMessage("m0187")
                   }
                 />
               ) : null}
@@ -2774,8 +2848,8 @@ export default function TripScreen() {
                 <View style={styles.fieldStack}>
                   <Field
                     theme={driverCanvasTheme}
-                    label="簽收識別"
-                    hint="乘客簽收或簽收單號"
+                    label={driverMessage("m1655")}
+                    hint={driverMessage("m1046")}
                     required
                   >
                     <Input
@@ -2783,7 +2857,7 @@ export default function TripScreen() {
                       value={signoffReference}
                       onChangeText={setSignoffReference}
                       editable={submittingAction === null}
-                      ph="乘客簽收或簽收單號"
+                      ph={driverMessage("m1046")}
                       mono
                       autoCapitalize="characters"
                       autoCorrect={false}
@@ -2791,8 +2865,8 @@ export default function TripScreen() {
                   </Field>
                   <Text style={styles.fieldFeedbackText}>
                     {signoffRequirementMissing
-                      ? "尚未填寫簽收識別資料。"
-                      : "簽收需求已完成。"}
+                      ? driverMessage("m0867")
+                      : driverMessage("m1654")}
                   </Text>
                 </View>
               ) : null}
@@ -2801,8 +2875,8 @@ export default function TripScreen() {
                 <View style={styles.fieldStack}>
                   <Field
                     theme={driverCanvasTheme}
-                    label="費用類型"
-                    hint="例如過路費或停車費"
+                    label={driverMessage("m1344")}
+                    hint={driverMessage("m0829")}
                     required
                   >
                     <Input
@@ -2810,15 +2884,15 @@ export default function TripScreen() {
                       value={expenseType}
                       onChangeText={setExpenseType}
                       editable={submittingAction === null}
-                      ph="例如過路費或停車費"
+                      ph={driverMessage("m0829")}
                       autoCapitalize="none"
                       autoCorrect={false}
                     />
                   </Field>
                   <Field
                     theme={driverCanvasTheme}
-                    label="金額"
-                    hint="例如 40 或 40.50"
+                    label={driverMessage("m0918")}
+                    hint={driverMessage("m0821")}
                     required
                   >
                     <Input
@@ -2826,7 +2900,7 @@ export default function TripScreen() {
                       value={expenseAmount}
                       onChangeText={setExpenseAmount}
                       editable={submittingAction === null}
-                      ph="例如 40 或 40.50"
+                      ph={driverMessage("m0821")}
                       mono
                       autoCapitalize="none"
                       autoCorrect={false}
@@ -2834,8 +2908,8 @@ export default function TripScreen() {
                   </Field>
                   <Field
                     theme={driverCanvasTheme}
-                    label="單據識別"
-                    hint="單據或附件識別"
+                    label={driverMessage("m1276")}
+                    hint={driverMessage("m1275")}
                     required
                   >
                     <Input
@@ -2843,7 +2917,7 @@ export default function TripScreen() {
                       value={expenseAttachmentRef}
                       onChangeText={setExpenseAttachmentRef}
                       editable={submittingAction === null}
-                      ph="單據或附件識別"
+                      ph={driverMessage("m1275")}
                       mono
                       autoCapitalize="characters"
                       autoCorrect={false}
@@ -2851,19 +2925,19 @@ export default function TripScreen() {
                   </Field>
                   <Text style={styles.fieldFeedbackText}>
                     {expenseAmountInvalid
-                      ? "請輸入有效的正數金額。"
+                      ? driverMessage("m1588")
                       : expenseRequirementMissing
-                        ? "費用佐證資料尚未填完整。"
+                        ? driverMessage("m1341")
                         : expenseAttachmentId
-                          ? `費用佐證已完成：${expenseAttachmentId}`
-                          : "費用佐證已完成。"}
+                          ? driverMessage("m1339", [expenseAttachmentId])
+                          : driverMessage("m1340")}
                   </Text>
                 </View>
               ) : null}
 
               <View style={styles.inlineActionRow}>
                 <ActionButton
-                  label="拍照上傳"
+                  label={driverMessage("m0893")}
                   onPress={() => void pickProofPhotos("camera")}
                   disabled={
                     submittingAction !== null ||
@@ -2873,7 +2947,7 @@ export default function TripScreen() {
                   variant="secondary"
                 />
                 <ActionButton
-                  label="從相簿選取"
+                  label={driverMessage("m1158")}
                   onPress={() => void pickProofPhotos("library")}
                   disabled={
                     submittingAction !== null ||
@@ -2899,7 +2973,7 @@ export default function TripScreen() {
                         {Math.round(photo.estimatedBytes / 1024)} KB
                       </Text>
                       <ActionButton
-                        label="移除"
+                        label={driverMessage("m1208")}
                         onPress={() => removeProofPhoto(index)}
                         disabled={submittingAction !== null}
                         variant="secondary"
@@ -2914,9 +2988,11 @@ export default function TripScreen() {
                     size={20}
                     color={driverCanvasTheme.textDim}
                   />
-                  <Text style={styles.emptyPhotoTitle}>尚未選取佐證照片</Text>
+                  <Text style={styles.emptyPhotoTitle}>
+                    {driverMessage("m0874")}
+                  </Text>
                   <Text style={styles.emptyPhotoBody}>
-                    可從相機或相簿新增完單照片。
+                    {driverMessage("m0256")}
                   </Text>
                 </View>
               )}
@@ -2925,12 +3001,12 @@ export default function TripScreen() {
         </>
       ) : (
         <Card theme={driverCanvasTheme} padding={18}>
-          <Text style={styles.emptyTitle}>目前沒有進行中的行程</Text>
-          <Text style={styles.emptyBody}>接了任務後，行程會顯示在這裡。</Text>
+          <Text style={styles.emptyTitle}>{driverMessage("m0486")}</Text>
+          <Text style={styles.emptyBody}>{driverMessage("m2013")}</Text>
           <View style={styles.inlineActionRow}>
             {/* Refresh already sits in the header; offer the next step instead. */}
             <ActionButton
-              label="查看任務"
+              label={driverMessage("m0983")}
               onPress={() => router.push("/jobs")}
               disabled={submittingAction !== null}
             />

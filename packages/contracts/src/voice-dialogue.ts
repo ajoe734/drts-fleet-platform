@@ -1,5 +1,13 @@
 import { z } from "zod";
 import { voiceDatetimeUtcRegex } from "./voice-datetime";
+import {
+  VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
+  voiceAgentToolCallSchema,
+  voiceSessionConversationModeSchema,
+  voiceToolExecutionResultSchema,
+  type VoiceAgentToolCall,
+  type VoiceSessionConversationMode,
+} from "./voice-agent-tools";
 
 const text = z.string().min(1).max(500);
 export const voiceDialogueSlotFieldSchema = z.enum([
@@ -20,6 +28,11 @@ export const voiceDialogueSlotFieldSchema = z.enum([
 export type VoiceDialogueSlotField = z.infer<
   typeof voiceDialogueSlotFieldSchema
 >;
+
+/**
+ * Retained only as a descriptive metadata enum on legacy snapshot / fixture
+ * payloads. Runtime routing and tool selection NEVER branch on `intent`.
+ */
 export const voiceIntentSchema = z.enum([
   "book",
   "status",
@@ -32,91 +45,26 @@ export const voiceIntentSchema = z.enum([
   "reservation",
   "unknown",
 ]);
-export const voiceToolProposalSchema = z.discriminatedUnion("name", [
-  z
-    .object({
-      name: z.literal("resolve_location"),
-      args: z
-        .object({
-          query: text,
-          field: z.enum(["pickup", "dropoff"]).optional(),
-        })
-        .strict(),
-    })
-    .strict(),
-  z
-    .object({
-      name: z.literal("check_booking_eligibility"),
-      args: z.object({}).strict(),
-    })
-    .strict(),
-  z
-    .object({
-      name: z.literal("prepare_booking_readback"),
-      args: z.object({}).strict(),
-    })
-    .strict(),
-  z
-    .object({
-      name: z.literal("get_bound_booking_status"),
-      args: z.object({}).strict(),
-    })
-    .strict(),
-  /**
-   * UV-RAG-002: read-only passenger service-policy lookup. `args` carries
-   * only `query` -- `.strict()` rejects any model-supplied tenantId/lineId/
-   * orderId or other scope/identity field outright; the trusted scope is
-   * always derived server-side from the already-verified call session
-   * (see `VoiceDomainToolPorts`'s own doc), never from tool arguments.
-   */
-  z
-    .object({
-      name: z.literal("search_service_knowledge"),
-      args: z.object({ query: text }).strict(),
-    })
-    .strict(),
-  z
-    .object({
-      name: z.literal("request_handoff"),
-      args: z
-        .object({
-          reason: z.enum([
-            "customer_requested",
-            "location_unresolved",
-            "service_unsupported",
-            "urgent_safety",
-            "provider_unavailable",
-            // CALLCENTER-AI-ASSIST-20261111: two consecutive turns the AI
-            // could not understand hand the caller to a human.
-            "speech_not_understood",
-          ]),
-        })
-        .strict(),
-    })
-    .strict(),
-]);
-// Mutations are deliberately absent: only the trusted confirmation coordinator
-// may submit them with durable proof, versions and an idempotent action key.
+
 /**
- * CALLCENTER-AI-ASSIST-20261111 (owner decision 2026-11-11): the dialogue
- * model's `text` is spoken to the caller in ordinary conversation turns, so
- * every voice model (text LLM or speech-to-speech) gets the same rules.
- * The media worker still checks each reply before speaking it and keeps
- * the verified read-back script for booking confirmation.
+ * Single canonical tool proposal schema (19 tools from `./voice-agent-tools`).
+ * No second 5-tool or 6-tool schema exists.
  */
-export const VOICE_SPOKEN_REPLY_RULES: readonly string[] = [
-  "`text` is spoken to the caller as your next turn. Write it in natural Taiwan Mandarin (繁體中文), polite and patient: many callers are elderly.",
-  "Keep it short: one or two sentences, under 60 characters, and ask only one thing at a time.",
-  "Use context.collected and context.missing to ask for the next missing detail; do not ask again for something already collected unless the caller corrects it.",
-  "Never state a fare or price, a driver arrival time, that a booking is made, confirmed or dispatched, a refund, a discount or any promise; the system says those itself.",
-  "Never say an address, phone number or number the caller did not say in this call. Do not mention stored or previous trips.",
-  "When you propose tools, `text` may be a brief acknowledgement such as 「好的，我幫您查一下。」.",
-  "If you did not understand, apologise briefly and ask the caller to repeat or rephrase.",
-];
+export const voiceToolProposalSchema = voiceAgentToolCallSchema;
+export type VoiceToolProposal = VoiceAgentToolCall;
+
+/**
+ * Baseline spoken/dialogue instructions for the single continuous native LLM
+ * (SD-DP-20261207-001, Doc 3 §10). Allows explaining authorized tool-backed
+ * facts (fares, ETA, history, case/refund state) while forbidding fabricated
+ * promises or unverified claims.
+ */
+export const VOICE_SPOKEN_REPLY_RULES: readonly string[] =
+  VOICE_BASELINE_SYSTEM_INSTRUCTIONS;
 
 export const voiceDialogueOutputSchema = z
   .object({
-    intent: voiceIntentSchema,
+    intent: voiceIntentSchema.optional(),
     text: z.string().max(1000),
     slots: z
       .array(
@@ -130,8 +78,8 @@ export const voiceDialogueOutputSchema = z
           })
           .strict(),
       )
-      .max(7),
-    tools: z.array(voiceToolProposalSchema).max(3),
+      .max(12),
+    tools: z.array(voiceAgentToolCallSchema).max(6),
     usage: z
       .object({
         inputTokens: z.number().int().nonnegative().nullable(),
@@ -142,9 +90,12 @@ export const voiceDialogueOutputSchema = z
   })
   .strict();
 export type VoiceDialogueOutput = z.infer<typeof voiceDialogueOutputSchema>;
-export type VoiceToolProposal = z.infer<typeof voiceToolProposalSchema>;
 
 const label = z.string().min(1).max(500);
+const pbxOrSpeechSourceEventId = z
+  .string()
+  .regex(/^(?:asterisk-dtmf:[a-f0-9]{64}|voice-speech:[A-Za-z0-9_:-]{8,128})$/);
+
 export const voicePbxRecordedDisclosureSchema = z
   .object({
     captureId: z.string().uuid(),
@@ -152,7 +103,7 @@ export const voicePbxRecordedDisclosureSchema = z
     carrierChannelId: label,
     asteriskId: label,
     markerId: z.string().uuid(),
-    consentSourceEventId: z.string().regex(/^asterisk-dtmf:[a-f0-9]{64}$/),
+    consentSourceEventId: pbxOrSpeechSourceEventId,
     audioSha256: z.string().regex(/^[a-f0-9]{64}$/),
     disclosureTextVersion: label,
     mediaEpoch: z.number().int().nonnegative(),
@@ -192,12 +143,23 @@ export const voicePbxBookingReadbackEvidenceSchema = z
     recordedThroughMs: z.number().int().positive().max(900_000),
     answer: z
       .object({
-        sourceEventId: z.string().regex(/^asterisk-dtmf:[a-f0-9]{64}$/),
+        kind: z.enum(["speech", "dtmf"]).optional(),
+        sourceEventId: pbxOrSpeechSourceEventId,
         occurredAt: z.string().regex(voiceDatetimeUtcRegex),
         durationMs: z.number().int().positive(),
-        digit: z.literal("1"),
+        digit: z.literal("1").optional(),
+        utteranceRef: label.optional(),
       })
-      .strict(),
+      .strict()
+      .refine(
+        (ans) =>
+          (ans.kind === "speech" && Boolean(ans.utteranceRef)) ||
+          ans.digit === "1",
+        {
+          message:
+            "Readback answer requires either verified natural speech utteranceRef or optional DTMF digit '1'.",
+        },
+      ),
   })
   .strict();
 
@@ -205,108 +167,33 @@ export type VoicePbxBookingReadbackEvidence = z.infer<
   typeof voicePbxBookingReadbackEvidenceSchema
 >;
 
+export const voiceServiceKnowledgeResultSchema = z
+  .object({
+    status: z.enum(["grounded", "no_answer", "conflict", "out_of_scope"]),
+    evidence: z
+      .array(
+        z
+          .object({
+            documentId: label,
+            version: z.number().int().nonnegative(),
+            sourceHash: label,
+            effectiveFrom: z.string().regex(voiceDatetimeUtcRegex),
+            effectiveTo: z.string().regex(voiceDatetimeUtcRegex).nullable(),
+            facts: z.array(z.string().min(1).max(2000)).min(1).max(5),
+          })
+          .strict(),
+      )
+      .max(5),
+    reason: z.string().min(1).max(200).optional(),
+    correlationId: z.string().min(1).max(200),
+  })
+  .strict();
+
 export const voiceToolResultSchemas = {
-  resolve_location: z
-    .object({
-      candidates: z
-        .array(
-          z
-            .object({
-              placeId: label,
-              label,
-              region: label,
-              entranceId: label.optional(),
-            })
-            .strict(),
-        )
-        .max(3),
-    })
-    .strict(),
-  check_booking_eligibility: z
-    .object({
-      status: z.enum(["serviceable", "manual_review", "not_serviceable"]),
-      reason: label,
-    })
-    .strict(),
-  prepare_booking_readback: z
-    .object({
-      script: z.string().min(1).max(4000),
-      confirmation: z
-        .object({
-          confirmationId: label,
-          readbackPlaybackId: label,
-          snapshotHash: label,
-          script: z.string().min(1).max(4000),
-          readbackScriptHash: label,
-          templateVersion: z.literal("zh-TW-booking-v1"),
-          expectedDigit: z.literal("1"),
-          expiresAt: z.string().regex(voiceDatetimeUtcRegex),
-          sessionVersion: z.number().int().nonnegative().optional(),
-          mediaEpoch: z.number().int().nonnegative().optional(),
-          controlSequence: z.number().int().nonnegative().optional(),
-          preparedAt: z.string().regex(voiceDatetimeUtcRegex).optional(),
-        })
-        .strict()
-        .optional(),
-      playbackTaskId: label,
-      draftVersion: z.number().int().nonnegative(),
-    })
-    .strict(),
-  get_bound_booking_status: z
-    .object({ orderId: label, status: label })
-    .strict()
-    .nullable(),
-  /**
-   * SD docs/02-architecture/voice-rag-and-dialogue-governance-20261130.md §5
-   * ("新設計示意"). `evidence` never carries a source URI, approver identity
-   * or internal management field -- only the bounded id/version/hash/
-   * effective-date/fact tuple a passenger-facing answer may cite.
-   * `correlationId` lets the audit trail (query/source versions/decision)
-   * be matched back to this exact response without exposing anything new.
-   */
-  search_service_knowledge: z
-    .object({
-      status: z.enum(["grounded", "no_answer", "conflict", "out_of_scope"]),
-      evidence: z
-        .array(
-          z
-            .object({
-              documentId: label,
-              version: z.number().int().nonnegative(),
-              sourceHash: label,
-              effectiveFrom: z.string().regex(voiceDatetimeUtcRegex),
-              effectiveTo: z.string().regex(voiceDatetimeUtcRegex).nullable(),
-              facts: z.array(z.string().min(1).max(2000)).min(1).max(5),
-            })
-            .strict(),
-        )
-        .max(5),
-      reason: z.string().min(1).max(200).optional(),
-      correlationId: z.string().min(1).max(200),
-    })
-    .strict(),
-  request_handoff: z
-    .object({
-      status: z.enum(["queued", "connected", "unavailable"]),
-      handoffId: label.nullable(),
-    })
-    .strict(),
+  search_service_knowledge: voiceServiceKnowledgeResultSchema,
+  tool_execution: voiceToolExecutionResultSchema,
 };
 
-/**
- * AUDIT-VOICE-APPLICATION-WIRING-20261003 R4: the versioned, encrypted
- * dialogue-snapshot content shape persisted by
- * `apps/api/src/modules/voice-booking/voice-session.service.ts`'s
- * `persistDialogueSnapshot` (behind `infra/migrations/
- * V0106__voice_dialogue_snapshot.sql`'s `voice.dialogue_snapshot`, see that
- * migration's own doc) and produced/consumed by
- * `apps/voice-media-worker/src/dialogue/dialogue-state.ts`'s
- * `VoiceDialogueState.toSnapshotContent`/`restoreFromSnapshotContent`.
- * Mirrors `VoiceDialogueState`'s own serializable fields field-for-field so
- * the API can actually validate submitted content against a real schema
- * (not accept arbitrary `jsonb`) without this worker and apps/api silently
- * drifting apart on shape.
- */
 export const voiceDialogueSnapshotSlotEvidenceSchema = z
   .object({
     rawText: z.string().max(2000),
@@ -329,6 +216,54 @@ export const voiceDialogueSnapshotAddressCandidateSchema = z
     label: z.string().max(500),
     region: z.string().max(200),
     entranceId: z.string().max(200).optional(),
+  })
+  .strict();
+
+export const voiceDialogueTaskSnapshotSchema = z
+  .object({
+    taskRef: z.string().min(1).max(160),
+    kind: z.enum([
+      "booking",
+      "booking_change",
+      "booking_cancel",
+      "customer_case",
+      "refund",
+      "callback",
+      "inquiry",
+    ]),
+    status: z.enum([
+      "collecting",
+      "prepared",
+      "awaiting_confirmation",
+      "accepted",
+      "pending",
+      "succeeded",
+      "failed",
+      "abandoned",
+    ]),
+    activeProposalRef: z.string().max(160).nullable().optional(),
+    operationRef: z.string().max(160).nullable().optional(),
+    resourceRefs: z.array(z.string().max(160)).max(20).optional(),
+    missingFields: z.array(z.string().max(80)).max(20).optional(),
+    summary: z.string().max(1000).optional(),
+  })
+  .strict();
+
+export const voiceLanguageProfileSnapshotSchema = z
+  .object({
+    inputObservations: z
+      .array(
+        z
+          .object({
+            utteranceRef: z.string().max(160),
+            observedTags: z.array(z.string().max(32)).max(8),
+            unclear: z.boolean().optional(),
+          })
+          .strict(),
+      )
+      .max(50),
+    replyPreference: z.string().max(32).nullable(),
+    verifiedReplyCapabilities: z.array(z.string().max(32)).max(16),
   })
   .strict();
 
@@ -361,7 +296,7 @@ export const voiceDialogueSnapshotContentSchema = z
             rawText: z.string().max(2000),
             candidates: z
               .array(voiceDialogueSnapshotAddressCandidateSchema)
-              .max(3),
+              .max(5),
           })
           .strict(),
       )
@@ -370,13 +305,48 @@ export const voiceDialogueSnapshotContentSchema = z
       .object({ reason: z.string().max(200), intent: z.string().max(100) })
       .strict()
       .nullable(),
-    /** Consecutive turns with nothing understood (absent in older rows). */
     unclearTurns: z.number().int().nonnegative().optional(),
+    // Multi-task & continuous LLM state (VOICE-LLM-REDESIGN-20261207)
+    conversationMode: voiceSessionConversationModeSchema.optional(),
+    activeTaskRef: z.string().max(160).nullable().optional(),
+    tasks: z.array(voiceDialogueTaskSnapshotSchema).max(32).optional(),
+    locationTaskRefs: z.array(z.string().max(160)).max(64).optional(),
+    activeConfirmationSlot: z
+      .object({
+        proposalRef: z.string().max(160),
+        proposalVersion: z.number().int().positive(),
+        effect: z.string().max(60),
+        purpose: z.string().max(60),
+        armed: z.boolean(),
+      })
+      .strict()
+      .nullable()
+      .optional(),
+    languageProfile: voiceLanguageProfileSnapshotSchema.optional(),
   })
   .strict();
 export type VoiceDialogueSnapshotContent = z.infer<
   typeof voiceDialogueSnapshotContentSchema
 >;
+
+/**
+ * Pure read-time normalizer for historical snapshot rows stored prior to
+ * VOICE-LLM-REDESIGN-20261207. Never acts as a second execution engine.
+ */
+export function normalizeVoiceDialogueSnapshotContent(
+  raw: VoiceDialogueSnapshotContent,
+  fallbackMode: VoiceSessionConversationMode = "active",
+): VoiceDialogueSnapshotContent & {
+  conversationMode: VoiceSessionConversationMode;
+  tasks: NonNullable<VoiceDialogueSnapshotContent["tasks"]>;
+} {
+  return {
+    ...raw,
+    conversationMode:
+      raw.conversationMode ?? (raw.handoff ? "handoff_wait" : fallbackMode),
+    tasks: raw.tasks ?? [],
+  };
+}
 
 /** Shared first-party recording continuation metadata. Byte provenance is
  * established by SealedRecorder/object-store readback, never this DTO alone. */

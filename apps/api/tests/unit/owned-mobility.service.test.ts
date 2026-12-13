@@ -9,6 +9,7 @@ import type {
   DispatchJobRecord,
   DriverTaskRecord,
   DriverProfileRecord,
+  OwnedOrderRecord,
 } from "@drts/contracts";
 import { OwnedMobilityController } from "../../src/modules/owned-mobility/owned-mobility.controller";
 import { RegulatoryRegistryRepository } from "../../src/modules/regulatory-registry/regulatory-registry.repository";
@@ -51,6 +52,11 @@ import { ServiceAreaService } from "../../src/modules/service-area/service-area.
 import { ServiceProductService } from "../../src/modules/service-product/service-product.service";
 import { TenantPartnerService } from "../../src/modules/tenant-partner/tenant-partner.service";
 import { VehicleEligibilityService } from "../../src/modules/vehicle-eligibility/vehicle-eligibility.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+  ENTERPRISE_QUOTE_FARE_TARIFF,
+} from "../../../../tests/unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 function defaultReservationWindowStart(offsetHours = 2): string {
   return new Date(Date.now() + offsetHours * 3600_000).toISOString();
@@ -152,6 +158,14 @@ function createOwnedMobilityService(options?: {
       ...args: any[]
     ) => Promise<DriverRatingSummary>;
   };
+  // createTenantBooking prices non-referral bookings from a published tariff
+  // (ENTERPRISE-BOOKING-QUOTE-FROM-PRICING-20261209): default-wire working
+  // stubs so the ~80 existing tests that use createTenantBooking as setup
+  // (not to assert on the quoted fare itself) keep getting a priced booking
+  // back instead of a FARE_QUOTE_UNAVAILABLE throw. Pass `null` explicitly to
+  // test the no-pricing-infra fail-closed path instead.
+  geoService?: unknown | null;
+  fareRepository?: unknown | null;
 }) {
   const regulatoryRegistryService = {
     assertCurrentMatchingSuppressionClear: vi.fn(() => undefined),
@@ -268,6 +282,21 @@ function createOwnedMobilityService(options?: {
     undefined,
     options?.serviceAreaService,
     options?.fareAnomalyService,
+    undefined, // idempotencyService
+    undefined, // voiceBookingRepository
+    undefined, // autonomousDispatchExecutor
+    undefined, // platformPresenceService
+    undefined, // partnerUserIdentityLinkRepository
+    undefined, // receiptFleetRepository
+    undefined, // receiptRegistryRepository
+    undefined, // receiptPaymentMethods
+    undefined, // tenantMaskedCallPort
+    options?.geoService === null
+      ? undefined
+      : options?.geoService ?? createEnterpriseGeoServiceStub(),
+    options?.fareRepository === null
+      ? undefined
+      : options?.fareRepository ?? createEnterpriseFareRepositoryStub(),
   );
 
   if (
@@ -277,8 +306,11 @@ function createOwnedMobilityService(options?: {
     options.repository.loadOrderCancellationForUpdate = vi.fn(
       async (_tx, orderId) => {
         const snapshot = service.getReportingSnapshot();
+        const order = service.getOrder(orderId);
+        const aggregateVersion = order.aggregateVersion ?? 1;
         return {
-          order: service.getOrder(orderId),
+          order: { ...order, aggregateVersion },
+          aggregateVersion,
           assignment:
             snapshot.dispatchAssignments.find(
               (assignment) =>
@@ -821,6 +853,12 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
 
     const detail = service.getOrder(booking.orderId);
     expect(detail.complianceFlags).toContain("service_area_serviceable");
+    // Partner-settlement bookings (partner pays/prices directly) keep a
+    // populated quotedFare for existing fixed-price tooling, but it must
+    // never be stamped with a platform-rule quote they never received.
+    expect(detail.quotedFare).toMatchObject({ amountMinor: 0 });
+    expect(detail.quotedFareSource).toBeNull();
+    expect(detail.quotedFareRuleVersion).toBeNull();
   });
 
   it("uses immutable spatial snapshots instead of re-evaluating created orders", () => {
@@ -1123,10 +1161,10 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     }
   });
 
-  it("resolves sandbox fallback billing treatment from partner and tenant policy", () => {
+  it("resolves sandbox fallback billing treatment from partner and tenant policy", async () => {
     const { service } = createOwnedMobilityService();
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -1245,6 +1283,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
+        direction: "dropoff",
         reservationWindowStart: defaultReservationWindowStart(),
         reservationWindowEnd: defaultReservationWindowEnd(),
         pickup: { address: "Pickup" },
@@ -1285,6 +1324,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
+        direction: "dropoff",
         reservationWindowStart: defaultReservationWindowStart(),
         reservationWindowEnd: defaultReservationWindowEnd(),
         pickup: { address: "Pickup" },
@@ -1617,6 +1657,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
+        direction: "dropoff",
         reservationWindowStart: defaultReservationWindowStart(),
         reservationWindowEnd: defaultReservationWindowEnd(),
         pickup: { address: "HQ", lat: 25.033, lng: 121.5654 },
@@ -1720,7 +1761,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     });
     expect(created.quotedFareSource).toBe("platform_pricing_rule");
     expect(created.quotedFareRuleVersion).toBe(
-      "enterprise_dispatch.default.v1",
+      ENTERPRISE_QUOTE_FARE_TARIFF.version,
     );
     expect(created.pickup).toMatchObject({
       addressId: pickupAddress.addressId,
@@ -2411,11 +2452,11 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     }
   });
 
-  it("requires actor, reason, and trace for manual fare override and writes trace evidence", () => {
+  it("requires actor, reason, and trace for manual fare override and writes trace evidence", async () => {
     const { service, auditNotificationService } = createOwnedMobilityService({
       candidates: [],
     });
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -2494,7 +2535,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       ],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -2578,14 +2619,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     }
   });
 
-  it("keeps reservation orders in redispatch queue before the confirmation window", () => {
+  it("keeps reservation orders in redispatch queue before the confirmation window", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service, auditNotificationService } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -2623,14 +2664,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("escalates reservation orders to exception hold inside the confirmation window", () => {
+  it("escalates reservation orders to exception hold inside the confirmation window", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -2668,14 +2709,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("escalates redispatch queue with confirmation_window_expired once the window opens", () => {
+  it("escalates redispatch queue with confirmation_window_expired once the window opens", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T13:00:00.000Z",
@@ -2714,14 +2755,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("resolves exception hold by releasing order to dispatch", () => {
+  it("resolves exception hold by releasing order to dispatch", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -2787,14 +2828,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("re-enters requested hold before redispatch after exception hold release", () => {
+  it("re-enters requested hold before redispatch after exception hold release", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -2831,14 +2872,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     expect(order.reservationHoldStatus).toBe("exception_hold");
   });
 
-  it("creates an auditable pending exception override request", () => {
+  it("creates an auditable pending exception override request", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service, auditNotificationService } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -2908,14 +2949,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("approves exception override with a second actor and resolves the hold", () => {
+  it("approves exception override with a second actor and resolves the hold", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service, auditNotificationService } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -3011,14 +3052,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("rejects exception override while preserving the hold and audit trail", () => {
+  it("rejects exception override while preserving the hold and audit trail", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service, auditNotificationService } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -3094,14 +3135,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("expires pending exception overrides explicitly before approval", () => {
+  it("expires pending exception overrides explicitly before approval", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service, auditNotificationService } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -3184,14 +3225,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("forbids self-approval on exception override requests", () => {
+  it("forbids self-approval on exception override requests", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -3258,7 +3299,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     expect(order.status).toBe("exception_hold");
   });
 
-  it("allows dispatch assignment after release_to_dispatch without invalid hold transitions", () => {
+  it("allows dispatch assignment after release_to_dispatch without invalid hold transitions", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const candidates = [
@@ -3274,7 +3315,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -3320,14 +3361,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     expect(order.reservationHoldStatus).toBe("released");
   });
 
-  it("resolves exception hold by cancelling the order", () => {
+  it("resolves exception hold by cancelling the order", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -3366,7 +3407,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     expect(cancelledOrder.queueEntryReason).toBeNull();
   });
 
-  it("surfaces queue family and entry reason for realtime, recording, redispatch, and manual-review queues", () => {
+  it("surfaces queue family and entry reason for realtime, recording, redispatch, and manual-review queues", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
 
@@ -3392,7 +3433,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       "recording_missing_for_dispatch",
     );
 
-    const reservationBooking = service.createTenantBooking(
+    const reservationBooking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -3504,14 +3545,14 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     }
   });
 
-  it("rejects resolveExceptionHold without authenticated identity even when operatorId is provided", () => {
+  it("rejects resolveExceptionHold without authenticated identity even when operatorId is provided", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -3550,7 +3591,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     }
   });
 
-  it("releases reservation hold on assignment and traces it", () => {
+  it("releases reservation hold on assignment and traces it", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const candidates = [
@@ -3564,7 +3605,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     ];
     const { service } = createOwnedMobilityService({ candidates });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -3604,7 +3645,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     );
   });
 
-  it("allows reservation reassignment after the assignment release already finalized the hold", () => {
+  it("allows reservation reassignment after the assignment release already finalized the hold", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const candidates = [
@@ -3618,7 +3659,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     ];
     const { service } = createOwnedMobilityService({ candidates });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -3915,7 +3956,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -3954,10 +3995,29 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
       const tx = {};
+      const orderVersions = new Map<string, number>();
       const repository = {
         isEnabled: () => true,
         persistChanges: vi.fn(async () => undefined),
         persistOrderWorkflow: vi.fn(async () => undefined),
+        updateOrderWithCas: vi.fn(
+          async (
+            _tx: unknown,
+            order: OwnedOrderRecord,
+            expectedVersion: number,
+          ) => {
+            const currentVersion = orderVersions.get(order.orderId) ?? 1;
+            if (currentVersion !== expectedVersion) {
+              throw new OwnedOrderVersionConflictError(
+                order.orderId,
+                expectedVersion,
+              );
+            }
+            const nextVersion = expectedVersion + 1;
+            orderVersions.set(order.orderId, nextVersion);
+            return nextVersion;
+          },
+        ),
         withTransaction: vi.fn(
           async (work: (tx: unknown) => Promise<unknown>) => work(tx),
         ),
@@ -3976,7 +4036,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
         },
       });
 
-      const tenantBooking = service.createTenantBooking(
+      const tenantBooking = await service.createTenantBooking(
         {
           businessDispatchSubtype: "enterprise_dispatch",
           reservationWindowStart: defaultReservationWindowStart(),
@@ -3994,6 +4054,21 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       // Ensure no outbox was created for tenant booking cancellation
       const outboxAfterTenant = (service as any).consumerNotificationOutbox;
       expect(outboxAfterTenant).toHaveLength(0);
+      if (persisted) {
+        expect(repository.updateOrderWithCas).toHaveBeenNthCalledWith(
+          1,
+          tx,
+          expect.objectContaining({
+            orderId: tenantBooking.orderId,
+            status: "cancelled",
+          }),
+          1,
+        );
+        expect(repository.persistOrderWorkflow).toHaveBeenLastCalledWith(
+          tx,
+          expect.objectContaining({ consumerNotificationOutbox: [] }),
+        );
+      }
 
       const authorization = {
         authorizationId: "auth-mtx-001",
@@ -4032,28 +4107,20 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
         "Cancel partner",
       );
       if (persisted) {
+        expect(repository.updateOrderWithCas).toHaveBeenNthCalledWith(
+          2,
+          tx,
+          expect.objectContaining({
+            orderId: partnerBooking.orderId,
+            status: "cancelled",
+          }),
+          1,
+        );
+        expect(service.getOrder(partnerBooking.orderId).aggregateVersion).toBe(2);
         expect(repository.persistOrderWorkflow).toHaveBeenLastCalledWith(
           tx,
           expect.objectContaining({
-            orders: [
-              expect.objectContaining({
-                orderId: partnerBooking.orderId,
-                status: "cancelled",
-              }),
-            ],
             consumerNotificationOutbox: [outboxAfterPartner[0]],
-          }),
-        );
-        expect(repository.persistOrderWorkflow).toHaveBeenCalledWith(
-          tx,
-          expect.objectContaining({
-            orders: [
-              expect.objectContaining({
-                orderId: tenantBooking.orderId,
-                status: "cancelled",
-              }),
-            ],
-            consumerNotificationOutbox: [],
           }),
         );
       }
@@ -4062,6 +4129,9 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
           reason: "Retry cancellation",
         }),
       ).rejects.toMatchObject({ code: "ORDER_NOT_CANCELABLE" });
+      if (persisted) {
+        expect(repository.updateOrderWithCas).toHaveBeenCalledTimes(2);
+      }
       expect((service as any).consumerNotificationOutbox).toEqual(
         outboxAfterPartner,
       );
@@ -4081,7 +4151,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       ],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -4161,9 +4231,10 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       ],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "credit_card_airport_transfer",
+        direction: "dropoff",
         reservationWindowStart: defaultReservationWindowStart(),
         reservationWindowEnd: defaultReservationWindowEnd(),
         pickup: { address: "Pickup" },
@@ -4259,7 +4330,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       tenantPartnerService,
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -4430,7 +4501,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       tenantPartnerService,
     });
 
-    const booking = seedService.createTenantBooking(
+    const booking = await seedService.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -4611,7 +4682,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       tenantPartnerService,
     });
 
-    const booking = seedService.createTenantBooking(
+    const booking = await seedService.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -4746,7 +4817,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       tenantPartnerService,
     });
 
-    const booking = seedService.createTenantBooking(
+    const booking = await seedService.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -4877,7 +4948,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       tenantPartnerService,
     });
 
-    const booking = seedService.createTenantBooking(
+    const booking = await seedService.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -5046,7 +5117,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       tenantPartnerService,
     });
 
-    const booking = seedService.createTenantBooking(
+    const booking = await seedService.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -5537,7 +5608,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       ],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -5612,7 +5683,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       ],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -6663,14 +6734,14 @@ describe("ORX-DP-002: reassign / redispatch / timeout / no-supply workflow", () 
     });
   });
 
-  it("rejects redispatch while an order remains in exception hold", () => {
+  it("rejects redispatch while an order remains in exception hold", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
     const { service } = createOwnedMobilityService({
       candidates: [],
     });
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",
@@ -8872,6 +8943,313 @@ describe("normal airport booking uses the preview route authority", () => {
     expect(() =>
       service.dispatchOrder(booking.orderId, { mode: "auto" }),
     ).toThrowError(ApiRequestError);
+  });
+});
+
+describe("declared airport intent across create, update and persisted legacy reads", () => {
+  it.each([undefined, null, "", "sideways"])(
+    "rejects missing or invalid airport intent %s before creation even without a map service",
+    async (direction) => {
+      const { service, auditNotificationService } =
+        createOwnedMobilityService();
+      const command = {
+        ...airportRouteBookingCommand(
+          "dropoff",
+          AIRPORT_ROUTE_SIM_HOME,
+          AIRPORT_ROUTE_SIM_AIRPORT,
+        ),
+        direction,
+      };
+      await expect(
+        Promise.resolve().then(() =>
+          service.createTenantBooking(command as never, "tenant-demo-001"),
+        ),
+      ).rejects.toMatchObject({
+        code: "VALIDATION_ERROR",
+        response: { error: { details: { field: "direction" } } },
+      });
+      expect(service.listOrders()).toEqual([]);
+      expect(auditNotificationService.recordAuditLog).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps direction optional for non-airport bookings", async () => {
+    const { service } = createOwnedMobilityService();
+    const command = airportRouteBookingCommand(
+      "dropoff",
+      AIRPORT_ROUTE_SIM_HOME,
+      AIRPORT_ROUTE_SIM_AIRPORT,
+    );
+    Reflect.deleteProperty(command, "direction");
+    const booking = await service.createTenantBooking(
+      { ...command, businessDispatchSubtype: "enterprise_dispatch" },
+      "tenant-demo-001",
+    );
+    expect(service.getOrder(booking.orderId).direction).toBeNull();
+  });
+
+  it("rejects a real direction change against the original airport endpoint authority and leaves the old order atomic", async () => {
+    const { areas } = await createAirportRouteAreas();
+    const { service, auditNotificationService } = createOwnedMobilityService({
+      serviceAreaService: areas,
+    });
+    const booking = await service.createTenantBooking(
+      airportRouteBookingCommand(
+        "pickup",
+        AIRPORT_ROUTE_SIM_AIRPORT,
+        AIRPORT_ROUTE_SIM_HOME,
+      ),
+      "tenant-demo-001",
+    );
+    const before = service.getOrder(booking.orderId);
+    const traceBefore = service.listDispatchTrace(booking.orderId);
+    auditNotificationService.recordAuditLog.mockClear();
+    await expect(
+      Promise.resolve().then(() =>
+        service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+          direction: "dropoff",
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "AIRPORT_DROPOFF_REQUIRED" });
+    expect(service.getOrder(booking.orderId)).toEqual(before);
+    expect(service.listDispatchTrace(booking.orderId)).toEqual(traceBefore);
+    expect(auditNotificationService.recordAuditLog).not.toHaveBeenCalled();
+  });
+
+  it("re-evaluates a real route change and retains the old spatial snapshot and audit lineage", async () => {
+    const { areas } = await createAirportRouteAreas();
+    const { service } = createOwnedMobilityService({
+      serviceAreaService: areas,
+    });
+    const booking = await service.createTenantBooking(
+      airportRouteBookingCommand(
+        "pickup",
+        AIRPORT_ROUTE_SIM_AIRPORT,
+        AIRPORT_ROUTE_SIM_HOME,
+      ),
+      "tenant-demo-001",
+    );
+    const before = service.getOrder(booking.orderId);
+    await service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+      direction: "dropoff",
+      pickup: { address: "SIM city stop", ...AIRPORT_ROUTE_SIM_HOME },
+      dropoff: { address: "SIM airport stop", ...AIRPORT_ROUTE_SIM_AIRPORT },
+    });
+    const after = service.getOrder(booking.orderId);
+    expect(after.spatialAudit?.capturedReason).toBe("booking_update");
+    expect(after.spatialAudit?.snapshotId).not.toBe(
+      before.spatialAudit?.snapshotId,
+    );
+    expect(after.spatialAudit?.previousSnapshots).toContainEqual(
+      before.spatialAudit,
+    );
+    expect(after.spatialAudit?.stops).toMatchObject([
+      { kind: "pickup", location: AIRPORT_ROUTE_SIM_HOME },
+      { kind: "dropoff", location: AIRPORT_ROUTE_SIM_AIRPORT },
+    ]);
+    expect(after.spatialAudit?.serviceAreaEvaluation?.decision).toBe(
+      "serviceable",
+    );
+    // Returned lineage must not alias the authoritative historical record.
+    after.spatialAudit!.previousSnapshots![0]!.reasonCodes.push(
+      "MUTATED_HISTORY",
+    );
+    expect(
+      service.getOrder(booking.orderId).spatialAudit?.previousSnapshots?.[0]
+        ?.reasonCodes,
+    ).not.toContain("MUTATED_HISTORY");
+  });
+
+  it("does not reinterpret a notes-only legacy update or identical resent normalized stops", async () => {
+    const { areas } = await createAirportRouteAreas();
+    const { service } = createOwnedMobilityService({
+      serviceAreaService: areas,
+    });
+    const booking = await service.createTenantBooking(
+      airportRouteBookingCommand(
+        "dropoff",
+        AIRPORT_ROUTE_SIM_HOME,
+        AIRPORT_ROUTE_SIM_AIRPORT,
+      ),
+      "tenant-demo-001",
+    );
+    const stored = (
+      service as unknown as {
+        orders: import("@drts/contracts").OwnedOrderRecord[];
+      }
+    ).orders.find((order) => order.orderId === booking.orderId)!;
+    stored.direction = null;
+    const snapshot = structuredClone(stored.spatialAudit);
+    const evaluate = vi.spyOn(areas, "evaluateAirportTransferRoute");
+    const updated = await service.updateTenantBooking(
+      "tenant-demo-001",
+      booking.bookingId,
+      {
+        notes: "legacy notes remain legal",
+        pickup: { ...stored.pickup, address: `  ${stored.pickup.address}  ` },
+        dropoff: { ...stored.dropoff },
+      },
+    );
+    expect(updated.notes).toBe("legacy notes remain legal");
+    expect(updated.direction).toBeNull();
+    expect(service.getOrder(booking.orderId).spatialAudit).toEqual(snapshot);
+    expect(evaluate).not.toHaveBeenCalled();
+    const gate = service
+      .getOrder(booking.orderId)
+      .complianceGates?.find(
+        (candidate) => candidate.gateType === "service_area",
+      );
+    expect(gate).toMatchObject({
+      state: "blocked",
+      overrideAllowed: false,
+      overrideActors: [],
+      missingItems: ["airport_transfer_direction"],
+    });
+    expect(gate?.impacts).toContainEqual(
+      expect.objectContaining({ stage: "dispatch", effect: "blocked" }),
+    );
+    expect(() =>
+      service.dispatchOrder(booking.orderId, { mode: "auto" }),
+    ).toThrowError(ApiRequestError);
+  });
+
+  it("reads a directionless persisted airport order without a snapshot and requires declared intent before route changes", async () => {
+    const { areas } = await createAirportRouteAreas();
+    const { service } = createOwnedMobilityService({
+      serviceAreaService: areas,
+    });
+    const booking = await service.createTenantBooking(
+      airportRouteBookingCommand(
+        "dropoff",
+        AIRPORT_ROUTE_SIM_HOME,
+        AIRPORT_ROUTE_SIM_AIRPORT,
+      ),
+      "tenant-demo-001",
+    );
+    const stored = (
+      service as unknown as {
+        orders: import("@drts/contracts").OwnedOrderRecord[];
+      }
+    ).orders.find((order) => order.orderId === booking.orderId)!;
+    stored.direction = null;
+    stored.spatialAudit = null;
+    expect(() => service.getOrder(booking.orderId)).not.toThrow();
+    expect(() =>
+      service.getTenantBooking("tenant-demo-001", booking.bookingId),
+    ).not.toThrow();
+    await expect(
+      Promise.resolve().then(() =>
+        service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+          dropoff: {
+            address: "different city stop",
+            ...AIRPORT_ROUTE_SIM_OTHER_CITY,
+          },
+        }),
+      ),
+    ).rejects.toMatchObject({
+      code: "VALIDATION_ERROR",
+      response: { error: { details: { field: "direction" } } },
+    });
+    expect(service.getOrder(booking.orderId).direction).toBeNull();
+    const cancelled = await service.cancelTenantBooking(
+      "tenant-demo-001",
+      booking.bookingId,
+      { reason: "legacy normal cancellation" },
+    );
+    expect(cancelled.status).toBe("cancelled");
+  });
+});
+
+describe("airport route updates use the current effective-window clock", () => {
+  it("rejects a changed route after the formerly valid airport identity expires", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2030-01-01T00:00:00.000Z"));
+      const { areas } = await createAirportRouteAreas(
+        new ServiceAreaService(),
+        { effectiveUntil: "2030-01-01T01:00:00.000Z" },
+      );
+      const { service } = createOwnedMobilityService({
+        serviceAreaService: areas,
+      });
+      const booking = await service.createTenantBooking(
+        {
+          ...airportRouteBookingCommand(
+            "dropoff",
+            AIRPORT_ROUTE_SIM_HOME,
+            AIRPORT_ROUTE_SIM_AIRPORT,
+          ),
+          reservationWindowStart: defaultReservationWindowStart(24),
+          reservationWindowEnd: defaultReservationWindowEnd(25),
+        },
+        "tenant-demo-001",
+      );
+      const before = service.getOrder(booking.orderId);
+      vi.setSystemTime(new Date("2030-01-01T02:00:00.000Z"));
+      await expect(
+        Promise.resolve().then(() =>
+          service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+            pickup: {
+              address: "SIM changed city pickup",
+              lat: 25.034,
+              lng: 121.565,
+            },
+          }),
+        ),
+      ).rejects.toMatchObject({ code: "AIRPORT_REFERENCE_NOT_CONFIGURED" });
+      expect(service.getOrder(booking.orderId)).toEqual(before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("accepts explicitly resolved stops against an airport identity newly effective at update time", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2030-01-01T00:00:00.000Z"));
+      const { areas } = await createAirportRouteAreas(
+        new ServiceAreaService(),
+        { effectiveFrom: "2030-01-01T01:00:00.000Z" },
+      );
+      const { service } = createOwnedMobilityService({
+        serviceAreaService: areas,
+      });
+      const booking = await service.createTenantBooking(
+        {
+          ...airportRouteBookingCommand(
+            "dropoff",
+            AIRPORT_ROUTE_SIM_HOME,
+            AIRPORT_ROUTE_SIM_AIRPORT,
+          ),
+          pickup: { address: "SIM unresolved city" },
+          dropoff: { address: "SIM unresolved airport" },
+          reservationWindowStart: defaultReservationWindowStart(24),
+          reservationWindowEnd: defaultReservationWindowEnd(25),
+        },
+        "tenant-demo-001",
+      );
+      const before = service.getOrder(booking.orderId);
+      const evaluationAt = "2030-01-01T02:00:00.000Z";
+      vi.setSystemTime(new Date(evaluationAt));
+      await service.updateTenantBooking("tenant-demo-001", booking.bookingId, {
+        pickup: { address: "SIM resolved city", ...AIRPORT_ROUTE_SIM_HOME },
+        dropoff: {
+          address: "SIM resolved airport",
+          ...AIRPORT_ROUTE_SIM_AIRPORT,
+        },
+      });
+      const after = service.getOrder(booking.orderId);
+      expect(after.createdAt).toBe(before.createdAt);
+      expect(after.spatialAudit?.capturedAt).toBe(evaluationAt);
+      expect(after.spatialAudit?.capturedReason).toBe("booking_update");
+      expect(after.spatialAudit?.serviceAreaEvaluation?.decision).toBe(
+        "serviceable",
+      );
+      expect(after.spatialAudit?.previousSnapshots).toContainEqual(
+        before.spatialAudit,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

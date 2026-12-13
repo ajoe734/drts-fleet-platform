@@ -2,7 +2,8 @@ import { Injectable } from "@nestjs/common";
 import { createSmsPortFromEnv, type SmsPort } from "../otp/sms.port";
 import { isSyntheticReviewMobile } from "./review-demo.config";
 
-/** Simulated SMS inbox. Keeps synthetic review numbers (+8869000000xx) inside
+/** Simulated SMS inbox. Keeps synthetic review numbers (+886900000[0-9]{3},
+ * covering both the deploy-dev rehearsal and bureau-reserved blocks) inside
  * the in-memory inbox while delegating real phone numbers to Twilio when
  * configured.
  */

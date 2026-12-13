@@ -1,6 +1,7 @@
 type RuntimeConfig = {
   apiBaseUrl: string;
   platformAdminBaseUrl?: string;
+  opsAssistantEnabled?: boolean;
 };
 
 const DEFAULT_SERVER_API_BASE_URL = "http://localhost:3001";
@@ -35,6 +36,28 @@ export function getRuntimeApiBaseUrl(): string {
   );
 }
 
+export function isRuntimeOpsAssistantEnabled(envValue?: string): boolean {
+  if (envValue !== undefined) {
+    return envValue.trim().toLowerCase() === "true";
+  }
+
+  if (typeof window !== "undefined") {
+    const runtimeFlag = window.__DRTS_RUNTIME_CONFIG__?.opsAssistantEnabled;
+    if (typeof runtimeFlag === "boolean") {
+      return runtimeFlag;
+    }
+  }
+
+  return (
+    (typeof process !== "undefined"
+      ? process.env.NEXT_PUBLIC_OPS_ASSISTANT_ENABLED
+      : undefined
+    )
+      ?.trim()
+      .toLowerCase() === "true"
+  );
+}
+
 export function RuntimeConfigScript() {
   // The Cloud Run origin is supplied after image build. Read it on the server
   // per request, like the existing API base, rather than baking a client value.
@@ -47,9 +70,13 @@ export function RuntimeConfigScript() {
   )
     .trim()
     .replace(/\/$/, "");
+  const opsAssistantEnabled =
+    environment.NEXT_PUBLIC_OPS_ASSISTANT_ENABLED?.trim().toLowerCase() ===
+    "true";
   const config: RuntimeConfig = {
     apiBaseUrl: resolveBrowserApiBaseUrl(),
     platformAdminBaseUrl,
+    opsAssistantEnabled,
   };
   const serializedConfig = JSON.stringify(config).replace(/</g, "\\u003c");
 

@@ -74,6 +74,10 @@ function makeContext() {
     },
     issues: [],
     fallbackEntry: null,
+    // This file exercises SSR/hydration mechanics, not the no-session-data
+    // prefill behavior (covered by referral-embed-no-hardcoded-resident-data),
+    // so it keeps demo mode on to get a populated starting form.
+    demoTrip: true,
   };
 }
 

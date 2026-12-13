@@ -221,6 +221,37 @@ it.each([
   },
 );
 
+it.each([
+  ["0900000100", true, "review-demo/otp"],
+  ["0900000100", false, "auth/otp/request"],
+  ["0900000999", true, "review-demo/otp"],
+  ["0900000999", false, "auth/otp/request"],
+  ["0900001000", true, "auth/otp/request"],
+  ["0900001000", false, "auth/otp/request"],
+] as const)(
+  "routes the bureau-reserved boundary %s through %s when review demo is %s",
+  async (phone, review, expectedPath) => {
+    const f = createFixture({ review });
+    mount(<LoginPage />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "手機號碼登入" }),
+    );
+    fireEvent.change(screen.getByLabelText("請輸入您的手機號碼"), {
+      target: { value: phone },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "取得驗證碼" }));
+    });
+    expect(
+      f.calls
+        .filter(
+          (c) => c.path === "auth/otp/request" || c.path === "review-demo/otp",
+        )
+        .map((c) => c.path),
+    ).toEqual([expectedPath]);
+  },
+);
+
 it("allows an ordinary phone to request a code while rehearsal configuration loads", async () => {
   const f = createFixture();
   const release = holdReviewConfiguration();

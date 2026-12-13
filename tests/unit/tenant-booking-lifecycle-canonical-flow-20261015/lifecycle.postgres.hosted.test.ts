@@ -12,6 +12,10 @@ import { TenantPartnerService } from "../../../apps/api/src/modules/tenant-partn
 import { TenantPartnerRepository } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.repository";
 import { TenantPartnerController } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.controller";
 import { harness, order, deferred } from "./fixtures";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 // Existing mandatory ci-integ root shards apply the official migrations.
 // This opens no PG connection on the VM; actual execution is hosted only.
@@ -98,6 +102,18 @@ async function approval(
     approvers: [{ kind: "tenant_finance_admin" }],
   });
   const h = harness(order({ tenantId }), undefined, tenant);
+  (
+    h.service as unknown as {
+      passengerRouteGeoService: unknown;
+      referralFareRepository: unknown;
+    }
+  ).passengerRouteGeoService = createEnterpriseGeoServiceStub();
+  (
+    h.service as unknown as {
+      passengerRouteGeoService: unknown;
+      referralFareRepository: unknown;
+    }
+  ).referralFareRepository = createEnterpriseFareRepositoryStub();
   const booking = await h.service.createTenantBooking(
     {
       businessDispatchSubtype: "enterprise_dispatch",

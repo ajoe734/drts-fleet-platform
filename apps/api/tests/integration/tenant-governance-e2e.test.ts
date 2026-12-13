@@ -13,6 +13,10 @@ import type {
   TenantPartnerState,
 } from "../../src/modules/tenant-partner/tenant-partner.repository";
 import { TenantPartnerService } from "../../src/modules/tenant-partner/tenant-partner.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../../../tests/unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 const SAMPLE_PROOF_PHOTO = "cHJvb2YtcGhvdG8tZWUyLTAwMQ==";
 
@@ -278,6 +282,25 @@ async function createHarness(tenantId: string) {
     opsDispatchEventsService,
     undefined,
     tenantPartnerService,
+    undefined, // vehicleEligibilityService
+    undefined, // serviceProductService
+    undefined, // eventEmitter
+    undefined, // runtimeEligibilityEvaluator
+    undefined, // sandboxFallbackCostPolicyResolver
+    undefined, // sandboxDispatchGateService
+    undefined, // serviceAreaService
+    undefined, // fareAnomalyService
+    undefined, // idempotencyService
+    undefined, // voiceBookingRepository
+    undefined, // autonomousDispatchExecutor
+    undefined, // platformPresenceService
+    undefined, // partnerUserIdentityLinkRepository
+    undefined, // receiptFleetRepository
+    undefined, // receiptRegistryRepository
+    undefined, // receiptPaymentMethods
+    undefined, // tenantMaskedCallPort
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
 
   tenantPartnerService.registerOrderFeedProvider(() =>
@@ -486,7 +509,11 @@ describe("tenant governance e2e integration", () => {
     ).toMatchObject({
       pendingReservedBookingCount: 1,
       confirmedBookingCount: 0,
-      pendingReservedAmountMinor: 150_000,
+      // ENTERPRISE_QUOTE_FARE_TARIFF priced at the 14:00Z/22:00 Taipei pickup
+      // above: baseFare(100) + ceil((50000-1)/1000)*20 + nightSurcharge(30)
+      // = 1,130 TWD -> 113,000 minor (the pickup instant sits exactly at the
+      // tariff's night window start, so the surcharge applies).
+      pendingReservedAmountMinor: 113_000,
       confirmedAmountMinor: 0,
     });
 
@@ -576,7 +603,7 @@ describe("tenant governance e2e integration", () => {
           bookingId: created.bookingId,
           entryType: "consume",
           dimension: "amount_minor",
-          amount: 150_000,
+          amount: 113_000,
         }),
       ]),
     );
@@ -589,7 +616,7 @@ describe("tenant governance e2e integration", () => {
       pendingReservedBookingCount: 0,
       confirmedBookingCount: 1,
       pendingReservedAmountMinor: 0,
-      confirmedAmountMinor: 150_000,
+      confirmedAmountMinor: 113_000,
     });
 
     vi.setSystemTime(new Date("2026-05-13T12:00:00.000Z"));

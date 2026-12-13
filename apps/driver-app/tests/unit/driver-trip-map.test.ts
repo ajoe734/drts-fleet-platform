@@ -1,6 +1,11 @@
 import React from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DriverTaskRecord, OwnedOrderRecord } from "@drts/contracts";
+
+import {
+  commitDriverLocale,
+  resetDriverLocale,
+} from "../../lib/driver-locale";
 
 const native = vi.hoisted(() => ({
   platform: { OS: "ios" },
@@ -833,6 +838,58 @@ describe("DriverTripMap", () => {
       // The stop that has a coordinate still offers both navigation handoffs.
       expect(text).toContain("25.047800, 121.517000");
       expect(text.match(/Google 導航/g)).toHaveLength(1);
+    },
+  );
+
+  afterEach(() => {
+    resetDriverLocale();
+  });
+
+  it.each([
+    ["native", DriverTripMap],
+    ["web", DriverTripMapWeb],
+  ] as const)(
+    "renders English navigation chrome in %s map while preserving raw Chinese addresses and coordinates",
+    (_platform, Component) => {
+      commitDriverLocale("en", "driver-map-locale");
+      const element = React.createElement(Component, {
+        task: buildTask({
+          sourcePlatform: "grab",
+          routeProvided: false,
+          waypoints: [
+            {
+              sequence: 0,
+              label: "上車點",
+              address: "台北車站東三門",
+              lat: 25.0478,
+              lng: 121.517,
+              arrivedAt: null,
+              departedAt: null,
+            },
+            {
+              sequence: 1,
+              label: "下車點",
+              address: "台北101信義路入口",
+              lat: null,
+              lng: null,
+              arrivedAt: null,
+              departedAt: null,
+            },
+          ],
+        }),
+        order: buildOrder(),
+        driverLocation: null,
+        sourcePlatformOffline: true,
+        nativeMapAvailable: false,
+      });
+      const text = collectText(element).join(" ");
+      expect(text).toContain("Navigate");
+      expect(text).toContain("Pickup");
+      expect(text).toContain("Drop-off");
+      expect(text).toContain("Google navigation");
+      expect(text).toContain("台北車站東三門");
+      expect(text).toContain("台北101信義路入口");
+      expect(text).toContain("25.047800, 121.517000");
     },
   );
 });

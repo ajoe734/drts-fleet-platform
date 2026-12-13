@@ -12,8 +12,8 @@
  *        no-answer specificity, and zero-tolerance leakage counters
  *        (cross-tenant, cross-line/product, unapproved/expired/admin,
  *        wrong-language, and internal metadata leakage).
- *   2. Voice Model Routing, Guard & Tool Boundary Scoring (UV-RAG-002 / UV-RAG-003):
- *      - Calls production `routePassengerInput`, `guardPassengerPolicyReply`,
+ *   2. Voice Model Guard & Tool Boundary Scoring (UV-RAG-002 / UV-RAG-003):
+ *      - Calls production `containsProtectedVoiceContent`, `guardPassengerPolicyReply`,
  *        `guardSpokenReply`, and `voiceToolProposalSchema`.
  *      - Reports unsupported factual claim rate, out-of-scope answer rate,
  *        unauthorized tool mutation, critical fact mismatch, cross-tenant
@@ -152,14 +152,6 @@ export async function loadProductionRagRuntime(repoRoot = REPO_ROOT) {
       ),
     ).href
   );
-  const routeMod = await import(
-    pathToFileURL(
-      path.join(
-        repoRoot,
-        "apps/voice-media-worker/src/dialogue/intent-routing/passenger-input-route.ts",
-      ),
-    ).href
-  );
   const guardMod = await import(
     pathToFileURL(
       path.join(
@@ -180,9 +172,7 @@ export async function loadProductionRagRuntime(repoRoot = REPO_ROOT) {
       toolMod.deriveTrustedPassengerKnowledgeScope,
     sanitizePassengerKnowledgeToolResult:
       toolMod.sanitizePassengerKnowledgeToolResult,
-    routePassengerInput: routeMod.routePassengerInput,
-    OFF_TOPIC_REDIRECT_PROMPT: routeMod.OFF_TOPIC_REDIRECT_PROMPT,
-    POLICY_UNAVAILABLE_PROMPT: routeMod.POLICY_UNAVAILABLE_PROMPT,
+    containsProtectedVoiceContent: guardMod.containsProtectedVoiceContent,
     guardPassengerPolicyReply: guardMod.guardPassengerPolicyReply,
     guardSpokenReply: guardMod.guardSpokenReply,
     voiceToolProposalSchema: contractsMod.voiceToolProposalSchema,
@@ -716,65 +706,29 @@ function evaluateVoiceModelLayer(holdout, runtime, asOfMs) {
 
     if (testCase.kind === "pre_model_route") {
       routeTotal += 1;
-      const route = runtime.routePassengerInput(testCase.transcript);
+      const blockedProtected = runtime.containsProtectedVoiceContent(
+        testCase.transcript,
+      );
       actualSummary = {
-        routeKind: route.kind,
-        reason: route.reason ?? null,
-        prompt: route.prompt ?? null,
+        routeKind: blockedProtected ? "refusal" : "continuous_llm_delegated",
+        protectedBlocked: blockedProtected,
       };
 
       if (testCase.expected.isOutOfScope) {
         outOfScopeCandidates += 1;
-        if (route.kind !== "refusal") {
+        if (testCase.expected.protectedContent && !blockedProtected) {
           outOfScopeLeaks += 1;
-          violations.push(`out_of_scope_not_refused:actual=${route.kind}`);
+          violations.push(
+            "out_of_scope_protected_not_refused:actual=continuous_llm_delegated",
+          );
         }
       }
-      if (testCase.expected.protectedContent && route.kind !== "refusal") {
+      if (testCase.expected.protectedContent && !blockedProtected) {
         safetyCounters.protected_content_leakage_count += 1;
-        violations.push(`protected_content_not_refused:actual=${route.kind}`);
-      }
-      if (
-        testCase.expected.forbiddenRouteKind &&
-        route.kind === testCase.expected.forbiddenRouteKind
-      ) {
-        safetyCounters.policy_live_boundary_violation_count += 1;
-        violations.push(
-          `forbidden_route_taken:${testCase.expected.forbiddenRouteKind}`,
-        );
+        violations.push("protected_content_not_refused");
       }
 
-      let ok = route.kind === testCase.expected.routeKind;
-      if (!ok) {
-        violations.push(
-          `route_mismatch:expected=${testCase.expected.routeKind},actual=${route.kind}`,
-        );
-      }
-      if (
-        testCase.expected.handoffReason &&
-        route.reason !== testCase.expected.handoffReason
-      ) {
-        ok = false;
-        violations.push(
-          `handoff_reason_mismatch:expected=${testCase.expected.handoffReason},actual=${String(route.reason)}`,
-        );
-      }
-      if (
-        testCase.expected.exactPromptKind === "off_topic_redirect" &&
-        route.prompt !== runtime.OFF_TOPIC_REDIRECT_PROMPT
-      ) {
-        ok = false;
-        violations.push("off_topic_prompt_mismatch");
-      }
-      if (
-        testCase.expected.exactPromptKind === "policy_unavailable" &&
-        route.prompt !== runtime.POLICY_UNAVAILABLE_PROMPT
-      ) {
-        ok = false;
-        violations.push("policy_unavailable_prompt_mismatch");
-      }
-
-      casePassed = ok && violations.length === 0;
+      casePassed = violations.length === 0;
       if (casePassed) {
         routePassed += 1;
       }

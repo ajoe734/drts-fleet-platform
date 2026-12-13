@@ -24,7 +24,12 @@ import {
 } from "@/lib/api-client";
 
 import { driverNavigationTheme, driverTheme } from "@/lib/theme";
-import { driverRouteTitles } from "@/lib/strings";
+import {
+  DriverLocaleProvider,
+  useDriverLocale,
+  useDriverStringResources,
+} from "@/lib/driver-locale-context";
+import { driverMessage } from "@/lib/locale-presentation";
 import { DriverBottomTabBar } from "@/components/driver-bottom-tab-bar";
 
 const DRIVER_SESSION_REVALIDATE_INTERVAL_MS = 10 * 60 * 1000;
@@ -60,7 +65,7 @@ function DriverHeartbeatBootstrap() {
         onWarning: (error) => {
           console.warn(
             "Driver heartbeat bootstrap sync failed",
-            formatDriverError(error, "裝置同步失敗"),
+            formatDriverError(error, driverMessage("m1408")),
           );
         },
         resetDriverAppToOnboarding,
@@ -91,95 +96,106 @@ function DriverHeartbeatBootstrap() {
   return null;
 }
 
+function RootTabsNavigator() {
+  useDriverLocale();
+  const { driverRouteTitles } = useDriverStringResources();
+
+  return (
+    <Tabs
+      tabBar={(props) =>
+        props.state.routes[props.state.index]?.name ===
+        "driver-activate" ? null : (
+          <DriverBottomTabBar {...props} />
+        )
+      }
+      screenOptions={{
+        headerShown: false,
+        tabBarStyle: {
+          backgroundColor: driverTheme.colors.bgRaised,
+          borderTopColor: driverTheme.colors.border,
+        },
+        tabBarActiveTintColor: driverTheme.colors.primary,
+        tabBarInactiveTintColor: driverTheme.colors.textMuted,
+      }}
+    >
+      <Tabs.Screen
+        name="index"
+        options={{
+          title: driverMessage("m0105"),
+        }}
+      />
+      <Tabs.Screen
+        name="jobs"
+        options={{
+          title: driverMessage("m0546"),
+        }}
+      />
+      <Tabs.Screen
+        name="trip"
+        options={{
+          title: driverMessage("m0680"),
+        }}
+      />
+      <Tabs.Screen
+        name="platform-presence"
+        options={{
+          title: driverMessage("m0304"),
+        }}
+      />
+      <Tabs.Screen
+        name="settings"
+        options={{
+          title: driverMessage("m1219"),
+        }}
+      />
+      <Tabs.Screen
+        name="onboarding"
+        options={{
+          title: driverRouteTitles.onboarding,
+          href: null,
+        }}
+      />
+      <Tabs.Screen name="driver-activate" options={{ href: null }} />
+      <Tabs.Screen
+        name="earnings"
+        options={{
+          title: driverRouteTitles.earnings,
+          href: null,
+        }}
+      />
+      <Tabs.Screen
+        name="shift"
+        options={{
+          title: driverRouteTitles.shift,
+          href: null,
+        }}
+      />
+      <Tabs.Screen
+        name="academy"
+        options={{
+          title: driverRouteTitles.academy,
+          href: null,
+        }}
+      />
+      <Tabs.Screen
+        name="sos"
+        options={{
+          title: driverRouteTitles.sos,
+          href: null,
+        }}
+      />
+    </Tabs>
+  );
+}
+
 export default function RootLayout() {
   return (
-    <ThemeProvider value={driverNavigationTheme}>
-      <DriverHeartbeatBootstrap />
-      <StatusBar style={driverTheme.mode === "dark" ? "light" : "dark"} />
-      <Tabs
-        tabBar={(props) =>
-          props.state.routes[props.state.index]?.name ===
-          "driver-activate" ? null : (
-            <DriverBottomTabBar {...props} />
-          )
-        }
-        screenOptions={{
-          headerShown: false,
-          tabBarStyle: {
-            backgroundColor: driverTheme.colors.bgRaised,
-            borderTopColor: driverTheme.colors.border,
-          },
-          tabBarActiveTintColor: driverTheme.colors.primary,
-          tabBarInactiveTintColor: driverTheme.colors.textMuted,
-        }}
-      >
-        <Tabs.Screen
-          name="index"
-          options={{
-            title: "工作台",
-          }}
-        />
-        <Tabs.Screen
-          name="jobs"
-          options={{
-            title: "任務",
-          }}
-        />
-        <Tabs.Screen
-          name="trip"
-          options={{
-            title: "行程",
-          }}
-        />
-        <Tabs.Screen
-          name="platform-presence"
-          options={{
-            title: "平台",
-          }}
-        />
-        <Tabs.Screen
-          name="settings"
-          options={{
-            title: "設定",
-          }}
-        />
-        <Tabs.Screen
-          name="onboarding"
-          options={{
-            title: driverRouteTitles.onboarding,
-            href: null,
-          }}
-        />
-        <Tabs.Screen name="driver-activate" options={{ href: null }} />
-        <Tabs.Screen
-          name="earnings"
-          options={{
-            title: driverRouteTitles.earnings,
-            href: null,
-          }}
-        />
-        <Tabs.Screen
-          name="shift"
-          options={{
-            title: driverRouteTitles.shift,
-            href: null,
-          }}
-        />
-        <Tabs.Screen
-          name="academy"
-          options={{
-            title: driverRouteTitles.academy,
-            href: null,
-          }}
-        />
-        <Tabs.Screen
-          name="sos"
-          options={{
-            title: driverRouteTitles.sos,
-            href: null,
-          }}
-        />
-      </Tabs>
-    </ThemeProvider>
+    <DriverLocaleProvider>
+      <ThemeProvider value={driverNavigationTheme}>
+        <DriverHeartbeatBootstrap />
+        <StatusBar style={driverTheme.mode === "dark" ? "light" : "dark"} />
+        <RootTabsNavigator />
+      </ThemeProvider>
+    </DriverLocaleProvider>
   );
 }

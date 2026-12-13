@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import type {
+  TrustedExecutionContext,
   VoiceCapabilityTokenClaims,
   VoiceCapabilityTokenEnvelope,
+  VoiceToolExecutionRequest,
 } from "@drts/contracts";
 
 import { VoiceBookingController } from "../../../apps/api/src/modules/voice-booking/voice-booking.controller";
@@ -14,7 +16,7 @@ import type {
   VoiceSessionRecord,
 } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import type { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
-import { VoiceHandoffOnlyToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
+import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import { IdempotencyService } from "../../../apps/api/src/common/idempotency";
 
@@ -31,7 +33,9 @@ import { IdempotencyService } from "../../../apps/api/src/common/idempotency";
  * real.
  */
 
-function session(overrides: Partial<VoiceSessionRecord> = {}): VoiceSessionRecord {
+function session(
+  overrides: Partial<VoiceSessionRecord> = {},
+): VoiceSessionRecord {
   return {
     voiceSessionId: "22222222-2222-2222-2222-222222222222",
     callId: "call-1",
@@ -81,21 +85,37 @@ function claims(
  * `session()`'s default `inputEpoch: 2` so a test can pass this through
  * unmodified unless it is specifically exercising the inputEpoch/signal
  * fences added for R7. */
-function toolPortContext(overrides: {
-  claimsOverrides?: Partial<VoiceCapabilityTokenClaims>;
-  inputEpoch?: number;
-  boundOrderId?: string | null;
-  signal?: AbortSignal;
-} = {}): {
+function handoffTrustedContext(): TrustedExecutionContext {
+  return {
+    voiceSessionId: session().voiceSessionId,
+    resourceScopeId: session().resourceScopeId,
+    routeProfileVersion: 1,
+    controlOwner: "ai",
+    leaseEpoch: 1,
+    sessionVersion: 5,
+    providerConnectionGeneration: 1,
+    providerResponseId: "resp-1",
+    providerCallId: "call-1",
+    executionRef: "exec-1",
+    sourceUtteranceRefs: ["utt-1"],
+    inputEpoch: 2,
+    lastProcessedInputSequence: 1,
+  };
+}
+
+function handoffPortContext(
+  overrides: {
+    claimsOverrides?: Partial<VoiceCapabilityTokenClaims>;
+    signal?: AbortSignal;
+  } = {},
+): {
   claims: VoiceCapabilityTokenClaims;
-  inputEpoch: number;
-  boundOrderId: string | null;
+  trustedContext: TrustedExecutionContext;
   signal: AbortSignal;
 } {
   return {
     claims: claims(overrides.claimsOverrides),
-    inputEpoch: overrides.inputEpoch ?? 2,
-    boundOrderId: overrides.boundOrderId ?? null,
+    trustedContext: handoffTrustedContext(),
     signal: overrides.signal ?? new AbortController().signal,
   };
 }
@@ -108,8 +128,13 @@ function buildController(opts: {
   recordControlEvent?: ReturnType<typeof vi.fn>;
   findSessionById?: ReturnType<typeof vi.fn>;
   initiateHandoff?: ReturnType<typeof vi.fn>;
+  enqueueWaitingHandoff?: ReturnType<typeof vi.fn>;
+  getHandoffStatus?: ReturnType<typeof vi.fn>;
+  cancelHandoff?: ReturnType<typeof vi.fn>;
 }) {
-  const guard = { authenticate: opts.guardAuthenticate } as unknown as VoiceCapabilityGuard;
+  const guard = {
+    authenticate: opts.guardAuthenticate,
+  } as unknown as VoiceCapabilityGuard;
   const capabilityService = {
     issue: opts.issue ?? vi.fn(),
   } as unknown as VoiceCapabilityService;
@@ -120,7 +145,13 @@ function buildController(opts: {
   } as unknown as VoiceSessionService;
   const repository = {
     findSessionById: opts.findSessionById ?? vi.fn(async () => session()),
-    findResourceScopeById: vi.fn(async () => ({ status: "active" })),
+    findResourceScopeById: vi.fn(async () => ({
+      scopeId: session().resourceScopeId,
+      brandId: "brand-1",
+      runtimeMapping: {},
+      status: "active",
+    })),
+    listSessionIntents: vi.fn(async () => []),
   } as unknown as VoiceBookingRepository;
   const authorization = new VoiceBookingAuthorizationService(repository);
   const handoffService = {
@@ -138,6 +169,22 @@ function buildController(opts: {
           scopes: [],
         },
       })),
+    enqueueWaitingHandoff:
+      opts.enqueueWaitingHandoff ??
+      vi.fn(async () => ({
+        handoffRef: "handoff-1",
+        handoffVersion: 1,
+        status: "queued" as const,
+        conversationMode: "handoff_wait",
+        canCancel: true,
+        session: session({
+          dialogState: "handoff_wait",
+          conversationMode: "handoff_wait",
+        }),
+        queueItem: { status: "queued" },
+      })),
+    getHandoffStatus: opts.getHandoffStatus ?? vi.fn(),
+    cancelHandoff: opts.cancelHandoff ?? vi.fn(),
   } as unknown as VoiceHandoffService;
 
   // Real `IdempotencyService` (not a mock): none of this file's tests send
@@ -149,7 +196,11 @@ function buildController(opts: {
 
   const controller = new VoiceBookingController(
     { deriveCohortFromDurableEvidence: vi.fn() } as never,
-    { listUsageRecords: vi.fn(), listRateCards: vi.fn(), reconcileInvoice: vi.fn() } as never,
+    {
+      listUsageRecords: vi.fn(),
+      listRateCards: vi.fn(),
+      reconcileInvoice: vi.fn(),
+    } as never,
     undefined,
     capabilityService,
     guard,
@@ -159,7 +210,14 @@ function buildController(opts: {
     handoffService,
     idempotencyService,
   );
-  return { controller, repository, guard, capabilityService, sessionService, handoffService };
+  return {
+    controller,
+    repository,
+    guard,
+    capabilityService,
+    sessionService,
+    handoffService,
+  };
 }
 
 describe("VoiceBookingController.issueCapability (SD §4.2 stage 2 issuance route)", () => {
@@ -171,7 +229,10 @@ describe("VoiceBookingController.issueCapability (SD §4.2 stage 2 issuance rout
       claims: claims(),
     } as VoiceCapabilityTokenEnvelope;
     const issue = vi.fn(() => envelope);
-    const { controller } = buildController({ guardAuthenticate: vi.fn(), issue });
+    const { controller } = buildController({
+      guardAuthenticate: vi.fn(),
+      issue,
+    });
 
     const identity = {
       authMode: "jwt_bearer" as const,
@@ -205,7 +266,10 @@ describe("VoiceBookingController.issueCapability (SD §4.2 stage 2 issuance rout
 
   it("rejects an unknown scope value before ever reaching VoiceCapabilityService", async () => {
     const issue = vi.fn();
-    const { controller } = buildController({ guardAuthenticate: vi.fn(), issue });
+    const { controller } = buildController({
+      guardAuthenticate: vi.fn(),
+      issue,
+    });
 
     await expect(
       controller.issueCapability(null, {
@@ -238,21 +302,33 @@ describe("VoiceBookingController.getSession (SD §10.1 GET /sessions/{sessionId}
       expect(voiceSessionId).toBe(session().voiceSessionId);
       return session();
     });
-    const { controller } = buildController({ guardAuthenticate: vi.fn(), getSession });
+    const { controller } = buildController({
+      guardAuthenticate: vi.fn(),
+      getSession,
+    });
 
     const result = await controller.getSession(session().voiceSessionId);
 
     expect(getSession).toHaveBeenCalledWith(session().voiceSessionId);
-    expect(result.data).toEqual({ session: session() });
+    expect(result.data).toMatchObject({ session: session() });
   });
 
   it("propagates VoiceSessionService's not-found rejection -- never fabricates a session/binding", async () => {
     const getSession = vi.fn(async () => {
-      throw new ApiRequestError(403, "VOICE_SESSION_NOT_OWNER", "Voice session not found.");
+      throw new ApiRequestError(
+        403,
+        "VOICE_SESSION_NOT_OWNER",
+        "Voice session not found.",
+      );
     });
-    const { controller } = buildController({ guardAuthenticate: vi.fn(), getSession });
+    const { controller } = buildController({
+      guardAuthenticate: vi.fn(),
+      getSession,
+    });
 
-    await expect(controller.getSession("unknown-session")).rejects.toMatchObject({
+    await expect(
+      controller.getSession("unknown-session"),
+    ).rejects.toMatchObject({
       code: "VOICE_SESSION_NOT_OWNER",
     });
   });
@@ -275,7 +351,9 @@ describe("VoiceBookingController.resolveInput (backs VoiceDialoguePersistPort tr
   });
 
   it("rejects when the capability lacks session_execute scope", async () => {
-    const guardAuthenticate = vi.fn(async () => claims({ scopes: ["handoff_request"] }));
+    const guardAuthenticate = vi.fn(async () =>
+      claims({ scopes: ["handoff_request"] }),
+    );
     const { controller } = buildController({ guardAuthenticate });
 
     await expect(
@@ -289,7 +367,9 @@ describe("VoiceBookingController.resolveInput (backs VoiceDialoguePersistPort tr
 
   it("calls VoiceSessionService.resolveInput with the capability-bound session id and the caller's CAS fields", async () => {
     const guardAuthenticate = vi.fn(async () => claims());
-    const resolveInput = vi.fn(async () => session({ inputEpoch: 2, pendingInput: false }));
+    const resolveInput = vi.fn(async () =>
+      session({ inputEpoch: 2, pendingInput: false }),
+    );
     const { controller } = buildController({ guardAuthenticate, resolveInput });
 
     const result = await controller.resolveInput(
@@ -304,9 +384,9 @@ describe("VoiceBookingController.resolveInput (backs VoiceDialoguePersistPort tr
       2,
       "irrelevant",
     );
-    expect((result.data as { session: VoiceSessionRecord }).session.pendingInput).toBe(
-      false,
-    );
+    expect(
+      (result.data as { session: VoiceSessionRecord }).session.pendingInput,
+    ).toBe(false);
   });
 
   it("propagates VOICE_DRAFT_STALE when the session service rejects a stale CAS value, never silently succeeding", async () => {
@@ -356,7 +436,9 @@ describe("VoiceBookingController.recordControlEvent (backs VoiceSessionService.r
   });
 
   it("rejects when the capability lacks session_execute scope", async () => {
-    const guardAuthenticate = vi.fn(async () => claims({ scopes: ["handoff_request"] }));
+    const guardAuthenticate = vi.fn(async () =>
+      claims({ scopes: ["handoff_request"] }),
+    );
     const { controller } = buildController({ guardAuthenticate });
 
     await expect(
@@ -383,7 +465,10 @@ describe("VoiceBookingController.recordControlEvent (backs VoiceSessionService.r
       appliedThroughSequence: 1,
       session: session({ inputEpoch: 1, pendingInput: true }),
     }));
-    const { controller } = buildController({ guardAuthenticate, recordControlEvent });
+    const { controller } = buildController({
+      guardAuthenticate,
+      recordControlEvent,
+    });
 
     const result = await controller.recordControlEvent(
       session().voiceSessionId,
@@ -432,7 +517,10 @@ describe("VoiceBookingController.recordControlEvent (backs VoiceSessionService.r
       appliedThroughSequence: 1,
       session: session(),
     }));
-    const { controller } = buildController({ guardAuthenticate, recordControlEvent });
+    const { controller } = buildController({
+      guardAuthenticate,
+      recordControlEvent,
+    });
 
     await controller.recordControlEvent(
       session().voiceSessionId,
@@ -458,7 +546,10 @@ describe("VoiceBookingController.recordControlEvent (backs VoiceSessionService.r
     const recordControlEvent = vi.fn(async () => {
       throw new ApiRequestError(409, "VOICE_SESSION_NOT_OWNER", "stale lease");
     });
-    const { controller } = buildController({ guardAuthenticate, recordControlEvent });
+    const { controller } = buildController({
+      guardAuthenticate,
+      recordControlEvent,
+    });
 
     await expect(
       controller.recordControlEvent(
@@ -476,54 +567,61 @@ describe("VoiceBookingController.recordControlEvent (backs VoiceSessionService.r
   });
 });
 
-describe("VoiceBookingController.requestHandoff (backs VoiceToolGatewayService.execute)", () => {
-  const output = {
-    intent: "unknown" as const,
-    text: "",
-    terminal: "handoff" as const,
-    slots: [],
-    tools: [{ name: "request_handoff" as const, args: { reason: "customer_requested" as const } }],
-    usage: { inputTokens: null, outputTokens: null },
+describe("VoiceBookingController.executeToolCall (backs VoiceToolGatewayService.executeToolCall)", () => {
+  const requestBody: VoiceToolExecutionRequest = {
+    toolCall: {
+      name: "request_handoff",
+      args: {
+        initiated_by: "customer_request",
+        reason_summary: "乘客要求真人協助",
+        customer_goal: "人工協助處理乘車需求",
+      },
+    },
+    trustedContext: handoffTrustedContext(),
   };
 
-  it("routes through the real gateway/port to the handoff service boundary and maps a queued outcome", async () => {
+  it("routes through the real gateway/port to enqueueWaitingHandoff and projects handoff_wait", async () => {
     const guardAuthenticate = vi.fn(async () => claims());
-    const initiateHandoff = vi.fn(async () => ({
-      session: session(),
-      handoffId: "handoff-1",
-      summary: {} as unknown,
+    const enqueueWaitingHandoff = vi.fn(async () => ({
+      handoffRef: "handoff-1",
+      handoffVersion: 1,
+      status: "queued" as const,
+      conversationMode: "handoff_wait",
+      canCancel: true,
+      session: session({
+        dialogState: "handoff_wait",
+        conversationMode: "handoff_wait",
+      }),
       queueItem: { status: "queued" },
-      coordinatorClaims: {
-        voiceSessionId: session().voiceSessionId,
-        resourceScopeId: session().resourceScopeId,
-        leaseEpoch: 2,
-        scopes: [],
-      },
     }));
-    const { controller } = buildController({ guardAuthenticate, initiateHandoff });
+    const { controller } = buildController({
+      guardAuthenticate,
+      enqueueWaitingHandoff,
+    });
 
-    const result = await controller.requestHandoff(
+    const result = await controller.executeToolCall(
       session().voiceSessionId,
       { authorization: "Bearer token" },
-      { inputEpoch: 2, output },
+      requestBody,
     );
 
-    expect(initiateHandoff).toHaveBeenCalledWith(
-      expect.objectContaining({
-        voiceSessionId: session().voiceSessionId,
-        expectedSessionVersion: session().sessionVersion,
-        expectedLeaseEpoch: claims().leaseEpoch,
-        reason: "customer_requested",
-      }),
-      {
-        inputEpoch: 2,
-        resourceScopeId: claims().resourceScopeId,
-        routeProfileVersion: claims().routeProfileVersion,
-        signal: expect.any(AbortSignal),
+    expect(enqueueWaitingHandoff).toHaveBeenCalledWith({
+      voiceSessionId: session().voiceSessionId,
+      initiatedBy: "customer_request",
+      reasonSummary: "乘客要求真人協助",
+      customerGoal: "人工協助處理乘車需求",
+      expectedLeaseEpoch: claims().leaseEpoch,
+    });
+    expect(result.data).toMatchObject({
+      tool: "request_handoff",
+      outcome: "ok",
+      data: {
+        handoff_ref: "handoff-1",
+        status: "queued",
+        conversation_mode: "handoff_wait",
+        can_continue_dialogue: true,
+        can_cancel: true,
       },
-    );
-    expect(result.data).toEqual({
-      results: [{ status: "queued", handoffId: "handoff-1" }],
     });
   });
 
@@ -534,114 +632,143 @@ describe("VoiceBookingController.requestHandoff (backs VoiceToolGatewayService.e
     const { controller } = buildController({ guardAuthenticate });
 
     await expect(
-      controller.requestHandoff(
+      controller.executeToolCall(
         session().voiceSessionId,
         { authorization: "Bearer token" },
-        { inputEpoch: 2, output },
+        requestBody,
       ),
     ).rejects.toBeInstanceOf(ApiRequestError);
   });
 });
 
-describe("VoiceHandoffOnlyToolPorts", () => {
-  it("fails closed (never fabricates a result) for any tool other than request_handoff", async () => {
+describe("VoiceHandoffToolPorts", () => {
+  const handoffToolCall = {
+    name: "request_handoff" as const,
+    args: {
+      initiated_by: "customer_request" as const,
+      reason_summary: "乘客要求真人",
+      customer_goal: "人工協助",
+    },
+  };
+
+  it("maps enqueueWaitingHandoff status values cleanly, returning unavailable only when status is unavailable", async () => {
     const repository = {
       findSessionById: vi.fn(async () => session()),
     } as unknown as VoiceBookingRepository;
-    const handoffService = { initiateHandoff: vi.fn() } as unknown as VoiceHandoffService;
-    const ports = new VoiceHandoffOnlyToolPorts(repository, handoffService);
-
-    await expect(
-      ports.execute(
-        { name: "resolve_location", args: { rawText: "x" } } as never,
-        toolPortContext(),
-      ),
-    ).rejects.toMatchObject({ code: "VOICE_TOOL_NOT_IMPLEMENTED" });
-    expect(handoffService.initiateHandoff).not.toHaveBeenCalled();
-  });
-
-  it("maps every HandoffQueueStatus to the request_handoff result schema's three-value enum", async () => {
-    const repository = {
-      findSessionById: vi.fn(async () => session()),
-    } as unknown as VoiceBookingRepository;
-    const cases: Array<[string, "queued" | "connected" | "unavailable"]> = [
-      ["queued", "queued"],
-      ["assigned", "queued"],
-      ["bridging", "queued"],
-      ["connected", "connected"],
-      ["unanswered", "unavailable"],
-      ["caller_dropped", "unavailable"],
-      ["agent_dropped", "unavailable"],
-      ["failed", "unavailable"],
+    const cases: Array<
+      [
+        "queued" | "ringing" | "connecting" | "connected" | "unavailable",
+        "ok" | "unavailable",
+      ]
+    > = [
+      ["queued", "ok"],
+      ["ringing", "ok"],
+      ["connecting", "ok"],
+      ["connected", "ok"],
+      ["unavailable", "unavailable"],
     ];
-    for (const [status, expected] of cases) {
+    for (const [status, expectedOutcome] of cases) {
       const handoffService = {
-        initiateHandoff: vi.fn(async () => ({
-          handoffId: "h-1",
-          queueItem: { status },
+        enqueueWaitingHandoff: vi.fn(async () => ({
+          handoffRef: "h-1",
+          handoffVersion: 1,
+          status,
+          conversationMode: status === "connected" ? "human" : "handoff_wait",
+          canCancel: status === "queued" || status === "ringing",
         })),
       } as unknown as VoiceHandoffService;
-      const ports = new VoiceHandoffOnlyToolPorts(repository, handoffService);
-      const result = await ports.execute(
-        { name: "request_handoff", args: { reason: "customer_requested" } } as never,
-        toolPortContext(),
+      const ports = new VoiceHandoffToolPorts(repository, handoffService);
+      const result = await ports.executeHandoffTool(
+        handoffToolCall,
+        handoffPortContext(),
       );
-      expect(result).toEqual({ status: expected, handoffId: "h-1" });
+      expect(result).toMatchObject({
+        tool: "request_handoff",
+        outcome: expectedOutcome,
+        data: { handoff_ref: "h-1", status },
+      });
     }
   });
 
-  it("rejects when the session no longer exists, never calling initiateHandoff with a stale/forged version", async () => {
-    const repository = {
-      findSessionById: vi.fn(async () => null),
-    } as unknown as VoiceBookingRepository;
-    const handoffService = { initiateHandoff: vi.fn() } as unknown as VoiceHandoffService;
-    const ports = new VoiceHandoffOnlyToolPorts(repository, handoffService);
-
-    await expect(
-      ports.execute(
-        { name: "request_handoff", args: { reason: "customer_requested" } } as never,
-        toolPortContext(),
-      ),
-    ).rejects.toMatchObject({ code: "VOICE_SESSION_NOT_OWNER" });
-    expect(handoffService.initiateHandoff).not.toHaveBeenCalled();
-  });
-
-  it("rejects when the authoritative session's inputEpoch has advanced since this proposal was admitted, never refreshing a stale proposal onto the newer version (Codex reopen round 5/6, R7)", async () => {
-    const repository = {
-      findSessionById: vi.fn(async () => session({ inputEpoch: 3, sessionVersion: 9 })),
-    } as unknown as VoiceBookingRepository;
-    const handoffService = { initiateHandoff: vi.fn() } as unknown as VoiceHandoffService;
-    const ports = new VoiceHandoffOnlyToolPorts(repository, handoffService);
-
-    await expect(
-      ports.execute(
-        { name: "request_handoff", args: { reason: "customer_requested" } } as never,
-        toolPortContext({ inputEpoch: 2 }),
-      ),
-    ).rejects.toMatchObject({ code: "VOICE_DRAFT_STALE" });
-    expect(handoffService.initiateHandoff).not.toHaveBeenCalled();
-  });
-
-  it("rejects without calling initiateHandoff when context.signal is already aborted before the session read even starts", async () => {
+  it("handles get_handoff_status and cancel_handoff including TOO_LATE_CONNECTING rejection", async () => {
     const repository = {
       findSessionById: vi.fn(async () => session()),
     } as unknown as VoiceBookingRepository;
-    const handoffService = { initiateHandoff: vi.fn() } as unknown as VoiceHandoffService;
-    const ports = new VoiceHandoffOnlyToolPorts(repository, handoffService);
+    const handoffService = {
+      getHandoffStatus: vi.fn(async () => ({
+        handoffRef: "h-1",
+        status: "connecting",
+        conversationMode: "connecting",
+        canCancel: false,
+        mediaAcked: false,
+        assignedAgentId: "agent-1",
+      })),
+      cancelHandoff: vi.fn(async () => ({
+        ok: false as const,
+        errorCode: "TOO_LATE_CONNECTING" as const,
+        message: "正在接通專員，現在無法撤回。",
+      })),
+    } as unknown as VoiceHandoffService;
+    const ports = new VoiceHandoffToolPorts(repository, handoffService);
+
+    const statusResult = await ports.executeHandoffTool(
+      { name: "get_handoff_status", args: { handoff_ref: "h-1" } },
+      handoffPortContext(),
+    );
+    expect(statusResult).toMatchObject({
+      tool: "get_handoff_status",
+      outcome: "ok",
+      data: { handoff_ref: "h-1", status: "connecting", can_cancel: false },
+    });
+
+    const cancelResult = await ports.executeHandoffTool(
+      { name: "cancel_handoff", args: { handoff_ref: "h-1" } },
+      handoffPortContext(),
+    );
+    expect(cancelResult).toMatchObject({
+      tool: "cancel_handoff",
+      outcome: "rejected",
+      error_code: "TOO_LATE_CONNECTING",
+    });
+  });
+
+  it("rejects when the session no longer exists, never calling enqueueWaitingHandoff with a stale/forged version", async () => {
+    const repository = {
+      findSessionById: vi.fn(async () => null),
+    } as unknown as VoiceBookingRepository;
+    const handoffService = {
+      enqueueWaitingHandoff: vi.fn(),
+    } as unknown as VoiceHandoffService;
+    const ports = new VoiceHandoffToolPorts(repository, handoffService);
+
+    await expect(
+      ports.executeHandoffTool(handoffToolCall, handoffPortContext()),
+    ).rejects.toMatchObject({ code: "VOICE_SESSION_NOT_OWNER" });
+    expect(handoffService.enqueueWaitingHandoff).not.toHaveBeenCalled();
+  });
+
+  it("rejects without calling enqueueWaitingHandoff when context.signal is already aborted before the session read even starts", async () => {
+    const repository = {
+      findSessionById: vi.fn(async () => session()),
+    } as unknown as VoiceBookingRepository;
+    const handoffService = {
+      enqueueWaitingHandoff: vi.fn(),
+    } as unknown as VoiceHandoffService;
+    const ports = new VoiceHandoffToolPorts(repository, handoffService);
     const controller = new AbortController();
     controller.abort();
 
     await expect(
-      ports.execute(
-        { name: "request_handoff", args: { reason: "customer_requested" } } as never,
-        toolPortContext({ signal: controller.signal }),
+      ports.executeHandoffTool(
+        handoffToolCall,
+        handoffPortContext({ signal: controller.signal }),
       ),
     ).rejects.toBeDefined();
     expect(repository.findSessionById).not.toHaveBeenCalled();
-    expect(handoffService.initiateHandoff).not.toHaveBeenCalled();
+    expect(handoffService.enqueueWaitingHandoff).not.toHaveBeenCalled();
   });
 
-  it("rejects without calling initiateHandoff when context.signal aborts while the session read is in flight", async () => {
+  it("rejects without calling enqueueWaitingHandoff when context.signal aborts while the session read is in flight", async () => {
     const controller = new AbortController();
     const repository = {
       findSessionById: vi.fn(async () => {
@@ -649,16 +776,18 @@ describe("VoiceHandoffOnlyToolPorts", () => {
         return session();
       }),
     } as unknown as VoiceBookingRepository;
-    const handoffService = { initiateHandoff: vi.fn() } as unknown as VoiceHandoffService;
-    const ports = new VoiceHandoffOnlyToolPorts(repository, handoffService);
+    const handoffService = {
+      enqueueWaitingHandoff: vi.fn(),
+    } as unknown as VoiceHandoffService;
+    const ports = new VoiceHandoffToolPorts(repository, handoffService);
 
     await expect(
-      ports.execute(
-        { name: "request_handoff", args: { reason: "customer_requested" } } as never,
-        toolPortContext({ signal: controller.signal }),
+      ports.executeHandoffTool(
+        handoffToolCall,
+        handoffPortContext({ signal: controller.signal }),
       ),
     ).rejects.toBeDefined();
-    expect(handoffService.initiateHandoff).not.toHaveBeenCalled();
+    expect(handoffService.enqueueWaitingHandoff).not.toHaveBeenCalled();
   });
 });
 

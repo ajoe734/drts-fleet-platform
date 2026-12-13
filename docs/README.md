@@ -59,7 +59,35 @@ Supporting repo-local orientation:
 - `DEVELOPMENT_WORKBREAKDOWN.md`
 - `CANONICAL_DOCUMENT_MAP.md`
 
-## Unattended Voice Booking Design
+## Continuous LLM Voice Customer Service — 2026-12-07
+
+The user has confirmed the direction: one native voice LLM continuously understands
+conversation and selects tools, including an explicit human handoff tool. Complete
+the target design before inventorying existing code, reuse working capabilities,
+and converge on one production path without permanent legacy compatibility routes.
+These documents describe the target and code-backed gaps, not deployed capability.
+
+- [Decision and scoped supersession](01-decisions/SD-DP-20261207-001-llm-voice-customer-service.md)
+- [Target architecture, service scope and requirements](02-architecture/target-voice-customer-service-architecture.md)
+- [Dialogue, tools, natural confirmation and human handoff](02-architecture/target-voice-dialogue-and-tool-contracts.md)
+- [Mixed Mandarin/Taiwanese and conversational location resolution](02-architecture/target-voice-multilingual-and-conversational-geo.md)
+- [Target acceptance and required evidence](04-uat/target-voice-customer-service-acceptance.md)
+- [ChatGPT verification report, implementation completeness and CI evidence — 2026-12-08](04-uat/voice-llm-redesign-completion-audit-20261208.md)
+- [Developer fixes, written disagreements and ChatGPT re-verification for F01–F14](04-uat/voice-llm-redesign-verification-feedback-20261208.md)
+- [Existing architecture inventory and selective refactoring](03-runbooks/voice-architecture-inventory-and-selective-refactoring.md)
+- [33 agent tasks, dependency graph, file ownership and parallel execution](03-runbooks/target-voice-customer-service-execution-tasks.md)
+- [Machine-readable task definitions and complete ownership mappings](03-runbooks/target-voice-customer-service-task-manifest.json)
+
+The execution packet is a committed task definition, not a live task-board snapshot.
+It reuses the existing supervisor lifecycle and includes a bootstrap registration
+task; this documentation update has not registered or dispatched implementation.
+
+The earlier voice packets below remain historical engineering evidence. Conflicting
+scope, classifier routing, numeric menus and single-task assumptions are superseded
+within the scope of the new decision. Preserve applicable telephony, transaction,
+authorization and audit foundations.
+
+## Earlier Unattended Voice Booking Design
 
 The user authorized supervisor-managed execution of the audited v0.2 design:
 AI completes normal owned phone bookings and humans handle exceptions.

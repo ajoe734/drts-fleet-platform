@@ -16,6 +16,10 @@ import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mob
 import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { OwnedMobilityTaskEventsService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
 import { RegulatoryRegistryService } from "../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 const TENANT = "tenant-detail-sim";
 const identity: BootstrapRequestIdentity = {
@@ -143,6 +147,11 @@ function replica(repository?: OwnedMobilityRepository) {
     new OwnedMobilityTaskEventsService(new EventEmitter2()),
     ops,
     repository,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
   const controller = new OwnedMobilityController(
     service,

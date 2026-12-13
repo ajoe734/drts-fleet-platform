@@ -8,6 +8,7 @@ import type {
   VoiceSessionEventRecord,
   VoiceSessionRecord,
 } from "./voice-booking.repository";
+import { voiceCommandPayloadHash } from "./voice-booking-command.service";
 
 /**
  * Writer-side counterpart to `VoiceBookingRepository` (which is deliberately
@@ -55,6 +56,10 @@ export type SessionControlPatch = {
   pendingInput?: boolean;
   lastResolvedInputEpoch?: number;
   lastAppliedControlSequence?: number;
+  conversationMode?: string;
+  activeConfirmationId?: string | null;
+  replyLanguagePreference?: string | null;
+  invalidateConfirmationsForHandoffWait?: true;
 };
 
 type VoiceSessionRow = QueryResultRow & {
@@ -81,6 +86,9 @@ type VoiceSessionRow = QueryResultRow & {
   last_applied_control_sequence: number;
   dialogue_snapshot_fence_version: number;
   dialogue_snapshot_history_unavailable_floor: number;
+  conversation_mode?: string;
+  active_confirmation_id?: string | null;
+  reply_language_preference?: string | null;
   created_at: Date | string;
   updated_at: Date | string;
 };
@@ -114,6 +122,15 @@ function mapSessionRow(row: VoiceSessionRow): VoiceSessionRecord {
     dialogueSnapshotFenceVersion: row.dialogue_snapshot_fence_version,
     dialogueSnapshotHistoryUnavailableFloor:
       row.dialogue_snapshot_history_unavailable_floor,
+    ...(row.conversation_mode !== undefined
+      ? { conversationMode: row.conversation_mode }
+      : {}),
+    ...(row.active_confirmation_id !== undefined
+      ? { activeConfirmationId: row.active_confirmation_id }
+      : {}),
+    ...(row.reply_language_preference !== undefined
+      ? { replyLanguagePreference: row.reply_language_preference }
+      : {}),
     createdAt: new Date(row.created_at).toISOString(),
     updatedAt: new Date(row.updated_at).toISOString(),
   };
@@ -786,6 +803,16 @@ export class VoiceSessionRepository {
     patch: SessionControlPatch,
     executor?: VoiceQueryExecutor,
   ): Promise<VoiceSessionRecord | null> {
+    if (patch.invalidateConfirmationsForHandoffWait && !executor) {
+      return this.withTransaction((tx) =>
+        this.casUpdateSessionControl(
+          voiceSessionId,
+          expectedSessionVersion,
+          patch,
+          tx,
+        ),
+      );
+    }
     const exec = executor ?? this.requireDatabase();
     const result = await exec.query<VoiceSessionRow>(
       `
@@ -802,6 +829,9 @@ export class VoiceSessionRepository {
           pending_input = COALESCE($12, pending_input),
           last_resolved_input_epoch = COALESCE($13, last_resolved_input_epoch),
           last_applied_control_sequence = COALESCE($14, last_applied_control_sequence),
+          conversation_mode = COALESCE($15, conversation_mode),
+          active_confirmation_id = CASE WHEN $16::boolean THEN $17::uuid ELSE active_confirmation_id END,
+          reply_language_preference = COALESCE($18, reply_language_preference),
           session_version = session_version + 1
         WHERE voice_session_id = $1 AND session_version = $2
         RETURNING *
@@ -811,11 +841,7 @@ export class VoiceSessionRepository {
         expectedSessionVersion,
         patch.dialogState ?? null,
         patch.mediaState ?? null,
-        patch.controlOwner
-          ? patch.controlOwner === "coordinator"
-            ? "handoff"
-            : patch.controlOwner
-          : null,
+        patch.controlOwner ?? null,
         patch.leaseEpoch ?? null,
         patch.commitStatus ?? null,
         patch.recordingState ?? null,
@@ -825,10 +851,82 @@ export class VoiceSessionRepository {
         patch.pendingInput ?? null,
         patch.lastResolvedInputEpoch ?? null,
         patch.lastAppliedControlSequence ?? null,
+        patch.conversationMode ?? null,
+        patch.activeConfirmationId !== undefined,
+        patch.activeConfirmationId ?? null,
+        patch.replyLanguagePreference ?? null,
       ],
     );
     const row = result.rows[0];
+    if (row && patch.invalidateConfirmationsForHandoffWait) {
+      // The successful UPDATE locks the session before reading or changing
+      // tickets, matching command acceptance and execution. Use a separate
+      // statement so it sees receipts committed while waiting for that lock.
+      await this.invalidateConfirmationsForHandoffWait(voiceSessionId, exec);
+    }
     return row ? mapSessionRow(row) : null;
+  }
+
+  private async invalidateConfirmationsForHandoffWait(
+    voiceSessionId: string,
+    tx: VoiceQueryExecutor,
+  ): Promise<void> {
+    const sealed = await tx.query<{
+      confirmation_id: string;
+      draft_version: number;
+      snapshot_hash: string;
+      payload_hash: string;
+    }>(
+      `
+        SELECT c.confirmation_id, c.draft_version, c.snapshot_hash, r.payload_hash
+        FROM voice.session s
+        JOIN voice.resource_scope scope ON scope.scope_id = s.resource_scope_id
+        JOIN voice.confirmation c ON c.voice_session_id = s.voice_session_id
+        JOIN voice.intent i ON i.intent_id = c.intent_id
+          AND i.voice_session_id = s.voice_session_id AND i.action = c.action
+        JOIN voice.command_receipt r ON r.intent_id = i.intent_id
+          AND r.call_id = s.call_id AND r.brand_id = scope.brand_id
+          AND r.action = i.action AND r.status = 'pending' AND r.order_id IS NULL
+        JOIN voice.booking_command_proof p ON p.command_id = r.command_id
+          AND p.confirmation_id = c.confirmation_id
+        WHERE s.voice_session_id = $1 AND c.action = 'create_owned_order'
+          AND c.state = 'accepted' AND c.consumed_command_id IS NULL
+          AND i.bound_order_id IS NULL
+          AND p.proof->>'callId' = s.call_id
+          AND p.proof#>>'{request,voiceSessionId}' = s.voice_session_id::text
+          AND p.proof#>>'{request,intentId}' = i.intent_id::text
+          AND p.proof#>>'{request,confirmationId}' = c.confirmation_id::text
+          AND p.proof#>'{request,draftVersion}' = to_jsonb(c.draft_version)
+          AND p.proof#>>'{request,snapshotHash}' = c.snapshot_hash
+          AND p.proof#>>'{authority,brandId}' = r.brand_id
+          AND p.proof#>>'{authority,resourceScopeId}' = s.resource_scope_id::text
+          AND p.proof#>>'{authority,providerAccountId}' = s.provider_account_id
+          AND p.proof#>>'{checkpoint,checkpointId}' = c.recording_checkpoint_id::text
+          AND p.proof#>>'{checkpoint,callId}' = s.call_id
+      `,
+      [voiceSessionId],
+    );
+    const preserved = sealed.rows
+      .filter(
+        (row) =>
+          row.payload_hash ===
+          voiceCommandPayloadHash({
+            confirmationId: row.confirmation_id,
+            draftVersion: row.draft_version,
+            snapshotHash: row.snapshot_hash,
+          }),
+      )
+      .map((row) => row.confirmation_id);
+    await tx.query(
+      `
+        UPDATE voice.confirmation
+        SET state = 'invalidated'
+        WHERE voice_session_id = $1
+          AND state IN ('readback_playing', 'awaiting_answer', 'accepted')
+          AND NOT (confirmation_id = ANY($2::uuid[]))
+      `,
+      [voiceSessionId, preserved],
+    );
   }
 
   /**

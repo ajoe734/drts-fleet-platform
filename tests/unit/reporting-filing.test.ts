@@ -38,6 +38,10 @@ import { RegulatoryRegistryService } from "../../apps/api/src/modules/regulatory
 import { ReportingFilingRepository } from "../../apps/api/src/modules/reporting-filing/reporting-filing.repository";
 import { ReportingFilingService } from "../../apps/api/src/modules/reporting-filing/reporting-filing.service";
 import { TenantPartnerService } from "../../apps/api/src/modules/tenant-partner/tenant-partner.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "./enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 // Two fare versions of one authority, published in order: the shape the
 // unique index on (operator, authority code, business plan version) produces.
@@ -109,6 +113,12 @@ function createServices() {
     callcenterService,
     new OwnedMobilityTaskEventsService(new EventEmitter() as never),
     new OpsDispatchEventsService(new EventEmitter() as never),
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
   const complaintService = new ComplaintService(auditService);
   const incidentService = new IncidentService(auditService);
@@ -379,6 +389,11 @@ describe("reporting and filing service", () => {
         new OpsDispatchEventsService(new EventEmitter() as never),
         undefined,
         tenantPartnerService,
+        undefined, undefined, undefined, undefined, undefined, undefined,
+        undefined, undefined, undefined, undefined, undefined, undefined,
+        undefined, undefined, undefined, undefined, undefined,
+        createEnterpriseGeoServiceStub(),
+        createEnterpriseFareRepositoryStub(),
       );
       const reportingFilingService = new ReportingFilingService(auditService);
       reportingFilingService.registerOrderFeedProvider(() =>

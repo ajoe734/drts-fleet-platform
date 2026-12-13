@@ -38,6 +38,10 @@ const DEFAULT_METADATA_ACCESS_TOKEN_URL =
  * recording-object-store reads/writes need. */
 const GCS_OBJECT_ACCESS_SCOPE =
   "https://www.googleapis.com/auth/devstorage.read_write";
+/** Vertex AI Gemini Live (`aiplatform.googleapis.com`) uses this OAuth2 scope
+ * on Cloud Run metadata access tokens (`enforce_scopes=true`). */
+const VERTEX_AI_ACCESS_SCOPE =
+  "https://www.googleapis.com/auth/cloud-platform";
 /** Refresh this long before actual expiry so a caller never races a token
  * that is technically still valid but expires mid-request. */
 const TOKEN_REFRESH_SKEW_MS = 30_000;
@@ -146,7 +150,7 @@ export class GoogleMetadataIdentityTokenSource
   }
 }
 
-export interface GoogleMetadataGcsTokenSourceConfig {
+export interface GoogleMetadataOAuthTokenSourceConfig {
   /** Override for tests only; production always uses the real metadata
    * server URL above. */
   metadataAccessTokenUrl?: string;
@@ -156,50 +160,24 @@ export interface GoogleMetadataGcsTokenSourceConfig {
   requestTimeoutMs?: number;
 }
 
+export type GoogleMetadataGcsTokenSourceConfig =
+  GoogleMetadataOAuthTokenSourceConfig;
+
+export interface VertexAiAccessTokenSource {
+  getAccessToken(signal?: AbortSignal): Promise<string>;
+}
+
 /**
- * GCS analogue of `GoogleMetadataIdentityTokenSource` above (UV-REC-002) --
- * mints a short-lived OAuth2 access token, scoped to
- * `GCS_OBJECT_ACCESS_SCOPE`, from the same real GCE/Cloud Run metadata
- * server, for `./recording-adapter-factory.ts`'s own `GcsObjectStoreClient`
- * composition (`../recording/gcs-object-store-client.ts`'s
- * `GcsAccessTokenSource`). Deliberately a distinct class rather than a mode
- * switch on `GoogleMetadataIdentityTokenSource`: that class requests an
- * audience-bound identity token for apps/api's own OIDC verification, which
- * `storage.googleapis.com` would simply reject -- the two token kinds share
- * only the metadata-server fetch/cache/fail-closed shape, not a response
- * format (an access token carries `expires_in` seconds, not a decodable
- * `exp` claim). Fails closed (throws) whenever the metadata server is
- * unreachable, refuses the request, or returns no usable token -- the same
- * posture `GoogleMetadataIdentityTokenSource` already documents, for the
- * same reason: this worker must never substitute a silent "proceed without
- * credentials" for a genuinely missing/denied workload identity.
- *
- * The `scopes` query parameter alone is NOT a downscoping guarantee on a
- * plain GCE VM -- Google's own docs
- * (https://docs.cloud.google.com/compute/docs/metadata/querying-metadata#obtain_specific_oauth2_access_tokens,
- * "Obtain specific OAuth2 access tokens") document that Compute Engine
- * still returns a token carrying every scope attached to the VM's service
- * account unless the request ALSO sets `enforce_scopes=true`, which this
- * client now does (UV-REC-002 review finding
- * `1334-rec-002-gce-enforced-scope-contract.json`: a prior round's comment
- * here incorrectly claimed GCE could not restrict the token by request
- * shape at all -- it can, via this exact documented parameter pair). The
- * requested scope must still be a subset of whatever scope list is actually
- * attached to the VM's service account (`infra/gcp/voice-pbx/templates/
- * gce-instance.yaml.template`, outside this task's `write_scopes`) --
- * `enforce_scopes=true` downscopes the returned token to exactly the
- * requested list, it does not widen it; a VM whose attached scopes do not
- * already cover `GCS_OBJECT_ACCESS_SCOPE` will have this request rejected
- * by the metadata server, which this client already treats as a fail-closed
- * error (the `!response.ok` branch below), never a silent fallback.
+ * Shared fail-closed metadata-server OAuth2 access token client with bounded
+ * timeout, 30s expiry skew caching, and `enforce_scopes=true`.
  */
-export class GoogleMetadataGcsAccessTokenSource
-  implements GcsAccessTokenSource
-{
+class GoogleMetadataOAuthAccessTokenSource {
   private cached?: { token: string; expiresAtMs: number };
 
   constructor(
-    private readonly config: GoogleMetadataGcsTokenSourceConfig = {},
+    private readonly scope: string,
+    private readonly tokenLabel: string,
+    private readonly config: GoogleMetadataOAuthTokenSourceConfig = {},
   ) {}
 
   async getAccessToken(signal?: AbortSignal): Promise<string> {
@@ -212,7 +190,7 @@ export class GoogleMetadataGcsAccessTokenSource
     const fetchImpl = this.config.fetchImpl ?? fetch;
     const base =
       this.config.metadataAccessTokenUrl ?? DEFAULT_METADATA_ACCESS_TOKEN_URL;
-    const url = `${base}?scopes=${encodeURIComponent(GCS_OBJECT_ACCESS_SCOPE)}&enforce_scopes=true`;
+    const url = `${base}?scopes=${encodeURIComponent(this.scope)}&enforce_scopes=true`;
 
     let response: Response;
     try {
@@ -225,12 +203,12 @@ export class GoogleMetadataGcsAccessTokenSource
       });
     } catch (err) {
       throw new Error(
-        `Unable to reach the GCP metadata server for a GCS access token: ${err instanceof Error ? err.message : String(err)}`,
+        `Unable to reach the GCP metadata server for a ${this.tokenLabel} access token: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
     if (!response.ok) {
       throw new Error(
-        `GCP metadata server rejected the GCS access token request (status ${response.status}).`,
+        `GCP metadata server rejected the ${this.tokenLabel} access token request (status ${response.status}).`,
       );
     }
     let body: { access_token?: unknown; expires_in?: unknown };
@@ -238,14 +216,14 @@ export class GoogleMetadataGcsAccessTokenSource
       body = (await response.json()) as typeof body;
     } catch (err) {
       throw new Error(
-        `GCP metadata server returned a non-JSON GCS access token response: ${err instanceof Error ? err.message : String(err)}`,
+        `GCP metadata server returned a non-JSON ${this.tokenLabel} access token response: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
     const token =
       typeof body.access_token === "string" ? body.access_token.trim() : "";
     if (!token) {
       throw new Error(
-        "GCP metadata server returned an empty GCS access token.",
+        `GCP metadata server returned an empty ${this.tokenLabel} access token.`,
       );
     }
 
@@ -255,5 +233,31 @@ export class GoogleMetadataGcsAccessTokenSource
         : FALLBACK_TOKEN_TTL_MS;
     this.cached = { token, expiresAtMs: now + ttlMs };
     return token;
+  }
+}
+
+/**
+ * GCS analogue of `GoogleMetadataIdentityTokenSource` above (UV-REC-002) --
+ * mints a short-lived OAuth2 access token scoped to `GCS_OBJECT_ACCESS_SCOPE`.
+ */
+export class GoogleMetadataGcsAccessTokenSource
+  extends GoogleMetadataOAuthAccessTokenSource
+  implements GcsAccessTokenSource
+{
+  constructor(config: GoogleMetadataGcsTokenSourceConfig = {}) {
+    super(GCS_OBJECT_ACCESS_SCOPE, "GCS", config);
+  }
+}
+
+/**
+ * Mints a short-lived OAuth2 access token scoped to `VERTEX_AI_ACCESS_SCOPE`
+ * from the GCE/Cloud Run metadata server for `GeminiLiveDuplexSession`.
+ */
+export class GoogleMetadataVertexAiAccessTokenSource
+  extends GoogleMetadataOAuthAccessTokenSource
+  implements VertexAiAccessTokenSource
+{
+  constructor(config: GoogleMetadataOAuthTokenSourceConfig = {}) {
+    super(VERTEX_AI_ACCESS_SCOPE, "Vertex AI", config);
   }
 }

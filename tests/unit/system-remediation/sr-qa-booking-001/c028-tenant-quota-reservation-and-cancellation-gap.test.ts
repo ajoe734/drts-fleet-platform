@@ -5,6 +5,10 @@ import { AuditNotificationService } from "../../../../apps/api/src/modules/audit
 import { OwnedMobilityTaskEventsService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
 import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { TenantPartnerService } from "../../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 // SR-QA-BOOKING-001 / C028: 租戶額度（quota）建單預留與完成消費／取消返還驗收。
 //
@@ -65,6 +69,11 @@ function createQuotaHarness(tenantId: string) {
     opsDispatchEventsService,
     undefined,
     tenantPartnerService,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined,
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
 
   tenantPartnerService.registerOrderFeedProvider(() => service.listOrders());

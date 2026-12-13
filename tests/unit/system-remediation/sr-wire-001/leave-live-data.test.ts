@@ -86,6 +86,7 @@ function pageHarness() {
     "@expo/vector-icons": { Ionicons: "Ionicons" },
     "expo-router": { useRouter: () => ({}), useLocalSearchParams: () => ({}) },
     "@drts/api-client": realApiClient,
+    "../../lib/i18n": { useTranslation: () => ({ locale: "zh" }) },
     "@/lib/api-client": {
       getDriverClient: () => ({ listDriverLeaves: list }),
       getDriverId: () => sample.driverId,
@@ -119,9 +120,11 @@ function pageHarness() {
     },
     "./leave-types": {
       fmtTaipei: (value: string) => value,
+      formatLeaveRange: (start: string, end: string) => `${start} / ${end}`,
       formatLeaveRangeZh: (start: string, end: string) => `${start} / ${end}`,
     },
   };
+  mocks["../../lib/api-client"] = mocks["@/lib/api-client"];
   (mocks["@drts/ui-web"] as Record<string, unknown>).buildCanvasTheme =
     () => ({});
   const { default: component } = createUiModuleLoader(

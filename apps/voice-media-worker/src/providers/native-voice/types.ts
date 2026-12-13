@@ -502,3 +502,30 @@ export interface NativeVoiceUnknownsRecord {
   exactLiveCostTwd: "unknown_pending_live";
   rationale: string;
 }
+
+/**
+ * VCS-CONTRACT-001: Frozen provider capability, wire tool-result submission,
+ * and scheduler policy contracts shared across native adapters.
+ */
+export interface NativeVoiceProviderCapabilities {
+  readonly candidateId: NativeVoiceCandidateId;
+  readonly supportsInputTranscript: boolean;
+  readonly supportsAudioMsTruncate: boolean;
+  readonly supportsParallelToolCalls: boolean;
+  readonly taiwaneseUnderstandingVerified: boolean;
+  readonly mixedLanguageUnderstandingVerified: boolean;
+  readonly taiwaneseSpeechOutputVerified: boolean;
+}
+
+export interface NativeVoiceToolResultWireSubmission {
+  readonly callId: string;
+  readonly connectionGeneration: number;
+  readonly serializedOutput: string;
+  readonly triggerResponseAfterSubmit: boolean;
+}
+
+export interface NativeVoiceSchedulerPolicy {
+  readonly maxConcurrentReadTools: number;
+  readonly coalesceBatchToolResultsBeforeResponse: boolean;
+  readonly fenceStaleConnectionGenerations: boolean;
+}

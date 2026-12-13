@@ -1,10 +1,78 @@
 """Decide whether a completed helper still covers a parent's open blocker."""
 from __future__ import annotations
 
+import subprocess
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
+from pathlib import Path
 from typing import Any
 
 from .dispatch_policy import acceptance_review_snapshot
+
+
+def approved_scope_path(board: dict[str, Any], task: dict[str, Any], root: Path) -> str | None:
+    """A single pre-authorized file, never a path extracted from worker prose."""
+    from .chair_policy import open_task_blockers
+
+    rows = open_task_blockers(board.get("blockers"), task["id"])
+    if (len(rows) != 1 or rows[0].get("kind") != "scope" or task.get("status") != "blocked"
+            or task.get("task_class", "implementation") != "implementation"
+            or task.get("mutates_canonical") is False or task.get("external_gate")
+            or task.get("candidate_sha") or task.get("merge_sha") or task.get("helper_parent")
+            or task.get("acceptance_review_request") is not None):
+        return None
+    row = rows[0]
+    if (row.get("owner") != task.get("owner") or row.get("waiting_for") != task.get("waiting_for")
+            or row.get("message") != task.get("next") or row.get("created_at") != task.get("last_update")):
+        return None
+    allowed = task.get("auto_scope_extensions")
+    path = row.get("scope_path")
+    scopes = task.get("write_scopes")
+    if (not isinstance(scopes, list) or not scopes or not isinstance(allowed, list)
+            or not isinstance(path, str) or path not in allowed
+            or not path.startswith(("apps/", "packages/", "tests/"))
+            or any(part.startswith(".") or not part for part in path.split("/"))
+            or any(char in path for char in "*?[]{}\\:\x00\r\n")):
+        return None
+    by_id = {t["id"]: t for t in board.get("tasks", [])}
+    if any(by_id.get(dep, {}).get("status") != "done" for dep in task.get("depends_on", [])):
+        return None
+    for other in by_id.values():
+        if other.get("status") in ("done", "superseded", "cancelled"):
+            continue
+        patterns = other.get("write_scopes", [])
+        if not isinstance(patterns, list):
+            return None
+        for pattern in patterns:
+            if (not isinstance(pattern, str) or not pattern or fnmatchcase(path, pattern)
+                    or path.startswith(pattern.rstrip("/") + "/")
+                    or ("**" in pattern and path.startswith(pattern.partition("**")[0]))):
+                return None
+    candidate = root / path
+    try:
+        # The status checkout can predate a merged test. Never follow a local
+        # symlink, a dangling link or a non-directory that masks the Git path.
+        entry = root
+        for part in candidate.relative_to(root).parts:
+            entry = entry / part
+            if entry.is_symlink() or (entry != candidate and entry.exists() and not entry.is_dir()):
+                return None
+        if candidate.exists():
+            return path if candidate.resolve(strict=True) == candidate and candidate.is_file() else None
+        if not path.startswith("tests/"):
+            return None
+        if not (root / ".git").exists():
+            return None
+        blob = subprocess.run(
+            ["git", "--literal-pathspecs", "ls-tree", "-z", "refs/remotes/origin/dev", "--", path],
+            cwd=root, capture_output=True, timeout=3, check=True,
+        ).stdout
+        meta, _, name = blob.partition(b"\t")
+        if meta.startswith((b"100644 blob ", b"100755 blob ")) and name == path.encode() + b"\0":
+            return path
+        return None
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 def _timestamp(value: Any) -> datetime | None:
@@ -35,9 +103,9 @@ def parent_resume_blocker(
     completed_at = _timestamp(helper.get("resolved_parent_at"))
     if completed_at is None:
         return "helper has no verifiable parent resolution time"
-    for blocker in status.get("blockers", []) or []:
-        if not isinstance(blocker, dict) or blocker.get("task_id") != parent.get("id") or blocker.get("status") != "open":
-            continue
+    from .chair_policy import open_task_blockers
+
+    for blocker in open_task_blockers(status.get("blockers"), parent["id"]):
         blocked_at = _timestamp(blocker.get("created_at"))
         if blocked_at is not None and (completed_at is None or blocked_at > completed_at):
             return "parent has an open blocker newer than the completed helper"

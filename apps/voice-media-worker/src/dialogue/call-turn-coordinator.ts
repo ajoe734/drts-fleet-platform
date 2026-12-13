@@ -1,11 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   replyLanguagesFromEnv,
   resolveReplyLanguage,
 } from "../language/language-router";
 import {
   voiceDialogueSnapshotContentSchema,
-  voiceToolResultSchemas,
   type VoiceCapabilityScope,
   type VoiceDialogueOutput,
 } from "@drts/contracts";
@@ -24,7 +23,11 @@ import {
   type VoiceDialoguePersistPort,
 } from "./dialogue-persist-port";
 import type { VoiceSessionBinding } from "./voice-session-binding";
-import type { VoiceApiClient } from "../server/voice-api-client";
+import {
+  buildTrustedExecutionContext,
+  scopeForVoiceTool,
+  type VoiceApiClient,
+} from "../server/voice-api-client";
 import type { VoiceMediaWorkerEvent } from "../media-session";
 
 /** Speaks a completed turn's own verified prompt text back on a session's
@@ -1707,35 +1710,15 @@ export class VoiceCallTurnCoordinator {
               );
         turnSession.authoritativeInputEpoch = authoritativeInputEpoch;
         turnSession.authoritativeInputEpochConsumed = true;
-        if (
-          nativeProposal &&
-          (nativeProposal.intent === "book" ||
-            nativeProposal.intent === "reservation")
-        ) {
-          const locations = nativeProposal.tools.flatMap((tool) => {
-            if (tool.name !== "resolve_location") return [];
-            const query = tool.args.query.trim();
-            if (!query || !bounded.transcript.includes(query)) return [];
-            const fields = tool.args.field
-              ? [tool.args.field]
-              : (["pickup", "dropoff"] as const);
-            const matches = fields.filter((field) => {
-              const slot = next.slots[field];
-              return (
-                slot?.rawText.trim() === query &&
-                slot.sourceTurnIds.includes(bounded.turnId)
-              );
-            });
-            const [field] = matches;
-            return field && matches.length === 1
-              ? [{ name: tool.name, args: { query, field } }]
-              : [];
-          });
+        if (nativeProposal?.tools.some((t) => t.name === "resolve_location")) {
+          const locations = nativeProposal.tools.filter(
+            (t) => t.name === "resolve_location",
+          );
           if (locations.length) {
             await this.executeTools(
               {
                 ...nativeProposal,
-                intent: "book",
+                intent: nativeProposal.intent ?? "book",
                 text: "",
                 slots: [],
                 tools: locations,
@@ -1838,94 +1821,39 @@ export class VoiceCallTurnCoordinator {
           mediaEpoch,
           sessionVersion: binding.sessionVersion,
         };
-        if (
-          onNativeSnapshot.passengerNarration &&
-          result.passengerPrompt &&
-          result.prompt
-        ) {
-          onNativeSnapshot.report({
-            ...snapshot,
-            passengerNarration: {
-              kind: result.passengerPrompt,
-              sessionId: binding.voiceSessionId,
-              resourceScopeId: binding.resourceScopeId,
-              routeProfileVersion: binding.routeProfileVersion,
-              leaseEpoch: binding.leaseEpoch,
-              sessionVersion: binding.sessionVersion,
-              inputEpoch,
-              text: result.prompt,
-              expiresAt: result.promptExpiresAt ?? request.deadline,
-            },
-          });
-        } else if (nativeOutputPurpose) {
+        if (nativeOutputPurpose) {
           verifiedNativeOutputPurposes.set(snapshot, nativeOutputPurpose);
           onNativeSnapshot.report(snapshot);
         }
       }
       return;
     }
-    const readbackRaw = result.results.find(
-      (value: unknown) =>
-        typeof value === "object" && value !== null && "confirmation" in value,
+    const readbackResult = result.results.find(
+      (
+        value: unknown,
+      ): value is {
+        data?: {
+          authoritative_readback?: string;
+          readback_playback_id?: string;
+          confirmation_id?: string;
+        };
+      } =>
+        typeof value === "object" &&
+        value !== null &&
+        "data" in value &&
+        typeof (value as { data?: { authoritative_readback?: unknown } }).data
+          ?.authoritative_readback === "string",
     );
-    const readback =
-      readbackRaw === undefined
-        ? undefined
-        : voiceToolResultSchemas.prepare_booking_readback.parse(readbackRaw);
-    const plan = readback?.confirmation;
-    if (
-      plan &&
-      (readback!.script !== plan.script ||
-        readback!.playbackTaskId !== plan.readbackPlaybackId ||
-        plan.templateVersion !== "zh-TW-booking-v1" ||
-        plan.expectedDigit !== "1" ||
-        createHash("sha256").update(plan.script).digest("hex") !==
-          plan.readbackScriptHash ||
-        !Number.isFinite(Date.parse(plan.expiresAt)) ||
-        Date.parse(plan.expiresAt) <= Date.now())
-    )
-      throw new Error("voice_readback_invalid");
-    const spoken = plan?.script ?? result.prompt;
-    const promptRemaining =
-      result.promptExpiresAt === undefined
-        ? undefined
-        : result.promptExpiresAt - Date.now();
-    if (plan && isCurrent)
-      turnSession.state.confirmationId = plan.confirmationId;
-    if (
-      spoken &&
-      isCurrent &&
-      (promptRemaining === undefined || promptRemaining > 0)
-    ) {
-      const playbackSignal =
-        promptRemaining === undefined
-          ? abortController.signal
-          : AbortSignal.any([
-              abortController.signal,
-              AbortSignal.timeout(promptRemaining),
-            ]);
-      // Deliberately not awaited (Codex reopen round 3, R3): the engine
-      // stage above (`propose`/`persist`/`execute`) is what needs
-      // per-attachment serialization against `VoiceDialogueEngine`'s own
-      // single-instance `running` guard, and it already settles promptly
-      // on abort via `request.signal` racing inside `runVoiceDialogue`/
-      // `boundedStage`. `speak`'s own synthesis call has no abort channel
-      // of its own and can hang indefinitely on an uncooperative external
-      // TTS call; awaiting it here would keep blocking this attachment's
-      // `queue` for every later turn behind it regardless of
-      // `turnTimeoutMs`. Letting it run detached is safe: `speak`'s
-      // implementation re-checks `signal`/`mediaEpoch` immediately before
-      // publishing (see `VoiceCallTurnSpeaker.speak`'s doc and
-      // `VoiceSessionComposer.attach`), so a superseded result it
-      // eventually produces is still fenced from ever reaching the caller.
+    const spoken =
+      readbackResult?.data?.authoritative_readback ?? result.prompt;
+    const confirmationId = readbackResult?.data?.confirmation_id;
+    const playbackTaskId = readbackResult?.data?.readback_playback_id;
+    if (confirmationId && isCurrent)
+      turnSession.state.confirmationId = confirmationId;
+    if (spoken && isCurrent) {
+      const playbackSignal = abortController.signal;
       void speaker
-        .speak(
-          spoken,
-          languageCode,
-          playbackSignal,
-          mediaEpoch,
-          plan?.readbackPlaybackId,
-        )
+        .speak(spoken, languageCode, playbackSignal, mediaEpoch, playbackTaskId)
         .catch((error) => {
           if (!this.isExpectedSupersession(error)) {
             console.error("[voice-call-turn-coordinator] speak failed", error);
@@ -1959,12 +1887,16 @@ export class VoiceCallTurnCoordinator {
         output.tools.every(
           (tool) =>
             tool.name === "search_service_knowledge" ||
-            tool.name === "get_bound_booking_status",
+            tool.name === "list_bookings" ||
+            tool.name === "get_booking",
         )
       ) {
         return output.tools.map(() => null);
       }
-      state.handoff = { reason: "provider_unavailable", intent: output.intent };
+      state.handoff = {
+        reason: "provider_unavailable",
+        intent: output.intent ?? "unknown",
+      };
       return output.tools.map(() => ({
         status: "unavailable" as const,
         handoffId: null,
@@ -2008,19 +1940,9 @@ export class VoiceCallTurnCoordinator {
     // own stage order), so this is never undefined on a bound attachment
     // in practice; the local counter is kept as a defensive fallback only.
     const binding = turnSession.binding;
-    const authoritativeInputEpoch =
-      turnSession.authoritativeInputEpoch ?? request.inputEpoch;
-    // Each tool proposal needs its own scope on the minted capability (SD
-    // §6.3 tool-level scope fencing -- see `assertVoiceCapabilityScope`);
-    // `session_execute` is required for every proposal regardless of name.
     const scopes = new Set<VoiceCapabilityScope>(["session_execute"]);
     for (const tool of output.tools) {
-      if (tool.name === "resolve_location") scopes.add("address_resolve");
-      else if (tool.name === "get_bound_booking_status")
-        scopes.add("order_read_bound");
-      else if (tool.name === "request_handoff") scopes.add("handoff_request");
-      else if (tool.name === "search_service_knowledge")
-        scopes.add("knowledge_search");
+      scopes.add(scopeForVoiceTool(tool.name));
     }
     request.signal.throwIfAborted();
     const capability = await this.apiClient.issueCapability(
@@ -2033,34 +1955,50 @@ export class VoiceCallTurnCoordinator {
       },
       request.signal,
     );
-    request.signal.throwIfAborted();
-    const response = await this.apiClient.requestHandoff(
-      binding.voiceSessionId,
-      capability.token,
-      { inputEpoch: authoritativeInputEpoch, output },
-      request.signal,
-    );
-    request.signal.throwIfAborted();
-    for (let i = 0; i < output.tools.length; i++) {
-      const tool = output.tools[i]!;
-      const value = response.results[i] as {
-        candidates?: Array<{
-          placeId: string;
-          label: string;
-          region: string;
-          entranceId?: string;
-        }>;
-      };
-      if (tool.name === "resolve_location" && value?.candidates) {
+    const results: unknown[] = [];
+    for (const tool of output.tools) {
+      request.signal.throwIfAborted();
+      const providerCallId = `turn_${request.turnId}_${results.length}`;
+      const res = await this.apiClient.executeToolCall(
+        binding.voiceSessionId,
+        capability.token,
+        {
+          toolCall: tool,
+          trustedContext: buildTrustedExecutionContext({
+            voiceSessionId: binding.voiceSessionId,
+            resourceScopeId: binding.resourceScopeId,
+            routeProfileVersion: binding.routeProfileVersion,
+            leaseEpoch: binding.leaseEpoch,
+            sessionVersion: binding.sessionVersion,
+            inputEpoch:
+              turnSession.authoritativeInputEpoch ?? request.inputEpoch,
+            lastProcessedInputSequence: 0,
+            providerCallId,
+            sourceUtteranceRefs: [request.turnId],
+          }),
+        },
+        request.signal,
+      );
+      results.push(res);
+      const candidates = Array.isArray(res.data?.candidates)
+        ? (res.data.candidates as Array<{
+            placeId: string;
+            label: string;
+            region: string;
+            entranceId?: string;
+          }>)
+        : undefined;
+      if (tool.name === "resolve_location" && candidates) {
         const field =
-          tool.args.field ??
-          (["pickup", "dropoff"] as const).find(
-            (key) => addressState.slots[key]?.rawText === tool.args.query,
-          );
-        if (field)
-          addressState.unresolvedAddress(field, value.candidates, false);
+          "field" in tool.args &&
+          (tool.args.field === "pickup" || tool.args.field === "dropoff")
+            ? tool.args.field
+            : undefined;
+        if (field) {
+          addressState.unresolvedAddress(field, candidates, false);
+        }
       }
     }
-    return [...response.results];
+    return results;
   }
 }

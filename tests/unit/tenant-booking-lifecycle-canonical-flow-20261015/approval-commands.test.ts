@@ -14,6 +14,10 @@ import {
   tenantId,
   clone,
 } from "./fixtures";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 const requestTable = "core.phase1_tenant_approval_requests";
 const decisionTable = "core.phase1_tenant_approval_decisions";
@@ -60,6 +64,18 @@ async function approvalHarness(
         : [{ kind: "tenant_finance_admin" }, { kind: "tenant_admin" }],
   });
   const h = harness(order(), undefined, tenant);
+  (
+    h.service as unknown as {
+      passengerRouteGeoService: unknown;
+      referralFareRepository: unknown;
+    }
+  ).passengerRouteGeoService = createEnterpriseGeoServiceStub();
+  (
+    h.service as unknown as {
+      passengerRouteGeoService: unknown;
+      referralFareRepository: unknown;
+    }
+  ).referralFareRepository = createEnterpriseFareRepositoryStub();
   const booking = await h.service.createTenantBooking(
     {
       businessDispatchSubtype: "enterprise_dispatch",

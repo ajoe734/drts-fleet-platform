@@ -159,7 +159,8 @@ class ParallelImageBuildTests(unittest.TestCase):
         expected = {"api", "migrate", "platform-admin-web", "ops-console-web",
                     "fleet-partner-portal-web", "tenant-console-web", "bank-console-web",
                     "referral-embed-web", "enterprise-dispatch-web", "channel-partner-portal-web",
-                    "passenger-app-web", "agency-portal-web", "partner-booking-web"}
+                    "passenger-app-web", "agency-portal-web", "partner-booking-web",
+                    "voice-media-worker"}
         self.assertEqual(set(images), expected)
         self.assertEqual(len(images), len(expected))
         for image in images:
@@ -167,7 +168,7 @@ class ParallelImageBuildTests(unittest.TestCase):
             with self.subTest(image=image):
                 self.assertEqual(scalar(action, "file", 10),
                                  "Dockerfile.migrate" if image == "migrate" else f"apps/{image}/Dockerfile")
-                if image in ("api", "migrate"):
+                if image in ("api", "migrate", "voice-media-worker"):
                     self.assertNotIn("build-args:", action)
                 else:
                     self.assertEqual(scalar(action, "build-args", 10),

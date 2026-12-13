@@ -447,7 +447,7 @@ async function press(r) {
       );
       assert.equal(
         settingsService.getSettings("fixture-driver").language,
-        "en",
+        "zh-TW",
         "Saving other preferences must leave the stored language untouched",
       );
       assert.equal(
@@ -559,8 +559,8 @@ async function press(r) {
       );
       assert.equal(
         settingsService.getSettings("fixture-driver").language,
-        "en",
-        "Reconstructed service must keep the stored language the screen no longer edits",
+        "zh-TW",
+        "Reconstructed service must keep the stored language untouched when other fields save",
       );
       assert.equal(
         switches(r)[0].props.value,

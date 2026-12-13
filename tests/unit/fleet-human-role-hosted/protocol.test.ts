@@ -1,9 +1,11 @@
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  call,
   deactivateMember,
   getSession,
   getSessionExpectRejected,
+  mintAdminSession,
   passwordLogin,
   passwordLoginExpectDenied,
   verifyInvitationNotPendingReadback,
@@ -30,6 +32,7 @@ import {
   isDriverAffiliationCurrentlyActive,
   maskLines,
   normalizeApiResponse,
+  parseAdminTokenAck,
   parseInviteIssuedIds,
   parseInviteIssuedResponse,
   parseSessionResponse,
@@ -373,6 +376,57 @@ describe("parseSessionResponse", () => {
     expect(() =>
       parseSessionResponse({ data: { active: false, identity: { principalId: "p", realm: "partner", actorType: "partner_user" } } }),
     ).toThrow(/contract shape/);
+  });
+
+  it("extracts sessionId from identity when present, for binding back to the issuance ack", () => {
+    const result = parseSessionResponse({
+      data: {
+        active: true,
+        identity: {
+          principalId: "prin_1",
+          realm: "platform",
+          actorType: "platform_admin",
+          sessionId: "sess_1",
+        },
+      },
+    });
+    expect(result.sessionId).toBe("sess_1");
+  });
+
+  it("omits sessionId when the identity does not carry one", () => {
+    const result = parseSessionResponse({
+      data: {
+        active: true,
+        identity: { principalId: "prin_1", realm: "partner", actorType: "partner_user" },
+      },
+    });
+    expect(result.sessionId).toBeUndefined();
+  });
+});
+
+describe("parseAdminTokenAck", () => {
+  it("reads the real top-level ack shape -- no data envelope, no realm/actorType (HTTP 2304557b `issueToken`)", () => {
+    expect(
+      parseAdminTokenAck({
+        token: "admin-token-1",
+        expiresIn: "8h",
+        sessionId: "sess_admin_1",
+        principalId: "prin_admin_1",
+      }),
+    ).toEqual({ token: "admin-token-1", sessionId: "sess_admin_1", principalId: "prin_admin_1" });
+  });
+
+  it("still tolerates a data envelope, in case the ack shape ever changes", () => {
+    expect(
+      parseAdminTokenAck({ data: { token: "admin-token-2", sessionId: "sess_admin_2" } }),
+    ).toEqual({ token: "admin-token-2", sessionId: "sess_admin_2" });
+  });
+
+  it("rejects a missing or empty token either way", () => {
+    expect(() => parseAdminTokenAck({ sessionId: "sess_1" })).toThrow(/did not return a token/);
+    expect(() => parseAdminTokenAck({ token: "" })).toThrow(/did not return a token/);
+    expect(() => parseAdminTokenAck({ data: {} })).toThrow(/did not return a token/);
+    expect(() => parseAdminTokenAck(null)).toThrow(/did not return a token/);
   });
 });
 
@@ -1186,6 +1240,61 @@ describe("real runner helper synthetic in-process replay (socket-free)", () => {
     vi.unstubAllGlobals();
   });
 
+  describe("call() invoker header placement", () => {
+    // FLEET-HOSTED-OPEN-ROUTE-INVOKER-HEADER-20261208: hosted run
+    // ci-integ 47945891921 got HTTP 401 JWT_INVALID from
+    // accept-with-password. BootstrapAuthGuard.populateOpenRouteIdentity's
+    // extractBearerToken falls back from x-drts-authorization to
+    // authorization (apps/api/src/common/auth/bootstrap-auth.guard.ts); on
+    // an OpenRoute call with no appToken, whatever call() puts in
+    // `authorization` gets verified as an app JWT. The prior implementation
+    // put the Cloud Run invoker id_token there unconditionally.
+    function oldCallHeaders(invokerToken: string, appToken?: string): Record<string, string> {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        authorization: `Bearer ${invokerToken}`,
+      };
+      if (appToken) headers["x-drts-authorization"] = `Bearer ${appToken}`;
+      return headers;
+    }
+
+    it("old red: the prior header construction puts the invoker id_token in `authorization` even with no appToken", () => {
+      const headers = oldCallHeaders("invoker-id-token");
+      // This is exactly what a real OpenRoute guard's extractBearerToken
+      // would read and try to verify as an app JWT, producing the hosted
+      // run's 401 JWT_INVALID.
+      expect(headers.authorization).toBe("Bearer invoker-id-token");
+      expect(headers["x-drts-authorization"]).toBeUndefined();
+    });
+
+    it("new green: call() sends the invoker id_token only in x-serverless-authorization, never in authorization, with or without an appToken", async () => {
+      const seenHeaders: Array<Record<string, string>> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_input: URL | RequestInfo, init?: RequestInit) => {
+          seenHeaders.push({ ...(init?.headers as Record<string, string>) });
+          return jsonResponse(200, { data: {} });
+        }),
+      );
+
+      await call(synthConfig, synthConfig.apiOrigin, synthConfig.apiIdToken, "open route probe", "/api/auth/partner/password-login", {
+        method: "POST",
+        body: { probe: true },
+      });
+      await call(synthConfig, synthConfig.apiOrigin, synthConfig.apiIdToken, "app-token route probe", "/api/fleet-partner/drivers", {
+        appToken: synthAdminToken,
+      });
+
+      expect(seenHeaders).toHaveLength(2);
+      for (const headers of seenHeaders) {
+        expect(headers.authorization).toBeUndefined();
+        expect(headers["x-serverless-authorization"]).toBe(`Bearer ${synthConfig.apiIdToken}`);
+      }
+      expect(seenHeaders[0]!["x-drts-authorization"]).toBeUndefined();
+      expect(seenHeaders[1]!["x-drts-authorization"]).toBe(`Bearer ${synthAdminToken}`);
+    });
+  });
+
   it("preserves positive passwordLogin + getSession prior evidence with version header and snake_case normalization", async () => {
     const requests: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
     vi.stubGlobal(
@@ -1247,6 +1356,122 @@ describe("real runner helper synthetic in-process replay (socket-free)", () => {
     expect(requests[1]?.headers["x-drts-authorization"]).toBe(`Bearer ${synthPersonaToken}`);
   });
 
+  describe("mintAdminSession", () => {
+    it("old red: the prior parser (requiring a {data:{token,realm,actorType}} envelope) rejects the real ack -- reproducing hosted run ci-integ 47579837958's primaryFailure", () => {
+      // FLEET-HOSTED-ADMIN-TOKEN-ACK-SHAPE-20261205: the real wire shape
+      // issueToken() returns for /control-plane-proxy/auth/token (see
+      // apps/api/src/modules/auth/auth.controller.ts).
+      const realAck = {
+        token: "admin-token-live",
+        expiresIn: "8h",
+        sessionId: "sess_admin_live",
+        principalId: "prin_admin_live",
+      };
+      const oldParse = (body: unknown) => {
+        const data = (body as { data?: Record<string, unknown> })?.data as
+          | { token?: string; realm?: string; actorType?: string }
+          | undefined;
+        if (!data) throw new Error("Admin token exchange returned no data envelope");
+        return data;
+      };
+      expect(() => oldParse(realAck)).toThrow(/no data envelope/);
+    });
+
+    it("new green: reads the real top-level ack and verifies platform_admin authority by session readback", async () => {
+      const requests: Array<{ url: string; method: string }> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+          const url = input instanceof URL ? input.toString() : String(input);
+          const method = init?.method ?? "GET";
+          requests.push({ url, method });
+          if (url.endsWith("/control-plane-proxy/auth/token")) {
+            return jsonResponse(201, {
+              token: synthAdminToken,
+              expires_in: "8h",
+              session_id: "sess_admin_1",
+              principal_id: "prin_admin_1",
+            });
+          }
+          if (url.endsWith("/api/auth/session")) {
+            return jsonResponse(200, {
+              data: {
+                active: true,
+                identity: {
+                  principal_id: "prin_admin_1",
+                  realm: "platform",
+                  actor_type: "platform_admin",
+                  session_id: "sess_admin_1",
+                },
+              },
+            });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        }),
+      );
+
+      const token = await mintAdminSession(synthConfig);
+      expect(token).toBe(synthAdminToken);
+      expect(requests.map((r) => `${r.method} ${new URL(r.url).pathname}`)).toEqual([
+        "POST /control-plane-proxy/auth/token",
+        "GET /api/auth/session",
+      ]);
+    });
+
+    it("fails closed when the session readback is not platform_admin, even with a well-formed ack", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: URL | RequestInfo) => {
+          const url = input instanceof URL ? input.toString() : String(input);
+          if (url.endsWith("/control-plane-proxy/auth/token")) {
+            return jsonResponse(201, { token: synthAdminToken, session_id: "sess_admin_1" });
+          }
+          if (url.endsWith("/api/auth/session")) {
+            return jsonResponse(200, {
+              data: {
+                active: true,
+                identity: { principal_id: "prin_1", realm: "ops", actor_type: "ops_user" },
+              },
+            });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        }),
+      );
+      await expect(mintAdminSession(synthConfig)).rejects.toThrow(
+        /did not return a verified platform_admin session/,
+      );
+    });
+
+    it("fails closed when the readback session's sessionId does not match the ack's own sessionId", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: URL | RequestInfo) => {
+          const url = input instanceof URL ? input.toString() : String(input);
+          if (url.endsWith("/control-plane-proxy/auth/token")) {
+            return jsonResponse(201, { token: synthAdminToken, session_id: "sess_admin_1" });
+          }
+          if (url.endsWith("/api/auth/session")) {
+            return jsonResponse(200, {
+              data: {
+                active: true,
+                identity: {
+                  principal_id: "prin_1",
+                  realm: "platform",
+                  actor_type: "platform_admin",
+                  session_id: "sess_admin_DIFFERENT",
+                },
+              },
+            });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        }),
+      );
+      await expect(mintAdminSession(synthConfig)).rejects.toThrow(
+        /did not return a verified platform_admin session/,
+      );
+    });
+  });
+
   it("getSessionExpectRejected accepts exact 1b9f3364 401 JWT_INVALID and rejects 429, 500, 503, wrong 401/403, missing fields, drifted SHA, and non-JSON", async () => {
     // 1. Exact product contract passes
     vi.stubGlobal(
@@ -1256,7 +1481,8 @@ describe("real runner helper synthetic in-process replay (socket-free)", () => {
         const headers = (init?.headers ?? {}) as Record<string, string>;
         expect(url).toBe("https://api.synthetic.invalid/api/auth/session");
         expect(init?.method).toBe("GET");
-        expect(headers.authorization).toBe(`Bearer ${synthConfig.apiIdToken}`);
+        expect(headers.authorization).toBeUndefined();
+        expect(headers["x-serverless-authorization"]).toBe(`Bearer ${synthConfig.apiIdToken}`);
         expect(headers["x-drts-authorization"]).toBe(`Bearer ${synthPersonaToken}`);
         return jsonResponse(401, {
           error: {
@@ -1408,7 +1634,13 @@ describe("real runner helper synthetic in-process replay (socket-free)", () => {
         const headers = (init?.headers ?? {}) as Record<string, string>;
         expect(url).toBe("https://api.synthetic.invalid/api/auth/partner/password-login");
         expect(init?.method).toBe("POST");
-        expect(headers.authorization).toBe(`Bearer ${synthConfig.apiIdToken}`);
+        // This is an OpenRoute with no appToken: the invoker id_token must
+        // travel only in x-serverless-authorization, never in `authorization`
+        // -- FLEET-HOSTED-OPEN-ROUTE-INVOKER-HEADER-20261208, reproducing
+        // hosted run ci-integ 47945891921's 401 JWT_INVALID on this exact call.
+        expect(headers.authorization).toBeUndefined();
+        expect(headers["x-serverless-authorization"]).toBe(`Bearer ${synthConfig.apiIdToken}`);
+        expect(headers["x-drts-authorization"]).toBeUndefined();
         expect(JSON.parse(String(init?.body))).toEqual(loginInput);
         return jsonResponse(401, {
           error: {

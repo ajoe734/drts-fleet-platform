@@ -289,6 +289,39 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
     return fileName;
   }
 
+  // Keep candidate location well inside API's 90s LOCATION_FRESHNESS_WINDOW_MS
+  // (apps/api/src/modules/vehicle-eligibility/runtime-eligibility-evaluator.service.ts).
+  const DRIVER_HEARTBEAT_REFRESH_INTERVAL_MS = 30_000;
+  let lastDriverHeartbeatAtMs = 0;
+
+  async function refreshBanqiaoDriverHeartbeat(force = false): Promise<void> {
+    const now = Date.now();
+    if (
+      !force &&
+      now - lastDriverHeartbeatAtMs < DRIVER_HEARTBEAT_REFRESH_INTERVAL_MS
+    ) {
+      return;
+    }
+    const heartbeatResponse = await page.request.post(
+      `${opsOrigin}/control-plane-proxy/regulatory-registry/driver-location`,
+      {
+        headers: { Origin: opsOrigin },
+        data: {
+          driverId: BANQIAO_CASE.driver.driverId,
+          lat: BANQIAO_CASE.driver.lat,
+          lng: BANQIAO_CASE.driver.lng,
+          accuracyM: BANQIAO_CASE.driver.accuracyM,
+          recordedAt: new Date().toISOString(),
+        },
+      },
+    );
+    expect(
+      heartbeatResponse.status(),
+      `Driver heartbeat failed: ${await heartbeatResponse.text()}`,
+    ).toBeLessThan(300);
+    lastDriverHeartbeatAtMs = Date.now();
+  }
+
   let createdOrderId: string | null = null;
   let createdOrderNo: string | null = null;
   let createdDispatchJobId: string | null = null;
@@ -321,23 +354,7 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
     });
 
     // 2. Seed fresh Banqiao driver location heartbeat via real regulatory-registry API
-    const heartbeatResponse = await page.request.post(
-      `${opsOrigin}/control-plane-proxy/regulatory-registry/driver-location`,
-      {
-        headers: { Origin: opsOrigin },
-        data: {
-          driverId: BANQIAO_CASE.driver.driverId,
-          lat: BANQIAO_CASE.driver.lat,
-          lng: BANQIAO_CASE.driver.lng,
-          accuracyM: BANQIAO_CASE.driver.accuracyM,
-          recordedAt: new Date().toISOString(),
-        },
-      },
-    );
-    expect(
-      heartbeatResponse.status(),
-      `Driver heartbeat failed: ${await heartbeatResponse.text()}`,
-    ).toBeLessThan(300);
+    await refreshBanqiaoDriverHeartbeat(true);
 
     // 3. Create the synthetic Banqiao Station -> New Taipei City Hall order through the real API
     const createOrderResponse = await page.request.post(
@@ -447,15 +464,18 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
     const dispatchZoomUrl = (zoom: number) =>
       `${opsOrigin}/dispatch?board=ready&mapLat=${BANQIAO_CASE.center.lat}&mapLng=${BANQIAO_CASE.center.lng}&mapZoom=${zoom}`;
 
+    await refreshBanqiaoDriverHeartbeat(true);
     const dispatchNav = await page.goto(dispatchZoomUrl(8), {
-      waitUntil: "networkidle",
+      waitUntil: "domcontentloaded",
     });
     expect(dispatchNav?.status()).toBe(200);
     expect(dispatchNav?.headers()["x-drts-candidate-sha"]).toBe(productSha);
 
     const dispatchMap = page.locator("[data-ops-map-zoom]");
-    await expect(dispatchMap).toBeVisible();
-    await expect(dispatchMap).toHaveAttribute("data-ops-map-zoom", "8");
+    await expect(dispatchMap).toBeVisible({ timeout: 15_000 });
+    await expect(dispatchMap).toHaveAttribute("data-ops-map-zoom", "8", {
+      timeout: 15_000,
+    });
     await expect(dispatchMap).toHaveAttribute(
       "data-ops-map-render-mode",
       "tile",
@@ -471,6 +491,7 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
     await expect(dispatchBaseLayer).toHaveAttribute(
       "data-google-map-provider",
       "fallback",
+      { timeout: 15_000 },
     );
     await expect(dispatchBaseLayer).toHaveAttribute(
       "data-google-map-status",
@@ -494,6 +515,7 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
       await expect(dispatchMap).toHaveAttribute(
         "data-ops-map-zoom",
         String(expectedZoom),
+        { timeout: 15_000 },
       );
       await expect(dispatchMap).toHaveAttribute(
         "data-ops-map-render-mode",
@@ -557,15 +579,18 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
     const observedHistoricalMissingInDispatch = new Set<string>();
 
     // Step down from zoom 8 to zoom 3 via real Zoom Out UI control
-    screenshots.push(await captureScreenshot("01-dispatch-banqiao-zoom-8"));
     dispatchZoomReceiptsByLevel.set(8, await inspectDispatchAtZoom(8));
+    screenshots.push(await captureScreenshot("01-dispatch-banqiao-zoom-8"));
 
     const zoomOutLink = page.getByRole("link", { name: "縮小", exact: true });
     const zoomInLink = page.getByRole("link", { name: "放大", exact: true });
 
     for (let z = 7; z >= 3; z -= 1) {
+      await refreshBanqiaoDriverHeartbeat();
       await Promise.all([
-        page.waitForURL(new RegExp(`mapZoom=${z}(?:&|$)`)),
+        page.waitForURL(new RegExp(`mapZoom=${z}(?:&|$)`), {
+          waitUntil: "domcontentloaded",
+        }),
         zoomOutLink.click(),
       ]);
       const zoomReceipt = await inspectDispatchAtZoom(z);
@@ -574,8 +599,11 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
 
     // Step up from zoom 3 to zoom 18 via real Zoom In UI control
     for (let z = 4; z <= 18; z += 1) {
+      await refreshBanqiaoDriverHeartbeat();
       await Promise.all([
-        page.waitForURL(new RegExp(`mapZoom=${z}(?:&|$)`)),
+        page.waitForURL(new RegExp(`mapZoom=${z}(?:&|$)`), {
+          waitUntil: "domcontentloaded",
+        }),
         zoomInLink.click(),
       ]);
       const zoomReceipt = await inspectDispatchAtZoom(z);
@@ -617,10 +645,24 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
 
     for (const panZoom of [8, 16]) {
       for (const { direction, label } of panDefinitions) {
-        await page.goto(dispatchZoomUrl(panZoom), { waitUntil: "networkidle" });
+        await refreshBanqiaoDriverHeartbeat();
+        await page.goto(dispatchZoomUrl(panZoom), {
+          waitUntil: "domcontentloaded",
+        });
         await expect(dispatchMap).toHaveAttribute(
           "data-ops-map-zoom",
           String(panZoom),
+          { timeout: 15_000 },
+        );
+        await expect(dispatchMap).toHaveAttribute(
+          "data-ops-map-center-lat",
+          BANQIAO_CASE.center.lat.toFixed(6),
+          { timeout: 15_000 },
+        );
+        await expect(dispatchMap).toHaveAttribute(
+          "data-ops-map-center-lng",
+          BANQIAO_CASE.center.lng.toFixed(6),
+          { timeout: 15_000 },
         );
         const beforeLat = Number(
           await dispatchMap.getAttribute("data-ops-map-center-lat"),
@@ -635,13 +677,44 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
         });
         const expectedHref = await panLink.getAttribute("href");
         expect(expectedHref).toBeTruthy();
+        const expectedUrl = new URL(expectedHref!, opsOrigin);
+        const expectedLat = Number(expectedUrl.searchParams.get("mapLat"));
+        const expectedLng = Number(expectedUrl.searchParams.get("mapLng"));
+        expect(Number.isFinite(expectedLat)).toBe(true);
+        expect(Number.isFinite(expectedLng)).toBe(true);
+
         await Promise.all([
           page.waitForURL(
             (url) => `${url.pathname}${url.search}` === expectedHref,
-            { waitUntil: "networkidle" },
+            { waitUntil: "domcontentloaded" },
           ),
           panLink.click(),
         ]);
+
+        // Wait for Next.js App Router soft-navigation RSC commit to update map center
+        // before reading afterLat/afterLng and inspecting rendered tile <img> elements.
+        await expect
+          .poll(
+            async () => {
+              const lat = Number(
+                await dispatchMap.getAttribute("data-ops-map-center-lat"),
+              );
+              const lng = Number(
+                await dispatchMap.getAttribute("data-ops-map-center-lng"),
+              );
+              return (
+                Number.isFinite(lat) &&
+                Number.isFinite(lng) &&
+                Math.abs(lat - expectedLat) < 1e-5 &&
+                Math.abs(lng - expectedLng) < 1e-5 &&
+                (direction === "north" || direction === "south"
+                  ? lat !== beforeLat
+                  : lng !== beforeLng)
+              );
+            },
+            { timeout: 15_000 },
+          )
+          .toBe(true);
 
         const afterLat = Number(
           await dispatchMap.getAttribute("data-ops-map-center-lat"),
@@ -673,6 +746,9 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
     }
 
     // Verify Reset Map UI link
+    const beforeResetCenterLng = await dispatchMap.getAttribute(
+      "data-ops-map-center-lng",
+    );
     const resetMapLink = page.getByRole("link", {
       name: "重設地圖",
       exact: true,
@@ -681,18 +757,25 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
     expect(resetHref).toBeTruthy();
     await Promise.all([
       page.waitForURL((url) => `${url.pathname}${url.search}` === resetHref, {
-        waitUntil: "networkidle",
+        waitUntil: "domcontentloaded",
       }),
       resetMapLink.click(),
     ]);
+    await expect
+      .poll(async () => dispatchMap.getAttribute("data-ops-map-center-lng"), {
+        timeout: 15_000,
+      })
+      .not.toBe(beforeResetCenterLng);
     await expect(dispatchMap).toHaveAttribute(
       "data-ops-map-render-mode",
       "tile",
+      { timeout: 15_000 },
     );
+    await waitForMapTilesLoaded(dispatchMap);
 
     // 6. Callcenter Interactive Map (640x280): pickup (Banqiao Station) + dropoff (New Taipei City Hall)
     const callcenterNav = await page.goto(`${opsOrigin}/callcenter`, {
-      waitUntil: "networkidle",
+      waitUntil: "domcontentloaded",
     });
     expect(callcenterNav?.status()).toBe(200);
     expect(callcenterNav?.headers()["x-drts-candidate-sha"]).toBe(productSha);
@@ -715,16 +798,28 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
       const picker = page.locator(
         `[data-address-map-picker="callcenter-${stopKind}-map"]`,
       );
-      await expect(picker).toBeVisible();
+      await expect(picker).toBeVisible({ timeout: 15_000 });
 
+      const latInput = picker.getByLabel("緯度", { exact: true });
       const manualToggle = picker.getByRole("button", {
         name: "手動輸入座標",
         exact: true,
       });
-      if (await manualToggle.isVisible()) {
-        await manualToggle.click();
-      }
-      await picker.getByLabel("緯度", { exact: true }).fill(String(point.lat));
+      await expect
+        .poll(
+          async () => {
+            if (await latInput.isVisible()) {
+              return true;
+            }
+            if (await manualToggle.isVisible()) {
+              await manualToggle.click();
+            }
+            return latInput.isVisible();
+          },
+          { timeout: 15_000 },
+        )
+        .toBe(true);
+      await latInput.fill(String(point.lat));
       await picker.getByLabel("經度", { exact: true }).fill(String(point.lng));
       const reasonInput = picker.getByLabel("手動定位原因", { exact: true });
       if (await reasonInput.isVisible()) {
@@ -739,7 +834,7 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
       const mapRoot = picker.locator(
         `[data-callcenter-interactive-map="callcenter-${stopKind}-map-interactive-map"]`,
       );
-      await expect(mapRoot).toBeVisible();
+      await expect(mapRoot).toBeVisible({ timeout: 15_000 });
       await expect(mapRoot).toHaveAttribute("data-map-render-mode", "tile");
       await expect(mapRoot).toHaveAttribute(
         "data-selected-lat",
@@ -768,6 +863,7 @@ test("Banqiao Station to New Taipei City Hall mock-tile acceptance on Dispatch (
       await expect(baseLayer).toHaveAttribute(
         "data-google-map-provider",
         "fallback",
+        { timeout: 15_000 },
       );
       await expect(baseLayer).toHaveAttribute(
         "data-google-map-status",

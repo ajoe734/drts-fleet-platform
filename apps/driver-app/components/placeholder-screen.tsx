@@ -1,3 +1,6 @@
+import { localizeDriverText } from "@/lib/locale-presentation";
+import { driverMessage } from "@/lib/locale-presentation";
+import { useDriverLocale } from "@/lib/driver-locale-context";
 import { Link } from "expo-router";
 import type { ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
@@ -17,17 +20,23 @@ export function PlaceholderScreen({
   nextLabel,
   children,
 }: PlaceholderScreenProps) {
+  useDriverLocale();
+
   return (
     <View style={styles.container}>
       <View style={styles.card}>
-        <Text style={styles.eyebrow}>準備中</Text>
-        <Text style={styles.title}>{title}</Text>
-        <Text style={styles.description}>{description}</Text>
+        <Text style={styles.eyebrow}>{driverMessage("m1385")}</Text>
+        <Text style={styles.title}>{localizeDriverText(title)}</Text>
+        <Text style={styles.description}>
+          {localizeDriverText(description)}
+        </Text>
         {children}
         {nextHref && nextLabel ? (
           <Link href={nextHref} asChild>
             <Pressable style={styles.button}>
-              <Text style={styles.buttonText}>{nextLabel}</Text>
+              <Text style={styles.buttonText}>
+                {localizeDriverText(nextLabel)}
+              </Text>
             </Pressable>
           </Link>
         ) : null}

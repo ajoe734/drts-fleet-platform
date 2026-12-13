@@ -1,5 +1,7 @@
 import { Module, OnModuleInit } from "@nestjs/common";
 
+import type { IdentityContext } from "@drts/contracts";
+
 import { DatabaseModule } from "../../common/db";
 import { IdempotencyModule } from "../../common/idempotency";
 import { AuditNotificationModule } from "../audit-notification/audit-notification.module";
@@ -21,6 +23,28 @@ import { TenantPartnerService } from "../tenant-partner/tenant-partner.service";
 import { ReportingFilingController } from "./reporting-filing.controller";
 import { ReportingFilingRepository } from "./reporting-filing.repository";
 import { ReportingFilingService } from "./reporting-filing.service";
+
+// Readiness reads are a system-level, tenant-scoped listing used only to
+// compute the Q-TEN10 integration-governance summary; `realm: "system"`
+// bypasses the per-tenant evidence-access rule in assertEvidenceAccess so
+// the readiness route never fails with EVIDENCE_ACCESS_FORBIDDEN.
+const REPORT_JOBS_READINESS_IDENTITY: IdentityContext = {
+  actorType: "system",
+  actorId: "tenant-integration-readiness",
+  realm: "system",
+  authMode: "bootstrap_headers",
+  roleFamilies: [],
+  roles: ["system_observability"],
+  scopes: ["reports:read"],
+  tenantId: null,
+  partnerId: null,
+  partnerProgramId: null,
+  partnerEntrySlug: null,
+  supportedExecutionModes: [
+    "discussion_planning",
+    "supervisor_managed_execution",
+  ],
+};
 
 @Module({
   imports: [
@@ -89,5 +113,17 @@ export class ReportingFilingModule implements OnModuleInit {
     this.reportingFilingService.registerMaintenanceFeedProvider(() =>
       this.maintenanceService.listMaintenanceLogs(),
     );
+    if (
+      typeof this.tenantPartnerService.registerReportJobsProvider ===
+      "function"
+    ) {
+      this.tenantPartnerService.registerReportJobsProvider((tenantId) =>
+        this.reportingFilingService.listReportJobs(
+          undefined,
+          REPORT_JOBS_READINESS_IDENTITY,
+          tenantId,
+        ),
+      );
+    }
   }
 }

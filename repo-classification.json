@@ -227,6 +227,12 @@
       "status": "active"
     },
     {
+      "id": "voice-d2-live-provider-probe",
+      "pattern": "^tools/voice-d2-live-provider/",
+      "classification": "test_only",
+      "status": "active"
+    },
+    {
       "id": "dev-ops-enablement-tools",
       "pattern": "^tools/dev-ops-enablement/",
       "classification": "development_tool",
@@ -388,6 +394,14 @@
       "support",
       "tests",
       "tools"
+    ],
+    "copyExceptions": [
+      {
+        "dockerfile": "apps/platform-admin-web/Dockerfile",
+        "stage": "build",
+        "source": "tests/unit/system-remediation/sr-wire-001/ui-module-loader.ts",
+        "destination": "tests/unit/system-remediation/sr-wire-001/"
+      }
     ]
   }
 }

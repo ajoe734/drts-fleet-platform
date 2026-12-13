@@ -437,7 +437,24 @@ export default function VoiceCallbacksPage() {
                 <dt>{copy.call}</dt>
                 <dd>{task.callId}</dd>
                 <dt>{copy.order}</dt>
-                <dd>{task.linkedOrderId || "—"}</dd>
+                <dd>
+                  {task.linkedOrderIds?.length
+                    ? task.linkedOrderIds.join(", ")
+                    : task.linkedOrderId || "—"}
+                </dd>
+                <dt>{copy.casesAndHandoff}</dt>
+                <dd>
+                  {[
+                    task.linkedCaseIds?.length
+                      ? `cases: ${task.linkedCaseIds.join(", ")}`
+                      : null,
+                    task.replacesHandoffId
+                      ? `replaces handoff: ${task.replacesHandoffId} (${task.handoffReplacedStatus ?? "cancelled"})`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ") || "—"}
+                </dd>
                 <dt>{copy.contact}</dt>
                 <dd>{task.contactName || copy.contactUnknown}</dd>
                 <dt>{copy.consent}</dt>

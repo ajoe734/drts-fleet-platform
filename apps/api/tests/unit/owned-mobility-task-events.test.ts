@@ -6,6 +6,10 @@ import { resolveRouteAuthPolicy } from "../../src/common/auth";
 import { OpsDispatchEventsService } from "../../src/common/ops-dispatch-events.service";
 import { OwnedMobilityTaskEventsService } from "../../src/modules/owned-mobility/owned-mobility-task-events.service";
 import { OwnedMobilityService } from "../../src/modules/owned-mobility/owned-mobility.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../../../tests/unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 function createOwnedMobilityService(options?: {
   candidates?: Array<{
@@ -58,6 +62,25 @@ function createOwnedMobilityService(options?: {
     opsDispatchEventsService,
     undefined,
     undefined,
+    undefined, // vehicleEligibilityService
+    undefined, // serviceProductService
+    undefined, // eventEmitter
+    undefined, // runtimeEligibilityEvaluator
+    undefined, // sandboxFallbackCostPolicyResolver
+    undefined, // sandboxDispatchGateService
+    undefined, // serviceAreaService
+    undefined, // fareAnomalyService
+    undefined, // idempotencyService
+    undefined, // voiceBookingRepository
+    undefined, // autonomousDispatchExecutor
+    undefined, // platformPresenceService
+    undefined, // partnerUserIdentityLinkRepository
+    undefined, // receiptFleetRepository
+    undefined, // receiptRegistryRepository
+    undefined, // receiptPaymentMethods
+    undefined, // tenantMaskedCallPort
+    createEnterpriseGeoServiceStub(),
+    createEnterpriseFareRepositoryStub(),
   );
 
   return {
@@ -185,7 +208,7 @@ describe("owned mobility task events", () => {
         .pipe(take(2), toArray(), timeout(1_000)),
     );
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T14:00:00.000Z",
@@ -245,7 +268,7 @@ describe("owned mobility task events", () => {
         .pipe(take(3), toArray(), timeout(1_000)),
     );
 
-    const booking = service.createTenantBooking(
+    const booking = await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: "2026-04-29T12:20:00.000Z",

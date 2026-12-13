@@ -1,3 +1,4 @@
+import { driverMessage } from "./locale-presentation";
 import type {
   EmptyReason,
   PlatformCode,
@@ -94,11 +95,11 @@ export function getEligibilityLabel(
 ): string {
   switch (eligibility) {
     case "eligible":
-      return "可接單";
+      return driverMessage("m0260");
     case "pending":
-      return "審核中";
+      return driverMessage("m1521");
     default:
-      return "不符資格";
+      return driverMessage("m1741");
   }
 }
 
@@ -151,33 +152,33 @@ export function deriveBlockingReasons(
     new Date(record.tokenExpiresAt).getTime() <= Date.now();
 
   if (!record.accountId) {
-    reasons.push("尚未綁定平台帳號");
+    reasons.push(driverMessage("m0869"));
   }
   if (record.status === "busy") {
-    reasons.push("正在這個平台載客");
+    reasons.push(driverMessage("m1742"));
   } else if (record.status !== "online") {
-    reasons.push("平台目前為離線");
+    reasons.push(driverMessage("m0327"));
   }
   if (record.reauthRequired) {
-    reasons.push("需要重新授權");
+    reasons.push(driverMessage("m1507"));
   }
   if (expired) {
-    reasons.push("授權已過期");
+    reasons.push(driverMessage("m1743"));
   }
   if (record.eligibility === "pending") {
-    reasons.push("資格審核中");
+    reasons.push(driverMessage("m1444"));
   }
   if (record.eligibility === "ineligible") {
-    reasons.push("目前不符合派單資格");
+    reasons.push(driverMessage("m0453"));
   }
   for (const reason of record.ineligibleReasons ?? []) {
     reasons.push(reason);
   }
   if (adapterStatus?.status === "degraded") {
-    reasons.push(adapterStatus.blockingReason ?? "平台同步延遲");
+    reasons.push(adapterStatus.blockingReason ?? driverMessage("m0328"));
   }
   if (adapterStatus?.status === "down") {
-    reasons.push(adapterStatus.blockingReason ?? "平台轉接中斷");
+    reasons.push(adapterStatus.blockingReason ?? driverMessage("m0368"));
   }
 
   return [...new Set(reasons)];

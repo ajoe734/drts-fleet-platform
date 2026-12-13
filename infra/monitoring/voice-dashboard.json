@@ -368,6 +368,82 @@
           "instant": true
         }
       ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Asterisk ARI 連線",
+      "datasource": "Prometheus",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "drts_voice_pbx_ari_connected{job=\"voice-pbx-gateway\"}",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "PBX 目前通話數",
+      "datasource": "Prometheus",
+      "gridPos": {
+        "x": 6,
+        "y": 16,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "drts_voice_pbx_active_carrier_calls{job=\"voice-pbx-gateway\"}",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "PBX 排空狀態",
+      "datasource": "Prometheus",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "drts_voice_pbx_draining{job=\"voice-pbx-gateway\"}",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "PBX 待收尾工作",
+      "datasource": "Prometheus",
+      "gridPos": {
+        "x": 18,
+        "y": 16,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "drts_voice_pbx_pending_carrier_work{job=\"voice-pbx-gateway\"}",
+          "legendFormat": "{{instance}}"
+        }
+      ]
     }
   ]
 }

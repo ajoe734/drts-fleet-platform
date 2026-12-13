@@ -31,6 +31,7 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
+from control_plane.domain.chair_policy import candidate_ci_blockers_recoverable, candidate_ci_recovery_identity
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
@@ -1037,6 +1038,49 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
     return ("running" if pending else "success"), details_url
 
 
+def candidate_ci_recovery_observation_succeeded(observation: dict[str, Any]) -> tuple[bool, str]:
+    """Stricter than candidate_ci_status, for explicit CI recovery only.
+
+    candidate_ci_status maps MERGED to success and accepts SKIPPED/NEUTRAL
+    workflow runs; it also passes when no Actions run exists at all. Recovery
+    needs an OPEN PR, successful workflow runs with successful jobs for this
+    head, and Actions provenance linking the proof to the observed PR.
+    """
+    pr_number = observation.get("number")
+    if str(observation.get("state") or "").upper() != "OPEN" or not isinstance(pr_number, int):
+        return False, ""
+    ci_status, _ = candidate_ci_status(observation)
+    if ci_status != "success":
+        return False, ""
+    try:
+        checks, workflow_runs = latest_workflow_checks(observation)
+    except (ValueError, TypeError):
+        return False, ""
+    if not workflow_runs:
+        return False, ""
+    successful_jobs: dict[int, str] = {}
+    for row in latest_check_runs(checks, separate_runs=True):
+        conclusion = str(row.get("conclusion") or "").upper()
+        if (
+            str(row.get("status") or "").upper() != "COMPLETED"
+            or conclusion not in {"SUCCESS", "SKIPPED", "NEUTRAL"}
+        ):
+            return False, ""
+        run_id = action_run_id(row)
+        if conclusion == "SUCCESS" and run_id is not None:
+            successful_jobs[run_id] = row["detailsUrl"]
+    recovery_url = ""
+    for run in workflow_runs:
+        job_url = successful_jobs.get(run["id"])
+        if str(run.get("status") or "").upper() != "COMPLETED" or str(run.get("conclusion") or "").upper() != "SUCCESS":
+            return False, ""
+        if not job_url:
+            return False, ""
+        if not recovery_url and any(pr["number"] == pr_number for pr in run["pull_requests"]):
+            recovery_url = job_url
+    return bool(recovery_url), recovery_url
+
+
 def candidate_pr_for_task(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -1086,7 +1130,15 @@ def reconcile_candidate_lifecycle(
 
     changed = False
     for task in status.get("tasks", []):
-        if task.get("status") not in {"review", "integrating"}:
+        blocked = task.get("status") == "blocked"
+        if blocked:
+            # Refresh eligible waits outside the Chair window as well. The
+            # board stays blocked until Chair verification.
+            identity = candidate_ci_recovery_identity(task)
+            if (task.get("external_gate") or task.get("mutates_canonical") is False or not identity
+                    or not candidate_ci_blockers_recoverable(status.get("blockers"), task, identity)):
+                continue
+        elif task.get("status") not in {"review", "integrating"}:
             continue
         candidate_sha = str(task.get("candidate_sha") or "").strip()
         if not candidate_sha or candidate_sha == "not_applicable":
@@ -1096,6 +1148,28 @@ def reconcile_candidate_lifecycle(
             continue
         observation = candidate_pr_observation(repo, number)
         head_sha = str(observation.get("headRefOid") or "").strip()
+        if blocked and (
+            head_sha != candidate_sha or observation.get("url") != task["pr_url"]
+            or observation.get("headRefName") != task["candidate_branch"]
+            or observation.get("state") != "OPEN"
+        ):
+            if task.get("ci_recovery_generation"):
+                # Withdraw the cached readiness without recording CI or merge
+                # evidence from a PR that no longer matches the open candidate.
+                run_ai_status(
+                    config, "reconcile-candidate", str(task["id"]),
+                    f"GitHub no longer verifies the open CI recovery candidate for PR #{number}.",
+                    actor="Supervisor", extra_env={
+                        "CANDIDATE_HEAD_SHA": candidate_sha,
+                        "CANDIDATE_BRANCH": task["candidate_branch"],
+                        "PR_URL": task["pr_url"],
+                        "OBSERVED_CANDIDATE_GENERATION": task["candidate_generation"],
+                        "OBSERVED_BLOCKED_CI": "1",
+                        "OBSERVED_CI_RECOVERY_SUCCESS": "0",
+                    },
+                )
+                changed = True
+            continue
         if head_sha != candidate_sha:
             # A PR branch remains mutable after handoff.  Its next ordinary
             # push is an owner checkpoint, not a new candidate: candidate
@@ -1134,12 +1208,22 @@ def reconcile_candidate_lifecycle(
             "CI_RUN_URL": ci_run_url,
             "MERGE_SHA": merge_sha,
         }
+        if task.get("candidate_generation"):
+            env["OBSERVED_CANDIDATE_GENERATION"] = task["candidate_generation"]
+        if blocked:
+            env["OBSERVED_BLOCKED_CI"] = "1"
+            recovered, recovery_url = candidate_ci_recovery_observation_succeeded(observation)
+            env["OBSERVED_CI_RECOVERY_SUCCESS"] = "1" if recovered else "0"
+            if recovered:
+                env["CI_RUN_URL"] = recovery_url
         # Compare the fields the board transaction can persist. An empty URL
         # leaves prior evidence intact, and a task in review cannot record a merge.
         observed_fields = {
             "ci_sha": head_sha,
             "ci_status": ci_status,
         }
+        if blocked:
+            observed_fields["ci_recovery_generation"] = task["candidate_generation"] if recovered else ""
         for env_name, field in (("CANDIDATE_BRANCH", "candidate_branch"), ("PR_URL", "pr_url"),
                                 ("CI_RUN_URL", "ci_run_url")):
             if env[env_name]:

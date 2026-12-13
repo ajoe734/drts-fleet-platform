@@ -8,6 +8,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -1509,14 +1510,25 @@ function CertificateCard({
   const [retrying, setRetrying] = useState(false);
   const receiptReadGeneration = useRef(0);
 
+  // Live polling re-maps the receipt into a brand-new fixture.certificate
+  // object on every tick even when its content hasn't changed (e.g. still
+  // "pending" while offline). Keying the sync effect off a content signature
+  // instead of that object's identity stops those identical-content ticks
+  // from clobbering a retryRead() failure the user is meant to still see.
+  const certificateSignature = JSON.stringify(fixture.certificate ?? null);
+  const stableCertificate = useMemo(
+    () => fixture.certificate,
+    [certificateSignature],
+  );
+
   useEffect(() => {
     ++receiptReadGeneration.current;
-    setCertificate(fixture.certificate);
+    setCertificate(stableCertificate);
     setRetrying(false);
     return () => {
       ++receiptReadGeneration.current;
     };
-  }, [fixture.certificate, token, authMode]);
+  }, [stableCertificate, token, authMode]);
 
   if (!certificate) return null;
 

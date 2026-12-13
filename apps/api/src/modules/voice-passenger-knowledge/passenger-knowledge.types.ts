@@ -144,3 +144,18 @@ export type PassengerKnowledgeRetrievalResult =
       readonly conflictingDocumentIds: readonly string[];
       readonly evidence: readonly PassengerKnowledgeEvidence[];
     };
+
+export interface PassengerKnowledgeDocumentSummary {
+  readonly document: PassengerKnowledgeDocumentVersion;
+  readonly lastAction: PassengerKnowledgeAuditAction;
+  readonly lastReason: string | null;
+  readonly chunkCount: number;
+}
+
+export interface PassengerKnowledgeDocumentDetail {
+  readonly document: PassengerKnowledgeDocumentVersion;
+  readonly lastAction: PassengerKnowledgeAuditAction;
+  readonly lastReason: string | null;
+  readonly chunks: readonly PassengerKnowledgeChunk[];
+  readonly auditTrail: readonly PassengerKnowledgeDocumentAudit[];
+}

@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { voiceRecordingManifestRefSchema } from "@drts/contracts";
 import type {
+  TrustedExecutionContext,
+  VoiceAgentToolName,
   VoiceCapabilityScope,
   VoiceRecordingContinuationEvent,
   VoiceCapabilityTokenEnvelope,
@@ -10,6 +12,8 @@ import type {
   VoiceDialogState,
   VoiceMediaState,
   VoiceControlOwner,
+  VoiceToolExecutionRequest,
+  VoiceToolExecutionResult,
 } from "@drts/contracts";
 import type { WorkloadIdentityTokenSource } from "./workload-identity-token-source";
 import type { PbxRecordingNoticeAsset } from "../pbx/stasis-call-controller";
@@ -55,6 +59,59 @@ function fromVoiceApiWire(value: unknown): unknown {
       ]),
     );
   return value;
+}
+
+export function scopeForVoiceTool(
+  toolName: VoiceAgentToolName,
+): VoiceCapabilityScope {
+  switch (toolName) {
+    case "resolve_location":
+      return "address_resolve";
+    case "search_service_knowledge":
+      return "knowledge_search";
+    case "list_bookings":
+    case "get_booking":
+      return "order_read_bound";
+    case "request_handoff":
+    case "get_handoff_status":
+    case "cancel_handoff":
+      return "handoff_request";
+    default:
+      return "session_execute";
+  }
+}
+
+export function buildTrustedExecutionContext(input: {
+  voiceSessionId: string;
+  resourceScopeId: string;
+  routeProfileVersion: number;
+  leaseEpoch: number;
+  sessionVersion: number;
+  controlOwner?: "ai" | "coordinator" | "human";
+  providerResponseId?: string;
+  providerCallId: string;
+  executionRef?: string;
+  inputEpoch?: number;
+  lastProcessedInputSequence?: number;
+  sourceUtteranceRefs?: string[];
+  providerConnectionGeneration?: number;
+}): TrustedExecutionContext {
+  return {
+    voiceSessionId: input.voiceSessionId,
+    resourceScopeId: input.resourceScopeId,
+    routeProfileVersion: input.routeProfileVersion,
+    controlOwner: input.controlOwner ?? "ai",
+    leaseEpoch: input.leaseEpoch,
+    sessionVersion: Math.max(1, input.sessionVersion),
+    providerConnectionGeneration: input.providerConnectionGeneration ?? 1,
+    providerResponseId:
+      input.providerResponseId ?? `resp_${input.providerCallId}`,
+    providerCallId: input.providerCallId,
+    executionRef: input.executionRef ?? `exec_${input.providerCallId}`,
+    sourceUtteranceRefs: input.sourceUtteranceRefs ?? [],
+    inputEpoch: input.inputEpoch ?? 0,
+    lastProcessedInputSequence: input.lastProcessedInputSequence ?? 0,
+  };
 }
 
 export class VoiceApiError extends Error {
@@ -294,28 +351,10 @@ export interface DialogueSnapshotRestorationResult {
   snapshot: PersistDialogueSnapshotResult["snapshot"] | null;
 }
 
-export interface RequestHandoffCommand {
-  inputEpoch: number;
-  deadlineMs?: number;
-  output: unknown;
-}
-
 /**
- * AUDIT-VOICE-APPLICATION-REGRESSION-20261018: despite this route/method's
- * name, apps/api's `VoiceToolGatewayService.execute` (which this call
- * reaches, see `VoiceBookingController.requestHandoff`) already runs the
- * WHOLE submitted `output.tools` batch, not only `request_handoff` -- each
- * element of `results` is whichever `voiceToolResultSchemas[tool.name]`
- * shape that proposal's own tool produced, in proposal order. Kept as
- * `unknown` rather than a discriminated union: this client has no local
- * copy of `voiceDialogueOutputSchema`'s own per-tool result schemas to
- * stay in sync with, and the caller (`VoiceCallTurnCoordinator.
- * executeTools`) only ever forwards these untouched as this turn's own
- * tool-call results.
+ * Single AI tool execution gateway route (`POST /callcenter/voice/sessions/:sessionId/tool-executions`).
+ * Replaces the retired legacy `requestHandoff` (`/handoffs`) endpoint.
  */
-export interface RequestHandoffResult {
-  results: ReadonlyArray<unknown>;
-}
 
 export interface PbxHandoffReservation {
   voiceSessionId: string;
@@ -327,6 +366,23 @@ export interface PbxHandoffReservation {
   expectedBridgeAttempt: number;
   expectedSessionVersion: number;
   leaseEpoch: number;
+}
+
+export interface PbxHandoffTakeoverReceipt {
+  session?: {
+    voiceSessionId?: string;
+    leaseEpoch?: number;
+    sessionVersion?: number;
+    controlOwner?: string;
+    dialogState?: string;
+  };
+  handoff?: {
+    handoffId?: string;
+    bridgeAttempts?: number;
+    reboundLeaseEpoch?: number;
+    handoffStatus?: string;
+  };
+  reboundLeaseEpoch?: number;
 }
 
 export interface CompletePbxHandoffCommand {
@@ -973,15 +1029,81 @@ export class VoiceApiClient {
     );
   }
 
-  async requestHandoff(
+  async executeToolCall(
     sessionId: string,
     capabilityToken: string,
-    command: RequestHandoffCommand,
+    command: VoiceToolExecutionRequest,
     signal?: AbortSignal,
-  ): Promise<RequestHandoffResult> {
-    return this.request<RequestHandoffResult>(
+  ): Promise<VoiceToolExecutionResult> {
+    return this.request<VoiceToolExecutionResult>(
       "POST",
-      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/handoffs`,
+      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/tool-executions`,
+      capabilityToken,
+      command,
+      signal,
+      undefined,
+      undefined,
+      true,
+    );
+  }
+
+  async beginPbxHandoffTakeover(
+    sessionId: string,
+    handoffId: string,
+    capabilityToken: string,
+    command: { agentId: string },
+    signal: AbortSignal,
+  ): Promise<PbxHandoffTakeoverReceipt> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/handoffs/${encodeURIComponent(handoffId)}/pbx-takeover`,
+      command,
+      signal,
+      undefined,
+      capabilityToken,
+    );
+  }
+
+  async recordPbxMediaAck(
+    sessionId: string,
+    handoffId: string,
+    capabilityToken: string,
+    command: { mediaAckVersion: number },
+    signal: AbortSignal,
+  ): Promise<{ session: unknown; handoff: unknown }> {
+    return this.requestWithWorkloadIdentity(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/handoffs/${encodeURIComponent(handoffId)}/pbx-media-ack`,
+      command,
+      signal,
+      undefined,
+      capabilityToken,
+    );
+  }
+
+  async markConfirmationReadbackCompleted(
+    sessionId: string,
+    capabilityToken: string,
+    confirmationId: string,
+    command: {
+      playbackSequence: number;
+      playbackGeneration: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{
+    armed: boolean;
+    confirmationId: string;
+    playbackSequence: number;
+    playbackGeneration: number;
+  }> {
+    return this.request<{
+      armed: boolean;
+      confirmationId: string;
+      playbackSequence: number;
+      playbackGeneration: number;
+    }>(
+      "POST",
+      `/callcenter/voice/sessions/${encodeURIComponent(sessionId)}/confirmations/${encodeURIComponent(confirmationId)}/readback-completed`,
       capabilityToken,
       command,
       signal,
@@ -1229,13 +1351,20 @@ export class VoiceApiClient {
     reservation: PbxHandoffReservation,
     capabilityToken: string,
     signal: AbortSignal,
-  ): Promise<{ offer: { offerId: string; audioSha256: string; format: string } | null }> {
+  ): Promise<{
+    offer: { offerId: string; audioSha256: string; format: string } | null;
+  }> {
     return this.requestWithWorkloadIdentity(
       "POST",
       `/callcenter/voice/sessions/${encodeURIComponent(reservation.voiceSessionId)}/handoffs/${encodeURIComponent(reservation.handoffId)}/pbx-callback-offer`,
-      { agentId: reservation.agentId, carrierChannelId: reservation.carrierChannelId,
-        expectedBridgeAttempt: reservation.expectedBridgeAttempt },
-      signal, undefined, capabilityToken,
+      {
+        agentId: reservation.agentId,
+        carrierChannelId: reservation.carrierChannelId,
+        expectedBridgeAttempt: reservation.expectedBridgeAttempt,
+      },
+      signal,
+      undefined,
+      capabilityToken,
     );
   }
 
@@ -1248,9 +1377,15 @@ export class VoiceApiClient {
     return this.requestWithWorkloadIdentity(
       "POST",
       `/callcenter/voice/sessions/${encodeURIComponent(reservation.voiceSessionId)}/handoffs/${encodeURIComponent(reservation.handoffId)}/pbx-callback-consent`,
-      { agentId: reservation.agentId, carrierChannelId: reservation.carrierChannelId,
-        expectedBridgeAttempt: reservation.expectedBridgeAttempt, evidence },
-      signal, undefined, capabilityToken,
+      {
+        agentId: reservation.agentId,
+        carrierChannelId: reservation.carrierChannelId,
+        expectedBridgeAttempt: reservation.expectedBridgeAttempt,
+        evidence,
+      },
+      signal,
+      undefined,
+      capabilityToken,
     );
   }
 
@@ -1317,6 +1452,7 @@ export class VoiceApiClient {
     signal?: AbortSignal,
     idempotencyKey?: string,
     sessionCapability?: string,
+    preserveWireKeys = false,
   ): Promise<T> {
     signal?.throwIfAborted();
     const token = await this.raceAgainstAbort(
@@ -1332,6 +1468,7 @@ export class VoiceApiClient {
       signal,
       idempotencyKey,
       sessionCapability,
+      preserveWireKeys,
     );
   }
 
@@ -1343,6 +1480,7 @@ export class VoiceApiClient {
     signal?: AbortSignal,
     idempotencyKey?: string,
     sessionCapability?: string,
+    preserveWireKeys = false,
   ): Promise<T> {
     const fetchImpl = this.config.fetchImpl ?? fetch;
     let response: Response;
@@ -1415,6 +1553,7 @@ export class VoiceApiClient {
       );
     }
 
-    return fromVoiceApiWire((parsed as { data: unknown }).data) as T;
+    const data = (parsed as { data: unknown }).data;
+    return (preserveWireKeys ? data : fromVoiceApiWire(data)) as T;
   }
 }

@@ -127,11 +127,13 @@ describe("Cloud Run deploy quota retry", () => {
       "utf8",
     );
 
-    // 12 services, API secret-reference release, and Partner first-activation
+    // 12 core services + voice-media-worker, API secret-reference release, and Partner first-activation
     // origin reconciliation all keep the existing retry wrapper.
     expect(
       workflow.match(/operations\/deployment\/deploy-cloud-run-service\.sh/g),
-    ).toHaveLength(14);
+    ).toHaveLength(15);
+    expect(workflow).toContain("Deploy — voice-media-worker");
+    expect(workflow).toContain("Build & push — voice-media-worker");
     expect(workflow).not.toMatch(/^\s+gcloud run deploy/m);
     // Retired surfaces must never be built or deployed. The candidate-bound
     // acceptance job may still derive their former service URLs to prove the

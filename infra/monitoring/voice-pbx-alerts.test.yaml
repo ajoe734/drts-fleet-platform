@@ -1,0 +1,58 @@
+rule_files:
+  - voice-pbx-alerts.yaml
+
+evaluation_interval: 15s
+
+tests:
+  - name: only disconnected non-draining ARI or an unreachable scrape alerts
+    interval: 15s
+    input_series:
+      - series: 'drts_voice_pbx_ari_connected{job="voice-pbx-gateway",instance="ready"}'
+        values: '1+0x8'
+      - series: 'drts_voice_pbx_draining{job="voice-pbx-gateway",instance="ready"}'
+        values: '0+0x8'
+      - series: 'drts_voice_pbx_ari_connected{job="voice-pbx-gateway",instance="disconnected"}'
+        values: '0+0x8'
+      - series: 'drts_voice_pbx_draining{job="voice-pbx-gateway",instance="disconnected"}'
+        values: '0+0x8'
+      - series: 'drts_voice_pbx_ari_connected{job="voice-pbx-gateway",instance="maintenance"}'
+        values: '0+0x8'
+      - series: 'drts_voice_pbx_draining{job="voice-pbx-gateway",instance="maintenance"}'
+        values: '1+0x8'
+      - series: 'up{job="voice-pbx-gateway",instance="unreachable"}'
+        values: '0+0x8'
+      - series: 'up{job="voice-pbx-gateway",instance="ready"}'
+        values: '1+0x8'
+      - series: 'up{job="another-service",instance="out-of-scope"}'
+        values: '0+0x8'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: VoicePbxAriDisconnected
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: VoicePbxGatewayUnreachable
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: VoicePbxAriDisconnected
+        exp_alerts:
+          - exp_labels:
+              job: voice-pbx-gateway
+              instance: disconnected
+              severity: high
+              owner_team: sre
+              route_channel: voice-oncall
+            exp_annotations:
+              summary: "Voice PBX Gateway is reachable but its ARI event stream is offline"
+              runbook_url: "docs/03-runbooks/voice-pbx-operations-20261130.md#alerts-and-drain"
+      - eval_time: 2m
+        alertname: VoicePbxGatewayUnreachable
+        exp_alerts:
+          - exp_labels:
+              job: voice-pbx-gateway
+              instance: unreachable
+              severity: high
+              owner_team: sre
+              route_channel: voice-oncall
+            exp_annotations:
+              summary: "Voice PBX Gateway metrics scrape is failing"
+              runbook_url: "docs/03-runbooks/voice-pbx-operations-20261130.md#alerts-and-drain"

@@ -44,19 +44,38 @@ import {
   type PlatformPresenceViewSummary,
   type PresenceFilter,
 } from "@/lib/platform-presence-view";
-import { driverStrings } from "@/lib/strings";
+import { getDriverLocale } from "@/lib/driver-locale";
+import {
+  useDriverLocale,
+  useDriverStringResources,
+} from "@/lib/driver-locale-context";
+import {
+  driverMessage,
+  formatDriverDate,
+  getDriverLocaleTag,
+  localizeDriverText,
+} from "@/lib/locale-presentation";
+import { getDriverStringResources } from "@/lib/strings";
 
 const THEME = driverCanvasTheme;
 const REFRESH_INTERVAL_MS = 15_000;
-const REFRESH_TIER_LABEL = "每 15 秒自動更新";
 // Filters only help once there are more platforms than fit on one screen.
 const FILTER_MIN_PLATFORMS = 4;
-const DATA_SOURCE_LABELS: Record<string, string> = {
-  live: "即時",
-  cache: "快取",
-  sandbox: "測試環境",
-  static: "靜態資料",
-};
+
+function getDataSourceLabel(source: string): string | null {
+  switch (source) {
+    case "live":
+      return driverMessage("m0709");
+    case "cache":
+      return driverMessage("m0729");
+    case "sandbox":
+      return driverMessage("m1284");
+    case "static":
+      return driverMessage("m1619");
+    default:
+      return null;
+  }
+}
 
 type EnrichedPresence = {
   record: PlatformPresenceViewRecord;
@@ -72,19 +91,25 @@ type EnrichedPresence = {
 };
 
 function toErrorMessage(error: unknown): string {
-  return formatDriverError(error, driverStrings.common.requestFailed);
+  return formatDriverError(
+    error,
+    getDriverStringResources(getDriverLocale()).driverStrings.common
+      .requestFailed,
+  );
 }
 
 function isPermissionDeniedError(error: string | null): boolean {
   if (!error) {
     return false;
   }
-  return /403|401|permission|權限|拒絕/i.test(error);
+  return /403|401|permission|denied|forbidden|unauthorized|權限|拒絕/i.test(
+    error,
+  );
 }
 
 function formatCompactDateTime(value: string | null | undefined): string {
   if (!value) {
-    return "尚未同步";
+    return driverMessage("m0851");
   }
 
   const parsed = new Date(value);
@@ -92,7 +117,7 @@ function formatCompactDateTime(value: string | null | undefined): string {
     return value;
   }
 
-  return parsed.toLocaleString("zh-TW", {
+  return formatDriverDate(parsed, {
     month: "numeric",
     day: "numeric",
     hour: "2-digit",
@@ -112,20 +137,20 @@ function formatTokenExpiry(value: string | null | undefined): string {
 
   const remainingMs = parsed.getTime() - Date.now();
   if (remainingMs <= 0) {
-    return "已過期";
+    return driverMessage("m0183");
   }
 
   const remainingMinutes = Math.max(1, Math.floor(remainingMs / 60_000));
   if (remainingMinutes < 60) {
-    return `${remainingMinutes} 分鐘後到期`;
+    return driverMessage("m0026", [remainingMinutes]);
   }
 
   const remainingHours = Math.floor(remainingMinutes / 60);
   if (remainingHours < 24) {
-    return `${remainingHours} 小時後到期`;
+    return driverMessage("m0022", [remainingHours]);
   }
 
-  return `${Math.floor(remainingHours / 24)} 天後到期`;
+  return driverMessage("m0027", [Math.floor(remainingHours / 24)]);
 }
 
 function isOwnedPlatform(record: PlatformPresenceRecord): boolean {
@@ -144,7 +169,8 @@ function isOwnedPlatform(record: PlatformPresenceRecord): boolean {
 
 function getPlatformDisplayName(record: PlatformPresenceRecord): string {
   if (isOwnedPlatform(record)) {
-    return driverStrings.platformPresence.managedByDrts;
+    return getDriverStringResources(getDriverLocale()).driverStrings
+      .platformPresence.managedByDrts;
   }
   return (
     PLATFORM_CODE_REGISTRY[record.platformCode]?.displayName ??
@@ -154,30 +180,30 @@ function getPlatformDisplayName(record: PlatformPresenceRecord): string {
 
 function getStatusLabel(item: EnrichedPresence): string {
   if (item.record.reauthRequired) {
-    return "需重新授權";
+    return driverMessage("m1513");
   }
   if (item.adapterStatus?.status === "down") {
-    return "同步中斷";
+    return driverMessage("m0584");
   }
   if (item.adapterStatus?.status === "degraded") {
-    return "同步延遲";
+    return driverMessage("m0586");
   }
   if (item.record.eligibility === "ineligible") {
-    return "資格受限";
+    return driverMessage("m1437");
   }
   if (item.record.eligibility === "pending") {
-    return "資格審核中";
+    return driverMessage("m1444");
   }
   if (item.canReceive) {
-    return "可接單";
+    return driverMessage("m0260");
   }
   if (item.record.status === "busy") {
-    return "載客中";
+    return driverMessage("m1789");
   }
   if (item.record.status === "online") {
-    return "已上線";
+    return driverMessage("m0118");
   }
-  return "離線";
+  return driverMessage("m1640");
 }
 
 function getStatusTone(item: EnrichedPresence): EnrichedPresence["statusTone"] {
@@ -236,49 +262,50 @@ function emptyStateCopy(reason: EmptyReason): {
   body: string;
   tone: "info" | "warn" | "danger";
 } {
+  const { driverStrings } = getDriverStringResources(getDriverLocale());
   switch (reason) {
     case "not_provisioned":
       // There is no way to bind a platform in the app.
       return {
-        title: "還沒有綁定外部平台",
+        title: driverMessage("m1790"),
         body: driverStrings.platformPresence.noInAppBinding,
         tone: "info",
       };
     case "fetch_failed":
       return {
-        title: "平台資料同步失敗",
-        body: "目前無法取得平台健康資訊，請稍後重新整理。",
+        title: driverMessage("m0362"),
+        body: driverMessage("m0512"),
         tone: "danger",
       };
     case "permission_denied":
       return {
-        title: "目前沒有查看權限",
-        body: "此裝置或司機身份無法讀取平台連線狀態，請聯絡派車台確認授權。",
+        title: driverMessage("m0483"),
+        body: driverMessage("m0660"),
         tone: "danger",
       };
     case "external_unavailable":
       return {
-        title: "外部平台同步異常",
-        body: "所有外部平台目前都無法正常運作，原因列在下方各平台，或請聯絡派車台。",
+        title: driverMessage("m0289"),
+        body: driverMessage("m1791"),
         tone: "warn",
       };
     case "driver_not_eligible":
       return {
-        title: "目前不符合派單資格",
-        body: "沒有平台能派送工作給您。請檢查資格原因、證件狀態或班次設定。",
+        title: driverMessage("m0453"),
+        body: driverMessage("m0747"),
         tone: "warn",
       };
     case "filtered_empty":
       return {
-        title: "這個篩選沒有符合的平台",
-        body: "切換到「全部」查看其他平台。",
+        title: driverMessage("m1229"),
+        body: driverMessage("m1792"),
         tone: "info",
       };
     case "no_data":
     default:
       return {
-        title: "目前沒有可顯示的平台資料",
-        body: "資料已同步，但此視角暫時沒有可顯示的項目。",
+        title: driverMessage("m0478"),
+        body: driverMessage("m1425"),
         tone: "info",
       };
   }
@@ -291,11 +318,12 @@ function PresenceFilterTabs({
   activeFilter: PresenceFilter;
   onChange: (next: PresenceFilter) => void;
 }) {
+  useDriverLocale();
   const tabs: Array<{ key: PresenceFilter; label: string }> = [
-    { key: "all", label: "全部" },
-    { key: "attention", label: "需處理" },
-    { key: "ready", label: "可接單" },
-    { key: "reauth", label: "重新授權" },
+    { key: "all", label: driverMessage("m0575") },
+    { key: "attention", label: driverMessage("m1517") },
+    { key: "ready", label: driverMessage("m0260") },
+    { key: "reauth", label: driverMessage("m1018") },
   ];
 
   return (
@@ -337,6 +365,8 @@ function PlatformCard({
   item: EnrichedPresence;
   onReauth: (item: EnrichedPresence) => void;
 }) {
+  useDriverLocale();
+  const { driverStrings } = useDriverStringResources();
   const lastSync = formatCompactDateTime(
     item.adapterStatus?.lastSyncAt ??
       item.record.lastOnlineAt ??
@@ -395,7 +425,7 @@ function PlatformCard({
               </Pill>
             </View>
             <Text style={[styles.platformSubline, { color: THEME.textMuted }]}>
-              最後同步 {lastSync}
+              {driverMessage("m1264", [lastSync])}
             </Text>
           </View>
         </View>
@@ -407,15 +437,17 @@ function PlatformCard({
           cols={2}
           items={[
             {
-              label: "接單狀態",
-              value: item.canReceive ? "可以接單" : "暫停接單",
+              label: driverMessage("m1174"),
+              value: item.canReceive
+                ? driverMessage("m0247")
+                : driverMessage("m1535"),
             },
             {
-              label: "授權期限",
+              label: driverMessage("m1793"),
               value: formatTokenExpiry(item.record.tokenExpiresAt),
             },
             {
-              label: "資格",
+              label: driverMessage("m1433"),
               value: getEligibilityLabel(item.record.eligibility),
             },
           ]}
@@ -439,7 +471,7 @@ function PlatformCard({
           <Text
             style={[styles.reasonTitle, { color: toneColor(item.statusTone) }]}
           >
-            為何目前無法派單
+            {driverMessage("m1003")}
           </Text>
           <View style={styles.reasonList}>
             {item.blockingReasons.map((reason) => (
@@ -466,7 +498,7 @@ function PlatformCard({
               size="sm"
               onPress={() => onReauth(item)}
             >
-              {`重新登入${item.displayName}`}
+              {driverMessage("m1794", [item.displayName])}
             </Btn>
           </View>
         ) : (
@@ -480,16 +512,18 @@ function PlatformCard({
 }
 
 function reauthUnavailableMessage(displayName: string): string {
-  return `暫時無法在 App 內重新登入${displayName}，請聯絡派車台。`;
+  return driverMessage("m1795", [displayName]);
 }
 
 export default function PlatformPresenceScreen() {
+  const locale = useDriverLocale();
+  const { driverStrings } = useDriverStringResources();
   const [summary, setSummary] = useState<PlatformPresenceViewSummary | null>(
     null,
   );
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | (() => string) | null>(null);
   const [filter, setFilter] = useState<PresenceFilter>("all");
   const [lastLoadedAt, setLastLoadedAt] = useState<string | null>(null);
 
@@ -525,8 +559,9 @@ export default function PlatformPresenceScreen() {
       setError(null);
       setLastLoadedAt(new Date().toISOString());
     } catch (loadError) {
-      const message = `平台連線資料載入失敗：${toErrorMessage(loadError)}`;
-      setError(message);
+      setError(() => () =>
+        driverMessage("m0355", [toErrorMessage(loadError)]),
+      );
       if (!silent) {
         setSummary(null);
       }
@@ -616,9 +651,12 @@ export default function PlatformPresenceScreen() {
         if (readyDelta !== 0) {
           return readyDelta;
         }
-        return left.displayName.localeCompare(right.displayName, "zh-TW");
+        return left.displayName.localeCompare(
+          right.displayName,
+          getDriverLocaleTag(locale),
+        );
       });
-  }, [summary]);
+  }, [summary, locale]);
 
   const showFilters = enrichedPresences.length >= FILTER_MIN_PLATFORMS;
   // A filter picked while the tabs were shown must not keep hiding
@@ -635,11 +673,12 @@ export default function PlatformPresenceScreen() {
     [enrichedPresences, activeFilter],
   );
 
+  const resolvedError = localizeDriverText(error);
   const emptyReason = resolveEmptyReason({
     isProvisioned,
     summary,
     filteredCount: filteredPresences.length,
-    permissionDenied: isPermissionDeniedError(error),
+    permissionDenied: isPermissionDeniedError(resolvedError),
     fetchFailed: Boolean(error),
   });
 
@@ -651,13 +690,19 @@ export default function PlatformPresenceScreen() {
   ).length;
   const hasPlatforms = enrichedPresences.length > 0;
   const subtitle = hasPlatforms
-    ? `${enrichedPresences.length} 個平台 · ${availableCount} 可接單 · ${attentionCount} 需處理`
+    ? driverMessage("m0048", [
+        enrichedPresences.length,
+        availableCount,
+        attentionCount,
+      ])
     : undefined;
   const dataSource = summary?.refreshMeta?.source ?? "live";
   const refreshLine = [
-    `最後更新 ${formatCompactDateTime(summary?.refreshMeta?.generatedAt ?? lastLoadedAt)}`,
-    REFRESH_TIER_LABEL,
-    dataSource === "live" ? null : (DATA_SOURCE_LABELS[dataSource] ?? null),
+    driverMessage("m1796", [
+      formatCompactDateTime(summary?.refreshMeta?.generatedAt ?? lastLoadedAt),
+    ]),
+    driverMessage("m0739"),
+    dataSource === "live" ? null : getDataSourceLabel(dataSource),
   ]
     .filter(Boolean)
     .join(" · ");
@@ -673,7 +718,7 @@ export default function PlatformPresenceScreen() {
       await Linking.openURL(item.reauthUrl);
     } catch {
       Alert.alert(
-        `無法開啟${item.displayName}`,
+        driverMessage("m1797", [item.displayName]),
         reauthUnavailableMessage(item.displayName),
       );
     }
@@ -691,12 +736,12 @@ export default function PlatformPresenceScreen() {
         <PageHeader
           theme={THEME}
           title={driverStrings.platformPresence.title}
-          subtitle="載入中…"
+          subtitle={driverMessage("m1452")}
         />
         <View style={styles.loadingCard}>
           <ActivityIndicator size="large" color={THEME.accent} />
           <Text style={[styles.loadingLabel, { color: THEME.textMuted }]}>
-            載入平台連線中…
+            {driverMessage("m1798")}
           </Text>
         </View>
       </Shell>
@@ -718,7 +763,7 @@ export default function PlatformPresenceScreen() {
             disabled={refreshing}
             icon={<Ionicons name="refresh" size={13} color={THEME.textMuted} />}
           >
-            {refreshing ? "同步中" : "重新整理"}
+            {refreshing ? driverMessage("m0583") : driverMessage("m1030")}
           </Btn>
         }
       />
@@ -734,12 +779,12 @@ export default function PlatformPresenceScreen() {
         <PresenceFilterTabs activeFilter={activeFilter} onChange={setFilter} />
       ) : null}
 
-      {error && summary ? (
+      {resolvedError && summary ? (
         <Banner
           theme={THEME}
           tone="danger"
-          title="最近一次同步失敗"
-          body={error}
+          title={driverMessage("m1256")}
+          body={resolvedError}
           icon={<Ionicons name="alert-circle" size={16} color={THEME.danger} />}
         />
       ) : null}

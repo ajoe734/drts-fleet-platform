@@ -18,6 +18,11 @@ import {
 import { getTenantClient } from "@/lib/api-client";
 import { getServerLocale } from "@/lib/server-locale";
 import { type Locale, t } from "@/lib/translations";
+import {
+  buildDisplayItems,
+  getStateVariant,
+  getSubSystemMeta,
+} from "./readiness-display";
 
 export const dynamic = "force-dynamic";
 
@@ -104,77 +109,9 @@ const pillToneByStatus: Record<
   not_provisioned: "neutral",
 };
 
-const subsystemOrder: TenantIntegrationReadinessItem["subSystem"][] = [
-  "api_keys",
-  "webhooks",
-  "notifications",
-  "sla",
-  "reports",
-  "modules",
-  "partner_entries",
-];
-
 type QuickActionDisplay = ResourceActionDescriptor & {
   href: string;
   source: string;
-};
-
-const subSystemMeta: Record<
-  TenantIntegrationReadinessItem["subSystem"],
-  {
-    labelKey: string;
-    code: string;
-    href: string;
-    fallbackDetailKey: string;
-    emptyReason?: EmptyReason;
-    emptyBodyKey?: string;
-  }
-> = {
-  api_keys: {
-    labelKey: "integrationGovernance.subsystem.apiKeys.label",
-    code: "api_keys",
-    href: "/api-keys",
-    fallbackDetailKey: "integrationGovernance.subsystem.apiKeys.fallback",
-  },
-  webhooks: {
-    labelKey: "integrationGovernance.subsystem.webhooks.label",
-    code: "webhooks",
-    href: "/webhooks",
-    fallbackDetailKey: "integrationGovernance.subsystem.webhooks.fallback",
-  },
-  notifications: {
-    labelKey: "integrationGovernance.subsystem.notifications.label",
-    code: "notifications",
-    href: "/settings#notifications",
-    fallbackDetailKey: "integrationGovernance.subsystem.notifications.fallback",
-  },
-  sla: {
-    labelKey: "integrationGovernance.subsystem.sla.label",
-    code: "sla_profile",
-    href: "/settings#sla",
-    fallbackDetailKey: "integrationGovernance.subsystem.sla.fallback",
-  },
-  reports: {
-    labelKey: "integrationGovernance.subsystem.reports.label",
-    code: "reports",
-    href: "/reports",
-    fallbackDetailKey: "integrationGovernance.subsystem.reports.fallback",
-  },
-  modules: {
-    labelKey: "integrationGovernance.subsystem.modules.label",
-    code: "modules",
-    href: "/settings",
-    fallbackDetailKey: "integrationGovernance.subsystem.modules.fallback",
-  },
-  partner_entries: {
-    labelKey: "integrationGovernance.subsystem.partnerEntries.label",
-    code: "partner_entries",
-    href: "/partner",
-    fallbackDetailKey:
-      "integrationGovernance.subsystem.partnerEntries.fallback",
-    emptyReason: "not_provisioned",
-    emptyBodyKey: "integrationGovernance.subsystem.partnerEntries.emptyBody",
-  },
 };
 
 const emptyReasonMeta: Record<
@@ -282,12 +219,6 @@ async function loadPageData(locale: Locale): Promise<PageData> {
       errors: [toErrorMessage(error, locale)],
     };
   }
-}
-
-function getSubSystemMeta(
-  subSystem: TenantIntegrationReadinessItem["subSystem"],
-) {
-  return subSystemMeta[subSystem]!;
 }
 
 function getEmptyReasonMeta(reason: EmptyReason) {
@@ -486,35 +417,6 @@ function formatDateTime(value: string) {
     .replace(",", "");
 }
 
-function buildDisplayItems(
-  items: TenantIntegrationReadinessItem[],
-  locale: Locale,
-) {
-  const itemMap = new Map(items.map((item) => [item.subSystem, item]));
-
-  return subsystemOrder.map((subSystem) => {
-    const item = itemMap.get(subSystem);
-    if (item) {
-      return item;
-    }
-
-    const meta = getSubSystemMeta(subSystem);
-    return {
-      subSystem,
-      status:
-        meta.emptyReason === "not_provisioned" ? "not_provisioned" : "blocked",
-      detail:
-        meta.emptyReason === "not_provisioned"
-          ? t(
-              meta.emptyBodyKey ??
-                "integrationGovernance.missing.notProvisioned",
-              locale,
-            )
-          : t("integrationGovernance.missing.payload", locale),
-    } satisfies TenantIntegrationReadinessItem;
-  });
-}
-
 function dedupeActions(
   items: TenantIntegrationReadinessItem[],
   locale: Locale,
@@ -545,33 +447,6 @@ function dedupeActions(
     }
     return left.action.localeCompare(right.action, "en");
   });
-}
-
-function getStateVariant(
-  items: TenantIntegrationReadinessItem[],
-  locale: Locale,
-) {
-  if (items.every((item) => item.status === "ready")) {
-    return {
-      label: t("integrationGovernance.state.ready.label", locale),
-      tone: "success" as CanvasTone,
-      body: t("integrationGovernance.state.ready.body", locale),
-    };
-  }
-
-  if (items.every((item) => item.status === "not_provisioned")) {
-    return {
-      label: t("integrationGovernance.state.firstSetup.label", locale),
-      tone: "warn" as CanvasTone,
-      body: t("integrationGovernance.state.firstSetup.body", locale),
-    };
-  }
-
-  return {
-    label: t("integrationGovernance.state.partial.label", locale),
-    tone: "info" as CanvasTone,
-    body: t("integrationGovernance.state.partial.body", locale),
-  };
 }
 
 function buildCrossAppHref(link: CrossAppResourceLink) {

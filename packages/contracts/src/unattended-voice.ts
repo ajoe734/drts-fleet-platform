@@ -76,9 +76,29 @@ export const DtmfProofSchema = z
   .strict();
 export type DtmfProof = z.infer<typeof DtmfProofSchema>;
 
+export const SpeechLlmEvidenceSchema = z
+  .object({
+    utteranceRefs: z.array(z.string().min(1)).min(1),
+    proposalRef: z.string().min(1),
+    proposalVersion: z.number().int().positive(),
+    readbackPlaybackId: z.string().guid(),
+    decision: z.literal("confirm"),
+    lastProcessedInputSequence: z.number().int().nonnegative(),
+  })
+  .strict();
+export type SpeechLlmEvidence = z.infer<typeof SpeechLlmEvidenceSchema>;
+
+export const SpeechLlmProofSchema = z
+  .object({
+    confirmationMethod: z.literal("speech_llm"),
+    evidence: SpeechLlmEvidenceSchema,
+  })
+  .strict();
+export type SpeechLlmProof = z.infer<typeof SpeechLlmProofSchema>;
+
 export const VoiceProofUnionSchema = z.discriminatedUnion(
   "confirmationMethod",
-  [SpeechProofSchema, DtmfProofSchema],
+  [SpeechProofSchema, DtmfProofSchema, SpeechLlmProofSchema],
 );
 export type VoiceProofUnion = z.infer<typeof VoiceProofUnionSchema>;
 
@@ -111,9 +131,16 @@ export const DtmfVoiceProofSchema = BaseVoiceProofSchema.extend({
 }).strict();
 export type DtmfVoiceProof = z.infer<typeof DtmfVoiceProofSchema>;
 
+export const SpeechLlmVoiceProofSchema = BaseVoiceProofSchema.extend({
+  confirmationMethod: z.literal("speech_llm"),
+  evidence: SpeechLlmEvidenceSchema,
+}).strict();
+export type SpeechLlmVoiceProof = z.infer<typeof SpeechLlmVoiceProofSchema>;
+
 export const VoiceProofSchema = z.discriminatedUnion("confirmationMethod", [
   SpeechVoiceProofSchema,
   DtmfVoiceProofSchema,
+  SpeechLlmVoiceProofSchema,
 ]);
 export type VoiceProof = z.infer<typeof VoiceProofSchema>;
 
@@ -167,7 +194,9 @@ export const VoiceDialogStateSchema = z.enum([
   "reconciling",
   "awaiting_dispatch",
   "reporting",
+  "handoff_wait",
   "handoff_pending",
+  "connecting",
   "human_controlled",
   "callback_pending",
   "closed",
@@ -184,6 +213,7 @@ export type VoiceMediaState = z.infer<typeof VoiceMediaStateSchema>;
 
 export const VoiceControlOwnerSchema = z.enum([
   "ai",
+  "coordinator",
   "handoff",
   "human",
   "none",

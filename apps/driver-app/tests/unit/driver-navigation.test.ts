@@ -1,12 +1,17 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DriverTaskRecord, OwnedOrderRecord } from "@drts/contracts";
 
+import {
+  commitDriverLocale,
+  resetDriverLocale,
+} from "../../lib/driver-locale";
 import {
   DRIVER_FORWARDED_ROUTE_COPY,
   DRIVER_MISSING_COORDINATE_COPY,
   buildDriverTripNavigationModel,
   buildGoogleMapsWebNavigationUrl,
   formatDriverCoordinate,
+  formatDriverNavigationStopLabel,
   getDriverLocationFixState,
   getDriverRouteAuthorityCopy,
   openDriverNavigation,
@@ -1138,5 +1143,52 @@ describe("same-task route history in the normal Driver navigation and phase read
     });
     expect(task.routeHistory).toBeUndefined();
     expect(task.routeRevision).toBeUndefined();
+  });
+
+  afterEach(() => {
+    resetDriverLocale();
+  });
+
+  it("localizes stop labels and route authority copy for English while keeping custom names intact", () => {
+    const forwardedTask = buildTask({
+      sourcePlatform: "grab",
+      routeProvided: false,
+    });
+    expect(
+      formatDriverNavigationStopLabel({ target: "pickup", label: "上車點" }),
+    ).toBe("上車點");
+    expect(
+      formatDriverNavigationStopLabel({ target: "dropoff", label: "下車點" }),
+    ).toBe("下車點");
+    expect(
+      formatDriverNavigationStopLabel({
+        target: "waypoint-1",
+        label: "停靠點 2",
+      }),
+    ).toBe("停靠點 2");
+    expect(getDriverRouteAuthorityCopy(forwardedTask).notice).toContain("平台");
+
+    commitDriverLocale("en", "driver-nav-locale");
+    expect(
+      formatDriverNavigationStopLabel({ target: "pickup", label: "上車點" }),
+    ).toBe("Pickup");
+    expect(
+      formatDriverNavigationStopLabel({ target: "dropoff", label: "下車點" }),
+    ).toBe("Drop-off");
+    expect(
+      formatDriverNavigationStopLabel({
+        target: "waypoint-1",
+        label: "停靠點 2",
+      }),
+    ).toBe("Stop 2");
+    expect(
+      formatDriverNavigationStopLabel({
+        target: "waypoint-1",
+        label: "台北101大門",
+      }),
+    ).toBe("台北101大門");
+    expect(getDriverRouteAuthorityCopy(forwardedTask).notice).toMatch(
+      /platform/i,
+    );
   });
 });

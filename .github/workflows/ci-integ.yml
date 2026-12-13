@@ -75,7 +75,7 @@ on:
         default: false
         type: boolean
       bureau_phones:
-        description: "JSON: eight distinct allocated fresh synthetic identities, consent/wrong/resend/expiry/returning/trip/reliability/matching"
+        description: "JSON: nine distinct allocated fresh synthetic identities, consent/wrong/resend/expiry/returning/trip/reliability/matching/crossAccount"
         required: false
         default: ""
         type: string
@@ -1122,6 +1122,8 @@ jobs:
         run: python3 -m unittest discover -s tests/unit/system-remediation/sr-live-mail-001 -p 'test_*.py' -v
       - name: Verify live invoice mail Python unit tests
         run: python3 -m unittest discover -s tests/unit/system-remediation/sr-live-invoice-mail-20261007 -p 'test_*.py' -v
+      - name: Verify linked PBX ELF inspector unit tests
+        run: timeout --signal=TERM --kill-after=10s 180s python3 -m unittest discover -s tests/unit/voice-pbx-release-build -p 'test_*.py' -v
       - name: Verify every test file is on a path CI runs
         run: python3 tools/ci/check_test_coverage.py
       - id: filter
@@ -1536,6 +1538,157 @@ jobs:
           name: unattended-voice-postgres-${{ github.sha }}
           path: .artifacts/unattended-voice-postgres/postgres-results.json
           if-no-files-found: warn
+      - name: Run VCS-COMPOSE-001 voice customer-service hosted cutover suite
+        env:
+          UV_BOOKING_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          pnpm --filter @drts/contracts build
+          mkdir -p .artifacts/voice-customer-service-compose
+          pnpm exec vitest run tests/integration/voice-customer-service/compose.integration.test.ts \
+            --no-file-parallelism --maxConcurrency=1 \
+            --reporter=default --reporter=json \
+            --outputFile.json=.artifacts/voice-customer-service-compose/postgres-results.json
+          python3 - <<'PY_GATE'
+          import json
+          from pathlib import Path
+          report = json.loads(Path('.artifacts/voice-customer-service-compose/postgres-results.json').read_text())
+          total = report.get('numTotalTests', 0)
+          passed = report.get('numPassedTests', 0)
+          pending = report.get('numPendingTests', 0)
+          if total < 3 or passed != total or pending or not report.get('success'):
+              raise SystemExit(f'VCS-COMPOSE-001 hosted cutover suite incomplete: total={total}, passed={passed}, pending={pending}')
+          print(f'VCS-COMPOSE-001 hosted cutover suite: {passed} passed, none skipped')
+          PY_GATE
+      - name: Upload VCS-COMPOSE-001 hosted cutover evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-customer-service-compose-${{ github.sha }}
+          path: .artifacts/voice-customer-service-compose/postgres-results.json
+          if-no-files-found: warn
+      - name: Run VCS-DBQA-001 real PostgreSQL V0147 acceptance suite
+        env:
+          UV_BOOKING_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          pnpm --filter @drts/contracts build
+          mkdir -p .artifacts/voice-customer-service-dbqa
+          pnpm exec vitest run tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts \
+            --no-file-parallelism --maxConcurrency=1 \
+            --reporter=default --reporter=json \
+            --outputFile.json=.artifacts/voice-customer-service-dbqa/postgres-results.json
+          python3 - <<'PY_GATE'
+          import json
+          from pathlib import Path
+          report = json.loads(Path('.artifacts/voice-customer-service-dbqa/postgres-results.json').read_text())
+          total = report.get('numTotalTests', 0)
+          passed = report.get('numPassedTests', 0)
+          pending = report.get('numPendingTests', 0)
+          if total < 5 or passed != total or pending or not report.get('success'):
+              raise SystemExit(f'VCS-DBQA-001 suite incomplete: total={total}, passed={passed}, pending={pending}')
+          print(f'VCS-DBQA-001 real PostgreSQL suite: {passed} passed, none skipped')
+          PY_GATE
+      - name: Upload VCS-DBQA-001 PostgreSQL evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-customer-service-dbqa-${{ github.sha }}
+          path: .artifacts/voice-customer-service-dbqa
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+      - name: Run VOICE-R03 real PostgreSQL regression suite (no-skip gate)
+        env:
+          UV_BOOKING_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          pnpm --filter @drts/contracts build
+          mkdir -p .artifacts/voice-r03-postgres
+          shopt -s nullglob
+          files=(tests/integration/voice-customer-service/*r03-*.integration.test.ts)
+          shopt -u nullglob
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "VOICE-R03 PostgreSQL gate: no tests/integration/voice-customer-service/*r03-*.integration.test.ts files found" >&2
+            exit 1
+          fi
+          printf '%s\n' "${files[@]}"
+          printf '%s\n' "${files[@]}" > .artifacts/voice-r03-postgres/expected-files.txt
+          pnpm exec vitest run "${files[@]}" \
+            --no-file-parallelism --maxConcurrency=1 \
+            --reporter=default --reporter=json \
+            --outputFile.json=.artifacts/voice-r03-postgres/postgres-results.json
+          python3 - <<'PY_GATE'
+          import json
+          from pathlib import Path
+
+          expected = [
+              line.strip()
+              for line in Path(".artifacts/voice-r03-postgres/expected-files.txt").read_text().splitlines()
+              if line.strip()
+          ]
+          if not expected:
+              raise SystemExit("VOICE-R03 PostgreSQL gate: expected file list is empty")
+
+          report = json.loads(Path(".artifacts/voice-r03-postgres/postgres-results.json").read_text())
+          total = report.get("numTotalTests", 0)
+          pending = report.get("numPendingTests", 0)
+          if total <= 0 or pending or not report.get("success"):
+              raise SystemExit(
+                  f'VOICE-R03 PostgreSQL gate: total={total}, pending={pending}, success={report.get("success")}'
+              )
+
+          test_results = report.get("testResults")
+          if not isinstance(test_results, list):
+              raise SystemExit("VOICE-R03 PostgreSQL gate: missing testResults array")
+
+          def normalize(name):
+              return name.replace("\\", "/") if isinstance(name, str) else name
+
+          actual_by_file = {}
+          for suite in test_results:
+              if not isinstance(suite, dict):
+                  raise SystemExit("VOICE-R03 PostgreSQL gate: malformed testResults entry")
+              name = normalize(suite.get("name"))
+              matched = [
+                  path for path in expected
+                  if isinstance(name, str) and (name == path or name.endswith("/" + path))
+              ]
+              if len(matched) != 1:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: unexpected or ambiguous suite name {name!r}")
+              if matched[0] in actual_by_file:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: duplicate suite for {matched[0]!r}")
+              actual_by_file[matched[0]] = suite
+
+          missing = sorted(set(expected) - set(actual_by_file))
+          extra = sorted(set(actual_by_file) - set(expected))
+          if missing or extra:
+              raise SystemExit(f"VOICE-R03 PostgreSQL gate: file list mismatch, missing={missing}, extra={extra}")
+
+          for path in expected:
+              suite = actual_by_file[path]
+              cases = suite.get("assertionResults")
+              if not isinstance(cases, list) or not cases:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: {path} ran zero tests")
+              non_passed = [
+                  case.get("status") if isinstance(case, dict) else case
+                  for case in cases
+                  if not isinstance(case, dict) or case.get("status") != "passed"
+              ]
+              if non_passed:
+                  raise SystemExit(f"VOICE-R03 PostgreSQL gate: {path} has non-passed case status {non_passed}")
+
+          summary = ", ".join(
+              f'{path}: {len(actual_by_file[path]["assertionResults"])} passed' for path in expected
+          )
+          print(f"VOICE-R03 PostgreSQL gate: {len(expected)} file(s) executed, zero skipped/pending -- {summary}")
+          PY_GATE
+      - name: Upload VOICE-R03 PostgreSQL evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-r03-postgres-${{ github.sha }}
+          path: .artifacts/voice-r03-postgres
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
       - name: Apply migrations
         run: pnpm db:migrate
       - name: Run integration tests
@@ -1850,6 +2003,22 @@ jobs:
   # ui-bureau-acceptance-e2e; this does not fix the underlying
   # mirror/network transfer speed. Both jobs remain required by the
   # original E2E aggregate below.
+  #
+  # PAX-REHEARSAL-VERIFIED-CONTACT-PHONE-20261208: rehearsal passengers now
+  # verify their contact phone through the real verify_contact_phone OTP
+  # path right after signing in. That OTP request shares the same per-target
+  # 60s resendAfter cooldown as the login OTP just consumed for the same
+  # phone (passenger-otp.service.ts; a real rate limit this task does not
+  # change), so each first-time rehearsal phone in a run pays a real ~61s
+  # wait (polled in tests/e2e/pax-review-shared-order/rehearsal-passenger.ts'
+  # requestContactPhoneOtp). This job onboards 3 such fresh phones (two in
+  # pax-review-shared-order-demo.spec.ts, one in
+  # pax-review-additional-branches.spec.ts), adding ~3m of required wait on
+  # top of the prior ~34m42s observed total; run 48226938944 then hit the
+  # 40-minute cap and was cancelled right after both suites had actually
+  # passed. timeout-minutes is raised 40->48 for headroom over that added
+  # wait plus runner variance; this is a CI budget change only, not a
+  # product, auth-policy or deploy-dev env change.
   ui-shared-order-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
@@ -1857,7 +2026,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: 40
+    timeout-minutes: 48
     services:
       postgres:
         image: postgis/postgis:16-3.4
@@ -2087,6 +2256,18 @@ jobs:
           sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
             \( -iname "*google*" -o -iname "*chrome*" \) \
             -exec mv "{}" "{}.disabled" \; || true
+          # ubuntu-24.04 hosted runners ship packages.microsoft.com/ubuntu/24.04/prod,
+          # which can return 403 Forbidden during apt-get update. Isolate only that
+          # unrelated external APT source so Playwright installs Chromium deps from
+          # Ubuntu packages without altering any Ubuntu repository or test step.
+          for src in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            if [ -e "$src" ] && sudo grep -qF "packages.microsoft.com/ubuntu/24.04/prod" "$src"; then
+              sudo mv "$src" "${src}.disabled"
+            fi
+          done
+          if [ -f /etc/apt/sources.list ] && sudo grep -qE '^[^#]*packages\.microsoft\.com/ubuntu/24\.04/prod' /etc/apt/sources.list; then
+            sudo sed -i -E '/^[^#]*packages\.microsoft\.com\/ubuntu\/24\.04\/prod/s/^/# /' /etc/apt/sources.list
+          fi
           pnpm exec playwright install --with-deps chromium
       - name: Run OTP, cancellation, reliability, aftercare and matching bureau branches
         run: pnpm exec playwright test -c playwright.pax-bureau-acceptance.config.ts

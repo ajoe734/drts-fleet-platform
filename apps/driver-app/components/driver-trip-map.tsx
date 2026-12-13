@@ -14,9 +14,10 @@ import MapView, { Marker, PROVIDER_GOOGLE } from "react-native-maps";
 import type { DriverTaskRecord, OwnedOrderRecord } from "@drts/contracts";
 
 import { driverCanvasTheme } from "@/components/canvas-primitives";
+import { driverMessage } from "@/lib/locale-presentation";
 import {
-  DRIVER_MISSING_COORDINATE_COPY,
   buildDriverTripNavigationModel,
+  formatDriverNavigationStopLabel,
   getDriverLocationFixState,
   isValidDriverCoordinate,
   openDriverNavigation,
@@ -139,12 +140,16 @@ function StopCoordinateCard({
   const coordinateTone = toneStyle(hasCoordinate ? "success" : "danger");
   // "Apple 導航" keeps a space after the Latin name; "系統導航" has none.
   const isIos = Platform.OS === "ios";
-  const systemNavLabel = isIos ? "Apple 導航" : "系統導航";
+  const systemNavLabel = isIos
+    ? driverMessage("m1758")
+    : driverMessage("m1759");
+
+  const displayLabel = formatDriverNavigationStopLabel(stop);
 
   return (
     <View style={styles.stopCard}>
       <View style={styles.stopHeader}>
-        <Text style={styles.stopLabel}>{stop.label}</Text>
+        <Text style={styles.stopLabel}>{displayLabel}</Text>
         <View
           style={[
             styles.coordinateBadge,
@@ -160,7 +165,7 @@ function StopCoordinateCard({
               { color: coordinateTone.color },
             ]}
           >
-            {hasCoordinate ? "座標可導航" : "缺少座標"}
+            {hasCoordinate ? driverMessage("m1067") : driverMessage("m1099")}
           </Text>
         </View>
       </View>
@@ -175,18 +180,22 @@ function StopCoordinateCard({
         <View style={styles.navigationRow}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`用 Google 導航到${stop.label}`}
+            accessibilityLabel={driverMessage("m1760", [displayLabel])}
             onPress={() => onOpenNavigation(stop, "google")}
             style={({ pressed }) => [
               styles.navButton,
               pressed ? styles.navButtonPressed : null,
             ]}
           >
-            <Text style={styles.navButtonText}>Google 導航</Text>
+            <Text style={styles.navButtonText}>{driverMessage("m1684")}</Text>
           </Pressable>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`用${isIos ? " Apple " : "系統"}導航到${stop.label}`}
+            accessibilityLabel={
+              isIos
+                ? driverMessage("m1761", [displayLabel])
+                : driverMessage("m1762", [displayLabel])
+            }
             onPress={() => onOpenNavigation(stop, "system")}
             style={({ pressed }) => [
               styles.navButtonSecondary,
@@ -197,9 +206,7 @@ function StopCoordinateCard({
           </Pressable>
         </View>
       ) : (
-        <Text style={styles.degradedText}>
-          {DRIVER_MISSING_COORDINATE_COPY}
-        </Text>
+        <Text style={styles.degradedText}>{driverMessage("m1751")}</Text>
       )}
     </View>
   );
@@ -251,18 +258,18 @@ export default function DriverTripMap({
     onNavigationResult?.(result);
 
     if (result.status === "missing_coordinates") {
-      Alert.alert("缺少導航座標", result.message);
+      Alert.alert(driverMessage("m1101"), result.message);
       return;
     }
 
     if (result.status === "unavailable") {
-      Alert.alert("無法開啟導航", result.message);
+      Alert.alert(driverMessage("m1300"), result.message);
     }
   };
 
   return (
     <View style={styles.card}>
-      <Text style={styles.title}>導航</Text>
+      <Text style={styles.title}>{driverMessage("m1524")}</Text>
 
       {model.authority.notice ? (
         <View style={[styles.notice, styles.noticeForwarded]}>
@@ -272,21 +279,21 @@ export default function DriverTripMap({
 
       <View style={styles.previewPanel}>
         <View style={styles.previewHeader}>
-          <Text style={styles.previewTitle}>行程地圖</Text>
+          <Text style={styles.previewTitle}>{driverMessage("m1763")}</Text>
           <Text style={styles.previewStatus}>
             {provider === "google"
-              ? "Google 地圖"
+              ? driverMessage("m1764")
               : provider === "apple"
-                ? "Apple 地圖"
+                ? driverMessage("m1765")
                 : nativePoints.length > 0
-                  ? "請用下方按鈕開啟導航"
-                  : "上下車點還沒有座標"}
+                  ? driverMessage("m1766")
+                  : driverMessage("m1767")}
           </Text>
         </View>
         {initialRegion ? (
           <MapView
             key={`${task.taskId}:${nativePoints.map((point) => `${point.latitude},${point.longitude}`).join(";")}`}
-            accessibilityLabel="停靠點地圖"
+            accessibilityLabel={driverMessage("m1768")}
             initialRegion={initialRegion}
             mapType="standard"
             provider={provider === "google" ? PROVIDER_GOOGLE : undefined}
@@ -309,7 +316,7 @@ export default function DriverTripMap({
                         ? driverCanvasTheme.danger
                         : driverCanvasTheme.info
                   }
-                  title={`${index + 1}. ${stop.label}`}
+                  title={`${index + 1}. ${formatDriverNavigationStopLabel(stop)}`}
                 />
               ) : null,
             )}
@@ -320,7 +327,7 @@ export default function DriverTripMap({
               <React.Fragment key={stop.target}>
                 {index > 0 ? <View style={styles.pinConnector} /> : null}
                 <View
-                  accessibilityLabel={`${index + 1}. ${stop.label}: ${stop.coordinateLabel}`}
+                  accessibilityLabel={`${index + 1}. ${formatDriverNavigationStopLabel(stop)}: ${stop.coordinateLabel}`}
                   style={[
                     styles.pin,
                     !stop.coordinate
@@ -338,8 +345,8 @@ export default function DriverTripMap({
         )}
         <Text style={styles.previewMeta}>
           {model.hasNavigableRoute
-            ? "停靠點依同步順序顯示，可逐站開啟外部導航；不代表已計算路線或預估到達時間。"
-            : "座標資料不完整；畫面保留地址與替代指引，導航按鈕僅在座標有效時啟用。"}
+            ? driverMessage("m1769")
+            : driverMessage("m1770")}
         </Text>
       </View>
 
@@ -359,9 +366,7 @@ export default function DriverTripMap({
       </View>
 
       {sourcePlatformOffline ? (
-        <Text style={styles.degradedText}>
-          平台目前離線，地點是最後一次同步的資料。要改路線請先聯絡派車台。
-        </Text>
+        <Text style={styles.degradedText}>{driverMessage("m1771")}</Text>
       ) : null}
 
       {model.orderedStops.map((stop) => (

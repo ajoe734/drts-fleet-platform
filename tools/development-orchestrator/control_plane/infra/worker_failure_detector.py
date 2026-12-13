@@ -57,6 +57,8 @@ WORKER_FAILURE_PATTERNS = (
     re.compile(r"\bnot eligible for Antigravity\b", re.IGNORECASE),
     # pi words the ChatGPT subscription wall "You have hit your ChatGPT usage limit".
     re.compile(r"\bhit your (?:chatgpt )?usage limit\b", re.IGNORECASE),
+    # ...and its openai-codex provider as "Codex error: The usage limit has been reached".
+    re.compile(r"\busage limit has been reached\b", re.IGNORECASE),
     re.compile(r"\bexceeded your monthly quota\b", re.IGNORECASE),
     re.compile(r"\b(?:selected )?model is at capacity\b", re.IGNORECASE),
     re.compile(r"^An unexpected critical error occurred", re.IGNORECASE),
@@ -73,7 +75,7 @@ JSON_WORKER_FAILURE_PATTERN = re.compile(
     r"token_invalidated|refresh_token_reused|authentication token has been invalidated|"
     r"refresh_token_invalidated|refresh token was revoked|access token could not be refreshed|"
     r"ineligibletiererror|not eligible for gemini code assist|restricted_dasher_user|"
-    r"individual quota reached|hit your usage limit|exceeded your monthly quota|"
+    r"individual quota reached|hit your usage limit|usage limit has been reached|exceeded your monthly quota|"
     r"not eligible for antigravity|eligibility check failed|model is at capacity",
     re.IGNORECASE,
 )
@@ -373,8 +375,14 @@ def _detect_json_worker_failure_signal(line: str) -> WorkerFailureSignal | None:
     return None
 
 
-def detect_failure_signal_in_lines(lines: list[str]) -> WorkerFailureSignal | None:
+def detect_failure_signal_in_lines(lines: list[str], *, mode: str | None = None) -> WorkerFailureSignal | None:
     ignored_indexes = _captured_tool_log_line_indexes(lines)
+    # A transcript that already reached a tool call or final response cannot
+    # be a startup failure, even if it ends with another run's native JSON.
+    if mode == "codex" and not ignored_indexes:
+        startup = _codex_startup_failure(lines)
+        if startup:
+            return startup
     fallback: WorkerFailureSignal | None = None
     for index, line in reversed(list(enumerate(lines))):
         if index in ignored_indexes:
@@ -426,6 +434,51 @@ def detect_failure_signal_in_lines(lines: list[str]) -> WorkerFailureSignal | No
     return fallback
 
 
+def _codex_startup_failure(lines: list[str]) -> WorkerFailureSignal | None:
+    # An argv error precedes the JSON stream. A model rejection ends the
+    # first turn, before any tool call, assistant output or successful turn.
+    if not lines or len(lines) > 64:
+        return None
+    lines = [line.strip() for line in lines if line.strip() and not line.lower().startswith("warning: ")]
+    if not lines:
+        return None
+    first = lines[0]
+    if re.match(r"(?i)^error: (unknown configuration field(?: |$)|unexpected argument )", first) or re.fullmatch(
+        r"error: invalid value '[^']*' for '--(?:ask-for-approval <APPROVAL_POLICY>|sandbox <SANDBOX_MODE>)'",
+        first,
+    ):
+        if any(line.startswith("{") for line in lines[1:]):
+            return None
+        return WorkerFailureSignal("rejected a CLI option or configuration field", "codex_startup", False)
+    try:
+        last = json.loads(lines[-1])
+    except ValueError:
+        return None
+    if not isinstance(last, dict) or last.get("type") != "turn.failed":
+        return None
+    error = last.get("error")
+    message = error.get("message") if isinstance(error, dict) else None
+    if not isinstance(message, str) or not re.match(
+        r"^The '[^']+' model is not supported when using Codex\b", message
+    ):
+        return None
+    for line in lines[:-1]:
+        if line in {"Reading additional input from stdin...", "Reading prompt from stdin..."}:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(event, dict):
+            return None
+        if event.get("type") in {"thread.started", "turn.started", "error"}:
+            continue
+        item = event.get("item")
+        if event.get("type") != "item.completed" or not isinstance(item, dict) or item.get("type") != "error":
+            return None
+    return WorkerFailureSignal("rejected the selected model at startup", "codex_startup", False)
+
+
 def detect_worker_failure_signal(worker: dict[str, Any]) -> WorkerFailureSignal | None:
     log_path_value = worker.get("log_path")
     if not log_path_value:
@@ -437,7 +490,7 @@ def detect_worker_failure_signal(worker: dict[str, Any]) -> WorkerFailureSignal 
         lines = log_path.read_text(encoding="utf-8", errors="ignore").splitlines()
     except OSError:
         return None
-    return detect_failure_signal_in_lines(lines)
+    return detect_failure_signal_in_lines(lines, mode=worker.get("mode"))
 
 
 def detect_worker_failure(worker: dict[str, Any]) -> str | None:

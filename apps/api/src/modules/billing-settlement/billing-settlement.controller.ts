@@ -9,6 +9,8 @@ import {
   Param,
   Post,
   Query,
+  Res,
+  StreamableFile,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 
@@ -58,7 +60,36 @@ import {
 } from "../../common/idempotency";
 import { READ_HEAVY_RATE_LIMIT } from "../../common/throttling/rate-limit.constants";
 import { authorizeInvoiceTenant } from "./invoice-mail.service";
-import { BillingSettlementService } from "./billing-settlement.service";
+import {
+  BillingSettlementService,
+  normalizeReportSettlementStatementDisputeInput,
+} from "./billing-settlement.service";
+import type {
+  ReportSettlementStatementDisputeCommand,
+  SettlementStatementRecord,
+} from "./settlement-statement.types";
+
+function canReadSettlementDisputeSummary(
+  identity: BootstrapRequestIdentity | null | undefined,
+): boolean {
+  return Boolean(identity?.scopes.includes("tenant:billing:write"));
+}
+
+function redactSettlementStatementForIdentity(
+  statement: SettlementStatementRecord,
+  identity: BootstrapRequestIdentity | null | undefined,
+): SettlementStatementRecord {
+  if (canReadSettlementDisputeSummary(identity)) {
+    return statement;
+  }
+  return {
+    ...statement,
+    lines: statement.lines.map((line) => ({
+      ...line,
+      disputeSummary: null,
+    })),
+  };
+}
 
 @Controller()
 export class BillingSettlementController {
@@ -224,12 +255,122 @@ export class BillingSettlementController {
   async listTenantSettlementStatements(
     @Headers("x-tenant-id") tenantId?: string,
     @Headers("x-request-id") requestId?: string,
+    @CurrentIdentity() identity?: BootstrapRequestIdentity | null,
   ) {
-    const items =
+    const authorizedTenantId = authorizeInvoiceTenant(
+      identity,
+      tenantId,
+      "tenant:billing:read",
+    );
+    const items = (
       await this.billingSettlementService.listTenantSettlementStatements(
-        this.requireTenantId(tenantId),
-      );
+        authorizedTenantId,
+      )
+    ).map((statement) =>
+      redactSettlementStatementForIdentity(statement, identity),
+    );
     return toApiSuccessEnvelope(toApiListData(items), requestId);
+  }
+
+  @Get("tenant/settlement-statements/:period/artifact")
+  @RequireRealms("tenant")
+  @RequireScopes("tenant:billing:write")
+  async downloadTenantSettlementStatementArtifact(
+    @Param("period") period: string,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+    @CurrentIdentity() identity?: BootstrapRequestIdentity | null,
+    @Res({ passthrough: true })
+    res?: { setHeader(name: string, value: string): void },
+  ) {
+    const authorizedTenantId = authorizeInvoiceTenant(
+      identity,
+      tenantId,
+      "tenant:billing:write",
+    );
+    const artifact =
+      await this.billingSettlementService.downloadTenantSettlementStatementArtifact(
+        authorizedTenantId,
+        period,
+        identity ?? null,
+        requestId,
+      );
+
+    res?.setHeader("Cache-Control", "private, no-store");
+    res?.setHeader("X-Content-Type-Options", "nosniff");
+    res?.setHeader("X-DRTS-Artifact-Id", artifact.artifactId);
+    res?.setHeader("X-DRTS-Artifact-Sha256", artifact.sha256);
+    res?.setHeader(
+      "X-DRTS-Statement-Manifest-Hash",
+      artifact.statementManifestHash,
+    );
+    res?.setHeader("X-DRTS-Signature-Key-Id", artifact.signature.keyId);
+    res?.setHeader(
+      "X-DRTS-Signature-Version",
+      String(artifact.signature.signatureVersion),
+    );
+    res?.setHeader("X-DRTS-Signature", artifact.signature.signature);
+    res?.setHeader("X-DRTS-Signed-At", artifact.signature.signedAt);
+    res?.setHeader("X-DRTS-Expires-At", artifact.signature.expiresAt);
+    res?.setHeader("X-DRTS-Download-Url", artifact.signature.downloadUrl);
+
+    return new StreamableFile(artifact.bytes, {
+      type: artifact.contentType,
+      length: artifact.bytes.length,
+      disposition: `attachment; filename="${artifact.filename}"`,
+    });
+  }
+
+  @Post("tenant/settlement-statements/:period/disputes")
+  @HttpCode(HttpStatus.CREATED)
+  @RequireRealms("tenant")
+  @RequireScopes("tenant:billing:write")
+  async reportTenantSettlementStatementDispute(
+    @Param("period") period: string,
+    @Body() command: ReportSettlementStatementDisputeCommand,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("idempotency-key") idempotencyKey?: string,
+    @Headers("x-request-id") requestId?: string,
+    @CurrentIdentity() identity?: BootstrapRequestIdentity | null,
+  ) {
+    const authorizedTenantId = authorizeInvoiceTenant(
+      identity,
+      tenantId,
+      "tenant:billing:write",
+    );
+    const normalized = normalizeReportSettlementStatementDisputeInput(
+      period,
+      command,
+    );
+    const scope = `billing:settlement_statement:${authorizedTenantId}:${normalized.period}:dispute:${normalized.tripId}`;
+    const result = await this.idempotencyService.execute({
+      scope,
+      idempotencyKey,
+      required: false,
+      payload: {
+        tenantId: authorizedTenantId,
+        period: normalized.period,
+        tripId: normalized.tripId,
+        reason: normalized.reason,
+        detail: normalized.detail,
+      },
+      execute: async () => {
+        const data =
+          await this.billingSettlementService.reportTenantSettlementStatementDispute(
+            authorizedTenantId,
+            normalized.period,
+            {
+              tripId: normalized.tripId,
+              reason: normalized.reason,
+              detail: normalized.detail,
+            },
+            identity ?? null,
+            requestId,
+          );
+        return { data, statusCode: HttpStatus.CREATED };
+      },
+    });
+    return toApiSuccessEnvelope(result.data, requestId);
   }
 
   @Get("tenant/settlement-statements/:period")
@@ -237,12 +378,20 @@ export class BillingSettlementController {
     @Param("period") period: string,
     @Headers("x-tenant-id") tenantId?: string,
     @Headers("x-request-id") requestId?: string,
+    @CurrentIdentity() identity?: BootstrapRequestIdentity | null,
   ) {
-    return toApiSuccessEnvelope(
+    const authorizedTenantId = authorizeInvoiceTenant(
+      identity,
+      tenantId,
+      "tenant:billing:read",
+    );
+    const statement =
       await this.billingSettlementService.getTenantSettlementStatement(
-        this.requireTenantId(tenantId),
+        authorizedTenantId,
         period,
-      ),
+      );
+    return toApiSuccessEnvelope(
+      redactSettlementStatementForIdentity(statement, identity),
       requestId,
     );
   }

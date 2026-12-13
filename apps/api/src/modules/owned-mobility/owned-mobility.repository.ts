@@ -292,6 +292,42 @@ export class OwnedMobilityRepository {
       : null;
   }
 
+  /**
+   * Looks up the order a voice-linked create collided with (SD §7.2/§7.5
+   * `OwnedOrderDuplicateVoiceLinkError`: another writer already holds this
+   * `voice_intent_id` or, failing that, this `call_id` -- at most one row
+   * per non-null value of either, per the V0088 partial unique indexes).
+   * Lets a retried confirmation recover the existing order instead of
+   * failing permanently on a conflict it itself caused.
+   */
+  async findOrderByVoiceIntentOrCallId(
+    voiceIntentId: string | null,
+    callId: string | null,
+    executor: OwnedMobilityQueryExecutor = this.databaseService!,
+  ): Promise<OwnedOrderRecord | null> {
+    if (!this.isEnabled() || (!voiceIntentId && !callId)) {
+      return null;
+    }
+    const result = await executor.query<JsonRecordRow>(
+      `
+        SELECT record
+        FROM ops.phase1_owned_orders
+        WHERE ($1::uuid IS NOT NULL AND voice_intent_id = $1)
+           OR ($2::varchar IS NOT NULL AND call_id = $2)
+        ORDER BY (voice_intent_id = $1) DESC, created_at DESC
+        LIMIT 1
+      `,
+      [voiceIntentId, callId],
+    );
+    const row = result.rows[0];
+    return row
+      ? this.parseRecord<OwnedOrderRecord>(
+          row.record,
+          "ops.phase1_owned_orders",
+        )
+      : null;
+  }
+
   private requireReferralStorage() {
     if (!this.isEnabled())
       throw new ApiRequestError(
@@ -1124,7 +1160,35 @@ export class OwnedMobilityRepository {
     }
   }
 
-  async withTransaction<T>(work: (executor: PoolClient) => Promise<T>) {
+  /**
+   * `executor` lets a caller that already holds an open transaction (e.g.
+   * the voice confirmation flow's `voice.session FOR UPDATE` lock in
+   * VOICE-R03-CONFIRM-TX-DISPATCH-20261210) run this unit of work on that
+   * same connection via `SAVEPOINT` instead of opening a second connection.
+   * A second connection would have to wait on locks the first one already
+   * holds -- the self-deadlock this task fixes -- and the two writes would
+   * commit independently instead of atomically. Only this call's own
+   * savepoint is rolled back on failure; the caller's outer transaction
+   * keeps running and decides for itself whether to commit or roll back.
+   */
+  async withTransaction<T>(
+    work: (executor: PoolClient) => Promise<T>,
+    executor?: OwnedMobilityQueryExecutor,
+  ): Promise<T> {
+    if (executor) {
+      const savepointName = `sp_voice_${randomUUID().replace(/-/g, "")}`;
+      await executor.query(`SAVEPOINT ${savepointName}`);
+      try {
+        const result = await work(executor as PoolClient);
+        await executor.query(`RELEASE SAVEPOINT ${savepointName}`);
+        return result;
+      } catch (error) {
+        await executor.query(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+        await executor.query(`RELEASE SAVEPOINT ${savepointName}`);
+        throw error;
+      }
+    }
+
     if (!this.isEnabled()) {
       throw new Error("DATABASE_URL is not configured");
     }

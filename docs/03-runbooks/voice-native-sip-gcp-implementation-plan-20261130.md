@@ -1,5 +1,9 @@
 # DRTS 原生語音 + SIP + GCP 實作拆解與既有 UV 任務對齊
 
+> **2026-12-07 目標設計更新：** 本文的「語音產品目標、工具／對話控制、切換與功能完成定義」不再作為新版語音客服的設計依據。
+> 已確認方向見 [SD-DP-20261207-001](../01-decisions/SD-DP-20261207-001-llm-voice-customer-service.md)，完整設計由[目標架構](../02-architecture/target-voice-customer-service-architecture.md)統一導覽。
+> 本文保留為原設計／原驗收的追溯；仍適用的 PBX、交易、去重、資料歸屬與稽核基礎繼續沿用。新文件不表示新版已實作或部署，原有通過紀錄也不等於新目標驗收通過。
+
 - 文件代號：UV-PLAN-20261130-004
 - 狀態：Proposed execution plan；須經架構審查後納入正式 task board
 - 基線：dev @ 99cbd71fd0f74755993d2138b49846de9f4543d7

@@ -33,6 +33,10 @@ import {
   type CallcenterQueryExecutor,
 } from "./callcenter.repository";
 import { VoiceHandoffQueueService } from "./voice-handoff-queue.service";
+import {
+  loadVoiceCallResources,
+  mergeUniqueStrings,
+} from "./voice-call-resources";
 
 export type PhoneSessionWrite = {
   executor: CallcenterQueryExecutor;
@@ -74,6 +78,7 @@ type PhoneOrderSessionInput = {
   callerPhone: string;
   agentId: string | null;
   linkedOrderId: string;
+  allowAdditionalOrder?: boolean;
   recordingId: string | null;
   providerRecordingRef?: string | null;
   recordingUrl?: string | null;
@@ -167,8 +172,11 @@ export class CallcenterService implements OnModuleInit {
     requestId?: string,
     identity?: (EvidenceAccessIdentity & { roles?: string[] }) | null,
   ) {
-    if (!this.callcenterRepository?.isEnabled())
-      return this.getCallSession(callId, requestId, identity);
+    if (!this.callcenterRepository?.isEnabled()) {
+      return this.enrichCallSessionWithVoiceResources(
+        this.getCallSession(callId, requestId, identity),
+      );
+    }
     const session = await this.callcenterRepository.findSession(callId);
     if (!session)
       throw new ApiRequestError(
@@ -176,7 +184,9 @@ export class CallcenterService implements OnModuleInit {
         "CALL_SESSION_NOT_FOUND",
         "Call session was not found.",
       );
-    return this.getCallSession(callId, requestId, identity, session);
+    return this.enrichCallSessionWithVoiceResources(
+      this.getCallSession(callId, requestId, identity, session),
+    );
   }
 
   openCallSessionForWrite(command: OpenCallSessionCommand, requestId?: string) {
@@ -615,7 +625,13 @@ export class CallcenterService implements OnModuleInit {
     const sessions = this.callcenterRepository?.isEnabled()
       ? await this.callcenterRepository.loadSessions()
       : undefined;
-    return this.listCallSessions(requestId, identity, sessions);
+    const listed = this.listCallSessions(requestId, identity, sessions);
+    if (!this.voiceBookingRepository?.isEnabled()) {
+      return listed;
+    }
+    return Promise.all(
+      listed.map((session) => this.enrichCallSessionWithVoiceResources(session)),
+    );
   }
 
   listCallSessions(
@@ -825,20 +841,38 @@ export class CallcenterService implements OnModuleInit {
       );
     }
 
+    const requestedMultiOrder = Boolean(command.allowAdditionalOrder);
+
     // Ensures the session exists before any DB round trip (matches prior
     // synchronous NOT_FOUND behavior).
     if (!this.callcenterRepository?.isEnabled()) this.requireSession(callId);
 
     if (this.voiceBookingRepository?.isEnabled()) {
-      return this.assertLinkOrderVoiceFence(callId, orderId).then(() =>
+      return this.assertLinkOrderVoiceFence(
+        callId,
+        orderId,
+        requestedMultiOrder,
+      ).then((allowMultiOrder) =>
         this.runPhoneSessionWrite(callId, (write) =>
-          this.applyOrderLinkToSession(callId, orderId, requestId, write),
+          this.applyOrderLinkToSession(
+            callId,
+            orderId,
+            requestId,
+            write,
+            allowMultiOrder,
+          ),
         ),
       );
     }
 
     return this.runPhoneSessionWrite(callId, (write) =>
-      this.applyOrderLinkToSession(callId, orderId, requestId, write),
+      this.applyOrderLinkToSession(
+        callId,
+        orderId,
+        requestId,
+        write,
+        requestedMultiOrder,
+      ),
     );
   }
 
@@ -850,23 +884,20 @@ export class CallcenterService implements OnModuleInit {
    * pending reconciliation. A call with no voice session, no create intent,
    * or only a rejected/no-order intent falls through unchanged (existing
    * manual-operator behavior).
+   *
+   * Returns `true` when multi-order linking is explicitly authorized
+   * (`allowAdditionalOrder` or an existing voice `call_resource_link` /
+   * multi-intent bound order for the call).
    */
   private async assertLinkOrderVoiceFence(
     callId: string,
     requestedOrderId: string,
-  ) {
+    allowAdditionalOrder = false,
+  ): Promise<boolean> {
     const outcome = await resolveVoiceOrderFence(
       this.voiceBookingRepository,
       callId,
     );
-    if (outcome.kind === "bound" && outcome.orderId !== requestedOrderId) {
-      throw new ApiRequestError(
-        HttpStatus.CONFLICT,
-        "VOICE_ORDER_ALREADY_LINKED",
-        `Call ${callId} is already linked to AI-originated order ${outcome.orderId}; it cannot be rebound to a different order.`,
-        { callId, existingOrderId: outcome.orderId },
-      );
-    }
     if (outcome.kind === "pending") {
       throw new ApiRequestError(
         HttpStatus.CONFLICT,
@@ -875,6 +906,34 @@ export class CallcenterService implements OnModuleInit {
         { callId, intentId: outcome.intentId },
       );
     }
+    if (outcome.kind === "bound") {
+      if (outcome.orderIds.includes(requestedOrderId)) {
+        return outcome.orderIds.length > 1 || allowAdditionalOrder;
+      }
+      if (allowAdditionalOrder) {
+        return true;
+      }
+      const voiceSession =
+        await this.voiceBookingRepository?.findSessionByCallId(callId);
+      const orderLinks =
+        voiceSession &&
+        typeof this.voiceBookingRepository?.listCallResourceLinks === "function"
+          ? await this.voiceBookingRepository.listCallResourceLinks(
+              voiceSession.voiceSessionId,
+              "order",
+            )
+          : [];
+      if (orderLinks?.some((link) => link.resourceRef === requestedOrderId)) {
+        return true;
+      }
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "VOICE_ORDER_ALREADY_LINKED",
+        `Call ${callId} is already linked to AI-originated order ${outcome.orderId}; it cannot be rebound to a different order.`,
+        { callId, existingOrderId: outcome.orderId },
+      );
+    }
+    return allowAdditionalOrder;
   }
 
   private applyOrderLinkToSession(
@@ -882,25 +941,38 @@ export class CallcenterService implements OnModuleInit {
     orderId: string,
     requestId?: string,
     write?: PhoneSessionWrite,
+    allowAdditionalOrder = false,
   ) {
     const session = write
       ? this.cloneSession(this.requireWriteSession(callId, write))
       : this.requireSession(callId);
-    if (session.linkedOrderId && session.linkedOrderId !== orderId) {
+    const existingOrderIds = mergeUniqueStrings([
+      session.linkedOrderId,
+      ...(session.linkedOrderIds ?? []),
+    ]);
+    if (
+      session.linkedOrderId &&
+      session.linkedOrderId !== orderId &&
+      !allowAdditionalOrder &&
+      !existingOrderIds.includes(orderId)
+    ) {
       throw new ApiRequestError(
         409,
         "VOICE_ORDER_ALREADY_LINKED",
         "Call is already linked to a different order.",
       );
     }
-    session.linkedOrderId = orderId;
+    const nextOrderIds = mergeUniqueStrings([...existingOrderIds, orderId]);
+    session.linkedOrderId = session.linkedOrderId ?? orderId;
+    session.linkedOrderIds = nextOrderIds;
     if (!session.recordingId) {
       this.syncRecordingFlagsWithoutAttachment(session);
     }
     if (session.callbackTask) {
       session.callbackTask = {
         ...session.callbackTask,
-        linkedOrderId: orderId,
+        linkedOrderId: session.linkedOrderId,
+        linkedOrderIds: nextOrderIds,
         updatedAt: new Date().toISOString(),
       };
     }
@@ -921,6 +993,7 @@ export class CallcenterService implements OnModuleInit {
             resourceId: session.callId,
             newValuesSummary: {
               linkedOrderId: session.linkedOrderId,
+              linkedOrderIds: session.linkedOrderIds,
             },
           },
           requestId,
@@ -1752,9 +1825,15 @@ export class CallcenterService implements OnModuleInit {
     const current = write
       ? write.current
       : this.callSessions.find((session) => session.callId === input.callId);
+    const currentOrderIds = mergeUniqueStrings([
+      current?.linkedOrderId,
+      ...(current?.linkedOrderIds ?? []),
+    ]);
     if (
       current?.linkedOrderId &&
-      current.linkedOrderId !== input.linkedOrderId
+      current.linkedOrderId !== input.linkedOrderId &&
+      !input.allowAdditionalOrder &&
+      !currentOrderIds.includes(input.linkedOrderId)
     ) {
       throw new ApiRequestError(
         409,
@@ -1779,6 +1858,7 @@ export class CallcenterService implements OnModuleInit {
         providerRecordingRef,
         recordingUrl,
         linkedOrderId: input.linkedOrderId,
+        linkedOrderIds: [input.linkedOrderId],
         linkedCaseNo: null,
         lastEtaQuotedMinutes: null,
         lastEtaQuotedAt: null,
@@ -1795,6 +1875,10 @@ export class CallcenterService implements OnModuleInit {
       );
     }
 
+    const nextOrderIds = mergeUniqueStrings([
+      ...currentOrderIds,
+      input.linkedOrderId,
+    ]);
     existingSession.callType = input.callType;
     // SD §6.4: assertedCallerPhone is immutable during retention period;
     // cannot be overwritten by passenger.phone or linked order phone.
@@ -1802,7 +1886,9 @@ export class CallcenterService implements OnModuleInit {
       existingSession.callerPhone = input.callerPhone;
     }
     existingSession.agentId = input.agentId ?? existingSession.agentId;
-    existingSession.linkedOrderId = input.linkedOrderId;
+    existingSession.linkedOrderId =
+      existingSession.linkedOrderId ?? input.linkedOrderId;
+    existingSession.linkedOrderIds = nextOrderIds;
     existingSession.recordingId = recordingId || existingSession.recordingId;
     existingSession.providerRecordingRef =
       providerRecordingRef || existingSession.providerRecordingRef;
@@ -1820,7 +1906,8 @@ export class CallcenterService implements OnModuleInit {
     if (existingSession.callbackTask) {
       existingSession.callbackTask = {
         ...existingSession.callbackTask,
-        linkedOrderId: input.linkedOrderId,
+        linkedOrderId: existingSession.linkedOrderId,
+        linkedOrderIds: nextOrderIds,
         updatedAt: now,
       };
     }
@@ -1869,11 +1956,18 @@ export class CallcenterService implements OnModuleInit {
     const session = write
       ? this.cloneSession(this.requireWriteSession(callId, write))
       : this.requireSession(callId);
+    const nextCaseNos = mergeUniqueStrings([
+      session.linkedCaseNo,
+      ...(session.linkedCaseNos ?? []),
+      nextCaseNo,
+    ]);
     session.linkedCaseNo = nextCaseNo;
+    session.linkedCaseNos = nextCaseNos;
     if (session.callbackTask) {
       session.callbackTask = {
         ...session.callbackTask,
         linkedCaseNo: nextCaseNo,
+        linkedCaseNos: nextCaseNos,
         updatedAt: new Date().toISOString(),
       };
     }
@@ -1894,6 +1988,7 @@ export class CallcenterService implements OnModuleInit {
             resourceId: session.callId,
             newValuesSummary: {
               linkedCaseNo: session.linkedCaseNo,
+              linkedCaseNos: session.linkedCaseNos,
             },
           },
           requestId,
@@ -2089,9 +2184,91 @@ export class CallcenterService implements OnModuleInit {
     );
   }
 
+  private async enrichCallSessionWithVoiceResources(
+    session: CallSessionRecord,
+  ): Promise<CallSessionRecord> {
+    const voiceResources = await loadVoiceCallResources(
+      this.voiceBookingRepository,
+      session.callId,
+    );
+    if (!voiceResources) {
+      return session;
+    }
+
+    const handoffItem = this.voiceHandoffQueueService
+      ? await this.voiceHandoffQueueService.findActiveForSession(
+          voiceResources.voiceSessionId,
+        )
+      : null;
+
+    const linkedOrderIds = mergeUniqueStrings([
+      session.linkedOrderId,
+      ...(session.linkedOrderIds ?? []),
+      ...voiceResources.linkedOrderIds,
+    ]);
+    const linkedCaseNos = mergeUniqueStrings([
+      session.linkedCaseNo,
+      ...(session.linkedCaseNos ?? []),
+      ...voiceResources.linkedCaseNos,
+    ]);
+
+    const enriched: CallSessionRecord = {
+      ...session,
+      voiceSessionId:
+        session.voiceSessionId ?? voiceResources.voiceSessionId ?? null,
+      linkedOrderId: session.linkedOrderId ?? linkedOrderIds[0] ?? null,
+      ...(linkedOrderIds.length > 0 ? { linkedOrderIds } : {}),
+      linkedCaseNo: session.linkedCaseNo ?? linkedCaseNos[0] ?? null,
+      ...(linkedCaseNos.length > 0 ? { linkedCaseNos } : {}),
+      ...(voiceResources.conversationMode
+        ? { conversationMode: voiceResources.conversationMode }
+        : {}),
+      ...(handoffItem
+        ? { handoffMediaAcked: Boolean(handoffItem.mediaAckAt) }
+        : {}),
+      ...(voiceResources.voiceTaskReceipts.length > 0
+        ? { voiceTaskReceipts: voiceResources.voiceTaskReceipts }
+        : {}),
+    };
+    if (enriched.callbackTask) {
+      enriched.callbackTask = {
+        ...enriched.callbackTask,
+        voiceSessionId:
+          enriched.callbackTask.voiceSessionId ?? enriched.voiceSessionId ?? null,
+        linkedOrderId:
+          enriched.callbackTask.linkedOrderId ?? enriched.linkedOrderId,
+        ...(linkedOrderIds.length > 0 ? { linkedOrderIds } : {}),
+        linkedCaseNo:
+          enriched.callbackTask.linkedCaseNo ?? enriched.linkedCaseNo,
+        ...(linkedCaseNos.length > 0 ? { linkedCaseNos } : {}),
+        ...(voiceResources.conversationMode
+          ? { conversationMode: voiceResources.conversationMode }
+          : {}),
+        ...(handoffItem
+          ? { handoffMediaAcked: Boolean(handoffItem.mediaAckAt) }
+          : {}),
+        ...(voiceResources.voiceTaskReceipts.length > 0
+          ? { voiceTaskReceipts: voiceResources.voiceTaskReceipts }
+          : {}),
+      };
+    }
+    return enriched;
+  }
+
   private cloneSession(session: CallSessionRecord) {
     return {
       ...session,
+      ...(session.linkedOrderIds
+        ? { linkedOrderIds: [...session.linkedOrderIds] }
+        : {}),
+      ...(session.linkedCaseNos
+        ? { linkedCaseNos: [...session.linkedCaseNos] }
+        : {}),
+      ...(session.voiceTaskReceipts
+        ? {
+            voiceTaskReceipts: session.voiceTaskReceipts.map((r) => ({ ...r })),
+          }
+        : {}),
       callbackTask: session.callbackTask
         ? this.cloneCallbackTask(session.callbackTask)
         : null,
@@ -2165,6 +2342,19 @@ export class CallcenterService implements OnModuleInit {
   private cloneCallbackTask<T extends CallbackTaskRecord>(callbackTask: T): T {
     return {
       ...callbackTask,
+      ...(callbackTask.linkedOrderIds
+        ? { linkedOrderIds: [...callbackTask.linkedOrderIds] }
+        : {}),
+      ...(callbackTask.linkedCaseNos
+        ? { linkedCaseNos: [...callbackTask.linkedCaseNos] }
+        : {}),
+      ...(callbackTask.voiceTaskReceipts
+        ? {
+            voiceTaskReceipts: callbackTask.voiceTaskReceipts.map((r) => ({
+              ...r,
+            })),
+          }
+        : {}),
       ...(callbackTask.attempts
         ? { attempts: callbackTask.attempts.map((attempt) => ({ ...attempt })) }
         : {}),

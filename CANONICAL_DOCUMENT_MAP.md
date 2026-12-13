@@ -56,6 +56,27 @@ Dedicated system design supplement introduced for operational closeout:
 
 - `docs/02-architecture/phase1-operational-system-design-blueprint-20260429.md`
 
+### Continuous LLM Voice Customer Service Direction — 2026-12-07
+
+- [User-confirmed direction and scoped supersession](docs/01-decisions/SD-DP-20261207-001-llm-voice-customer-service.md)
+- [Complete target design and reading order](docs/02-architecture/target-voice-customer-service-architecture.md)
+- [Code-backed inventory and selective refactoring](docs/03-runbooks/voice-architecture-inventory-and-selective-refactoring.md)
+- [Acceptance design and evidence boundaries](docs/04-uat/target-voice-customer-service-acceptance.md)
+- [Agent tasks, parallel dependencies and single-writer scopes](docs/03-runbooks/target-voice-customer-service-execution-tasks.md)
+- [Task definitions, 19 tool owners, 53 inventory mappings and 86 acceptance owners](docs/03-runbooks/target-voice-customer-service-task-manifest.json)
+
+The explicit user direction supersedes conflicting earlier voice scope and routing:
+continuous native LLM tool use, broad customer service, semantic/autonomous human
+handoff, mixed language, conversational geography, target-first design and selective
+reuse with one production path. Detailed contracts in this packet are implementation
+designs for review; their presence does not mean runtime implementation or deployment.
+Old voice design/test records retain their historical scope, not authority to restore
+a classifier, numeric menu or permanent compatibility engine.
+
+The task packet defines 33 planned tasks using the existing supervisor lifecycle.
+It does not create a second task board, change scheduling rules, or establish that
+implementation has been registered, dispatched, accepted or deployed.
+
 ### Accepted Unattended Voice Booking Execution Supplement
 
 - [Execution authority and scoped decisions](docs/01-decisions/SD-DP-20260906-013-unattended-voice-execution.md)

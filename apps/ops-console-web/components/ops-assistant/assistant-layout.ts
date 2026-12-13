@@ -1,4 +1,5 @@
 import type { CSSProperties } from "react";
+import { isRuntimeOpsAssistantEnabled } from "../../lib/runtime-config";
 
 export type DockSide = "free" | "left" | "right";
 
@@ -29,8 +30,6 @@ export const MINIMIZED_HEIGHT = 64;
 export const EDGE_GAP = 20;
 export const MOVE_STEP = 24;
 export const RESIZE_STEP = 24;
-export const STREAM_TICK_MS = 42;
-export const STREAM_PAUSE_MS = 1500;
 export const FORCE_DEGRADED_KEY = "ops-console.assistant.force-degraded";
 export const FORCE_DISABLED_KEY = "ops-console.assistant.force-disabled";
 export const PORTAL_ROOT_ATTR = "data-ops-assistant-root";
@@ -238,20 +237,12 @@ export function isAssistantEnabled(
   storage?: { getItem(key: string): string | null },
   envValue?: string,
 ): boolean {
-  const enabledEnv =
-    envValue ??
-    (typeof process !== "undefined"
-      ? process.env.NEXT_PUBLIC_OPS_ASSISTANT_ENABLED
-      : undefined);
-  if (enabledEnv === "false") {
-    return false;
-  }
   const targetStorage =
     storage ?? (typeof window !== "undefined" ? window.localStorage : undefined);
-  if (!targetStorage) {
-    return true;
+  if (targetStorage?.getItem(FORCE_DISABLED_KEY) === "true") {
+    return false;
   }
-  return targetStorage.getItem(FORCE_DISABLED_KEY) !== "true";
+  return isRuntimeOpsAssistantEnabled(envValue);
 }
 
 export function isForcedDegraded(

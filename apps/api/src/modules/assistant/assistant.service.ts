@@ -223,94 +223,109 @@ export class AssistantService implements OnModuleInit {
       conversation.conversationId,
     );
 
-    for await (const gatewayEvent of this.assistantLlmGatewayService.streamReply(
-      {
-        conversation: { ...conversation },
-        history: fullHistory.map((message) => this.cloneMessage(message)),
-        identity: scopedIdentity,
-        prompt,
-        availableTools: buildAssistantRuntimeDefinition(
-          this.assistantReadToolRegistry?.listDefinitions() ?? [],
-        ).tools,
-      },
-    )) {
-      if (gatewayEvent.type === "tool_result") {
-        const screenedOutput = this.assistantGuardrailService.screenToolOutput(
-          gatewayEvent.toolName,
-          gatewayEvent.result,
-        );
-        const sanitizedEvent = {
-          ...gatewayEvent,
-          result: screenedOutput.output,
-        } satisfies Extract<AssistantGatewayEvent, { type: "tool_result" }>;
-        const toolMessage = this.buildToolMessage(conversation, sanitizedEvent);
-        this.messages.push(toolMessage);
-        persistedMessages.push(this.cloneMessage(toolMessage));
-        sink.emit(
-          this.materializeGatewayEvent(
-            conversation.conversationId,
+    try {
+      for await (const gatewayEvent of this.assistantLlmGatewayService.streamReply(
+        {
+          conversation: { ...conversation },
+          history: fullHistory.map((message) => this.cloneMessage(message)),
+          identity: scopedIdentity,
+          prompt,
+          availableTools: buildAssistantRuntimeDefinition(
+            this.assistantReadToolRegistry?.listDefinitions() ?? [],
+          ).tools,
+        },
+      )) {
+        if (gatewayEvent.type === "tool_result") {
+          const screenedOutput = this.assistantGuardrailService.screenToolOutput(
+            gatewayEvent.toolName,
+            gatewayEvent.result,
+          );
+          const sanitizedEvent = {
+            ...gatewayEvent,
+            result: screenedOutput.output,
+          } satisfies Extract<AssistantGatewayEvent, { type: "tool_result" }>;
+          const toolMessage = this.buildToolMessage(
+            conversation,
             sanitizedEvent,
-            toolMessage.messageId,
-          ),
-        );
-        continue;
-      }
+          );
+          this.messages.push(toolMessage);
+          persistedMessages.push(this.cloneMessage(toolMessage));
+          sink.emit(
+            this.materializeGatewayEvent(
+              conversation.conversationId,
+              sanitizedEvent,
+              toolMessage.messageId,
+            ),
+          );
+          continue;
+        }
 
-      if (gatewayEvent.type === "token") {
-        sink.emit(
-          this.materializeGatewayEvent(
-            conversation.conversationId,
-            {
+        if (gatewayEvent.type === "token") {
+          sink.emit(
+            this.materializeGatewayEvent(conversation.conversationId, {
               ...gatewayEvent,
               delta: this.assistantGuardrailService.screenAssistantText(
                 gatewayEvent.delta,
               ).content,
-            },
-          ),
-        );
-        continue;
-      }
-
-      if (gatewayEvent.type === "action_intent") {
-        const sanitizedEvent = this.sanitizeActionIntentEvent(gatewayEvent);
-        this.auditSuggestedAction(scopedIdentity, sanitizedEvent.intent);
-        sink.emit(
-          this.materializeGatewayEvent(
-            conversation.conversationId,
-            sanitizedEvent,
-          ),
-        );
-        continue;
-      }
-
-      if (gatewayEvent.type === "final") {
-        const screenedContent =
-          this.assistantGuardrailService.screenAssistantText(
-            gatewayEvent.content,
+            }),
           );
-        persistedAssistantMessage = this.buildAssistantMessage(
-          conversation,
-          screenedContent.content,
-          scopedIdentity.requestId,
-        );
-        this.messages.push(persistedAssistantMessage);
-        persistedMessages.push(this.cloneMessage(persistedAssistantMessage));
+          continue;
+        }
+
+        if (gatewayEvent.type === "action_intent") {
+          const sanitizedEvent = this.sanitizeActionIntentEvent(gatewayEvent);
+          this.auditSuggestedAction(scopedIdentity, sanitizedEvent.intent);
+          sink.emit(
+            this.materializeGatewayEvent(
+              conversation.conversationId,
+              sanitizedEvent,
+            ),
+          );
+          continue;
+        }
+
+        if (gatewayEvent.type === "final") {
+          const screenedContent =
+            this.assistantGuardrailService.screenAssistantText(
+              gatewayEvent.content,
+            );
+          persistedAssistantMessage = this.buildAssistantMessage(
+            conversation,
+            screenedContent.content,
+            scopedIdentity.requestId,
+          );
+          this.messages.push(persistedAssistantMessage);
+          persistedMessages.push(this.cloneMessage(persistedAssistantMessage));
+          sink.emit(
+            this.materializeGatewayEvent(
+              conversation.conversationId,
+              {
+                ...gatewayEvent,
+                content: screenedContent.content,
+              },
+              persistedAssistantMessage.messageId,
+            ),
+          );
+          continue;
+        }
+
         sink.emit(
           this.materializeGatewayEvent(
             conversation.conversationId,
-            {
-              ...gatewayEvent,
-              content: screenedContent.content,
-            },
-            persistedAssistantMessage.messageId,
+            gatewayEvent,
           ),
         );
-        continue;
       }
-
-      sink.emit(
-        this.materializeGatewayEvent(conversation.conversationId, gatewayEvent),
-      );
+    } catch (error) {
+      if (persistedMessages.length === 1 && !persistedAssistantMessage) {
+        const index = this.messages.findIndex(
+          (message) => message.messageId === userMessage.messageId,
+        );
+        if (index >= 0) {
+          this.messages.splice(index, 1);
+        }
+      }
+      throw error;
     }
 
     const deletedMessageIds = this.applyRetention(conversation.conversationId);

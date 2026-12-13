@@ -1,0 +1,125 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  CONSERVATIVE_PRICING_SCHEDULE,
+  MAX_DISPATCH_BUDGET_USD,
+  formatSafeStructuredLog,
+  hashOpaqueId,
+  reserveRunBudget,
+  scanObjectForDeniedPatterns,
+  scanTextForDeniedPatterns,
+} from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import { D2_CASE_IDS } from "../../../tools/voice-d2-live-provider/offline-contract.mjs";
+
+test("dry-run reserves bounded Cloud Run Job compute with zero provider sessions", () => {
+  const res = reserveRunBudget({
+    cases: [...D2_CASE_IDS],
+    dry_run: true,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.planned_provider_sessions, 0);
+  assert.equal(res.breakdown_usd.provider_sessions_usd, 0);
+  assert.equal(res.breakdown_usd.tts_synthesis_usd, 0);
+  assert.ok(
+    res.reserved_usd > 0 && res.reserved_usd <= MAX_DISPATCH_BUDGET_USD,
+  );
+});
+
+test("live 8-case Gemini run accounts for VA-R06 reconnect session and stays under US$5", () => {
+  const res = reserveRunBudget({
+    cases: [...D2_CASE_IDS],
+    dry_run: false,
+    provider: "gemini_live",
+    includes_tts: true,
+  });
+  assert.equal(res.ok, true);
+  // 7 live-session cases (VA-A01 shares boot/static) + 1 extra reconnect session for VA-R06 = 8.
+  assert.equal(res.planned_provider_sessions, 8);
+  assert.ok(
+    res.reserved_usd > 0 && res.reserved_usd <= MAX_DISPATCH_BUDGET_USD,
+  );
+});
+
+test("missing or unbounded pricing fails closed with budget_unverified", () => {
+  const missingCompute = reserveRunBudget({
+    cases: ["VA-A04"],
+    dry_run: true,
+    pricing: {
+      ...CONSERVATIVE_PRICING_SCHEDULE,
+      cloud_run_job_vcpu_second_usd: null,
+    },
+  });
+  assert.equal(missingCompute.ok, false);
+  assert.equal(missingCompute.reason, "budget_unverified");
+
+  const missingGemini = reserveRunBudget({
+    cases: ["VA-A04"],
+    dry_run: false,
+    provider: "gemini_live",
+    pricing: {
+      ...CONSERVATIVE_PRICING_SCHEDULE,
+      gemini_live_audio_output_usd_per_million_tokens: undefined,
+    },
+  });
+  assert.equal(missingGemini.ok, false);
+  assert.equal(missingGemini.reason, "budget_unverified");
+});
+
+test("exceeding US$5 worst-case cap fails closed with budget_exhausted", () => {
+  const inflated = reserveRunBudget({
+    cases: [...D2_CASE_IDS],
+    dry_run: false,
+    provider: "gemini_live",
+    pricing: {
+      ...CONSERVATIVE_PRICING_SCHEDULE,
+      gemini_live_audio_output_usd_per_million_tokens: 999999,
+    },
+  });
+  assert.equal(inflated.ok, false);
+  assert.equal(inflated.reason, "budget_exhausted");
+});
+
+test("deny-pattern scanner blocks tokens, emails, Taiwan phones, stack traces, and raw keys without echoing secrets", () => {
+  const samples = [
+    ["Bearer secret_token_1234567890", "denied_pattern:bearer_token"],
+    ["ya29.a0AfB_byC1234567890abcdef", "denied_pattern:gcp_oauth_token"],
+    [
+      "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0MTIzNDU2In0.signature123456",
+      "denied_pattern:jwt_token",
+    ],
+    ["sk-proj-1234567890abcdef1234", "denied_pattern:openai_key"],
+    ["user.name@example.com", "denied_pattern:email_address"],
+    ["0912-345-678", "denied_pattern:tw_mobile_phone"],
+    ["+886912345678", "denied_pattern:tw_mobile_phone"],
+    ["02-2345-6789", "denied_pattern:tw_landline_phone"],
+    [
+      "Error: boom\n    at runJob (/app/harness/job-runner.mjs:42:10)",
+      "denied_pattern:stack_trace",
+    ],
+  ];
+
+  for (const [input, expectedCode] of samples) {
+    const res = scanTextForDeniedPatterns(input);
+    assert.equal(res.ok, false, `expected block for ${expectedCode}`);
+    assert.ok(res.violations.includes(expectedCode));
+    assert.equal(res.violations.join(",").includes(input), false);
+  }
+
+  const objRes = scanObjectForDeniedPatterns({
+    ok: true,
+    transcript: "should never be published",
+    nested: { authorization: "secret" },
+  });
+  assert.equal(objRes.ok, false);
+  assert.ok(objRes.violations.includes("denied_key:transcript"));
+  assert.ok(objRes.violations.includes("denied_key:authorization"));
+
+  const safeLine = formatSafeStructuredLog({
+    service_account_email: "worker@project.iam.gserviceaccount.com",
+  });
+  assert.equal(safeLine.includes("worker@project"), false);
+  assert.ok(safeLine.includes("privacy_gate_blocked"));
+
+  const digest = hashOpaqueId("opaque-session-id");
+  assert.match(digest, /^[a-f0-9]{64}$/);
+});

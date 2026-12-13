@@ -20,6 +20,7 @@ export * from "./types";
 export * from "./constants";
 export * from "./validate";
 export * from "./render";
+export { planVoicePbxFailover, type VoicePbxFailoverNode } from "./failover";
 
 /**
  * Validates the pilot config (fail closed on any violation) and, only if

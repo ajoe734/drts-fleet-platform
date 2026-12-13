@@ -64,8 +64,6 @@ export {
   EDGE_GAP,
   MOVE_STEP,
   RESIZE_STEP,
-  STREAM_TICK_MS,
-  STREAM_PAUSE_MS,
   FORCE_DEGRADED_KEY,
   FORCE_DISABLED_KEY,
   PORTAL_ROOT_ATTR,
@@ -85,3 +83,17 @@ export {
   toggleWidgetMinimized,
   resolveEffectivePointerEvents,
 } from "./assistant-layout";
+export {
+  isUnverifiedHealthEnvelope,
+  mapApiHealthToEnvelope,
+  parseSseBuffer,
+  probeOpsAssistantAvailability,
+  probeOpsAssistantHealth,
+  resolveAssistantEndpointUrl,
+  streamAssistantConversationTurn,
+  type AssistantAvailabilityResult,
+  type AssistantHealthProbeResult,
+  type AssistantSseEnvelope,
+  type AssistantSseEventType,
+  type StreamAssistantTurnResult,
+} from "./assistant-stream";

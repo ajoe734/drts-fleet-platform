@@ -54,6 +54,31 @@ export interface AssistTranscriptLine {
   text: string;
 }
 
+export interface AuthoritativeReceiptView {
+  operationRef: string;
+  taskRef?: string;
+  effect: string;
+  status: string;
+  resourceType?: string | null;
+  resourceRef: string | null;
+}
+
+export interface AssistTaskSummaryView {
+  taskRef: string;
+  kind: string;
+  status: string;
+  focused?: boolean;
+  resourceRef?: string | null;
+  summary?: string | null;
+}
+
+export interface AssistCallbackStateView {
+  callbackId?: string | null;
+  status: "none" | "scheduled" | "claimed" | "completed" | "cancelled";
+  reason?: string | null;
+  scheduledAt?: string | null;
+}
+
 export interface AssistDraftView {
   callId: string;
   source: "voice_handoff" | "agent_assist";
@@ -63,6 +88,162 @@ export interface AssistDraftView {
   draftVersion: number;
   extractor: "voice_dialogue" | "rules" | "llm";
   submittedOrderId: string | null;
+  submittedOrderIds?: string[];
+  submittedCaseIds?: string[];
+  conversationMode?:
+    | "assistant"
+    | "handoff_wait"
+    | "connecting"
+    | "connected"
+    | "closed";
+  handoffMediaAcked?: boolean;
+  authoritativeReceipts?: AuthoritativeReceiptView[];
+  tasks?: AssistTaskSummaryView[];
+  callbackState?: AssistCallbackStateView | null;
+}
+
+export function isReceiptConfirmedSuccess(
+  receipt: Pick<AuthoritativeReceiptView, "status">,
+): boolean {
+  return receipt.status === "succeeded";
+}
+
+export function isMediaHandoffConfirmed(
+  mode?: AssistDraftView["conversationMode"] | string,
+  mediaAcked?: boolean,
+): boolean {
+  return mode === "connected" && mediaAcked === true;
+}
+
+function appendUniqueNonEmpty(
+  target: string[],
+  seen: Set<string>,
+  value: string | null | undefined,
+) {
+  const normalized = value?.trim();
+  if (!normalized || seen.has(normalized)) {
+    return;
+  }
+  seen.add(normalized);
+  target.push(normalized);
+}
+
+function isOrderReceipt(receipt: AuthoritativeReceiptView): boolean {
+  if (receipt.resourceType === "order") return true;
+  if (receipt.resourceType && receipt.resourceType !== "order") return false;
+  const effect = receipt.effect.toLowerCase();
+  return (
+    effect.includes("order") ||
+    effect.includes("book") ||
+    effect.includes("modify")
+  );
+}
+
+function isCaseReceipt(receipt: AuthoritativeReceiptView): boolean {
+  if (
+    receipt.resourceType === "customer_case" ||
+    receipt.resourceType === "case" ||
+    receipt.resourceType === "refund"
+  ) {
+    return true;
+  }
+  if (receipt.resourceType === "order") return false;
+  const effect = receipt.effect.toLowerCase();
+  return (
+    effect.includes("case") ||
+    effect.includes("refund") ||
+    effect.includes("complaint")
+  );
+}
+
+export function collectSubmittedOrderIds(
+  draft: Pick<
+    AssistDraftView,
+    "submittedOrderId" | "submittedOrderIds" | "authoritativeReceipts"
+  >,
+): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const orderId of draft.submittedOrderIds ?? []) {
+    appendUniqueNonEmpty(result, seen, orderId);
+  }
+  appendUniqueNonEmpty(result, seen, draft.submittedOrderId);
+  for (const receipt of draft.authoritativeReceipts ?? []) {
+    if (isReceiptConfirmedSuccess(receipt) && isOrderReceipt(receipt)) {
+      appendUniqueNonEmpty(result, seen, receipt.resourceRef);
+    }
+  }
+  return result;
+}
+
+export function collectSubmittedCaseIds(
+  draft: Pick<AssistDraftView, "submittedCaseIds" | "authoritativeReceipts">,
+): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const caseId of draft.submittedCaseIds ?? []) {
+    appendUniqueNonEmpty(result, seen, caseId);
+  }
+  for (const receipt of draft.authoritativeReceipts ?? []) {
+    if (isReceiptConfirmedSuccess(receipt) && isCaseReceipt(receipt)) {
+      appendUniqueNonEmpty(result, seen, receipt.resourceRef);
+    }
+  }
+  return result;
+}
+
+export function resolveHandoffCallbackConflict(
+  draft: Pick<
+    AssistDraftView,
+    "conversationMode" | "handoffMediaAcked" | "callbackState"
+  >,
+): {
+  liveHandoffActive: boolean;
+  callbackActive: boolean;
+  mutuallyExclusiveConflict: boolean;
+  activeChannel: "live_handoff" | "callback" | "conflict" | "assistant" | "closed";
+} {
+  const mode = draft.conversationMode;
+  const liveHandoffActive =
+    mode === "handoff_wait" || mode === "connecting" || mode === "connected";
+  const callbackStatus = draft.callbackState?.status ?? "none";
+  const callbackActive =
+    callbackStatus === "scheduled" || callbackStatus === "claimed";
+  const mutuallyExclusiveConflict = liveHandoffActive && callbackActive;
+  const activeChannel = mutuallyExclusiveConflict
+    ? "conflict"
+    : liveHandoffActive
+      ? "live_handoff"
+      : callbackActive
+        ? "callback"
+        : mode === "closed"
+          ? "closed"
+          : "assistant";
+  return {
+    liveHandoffActive,
+    callbackActive,
+    mutuallyExclusiveConflict,
+    activeChannel,
+  };
+}
+
+export function summarizeDraftTasks(
+  draft: Pick<AssistDraftView, "tasks" | "authoritativeReceipts">,
+): AssistTaskSummaryView[] {
+  if (draft.tasks && draft.tasks.length > 0) {
+    return draft.tasks.map((task) => ({ ...task }));
+  }
+  const byTaskRef = new Map<string, AssistTaskSummaryView>();
+  for (const receipt of draft.authoritativeReceipts ?? []) {
+    const taskRef = receipt.taskRef?.trim() || receipt.operationRef;
+    byTaskRef.set(taskRef, {
+      taskRef,
+      kind: receipt.effect,
+      status: receipt.status,
+      resourceRef: receipt.resourceRef,
+    });
+  }
+  return Array.from(byTaskRef.values());
 }
 
 export interface HandoffQueueItemView {
@@ -71,6 +252,8 @@ export interface HandoffQueueItemView {
   priority: "normal" | "urgent" | "emergency";
   reason: string;
   status: string;
+  conversationMode?: string;
+  mediaAcked?: boolean;
   assignedAgentId: string | null;
   enqueuedAt: string;
 }

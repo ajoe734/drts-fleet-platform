@@ -1,4 +1,5 @@
 import http from "node:http";
+import { pathToFileURL } from "node:url";
 
 const PORT = Number(process.env.MAP_BOOKING_AUTHORITY_PORT ?? "3001");
 
@@ -384,7 +385,7 @@ function geoFixtureBody(req, res, read) {
   });
 }
 
-const server = http.createServer((req, res) => {
+export async function handleMockMapBookingAuthorityRequest(req, res) {
   if (!req.url) {
     json(res, 400, { error: { code: "BAD_REQUEST", message: "Missing URL." } });
     return;
@@ -894,8 +895,25 @@ const server = http.createServer((req, res) => {
       retryable: false,
     },
   });
-});
+}
 
-server.listen(PORT, "127.0.0.1", () => {
-  console.log(`mock-map-booking-authority listening on ${PORT}`);
-});
+// Importing this original HTTP SIM for in-memory checks opens no socket.
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  const server = http.createServer((req, res) => {
+    void handleMockMapBookingAuthorityRequest(req, res).catch(() => {
+      json(res, 500, {
+        error: {
+          code: "MOCK_AUTHORITY_ERROR",
+          message: "Hosted SIM request failed.",
+          retryable: false,
+        },
+      });
+    });
+  });
+  server.listen(PORT, "127.0.0.1", () => {
+    console.log(`mock-map-booking-authority listening on ${PORT}`);
+  });
+}
