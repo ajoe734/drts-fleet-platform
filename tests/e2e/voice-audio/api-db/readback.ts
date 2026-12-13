@@ -31,6 +31,7 @@ import {
 import type { VoiceWorkExecutionResult } from "../../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
 import { resolvePublicHandoffStatus } from "../../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceLineScopeService } from "../../../../apps/api/src/modules/voice-booking/voice-line-scope.service";
+import { readVoiceRecordingContext } from "../../../../apps/api/src/modules/voice-booking/voice-recording-context";
 import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
 import type { VoiceAudioFixture } from "./run-fixture";
@@ -544,10 +545,12 @@ export async function readHangup(
   >,
   brandId: string,
   {
+    intentId,
     orderId,
     recordingWorkId,
     close,
-  }: Pick<CreatedBooking, "orderId" | "recordingWorkId" | "close">,
+  }: Pick<CreatedBooking, "intentId" | "orderId" | "recordingWorkId" | "close">,
+  voice: VoiceBookingRepository,
 ) {
   const { voiceSessionId, callId } = session;
   // Fetch the entire session's closure set. Filtering to the expected event
@@ -618,6 +621,26 @@ export async function readHangup(
     "Expected one matching durable close event",
   );
   const item = finalizations[0];
+  // The close producer uses one context for the whole call. Its first
+  // order can differ from the booking whose receipt we just verified.
+  const context = await readVoiceRecordingContext(tx, voiceSessionId);
+  const links = await voice.listCallResourceLinks(voiceSessionId, "order", tx);
+  const callLinks = links.filter(
+    (link) =>
+      link.voiceSessionId === voiceSessionId &&
+      link.callId === callId &&
+      link.resourceType === "order",
+  );
+  requireState(
+    context?.callId === callId &&
+      context.brandId === brandId &&
+      context.linkedOrderIds.includes(orderId) &&
+      callLinks.some((link) => link.resourceRef === context.linkedOrderId) &&
+      callLinks.some(
+        (link) => link.resourceRef === orderId && link.intentId === intentId,
+      ),
+    "Expected the call's first recording link and the confirmed order's own link",
+  );
   let payload: unknown;
   try {
     payload = JSON.parse(item?.payload_ref ?? "null");
@@ -632,7 +655,7 @@ export async function readHangup(
         voiceSessionId,
         callId,
         brandId,
-        linkedOrderId: orderId,
+        linkedOrderId: context.linkedOrderId,
         recordingId: close.recordingId,
         closedAt: expected.occurredAt,
       }),
@@ -874,7 +897,7 @@ export function bindVoiceAudioReadback(
           qualificationSha256,
           requirementsSha256,
           callState: session.dialogState,
-          hangup: await readHangup(tx, session, fixture.brandId, input),
+          hangup: await readHangup(tx, session, fixture.brandId, input, voice),
           dispatchWorkId: work.work_id,
           dispatchWorkStatus: work.status,
           dispatchCommandId:

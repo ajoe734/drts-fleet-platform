@@ -191,6 +191,16 @@ function booking({
   };
   const intent = { ...row, status: "committed" };
   const intents = [intent];
+  const orderLinks = [
+    {
+      ...row,
+      resource_type: "order",
+      resource_ref: input.orderId,
+      ownership_source: "receipt_bound",
+      link_id: randomUUID(),
+    },
+  ];
+  const recording = { linkedOrderId: input.orderId };
   const prepared = {
     ...input.presentation.proposal,
     payload: confirmedPayload,
@@ -467,6 +477,23 @@ function booking({
       expect(args).toEqual([row.command_id]);
       return { rows: structuredClone(workRows) };
     }
+    if (sql.includes("SELECT s.call_id, scope.brand_id")) {
+      expect(inReadTransaction).toEqual(true);
+      expect(args).toEqual([input.sessionId]);
+      return {
+        rows: [...intents]
+          .sort((a, b) => a.created_at.getTime() - b.created_at.getTime())
+          .flatMap((i) =>
+            orderLinks.map((link) => ({
+              call_id: row.call_id,
+              brand_id: fixture.brandId,
+              bound_order_id: i.bound_order_id,
+              resource_type: link.resource_type,
+              resource_ref: link.resource_ref,
+            })),
+          ),
+      };
+    }
     if (sql.includes("work_type = 'finalize_recording'"))
       return result(
         closed && {
@@ -477,7 +504,7 @@ function booking({
             voiceSessionId: input.sessionId,
             callId: row.call_id,
             brandId: fixture.brandId,
-            linkedOrderId: input.orderId,
+            linkedOrderId: recording.linkedOrderId,
             recordingId: close.recordingId,
             closedAt: close.closeEvent.occurredAt,
           }),
@@ -541,6 +568,7 @@ function booking({
         return result(matched);
       }
       case "call_resource_link":
+        return { rows: structuredClone(orderLinks) };
       case "identity_grant":
         return result();
       default:
@@ -558,6 +586,8 @@ function booking({
   return {
     orders,
     intents,
+    orderLinks,
+    recording,
     database: run.database,
     columns,
     taskReads,
@@ -732,11 +762,18 @@ describe("orders per confirmation (offline PG row boundary)", () => {
     const proposalRef = "other-proposal";
     b.intents.unshift({
       ...b.intent,
+      created_at: new Date(b.intent.created_at.getTime() + 1),
       intent_id: intentId,
       operation_ref: operationRef,
       task_ref: "other-task",
       bound_order_id: orderId,
       target_resource_ref: orderId,
+    });
+    b.orderLinks.push({
+      ...b.orderLinks[0]!,
+      link_id: randomUUID(),
+      intent_id: intentId,
+      resource_ref: orderId,
     });
     b.receipts.push({
       ...b.receipt,
@@ -779,6 +816,40 @@ describe("orders per confirmation (offline PG row boundary)", () => {
     await addSecondBooking(b, randomUUID());
     assertHangupReplay(before, closed, await b.readInitial());
   });
+
+  it.each(["first", "second"])(
+    "reads the %s booking against the call's first recording link",
+    async (position) => {
+      const b = booking();
+      await addSecondBooking(b, randomUUID());
+      if (position === "second") {
+        b.intents[0]!.created_at = new Date(b.intent.created_at.getTime() - 1);
+        b.recording.linkedOrderId = "other-order";
+      }
+      const before = await b.readInitial();
+      b.hangup();
+      assertHangupReplay(before, await b.readInitial(), await b.readInitial());
+      b.recording.linkedOrderId =
+        position === "first" ? "other-order" : input.orderId;
+      await expect(b.readInitial()).rejects.toThrow("finalize_recording");
+    },
+  );
+
+  it.each(["first call", "target call", "target intent", "missing target"])(
+    "rejects an invalid recording link (%s) despite valid intent receipts",
+    async (fault) => {
+      const b = booking();
+      await addSecondBooking(b, randomUUID());
+      b.intents[0]!.created_at = new Date(b.intent.created_at.getTime() - 1);
+      b.recording.linkedOrderId = "other-order";
+      b.hangup();
+      if (fault === "first call") b.orderLinks[1]!.call_id = "foreign";
+      if (fault === "target call") b.orderLinks[0]!.call_id = "foreign";
+      if (fault === "target intent") b.orderLinks[0]!.intent_id = randomUUID();
+      if (fault === "missing target") b.orderLinks.shift();
+      await expect(b.readInitial()).rejects.toThrow("recording link");
+    },
+  );
 
   it("rejects another authorized intent using the original confirmation on confirmation replay", async () => {
     const b = booking();

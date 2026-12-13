@@ -1,4 +1,7 @@
+import type { Pool } from "pg";
 import { describe, expect, it, vi } from "vitest";
+import { DatabaseService } from "../../../../apps/api/src/common/db";
+import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { hostedControlUrl, withVoiceAudioDatabase } from "./postgres-run";
 import { assertHangupReplay, readHangup } from "./readback";
 
@@ -124,15 +127,37 @@ describe("hangup readback (offline PG row boundary)", () => {
     payload_ref: JSON.stringify(payload),
   };
   function read(events: unknown[], items: unknown[]) {
+    const link = {
+      voice_session_id: session.voiceSessionId,
+      call_id: session.callId,
+      brand_id: "brand",
+      intent_id: "intent",
+      bound_order_id: "order",
+      resource_type: "order",
+      resource_ref: "order",
+      created_at: event.occurred_at,
+    };
     const query = vi
       .fn()
       .mockResolvedValueOnce({ rows: events })
-      .mockResolvedValueOnce({ rows: items });
-    return readHangup({ query }, session, "brand", {
-      orderId: "order",
-      recordingWorkId: "setup",
-      close,
-    });
+      .mockResolvedValueOnce({ rows: items })
+      .mockResolvedValueOnce({ rows: [link] })
+      .mockResolvedValueOnce({ rows: [link] });
+    const voice = new VoiceBookingRepository(
+      new DatabaseService({ query } as unknown as Pool),
+    );
+    return readHangup(
+      { query },
+      session,
+      "brand",
+      {
+        intentId: "intent",
+        orderId: "order",
+        recordingWorkId: "setup",
+        close,
+      },
+      voice,
+    );
   }
   const hangup = {
     sessionVersion: 8,
