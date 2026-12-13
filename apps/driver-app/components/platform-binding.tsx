@@ -114,7 +114,11 @@ const UNCERTAIN_OUTCOME_MAX_CHECKS = 4;
 const UNCERTAIN_OUTCOME_WINDOW_MS = 45_000;
 
 type PlatformPresenceSyncEvent = {
-  type?: "mutation_started" | "mutation_settled" | "sync_uncertain";
+  type?:
+    | "mutation_started"
+    | "mutation_settled"
+    | "sync_uncertain"
+    | "mutation_rejected";
   driverId: string | null;
   platformCode?: PlatformCode;
   updated?: PlatformPresenceRecord;
@@ -260,6 +264,20 @@ function endPlatformPresenceMutation(trackedKey: string | null) {
   } else {
     bus.inFlightCountByKey!.delete(trackedKey);
   }
+}
+
+function hasInFlightPlatformPresenceMutation(
+  driverId: string | null,
+): boolean {
+  if (!driverId) return false;
+  const bus = getPlatformPresenceSyncBus();
+  const prefix = `${driverId}:`;
+  for (const [trackedKey, count] of bus.inFlightCountByKey!.entries()) {
+    if (trackedKey.startsWith(prefix) && count > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isPlatformPresenceMutationStale(
@@ -505,6 +523,7 @@ export function PlatformBinding({
   const hasActiveValidGet = () =>
     activeGetRef.current !== null &&
     activeGetRef.current.requestId === requestEpochRef.current;
+  const pendingInvalidatedGetRef = useRef(false);
   const mountTickRef = useRef(false);
   const instanceIdRef = useRef<number | null>(null);
   if (instanceIdRef.current === null) {
@@ -562,6 +581,7 @@ export function PlatformBinding({
     const requestId = ++requestEpochRef.current;
     const getToken = ++getSeqRef.current;
     activeGetRef.current = { getToken, requestId };
+    pendingInvalidatedGetRef.current = false;
     try {
       const summary = await getDriverClient().getPlatformPresence();
       if (
@@ -710,6 +730,7 @@ export function PlatformBinding({
         cleanup();
       }
       activeGetRef.current = null;
+      pendingInvalidatedGetRef.current = false;
       mountTickRef.current = false;
       currentDriverIdRef.current = null;
       lastAdoptedUncertainTokenRef.current = 0;
@@ -740,7 +761,25 @@ export function PlatformBinding({
         if (activeDriverId && event.driverId === activeDriverId) {
           lastAppliedSyncSeqRef.current = event.seq;
           if (!mutatingRef.current) {
+            if (hasActiveValidGet()) {
+              pendingInvalidatedGetRef.current = true;
+            }
             ++requestEpochRef.current;
+          }
+        }
+        return;
+      }
+      if (event.type === "mutation_rejected") {
+        if (activeDriverId && event.driverId === activeDriverId) {
+          lastAppliedSyncSeqRef.current = event.seq;
+          if (
+            pendingInvalidatedGetRef.current &&
+            !mutatingRef.current &&
+            !hasActiveValidGet() &&
+            !hasInFlightPlatformPresenceMutation(activeDriverId)
+          ) {
+            pendingInvalidatedGetRef.current = false;
+            void refreshSummaryRef.current();
           }
         }
         return;
@@ -851,6 +890,7 @@ export function PlatformBinding({
         cleanup();
       }
       activeGetRef.current = null;
+      pendingInvalidatedGetRef.current = false;
       unsubscribeSync();
       unregisterCacheClear();
     };
@@ -870,8 +910,12 @@ export function PlatformBinding({
 
   useOptionalFocusEffect(
     useCallback(() => {
-      if (mountedRef.current && !mutatingRef.current && !mountTickRef.current) {
-        void refreshSummaryRef.current();
+      if (mountedRef.current && !mountTickRef.current) {
+        if (mutatingRef.current) {
+          pendingInvalidatedGetRef.current = true;
+        } else {
+          void refreshSummaryRef.current();
+        }
       }
     }, []),
   );
@@ -899,6 +943,9 @@ export function PlatformBinding({
     };
     pendingMutationCleanupsRef.current.add(endMutation);
 
+    if (hasActiveValidGet()) {
+      pendingInvalidatedGetRef.current = true;
+    }
     ++requestEpochRef.current;
     mutatingRef.current = true;
     activeMutationTokenRef.current = mutationToken;
@@ -991,6 +1038,25 @@ export function PlatformBinding({
           mutationToken,
         });
         await refreshSummary();
+      } else {
+        if (targetDriverId) {
+          lastAppliedSyncSeqRef.current = publishPlatformPresenceSync({
+            type: "mutation_rejected",
+            driverId: targetDriverId,
+            platformCode,
+            sourceId: instanceIdRef.current!,
+            mutationToken,
+          });
+        }
+        if (
+          pendingInvalidatedGetRef.current &&
+          !mutatingRef.current &&
+          !hasActiveValidGet() &&
+          !hasInFlightPlatformPresenceMutation(targetDriverId)
+        ) {
+          pendingInvalidatedGetRef.current = false;
+          await refreshSummary();
+        }
       }
       return;
     }

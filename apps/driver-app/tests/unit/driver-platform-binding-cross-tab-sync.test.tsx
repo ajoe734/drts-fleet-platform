@@ -2552,3 +2552,898 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
     }
   });
 });
+
+describe("Round 10e: PlatformBinding focus-GET overlap with definite 4xx POST rejections", () => {
+  type ServerBindingState =
+    | "bound_online"
+    | "bound_offline"
+    | "incident_hold"
+    | "not_bound";
+
+  function hasEnabledButton(screen: Renderer, label: string): boolean {
+    return (
+      screen.root.findAll(
+        (node) =>
+          (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+          typeof node.props.onPress === "function" &&
+          !node.props.disabled &&
+          flattenChildren(node.props.children).includes(label),
+      ).length > 0
+    );
+  }
+
+  function hasDisabledButton(screen: Renderer, label: string): boolean {
+    return (
+      screen.root.findAll(
+        (node) =>
+          (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+          Boolean(node.props.disabled) &&
+          flattenChildren(node.props.children).includes(label),
+      ).length > 0
+    );
+  }
+
+  function makeControllerSummary(
+    driverId: string,
+    bindingState: ServerBindingState,
+  ) {
+    const isBound = bindingState !== "not_bound";
+    const isOnline = bindingState === "bound_online";
+    const isIncidentHold = bindingState === "incident_hold";
+    const rec = {
+      ...makeRecord(driverId, isBound ? `sandbox-${driverId}` : null),
+      status: isOnline ? "online" : "offline",
+      bindingState,
+      eligibility: isOnline || bindingState === "bound_offline"
+        ? "eligible"
+        : isIncidentHold
+          ? "ineligible"
+          : "pending",
+      canReceiveOrders: isOnline,
+    };
+    return {
+      driverId,
+      presences: isBound ? [rec] : [],
+      bindablePlatforms: [rec],
+      adapterStatuses: [
+        {
+          platformCode: "forwarder_sandbox",
+          status: "healthy",
+          blockingReason: null,
+          lastSyncAt: null,
+        },
+      ],
+      driverSuppression: { incidentHeld: isIncidentHold, onLeave: false },
+      ownedDispatchBlock: null,
+    };
+  }
+
+  function setupRound10eFetch(
+    initialState: ServerBindingState,
+    initialDriverId = "driver-sync-001",
+  ) {
+    const state = {
+      driverId: initialDriverId,
+      bindingState: initialState,
+      getCalls: 0,
+      postCalls: 0,
+      holdNextGet: false,
+      releaseHeldGet: null as (() => void) | null,
+      heldGetPromise: null as Promise<void> | null,
+      failGetsWith503: false,
+      forcePostError: null as {
+        status: number;
+        code: string;
+        message: string;
+      } | null,
+      holdNextPostError: null as {
+        status: number;
+        code: string;
+        message: string;
+      } | null,
+      releaseHeldPostError: null as (() => void) | null,
+      heldPostPromise: null as Promise<void> | null,
+      holdTimeoutPost: false,
+      releaseServerWrite: null as (() => void) | null,
+      serverWritePromise: null as Promise<void> | null,
+    };
+
+    const fetchMock = vi.fn((input: unknown, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (method === "GET" && url.includes("/api/platform-presence")) {
+        state.getCalls += 1;
+        if (state.failGetsWith503) {
+          return Promise.resolve({
+            ok: false,
+            status: 503,
+            text: async () =>
+              JSON.stringify({
+                error: {
+                  code: "SERVICE_UNAVAILABLE",
+                  message: "Service unavailable",
+                  retryable: true,
+                  traceId: "trace-503",
+                },
+              }),
+          });
+        }
+
+        const snapshot = makeControllerSummary(
+          state.driverId,
+          state.bindingState,
+        );
+        const envelope = { ok: true, data: snapshot };
+
+        if (state.holdNextGet) {
+          state.holdNextGet = false;
+          let release!: () => void;
+          state.heldGetPromise = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          state.releaseHeldGet = release;
+          return state.heldGetPromise.then(() => ({
+            ok: true,
+            status: 200,
+            json: async () => envelope,
+          }));
+        }
+
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => envelope,
+        });
+      }
+
+      if (
+        method === "POST" &&
+        (url.endsWith("/api/platform-presence/bind") ||
+          url.endsWith("/api/platform-presence/unbind"))
+      ) {
+        state.postCalls += 1;
+        const isBind = url.endsWith("/api/platform-presence/bind");
+
+        if (state.holdNextPostError) {
+          const errSpec = state.holdNextPostError;
+          state.holdNextPostError = null;
+          let release!: () => void;
+          state.heldPostPromise = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          state.releaseHeldPostError = release;
+          return state.heldPostPromise.then(() => ({
+            ok: false,
+            status: errSpec.status,
+            text: async () =>
+              JSON.stringify({
+                error: {
+                  code: errSpec.code,
+                  message: errSpec.message,
+                  retryable: errSpec.status === 429,
+                  traceId: `trace-${errSpec.status}`,
+                },
+              }),
+          }));
+        }
+
+        if (state.forcePostError) {
+          const errSpec = state.forcePostError;
+          state.forcePostError = null;
+          return Promise.resolve({
+            ok: false,
+            status: errSpec.status,
+            text: async () =>
+              JSON.stringify({
+                error: {
+                  code: errSpec.code,
+                  message: errSpec.message,
+                  retryable: errSpec.status === 429,
+                  traceId: `trace-${errSpec.status}`,
+                },
+              }),
+          });
+        }
+
+        if (state.holdTimeoutPost) {
+          state.holdTimeoutPost = false;
+          let release!: () => void;
+          state.serverWritePromise = new Promise<void>((resolve) => {
+            release = () => {
+              state.bindingState = isBind ? "bound_offline" : "not_bound";
+              resolve();
+            };
+          });
+          state.releaseServerWrite = release;
+
+          return new Promise((resolve, reject) => {
+            const onAbort = () => {
+              const abortErr = new Error("The operation was aborted");
+              abortErr.name = "AbortError";
+              reject(abortErr);
+            };
+            if (init?.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            init?.signal?.addEventListener("abort", onAbort, { once: true });
+            void state.serverWritePromise!.then(() => {
+              if (init?.signal?.aborted) return;
+              init?.signal?.removeEventListener("abort", onAbort);
+              const nextState: ServerBindingState = isBind
+                ? "bound_offline"
+                : "not_bound";
+              resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  ok: true,
+                  data: makeControllerSummary(state.driverId, nextState)
+                    .bindablePlatforms[0],
+                }),
+              });
+            });
+          });
+        }
+
+        state.bindingState = isBind ? "bound_offline" : "not_bound";
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            data: makeControllerSummary(state.driverId, state.bindingState)
+              .bindablePlatforms[0],
+          }),
+        });
+      }
+
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    mockState.customClient = createDriverClient(
+      "https://driver.test",
+      initialDriverId,
+    );
+    return state;
+  }
+
+  const rejectionCases = [
+    { status: 400, code: "PLATFORM_BINDING_UNSUPPORTED", message: "Unsupported platform" },
+    { status: 403, code: "FORBIDDEN", message: "Forbidden" },
+    { status: 429, code: "TOO_MANY_REQUESTS", message: "Too many requests" },
+  ] as const;
+
+  const transitionCases = [
+    {
+      name: "bound_online -> incident_hold",
+      initialState: "bound_online" as const,
+      nextState: "incident_hold" as const,
+      initialLabel: "可接單",
+      buttonToTap: "解除綁定",
+      failurePrefix: "解除綁定失敗",
+      expectedLabel: "事故暫停中",
+      forbiddenLabel: "可接單",
+      expectedButton: "解除綁定",
+      forbiddenButton: "綁定帳號",
+    },
+    {
+      name: "bound_online -> not_bound",
+      initialState: "bound_online" as const,
+      nextState: "not_bound" as const,
+      initialLabel: "可接單",
+      buttonToTap: "解除綁定",
+      failurePrefix: "解除綁定失敗",
+      expectedLabel: "尚未綁定",
+      forbiddenLabel: "可接單",
+      expectedButton: "綁定帳號",
+      forbiddenButton: "解除綁定",
+    },
+    {
+      name: "incident_hold -> bound_online",
+      initialState: "incident_hold" as const,
+      nextState: "bound_online" as const,
+      initialLabel: "事故暫停中",
+      buttonToTap: "解除綁定",
+      failurePrefix: "解除綁定失敗",
+      expectedLabel: "可接單",
+      forbiddenLabel: "事故暫停中",
+      expectedButton: "解除綁定",
+      forbiddenButton: "綁定帳號",
+    },
+  ] as const;
+
+  it("single-mounted PlatformBinding: 400/403/429 x 3 transitions overlapping held focus GET recovers latest backend state without polling (9/9 overlap + 9/9 non-overlap control)", async () => {
+    for (const rejection of rejectionCases) {
+      for (const transition of transitionCases) {
+        // 1) Overlapping: held focus GET (already fetched nextState) + POST 4xx -> release held GET -> advance 4 x 15s.
+        {
+          const state = setupRound10eFetch(transition.initialState);
+          let settingsBinding!: Renderer;
+          await act(async () => {
+            settingsBinding = create(<PlatformBinding />) as Renderer;
+          });
+          await flush();
+
+          try {
+            expect(visibleTexts(settingsBinding)).toContain(transition.initialLabel);
+            expect(hasEnabledButton(settingsBinding, transition.buttonToTap)).toBe(true);
+
+            // Backend transitions to nextState; Settings focuses and holds the GET response.
+            state.bindingState = transition.nextState;
+            state.holdNextGet = true;
+            await act(async () => {
+              for (const cb of focusCallbacks) cb();
+            });
+            await flush();
+            expect(state.releaseHeldGet).not.toBeNull();
+
+            // Tap 解除綁定 while focus GET is in flight -> POST rejects with definite 4xx.
+            state.forcePostError = { ...rejection };
+            await act(async () => {
+              (
+                findButtonByText(settingsBinding, transition.buttonToTap).props
+                  .onPress as () => void
+              )();
+            });
+            await flush();
+
+            // Deliver the held focus GET, then advance 4 x 15s.
+            state.releaseHeldGet?.();
+            await state.heldGetPromise;
+            await flush();
+
+            const getsBeforePollWindow = state.getCalls;
+            for (let i = 0; i < 4; i += 1) {
+              await act(async () => {
+                vi.advanceTimersByTime(15_000);
+              });
+              await flush();
+            }
+
+            expect(state.postCalls).toBe(1);
+            // Settings must NOT enter 15s polling after recovering.
+            expect(state.getCalls - getsBeforePollWindow).toBe(0);
+            expect(visibleTexts(settingsBinding)).toContain(transition.expectedLabel);
+            expect(visibleTexts(settingsBinding)).not.toContain(
+              transition.forbiddenLabel,
+            );
+            expect(visibleTexts(settingsBinding).join("\n")).toContain(
+              transition.failurePrefix,
+            );
+            expect(hasEnabledButton(settingsBinding, transition.expectedButton)).toBe(
+              true,
+            );
+            expect(
+              hasEnabledButton(settingsBinding, transition.forbiddenButton),
+            ).toBe(false);
+          } finally {
+            await act(async () => {
+              settingsBinding.unmount();
+            });
+            vi.unstubAllGlobals();
+            mockState.customClient = null;
+          }
+        }
+
+        // 2) Non-overlapping control: focus GET delivers BEFORE POST 4xx -> 0 extra GETs after rejection.
+        {
+          const state = setupRound10eFetch(transition.initialState);
+          let settingsBinding!: Renderer;
+          await act(async () => {
+            settingsBinding = create(<PlatformBinding />) as Renderer;
+          });
+          await flush();
+
+          try {
+            state.bindingState = transition.nextState;
+            await act(async () => {
+              for (const cb of focusCallbacks) cb();
+            });
+            await flush();
+
+            expect(visibleTexts(settingsBinding)).toContain(transition.expectedLabel);
+            const buttonLabel = transition.expectedButton;
+            const expectedFailurePrefix =
+              buttonLabel === "綁定帳號" ? "綁定失敗" : "解除綁定失敗";
+            const getsBeforePost = state.getCalls;
+
+            state.forcePostError = { ...rejection };
+            await act(async () => {
+              (
+                findButtonByText(settingsBinding, buttonLabel).props
+                  .onPress as () => void
+              )();
+            });
+            await flush();
+
+            expect(state.postCalls).toBe(1);
+            expect(state.getCalls).toBe(getsBeforePost);
+            expect(visibleTexts(settingsBinding)).toContain(transition.expectedLabel);
+            expect(visibleTexts(settingsBinding).join("\n")).toContain(
+              expectedFailurePrefix,
+            );
+            expect(hasEnabledButton(settingsBinding, buttonLabel)).toBe(true);
+          } finally {
+            await act(async () => {
+              settingsBinding.unmount();
+            });
+            vi.unstubAllGlobals();
+            mockState.customClient = null;
+          }
+        }
+      }
+    }
+  });
+
+  it("dual-mounted PlatformBinding + PlatformPresenceScreen: Settings focus GET in-flight across 2 initiators x 2 transitions x 2 delivery orders converges both tabs (8/8)", async () => {
+    const dualTransitions = [
+      {
+        name: "bound_online -> incident_hold",
+        initialState: "bound_online" as const,
+        nextState: "incident_hold" as const,
+        buttonToTap: "解除綁定",
+        failurePrefix: "解除綁定失敗",
+        expectedSettingsLabel: "事故暫停中",
+        forbiddenSettingsLabel: "可接單",
+        expectedPresenceLabel: "事故暫停中",
+        forbiddenPresenceLabel: "可以接單",
+        expectedButton: "解除綁定",
+      },
+      {
+        name: "not_bound -> bound_online",
+        initialState: "not_bound" as const,
+        nextState: "bound_online" as const,
+        buttonToTap: "綁定帳號",
+        failurePrefix: "綁定失敗",
+        expectedSettingsLabel: "可接單",
+        forbiddenSettingsLabel: "尚未綁定",
+        expectedPresenceLabel: "可以接單",
+        forbiddenPresenceLabel: "尚未綁定",
+        expectedButton: "解除綁定",
+      },
+    ] as const;
+
+    for (const initiator of ["settings", "presence"] as const) {
+      for (const transition of dualTransitions) {
+        for (const order of ["get_before_403", "get_after_403"] as const) {
+          const state = setupRound10eFetch(transition.initialState);
+          let presenceScreen!: Renderer;
+          let settingsBinding!: Renderer;
+
+          await act(async () => {
+            presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+          });
+          const beforeSettingsCallbacks = new Set(focusCallbacks);
+          await act(async () => {
+            settingsBinding = create(<PlatformBinding />) as Renderer;
+          });
+          await flush();
+          const settingsFocusCbs = [...focusCallbacks].filter(
+            (cb) => !beforeSettingsCallbacks.has(cb),
+          );
+          expect(settingsFocusCbs.length).toBeGreaterThan(0);
+
+          try {
+            // Backend moves to nextState; trigger ONLY Settings focus GET and hold it in flight.
+            state.bindingState = transition.nextState;
+            state.holdNextGet = true;
+            await act(async () => {
+              for (const cb of settingsFocusCbs) cb();
+            });
+            await flush();
+            expect(state.releaseHeldGet).not.toBeNull();
+
+            const activeTab =
+              initiator === "settings" ? settingsBinding : presenceScreen;
+            const peerTab =
+              initiator === "settings" ? presenceScreen : settingsBinding;
+
+            if (order === "get_before_403") {
+              // Hold POST 403 as well, deliver held focus GET first while POST is in flight, then deliver 403.
+              state.holdNextPostError = {
+                status: 403,
+                code: "FORBIDDEN",
+                message: "Forbidden",
+              };
+              await act(async () => {
+                (
+                  findButtonByText(activeTab, transition.buttonToTap).props
+                    .onPress as () => void
+                )();
+              });
+              await flush();
+              expect(state.releaseHeldPostError).not.toBeNull();
+
+              state.releaseHeldGet?.();
+              await state.heldGetPromise;
+              await flush();
+
+              state.releaseHeldPostError?.();
+              await state.heldPostPromise;
+              await flush();
+            } else {
+              // Deliver POST 403 first, then deliver held focus GET.
+              state.forcePostError = {
+                status: 403,
+                code: "FORBIDDEN",
+                message: "Forbidden",
+              };
+              await act(async () => {
+                (
+                  findButtonByText(activeTab, transition.buttonToTap).props
+                    .onPress as () => void
+                )();
+              });
+              await flush();
+
+              state.releaseHeldGet?.();
+              await state.heldGetPromise;
+              await flush();
+            }
+
+            // Advance 4 x 15s: only PlatformPresenceScreen polls (4 GETs); Settings does not poll.
+            const getsBefore60s = state.getCalls;
+            for (let i = 0; i < 4; i += 1) {
+              await act(async () => {
+                vi.advanceTimersByTime(15_000);
+              });
+              await flush();
+            }
+
+            expect(state.postCalls).toBe(1);
+            expect(state.getCalls - getsBefore60s).toBe(4);
+            expect(visibleTexts(settingsBinding)).toContain(
+              transition.expectedSettingsLabel,
+            );
+            expect(visibleTexts(settingsBinding)).not.toContain(
+              transition.forbiddenSettingsLabel,
+            );
+            expect(visibleTexts(presenceScreen)).toContain(
+              transition.expectedPresenceLabel,
+            );
+            expect(visibleTexts(presenceScreen)).not.toContain(
+              transition.forbiddenPresenceLabel,
+            );
+            expect(
+              hasEnabledButton(settingsBinding, transition.expectedButton),
+            ).toBe(true);
+            expect(
+              hasEnabledButton(presenceScreen, transition.expectedButton),
+            ).toBe(true);
+            expect(visibleTexts(activeTab).join("\n")).toContain(
+              transition.failurePrefix,
+            );
+            expect(visibleTexts(peerTab).join("\n")).not.toContain(
+              transition.failurePrefix,
+            );
+          } finally {
+            await act(async () => {
+              settingsBinding.unmount();
+              presenceScreen.unmount();
+            });
+            vi.unstubAllGlobals();
+            mockState.customClient = null;
+          }
+        }
+      }
+    }
+  });
+
+  it("preserves no-overlap GET count, stale-response protection, logout/cross-driver isolation, and distinguishes continuous 503 read failure vs confirmed uncommitted", async () => {
+    // 1) No-overlap 4xx from either tab on dual-mounted views triggers 0 extra GETs.
+    {
+      const state = setupRound10eFetch("bound_online");
+      let presenceScreen!: Renderer;
+      let settingsBinding!: Renderer;
+      await act(async () => {
+        presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+        settingsBinding = create(<PlatformBinding />) as Renderer;
+      });
+      await flush();
+
+      try {
+        for (const tab of [settingsBinding, presenceScreen]) {
+          const getsBefore = state.getCalls;
+          state.forcePostError = {
+            status: 403,
+            code: "FORBIDDEN",
+            message: "Forbidden",
+          };
+          await act(async () => {
+            (
+              findButtonByText(tab, "解除綁定").props.onPress as () => void
+            )();
+          });
+          await flush();
+          expect(state.getCalls).toBe(getsBefore);
+          expect(visibleTexts(tab).join("\n")).toContain("解除綁定失敗");
+        }
+      } finally {
+        await act(async () => {
+          settingsBinding.unmount();
+          presenceScreen.unmount();
+        });
+        vi.unstubAllGlobals();
+        mockState.customClient = null;
+      }
+    }
+
+    // 2) Stale GET + newer successful peer mutation: old focus GET and 403 never overwrite newer settled state.
+    {
+      const state = setupRound10eFetch("not_bound");
+      let presenceScreen!: Renderer;
+      let settingsBinding!: Renderer;
+      await act(async () => {
+        presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+      });
+      const beforeSettingsCbs = new Set(focusCallbacks);
+      await act(async () => {
+        settingsBinding = create(<PlatformBinding />) as Renderer;
+      });
+      await flush();
+      const settingsFocusCbs = [...focusCallbacks].filter(
+        (cb) => !beforeSettingsCbs.has(cb),
+      );
+
+      try {
+        // Hold old Settings focus GET returning not_bound, then hold Settings POST bind returning 403.
+        state.holdNextGet = true;
+        await act(async () => {
+          for (const cb of settingsFocusCbs) cb();
+        });
+        await flush();
+
+        state.holdNextPostError = {
+          status: 403,
+          code: "FORBIDDEN",
+          message: "Forbidden",
+        };
+        await act(async () => {
+          (
+            findButtonByText(settingsBinding, "綁定帳號").props
+              .onPress as () => void
+          )();
+        });
+        await flush();
+
+        // Meanwhile PlatformPresenceScreen successfully binds on the server.
+        await act(async () => {
+          (
+            findButtonByText(presenceScreen, "綁定帳號").props
+              .onPress as () => void
+          )();
+        });
+        await flush();
+        expect(state.bindingState).toBe("bound_offline");
+        expect(visibleTexts(settingsBinding)).toContain("已綁定．離線");
+        expect(visibleTexts(presenceScreen)).toContain("離線");
+
+        // Now deliver the old held not_bound GET and old held 403 -> bound_offline must NOT revert.
+        state.releaseHeldGet?.();
+        await state.heldGetPromise;
+        state.releaseHeldPostError?.();
+        await state.heldPostPromise;
+        await flush();
+
+        expect(visibleTexts(settingsBinding)).toContain("已綁定．離線");
+        expect(visibleTexts(presenceScreen)).toContain("離線");
+        expect(hasEnabledButton(settingsBinding, "解除綁定")).toBe(true);
+        expect(hasEnabledButton(presenceScreen, "解除綁定")).toBe(true);
+      } finally {
+        await act(async () => {
+          settingsBinding.unmount();
+          presenceScreen.unmount();
+        });
+        vi.unstubAllGlobals();
+        mockState.customClient = null;
+      }
+    }
+
+    // 3) Logout cache-clear isolation while focus GET + 403 POST are both in flight.
+    {
+      const state = setupRound10eFetch("bound_online", "driver-A");
+      let settingsBinding!: Renderer;
+      await act(async () => {
+        settingsBinding = create(<PlatformBinding />) as Renderer;
+      });
+      await flush();
+
+      try {
+        state.holdNextGet = true;
+        await act(async () => {
+          for (const cb of focusCallbacks) cb();
+        });
+        await flush();
+
+        state.holdNextPostError = {
+          status: 403,
+          code: "FORBIDDEN",
+          message: "Forbidden",
+        };
+        await act(async () => {
+          (
+            findButtonByText(settingsBinding, "解除綁定").props
+              .onPress as () => void
+          )();
+        });
+        await flush();
+
+        // Logout / switch to Driver B (not_bound) before Driver A's GET & 403 settle.
+        state.driverId = "driver-B";
+        state.bindingState = "not_bound";
+        mockState.customClient = createDriverClient(
+          "https://driver.test",
+          "driver-B",
+        );
+        await act(async () => {
+          for (const handler of cacheClearHandlers) handler();
+        });
+        await act(async () => {
+          for (const cb of focusCallbacks) cb();
+        });
+        await flush();
+
+        const getsAfterDriverBLoad = state.getCalls;
+        state.releaseHeldGet?.();
+        await state.heldGetPromise;
+        state.releaseHeldPostError?.();
+        await state.heldPostPromise;
+        await flush();
+
+        expect(state.getCalls).toBe(getsAfterDriverBLoad);
+        expect(visibleTexts(settingsBinding)).toContain("尚未綁定");
+        expect(visibleTexts(settingsBinding).join("\n")).not.toContain(
+          "解除綁定失敗",
+        );
+        expect(hasEnabledButton(settingsBinding, "綁定帳號")).toBe(true);
+      } finally {
+        await act(async () => {
+          settingsBinding.unmount();
+        });
+        vi.unstubAllGlobals();
+        mockState.customClient = null;
+      }
+    }
+
+    // 4) Cross-driver isolation: concurrent Driver A (held focus GET) and Driver B (POST 403).
+    {
+      const state = setupRound10eFetch("bound_online", "driver-iso-1");
+      let screenA!: Renderer;
+      await act(async () => {
+        screenA = create(<PlatformBinding />) as Renderer;
+      });
+      const beforeBCbs = new Set(focusCallbacks);
+      await flush();
+
+      state.driverId = "driver-iso-2";
+      state.bindingState = "bound_online";
+      mockState.customClient = createDriverClient(
+        "https://driver.test",
+        "driver-iso-2",
+      );
+      let screenB!: Renderer;
+      await act(async () => {
+        screenB = create(<PlatformBinding />) as Renderer;
+      });
+      await flush();
+      const focusCbsA = [...beforeBCbs];
+
+      try {
+        // Hold Driver A focus GET returning incident_hold.
+        state.driverId = "driver-iso-1";
+        state.bindingState = "incident_hold";
+        state.holdNextGet = true;
+        await act(async () => {
+          for (const cb of focusCbsA) cb();
+        });
+        await flush();
+
+        // Driver B triggers POST 403 -> must NOT trigger extra GET on Driver A or invalidate Driver A's GET.
+        const getsBeforeBPost = state.getCalls;
+        state.driverId = "driver-iso-2";
+        state.forcePostError = {
+          status: 403,
+          code: "FORBIDDEN",
+          message: "Forbidden",
+        };
+        await act(async () => {
+          (
+            findButtonByText(screenB, "解除綁定").props.onPress as () => void
+          )();
+        });
+        await flush();
+        expect(state.getCalls).toBe(getsBeforeBPost);
+
+        // Delivering Driver A's held GET updates Driver A cleanly to incident_hold with 0 extra GETs.
+        state.releaseHeldGet?.();
+        await state.heldGetPromise;
+        await flush();
+
+        expect(state.getCalls).toBe(getsBeforeBPost);
+        expect(visibleTexts(screenA)).toContain("事故暫停中");
+        expect(visibleTexts(screenB)).toContain("可接單");
+      } finally {
+        await act(async () => {
+          screenA.unmount();
+          screenB.unmount();
+        });
+        vi.unstubAllGlobals();
+        mockState.customClient = null;
+      }
+    }
+
+    // 5) Non-blocking observation check: continuous 503 read failures vs confirmed uncommitted.
+    // When POST times out and subsequent recovery GETs fail with 503 for 120s (8 x 15s),
+    // the 4-check/45s counter only counts successful old-state reads, so button stays disabled
+    // until network recovers (11th GET) and then converges & stops polling.
+    {
+      const state = setupRound10eFetch("not_bound");
+      let settingsBinding!: Renderer;
+      await act(async () => {
+        settingsBinding = create(<PlatformBinding />) as Renderer;
+      });
+      await flush();
+
+      try {
+        state.holdTimeoutPost = true;
+        await act(async () => {
+          (
+            findButtonByText(settingsBinding, "綁定帳號").props
+              .onPress as () => void
+          )();
+        });
+
+        state.failGetsWith503 = true;
+        await act(async () => {
+          vi.advanceTimersByTime(30_001);
+        });
+        await flush();
+
+        for (let i = 0; i < 8; i += 1) {
+          await act(async () => {
+            vi.advanceTimersByTime(15_000);
+          });
+          await flush();
+        }
+
+        // 1 initial GET + 1 immediate recovery GET + 8 x 15s polling GETs = 10 GETs, 1 POST, button disabled.
+        expect(state.postCalls).toBe(1);
+        expect(state.getCalls).toBe(10);
+        expect(hasDisabledButton(settingsBinding, "綁定帳號")).toBe(true);
+        expect(hasEnabledButton(settingsBinding, "綁定帳號")).toBe(false);
+
+        // Backend commit succeeds and network recovers -> next 15s GET (#11) converges & stops polling.
+        state.releaseServerWrite?.();
+        await state.serverWritePromise;
+        state.failGetsWith503 = false;
+
+        await act(async () => {
+          vi.advanceTimersByTime(15_000);
+        });
+        await flush();
+
+        expect(state.getCalls).toBe(11);
+        expect(visibleTexts(settingsBinding)).toContain("已綁定．離線");
+        expect(hasEnabledButton(settingsBinding, "解除綁定")).toBe(true);
+
+        const getsAfterConverge = state.getCalls;
+        for (let i = 0; i < 4; i += 1) {
+          await act(async () => {
+            vi.advanceTimersByTime(15_000);
+          });
+          await flush();
+        }
+        expect(state.getCalls).toBe(getsAfterConverge);
+      } finally {
+        await act(async () => {
+          settingsBinding.unmount();
+        });
+        vi.unstubAllGlobals();
+        mockState.customClient = null;
+      }
+    }
+  });
+});
