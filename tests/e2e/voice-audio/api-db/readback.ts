@@ -689,6 +689,20 @@ export function bindVoiceAudioReadback(
           "Expected one command receipt for the confirmed booking intent",
         );
 
+        // V0088 makes voice_intent_id unique, while V0147 allows multiple
+        // intents per call. Check the generated confirmation column across
+        // the run before narrowing the repository read to the original ID.
+        const { rows: confirmedOrders } = await tx.query<{ order_id: string }>(
+          `SELECT order_id FROM ops.phase1_owned_orders
+            WHERE customer_confirmation_id = $1 LIMIT 2`,
+          [confirmation.confirmationId],
+        );
+        requireState(
+          confirmedOrders.length === 1 &&
+            confirmedOrders[0]?.order_id === input.orderId,
+          "Expected exactly one order matching the consumed confirmation and receipt",
+        );
+
         const dispatch = await owned.loadOrderActionContext({
           orderId: input.orderId,
         });

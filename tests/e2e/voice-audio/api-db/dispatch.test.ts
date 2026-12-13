@@ -10,6 +10,8 @@ import { DatabaseService } from "../../../../apps/api/src/common/db";
 import { computePayloadHash } from "../../../../apps/api/src/common/idempotency";
 import { assertAutonomousServiceArea } from "../../../../apps/api/src/modules/service-area/autonomous-service-area";
 import { ServiceAreaService } from "../../../../apps/api/src/modules/service-area/service-area.service";
+import { VoiceBookingAuthorizationService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
 import {
   assertAwaitingFirstDispatch,
@@ -185,6 +187,7 @@ function booking({
     order_id: input.orderId,
   };
   const intent = { ...row, status: "committed" };
+  const intents = [intent];
   const prepared = {
     ...input.presentation.proposal,
     payload: confirmedPayload,
@@ -350,11 +353,16 @@ function booking({
     status: "completed",
   };
   const workRows = [work];
+  const orders = [order];
+  let inReadTransaction = false;
   let closed = false;
   const result = (value?: unknown) => ({
     rows: value ? [structuredClone(value)] : [],
   });
   async function query(sql: string, args: unknown[]) {
+    if (sql === "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+      inReadTransaction = true;
+    if (/^(ROLLBACK|COMMIT)/.test(sql)) inReadTransaction = false;
     if (/^(BEGIN|SET TRANSACTION|ROLLBACK|COMMIT)/.test(sql)) return result();
     if (sql.includes("FROM crm.phase1_call_sessions")) {
       expect(args).toEqual([input.sessionId]);
@@ -368,6 +376,15 @@ function booking({
       return result(!missingCommand && command);
     }
     if (sql.includes("FROM ops.phase1_owned_orders")) {
+      if (sql.includes("WHERE customer_confirmation_id = $1")) {
+        expect(inReadTransaction).toEqual(true);
+        expect(args).toEqual([input.confirmationId]);
+        return {
+          rows: orders
+            .filter((candidate) => candidate.customerConfirmationId === args[0])
+            .map(({ orderId }) => ({ order_id: orderId })),
+        };
+      }
       expect(args).toEqual([input.orderId]);
       return result({ record: graph });
     }
@@ -423,23 +440,35 @@ function booking({
       case "resource_scope":
         return result({ ...row, status: "active" });
       case "intent":
+        if (sql.includes("WHERE voice_session_id")) {
+          expect(args).toEqual([input.sessionId]);
+          return { rows: structuredClone(intents) };
+        }
         return result(intent);
       case "proposal":
         return result(proposal);
       case "confirmation":
         return result(confirmation);
-      case "command_receipt":
+      case "command_receipt": {
         if (sql.includes("WHERE intent_id = $1")) {
           expect(args).toEqual([input.intentId]);
-          return { rows: receipts.map(({ command_id }) => ({ command_id })) };
+          return {
+            rows: receipts
+              .filter((candidate) => candidate.intent_id === args[0])
+              .map(({ command_id }) => ({ command_id })),
+          };
         }
+        const matched = receipts.find(
+          (candidate) => candidate.intent_id === args[2],
+        );
         expect(args).toEqual([
           fixture.brandId,
           row.call_id,
-          input.intentId,
+          matched?.intent_id,
           row.action,
         ]);
-        return result(receipt);
+        return result(matched);
+      }
       case "call_resource_link":
       case "identity_grant":
         return result();
@@ -456,6 +485,9 @@ function booking({
   } as VoiceAudioDatabaseRun;
   const { createdBooking } = bindVoiceAudioReadback(run, fixture);
   return {
+    orders,
+    intents,
+    database: run.database,
     intent,
     proposal,
     evidence,
@@ -611,6 +643,99 @@ describe("confirmed booking ownership (offline PG row boundary)", () => {
     b.operation.command_id = second.command_id;
     await expect(b.readInitial()).rejects.toThrow("receipt");
   });
+});
+
+describe("orders per confirmation (offline PG row boundary)", () => {
+  async function addSecondBooking(
+    b: ReturnType<typeof booking>,
+    confirmationId: string,
+  ) {
+    const intentId = randomUUID();
+    const orderId = "other-order";
+    const operationRef = "other-operation";
+    const proposalRef = "other-proposal";
+    b.intents.unshift({
+      ...b.intent,
+      intent_id: intentId,
+      operation_ref: operationRef,
+      task_ref: "other-task",
+      bound_order_id: orderId,
+      target_resource_ref: orderId,
+    });
+    b.receipts.push({
+      ...b.receipt,
+      command_id: randomUUID(),
+      intent_id: intentId,
+      order_id: orderId,
+      payload_hash: createHash("sha256")
+        .update(JSON.stringify({ proposalRef, operationRef, intentId }))
+        .digest("hex"),
+    });
+    b.orders.push({
+      ...structuredClone(b.order),
+      orderId,
+      voiceIntentId: intentId,
+      customerConfirmationId: confirmationId,
+      bookingRequirements: {
+        ...b.requirements,
+        validationReference: proposalRef,
+      },
+    });
+    const auth = new VoiceBookingAuthorizationService(
+      new VoiceBookingRepository(b.database),
+    );
+    const ids = await b.database.withTransaction(() =>
+      auth.listAuthorizedOrderIds(input.sessionId, fixture.scopeId),
+    );
+    expect(ids.sort()).toEqual([input.orderId, orderId].sort());
+  }
+
+  it("accepts a second authorized booking with its own confirmation throughout replay", async () => {
+    const pending = booking();
+    pending.pending();
+    const first = await pending.read(false);
+    await addSecondBooking(pending, randomUUID());
+    expect(await pending.read(false)).toEqual(first);
+    const b = booking();
+    const before = await b.readInitial();
+    b.hangup();
+    const closed = await b.readInitial();
+    await addSecondBooking(b, randomUUID());
+    assertHangupReplay(before, closed, await b.readInitial());
+  });
+
+  it("rejects another authorized intent using the original confirmation on confirmation replay", async () => {
+    const b = booking();
+    b.pending();
+    assertAwaitingFirstDispatch(await b.read(false));
+    await addSecondBooking(b, input.confirmationId);
+    await expect(b.read(false)).rejects.toThrow("one order");
+  });
+
+  it("rejects a second order for the confirmation on hangup replay", async () => {
+    const b = booking();
+    await b.readInitial();
+    b.hangup();
+    await b.readInitial();
+    await addSecondBooking(b, input.confirmationId);
+    await expect(b.readInitial()).rejects.toThrow("one order");
+  });
+
+  it.each(["missing", "replaced", "unlinked duplicate"] as const)(
+    "rejects a confirmation link fault (%s) even if the original receipt and graph still match",
+    async (fault) => {
+      const b = booking();
+      if (fault !== "unlinked duplicate") b.orders.length = 0;
+      if (fault !== "missing")
+        b.orders.push({
+          ...b.order,
+          orderId: "different-order",
+          voiceIntentId: randomUUID(),
+          callId: "different-call",
+        });
+      await expect(b.readInitial()).rejects.toThrow("one order");
+    },
+  );
 });
 
 describe("confirmed booking requirements (offline PG row boundary)", () => {
