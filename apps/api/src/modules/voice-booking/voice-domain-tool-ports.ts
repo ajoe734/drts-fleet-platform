@@ -20,6 +20,9 @@ import {
   isRebook,
   latestRequest,
   matchesRequest,
+  matchesOriginalRoute,
+  originalLuggageCount,
+  originalTiming,
   isReplacementTask,
   replacementTaskRef,
   originalConditions,
@@ -1137,7 +1140,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         pickup_address: order?.pickup?.address ?? null,
         dropoff_address: order?.dropoff?.address ?? null,
         requested_at:
-          order?.bookingQualification?.requestedAt ?? order?.createdAt ?? null,
+          timing?.mode === "scheduled"
+            ? timing.pickup_at
+            : timing?.mode === "on_demand"
+              ? (order?.bookingQualification?.requestedAt ??
+                order?.createdAt ??
+                null)
+              : null,
       });
     }
     return this.ok("list_bookings", { bookings: items }, corr);
@@ -1174,6 +1183,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+    const timing = order && originalTiming(order);
     return this.ok(
       "get_booking",
       {
@@ -1190,13 +1200,22 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           : {}),
         service_product_code: order?.serviceProductCode ?? null,
         passenger_count: order?.bookingRequirements?.passengerCount ?? null,
+        luggage_count: order ? originalLuggageCount(order) : null,
+        luggage_size: order?.bookingRequirements?.luggageSize ?? null,
+        timing_mode: timing?.mode ?? null,
         required_capabilities:
           order?.bookingRequirements?.requiredCapabilities ?? null,
         dispatch_announcement: proj?.announcement ?? null,
         pickup_address: order?.pickup?.address ?? null,
         dropoff_address: order?.dropoff?.address ?? null,
         requested_at:
-          order?.bookingQualification?.requestedAt ?? order?.createdAt ?? null,
+          timing?.mode === "scheduled"
+            ? timing.pickup_at
+            : timing?.mode === "on_demand"
+              ? (order?.bookingQualification?.requestedAt ??
+                order?.createdAt ??
+                null)
+              : null,
         data_as_of: new Date().toISOString(),
       },
       corr,
@@ -1502,6 +1521,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const result = await this.qualifyReplacement(payload, locations, context);
     if (
       !result ||
+      !matchesOriginalRoute(request, order, result.bookingQualification) ||
       // R03 supports a timing-only edit on an already qualified ordinary
       // taxi. Do not turn that edit into a destructive two-step workflow.
       (order.runtimeProfileCode === "ordinary_taxi" &&

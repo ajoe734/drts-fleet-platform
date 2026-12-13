@@ -5,6 +5,7 @@ import type {
   VoiceAgentToolCall,
   VoiceResolvedLocation,
 } from "@drts/contracts";
+import { voiceAbsoluteTimeSchema } from "@drts/contracts";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import type {
   VoiceApplicationEventRecord,
@@ -50,6 +51,87 @@ export function requiresReplacement(order: OwnedOrderRecord, changes: Changes) {
   );
 }
 
+function normalizedTiming(timing: Booking["timing"]) {
+  if (timing.mode === "on_demand") return timing;
+  if (
+    !voiceAbsoluteTimeSchema.safeParse(timing.pickup_at).success ||
+    !Number.isFinite(Date.parse(timing.pickup_at))
+  )
+    return null;
+  return { ...timing, pickup_at: new Date(timing.pickup_at).toISOString() };
+}
+
+// Enterprise reservations can predate the qualification snapshot. Never
+// substitute order creation time for a missing or conflicting pickup time.
+export function originalTiming(
+  order: OwnedOrderRecord,
+): Booking["timing"] | null {
+  const q = order.bookingQualification;
+  const start = order.reservationWindowStart;
+  const mode = q?.timingMode ?? order.timingMode;
+  if (mode && order.timingMode && mode !== order.timingMode) return null;
+  if (
+    start != null ||
+    order.dispatchSemantics === "reservation" ||
+    mode === "scheduled"
+  ) {
+    if (
+      mode === "on_demand" ||
+      (start != null && q && Date.parse(start) !== Date.parse(q.requestedAt))
+    )
+      return null;
+    const pickup = start ?? q?.requestedAt;
+    return pickup
+      ? normalizedTiming({
+          mode: "scheduled",
+          pickup_at: pickup,
+          time_zone: q?.timeZone ?? "Asia/Taipei",
+        })
+      : null;
+  }
+  return mode === "on_demand" || order.dispatchSemantics === "realtime"
+    ? { mode: "on_demand" }
+    : null;
+}
+
+export function originalLuggageCount(order: OwnedOrderRecord) {
+  const count = order.bookingRequirements?.luggageCount;
+  if (
+    count != null &&
+    order.luggageCount != null &&
+    count !== order.luggageCount
+  )
+    return null;
+  return count ?? order.luggageCount ?? null;
+}
+
+export function matchesOriginalRoute(
+  request: VoiceApplicationEventRecord,
+  order: OwnedOrderRecord,
+  qualification: BookingQualification,
+) {
+  const fields = request.publicProjection.fields;
+  if (!Array.isArray(fields)) return false;
+  return (["pickup", "dropoff"] as const).every((key) => {
+    if (
+      fields.includes(key + "_location_ref") ||
+      (key === "pickup" && fields.includes("pickup_point_ref"))
+    )
+      return true;
+    const from = order[key];
+    const to = qualification[key].address;
+    const entrance = order.bookingQualification?.[key].entranceId;
+    return (
+      !!from?.address &&
+      from.lat === to.lat &&
+      from.lng === to.lng &&
+      (from.normalizedAddress ?? from.address) ===
+        (to.normalizedAddress ?? to.address) &&
+      (entrance == null || entrance === qualification[key].entranceId)
+    );
+  });
+}
+
 export function originalConditions(order: OwnedOrderRecord) {
   return computePayloadHash({
     booking: order.orderId,
@@ -60,6 +142,15 @@ export function originalConditions(order: OwnedOrderRecord) {
     deadline: order.cancelableUntil,
     dispatch: order.dispatchSemantics,
     requirements: order.bookingRequirements,
+    qualification: order.bookingQualification,
+    timingMode: order.timingMode,
+    windowStart: order.reservationWindowStart,
+    windowEnd: order.reservationWindowEnd,
+    luggageCount: order.luggageCount,
+    pickup: order.pickup,
+    dropoff: order.dropoff,
+    vehiclePreference: order.vehiclePreference,
+    notes: order.notes,
   });
 }
 
@@ -74,16 +165,18 @@ export function requestProjection(
   scopeVersion: number,
 ) {
   const baseline = order.bookingRequirements;
+  // An unknown passenger count, time or luggage count cannot match any
+  // concrete offer unless the caller explicitly changed that field.
   const required = {
-    ...(baseline
-      ? {
-          passenger_count: baseline.passengerCount,
-          luggage_count: baseline.luggageCount,
-          luggage_size: baseline.luggageSize,
-          required_capabilities: baseline.requiredCapabilities,
-        }
-      : {}),
+    passenger_count: baseline?.passengerCount ?? null,
+    luggage_count: originalLuggageCount(order),
+    luggage_size: baseline?.luggageSize ?? "standard",
+    required_capabilities: baseline?.requiredCapabilities ?? [],
+    passenger_instructions: order.notes ?? null,
     ...changes,
+    timing: changes.timing
+      ? normalizedTiming(changes.timing)
+      : originalTiming(order),
   };
   return {
     booking_ref: order.orderId,
@@ -109,9 +202,13 @@ export function matchesRequest(
     luggage_count: 0,
     luggage_size: "standard",
     required_capabilities: [],
+    passenger_instructions: null,
     ...args,
+    timing: normalizedTiming(args.timing),
   };
   return (
+    offered.timing != null &&
+    !order.vehiclePreference &&
     event.taskRef === args.task_ref &&
     event.resourceVersion === String(order.aggregateVersion) &&
     p.original_hash === originalConditions(order) &&
