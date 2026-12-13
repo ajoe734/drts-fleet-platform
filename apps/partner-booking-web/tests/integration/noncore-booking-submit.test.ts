@@ -11,6 +11,7 @@ import {
 } from "@testing-library/react";
 import { BRAND_TEMPLATES } from "@drts/ui-tokens";
 import type { PartnerChannelEntryRecord } from "@drts/contracts";
+import ProgramSite from "@/app/[tenantSlug]/program/site/page";
 import { PartnerBookingForm } from "@/components/partner-booking-form";
 import {
   createDefaultPartnerBookingDraft,
@@ -18,6 +19,15 @@ import {
   type PartnerBookingSubmission,
 } from "@/lib/partner-booking-form";
 import { submitPartnerProgramBooking } from "@/lib/submit-partner-booking";
+
+vi.mock("next/headers", () => ({
+  cookies: async () => ({
+    get: (name: string) =>
+      name.startsWith("drts_partner_embed_session_sim-")
+        ? { value: "SIM-server-only-bearer" }
+        : undefined,
+  }),
+}));
 
 afterEach(() => {
   cleanup();
@@ -76,7 +86,13 @@ function transport(
     entryPath: null,
     themeAccent: null,
     brandingMetadata: null,
-    eligibilityContract: null,
+    eligibilityContract: {
+      contractId: "SIM-reference",
+      adapterKind: "issuer_reference_lookup",
+      adapterCode: "sim",
+      adapterVersion: "v1",
+      eligibilityMode: "reference_required",
+    },
     revokedAt: null,
     revokedBy: null,
     revokeReason: null,
@@ -109,14 +125,37 @@ function transport(
       data,
       meta: { requestId: "SIM-request", timestamp: "2026-11-11T00:00:00Z" },
     });
+  const scope = {
+    tenantId: entry.tenantId,
+    partnerId: entry.partnerId,
+    partnerEntrySlug: entry.entrySlug,
+    partnerProgramId: entry.programId,
+  };
+  const verification = () => ({
+    ...scope,
+    eligibilityVerificationId: "SIM-verified-" + verificationCount,
+    verificationStatus: eligibilityStatus,
+    partnerProgramCode: entry.programCode,
+    businessDispatchSubtype: subtype,
+    adapterCode: "sim",
+    adapterVersion: "v1",
+    contractSnapshot: entry.eligibilityContract,
+    manualFallback: { required: false },
+    expiresAt: "2099-01-01T00:00:00Z",
+    decisionSource: "issuer_reference_lookup",
+    issuerAuthorizationRef: "SIM-issuer-only",
+  });
   const record = (readPath = "") => ({
+    ...scope,
+    businessDispatchSubtype: subtype,
     bookingId,
     orderId,
     orderStatus: "created",
     status: "created",
     reservationWindowStart: commands.at(-1)?.reservationWindowStart,
     reservationWindowEnd: commands.at(-1)?.reservationWindowEnd,
-    eligibilityVerificationId: commands.at(-1)?.eligibilityVerificationId,
+    eligibilityVerificationId:
+      commands.at(-1)?.eligibilityVerificationId ?? null,
     partnerBookingDetails: (() => {
       const details = structuredClone(
         commands.at(-1)?.partnerBookingDetails,
@@ -170,13 +209,23 @@ function transport(
             partnerEntrySlug: entry.entrySlug,
           },
         });
+      if (path === "/api/auth/session")
+        return envelope({
+          active: true,
+          identity: {
+            ...scope,
+            actorId: "SIM-server-issued-passenger",
+            actorType: "referral_passenger",
+            realm: "partner",
+            roles: ["referral_passenger"],
+          },
+        });
       if (path === "/api/partner/eligibility/verify") {
         verificationCount++;
-        return envelope({
-          eligibilityVerificationId: "SIM-verified-" + verificationCount,
-          verificationStatus: eligibilityStatus,
-        });
+        return envelope(verification());
       }
+      if (path === "/api/partner/eligibility/SIM-verified-1")
+        return envelope(verification());
       if (path === "/api/partner/bookings") {
         commands.push(body!);
         if (createFailures-- > 0)
@@ -1068,3 +1117,130 @@ it.each(["manual", "cleared"] as const)(
     expect(f.commands[0]).not.toHaveProperty("paymentStatus");
   },
 );
+
+describe("standalone program site", () => {
+  async function open(f: ReturnType<typeof transport>) {
+    vi.stubGlobal("React", React);
+    return render(
+      await ProgramSite({
+        params: Promise.resolve({ tenantSlug: f.entry.entrySlug }),
+      }),
+    );
+  }
+
+  it.each(["travel_agency_transfer", "insurance_replacement_vehicle"] as const)(
+    "verifies the reference then creates and reads both %s records from the site form",
+    async (subtype) => {
+      const f = transport(subtype);
+      const { container } = await open(f);
+      fireEvent.change(screen.getByLabelText("合作方提供的資格參考碼"), {
+        target: { value: "SIM-issuer-reference" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "確認資格" }));
+      const submit = await screen.findByRole("button", { name: "建立預約" });
+      const draft = draftFor();
+      const fields =
+        subtype === "travel_agency_transfer"
+          ? {
+              "團體 / 訂單參照": draft.groupCode,
+              團體席次: draft.groupSize,
+              行程連結: draft.itineraryLink,
+              導遊聯絡姓名: draft.guideName,
+              導遊聯絡電話: draft.guidePhone,
+              集合點: draft.meetingPoint,
+              "乘客名單 / roster": draft.rosterPassengers,
+              行李件數: draft.luggageCount,
+            }
+          : {
+              理賠案號: draft.claimNumber,
+              保單號碼: draft.policyNumber,
+              理賠參照: draft.claimReference,
+              理賠申請人: draft.claimantName,
+              承辦人: draft.caseHandler,
+              代步車輛資格: draft.replacementVehicleClass,
+            };
+      for (const [label, value] of Object.entries({
+        乘客姓名: draft.passengerName,
+        乘客電話: draft.passengerPhone,
+        ...fields,
+      })) {
+        fireEvent.change(screen.getByLabelText(label), { target: { value } });
+      }
+      await chooseActualMapLocations(container);
+      await waitFor(() =>
+        expect((submit as HTMLButtonElement).disabled).toBe(false),
+      );
+      fireEvent.click(submit);
+      await screen.findByTestId("partner-booking-confirmation");
+      expect(screen.getByTestId("partner-booking-id").textContent).toBe(
+        f.bookingId,
+      );
+      expect(screen.getByTestId("partner-order-id").textContent).toBe(
+        f.orderId,
+      );
+      expect(f.commands).toHaveLength(1);
+      expect(f.commands[0]).toMatchObject({
+        eligibilityVerificationId: "SIM-verified-1",
+        businessDispatchSubtype: subtype,
+        partnerBookingDetails:
+          subtype === "travel_agency_transfer"
+            ? { subtype, groupCode: draft.groupCode }
+            : { subtype, claimNumber: draft.claimNumber },
+      });
+      expect(
+        f.calls.filter((c) => c.path.endsWith("/verify")).map((c) => c.body),
+      ).toEqual([
+        {
+          entrySlug: f.entry.entrySlug,
+          referenceToken: "SIM-issuer-reference",
+        },
+      ]);
+      expect(f.calls.slice(-2).map((c) => c.path)).toEqual([
+        "/api/partner/bookings/" + f.bookingId,
+        "/api/partner/orders/" + f.orderId,
+      ]);
+      expect(f.calls.some((c) => c.path.endsWith("handoff"))).toBe(false);
+      expect(container.innerHTML).not.toMatch(
+        /SIM-issuer|SIM-server-only|program\/site\/success/,
+      );
+    },
+    15000,
+  );
+
+  it.each(["travel_agency_transfer", "insurance_replacement_vehicle"] as const)(
+    "does not open a %s booking for a pending claim or reference",
+    async (subtype) => {
+      const f = transport(subtype);
+      f.manualReview();
+      await open(f);
+      fireEvent.change(screen.getByLabelText("合作方提供的資格參考碼"), {
+        target: { value: "SIM-pending" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "確認資格" }));
+      await screen.findByText("資格待人工確認");
+      expect(screen.queryByRole("button", { name: "建立預約" })).toBeNull();
+      expect(f.commands).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    { eligibilityContract: null },
+    { status: "inactive" },
+    { activeFlag: false },
+    { programId: "" },
+    { businessDispatchSubtype: "corporate_dispatch" },
+    { eligibilityMode: "bank_card_inline" },
+  ])(
+    "shows closed for an unconfigured or unsupported program %j",
+    async (change) => {
+      const f = transport("insurance_replacement_vehicle");
+      Object.assign(f.entry, change);
+      await open(f);
+      await screen.findByText("本方案尚未開放線上預約。");
+      expect(screen.queryByRole("button")).toBeNull();
+      expect(f.calls.map((c) => c.path)).toEqual([
+        "/api/partner/entries/" + f.entry.entrySlug,
+      ]);
+    },
+  );
+});

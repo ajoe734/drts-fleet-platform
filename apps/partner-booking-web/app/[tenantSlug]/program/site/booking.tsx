@@ -45,7 +45,7 @@ export async function prepareBooking(
         : { referenceToken: code },
     );
     const status = siteDecision(entry, record);
-    if (status !== "eligible") return { status };
+    if (status !== "eligible") return { status } as const;
     verificationId = record.eligibilityVerificationId;
     if (businessDispatchSubtype === "credit_card_airport_transfer")
       cardProgram = record.cardProgramCode;

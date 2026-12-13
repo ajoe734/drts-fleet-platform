@@ -15,6 +15,7 @@ import { prepareBooking } from "./booking";
 import { SiteEligibility } from "./site-eligibility";
 
 export type SiteSearch = {
+  [key: string]: string | string[] | undefined;
   issuerSession?: string | string[];
   signInFailed?: string | string[];
 };

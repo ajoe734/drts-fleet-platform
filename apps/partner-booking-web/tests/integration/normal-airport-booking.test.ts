@@ -11,6 +11,13 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import ProgramSite from "@/app/[tenantSlug]/program/site/page";
+import { prepareBooking } from "@/app/[tenantSlug]/program/site/booking";
+import { siteContent } from "@/app/[tenantSlug]/program/site/site";
+import {
+  loadSiteEntry,
+  siteScope,
+} from "@/app/[tenantSlug]/program/site/authority";
 import EligibilityPage from "@/app/[tenantSlug]/(public)/eligibility/page";
 import BookPage from "@/app/[tenantSlug]/(authenticated)/book/page";
 import ConfirmedPage from "@/app/[tenantSlug]/(authenticated)/confirmed/page";
@@ -27,7 +34,19 @@ import {
 import { submitPartnerProgramBooking } from "@/lib/submit-partner-booking";
 
 vi.mock("@/lib/server-locale", () => ({ getServerLocale: async () => "zh" }));
+const jar = new Map<string, string>();
+const setCookie = vi.fn((name: string, value: string, _options: unknown) => {
+  jar.set(name, value);
+});
+vi.mock("next/headers", () => ({
+  cookies: async () => ({
+    get: (name: string) => ({ value: jar.get(name) }),
+    set: setCookie,
+  }),
+}));
 afterEach(() => {
+  jar.clear();
+  setCookie.mockClear();
   cleanup();
   clearPartnerEntryAuthorityCacheForTests();
   vi.unstubAllGlobals();
@@ -49,6 +68,13 @@ function fixture(mode = "bank_card_inline") {
     businessDispatchSubtype: "credit_card_airport_transfer",
     authMode: "partner_api_key",
     eligibilityMode: mode,
+    eligibilityContract: {
+      contractId: "SIM-card",
+      adapterKind: "issuer_card_lookup",
+      adapterCode: "sim",
+      adapterVersion: "v1",
+      eligibilityMode: mode,
+    },
     status: "active",
     activeFlag: true,
     auditMetadata: {
@@ -91,6 +117,34 @@ function fixture(mode = "bank_card_inline") {
     },
   ];
   const verificationId = "elig-SIM-authority-airport-result";
+  const verification = {
+    eligibilityVerificationId: verificationId,
+    tenantId: entry.tenantId,
+    partnerId: entry.partnerId,
+    partnerProgramId: entry.programId,
+    partnerProgramCode: entry.programCode,
+    partnerEntrySlug: entry.entrySlug,
+    businessDispatchSubtype: entry.businessDispatchSubtype,
+    cardProgramCode: "SIM card program",
+    benefitReference: "SIM-benefit-private",
+    issuerAuthorizationRef: "SIM-issuer-private",
+    adapterCode: "sim",
+    adapterVersion: "v1",
+    contractSnapshot: entry.eligibilityContract,
+    manualFallback: { required: false },
+    expiresAt: "2099-01-01T00:00:00Z",
+    decisionSource: "issuer_realtime",
+    requestMetadata: {
+      cardholderName: "SIM untrusted holder",
+      flightNo: "SIM untrusted flight",
+    },
+  };
+  const principal = {
+    actorId: "SIM-airport-passenger",
+    partnerId: entry.partnerId,
+  };
+  let rejectIngress = false;
+  let wrongReadback = false;
   const orderId = "6ddfa143-f827-4c97-8d42-92533d31e334";
   const bookingId = "booking-SIM-airport-result";
   const record = () => {
@@ -102,7 +156,7 @@ function fixture(mode = "bank_card_inline") {
       orderNo: "SIM-AIRPORT-ORDER",
       tenantId: entry.tenantId,
       partnerId: entry.partnerId,
-      partnerProgramId: entry.programId,
+      partnerProgramId: wrongReadback ? "other" : entry.programId,
       partnerEntrySlug: entry.entrySlug,
       businessDispatchSubtype: entry.businessDispatchSubtype,
       status: "created",
@@ -239,6 +293,11 @@ function fixture(mode = "bank_card_inline") {
       }
       if (url.pathname === "/api/partner/entries/" + entry.entrySlug)
         return envelope(entry);
+      if (url.pathname === "/api/partner/ingress/handoff" && rejectIngress)
+        return Response.json(
+          { error: { code: "PARTNER_ISSUER_SESSION_INVALID" } },
+          { status: 401 },
+        );
       if (url.pathname === "/api/partner/ingress/handoff")
         return envelope({
           accessToken: "SIM-server-only-airport-session",
@@ -265,15 +324,17 @@ function fixture(mode = "bank_card_inline") {
           active: true,
           identity: {
             actorType: "referral_passenger",
-            actorId: "SIM-airport-passenger",
+            actorId: principal.actorId,
             realm: "partner",
             roles: ["referral_passenger"],
             tenantId: entry.tenantId,
-            partnerId: entry.partnerId,
+            partnerId: principal.partnerId,
             partnerProgramId: entry.programId,
             partnerEntrySlug: entry.entrySlug,
           },
         });
+      if (url.pathname === "/api/partner/eligibility/" + verificationId)
+        return envelope({ ...verification, verificationStatus });
       if (url.pathname === "/api/partner/eligibility/verify") {
         if (verificationFailure)
           return Response.json(
@@ -286,7 +347,7 @@ function fixture(mode = "bank_card_inline") {
             { status: 503 },
           );
         return envelope({
-          eligibilityVerificationId: verificationId,
+          ...verification,
           verificationStatus,
           verificationReasonCode: "SIM-EXTERNAL-ISSUER-" + verificationStatus,
         });
@@ -386,6 +447,14 @@ function fixture(mode = "bank_card_inline") {
     });
   return {
     entry,
+    verification,
+    principal,
+    rejectIngress: () => {
+      rejectIngress = true;
+    },
+    wrongReadback: () => {
+      wrongReadback = true;
+    },
     calls,
     commands,
     draft,
@@ -1139,5 +1208,227 @@ describe("normal airport map provider concurrent health reads", () => {
       [{ operation: "health" }],
       [{ operation: "health" }],
     ]);
+  });
+});
+
+const siteCookie = "drts_partner_embed_session_sim-airport";
+
+async function signIn(f: ReturnType<typeof fixture>, failed = false) {
+  const entry = (await loadSiteEntry(f.entry.entrySlug))!;
+  const form = await siteContent(
+    entry,
+    { issuerSession: "SIM-signed", partnerUserRef: "untrusted" },
+    "zh",
+  );
+  expect(form.type).toBe("form");
+  expect(
+    f.calls.every((call) => call.path.startsWith("/api/partner/entries/")),
+  ).toBe(true);
+  await expect(form.props.action()).rejects.toMatchObject({
+    digest: expect.stringContaining(
+      "/sim-airport/program/site" + (failed ? "?signInFailed=1" : ";"),
+    ),
+  });
+}
+
+async function approvedForm(f: ReturnType<typeof fixture>) {
+  const entry = (await loadSiteEntry(f.entry.entrySlug))!;
+  const result = await prepareBooking(
+    {
+      slug: entry.entrySlug,
+      scope: siteScope(entry),
+      actorId: f.principal.actorId,
+    },
+    "zh",
+    "1234",
+  );
+  if (result.status !== "ready") throw new Error("Expected an approved form");
+  return result.form.props.submitBookingAction as (
+    submission: PartnerBookingSubmission,
+  ) => Promise<{ ok: boolean; errorCode?: string }>;
+}
+
+describe("standalone airport site", () => {
+  it("exchanges once, verifies, uses the authenticated map and retries the same booking after failed readback", async () => {
+    const f = fixture();
+    await signIn(f);
+    expect(setCookie).toHaveBeenCalledWith(
+      siteCookie,
+      "SIM-server-only-airport-session",
+      expect.objectContaining({
+        httpOnly: true,
+        secure: true,
+        sameSite: "lax",
+        path: "/sim-airport",
+      }),
+    );
+    const { container } = render(
+      await ProgramSite(
+        args({
+          eligibilityVerificationId: "forged",
+          cardholderName: "untrusted",
+          flightNo: "untrusted",
+        }),
+      ),
+    );
+    fireEvent.change(screen.getByLabelText("卡號末四碼"), {
+      target: { value: "1234" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "確認資格" }));
+    const tier = await screen.findByLabelText("卡別");
+    expect((tier as HTMLInputElement).value).toBe("SIM card program");
+    expect(container.innerHTML).not.toMatch(
+      /untrusted|forged|SIM-issuer-private|SIM-benefit-private|SIM-server-only|BR198|0912-555-401/,
+    );
+    for (const [label, value] of [
+      ["乘客姓名", "SIM passenger"],
+      ["乘客電話", "0900000000"],
+      ["航班號碼", "SIM-101"],
+      ["航廈", "SIM T1"],
+      ["接送方向", "pickup"],
+    ] as const) {
+      const input = screen.getByLabelText(label);
+      expect((input as HTMLInputElement).value).toBe("");
+      fireEvent.change(input, { target: { value } });
+    }
+    await chooseMapLocations(container);
+    const submit = screen.getByRole("button", { name: "建立預約" });
+    await waitFor(() =>
+      expect((submit as HTMLButtonElement).disabled).toBe(false),
+    );
+    f.failRead();
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    await screen.findByText(/PARTNER_AUTHORITY_UNAVAILABLE/);
+    expect(screen.queryByTestId("partner-booking-confirmation")).toBeNull();
+    expect(f.commands).toHaveLength(1);
+    fireEvent.click(submit);
+    await screen.findByTestId("partner-booking-confirmation");
+    expect(screen.getByTestId("partner-booking-id").textContent).toBe(
+      f.bookingId,
+    );
+    expect(screen.getByTestId("partner-order-id").textContent).toBe(f.orderId);
+    expect(f.commands).toHaveLength(2);
+    expect(f.commands[0]).toMatchObject({
+      idempotencyKey: expect.any(String),
+      eligibilityVerificationId: f.verificationId,
+      flightNo: "SIM-101",
+      passenger: { name: "SIM passenger", phone: "0900000000" },
+    });
+    expect(f.commands[0]).toEqual(f.commands[1]);
+    expect(
+      f.calls.filter((c) => c.path.endsWith("handoff")).map((c) => c.body),
+    ).toEqual([
+      {
+        entrySlug: f.entry.entrySlug,
+        partnerUserRef: "",
+        issuerSession: "SIM-signed",
+      },
+    ]);
+    expect(
+      f.calls.filter((c) => c.path.endsWith("verify")).map((c) => c.body),
+    ).toEqual([{ entrySlug: f.entry.entrySlug, cardLast4: "1234" }]);
+    for (const call of f.calls.filter(
+      (c) => !c.path.includes("/entries/") && !c.path.endsWith("handoff"),
+    )) {
+      expect(call.headers.get("Authorization")).toBe(
+        "Bearer SIM-server-only-airport-session",
+      );
+      expect(call.headers.get("x-tenant-id")).toBe(f.entry.tenantId);
+    }
+    cleanup();
+    render(
+      await ConfirmedPage({
+        params: args().params,
+        searchParams: Promise.resolve({ bookingId: f.bookingId }),
+      }),
+    );
+    expect(document.body.textContent).toContain(f.bookingId);
+    expect(f.calls.filter((c) => c.path.endsWith("handoff"))).toHaveLength(1);
+  }, 15000);
+
+  it("does not reuse the previous account when fresh signed ingress fails", async () => {
+    const f = fixture();
+    jar.set(siteCookie, "old-session");
+    f.rejectIngress();
+    await signIn(f, true);
+    render(await ProgramSite(args({ signInFailed: "1" })));
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(setCookie).not.toHaveBeenCalled();
+    expect(f.calls.some((c) => c.path === "/api/auth/session")).toBe(false);
+  });
+
+  it.each([
+    ["manual_review", {}, "manual_review"],
+    ["ineligible", {}, "ineligible"],
+    ["eligible", { issuerAuthorizationRef: null }, "manual_review"],
+    ["eligible", { cardProgramCode: null }, "manual_review"],
+    ["eligible", { benefitReference: null }, "manual_review"],
+    ["eligible", { tenantId: "another" }, "failed"],
+    ["eligible", { partnerId: "another" }, "failed"],
+    ["eligible", { partnerProgramId: "another" }, "failed"],
+    ["eligible", { partnerEntrySlug: "another" }, "failed"],
+    ["eligible", { expiresAt: "2001-01-01T00:00:00Z" }, "failed"],
+    ["eligible", { eligibilityVerificationId: "" }, "failed"],
+  ] as const)("blocks %s with %j", async (status, change, expected) => {
+    const f = fixture();
+    jar.set(siteCookie, "session");
+    f.setVerification(status);
+    Object.assign(f.verification, change);
+    render(await ProgramSite(args()));
+    fireEvent.change(screen.getByLabelText("卡號末四碼"), {
+      target: { value: "1234" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "確認資格" }));
+    await waitFor(() =>
+      expect(
+        document
+          .querySelector("[data-verification-status]")
+          ?.getAttribute("data-verification-status"),
+      ).toBe(expected),
+    );
+    expect(screen.queryByRole("button", { name: "建立預約" })).toBeNull();
+    expect(f.commands).toHaveLength(0);
+  });
+
+  it("rejects client replacement, changed authority decision, account switch, logout and program changes before booking", async () => {
+    const f = fixture();
+    jar.set(siteCookie, "session");
+    const submit = await approvedForm(f);
+    expect(
+      await submit({ ...f.submission, eligibilityVerificationId: "other" }),
+    ).toMatchObject({ errorCode: "ELIGIBILITY_VERIFICATION_MISMATCH" });
+    f.setVerification("manual_review");
+    expect(await submit(f.submission)).toMatchObject({
+      errorCode: "ELIGIBILITY_NOT_APPROVED",
+    });
+    f.setVerification("eligible");
+    f.principal.actorId = "other";
+    expect(await submit(f.submission)).toMatchObject({
+      errorCode: "PARTNER_SESSION_UNAVAILABLE",
+    });
+    f.principal.actorId = "SIM-airport-passenger";
+    jar.clear();
+    expect(await submit(f.submission)).toMatchObject({
+      errorCode: "PARTNER_SESSION_UNAVAILABLE",
+    });
+    jar.set(siteCookie, "session");
+    f.entry.programId = "other";
+    expect(await submit(f.submission)).toMatchObject({
+      errorCode: "PARTNER_SESSION_UNAVAILABLE",
+    });
+    expect(f.commands).toHaveLength(0);
+  });
+
+  it("rejects an otherwise matching read from another program", async () => {
+    const f = fixture();
+    jar.set(siteCookie, "session");
+    const submit = await approvedForm(f);
+    f.wrongReadback();
+    expect(await submit(f.submission)).toMatchObject({
+      ok: false,
+      errorCode: "PARTNER_BOOKING_READBACK_MISMATCH",
+    });
+    expect(f.commands).toHaveLength(1);
   });
 });
