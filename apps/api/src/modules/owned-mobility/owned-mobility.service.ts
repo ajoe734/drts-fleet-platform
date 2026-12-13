@@ -236,7 +236,6 @@ import { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligib
 import { SandboxFallbackCostPolicyResolverService } from "../billing-settlement/sandbox-fallback-cost-policy-resolver.service";
 import { RuntimeEligibilityEvaluator } from "../vehicle-eligibility/runtime-eligibility-evaluator.service";
 import { ServiceAreaService } from "../service-area/service-area.service";
-import { DriverDeviceSessionRepository } from "../auth/driver-device-session.repository";
 import { ShiftAttendanceService } from "../shift-attendance/shift-attendance.service";
 import { ForwarderService } from "../forwarder/forwarder.service";
 import {
@@ -726,8 +725,6 @@ export class OwnedMobilityService
     private readonly driverSettingsService?: DriverSettingsService,
     @Inject(forwardRef(() => ShiftAttendanceService))
     private readonly shifts?: ShiftAttendanceService,
-    @Inject(DriverDeviceSessionRepository)
-    private readonly devices?: DriverDeviceSessionRepository,
     @Inject(forwardRef(() => ForwarderService))
     private readonly forwarder?: ForwarderService,
   ) {}
@@ -843,6 +840,9 @@ export class OwnedMobilityService
     const replay = executor.getReceipt(key);
     const offer = await executor.requestDispatch(orderId, options);
     if (!replay) await this.tryAutoAcceptOffer(offer, options?.requestId);
+    if (offer.status === "offered" && offer.assignmentId &&
+        executor.getReceipt(`assignment:${offer.assignmentId}:accept`)?.status === "succeeded")
+      return { ...offer, status: "already_assigned" as const };
     return offer;
   }
 
@@ -861,7 +861,7 @@ export class OwnedMobilityService
       return;
     const executor = this.getAutonomousDispatchExecutor();
     const operationKey = `assignment:${offer.assignmentId}:auto_accept`;
-    if (executor.getReceipt(operationKey)) return;
+    if (executor.getReceipt(operationKey) || executor.getReceipt(`assignment:${offer.assignmentId}:accept`)) return;
     try {
       const settings = (
         await this.driverSettingsService.readForDispatch([offer.driverId])
@@ -9360,7 +9360,7 @@ export class OwnedMobilityService
   }
 
   private async liveOwnedLocation(driverId: string, vehicleId: string) {
-    if (!this.devices || !this.shifts || !this.forwarder) return null;
+    if (!this.shifts || !this.forwarder) return null;
     const tracking =
       await this.regulatoryRegistryService.getDriverTrackingStatus(driverId);
     const location = tracking.currentLocation;
@@ -9375,14 +9375,16 @@ export class OwnedMobilityService
       tracking.lastHeartbeatReceivedAt !== location.updatedAt
     )
       return null;
-    const [bindings, shifts] = await Promise.all([
-      this.devices.findActiveBindingsByDriverId(driverId),
-      this.shifts.listShifts(driverId),
-    ]);
+    // In no-DB mode device registration/revocation updates the driver's
+    // profile, exposed by the registry. DB acceptance locks the IAM row.
+    const shifts = await this.shifts.listShifts(driverId);
+    const driver = this.regulatoryRegistryService
+      .listDrivers()
+      .find((row) => row.driverId === driverId);
     if (
-      !bindings.some(
+      !driver?.dispatchEligible ||
+      !driver.deviceBindings.some(
         (binding) =>
-          binding.driverId === driverId &&
           binding.deviceId === tracking.lastDeviceId &&
           binding.status === "active" &&
           !binding.revokedAt &&
@@ -9745,6 +9747,8 @@ export class OwnedMobilityService
           dispatchJob,
         });
       }
+      if (task.status === "accepted" && assignment.status === "accepted")
+        return this.cloneTask(task);
       this.assertDriverTaskTransition(task, "accepted");
       task.status = "accepted";
       task.acceptedAt = command.acceptedAt;

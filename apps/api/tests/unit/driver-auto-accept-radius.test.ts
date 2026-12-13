@@ -6,7 +6,8 @@ import { EventEmitter2 } from "@nestjs/event-emitter";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OpsDispatchEventsService } from "../../src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
-import { DriverDeviceSessionRepository } from "../../src/modules/auth/driver-device-session.repository";
+import { DriverSettingsController } from "../../src/modules/driver-settings/driver-settings.controller";
+import type { BootstrapRequestIdentity } from "../../src/common/auth";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
 import { PlatformPresenceService } from "../../src/modules/platform-presence/platform-presence.service";
 import { ShiftAttendanceService } from "../../src/modules/shift-attendance/shift-attendance.service";
@@ -25,10 +26,11 @@ async function fixture(distanceKm: number | null = 0.1) {
   const events = new EventEmitter2();
   const audit = new AuditNotificationService();
   const dispatchEvents = new OpsDispatchEventsService(events);
+  const profiles = new DriverProfileService(audit);
   const registry = new RegulatoryRegistryService(
     dispatchEvents,
     audit,
-    new DriverProfileService(audit),
+    profiles,
   );
   const settings = new DriverSettingsService(audit);
   const args: ConstructorParameters<typeof OwnedMobilityService> = [
@@ -39,7 +41,6 @@ async function fixture(distanceKm: number | null = 0.1) {
     dispatchEvents,
   ];
   const presence = new PlatformPresenceService();
-  const devices = new DriverDeviceSessionRepository();
   const shifts = new ShiftAttendanceService(audit);
   const forwarder = new ForwarderService(registry, audit);
   args[18] = presence;
@@ -47,8 +48,7 @@ async function fixture(distanceKm: number | null = 0.1) {
   args[25] = createEnterpriseFareRepositoryStub();
   args[28] = settings;
   args[29] = shifts;
-  args[30] = devices;
-  args[31] = forwarder;
+  args[30] = forwarder;
   const mobility = new OwnedMobilityService(...args);
   if (distanceKm !== null)
     await registry.recordDriverLocation({
@@ -75,7 +75,7 @@ async function fixture(distanceKm: number | null = 0.1) {
     audit,
     presence,
     shifts,
-    devices,
+    profiles,
     forwarder,
   };
 }
@@ -245,17 +245,14 @@ async function readyDriver(
   const deviceId = "driver-phone";
   const vehicleId = "veh-demo-001";
   if (options.bound !== false)
-    await f.devices.saveBinding({
+    f.profiles.recordDeviceBinding(driverId, {
       bindingId: "binding-1",
-      driverId,
       deviceId,
       deviceLabel: null,
       status: "active",
       issuedAt: now,
       refreshedAt: now,
       revokedAt: null,
-      createdAt: now,
-      updatedAt: now,
     });
   if (options.working !== false)
     await f.shifts.clockIn({ driverId, vehicleId });
@@ -296,6 +293,7 @@ describe("automatic acceptance of a new owned offer", () => {
     const { mobility, orderId, audit } = await readyDriver();
     const offer = await mobility.executeAutoDispatch(orderId);
     expect(offer.driverId).toBe(driverId);
+    expect(offer.status).toBe("already_assigned");
     expect(mobility.getDriverTask(offer.taskId!).status).toBe("accepted");
     expect(mobility.getOrder(orderId).status).toBe("driver_accepted");
     await mobility.executeAutoDispatch(orderId);
@@ -325,5 +323,194 @@ describe("automatic acceptance of a new owned offer", () => {
     expect(mobility.getDriverTask(result.taskId!).status).toBe(
       "pending_acceptance",
     );
+  });
+});
+
+// Stop after the executor has published the offer to exercise competing
+// commands against the same assignment and reservation.
+async function pendingOffer() {
+  const f = await readyDriver();
+  const executor = f.mobility.getAutonomousDispatchExecutor();
+  const offer = await executor.requestDispatch(f.orderId);
+  expect(offer).toMatchObject({ status: "offered", driverId });
+  const taskId = offer.taskId!;
+  return { ...f, executor, offer, taskId };
+}
+
+describe("automatic acceptance revalidates the exact offer", () => {
+  it.each(["reject", "cancel", "replace", "manual"] as const)(
+    "does not undo a winning %s command",
+    async (action) => {
+      const { mobility, orderId, offer, taskId, audit } = await pendingOffer();
+      if (action === "reject")
+        await mobility.rejectDriverTask(taskId, { reasonCode: "unavailable" });
+      if (action === "cancel")
+        await mobility.cancelOwnedOrder(orderId, { reason: "changed plans" });
+      if (action === "manual")
+        await mobility.acceptDriverTask(taskId, { acceptedAt: now });
+      if (action === "replace")
+        await mobility.reassignDispatch({
+          dispatchJobId: offer.dispatchJobId,
+          driverId,
+          vehicleId: offer.vehicleId!,
+          reasonCode: "ops",
+        });
+      const before = mobility.getOrder(orderId);
+      const tasks = mobility.getDriverTasksForOrder(orderId);
+      await mobility.tryAutoAcceptOffer(offer);
+      expect(mobility.getDriverTasksForOrder(orderId)).toEqual(tasks);
+      expect(mobility.getOrder(orderId)).toEqual(before);
+      expect(
+        audit
+          .listAuditLogs()
+          .some((log) => log.actionName === "auto_accept_task"),
+      ).toBe(false);
+    },
+  );
+
+  it.each([
+    "deadline",
+    "round",
+    "offline",
+    "busy",
+    "forwarded",
+    "consent",
+    "config",
+    "clock-out",
+  ] as const)(
+    "blocks a late auto-accept after a change to %s",
+    async (change) => {
+      const {
+        mobility,
+        offer,
+        settings,
+        shifts,
+        registry,
+        presence,
+        orderId,
+        taskId,
+      } = await pendingOffer();
+      if (change === "deadline")
+        vi.setSystemTime(new Date(offer.acceptanceDeadline!));
+      if (change === "offline")
+        registry.updateDriverWorkState(driverId, { workState: "offline" });
+      if (change === "busy")
+        await presence.setBusy(driverId, "forwarder_sandbox");
+      if (change === "forwarded")
+        mobility.registerForwarderSource(orderId, "forwarder_sandbox");
+      if (change === "consent")
+        await settings.updateSettings(driverId, {
+          autoAcceptByPlatform: { owned: false },
+        });
+      if (change === "config")
+        vi.stubEnv("DRTS_OWNED_AUTO_ACCEPT_ALLOWED", "false");
+      if (change === "clock-out") await shifts.clockOut({ driverId });
+      await mobility.tryAutoAcceptOffer(
+        change === "round" ? { ...offer, round: offer.round + 1 } : offer,
+      );
+      expect(mobility.getDriverTask(taskId).status).toBe("pending_acceptance");
+      expect(mobility.getOrder(orderId).status).toBe("assigned");
+    },
+  );
+
+  it("keeps the first result during concurrent duplicate acceptance and a late rejection", async () => {
+    const { mobility, taskId, audit, offer } = await pendingOffer();
+    await Promise.all([
+      mobility.tryAutoAcceptOffer(offer),
+      mobility.tryAutoAcceptOffer(offer),
+    ]);
+    expect(mobility.getDriverTask(taskId).status).toBe("accepted");
+    await expect(
+      mobility.rejectDriverTask(taskId, { reasonCode: "late" }),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(
+      audit
+        .listAuditLogs()
+        .filter((log) => log.actionName === "auto_accept_task"),
+    ).toHaveLength(1);
+  });
+
+  it("ignores a redelivered offer when a driver opts in later", async () => {
+    const { mobility, settings, orderId } = await readyDriver({ optIn: false });
+    const first = await mobility.executeAutoDispatch(orderId);
+    await settings.updateSettings(driverId, {
+      autoAcceptByPlatform: { owned: true },
+    });
+    await mobility.executeAutoDispatch(orderId);
+    expect(mobility.getDriverTask(first.taskId!).status).toBe(
+      "pending_acceptance",
+    );
+  });
+
+  it("keeps business reservations manual even for a live opted-in driver", async () => {
+    const { mobility } = await readyDriver();
+    const { orderId } = await mobility.createTenantBooking(
+      {
+        businessDispatchSubtype: "enterprise_dispatch",
+        reservationWindowStart: new Date(Date.now() + 3600000).toISOString(),
+        reservationWindowEnd: new Date(Date.now() + 7200000).toISOString(),
+        pickup,
+        dropoff: { address: "Destination", lat: 24.27, lng: 120.55 },
+        passenger: { name: "Probe rider", phone: "0900000000" },
+      },
+      "tenant-demo-001",
+    );
+    const offer = await mobility.executeAutoDispatch(orderId);
+    expect(mobility.getDriverTask(offer.taskId!).status).toBe(
+      "pending_acceptance",
+    );
+  });
+});
+
+describe("driver consent and revocation", () => {
+  it("limits opt-in to the authenticated owner and rejects unsupported platform keys", async () => {
+    const { settings } = await fixture();
+    const controller = new DriverSettingsController(settings);
+    const me = {
+      realm: "driver",
+      actorId: driverId,
+    } as BootstrapRequestIdentity;
+    const patch = { autoAcceptByPlatform: { owned: true } };
+    expect(() =>
+      controller.updateSettings("drv-demo-002", patch, me),
+    ).toThrow();
+    expect(() =>
+      controller.updateSettings(driverId, patch, { ...me, realm: "system" }),
+    ).toThrow();
+    await expect(
+      controller.updateSettings(
+        driverId,
+        { autoAcceptByPlatform: { owned: true, ...{ uber: true } } },
+        me,
+      ),
+    ).rejects.toMatchObject({ code: "INVALID_AUTO_ACCEPT_PLATFORM" });
+    expect(settings.getSettings(driverId).autoAcceptByPlatform?.owned).not.toBe(
+      true,
+    );
+    const saved = await controller.updateSettings(driverId, patch, me);
+    expect(saved.data.autoAcceptByPlatform?.owned).toBe(true);
+    await controller.updateSettings(
+      driverId,
+      { autoAcceptByPlatform: { owned: false } },
+      me,
+    );
+    expect(settings.getSettings(driverId).autoAcceptByPlatform?.owned).toBe(
+      false,
+    );
+  });
+
+  it("rechecks the binding after an offer was created", async () => {
+    const { profiles, mobility, offer, taskId } = await pendingOffer();
+    profiles.recordDeviceBindingRevocation(driverId, "binding-1", now);
+    await mobility.tryAutoAcceptOffer(offer);
+    expect(mobility.getDriverTask(taskId).status).toBe("pending_acceptance");
+  });
+
+  it("preserves a rejection that commits while acceptance reads are in flight", async () => {
+    const { mobility, offer, taskId } = await pendingOffer();
+    const attempt = mobility.tryAutoAcceptOffer(offer);
+    await mobility.rejectDriverTask(taskId, { reasonCode: "declined" });
+    await attempt;
+    expect(mobility.getDriverTask(taskId).status).toBe("rejected");
   });
 });
