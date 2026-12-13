@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import * as ExpoRouter from "expo-router";
 import {
   ActivityIndicator,
   StyleSheet,
@@ -17,6 +18,7 @@ import {
 import { ErrorBanner } from "@/components/ui/ErrorBanner";
 import { StatusChip } from "@/components/ui/StatusChip";
 import { Tokens } from "@/components/ui/tokens";
+import * as DriverApiClient from "@/lib/api-client";
 import { formatDriverError, getDriverClient } from "@/lib/api-client";
 import {
   useDriverLocale,
@@ -108,6 +110,127 @@ function canAcceptOrders(
   );
 }
 
+type PlatformPresenceSyncEvent = {
+  driverId: string | null;
+  updated?: PlatformPresenceRecord;
+  sourceId: number;
+  seq: number;
+};
+
+type PlatformPresenceSyncBus = {
+  nextInstanceId: number;
+  nextSeq: number;
+  listeners: Set<(event: PlatformPresenceSyncEvent) => void>;
+};
+
+const PLATFORM_PRESENCE_SYNC_KEY = Symbol.for(
+  "drts.driver.platformPresenceSync",
+);
+
+function getPlatformPresenceSyncBus(): PlatformPresenceSyncBus {
+  const holder = globalThis as Record<
+    symbol,
+    PlatformPresenceSyncBus | undefined
+  >;
+  if (!holder[PLATFORM_PRESENCE_SYNC_KEY]) {
+    holder[PLATFORM_PRESENCE_SYNC_KEY] = {
+      nextInstanceId: 1,
+      nextSeq: 0,
+      listeners: new Set(),
+    };
+  }
+  return holder[PLATFORM_PRESENCE_SYNC_KEY]!;
+}
+
+function subscribePlatformPresenceSync(
+  listener: (event: PlatformPresenceSyncEvent) => void,
+): () => void {
+  const bus = getPlatformPresenceSyncBus();
+  bus.listeners.add(listener);
+  return () => {
+    bus.listeners.delete(listener);
+  };
+}
+
+function publishPlatformPresenceSync(
+  event: Omit<PlatformPresenceSyncEvent, "seq">,
+): number {
+  const bus = getPlatformPresenceSyncBus();
+  const seq = ++bus.nextSeq;
+  const fullEvent: PlatformPresenceSyncEvent = { ...event, seq };
+  for (const listener of bus.listeners) {
+    listener(fullEvent);
+  }
+  return seq;
+}
+
+function allocateSyncInstanceId(): number {
+  return getPlatformPresenceSyncBus().nextInstanceId++;
+}
+
+function isBindingConflictError(error: unknown): boolean {
+  if (error && typeof error === "object") {
+    const candidate = error as {
+      status?: unknown;
+      statusCode?: unknown;
+      code?: unknown;
+      rawBody?: unknown;
+    };
+    if (candidate.status === 409 || candidate.statusCode === 409) {
+      return true;
+    }
+    if (
+      candidate.code === "PLATFORM_ACCOUNT_NOT_BOUND" ||
+      candidate.code === "PLATFORM_ACCOUNT_ALREADY_BOUND"
+    ) {
+      return true;
+    }
+    if (
+      typeof candidate.rawBody === "string" &&
+      (candidate.rawBody.includes("PLATFORM_ACCOUNT_NOT_BOUND") ||
+        candidate.rawBody.includes("PLATFORM_ACCOUNT_ALREADY_BOUND"))
+    ) {
+      return true;
+    }
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  return /\b409\b|PLATFORM_ACCOUNT_NOT_BOUND|PLATFORM_ACCOUNT_ALREADY_BOUND/.test(
+    message,
+  );
+}
+
+function getOptionalFocusEffect(): (effect: () => void | (() => void)) => void {
+  try {
+    const candidate = (ExpoRouter as Record<string, unknown>)["useFocusEffect"];
+    return typeof candidate === "function"
+      ? (candidate as (effect: () => void | (() => void)) => void)
+      : () => {};
+  } catch {
+    return () => {};
+  }
+}
+
+function registerOptionalCacheClearHandler(handler: () => void): () => void {
+  try {
+    const register = (DriverApiClient as Record<string, unknown>)[
+      "registerProtectedCacheClearHandler"
+    ];
+    if (typeof register === "function") {
+      return (register as (cb: () => void) => () => void)(handler);
+    }
+  } catch {
+    // Partial test mocks of "@/lib/api-client" may omit this export.
+  }
+  return () => {};
+}
+
+const useOptionalFocusEffect = getOptionalFocusEffect();
+
 // Backend-owned binding: the app only asks to bind/unbind and displays the
 // resulting state (docs/02-architecture/driver-platform-binding-and-offline-
 // contract-20260524.md §1). Platforms with nothing bound and no busy report
@@ -137,42 +260,14 @@ export function PlatformBinding({
   >(null);
   const mountedRef = useRef(true);
   const requestEpochRef = useRef(0);
-
-  const refreshSummary = async () => {
-    const requestId = ++requestEpochRef.current;
-    try {
-      const summary = await getDriverClient().getPlatformPresence();
-      if (!mountedRef.current || requestId !== requestEpochRef.current) {
-        return;
-      }
-      setPresences(mergeSummaryPresences(summary));
-      setAdapterStatuses(summary.adapterStatuses ?? []);
-      setStalePlatformCode(null);
-      setLoadError(null);
-    } catch (error) {
-      if (!mountedRef.current || requestId !== requestEpochRef.current) {
-        return;
-      }
-      setLoadError(() => () =>
-        driverMessage("m1736", [
-          formatDriverError(error, driverMessage("m1010")),
-        ]),
-      );
-    } finally {
-      if (mountedRef.current && requestId === requestEpochRef.current) {
-        setLoading(false);
-      }
-    }
-  };
-
-  useEffect(() => {
-    mountedRef.current = true;
-    void refreshSummary();
-    return () => {
-      mountedRef.current = false;
-      ++requestEpochRef.current;
-    };
-  }, []);
+  const instanceIdRef = useRef<number | null>(null);
+  if (instanceIdRef.current === null) {
+    instanceIdRef.current = allocateSyncInstanceId();
+  }
+  const currentDriverIdRef = useRef<string | null>(null);
+  const lastAppliedSyncSeqRef = useRef(0);
+  const hasLoadedRef = useRef(false);
+  const mutatingRef = useRef(false);
 
   const reconcilePresenceRecord = (
     updated: PlatformPresenceRecord | undefined,
@@ -181,6 +276,9 @@ export function PlatformBinding({
     if (!updated || typeof updated !== "object" || !updated.platformCode) {
       setStalePlatformCode(platformCode);
       return;
+    }
+    if (updated.driverId) {
+      currentDriverIdRef.current = updated.driverId;
     }
     setPresences((prev) => {
       const index = prev.findIndex(
@@ -196,12 +294,99 @@ export function PlatformBinding({
     setStalePlatformCode(null);
   };
 
+  const refreshSummary = async () => {
+    const requestId = ++requestEpochRef.current;
+    try {
+      const summary = await getDriverClient().getPlatformPresence();
+      if (!mountedRef.current || requestId !== requestEpochRef.current) {
+        return;
+      }
+      currentDriverIdRef.current =
+        summary.driverId ??
+        summary.presences?.[0]?.driverId ??
+        summary.bindablePlatforms?.[0]?.driverId ??
+        currentDriverIdRef.current;
+      setPresences(mergeSummaryPresences(summary));
+      setAdapterStatuses(summary.adapterStatuses ?? []);
+      setStalePlatformCode(null);
+      setLoadError(null);
+    } catch (error) {
+      if (!mountedRef.current || requestId !== requestEpochRef.current) {
+        return;
+      }
+      setLoadError(() => () =>
+        driverMessage("m1736", [
+          formatDriverError(error, driverMessage("m1010")),
+        ]),
+      );
+    } finally {
+      if (mountedRef.current) {
+        hasLoadedRef.current = true;
+        if (requestId === requestEpochRef.current) {
+          setLoading(false);
+        }
+      }
+    }
+  };
+
+  const refreshSummaryRef = useRef(refreshSummary);
+  refreshSummaryRef.current = refreshSummary;
+  const reconcileRef = useRef(reconcilePresenceRecord);
+  reconcileRef.current = reconcilePresenceRecord;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const unregisterCacheClear = registerOptionalCacheClearHandler(() => {
+      ++requestEpochRef.current;
+      currentDriverIdRef.current = null;
+      hasLoadedRef.current = false;
+      setPresences([]);
+      setAdapterStatuses([]);
+      setActionError(null);
+    });
+    const unsubscribeSync = subscribePlatformPresenceSync((event) => {
+      if (!mountedRef.current || event.sourceId === instanceIdRef.current) {
+        return;
+      }
+      if (event.seq <= lastAppliedSyncSeqRef.current) {
+        return;
+      }
+      const activeDriverId = currentDriverIdRef.current;
+      if (!event.driverId || !activeDriverId || event.driverId !== activeDriverId) {
+        return;
+      }
+      lastAppliedSyncSeqRef.current = event.seq;
+      ++requestEpochRef.current;
+      setActionError(null);
+      if (event.updated) {
+        reconcileRef.current(event.updated, event.updated.platformCode);
+      }
+      void refreshSummaryRef.current();
+    });
+    void refreshSummaryRef.current();
+    return () => {
+      mountedRef.current = false;
+      ++requestEpochRef.current;
+      unsubscribeSync();
+      unregisterCacheClear();
+    };
+  }, []);
+
+  useOptionalFocusEffect(
+    useCallback(() => {
+      if (hasLoadedRef.current && !mutatingRef.current && mountedRef.current) {
+        void refreshSummaryRef.current();
+      }
+    }, []),
+  );
+
   const runPresenceMutation = async (
     platformCode: PlatformCode,
     endpoint: "/api/platform-presence/bind" | "/api/platform-presence/unbind",
     failureMessageKey: "m2026" | "m2027",
   ) => {
     ++requestEpochRef.current;
+    mutatingRef.current = true;
     setPendingPlatformCode(platformCode);
     setActionError(null);
     let updated: PlatformPresenceRecord | undefined;
@@ -211,6 +396,7 @@ export function PlatformBinding({
         { body: { platformCode } },
       );
     } catch (error) {
+      mutatingRef.current = false;
       if (!mountedRef.current) return;
       setActionError(() => () =>
         driverMessage(failureMessageKey, [
@@ -218,12 +404,21 @@ export function PlatformBinding({
         ]),
       );
       setPendingPlatformCode(null);
+      if (isBindingConflictError(error)) {
+        await refreshSummary();
+      }
       return;
     }
 
+    mutatingRef.current = false;
     if (!mountedRef.current) return;
     ++requestEpochRef.current;
     reconcilePresenceRecord(updated, platformCode);
+    lastAppliedSyncSeqRef.current = publishPlatformPresenceSync({
+      driverId: updated?.driverId ?? currentDriverIdRef.current,
+      updated,
+      sourceId: instanceIdRef.current!,
+    });
     setPendingPlatformCode(null);
     await refreshSummary();
   };

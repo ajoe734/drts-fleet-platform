@@ -36,8 +36,9 @@ const PRESENCE_HEARTBEAT_STALE_MS = 5 * 60 * 1000;
 // Serializes read-modify-write mutations per (driverId, platformCode) across
 // service instances that share the same backing `memory` Map. Multi-instance
 // deployments backed by PostgreSQL rely on conditional atomic SQL in
-// PlatformPresenceRepository (`bindIfUnbound`, `updateWhileBound`,
-// `unbindBoundAccount`) so stale writes can never resurrect an unbound row.
+// PlatformPresenceRepository (`bindIfUnbound`, `updateStatusWhileBound`,
+// `updateHeartbeatWhileBound`, `unbindBoundAccount`) so stale writes can never
+// resurrect an unbound row or overwrite unrelated columns from a stale snapshot.
 const sharedMemoryMutationQueues = new WeakMap<
   Map<string, Map<string, PlatformPresenceRecord>>,
   Map<string, Promise<unknown>>
@@ -134,10 +135,67 @@ export class PlatformPresenceService {
     return bucket;
   }
 
+  private parseOptionalTokenExpiresAt(
+    tokenExpiresAt: unknown,
+    driverId: string,
+    platformCode: PlatformCode,
+  ): string | null {
+    if (tokenExpiresAt === undefined || tokenExpiresAt === null) {
+      return null;
+    }
+    const rejectInvalid = (): never => {
+      throw new ApiRequestError(
+        HttpStatus.BAD_REQUEST,
+        "INVALID_TOKEN_EXPIRES_AT",
+        "tokenExpiresAt must be a valid ISO-8601 timestamp.",
+        { driverId, platformCode, tokenExpiresAt },
+      );
+    };
+    if (typeof tokenExpiresAt !== "string") {
+      return rejectInvalid();
+    }
+    const trimmed = tokenExpiresAt.trim();
+    const isoMatch =
+      /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i.exec(
+        trimmed,
+      );
+    if (!isoMatch) {
+      return rejectInvalid();
+    }
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]);
+    const day = Number(isoMatch[3]);
+    const checkDate = new Date(Date.UTC(year, month - 1, day));
+    if (
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > 31 ||
+      checkDate.getUTCFullYear() !== year ||
+      checkDate.getUTCMonth() !== month - 1 ||
+      checkDate.getUTCDate() !== day
+    ) {
+      return rejectInvalid();
+    }
+    if (isoMatch[4] !== undefined) {
+      const hour = Number(isoMatch[4]);
+      const minute = Number(isoMatch[5]);
+      const second = isoMatch[6] !== undefined ? Number(isoMatch[6]) : 0;
+      if (hour > 23 || minute > 59 || second > 59) {
+        return rejectInvalid();
+      }
+    }
+    if (!Number.isFinite(Date.parse(trimmed))) {
+      return rejectInvalid();
+    }
+    return trimmed;
+  }
+
   private computeReauthRequired(tokenExpiresAt?: string | null): boolean {
     if (!tokenExpiresAt) return false;
-    const now = Date.now();
     const expires = new Date(tokenExpiresAt).getTime();
+    if (!Number.isFinite(expires)) return true;
+    const now = Date.now();
     const thresholdMs = 72 * 60 * 60 * 1000; // 72h re-auth warning window
     return expires <= now + thresholdMs;
   }
@@ -205,41 +263,96 @@ export class PlatformPresenceService {
     return record;
   }
 
-  private async persistBoundMutation(
-    record: PlatformPresenceRecord,
-    expectedAccountId: string,
-    expectedToken?: PresenceConcurrencyToken,
-  ): Promise<PlatformPresenceRecord | null> {
+  private async persistBoundStatusMutation(input: {
+    driverId: string;
+    platformCode: PlatformCode;
+    expectedAccountId: string;
+    expectedToken?: PresenceConcurrencyToken | undefined;
+    status: "online" | "offline" | "busy";
+    tokenExpiresAt?: string | undefined;
+    reauthRequired?: boolean | undefined;
+    nowIso: string;
+  }): Promise<PlatformPresenceRecord | null> {
+    const reauthCutoff = new Date(
+      Date.now() + 72 * 60 * 60 * 1000,
+    ).toISOString();
     if (this.dbEnabled()) {
-      return this.repo!.updateWhileBound(
-        record,
-        expectedAccountId,
-        expectedToken,
-      );
+      return this.repo!.updateStatusWhileBound({
+        ...input,
+        reauthCutoff,
+      });
     }
-    const bucket = this.getMemoryBucket(record.driverId);
-    const current = bucket.get(record.platformCode);
-    if (current?.accountId?.trim() !== expectedAccountId) {
+    const bucket = this.getMemoryBucket(input.driverId);
+    const current = bucket.get(input.platformCode);
+    if (current?.accountId?.trim() !== input.expectedAccountId) {
       return null;
     }
     const tokens = this.getMemoryTokens();
-    const tokenKey = `${record.driverId}:${record.platformCode}`;
+    const tokenKey = `${input.driverId}:${input.platformCode}`;
     const currentToken = tokens.get(tokenKey) ?? {
       bindingEpoch: null,
       rowVersion: null,
     };
     if (
-      expectedToken &&
-      currentToken.bindingEpoch !== expectedToken.bindingEpoch
+      input.expectedToken &&
+      currentToken.bindingEpoch !== input.expectedToken.bindingEpoch
     ) {
       return null;
     }
-    bucket.set(record.platformCode, record);
+
+    let updated: PlatformPresenceRecord;
+    if (input.status === "online") {
+      const nextTokenExpiresAt =
+        input.tokenExpiresAt !== undefined
+          ? input.tokenExpiresAt
+          : current.tokenExpiresAt;
+      const nextReauthRequired =
+        input.tokenExpiresAt !== undefined
+          ? Boolean(input.reauthRequired)
+          : this.computeEffectiveReauthRequired({
+              reauthRequired: current.reauthRequired,
+              tokenExpiresAt: nextTokenExpiresAt,
+            });
+      updated = {
+        ...current,
+        status: "online",
+        tokenExpiresAt: nextTokenExpiresAt,
+        reauthRequired: nextReauthRequired,
+        lastOnlineAt: input.nowIso,
+        lastHeartbeatAt: input.nowIso,
+        updatedAt: input.nowIso,
+      };
+    } else if (input.status === "offline") {
+      updated = {
+        ...current,
+        status: "offline",
+        reauthRequired: this.computeEffectiveReauthRequired({
+          reauthRequired: current.reauthRequired,
+          tokenExpiresAt: current.tokenExpiresAt,
+        }),
+        lastOfflineAt: input.nowIso,
+        updatedAt: input.nowIso,
+      };
+    } else {
+      updated = {
+        ...current,
+        status: "busy",
+        reauthRequired: this.computeEffectiveReauthRequired({
+          reauthRequired: current.reauthRequired,
+          tokenExpiresAt: current.tokenExpiresAt,
+        }),
+        lastOnlineAt: current.lastOnlineAt ?? input.nowIso,
+        lastHeartbeatAt: input.nowIso,
+        updatedAt: input.nowIso,
+      };
+    }
+
+    bucket.set(input.platformCode, updated);
     tokens.set(tokenKey, {
       bindingEpoch: currentToken.bindingEpoch,
       rowVersion: (currentToken.rowVersion ?? 0) + 1,
     });
-    return record;
+    return updated;
   }
 
   private async persistBoundHeartbeat(input: {
@@ -357,6 +470,11 @@ export class PlatformPresenceService {
     platformCode: PlatformCode,
     tokenExpiresAt?: string | null,
   ): Promise<PlatformPresenceRecord> {
+    const providedTokenExpiresAt = this.parseOptionalTokenExpiresAt(
+      tokenExpiresAt,
+      driverId,
+      platformCode,
+    );
     return this.runExclusive(driverId, platformCode, async () => {
       await this.driverLeaveService?.assertDriverCanGoOnline(driverId);
       const existing = (await this.listStoredForDriver(driverId)).find(
@@ -376,41 +494,50 @@ export class PlatformPresenceService {
       const existingToken = this.getConcurrencyToken(existing);
       const suspensionContext = await this.resolveSuspensionContext(driverId);
 
-      const providedTokenExpiresAt =
-        typeof tokenExpiresAt === "string"
-          ? tokenExpiresAt.trim() || null
-          : null;
-      const nextTokenExpiresAt =
-        providedTokenExpiresAt ?? existing?.tokenExpiresAt ?? null;
-      const nextReauthRequired =
-        providedTokenExpiresAt !== null
-          ? this.computeReauthRequired(providedTokenExpiresAt)
-          : this.computeEffectiveReauthRequired({
-              reauthRequired: existing?.reauthRequired ?? false,
-              tokenExpiresAt: nextTokenExpiresAt,
-            });
-
-      const record: PlatformPresenceRecord = {
-        driverId,
-        platformCode,
-        accountId: existingAccountId,
-        status: "online",
-        eligibility: existing?.eligibility ?? ("eligible" as PlatformEligibility),
-        tokenExpiresAt: nextTokenExpiresAt,
-        reauthRequired: nextReauthRequired,
-        lastOnlineAt: isoNow(),
-        lastOfflineAt: existing?.lastOfflineAt ?? null,
-        lastHeartbeatAt: isoNow(),
-        updatedAt: isoNow(),
-      };
-
-      const saved = requiresBinding
-        ? await this.persistBoundMutation(
-            record,
-            existingAccountId!,
-            existingToken,
-          )
-        : await this.persistUnboundLegacyMutation(record);
+      const nowIso = isoNow();
+      let saved: PlatformPresenceRecord | null;
+      if (requiresBinding) {
+        saved = await this.persistBoundStatusMutation({
+          driverId,
+          platformCode,
+          expectedAccountId: existingAccountId!,
+          expectedToken: existingToken,
+          status: "online",
+          ...(providedTokenExpiresAt !== null
+            ? {
+                tokenExpiresAt: providedTokenExpiresAt,
+                reauthRequired: this.computeReauthRequired(
+                  providedTokenExpiresAt,
+                ),
+              }
+            : {}),
+          nowIso,
+        });
+      } else {
+        const nextTokenExpiresAt =
+          providedTokenExpiresAt ?? existing?.tokenExpiresAt ?? null;
+        const nextReauthRequired =
+          providedTokenExpiresAt !== null
+            ? this.computeReauthRequired(providedTokenExpiresAt)
+            : this.computeEffectiveReauthRequired({
+                reauthRequired: existing?.reauthRequired ?? false,
+                tokenExpiresAt: nextTokenExpiresAt,
+              });
+        saved = await this.persistUnboundLegacyMutation({
+          driverId,
+          platformCode,
+          accountId: existingAccountId,
+          status: "online",
+          eligibility:
+            existing?.eligibility ?? ("eligible" as PlatformEligibility),
+          tokenExpiresAt: nextTokenExpiresAt,
+          reauthRequired: nextReauthRequired,
+          lastOnlineAt: nowIso,
+          lastOfflineAt: existing?.lastOfflineAt ?? null,
+          lastHeartbeatAt: nowIso,
+          updatedAt: nowIso,
+        });
+      }
       if (!saved) {
         this.throwNotBound(
           driverId,
@@ -441,7 +568,6 @@ export class PlatformPresenceService {
       const existing = (await this.listStoredForDriver(driverId)).find(
         (r) => r.platformCode === platformCode,
       );
-      const existingToken = this.getConcurrencyToken(existing);
       const existingAccountId = existing?.accountId?.trim() || null;
       const requestedAccountId = accountId?.trim() || null;
       if (
@@ -480,31 +606,30 @@ export class PlatformPresenceService {
         );
       }
 
-      // Case 2: idempotent retry of the already-bound account preserves its
-      // current status, eligibility restriction, expiry, and reauth state.
+      // Case 2: idempotent retry of the already-bound account never writes back
+      // a stale snapshot; re-read the live row and return its current state.
       if (existingAccountId && confirmed.accountId === existingAccountId && existing) {
-        const retryRecord: PlatformPresenceRecord = {
-          driverId,
-          platformCode,
-          accountId: confirmed.accountId,
-          status: existing.status,
-          eligibility: existing.eligibility,
-          tokenExpiresAt: existing.tokenExpiresAt,
-          reauthRequired: this.computeEffectiveReauthRequired(existing),
-          lastOnlineAt: existing.lastOnlineAt,
-          lastOfflineAt: existing.lastOfflineAt,
-          lastHeartbeatAt: existing.lastHeartbeatAt,
-          updatedAt: isoNow(),
-        };
-        const updated = await this.persistBoundMutation(
-          retryRecord,
-          existingAccountId,
-          existingToken,
+        const latest = (await this.listStoredForDriver(driverId)).find(
+          (r) => r.platformCode === platformCode,
         );
-        if (updated) {
-          return this.attachBindingState(updated, suspensionContext);
+        const latestAccountId = latest?.accountId?.trim() || null;
+        if (latest && latestAccountId === confirmed.accountId) {
+          return this.attachBindingState(latest, suspensionContext);
         }
-        // Concurrent unbind cleared the binding between read and write;
+        if (latestAccountId && latestAccountId !== confirmed.accountId) {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "PLATFORM_ACCOUNT_ALREADY_BOUND",
+            `Unbind ${platformCode} account ${latestAccountId} before binding a different account.`,
+            {
+              driverId,
+              platformCode,
+              existingAccountId: latestAccountId,
+              requestedAccountId: confirmed.accountId,
+            },
+          );
+        }
+        // Concurrent unbind cleared the binding between read and re-read;
         // fall through to clean first-bind below.
       }
 
@@ -640,30 +765,33 @@ export class PlatformPresenceService {
 
       const suspensionContext = await this.resolveSuspensionContext(driverId);
 
-      const record: PlatformPresenceRecord = {
-        driverId,
-        platformCode,
-        accountId: existingAccountId,
-        status: "offline",
-        eligibility: existing?.eligibility ?? ("eligible" as PlatformEligibility),
-        tokenExpiresAt: existing?.tokenExpiresAt ?? null,
-        reauthRequired: this.computeEffectiveReauthRequired({
-          reauthRequired: existing?.reauthRequired ?? false,
-          tokenExpiresAt: existing?.tokenExpiresAt ?? null,
-        }),
-        lastOnlineAt: existing?.lastOnlineAt ?? null,
-        lastOfflineAt: isoNow(),
-        lastHeartbeatAt: existing?.lastHeartbeatAt ?? null,
-        updatedAt: isoNow(),
-      };
-
+      const nowIso = isoNow();
       const saved = requiresBinding
-        ? await this.persistBoundMutation(
-            record,
-            existingAccountId!,
-            existingToken,
-          )
-        : await this.persistUnboundLegacyMutation(record);
+        ? await this.persistBoundStatusMutation({
+            driverId,
+            platformCode,
+            expectedAccountId: existingAccountId!,
+            expectedToken: existingToken,
+            status: "offline",
+            nowIso,
+          })
+        : await this.persistUnboundLegacyMutation({
+            driverId,
+            platformCode,
+            accountId: existingAccountId,
+            status: "offline",
+            eligibility:
+              existing?.eligibility ?? ("eligible" as PlatformEligibility),
+            tokenExpiresAt: existing?.tokenExpiresAt ?? null,
+            reauthRequired: this.computeEffectiveReauthRequired({
+              reauthRequired: existing?.reauthRequired ?? false,
+              tokenExpiresAt: existing?.tokenExpiresAt ?? null,
+            }),
+            lastOnlineAt: existing?.lastOnlineAt ?? null,
+            lastOfflineAt: nowIso,
+            lastHeartbeatAt: existing?.lastHeartbeatAt ?? null,
+            updatedAt: nowIso,
+          });
       if (!saved) {
         this.throwNotBound(
           driverId,
@@ -701,30 +829,33 @@ export class PlatformPresenceService {
 
       const suspensionContext = await this.resolveSuspensionContext(driverId);
 
-      const record: PlatformPresenceRecord = {
-        driverId,
-        platformCode,
-        accountId: existingAccountId,
-        status: "busy",
-        eligibility: existing?.eligibility ?? ("eligible" as PlatformEligibility),
-        tokenExpiresAt: existing?.tokenExpiresAt ?? null,
-        reauthRequired: this.computeEffectiveReauthRequired({
-          reauthRequired: existing?.reauthRequired ?? false,
-          tokenExpiresAt: existing?.tokenExpiresAt ?? null,
-        }),
-        lastOnlineAt: existing?.lastOnlineAt ?? isoNow(),
-        lastOfflineAt: existing?.lastOfflineAt ?? null,
-        lastHeartbeatAt: isoNow(),
-        updatedAt: isoNow(),
-      };
-
+      const nowIso = isoNow();
       const saved = requiresBinding
-        ? await this.persistBoundMutation(
-            record,
-            existingAccountId!,
-            existingToken,
-          )
-        : await this.persistUnboundLegacyMutation(record);
+        ? await this.persistBoundStatusMutation({
+            driverId,
+            platformCode,
+            expectedAccountId: existingAccountId!,
+            expectedToken: existingToken,
+            status: "busy",
+            nowIso,
+          })
+        : await this.persistUnboundLegacyMutation({
+            driverId,
+            platformCode,
+            accountId: existingAccountId,
+            status: "busy",
+            eligibility:
+              existing?.eligibility ?? ("eligible" as PlatformEligibility),
+            tokenExpiresAt: existing?.tokenExpiresAt ?? null,
+            reauthRequired: this.computeEffectiveReauthRequired({
+              reauthRequired: existing?.reauthRequired ?? false,
+              tokenExpiresAt: existing?.tokenExpiresAt ?? null,
+            }),
+            lastOnlineAt: existing?.lastOnlineAt ?? nowIso,
+            lastOfflineAt: existing?.lastOfflineAt ?? null,
+            lastHeartbeatAt: nowIso,
+            updatedAt: nowIso,
+          });
       if (!saved) {
         this.throwNotBound(
           driverId,

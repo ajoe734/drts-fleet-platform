@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Ionicons } from "@expo/vector-icons";
 import * as Linking from "expo-linking";
+import * as ExpoRouter from "expo-router";
 import { Redirect } from "expo-router";
 import {
   ActivityIndicator,
@@ -63,6 +64,113 @@ const THEME = driverCanvasTheme;
 const REFRESH_INTERVAL_MS = 15_000;
 // Filters only help once there are more platforms than fit on one screen.
 const FILTER_MIN_PLATFORMS = 4;
+
+type PlatformPresenceSyncEvent = {
+  driverId: string | null;
+  updated?: PlatformPresenceRecord;
+  sourceId: number;
+  seq: number;
+};
+
+type PlatformPresenceSyncBus = {
+  nextInstanceId: number;
+  nextSeq: number;
+  listeners: Set<(event: PlatformPresenceSyncEvent) => void>;
+};
+
+const PLATFORM_PRESENCE_SYNC_KEY = Symbol.for(
+  "drts.driver.platformPresenceSync",
+);
+
+function getPlatformPresenceSyncBus(): PlatformPresenceSyncBus {
+  const holder = globalThis as Record<
+    symbol,
+    PlatformPresenceSyncBus | undefined
+  >;
+  if (!holder[PLATFORM_PRESENCE_SYNC_KEY]) {
+    holder[PLATFORM_PRESENCE_SYNC_KEY] = {
+      nextInstanceId: 1,
+      nextSeq: 0,
+      listeners: new Set(),
+    };
+  }
+  return holder[PLATFORM_PRESENCE_SYNC_KEY]!;
+}
+
+function subscribePlatformPresenceSync(
+  listener: (event: PlatformPresenceSyncEvent) => void,
+): () => void {
+  const bus = getPlatformPresenceSyncBus();
+  bus.listeners.add(listener);
+  return () => {
+    bus.listeners.delete(listener);
+  };
+}
+
+function publishPlatformPresenceSync(
+  event: Omit<PlatformPresenceSyncEvent, "seq">,
+): number {
+  const bus = getPlatformPresenceSyncBus();
+  const seq = ++bus.nextSeq;
+  const fullEvent: PlatformPresenceSyncEvent = { ...event, seq };
+  for (const listener of bus.listeners) {
+    listener(fullEvent);
+  }
+  return seq;
+}
+
+function allocateSyncInstanceId(): number {
+  return getPlatformPresenceSyncBus().nextInstanceId++;
+}
+
+function isBindingConflictError(error: unknown): boolean {
+  if (error && typeof error === "object") {
+    const candidate = error as {
+      status?: unknown;
+      statusCode?: unknown;
+      code?: unknown;
+      rawBody?: unknown;
+    };
+    if (candidate.status === 409 || candidate.statusCode === 409) {
+      return true;
+    }
+    if (
+      candidate.code === "PLATFORM_ACCOUNT_NOT_BOUND" ||
+      candidate.code === "PLATFORM_ACCOUNT_ALREADY_BOUND"
+    ) {
+      return true;
+    }
+    if (
+      typeof candidate.rawBody === "string" &&
+      (candidate.rawBody.includes("PLATFORM_ACCOUNT_NOT_BOUND") ||
+        candidate.rawBody.includes("PLATFORM_ACCOUNT_ALREADY_BOUND"))
+    ) {
+      return true;
+    }
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  return /\b409\b|PLATFORM_ACCOUNT_NOT_BOUND|PLATFORM_ACCOUNT_ALREADY_BOUND/.test(
+    message,
+  );
+}
+
+function getOptionalFocusEffect(): (effect: () => void | (() => void)) => void {
+  try {
+    const candidate = (ExpoRouter as Record<string, unknown>)["useFocusEffect"];
+    return typeof candidate === "function"
+      ? (candidate as (effect: () => void | (() => void)) => void)
+      : () => {};
+  } catch {
+    return () => {};
+  }
+}
+
+const useOptionalFocusEffect = getOptionalFocusEffect();
 
 function getDataSourceLabel(source: string): string | null {
   switch (source) {
@@ -659,21 +767,16 @@ export default function PlatformPresenceScreen() {
   const mountedRef = useRef(true);
   const requestEpochRef = useRef(0);
   const manualRefreshRef = useRef(0);
+  const instanceIdRef = useRef<number | null>(null);
+  if (instanceIdRef.current === null) {
+    instanceIdRef.current = allocateSyncInstanceId();
+  }
+  const currentDriverIdRef = useRef<string | null>(null);
+  const lastAppliedSyncSeqRef = useRef(0);
+  const hasLoadedRef = useRef(false);
+  const mutatingRef = useRef(false);
 
   const isProvisioned = isDriverIdentityProvisioned();
-
-  useEffect(() => {
-    mountedRef.current = true;
-    const unregister = registerProtectedCacheClearHandler(() => {
-      ++requestEpochRef.current;
-      setSummary(null);
-    });
-    return () => {
-      mountedRef.current = false;
-      ++requestEpochRef.current;
-      unregister();
-    };
-  }, []);
 
   const loadPresence = async ({
     silent = false,
@@ -681,6 +784,8 @@ export default function PlatformPresenceScreen() {
     const requestId = ++requestEpochRef.current;
     if (!isDriverIdentityProvisioned()) {
       if (!mountedRef.current || requestId !== requestEpochRef.current) return;
+      currentDriverIdRef.current = null;
+      hasLoadedRef.current = true;
       setSummary(null);
       setLoading(false);
       return;
@@ -694,6 +799,11 @@ export default function PlatformPresenceScreen() {
       if (!mountedRef.current || requestId !== requestEpochRef.current) {
         return;
       }
+      currentDriverIdRef.current =
+        nextSummary.driverId ??
+        nextSummary.presences?.[0]?.driverId ??
+        nextSummary.bindablePlatforms?.[0]?.driverId ??
+        currentDriverIdRef.current;
       setSummary({
         ...nextSummary,
         // Unbound leftovers from the old in-app bind form are not bindings,
@@ -716,23 +826,83 @@ export default function PlatformPresenceScreen() {
         setSummary(null);
       }
     } finally {
-      if (mountedRef.current && requestId === requestEpochRef.current) {
-        setLoading(false);
+      if (mountedRef.current) {
+        hasLoadedRef.current = true;
+        if (requestId === requestEpochRef.current) {
+          setLoading(false);
+        }
       }
     }
   };
 
+  const loadPresenceRef = useRef(loadPresence);
+  loadPresenceRef.current = loadPresence;
+  const reconcileRef = useRef<
+    (updated: PlatformPresenceRecord | undefined, platformCode: PlatformCode) => void
+  >(() => {});
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const unregister = registerProtectedCacheClearHandler(() => {
+      ++requestEpochRef.current;
+      currentDriverIdRef.current = null;
+      hasLoadedRef.current = false;
+      setSummary(null);
+      setActionError(null);
+    });
+    const unsubscribeSync = subscribePlatformPresenceSync((event) => {
+      if (!mountedRef.current || event.sourceId === instanceIdRef.current) {
+        return;
+      }
+      if (event.seq <= lastAppliedSyncSeqRef.current) {
+        return;
+      }
+      const activeDriverId = currentDriverIdRef.current;
+      if (!event.driverId || !activeDriverId || event.driverId !== activeDriverId) {
+        return;
+      }
+      lastAppliedSyncSeqRef.current = event.seq;
+      ++requestEpochRef.current;
+      setActionError(null);
+      if (event.updated) {
+        reconcileRef.current(event.updated, event.updated.platformCode);
+      }
+      void loadPresenceRef.current({ silent: true });
+    });
+    return () => {
+      mountedRef.current = false;
+      ++requestEpochRef.current;
+      unsubscribeSync();
+      unregister();
+    };
+  }, []);
+
   useEffect(() => {
     if (isProvisioned) {
-      void loadPresence();
+      void loadPresenceRef.current();
       const timer = setInterval(() => {
-        void loadPresence({ silent: true });
+        void loadPresenceRef.current({ silent: true });
       }, REFRESH_INTERVAL_MS);
       return () => clearInterval(timer);
     } else {
+      currentDriverIdRef.current = null;
+      hasLoadedRef.current = false;
       setLoading(false);
     }
   }, [isProvisioned]);
+
+  useOptionalFocusEffect(
+    useCallback(() => {
+      if (
+        isProvisioned &&
+        hasLoadedRef.current &&
+        !mutatingRef.current &&
+        mountedRef.current
+      ) {
+        void loadPresenceRef.current({ silent: true });
+      }
+    }, [isProvisioned]),
+  );
 
   const onRefresh = async () => {
     const refreshId = ++manualRefreshRef.current;
@@ -930,6 +1100,9 @@ export default function PlatformPresenceScreen() {
       setStalePlatformCode(platformCode);
       return;
     }
+    if (updated.driverId) {
+      currentDriverIdRef.current = updated.driverId;
+    }
     setSummary((prev) => {
       if (!prev) return prev;
       const existing = prev.presences ?? [];
@@ -940,13 +1113,18 @@ export default function PlatformPresenceScreen() {
         index === -1
           ? [...existing, updated]
           : existing.map((entry, idx) => (idx === index ? updated : entry));
+      const nextBindable = prev.bindablePlatforms?.map((entry) =>
+        entry.platformCode === updated.platformCode ? updated : entry,
+      );
       return {
         ...prev,
         presences: filterVisiblePresences(nextPresences),
+        ...(nextBindable ? { bindablePlatforms: nextBindable } : {}),
       };
     });
     setStalePlatformCode(null);
   };
+  reconcileRef.current = reconcilePresenceRecord;
 
   const runPresenceMutation = async (
     item: EnrichedPresence,
@@ -955,6 +1133,7 @@ export default function PlatformPresenceScreen() {
   ) => {
     const platformCode = item.record.platformCode;
     ++requestEpochRef.current;
+    mutatingRef.current = true;
     setPendingPlatformCode(platformCode);
     setActionError(null);
     let updated: PlatformPresenceRecord | undefined;
@@ -964,17 +1143,27 @@ export default function PlatformPresenceScreen() {
         { body: { platformCode } },
       );
     } catch (mutationError) {
+      mutatingRef.current = false;
       if (!mountedRef.current) return;
       setActionError(() => () =>
         driverMessage(failureMessageKey, [toErrorMessage(mutationError)]),
       );
       setPendingPlatformCode(null);
+      if (isBindingConflictError(mutationError)) {
+        await loadPresence({ silent: true });
+      }
       return;
     }
 
+    mutatingRef.current = false;
     if (!mountedRef.current) return;
     ++requestEpochRef.current;
     reconcilePresenceRecord(updated, platformCode);
+    lastAppliedSyncSeqRef.current = publishPlatformPresenceSync({
+      driverId: updated?.driverId ?? currentDriverIdRef.current,
+      updated,
+      sourceId: instanceIdRef.current!,
+    });
     setPendingPlatformCode(null);
     await loadPresence({ silent: true });
   };

@@ -13,6 +13,18 @@ export interface PresenceConcurrencyToken {
   rowVersion: number | null;
 }
 
+export interface BoundStatusUpdateInput {
+  driverId: string;
+  platformCode: PlatformCode;
+  expectedAccountId: string;
+  expectedToken?: PresenceConcurrencyToken | undefined;
+  status: "online" | "offline" | "busy";
+  tokenExpiresAt?: string | undefined;
+  reauthRequired?: boolean | undefined;
+  reauthCutoff: string;
+  nowIso: string;
+}
+
 interface PresenceRow {
   driver_id: string;
   platform_code: string;
@@ -183,34 +195,182 @@ export class PlatformPresenceRepository {
   }
 
   /**
-   * Atomically updates status/heartbeat/expiry only while `expectedAccountId`
-   * and `expectedToken.bindingEpoch` remain the currently bound binding.
-   * Never updates `account_id`, so a delayed cross-instance write can never
-   * resurrect an unbound account or overwrite a subsequent rebind of the same
-   * accountId.
+   * Atomically updates only the columns owned by an online/offline/busy
+   * transition while `expectedAccountId` and `expectedToken.bindingEpoch`
+   * remain the currently bound binding. Never overwrites `account_id` or
+   * `eligibility`, and only updates `token_expires_at` when an explicit new
+   * expiry was supplied; otherwise preserves existing `token_expires_at` and
+   * evaluates `reauth_required` monotonically in SQL so delayed cross-instance
+   * writes cannot clear a newer `reauth_required` or restore an old expiry.
    */
-  async updateWhileBound(
-    record: PlatformPresenceRecord,
-    expectedAccountId: string,
-    expectedToken?: PresenceConcurrencyToken,
+  async updateStatusWhileBound(
+    input: BoundStatusUpdateInput,
   ): Promise<PlatformPresenceRecord | null> {
-    if (!this.isEnabled()) return record;
+    if (!this.isEnabled()) return null;
 
-    const expectedBindingEpoch = expectedToken?.bindingEpoch ?? null;
-    const jsonRecord = JSON.stringify({ ...record });
+    const expectedBindingEpoch = input.expectedToken?.bindingEpoch ?? null;
+    const nowDate = new Date(input.nowIso);
+
+    if (input.status === "online" && input.tokenExpiresAt !== undefined) {
+      const result = await this.db!.query<PresenceRow>(
+        `UPDATE ops.phase1_platform_presence
+         SET
+           online_status = 'online',
+           token_expires_at = $4::timestamptz,
+           reauth_required = $5::boolean,
+           last_online_at = $6::timestamptz,
+           last_heartbeat_at = $6::timestamptz,
+           updated_at = NOW(),
+           record = COALESCE(record, '{}'::jsonb) || jsonb_build_object(
+             'status', 'online',
+             'tokenExpiresAt', $7::text,
+             'reauthRequired', $5::boolean,
+             'lastOnlineAt', $8::text,
+             'lastHeartbeatAt', $8::text,
+             'updatedAt', $8::text,
+             '_rowVersion', COALESCE((record->>'_rowVersion')::int, 0) + 1
+           )
+         WHERE driver_id = $1
+           AND platform_code = $2
+           AND account_id = $3
+           AND account_id IS NOT NULL
+           AND BTRIM(account_id) <> ''
+           AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $9::text)
+         RETURNING driver_id, platform_code, account_id, online_status, eligibility,
+                   token_expires_at, reauth_required, last_online_at, last_offline_at,
+                   last_heartbeat_at, updated_at, record`,
+        [
+          input.driverId,
+          input.platformCode,
+          input.expectedAccountId,
+          new Date(input.tokenExpiresAt),
+          Boolean(input.reauthRequired),
+          nowDate,
+          input.tokenExpiresAt,
+          input.nowIso,
+          expectedBindingEpoch,
+        ],
+      );
+      const row = result.rows[0];
+      return row ? this.mapRow(row) : null;
+    }
+
+    if (input.status === "online") {
+      const result = await this.db!.query<PresenceRow>(
+        `UPDATE ops.phase1_platform_presence
+         SET
+           online_status = 'online',
+           reauth_required = (
+             reauth_required OR (
+               token_expires_at IS NOT NULL AND token_expires_at <= $4::timestamptz
+             )
+           ),
+           last_online_at = $5::timestamptz,
+           last_heartbeat_at = $5::timestamptz,
+           updated_at = NOW(),
+           record = COALESCE(record, '{}'::jsonb) || jsonb_build_object(
+             'status', 'online',
+             'reauthRequired', (
+               reauth_required OR (
+                 token_expires_at IS NOT NULL AND token_expires_at <= $4::timestamptz
+               )
+             ),
+             'lastOnlineAt', $6::text,
+             'lastHeartbeatAt', $6::text,
+             'updatedAt', $6::text,
+             '_rowVersion', COALESCE((record->>'_rowVersion')::int, 0) + 1
+           )
+         WHERE driver_id = $1
+           AND platform_code = $2
+           AND account_id = $3
+           AND account_id IS NOT NULL
+           AND BTRIM(account_id) <> ''
+           AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $7::text)
+         RETURNING driver_id, platform_code, account_id, online_status, eligibility,
+                   token_expires_at, reauth_required, last_online_at, last_offline_at,
+                   last_heartbeat_at, updated_at, record`,
+        [
+          input.driverId,
+          input.platformCode,
+          input.expectedAccountId,
+          new Date(input.reauthCutoff),
+          nowDate,
+          input.nowIso,
+          expectedBindingEpoch,
+        ],
+      );
+      const row = result.rows[0];
+      return row ? this.mapRow(row) : null;
+    }
+
+    if (input.status === "offline") {
+      const result = await this.db!.query<PresenceRow>(
+        `UPDATE ops.phase1_platform_presence
+         SET
+           online_status = 'offline',
+           reauth_required = (
+             reauth_required OR (
+               token_expires_at IS NOT NULL AND token_expires_at <= $4::timestamptz
+             )
+           ),
+           last_offline_at = $5::timestamptz,
+           updated_at = NOW(),
+           record = COALESCE(record, '{}'::jsonb) || jsonb_build_object(
+             'status', 'offline',
+             'reauthRequired', (
+               reauth_required OR (
+                 token_expires_at IS NOT NULL AND token_expires_at <= $4::timestamptz
+               )
+             ),
+             'lastOfflineAt', $6::text,
+             'updatedAt', $6::text,
+             '_rowVersion', COALESCE((record->>'_rowVersion')::int, 0) + 1
+           )
+         WHERE driver_id = $1
+           AND platform_code = $2
+           AND account_id = $3
+           AND account_id IS NOT NULL
+           AND BTRIM(account_id) <> ''
+           AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $7::text)
+         RETURNING driver_id, platform_code, account_id, online_status, eligibility,
+                   token_expires_at, reauth_required, last_online_at, last_offline_at,
+                   last_heartbeat_at, updated_at, record`,
+        [
+          input.driverId,
+          input.platformCode,
+          input.expectedAccountId,
+          new Date(input.reauthCutoff),
+          nowDate,
+          input.nowIso,
+          expectedBindingEpoch,
+        ],
+      );
+      const row = result.rows[0];
+      return row ? this.mapRow(row) : null;
+    }
+
     const result = await this.db!.query<PresenceRow>(
       `UPDATE ops.phase1_platform_presence
        SET
-         online_status = $4,
-         eligibility = $5,
-         token_expires_at = $6,
-         reauth_required = $7,
-         last_online_at = $8,
-         last_offline_at = $9,
-         last_heartbeat_at = $10,
+         online_status = 'busy',
+         reauth_required = (
+           reauth_required OR (
+             token_expires_at IS NOT NULL AND token_expires_at <= $4::timestamptz
+           )
+         ),
+         last_online_at = COALESCE(last_online_at, $5::timestamptz),
+         last_heartbeat_at = $5::timestamptz,
          updated_at = NOW(),
-         record = $11::jsonb || jsonb_build_object(
-           '_bindingEpoch', $12::text,
+         record = COALESCE(record, '{}'::jsonb) || jsonb_build_object(
+           'status', 'busy',
+           'reauthRequired', (
+             reauth_required OR (
+               token_expires_at IS NOT NULL AND token_expires_at <= $4::timestamptz
+             )
+           ),
+           'lastOnlineAt', COALESCE(record->>'lastOnlineAt', $6::text),
+           'lastHeartbeatAt', $6::text,
+           'updatedAt', $6::text,
            '_rowVersion', COALESCE((record->>'_rowVersion')::int, 0) + 1
          )
        WHERE driver_id = $1
@@ -218,26 +378,20 @@ export class PlatformPresenceRepository {
          AND account_id = $3
          AND account_id IS NOT NULL
          AND BTRIM(account_id) <> ''
-         AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $12::text)
+         AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $7::text)
        RETURNING driver_id, platform_code, account_id, online_status, eligibility,
                  token_expires_at, reauth_required, last_online_at, last_offline_at,
                  last_heartbeat_at, updated_at, record`,
       [
-        record.driverId,
-        record.platformCode,
-        expectedAccountId,
-        record.status,
-        record.eligibility,
-        record.tokenExpiresAt ? new Date(record.tokenExpiresAt) : null,
-        record.reauthRequired,
-        record.lastOnlineAt ? new Date(record.lastOnlineAt) : null,
-        record.lastOfflineAt ? new Date(record.lastOfflineAt) : null,
-        record.lastHeartbeatAt ? new Date(record.lastHeartbeatAt) : null,
-        jsonRecord,
+        input.driverId,
+        input.platformCode,
+        input.expectedAccountId,
+        new Date(input.reauthCutoff),
+        nowDate,
+        input.nowIso,
         expectedBindingEpoch,
       ],
     );
-
     const row = result.rows[0];
     return row ? this.mapRow(row) : null;
   }
@@ -315,11 +469,7 @@ export class PlatformPresenceRepository {
     if (!this.isEnabled()) return record;
 
     const expectedBindingEpoch = expectedToken?.bindingEpoch ?? null;
-    const jsonRecord = JSON.stringify({
-      ...record,
-      _bindingEpoch: null,
-      _rowVersion: 0,
-    });
+    const offlineAtIso = record.lastOfflineAt ?? record.updatedAt;
     const result = await this.db!.query<PresenceRow>(
       `UPDATE ops.phase1_platform_presence
        SET
@@ -328,11 +478,21 @@ export class PlatformPresenceRepository {
          eligibility = $5,
          token_expires_at = NULL,
          reauth_required = false,
-         last_online_at = $6,
-         last_offline_at = $7,
+         last_offline_at = $6::timestamptz,
          last_heartbeat_at = NULL,
          updated_at = NOW(),
-         record = $8::jsonb
+         record = COALESCE(record, '{}'::jsonb) || jsonb_build_object(
+           'accountId', NULL,
+           'status', $4::text,
+           'eligibility', $5::text,
+           'tokenExpiresAt', NULL,
+           'reauthRequired', false,
+           'lastOfflineAt', $7::text,
+           'lastHeartbeatAt', NULL,
+           'updatedAt', $8::text,
+           '_bindingEpoch', NULL,
+           '_rowVersion', 0
+         )
        WHERE driver_id = $1
          AND platform_code = $2
          AND account_id = $3
@@ -348,9 +508,9 @@ export class PlatformPresenceRepository {
         expectedAccountId,
         record.status,
         record.eligibility,
-        record.lastOnlineAt ? new Date(record.lastOnlineAt) : null,
-        record.lastOfflineAt ? new Date(record.lastOfflineAt) : null,
-        jsonRecord,
+        offlineAtIso ? new Date(offlineAtIso) : null,
+        offlineAtIso,
+        record.updatedAt,
         expectedBindingEpoch,
       ],
     );

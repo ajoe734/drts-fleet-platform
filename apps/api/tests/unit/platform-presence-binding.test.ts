@@ -884,10 +884,17 @@ describe("PR #3875 review findings regression suite", () => {
         const expectedAccountId = String(values[2]);
         const isUnbind = normalized.includes("account_id = NULL");
         if (!existing || !existing.account_id?.trim() || existing.account_id !== expectedAccountId) {
+          const derivedStatus = isUnbind
+            ? String(values[3])
+            : normalized.includes("online_status = 'online'")
+              ? "online"
+              : normalized.includes("online_status = 'offline'")
+                ? "offline"
+                : "busy";
           writeEvents.push({
             op: isUnbind ? "update_unbind" : "update_bound",
             accountId: expectedAccountId,
-            status: String(values[3]),
+            status: derivedStatus,
             rowCount: 0,
           });
           return { rows: [], rowCount: 0 };
@@ -900,23 +907,34 @@ describe("PR #3875 review findings regression suite", () => {
               eligibility: String(values[4]),
               token_expires_at: null,
               reauth_required: false,
-              last_online_at: (values[5] as Date | null) ?? null,
-              last_offline_at: (values[6] as Date | null) ?? null,
+              last_online_at: existing.last_online_at,
+              last_offline_at: (values[5] as Date | null) ?? null,
               last_heartbeat_at: null,
               updated_at: new Date(),
-              record: values[7],
+              record: {
+                ...(typeof existing.record === "string"
+                  ? JSON.parse(existing.record)
+                  : (existing.record as Record<string, unknown>)),
+                accountId: null,
+                status: String(values[3]),
+                eligibility: String(values[4]),
+                tokenExpiresAt: null,
+                reauthRequired: false,
+                lastOfflineAt: values[6] ?? null,
+                lastHeartbeatAt: null,
+                updatedAt: values[7] ?? null,
+                _bindingEpoch: null,
+                _rowVersion: 0,
+              },
             }
           : {
               ...existing,
-              online_status: String(values[3]),
-              eligibility: String(values[4]),
-              token_expires_at: (values[5] as Date | null) ?? null,
-              reauth_required: Boolean(values[6]),
-              last_online_at: (values[7] as Date | null) ?? null,
-              last_offline_at: (values[8] as Date | null) ?? null,
-              last_heartbeat_at: (values[9] as Date | null) ?? null,
+              online_status: normalized.includes("online_status = 'online'")
+                ? "online"
+                : normalized.includes("online_status = 'offline'")
+                  ? "offline"
+                  : "busy",
               updated_at: new Date(),
-              record: values[10],
             };
         rows.set(key, next);
         writeEvents.push({
@@ -1155,7 +1173,6 @@ describe("PR #3875 review findings regression suite", () => {
             const expectedEpoch = (values[8] as string | null) ?? null;
             if (existingEpoch !== expectedEpoch) return { rows: [], rowCount: 0 };
           }
-          const recObj = parseJsonRecord(values[7]);
           const next: StoredRow = {
             ...existing,
             account_id: null,
@@ -1163,11 +1180,22 @@ describe("PR #3875 review findings regression suite", () => {
             eligibility: String(values[4]),
             token_expires_at: null,
             reauth_required: false,
-            last_online_at: (values[5] as Date | null) ?? null,
-            last_offline_at: (values[6] as Date | null) ?? null,
+            last_offline_at: (values[5] as Date | null) ?? null,
             last_heartbeat_at: null,
             updated_at: new Date(),
-            record: recObj,
+            record: {
+              ...existing.record,
+              accountId: null,
+              status: String(values[3]),
+              eligibility: String(values[4]),
+              tokenExpiresAt: null,
+              reauthRequired: false,
+              lastOfflineAt: values[6] ?? null,
+              lastHeartbeatAt: null,
+              updatedAt: values[7] ?? null,
+              _bindingEpoch: null,
+              _rowVersion: 0,
+            },
           };
           rows.set(key, next);
           return { rows: [next], rowCount: 1 };
@@ -1198,24 +1226,71 @@ describe("PR #3875 review findings regression suite", () => {
           return { rows: [next], rowCount: 1 };
         }
 
-        if (normalized.includes("_bindingEpoch")) {
-          const expectedEpoch = (values[11] as string | null) ?? null;
-          if (existingEpoch !== expectedEpoch) return { rows: [], rowCount: 0 };
+        // Atomic column-level updateStatusWhileBound branches.
+        const hasExplicitExpiry = normalized.includes("token_expires_at = $4");
+        const expectedEpoch = hasExplicitExpiry
+          ? ((values[8] as string | null) ?? null)
+          : ((values[6] as string | null) ?? null);
+        if (normalized.includes("_bindingEpoch") && existingEpoch !== expectedEpoch) {
+          return { rows: [], rowCount: 0 };
         }
-        const recObj = parseJsonRecord(values[10]);
         const nextVer = (Number(existing.record._rowVersion ?? 0)) + 1;
+        if (hasExplicitExpiry) {
+          const next: StoredRow = {
+            ...existing,
+            online_status: "online",
+            token_expires_at: (values[3] as Date | null) ?? null,
+            reauth_required: Boolean(values[4]),
+            last_online_at: (values[5] as Date | null) ?? null,
+            last_heartbeat_at: (values[5] as Date | null) ?? null,
+            updated_at: new Date(),
+            record: {
+              ...existing.record,
+              status: "online",
+              tokenExpiresAt: values[6],
+              reauthRequired: Boolean(values[4]),
+              lastOnlineAt: values[7],
+              lastHeartbeatAt: values[7],
+              updatedAt: values[7],
+              _bindingEpoch: existingEpoch,
+              _rowVersion: nextVer,
+            },
+          };
+          rows.set(key, next);
+          return { rows: [next], rowCount: 1 };
+        }
+
+        const targetStatus = normalized.includes("online_status = 'online'")
+          ? "online"
+          : normalized.includes("online_status = 'offline'")
+            ? "offline"
+            : "busy";
+        const cutoff = values[3] as Date;
+        const computedReauth =
+          existing.reauth_required ||
+          (existing.token_expires_at != null && existing.token_expires_at <= cutoff);
+        const nowDate = values[4] as Date;
+        const nowIso = String(values[5]);
         const next: StoredRow = {
           ...existing,
-          online_status: String(values[3]),
-          eligibility: String(values[4]),
-          token_expires_at: (values[5] as Date | null) ?? null,
-          reauth_required: Boolean(values[6]),
-          last_online_at: (values[7] as Date | null) ?? null,
-          last_offline_at: (values[8] as Date | null) ?? null,
-          last_heartbeat_at: (values[9] as Date | null) ?? null,
+          online_status: targetStatus,
+          reauth_required: computedReauth,
+          last_online_at:
+            targetStatus === "online"
+              ? nowDate
+              : targetStatus === "busy"
+                ? (existing.last_online_at ?? nowDate)
+                : existing.last_online_at,
+          last_offline_at:
+            targetStatus === "offline" ? nowDate : existing.last_offline_at,
+          last_heartbeat_at:
+            targetStatus === "offline" ? existing.last_heartbeat_at : nowDate,
           updated_at: new Date(),
           record: {
-            ...recObj,
+            ...existing.record,
+            status: targetStatus,
+            reauthRequired: computedReauth,
+            updatedAt: nowIso,
             _bindingEpoch: existingEpoch,
             _rowVersion: nextVer,
           },
@@ -1386,5 +1461,320 @@ describe("PR #3875 review findings regression suite", () => {
     // Retry unbind succeeds cleanly without 409.
     const unbound = await controller.unbindAccount(driver, b);
     expect(unbound.data.bindingState).toBe("not_bound");
+  });
+
+  it("Round 7 Finding 4: setOnline rejects invalid tokenExpiresAt before write and preserves existing reauth_required, while omitted/null preserves and valid ISO renews", async () => {
+    const start = new Date("2026-12-13T00:00:00Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(start);
+    try {
+      const { controller } = makeController(new SandboxAdapter());
+      const b = { platformCode: "forwarder_sandbox" as const };
+      const expiredIso = new Date(start.getTime() - 60 * 60 * 1000).toISOString();
+      const futureIso = new Date(start.getTime() + 120 * 60 * 60 * 1000).toISOString();
+
+      await controller.bindAccount(driver, b);
+      const initial = await controller.setOnline(driver, {
+        ...b,
+        tokenExpiresAt: expiredIso,
+      });
+      expect(initial.data).toMatchObject({
+        bindingState: "reauth_required",
+        reauthRequired: true,
+        canReceiveOrders: false,
+        tokenExpiresAt: expiredIso,
+      });
+
+      // Invalid date string must reject with 400 and leave state untouched.
+      await expect(
+        controller.setOnline(driver, { ...b, tokenExpiresAt: "not-a-date" }),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "INVALID_TOKEN_EXPIRES_AT",
+      });
+
+      // Blank string must also reject rather than silently clearing expiry.
+      await expect(
+        controller.setOnline(driver, { ...b, tokenExpiresAt: "   " }),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "INVALID_TOKEN_EXPIRES_AT",
+      });
+
+      // Rollover calendar date must also reject.
+      await expect(
+        controller.setOnline(driver, { ...b, tokenExpiresAt: "2026-02-30T00:00:00Z" }),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "INVALID_TOKEN_EXPIRES_AT",
+      });
+
+      const afterInvalid = (await controller.getSummary(driver)).data.presences.find(
+        (p) => p.platformCode === "forwarder_sandbox",
+      );
+      expect(afterInvalid).toMatchObject({
+        bindingState: "reauth_required",
+        reauthRequired: true,
+        canReceiveOrders: false,
+        tokenExpiresAt: expiredIso,
+      });
+
+      // Verify invalid tokenExpiresAt does not even issue a DB UPDATE via PlatformPresenceRepository.
+      const dbQueries: string[] = [];
+      const db = {
+        isEnabled: () => true,
+        query: async (sql: string) => {
+          dbQueries.push(sql);
+          if (sql.includes("FROM ops.phase1_driver_matching_suppressions")) {
+            return { rows: [{ held: false }], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+      } as unknown as DatabaseService;
+      const repoService = new PlatformPresenceService(
+        new PlatformPresenceRepository(db),
+        undefined,
+        undefined,
+        new SandboxAdapter(),
+      );
+      await expect(
+        repoService.setOnline("drv-invalid-db", "forwarder_sandbox", "not-a-date"),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "INVALID_TOKEN_EXPIRES_AT",
+      });
+      expect(dbQueries.some((q) => q.includes("UPDATE") || q.includes("INSERT"))).toBe(false);
+
+      // Omitted and explicit null preserve existing expiredIso and reauth_required.
+      const omitted = await controller.setOnline(driver, b);
+      expect(omitted.data).toMatchObject({
+        bindingState: "reauth_required",
+        reauthRequired: true,
+        canReceiveOrders: false,
+        tokenExpiresAt: expiredIso,
+      });
+      const explicitNull = await controller.setOnline(driver, {
+        ...b,
+        tokenExpiresAt: null,
+      });
+      expect(explicitNull.data).toMatchObject({
+        bindingState: "reauth_required",
+        reauthRequired: true,
+        canReceiveOrders: false,
+        tokenExpiresAt: expiredIso,
+      });
+
+      // Valid future ISO clears reauth_required and restores bound_online.
+      const renewed = await controller.setOnline(driver, {
+        ...b,
+        tokenExpiresAt: futureIso,
+      });
+      expect(renewed.data).toMatchObject({
+        bindingState: "bound_online",
+        reauthRequired: false,
+        canReceiveOrders: true,
+        tokenExpiresAt: futureIso,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Round 7 Finding 1 (SQL boundary): same-account bindAccount retry does not overwrite offline state, and status updates emit atomic column-level SQL without stale token_expires_at", async () => {
+    const start = new Date("2026-12-13T00:00:00Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(start);
+    try {
+      const driverId = "driver-r7-f1-sql";
+      const futureExpiry = new Date(start.getTime() + 100 * 60 * 60 * 1000).toISOString();
+      const expiredExpiry = new Date(start.getTime() - 60 * 60 * 1000).toISOString();
+      const epoch = "epoch-r7-1";
+
+      type Row = {
+        driver_id: string;
+        platform_code: string;
+        account_id: string | null;
+        online_status: string;
+        eligibility: string;
+        token_expires_at: Date | null;
+        reauth_required: boolean;
+        last_online_at: Date | null;
+        last_offline_at: Date | null;
+        last_heartbeat_at: Date | null;
+        updated_at: Date;
+        record: Record<string, unknown>;
+      };
+      const makeRow = (overrides: Partial<Row> = {}): Row => ({
+        driver_id: driverId,
+        platform_code: "forwarder_sandbox",
+        account_id: `sandbox-${driverId}`,
+        online_status: "online",
+        eligibility: "eligible",
+        token_expires_at: new Date(futureExpiry),
+        reauth_required: false,
+        last_online_at: start,
+        last_offline_at: null,
+        last_heartbeat_at: start,
+        updated_at: start,
+        record: {
+          driverId,
+          platformCode: "forwarder_sandbox",
+          accountId: `sandbox-${driverId}`,
+          status: "online",
+          eligibility: "eligible",
+          tokenExpiresAt: futureExpiry,
+          reauthRequired: false,
+          lastOnlineAt: start.toISOString(),
+          lastOfflineAt: null,
+          lastHeartbeatAt: start.toISOString(),
+          updatedAt: start.toISOString(),
+          _bindingEpoch: epoch,
+          _rowVersion: 2,
+        },
+        ...overrides,
+      });
+
+      let currentRow: Row = makeRow();
+      const updateCalls: Array<{ sql: string; values: readonly unknown[] }> = [];
+      let selectCount = 0;
+
+      const db = {
+        isEnabled: () => true,
+        query: async (sql: string, values: readonly unknown[] = []) => {
+          const normalized = sql.replace(/\s+/g, " ").trim();
+          if (normalized.startsWith("SELECT") && normalized.includes("FROM ops.phase1_platform_presence")) {
+            selectCount += 1;
+            return { rows: [currentRow], rowCount: 1 };
+          }
+          if (normalized.includes("FROM ops.phase1_driver_matching_suppressions")) {
+            return { rows: [{ held: false }], rowCount: 1 };
+          }
+          if (normalized.startsWith("UPDATE ops.phase1_platform_presence")) {
+            updateCalls.push({ sql: normalized, values });
+            return { rows: [currentRow], rowCount: 1 };
+          }
+          throw new Error(`Unexpected SQL: ${normalized}`);
+        },
+      } as unknown as DatabaseService;
+
+      const baseAdapter = new SandboxAdapter();
+      let pauseBindAdapter = false;
+      let bindArrived!: () => void;
+      const bindArrivedPromise = new Promise<void>((r) => { bindArrived = r; });
+      let releaseBind!: () => void;
+      const releaseBindPromise = new Promise<void>((r) => { releaseBind = r; });
+
+      const pausingAdapter = {
+        platformCode: baseAdapter.platformCode,
+        bindAccount: async (input: { driverId: string; accountId?: string | null }) => {
+          const res = await baseAdapter.bindAccount(input);
+          if (pauseBindAdapter) {
+            pauseBindAdapter = false;
+            bindArrived();
+            await releaseBindPromise;
+          }
+          return res;
+        },
+        unbindAccount: baseAdapter.unbindAccount.bind(baseAdapter),
+      } as unknown as SandboxAdapter;
+
+      const service2 = new PlatformPresenceService(
+        new PlatformPresenceRepository(db),
+        undefined,
+        undefined,
+        pausingAdapter,
+      );
+
+      // Case A: Instance 2 runs bindAccount retry while instance 1 transitions row to offline.
+      pauseBindAdapter = true;
+      const retryPromise = service2.bindAccount(driverId, "forwarder_sandbox", null);
+      await bindArrivedPromise;
+      // Simulate instance 1 completing setOffline in DB while instance 2 was paused.
+      currentRow = makeRow({
+        online_status: "offline",
+        last_offline_at: new Date(start.getTime() + 1000),
+        record: {
+          ...currentRow.record,
+          status: "offline",
+          lastOfflineAt: new Date(start.getTime() + 1000).toISOString(),
+          _rowVersion: 3,
+        },
+      });
+      releaseBind();
+      const retryResult = await retryPromise;
+
+      // Retry must NOT issue an UPDATE that writes stale online / null last_offline_at;
+      // it re-reads and returns the latest offline state.
+      expect(updateCalls).toHaveLength(0);
+      expect(selectCount).toBeGreaterThanOrEqual(2);
+      expect(retryResult.status).toBe("offline");
+      expect(retryResult.bindingState).toBe("bound_offline");
+      expect(retryResult.lastOfflineAt).toBe(new Date(start.getTime() + 1000).toISOString());
+
+      // Case B: Instance 2 holds stale T+100h / reauthRequired=false snapshot while
+      // DB already transitioned to expired reauth_required; delayed online(no expiry),
+      // offline, and busy must emit atomic SQL that never writes token_expires_at
+      // and never overwrites reauth_required with false.
+      currentRow = makeRow({
+        online_status: "online",
+        token_expires_at: new Date(futureExpiry),
+        reauth_required: false,
+      });
+      for (const action of ["online", "offline", "busy"] as const) {
+        updateCalls.length = 0;
+        const dbDelayed = {
+          isEnabled: () => true,
+          query: async (sql: string, values: readonly unknown[] = []) => {
+            const normalized = sql.replace(/\s+/g, " ").trim();
+            if (normalized.startsWith("SELECT") && normalized.includes("FROM ops.phase1_platform_presence")) {
+              return { rows: [currentRow], rowCount: 1 };
+            }
+            if (normalized.includes("FROM ops.phase1_driver_matching_suppressions")) {
+              return { rows: [{ held: false }], rowCount: 1 };
+            }
+            if (normalized.startsWith("UPDATE ops.phase1_platform_presence")) {
+              updateCalls.push({ sql: normalized, values });
+              // Return DB's newer expired row (simulating instance 1 having updated it earlier).
+              return {
+                rows: [
+                  makeRow({
+                    online_status: action === "online" ? "online" : action,
+                    token_expires_at: new Date(expiredExpiry),
+                    reauth_required: true,
+                  }),
+                ],
+                rowCount: 1,
+              };
+            }
+            throw new Error(`Unexpected SQL: ${normalized}`);
+          },
+        } as unknown as DatabaseService;
+        const sDelayed = new PlatformPresenceService(
+          new PlatformPresenceRepository(dbDelayed),
+          undefined,
+          undefined,
+          baseAdapter,
+        );
+        if (action === "online") {
+          await sDelayed.setOnline(driverId, "forwarder_sandbox");
+        } else if (action === "offline") {
+          await sDelayed.setOffline(driverId, "forwarder_sandbox");
+        } else {
+          await sDelayed.setBusy(driverId, "forwarder_sandbox");
+        }
+        expect(updateCalls).toHaveLength(1);
+        const { sql, values } = updateCalls[0]!;
+        // Atomic column-level UPDATE must not overwrite token_expires_at with stale T+100h
+        // and must not pass stale reauth_required=false as a direct overwrite.
+        expect(sql).not.toMatch(/\btoken_expires_at\s*=/i);
+        expect(sql).toMatch(/reauth_required\s*=\s*\(\s*reauth_required\s+OR\b/i);
+        expect(values).not.toContain(false);
+        expect(
+          values.some((v) => v instanceof Date && v.toISOString() === futureExpiry),
+        ).toBe(false);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

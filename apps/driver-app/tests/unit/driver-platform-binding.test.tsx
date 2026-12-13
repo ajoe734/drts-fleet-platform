@@ -15,6 +15,7 @@ vi.mock("react-native", () => ({
   View: "View",
 }));
 vi.mock("@expo/vector-icons", () => ({ Ionicons: "Ionicons" }));
+vi.mock("expo-router", () => ({ useFocusEffect: () => {} }));
 vi.mock("@drts/contracts", () => import("../../../../packages/contracts/src/platform-codes"));
 vi.mock("@/lib/api-client", () => ({
   getDriverClient: () => ({ getPlatformPresence, post }),

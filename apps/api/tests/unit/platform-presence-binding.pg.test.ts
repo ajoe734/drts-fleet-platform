@@ -333,6 +333,155 @@ describe.skipIf(!process.env.DATABASE_URL)(
       );
     });
 
+    it("does not let delayed same-account bind retry overwrite offline, nor delayed online(no expiry)/offline/busy overwrite expired reauth_required on real PG, and rejects invalid tokenExpiresAt", async () => {
+      const database = new DatabaseService();
+      databases.push(database);
+      const service1 = makeService(database);
+      const driverId = trackDriver(freshId("drv_pg_same_epoch"));
+      const futureExpiry = new Date(Date.now() + 100 * 60 * 60 * 1000).toISOString();
+      const expiredExpiry = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+
+      const baseAdapter = new SandboxAdapter();
+      function makePausingBindService(db: DatabaseService) {
+        let pause = true;
+        let arrived!: () => void;
+        const arrivedPromise = new Promise<void>((r) => { arrived = r; });
+        let release!: () => void;
+        const releasePromise = new Promise<void>((r) => { release = r; });
+        const pausingAdapter = {
+          platformCode: baseAdapter.platformCode,
+          bindAccount: async (input: { driverId: string; accountId?: string | null }) => {
+            const res = await baseAdapter.bindAccount(input);
+            if (pause) {
+              pause = false;
+              arrived();
+              await releasePromise;
+            }
+            return res;
+          },
+          unbindAccount: baseAdapter.unbindAccount.bind(baseAdapter),
+        } as unknown as SandboxAdapter;
+        return {
+          service: new PlatformPresenceService(
+            new PlatformPresenceRepository(db),
+            undefined,
+            undefined,
+            pausingAdapter,
+          ),
+          arrivedPromise,
+          release,
+        };
+      }
+
+      // 1) Delayed same-account bindAccount retry must not revert setOffline on real PG.
+      await service1.bindAccount(driverId, "forwarder_sandbox", null);
+      await service1.setOnline(driverId, "forwarder_sandbox", futureExpiry);
+
+      const bindPause1 = makePausingBindService(database);
+      const delayedBindRetry = bindPause1.service.bindAccount(
+        driverId,
+        "forwarder_sandbox",
+        null,
+      );
+      await bindPause1.arrivedPromise;
+      await service1.setOffline(driverId, "forwarder_sandbox");
+      bindPause1.release();
+      const retryResult = await delayedBindRetry;
+      expect(retryResult.status).toBe("offline");
+      expect(retryResult.bindingState).toBe("bound_offline");
+
+      let reread = await makeService(database).summary(driverId);
+      const afterOffline = reread.presences.find(
+        (p) => p.platformCode === "forwarder_sandbox",
+      );
+      expect(afterOffline).toMatchObject({
+        status: "offline",
+        bindingState: "bound_offline",
+      });
+      expect(afterOffline?.lastOfflineAt).not.toBeNull();
+
+      // 2) Delayed same-epoch bindAccount retry / online(no expiry) / offline / busy
+      // must not overwrite a concurrent setOnline(expired) back to T+100h / reauthRequired=false.
+      for (const action of ["bind", "online", "offline", "busy"] as const) {
+        await service1.setOnline(driverId, "forwarder_sandbox", futureExpiry);
+        const service2 = makeService(database);
+
+        if (action === "bind") {
+          const bindPause2 = makePausingBindService(database);
+          const delayed = bindPause2.service.bindAccount(driverId, "forwarder_sandbox", null);
+          await bindPause2.arrivedPromise;
+          await service1.setOnline(driverId, "forwarder_sandbox", expiredExpiry);
+          bindPause2.release();
+          const res = await delayed;
+          expect(res.bindingState).toBe("reauth_required");
+        } else {
+          const originalQuery = database.query.bind(database);
+          let delayNext = true;
+          let arrived!: () => void;
+          const arrivedPromise = new Promise<void>((r) => { arrived = r; });
+          let release!: () => void;
+          const releasePromise = new Promise<void>((r) => { release = r; });
+          (database as unknown as { query: typeof database.query }).query = (async (
+            text: string,
+            values?: readonly unknown[],
+          ) => {
+            if (
+              delayNext &&
+              typeof text === "string" &&
+              text.includes("UPDATE ops.phase1_platform_presence")
+            ) {
+              delayNext = false;
+              (database as unknown as { query: typeof database.query }).query = originalQuery;
+              arrived();
+              await releasePromise;
+            }
+            return originalQuery(text, values);
+          }) as typeof database.query;
+
+          const delayed =
+            action === "online"
+              ? service2.setOnline(driverId, "forwarder_sandbox")
+              : action === "offline"
+                ? service2.setOffline(driverId, "forwarder_sandbox")
+                : service2.setBusy(driverId, "forwarder_sandbox");
+          await arrivedPromise;
+          await service1.setOnline(driverId, "forwarder_sandbox", expiredExpiry);
+          release();
+          const res = await delayed;
+          expect(res.bindingState).toBe("reauth_required");
+        }
+
+        reread = await makeService(database).summary(driverId);
+        expect(reread.presences).toContainEqual(
+          expect.objectContaining({
+            platformCode: "forwarder_sandbox",
+            tokenExpiresAt: expiredExpiry,
+            reauthRequired: true,
+            bindingState: "reauth_required",
+            canReceiveOrders: false,
+          }),
+        );
+      }
+
+      // 3) Invalid tokenExpiresAt must reject 400 before DB write and keep reauth_required intact.
+      await expect(
+        service1.setOnline(driverId, "forwarder_sandbox", "not-a-date"),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "INVALID_TOKEN_EXPIRES_AT",
+      });
+      reread = await makeService(database).summary(driverId);
+      expect(reread.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: expiredExpiry,
+          reauthRequired: true,
+          bindingState: "reauth_required",
+          canReceiveOrders: false,
+        }),
+      );
+    });
+
     it("fails the bind instead of reporting success when the persistence write fails", async () => {
       const database = new DatabaseService();
       databases.push(database);
