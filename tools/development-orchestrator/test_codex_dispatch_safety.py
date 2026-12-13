@@ -1103,8 +1103,9 @@ class DispatchSafetyTests(unittest.TestCase):
                              (event_id, 2, 1))
             self.assertEqual(self.spawn.call_count, 2)
 
-    def test_task_retry_acceptance_waits_for_live_parent(self):
-        self._task_tick_setup(requested_task())
+    def _check_live_task_parent(self, task, slots):
+        self._task_tick_setup(task)
+        self.config["ready_dispatcher"]["max_tasks_per_agent"] = slots
         state = self._chair_tick(0)
         first, = state["workers"].values()
         runtime.schedule_worker_retry(self.config, first, "transient")
@@ -1118,6 +1119,15 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertEqual((retry["queue_event_id"], retry["attempt_count"], retry["retry_count"]),
                          (first["queue_event_id"], 2, 1))
         self.assertEqual(self.spawn.call_count, 2)
+
+    def test_task_retry_acceptance_waits_for_live_parent(self):
+        self._check_live_task_parent(requested_task(), 1)
+
+    def test_task_retry_spare_slots_do_not_duplicate_live_owner(self):
+        self._check_live_task_parent({"id": "T", "status": "in_progress", "owner": "Codex"}, 3)
+
+    def test_task_retry_spare_slots_do_not_duplicate_live_reviewer(self):
+        self._check_live_task_parent(self._review_task(), 3)
 
     def _check_task_model_probe(self, task, *, change=None, request_change=None, retry=False, compatible=True):
         if retry:
@@ -1559,6 +1569,7 @@ class DispatchSafetyTests(unittest.TestCase):
             self._fail_startup(state, state["workers"][record["run_id"]])
         else:
             parent = record["run_id"]
+            self.enterContext(mock.patch.object(runtime, "pid_is_alive", return_value=False))
             runtime.schedule_worker_retry(self.config, state["workers"][parent], "transient")
         if source != "retry":
             self.assertEqual(record["status"], "waiting_capacity")
