@@ -31,7 +31,10 @@ import {
 import type { VoiceWorkExecutionResult } from "../../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
 import { resolvePublicHandoffStatus } from "../../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceLineScopeService } from "../../../../apps/api/src/modules/voice-booking/voice-line-scope.service";
-import { readVoiceRecordingContext } from "../../../../apps/api/src/modules/voice-booking/voice-recording-context";
+import {
+  readFinalizedCallRecording,
+  readVoiceRecordingContext,
+} from "../../../../apps/api/src/modules/voice-booking/voice-recording-context";
 import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
 import type { VoiceAudioFixture } from "./run-fixture";
@@ -531,6 +534,55 @@ async function readInitialDispatchId(
   return record.recordId;
 }
 
+interface FinalizationWork {
+  work_id: string;
+  dedupe_key: string;
+  status: string;
+  payload_ref: string | null;
+  attempt: number;
+  lease_epoch: number;
+}
+
+async function readCompletion(
+  tx: VoiceQueryExecutor,
+  item: FinalizationWork,
+  callId: string,
+  recordingId: string,
+) {
+  // V0101 permits failed attempts before a successful retry. Only a
+  // terminal success for the exact lease that completed the job counts.
+  const { rows } = await tx.query<{
+    attempt_audit_id: string;
+    work_id: string;
+    attempt_no: number;
+    lease_epoch: number;
+  }>(
+    `SELECT attempt_audit_id, work_id, attempt_no, lease_epoch
+       FROM voice.phase1_work_item_attempt_audits
+      WHERE work_id = $1 AND attempt_stage = 'terminal'
+        AND outcome = 'completed' AND finished_at IS NOT NULL`,
+    [item.work_id],
+  );
+  const audit = rows[0];
+  const recording = await readFinalizedCallRecording(tx, callId);
+  requireState(
+    rows.length === 1 &&
+      audit?.attempt_audit_id &&
+      audit.work_id === item.work_id &&
+      item.attempt > 0 &&
+      audit.attempt_no === item.attempt &&
+      item.lease_epoch > 0 &&
+      audit.lease_epoch === item.lease_epoch &&
+      recording?.recordingId === recordingId &&
+      recording.recordingEvidenceRef.trim(),
+    "Missing matching finalize_recording completion audit or bound recording",
+  );
+  return {
+    attemptId: audit.attempt_audit_id,
+    recordingSha256: computePayloadHash(recording),
+  };
+}
+
 export async function readHangup(
   tx: VoiceQueryExecutor,
   session: Pick<
@@ -540,6 +592,7 @@ export async function readHangup(
     | "providerAccountId"
     | "dialogState"
     | "mediaState"
+    | "recordingState"
     | "lastAppliedControlSequence"
     | "sessionVersion"
   >,
@@ -572,13 +625,8 @@ export async function readHangup(
       WHERE voice_session_id = $1 AND event_type IN ('call.ended', 'session.closed')`,
     [voiceSessionId],
   );
-  const { rows: work } = await tx.query<{
-    work_id: string;
-    dedupe_key: string;
-    status: string;
-    payload_ref: string | null;
-  }>(
-    `SELECT work_id, dedupe_key, status, payload_ref FROM voice.work_item
+  const { rows: work } = await tx.query<FinalizationWork>(
+    `SELECT work_id, dedupe_key, status, payload_ref, attempt, lease_epoch FROM voice.work_item
       WHERE voice_session_id = $1 AND work_type = 'finalize_recording'`,
     [voiceSessionId],
   );
@@ -687,16 +735,27 @@ export async function readHangup(
       (sessionFirst || recorderFirst),
     "Expected one matching durable finalize_recording work item",
   );
-  // Check each snapshot independently. A worker may claim or finish this
-  // same job between reads, so its status is not part of the replay identity.
+  // A pre-booking recorder may already have finalized the session. Only
+  // the close job's own terminal attempt proves that this job completed.
   requireState(
-    item.status === "pending" ||
-      item.status === "leased" ||
-      item.status === "completed",
-    "Expected pending, leased or completed finalize_recording work",
+    Number.isSafeInteger(session.sessionVersion) &&
+      session.sessionVersion > 0 &&
+      (session.recordingState === "finalizing" ||
+        session.recordingState === "finalized") &&
+      (item.status === "pending" ||
+        item.status === "leased" ||
+        (item.status === "completed" &&
+          closure &&
+          session.recordingState === "finalized")),
+    "Expected pending, leased or durably completed finalize_recording work",
   );
   return {
     sessionVersion: session.sessionVersion,
+    recordingState: session.recordingState,
+    completion:
+      item.status === "completed"
+        ? await readCompletion(tx, item, callId, close.recordingId)
+        : null,
     eventId: event.event_id,
     sourceEventId: event.source_event_id,
     workId: item.work_id,
@@ -910,6 +969,25 @@ export function bindVoiceAudioReadback(
         );
         await verifyDispatch(tx, owned, dispatch, fixture, input, work.status);
 
+        const hangup = await readHangup(
+          tx,
+          session,
+          fixture.brandId,
+          input,
+          voice,
+        );
+        const orderRecordingSha256 = computePayloadHash({
+          recordingId: order.recordingId,
+          recordingEvidenceRef:
+            "recordingEvidenceRef" in order
+              ? order.recordingEvidenceRef
+              : undefined,
+        });
+        requireState(
+          !hangup?.completion ||
+            hangup.completion.recordingSha256 === orderRecordingSha256,
+          "Completed finalize_recording differs from the order's recording",
+        );
         return {
           action: intent.action,
           intentId: intent.intentId,
@@ -922,10 +1000,11 @@ export function bindVoiceAudioReadback(
           orderId: order.orderId,
           orderVersion: order.aggregateVersion,
           orderStatus: order.status,
+          orderRecordingSha256,
           qualificationSha256,
           requirementsSha256,
           callState: session.dialogState,
-          hangup: await readHangup(tx, session, fixture.brandId, input, voice),
+          hangup,
           dispatchWorkId: work.work_id,
           dispatchWorkStatus: work.status,
           dispatchCommandId:
@@ -1154,13 +1233,25 @@ export function assertHangupReplay(
       after.hangup,
     "Replay must be observed across persisted call closure",
   );
-  // The append-only journal may acquire the closure after the first read.
+  // completeWorkItemWithDomainState finalizes the session and advances
+  // its version once, even if the pre-booking job already finalized it.
+  const completedNow = !closed.hangup.completion && after.hangup.completion;
   const expectedHangup = {
     ...closed.hangup,
+    ...(completedNow && {
+      sessionVersion: closed.hangup.sessionVersion + 1,
+      recordingState: "finalized",
+      completion: completedNow,
+    }),
+    // The append-only journal may acquire the closure after the first read.
     closureSha256: closed.hangup.closureSha256 ?? after.hangup.closureSha256,
   };
   requireState(
-    isDeepStrictEqual(expectedHangup, after.hangup),
+    (!completedNow ||
+      (completedNow.attemptId &&
+        after.hangup.closureSha256 &&
+        completedNow.recordingSha256 === closed.orderRecordingSha256)) &&
+      isDeepStrictEqual(expectedHangup, after.hangup),
     "Hangup replay changed the close event or finalize_recording work",
   );
   // The comparison happens after real replay through the normal API. A

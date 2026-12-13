@@ -534,6 +534,7 @@ function booking({
           ...row,
           dialog_state: closed ? "closed" : "collecting",
           media_state: closed ? "ended" : "active",
+          recording_state: closed ? "finalizing" : "capturing",
           last_applied_control_sequence: closed ? 1 : 0,
           session_version: closed ? 5 : 4,
         });

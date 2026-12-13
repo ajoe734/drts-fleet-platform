@@ -2,7 +2,15 @@ import type { Pool } from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseService } from "../../../../apps/api/src/common/db";
 import { computePayloadHash } from "../../../../apps/api/src/common/idempotency";
+import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { OwnedMobilityRepository } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import { ServiceAreaService } from "../../../../apps/api/src/modules/service-area/service-area.service";
+import { ServiceProductService } from "../../../../apps/api/src/modules/service-product/service-product.service";
+import { VoiceBookingCommandService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
 import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoiceCheckpointRepository } from "../../../../apps/api/src/modules/voice-booking/voice-checkpoint.repository";
+import { VoiceCommandRunnerService } from "../../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
+import { VoiceEvidenceService } from "../../../../apps/api/src/modules/voice-booking/voice-evidence.service";
 import { hostedControlUrl, withVoiceAudioDatabase } from "./postgres-run";
 import { assertHangupReplay, readHangup } from "./readback";
 
@@ -18,6 +26,10 @@ const replayFixture: Parameters<typeof assertHangupReplay>[0] = {
   orderId: "order",
   orderVersion: 2,
   orderStatus: "assigned",
+  orderRecordingSha256: computePayloadHash({
+    recordingId: "recording",
+    recordingEvidenceRef: "synthetic/manifest",
+  }),
   qualificationSha256: "a".repeat(64),
   requirementsSha256: "c".repeat(64),
   callState: "awaiting_dispatch",
@@ -80,6 +92,7 @@ describe("hangup readback (offline PG row boundary)", () => {
     providerAccountId: "provider",
     dialogState: "closed",
     mediaState: "ended",
+    recordingState: "finalized",
     lastAppliedControlSequence: 5,
     sessionVersion: 8,
   };
@@ -149,7 +162,29 @@ describe("hangup readback (offline PG row boundary)", () => {
     ...work,
     payload_ref: JSON.stringify(recorderPayload),
   };
-  function read(events: unknown[], items: unknown[], journal: unknown[] = []) {
+  const bound = {
+    recordingState: "bound",
+    recordingId: payload.recordingId,
+    recordingEvidenceRef: "synthetic/manifest",
+  };
+  const terminal = {
+    attempt_audit_id: "audit",
+    work_id: work.work_id,
+    attempt_no: 1,
+    lease_epoch: 1,
+  };
+  const completed = {
+    ...work,
+    status: "completed",
+    attempt: 1,
+    lease_epoch: 1,
+  };
+  function read(
+    events: unknown[],
+    items: unknown[],
+    journal: unknown[] = [],
+    { observed = session, audits = [terminal], call = bound } = {},
+  ) {
     const link = {
       voice_session_id: session.voiceSessionId,
       call_id: session.callId,
@@ -166,13 +201,15 @@ describe("hangup readback (offline PG row boundary)", () => {
       .mockResolvedValueOnce({ rows: items })
       .mockResolvedValueOnce({ rows: [link] })
       .mockResolvedValueOnce({ rows: [link] })
-      .mockResolvedValueOnce({ rows: journal.map((payload) => ({ payload })) });
+      .mockResolvedValueOnce({ rows: journal.map((payload) => ({ payload })) })
+      .mockResolvedValueOnce({ rows: audits })
+      .mockResolvedValueOnce({ rows: [{ record: call }] });
     const voice = new VoiceBookingRepository(
       new DatabaseService({ query } as unknown as Pool),
     );
     return readHangup(
       { query },
-      session,
+      observed,
       "brand",
       {
         intentId: "intent",
@@ -185,6 +222,8 @@ describe("hangup readback (offline PG row boundary)", () => {
   }
   const hangup = {
     sessionVersion: 8,
+    recordingState: "finalized",
+    completion: null,
     eventId: "close-1",
     sourceEventId: "source-1",
     workId: "work-1",
@@ -347,10 +386,242 @@ describe("hangup readback (offline PG row boundary)", () => {
       { ...closed, hangup: replayed },
     );
   }
-  it.each(["pending", "leased", "completed"])(
+  it.each(["pending", "leased"])(
     "allows the same finalize_recording job to be %s on replay",
     async (status) => {
       await expect(replayWithStatus(status)).resolves.toBeUndefined();
+    },
+  );
+  it("accepts one session increment from the runner completing the same finalize_recording", async () => {
+    const job = {
+      ...work,
+      voice_session_id: session.voiceSessionId,
+      work_type: "finalize_recording",
+      attempt: 0,
+      lease_epoch: 0,
+    };
+    const observed = { ...session };
+    const audits: (typeof terminal)[] = [];
+    const call = { ...bound };
+    const first = await read([event], [setup, job]);
+    // Only the PG client and recorder are synthetic. Feed the runner's actual
+    // lease, completion, audit and session writes into the second observation.
+    const rows = (...values: unknown[]) => ({
+      rows: structuredClone(values),
+      rowCount: values.length,
+    });
+    async function query(text: string, params: unknown[] = []) {
+      const sql = text.trim().replace(/\s+/g, " ");
+      if (/^(BEGIN|COMMIT|ROLLBACK|SET LOCAL)/.test(sql)) return rows();
+      if (sql.startsWith("WITH candidate AS")) {
+        Object.assign(job, { status: "leased", attempt: 1, lease_epoch: 1 });
+        return rows(job);
+      }
+      if (sql.includes("to_regclass")) return rows({ exists: true });
+      if (sql.startsWith("INSERT INTO voice.phase1_work_item_attempt_audits")) {
+        if (sql.includes("'terminal', 'completed'")) {
+          expect(params).toEqual([job.work_id, job.attempt, job.lease_epoch]);
+          audits.push(terminal);
+        }
+        return rows();
+      }
+      if (sql.startsWith("SELECT s.call_id, scope.brand_id"))
+        return rows({
+          call_id: scope.callId,
+          brand_id: scope.brandId,
+          bound_order_id: payload.linkedOrderId,
+        });
+      if (
+        sql.startsWith("SELECT payload FROM voice.recording_continuation_event")
+      )
+        return rows({ payload: closure });
+      if (sql.startsWith("UPDATE voice.work_item SET status = 'completed'")) {
+        expect(params).toEqual([job.work_id, job.lease_epoch]);
+        expect(job.status).toBe("leased");
+        job.status = "completed";
+        return rows(job);
+      }
+      if (sql.startsWith("SELECT voice_session_id FROM voice.session"))
+        return rows({ voice_session_id: job.voice_session_id });
+      if (sql.startsWith("SELECT record FROM crm.phase1_call_sessions"))
+        return rows({ record: call });
+      if (sql.startsWith("UPDATE crm.phase1_call_sessions")) {
+        Object.assign(call, JSON.parse(String(params[1])));
+        return rows();
+      }
+      if (
+        sql.startsWith("UPDATE voice.session SET recording_state = 'finalized'")
+      ) {
+        expect(params).toEqual([session.voiceSessionId]);
+        expect(sql).toContain("session_version = session_version + 1");
+        observed.recordingState = "finalized";
+        observed.sessionVersion++;
+        return rows();
+      }
+      if (
+        sql.startsWith(
+          "SELECT record, aggregate_version FROM ops.phase1_owned_orders",
+        )
+      )
+        return rows({
+          record: { ...bound, complianceFlags: ["recording_bound"] },
+          aggregate_version: 2,
+        });
+      throw new Error("Unexpected recording query or order rewrite");
+    }
+    const db = new DatabaseService({
+      query,
+      connect: async () => ({ query, release() {} }),
+    } as unknown as Pool);
+    const voice = new VoiceBookingRepository(db);
+    const commands = new VoiceBookingCommandService(
+      voice,
+      new VoiceEvidenceService(new VoiceCheckpointRepository(db), voice),
+      new ServiceProductService(new AuditNotificationService()),
+      new ServiceAreaService(),
+    );
+    const runner = new VoiceCommandRunnerService(
+      commands,
+      new OwnedMobilityRepository(db),
+      undefined,
+      undefined,
+      undefined,
+      {
+        async finalizeRecording(args) {
+          expect(args.scope).toEqual(scope);
+          const { endedAt, closedEventId, endMs } = closure.payload;
+          return {
+            scope,
+            recordingId: scope.recordingId,
+            verifiedAt: endedAt,
+            coverage: {
+              startMs: 0,
+              endMs,
+              channels: ["inbound", "outbound"],
+              closedEventId,
+              endedAt,
+            },
+            manifestRef: {
+              objectKey: bound.recordingEvidenceRef,
+              objectVersion: "1",
+              checksum: "a".repeat(64),
+              byteLength: 64,
+              durableAt: endedAt,
+            },
+          };
+        },
+      },
+    );
+    expect(
+      await runner.runOnce({ supportedTypes: ["finalize_recording"] }),
+    ).toMatchObject({ success: true, workId: work.work_id });
+    expect(job.status).toBe("completed");
+    expect(audits).toHaveLength(1);
+    expect(observed.sessionVersion).toBe(session.sessionVersion + 1);
+    const after = await read([event], [setup, job], [closure], {
+      observed,
+      audits,
+      call,
+    });
+    assertHangupReplay(
+      replayFixture,
+      { ...closed, hangup: first },
+      { ...closed, hangup: after },
+    );
+  });
+
+  it.each([
+    { fault: "missing terminal audit", audits: [] },
+    {
+      fault: "two successful attempts",
+      audits: [
+        terminal,
+        { ...terminal, attempt_audit_id: "extra", attempt_no: 2 },
+      ],
+    },
+    { fault: "another job", audits: [{ ...terminal, work_id: "setup" }] },
+    { fault: "another lease", audits: [{ ...terminal, lease_epoch: 2 }] },
+    { fault: "another attempt", audits: [{ ...terminal, attempt_no: 2 }] },
+    {
+      fault: "unfinished session",
+      observed: { ...session, recordingState: "finalizing" },
+    },
+    {
+      fault: "failed session",
+      observed: { ...session, recordingState: "failed" },
+    },
+    { fault: "unbound call", call: { ...bound, recordingState: "pending" } },
+    { fault: "another recording", call: { ...bound, recordingId: "other" } },
+    {
+      fault: "empty manifest reference",
+      call: { ...bound, recordingEvidenceRef: " " },
+    },
+  ])("rejects completed work with $fault", async (options) => {
+    await expect(
+      read([event], [setup, completed], [closure], options),
+    ).rejects.toThrow("finalize_recording");
+  });
+  it("rejects completion without a persisted closure", async () => {
+    await expect(read([event], [setup, completed])).rejects.toThrow(
+      "finalize_recording",
+    );
+  });
+  it("rejects a completion whose manifest differs from the stable order", async () => {
+    const after = await read([event], [setup, completed], [closure], {
+      observed: { ...session, sessionVersion: 9 },
+      call: { ...bound, recordingEvidenceRef: "different" },
+    });
+    expect(() =>
+      assertHangupReplay(replayFixture, closed, { ...closed, hangup: after }),
+    ).toThrow("changed the close event");
+  });
+  it.each([7, 8, 10])(
+    "rejects completion if the version goes from 8 to %i",
+    async (sessionVersion) => {
+      const after = await read([event], [setup, completed], [closure], {
+        observed: { ...session, sessionVersion },
+      });
+      expect(() =>
+        assertHangupReplay(replayFixture, closed, { ...closed, hangup: after }),
+      ).toThrow("changed the close event");
+    },
+  );
+  it.each(["pending", "leased"])(
+    "allows %s to complete once and pins that completion on later reads",
+    async (status) => {
+      const first = await read(
+        [event],
+        [setup, { ...work, status }],
+        [closure],
+        { observed: { ...session, recordingState: "finalizing" } },
+      );
+      const after = await read([event], [setup, completed], [closure], {
+        observed: { ...session, sessionVersion: 9 },
+      });
+      const finished = { ...closed, hangup: after };
+      assertHangupReplay(replayFixture, { ...closed, hangup: first }, finished);
+      assertHangupReplay(replayFixture, finished, finished);
+      const reverted = await read([event], [setup, work], [closure], {
+        observed: { ...session, sessionVersion: 9 },
+      });
+      const replaced = await read([event], [setup, completed], [closure], {
+        observed: { ...session, sessionVersion: 9 },
+        audits: [{ ...terminal, attempt_audit_id: "other" }],
+      });
+      for (const changed of [reverted, replaced]) {
+        expect(() =>
+          assertHangupReplay(replayFixture, finished, {
+            ...closed,
+            hangup: changed,
+          }),
+        ).toThrow("changed the close event");
+      }
+      expect(() =>
+        assertHangupReplay(replayFixture, closed, {
+          ...finished,
+          orderVersion: 3,
+        }),
+      ).toThrow("changed the committed booking");
     },
   );
   it.each(["failed", "dead_letter"])(
@@ -406,6 +677,7 @@ describe("hangup readback (offline PG row boundary)", () => {
     { receiptVersion: 2 },
     { orderId: "another-order" },
     { orderVersion: 3 },
+    { orderRecordingSha256: "e".repeat(64) },
     { qualificationSha256: "b".repeat(64) },
     { requirementsSha256: "d".repeat(64) },
     { dispatchJobs: [] },
