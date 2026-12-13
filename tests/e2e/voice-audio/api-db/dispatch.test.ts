@@ -83,7 +83,8 @@ beforeAll(async () => {
       displayName: "Synthetic",
       geometry: { type: "circle", center: fixture.pickup, radiusMeters: 1_000 },
       serviceProductTypes: ["taxi_realtime", "taxi_reservation"],
-      effectiveFrom: qualifiedAt,
+      // Cover the fixed leap-day reservation even when replayed after 2032.
+      effectiveFrom: "2020-01-01T00:00:00Z",
     },
     actor,
   );
@@ -1031,25 +1032,27 @@ describe("confirmed pickup time (offline PG row boundary)", () => {
   );
 
   it.each([
-    ["start", { reservationWindowStart: end }],
-    ["end", { reservationWindowEnd: start }],
-    ["missing start", { reservationWindowStart: null }],
-    ["missing end", { reservationWindowEnd: null }],
-    ["no offset", { reservationWindowStart: "2032-02-29T16:15:00" }],
-    ["invalid date", { reservationWindowEnd: "2032-02-30T00:45:00+08:00" }],
-    ["eight-hour shift", shifted],
-    ["requested time", {}],
-    ["window and requested time", shifted],
+    ["start", { reservationWindowStart: end }, start],
+    ["end", { reservationWindowEnd: start }, start],
+    ["missing start", { reservationWindowStart: null }, start],
+    ["missing end", { reservationWindowEnd: null }, start],
+    ["no offset", { reservationWindowStart: "2032-02-29T16:15:00" }, start],
+    [
+      "invalid date",
+      { reservationWindowEnd: "2032-02-30T00:45:00+08:00" },
+      start,
+    ],
+    ["eight-hour shift", shifted, start],
+    ["requested time", {}, shifted.reservationWindowStart],
+    ["window and requested time", shifted, shifted.reservationWindowStart],
   ] as const)(
     "rejects changed scheduled %s on confirmation and hangup replay",
-    async (change, window) => {
+    async (_, window, requestedAt) => {
       const b = scheduled();
       const original = structuredClone(b.order);
       const alter = () => {
         Object.assign(b.order, window);
-        if (change.includes("requested time"))
-          b.order.bookingQualification.requestedAt =
-            shifted.reservationWindowStart;
+        b.order.bookingQualification.requestedAt = requestedAt;
       };
       await b.read(false);
       alter();
@@ -1096,6 +1099,36 @@ describe("confirmed pickup time (offline PG row boundary)", () => {
       target.bookingQualification.requestedAt = start;
     await expect(b.readInitial()).rejects.toThrow("timing");
   });
+
+  it.each(["assignment", "task"] as const)(
+    "compares the current %s request by instant while preserving other qualification fields",
+    async (node) => {
+      const b = booking();
+      const before = await b.readInitial();
+      b.hangup();
+      const closed = await b.readInitial();
+      b[node].bookingQualification.requestedAt = qualifiedAt.replace(
+        "Z",
+        "+00:00",
+      );
+      assertHangupReplay(before, closed, await b.readInitial());
+      b[node].bookingQualification.requestedAt = new Date(
+        Date.parse(qualifiedAt) + 1,
+      ).toISOString();
+      await expect(b.readInitial()).rejects.toThrow("qualification");
+    },
+  );
+
+  it.each(["createdAt", "validatedAt"] as const)(
+    "rejects a different on-demand %s before dispatch",
+    async (field) => {
+      const b = booking();
+      b.pending();
+      if (field === "createdAt") b.order.createdAt = end;
+      else b.order.bookingQualification.validatedAt = end;
+      await expect(b.read(false)).rejects.toThrow("timing");
+    },
+  );
 });
 
 describe("confirmed locations and service area (offline PG row boundary)", () => {
