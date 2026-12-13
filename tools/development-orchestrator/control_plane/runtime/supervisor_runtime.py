@@ -5504,6 +5504,7 @@ def handle_worker_failure_signal(
     *,
     current_mode: str,
     live: bool,
+    startup_recorded: bool = False,
 ) -> tuple[bool, bool]:
     """Apply a detected provider failure and report (handled, changed)."""
     failure_reason = failure_signal.reason
@@ -5511,7 +5512,8 @@ def handle_worker_failure_signal(
         if live:
             return False, False
         metadata = worker.get("metadata") or {}
-        note_startup_failure(metadata, failure_reason)
+        if not startup_recorded:
+            note_startup_failure(metadata, failure_reason)
         reason = (f"{PREFLIGHT_PREFIX} CLI {metadata.get('codex_version', 'unknown')} "
                   f"{failure_reason} (model {metadata.get('codex_model') or 'default'})")
         worker.update(status="interrupted", last_error_kind="codex_startup", last_error=reason,
@@ -6012,8 +6014,32 @@ def poll_workers(
     stall_after = float(config.get("supervisor", {}).get("stall_after_seconds", 300))
     now = datetime.now(timezone.utc)
     provider_report = provider_report or load_provider_report(config)
-    changed = retry_due_workers(config, state, provider_report, now) or changed
     workers = state.setdefault("workers", {})
+    codex_exits: dict[str, WorkerFailureSignal | None] = {}
+
+    def pending_codex_exit(worker: dict[str, Any]) -> bool:
+        # Backoff and fallback attempts already had their exits consumed.
+        return (worker.get("mode") == "codex" and is_active_worker(worker)
+                and worker.get("status") not in {"retry_backoff", "fallback"})
+
+    def observe_exit(run_id: str, worker: dict[str, Any]) -> bool:
+        if run_id in codex_exits:
+            return True
+        if pid_is_alive(worker.get("pid")):
+            return False
+        if pending_codex_exit(worker):
+            signal = codex_exits[run_id] = detect_worker_failure_signal(worker)
+            if signal and signal.source == "codex_startup":
+                note_startup_failure(worker.get("metadata") or {}, signal.reason)
+        return True
+
+    # A retry can share a launch key with a different, now obsolete assignment.
+    # Record its cooldown before any retry or cleanup, leaving queue ownership
+    # to normal reconciliation. Reuse the exit observation only for this poll.
+    for run_id, worker in workers.items():
+        if pending_codex_exit(worker):
+            observe_exit(run_id, worker)
+    changed = retry_due_workers(config, state, provider_report, now) or changed
     worker_cpu_ticks = worker_process_tree_cpu_ticks(
         [int(worker["pid"]) for worker in workers.values() if str(worker.get("pid") or "").isdigit()]
     )
@@ -6032,7 +6058,7 @@ def poll_workers(
         if is_terminal_worker(worker):
             continue
         if worker.get("queue_event_id") and worker.get("queue_event_id") not in valid_queue_event_ids:
-            if worker.get("status") in {"running", "waiting_approval", "retry_backoff", "manual_pending", "stalled"} and not pid_is_alive(worker.get("pid")):
+            if worker.get("status") in {"running", "waiting_approval", "retry_backoff", "manual_pending", "stalled"} and observe_exit(run_id, worker):
                 task_status = str(task_map.get(worker.get("task_id"), {}).get("status") or "").lower()
                 workers.pop(run_id, None)
                 write_activity_log(
@@ -6052,7 +6078,7 @@ def poll_workers(
                 changed = True
                 continue
         update_from_log(config, worker)
-        alive = pid_is_alive(worker.get("pid"))
+        alive = not observe_exit(run_id, worker)
         last_event_advanced = bool(
             previous_last_event_at
             and worker.get("last_event_at")
@@ -6310,7 +6336,7 @@ def poll_workers(
         if worker.get("status") in {"retry_backoff", "fallback"}:
             continue
 
-        failure_signal = detect_worker_failure_signal(worker)
+        failure_signal = codex_exits[run_id] if run_id in codex_exits else detect_worker_failure_signal(worker)
         if failure_signal and worker.get("status") != "failed":
             handled, failure_changed = handle_worker_failure_signal(
                 config,
@@ -6320,6 +6346,7 @@ def poll_workers(
                 failure_signal,
                 current_mode=current_mode,
                 live=False,
+                startup_recorded=run_id in codex_exits,
             )
             changed = failure_changed or changed
             if handled:
