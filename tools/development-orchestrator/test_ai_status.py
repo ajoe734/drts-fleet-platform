@@ -1397,14 +1397,15 @@ class CandidateLifecycleTest(unittest.TestCase):
             "resolved_parent_at": "2026-09-09T01:00:00Z",
             "last_update": "2026-09-09T03:00:00Z",
         })
-        state["blockers"] = [{"task_id": parent["id"], "status": "open", "created_at": "2026-09-09T02:00:00Z"}]
-        with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor", "TASK_RESUME_HELPER_ID": "HELPER-001"}, clear=True):
-            with self.assertRaisesRegex(SystemExit, "open blocker newer"):
-                ai_status.command_resume_blocked(state, [parent["id"], "todo", "Retry old helper"])
+        for status in ("open", "OPEN"):
+            state["blockers"] = [{"task_id": parent["id"], "status": status, "created_at": "2026-09-09T02:00:00Z"}]
+            with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor", "TASK_RESUME_HELPER_ID": "HELPER-001"}, clear=True):
+                with self.assertRaisesRegex(SystemExit, "open blocker newer"):
+                    ai_status.command_resume_blocked(state, [parent["id"], "todo", "Retry old helper"])
+            self.assertEqual(state["blockers"][0]["status"], status)
         self.assertEqual(parent["status"], "blocked")
         self.assertEqual(parent["next"], "Routing still missing")
         self.assertEqual(parent["waiting_for"], "Claude")
-        self.assertEqual(state["blockers"][0]["status"], "open")
         _log.assert_not_called()
 
     @mock.patch.object(ai_status, "append_log")
@@ -1577,6 +1578,7 @@ class CandidateCiResumeTransactionTests(unittest.TestCase):
         self.env = {
             "ORCH_STATUS_ROOT": str(self.root), "AI_STATUS_ROOT": str(self.root), "AI_NAME": "Supervisor",
             "TASK_RESUME_BASIS": "candidate_ci_recovered",
+            "TASK_CLAIM_SNAPSHOT": ai_status.claim_snapshot(self.task),
             "TASK_RESUME_CANDIDATE_IDENTITY_JSON": json.dumps({k: self.task[k] for k in (
                 "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation", "pr_url"
             )}),
@@ -1618,12 +1620,14 @@ class CandidateCiResumeTransactionTests(unittest.TestCase):
                 **self.env, "AI_NAME": "Pi",
             })
         state = json.loads(self.path.read_text())
+        state["blockers"][1]["status"] = "OPEN"
         state["blockers"].append({**state["blockers"][0], "task_id": "OTHER-TASK"})
         self.path.write_text(json.dumps(state))
         fingerprint, count = self.fingerprint_of(state["blockers"], self.task["id"])
         self.assertEqual(count, 2)
         self.execute("resume-blocked", "in_progress", "Chair observed successful CI for the retained handoff", env={
             **self.env, "TASK_RESUME_BLOCKER_FINGERPRINT": fingerprint,
+            "TASK_CLAIM_SNAPSHOT": ai_status.claim_snapshot(state["tasks"][0]),
         })
         state = json.loads(self.path.read_text())
         self.assertEqual(state["tasks"][0]["status"], "review")
@@ -1631,6 +1635,37 @@ class CandidateCiResumeTransactionTests(unittest.TestCase):
         resumed = [json.loads(line) for line in self.log.read_text().splitlines()
                    if '"blocked_task_resumed"' in line]
         self.assertEqual(len(resumed[0]["resolved_open_blockers"]), 2)
+
+    def test_mandatory_task_snapshot_fences_intervening_changes_without_mutation(self) -> None:
+        for change in ("missing", "note", "system-block", "waiting_for"):
+            with self.subTest(change=change):
+                self.path.write_text(json.dumps(self.state))
+                self.log.unlink(missing_ok=True)
+                env = dict(self.env)
+                if change == "missing":
+                    del env["TASK_CLAIM_SNAPSHOT"]
+                elif change == "waiting_for":
+                    board = copy.deepcopy(self.state)
+                    board["tasks"][0]["waiting_for"] = "Codex"
+                    self.path.write_text(json.dumps(board))
+                else:
+                    self.execute(change, "New operational hold")
+                before = self.path.read_bytes()
+                log = self.log.read_bytes() if self.log.exists() else None
+                with self.assertRaises(SystemExit):
+                    self.execute("resume-blocked", "in_progress", "Stale successful CI", env=env)
+                self.assertEqual(self.path.read_bytes(), before)
+                self.assertEqual(self.log.read_bytes() if self.log.exists() else None, log)
+
+    def test_system_hold_still_prevents_recovery_with_fresh_snapshot(self) -> None:
+        self.execute("system-block", "Independent operational hold")
+        board = json.loads(self.path.read_text())
+        env = {**self.env, "TASK_CLAIM_SNAPSHOT": ai_status.claim_snapshot(board["tasks"][0]),
+               "TASK_RESUME_BLOCKER_FINGERPRINT": self.fingerprint_of(board["blockers"], self.task["id"])[0]}
+        before = self.path.read_bytes()
+        with self.assertRaises(SystemExit):
+            self.execute("resume-blocked", "in_progress", "CI alone cannot clear the hold", env=env)
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_stale_generation_invalid_handoff_failure_and_wrong_actor_do_not_write(self) -> None:
         for kind in ("generation", "handoff", "failure", "branch", "head", "pr", "owner", "external_gate",
@@ -1693,6 +1728,7 @@ class CandidateCiResumeTransactionTests(unittest.TestCase):
                 state["tasks"][0]["depends_on"] = ["DEP-A"]
                 state["tasks"].append(dict(dependency))
                 env["TASK_RESUME_DEPENDS_ON_JSON"] = '["DEP-A"]'
+                env["TASK_CLAIM_SNAPSHOT"] = ai_status.claim_snapshot(state["tasks"][0])
                 if kind == "regressed":
                     state["tasks"][1]["status"] = "in_progress"
                 if kind == "added_unfinished":
