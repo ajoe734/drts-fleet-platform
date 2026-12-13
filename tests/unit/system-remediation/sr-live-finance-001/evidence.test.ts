@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type {
   PartnerChannelEntryRecord,
   PartnerEligibilityIntegrationContractRecord,
+  PassengerPaymentStatus,
 } from "@drts/contracts";
 
 import type { BootstrapRequestIdentity } from "../../../../apps/api/src/common/auth";
@@ -51,6 +52,8 @@ const HISTORICAL_2C0AC440_SHA = "2c0ac4409e9c501c02aa812f7065045786d51397";
 
 const PRIMARY_ORDER_ID = "00000000-0000-4000-8000-000000000101";
 const PRIMARY_PAYMENT_ID = `pax-payment:${PRIMARY_ORDER_ID}`;
+const TIMEOUT_ORDER_ID = "00000000-0000-4000-8000-000000000103";
+const TIMEOUT_PAYMENT_ID = `pax-payment:${TIMEOUT_ORDER_ID}`;
 const PRIMARY_METHOD_ID = "00000000-0000-4000-8000-000000000022";
 
 const PLATFORM_IDENTITY = {
@@ -406,13 +409,20 @@ function buildEligibilityContract(
 
 function buildPaymentRepositoryDouble(
   action: "retry_capture" | "begin_manual_recovery",
+  options: {
+    orderId?: string;
+    status?: PassengerPaymentStatus;
+    isEnabled?: boolean;
+  } = {},
 ) {
+  const targetOrderId = options.orderId ?? PRIMARY_ORDER_ID;
+  const targetPaymentId = `pax-payment:${targetOrderId}`;
   const payment = {
-    paymentId: PRIMARY_PAYMENT_ID,
-    orderId: PRIMARY_ORDER_ID,
+    paymentId: targetPaymentId,
+    orderId: targetOrderId,
     tripId: null,
     providerPaymentRef: null,
-    status: "failed" as const,
+    status: options.status ?? ("failed" as const),
     amountMinor: 8500,
     currency: "TWD",
     attemptCount: 1,
@@ -476,7 +486,7 @@ function buildPaymentRepositoryDouble(
   );
 
   const repository = {
-    isEnabled: () => true,
+    isEnabled: () => options.isEnabled ?? true,
     findMultiTaxiPaymentException: vi.fn(async () => payment),
     findMultiTaxiPaymentRecoveryCommand: vi.fn(
       async (paymentId: string, cmdAction: string, idempotencyKey: string) => {
@@ -1339,10 +1349,10 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         },
         paymentRecovery: {
           candidateSha: CURRENT_CANDIDATE_SHA,
-          orderId: PRIMARY_ORDER_ID,
-          paymentId: PRIMARY_PAYMENT_ID,
+          orderId: TIMEOUT_ORDER_ID,
+          paymentId: TIMEOUT_PAYMENT_ID,
           action: "retry_capture",
-          idempotencyKey: `retry-${PRIMARY_ORDER_ID}`,
+          idempotencyKey: `retry-${TIMEOUT_ORDER_ID}`,
           providerAdapterName: "fixture-psp",
           pspContractProvisioned: true,
           httpStatus: 503,
@@ -1427,10 +1437,10 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         },
         paymentRecovery: {
           candidateSha: CURRENT_CANDIDATE_SHA,
-          orderId: PRIMARY_ORDER_ID,
-          paymentId: PRIMARY_PAYMENT_ID,
+          orderId: TIMEOUT_ORDER_ID,
+          paymentId: TIMEOUT_PAYMENT_ID,
           action: "retry_capture",
-          idempotencyKey: `retry-ext-${PRIMARY_ORDER_ID}`,
+          idempotencyKey: `retry-ext-${TIMEOUT_ORDER_ID}`,
           providerAdapterName: "external-psp-retry",
           pspContractProvisioned: true,
           httpStatus: 200,
@@ -2166,6 +2176,838 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         true,
       );
       expect(JSON.stringify(findings)).not.toContain(STAGE_TEST_CARD.number);
+    });
+  });
+
+  describe("L. Round-2 Finding 1 — Payment recovery order binding, pre/post status, and 503 DB authority gap", () => {
+    it("binds recovery to failed timeout order via real BillingSettlementService and rejects recovery attached to captured success order or unrelated order", async () => {
+      const audit = new AuditNotificationService();
+
+      const { repository: timeoutRetryRepo } = buildPaymentRepositoryDouble(
+        "retry_capture",
+        { orderId: TIMEOUT_ORDER_ID, status: "failed" },
+      );
+      const timeoutRetryService = new BillingSettlementService(
+        audit,
+        timeoutRetryRepo,
+        undefined,
+        new PlatformManualPaymentRecoveryPort(),
+      );
+
+      let retryStatus = 500;
+      let retryCode: string | null = null;
+      try {
+        await timeoutRetryService.executeMultiTaxiPaymentRecovery(
+          TIMEOUT_ORDER_ID,
+          "retry_capture",
+          undefined,
+          PLATFORM_IDENTITY,
+          { idempotencyKey: `idem-retry-${TIMEOUT_ORDER_ID}` },
+        );
+      } catch (err: unknown) {
+        const apiErr = err as {
+          status?: number;
+          response?: { error?: { code?: string } };
+        };
+        retryStatus = apiErr.status ?? 500;
+        retryCode = apiErr.response?.error?.code ?? null;
+      }
+      expect(retryStatus).toBe(409);
+      expect(retryCode).toBe("payment_recovery_provider_not_provisioned");
+
+      const timeoutRetryRecord: PaymentRecoveryEvidence = {
+        candidateSha: CURRENT_CANDIDATE_SHA,
+        orderId: TIMEOUT_ORDER_ID,
+        paymentId: TIMEOUT_PAYMENT_ID,
+        action: "retry_capture",
+        idempotencyKey: `idem-retry-${TIMEOUT_ORDER_ID}`,
+        providerAdapterName: "PlatformManualPaymentRecoveryPort",
+        pspContractProvisioned: false,
+        httpStatus: retryStatus,
+        resultStatus: "rejected",
+        errorCode: retryCode,
+        resultingLedgerStatus: "failed",
+        providerCaptureRef_sha12: null,
+        idempotentReplayVerified: true,
+        isSynthetic: true,
+      };
+      const timeoutRetryReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({ paymentRecovery: timeoutRetryRecord }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(timeoutRetryReport.offlineCorrelationPassed).toBe(true);
+      expect(timeoutRetryReport.liveAcceptancePassed).toBe(false);
+      expect(timeoutRetryReport.paymentRecoveryClassification.category).toBe(
+        "unprovisioned_retry_capture_denial",
+      );
+      expect(timeoutRetryReport.missingEvidence).toContain(
+        "retry_capture_psp_provider_not_provisioned",
+      );
+
+      const { repository: timeoutManualRepo } = buildPaymentRepositoryDouble(
+        "begin_manual_recovery",
+        { orderId: TIMEOUT_ORDER_ID, status: "failed" },
+      );
+      const timeoutManualService = new BillingSettlementService(
+        audit,
+        timeoutManualRepo,
+        undefined,
+        new PlatformManualPaymentRecoveryPort(),
+      );
+      const timeoutManualOut =
+        await timeoutManualService.executeMultiTaxiPaymentRecovery(
+          TIMEOUT_ORDER_ID,
+          "begin_manual_recovery",
+          undefined,
+          PLATFORM_IDENTITY,
+          { idempotencyKey: `idem-manual-${TIMEOUT_ORDER_ID}` },
+        );
+      expect(timeoutManualOut.status).toBe("accepted");
+
+      const timeoutManualRecord: PaymentRecoveryEvidence = {
+        candidateSha: CURRENT_CANDIDATE_SHA,
+        orderId: TIMEOUT_ORDER_ID,
+        paymentId: TIMEOUT_PAYMENT_ID,
+        action: "begin_manual_recovery",
+        idempotencyKey: `idem-manual-${TIMEOUT_ORDER_ID}`,
+        providerAdapterName: "PlatformManualPaymentRecoveryPort",
+        pspContractProvisioned: false,
+        httpStatus: 200,
+        resultStatus: "accepted",
+        errorCode: null,
+        resultingLedgerStatus: "manual_recovery",
+        providerCaptureRef_sha12: null,
+        idempotentReplayVerified: true,
+        isSynthetic: true,
+      };
+      const timeoutManualReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({ paymentRecovery: timeoutManualRecord }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(timeoutManualReport.offlineCorrelationPassed).toBe(true);
+      expect(timeoutManualReport.liveAcceptancePassed).toBe(false);
+      expect(timeoutManualReport.paymentRecoveryClassification.category).toBe(
+        "internal_manual_recovery_handoff",
+      );
+
+      for (const action of [
+        "retry_capture",
+        "begin_manual_recovery",
+      ] as const) {
+        const { repository: capturedRepo } = buildPaymentRepositoryDouble(
+          action,
+          { orderId: PRIMARY_ORDER_ID, status: "captured" },
+        );
+        const capturedService = new BillingSettlementService(
+          audit,
+          capturedRepo,
+          undefined,
+          new PlatformManualPaymentRecoveryPort(),
+        );
+        let capturedErrStatus = 0;
+        let capturedErrCode: string | null = null;
+        try {
+          await capturedService.executeMultiTaxiPaymentRecovery(
+            PRIMARY_ORDER_ID,
+            action,
+            undefined,
+            PLATFORM_IDENTITY,
+            { idempotencyKey: `idem-captured-${action}-${PRIMARY_ORDER_ID}` },
+          );
+        } catch (err: unknown) {
+          const apiErr = err as {
+            status?: number;
+            response?: { error?: { code?: string } };
+          };
+          capturedErrStatus = apiErr.status ?? 0;
+          capturedErrCode = apiErr.response?.error?.code ?? null;
+        }
+        expect(capturedErrStatus).toBe(409);
+        expect(capturedErrCode).toBe("payment_recovery_status_not_eligible");
+      }
+
+      const misboundCapturedRetry = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          paymentRecovery: {
+            ...timeoutRetryRecord,
+            orderId: PRIMARY_ORDER_ID,
+            paymentId: PRIMARY_PAYMENT_ID,
+          },
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(misboundCapturedRetry.offlineCorrelationPassed).toBe(false);
+      expect(misboundCapturedRetry.rejectionCodes).toContain(
+        "payment_recovery_status_not_eligible",
+      );
+
+      const misboundCapturedManual = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          paymentRecovery: {
+            ...timeoutManualRecord,
+            orderId: PRIMARY_ORDER_ID,
+            paymentId: PRIMARY_PAYMENT_ID,
+          },
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(misboundCapturedManual.offlineCorrelationPassed).toBe(false);
+      expect(misboundCapturedManual.rejectionCodes).toContain(
+        "payment_recovery_status_not_eligible",
+      );
+
+      const unrelatedOrderReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          paymentRecovery: {
+            ...timeoutRetryRecord,
+            orderId: "00000000-0000-4000-8000-000000000999",
+            paymentId: "pax-payment:00000000-0000-4000-8000-000000000999",
+          },
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(unrelatedOrderReport.offlineCorrelationPassed).toBe(false);
+      expect(unrelatedOrderReport.rejectionCodes).toContain(
+        "cross_order_correlation_mismatch",
+      );
+
+      const contradictoryRefReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          paymentRecovery: {
+            ...timeoutManualRecord,
+            providerCaptureRef_sha12: syntheticDigest12("contradictory-ref"),
+          },
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(contradictoryRefReport.offlineCorrelationPassed).toBe(false);
+      expect(contradictoryRefReport.rejectionCodes).toContain(
+        "payment_recovery_contradictory_capture_ref",
+      );
+
+      const contradictoryStateReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          paymentRecovery: {
+            ...timeoutRetryRecord,
+            resultingLedgerStatus: "captured",
+          },
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(contradictoryStateReport.offlineCorrelationPassed).toBe(false);
+      expect(contradictoryStateReport.rejectionCodes).toContain(
+        "payment_recovery_state_transition_invalid",
+      );
+    });
+
+    it("separates 503 PAYMENT_RECOVERY_AUTHORITY_UNAVAILABLE as DB authority missing evidence rather than PSP unprovisioned", async () => {
+      const audit = new AuditNotificationService();
+      const { repository: disabledRepo } = buildPaymentRepositoryDouble(
+        "retry_capture",
+        { orderId: TIMEOUT_ORDER_ID, status: "failed", isEnabled: false },
+      );
+      const disabledService = new BillingSettlementService(
+        audit,
+        disabledRepo,
+        undefined,
+        new PlatformManualPaymentRecoveryPort(),
+      );
+
+      let errStatus = 0;
+      let errCode: string | null = null;
+      try {
+        await disabledService.executeMultiTaxiPaymentRecovery(
+          TIMEOUT_ORDER_ID,
+          "retry_capture",
+          undefined,
+          PLATFORM_IDENTITY,
+          { idempotencyKey: `idem-503-${TIMEOUT_ORDER_ID}` },
+        );
+      } catch (err: unknown) {
+        const apiErr = err as {
+          status?: number;
+          response?: { error?: { code?: string } };
+        };
+        errStatus = apiErr.status ?? 0;
+        errCode = apiErr.response?.error?.code ?? null;
+      }
+      expect(errStatus).toBe(503);
+      expect(errCode).toBe("PAYMENT_RECOVERY_AUTHORITY_UNAVAILABLE");
+
+      const authority503Report = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          paymentRecovery: {
+            candidateSha: CURRENT_CANDIDATE_SHA,
+            orderId: TIMEOUT_ORDER_ID,
+            paymentId: TIMEOUT_PAYMENT_ID,
+            action: "retry_capture",
+            idempotencyKey: `idem-503-${TIMEOUT_ORDER_ID}`,
+            providerAdapterName: "PlatformManualPaymentRecoveryPort",
+            pspContractProvisioned: false,
+            httpStatus: errStatus,
+            resultStatus: "rejected",
+            errorCode: errCode,
+            resultingLedgerStatus: null,
+            providerCaptureRef_sha12: null,
+            idempotentReplayVerified: true,
+            isSynthetic: true,
+          },
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(authority503Report.offlineCorrelationPassed).toBe(true);
+      expect(authority503Report.liveAcceptancePassed).toBe(false);
+      expect(authority503Report.paymentRecoveryClassification.category).toBe(
+        "payment_recovery_authority_unavailable",
+      );
+      expect(
+        authority503Report.paymentRecoveryClassification.missingEvidence,
+      ).toContain("payment_recovery_db_authority_unavailable");
+      expect(
+        authority503Report.paymentRecoveryClassification.missingEvidence,
+      ).not.toContain("retry_capture_psp_provider_not_provisioned");
+
+      const bad503WithCapture = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          paymentRecovery: {
+            candidateSha: CURRENT_CANDIDATE_SHA,
+            orderId: TIMEOUT_ORDER_ID,
+            paymentId: TIMEOUT_PAYMENT_ID,
+            action: "retry_capture",
+            idempotencyKey: `idem-503-bad-${TIMEOUT_ORDER_ID}`,
+            providerAdapterName: "PlatformManualPaymentRecoveryPort",
+            pspContractProvisioned: false,
+            httpStatus: 503,
+            resultStatus: "rejected",
+            errorCode: "PAYMENT_RECOVERY_AUTHORITY_UNAVAILABLE",
+            resultingLedgerStatus: "captured",
+            providerCaptureRef_sha12: null,
+            idempotentReplayVerified: true,
+            isSynthetic: true,
+          },
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(bad503WithCapture.offlineCorrelationPassed).toBe(false);
+      expect(bad503WithCapture.rejectionCodes).toContain(
+        "payment_recovery_state_transition_invalid",
+      );
+    });
+  });
+
+  describe("M. Round-2 Finding 2 — Stage success idempotency and cross-scenario mutually exclusive terminal states", () => {
+    it("rejects success scenario when replay zero-extra-calls, binding idempotency, token row count, or attemptCount violates Stage contract", () => {
+      const mutations: Array<{
+        label: string;
+        mutate: (receipt: PaymentScenarioReceipt) => void;
+        expectedCode: string;
+      }> = [
+        {
+          label: "captureReplayZeroExtraPspCalls=false",
+          mutate: (r) => {
+            r.callbackDelivery.captureReplayZeroExtraPspCalls = false;
+          },
+          expectedCode: "capture_replay_extra_psp_call_detected",
+        },
+        {
+          label: "bindingCallbackReplayIdempotent=false",
+          mutate: (r) => {
+            r.callbackDelivery.bindingCallbackReplayIdempotent = false;
+          },
+          expectedCode: "binding_callback_replay_not_idempotent",
+        },
+        {
+          label: "pspTokensRowCountAfterReplay=2",
+          mutate: (r) => {
+            r.callbackDelivery.pspTokensRowCountAfterReplay = 2;
+          },
+          expectedCode: "invalid_psp_tokens_row_count",
+        },
+        {
+          label: "attemptCount=2",
+          mutate: (r) => {
+            r.paymentOutcome.attemptCount = 2;
+          },
+          expectedCode: "invalid_capture_attempt_count",
+        },
+      ];
+
+      for (const { mutate, expectedCode } of mutations) {
+        const success = buildScenarioReceipt("success");
+        mutate(success);
+        const report = evaluateSrLiveFinanceEvidence(
+          buildSyntheticBundle({
+            scenarios: [
+              success,
+              buildScenarioReceipt("declined"),
+              buildScenarioReceipt("timeout"),
+              buildScenarioReceipt("duplicate_callback"),
+            ],
+          }),
+          { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+        );
+        expect(report.scenarioResults.success.valid).toBe(false);
+        expect(report.offlineCorrelationPassed).toBe(false);
+        expect(report.scenarioResults.success.rejectionCodes).toContain(
+          expectedCode,
+        );
+      }
+    });
+
+    it("rejects mutually exclusive terminal states sharing the same order/payment/capture key while allowing consistent duplicate replay", () => {
+      const success = buildScenarioReceipt("success");
+      const declined = buildScenarioReceipt("declined");
+      const conflictingDeclined: PaymentScenarioReceipt = {
+        ...declined,
+        productOrder: {
+          ...declined.productOrder,
+          orderId: success.productOrder.orderId,
+          paymentId: success.productOrder.paymentId,
+          captureIdempotencyKey: success.productOrder.captureIdempotencyKey,
+        },
+        paymentOutcome: {
+          ...declined.paymentOutcome,
+          merchantTradeNo_sha12: success.paymentOutcome.merchantTradeNo_sha12,
+          tradeNo_sha12: success.paymentOutcome.tradeNo_sha12,
+        },
+        dualLedger: {
+          ...declined.dualLedger,
+          chargeRecord: {
+            ...declined.dualLedger.chargeRecord,
+            orderId: success.dualLedger.chargeRecord.orderId,
+            paymentId: success.dualLedger.chargeRecord.paymentId,
+            idempotencyKey: success.dualLedger.chargeRecord.idempotencyKey,
+          },
+          billingPayment: {
+            ...declined.dualLedger.billingPayment,
+            orderId: success.dualLedger.billingPayment.orderId,
+            paymentId: success.dualLedger.billingPayment.paymentId,
+          },
+          electronicReceipt: {
+            ...declined.dualLedger.electronicReceipt,
+            orderId: success.dualLedger.electronicReceipt.orderId,
+          },
+        },
+      };
+
+      const conflictReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          scenarios: [
+            success,
+            conflictingDeclined,
+            buildScenarioReceipt("timeout"),
+            buildScenarioReceipt("duplicate_callback"),
+          ],
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(conflictReport.offlineCorrelationPassed).toBe(false);
+      expect(conflictReport.rejectionCodes).toContain(
+        "conflicting_terminal_state_for_same_key",
+      );
+      expect(conflictReport.scenarioResults.success.valid).toBe(false);
+      expect(conflictReport.scenarioResults.declined.valid).toBe(false);
+
+      const consistentReplay = buildScenarioReceipt("duplicate_callback", {
+        productOrder: { ...success.productOrder },
+        paymentOutcome: { ...success.paymentOutcome },
+        dualLedger: {
+          chargeRecord: { ...success.dualLedger.chargeRecord },
+          billingPayment: { ...success.dualLedger.billingPayment },
+          electronicReceipt: { ...success.dualLedger.electronicReceipt },
+        },
+      });
+      const consistentReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          scenarios: [
+            success,
+            buildScenarioReceipt("declined"),
+            buildScenarioReceipt("timeout"),
+            consistentReplay,
+          ],
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(consistentReport.offlineCorrelationPassed).toBe(true);
+      expect(consistentReport.liveAcceptancePassed).toBe(false);
+    });
+  });
+
+  describe("N. Round-2 Finding 3 — ECPay minorUnitsToWholeTwd limits and V0115 UUID enforcement", () => {
+    it("rejects non-whole-TWD minor units, amounts exceeding 200,000 TWD, and non-UUID orderId/paymentMethodId while preserving valid boundaries", () => {
+      const nonWholeSuccess = buildScenarioReceipt("success");
+      delete nonWholeSuccess.productOrder.amountTwd;
+      nonWholeSuccess.productOrder.amountMinor = 8501;
+      nonWholeSuccess.dualLedger.chargeRecord.amountMinor = 8501;
+      nonWholeSuccess.dualLedger.billingPayment.amountMinor = 8501;
+
+      const nonWholeReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          scenarios: [
+            nonWholeSuccess,
+            buildScenarioReceipt("declined"),
+            buildScenarioReceipt("timeout"),
+            buildScenarioReceipt("duplicate_callback"),
+          ],
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(nonWholeReport.offlineCorrelationPassed).toBe(false);
+      expect(nonWholeReport.scenarioResults.success.rejectionCodes).toContain(
+        "invalid_ecpay_capture_amount",
+      );
+
+      const overMaxSuccess = buildScenarioReceipt("success");
+      overMaxSuccess.productOrder.amountMinor = 20_000_100;
+      overMaxSuccess.productOrder.amountTwd = 200_001;
+      overMaxSuccess.dualLedger.chargeRecord.amountMinor = 20_000_100;
+      overMaxSuccess.dualLedger.billingPayment.amountMinor = 20_000_100;
+
+      const overMaxReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          scenarios: [
+            overMaxSuccess,
+            buildScenarioReceipt("declined"),
+            buildScenarioReceipt("timeout"),
+            buildScenarioReceipt("duplicate_callback"),
+          ],
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(overMaxReport.offlineCorrelationPassed).toBe(false);
+      expect(overMaxReport.scenarioResults.success.rejectionCodes).toContain(
+        "invalid_ecpay_capture_amount",
+      );
+
+      const badMethodUuid = buildScenarioReceipt("success", {
+        productOrder: {
+          ...buildScenarioReceipt("success").productOrder,
+          paymentMethodId: "not-a-uuid",
+        },
+      });
+      const badMethodReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          scenarios: [
+            badMethodUuid,
+            buildScenarioReceipt("declined"),
+            buildScenarioReceipt("timeout"),
+            buildScenarioReceipt("duplicate_callback"),
+          ],
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(badMethodReport.offlineCorrelationPassed).toBe(false);
+      expect(badMethodReport.scenarioResults.success.rejectionCodes).toContain(
+        "invalid_product_order_contract",
+      );
+
+      const badOrderUuid = buildScenarioReceipt("success", {
+        productOrder: {
+          ...buildScenarioReceipt("success").productOrder,
+          orderId: "not-a-uuid",
+          paymentId: "pax-payment:not-a-uuid",
+          captureIdempotencyKey: "pax:capture:not-a-uuid",
+        },
+      });
+      const badOrderRes = validatePaymentScenarioReceipt(
+        badOrderUuid,
+        CURRENT_CANDIDATE_SHA,
+      );
+      expect(badOrderRes.valid).toBe(false);
+      expect(badOrderRes.rejectionCodes).toContain(
+        "invalid_product_order_contract",
+      );
+
+      const timeout8501 = buildScenarioReceipt("timeout", {
+        timeoutResolution: "resolved_captured_via_readback",
+        productOrder: {
+          ...buildScenarioReceipt("timeout").productOrder,
+          amountMinor: 8501,
+          amountTwd: undefined,
+        },
+      });
+      const timeout8501Res = validatePaymentScenarioReceipt(
+        timeout8501,
+        CURRENT_CANDIDATE_SHA,
+      );
+      expect(timeout8501Res.valid).toBe(false);
+      expect(timeout8501Res.rejectionCodes).toContain(
+        "invalid_ecpay_capture_amount",
+      );
+
+      const minBoundarySuccess = buildScenarioReceipt("success");
+      minBoundarySuccess.productOrder.amountMinor = 100;
+      minBoundarySuccess.productOrder.amountTwd = 1;
+      minBoundarySuccess.dualLedger.chargeRecord.amountMinor = 100;
+      minBoundarySuccess.dualLedger.billingPayment.amountMinor = 100;
+
+      const minBoundaryReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          scenarios: [
+            minBoundarySuccess,
+            buildScenarioReceipt("declined"),
+            buildScenarioReceipt("timeout"),
+            buildScenarioReceipt("duplicate_callback"),
+          ],
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(minBoundaryReport.offlineCorrelationPassed).toBe(true);
+      expect(minBoundaryReport.liveAcceptancePassed).toBe(false);
+
+      const maxBoundarySuccess = buildScenarioReceipt("success");
+      maxBoundarySuccess.productOrder.amountMinor = 20_000_000;
+      maxBoundarySuccess.productOrder.amountTwd = 200_000;
+      maxBoundarySuccess.dualLedger.chargeRecord.amountMinor = 20_000_000;
+      maxBoundarySuccess.dualLedger.billingPayment.amountMinor = 20_000_000;
+
+      const maxBoundaryReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          scenarios: [
+            maxBoundarySuccess,
+            buildScenarioReceipt("declined"),
+            buildScenarioReceipt("timeout"),
+            buildScenarioReceipt("duplicate_callback"),
+          ],
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(maxBoundaryReport.offlineCorrelationPassed).toBe(true);
+      expect(maxBoundaryReport.liveAcceptancePassed).toBe(false);
+    });
+  });
+
+  describe("O. Round-2 Finding 4 — Refund replay, contradictory unconfirmed refund, and refunded dual-ledger receipt requirement", () => {
+    it("rejects succeeded refund with null replay status, contradictory unconfirmed refund ledger/journal, and refunded dual ledger without refundRecord", () => {
+      const baseRefund: RefundRecordEvidence = {
+        candidateSha: CURRENT_CANDIDATE_SHA,
+        orderId: PRIMARY_ORDER_ID,
+        paymentId: PRIMARY_PAYMENT_ID,
+        controllerEndpoint:
+          "POST /api/passenger-app/platform/rides/:orderId/refund",
+        refundIdempotencyKey: `pax:refund:${PRIMARY_ORDER_ID}`,
+        controllerHttpStatus: 201,
+        refundReplayHttpStatus: 201,
+        dbChargeStatusAfterRefund: "refunded",
+        dbBillingStatusAfterRefund: "refunded",
+        dbRefundJournalOutcome: "completed",
+        providerRefundRef_sha12: syntheticDigest12("stage-refund-round2"),
+        errorCode: null,
+        classification: "stage_refund_succeeded_via_product_controller",
+      };
+
+      const nullReplayReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          refundRecord: { ...baseRefund, refundReplayHttpStatus: null },
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(nullReplayReport.offlineCorrelationPassed).toBe(false);
+      expect(nullReplayReport.refundClassification.category).toBe(
+        "rejected_invalid_refund_receipt",
+      );
+      expect(nullReplayReport.rejectionCodes).toContain(
+        "stage_refund_contract_violation",
+      );
+
+      const contradictoryUnconfirmedReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          refundRecord: {
+            ...baseRefund,
+            classification:
+              "stage_refund_not_supported_or_unconfirmed_in_stage",
+            controllerHttpStatus: 409,
+            refundReplayHttpStatus: null,
+            dbChargeStatusAfterRefund: "captured",
+            dbBillingStatusAfterRefund: "refunded",
+            dbRefundJournalOutcome: "unknown",
+            providerRefundRef_sha12: null,
+            errorCode: null,
+          },
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(contradictoryUnconfirmedReport.offlineCorrelationPassed).toBe(
+        false,
+      );
+      expect(contradictoryUnconfirmedReport.refundClassification.category).toBe(
+        "rejected_invalid_refund_receipt",
+      );
+      expect(contradictoryUnconfirmedReport.rejectionCodes).toContain(
+        "stage_refund_ledger_mismatch",
+      );
+
+      const honestUnconfirmed409Report = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          refundRecord: {
+            ...baseRefund,
+            classification:
+              "stage_refund_not_supported_or_unconfirmed_in_stage",
+            controllerHttpStatus: 409,
+            refundReplayHttpStatus: null,
+            dbChargeStatusAfterRefund: "captured",
+            dbBillingStatusAfterRefund: "captured",
+            dbRefundJournalOutcome: "failed",
+            providerRefundRef_sha12: null,
+            errorCode: "payment_refund_failed",
+          },
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(honestUnconfirmed409Report.offlineCorrelationPassed).toBe(true);
+      expect(honestUnconfirmed409Report.liveAcceptancePassed).toBe(false);
+      expect(honestUnconfirmed409Report.refundClassification.category).toBe(
+        "stage_refund_unconfirmed_or_unsupported",
+      );
+
+      const honestUnconfirmed503Report = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          refundRecord: {
+            ...baseRefund,
+            classification:
+              "stage_refund_not_supported_or_unconfirmed_in_stage",
+            controllerHttpStatus: 503,
+            refundReplayHttpStatus: null,
+            dbChargeStatusAfterRefund: "captured",
+            dbBillingStatusAfterRefund: "captured",
+            dbRefundJournalOutcome: "unknown",
+            providerRefundRef_sha12: null,
+            errorCode: "payment_processing_pending",
+          },
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(honestUnconfirmed503Report.offlineCorrelationPassed).toBe(true);
+      expect(honestUnconfirmed503Report.liveAcceptancePassed).toBe(false);
+      expect(honestUnconfirmed503Report.refundClassification.category).toBe(
+        "stage_refund_unconfirmed_or_unsupported",
+      );
+
+      const refundedSuccessNoRecord = buildScenarioReceipt("success");
+      refundedSuccessNoRecord.dualLedger.chargeRecord.status = "refunded";
+      refundedSuccessNoRecord.dualLedger.billingPayment.status = "refunded";
+
+      const missingRefundRecordReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          scenarios: [
+            refundedSuccessNoRecord,
+            buildScenarioReceipt("declined"),
+            buildScenarioReceipt("timeout"),
+            buildScenarioReceipt("duplicate_callback"),
+          ],
+          refundRecord: null,
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(missingRefundRecordReport.offlineCorrelationPassed).toBe(false);
+      expect(missingRefundRecordReport.rejectionCodes).toContain(
+        "refunded_ledger_missing_refund_receipt",
+      );
+
+      const refundedWithValidRecordReport = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          scenarios: [
+            refundedSuccessNoRecord,
+            buildScenarioReceipt("declined"),
+            buildScenarioReceipt("timeout"),
+            buildScenarioReceipt("duplicate_callback"),
+          ],
+          refundRecord: baseRefund,
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(refundedWithValidRecordReport.offlineCorrelationPassed).toBe(true);
+      expect(refundedWithValidRecordReport.liveAcceptancePassed).toBe(false);
+      expect(refundedWithValidRecordReport.refundClassification.category).toBe(
+        "stage_refund_receipt_recorded",
+      );
+    });
+  });
+
+  describe("P. Round-2 Finding 5 — authOutcome.valid respected when live_sandbox_run lacks traceable run provenance", () => {
+    it("fails offlineCorrelationPassed when live_sandbox_run omits runId while preserving synthetic_offline_fixture without run provenance", () => {
+      const missingRunIdBundle: SrLiveFinanceEvidenceBundle = {
+        schema: SR_LIVE_FINANCE_EVIDENCE_SCHEMA,
+        parentTaskId: SR_LIVE_FINANCE_PARENT_TASK_ID,
+        candidateSha: CURRENT_CANDIDATE_SHA,
+        evidenceOrigin: "live_sandbox_run",
+        sandboxAuthorization: buildSyntheticAuth({
+          isSynthetic: false,
+          authorizationRef: "ecpay-stage-grant-20261213",
+          runUrl:
+            "https://github.com/ajoe734/drts-fleet-platform/actions/runs/999999999",
+          runId: null,
+        }),
+        scenarios: [
+          buildScenarioReceipt("success", { isSynthetic: false }),
+          buildScenarioReceipt("declined", { isSynthetic: false }),
+          buildScenarioReceipt("timeout", { isSynthetic: false }),
+          buildScenarioReceipt("duplicate_callback", { isSynthetic: false }),
+        ],
+        issuerEligibility: null,
+        paymentRecovery: null,
+        refundRecord: null,
+        erpReconciliation: null,
+      };
+      const authOutcome = validateSandboxAuthorization(
+        missingRunIdBundle.sandboxAuthorization,
+        CURRENT_CANDIDATE_SHA,
+        "live_sandbox_run",
+      );
+      expect(authOutcome.valid).toBe(false);
+      expect(authOutcome.missingEvidence).toContain(
+        "missing_traceable_run_provenance",
+      );
+
+      const report = evaluateSrLiveFinanceEvidence(missingRunIdBundle, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(report.offlineCorrelationPassed).toBe(false);
+      expect(report.liveAcceptancePassed).toBe(false);
+      expect(report.missingEvidence).toContain(
+        "missing_traceable_run_provenance",
+      );
+
+      const syntheticWithoutRun = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle(),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(syntheticWithoutRun.offlineCorrelationPassed).toBe(true);
+      expect(syntheticWithoutRun.liveAcceptancePassed).toBe(false);
+    });
+  });
+
+  describe("Q. Round-2 Finding 6 — Stage secret environment field names rejected without echoing", () => {
+    it("rejects PSP_HASH_KEY, PSP_HASH_IV, PSP_MERCHANT_ID, PSP_TOKEN_ENCRYPTION_KEY_NAME, and PSP_API_KEY without echoing values", () => {
+      const secretKeys = [
+        "PSP_HASH_KEY",
+        "PSP_HASH_IV",
+        "PSP_MERCHANT_ID",
+        "PSP_TOKEN_ENCRYPTION_KEY_NAME",
+        "PSP_API_KEY",
+      ];
+
+      for (const secretKey of secretKeys) {
+        const authWithSecret = {
+          ...buildSyntheticAuth(),
+          [secretKey]: "SYNTHETIC_ONLY",
+        } as SandboxAuthorizationEvidence;
+
+        const leaks = scanDeidentifiedPayloadForLeaks(authWithSecret);
+        expect(leaks.map((f) => f.kind)).toContain("forbidden_secret_field");
+        expect(JSON.stringify(leaks)).not.toContain("SYNTHETIC_ONLY");
+
+        const report = evaluateSrLiveFinanceEvidence(
+          buildSyntheticBundle({ sandboxAuthorization: authWithSecret }),
+          { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+        );
+        expect(report.offlineCorrelationPassed).toBe(false);
+        expect(report.liveAcceptancePassed).toBe(false);
+        expect(report.rejectionCodes).toContain(
+          "deidentification_leak_detected",
+        );
+        expect(JSON.stringify(report)).not.toContain("SYNTHETIC_ONLY");
+      }
     });
   });
 });
