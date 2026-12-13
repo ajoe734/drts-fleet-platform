@@ -1,9 +1,14 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { getIamTenantRoleScopes, type ReconciliationIssueRecord } from "@drts/contracts";
+import {
+  getIamTenantRoleScopes,
+  type AuditLogRecord,
+  type ReconciliationIssueRecord,
+} from "@drts/contracts";
 import type { Pool, PoolClient } from "pg";
 import * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
 
+import { ApiRequestError } from "../../src/common/api-envelope";
 import {
   resolveRouteAuthPolicy,
   type BootstrapRequestIdentity,
@@ -14,18 +19,26 @@ import {
   DocumentArtifactRebuildRegistry,
   InMemoryDocumentArtifactStore,
 } from "../../src/common/document-artifacts";
+import { AuditController } from "../../src/modules/audit-notification/audit.controller";
+import { AuditLogRepository } from "../../src/modules/audit-notification/audit-log.repository";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { BillingSettlementController } from "../../src/modules/billing-settlement/billing-settlement.controller";
 import { BillingSettlementRepository } from "../../src/modules/billing-settlement/billing-settlement.repository";
 import { BillingSettlementService } from "../../src/modules/billing-settlement/billing-settlement.service";
 import { ControlledDownloadController } from "../../src/modules/controlled-download/controlled-download.controller";
+import { TenantPartnerController } from "../../src/modules/tenant-partner/tenant-partner.controller";
+import { TenantPartnerService } from "../../src/modules/tenant-partner/tenant-partner.service";
 
 const TENANT_ACME = "tenant-acme-001";
 const TENANT_CONTOSO = "tenant-contoso-001";
 
 function buildTenantIdentity(
   tenantId: string,
-  roleCode: "tenant_admin" | "tenant_finance_admin" | "tenant_viewer",
+  roleCode:
+    | "tenant_admin"
+    | "tenant_finance_admin"
+    | "tenant_ops_admin"
+    | "tenant_viewer",
 ): BootstrapRequestIdentity {
   return {
     actorType: "tenant_admin",
@@ -38,6 +51,35 @@ function buildTenantIdentity(
     scopes: [...(getIamTenantRoleScopes(roleCode) ?? [])],
     authSource: "trusted_header",
   };
+}
+
+function buildInternalAuditIdentity(
+  role: "platform_admin" | "ops_user",
+): BootstrapRequestIdentity {
+  return {
+    actorType: role,
+    actorId: `${role}:audit-inspector-001`,
+    realm: role === "platform_admin" ? "platform" : "ops",
+    tenantId: null,
+    partnerId: null,
+    fleetId: null,
+    roles: [role],
+    scopes: ["audit:read"],
+    authSource: "trusted_header",
+  };
+}
+
+function createAuditReadHarness(audit: AuditNotificationService, service?: BillingSettlementService) {
+  const tenantPartnerService = new TenantPartnerService(audit);
+  const tenantPartnerController = new TenantPartnerController(
+    tenantPartnerService,
+    (service ?? {}) as BillingSettlementService,
+    {} as never,
+    {} as never,
+    {} as never,
+  );
+  const auditController = new AuditController(audit);
+  return { tenantPartnerService, tenantPartnerController, auditController };
 }
 
 async function seedCardBenefitTrip(
@@ -2201,5 +2243,447 @@ describe("Bank settlement statement dispute reporting and signed PDF artifact do
     expect(Buffer.compare(reverseArtifact.bytes, forwardArtifact.bytes)).toBe(
       0,
     );
+  });
+
+  it("R3.1: masks reference codes for tenant audit callers, strips dispute summary without tenant:billing:write, preserves internal audit, covers historical records, and enforces cross-tenant isolation", async () => {
+    const { audit, service, controller } = createHarness();
+    const financeIdentity = buildTenantIdentity(
+      TENANT_ACME,
+      "tenant_finance_admin",
+    );
+    const adminIdentity = buildTenantIdentity(TENANT_ACME, "tenant_admin");
+    const viewerIdentity = buildTenantIdentity(TENANT_ACME, "tenant_viewer");
+    const generalTenantIdentity = buildTenantIdentity(
+      TENANT_ACME,
+      "tenant_ops_admin",
+    );
+    const emptyScopeTenantIdentity: BootstrapRequestIdentity = {
+      ...viewerIdentity,
+      scopes: [],
+    };
+    const contosoViewer = buildTenantIdentity(TENANT_CONTOSO, "tenant_viewer");
+    const contosoFinance = buildTenantIdentity(
+      TENANT_CONTOSO,
+      "tenant_finance_admin",
+    );
+    const platformIdentity = buildInternalAuditIdentity("platform_admin");
+    const opsIdentity = buildInternalAuditIdentity("ops_user");
+
+    await seedCardBenefitTrip(service, {
+      tenantId: TENANT_ACME,
+      orderId: "trip-acme-0810",
+      completedAt: "2026-08-10T05:30:00.000Z",
+      benefitReference: "BEN-ACME-202608-001",
+      issuerAuthorizationRef: "AUTH-ACME-001",
+    });
+
+    const disputeResponse =
+      await controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        {
+          tripId: "trip-acme-0810",
+          reason: "Expected subsidy TWD 1234.56",
+        },
+        TENANT_ACME,
+        "idem-r31-001",
+        "req-r31-001",
+        financeIdentity,
+      );
+    const issueId = disputeResponse.data.issueId;
+
+    const { tenantPartnerController, auditController } = createAuditReadHarness(
+      audit,
+      service,
+    );
+
+    const internalRecords = audit.listAuditLogs();
+    const rawDisputeAudit = internalRecords.find(
+      (entry) =>
+        entry.actionName === "report_tenant_settlement_statement_dispute" &&
+        entry.resourceId === issueId,
+    );
+    expect(rawDisputeAudit).toBeDefined();
+    const disputeAuditId = rawDisputeAudit!.auditId;
+
+    const assertRestrictedTenantRow = (
+      row: AuditLogRecord | undefined,
+      rawRef1: string,
+      rawRef2: string,
+      maskedRef1: string,
+      maskedRef2: string,
+      rawSummaryFragment: string,
+    ) => {
+      expect(row).toBeDefined();
+      const summary = row!.newValuesSummary as Record<string, unknown>;
+      expect(summary.benefitReference).toBe(maskedRef1);
+      expect(summary.issuerAuthorizationRef).toBe(maskedRef2);
+      expect("summary" in summary).toBe(false);
+      expect(summary.summary).toBeUndefined();
+      expect(summary.statementId).toBeDefined();
+      expect(summary.tripId).toBeDefined();
+      const serialized = JSON.stringify(row);
+      expect(serialized).not.toContain(rawRef1);
+      expect(serialized).not.toContain(rawRef2);
+      expect(serialized).not.toContain(rawSummaryFragment);
+    };
+
+    const assertFinanceTenantRow = (
+      row: AuditLogRecord | undefined,
+      rawRef1: string,
+      rawRef2: string,
+      maskedRef1: string,
+      maskedRef2: string,
+      expectedSummary: string,
+    ) => {
+      expect(row).toBeDefined();
+      const summary = row!.newValuesSummary as Record<string, unknown>;
+      expect(summary.benefitReference).toBe(maskedRef1);
+      expect(summary.issuerAuthorizationRef).toBe(maskedRef2);
+      expect(summary.summary).toBe(expectedSummary);
+      const serialized = JSON.stringify(row);
+      expect(serialized).not.toContain(rawRef1);
+      expect(serialized).not.toContain(rawRef2);
+    };
+
+    const assertInternalRow = (
+      row: AuditLogRecord | undefined,
+      rawRef1: string,
+      rawRef2: string,
+      expectedSummary: string,
+    ) => {
+      expect(row).toBeDefined();
+      const summary = row!.newValuesSummary as Record<string, unknown>;
+      expect(summary.benefitReference).toBe(rawRef1);
+      expect(summary.issuerAuthorizationRef).toBe(rawRef2);
+      expect(summary.summary).toBe(expectedSummary);
+    };
+
+    // 1. Live dispute audit across GET tenant/audit, GET audit, and GET audit?auditId=...
+    for (const restrictedIdentity of [
+      viewerIdentity,
+      generalTenantIdentity,
+      emptyScopeTenantIdentity,
+    ]) {
+      const fromTenantAudit = tenantPartnerController
+        .listTenantAudit(restrictedIdentity, TENANT_ACME, "req-r31-ta")
+        .data.items.find((entry) => entry.resourceId === issueId);
+      assertRestrictedTenantRow(
+        fromTenantAudit,
+        "BEN-ACME-202608-001",
+        "AUTH-ACME-001",
+        "BEN-...01",
+        "AUTH...01",
+        "Expected subsidy",
+      );
+
+      const fromAuditList = auditController
+        .listAuditLogs(restrictedIdentity, "req-r31-al")
+        .data.items.find((entry) => entry.resourceId === issueId);
+      assertRestrictedTenantRow(
+        fromAuditList,
+        "BEN-ACME-202608-001",
+        "AUTH-ACME-001",
+        "BEN-...01",
+        "AUTH...01",
+        "Expected subsidy",
+      );
+
+      const byIdResult = await auditController.listAuditLogs(
+        restrictedIdentity,
+        "req-r31-id",
+        disputeAuditId,
+      );
+      assertRestrictedTenantRow(
+        byIdResult.data.items.find((entry) => entry.auditId === disputeAuditId),
+        "BEN-ACME-202608-001",
+        "AUTH-ACME-001",
+        "BEN-...01",
+        "AUTH...01",
+        "Expected subsidy",
+      );
+    }
+
+    for (const financeCapableIdentity of [financeIdentity, adminIdentity]) {
+      const fromTenantAudit = tenantPartnerController
+        .listTenantAudit(financeCapableIdentity, TENANT_ACME, "req-r31-fin-ta")
+        .data.items.find((entry) => entry.resourceId === issueId);
+      assertFinanceTenantRow(
+        fromTenantAudit,
+        "BEN-ACME-202608-001",
+        "AUTH-ACME-001",
+        "BEN-...01",
+        "AUTH...01",
+        "Expected subsidy TWD 1234.56",
+      );
+
+      const fromAuditList = auditController
+        .listAuditLogs(financeCapableIdentity, "req-r31-fin-al")
+        .data.items.find((entry) => entry.resourceId === issueId);
+      assertFinanceTenantRow(
+        fromAuditList,
+        "BEN-ACME-202608-001",
+        "AUTH-ACME-001",
+        "BEN-...01",
+        "AUTH...01",
+        "Expected subsidy TWD 1234.56",
+      );
+
+      const byIdResult = await auditController.listAuditLogs(
+        financeCapableIdentity,
+        "req-r31-fin-id",
+        disputeAuditId,
+      );
+      assertFinanceTenantRow(
+        byIdResult.data.items.find((entry) => entry.auditId === disputeAuditId),
+        "BEN-ACME-202608-001",
+        "AUTH-ACME-001",
+        "BEN-...01",
+        "AUTH...01",
+        "Expected subsidy TWD 1234.56",
+      );
+    }
+
+    // Internal callers (platform_admin, ops_user, system) preserve full unmasked refs & summary even after tenant reads.
+    for (const internalId of [platformIdentity, opsIdentity, undefined]) {
+      const fromAuditList = auditController
+        .listAuditLogs(internalId ?? null, "req-r31-int-al")
+        .data.items.find((entry) => entry.resourceId === issueId);
+      assertInternalRow(
+        fromAuditList,
+        "BEN-ACME-202608-001",
+        "AUTH-ACME-001",
+        "Expected subsidy TWD 1234.56",
+      );
+
+      const byIdResult = await auditController.listAuditLogs(
+        internalId ?? null,
+        "req-r31-int-id",
+        disputeAuditId,
+      );
+      assertInternalRow(
+        byIdResult.data.items.find((entry) => entry.auditId === disputeAuditId),
+        "BEN-ACME-202608-001",
+        "AUTH-ACME-001",
+        "Expected subsidy TWD 1234.56",
+      );
+    }
+
+    const fromPlatformTenantAudit = tenantPartnerController
+      .listTenantAudit(platformIdentity, TENANT_ACME, "req-r31-plat-ta")
+      .data.items.find((entry) => entry.resourceId === issueId);
+    assertInternalRow(
+      fromPlatformTenantAudit,
+      "BEN-ACME-202608-001",
+      "AUTH-ACME-001",
+      "Expected subsidy TWD 1234.56",
+    );
+
+    // Cross-tenant isolation across both tenant/audit and audit endpoints.
+    for (const otherTenant of [contosoViewer, contosoFinance]) {
+      expect(() =>
+        tenantPartnerController.listTenantAudit(
+          otherTenant,
+          TENANT_ACME,
+          "req-r31-xtenant-header",
+        ),
+      ).toThrowError(ApiRequestError);
+
+      try {
+        tenantPartnerController.listTenantAudit(
+          otherTenant,
+          TENANT_ACME,
+          "req-r31-xtenant-status",
+        );
+      } catch (err) {
+        expect((err as ApiRequestError).getStatus()).toBe(403);
+      }
+
+      const contosoTenantItems = tenantPartnerController.listTenantAudit(
+        otherTenant,
+        TENANT_CONTOSO,
+        "req-r31-contoso-ta",
+      ).data.items;
+      expect(
+        contosoTenantItems.some(
+          (entry) =>
+            entry.tenantId === TENANT_ACME || entry.resourceId === issueId,
+        ),
+      ).toBe(false);
+
+      const contosoAuditItems = auditController.listAuditLogs(
+        otherTenant,
+        "req-r31-contoso-al",
+      ).data.items;
+      expect(
+        contosoAuditItems.some(
+          (entry) =>
+            entry.tenantId === TENANT_ACME || entry.resourceId === issueId,
+        ),
+      ).toBe(false);
+
+      const contosoById = await auditController.listAuditLogs(
+        otherTenant,
+        "req-r31-contoso-id",
+        disputeAuditId,
+      );
+      expect(contosoById.data.items).toEqual([]);
+    }
+
+    // 2. Historical persisted audit records (both startup loadRecent & cold readAuditLogById/findById)
+    const historicalAuditId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const historicalRecord: AuditLogRecord = {
+      auditId: historicalAuditId,
+      actorId: financeIdentity.actorId,
+      actorType: "tenant_admin",
+      tenantId: TENANT_ACME,
+      moduleName: "billing-settlement",
+      actionName: "report_tenant_settlement_statement_dispute",
+      resourceType: "reconciliation_issue",
+      resourceId: "recon-hist-001",
+      oldValuesSummary: {
+        benefitReference: "BEN-HIST-OLD-777",
+        issuerAuthorizationRef: "AUTH-HIST-OLD-777",
+        summary: "Prior historical note TWD 7777.00",
+      },
+      newValuesSummary: {
+        statementId: "settlement-statement-tenant-acme-001-2026-07",
+        period: "2026-07",
+        tripId: "trip-acme-hist-001",
+        issueType: "partner_sponsor_mismatch",
+        channelKey: "partner_airport",
+        status: "open",
+        benefitReference: "BEN-HIST-202607-999",
+        issuerAuthorizationRef: "AUTH-HIST-999",
+        summary: "Historical subsidy variance TWD 8888.00",
+      },
+      requestId: "req-hist-seed-001",
+      createdAt: "2026-07-31T23:59:59.000Z",
+    };
+
+    // Path A: loaded from repository at startup (onModuleInit)
+    const warmHistoryRepo = {
+      isEnabled: () => true,
+      loadRecent: vi.fn(async () => [structuredClone(historicalRecord)]),
+      loadEvidenceGovernanceTrail: vi.fn(async () => []),
+      append: vi.fn(async () => {}),
+      findById: vi.fn(async () => null),
+      reportPersistenceFailure: vi.fn(),
+    } as unknown as AuditLogRepository;
+    const warmHistoryAudit = new AuditNotificationService(warmHistoryRepo);
+    await warmHistoryAudit.onModuleInit();
+    const warmHarnesses = createAuditReadHarness(warmHistoryAudit);
+
+    const warmViewerRow = warmHarnesses.tenantPartnerController
+      .listTenantAudit(viewerIdentity, TENANT_ACME, "req-r31-hist-warm-v")
+      .data.items.find((entry) => entry.auditId === historicalAuditId);
+    assertRestrictedTenantRow(
+      warmViewerRow,
+      "BEN-HIST-202607-999",
+      "AUTH-HIST-999",
+      "BEN-...99",
+      "AUTH...99",
+      "Historical subsidy variance",
+    );
+    const warmViewerOld = warmViewerRow!.oldValuesSummary as Record<
+      string,
+      unknown
+    >;
+    expect(warmViewerOld.benefitReference).toBe("BEN-...77");
+    expect(warmViewerOld.issuerAuthorizationRef).toBe("AUTH...77");
+    expect("summary" in warmViewerOld).toBe(false);
+    expect(JSON.stringify(warmViewerRow)).not.toContain("7777.00");
+
+    const warmFinanceRow = warmHarnesses.tenantPartnerController
+      .listTenantAudit(financeIdentity, TENANT_ACME, "req-r31-hist-warm-f")
+      .data.items.find((entry) => entry.auditId === historicalAuditId);
+    assertFinanceTenantRow(
+      warmFinanceRow,
+      "BEN-HIST-202607-999",
+      "AUTH-HIST-999",
+      "BEN-...99",
+      "AUTH...99",
+      "Historical subsidy variance TWD 8888.00",
+    );
+    expect(
+      (warmFinanceRow!.oldValuesSummary as Record<string, unknown>)
+        .benefitReference,
+    ).toBe("BEN-...77");
+
+    const warmPlatformRow = warmHarnesses.auditController
+      .listAuditLogs(platformIdentity, "req-r31-hist-warm-p")
+      .data.items.find((entry) => entry.auditId === historicalAuditId);
+    assertInternalRow(
+      warmPlatformRow,
+      "BEN-HIST-202607-999",
+      "AUTH-HIST-999",
+      "Historical subsidy variance TWD 8888.00",
+    );
+
+    // Path B: cold deep-link read via readAuditLogById / findById
+    const coldHistoryRepo = {
+      isEnabled: () => true,
+      loadRecent: vi.fn(async () => []),
+      loadEvidenceGovernanceTrail: vi.fn(async () => []),
+      append: vi.fn(async () => {}),
+      findById: vi.fn(async (id: string) =>
+        id === historicalAuditId ? structuredClone(historicalRecord) : null,
+      ),
+      reportPersistenceFailure: vi.fn(),
+    } as unknown as AuditLogRepository;
+    const coldHistoryAudit = new AuditNotificationService(coldHistoryRepo);
+    const coldHarnesses = createAuditReadHarness(coldHistoryAudit);
+
+    const coldViewerRow = (
+      await coldHarnesses.auditController.listAuditLogs(
+        viewerIdentity,
+        "req-r31-hist-cold-v",
+        historicalAuditId,
+      )
+    ).data.items.find((entry) => entry.auditId === historicalAuditId);
+    assertRestrictedTenantRow(
+      coldViewerRow,
+      "BEN-HIST-202607-999",
+      "AUTH-HIST-999",
+      "BEN-...99",
+      "AUTH...99",
+      "Historical subsidy variance",
+    );
+
+    const coldFinanceRow = (
+      await coldHarnesses.auditController.listAuditLogs(
+        financeIdentity,
+        "req-r31-hist-cold-f",
+        historicalAuditId,
+      )
+    ).data.items.find((entry) => entry.auditId === historicalAuditId);
+    assertFinanceTenantRow(
+      coldFinanceRow,
+      "BEN-HIST-202607-999",
+      "AUTH-HIST-999",
+      "BEN-...99",
+      "AUTH...99",
+      "Historical subsidy variance TWD 8888.00",
+    );
+
+    const coldInternalRow = (
+      await coldHarnesses.auditController.listAuditLogs(
+        opsIdentity,
+        "req-r31-hist-cold-ops",
+        historicalAuditId,
+      )
+    ).data.items.find((entry) => entry.auditId === historicalAuditId);
+    assertInternalRow(
+      coldInternalRow,
+      "BEN-HIST-202607-999",
+      "AUTH-HIST-999",
+      "Historical subsidy variance TWD 8888.00",
+    );
+
+    const coldCrossTenant = await coldHarnesses.auditController.listAuditLogs(
+      contosoFinance,
+      "req-r31-hist-cold-xtenant",
+      historicalAuditId,
+    );
+    expect(coldCrossTenant.data.items).toEqual([]);
   });
 });
