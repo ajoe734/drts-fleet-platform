@@ -2686,4 +2686,143 @@ describe("Bank settlement statement dispute reporting and signed PDF artifact do
     );
     expect(coldCrossTenant.data.items).toEqual([]);
   });
+
+  it("R4.2: excludes financial dispute free-text reason from tenant notification feed while preserving trip/issue correlation, single ops_notice, and internal/authorized readback", async () => {
+    const { audit, service, controller } = createHarness();
+    const financeIdentity = buildTenantIdentity(
+      TENANT_ACME,
+      "tenant_finance_admin",
+    );
+    const viewerIdentity = buildTenantIdentity(TENANT_ACME, "tenant_viewer");
+    const opsAdminIdentity = buildTenantIdentity(
+      TENANT_ACME,
+      "tenant_ops_admin",
+    );
+    const contosoViewer = buildTenantIdentity(TENANT_CONTOSO, "tenant_viewer");
+    const platformIdentity = buildInternalAuditIdentity("platform_admin");
+
+    await seedCardBenefitTrip(service, {
+      tenantId: TENANT_ACME,
+      orderId: "trip-acme-0810",
+      completedAt: "2026-08-10T05:30:00Z",
+      benefitReference: "BEN-ACME-202608-001",
+      issuerAuthorizationRef: "AUTH-ACME-001",
+    });
+
+    const disputeReason = "Expected subsidy TWD 1234.56";
+    const disputeDetail = "Internal finance delta note 987.65";
+    const disputeResponse =
+      await controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        {
+          tripId: "trip-acme-0810",
+          reason: disputeReason,
+          detail: disputeDetail,
+        },
+        TENANT_ACME,
+        "idem-r42-001",
+        "req-r42-001",
+        financeIdentity,
+      );
+    const issueId = disputeResponse.data.issueId;
+    const statementId = disputeResponse.data.statementId;
+
+    const { tenantPartnerController, auditController } = createAuditReadHarness(
+      audit,
+      service,
+    );
+
+    const allOpsNotices = audit
+      .listNotifications()
+      .filter(
+        (item) =>
+          item.channel === "ops_notice" &&
+          item.message.includes("trip-acme-0810"),
+      );
+    expect(allOpsNotices).toHaveLength(1);
+
+    for (const [label, identity] of [
+      ["viewer", viewerIdentity],
+      ["ops_admin", opsAdminIdentity],
+      ["finance_admin", financeIdentity],
+    ] as const) {
+      const feedItems = tenantPartnerController
+        .listTenantNotificationFeed(TENANT_ACME, `req-r42-${label}`, identity)
+        .data.items.filter((item) => item.message.includes("trip-acme-0810"));
+      expect(feedItems).toHaveLength(1);
+      const notice = feedItems[0]!;
+      expect(notice.tenantId).toBe(TENANT_ACME);
+      expect(notice.channel).toBe("ops_notice");
+      expect(notice.message).toContain("trip-acme-0810");
+      expect(notice.message).toContain(issueId);
+      expect(notice.message).toContain(statementId);
+      expect(notice.message).toContain("2026-08");
+      const serialized = JSON.stringify({
+        title: notice.title,
+        message: notice.message,
+      });
+      expect(serialized).not.toContain("Expected subsidy");
+      expect(serialized).not.toContain("1234.56");
+      expect(serialized).not.toContain("987.65");
+      expect(serialized).not.toContain("BEN-ACME-202608-001");
+      expect(serialized).not.toContain("AUTH-ACME-001");
+    }
+
+    const contosoFeedItems = tenantPartnerController.listTenantNotificationFeed(
+      TENANT_CONTOSO,
+      "req-r42-contoso",
+      contosoViewer,
+    ).data.items;
+    expect(
+      contosoFeedItems.filter(
+        (item) =>
+          item.message.includes("trip-acme-0810") ||
+          item.message.includes(issueId),
+      ),
+    ).toEqual([]);
+
+    // Authorized finance statement readback & internal records preserve full reason and refs.
+    const viewerStatement = await controller.getTenantSettlementStatement(
+      "2026-08",
+      TENANT_ACME,
+      "req-r42-stmt-v",
+      viewerIdentity,
+    );
+    expect(viewerStatement.data.lines[0]!.disputeSummary).toBeNull();
+
+    const financeStatement = await controller.getTenantSettlementStatement(
+      "2026-08",
+      TENANT_ACME,
+      "req-r42-stmt-f",
+      financeIdentity,
+    );
+    expect(financeStatement.data.lines[0]!.disputeSummary).toBe(disputeReason);
+
+    const internalIssue = service
+      .listReconciliationIssues()
+      .find((entry) => entry.issueId === issueId);
+    expect(internalIssue).toBeDefined();
+    expect(internalIssue!.summary).toBe(disputeReason);
+    expect(internalIssue!.sponsorReference).toBe("BEN-ACME-202608-001");
+    expect(internalIssue!.comments[0]?.message).toContain(disputeReason);
+    expect(internalIssue!.comments[0]?.message).toContain(disputeDetail);
+
+    const internalAuditRow = auditController
+      .listAuditLogs(platformIdentity, "req-r42-plat-audit")
+      .data.items.find((entry) => entry.resourceId === issueId);
+    expect(internalAuditRow?.newValuesSummary).toMatchObject({
+      summary: disputeReason,
+      benefitReference: "BEN-ACME-202608-001",
+      issuerAuthorizationRef: "AUTH-ACME-001",
+    });
+
+    const financeAuditRow = tenantPartnerController
+      .listTenantAudit(financeIdentity, TENANT_ACME, "req-r42-fin-audit")
+      .data.items.find((entry) => entry.resourceId === issueId);
+    expect(financeAuditRow?.newValuesSummary).toMatchObject({
+      summary: disputeReason,
+      benefitReference: "BEN-...01",
+      issuerAuthorizationRef: "AUTH...01",
+    });
+  });
 });

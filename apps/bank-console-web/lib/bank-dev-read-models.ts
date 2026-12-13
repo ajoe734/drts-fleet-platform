@@ -136,7 +136,7 @@ type ApiSettlementStatementRecord = {
     expires_at?: string | null;
     expiresAt?: string | null;
     expired?: boolean;
-  };
+  } | null;
   artifactRef?: {
     artifact_id?: string;
     artifactId?: string;
@@ -152,7 +152,7 @@ type ApiSettlementStatementRecord = {
     expires_at?: string | null;
     expiresAt?: string | null;
     expired?: boolean;
-  };
+  } | null;
   generated_at?: string;
   generatedAt?: string;
   issued_at?: string;
@@ -706,23 +706,41 @@ export function mapStatementsFromApi(
     const tripCount =
       totals?.trip_count ?? totals?.tripCount ?? statement.lines?.length ?? 0;
 
-    const artifactRef = statement.artifact_ref ?? statement.artifactRef;
+    const rawArtifactRef = statement.artifact_ref ?? statement.artifactRef;
+    const artifactRef =
+      rawArtifactRef && typeof rawArtifactRef === "object"
+        ? rawArtifactRef
+        : null;
     const artifactId =
       artifactRef?.artifact_id ?? artifactRef?.artifactId ?? statementNo;
     const artifactManifestHash =
       artifactRef?.manifest_hash ?? artifactRef?.manifestHash ?? null;
 
     const lines = statement.lines ?? [];
+    const rawContentType =
+      artifactRef?.content_type ?? artifactRef?.contentType ?? null;
+    const parsedContentType =
+      typeof rawContentType === "string" && rawContentType.trim().length > 0
+        ? rawContentType.trim()
+        : null;
+    const rawFilename = artifactRef?.filename ?? null;
+    const parsedFilename =
+      typeof rawFilename === "string" && rawFilename.trim().length > 0
+        ? rawFilename.trim()
+        : null;
+    const hasConfirmedPdfContentType =
+      parsedContentType !== null &&
+      parsedContentType.toLowerCase().split(";")[0]?.trim() ===
+        "application/pdf";
+    const hasConfirmedPdfFilename =
+      parsedFilename !== null &&
+      parsedFilename.toLowerCase().endsWith(".pdf");
     const artifactAvailable =
-      artifactRef?.available !== undefined
-        ? Boolean(artifactRef.available)
-        : lines.length > 0;
-    const artifactContentType =
-      artifactRef?.content_type ??
-      artifactRef?.contentType ??
-      (artifactAvailable ? "application/pdf" : null);
-    const artifactFilename =
-      artifactRef?.filename ?? (artifactAvailable ? `${artifactId}.pdf` : null);
+      artifactRef?.available === true &&
+      hasConfirmedPdfContentType &&
+      hasConfirmedPdfFilename;
+    const artifactContentType = artifactAvailable ? parsedContentType : null;
+    const artifactFilename = artifactAvailable ? parsedFilename : null;
     const artifactExpiresAt =
       artifactRef?.expires_at ?? artifactRef?.expiresAt ?? null;
     const parsedArtifactExpiresAt = artifactExpiresAt

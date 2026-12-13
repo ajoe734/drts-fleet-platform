@@ -2056,4 +2056,276 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
     const body = Buffer.from(await res.arrayBuffer());
     expect(Buffer.compare(body, reverseArtifact.bytes)).toBe(0);
   });
+
+  it("R4.3: does not infer PDF artifact availability from lines.length when artifact_ref is omitted, null, legacy-incomplete, or unconfirmed, while preserving confirmed PDF downloads", async () => {
+    const artifactId = "settlement-statement-tenant-demo-001-2026-08";
+    const validPdf = Buffer.from(
+      `%PDF-1.4\n% R4.3 valid signed statement ${artifactId}\n%%EOF\n`,
+      "utf8",
+    );
+    const validSha256 = createHash("sha256").update(validPdf).digest("hex");
+
+    type ArtifactVariant =
+      | "omitted"
+      | "null"
+      | "legacy_no_availability"
+      | "available_false"
+      | "available_true_non_pdf_type"
+      | "available_true_missing_filename"
+      | "confirmed_pdf";
+
+    let currentVariant: ArtifactVariant = "omitted";
+    let upstreamArtifactFetchCount = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url = new URL(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url,
+        );
+        if (url.hostname === "metadata.google.internal") {
+          return new Response("unavailable", { status: 404 });
+        }
+        if (url.pathname === "/api/tenant/program-usage") {
+          return jsonEnvelope({ items: [] });
+        }
+        if (url.pathname === "/api/tenant/settlement-statements") {
+          const items = makeStatementsPayload({
+            tenantId: "tenant-demo-001",
+            available: currentVariant === "confirmed_pdf",
+          }) as Array<Record<string, unknown>>;
+          const item = items[0]!;
+          if (currentVariant === "omitted") {
+            delete item.artifact_ref;
+          } else if (currentVariant === "null") {
+            item.artifact_ref = null;
+          } else if (currentVariant === "legacy_no_availability") {
+            item.artifact_ref = {
+              artifact_id: artifactId,
+              kind: "settlement_statement",
+              manifest_hash: "f".repeat(64),
+            };
+          } else if (currentVariant === "available_true_non_pdf_type") {
+            item.artifact_ref = {
+              artifact_id: artifactId,
+              kind: "settlement_statement",
+              manifest_hash: "f".repeat(64),
+              available: true,
+              content_type: "text/plain",
+              filename: `${artifactId}.pdf`,
+            };
+          } else if (currentVariant === "available_true_missing_filename") {
+            item.artifact_ref = {
+              artifact_id: artifactId,
+              kind: "settlement_statement",
+              manifest_hash: "f".repeat(64),
+              available: true,
+              content_type: "application/pdf",
+              filename: null,
+            };
+          }
+          return jsonEnvelope({ items });
+        }
+        if (
+          url.pathname === "/api/tenant/settlement-statements/2026-08/artifact"
+        ) {
+          upstreamArtifactFetchCount += 1;
+          if (currentVariant !== "confirmed_pdf") {
+            return jsonEnvelope(
+              {
+                error: {
+                  code: "SETTLEMENT_STATEMENT_ARTIFACT_NOT_FOUND",
+                  message:
+                    "No signed settlement statement PDF artifact is available for this period.",
+                },
+              },
+              404,
+            );
+          }
+          return new Response(validPdf, {
+            status: 200,
+            headers: {
+              "content-type": "application/pdf",
+              "content-disposition": `attachment; filename="${artifactId}.pdf"`,
+              "x-drts-artifact-id": artifactId,
+              "x-drts-artifact-sha256": validSha256,
+              "x-drts-statement-manifest-hash": "f".repeat(64),
+              "x-drts-signature-key-id": "phase1-controlled-download-key-v1",
+              "x-drts-signature-version": "1",
+              "x-drts-signature": "c".repeat(64),
+              "x-drts-signed-at": new Date(Date.now() - 60_000).toISOString(),
+              "x-drts-expires-at": new Date(
+                Date.now() + 15 * 60_000,
+              ).toISOString(),
+            },
+          });
+        }
+        throw new Error(`Unexpected URL in R4.3 test: ${url.pathname}`);
+      }),
+    );
+
+    const financeCookie = signSessionRole("bank_finance", "acme");
+    mockCookieValues.set("drts_bank_console_session", financeCookie);
+    const load = createBankUiLoader(mockCookieValues);
+    const StatementsPage = load<{
+      default: (props: {
+        searchParams?: Promise<Record<string, string | string[] | undefined>>;
+      }) => Promise<React.ReactElement>;
+    }>(resolve(APP_ROOT, "app/statements/page")).default;
+    const StatementDetailPage = load<{
+      default: (props: {
+        params: Promise<{ period: string }>;
+        searchParams?: Promise<Record<string, string | string[] | undefined>>;
+      }) => Promise<React.ReactElement>;
+    }>(resolve(APP_ROOT, "app/statements/[period]/page")).default;
+
+    const negativeCases: Array<{
+      variant: Exclude<ArtifactVariant, "confirmed_pdf">;
+      rawRef: Record<string, unknown> | null | undefined;
+    }> = [
+      { variant: "omitted", rawRef: undefined },
+      { variant: "null", rawRef: null },
+      {
+        variant: "legacy_no_availability",
+        rawRef: {
+          artifact_id: artifactId,
+          kind: "settlement_statement",
+          manifest_hash: "f".repeat(64),
+        },
+      },
+      {
+        variant: "available_false",
+        rawRef: {
+          artifact_id: artifactId,
+          kind: "settlement_statement",
+          manifest_hash: "f".repeat(64),
+          available: false,
+          content_type: null,
+          filename: null,
+        },
+      },
+      {
+        variant: "available_true_non_pdf_type",
+        rawRef: {
+          artifact_id: artifactId,
+          kind: "settlement_statement",
+          manifest_hash: "f".repeat(64),
+          available: true,
+          content_type: "text/plain",
+          filename: `${artifactId}.pdf`,
+        },
+      },
+      {
+        variant: "available_true_missing_filename",
+        rawRef: {
+          artifact_id: artifactId,
+          kind: "settlement_statement",
+          manifest_hash: "f".repeat(64),
+          available: true,
+          content_type: "application/pdf",
+          filename: null,
+        },
+      },
+    ];
+
+    for (const testCase of negativeCases) {
+      currentVariant = testCase.variant;
+      upstreamArtifactFetchCount = 0;
+
+      const mapped = mapStatementsFromApi(
+        [
+          {
+            statement_id: artifactId,
+            period: "2026-08",
+            status: "published",
+            lines: [{ trip_id: "trip_r43_001" }],
+            ...(testCase.rawRef !== undefined
+              ? { artifact_ref: testCase.rawRef as never }
+              : {}),
+          },
+        ],
+        "Test Program",
+      );
+      expect(mapped[0]!.artifactAvailable).toBe(false);
+      expect(mapped[0]!.artifactContentType).toBeNull();
+      expect(mapped[0]!.artifactFilename).toBeNull();
+
+      const listHtml = renderToStaticMarkup(
+        await StatementsPage({
+          searchParams: Promise.resolve({ bank: "acme", locale: "en" }),
+        }),
+      );
+      expect(listHtml).toContain('data-drt-artifact-state="unavailable"');
+      expect(listHtml).toContain("Signed artifact unavailable");
+      expect(listHtml).not.toContain('data-drt-operation="bank-statement-download"');
+      expect(listHtml).not.toContain(`/artifacts/statements/${artifactId}.pdf`);
+
+      const detailHtml = renderToStaticMarkup(
+        await StatementDetailPage({
+          params: Promise.resolve({ period: "2026-08" }),
+          searchParams: Promise.resolve({ bank: "acme", locale: "en" }),
+        }),
+      );
+      expect(detailHtml).toContain('data-drt-artifact-state="unavailable"');
+      expect(detailHtml).toContain("Signed artifact unavailable");
+      expect(detailHtml).not.toContain("Signed artifact ready");
+      expect(detailHtml).not.toContain(`/artifacts/statements/${artifactId}.pdf`);
+
+      const downloadRes = await getStatementArtifact(
+        new NextRequest(
+          `http://localhost:3000/artifacts/statements/2026-08.pdf?bank=acme&role=bank_finance`,
+          { headers: { cookie: `drts_bank_console_session=${financeCookie}` } },
+        ),
+        { params: Promise.resolve({ id: "2026-08.pdf" }) },
+      );
+      expect(downloadRes.status).toBe(404);
+      expect(await downloadRes.json()).toMatchObject({
+        ok: false,
+        error: { code: "ARTIFACT_UNAVAILABLE" },
+      });
+      expect(upstreamArtifactFetchCount).toBe(0);
+    }
+
+    // Positive control: API-confirmed PDF artifact renders download link and streams 200 application/pdf.
+    currentVariant = "confirmed_pdf";
+    upstreamArtifactFetchCount = 0;
+
+    const confirmedListHtml = renderToStaticMarkup(
+      await StatementsPage({
+        searchParams: Promise.resolve({ bank: "acme", locale: "en" }),
+      }),
+    );
+    expect(confirmedListHtml).toContain('data-drt-operation="bank-statement-download"');
+    expect(confirmedListHtml).toContain(`/artifacts/statements/${artifactId}.pdf`);
+
+    const confirmedDetailHtml = renderToStaticMarkup(
+      await StatementDetailPage({
+        params: Promise.resolve({ period: "2026-08" }),
+        searchParams: Promise.resolve({ bank: "acme", locale: "en" }),
+      }),
+    );
+    expect(confirmedDetailHtml).toContain("Signed artifact ready");
+    expect(confirmedDetailHtml).toContain(`/artifacts/statements/${artifactId}.pdf`);
+
+    const confirmedRes = await getStatementArtifact(
+      new NextRequest(
+        `http://localhost:3000/artifacts/statements/2026-08.pdf?bank=acme&role=bank_finance`,
+        { headers: { cookie: `drts_bank_console_session=${financeCookie}` } },
+      ),
+      { params: Promise.resolve({ id: "2026-08.pdf" }) },
+    );
+    expect(confirmedRes.status).toBe(200);
+    expect(confirmedRes.headers.get("content-type")).toBe("application/pdf");
+    expect(confirmedRes.headers.get("content-disposition")).toBe(
+      `attachment; filename="${artifactId}.pdf"`,
+    );
+    const confirmedBytes = Buffer.from(await confirmedRes.arrayBuffer());
+    expect(confirmedBytes.subarray(0, 5).toString("ascii")).toBe("%PDF-");
+    expect(Buffer.compare(confirmedBytes, validPdf)).toBe(0);
+    expect(upstreamArtifactFetchCount).toBe(1);
+  });
 });

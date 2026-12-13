@@ -41,10 +41,7 @@ export type StoredReconciliationIssueRecord = ReconciliationIssueRecord & {
 };
 
 export function isBankSettlementStatementDispute(
-  issue:
-    | Pick<StoredReconciliationIssueRecord, "settlementStatementDispute">
-    | null
-    | undefined,
+  issue: StoredReconciliationIssueRecord | null | undefined,
 ): boolean {
   return (
     issue?.settlementStatementDispute?.origin ===
@@ -610,16 +607,15 @@ export class BillingSettlementRepository {
       const issue =
         result.rows
           .map((row) =>
-            this.parseRecord<ReconciliationIssueRecord>(
+            this.parseRecord<StoredReconciliationIssueRecord>(
               row.record,
               "billing.phase1_reconciliation_issues",
             ),
           )
           .find((candidate) => candidate.issueId === issueId) ?? null;
 
-      const candidateIssue = (issue ?? options?.fallbackIssue ?? null) as
-        | StoredReconciliationIssueRecord
-        | null;
+      const candidateIssue: StoredReconciliationIssueRecord | null =
+        issue ?? options?.fallbackIssue ?? null;
       const requiresSettlementDisputeDedup = Boolean(
         options?.enforceSingleActiveSettlementDispute &&
           candidateIssue &&

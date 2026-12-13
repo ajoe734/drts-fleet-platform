@@ -4542,7 +4542,7 @@ export class BillingSettlementService implements OnModuleInit {
         tenantId,
         channel: "ops_notice",
         title: "Bank settlement statement dispute reported",
-        message: `Tenant ${tenantId} flagged trip ${line.tripId} in statement ${statement.statementId} (${normalizedPeriod}): ${reason}`,
+        message: `Tenant ${tenantId} flagged trip ${line.tripId} in statement ${statement.statementId} (${normalizedPeriod}) as dispute ${issue.issueId}.`,
         status: "unread",
       });
 
