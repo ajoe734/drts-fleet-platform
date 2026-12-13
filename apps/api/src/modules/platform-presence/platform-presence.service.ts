@@ -1072,19 +1072,11 @@ export class PlatformPresenceService {
     return platformCode === FORWARDER_SANDBOX_PLATFORM_CODE;
   }
 
-  // Consulted by owned-fleet dispatch eligibility (listDispatchCandidates /
-  // assertAssignmentEligibilityRecheck) so a driver who is busy or
-  // disconnected on another bound platform is not also handed an owned
-  // dispatch. A driver with no presence records at all (never bound to an
-  // external platform) is never blocked here -- absence of data is not a
-  // busy/offline signal. Neither are offline or stale records without a
-  // bound account (see hasBoundAccount). A busy report still blocks
-  // whatever the account: it says the driver is carrying someone elsewhere.
-  async findDispatchBlockingPresence(
-    driverId: string,
+  private resolveDispatchBlockingPresenceFromRecords(
+    recordsInput: PlatformPresenceRecord[],
     now: Date = new Date(),
-  ): Promise<PlatformPresenceDispatchBlock | null> {
-    const allRecords = (await this.listForDriver(driverId)).filter(
+  ): PlatformPresenceDispatchBlock | null {
+    const allRecords = recordsInput.filter(
       (r) => !this.isNonProductionPlatform(r.platformCode),
     );
 
@@ -1121,6 +1113,24 @@ export class PlatformPresenceService {
     }
 
     return { platformCode: records[0]!.platformCode, reason: "offline" };
+  }
+
+  // Consulted by owned-fleet dispatch eligibility (listDispatchCandidates /
+  // assertAssignmentEligibilityRecheck) so a driver who is busy or
+  // disconnected on another bound platform is not also handed an owned
+  // dispatch. A driver with no presence records at all (never bound to an
+  // external platform) is never blocked here -- absence of data is not a
+  // busy/offline signal. Neither are offline or stale records without a
+  // bound account (see hasBoundAccount). A busy report still blocks
+  // whatever the account: it says the driver is carrying someone elsewhere.
+  async findDispatchBlockingPresence(
+    driverId: string,
+    now: Date = new Date(),
+  ): Promise<PlatformPresenceDispatchBlock | null> {
+    return this.resolveDispatchBlockingPresenceFromRecords(
+      await this.listForDriver(driverId),
+      now,
+    );
   }
 
   private listAdapterHealthSafely(): AdapterHealthRecord[] {
@@ -1184,6 +1194,8 @@ export class PlatformPresenceService {
     const adapterStatuses = presences.map((presence) =>
       this.mapAdapterStatus(presence.platformCode, adapterHealth),
     );
+    const ownedDispatchBlock =
+      this.resolveDispatchBlockingPresenceFromRecords(presences);
     return {
       driverId,
       presences: presences.map((presence, index) =>
@@ -1193,6 +1205,11 @@ export class PlatformPresenceService {
           adapterStatuses[index],
         ),
       ),
+      driverSuppression: {
+        incidentHeld: context.incidentHeld,
+        onLeave: context.onLeave,
+      },
+      ownedDispatchBlock,
       adapterStatuses,
       // Drivers read this summary in the app; storage and endpoint details
       // are not theirs to act on. The field stays for contract stability.
@@ -1201,16 +1218,17 @@ export class PlatformPresenceService {
   }
 
   // Non-driver view of the summary (ops/system/platform): excludes unbound
-  // offline leftovers (e.g. post-unbind rows whose accountId was cleared),
-  // so ops fallback logic checking `presences.length` never mistakes an
-  // unbound driver for having an active external binding.
+  // offline and legacy unbound online leftovers, preserving only real bound
+  // accounts and active busy reports so ops fallback logic checking
+  // `presences.length` never mistakes an unbound driver for having an active
+  // external binding.
   async summaryForNonDriver(
     driverId: string,
   ): Promise<PlatformPresenceSummary> {
     const base = await this.summary(driverId);
     const filteredPresences = base.presences.filter(
       (presence) =>
-        this.hasBoundAccount(presence) || presence.status !== "offline",
+        this.hasBoundAccount(presence) || presence.status === "busy",
     );
     const activeCodes = new Set(
       filteredPresences.map((presence) => presence.platformCode),
@@ -1228,7 +1246,8 @@ export class PlatformPresenceService {
   // bound/busy presences so availability consumers (Shift, Onboarding, Home)
   // never treat synthetic or post-unbind `not_bound` rows as pending/ineligible
   // platforms, while advertising bindable self-service platforms via
-  // `bindablePlatforms`.
+  // `bindablePlatforms`. Legacy unbound online/offline rows are excluded from
+  // `bindablePlatforms` too so the driver receives a clean `not_bound` entry.
   async summaryWithBindableCatalog(
     driverId: string,
   ): Promise<PlatformPresenceSummary> {
@@ -1240,7 +1259,7 @@ export class PlatformPresenceService {
     const bindableCodes = this.bindableAdapterPlatformCodes();
     const bindablePlatforms = bindableCodes.map(
       (code) =>
-        base.presences.find((presence) => presence.platformCode === code) ??
+        realPresences.find((presence) => presence.platformCode === code) ??
         this.buildNotBoundRecord(driverId, code),
     );
 

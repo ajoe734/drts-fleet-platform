@@ -761,3 +761,314 @@ describe("Round 9 Findings 2 & 4: session generation isolation on cache-clear an
     }
   });
 });
+
+describe("Round 10 Finding 2: out-of-order cross-tab POST responses and uncertain recovery", () => {
+  function hasEnabledButton(screen: Renderer, label: string): boolean {
+    return (
+      screen.root.findAll(
+        (node) =>
+          (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+          typeof node.props.onPress === "function" &&
+          !node.props.disabled &&
+          flattenChildren(node.props.children).includes(label),
+      ).length > 0
+    );
+  }
+
+  function hasDisabledButton(screen: Renderer, label: string): boolean {
+    return (
+      screen.root.findAll(
+        (node) =>
+          (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+          Boolean(node.props.disabled) &&
+          flattenChildren(node.props.children).includes(label),
+      ).length > 0
+    );
+  }
+
+  it("Direction A (Settings unbind held -> Platform focus GET & bind -> delayed old unbind + 2 GET failures): never reverts to not_bound, disables uncertain actions, and recovers after retry", async () => {
+    mockState.accountsByDriver.set("driver-sync-001", "sandbox-driver-sync-001");
+    let settingsBinding!: Renderer;
+    let presenceScreen!: Renderer;
+    await act(async () => {
+      settingsBinding = create(<PlatformBinding />) as Renderer;
+      presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+    });
+    await flush();
+
+    try {
+      expect(visibleTexts(settingsBinding)).toContain("解除綁定");
+      expect(visibleTexts(presenceScreen)).toContain("解除綁定");
+
+      // Settings starts unbind: backend finishes unbind, but HTTP response is held in flight.
+      let resolveOldSettingsUnbind!: (val: unknown) => void;
+      post.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            mockState.unbindCalls += 1;
+            mockState.accountsByDriver.set("driver-sync-001", null);
+            resolveOldSettingsUnbind = resolve;
+          }),
+      );
+
+      await act(async () => {
+        (findButtonByText(settingsBinding, "解除綁定").props.onPress as () => void)();
+      });
+      expect(mockState.accountsByDriver.get("driver-sync-001")).toBeNull();
+
+      // PlatformPresenceScreen focuses -> GET sees not_bound -> user taps 綁定帳號 -> POST + both tabs refresh to bound_offline.
+      await act(async () => {
+        for (const cb of focusCallbacks) cb();
+      });
+      await flush();
+      expect(visibleTexts(presenceScreen)).toContain("綁定帳號");
+
+      await act(async () => {
+        (findButtonByText(presenceScreen, "綁定帳號").props.onPress as () => void)();
+      });
+      await flush();
+      expect(mockState.accountsByDriver.get("driver-sync-001")).toBe(
+        "sandbox-driver-sync-001",
+      );
+      expect(visibleTexts(settingsBinding)).toContain("解除綁定");
+      expect(visibleTexts(presenceScreen)).toContain("解除綁定");
+
+      // Now deliver the delayed old Settings unbind response, and fail the next 2 GETs once.
+      getPlatformPresence
+        .mockRejectedValueOnce(new Error("transient network error 1"))
+        .mockRejectedValueOnce(new Error("transient network error 2"));
+
+      await act(async () => {
+        resolveOldSettingsUnbind(makeRecord("driver-sync-001", null));
+      });
+      await flush();
+
+      // Backend is bound_offline: neither tab may show 尚未綁定 or enabled 綁定帳號; uncertain action stays disabled until live GET succeeds.
+      expect(mockState.accountsByDriver.get("driver-sync-001")).toBe(
+        "sandbox-driver-sync-001",
+      );
+      expect(visibleTexts(settingsBinding)).not.toContain("尚未綁定");
+      expect(visibleTexts(presenceScreen)).not.toContain("尚未綁定");
+      expect(hasEnabledButton(settingsBinding, "綁定帳號")).toBe(false);
+      expect(hasEnabledButton(presenceScreen, "綁定帳號")).toBe(false);
+      expect(hasDisabledButton(settingsBinding, "解除綁定")).toBe(true);
+      expect(hasDisabledButton(presenceScreen, "解除綁定")).toBe(true);
+
+      // Advance 30s: automatic/poll retry GETs succeed and restore enabled 解除綁定 on both tabs.
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      await flush();
+
+      expect(visibleTexts(settingsBinding)).toContain("已綁定．離線");
+      expect(visibleTexts(presenceScreen)).toContain("離線");
+      expect(hasEnabledButton(settingsBinding, "解除綁定")).toBe(true);
+      expect(hasEnabledButton(presenceScreen, "解除綁定")).toBe(true);
+    } finally {
+      await act(async () => {
+        settingsBinding.unmount();
+        presenceScreen.unmount();
+      });
+    }
+  });
+
+  it("Direction B (Platform unbind held -> Settings focus GET & bind -> delayed old unbind + 2 GET failures): never reverts to not_bound, disables uncertain actions, and recovers after retry", async () => {
+    mockState.accountsByDriver.set("driver-sync-001", "sandbox-driver-sync-001");
+    let settingsBinding!: Renderer;
+    let presenceScreen!: Renderer;
+    await act(async () => {
+      settingsBinding = create(<PlatformBinding />) as Renderer;
+      presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+    });
+    await flush();
+
+    try {
+      let resolveOldPresenceUnbind!: (val: unknown) => void;
+      post.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            mockState.unbindCalls += 1;
+            mockState.accountsByDriver.set("driver-sync-001", null);
+            resolveOldPresenceUnbind = resolve;
+          }),
+      );
+
+      await act(async () => {
+        (findButtonByText(presenceScreen, "解除綁定").props.onPress as () => void)();
+      });
+
+      await act(async () => {
+        for (const cb of focusCallbacks) cb();
+      });
+      await flush();
+      expect(visibleTexts(settingsBinding)).toContain("綁定帳號");
+
+      await act(async () => {
+        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
+      });
+      await flush();
+      expect(mockState.accountsByDriver.get("driver-sync-001")).toBe(
+        "sandbox-driver-sync-001",
+      );
+
+      getPlatformPresence
+        .mockRejectedValueOnce(new Error("transient network error 1"))
+        .mockRejectedValueOnce(new Error("transient network error 2"));
+
+      await act(async () => {
+        resolveOldPresenceUnbind(makeRecord("driver-sync-001", null));
+      });
+      await flush();
+
+      expect(visibleTexts(settingsBinding)).not.toContain("尚未綁定");
+      expect(visibleTexts(presenceScreen)).not.toContain("尚未綁定");
+      expect(hasEnabledButton(settingsBinding, "綁定帳號")).toBe(false);
+      expect(hasEnabledButton(presenceScreen, "綁定帳號")).toBe(false);
+      expect(hasDisabledButton(settingsBinding, "解除綁定")).toBe(true);
+      expect(hasDisabledButton(presenceScreen, "解除綁定")).toBe(true);
+
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      await flush();
+
+      expect(hasEnabledButton(settingsBinding, "解除綁定")).toBe(true);
+      expect(hasEnabledButton(presenceScreen, "解除綁定")).toBe(true);
+    } finally {
+      await act(async () => {
+        settingsBinding.unmount();
+        presenceScreen.unmount();
+      });
+    }
+  });
+
+  it("Reverse action order (both directions: bind held -> other tab unbinds -> delayed old bind + 2 GET failures): never shows enabled 解除綁定 and recovers to 綁定帳號", async () => {
+    for (const starter of ["settings", "presence"] as const) {
+      mockState.accountsByDriver.set("driver-sync-001", null);
+      let settingsBinding!: Renderer;
+      let presenceScreen!: Renderer;
+      await act(async () => {
+        settingsBinding = create(<PlatformBinding />) as Renderer;
+        presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+      });
+      await flush();
+
+      try {
+        const firstTab = starter === "settings" ? settingsBinding : presenceScreen;
+        const secondTab = starter === "settings" ? presenceScreen : settingsBinding;
+
+        let resolveOldBind!: (val: unknown) => void;
+        post.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              mockState.bindCalls += 1;
+              mockState.accountsByDriver.set(
+                "driver-sync-001",
+                "sandbox-driver-sync-001",
+              );
+              resolveOldBind = resolve;
+            }),
+        );
+
+        await act(async () => {
+          (findButtonByText(firstTab, "綁定帳號").props.onPress as () => void)();
+        });
+
+        await act(async () => {
+          for (const cb of focusCallbacks) cb();
+        });
+        await flush();
+        expect(visibleTexts(secondTab)).toContain("解除綁定");
+
+        await act(async () => {
+          (findButtonByText(secondTab, "解除綁定").props.onPress as () => void)();
+        });
+        await flush();
+        expect(mockState.accountsByDriver.get("driver-sync-001")).toBeNull();
+        expect(visibleTexts(settingsBinding)).toContain("尚未綁定");
+        expect(visibleTexts(presenceScreen)).toContain("尚未綁定");
+
+        getPlatformPresence
+          .mockRejectedValueOnce(new Error("transient network error 1"))
+          .mockRejectedValueOnce(new Error("transient network error 2"));
+
+        await act(async () => {
+          resolveOldBind(
+            makeRecord("driver-sync-001", "sandbox-driver-sync-001"),
+          );
+        });
+        await flush();
+
+        expect(mockState.accountsByDriver.get("driver-sync-001")).toBeNull();
+        expect(hasEnabledButton(settingsBinding, "解除綁定")).toBe(false);
+        expect(hasEnabledButton(presenceScreen, "解除綁定")).toBe(false);
+        expect(hasDisabledButton(settingsBinding, "綁定帳號")).toBe(true);
+        expect(hasDisabledButton(presenceScreen, "綁定帳號")).toBe(true);
+
+        await act(async () => {
+          vi.advanceTimersByTime(30_000);
+        });
+        await flush();
+
+        expect(visibleTexts(settingsBinding)).toContain("尚未綁定");
+        expect(visibleTexts(presenceScreen)).toContain("尚未綁定");
+        expect(hasEnabledButton(settingsBinding, "綁定帳號")).toBe(true);
+        expect(hasEnabledButton(presenceScreen, "綁定帳號")).toBe(true);
+      } finally {
+        await act(async () => {
+          settingsBinding.unmount();
+          presenceScreen.unmount();
+        });
+      }
+    }
+  });
+
+  it("ignores delayed failure from an older POST after a newer cross-tab POST has already settled", async () => {
+    mockState.accountsByDriver.set("driver-sync-001", null);
+    let settingsBinding!: Renderer;
+    let presenceScreen!: Renderer;
+    await act(async () => {
+      settingsBinding = create(<PlatformBinding />) as Renderer;
+      presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+    });
+    await flush();
+
+    try {
+      let rejectOldSettingsBind!: (err: unknown) => void;
+      post.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectOldSettingsBind = reject;
+          }),
+      );
+
+      await act(async () => {
+        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
+      });
+
+      await act(async () => {
+        (findButtonByText(presenceScreen, "綁定帳號").props.onPress as () => void)();
+      });
+      await flush();
+
+      expect(visibleTexts(settingsBinding)).toContain("解除綁定");
+      expect(visibleTexts(presenceScreen)).toContain("解除綁定");
+
+      await act(async () => {
+        rejectOldSettingsBind(new Error("old bind timeout"));
+      });
+      await flush();
+
+      expect(visibleTexts(settingsBinding).join("\n")).not.toContain(
+        "綁定失敗",
+      );
+      expect(visibleTexts(settingsBinding)).toContain("解除綁定");
+      expect(visibleTexts(presenceScreen)).toContain("解除綁定");
+    } finally {
+      await act(async () => {
+        settingsBinding.unmount();
+        presenceScreen.unmount();
+      });
+    }
+  });
+});

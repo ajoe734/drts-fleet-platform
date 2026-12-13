@@ -953,19 +953,25 @@ export default function OnboardingScreen() {
   );
 
   // Respect backend-owned fleet dispatch authority (contract §1):
-  // active incident_hold (RegulatoryRegistryService) or real-platform busy
-  // (PlatformPresenceService.findDispatchBlockingPresence) blocks owned-fleet
-  // dispatch; non-online bound real platforms, suspended state, or failed
-  // presence fetch cannot be guaranteed ready by the app. Non-production
-  // forwarder_sandbox never blocks owned-fleet dispatch.
+  // driver-level suppression (incident_hold / onLeave) or cross-platform
+  // ownedDispatchBlock (real-platform busy / offline / heartbeat_expired)
+  // blocks owned-fleet dispatch independently of the 7 per-platform binding
+  // states. Non-production forwarder_sandbox never blocks owned-fleet dispatch.
+  // When backend suppression/block signals or platform presence data are
+  // missing/failed, stay neutral instead of claiming ready for fleet dispatch.
   const ownedDispatchBlock = useMemo<
-    "incident_hold" | "busy_real_platform" | "uncertain" | null
+    | "incident_hold"
+    | "busy_real_platform"
+    | "presence_blocked"
+    | "uncertain"
+    | null
   >(() => {
     const allKnownPresences = [
       ...(platformSummary?.presences ?? []),
       ...(platformSummary?.bindablePlatforms ?? []),
     ];
     if (
+      platformSummary?.driverSuppression?.incidentHeld === true ||
       allKnownPresences.some(
         (record) => record.bindingState === "incident_hold",
       )
@@ -975,17 +981,30 @@ export default function OnboardingScreen() {
     const realExternalPresences = externalPresences.filter(
       (record) => record.platformCode !== PLATFORM_CODE_FORWARDER_SANDBOX,
     );
-    if (realExternalPresences.some((record) => record.status === "busy")) {
+    if (
+      platformSummary?.ownedDispatchBlock?.reason === "busy" ||
+      realExternalPresences.some((record) => record.status === "busy")
+    ) {
       return "busy_real_platform";
     }
     const boundRealPresences = realExternalPresences.filter((record) =>
       Boolean(record.accountId?.trim()),
     );
     if (
+      platformSummary?.driverSuppression?.onLeave === true ||
+      platformSummary?.ownedDispatchBlock?.reason === "heartbeat_expired" ||
+      platformSummary?.ownedDispatchBlock?.reason === "offline" ||
       (boundRealPresences.length > 0 &&
         boundRealPresences.every((record) => record.status !== "online")) ||
-      allKnownPresences.some((record) => record.bindingState === "suspended") ||
-      Boolean(platformLoadError)
+      allKnownPresences.some((record) => record.bindingState === "suspended")
+    ) {
+      return "presence_blocked";
+    }
+    if (
+      Boolean(platformLoadError) ||
+      platformSummary === null ||
+      platformSummary.driverSuppression === undefined ||
+      platformSummary.ownedDispatchBlock === undefined
     ) {
       return "uncertain";
     }
@@ -1032,7 +1051,10 @@ export default function OnboardingScreen() {
           description: driverMessage("m2039"),
         };
       }
-      if (ownedDispatchBlock === "uncertain") {
+      if (
+        ownedDispatchBlock === "presence_blocked" ||
+        ownedDispatchBlock === "uncertain"
+      ) {
         return {
           tone: "warning" as StatusTone,
           label: driverMessage("m0083"),
@@ -1065,9 +1087,20 @@ export default function OnboardingScreen() {
     shiftLoadError,
   ]);
 
-  const emptyExternalPlatformMessage = hasBindablePlatforms
-    ? driverMessage("m2034")
-    : driverStrings.platformPresence.noInAppBinding;
+  const emptyExternalPlatformMessage =
+    ownedDispatchBlock === "incident_hold" ||
+    ownedDispatchBlock === "busy_real_platform" ||
+    ownedDispatchBlock === "presence_blocked"
+      ? hasBindablePlatforms
+        ? driverMessage("m2035")
+        : driverMessage("m1891")
+      : ownedDispatchBlock === "uncertain"
+        ? hasBindablePlatforms
+          ? driverMessage("m2043")
+          : driverMessage("m2044")
+        : hasBindablePlatforms
+          ? driverMessage("m2034")
+          : driverStrings.platformPresence.noInAppBinding;
 
   const externalReadiness = useMemo(() => {
     if (platformLoadError && externalPresences.length === 0) {
@@ -1203,7 +1236,10 @@ export default function OnboardingScreen() {
           text: driverMessage("m2040"),
         };
       }
-      if (ownedDispatchBlock === "uncertain") {
+      if (
+        ownedDispatchBlock === "presence_blocked" ||
+        ownedDispatchBlock === "uncertain"
+      ) {
         return {
           dotColor: tokens.colors.warning,
           text: driverMessage("m2042"),

@@ -67,6 +67,11 @@ export interface PlatformPresenceAdapterStatusRecord {
   lastSyncAt: string | null;
 }
 
+export interface DriverPlatformSuppressionSummary {
+  incidentHeld: boolean;
+  onLeave: boolean;
+}
+
 export interface PlatformPresenceSummary {
   driverId: string;
   presences: PlatformPresenceRecord[];
@@ -75,6 +80,14 @@ export interface PlatformPresenceSummary {
    * callers (Shift, Onboarding, Home, Ops) never evaluate synthetic or
    * post-unbind `not_bound` rows as pending/ineligible platforms. */
   bindablePlatforms?: PlatformPresenceRecord[];
+  /** Backend-authoritative driver-level suppression flags (independent of
+   * the 7 per-platform binding states so an unbound driver still preserves
+   * incident hold / leave suppression signals). */
+  driverSuppression?: DriverPlatformSuppressionSummary;
+  /** Backend-authoritative cross-platform owned-fleet dispatch block
+   * (e.g. real-platform busy, offline, or heartbeat_expired; excludes
+   * forwarder_sandbox). */
+  ownedDispatchBlock?: PlatformPresenceDispatchBlock | null;
   adapterStatuses?: PlatformPresenceAdapterStatusRecord[];
   notes?: string[];
 }

@@ -66,15 +66,22 @@ const REFRESH_INTERVAL_MS = 15_000;
 const FILTER_MIN_PLATFORMS = 4;
 
 type PlatformPresenceSyncEvent = {
+  type?: "mutation_started" | "mutation_settled" | "sync_uncertain";
   driverId: string | null;
+  platformCode?: PlatformCode;
   updated?: PlatformPresenceRecord;
   sourceId: number;
+  mutationToken?: number;
   seq: number;
 };
 
 type PlatformPresenceSyncBus = {
   nextInstanceId: number;
   nextSeq: number;
+  nextMutationToken?: number;
+  latestMutationTokenByKey?: Map<string, number>;
+  latestCompletedTokenByKey?: Map<string, number>;
+  inFlightCountByKey?: Map<string, number>;
   listeners: Set<(event: PlatformPresenceSyncEvent) => void>;
 };
 
@@ -91,10 +98,26 @@ function getPlatformPresenceSyncBus(): PlatformPresenceSyncBus {
     holder[PLATFORM_PRESENCE_SYNC_KEY] = {
       nextInstanceId: 1,
       nextSeq: 0,
+      nextMutationToken: 0,
+      latestMutationTokenByKey: new Map(),
+      latestCompletedTokenByKey: new Map(),
+      inFlightCountByKey: new Map(),
       listeners: new Set(),
     };
   }
-  return holder[PLATFORM_PRESENCE_SYNC_KEY]!;
+  const bus = holder[PLATFORM_PRESENCE_SYNC_KEY]!;
+  bus.nextMutationToken ??= 0;
+  bus.latestMutationTokenByKey ??= new Map();
+  bus.latestCompletedTokenByKey ??= new Map();
+  bus.inFlightCountByKey ??= new Map();
+  return bus;
+}
+
+function makeSyncMutationKey(
+  driverId: string | null,
+  platformCode: PlatformCode,
+): string | null {
+  return driverId ? `${driverId}:${platformCode}` : null;
 }
 
 function subscribePlatformPresenceSync(
@@ -117,6 +140,69 @@ function publishPlatformPresenceSync(
     listener(fullEvent);
   }
   return seq;
+}
+
+function beginPlatformPresenceMutation(
+  driverId: string | null,
+  platformCode: PlatformCode,
+  sourceId: number,
+): { mutationToken: number; hadOverlap: boolean; trackedKey: string | null } {
+  const bus = getPlatformPresenceSyncBus();
+  const mutationToken = (bus.nextMutationToken = (bus.nextMutationToken ?? 0) + 1);
+  const trackedKey = makeSyncMutationKey(driverId, platformCode);
+  let hadOverlap = false;
+  if (trackedKey) {
+    const prevCount = bus.inFlightCountByKey!.get(trackedKey) ?? 0;
+    hadOverlap = prevCount > 0;
+    bus.inFlightCountByKey!.set(trackedKey, prevCount + 1);
+    bus.latestMutationTokenByKey!.set(trackedKey, mutationToken);
+    publishPlatformPresenceSync({
+      type: "mutation_started",
+      driverId,
+      platformCode,
+      sourceId,
+      mutationToken,
+    });
+  }
+  return { mutationToken, hadOverlap, trackedKey };
+}
+
+function endPlatformPresenceMutation(trackedKey: string | null) {
+  if (!trackedKey) return;
+  const bus = getPlatformPresenceSyncBus();
+  const nextCount = (bus.inFlightCountByKey!.get(trackedKey) ?? 0) - 1;
+  if (nextCount > 0) {
+    bus.inFlightCountByKey!.set(trackedKey, nextCount);
+  } else {
+    bus.inFlightCountByKey!.delete(trackedKey);
+  }
+}
+
+function isPlatformPresenceMutationStale(
+  driverId: string | null,
+  platformCode: PlatformCode,
+  mutationToken: number,
+): boolean {
+  const trackedKey = makeSyncMutationKey(driverId, platformCode);
+  if (!trackedKey) return false;
+  const bus = getPlatformPresenceSyncBus();
+  const latestKnown = bus.latestMutationTokenByKey!.get(trackedKey) ?? 0;
+  const latestCompleted = bus.latestCompletedTokenByKey!.get(trackedKey) ?? 0;
+  return mutationToken < latestKnown || mutationToken < latestCompleted;
+}
+
+function recordPlatformPresenceMutationCompleted(
+  driverId: string | null,
+  platformCode: PlatformCode,
+  mutationToken: number,
+) {
+  const trackedKey = makeSyncMutationKey(driverId, platformCode);
+  if (!trackedKey) return;
+  const bus = getPlatformPresenceSyncBus();
+  const prev = bus.latestCompletedTokenByKey!.get(trackedKey) ?? 0;
+  if (mutationToken > prev) {
+    bus.latestCompletedTokenByKey!.set(trackedKey, mutationToken);
+  }
 }
 
 function allocateSyncInstanceId(): number {
@@ -442,8 +528,12 @@ function matchesFilter(
       return item.canReceive;
     case "reauth":
       return (
-        item.record.bindingState === "reauth_required" ||
-        item.record.reauthRequired
+        !(
+          item.record.bindingState === "not_bound" &&
+          item.record.status !== "busy"
+        ) &&
+        (item.record.bindingState === "reauth_required" ||
+          item.record.reauthRequired)
       );
     default:
       return true;
@@ -557,12 +647,14 @@ function PlatformCard({
   onBind,
   onUnbind,
   pending,
+  disabled = false,
 }: {
   item: EnrichedPresence;
   onReauth: (item: EnrichedPresence) => void;
   onBind: (item: EnrichedPresence) => void;
   onUnbind: (item: EnrichedPresence) => void;
   pending: boolean;
+  disabled?: boolean;
 }) {
   useDriverLocale();
   const { driverStrings } = useDriverStringResources();
@@ -572,6 +664,8 @@ function PlatformCard({
       item.record.lastOfflineAt ??
       item.record.updatedAt,
   );
+  const isNotBound =
+    item.record.bindingState === "not_bound" && item.record.status !== "busy";
 
   return (
     <Card
@@ -631,41 +725,36 @@ function PlatformCard({
       </View>
 
       <View style={styles.cardSection}>
-        {(() => {
-          const isNotBound =
-            item.record.bindingState === "not_bound" &&
-            item.record.status !== "busy";
-          return (
-            <DL
-              theme={THEME}
-              cols={2}
-              items={[
-                {
-                  label: driverMessage("m1174"),
-                  value: isNotBound
-                    ? driverMessage("m2028")
-                    : item.canReceive
-                      ? driverMessage("m0247")
-                      : driverMessage("m1535"),
-                },
-                {
-                  label: driverMessage("m1793"),
-                  value: formatTokenExpiry(item.record.tokenExpiresAt),
-                },
-                {
-                  label: driverMessage("m1433"),
-                  value: isNotBound
-                    ? driverMessage("m2028")
-                    : item.record.bindingState === "incident_hold"
-                      ? driverMessage("m2032")
-                      : item.record.eligibility === "eligible"
-                        ? driverMessage("m1211")
-                        : getEligibilityLabel(item.record.eligibility),
-                },
-              ]}
-            />
-          );
-        })()}
+        <DL
+          theme={THEME}
+          cols={2}
+          items={[
+            {
+              label: driverMessage("m1174"),
+              value: isNotBound
+                ? driverMessage("m2028")
+                : item.canReceive
+                  ? driverMessage("m0247")
+                  : driverMessage("m1535"),
+            },
+            {
+              label: driverMessage("m1793"),
+              value: isNotBound
+                ? "—"
+                : formatTokenExpiry(item.record.tokenExpiresAt),
+            },
+            {
+              label: driverMessage("m1433"),
+              value: isNotBound
+                ? driverMessage("m2028")
+                : item.record.bindingState === "incident_hold"
+                  ? driverMessage("m2032")
+                  : item.record.eligibility === "eligible"
+                    ? driverMessage("m1211")
+                    : getEligibilityLabel(item.record.eligibility),
+            },
+          ]}
+        />
       </View>
 
       {item.blockingReasons.length > 0 ? (
@@ -703,8 +792,9 @@ function PlatformCard({
       {/* Bindings are read-only here: the app does not report platform
           heartbeats, so a status the driver sets goes stale and then blocks
           the driver's own fleet dispatch. */}
-      {item.record.bindingState === "reauth_required" ||
-      item.record.reauthRequired ? (
+      {!isNotBound &&
+      (item.record.bindingState === "reauth_required" ||
+        item.record.reauthRequired) ? (
         item.reauthUrl ? (
           <View style={styles.platformActions}>
             <Btn
@@ -732,7 +822,7 @@ function PlatformCard({
             theme={THEME}
             variant={item.record.accountId ? "secondary" : "primary"}
             size="sm"
-            disabled={pending}
+            disabled={pending || disabled}
             onPress={() =>
               item.record.accountId ? onUnbind(item) : onBind(item)
             }
@@ -785,6 +875,8 @@ export default function PlatformPresenceScreen() {
   const currentDriverIdRef = useRef<string | null>(null);
   const lastAppliedSyncSeqRef = useRef(0);
   const mutatingRef = useRef(false);
+  const activeMutationTokenRef = useRef<number | null>(null);
+  const pendingMutationCleanupsRef = useRef<Set<() => void>>(new Set());
 
   const isProvisioned = isDriverIdentityProvisioned();
 
@@ -877,6 +969,10 @@ export default function PlatformPresenceScreen() {
       ++mutationSeqRef.current;
       ++manualRefreshRef.current;
       mutatingRef.current = false;
+      activeMutationTokenRef.current = null;
+      for (const cleanup of [...pendingMutationCleanupsRef.current]) {
+        cleanup();
+      }
       inFlightGetRef.current = false;
       mountTickRef.current = false;
       currentDriverIdRef.current = null;
@@ -901,6 +997,15 @@ export default function PlatformPresenceScreen() {
         return;
       }
       const activeDriverId = currentDriverIdRef.current;
+      if (event.type === "mutation_started") {
+        if (activeDriverId && event.driverId === activeDriverId) {
+          lastAppliedSyncSeqRef.current = event.seq;
+          if (!mutatingRef.current) {
+            ++requestEpochRef.current;
+          }
+        }
+        return;
+      }
       if (!activeDriverId) {
         // Initial GET is still in flight (or post-logout before first load):
         // do not apply event.updated because driver identity is not confirmed
@@ -919,9 +1024,34 @@ export default function PlatformPresenceScreen() {
       if (event.driverId !== activeDriverId) {
         return;
       }
+      if (
+        mutatingRef.current &&
+        activeMutationTokenRef.current !== null &&
+        event.mutationToken !== undefined &&
+        activeMutationTokenRef.current > event.mutationToken
+      ) {
+        return;
+      }
       lastAppliedSyncSeqRef.current = event.seq;
+      if (
+        mutatingRef.current &&
+        event.mutationToken !== undefined &&
+        activeMutationTokenRef.current !== null &&
+        event.mutationToken > activeMutationTokenRef.current
+      ) {
+        mutatingRef.current = false;
+        activeMutationTokenRef.current = null;
+        setPendingPlatformCode(null);
+      }
       ++requestEpochRef.current;
       setActionError(null);
+      if (event.type === "sync_uncertain") {
+        if (event.platformCode) {
+          setStalePlatformCode(event.platformCode);
+        }
+        void loadPresenceRef.current({ silent: true });
+        return;
+      }
       if (event.updated) {
         reconcileRef.current(event.updated, event.updated.platformCode);
       }
@@ -932,6 +1062,10 @@ export default function PlatformPresenceScreen() {
       ++sessionEpochRef.current;
       ++requestEpochRef.current;
       ++mutationSeqRef.current;
+      activeMutationTokenRef.current = null;
+      for (const cleanup of [...pendingMutationCleanupsRef.current]) {
+        cleanup();
+      }
       inFlightGetRef.current = false;
       unsubscribeSync();
       unregister();
@@ -1211,8 +1345,25 @@ export default function PlatformPresenceScreen() {
     const platformCode = item.record.platformCode;
     const mutationSessionEpoch = sessionEpochRef.current;
     const mutationId = ++mutationSeqRef.current;
+    const targetDriverId = currentDriverIdRef.current;
+    const { mutationToken, hadOverlap, trackedKey } =
+      beginPlatformPresenceMutation(
+        targetDriverId,
+        platformCode,
+        instanceIdRef.current!,
+      );
+    let ended = false;
+    const endMutation = () => {
+      if (ended) return;
+      ended = true;
+      pendingMutationCleanupsRef.current.delete(endMutation);
+      endPlatformPresenceMutation(trackedKey);
+    };
+    pendingMutationCleanupsRef.current.add(endMutation);
+
     ++requestEpochRef.current;
     mutatingRef.current = true;
+    activeMutationTokenRef.current = mutationToken;
     setPendingPlatformCode(platformCode);
     setActionError(null);
     let updated: PlatformPresenceRecord | undefined;
@@ -1222,41 +1373,94 @@ export default function PlatformPresenceScreen() {
         { body: { platformCode } },
       );
     } catch (mutationError) {
+      endMutation();
       if (
         !mountedRef.current ||
         mutationSessionEpoch !== sessionEpochRef.current
       ) {
         return;
       }
-      if (mutationId === mutationSeqRef.current) {
+      const isCurrentLocal =
+        mutationId === mutationSeqRef.current &&
+        activeMutationTokenRef.current === mutationToken;
+      if (isCurrentLocal) {
         mutatingRef.current = false;
+        activeMutationTokenRef.current = null;
         setPendingPlatformCode(null);
+      }
+      if (
+        isPlatformPresenceMutationStale(
+          targetDriverId,
+          platformCode,
+          mutationToken,
+        )
+      ) {
+        if (!mutatingRef.current) {
+          setStalePlatformCode(platformCode);
+          ++requestEpochRef.current;
+          await loadPresence({ silent: true });
+        }
+        return;
       }
       setActionError(() => () =>
         driverMessage(failureMessageKey, [toErrorMessage(mutationError)]),
       );
-      if (isBindingConflictError(mutationError)) {
+      if (isBindingConflictError(mutationError) || hadOverlap) {
         await loadPresence({ silent: true });
       }
       return;
     }
 
+    endMutation();
     if (
       !mountedRef.current ||
       mutationSessionEpoch !== sessionEpochRef.current
     ) {
       return;
     }
-    if (mutationId === mutationSeqRef.current) {
+    const isCurrentLocal =
+      mutationId === mutationSeqRef.current &&
+      activeMutationTokenRef.current === mutationToken;
+    if (isCurrentLocal) {
       mutatingRef.current = false;
+      activeMutationTokenRef.current = null;
       setPendingPlatformCode(null);
     }
+    const resolvedDriverId = updated?.driverId ?? targetDriverId;
+    if (
+      isPlatformPresenceMutationStale(
+        resolvedDriverId,
+        platformCode,
+        mutationToken,
+      )
+    ) {
+      setStalePlatformCode(platformCode);
+      ++requestEpochRef.current;
+      lastAppliedSyncSeqRef.current = publishPlatformPresenceSync({
+        type: "sync_uncertain",
+        driverId: resolvedDriverId,
+        platformCode,
+        sourceId: instanceIdRef.current!,
+        mutationToken,
+      });
+      await loadPresence({ silent: true });
+      return;
+    }
+
+    recordPlatformPresenceMutationCompleted(
+      resolvedDriverId,
+      platformCode,
+      mutationToken,
+    );
     ++requestEpochRef.current;
     reconcilePresenceRecord(updated, platformCode);
     lastAppliedSyncSeqRef.current = publishPlatformPresenceSync({
-      driverId: updated?.driverId ?? currentDriverIdRef.current,
+      type: "mutation_settled",
+      driverId: resolvedDriverId,
+      platformCode,
       updated,
       sourceId: instanceIdRef.current!,
+      mutationToken,
     });
     await loadPresence({ silent: true });
   };
@@ -1381,10 +1585,8 @@ export default function PlatformPresenceScreen() {
               onReauth={(next) => void handleReauth(next)}
               onBind={(next) => void handleBind(next)}
               onUnbind={(next) => void handleUnbind(next)}
-              pending={
-                pendingPlatformCode === item.record.platformCode ||
-                stalePlatformCode === item.record.platformCode
-              }
+              pending={pendingPlatformCode === item.record.platformCode}
+              disabled={stalePlatformCode === item.record.platformCode}
             />
           ))}
         </View>

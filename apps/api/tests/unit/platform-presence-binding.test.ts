@@ -2017,3 +2017,308 @@ describe("PR #3875 review findings regression suite", () => {
     expect(writeCalls).toHaveLength(writesBeforeIdempotent);
   });
 });
+
+describe("Round 10 Finding 1: driver-level suppression and ownedDispatchBlock independent of 7 binding states", () => {
+  it("exposes driverSuppression and ownedDispatchBlock across never-bound hold, bind->hold->unbind->lift, leave, and stale vs fresh heartbeat with sandbox isolation", async () => {
+    let incidentHeld = true;
+    let onLeave = false;
+    const repo = {
+      isEnabled: () => false,
+      hasActiveIncidentHold: async () => incidentHeld,
+    };
+    const leaveService = {
+      isDriverOnLeave: async () => onLeave,
+      assertDriverCanGoOnline: async () => {},
+    } as unknown as DriverLeaveService;
+    const service = new PlatformPresenceService(
+      repo as never,
+      undefined,
+      leaveService,
+      new SandboxAdapter(),
+    );
+    const controller = new PlatformPresenceController(service);
+    const heldDriver: BootstrapRequestIdentity = {
+      authMode: "bootstrap_headers",
+      actorType: "driver_user",
+      actorId: "driver-r10-f1-001",
+      realm: "driver",
+      tenantId: null,
+      roleFamilies: [],
+      roles: [],
+      scopes: ["driver:read", "driver:write"],
+    };
+
+    // 1) Never-bound driver under active incident hold: presences stays [], bindable stays not_bound, driverSuppression.incidentHeld === true
+    const neverBoundHeld = await controller.getSummary(heldDriver);
+    expect(neverBoundHeld.data.presences).toEqual([]);
+    expect(neverBoundHeld.data.bindablePlatforms?.[0]).toMatchObject({
+      platformCode: "forwarder_sandbox",
+      accountId: null,
+      bindingState: "not_bound",
+      canReceiveOrders: false,
+    });
+    expect(neverBoundHeld.data.driverSuppression).toEqual({
+      incidentHeld: true,
+      onLeave: false,
+    });
+    expect(neverBoundHeld.data.ownedDispatchBlock).toBeNull();
+
+    // 2) Bind + setOnline(forwarder_sandbox) while incident hold is active -> bindingState is incident_hold and driverSuppression.incidentHeld is true
+    await controller.bindAccount(heldDriver, {
+      platformCode: "forwarder_sandbox",
+    });
+    const onlineWhileHeld = await controller.setOnline(heldDriver, {
+      platformCode: "forwarder_sandbox",
+    });
+    expect(onlineWhileHeld.data).toMatchObject({
+      bindingState: "incident_hold",
+      canReceiveOrders: false,
+    });
+
+    // 3) Unbind while incident hold remains active -> catalog stays not_bound (not turned into bound/incident_hold), driverSuppression stays incidentHeld: true
+    await controller.unbindAccount(heldDriver, {
+      platformCode: "forwarder_sandbox",
+    });
+    const unboundWhileHeld = await controller.getSummary(heldDriver);
+    expect(unboundWhileHeld.data.presences).toEqual([]);
+    expect(unboundWhileHeld.data.bindablePlatforms?.[0]).toMatchObject({
+      platformCode: "forwarder_sandbox",
+      accountId: null,
+      bindingState: "not_bound",
+      canReceiveOrders: false,
+    });
+    expect(unboundWhileHeld.data.driverSuppression).toEqual({
+      incidentHeld: true,
+      onLeave: false,
+    });
+    expect(unboundWhileHeld.data.ownedDispatchBlock).toBeNull();
+
+    // 4) Lift incident hold -> driverSuppression clears
+    incidentHeld = false;
+    const liftedSummary = await controller.getSummary(heldDriver);
+    expect(liftedSummary.data.driverSuppression).toEqual({
+      incidentHeld: false,
+      onLeave: false,
+    });
+    expect(liftedSummary.data.ownedDispatchBlock).toBeNull();
+
+    // 5) Unbound driver on leave -> bindable stays not_bound, driverSuppression.onLeave === true
+    onLeave = true;
+    const leaveUnboundSummary = await controller.getSummary(heldDriver);
+    expect(leaveUnboundSummary.data.bindablePlatforms?.[0]).toMatchObject({
+      platformCode: "forwarder_sandbox",
+      bindingState: "not_bound",
+    });
+    expect(leaveUnboundSummary.data.driverSuppression).toEqual({
+      incidentHeld: false,
+      onLeave: true,
+    });
+    onLeave = false;
+
+    // 6) Bound uber online with lastHeartbeatAt 6 minutes ago -> ownedDispatchBlock reports heartbeat_expired;
+    //    recordHeartbeat clears ownedDispatchBlock to null.
+    const uberDriverId = "driver-r10-f1-uber";
+    const uberDriver: BootstrapRequestIdentity = {
+      ...heldDriver,
+      actorId: uberDriverId,
+    };
+    await service.setOnline(uberDriverId, "uber");
+    const uberRecord = (await service.listForDriver(uberDriverId)).find(
+      (entry) => entry.platformCode === "uber",
+    )!;
+    uberRecord.accountId = "uber-acct-001";
+    uberRecord.lastHeartbeatAt = new Date(
+      Date.now() - 6 * 60 * 1000,
+    ).toISOString();
+
+    expect(
+      await service.findDispatchBlockingPresence(uberDriverId),
+    ).toEqual({ platformCode: "uber", reason: "heartbeat_expired" });
+    const staleUberSummary = await controller.getSummary(uberDriver);
+    expect(staleUberSummary.data.ownedDispatchBlock).toEqual({
+      platformCode: "uber",
+      reason: "heartbeat_expired",
+    });
+
+    await service.recordHeartbeat(uberDriverId, "uber");
+    expect(await service.findDispatchBlockingPresence(uberDriverId)).toBeNull();
+    const freshUberSummary = await controller.getSummary(uberDriver);
+    expect(freshUberSummary.data.ownedDispatchBlock).toBeNull();
+
+    // 7) Bound forwarder_sandbox online with stale heartbeat 6 minutes ago -> ownedDispatchBlock remains null (sandbox isolated)
+    await controller.bindAccount(heldDriver, {
+      platformCode: "forwarder_sandbox",
+    });
+    await controller.setOnline(heldDriver, {
+      platformCode: "forwarder_sandbox",
+    });
+    const sandboxRecord = (await service.listForDriver(heldDriver.actorId!)).find(
+      (entry) => entry.platformCode === "forwarder_sandbox",
+    )!;
+    sandboxRecord.lastHeartbeatAt = new Date(
+      Date.now() - 6 * 60 * 1000,
+    ).toISOString();
+    expect(
+      await service.findDispatchBlockingPresence(heldDriver.actorId!),
+    ).toBeNull();
+    const staleSandboxSummary = await controller.getSummary(heldDriver);
+    expect(staleSandboxSummary.data.ownedDispatchBlock).toBeNull();
+  });
+});
+
+describe("Round 10 Finding 3: isolates legacy unbound online rows from driver bindable catalog and ops summary", () => {
+  it("returns clean not_bound in driver catalog and hides legacy unbound online rows from ops while preserving busy and real bound reauth", async () => {
+    const legacyDriverId = "driver-r10-f3-legacy";
+    const service = new PlatformPresenceService(
+      undefined,
+      undefined,
+      undefined,
+      new SandboxAdapter(),
+    );
+    const controller = new PlatformPresenceController(service);
+    const legacyDriver: BootstrapRequestIdentity = {
+      authMode: "bootstrap_headers",
+      actorType: "driver_user",
+      actorId: legacyDriverId,
+      realm: "driver",
+      tenantId: null,
+      roleFamilies: [],
+      roles: [],
+      scopes: ["driver:read", "driver:write"],
+    };
+    const opsIdentity: BootstrapRequestIdentity = {
+      authMode: "bootstrap_headers",
+      actorType: "ops_user",
+      actorId: "ops-r10-f3",
+      realm: "ops",
+      tenantId: null,
+      roleFamilies: [],
+      roles: [],
+      scopes: ["driver:read"],
+    };
+
+    const memory = (
+      service as unknown as {
+        memory: Map<string, Map<string, Record<string, unknown>>>;
+      }
+    ).memory;
+    memory.set(
+      legacyDriverId,
+      new Map([
+        [
+          "forwarder_sandbox",
+          {
+            driverId: legacyDriverId,
+            platformCode: "forwarder_sandbox",
+            accountId: null,
+            status: "online",
+            eligibility: "eligible",
+            tokenExpiresAt: "2020-01-01T00:00:00Z",
+            reauthRequired: false,
+            lastOnlineAt: "2020-01-01T00:00:00Z",
+            lastOfflineAt: null,
+            lastHeartbeatAt: "2020-01-01T00:00:00Z",
+            updatedAt: "2020-01-01T00:00:00Z",
+          },
+        ],
+        [
+          "uber",
+          {
+            driverId: legacyDriverId,
+            platformCode: "uber",
+            accountId: null,
+            status: "online",
+            eligibility: "eligible",
+            tokenExpiresAt: "2020-01-01T00:00:00Z",
+            reauthRequired: false,
+            lastOnlineAt: "2020-01-01T00:00:00Z",
+            lastOfflineAt: null,
+            lastHeartbeatAt: "2020-01-01T00:00:00Z",
+            updatedAt: "2020-01-01T00:00:00Z",
+          },
+        ],
+      ]),
+    );
+
+    // 1) Driver GET: presences excludes legacy unbound online rows; bindablePlatforms[0] is clean not_bound (no stale tokenExpiresAt, reauthRequired: false).
+    const driverView = await controller.getSummary(legacyDriver);
+    expect(driverView.data.presences).toEqual([]);
+    expect(driverView.data.bindablePlatforms).toHaveLength(1);
+    expect(driverView.data.bindablePlatforms?.[0]).toMatchObject({
+      platformCode: "forwarder_sandbox",
+      accountId: null,
+      status: "offline",
+      eligibility: "pending",
+      tokenExpiresAt: null,
+      reauthRequired: false,
+      bindingState: "not_bound",
+      canReceiveOrders: false,
+    });
+
+    // 2) Ops GET: excludes legacy unbound online rows on both forwarder_sandbox and uber.
+    const opsView = await controller.getSummary(opsIdentity, legacyDriverId);
+    expect(opsView.data.presences).toEqual([]);
+
+    // 3) Preserves unbound busy report for both driver and ops.
+    memory.get(legacyDriverId)!.set("grab", {
+      driverId: legacyDriverId,
+      platformCode: "grab",
+      accountId: null,
+      status: "busy",
+      eligibility: "eligible",
+      tokenExpiresAt: null,
+      reauthRequired: false,
+      lastOnlineAt: "2026-12-13T08:00:00Z",
+      lastOfflineAt: null,
+      lastHeartbeatAt: "2026-12-13T08:00:00Z",
+      updatedAt: "2026-12-13T08:00:00Z",
+    });
+    const driverWithBusy = await controller.getSummary(legacyDriver);
+    expect(driverWithBusy.data.presences).toHaveLength(1);
+    expect(driverWithBusy.data.presences[0]).toMatchObject({
+      platformCode: "grab",
+      status: "busy",
+    });
+    const opsWithBusy = await controller.getSummary(opsIdentity, legacyDriverId);
+    expect(opsWithBusy.data.presences).toHaveLength(1);
+    expect(opsWithBusy.data.presences[0]).toMatchObject({
+      platformCode: "grab",
+      status: "busy",
+    });
+
+    // 4) First bind on top of legacy unbound online row yields clean bound_offline, and real bound reauth_required still surfaces.
+    const bound = await controller.bindAccount(legacyDriver, {
+      platformCode: "forwarder_sandbox",
+    });
+    expect(bound.data).toMatchObject({
+      status: "offline",
+      bindingState: "bound_offline",
+      tokenExpiresAt: null,
+      reauthRequired: false,
+      lastHeartbeatAt: null,
+      canReceiveOrders: false,
+    });
+
+    await controller.setOnline(legacyDriver, {
+      platformCode: "forwarder_sandbox",
+      tokenExpiresAt: "2020-01-01T00:00:00Z",
+    });
+    const driverWithRealReauth = await controller.getSummary(legacyDriver);
+    expect(driverWithRealReauth.data.bindablePlatforms?.[0]).toMatchObject({
+      platformCode: "forwarder_sandbox",
+      bindingState: "reauth_required",
+      reauthRequired: true,
+    });
+    const opsWithRealReauth = await controller.getSummary(
+      opsIdentity,
+      legacyDriverId,
+    );
+    expect(opsWithRealReauth.data.presences).toContainEqual(
+      expect.objectContaining({
+        platformCode: "forwarder_sandbox",
+        bindingState: "reauth_required",
+        reauthRequired: true,
+      }),
+    );
+  });
+});

@@ -8167,6 +8167,14 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "上班中 · 派單狀態以後端為準",
     en: "On shift · Dispatch status determined by backend",
   },
+  m2043: {
+    zhTW: "目前僅支援在 App 內綁定測試平台，其他外部平台尚無法於 App 內綁定。車隊派單資格以後端即時判定為準。",
+    en: "Only supported test platforms can be bound in the app right now; other external platforms cannot be bound in-app yet. Fleet dispatch eligibility is determined live by the backend.",
+  },
+  m2044: {
+    zhTW: "目前無法在 App 內綁定外部平台。車隊派單資格以後端即時判定為準。",
+    en: "External platforms cannot be bound in the app yet. Fleet dispatch eligibility is determined live by the backend.",
+  },
 } as const;
 
 export type DriverMessageKey = keyof typeof DRIVER_UI_MESSAGES;

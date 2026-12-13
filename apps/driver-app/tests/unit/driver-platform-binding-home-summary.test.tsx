@@ -441,4 +441,47 @@ describe("DriverHomeScreen externalPresences filtering for not_bound", () => {
       await act(async () => screen.unmount());
     }
   });
+
+  it("Round 10 Finding 1: does not show 'clock in to accept tasks' (m2034) on Home when unbound driver has active incident hold", async () => {
+    getPlatformPresence.mockResolvedValue({
+      driverId: "driver-home-001",
+      presences: [],
+      bindablePlatforms: [
+        {
+          driverId: "driver-home-001",
+          platformCode: "forwarder_sandbox",
+          status: "offline",
+          bindingState: "not_bound",
+          accountId: null,
+          eligibility: "pending",
+          reauthRequired: false,
+          tokenExpiresAt: null,
+          lastOnlineAt: null,
+          lastOfflineAt: null,
+          lastHeartbeatAt: null,
+          updatedAt: "2026-12-13T08:00:00Z",
+          canReceiveOrders: false,
+        },
+      ],
+      adapterStatuses: [
+        {
+          platformCode: "forwarder_sandbox",
+          status: "healthy",
+          blockingReason: null,
+          lastSyncAt: null,
+        },
+      ],
+      driverSuppression: { incidentHeld: true, onLeave: false },
+      ownedDispatchBlock: null,
+    });
+
+    const screen = await mountHome();
+    try {
+      const joined = visibleText(screen).join("\n");
+      expect(joined).toContain("新的派單暫時不會送達");
+      expect(joined).not.toContain("上班打卡後就能接單");
+    } finally {
+      await act(async () => screen.unmount());
+    }
+  });
 });

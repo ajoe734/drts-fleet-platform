@@ -726,4 +726,119 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
       }
     }
   });
+
+  it("Round 10 Finding 3: keeps not_bound cards free of expired-token / reauth prompts and excludes them from 'reauth' filter while preserving real bound reauth and busy", async () => {
+    // 1) Clean not_bound from backend
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-screen-001",
+      presences: [],
+      bindablePlatforms: [notBoundSandbox],
+      adapterStatuses: [
+        {
+          platformCode: "forwarder_sandbox",
+          status: "healthy",
+          blockingReason: null,
+          lastSyncAt: null,
+        },
+      ],
+    });
+    const cleanScreen = await mount();
+    try {
+      const texts = visibleText(cleanScreen);
+      const joined = texts.join("\n");
+      expect(texts).toContain("1 個平台 · 0 可接單 · 0 需處理");
+      expect(texts).toContain("尚未綁定");
+      expect(texts).toContain("—");
+      expect(joined).not.toContain("已過期");
+      expect(joined).not.toContain("暫時無法在 App 內重新登入");
+      expect(texts).toContain("綁定帳號");
+    } finally {
+      await act(async () => cleanScreen.unmount());
+    }
+
+    // 2) Defense-in-depth: even if a legacy/stale not_bound row arrives with expired tokenExpiresAt & reauthRequired: true,
+    //    it never displays expired/reauth prompts and never matches the "需要重新登入" filter,
+    //    while real bound reauth_required and unbound busy still work normally.
+    getPlatformPresence.mockResolvedValueOnce({
+      driverId: "driver-screen-001",
+      presences: [
+        {
+          ...notBoundSandbox,
+          platformCode: "uber",
+          accountId: "acct-uber-reauth",
+          status: "online",
+          eligibility: "eligible",
+          tokenExpiresAt: "2020-01-01T00:00:00Z",
+          reauthRequired: true,
+          bindingState: "reauth_required",
+          canReceiveOrders: false,
+        },
+        {
+          ...notBoundSandbox,
+          platformCode: "grab",
+          accountId: null,
+          status: "busy",
+          eligibility: "eligible",
+          tokenExpiresAt: null,
+          reauthRequired: false,
+          bindingState: "not_bound",
+          canReceiveOrders: false,
+        },
+        {
+          ...notBoundSandbox,
+          platformCode: "line-taxi",
+          accountId: "acct-line-ok",
+          status: "online",
+          eligibility: "eligible",
+          tokenExpiresAt: null,
+          reauthRequired: false,
+          bindingState: "bound_online",
+          canReceiveOrders: true,
+        },
+      ],
+      bindablePlatforms: [
+        {
+          ...notBoundSandbox,
+          platformCode: "forwarder_sandbox",
+          accountId: null,
+          status: "offline",
+          eligibility: "pending",
+          tokenExpiresAt: "2020-01-01T00:00:00Z",
+          reauthRequired: true,
+          bindingState: "not_bound",
+          canReceiveOrders: false,
+        },
+      ],
+      adapterStatuses: [],
+    });
+
+    const mixedScreen = await mount();
+    try {
+      const allTexts = visibleText(mixedScreen);
+      const allJoined = allTexts.join("\n");
+      // Sandbox is not_bound: no reauth prompt for Forwarder Sandbox, while Uber has real reauth prompt and Grab stays busy
+      expect(allJoined).not.toContain("暫時無法在 App 內重新登入Forwarder Sandbox");
+      expect(allJoined).toContain("暫時無法在 App 內重新登入Uber");
+      expect(allTexts).toContain("載客中");
+      expect(allTexts).toContain("4 個平台 · 1 可接單 · 2 需處理");
+
+      // Switch to "重新授權" (reauth) filter: only Uber appears, NOT Forwarder Sandbox
+      const reauthTab = mixedScreen.root.findAll(
+        (node) =>
+          (node.type === "Pressable" || node.type === "TouchableOpacity") &&
+          typeof node.props.onPress === "function" &&
+          flattenChildren(node.props.children).includes("重新授權"),
+      )[0]!;
+      expect(reauthTab).toBeDefined();
+      await act(async () => {
+        (reauthTab.props.onPress as () => void)();
+      });
+      const filteredTexts = visibleText(mixedScreen);
+      expect(filteredTexts).toContain("Uber");
+      expect(filteredTexts).not.toContain("Forwarder Sandbox");
+      expect(filteredTexts).not.toContain("Grab");
+    } finally {
+      await act(async () => mixedScreen.unmount());
+    }
+  });
 });

@@ -1678,6 +1678,11 @@ export default function WorkspaceIndex() {
       (record) => record.platformCode === PLATFORM_CODE_FORWARDER_SANDBOX,
     );
   }, [workspace.platformSummary]);
+  const hasDriverDispatchSuppression = Boolean(
+    workspace.platformSummary?.driverSuppression?.incidentHeld ||
+      workspace.platformSummary?.driverSuppression?.onLeave ||
+      workspace.platformSummary?.ownedDispatchBlock,
+  );
   const adapterStatuses = workspace.platformSummary?.adapterStatuses ?? [];
   const adapterStatusByCode = useMemo(
     () =>
@@ -1915,9 +1920,13 @@ export default function WorkspaceIndex() {
         // fleet dispatch needs no binding; when a bindable platform such as
         // the test platform exists, scope the explanation accordingly.
         title: driverMessage("m1880"),
-        body: hasBindablePlatforms
-          ? driverMessage("m2034")
-          : driverMessage("m1869"),
+        body: hasDriverDispatchSuppression
+          ? hasBindablePlatforms
+            ? driverMessage("m2035")
+            : driverMessage("m1891")
+          : hasBindablePlatforms
+            ? driverMessage("m2034")
+            : driverMessage("m1869"),
         action: null,
         envelope: createEmptyStateEnvelope("not_provisioned"),
       };
@@ -1990,6 +1999,7 @@ export default function WorkspaceIndex() {
   }, [
     externalPresences,
     hasBindablePlatforms,
+    hasDriverDispatchSuppression,
     locale,
     onlinePlatformCount,
     degradedPlatformCount,
@@ -2236,15 +2246,19 @@ export default function WorkspaceIndex() {
         // this only explains and links to the read-only platform page. The
         // 打卡 sentence is left out when the shift feature is off.
         title: driverMessage("m1889"),
-        detail: workspace.shiftFeatureEnabled
-          ? driverMessage("m1890", [
-              hasBindablePlatforms
-                ? driverMessage("m2034")
-                : driverMessage("m1869"),
-            ])
-          : hasBindablePlatforms
+        detail: hasDriverDispatchSuppression
+          ? hasBindablePlatforms
             ? driverMessage("m2035")
-            : driverMessage("m1891"),
+            : driverMessage("m1891")
+          : workspace.shiftFeatureEnabled
+            ? driverMessage("m1890", [
+                hasBindablePlatforms
+                  ? driverMessage("m2034")
+                  : driverMessage("m1869"),
+              ])
+            : hasBindablePlatforms
+              ? driverMessage("m2035")
+              : driverMessage("m1891"),
         meta: "",
         primaryAction: createWorkspaceAction(
           "/platform-presence",
@@ -2285,6 +2299,7 @@ export default function WorkspaceIndex() {
     };
   }, [
     hasBindablePlatforms,
+    hasDriverDispatchSuppression,
     isDriverOnShift,
     locale,
     onlinePlatformCount,

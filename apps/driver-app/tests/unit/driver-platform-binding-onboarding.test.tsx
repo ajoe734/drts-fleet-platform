@@ -213,7 +213,14 @@ function makeSummary(input: {
     blockingReason?: string | null;
     lastSyncAt?: string | null;
   }>;
+  driverSuppression?: { incidentHeld: boolean; onLeave: boolean };
+  ownedDispatchBlock?: {
+    platformCode: PlatformCode;
+    reason: "busy" | "offline" | "heartbeat_expired";
+  } | null;
 }): PlatformPresenceSummary {
+  const hasExplicitSuppression = "driverSuppression" in input;
+  const hasExplicitDispatchBlock = "ownedDispatchBlock" in input;
   return {
     driverId: ports.driverId,
     presences: input.presences ?? [],
@@ -226,6 +233,16 @@ function makeSummary(input: {
       blockingReason: entry.blockingReason ?? null,
       lastSyncAt: entry.lastSyncAt ?? null,
     })),
+    ...(hasExplicitSuppression
+      ? input.driverSuppression !== undefined
+        ? { driverSuppression: input.driverSuppression }
+        : {}
+      : { driverSuppression: { incidentHeld: false, onLeave: false } }),
+    ...(hasExplicitDispatchBlock
+      ? input.ownedDispatchBlock !== undefined
+        ? { ownedDispatchBlock: input.ownedDispatchBlock }
+        : {}
+      : { ownedDispatchBlock: null }),
   };
 }
 
@@ -1070,5 +1087,236 @@ describe("OnboardingScreen platform readiness, 7 binding states, and bindable em
     expect(enText).toContain("On shift · Busy on external platform");
     expect(enText).not.toContain("Ready for fleet dispatches");
     expect(enText).not.toMatch(/[\u3400-\u9fff]/u);
+  });
+
+  it("Round 10 Finding 1: keeps incident hold & heartbeat-expired fleet blocks independent of 7 binding states across unbound, unbind, lift, heartbeat recovery, sandbox isolation, and insufficient data", async () => {
+    const unboundBindable = makePresence({
+      platformCode: "forwarder_sandbox",
+      accountId: null,
+      status: "offline",
+      eligibility: "pending",
+      bindingState: "not_bound",
+      canReceiveOrders: false,
+    });
+
+    // 1) Never-bound driver under incident hold -> shows incident hold, NOT fleet ready, and both empty-state slots show m2035 (never m2034)
+    ports.getPlatformPresence.mockResolvedValueOnce(
+      makeSummary({
+        presences: [],
+        bindablePlatforms: [unboundBindable],
+        adapterStatuses: [
+          { platformCode: "forwarder_sandbox", status: "healthy" },
+        ],
+        driverSuppression: { incidentHeld: true, onLeave: false },
+        ownedDispatchBlock: null,
+      }),
+    );
+    const neverBoundHeld = await mountOnboarding();
+    let nodes = collectTextNodes(neverBoundHeld);
+    let joined = nodes.join("\n");
+    expect(joined).toContain("事故暫停中");
+    expect(joined).toContain("上班中 · 事故暫停中");
+    expect(joined).not.toContain("可接車隊派單");
+    expect(joined).not.toContain("上班打卡後就能接單");
+    expect(countOccurrences(nodes, "新的派單暫時不會送達")).toBe(2);
+
+    // 2) Bound online forwarder_sandbox under incident hold -> unbind while incident hold remains active -> refresh -> lift hold -> refresh
+    ports.getPlatformPresence
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [
+            makePresence({
+              platformCode: "forwarder_sandbox",
+              status: "online",
+              eligibility: "ineligible",
+              bindingState: "incident_hold",
+              canReceiveOrders: false,
+            }),
+          ],
+          adapterStatuses: [
+            { platformCode: "forwarder_sandbox", status: "healthy" },
+          ],
+          driverSuppression: { incidentHeld: true, onLeave: false },
+          ownedDispatchBlock: null,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [],
+          bindablePlatforms: [unboundBindable],
+          adapterStatuses: [
+            { platformCode: "forwarder_sandbox", status: "healthy" },
+          ],
+          driverSuppression: { incidentHeld: true, onLeave: false },
+          ownedDispatchBlock: null,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [],
+          bindablePlatforms: [unboundBindable],
+          adapterStatuses: [
+            { platformCode: "forwarder_sandbox", status: "healthy" },
+          ],
+          driverSuppression: { incidentHeld: false, onLeave: false },
+          ownedDispatchBlock: null,
+        }),
+      );
+
+    const bindUnbindHeld = await mountOnboarding();
+    expect(collectTextNodes(bindUnbindHeld).join("\n")).toContain("事故暫停中");
+
+    await pressRefreshButton(bindUnbindHeld);
+    nodes = collectTextNodes(bindUnbindHeld);
+    joined = nodes.join("\n");
+    expect(joined).toContain("事故暫停中");
+    expect(joined).toContain("上班中 · 事故暫停中");
+    expect(joined).not.toContain("可接車隊派單");
+    expect(joined).not.toContain("上班打卡後就能接單");
+    expect(countOccurrences(nodes, "新的派單暫時不會送達")).toBe(2);
+
+    await pressRefreshButton(bindUnbindHeld);
+    nodes = collectTextNodes(bindUnbindHeld);
+    joined = nodes.join("\n");
+    expect(joined).toContain("可接車隊派單");
+    expect(joined).toContain("上班中 · 可接車隊派單");
+    expect(countOccurrences(nodes, "上班打卡後就能接單")).toBe(2);
+
+    // 3) Bound uber online with heartbeat_expired -> neutral on-shift copy, NOT fleet+platform ready; fresh heartbeat -> recovers
+    ports.getPlatformPresence
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [
+            makePresence({
+              platformCode: "uber",
+              accountId: "uber-acct-001",
+              status: "online",
+              eligibility: "eligible",
+              bindingState: "bound_online",
+              canReceiveOrders: true,
+            }),
+          ],
+          adapterStatuses: [{ platformCode: "uber", status: "healthy" }],
+          driverSuppression: { incidentHeld: false, onLeave: false },
+          ownedDispatchBlock: {
+            platformCode: "uber",
+            reason: "heartbeat_expired",
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [
+            makePresence({
+              platformCode: "uber",
+              accountId: "uber-acct-001",
+              status: "online",
+              eligibility: "eligible",
+              bindingState: "bound_online",
+              canReceiveOrders: true,
+            }),
+          ],
+          adapterStatuses: [{ platformCode: "uber", status: "healthy" }],
+          driverSuppression: { incidentHeld: false, onLeave: false },
+          ownedDispatchBlock: null,
+        }),
+      );
+
+    const staleHeartbeatScreen = await mountOnboarding();
+    joined = collectTextNodes(staleHeartbeatScreen).join("\n");
+    expect(nodes).toBeDefined();
+    expect(joined).toContain("上班中");
+    expect(joined).toContain("您已上班，車隊派單資格以後端即時判定為準。");
+    expect(joined).toContain("上班中 · 派單狀態以後端為準");
+    expect(joined).not.toContain("車隊派單與平台都能接單");
+    expect(joined).not.toContain("可接車隊派單");
+
+    await pressRefreshButton(staleHeartbeatScreen);
+    joined = collectTextNodes(staleHeartbeatScreen).join("\n");
+    expect(joined).toContain("可接車隊派單");
+    expect(joined).toContain("上班中 · 車隊派單與平台都能接單");
+
+    // 4) Bound forwarder_sandbox online with stale heartbeat -> ownedDispatchBlock is null -> still ready (sandbox isolated)
+    ports.getPlatformPresence.mockResolvedValueOnce(
+      makeSummary({
+        presences: [
+          makePresence({
+            platformCode: "forwarder_sandbox",
+            status: "online",
+            eligibility: "eligible",
+            bindingState: "bound_online",
+            canReceiveOrders: true,
+          }),
+        ],
+        adapterStatuses: [
+          { platformCode: "forwarder_sandbox", status: "healthy" },
+        ],
+        driverSuppression: { incidentHeld: false, onLeave: false },
+        ownedDispatchBlock: null,
+      }),
+    );
+    const staleSandboxScreen = await mountOnboarding();
+    joined = collectTextNodes(staleSandboxScreen).join("\n");
+    expect(joined).toContain("可接車隊派單");
+    expect(joined).toContain("上班中 · 車隊派單與平台都能接單");
+
+    // 5) Insufficient data (legacy summary omitting driverSuppression/ownedDispatchBlock, or platformLoadError) -> neutral on-shift + neutral empty-state copy
+    ports.getPlatformPresence.mockResolvedValueOnce(
+      makeSummary({
+        presences: [],
+        bindablePlatforms: [unboundBindable],
+        driverSuppression: undefined,
+        ownedDispatchBlock: undefined,
+      }),
+    );
+    const uncertainBindable = await mountOnboarding();
+    nodes = collectTextNodes(uncertainBindable);
+    joined = nodes.join("\n");
+    expect(joined).toContain("上班中");
+    expect(joined).toContain("您已上班，車隊派單資格以後端即時判定為準。");
+    expect(joined).toContain("上班中 · 派單狀態以後端為準");
+    expect(joined).not.toContain("可接車隊派單");
+    expect(joined).not.toContain("上班打卡後就能接單");
+    expect(
+      countOccurrences(nodes, "車隊派單資格以後端即時判定為準"),
+    ).toBeGreaterThanOrEqual(2);
+
+    // 6) English locale check for incident hold (unbound) and insufficient data
+    ports.language = "en";
+    commitDriverLocale("en", ports.driverId);
+    ports.getPlatformPresence
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [],
+          bindablePlatforms: [unboundBindable],
+          driverSuppression: { incidentHeld: true, onLeave: false },
+          ownedDispatchBlock: null,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [],
+          bindablePlatforms: [unboundBindable],
+          driverSuppression: undefined,
+          ownedDispatchBlock: undefined,
+        }),
+      );
+    const enHeld = await mountOnboarding();
+    const enHeldText = collectTextNodes(enHeld).join("\n");
+    expect(enHeldText).toContain("Incident hold");
+    expect(enHeldText).toContain("On shift · Incident hold");
+    expect(enHeldText).toContain("New dispatches will not arrive right now");
+    expect(enHeldText).not.toContain("Ready for fleet dispatches");
+    expect(enHeldText).not.toContain("clock in to accept tasks");
+    expect(enHeldText).not.toMatch(/[\u3400-\u9fff]/u);
+
+    await pressRefreshButton(enHeld);
+    const enUncertainText = collectTextNodes(enHeld).join("\n");
+    expect(enUncertainText).toContain("On duty");
+    expect(enUncertainText).toContain("On shift · Dispatch status determined by backend");
+    expect(enUncertainText).toContain("Fleet dispatch eligibility is determined live by the backend");
+    expect(enUncertainText).not.toContain("Ready for fleet dispatches");
+    expect(enUncertainText).not.toContain("clock in to accept tasks");
+    expect(enUncertainText).not.toMatch(/[\u3400-\u9fff]/u);
   });
 });
