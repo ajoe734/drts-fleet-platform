@@ -150,10 +150,13 @@ export class ConfirmationEchoReference {
     const reference = this.#samples;
     const last = FRAME + this.#length - 1;
     const size = MAX_REFLECTION_DELAY + 1;
-    const sums = new Float64Array(size);
-    const powers = new Float64Array(size);
-    const dots = new Float64Array(size);
+    const sums = new Float64Array(2 * size);
+    const powers = new Float64Array(2 * size);
+    const dots = new Float64Array(2 * size);
+    const variances = new Float64Array(2 * size);
+    const covariances = new Float64Array(2 * size);
     const cross = new Float64Array(size);
+    const inputMean = middleSum / middle;
     let refSum = 0;
     let refPower = 0;
     let lastNonzero = Infinity;
@@ -167,16 +170,6 @@ export class ConfirmationEchoReference {
       refSum += enter - leave;
       refPower += enter * enter - leave * leave;
       const limit = Math.min(MAX_REFLECTION_DELAY, last - start);
-      if (enter || leave) {
-        remaining -= 2 * limit;
-        if (remaining < 0) return undefined;
-        for (let d = 1; d <= limit; d++) {
-          cross[d] =
-            cross[d]! +
-            enter * reference[left + d]! -
-            leave * reference[right + d]!;
-        }
-      }
       let dot = 0;
       if (refPower > 0) {
         remaining -= middle;
@@ -185,20 +178,42 @@ export class ConfirmationEchoReference {
           dot += reference[start + i]! * input[i]!;
       }
       const index = start % size;
-      sums[index] = refSum;
-      powers[index] = refPower;
-      dots[index] = dot;
+      // Mirror the small ring so each delay has a contiguous lookup.
+      sums[index] = sums[index + size] = refSum;
+      powers[index] = powers[index + size] = refPower;
+      dots[index] = dots[index + size] = dot;
+      const mean = refSum / middle;
+      const xx = refPower - refSum * mean;
+      const xy = dot - refSum * inputMean;
+      variances[index] = variances[index + size] = xx;
+      covariances[index] = covariances[index + size] = xy;
       if (refPower) lastNonzero = start;
       if (lastNonzero > start + limit) continue;
-      const xx = refPower - (refSum * refSum) / middle;
-      const xy = dot - (refSum * middleSum) / middle;
-      for (let d = 0; d <= limit; d++) {
-        const other = (start + d) % size;
+      // Factor the first path once per offset. The residual dot product
+      // must account for the remaining energy, even for a weak first path.
+      const inversePower = xx > 0 ? 1 / xx : 0;
+      const slope = xy * inversePower;
+      const needed = minExplained - slope * xy;
+      remaining -= 2 * limit;
+      if (remaining < 0) return undefined;
+      for (let d = needed > 0 ? 1 : 0; d <= limit; d++) {
+        const other = index + d;
         const otherSum = sums[other]!;
-        const zz = powers[other]! - (otherSum * otherSum) / middle;
-        const zy = dots[other]! - (otherSum * middleSum) / middle;
-        const xz = d === 0 ? xx : cross[d]! - (refSum * otherSum) / middle;
-        if (explainedEnergy(xx, xy, zz, zy, xz) < minExplained) continue;
+        const product =
+          cross[d]! +
+          enter * reference[left + d]! -
+          leave * reference[right + d]!;
+        cross[d] = product;
+        if (needed > 0) {
+          const xz = product - mean * otherSum;
+          const residualPower = variances[other]! - xz * xz * inversePower;
+          const residualDot = covariances[other]! - slope * xz;
+          if (
+            residualPower <= 0 ||
+            residualDot * residualDot < needed * residualPower
+          )
+            continue;
+        }
 
         remaining -= 2 * trim * 5;
         if (remaining < 0) return undefined;
