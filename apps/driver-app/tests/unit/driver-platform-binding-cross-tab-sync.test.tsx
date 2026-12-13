@@ -1795,11 +1795,16 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
     }
   });
 
-  function setupRealClientFetch(initialBound: boolean) {
+  function setupRealClientFetch(initialBound: boolean, initialDriverId = "driver-sync-001") {
     const state = {
+      driverId: initialDriverId,
       bound: initialBound,
       getCalls: 0,
       postCalls: 0,
+      omitDriverIdOnNextGet: false,
+      deferNextGet: false,
+      releaseDeferredGet: null as (() => void) | null,
+      deferredGetPromise: null as Promise<void> | null,
       releaseServerWrite: null as (() => void) | null,
       serverWritePromise: null as Promise<void> | null,
       forcePostResponse: null as { status: number; body: unknown } | null,
@@ -1812,14 +1817,48 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
 
       if (method === "GET" && url.includes("/api/platform-presence")) {
         state.getCalls += 1;
-        const accountId = state.bound ? "sandbox-driver-sync-001" : null;
+        const driverId = state.driverId;
+        const accountId = state.bound ? `sandbox-${driverId}` : null;
+        const omitDriverId = state.omitDriverIdOnNextGet;
+        state.omitDriverIdOnNextGet = false;
+        const buildPayload = () => {
+          const base = makeSummary(driverId, accountId);
+          if (!omitDriverId) {
+            return { ok: true, data: base };
+          }
+          const stripDriverId = (rec: ReturnType<typeof makeRecord>) => {
+            const copy: Record<string, unknown> = { ...rec };
+            delete copy.driverId;
+            return copy;
+          };
+          return {
+            ok: true,
+            data: {
+              presences: base.presences.map(stripDriverId),
+              bindablePlatforms: base.bindablePlatforms.map(stripDriverId),
+              adapterStatuses: base.adapterStatuses,
+            },
+          };
+        };
+
+        if (state.deferNextGet) {
+          state.deferNextGet = false;
+          let releaseGet!: () => void;
+          state.deferredGetPromise = new Promise<void>((resolve) => {
+            releaseGet = resolve;
+          });
+          state.releaseDeferredGet = releaseGet;
+          return state.deferredGetPromise.then(() => ({
+            ok: true,
+            status: 200,
+            json: async () => buildPayload(),
+          }));
+        }
+
         return Promise.resolve({
           ok: true,
           status: 200,
-          json: async () => ({
-            ok: true,
-            data: makeSummary("driver-sync-001", accountId),
-          }),
+          json: async () => buildPayload(),
         });
       }
 
@@ -1864,14 +1903,14 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
             if (init?.signal?.aborted) return;
             init?.signal?.removeEventListener("abort", onAbort);
             const nextAccountId = state.bound
-              ? "sandbox-driver-sync-001"
+              ? `sandbox-${state.driverId}`
               : null;
             resolve({
               ok: true,
               status: 200,
               json: async () => ({
                 ok: true,
-                data: makeRecord("driver-sync-001", nextAccountId),
+                data: makeRecord(state.driverId, nextAccountId),
               }),
             });
           });
@@ -1884,7 +1923,7 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
     vi.stubGlobal("fetch", fetchMock);
     mockState.customClient = createDriverClient(
       "https://driver.test",
-      "driver-sync-001",
+      initialDriverId,
     );
     return state;
   }
@@ -2161,6 +2200,351 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
       } finally {
         await act(async () => {
           settingsBinding.unmount();
+        });
+        vi.unstubAllGlobals();
+        mockState.customClient = null;
+      }
+    }
+  });
+
+  it("Round 10d Finding 1 Scenario A: PlatformBinding mounted at t=29s with delayed initial GET disables stale button after 30s abort and converges after late write in both directions", async () => {
+    for (const direction of ["bind", "unbind"] as const) {
+      const state = setupRealClientFetch(direction === "unbind");
+      let presenceScreen!: Renderer;
+      let settingsBinding: Renderer | null = null;
+      await act(async () => {
+        presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+      });
+      await flush();
+
+      try {
+        const initialButton = direction === "bind" ? "綁定帳號" : "解除綁定";
+        const expectedButton = direction === "bind" ? "解除綁定" : "綁定帳號";
+        const expectedSettingsStatus =
+          direction === "bind" ? "已綁定．離線" : "尚未綁定";
+        const expectedPresenceStatus =
+          direction === "bind" ? "離線" : "尚未綁定";
+        const failurePrefix =
+          direction === "bind" ? "綁定失敗" : "解除綁定失敗";
+
+        await act(async () => {
+          (findButtonByText(presenceScreen, initialButton).props.onPress as () => void)();
+        });
+
+        // At t=29s mount PlatformBinding with a delayed initial GET (driverId unknown at t=30_001ms).
+        await act(async () => {
+          vi.advanceTimersByTime(29_000);
+        });
+        state.deferNextGet = true;
+        await act(async () => {
+          settingsBinding = create(<PlatformBinding />) as Renderer;
+        });
+        await flush();
+
+        // At t=30_001ms POST aborts; presence recovery GET & settings invalidated re-fetch return OLD pre-write state.
+        await act(async () => {
+          vi.advanceTimersByTime(1_001);
+        });
+        await flush();
+
+        // Now release the old delayed initial GET from t=29s.
+        state.releaseDeferredGet?.();
+        await state.deferredGetPromise;
+        await flush();
+
+        expect(state.postCalls).toBe(1);
+        expect(hasEnabledButton(presenceScreen, initialButton)).toBe(false);
+        expect(hasEnabledButton(settingsBinding!, initialButton)).toBe(false);
+        expect(hasDisabledButton(settingsBinding!, initialButton)).toBe(true);
+
+        // At t=31_001ms backend write settles asynchronously.
+        await act(async () => {
+          vi.advanceTimersByTime(1_000);
+        });
+        state.releaseServerWrite?.();
+        await state.serverWritePromise;
+        await flush();
+
+        for (let i = 0; i < 4; i += 1) {
+          await act(async () => {
+            vi.advanceTimersByTime(15_000);
+          });
+          await flush();
+        }
+
+        expect(state.postCalls).toBe(1);
+        expect(visibleTexts(settingsBinding!)).toContain(expectedSettingsStatus);
+        expect(visibleTexts(presenceScreen)).toContain(expectedPresenceStatus);
+        expect(hasEnabledButton(settingsBinding!, expectedButton)).toBe(true);
+        expect(hasEnabledButton(presenceScreen, expectedButton)).toBe(true);
+        expect(visibleTexts(settingsBinding!).join("\n")).not.toContain(
+          failurePrefix,
+        );
+        expect(visibleTexts(presenceScreen).join("\n")).not.toContain(
+          failurePrefix,
+        );
+
+        // Once settled, PlatformBinding stops extra polling (only presenceScreen's 4 x 15s polls occur).
+        const getsAtSettle = state.getCalls;
+        for (let i = 0; i < 4; i += 1) {
+          await act(async () => {
+            vi.advanceTimersByTime(15_000);
+          });
+          await flush();
+        }
+        expect(state.getCalls - getsAtSettle).toBe(4);
+      } finally {
+        await act(async () => {
+          settingsBinding?.unmount();
+          presenceScreen.unmount();
+        });
+        vi.unstubAllGlobals();
+        mockState.customClient = null;
+      }
+    }
+  });
+
+  it("Round 10d Finding 1 Scenario B: PlatformBinding mounted AFTER 30s abort and presence recovery GET adopts uncertain state, disables stale button, and converges after late write in both directions", async () => {
+    for (const direction of ["bind", "unbind"] as const) {
+      const state = setupRealClientFetch(direction === "unbind");
+      let presenceScreen!: Renderer;
+      let settingsBinding: Renderer | null = null;
+      await act(async () => {
+        presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+      });
+      await flush();
+
+      try {
+        const initialButton = direction === "bind" ? "綁定帳號" : "解除綁定";
+        const expectedButton = direction === "bind" ? "解除綁定" : "綁定帳號";
+        const expectedSettingsStatus =
+          direction === "bind" ? "已綁定．離線" : "尚未綁定";
+        const expectedPresenceStatus =
+          direction === "bind" ? "離線" : "尚未綁定";
+        const failurePrefix =
+          direction === "bind" ? "綁定失敗" : "解除綁定失敗";
+
+        await act(async () => {
+          (findButtonByText(presenceScreen, initialButton).props.onPress as () => void)();
+        });
+
+        await act(async () => {
+          vi.advanceTimersByTime(30_001);
+        });
+        await flush();
+
+        expect(state.postCalls).toBe(1);
+        expect(hasEnabledButton(presenceScreen, initialButton)).toBe(false);
+
+        // Mount PlatformBinding for the FIRST time AFTER abort & presence recovery GET.
+        await act(async () => {
+          settingsBinding = create(<PlatformBinding />) as Renderer;
+        });
+        await flush();
+
+        expect(hasEnabledButton(settingsBinding!, initialButton)).toBe(false);
+        expect(hasDisabledButton(settingsBinding!, initialButton)).toBe(true);
+
+        // Advance to t=31_001ms and release backend write.
+        await act(async () => {
+          vi.advanceTimersByTime(1_000);
+        });
+        state.releaseServerWrite?.();
+        await state.serverWritePromise;
+        await flush();
+
+        for (let i = 0; i < 4; i += 1) {
+          await act(async () => {
+            vi.advanceTimersByTime(15_000);
+          });
+          await flush();
+        }
+
+        expect(state.postCalls).toBe(1);
+        expect(visibleTexts(settingsBinding!)).toContain(expectedSettingsStatus);
+        expect(visibleTexts(presenceScreen)).toContain(expectedPresenceStatus);
+        expect(hasEnabledButton(settingsBinding!, expectedButton)).toBe(true);
+        expect(hasEnabledButton(presenceScreen, expectedButton)).toBe(true);
+        expect(visibleTexts(settingsBinding!).join("\n")).not.toContain(
+          failurePrefix,
+        );
+        expect(visibleTexts(presenceScreen).join("\n")).not.toContain(
+          failurePrefix,
+        );
+      } finally {
+        await act(async () => {
+          settingsBinding?.unmount();
+          presenceScreen.unmount();
+        });
+        vi.unstubAllGlobals();
+        mockState.customClient = null;
+      }
+    }
+  });
+
+  it("Round 10d Finding 1: uncommitted timeout recovers for late-mounted PlatformBinding, late-mounted PlatformPresenceScreen works symmetrically, and unknown-driver/other-driver/logout are isolated", async () => {
+    // 1) Late-mounted PlatformBinding when backend write never commits -> recovers original button after bounded window.
+    {
+      const state = setupRealClientFetch(false);
+      state.rejectServerWrite = true;
+      let presenceScreen!: Renderer;
+      let settingsBinding: Renderer | null = null;
+      await act(async () => {
+        presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+      });
+      await flush();
+
+      try {
+        await act(async () => {
+          (findButtonByText(presenceScreen, "綁定帳號").props.onPress as () => void)();
+        });
+        await act(async () => {
+          vi.advanceTimersByTime(30_001);
+        });
+        await flush();
+
+        await act(async () => {
+          settingsBinding = create(<PlatformBinding />) as Renderer;
+        });
+        await flush();
+        expect(hasEnabledButton(settingsBinding!, "綁定帳號")).toBe(false);
+
+        await act(async () => {
+          vi.advanceTimersByTime(1_000);
+        });
+        state.releaseServerWrite?.();
+        await state.serverWritePromise;
+        await flush();
+
+        for (let i = 0; i < 4; i += 1) {
+          await act(async () => {
+            vi.advanceTimersByTime(15_000);
+          });
+          await flush();
+        }
+
+        expect(state.postCalls).toBe(1);
+        expect(hasEnabledButton(settingsBinding!, "綁定帳號")).toBe(true);
+        expect(hasEnabledButton(presenceScreen, "綁定帳號")).toBe(true);
+        expect(visibleTexts(presenceScreen).join("\n")).toContain("綁定失敗");
+      } finally {
+        await act(async () => {
+          settingsBinding?.unmount();
+          presenceScreen.unmount();
+        });
+        vi.unstubAllGlobals();
+        mockState.customClient = null;
+      }
+    }
+
+    // 2) Symmetric: PlatformBinding aborts -> late-mounted PlatformPresenceScreen adopts uncertain state and converges.
+    {
+      const state = setupRealClientFetch(false);
+      let settingsBinding!: Renderer;
+      let presenceScreen: Renderer | null = null;
+      await act(async () => {
+        settingsBinding = create(<PlatformBinding />) as Renderer;
+      });
+      await flush();
+
+      try {
+        await act(async () => {
+          (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
+        });
+        await act(async () => {
+          vi.advanceTimersByTime(30_001);
+        });
+        await flush();
+
+        await act(async () => {
+          presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+        });
+        await flush();
+        expect(hasEnabledButton(presenceScreen!, "綁定帳號")).toBe(false);
+
+        state.releaseServerWrite?.();
+        await state.serverWritePromise;
+        for (let i = 0; i < 4; i += 1) {
+          await act(async () => {
+            vi.advanceTimersByTime(15_000);
+          });
+          await flush();
+        }
+        expect(hasEnabledButton(presenceScreen!, "解除綁定")).toBe(true);
+        expect(hasEnabledButton(settingsBinding, "解除綁定")).toBe(true);
+      } finally {
+        await act(async () => {
+          presenceScreen?.unmount();
+          settingsBinding.unmount();
+        });
+        vi.unstubAllGlobals();
+        mockState.customClient = null;
+      }
+    }
+
+    // 3) Driver isolation, unknown-driver isolation, and logout cache-clear isolation.
+    {
+      const state = setupRealClientFetch(false, "driver-A");
+      let presenceScreen!: Renderer;
+      let settingsDriverB: Renderer | null = null;
+      let settingsUnknown: Renderer | null = null;
+      let settingsDriverAAfterLogout: Renderer | null = null;
+      await act(async () => {
+        presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+      });
+      await flush();
+
+      try {
+        await act(async () => {
+          (findButtonByText(presenceScreen, "綁定帳號").props.onPress as () => void)();
+        });
+        await act(async () => {
+          vi.advanceTimersByTime(30_001);
+        });
+        await flush();
+
+        // Unknown driver (no driverId in GET) must NOT adopt Driver A's uncertain state.
+        state.omitDriverIdOnNextGet = true;
+        await act(async () => {
+          settingsUnknown = create(<PlatformBinding />) as Renderer;
+        });
+        await flush();
+        expect(hasEnabledButton(settingsUnknown!, "綁定帳號")).toBe(true);
+        await act(async () => {
+          settingsUnknown?.unmount();
+          settingsUnknown = null;
+        });
+
+        // Different driver (driver-B) must NOT adopt Driver A's uncertain state.
+        state.driverId = "driver-B";
+        mockState.customClient = createDriverClient("https://driver.test", "driver-B");
+        await act(async () => {
+          settingsDriverB = create(<PlatformBinding />) as Renderer;
+        });
+        await flush();
+        expect(hasEnabledButton(settingsDriverB!, "綁定帳號")).toBe(true);
+        await act(async () => {
+          settingsDriverB?.unmount();
+          settingsDriverB = null;
+        });
+
+        // Logout clears persisted bus uncertain state; switching back to driver-A starts clean.
+        await act(async () => {
+          for (const handler of cacheClearHandlers) handler();
+        });
+        state.driverId = "driver-A";
+        mockState.customClient = createDriverClient("https://driver.test", "driver-A");
+        await act(async () => {
+          settingsDriverAAfterLogout = create(<PlatformBinding />) as Renderer;
+        });
+        await flush();
+        expect(hasEnabledButton(settingsDriverAAfterLogout!, "綁定帳號")).toBe(true);
+      } finally {
+        await act(async () => {
+          settingsUnknown?.unmount();
+          settingsDriverB?.unmount();
+          settingsDriverAAfterLogout?.unmount();
+          presenceScreen.unmount();
         });
         vi.unstubAllGlobals();
         mockState.customClient = null;

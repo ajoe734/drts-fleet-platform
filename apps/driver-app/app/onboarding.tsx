@@ -1449,19 +1449,30 @@ export default function OnboardingScreen() {
       !shiftLoadError &&
       !isDriverOnShift
     ) {
+      if (platformSummary?.driverSuppression?.onLeave === true) {
+        return {
+          title: driverMessage("m1583"),
+          meta:
+            ownedDispatchBlock === "incident_hold"
+              ? driverMessage("m2037")
+              : driverMessage("m2045"),
+          primaryLabel: driverMessage("m0989"),
+          primaryRoute: "/shift" as WorkspaceRoute,
+          secondaryLabel: driverMessage("m0979"),
+          secondaryRoute: "/platform-presence" as WorkspaceRoute,
+        };
+      }
       return {
         title: driverMessage("m1359"),
         meta:
           ownedDispatchBlock === "incident_hold"
             ? driverMessage("m2037")
-            : platformSummary?.driverSuppression?.onLeave === true
-              ? driverMessage("m2045")
-              : ownedDispatchBlock === "busy_real_platform"
-                ? driverMessage("m2039")
-                : ownedDispatchBlock === "presence_blocked" ||
-                    ownedDispatchBlock === "uncertain"
-                  ? driverMessage("m2046")
-                  : driverMessage("m1848"),
+            : ownedDispatchBlock === "busy_real_platform"
+              ? driverMessage("m2039")
+              : ownedDispatchBlock === "presence_blocked" ||
+                  ownedDispatchBlock === "uncertain"
+                ? driverMessage("m2046")
+                : driverMessage("m1848"),
         primaryLabel: driverMessage("m0939"),
         primaryRoute: "/shift" as WorkspaceRoute,
         secondaryLabel: driverMessage("m0979"),
@@ -1490,6 +1501,53 @@ export default function OnboardingScreen() {
         primaryRoute: "/jobs" as WorkspaceRoute,
         secondaryLabel: driverMessage("m0318"),
         secondaryRoute: "/platform-presence" as WorkspaceRoute,
+      };
+    }
+
+    if (ownedDispatchBlock === "incident_hold") {
+      return {
+        title: driverMessage("m2032"),
+        meta: driverMessage("m2037"),
+        primaryLabel: driverMessage("m0983"),
+        primaryRoute: "/jobs" as WorkspaceRoute,
+        secondaryLabel: driverMessage("m0989"),
+        secondaryRoute: "/shift" as WorkspaceRoute,
+      };
+    }
+
+    if (platformSummary?.driverSuppression?.onLeave === true) {
+      return {
+        title: driverMessage("m2031"),
+        meta: driverMessage("m2045"),
+        primaryLabel: driverMessage("m0983"),
+        primaryRoute: "/jobs" as WorkspaceRoute,
+        secondaryLabel: driverMessage("m0989"),
+        secondaryRoute: "/shift" as WorkspaceRoute,
+      };
+    }
+
+    if (ownedDispatchBlock === "busy_real_platform") {
+      return {
+        title: driverMessage("m2031"),
+        meta: driverMessage("m2039"),
+        primaryLabel: driverMessage("m0983"),
+        primaryRoute: "/jobs" as WorkspaceRoute,
+        secondaryLabel: driverMessage("m0989"),
+        secondaryRoute: "/shift" as WorkspaceRoute,
+      };
+    }
+
+    if (
+      ownedDispatchBlock === "presence_blocked" ||
+      ownedDispatchBlock === "uncertain"
+    ) {
+      return {
+        title: driverMessage("m1851"),
+        meta: isDriverOnShift ? driverMessage("m2041") : driverMessage("m2046"),
+        primaryLabel: driverMessage("m0983"),
+        primaryRoute: "/jobs" as WorkspaceRoute,
+        secondaryLabel: driverMessage("m0989"),
+        secondaryRoute: "/shift" as WorkspaceRoute,
       };
     }
 

@@ -1739,16 +1739,30 @@ export default function WorkspaceIndex() {
       key: "owned-drts",
       name: driverMessage("m1740"),
       summary: isDriverOnShift
-        ? driverMessage("m0119", [
-            formatClockLabel(workspace.activeShift?.clockedInAt),
-          ])
+        ? driverIncidentHeld
+          ? driverMessage("m2038")
+          : realBusyOwnedBlock
+            ? driverMessage("m2040")
+            : driverOnLeave
+              ? driverMessage("m2031")
+              : hasOtherOwnedDispatchBlock
+                ? driverMessage("m2042")
+                : driverMessage("m0119", [
+                    formatClockLabel(workspace.activeShift?.clockedInAt),
+                  ])
         : driverMessage("m1641"),
       meta: workspace.shiftLoadError
         ? driverMessage("m1083")
         : workspace.shiftFeatureEnabled
           ? driverMessage("m1078", [formatShiftDuration(workspace.activeShift)])
           : driverMessage("m1081"),
-      tone: isDriverOnShift ? "success" : "neutral",
+      tone: isDriverOnShift
+        ? driverIncidentHeld
+          ? "danger"
+          : hasDriverDispatchSuppression
+            ? "warn"
+            : "success"
+        : "neutral",
       forwarded: false,
     };
 
@@ -1810,9 +1824,14 @@ export default function WorkspaceIndex() {
     return [ownedRow, ...forwardedRows];
   }, [
     adapterStatusByCode,
+    driverIncidentHeld,
+    driverOnLeave,
     externalPresences,
+    hasDriverDispatchSuppression,
+    hasOtherOwnedDispatchBlock,
     isDriverOnShift,
     locale,
+    realBusyOwnedBlock,
     workspace.activeShift,
     workspace.shiftFeatureEnabled,
     workspace.shiftLoadError,
@@ -1821,9 +1840,14 @@ export default function WorkspaceIndex() {
   const onlinePlatformCount = useMemo(
     () =>
       externalPresences.filter(
-        (record) => record.status === "online" && !record.reauthRequired,
-      ).length + (isDriverOnShift ? 1 : 0),
-    [externalPresences, isDriverOnShift],
+        (record) =>
+          record.status === "online" &&
+          !record.reauthRequired &&
+          record.eligibility !== "ineligible" &&
+          record.bindingState !== "incident_hold" &&
+          record.bindingState !== "suspended",
+      ).length + (isDriverOnShift && !hasDriverDispatchSuppression ? 1 : 0),
+    [externalPresences, hasDriverDispatchSuppression, isDriverOnShift],
   );
 
   const degradedPlatformCount = useMemo(
@@ -2261,6 +2285,21 @@ export default function WorkspaceIndex() {
       !workspace.shiftLoadError &&
       !isDriverOnShift
     ) {
+      if (driverOnLeave) {
+        return {
+          state: "off_shift",
+          tone: driverIncidentHeld ? "danger" : "warn",
+          eyebrow: driverMessage("m0944"),
+          title: driverMessage("m1583"),
+          detail: driverMessage("m2045"),
+          meta: driverIncidentHeld ? driverMessage("m2037") : "",
+          primaryAction: createWorkspaceAction("/shift", "open_shift"),
+          secondaryAction: createWorkspaceAction(
+            "/platform-presence",
+            "open_platform_presence",
+          ),
+        };
+      }
       return {
         state: "off_shift",
         tone: driverIncidentHeld
@@ -2280,40 +2319,6 @@ export default function WorkspaceIndex() {
       };
     }
 
-    if (onlinePlatformCount === 0) {
-      return {
-        state: "go_online",
-        tone: "info",
-        eyebrow: driverMessage("m0944"),
-        // Drivers cannot bind platforms or switch them online in the app, so
-        // this only explains and links to the read-only platform page. The
-        // 打卡 sentence is left out when the shift feature is off.
-        title: driverMessage("m1889"),
-        detail: hasDriverDispatchSuppression
-          ? hasBindablePlatforms
-            ? driverMessage("m2035")
-            : driverMessage("m1891")
-          : workspace.shiftFeatureEnabled
-            ? driverMessage("m1890", [
-                hasBindablePlatforms
-                  ? driverMessage("m2034")
-                  : driverMessage("m1869"),
-              ])
-            : hasBindablePlatforms
-              ? driverMessage("m2035")
-              : driverMessage("m1891"),
-        meta: "",
-        primaryAction: createWorkspaceAction(
-          "/platform-presence",
-          "open_platform_presence",
-        ),
-        // No shift button when the shift feature is off, matching the tiles.
-        secondaryAction: workspace.shiftFeatureEnabled
-          ? createWorkspaceAction("/shift", "open_shift")
-          : null,
-      };
-    }
-
     if (taskSummary.awaitingPlatformTask) {
       return {
         state: "awaiting_platform",
@@ -2330,6 +2335,63 @@ export default function WorkspaceIndex() {
       };
     }
 
+    if (onlinePlatformCount === 0) {
+      if (hasDriverDispatchSuppression) {
+        return {
+          state: "go_online",
+          tone: driverIncidentHeld ? "danger" : "warn",
+          eyebrow: driverMessage("m0944"),
+          title: driverIncidentHeld
+            ? driverMessage("m2032")
+            : driverMessage("m2031"),
+          detail: driverIncidentHeld
+            ? driverMessage("m2037")
+            : driverOnLeave
+              ? driverMessage("m2045")
+              : realBusyOwnedBlock
+                ? driverMessage("m2039")
+                : isDriverOnShift
+                  ? driverMessage("m2041")
+                  : driverMessage("m2046"),
+          meta: "",
+          primaryAction: createWorkspaceAction(
+            "/platform-presence",
+            "open_platform_presence",
+          ),
+          secondaryAction: workspace.shiftFeatureEnabled
+            ? createWorkspaceAction("/shift", "open_shift")
+            : null,
+        };
+      }
+      return {
+        state: "go_online",
+        tone: "info",
+        eyebrow: driverMessage("m0944"),
+        // Drivers cannot bind platforms or switch them online in the app, so
+        // this only explains and links to the read-only platform page. The
+        // 打卡 sentence is left out when the shift feature is off.
+        title: driverMessage("m1889"),
+        detail: workspace.shiftFeatureEnabled
+          ? driverMessage("m1890", [
+              hasBindablePlatforms
+                ? driverMessage("m2034")
+                : driverMessage("m1869"),
+            ])
+          : hasBindablePlatforms
+            ? driverMessage("m2035")
+            : driverMessage("m1891"),
+        meta: "",
+        primaryAction: createWorkspaceAction(
+          "/platform-presence",
+          "open_platform_presence",
+        ),
+        // No shift button when the shift feature is off, matching the tiles.
+        secondaryAction: workspace.shiftFeatureEnabled
+          ? createWorkspaceAction("/shift", "open_shift")
+          : null,
+      };
+    }
+
     return {
       state: "standing_by",
       tone: "accent",
@@ -2342,12 +2404,14 @@ export default function WorkspaceIndex() {
     };
   }, [
     driverIncidentHeld,
+    driverOnLeave,
     hasBindablePlatforms,
     hasDriverDispatchSuppression,
     isDriverOnShift,
     locale,
     offShiftDispatchNote,
     onlinePlatformCount,
+    realBusyOwnedBlock,
     reauthPlatforms,
     taskSummary.actionRequiredTask,
     taskSummary.activeTripTask,
@@ -2509,9 +2573,11 @@ export default function WorkspaceIndex() {
       (focusEmptyState.envelope.reason === "no_data" ||
         focusEmptyState.envelope.reason === "filtered_empty")
     ) &&
-    // The no-platform top card already says binding is not possible.
+    // The no-platform top card already says binding is not possible unless
+    // the top card is explaining an active dispatch suppression instead.
     !(
       heroAction.state === "go_online" &&
+      !hasDriverDispatchSuppression &&
       focusEmptyState.envelope.reason === "not_provisioned"
     );
 

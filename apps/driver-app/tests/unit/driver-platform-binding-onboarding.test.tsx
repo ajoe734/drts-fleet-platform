@@ -1598,4 +1598,176 @@ describe("OnboardingScreen platform readiness, 7 binding states, and bindable em
       }
     }
   });
+
+  it("Round 10d Finding 2: off-shift on-leave shows consistent View shift action (not Start shift), and on-shift incident hold after unbind avoids misleading pending-dispatch copy in both en and zh-TW", async () => {
+    const unboundBindable = makePresence({
+      platformCode: "forwarder_sandbox",
+      accountId: null,
+      status: "offline",
+      eligibility: "pending",
+      bindingState: "not_bound",
+      canReceiveOrders: false,
+    });
+    const suspendedSandbox = makePresence({
+      platformCode: "forwarder_sandbox",
+      accountId: "sandbox-driver-onboarding-001",
+      status: "offline",
+      eligibility: "ineligible",
+      bindingState: "suspended",
+      canReceiveOrders: false,
+    });
+    const busySandbox = makePresence({
+      platformCode: "forwarder_sandbox",
+      accountId: "sandbox-driver-onboarding-001",
+      status: "busy",
+      eligibility: "eligible",
+      bindingState: "bound_online",
+      canReceiveOrders: false,
+    });
+
+    for (const locale of ["en", "zh-TW"] as const) {
+      ports.language = locale;
+      commitDriverLocale(locale, ports.driverId);
+      ports.push.mockReset();
+      ports.listUnifiedDriverTasks.mockResolvedValue([]);
+
+      // Part A: Off-shift + onLeave -> HeroCard must NOT instruct "開始班次 / Start shift" or "前往班次 / Go to shift".
+      ports.listShifts.mockResolvedValue([]);
+      ports.getPlatformPresence
+        .mockResolvedValueOnce(
+          makeSummary({
+            presences: [suspendedSandbox],
+            bindablePlatforms: [suspendedSandbox],
+            driverSuppression: { incidentHeld: false, onLeave: true },
+            ownedDispatchBlock: null,
+          }),
+        )
+        .mockResolvedValueOnce(
+          makeSummary({
+            presences: [unboundBindable],
+            bindablePlatforms: [unboundBindable],
+            driverSuppression: { incidentHeld: false, onLeave: false },
+            ownedDispatchBlock: null,
+          }),
+        );
+
+      const offShiftScreen = await mountOnboarding();
+      let joined = collectTextNodes(offShiftScreen).join("\n");
+      if (locale === "en") {
+        expect(joined).not.toContain("Start shift");
+        expect(joined).not.toContain("Go to shift");
+        expect(joined).toContain("You cannot clock in while on leave");
+        expect(joined).toContain(
+          "You are currently on leave; clocking in and fleet dispatch are paused until leave ends.",
+        );
+        expect(joined).toContain("View shift");
+        expect(joined).not.toMatch(/[\u3400-\u9fff]/u);
+      } else {
+        expect(joined).not.toContain("開始班次");
+        expect(joined).not.toContain("前往班次");
+        expect(joined).toContain("請假期間無法打卡上班");
+        expect(joined).toContain(
+          "目前請假中，暫停上班打卡與車隊派單，待休假結束後恢復。",
+        );
+        expect(joined).toContain("查看班次");
+      }
+
+      const viewShiftButtons = offShiftScreen.root.findAll(
+        (node) =>
+          (node.type === "Pressable" || node.type === "TouchableOpacity") &&
+          typeof node.props.onPress === "function" &&
+          flattenChildren(node.props.children).includes(
+            locale === "en" ? "View shift" : "查看班次",
+          ),
+      );
+      expect(viewShiftButtons.length).toBeGreaterThan(0);
+      await act(async () => {
+        (viewShiftButtons[0]!.props.onPress as () => void)();
+      });
+      expect(ports.push).toHaveBeenCalledWith("/shift");
+
+      // Leave cleared -> restores Start shift / Go to shift
+      await pressRefreshButton(offShiftScreen);
+      joined = collectTextNodes(offShiftScreen).join("\n");
+      if (locale === "en") {
+        expect(joined).toContain("Start shift");
+        expect(joined).toContain("Go to shift");
+      } else {
+        expect(joined).toContain("開始班次");
+        expect(joined).toContain("前往班次");
+      }
+
+      // Part B: On-shift + no tasks + incidentHeld after unbinding unique sandbox
+      ports.listShifts.mockResolvedValue([activeShift]);
+      ports.getPlatformPresence
+        .mockResolvedValueOnce(
+          makeSummary({
+            presences: [],
+            bindablePlatforms: [unboundBindable],
+            driverSuppression: { incidentHeld: true, onLeave: false },
+            ownedDispatchBlock: null,
+          }),
+        )
+        .mockResolvedValueOnce(
+          makeSummary({
+            presences: [],
+            bindablePlatforms: [unboundBindable],
+            driverSuppression: { incidentHeld: false, onLeave: false },
+            ownedDispatchBlock: null,
+          }),
+        )
+        .mockResolvedValueOnce(
+          makeSummary({
+            presences: [busySandbox],
+            bindablePlatforms: [busySandbox],
+            adapterStatuses: [
+              { platformCode: "forwarder_sandbox", status: "healthy" },
+            ],
+            driverSuppression: { incidentHeld: false, onLeave: false },
+            ownedDispatchBlock: null,
+          }),
+        );
+
+      const onShiftScreen = await mountOnboarding();
+      joined = collectTextNodes(onShiftScreen).join("\n");
+      if (locale === "en") {
+        expect(joined).toContain("Incident hold");
+        expect(joined).toContain(
+          "Matching and fleet dispatch are paused due to an active incident hold until it is lifted.",
+        );
+        expect(joined).toContain("New dispatches will not arrive right now");
+        expect(joined).not.toContain("New dispatches will appear on the Tasks tab.");
+        expect(joined).not.toMatch(/[\u3400-\u9fff]/u);
+      } else {
+        expect(joined).toContain("事故暫停中");
+        expect(joined).toContain("目前因事故暫停配對與車隊派單，待解除後恢復。");
+        expect(joined).toContain("新的派單暫時不會送達");
+        expect(joined).not.toContain("有新派單時會出現在任務頁。");
+      }
+
+      // Incident cleared -> restores standard pending-tasks copy
+      await pressRefreshButton(onShiftScreen);
+      joined = collectTextNodes(onShiftScreen).join("\n");
+      if (locale === "en") {
+        expect(joined).toContain("No pending tasks right now");
+        expect(joined).toContain("New dispatches will appear on the Tasks tab.");
+      } else {
+        expect(joined).toContain("目前沒有待處理任務");
+        expect(joined).toContain("有新派單時會出現在任務頁。");
+      }
+
+      // Sandbox busy isolation -> Fleet dispatch still shows Ready for fleet dispatches (not suppressed)
+      await pressRefreshButton(onShiftScreen);
+      joined = collectTextNodes(onShiftScreen).join("\n");
+      if (locale === "en") {
+        expect(joined).toContain("Ready for fleet dispatches");
+        expect(joined).not.toContain("Dispatch paused");
+        expect(joined).not.toContain("Incident hold");
+      } else {
+        expect(joined).toContain("可接車隊派單");
+        expect(joined).not.toContain("暫停派單中");
+        expect(joined).not.toContain("事故暫停中");
+      }
+    }
+  });
 });
