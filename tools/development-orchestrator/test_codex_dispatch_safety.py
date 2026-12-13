@@ -546,6 +546,105 @@ class DispatchSafetyTests(unittest.TestCase):
     def test_chair_retry_budget_after_native_exit(self):
         self._check_chair_retry_budget("startup")
 
+    def _check_retry_disk_guard(self, slots, *, enabled=True):
+        state, worker = self._chair_timeout_retry(slots)
+        self.config["supervisor"]["disk_guard"]["enabled"] = enabled
+        state["disk_guard"]["dispatch_blocked"] = True
+        runtime.save_runtime_state(self.config, state)
+        starts = []
+        for seconds in (68, 130, 132, 151, 153):
+            if seconds == 151:
+                state["disk_guard"]["dispatch_blocked"] = False
+                runtime.save_runtime_state(self.config, state)
+            state = self._chair_tick(seconds)
+            self.assertEqual(runtime.disk_guard_dispatch_blocked(self.config, state), enabled and seconds < 151)
+            self.assertEqual(state["chair_review"]["active_review"]["queue_event_id"], worker["queue_event_id"])
+            starts.append(self.spawn.call_count)
+        self.assertEqual(starts, [1, 1, 1, 2, 2] if enabled else [1, 2, 2, 2, 2])
+        self._assert_approval_worker(state, "codex", 2)
+        retry, = (w for w in state["workers"].values() if w["status"] == "running")
+        self.assertEqual((retry["attempt_count"], retry["retry_count"]), (2, 1))
+
+    def test_chair_retry_disk_guard_single_slot(self):
+        self._check_retry_disk_guard(1)
+
+    def test_chair_retry_disk_guard_spare_slots(self):
+        self._check_retry_disk_guard(3)
+
+    def test_chair_retry_disk_guard_disabled(self):
+        self._check_retry_disk_guard(1, enabled=False)
+
+    def test_chair_retry_disk_guard_resolved(self):
+        state, worker = self._chair_timeout_retry()
+        state["disk_guard"]["dispatch_blocked"] = True
+        runtime.save_runtime_state(self.config, state)
+        self._chair_tick(68)
+        runtime.resolve_approval(self.config, "A", decision="deny")
+        state = self._chair_tick(130)
+        self._assert_retired_approval(state, worker["queue_event_id"], 1)
+        state["disk_guard"]["dispatch_blocked"] = False
+        runtime.save_runtime_state(self.config, state)
+        self._assert_retired_approval(self._chair_tick(151), worker["queue_event_id"], 1)
+
+    def _check_model_probe_approval(self, *, retry=False, resolve=True, other=None):
+        if retry:
+            self._chair_timeout_retry()
+            self._chair_tick(68)
+        else:
+            self._chair_setup(rotation=1)
+            self._add_approval("A")
+            if other == "briefed":
+                self._add_approval("B")
+        original_probe = self.probe.side_effect
+        starts = []
+
+        def probe(command, **kwargs):
+            result = original_probe(command, **kwargs)
+            if command[-1] == "models" and not starts:
+                starts.append(self.spawn.call_count)
+                if resolve:
+                    runtime.resolve_approval(self.config, "A", decision="deny")
+                if other == "late":
+                    self._add_approval("B")
+            return result
+
+        self.probe.side_effect = probe
+        state = self._chair_tick(130 if retry else 0)
+        self.assertEqual(starts, [int(retry)])
+        event_id = next(c.args[1]["queue_event_id"] for c in self.activity.call_args_list
+                        if c.args[1]["type"] == "chair_review_queued")
+        if not resolve:
+            self._assert_approval_worker(state, "codex" if retry else "codex2", starts[0] + 1)
+        elif other == "briefed":
+            self.assertEqual(state["chair_review"]["active_review"]["queue_event_id"], event_id)
+            self.spawn.assert_called_once()
+        elif other == "late":
+            self.assertNotIn(event_id, state["queue"]["events"])
+            self.spawn.assert_not_called()
+            active = self._chair_tick(2)["chair_review"]["active_review"]
+            self.assertNotEqual(active["queue_event_id"], event_id)
+            self.assertEqual(active["briefed_approval_ids"], ["B"])
+        else:
+            self._assert_retired_approval(state, event_id, starts[0])
+
+    def test_chair_model_probe_resolved_before_first_launch(self):
+        self._check_model_probe_approval()
+
+    def test_chair_model_probe_resolved_before_retry(self):
+        self._check_model_probe_approval(retry=True)
+
+    def test_chair_model_probe_pending_before_first_launch(self):
+        self._check_model_probe_approval(resolve=False)
+
+    def test_chair_model_probe_pending_before_retry(self):
+        self._check_model_probe_approval(retry=True, resolve=False)
+
+    def test_chair_model_probe_keeps_partly_pending_briefing(self):
+        self._check_model_probe_approval(other="briefed")
+
+    def test_chair_model_probe_late_id_requires_new_briefing(self):
+        self._check_model_probe_approval(other="late")
+
     def test_chair_approval_resolved_before_due_retry(self):
         original = self._chair_scheduled_retry()
         runtime.resolve_approval(self.config, "A", decision="deny")
