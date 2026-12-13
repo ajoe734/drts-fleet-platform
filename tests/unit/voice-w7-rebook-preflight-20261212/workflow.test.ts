@@ -115,6 +115,19 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
     expect(h.cancel).not.toHaveBeenCalled();
   });
 
+  it("supersedes a previously armed plan even when a corrected preflight fails", async () => {
+    const h = fixture();
+    const { oldRef, newRef } = await h.pair();
+    await h.arm(oldRef);
+    const task = h.proposals.get(newRef)!.taskRef;
+    const corrected = await h.preview(task, {
+      product_preference: "accessible_van",
+    });
+    expect(corrected.outcome).toBe("unavailable");
+    expect((await h.confirm(oldRef)).outcome).toBe("rejected");
+    expect(h.cancel).not.toHaveBeenCalled();
+  });
+
   it.each([
     "inactive",
     "area",

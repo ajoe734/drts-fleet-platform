@@ -105,7 +105,7 @@ export async function canConfirmRebookStep(
     )
       return false;
   }
-  const refs = rebookRefs(b.requestRef);
+  const refs = rebookRefs(b.attemptRef);
   const cancelling = proposal.effect === "cancel_booking";
   const other = await repo.findProposalByRef(
     cancelling ? refs.create : refs.cancel,

@@ -109,33 +109,87 @@ export function matchesRequest(
   );
 }
 
+const preflightEvent = "booking_replacement_preflight";
+export type RebookRequest = VoiceApplicationEventRecord & {
+  attemptRef: string | null;
+};
+
 export async function latestRequest(
   repo: VoiceBookingRepository,
   sid: string,
   filter: { bookingRef?: string; taskRef?: string },
   tx?: VoiceQueryExecutor,
-) {
+): Promise<RebookRequest | null> {
   const events = (await repo.listApplicationEvents(sid, 0, tx))
-    .filter(
-      (event) =>
-        event.voiceSessionId === sid && event.eventType === rebookEvent,
-    )
+    .filter((event) => event.voiceSessionId === sid)
     .reverse();
-  const request = events.find(
-    (event) =>
-      (filter.bookingRef &&
-        event.publicProjection.booking_ref === filter.bookingRef) ||
-      (filter.taskRef && event.taskRef === filter.taskRef),
+  const requests = events.filter((event) => event.eventType === rebookEvent);
+  const bookingRef =
+    filter.bookingRef ??
+    requests.find((event) => event.taskRef === filter.taskRef)?.publicProjection
+      .booking_ref;
+  const request = requests.find(
+    (event) => event.publicProjection.booking_ref === bookingRef,
   );
   if (!request) return null;
-  // A correction supersedes the previous request even if the new plan fails.
-  return (
-    events.find(
-      (event) =>
-        event.publicProjection.booking_ref ===
-        request.publicProjection.booking_ref,
-    ) ?? null
+  const attempt = events.find(
+    (event) =>
+      event.eventType === preflightEvent &&
+      event.taskRef === request.taskRef &&
+      event.causationRef === request.eventRef,
   );
+  return { ...request, attemptRef: attempt?.eventRef ?? null };
+}
+
+// Publish the attempt before looking up locations or products. Even a failed
+// correction supersedes an armed preview. Serialize with confirmation so a
+// late retry cannot displace the second action after cancellation committed.
+export async function beginPreflight(
+  repo: VoiceBookingRepository,
+  sid: string,
+  taskRef: string,
+  attemptRef: string,
+  authorized: string[],
+  lease: number,
+) {
+  return repo.withTransaction(async (tx) => {
+    const session = await repo.findSessionById(sid, tx, true);
+    if (
+      !session ||
+      session.leaseEpoch !== lease ||
+      session.controlOwner !== "ai" ||
+      session.dialogState === "closed"
+    )
+      return null;
+    const request = await latestRequest(repo, sid, { taskRef }, tx);
+    if (
+      !request ||
+      request.taskRef !== taskRef ||
+      !authorized.includes(String(request.publicProjection.booking_ref))
+    )
+      return null;
+    if (request.attemptRef) {
+      const cancel = await repo.findProposalByRef(
+        rebookRefs(request.attemptRef).cancel,
+        tx,
+      );
+      if (cancel?.status === "consumed") return null;
+    }
+    await repo.appendApplicationEvent(
+      {
+        eventRef: attemptRef,
+        voiceSessionId: sid,
+        taskRef,
+        eventType: preflightEvent,
+        causationRef: request.eventRef,
+        publicProjection: {},
+        occurredAt: new Date().toISOString(),
+      },
+      tx,
+    );
+    const current = await latestRequest(repo, sid, { taskRef }, tx);
+    return current?.attemptRef === attemptRef ? current : null;
+  });
 }
 
 export function bookingCommand(
@@ -194,7 +248,7 @@ export function qualificationHash(result: {
 }
 
 export interface RebookBinding {
-  requestRef: string;
+  attemptRef: string;
   bookingRef: string;
   originalVersion: number;
   originalHash: string;
@@ -216,7 +270,8 @@ export function rebookRefs(ref: string) {
 
 export function isRebook(p: VoiceProposalRecord) {
   return (
-    isReplacementTask(p.taskRef) ||
+    ((p.effect === "create_booking" || p.effect === "cancel_booking") &&
+      isReplacementTask(p.taskRef)) ||
     p.payload.rebook !== undefined ||
     p.readbackVersion === rebookReadbackVersion ||
     p.proposalRef.startsWith("prop_new_rebook_") ||
@@ -233,12 +288,13 @@ export function rebookSeal(readback: string, refs: string[]) {
 export async function verifiedBinding(
   repo: VoiceBookingRepository,
   p: VoiceProposalRecord,
-  request: VoiceApplicationEventRecord,
+  request: RebookRequest,
   tx?: VoiceQueryExecutor,
 ): Promise<RebookBinding | null> {
   const b = p.payload.rebook as RebookBinding | undefined;
   const isCreate = p.effect === "create_booking";
-  const refs = rebookRefs(request.eventRef);
+  if (!request.attemptRef) return null;
+  const refs = rebookRefs(request.attemptRef);
   if (
     !b ||
     (!isCreate && p.effect !== "cancel_booking") ||
@@ -253,7 +309,7 @@ export async function verifiedBinding(
     !p.authoritativeReadback ||
     p.payload.readbackSeal !==
       rebookSeal(p.authoritativeReadback, p.locationEvidenceRefs) ||
-    b.requestRef !== request.eventRef ||
+    b.attemptRef !== request.attemptRef ||
     b.bookingRef !== request.publicProjection.booking_ref ||
     b.originalHash !== request.publicProjection.original_hash ||
     !Number.isSafeInteger(b.originalVersion) ||

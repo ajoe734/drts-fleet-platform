@@ -30,6 +30,8 @@ import {
   requestProjection,
   verifiedBinding,
   type RebookBinding,
+  type RebookRequest,
+  beginPreflight,
 } from "./voice-rebook-preflight";
 import { ApiRequestError } from "../../common/api-envelope";
 import { GeoService } from "../geo/geo.service";
@@ -55,7 +57,6 @@ import {
 import type { FrequentPickupPlace } from "../callcenter-assist/frequent-places";
 import {
   VoiceBookingRepository,
-  type VoiceApplicationEventRecord,
   type VoiceProposalRecord,
   type VoiceQueryExecutor,
 } from "./voice-booking.repository";
@@ -1225,6 +1226,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
+    let request: RebookRequest | null = null;
+    if (args.task_ref && isReplacementTask(args.task_ref)) {
+      const sid = context.claims.voiceSessionId;
+      request = await beginPreflight(
+        repo,
+        sid,
+        args.task_ref,
+        this.deterministicRef("rebook", sid, "prepare_booking", corr),
+        context.authorizedOrderIds,
+        context.claims.leaseEpoch,
+      );
+      if (!request)
+        return this.rejected(
+          "prepare_booking",
+          "RESOURCE_NOT_ACCESSIBLE",
+          "無法核對本次換車要求。",
+          corr,
+        );
+    }
+
     const pickupLoc = await this.findLocationByLocationRef(
       context.claims.voiceSessionId,
       args.pickup_location_ref,
@@ -1303,8 +1324,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       productPreference: args.product_preference ?? "ordinary_taxi",
       passengerInstructions: args.passenger_instructions ?? null,
     };
-    if (isReplacementTask(args.task_ref)) {
+    if (request) {
       return this.prepareReplacement(
+        request,
         args,
         context,
         session.callId,
@@ -1415,6 +1437,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   }
 
   private async prepareReplacement(
+    request: RebookRequest,
     args: Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"],
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
     callId: string,
@@ -1424,12 +1447,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const { voiceSessionId: sid, leaseEpoch } = context.claims;
     const corr = context.trustedContext.executionRef;
     const repo = this.booking!.repository;
-    const request = await latestRequest(repo, sid, {
-      taskRef: args.task_ref!,
-    });
     const bookingRef = request?.publicProjection.booking_ref;
     if (
-      !request?.taskRef ||
+      !request.attemptRef ||
+      !request.taskRef ||
       request.taskRef !== args.task_ref ||
       typeof bookingRef !== "string" ||
       !context.authorizedOrderIds.includes(bookingRef)
@@ -1499,7 +1520,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       ),
     ).toISOString();
     const rebook: RebookBinding = {
-      requestRef: request.eventRef,
+      attemptRef: request.attemptRef,
       bookingRef,
       originalVersion: order.aggregateVersion,
       originalHash: originalConditions(order),
@@ -1509,7 +1530,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       callId,
       expiresAt,
     };
-    const refs = rebookRefs(request.eventRef);
+    const refs = rebookRefs(request.attemptRef);
     const summary = `一般計程車，${trip}`;
     const readback = `原訂單 ${bookingRef} 已取消。請另行確認是否建立新訂單：${summary}。新單與派車都不保證成功。`;
     const sealed = {
@@ -1579,14 +1600,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
   private async prepareRebookCancellation(
     order: OwnedOrderRecord,
-    request: VoiceApplicationEventRecord,
+    request: RebookRequest,
     reason: string | undefined,
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
   ) {
     const repo = this.booking!.repository;
     const { voiceSessionId: sid, leaseEpoch } = context.claims;
     const corr = context.trustedContext.executionRef;
-    const refs = rebookRefs(request.eventRef);
+    if (!request.attemptRef)
+      return this.unavailable(
+        "prepare_booking_cancellation",
+        "請先預查新方案，尚未取消原單。",
+        corr,
+      );
+    const refs = rebookRefs(request.attemptRef);
     const replacement = await repo.findProposalByRef(refs.create);
     const b =
       replacement && (await verifiedBinding(repo, replacement, request));
@@ -3541,7 +3568,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       if (rebook) {
         const replacement = await repo.findProposalByRef(
-          rebookRefs(rebook.requestRef).create,
+          rebookRefs(rebook.attemptRef).create,
           tx,
         );
         const qualified =
@@ -3686,8 +3713,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           operation_ref: proposal.operationRef,
           ...(rebook
             ? {
-                replacement_proposal_ref: rebookRefs(rebook.requestRef).create,
-                replacement_operation_ref: rebookRefs(rebook.requestRef)
+                replacement_proposal_ref: rebookRefs(rebook.attemptRef).create,
+                replacement_operation_ref: rebookRefs(rebook.attemptRef)
                   .createOp,
                 replacement_status: "awaiting_separate_confirmation",
               }
