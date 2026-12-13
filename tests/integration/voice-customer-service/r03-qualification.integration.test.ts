@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
+import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
@@ -27,7 +28,11 @@ import { AuditNotificationService } from "../../../apps/api/src/modules/audit-no
 import { AuditLogRepository } from "../../../apps/api/src/modules/audit-notification/audit-log.repository";
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
 import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
-import type { VoiceAgentToolCall } from "@drts/contracts";
+import {
+  trustedExecutionContextSchema,
+  VoiceCapabilityTokenClaimsSchema,
+  type VoiceAgentToolCall,
+} from "@drts/contracts";
 
 const require = createRequire(
   new URL("../../../apps/api/package.json", import.meta.url),
@@ -100,10 +105,6 @@ describe.skipIf(!connectionString)(
     const admin = new Pool({ connectionString });
     let pool: InstanceType<typeof Pool>;
     let created = false;
-    const sessionScopes = new Map<
-      string,
-      { scopeId: string; brandId: string; lineId: string; profileId: string }
-    >();
 
     const database = {
       isEnabled: () => true,
@@ -112,6 +113,7 @@ describe.skipIf(!connectionString)(
     } as unknown as DatabaseService;
 
     const repository = new VoiceBookingRepository(database);
+    const authorization = new VoiceBookingAuthorizationService(repository);
     const confirmation = new VoiceConfirmationService(
       repository,
       {} as never,
@@ -205,6 +207,7 @@ describe.skipIf(!connectionString)(
     async function seedSessionWithLocations(options: {
       pickupStatus: "eligible" | "needs_input" | "ineligible";
       dropoffStatus: "eligible" | "needs_input" | "ineligible";
+      restrictedStationPickup?: boolean;
     }) {
       const voiceSessionId = randomUUID();
       const callId = `call_${randomUUID()}`;
@@ -250,9 +253,18 @@ describe.skipIf(!connectionString)(
         [voiceSessionId, callId, scopeId, lineId, profileId],
       );
 
-      for (const [field, locationRef, status] of [
-        ["pickup", pickupRef, options.pickupStatus],
-        ["dropoff", dropoffRef, options.dropoffStatus],
+      // The station curb is inside TPE_STATION_PICKUP_BLOCK for both products.
+      const pickup = options.restrictedStationPickup
+        ? { address: "台北車站東三門", lat: 25.0478, lng: 121.5191 }
+        : { address: "台北市中山區測試上車點", lat: 25.055, lng: 121.525 };
+      const dropoff = {
+        address: "台北市信義區市府路1號",
+        lat: 25.0375,
+        lng: 121.5637,
+      };
+      for (const [field, locationRef, status, point] of [
+        ["pickup", pickupRef, options.pickupStatus, pickup],
+        ["dropoff", dropoffRef, options.dropoffStatus, dropoff],
       ] as const) {
         await pool.query(
           `INSERT INTO voice.location_task (
@@ -266,17 +278,11 @@ describe.skipIf(!connectionString)(
             field,
             locationRef,
             JSON.stringify({
-              rawText:
-                field === "pickup" ? "台北車站東三門" : "台北市信義區市府路1號",
+              rawText: point.address,
               selectedCandidateId: "cand_1",
               entranceId: null,
               address: {
-                address:
-                  field === "pickup"
-                    ? "台北車站東三門"
-                    : "台北市信義區市府路1號",
-                lat: field === "pickup" ? 25.0478 : 25.0375,
-                lng: field === "pickup" ? 121.5191 : 121.5637,
+                ...point,
                 resolvedAt: new Date().toISOString(),
                 coordinateSource: "provider_candidate",
                 geocodeConfidence: "exact",
@@ -294,50 +300,53 @@ describe.skipIf(!connectionString)(
         );
       }
 
-      sessionScopes.set(voiceSessionId, {
-        scopeId,
-        brandId,
-        lineId,
-        profileId,
-      });
       return { voiceSessionId, scopeId, callId, pickupRef, dropoffRef };
     }
 
-    function ctxFor(
-      voiceSessionId: string,
-      executionRef: string,
-      authorizedOrderIds: string[] = [],
-    ) {
-      const scope = sessionScopes.get(voiceSessionId)!;
+    async function ctxFor(voiceSessionId: string, executionRef: string) {
+      const session = await repository.findSessionById(voiceSessionId);
+      if (!session) throw new Error("Missing test session");
+      const scope = await repository.findResourceScopeById(
+        session.resourceScopeId,
+      );
+      if (!scope) throw new Error("Missing test resource scope");
+      const issuedAt = Math.floor(Date.now() / 1000);
       return {
-        claims: {
+        claims: VoiceCapabilityTokenClaimsSchema.parse({
           voiceSessionId,
           resourceScopeId: scope.scopeId,
-          lineBindingId: scope.lineId,
-          routeProfileId: scope.profileId,
-          routeProfileVersion: 1,
-          leaseEpoch: 1,
+          routeProfileVersion: session.routeProfileVersion,
+          leaseEpoch: session.leaseEpoch,
           servicePrincipalId: "ai-principal-test",
-          audience: "voice-tool-gateway",
-          issuedAt: new Date().toISOString(),
-          expiresAt: new Date(Date.now() + 600_000).toISOString(),
-        } as never,
-        trustedContext: {
+          iss: "r03-qualification",
+          aud: "voice-tool-gateway",
+          iat: issuedAt,
+          exp: issuedAt + 600,
+          scopes: ["session_execute", "order_create_bound", "order_read_bound"],
+        }),
+        trustedContext: trustedExecutionContextSchema.parse({
           voiceSessionId,
+          resourceScopeId: scope.scopeId,
+          routeProfileVersion: session.routeProfileVersion,
+          controlOwner: session.controlOwner,
           executionRef,
-          turnId: "turn_1",
+          providerCallId: session.providerCallId,
+          providerResponseId: `response_${executionRef}`,
           sourceUtteranceRefs: ["utt_1"],
-          inputEpoch: 1,
+          inputEpoch: session.inputEpoch,
           lastProcessedInputSequence: 1,
-          sessionVersion: 1,
-          leaseEpoch: 1,
+          sessionVersion: session.sessionVersion,
+          leaseEpoch: session.leaseEpoch,
           providerConnectionGeneration: 1,
-        } as never,
-        authorizedOrderIds,
+        }),
+        authorizedOrderIds: await authorization.listAuthorizedOrderIds(
+          voiceSessionId,
+          scope.scopeId,
+        ),
         signal: new AbortController().signal,
         verifiedCallScope: {
-          lineBindingId: scope.lineId,
-          resourceScope: { brandId: scope.brandId, runtimeMapping: {} },
+          lineBindingId: session.lineBindingId,
+          resourceScope: scope,
         },
       };
     }
@@ -361,7 +370,7 @@ describe.skipIf(!connectionString)(
             ...args,
           },
         },
-        ctxFor(session.voiceSessionId, `prepare_${randomUUID()}`),
+        await ctxFor(session.voiceSessionId, `prepare_${randomUUID()}`),
       );
       expect(result.outcome).toBe("ok");
       return String(result.data.proposal_ref);
@@ -370,11 +379,10 @@ describe.skipIf(!connectionString)(
       ports: VoiceDomainToolPorts,
       session: Session,
       proposalRef: string,
-      orderIds: string[] = [],
     ) {
       const presented = await ports.executeToolCall(
         { name: "present_confirmation", args: { proposal_ref: proposalRef } },
-        ctxFor(session.voiceSessionId, `present_${randomUUID()}`, orderIds),
+        await ctxFor(session.voiceSessionId, `present_${randomUUID()}`),
       );
       expect(presented.outcome).toBe("ok");
       // The provider's playback completion is the external media boundary;
@@ -392,7 +400,7 @@ describe.skipIf(!connectionString)(
           name: "respond_to_confirmation",
           args: { proposal_ref: proposalRef, decision: "confirm" },
         },
-        ctxFor(session.voiceSessionId, `confirm_${randomUUID()}`, orderIds),
+        await ctxFor(session.voiceSessionId, `confirm_${randomUUID()}`),
       );
     }
     async function counts(session: Session) {
@@ -446,12 +454,10 @@ describe.skipIf(!connectionString)(
           name: "prepare_booking_change",
           args: { booking_ref: orderId, changes },
         },
-        ctxFor(session.voiceSessionId, `change_${randomUUID()}`, [orderId]),
+        await ctxFor(session.voiceSessionId, `change_${randomUUID()}`),
       );
       expect(prepared.outcome).toBe("ok");
-      return confirm(ports, session, String(prepared.data.proposal_ref), [
-        orderId,
-      ]);
+      return confirm(ports, session, String(prepared.data.proposal_ref));
     }
     it("multi-fleet authorization rejects at confirmation with no order or receipt", async () => {
       const session = await normalSession();
@@ -492,8 +498,10 @@ describe.skipIf(!connectionString)(
       expect(await counts(session)).toMatchObject({ orders: 1, receipts: 1 });
       const items = await pool.query<{ work_type: string }>(
         `SELECT w.work_type FROM voice.work_item w
-        JOIN voice.command_receipt r USING(command_id) WHERE w.voice_session_id=$1`,
-        [session.voiceSessionId],
+        JOIN voice.command_receipt r USING(command_id)
+        JOIN voice.booking_audit_intent a ON a.command_id=r.command_id AND a.order_id=r.order_id
+        WHERE w.voice_session_id=$1 AND r.order_id=$2 AND r.status='succeeded'`,
+        [session.voiceSessionId, orderId],
       );
       expect(items.rows.map((row) => row.work_type).sort()).toEqual([
         "notify_booking_result",
@@ -705,7 +713,7 @@ describe.skipIf(!connectionString)(
             passenger_count: 1,
           },
         },
-        ctxFor(voiceSessionId, `exec_${randomUUID()}`),
+        await ctxFor(voiceSessionId, `exec_${randomUUID()}`),
       );
       expect(result.outcome).toBe("rejected");
       expect(result.error_code).toBe("LOCATION_AMBIGUOUS");
@@ -733,7 +741,7 @@ describe.skipIf(!connectionString)(
             passenger_count: 1,
           },
         },
-        ctxFor(voiceSessionId, `exec_${randomUUID()}`),
+        await ctxFor(voiceSessionId, `exec_${randomUUID()}`),
       );
       expect(result.outcome).toBe("rejected");
       expect(result.error_code).toBe("LOCATION_AMBIGUOUS");
@@ -744,12 +752,13 @@ describe.skipIf(!connectionString)(
       expect(proposals.rows).toHaveLength(0);
     });
 
-    it("accepts prepare_booking and builds a proposal when both real resolve_location rows are eligible", async () => {
-      const { voiceSessionId, pickupRef, dropoffRef } =
-        await seedSessionWithLocations({
-          pickupStatus: "eligible",
-          dropoffStatus: "eligible",
-        });
+    it("accepts eligible locations for preparation but rejects the restricted station curb at confirmation", async () => {
+      const session = await seedSessionWithLocations({
+        pickupStatus: "eligible",
+        dropoffStatus: "eligible",
+        restrictedStationPickup: true,
+      });
+      const { voiceSessionId, pickupRef, dropoffRef } = session;
       const { ports } = makePorts();
       const result = await ports.executeToolCall(
         {
@@ -761,10 +770,21 @@ describe.skipIf(!connectionString)(
             passenger_count: 1,
           },
         },
-        ctxFor(voiceSessionId, `exec_${randomUUID()}`),
+        await ctxFor(voiceSessionId, `exec_${randomUUID()}`),
       );
       expect(result.outcome).toBe("ok");
       expect(result.data.proposal_ref).toBeTruthy();
+      const rejected = await confirm(
+        ports,
+        session,
+        String(result.data.proposal_ref),
+      );
+      expect(rejected.error_code).toBe("PICKUP_NOT_SERVICEABLE");
+      expect(await counts(session)).toEqual({
+        orders: 0,
+        receipts: 0,
+        proposals: 1,
+      });
     });
   },
 );
