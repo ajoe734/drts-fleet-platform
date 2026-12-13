@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   computePartnerEndpointFingerprint,
+  computePartnerNotificationWireBytes,
   computePartnerNotificationWireHash,
   evaluateLayerBEvidence,
   evaluateLayerCEvidence,
@@ -15,6 +16,7 @@ import {
   type LayerBDeliveryRecord,
   type LivePushAcceptanceBundle,
 } from "../../../e2e/system-remediation/sr-live-push-001/evidence";
+import { PartnerEntryNotificationBindingRepository } from "../../../../apps/api/src/modules/tenant-partner/partner-entry-notification-binding.repository";
 
 /**
  * Offline synthetic regression suite for SR-LIVE-PUSH-001 evidence validator.
@@ -130,6 +132,7 @@ function buildDeliveryRecord(
       dnsResolvedPrivateIp: false,
       hmacVerified: true,
       ackBodyBytes: 184,
+      secretVersion: ENDPOINT_SECRET_VERSION,
     },
     ack: overrides.ack ?? {
       notification_id: notificationId,
@@ -162,7 +165,7 @@ function buildDeliveryRecord(
       tenantId,
       partnerId,
       bindingId: "binding-synth-001",
-      bindingVersion: 3,
+      bindingVersion: 2,
       webhookId: "webhook-synth-001",
       endpointFingerprint: ENDPOINT_FP_SYNTH,
       eventSequence,
@@ -254,6 +257,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
       dnsResolvedPrivateIp: false,
       hmacVerified: true,
       ackBodyBytes: 210,
+      secretVersion: ENDPOINT_SECRET_VERSION,
     },
     ack: {
       schema_version: "1.0",
@@ -287,7 +291,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
       tenantId: "tenant-synth-001",
       partnerId: "partner-synth-001",
       bindingId: "binding-synth-001",
-      bindingVersion: 3,
+      bindingVersion: 2,
       webhookId: "webhook-synth-001",
       endpointFingerprint: ENDPOINT_FP_SYNTH,
       eventSequence: 1,
@@ -315,6 +319,36 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
       claimState: "released",
       fenceToken: 8,
     },
+    attempts: [
+      {
+        attemptNumber: 1,
+        fenceToken: 7,
+        attemptedAtUtc: "2026-12-13T10:05:02.000Z",
+        wirePayloadBytes: computePartnerNotificationWireBytes(delivery2Wire),
+        wirePayloadHash: computePartnerNotificationWireHash(delivery2Wire),
+        outcome: "timeout",
+        retryDisposition: "automatic",
+        failureReason: "provider_transient_error",
+        httpStatus: null,
+        ackStatus: null,
+        receiptId: null,
+        secretVersion: ENDPOINT_SECRET_VERSION,
+      },
+      {
+        attemptNumber: 2,
+        fenceToken: 8,
+        attemptedAtUtc: "2026-12-13T10:05:04.000Z",
+        wirePayloadBytes: computePartnerNotificationWireBytes(delivery2Wire),
+        wirePayloadHash: computePartnerNotificationWireHash(delivery2Wire),
+        outcome: "partner_accepted",
+        retryDisposition: "none",
+        failureReason: null,
+        httpStatus: 201,
+        ackStatus: "duplicate",
+        receiptId: "partner-rcpt-synth-002",
+        secretVersion: ENDPOINT_SECRET_VERSION,
+      },
+    ],
     timestamps: {
       occurredAtUtc: "2026-12-13T10:05:00.000Z",
       queuedAtUtc: "2026-12-13T10:05:01.000Z",
@@ -395,7 +429,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
       tenantId: "tenant-synth-001",
       partnerId: "partner-synth-001",
       bindingId: "binding-synth-001",
-      bindingVersion: 3,
+      bindingVersion: 2,
       webhookId: "webhook-synth-001",
       endpointFingerprint: ENDPOINT_FP_SYNTH,
       eventSequence: 1,
@@ -504,7 +538,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
       tenantId: "tenant-synth-001",
       partnerId: "partner-synth-001",
       bindingId: "binding-synth-001",
-      bindingVersion: 3,
+      bindingVersion: 2,
       webhookId: "webhook-synth-001",
       endpointFingerprint: ENDPOINT_FP_SYNTH,
       eventSequence: 1,
@@ -570,7 +604,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
         webhookId: "webhook-synth-001",
         secretVersion: ENDPOINT_SECRET_VERSION,
         ownerRef: null,
-        version: 3,
+        version: 2,
         state: "ready",
         entryStatus: "active",
         webhookStatus: "active",
@@ -578,7 +612,16 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
         currentEndpointFingerprint: ENDPOINT_FP_SYNTH,
         contractTestEvent: "passenger.notification.test.v1",
         contractTestPassed: true,
-        contractTestBindingVersion: 3,
+        contractTestBindingVersion: 1,
+        activationTransition: {
+          bindingId: "binding-synth-001",
+          fromVersion: 1,
+          toVersion: 2,
+          fromState: "test_pending",
+          toState: "ready",
+          validatedEndpointFingerprint: ENDPOINT_FP_SYNTH,
+          activatedAtUtc: "2026-12-13T09:57:00.000Z",
+        },
         bindingEventTypes: [
           "assignment_disclosure_ready",
           "assignment_replaced",
@@ -1210,7 +1253,8 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
         expect(loaderC.state).toBe("rejected");
         expect(loaderC.proof).toBeNull();
 
-        // Even a clean non-synthetic live-shaped payload without expectedCandidateSha in env must remain unverified
+        // A live-shaped payload that still carries synthetic IDs (entry-synth-alpha, outbox-synth-001, etc.)
+        // MUST be rejected by loadAndEvaluateLayerFromEnv even when expectedCandidateSha matches (and without layerC)
         const cleanLiveShape = createSyntheticBundle();
         cleanLiveShape.evidenceSource = "live_authorized";
         cleanLiveShape.isSynthetic = false;
@@ -1229,6 +1273,8 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
           realFp;
         cleanLiveShape.layerB!.bindingSnapshot!.currentEndpointFingerprint =
           realFp;
+        cleanLiveShape.layerB!.bindingSnapshot!.activationTransition!.validatedEndpointFingerprint =
+          realFp;
         cleanLiveShape.layerB!.deliveries!.forEach((d, idx) => {
           d.deliveryContext.endpointFingerprint = realFp;
           const rcpt = `rcpt-live-00${idx + 1}`;
@@ -1236,21 +1282,105 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
           d.outbox.partnerNotification.receiptId = rcpt;
           d.deliveryContext.receiptId = rcpt;
           d.pushDeliveryReceipt.providerMessageRef = rcpt;
+          if (d.attempts) {
+            d.attempts[d.attempts.length - 1]!.receiptId = rcpt;
+          }
         });
-        const cleanFile = path.join(tempDir, "clean.json");
-        writeFileSync(cleanFile, JSON.stringify(cleanLiveShape), "utf8");
+        const cleanSynthFile = path.join(tempDir, "clean-with-synth-ids.json");
+        writeFileSync(cleanSynthFile, JSON.stringify(cleanLiveShape), "utf8");
+
+        const sameShaReject = loadAndEvaluateLayerFromEnv("B", {
+          DRTS_LIVE_PUSH_EVIDENCE_PATH: cleanSynthFile,
+          DRTS_LIVE_PUSH_CANDIDATE_SHA: CANDIDATE_SHA,
+        });
+        expect(sameShaReject.state).toBe("rejected");
+        expect(sameShaReject.passed).toBe(false);
+        expect(sameShaReject.proof).toBeNull();
+        expect(
+          sameShaReject.reasons.some(
+            (r) => r.code === "synthetic_evidence_not_live",
+          ),
+        ).toBe(true);
+        expect(
+          sameShaReject.reasons.every(
+            (r) =>
+              r.code === "synthetic_evidence_not_live" ||
+              r.code === "synthetic_receipt_id_forbidden",
+          ),
+        ).toBe(true);
+
+        const withoutLayerC = structuredClone(cleanLiveShape);
+        delete withoutLayerC.layerC;
+        const directNoLayerC = evaluateLayerBEvidence(withoutLayerC, {
+          expectedCandidateSha: CANDIDATE_SHA,
+        });
+        expect(directNoLayerC.state).toBe("rejected");
+        expect(directNoLayerC.passed).toBe(false);
+        expect(directNoLayerC.proof).toBeNull();
+        expect(
+          directNoLayerC.reasons.some(
+            (r) => r.code === "synthetic_evidence_not_live",
+          ),
+        ).toBe(true);
+        expect(
+          directNoLayerC.reasons.every(
+            (r) =>
+              r.code === "synthetic_evidence_not_live" ||
+              r.code === "synthetic_receipt_id_forbidden",
+          ),
+        ).toBe(true);
+
+        // Truly non-synthetic live-shaped payload (all synthetic tokens replaced) without expectedCandidateSha
+        // must remain unverified (and wrong expectedCandidateSha must reject)
+        const nonSynthPayload = JSON.parse(
+          JSON.stringify(cleanLiveShape)
+            .replace(/entry-synth-alpha/g, "entry-partner-alpha")
+            .replace(
+              /outbox-synth-no-channel-001/g,
+              "outbox-live-no-channel-001",
+            )
+            .replace(/outbox-synth-/g, "outbox-live-")
+            .replace(/deliv-synth-/g, "deliv-live-")
+            .replace(/order-synth-phone-/g, "order-live-phone-")
+            .replace(/order-synth-/g, "order-live-")
+            .replace(/ride-ref-synth-/g, "ride-ref-live-")
+            .replace(/tenant-synth-/g, "tenant-live-")
+            .replace(/partner-synth-/g, "partner-live-")
+            .replace(/opaque-resident-synth-/g, "opaque-resident-live-")
+            .replace(/binding-synth-/g, "binding-live-")
+            .replace(/webhook-synth-/g, "webhook-live-")
+            .replace(/PARTNER-SYNTH-/g, "PARTNER-REAL-")
+            .replace(/EP-SYNTH-/g, "EP-REAL-")
+            .replace(/AUTH-SYNTH-/g, "AUTH-PROD-")
+            .replace(/DEV-SYNTH-/g, "DEV-PROD-")
+            .replace(/RESIDENT-SYNTH-/g, "RESIDENT-PROD-")
+            .replace(/partner-rcpt-synth-/g, "rcpt-live-"),
+        ) as LivePushAcceptanceBundle;
+        const nonSynthFile = path.join(tempDir, "clean-nonsynth.json");
+        writeFileSync(nonSynthFile, JSON.stringify(nonSynthPayload), "utf8");
 
         const noShaB = loadAndEvaluateLayerFromEnv("B", {
-          DRTS_LIVE_PUSH_EVIDENCE_PATH: cleanFile,
+          DRTS_LIVE_PUSH_EVIDENCE_PATH: nonSynthFile,
         });
         expect(noShaB.state).toBe("unverified");
         expect(noShaB.passed).toBe(false);
         expect(noShaB.proof).toBeNull();
         expect(noShaB.missingRequirements).toContain("live_candidate_sha");
 
+        const wrongShaB = loadAndEvaluateLayerFromEnv("B", {
+          DRTS_LIVE_PUSH_EVIDENCE_PATH: nonSynthFile,
+          DRTS_LIVE_PUSH_CANDIDATE_SHA: OTHER_SHA,
+        });
+        expect(wrongShaB.state).toBe("rejected");
+        expect(wrongShaB.passed).toBe(false);
+        expect(wrongShaB.proof).toBeNull();
+        expect(
+          wrongShaB.reasons.some((r) => r.code === "candidate_sha_mismatch"),
+        ).toBe(true);
+
         // Conflicting SHA env vars rejected
         const conflictSha = loadAndEvaluateLayerFromEnv("B", {
-          DRTS_LIVE_PUSH_EVIDENCE_PATH: cleanFile,
+          DRTS_LIVE_PUSH_EVIDENCE_PATH: nonSynthFile,
           DRTS_LIVE_PUSH_CANDIDATE_SHA: CANDIDATE_SHA,
           CANDIDATE_SHA: OTHER_SHA,
         });
@@ -1430,8 +1560,8 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
     });
   });
 
-  describe("6. Finding 5: Deduplication, retry wire digest integrity, non-delivery overlap & channel enforcement", () => {
-    it("rejects verbatim duplicate delivery, mutated retry message with stale hash, overlapping expectedNonDeliveries, and non-partner_webhook channel; allows valid duplicate retry and deduplicates count", () => {
+  describe("6. Finding 5 & R2-F4: Unique final writeback, retry attempts[] integrity, non-delivery overlap & channel enforcement", () => {
+    it("rejects duplicate delivered outbox rows (even with attemptCount=2/duplicate), missing or mutated retry attempts[], overlapping expectedNonDeliveries, and non-partner_webhook channel; allows valid attempt history", () => {
       // Verbatim copy of d pushed into deliveries -> rejected
       const verbatimDup = createSyntheticBundle();
       verbatimDup.layerB!.deliveries!.push(
@@ -1441,41 +1571,93 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
       expect(rDup.state).toBe("rejected");
       expect(
         rDup.reasons.some(
-          (r) => r.code === "duplicate_delivery_attempt_record",
+          (r) => r.code === "duplicate_delivered_notification_record",
         ),
       ).toBe(true);
 
-      // Valid duplicate ACK retry (attempt 1 accepted + attempt 2 duplicate, identical wire bytes)
-      // acceptedDeliveryCount must equal unique logical deliveries (4), matching receiptIds.length (4)
+      // Re-delivering an already-delivered row with attemptCount=2 / duplicate ACK / incremented fence must STILL reject
+      // (multi-taxi.repository.ts forbids reclaiming delivered rows; retries belong in attempts[])
+      const dupDeliveredRow = createSyntheticBundle();
+      const bogusSecondDelivered = structuredClone(
+        dupDeliveredRow.layerB!.deliveries![0]!,
+      );
+      bogusSecondDelivered.outbox.attemptCount = 2;
+      bogusSecondDelivered.ack.status = "duplicate";
+      bogusSecondDelivered.claim.fenceToken = 12;
+      bogusSecondDelivered.pushDeliveryReceipt.fenceToken = 12;
+      bogusSecondDelivered.pushDeliveryReceipt.localReceiptRowId =
+        "00000000-0000-4000-8000-000000000999";
+      bogusSecondDelivered.outbox.deliveredAtUtc = "2026-12-13T10:00:08.000Z";
+      bogusSecondDelivered.outbox.nextAttemptAtUtc = "2026-12-13T10:00:08.000Z";
+      bogusSecondDelivered.deliveryContext.deliveredAtUtc =
+        "2026-12-13T10:00:08.000Z";
+      dupDeliveredRow.layerB!.deliveries!.push(bogusSecondDelivered);
+      const rDupDelivered = evaluateSyntheticLayerBEvidence(dupDeliveredRow);
+      expect(rDupDelivered.state).toBe("rejected");
+      expect(
+        rDupDelivered.reasons.some(
+          (r) => r.code === "duplicate_delivered_notification_record",
+        ),
+      ).toBe(true);
+
+      // Baseline delivery2 has valid attempt 1 timeout + attempt 2 duplicate ACK with identical wire bytes and monotonic fence (7 -> 8)
       const validRetry = createSyntheticBundle();
-      const attempt2 = structuredClone(validRetry.layerB!.deliveries![0]!);
-      attempt2.outbox.attemptCount = 2;
-      attempt2.ack.status = "duplicate";
-      attempt2.outbox.deliveredAtUtc = "2026-12-13T10:00:08.000Z";
-      attempt2.outbox.nextAttemptAtUtc = "2026-12-13T10:00:08.000Z";
-      attempt2.deliveryContext.deliveredAtUtc = "2026-12-13T10:00:08.000Z";
-      validRetry.layerB!.deliveries!.push(attempt2);
       const rValidRetry = evaluateSyntheticLayerBEvidence(validRetry);
       expect(rValidRetry.state).toBe("synthetic_valid");
       expect(rValidRetry.summary?.acceptedDeliveryCount).toBe(4);
       expect(rValidRetry.summary?.receiptIds).toHaveLength(4);
 
-      // Retry mutates wirePayload.data.message while keeping declared wirePayloadHash -> rejected
-      const mutatedRetryMsg = createSyntheticBundle();
-      const badAttempt2 = structuredClone(
-        mutatedRetryMsg.layerB!.deliveries![0]!,
-      );
-      badAttempt2.outbox.attemptCount = 2;
-      badAttempt2.ack.status = "duplicate";
-      badAttempt2.wirePayload.data.message = "Tampered retry message";
-      mutatedRetryMsg.layerB!.deliveries!.push(badAttempt2);
-      const rMutMsg = evaluateSyntheticLayerBEvidence(mutatedRetryMsg);
-      expect(rMutMsg.state).toBe("rejected");
+      // Multi-attempt delivery without attempts[] evidence -> rejected
+      const missingAttempts = createSyntheticBundle();
+      delete missingAttempts.layerB!.deliveries![1]!.attempts;
+      const rMissingAttempts = evaluateSyntheticLayerBEvidence(missingAttempts);
+      expect(rMissingAttempts.state).toBe("rejected");
       expect(
-        rMutMsg.reasons.some((r) => r.code === "wire_payload_hash_mismatch"),
+        rMissingAttempts.reasons.some(
+          (r) => r.code === "retry_attempt_evidence_missing",
+        ),
       ).toBe(true);
+
+      // Retry mutates wirePayloadBytes on attempt 1 -> rejected
+      const mutatedRetryBytes = createSyntheticBundle();
+      const tamperedWire = structuredClone(
+        mutatedRetryBytes.layerB!.deliveries![1]!.wirePayload,
+      );
+      tamperedWire.data.message = "司機已抵達，請回行程查看。";
+      mutatedRetryBytes.layerB!.deliveries![1]!.attempts![0]!.wirePayloadBytes =
+        computePartnerNotificationWireBytes(tamperedWire);
+      mutatedRetryBytes.layerB!.deliveries![1]!.attempts![0]!.wirePayloadHash =
+        computePartnerNotificationWireHash(tamperedWire);
+      const rMutBytes = evaluateSyntheticLayerBEvidence(mutatedRetryBytes);
+      expect(rMutBytes.state).toBe("rejected");
       expect(
-        rMutMsg.reasons.some((r) => r.code === "retry_payload_hash_mismatch"),
+        rMutBytes.reasons.some((r) => r.code === "retry_payload_hash_mismatch"),
+      ).toBe(true);
+
+      // Non-monotonic fenceToken on retry -> rejected
+      const flatFence = createSyntheticBundle();
+      flatFence.layerB!.deliveries![1]!.attempts![0]!.fenceToken = 8;
+      const rFlatFence = evaluateSyntheticLayerBEvidence(flatFence);
+      expect(rFlatFence.state).toBe("rejected");
+      expect(
+        rFlatFence.reasons.some(
+          (r) => r.code === "retry_fence_token_not_monotonic",
+        ),
+      ).toBe(true);
+
+      // Prior attempt cannot already be partner_accepted -> rejected
+      const priorAccepted = createSyntheticBundle();
+      priorAccepted.layerB!.deliveries![1]!.attempts![0]!.outcome =
+        "partner_accepted";
+      priorAccepted.layerB!.deliveries![1]!.attempts![0]!.retryDisposition =
+        "none";
+      priorAccepted.layerB!.deliveries![1]!.attempts![0]!.failureReason = null;
+      const rPriorAccepted = evaluateSyntheticLayerBEvidence(priorAccepted);
+      expect(rPriorAccepted.state).toBe("rejected");
+      expect(
+        rPriorAccepted.reasons.some(
+          (r) => r.code === "retry_after_accepted_attempt_forbidden",
+        ),
       ).toBe(true);
 
       // expectedNonDeliveries overlapping delivery outboxId/orderId -> rejected
@@ -1704,6 +1886,599 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
       expect(specSource).toContain("SR-LIVE-PUSH-001 Layer B");
       expect(specSource).toContain("SR-LIVE-PUSH-001 Layer C");
       expect(specSource).not.toMatch(/test\.skip\b/);
+    });
+  });
+
+  describe("10. Codex2 R2 Regressions: Activation transition, C observation reuse, V0099/V0104 uniqueness, expiry/signing, fixed copy & restored Acceptance 3 checks", () => {
+    it("R2-F2: accepts real PartnerEntryNotificationBindingRepository put(0) -> setValidated -> setState(ready) 1->1->2 flow and rejects missing/mutated activationTransition", async () => {
+      const repo = new PartnerEntryNotificationBindingRepository();
+      const putOutcome = await repo.put({
+        entrySlug: "entry-synth-alpha",
+        tenantId: "tenant-synth-001",
+        partnerId: "partner-synth-001",
+        webhookId: "webhook-synth-001",
+        eventTypes: [
+          "assignment_disclosure_ready",
+          "assignment_replaced",
+          "eta_changed",
+          "driver_arrived",
+          "receipt_ready",
+        ],
+        expectedVersion: 0,
+        now: "2026-12-13T09:55:00.000Z",
+      });
+      expect(putOutcome.outcome).toBe("written");
+      if (putOutcome.outcome !== "written") throw new Error("unreachable");
+
+      const validatedOutcome = await repo.setValidated({
+        entrySlug: "entry-synth-alpha",
+        expectedVersion: putOutcome.binding.version,
+        validatedEndpointFingerprint: ENDPOINT_FP_SYNTH,
+        now: "2026-12-13T09:56:00.000Z",
+      });
+      expect(validatedOutcome.outcome).toBe("written");
+      if (validatedOutcome.outcome !== "written")
+        throw new Error("unreachable");
+
+      const enabledOutcome = await repo.setState({
+        entrySlug: "entry-synth-alpha",
+        expectedVersion: validatedOutcome.binding.version,
+        nextState: "ready",
+        now: "2026-12-13T09:57:00.000Z",
+      });
+      expect(enabledOutcome.outcome).toBe("written");
+      if (enabledOutcome.outcome !== "written") throw new Error("unreachable");
+
+      expect(putOutcome.binding.version).toBe(1);
+      expect(validatedOutcome.binding.version).toBe(1);
+      expect(enabledOutcome.binding.version).toBe(2);
+      expect(enabledOutcome.binding.state).toBe("ready");
+      expect(enabledOutcome.binding.validatedEndpointFingerprint).toBe(
+        ENDPOINT_FP_SYNTH,
+      );
+
+      // Sync real repository bindingId + version=2 + contractTestBindingVersion=1 + activationTransition
+      const realFlow = createSyntheticBundle();
+      realFlow.layerB!.bindingSnapshot!.bindingId =
+        enabledOutcome.binding.bindingId;
+      realFlow.layerB!.bindingSnapshot!.version =
+        enabledOutcome.binding.version;
+      realFlow.layerB!.bindingSnapshot!.contractTestBindingVersion =
+        validatedOutcome.binding.version;
+      realFlow.layerB!.bindingSnapshot!.activationTransition = {
+        bindingId: enabledOutcome.binding.bindingId,
+        fromVersion: validatedOutcome.binding.version,
+        toVersion: enabledOutcome.binding.version,
+        fromState: "test_pending",
+        toState: "ready",
+        validatedEndpointFingerprint:
+          enabledOutcome.binding.validatedEndpointFingerprint!,
+        activatedAtUtc: enabledOutcome.binding.updatedAt,
+      };
+      realFlow.layerB!.deliveries!.forEach((d) => {
+        d.deliveryContext.bindingId = enabledOutcome.binding.bindingId;
+        d.deliveryContext.bindingVersion = enabledOutcome.binding.version;
+      });
+      const okReal = evaluateSyntheticLivePushBundle(realFlow, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(okReal.overallState).toBe("synthetic_valid");
+      expect(okReal.proof).toBeNull();
+
+      // Re-tested after enable (contractTestBindingVersion === version) also passes without activationTransition
+      const postEnableRetest = createSyntheticBundle();
+      postEnableRetest.layerB!.bindingSnapshot!.contractTestBindingVersion =
+        postEnableRetest.layerB!.bindingSnapshot!.version;
+      delete postEnableRetest.layerB!.bindingSnapshot!.activationTransition;
+      expect(evaluateSyntheticLayerBEvidence(postEnableRetest).state).toBe(
+        "synthetic_valid",
+      );
+
+      // Missing activationTransition when contractTestBindingVersion=1 and version=2 -> rejected
+      const missingTransition = createSyntheticBundle();
+      delete missingTransition.layerB!.bindingSnapshot!.activationTransition;
+      const rMissingTransition =
+        evaluateSyntheticLayerBEvidence(missingTransition);
+      expect(rMissingTransition.state).toBe("rejected");
+      expect(
+        rMissingTransition.reasons.some(
+          (r) => r.code === "contract_test_version_mismatch",
+        ),
+      ).toBe(true);
+
+      // Wrong activationTransition bindingId -> rejected
+      const wrongTransitionId = createSyntheticBundle();
+      wrongTransitionId.layerB!.bindingSnapshot!.activationTransition!.bindingId =
+        "binding-other-999";
+      const rWrongId = evaluateSyntheticLayerBEvidence(wrongTransitionId);
+      expect(rWrongId.state).toBe("rejected");
+      expect(
+        rWrongId.reasons.some(
+          (r) => r.code === "binding_activation_transition_invalid",
+        ),
+      ).toBe(true);
+
+      // Stale config / version gap (contractTestBindingVersion=1, version=3) -> rejected
+      const versionGap = createSyntheticBundle();
+      versionGap.layerB!.bindingSnapshot!.version = 3;
+      versionGap.layerB!.bindingSnapshot!.activationTransition!.toVersion = 3;
+      versionGap.layerB!.deliveries!.forEach((d) => {
+        d.deliveryContext.bindingVersion = 3;
+      });
+      const rGap = evaluateSyntheticLayerBEvidence(versionGap);
+      expect(rGap.state).toBe("rejected");
+      expect(
+        rGap.reasons.some((r) => r.code === "contract_test_version_mismatch"),
+      ).toBe(true);
+    });
+
+    it("R2-F3: rejects reusing one device observation across appState and duplicate authorized deviceCode", () => {
+      const reusedObs = createSyntheticBundle();
+      reusedObs.layerC!.deviceDeliveries![1] = {
+        ...reusedObs.layerC!.deviceDeliveries![0]!,
+        appState: "cold_start",
+      };
+      reusedObs.layerC!.clickHandoffs![1] = {
+        ...reusedObs.layerC!.clickHandoffs![0]!,
+        appState: "cold_start",
+      };
+      const rObs = evaluateSyntheticLivePushBundle(reusedObs, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rObs.overallState).toBe("rejected");
+      expect(rObs.proof).toBeNull();
+      expect(
+        rObs.layerC.reasons.some(
+          (r) => r.code === "duplicate_device_observation_ref",
+        ),
+      ).toBe(true);
+      expect(
+        rObs.layerC.reasons.some(
+          (r) => r.code === "duplicate_device_delivery_observation",
+        ),
+      ).toBe(true);
+      expect(
+        rObs.layerC.reasons.some(
+          (r) => r.code === "duplicate_click_handoff_observation",
+        ),
+      ).toBe(true);
+
+      const dupDevices = createSyntheticBundle();
+      dupDevices.layerC!.authorization!.devices.unshift({
+        ...dupDevices.layerC!.authorization!.devices[0]!,
+        partnerUserRef:
+          dupDevices.layerC!.authorization!.devices[1]!.partnerUserRef,
+      });
+      const rDupDev = evaluateSyntheticLivePushBundle(dupDevices, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rDupDev.overallState).toBe("rejected");
+      expect(rDupDev.proof).toBeNull();
+      expect(
+        rDupDev.layerC.reasons.some(
+          (r) => r.code === "duplicate_authorized_device_code",
+        ),
+      ).toBe(true);
+    });
+
+    it("R2-F4: rejects duplicate V0099 localReceiptRowId and duplicate V0104 ride_ref across orders", () => {
+      const dupPk = createSyntheticBundle();
+      dupPk.layerB!.deliveries![1]!.pushDeliveryReceipt.localReceiptRowId =
+        dupPk.layerB!.deliveries![0]!.pushDeliveryReceipt.localReceiptRowId;
+      const rPk = evaluateSyntheticLivePushBundle(dupPk, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rPk.overallState).toBe("rejected");
+      expect(rPk.proof).toBeNull();
+      expect(
+        rPk.layerB.reasons.some(
+          (r) => r.code === "duplicate_local_receipt_row_id",
+        ),
+      ).toBe(true);
+
+      const dupRide = createSyntheticBundle();
+      const d = dupRide.layerB!.deliveries![0]!;
+      const q = dupRide.layerB!.deliveries![1]!;
+      q.rideRef = d.rideRef;
+      q.route.rideRef = d.rideRef;
+      q.wirePayload.data.ride_ref = d.rideRef;
+      q.wirePayload.data.navigation.ride_ref = d.rideRef;
+      const newBytes = computePartnerNotificationWireBytes(q.wirePayload);
+      const newHash = computePartnerNotificationWireHash(q.wirePayload);
+      q.wirePayloadHash = newHash;
+      q.deliveryContext.wirePayloadHash = newHash;
+      q.attempts!.forEach((a) => {
+        a.wirePayloadBytes = newBytes;
+        a.wirePayloadHash = newHash;
+      });
+      dupRide.layerC!.deviceDeliveries!.forEach((dd) => {
+        if (dd.notificationId === q.notificationId) dd.rideRef = d.rideRef;
+      });
+      dupRide.layerC!.clickHandoffs!.forEach((ch) => {
+        if (ch.notificationId === q.notificationId) ch.rideRef = d.rideRef;
+      });
+      const rRide = evaluateSyntheticLivePushBundle(dupRide, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rRide.overallState).toBe("rejected");
+      expect(rRide.proof).toBeNull();
+      expect(
+        rRide.layerB.reasons.some(
+          (r) => r.code === "duplicate_ride_ref_across_orders",
+        ),
+      ).toBe(true);
+    });
+
+    it("R2-F5: rejects expiry <= attempt time (including equal-to-expiry) and mismatched hmacSecretVersion / http.secretVersion", () => {
+      // Expiry equal to queuedAtUtc -> rejected
+      const expAtQueue = createSyntheticBundle();
+      const d0 = expAtQueue.layerB!.deliveries![0]!;
+      d0.wirePayload.data.expires_at = d0.timestamps.queuedAtUtc;
+      d0.deliveryContext.expiresAtUtc = d0.timestamps.queuedAtUtc;
+      d0.outbox.partnerNotification.expiresAtUtc = d0.timestamps.queuedAtUtc;
+      d0.wirePayloadHash = computePartnerNotificationWireHash(d0.wirePayload);
+      d0.deliveryContext.wirePayloadHash = d0.wirePayloadHash;
+      const rExpQ = evaluateSyntheticLivePushBundle(expAtQueue, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rExpQ.overallState).toBe("rejected");
+      expect(
+        rExpQ.layerB.reasons.some(
+          (r) => r.code === "notification_expired_before_attempt",
+        ),
+      ).toBe(true);
+
+      // Expiry strictly equal to firstAttemptAtUtc -> rejected
+      const expEqualAttempt = createSyntheticBundle();
+      const dEq = expEqualAttempt.layerB!.deliveries![0]!;
+      dEq.wirePayload.data.expires_at = dEq.timestamps.firstAttemptAtUtc;
+      dEq.deliveryContext.expiresAtUtc = dEq.timestamps.firstAttemptAtUtc;
+      dEq.outbox.partnerNotification.expiresAtUtc =
+        dEq.timestamps.firstAttemptAtUtc;
+      dEq.wirePayloadHash = computePartnerNotificationWireHash(dEq.wirePayload);
+      dEq.deliveryContext.wirePayloadHash = dEq.wirePayloadHash;
+      const rExpEq = evaluateSyntheticLivePushBundle(expEqualAttempt, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rExpEq.overallState).toBe("rejected");
+      expect(
+        rExpEq.layerB.reasons.some(
+          (r) => r.code === "notification_expired_before_attempt",
+        ),
+      ).toBe(true);
+
+      // Expiry equal to retry attempt 2 timestamp -> rejected
+      const expEqualRetry = createSyntheticBundle();
+      const qRetry = expEqualRetry.layerB!.deliveries![1]!;
+      const retryTs = qRetry.attempts![1]!.attemptedAtUtc;
+      qRetry.wirePayload.data.expires_at = retryTs;
+      qRetry.deliveryContext.expiresAtUtc = retryTs;
+      qRetry.outbox.partnerNotification.expiresAtUtc = retryTs;
+      const retryWireBytes = computePartnerNotificationWireBytes(
+        qRetry.wirePayload,
+      );
+      const retryWireHash = computePartnerNotificationWireHash(
+        qRetry.wirePayload,
+      );
+      qRetry.wirePayloadHash = retryWireHash;
+      qRetry.deliveryContext.wirePayloadHash = retryWireHash;
+      qRetry.attempts!.forEach((a) => {
+        a.wirePayloadBytes = retryWireBytes;
+        a.wirePayloadHash = retryWireHash;
+      });
+      const rExpRetry = evaluateSyntheticLivePushBundle(expEqualRetry, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rExpRetry.overallState).toBe("rejected");
+      expect(
+        rExpRetry.layerB.reasons.some(
+          (r) => r.code === "notification_expired_before_attempt",
+        ),
+      ).toBe(true);
+
+      // hmacSecretVersion = "v999" while secretVersion = 2 -> rejected
+      const badHmacVer = createSyntheticBundle();
+      badHmacVer.layerB!.bindingSnapshot!.hmacSecretVersion = "v999";
+      const rHmac = evaluateSyntheticLivePushBundle(badHmacVer, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rHmac.overallState).toBe("rejected");
+      expect(
+        rHmac.layerB.reasons.some(
+          (r) => r.code === "hmac_secret_version_mismatch",
+        ),
+      ).toBe(true);
+
+      // delivery http.secretVersion = 999 while bindingSnapshot.secretVersion = 2 -> rejected
+      const badHttpSecret = createSyntheticBundle();
+      badHttpSecret.layerB!.deliveries![0]!.http.secretVersion = 999;
+      const rHttpSecret = evaluateSyntheticLivePushBundle(badHttpSecret, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(rHttpSecret.overallState).toBe("rejected");
+      expect(
+        rHttpSecret.layerB.reasons.some(
+          (r) => r.code === "hmac_secret_version_mismatch",
+        ),
+      ).toBe(true);
+    });
+
+    it("R2-F6: rejects free-text wirePayload.data.message even with recomputed hashes and never echoes rejected text", () => {
+      const freeText = createSyntheticBundle();
+      const d = freeText.layerB!.deliveries![0]!;
+      const piiLikeText = "測試住戶甲，測試大樓房號 000";
+      d.wirePayload.data.message = piiLikeText;
+      d.wirePayloadHash = computePartnerNotificationWireHash(d.wirePayload);
+      d.deliveryContext.wirePayloadHash = d.wirePayloadHash;
+      const res = evaluateSyntheticLivePushBundle(freeText, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(res.overallState).toBe("rejected");
+      expect(res.proof).toBeNull();
+      expect(
+        res.layerB.reasons.some(
+          (r) => r.code === "wire_payload_message_not_fixed_copy",
+        ),
+      ).toBe(true);
+      const serialized = JSON.stringify(res);
+      expect(serialized).not.toContain("測試住戶甲");
+      expect(serialized).not.toContain("測試大樓");
+      expect(serialized).not.toContain("房號 000");
+
+      // Cross-event copy mismatch (assignment_disclosure_ready using driver_arrived fixed copy) -> rejected
+      const crossEvent = createSyntheticBundle();
+      const dc = crossEvent.layerB!.deliveries![0]!;
+      dc.wirePayload.data.message = "司機已抵達，請回行程查看。";
+      dc.wirePayloadHash = computePartnerNotificationWireHash(dc.wirePayload);
+      dc.deliveryContext.wirePayloadHash = dc.wirePayloadHash;
+      const resCross = evaluateSyntheticLayerBEvidence(crossEvent);
+      expect(resCross.state).toBe("rejected");
+      expect(
+        resCross.reasons.some(
+          (r) => r.code === "wire_payload_message_not_fixed_copy",
+        ),
+      ).toBe(true);
+    });
+
+    it("R2-F7: restores direct Acceptance 3 synthetic regressions for SHAs, ACK identity/schema 2.0, shared receipt_id, V0099 UUID substitution, C correlation, non-delivery flags, and unverified controls", () => {
+      // Wrong expectedCandidateSha / deployedSha / per-record SHAs
+      const wrongExpectedSha = evaluateSyntheticLivePushBundle(
+        createSyntheticBundle(),
+        { expectedCandidateSha: OTHER_SHA },
+      );
+      expect(wrongExpectedSha.overallState).toBe("rejected");
+      expect(
+        wrongExpectedSha.layerB.reasons.some(
+          (r) => r.code === "candidate_sha_mismatch",
+        ),
+      ).toBe(true);
+
+      const wrongDeployed = createSyntheticBundle();
+      wrongDeployed.deployedSha = OTHER_SHA;
+      expect(
+        evaluateSyntheticLivePushBundle(wrongDeployed).layerB.reasons.some(
+          (r) => r.code === "candidate_deployed_sha_mismatch",
+        ),
+      ).toBe(true);
+
+      const wrongRecordShaB = createSyntheticBundle();
+      wrongRecordShaB.layerB!.deliveries![0]!.candidateSha = OTHER_SHA;
+      expect(
+        evaluateSyntheticLayerBEvidence(wrongRecordShaB).reasons.some(
+          (r) => r.code === "record_sha_mismatch",
+        ),
+      ).toBe(true);
+
+      const wrongRecordShaC = createSyntheticBundle();
+      wrongRecordShaC.layerC!.deviceDeliveries![0]!.candidateSha = OTHER_SHA;
+      expect(
+        evaluateSyntheticLayerCEvidence(wrongRecordShaC).reasons.some(
+          (r) => r.code === "record_sha_mismatch",
+        ),
+      ).toBe(true);
+
+      const wrongClickShaC = createSyntheticBundle();
+      wrongClickShaC.layerC!.clickHandoffs![0]!.candidateSha = OTHER_SHA;
+      expect(
+        evaluateSyntheticLayerCEvidence(wrongClickShaC).reasons.some(
+          (r) => r.code === "record_sha_mismatch",
+        ),
+      ).toBe(true);
+
+      // ACK identity mismatches & schema_version="2.0"
+      const badAckNotif = createSyntheticBundle();
+      badAckNotif.layerB!.deliveries![0]!.ack.notification_id = "outbox-other";
+      expect(
+        evaluateSyntheticLayerBEvidence(badAckNotif).reasons.some(
+          (r) => r.code === "ack_identity_mismatch",
+        ),
+      ).toBe(true);
+
+      const badAckDeliv = createSyntheticBundle();
+      badAckDeliv.layerB!.deliveries![0]!.ack.delivery_id = "deliv-other";
+      expect(
+        evaluateSyntheticLayerBEvidence(badAckDeliv).reasons.some(
+          (r) => r.code === "ack_identity_mismatch",
+        ),
+      ).toBe(true);
+
+      const badAckSlug = createSyntheticBundle();
+      badAckSlug.layerB!.deliveries![0]!.ack.partner_entry_slug = "entry-other";
+      expect(
+        evaluateSyntheticLayerBEvidence(badAckSlug).reasons.some(
+          (r) => r.code === "ack_identity_mismatch",
+        ),
+      ).toBe(true);
+
+      const badAckSchema2 = createSyntheticBundle();
+      badAckSchema2.layerB!.deliveries![0]!.ack.schema_version = "2.0";
+      expect(
+        evaluateSyntheticLayerBEvidence(badAckSchema2).reasons.some(
+          (r) => r.code === "ack_schema_version_invalid",
+        ),
+      ).toBe(true);
+
+      // Shared partner receipt_id across distinct notifications
+      const sharedPartnerReceipt = createSyntheticBundle();
+      const firstRcpt =
+        sharedPartnerReceipt.layerB!.deliveries![0]!.ack.receipt_id;
+      const qShared = sharedPartnerReceipt.layerB!.deliveries![1]!;
+      qShared.ack.receipt_id = firstRcpt;
+      qShared.outbox.partnerNotification.receiptId = firstRcpt;
+      qShared.deliveryContext.receiptId = firstRcpt;
+      qShared.pushDeliveryReceipt.providerMessageRef = firstRcpt;
+      qShared.attempts![1]!.receiptId = firstRcpt;
+      expect(
+        evaluateSyntheticLayerBEvidence(sharedPartnerReceipt).reasons.some(
+          (r) => r.code === "duplicate_receipt_id_reused",
+        ),
+      ).toBe(true);
+
+      // V0099 local UUID substituted into providerMessageRef
+      const uuidSub = createSyntheticBundle();
+      const dUuid = uuidSub.layerB!.deliveries![0]!;
+      dUuid.pushDeliveryReceipt.providerMessageRef =
+        dUuid.pushDeliveryReceipt.localReceiptRowId;
+      expect(
+        evaluateSyntheticLayerBEvidence(uuidSub).reasons.some(
+          (r) => r.code === "push_receipt_provider_ref_mismatch",
+        ),
+      ).toBe(true);
+
+      // Layer C deviceDeliveries & clickHandoffs receipt mismatch
+      const cDeviceMismatch = createSyntheticBundle();
+      cDeviceMismatch.layerC!.deviceDeliveries![0]!.receiptId = "rcpt-other";
+      expect(
+        evaluateSyntheticLayerCEvidence(cDeviceMismatch).reasons.some(
+          (r) => r.code === "device_delivery_uncorrelated_to_layer_b",
+        ),
+      ).toBe(true);
+
+      const cClickMismatch = createSyntheticBundle();
+      cClickMismatch.layerC!.clickHandoffs![0]!.receiptId = "rcpt-other";
+      expect(
+        evaluateSyntheticLayerCEvidence(cClickMismatch).reasons.some(
+          (r) => r.code === "click_handoff_uncorrelated_to_device_delivery",
+        ),
+      ).toBe(true);
+
+      // expectedNonDeliveries countedAsSuccess=true & fallbackUsed=true
+      const nonDelivSuccess = createSyntheticBundle();
+      nonDelivSuccess.layerB!.expectedNonDeliveries![0]!.countedAsSuccess = true;
+      expect(
+        evaluateSyntheticLayerBEvidence(nonDelivSuccess).reasons.some(
+          (r) => r.code === "expected_non_delivery_misclassified",
+        ),
+      ).toBe(true);
+
+      const nonDelivFallback = createSyntheticBundle();
+      nonDelivFallback.layerB!.expectedNonDeliveries![0]!.fallbackUsed = true;
+      expect(
+        evaluateSyntheticLayerBEvidence(nonDelivFallback).reasons.some(
+          (r) => r.code === "forbidden_fallback_used",
+        ),
+      ).toBe(true);
+
+      // Duplicate eventSequence on same orderId across distinct outbox rows
+      const dupSeq = createSyntheticBundle();
+      const qSeq = dupSeq.layerB!.deliveries![1]!;
+      qSeq.orderId = dupSeq.layerB!.deliveries![0]!.orderId;
+      qSeq.route.orderId = qSeq.orderId;
+      qSeq.route.rideRef = dupSeq.layerB!.deliveries![0]!.rideRef;
+      qSeq.rideRef = dupSeq.layerB!.deliveries![0]!.rideRef;
+      qSeq.wirePayload.data.ride_ref = qSeq.rideRef;
+      qSeq.wirePayload.data.navigation.ride_ref = qSeq.rideRef;
+      qSeq.deliveryContext.orderId = qSeq.orderId;
+      expect(
+        evaluateSyntheticLayerBEvidence(dupSeq).reasons.some(
+          (r) => r.code === "duplicate_event_sequence",
+        ),
+      ).toBe(true);
+
+      // Non-ready binding, non-HTTPS, private IP, redirect, oversized ACK, duplicate on attempt 1, double render, C-4 wrong status
+      const nonReady = createSyntheticBundle();
+      nonReady.layerB!.bindingSnapshot!.state = "test_pending";
+      expect(
+        evaluateSyntheticLayerBEvidence(nonReady).reasons.some(
+          (r) => r.code === "binding_not_ready",
+        ),
+      ).toBe(true);
+
+      const httpUrl = createSyntheticBundle();
+      httpUrl.layerB!.authorization!.endpointUrl =
+        "http://hooks.acme-partner.tw/push";
+      expect(
+        evaluateSyntheticLayerBEvidence(httpUrl).reasons.some(
+          (r) => r.code === "endpoint_url_disallowed",
+        ),
+      ).toBe(true);
+
+      const privateDns = createSyntheticBundle();
+      privateDns.layerB!.deliveries![0]!.http.dnsResolvedPrivateIp = true;
+      expect(
+        evaluateSyntheticLayerBEvidence(privateDns).reasons.some(
+          (r) => r.code === "transport_security_violation",
+        ),
+      ).toBe(true);
+
+      const redirect = createSyntheticBundle();
+      redirect.layerB!.deliveries![0]!.http.redirectFollowed = true;
+      expect(
+        evaluateSyntheticLayerBEvidence(redirect).reasons.some(
+          (r) => r.code === "transport_security_violation",
+        ),
+      ).toBe(true);
+
+      const oversizedAck = createSyntheticBundle();
+      oversizedAck.layerB!.deliveries![0]!.http.ackBodyBytes = 4097;
+      expect(
+        evaluateSyntheticLayerBEvidence(oversizedAck).reasons.some(
+          (r) => r.code === "ack_body_size_invalid",
+        ),
+      ).toBe(true);
+
+      const dupAttempt1 = createSyntheticBundle();
+      dupAttempt1.layerB!.deliveries![0]!.ack.status = "duplicate";
+      expect(
+        evaluateSyntheticLayerBEvidence(dupAttempt1).reasons.some(
+          (r) => r.code === "unexpected_duplicate_on_first_attempt",
+        ),
+      ).toBe(true);
+
+      const doubleRender = createSyntheticBundle();
+      doubleRender.layerC!.dedupeVerifications![0]!.renderedCountOnDevice = 2;
+      expect(
+        evaluateSyntheticLayerCEvidence(doubleRender).reasons.some(
+          (r) => r.code === "duplicate_notification_rendered_on_device",
+        ),
+      ).toBe(true);
+
+      const badLogout = createSyntheticBundle();
+      badLogout.layerC!.negativeSecurity!.logoutRevoked!.httpStatus = 200;
+      expect(
+        evaluateSyntheticLayerCEvidence(badLogout).reasons.some(
+          (r) => r.code === "negative_security_case_failed",
+        ),
+      ).toBe(true);
+
+      // Missing/placeholder approvalRef & empty deliveries preserve unverified + proof=null
+      const placeholderAuth = createSyntheticBundle();
+      placeholderAuth.layerB!.authorization!.approvalRef = "TBD";
+      const rPlaceholder = evaluateSyntheticLayerBEvidence(placeholderAuth);
+      expect(rPlaceholder.state).toBe("unverified");
+      expect(rPlaceholder.proof).toBeNull();
+      expect(rPlaceholder.missingRequirements).toContain(
+        "authorized_partner_test_endpoint",
+      );
+
+      const emptyDeliveries = createSyntheticBundle();
+      emptyDeliveries.layerB!.deliveries = [];
+      const rEmptyDeliv = evaluateSyntheticLayerBEvidence(emptyDeliveries);
+      expect(rEmptyDeliv.state).toBe("unverified");
+      expect(rEmptyDeliv.proof).toBeNull();
+      expect(rEmptyDeliv.missingRequirements).toContain(
+        "partner_endpoint_receipt_and_durable_outbox_evidence",
+      );
     });
   });
 });

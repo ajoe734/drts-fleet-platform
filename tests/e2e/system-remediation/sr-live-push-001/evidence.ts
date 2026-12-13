@@ -190,6 +190,16 @@ export interface LayerBRetryPolicySnapshot {
   maxAckBodyBytes: number;
 }
 
+export interface LayerBBindingActivationTransition {
+  bindingId: string;
+  fromVersion: number;
+  toVersion: number;
+  fromState: "test_pending" | "disabled";
+  toState: "ready";
+  validatedEndpointFingerprint: string;
+  activatedAtUtc: string;
+}
+
 export interface LayerBBindingSnapshot {
   bindingId: string;
   entrySlug: string;
@@ -210,6 +220,7 @@ export interface LayerBBindingSnapshot {
   contractTestEvent: string;
   contractTestPassed: boolean;
   contractTestBindingVersion: number;
+  activationTransition?: LayerBBindingActivationTransition;
   bindingEventTypes: string[];
   endpointEvents: string[];
   hmacSecretVersion: string;
@@ -262,6 +273,25 @@ export interface LayerBPartnerAckV1 {
   receipt_id: string;
 }
 
+export interface LayerBDeliveryAttemptRecord {
+  attemptNumber: number;
+  fenceToken: number;
+  attemptedAtUtc: string;
+  wirePayloadBytes: string;
+  wirePayloadHash: string;
+  outcome:
+    | "timeout"
+    | "transient_error"
+    | "unknown_db_failure"
+    | "partner_accepted";
+  retryDisposition: "automatic" | "none";
+  failureReason: "provider_transient_error" | null;
+  httpStatus: number | null;
+  ackStatus: "accepted" | "duplicate" | null;
+  receiptId: string | null;
+  secretVersion?: number;
+}
+
 export interface LayerBDeliveryRecord {
   candidateSha: string;
   deployedSha: string;
@@ -297,6 +327,7 @@ export interface LayerBDeliveryRecord {
     dnsResolvedPrivateIp: boolean;
     hmacVerified: boolean;
     ackBodyBytes: number;
+    secretVersion: number;
   };
   ack: LayerBPartnerAckV1;
   outbox: {
@@ -354,6 +385,7 @@ export interface LayerBDeliveryRecord {
   serviceReadback?: {
     result?: string | null;
   };
+  attempts?: LayerBDeliveryAttemptRecord[];
   timestamps: {
     occurredAtUtc: string;
     queuedAtUtc: string;
@@ -563,6 +595,21 @@ const ETA_ALLOWED_EVENTS = new Set<string>([
   "assignment_disclosure_ready",
   "assignment_replaced",
 ]);
+
+/**
+ * Matches `apps/api/src/modules/multi-taxi/partner-notification.transport.ts:25-32`.
+ * Notification message copy is strictly fixed per event type; free-text input is forbidden.
+ */
+const FIXED_PARTNER_NOTIFICATION_MESSAGES: Readonly<
+  Record<PartnerPassengerEventType, string>
+> = {
+  assignment_disclosure_ready: "車輛已安排，請回行程查看。",
+  assignment_replaced: "車輛安排已更新，請回行程查看。",
+  eta_changed: "預計抵達時間已更新，請回行程查看。",
+  driver_arrived: "司機已抵達，請回行程查看。",
+  receipt_ready: "乘車證明已備妥，請回行程查看。",
+  trip_cancelled: "行程已取消，請回行程查看。",
+};
 
 const ALLOWED_WIRE_ENVELOPE_KEYS = new Set([
   "event",
@@ -1254,6 +1301,26 @@ function validateWirePayloadAllowlist(
       path: `${dataPath}.message`,
       message: "wirePayload.data.message must be a non-empty string",
     });
+  } else if (
+    isNonEmptyString(eventType) &&
+    Object.prototype.hasOwnProperty.call(
+      FIXED_PARTNER_NOTIFICATION_MESSAGES,
+      eventType,
+    )
+  ) {
+    const expectedMessage =
+      FIXED_PARTNER_NOTIFICATION_MESSAGES[
+        eventType as PartnerPassengerEventType
+      ];
+    if (data.message !== expectedMessage) {
+      rejections.push({
+        code: "wire_payload_message_not_fixed_copy",
+        layer: "B",
+        path: `${dataPath}.message`,
+        message:
+          "wirePayload.data.message must match the fixed de-identified event copy; free-text input is forbidden",
+      });
+    }
   }
 
   if (!isPlainObject(data.navigation)) {
@@ -1332,114 +1399,96 @@ function validateWirePayloadAllowlist(
   };
 }
 
+function scanLiveAntiSyntheticStrings(
+  value: unknown,
+  currentPath: string,
+  layer: EvidenceLayer,
+  rejections: EvidenceRejection[],
+): void {
+  if (value === null || value === undefined) return;
+  if (typeof value === "string") {
+    if (SYNTHETIC_MARKER_TOKEN_RE.test(value)) {
+      const isReceiptField =
+        currentPath.endsWith(".receipt_id") ||
+        currentPath.endsWith(".receiptId") ||
+        currentPath.endsWith(".providerMessageRef");
+      rejections.push({
+        code: isReceiptField
+          ? "synthetic_receipt_id_forbidden"
+          : "synthetic_evidence_not_live",
+        layer,
+        path: currentPath,
+        message: isReceiptField
+          ? "Synthetic/mock/dummy/controlled receipt_id markers are forbidden in live mode"
+          : "Synthetic/mock/dummy/controlled markers are forbidden in live mode",
+      });
+    } else if (/^https?:\/\//i.test(value.trim())) {
+      try {
+        const parsedUrl = new URL(value.trim());
+        const hostname = parsedUrl.hostname
+          .toLowerCase()
+          .replace(/^\[|\]$/g, "");
+        if (
+          EXAMPLE_HOSTNAME_RE.test(hostname) ||
+          hostname === "localhost" ||
+          hostname.endsWith(".localhost") ||
+          hostname.endsWith(".local") ||
+          hostname.endsWith(".internal")
+        ) {
+          rejections.push({
+            code: "synthetic_evidence_not_live",
+            layer,
+            path: currentPath,
+            message:
+              "Example/synthetic URL hostnames are forbidden in live mode",
+          });
+        }
+      } catch {
+        // Non-URL strings with http prefix are handled by structural validators.
+      }
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, index) =>
+      scanLiveAntiSyntheticStrings(
+        item,
+        `${currentPath}[${index}]`,
+        layer,
+        rejections,
+      ),
+    );
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [key, entryValue] of Object.entries(
+      value as Record<string, unknown>,
+    )) {
+      scanLiveAntiSyntheticStrings(
+        entryValue,
+        `${currentPath}.${key}`,
+        layer,
+        rejections,
+      );
+    }
+  }
+}
+
 function checkLiveAntiSyntheticMarkers(
   bundle: Record<string, unknown>,
   layer: EvidenceLayer,
   rejections: EvidenceRejection[],
 ): void {
-  const layerB =
-    layer === "B" && isPlainObject(bundle.layerB) ? bundle.layerB : null;
-  if (layerB) {
-    const authB = isPlainObject(layerB.authorization)
-      ? layerB.authorization
-      : null;
-    if (authB) {
-      for (const field of [
-        "approvalRef",
-        "partnerCode",
-        "endpointCode",
-      ] as const) {
-        const val = authB[field];
-        if (isNonEmptyString(val) && SYNTHETIC_MARKER_TOKEN_RE.test(val)) {
-          rejections.push({
-            code: "synthetic_evidence_not_live",
-            layer: "B",
-            path: `layerB.authorization.${field}`,
-            message:
-              "Synthetic/mock/dummy/controlled authorization markers are forbidden in live mode",
-          });
-        }
-      }
+  if (layer === "B") {
+    for (const [key, entryValue] of Object.entries(bundle)) {
+      if (key === "layerC") continue;
+      scanLiveAntiSyntheticStrings(entryValue, key, "B", rejections);
     }
-    if (Array.isArray(layerB.deliveries)) {
-      layerB.deliveries.forEach((rec, index) => {
-        if (!isPlainObject(rec)) return;
-        const ack = isPlainObject(rec.ack) ? rec.ack : null;
-        if (
-          ack &&
-          isNonEmptyString(ack.receipt_id) &&
-          SYNTHETIC_MARKER_TOKEN_RE.test(ack.receipt_id)
-        ) {
-          rejections.push({
-            code: "synthetic_receipt_id_forbidden",
-            layer: "B",
-            path: `layerB.deliveries[${index}].ack.receipt_id`,
-            message:
-              "Synthetic/mock/dummy/controlled receipt_id markers are forbidden in live mode",
-          });
-        }
-      });
-    }
+    return;
   }
 
-  const layerC =
-    layer === "C" && isPlainObject(bundle.layerC) ? bundle.layerC : null;
-  if (layerC) {
-    const authC = isPlainObject(layerC.authorization)
-      ? layerC.authorization
-      : null;
-    if (authC) {
-      for (const field of [
-        "approvalRef",
-        "partnerCode",
-        "endpointCode",
-      ] as const) {
-        const val = authC[field];
-        if (isNonEmptyString(val) && SYNTHETIC_MARKER_TOKEN_RE.test(val)) {
-          rejections.push({
-            code: "synthetic_evidence_not_live",
-            layer: "C",
-            path: `layerC.authorization.${field}`,
-            message:
-              "Synthetic/mock/dummy/controlled authorization markers are forbidden in live mode",
-          });
-        }
-      }
-      if (Array.isArray(authC.devices)) {
-        authC.devices.forEach((dev, index) => {
-          if (!isPlainObject(dev)) return;
-          if (
-            isNonEmptyString(dev.deviceCode) &&
-            SYNTHETIC_MARKER_TOKEN_RE.test(dev.deviceCode)
-          ) {
-            rejections.push({
-              code: "synthetic_evidence_not_live",
-              layer: "C",
-              path: `layerC.authorization.devices[${index}].deviceCode`,
-              message:
-                "Synthetic/mock/dummy/controlled deviceCode markers are forbidden in live mode",
-            });
-          }
-        });
-      }
-    }
-    if (Array.isArray(layerC.deviceDeliveries)) {
-      layerC.deviceDeliveries.forEach((devDeliv, index) => {
-        if (!isPlainObject(devDeliv)) return;
-        for (const field of ["deviceCode", "deviceObservationRef"] as const) {
-          const val = devDeliv[field];
-          if (isNonEmptyString(val) && SYNTHETIC_MARKER_TOKEN_RE.test(val)) {
-            rejections.push({
-              code: "synthetic_evidence_not_live",
-              layer: "C",
-              path: `layerC.deviceDeliveries[${index}].${field}`,
-              message:
-                "Synthetic/mock/dummy/controlled observation markers are forbidden in live mode",
-            });
-          }
-        }
-      });
-    }
+  if (isPlainObject(bundle.layerC)) {
+    scanLiveAntiSyntheticStrings(bundle.layerC, "layerC", "C", rejections);
   }
 }
 
@@ -2001,6 +2050,17 @@ function evaluateLayerBInternal(
         path: "layerB.bindingSnapshot.secretVersion",
         message: "bindingSnapshot.secretVersion must be a positive integer",
       });
+    } else if (
+      isNonEmptyString(binding.hmacSecretVersion) &&
+      binding.hmacSecretVersion !== `v${binding.secretVersion}`
+    ) {
+      rejections.push({
+        code: "hmac_secret_version_mismatch",
+        layer: "B",
+        path: "layerB.bindingSnapshot.hmacSecretVersion",
+        message:
+          "bindingSnapshot.hmacSecretVersion must match frozen endpoint secretVersion",
+      });
     }
     if (
       binding.ownerRef !== undefined &&
@@ -2015,17 +2075,59 @@ function evaluateLayerBInternal(
       });
     }
 
+    let activationTransitionValid = false;
+    if (binding.activationTransition !== undefined) {
+      const transition = binding.activationTransition;
+      const transitionValidShape =
+        isPlainObject(transition) &&
+        isNonEmptyString(transition.bindingId) &&
+        isNonEmptyString(binding.bindingId) &&
+        transition.bindingId === binding.bindingId &&
+        isPositiveSafeInteger(transition.fromVersion) &&
+        isPositiveSafeInteger(transition.toVersion) &&
+        isPositiveSafeInteger(binding.version) &&
+        transition.toVersion === binding.version &&
+        transition.fromVersion === binding.version - 1 &&
+        (transition.fromState === "test_pending" ||
+          transition.fromState === "disabled") &&
+        transition.toState === "ready" &&
+        isNonEmptyString(transition.validatedEndpointFingerprint) &&
+        SHA256_HEX_RE.test(transition.validatedEndpointFingerprint) &&
+        transition.validatedEndpointFingerprint ===
+          binding.validatedEndpointFingerprint &&
+        transition.validatedEndpointFingerprint ===
+          binding.currentEndpointFingerprint &&
+        parseUtcMs(transition.activatedAtUtc) !== null;
+      if (!transitionValidShape) {
+        rejections.push({
+          code: "binding_activation_transition_invalid",
+          layer: "B",
+          path: "layerB.bindingSnapshot.activationTransition",
+          message:
+            "bindingSnapshot.activationTransition must match bindingId, version-1 -> version ready transition, valid timestamp, and unchanged validatedEndpointFingerprint",
+        });
+      } else {
+        activationTransitionValid = true;
+      }
+    }
+
+    const contractVersionMatches =
+      isPositiveSafeInteger(binding.contractTestBindingVersion) &&
+      isPositiveSafeInteger(binding.version) &&
+      (binding.contractTestBindingVersion === binding.version ||
+        (binding.contractTestBindingVersion === binding.version - 1 &&
+          activationTransitionValid));
+
     if (
       binding.contractTestEvent !== PARTNER_NOTIFICATION_TEST_EXTERNAL_EVENT ||
       binding.contractTestPassed !== true ||
-      !isPositiveSafeInteger(binding.contractTestBindingVersion) ||
-      binding.contractTestBindingVersion !== binding.version
+      !contractVersionMatches
     ) {
       rejections.push({
         code: "contract_test_version_mismatch",
         layer: "B",
         path: "layerB.bindingSnapshot.contractTestBindingVersion",
-        message: `Contract test (${PARTNER_NOTIFICATION_TEST_EXTERNAL_EVENT}) must pass on the exact binding version`,
+        message: `Contract test (${PARTNER_NOTIFICATION_TEST_EXTERNAL_EVENT}) must pass on the active binding version or version-1 with valid same-fingerprint activationTransition evidence`,
       });
     }
 
@@ -2205,17 +2307,11 @@ function evaluateLayerBInternal(
   >();
   const seenOutboxToDelivery = new Map<string, string>();
   const seenDeliveryToOutbox = new Map<string, string>();
-  const seenAttemptKeys = new Set<string>();
-  const seenDeliveryAttempts = new Map<
-    string,
-    {
-      hash: string;
-      wireBytes: string;
-      receiptId: string;
-      attemptNumbers: number[];
-      duplicateAckSeen: boolean;
-    }
-  >();
+  const seenDeliveredOutboxIds = new Set<string>();
+  const seenDeliveredDeliveryIds = new Set<string>();
+  const seenRideRefToOrderId = new Map<string, string>();
+  const seenLocalReceiptRowIds = new Set<string>();
+  const seenReceiptDedupeKeys = new Set<string>();
   const uniqueAcceptedDeliveryIds = new Set<string>();
   const deliveryOutboxIds = new Set<string>();
   const deliveryOrderIds = new Set<string>();
@@ -2323,8 +2419,48 @@ function evaluateLayerBInternal(
       ? recordRaw.partnerUserRef
       : "";
 
-    if (outboxId) deliveryOutboxIds.add(outboxId);
+    if (outboxId) {
+      deliveryOutboxIds.add(outboxId);
+      if (seenDeliveredOutboxIds.has(outboxId)) {
+        rejections.push({
+          code: "duplicate_delivered_notification_record",
+          layer: "B",
+          path: `${pathPrefix}.outboxId`,
+          message:
+            "Duplicate delivered notification record for same outboxId; already-delivered rows cannot be reclaimed (represent retries under attempts[])",
+        });
+      } else {
+        seenDeliveredOutboxIds.add(outboxId);
+      }
+    }
     if (orderId) deliveryOrderIds.add(orderId);
+    if (deliveryId) {
+      if (seenDeliveredDeliveryIds.has(deliveryId)) {
+        rejections.push({
+          code: "duplicate_delivered_notification_record",
+          layer: "B",
+          path: `${pathPrefix}.deliveryId`,
+          message:
+            "Duplicate delivered notification record for same deliveryId; already-delivered rows cannot be reclaimed (represent retries under attempts[])",
+        });
+      } else {
+        seenDeliveredDeliveryIds.add(deliveryId);
+      }
+    }
+    if (rideRef && orderId) {
+      const existingOrderForRideRef = seenRideRefToOrderId.get(rideRef);
+      if (existingOrderForRideRef && existingOrderForRideRef !== orderId) {
+        rejections.push({
+          code: "duplicate_ride_ref_across_orders",
+          layer: "B",
+          path: `${pathPrefix}.route.rideRef`,
+          message:
+            "V0104 ride_ref must be unique per order_id across OrderPartnerNotificationRoute rows",
+        });
+      } else {
+        seenRideRefToOrderId.set(rideRef, orderId);
+      }
+    }
 
     if (
       !isNonEmptyString(recordRaw.candidateSha) ||
@@ -2644,6 +2780,21 @@ function evaluateLayerBInternal(
           });
         }
       }
+
+      if (
+        wireEnvelope &&
+        wireEnvelope.valid &&
+        ((tQue !== null && tQue >= wireEnvelope.expiresAtMs) ||
+          (tAtt !== null && tAtt >= wireEnvelope.expiresAtMs))
+      ) {
+        rejections.push({
+          code: "notification_expired_before_attempt",
+          layer: "B",
+          path: `${pathPrefix}.wirePayload.data.expires_at`,
+          message:
+            "Notification expires_at must be strictly after queuedAtUtc and actual dispatch attempt timestamp",
+        });
+      }
     }
 
     // HTTP transport validation
@@ -2684,6 +2835,20 @@ function evaluateLayerBInternal(
           layer: "B",
           path: `${pathPrefix}.http.hmacVerified`,
           message: "HMAC-SHA256 verification must pass",
+        });
+      }
+      if (
+        !isPositiveSafeInteger(httpRaw.secretVersion) ||
+        (binding &&
+          isPositiveSafeInteger(binding.secretVersion) &&
+          httpRaw.secretVersion !== binding.secretVersion)
+      ) {
+        rejections.push({
+          code: "hmac_secret_version_mismatch",
+          layer: "B",
+          path: `${pathPrefix}.http.secretVersion`,
+          message:
+            "Delivery HTTP signing secretVersion must match frozen bindingSnapshot.secretVersion",
         });
       }
       if (
@@ -2870,65 +3035,7 @@ function evaluateLayerBInternal(
       verifiedReceiptIds.add(ackReceiptId);
     }
 
-    if (deliveryId && outboxAttemptCount >= 1) {
-      const attemptKey = `${deliveryId}:${outboxAttemptCount}`;
-      if (seenAttemptKeys.has(attemptKey)) {
-        rejections.push({
-          code: "duplicate_delivery_attempt_record",
-          layer: "B",
-          path: pathPrefix,
-          message:
-            "Duplicate delivery record with identical deliveryId and attemptCount",
-        });
-      } else {
-        seenAttemptKeys.add(attemptKey);
-      }
-
-      const priorAttempt = seenDeliveryAttempts.get(deliveryId);
-      if (priorAttempt) {
-        if (
-          priorAttempt.hash !== actualWireHash ||
-          priorAttempt.wireBytes !== actualWireBytes
-        ) {
-          rejections.push({
-            code: "retry_payload_hash_mismatch",
-            layer: "B",
-            path: `${pathPrefix}.wirePayloadHash`,
-            message:
-              "Retry attempt mutated wire payload bytes or digest for identical deliveryId",
-          });
-        }
-        if (ackReceiptId && priorAttempt.receiptId !== ackReceiptId) {
-          rejections.push({
-            code: "duplicate_receipt_id_mismatch",
-            layer: "B",
-            path: `${pathPrefix}.ack.receipt_id`,
-            message: "Retry attempt returned a different receipt_id",
-          });
-        }
-        priorAttempt.attemptNumbers.push(outboxAttemptCount);
-        if (ackStatus === "duplicate") {
-          priorAttempt.duplicateAckSeen = true;
-        }
-        const maxAttempt = Math.max(...priorAttempt.attemptNumbers);
-        if (maxAttempt >= 2 && !priorAttempt.duplicateAckSeen) {
-          rejections.push({
-            code: "retry_missing_duplicate_ack_status",
-            layer: "B",
-            path: `${pathPrefix}.ack.status`,
-            message:
-              "Multiple recorded attempts for the same deliveryId require duplicate ACK status on retry",
-          });
-        }
-      } else {
-        seenDeliveryAttempts.set(deliveryId, {
-          hash: actualWireHash,
-          wireBytes: actualWireBytes,
-          receiptId: ackReceiptId,
-          attemptNumbers: [outboxAttemptCount],
-          duplicateAckSeen: ackStatus === "duplicate",
-        });
-      }
+    if (deliveryId) {
       uniqueAcceptedDeliveryIds.add(deliveryId);
     }
 
@@ -3030,26 +3137,291 @@ function evaluateLayerBInternal(
         path: `${pathPrefix}.pushDeliveryReceipt`,
         message: "V0099 push_delivery_receipts row object is required",
       });
-    } else if (
-      !isNonEmptyString(receiptRowRaw.outboxId) ||
-      receiptRowRaw.outboxId !== outboxId ||
-      (claimOutboxId && receiptRowRaw.outboxId !== claimOutboxId) ||
-      !isPositiveSafeInteger(receiptRowRaw.fenceToken) ||
-      (claimFenceToken > 0 && receiptRowRaw.fenceToken !== claimFenceToken) ||
-      !isNonEmptyString(receiptRowRaw.localReceiptRowId) ||
-      receiptRowRaw.providerName !== "partner_webhook" ||
-      receiptRowRaw.providerAckState !== "provider_acknowledged" ||
-      !isNonEmptyString(receiptRowRaw.providerMessageRef) ||
-      receiptRowRaw.providerMessageRef !== ackReceiptId ||
-      receiptRowRaw.deviceDeliveryState !== "unknown"
-    ) {
+    } else {
+      if (isNonEmptyString(receiptRowRaw.localReceiptRowId)) {
+        if (seenLocalReceiptRowIds.has(receiptRowRaw.localReceiptRowId)) {
+          rejections.push({
+            code: "duplicate_local_receipt_row_id",
+            layer: "B",
+            path: `${pathPrefix}.pushDeliveryReceipt.localReceiptRowId`,
+            message:
+              "V0099 push_delivery_receipts localReceiptRowId must be globally unique across deliveries",
+          });
+        } else {
+          seenLocalReceiptRowIds.add(receiptRowRaw.localReceiptRowId);
+        }
+        if (ackReceiptId && receiptRowRaw.localReceiptRowId === ackReceiptId) {
+          rejections.push({
+            code: "push_receipt_provider_ref_mismatch",
+            layer: "B",
+            path: `${pathPrefix}.pushDeliveryReceipt.localReceiptRowId`,
+            message:
+              "V0099 localReceiptRowId must not be substituted for partner receipt_id",
+          });
+        }
+      }
+      if (
+        isNonEmptyString(receiptRowRaw.outboxId) &&
+        isPositiveSafeInteger(receiptRowRaw.fenceToken)
+      ) {
+        const dedupeKey = `${receiptRowRaw.outboxId}:${receiptRowRaw.fenceToken}`;
+        if (seenReceiptDedupeKeys.has(dedupeKey)) {
+          rejections.push({
+            code: "duplicate_push_receipt_dedupe_key",
+            layer: "B",
+            path: `${pathPrefix}.pushDeliveryReceipt`,
+            message:
+              "V0099 push_delivery_receipts (outboxId, fenceToken) dedupe_key must be unique",
+          });
+        } else {
+          seenReceiptDedupeKeys.add(dedupeKey);
+        }
+      }
+      if (
+        !isNonEmptyString(receiptRowRaw.outboxId) ||
+        receiptRowRaw.outboxId !== outboxId ||
+        (claimOutboxId && receiptRowRaw.outboxId !== claimOutboxId) ||
+        !isPositiveSafeInteger(receiptRowRaw.fenceToken) ||
+        (claimFenceToken > 0 && receiptRowRaw.fenceToken !== claimFenceToken) ||
+        !isNonEmptyString(receiptRowRaw.localReceiptRowId) ||
+        receiptRowRaw.providerName !== "partner_webhook" ||
+        receiptRowRaw.providerAckState !== "provider_acknowledged" ||
+        !isNonEmptyString(receiptRowRaw.providerMessageRef) ||
+        receiptRowRaw.providerMessageRef !== ackReceiptId ||
+        receiptRowRaw.deviceDeliveryState !== "unknown"
+      ) {
+        rejections.push({
+          code: "push_receipt_provider_ref_mismatch",
+          layer: "B",
+          path: `${pathPrefix}.pushDeliveryReceipt`,
+          message:
+            "V0099 push_delivery_receipts must match outboxId, claim fenceToken, provider_acknowledged, unknown device_delivery_state, and provider_message_ref=receipt_id",
+        });
+      }
+    }
+
+    // Retry attempt history validation (multi-attempt requires prior attempt evidence + identical wire bytes + monotonic fenceToken)
+    if (outboxAttemptCount >= 2 && recordRaw.attempts === undefined) {
       rejections.push({
-        code: "push_receipt_provider_ref_mismatch",
+        code: "retry_attempt_evidence_missing",
         layer: "B",
-        path: `${pathPrefix}.pushDeliveryReceipt`,
+        path: `${pathPrefix}.attempts`,
         message:
-          "V0099 push_delivery_receipts must match outboxId, claim fenceToken, provider_acknowledged, unknown device_delivery_state, and provider_message_ref=receipt_id",
+          "Multi-attempt delivery (attemptCount >= 2) requires attempts[] evidence to verify prior transient failure, monotonic fenceToken, expiry, and identical wire bytes",
       });
+    } else if (recordRaw.attempts !== undefined) {
+      const attemptsRaw = recordRaw.attempts;
+      if (
+        !Array.isArray(attemptsRaw) ||
+        attemptsRaw.length === 0 ||
+        (outboxAttemptCount >= 1 && attemptsRaw.length !== outboxAttemptCount)
+      ) {
+        rejections.push({
+          code: "retry_attempt_evidence_invalid",
+          layer: "B",
+          path: `${pathPrefix}.attempts`,
+          message:
+            "attempts[] must be a non-empty array with length equal to outbox.attemptCount",
+        });
+      } else {
+        let prevFenceToken = 0;
+        let prevAttemptMs: number | null = null;
+        attemptsRaw.forEach((attRaw, attIdx) => {
+          const attPath = `${pathPrefix}.attempts[${attIdx}]`;
+          if (!isPlainObject(attRaw)) {
+            rejections.push({
+              code: "retry_attempt_evidence_invalid",
+              layer: "B",
+              path: attPath,
+              message: "Attempt entry must be an object",
+            });
+            return;
+          }
+          if (attRaw.attemptNumber !== attIdx + 1) {
+            rejections.push({
+              code: "retry_attempt_evidence_invalid",
+              layer: "B",
+              path: `${attPath}.attemptNumber`,
+              message: `Attempt ${attIdx + 1} must have sequential attemptNumber=${attIdx + 1}`,
+            });
+          }
+          if (
+            !isPositiveSafeInteger(attRaw.fenceToken) ||
+            attRaw.fenceToken <= prevFenceToken
+          ) {
+            rejections.push({
+              code: "retry_fence_token_not_monotonic",
+              layer: "B",
+              path: `${attPath}.fenceToken`,
+              message:
+                "Reclaimed attempt fenceToken must be a strictly increasing positive integer",
+            });
+          }
+          if (isPositiveSafeInteger(attRaw.fenceToken)) {
+            prevFenceToken = attRaw.fenceToken;
+          }
+
+          const attMs = parseUtcMs(attRaw.attemptedAtUtc);
+          if (
+            attMs === null ||
+            (attIdx === 0 && tAtt !== null && attMs !== tAtt) ||
+            (tQue !== null && attMs < tQue) ||
+            (prevAttemptMs !== null && attMs < prevAttemptMs)
+          ) {
+            rejections.push({
+              code: "retry_attempt_timestamp_invalid",
+              layer: "B",
+              path: `${attPath}.attemptedAtUtc`,
+              message:
+                "Attempt timestamp must be valid UTC ISO, monotonic, >= queuedAtUtc, and attempt 1 must match firstAttemptAtUtc",
+            });
+          } else {
+            if (
+              wireEnvelope &&
+              wireEnvelope.valid &&
+              attMs >= wireEnvelope.expiresAtMs
+            ) {
+              rejections.push({
+                code: "notification_expired_before_attempt",
+                layer: "B",
+                path: `${attPath}.attemptedAtUtc`,
+                message:
+                  "Attempt timestamp must be strictly before notification expires_at",
+              });
+            }
+            prevAttemptMs = attMs;
+          }
+
+          if (
+            !isNonEmptyString(attRaw.wirePayloadBytes) ||
+            !isNonEmptyString(attRaw.wirePayloadHash) ||
+            !SHA256_HEX_RE.test(attRaw.wirePayloadHash)
+          ) {
+            rejections.push({
+              code: "retry_payload_hash_mismatch",
+              layer: "B",
+              path: `${attPath}.wirePayloadHash`,
+              message:
+                "Attempt must record canonical wirePayloadBytes and 64-char SHA-256 wirePayloadHash",
+            });
+          } else {
+            const computedAttHash = createHash("sha256")
+              .update(attRaw.wirePayloadBytes)
+              .digest("hex");
+            if (
+              computedAttHash !== attRaw.wirePayloadHash ||
+              (actualWireBytes &&
+                attRaw.wirePayloadBytes !== actualWireBytes) ||
+              (actualWireHash && attRaw.wirePayloadHash !== actualWireHash)
+            ) {
+              rejections.push({
+                code: "retry_payload_hash_mismatch",
+                layer: "B",
+                path: `${attPath}.wirePayloadBytes`,
+                message:
+                  "Retry attempt wirePayloadBytes/wirePayloadHash must be byte-for-byte identical to the canonical wire payload",
+              });
+            }
+          }
+
+          if (
+            attRaw.secretVersion !== undefined &&
+            (!isPositiveSafeInteger(attRaw.secretVersion) ||
+              (binding &&
+                isPositiveSafeInteger(binding.secretVersion) &&
+                attRaw.secretVersion !== binding.secretVersion))
+          ) {
+            rejections.push({
+              code: "hmac_secret_version_mismatch",
+              layer: "B",
+              path: `${attPath}.secretVersion`,
+              message:
+                "Attempt signing secretVersion must match frozen bindingSnapshot.secretVersion",
+            });
+          }
+
+          const isFinalAttempt = attIdx === attemptsRaw.length - 1;
+          if (!isFinalAttempt) {
+            if (attRaw.outcome === "partner_accepted") {
+              rejections.push({
+                code: "retry_after_accepted_attempt_forbidden",
+                layer: "B",
+                path: `${attPath}.outcome`,
+                message:
+                  "Prior attempt cannot already be partner_accepted on a retried outbox row",
+              });
+            } else if (
+              attRaw.outcome === "timeout" ||
+              attRaw.outcome === "transient_error"
+            ) {
+              const badPriorHttp =
+                attRaw.httpStatus !== null &&
+                (!isPositiveSafeInteger(attRaw.httpStatus) ||
+                  ELIGIBLE_ACK_HTTP_STATUSES.has(attRaw.httpStatus));
+              if (
+                attRaw.retryDisposition !== "automatic" ||
+                attRaw.failureReason !== "provider_transient_error" ||
+                attRaw.ackStatus !== null ||
+                attRaw.receiptId !== null ||
+                badPriorHttp
+              ) {
+                rejections.push({
+                  code: "retry_attempt_evidence_invalid",
+                  layer: "B",
+                  path: attPath,
+                  message:
+                    "Prior transient/timeout attempt must have retryDisposition=automatic, failureReason=provider_transient_error, ackStatus=null, receiptId=null",
+                });
+              }
+            } else if (attRaw.outcome === "unknown_db_failure") {
+              if (
+                attRaw.retryDisposition !== "automatic" ||
+                (attRaw.failureReason !== null &&
+                  attRaw.failureReason !== "provider_transient_error") ||
+                (attRaw.ackStatus !== null &&
+                  attRaw.ackStatus !== "accepted") ||
+                (attRaw.receiptId !== null && attRaw.receiptId !== ackReceiptId)
+              ) {
+                rejections.push({
+                  code: "retry_attempt_evidence_invalid",
+                  layer: "B",
+                  path: attPath,
+                  message:
+                    "Prior unknown_db_failure attempt must preserve automatic retryDisposition and consistent receipt/ack fields",
+                });
+              }
+            } else {
+              rejections.push({
+                code: "retry_attempt_evidence_invalid",
+                layer: "B",
+                path: `${attPath}.outcome`,
+                message:
+                  "Prior attempt outcome must be timeout, transient_error, or unknown_db_failure",
+              });
+            }
+          } else {
+            if (
+              attRaw.outcome !== "partner_accepted" ||
+              attRaw.retryDisposition !== "none" ||
+              attRaw.failureReason !== null ||
+              (isPlainObject(httpRaw) &&
+                attRaw.httpStatus !== httpRaw.status) ||
+              attRaw.ackStatus !== ackStatus ||
+              attRaw.receiptId !== ackReceiptId ||
+              (claimFenceToken > 0 && attRaw.fenceToken !== claimFenceToken) ||
+              (tAcc !== null && attMs !== null && attMs > tAcc)
+            ) {
+              rejections.push({
+                code: "retry_attempt_evidence_invalid",
+                layer: "B",
+                path: attPath,
+                message:
+                  "Final attempt must match partner_accepted, claim fenceToken, HTTP status, ACK status, receipt_id, and partnerAcceptedAtUtc",
+              });
+            }
+          }
+        });
+      }
     }
 
     if (recordRaw.serviceReadback !== undefined) {
@@ -3409,6 +3781,14 @@ function evaluateLayerCInternal(
         message:
           "Authorized device must include deviceCode, platform, osVersion, notificationPermission, testResidentAccountCode, and partnerUserRef",
       });
+    } else if (deviceMap.has(deviceRaw.deviceCode)) {
+      rejections.push({
+        code: "duplicate_authorized_device_code",
+        layer: "C",
+        path: `layerC.authorization.devices[${index}].deviceCode`,
+        message:
+          "Duplicate deviceCode in layerC.authorization.devices is forbidden",
+      });
     } else {
       deviceMap.set(deviceRaw.deviceCode, deviceRaw as unknown as LayerCDevice);
     }
@@ -3425,6 +3805,10 @@ function evaluateLayerCInternal(
   >();
   const observedDeviceCodes = new Set<string>();
   const correlatedReceipts = new Set<string>();
+  const seenDeviceObservationRefs = new Set<string>();
+  const seenDeviceNotificationKeys = new Set<string>();
+  const seenDeviceReceiptKeys = new Set<string>();
+  const deviceReceiveStateAtTime = new Map<string, string>();
   const verifiedDeviceDeliveriesByKey = new Map<
     string,
     {
@@ -3599,6 +3983,73 @@ function evaluateLayerCInternal(
       latestDeviceEventMs = tDevRec;
     }
 
+    let isDuplicateDeviceObservation = false;
+    if (isNonEmptyString(recRaw.deviceObservationRef)) {
+      if (seenDeviceObservationRefs.has(recRaw.deviceObservationRef)) {
+        isDuplicateDeviceObservation = true;
+        rejections.push({
+          code: "duplicate_device_observation_ref",
+          layer: "C",
+          path: `${pathPrefix}.deviceObservationRef`,
+          message:
+            "deviceObservationRef must be unique across device deliveries; one observation cannot satisfy multiple states",
+        });
+      } else {
+        seenDeviceObservationRefs.add(recRaw.deviceObservationRef);
+      }
+    }
+    if (notificationId && deviceCode) {
+      const notifDeviceKey = `${notificationId}:${deviceCode}`;
+      if (seenDeviceNotificationKeys.has(notifDeviceKey)) {
+        isDuplicateDeviceObservation = true;
+        rejections.push({
+          code: "duplicate_device_delivery_observation",
+          layer: "C",
+          path: pathPrefix,
+          message:
+            "The same notification on the same device cannot be recorded multiple times or reused across app states",
+        });
+      } else {
+        seenDeviceNotificationKeys.add(notifDeviceKey);
+      }
+    }
+    if (receiptId && deviceCode) {
+      const receiptDeviceKey = `${receiptId}:${deviceCode}`;
+      if (seenDeviceReceiptKeys.has(receiptDeviceKey)) {
+        isDuplicateDeviceObservation = true;
+        rejections.push({
+          code: "duplicate_device_delivery_observation",
+          layer: "C",
+          path: pathPrefix,
+          message:
+            "The same receipt on the same device cannot be recorded multiple times or reused across app states",
+        });
+      } else {
+        seenDeviceReceiptKeys.add(receiptDeviceKey);
+      }
+    }
+    if (
+      deviceCode &&
+      tDevRec !== null &&
+      isNonEmptyString(recRaw.appState) &&
+      VALID_APP_STATES.has(recRaw.appState)
+    ) {
+      const timeKey = `${deviceCode}:${tDevRec}`;
+      const priorAppState = deviceReceiveStateAtTime.get(timeKey);
+      if (priorAppState && priorAppState !== recRaw.appState) {
+        isDuplicateDeviceObservation = true;
+        rejections.push({
+          code: "contradictory_device_app_state_timestamp",
+          layer: "C",
+          path: pathPrefix,
+          message:
+            "A single device cannot observe contradictory appStates at the exact same timestamp",
+        });
+      } else {
+        deviceReceiveStateAtTime.set(timeKey, recRaw.appState);
+      }
+    }
+
     if (
       isNonEmptyString(recRaw.platform) &&
       VALID_PLATFORMS.has(recRaw.platform) &&
@@ -3614,6 +4065,7 @@ function evaluateLayerCInternal(
 
     if (deviceCode) observedDeviceCodes.add(deviceCode);
     if (
+      !isDuplicateDeviceObservation &&
       notificationId &&
       receiptId &&
       deviceCode &&
@@ -3622,7 +4074,7 @@ function evaluateLayerCInternal(
       device
     ) {
       verifiedDeviceDeliveriesByKey.set(
-        `${notificationId}:${receiptId}:${deviceCode}:${recRaw.appState}`,
+        `${notificationId}:${receiptId}:${deviceCode}`,
         {
           record: recRaw as unknown as LayerCDeviceDeliveryRecord,
           platform: device.platform,
@@ -3722,6 +4174,10 @@ function evaluateLayerCInternal(
     });
   }
 
+  const seenClickNotificationKeys = new Set<string>();
+  const seenClickReceiptKeys = new Set<string>();
+  const deviceClickStateAtTime = new Map<string, string>();
+
   handoffs.forEach((handoffRaw, index) => {
     const pathPrefix = `layerC.clickHandoffs[${index}]`;
     if (!isPlainObject(handoffRaw)) {
@@ -3780,18 +4236,48 @@ function evaluateLayerCInternal(
       });
     }
 
+    if (notificationId && deviceCode) {
+      const notifClickKey = `${notificationId}:${deviceCode}`;
+      if (seenClickNotificationKeys.has(notifClickKey)) {
+        rejections.push({
+          code: "duplicate_click_handoff_observation",
+          layer: "C",
+          path: pathPrefix,
+          message:
+            "The same notification click on the same device cannot be recorded multiple times or reused across app states",
+        });
+      } else {
+        seenClickNotificationKeys.add(notifClickKey);
+      }
+    }
+    if (receiptId && deviceCode) {
+      const receiptClickKey = `${receiptId}:${deviceCode}`;
+      if (seenClickReceiptKeys.has(receiptClickKey)) {
+        rejections.push({
+          code: "duplicate_click_handoff_observation",
+          layer: "C",
+          path: pathPrefix,
+          message:
+            "The same receipt click on the same device cannot be recorded multiple times or reused across app states",
+        });
+      } else {
+        seenClickReceiptKeys.add(receiptClickKey);
+      }
+    }
+
     const matchedDelivery =
       notificationId &&
       receiptId &&
       deviceCode &&
       VALID_APP_STATES.has(appState)
         ? verifiedDeviceDeliveriesByKey.get(
-            `${notificationId}:${receiptId}:${deviceCode}:${appState}`,
+            `${notificationId}:${receiptId}:${deviceCode}`,
           )
         : undefined;
 
     if (
       !matchedDelivery ||
+      matchedDelivery.record.appState !== appState ||
       matchedDelivery.record.orderId !== orderId ||
       matchedDelivery.record.rideRef !== rideRef ||
       matchedDelivery.record.entrySlug !== entrySlug
@@ -3834,8 +4320,23 @@ function evaluateLayerCInternal(
           message:
             "Timestamps must satisfy deviceReceivedAtUtc <= clickedAtUtc <= openedAtUtc",
         });
-      } else if (tOpen > latestDeviceEventMs) {
-        latestDeviceEventMs = tOpen;
+      } else {
+        const clickTimeKey = `${deviceCode}:${tClick}`;
+        const priorClickState = deviceClickStateAtTime.get(clickTimeKey);
+        if (priorClickState && priorClickState !== appState) {
+          rejections.push({
+            code: "contradictory_device_app_state_timestamp",
+            layer: "C",
+            path: pathPrefix,
+            message:
+              "A single device cannot click notifications in contradictory appStates at the exact same timestamp",
+          });
+        } else {
+          deviceClickStateAtTime.set(clickTimeKey, appState);
+        }
+        if (tOpen > latestDeviceEventMs) {
+          latestDeviceEventMs = tOpen;
+        }
       }
     }
 
