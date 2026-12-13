@@ -2256,6 +2256,9 @@ def request_from_snapshot(snapshot: dict[str, Any]) -> DeliveryRequest:
 CODEX_DISPATCH_PAUSED = "codex_provider_paused"
 CHAIR_APPROVAL_RESOLVED = "chair_approval_resolved"
 CHAIR_REVIEW_CHANGED = "dispatch_chair_review_changed"
+STALE_TASK_DISPATCH = frozenset({
+    "dispatch_role_contract_changed", "dispatch_candidate_changed", "dispatch_acceptance_review_changed",
+})
 
 
 def start_worker_for_request(
@@ -2291,49 +2294,15 @@ def start_worker_for_request(
     agent = agent_config_for(config, request.agent_id)
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
-    acceptance_review_dispatch = False
-    if request.task_id and role:
-        task_map = task_index_from_status(config, load_status(config))
-        task = task_map.get(request.task_id)
-        snapshot_task = request_metadata.get("task") or {}
-        if task is None and snapshot_task.get("acceptance_review_request") is not None:
-            return False, "dispatch_acceptance_review_changed", None
-        if task is not None:
-            target = display_name_for(config, agent["id"])
-            if task.get(role) != target or not task_is_dispatch_eligible_for_agent(task, target, role):
-                return False, "dispatch_role_contract_changed", None
-            if role == "reviewer" and any(snapshot_task.get(key) != task.get(key)
-                                          for key in ("candidate_sha", "candidate_generation")):
-                return False, "dispatch_candidate_changed", None
-            review_request = snapshot_task.get("acceptance_review_request")
-            if role == "owner" and request.reason == "acceptance_ready_dispatch" and task.get("acceptance_review_request") is not None:
-                decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
-                if decision is None or decision.reason.value != request.reason or decision.target_agent != target:
-                    return False, "dispatch_acceptance_review_changed", None
-            if role == "reviewer" and (task.get("status") == "acceptance" or (
-                    isinstance(review_request, dict) and review_request.get("state") == "pending")):
-                current_request = pending_acceptance_review(task)
-                decision = resolve_domain_dispatch_target(task, task_map,
-                                                          ReadyDispatchPolicy.from_config(config))
-                if (current_request is None or review_request != current_request or decision is None
-                        or decision.reason.value != request.reason or decision.target_agent != target):
-                    return False, "dispatch_acceptance_review_changed", None
-                if any(w.get("task_id") == request.task_id and is_active_worker(w)
-                       for w in (state.get("workers") or {}).values()):
-                    return False, "dispatch_original_task_active", None
-                acceptance_review_dispatch = True
-            request.metadata.update({"dispatch_role": role, "dispatch_task_id": request.task_id,
-                                     "dispatch_agent": target,
-                                     "dispatch_candidate_sha": task.get("candidate_sha") or "",
-                                     "dispatch_candidate_generation": task.get("candidate_generation") or ""})
-    # Queued work and retry snapshots may predate a pause or model reload.
-    # Recheck after the assignment guards, before provisioning a worktree.
+    target = display_name_for(config, agent["id"])
     adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
-    if adapter_name == "codex" and is_agent_dispatch_paused(
-        config, state, agent["id"], provider_report=provider_report or {"providers": {}},
-        request_metadata=request_metadata,
-    ):
-        return False, CODEX_DISPATCH_PAUSED, None
+    task_payload = request_metadata.get("task")
+    task_payload = task_payload if isinstance(task_payload, dict) else {}
+    review_request = task_payload.get("acceptance_review_request")
+    acceptance_review_dispatch = (
+        bool(request.task_id) and role == "reviewer"
+        and isinstance(review_request, dict) and review_request.get("state") == "pending"
+    )
     admission_state = state
     if parent_run_id and queue_event_id and (
         adapter_name == "codex" or request.reason == "chair_review:approval_triage"
@@ -2348,6 +2317,46 @@ def start_worker_for_request(
                 **state,
                 "workers": {key: item for key, item in workers.items() if key != parent_run_id},
             }
+
+    def check_task_dispatch() -> str | None:
+        # Direct retries bypass process_queue. Recompute the decision from a
+        # fresh board, but never replace a snapshot's candidate with a new one.
+        task_map = task_index_from_status(config, load_status(config))
+        task = task_map.get(request.task_id)
+        if task is None or task_payload.get("id", request.task_id) != request.task_id:
+            return "dispatch_acceptance_review_changed" if review_request is not None else "dispatch_role_contract_changed"
+        if task.get(role) != target or not task_is_dispatch_eligible_for_agent(task, target, role):
+            return "dispatch_role_contract_changed"
+        if any(task_payload.get(key) != task.get(key) for key in ("candidate_sha", "candidate_generation")):
+            return "dispatch_candidate_changed"
+        decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
+        if decision is None or decision.reason.value != request.reason or decision.target_agent != target:
+            if acceptance_review_dispatch or request.reason == "acceptance_ready_dispatch":
+                return "dispatch_acceptance_review_changed"
+            return "dispatch_role_contract_changed"
+        if role == "reviewer" and (acceptance_review_dispatch or task.get("status") == "acceptance"):
+            current_request = pending_acceptance_review(task)
+            if current_request is None or review_request != current_request:
+                return "dispatch_acceptance_review_changed"
+            if any(w.get("task_id") == request.task_id and is_active_worker(w)
+                   for w in admission_state.get("workers", {}).values()):
+                return "dispatch_original_task_active"
+        return None
+
+    if request.task_id and role:
+        if block := check_task_dispatch():
+            return False, block, None
+        request.metadata.update({"dispatch_role": role, "dispatch_task_id": request.task_id,
+                                 "dispatch_agent": target,
+                                 "dispatch_candidate_sha": task_payload.get("candidate_sha") or "",
+                                 "dispatch_candidate_generation": task_payload.get("candidate_generation") or ""})
+    # Queued work and retry snapshots may predate a pause or model reload.
+    # Recheck after the assignment guards, before provisioning a worktree.
+    if adapter_name == "codex" and is_agent_dispatch_paused(
+        config, state, agent["id"], provider_report=provider_report or {"providers": {}},
+        request_metadata=request_metadata,
+    ):
+        return False, CODEX_DISPATCH_PAUSED, None
     admission = resource_admission_decision(config, admission_state, request_metadata, agent_id=agent["id"])
     if not admission.allowed:
         reason = f"resource_admission:{admission.reason}"
@@ -2426,28 +2435,14 @@ def start_worker_for_request(
     )
     attach_workspace_metadata(config, request, workspace_root, task_branch, base_branch, workspace_source)
 
-    task_payload = request_metadata.get("task")
-    task_payload = task_payload if isinstance(task_payload, dict) else {}
-    if acceptance_review_dispatch and (
-            workspace_root == config_path(config, "status_file").parent.resolve()
-            or workspace_source not in {"existing_review_worktree", "created_review_worktree"}
-            or task_branch != task_payload.get("candidate_sha")):
-        return False, "reviewer_workspace_unavailable:acceptance_review_requires_pinned_workspace", None
     if acceptance_review_dispatch:
-        # Provisioning can fetch/create a worktree. Revalidate immediately at
-        # delivery so a request resolved/reassigned during that I/O cannot run.
-        current_map = task_index_from_status(config, load_status(config))
-        current_task = current_map.get(request.task_id) or {}
-        current_request = pending_acceptance_review(current_task)
-        current_decision = resolve_domain_dispatch_target(current_task, current_map, ReadyDispatchPolicy.from_config(config))
-        if (current_request is None or current_request != task_payload.get("acceptance_review_request")
-                or current_decision is None or current_decision.reason.value != request.reason
-                or current_decision.target_agent != request.metadata["dispatch_agent"]
-                or not task_is_dispatch_eligible_for_agent(current_task, current_decision.target_agent, "reviewer")):
-            return False, "dispatch_acceptance_review_changed", None
-        if any(w.get("task_id") == request.task_id and is_active_worker(w)
-               for w in (state.get("workers") or {}).values()):
-            return False, "dispatch_original_task_active", None
+        if (workspace_root == config_path(config, "status_file").parent.resolve()
+                or workspace_source not in {"existing_review_worktree", "created_review_worktree"}
+                or task_branch != task_payload.get("candidate_sha")):
+            return False, "reviewer_workspace_unavailable:acceptance_review_requires_pinned_workspace", None
+        # Worktree provisioning can fetch/create a detached candidate checkout.
+        if block := check_task_dispatch():
+            return False, block, None
     if (
         role == "reviewer"
         and workspace_source in ("unresolvable_pinned_candidate", "fallback_canonical")
@@ -5296,6 +5291,12 @@ def retry_due_workers(
             worker["status"] = "retried"
             worker["superseded_by_run_id"] = outcome
             worker["last_event_at"] = utc_now()
+        elif outcome in STALE_TASK_DISPATCH:
+            # Release this event for the ready dispatcher without counting
+            # an obsolete assignment as a failed launch or killing a live PID.
+            if not pid_is_alive(worker.get("pid")):
+                changed = supersede_worker(config, state, worker, alive=False, reason=outcome, console_reason="") or changed
+            continue
         elif outcome == CHAIR_APPROVAL_RESOLVED:
             # The review and its backoff attempts were retired together.
             changed = True
