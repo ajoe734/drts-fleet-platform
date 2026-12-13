@@ -263,6 +263,12 @@ import type { CertificateE04Snapshot } from "../certificate-support/certificate-
 import type { MessageEvent } from "@nestjs/common";
 import { EMPTY, type Observable } from "rxjs";
 
+type DispatchOrderOptions = {
+  required?: boolean;
+  /** Only the server-side executor starts an offer round with the job. */
+  autonomous?: boolean;
+};
+
 type DeferredVoiceOrderProjection = {
   order: OwnedOrderRecord;
   finalize: () => Promise<void>;
@@ -6077,7 +6083,7 @@ export class OwnedMobilityService
     command: DispatchOrderCommand,
     requestId?: string,
     idempotencyKeyHeader?: string,
-    options?: { required?: boolean },
+    options?: DispatchOrderOptions,
   ): MaybePromise<any> {
     const resolvedKey =
       idempotencyKeyHeader?.trim() ||
@@ -6094,7 +6100,7 @@ export class OwnedMobilityService
       );
     }
 
-    return this._executeDispatchOrder(orderId, command, requestId);
+    return this._executeDispatchOrder(orderId, command, requestId, options);
   }
 
   private async _executeDispatchOrderIdempotent(
@@ -6102,7 +6108,7 @@ export class OwnedMobilityService
     command: DispatchOrderCommand,
     resolvedKey?: string,
     requestId?: string,
-    options?: { required?: boolean },
+    options?: DispatchOrderOptions,
   ): Promise<any> {
     const order = this.requireOrder(orderId);
     const scope = `dispatch:order:${orderId}:assign`;
@@ -6124,7 +6130,7 @@ export class OwnedMobilityService
           orderId,
           command,
           requestId,
-          options?.required === true,
+          options,
         );
         return {
           data: res,
@@ -6140,13 +6146,14 @@ export class OwnedMobilityService
     orderId: string,
     command: DispatchOrderCommand,
     requestId?: string,
-    awaitPersistence = false,
+    options?: DispatchOrderOptions,
   ) {
     return this.afterMaybePromise(
       this.prepareDispatchOrder(
         this.cloneOrder(this.requireOrder(orderId)),
         command,
         requestId,
+        options?.autonomous ? "automatic" : "open_job",
       ),
       (prepared) => {
         const pending = this.persistChanges(
@@ -6159,7 +6166,7 @@ export class OwnedMobilityService
         // HTTP dispatch must acknowledge its own job/attempt writes before another
         // instance can consume the returned ID. Internal synchronous callers retain
         // their original contract; unrelated workflow writes are not awaited here.
-        if (awaitPersistence && pending)
+        if (options?.required && pending)
           return pending.then(() => prepared.apply());
         return prepared.apply();
       },
@@ -6170,6 +6177,7 @@ export class OwnedMobilityService
     order: OwnedOrderRecord,
     command: DispatchOrderCommand,
     requestId?: string,
+    purpose: "automatic" | "open_job" = "automatic",
   ) {
     const orderId = order.orderId;
     if (
@@ -6203,8 +6211,18 @@ export class OwnedMobilityService
       );
     }
     this.assertDispatchComplianceGatesClear(order);
+    // Ops opens a job before picking the driver. In the confirmation window,
+    // treating an empty automatic shortlist as no manual supply would put the
+    // reservation on exception hold and disable the picker. A subsequent offer
+    // round still selects and rechecks candidates against the driver's radius.
+    const manualReservation =
+      purpose === "open_job" &&
+      order.dispatchSemantics === "reservation" &&
+      order.status !== "redispatch_required";
     return this.afterMaybePromise(
-      this.automaticDispatchCandidates(order),
+      manualReservation
+        ? this.listEligibleDispatchCandidates(order)
+        : this.automaticDispatchCandidates(order),
       (candidates) =>
         this.prepareMatchingJob(order, command, candidates, requestId),
     );

@@ -138,7 +138,7 @@ export class OwnedAutonomousDispatchExecutorService {
         { mode: "auto" },
         requestId,
         opKey,
-        { required: true },
+        { required: true, autonomous: true },
       );
       await this.ownedMobilityService.prepareOrderAction({ orderId });
       job = this.ownedMobilityService.requireDispatchJob(
