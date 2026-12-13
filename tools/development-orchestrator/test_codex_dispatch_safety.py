@@ -1005,11 +1005,11 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertEqual(state["workers"][record["run_id"]]["metadata"]["codex_model"], "new")
         self.assertEqual(self.probe.call_count, 4)
 
-    def _task_tick_setup(self, task):
+    def _task_tick_setup(self, task, *, models=("old", "new")):
         self.config["ready_dispatcher"] = {"max_tasks_per_agent": 1, "helper_claim": {"enabled": False}}
         self.config["worker_retry"] = dict(ONE_RETRY, fallback_mode="none")
         self._enable_disk_guard()
-        self._chair_setup(models=("old", "new"))
+        self._chair_setup(models=models)
         self.config["chair_review"]["enabled"] = False
         self.config["schema"].update(status_field="status", assignee_field="owner", reviewer_field="reviewer")
         self.board["tasks"] = [task]
@@ -1103,11 +1103,27 @@ class DispatchSafetyTests(unittest.TestCase):
                              (event_id, 2, 1))
             self.assertEqual(self.spawn.call_count, 2)
 
-    def _check_task_model_probe(self, task, *, change=None, request_change=None, retry=False):
+    def test_task_retry_acceptance_waits_for_live_parent(self):
+        self._task_tick_setup(requested_task())
+        state = self._chair_tick(0)
+        first, = state["workers"].values()
+        runtime.schedule_worker_retry(self.config, first, "transient")
+        runtime.save_runtime_state(self.config, state)
+        state = self._chair_tick(10)
+        self.assertEqual(self.spawn.call_count, 1)
+        self.assertEqual(state["workers"][first["run_id"]]["status"], "retry_backoff")
+        self.alive.side_effect = lambda pid: pid != first["pid"]
+        state = self._chair_tick(30)
+        retry, = (w for w in state["workers"].values() if w["status"] == "running")
+        self.assertEqual((retry["queue_event_id"], retry["attempt_count"], retry["retry_count"]),
+                         (first["queue_event_id"], 2, 1))
+        self.assertEqual(self.spawn.call_count, 2)
+
+    def _check_task_model_probe(self, task, *, change=None, request_change=None, retry=False, compatible=True):
         if retry:
             self._task_retry_after_disk_wait(task)
         else:
-            self._task_tick_setup(task)
+            self._task_tick_setup(task, models=("old", "new") if compatible else ("new",))
         original_probe = self.probe.side_effect
         starts = []
 
@@ -1164,6 +1180,9 @@ class DispatchSafetyTests(unittest.TestCase):
         worker, = self._chair_tick(2)["workers"].values()
         self.assertEqual(worker["request_snapshot"]["metadata"]["dispatch_candidate_generation"], "next")
         self.spawn.assert_called_once()
+
+    def test_task_model_probe_failed_preflight_drops_replaced_generation(self):
+        self._check_task_model_probe(self._review_task(), change={"candidate_generation": "next"}, compatible=False)
 
     def test_task_model_probe_review_integrating(self):
         self._check_task_model_probe(self._review_task(), change={"status": "integrating"})
