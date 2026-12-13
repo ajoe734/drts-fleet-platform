@@ -52,10 +52,7 @@ COPY --from=build /deploy/worker/node_modules ./worker/node_modules
 COPY --from=build /deploy/worker/package.json ./worker/package.json
 COPY --from=build /workspace/apps/voice-media-worker/dist ./worker/dist
 
-COPY tools/voice-d2-live-provider/ari-loopback-leg.mjs ./d2-lib/ari-loopback-leg.mjs
-COPY tools/voice-d2-live-provider/loopback-ws.mjs ./d2-lib/loopback-ws.mjs
-COPY tools/voice-d2-live-provider/synthetic-audio.mjs ./d2-lib/synthetic-audio.mjs
-COPY tools/voice-d2-live-provider/budget-and-privacy.mjs ./d2-lib/budget-and-privacy.mjs
+COPY tools/voice-d2-live-provider/*.mjs ./d2-lib/
 
 COPY tests/e2e/voice-audio/sip-to-llm-sim/ ./sim/
 
