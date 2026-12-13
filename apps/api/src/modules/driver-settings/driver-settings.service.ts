@@ -133,7 +133,7 @@ export class DriverSettingsService implements OnModuleInit {
           autoAcceptEnabled: command.autoAcceptEnabled,
         }),
         ...(preferences && {
-          autoAcceptByPlatform: { owned: preferences.owned },
+          autoAcceptByPlatform: { owned: preferences.owned === true },
         }),
         ...(command.maxAcceptRadius !== undefined && {
           maxAcceptRadius: command.maxAcceptRadius,

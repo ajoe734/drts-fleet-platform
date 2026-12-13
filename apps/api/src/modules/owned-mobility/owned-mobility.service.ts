@@ -235,6 +235,8 @@ import { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligib
 import { SandboxFallbackCostPolicyResolverService } from "../billing-settlement/sandbox-fallback-cost-policy-resolver.service";
 import { RuntimeEligibilityEvaluator } from "../vehicle-eligibility/runtime-eligibility-evaluator.service";
 import { ServiceAreaService } from "../service-area/service-area.service";
+import { DriverSettingsService } from "../driver-settings/driver-settings.service";
+import { withinOwnedDispatchRadius } from "../driver-settings/owned-dispatch-radius";
 import { PlatformPresenceService } from "../platform-presence/platform-presence.service";
 import {
   OWNED_MOBILITY_MULTI_TAXI_TRIP_COMPLETED_EVENT,
@@ -711,6 +713,9 @@ export class OwnedMobilityService
     private readonly referralFareRepository?: PassengerFareRepository,
     @Optional() private readonly referralComplaintService?: ComplaintService,
     @Optional() private readonly multiTaxiRepository?: MultiTaxiRepository,
+    // Required in Nest. Preserve positional construction by existing callers.
+    @Inject(DriverSettingsService)
+    private readonly driverSettingsService?: DriverSettingsService,
   ) {}
 
   private _fallbackIdempotencyService?: IdempotencyService;
@@ -811,7 +816,7 @@ export class OwnedMobilityService
     const order = this.requireOrder(orderId);
     await this.prepareDispatchEligibility(order);
     return this.excludePlatformPresenceBlockedCandidates(
-      this.listEligibleDispatchCandidates(order),
+      await this.automaticDispatchCandidates(order),
     );
   }
 
@@ -6113,24 +6118,28 @@ export class OwnedMobilityService
     requestId?: string,
     awaitPersistence = false,
   ) {
-    const prepared = this.prepareDispatchOrder(
-      this.cloneOrder(this.requireOrder(orderId)),
-      command,
-      requestId,
-    );
-    const pending = this.persistChanges(
-      {
-        ...prepared.changes,
-        orders: prepared.shouldPersistOrder ? prepared.changes.orders : [],
+    return this.afterMaybePromise(
+      this.prepareDispatchOrder(
+        this.cloneOrder(this.requireOrder(orderId)),
+        command,
+        requestId,
+      ),
+      (prepared) => {
+        const pending = this.persistChanges(
+          {
+            ...prepared.changes,
+            orders: prepared.shouldPersistOrder ? prepared.changes.orders : [],
+          },
+          "dispatch_order",
+        );
+        // HTTP dispatch must acknowledge its own job/attempt writes before another
+        // instance can consume the returned ID. Internal synchronous callers retain
+        // their original contract; unrelated workflow writes are not awaited here.
+        if (awaitPersistence && pending)
+          return pending.then(() => prepared.apply());
+        return prepared.apply();
       },
-      "dispatch_order",
     );
-    // HTTP dispatch must acknowledge its own job/attempt writes before another
-    // instance can consume the returned ID. Internal synchronous callers retain
-    // their original contract; unrelated workflow writes are not awaited here.
-    if (awaitPersistence && pending)
-      return pending.then(() => prepared.apply());
-    return prepared.apply();
   }
 
   private prepareDispatchOrder(
@@ -6170,7 +6179,20 @@ export class OwnedMobilityService
       );
     }
     this.assertDispatchComplianceGatesClear(order);
-    const candidates = this.listEligibleDispatchCandidates(order);
+    return this.afterMaybePromise(
+      this.automaticDispatchCandidates(order),
+      (candidates) =>
+        this.prepareMatchingJob(order, command, candidates, requestId),
+    );
+  }
+
+  private prepareMatchingJob(
+    order: OwnedOrderRecord,
+    command: DispatchOrderCommand,
+    candidates: DispatchCandidate[],
+    requestId?: string,
+  ) {
+    const orderId = order.orderId;
     const now = new Date().toISOString();
     const isReservation = order.dispatchSemantics === "reservation";
     const initialReservationHoldStatus = order.reservationHoldStatus;
@@ -6787,7 +6809,7 @@ export class OwnedMobilityService
       order.dispatchAttemptCount += 1;
       order.lastDispatchFailureReason = command.reasonCode;
       order.updatedAt = now;
-      const prepared = this.prepareDispatchOrder(
+      const prepared = await this.prepareDispatchOrder(
         order,
         { mode: "auto" },
         requestId,
@@ -12455,7 +12477,7 @@ export class OwnedMobilityService
           )
         )
           return null;
-        const pending = prepare(current.order);
+        const pending = await prepare(current.order);
         if (pending) await repository.persistOrderWorkflow(tx, pending.changes);
         return pending;
       });
@@ -12463,7 +12485,7 @@ export class OwnedMobilityService
       prepared.apply();
       return true;
     }
-    const prepared = prepare(this.requireOrder(orderId));
+    const prepared = await prepare(this.requireOrder(orderId));
     if (!prepared) return false;
     await this.persistChangesRequired(
       prepared.changes,
@@ -16631,6 +16653,46 @@ export class OwnedMobilityService
         { vehicleId },
       );
     }
+  }
+
+  private isOwnedMatching(order: OwnedOrderRecord) {
+    return (
+      order.orderDomain === "owned" &&
+      order.runtimeProfileCode !== "multi_taxi_direct" &&
+      (order.serviceBucket === "standard_taxi" ||
+        order.serviceBucket === "business_dispatch") &&
+      !this.forwarderSourceMap.has(order.orderId)
+    );
+  }
+
+  // Ops' manual picker and explicit assign/reassign retain their existing
+  // eligibility checks. Only automated matching consumes this preference.
+  private automaticDispatchCandidates(
+    order: OwnedOrderRecord,
+  ): MaybePromise<DispatchCandidate[]> {
+    if (!this.isOwnedMatching(order) || !this.driverSettingsService)
+      return this.listEligibleDispatchCandidates(order);
+    return this.matchWithinDriverRadius(order, this.driverSettingsService);
+  }
+
+  private async matchWithinDriverRadius(
+    order: OwnedOrderRecord,
+    settings: DriverSettingsService,
+  ) {
+    await this.regulatoryRegistryService.prepareDispatchSupply(
+      order.serviceBucket,
+    );
+    const candidates = this.listEligibleDispatchCandidates(order);
+    const preferences = await settings.readForDispatch(
+      candidates.map((candidate) => candidate.driverId),
+    );
+    return candidates.filter((candidate) =>
+      withinOwnedDispatchRadius(
+        order.pickup,
+        candidate,
+        preferences.get(candidate.driverId)?.maxAcceptRadius,
+      ),
+    );
   }
 
   private listEligibleDispatchCandidates(order: OwnedOrderRecord) {
