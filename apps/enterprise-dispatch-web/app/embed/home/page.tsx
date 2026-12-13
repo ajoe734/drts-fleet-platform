@@ -4,13 +4,12 @@ import { ECard, entBtnStyle } from "@/components/ent-kit";
 import {
   createEnterpriseDispatchSessionClient,
   formatEnterpriseBookingTime,
-  selectActiveEnterpriseTrip,
 } from "@/lib/api-client";
 import { enterpriseThemeCompact as tc } from "@/lib/enterprise-theme";
 import { getServerLocale } from "@/lib/server-locale";
 import { t, type TranslationKey } from "@/lib/translations";
-import { getEmbedAccess } from "../access.server";
-import { upcoming } from "../booking-status";
+import { embedFailure, getEmbedAccess } from "../access.server";
+import { activeTrip, upcoming } from "../booking-status";
 
 export default async function EmbedHomePage() {
   const locale = await getServerLocale();
@@ -19,11 +18,14 @@ export default async function EmbedHomePage() {
     return <EmbedGate locale={locale} kind={access.kind} />;
   const { session, host } = access;
   const tr = (key: TranslationKey) => t(key, undefined, locale);
-  const bookings = await upcoming(
-    createEnterpriseDispatchSessionClient(session),
-    session.tenantId,
-  ).catch(() => null);
-  const active = bookings && selectActiveEnterpriseTrip(bookings);
+  const client = createEnterpriseDispatchSessionClient(session);
+  let bookings, active;
+  try {
+    bookings = await upcoming(client, session.tenantId);
+    active = await activeTrip(client, session.tenantId);
+  } catch (error) {
+    return <EmbedGate locale={locale} kind={embedFailure(error)} />;
+  }
   return (
     <EmbedFrame
       locale={locale}
@@ -55,9 +57,7 @@ export default async function EmbedHomePage() {
         </Link>
       )}
       <ECard t={tc} title={tr("home.upcoming.title")}>
-        {!bookings ? (
-          <p role="status">{tr("gate.degraded.title")}</p>
-        ) : !bookings.length ? (
+        {!bookings.length ? (
           <p>{tr("home.upcoming.empty")}</p>
         ) : (
           bookings.slice(0, 3).map((item) => (

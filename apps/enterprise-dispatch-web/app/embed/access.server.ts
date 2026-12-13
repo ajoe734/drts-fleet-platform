@@ -12,6 +12,13 @@ export type EmbedDenial =
   | Exclude<EnterpriseEmbedStateKind, "handoff-ok">
   | "degraded";
 
+export function embedFailure(error: unknown) {
+  const status = (error as { statusCode?: number } | null)?.statusCode;
+  if (status === 401) return "reauth-required";
+  if (status === 403) return "unsupported-host";
+  return "degraded";
+}
+
 export type EmbedAccess =
   | { kind: EmbedDenial }
   | {

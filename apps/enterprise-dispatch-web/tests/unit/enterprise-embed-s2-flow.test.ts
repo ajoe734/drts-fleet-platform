@@ -1059,3 +1059,29 @@ it("binds retries to the confirmed command, even when the original fields change
   expect(state.posts[1]?.body).toBe(state.posts[0]?.body);
   expect(JSON.parse(String(state.posts[1]?.body)).passengerId).toBe("p1");
 });
+
+it("rechecks list identity and active status against the latest detail", async () => {
+  const state = bookingApi();
+  state.bookings = [[{ ...state.record, orderStatus: "on_trip" }]];
+  state.record.status = "completed";
+  state.record.orderStatus = "completed";
+  const view = render(await app.page("trip"));
+  expect(view.container.textContent).toContain("目前沒有進行中的行程");
+  const request = fetchBoundary.mock.calls.find(
+    ([url]) => new URL(url).pathname === "/api/tenant/bookings",
+  )!;
+  const query = new URL(request[0]).searchParams;
+  expect(request[1]?.method).toBe("GET");
+  expect(new Headers(request[1]?.headers).get("x-tenant-id")).toBe(
+    booking.tenantId,
+  );
+  expect(query.get("orderStatus")?.split(",")).toContain("on_trip");
+  expect(query.has("dateFrom")).toBe(false);
+  expect(query.get("subtype")).toBe("enterprise_dispatch");
+  state.record.status = "active";
+  state.record.orderStatus = "on_trip";
+  state.record.partnerProgramId = "partner";
+  view.rerender(await app.page("trip"));
+  expect(view.container.textContent).toContain("找不到這筆預約");
+  expect(view.container.textContent).not.toContain(booking.passenger.name);
+});

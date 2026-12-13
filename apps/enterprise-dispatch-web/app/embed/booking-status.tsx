@@ -12,13 +12,12 @@ import {
   formatEnterpriseBookingTime,
   getEnterpriseOrderStatusTone,
   isEnterpriseActiveTripStatus,
-  selectActiveEnterpriseTrip,
   type EnterpriseDispatchTenantClient,
 } from "@/lib/api-client";
 import { enterpriseThemeCompact as tc } from "@/lib/enterprise-theme";
 import { getServerLocale } from "@/lib/server-locale";
 import { t, type TranslationKey } from "@/lib/translations";
-import { getEmbedAccess } from "./access.server";
+import { embedFailure, getEmbedAccess } from "./access.server";
 
 export type BookingQuery = {
   bookingId?: string | string[];
@@ -57,17 +56,11 @@ const approvalStates: Record<TenantBookingApprovalState, boolean> = {
   cancelled_by_re_evaluation: false,
 };
 
-function matchesBooking(
-  record: BookingRecord,
-  tenantId: string,
-  bookingId: string,
-  orderId: unknown,
-) {
+function isEnterpriseBooking(record: BookingRecord, tenantId: string) {
   return (
     record?.tenantId === tenantId &&
-    record.bookingId === bookingId &&
+    identifier(record.bookingId) &&
     identifier(record.orderId) &&
-    (orderId === undefined || orderId === record.orderId) &&
     !record.partnerId &&
     !record.partnerProgramId &&
     !record.partnerEntrySlug &&
@@ -80,6 +73,46 @@ function matchesBooking(
     typeof record.dropoff?.address === "string" &&
     typeof record.passenger?.name === "string"
   );
+}
+
+function isActiveTrip(record: BookingRecord) {
+  return (
+    record.status === "active" &&
+    approvalStates[record.approvalState] &&
+    isEnterpriseActiveTripStatus(record.orderStatus)
+  );
+}
+
+// The dashboard contains only the next five reservations. Search active
+// orders without a lower date bound, including trips already under way.
+export async function activeTrip(
+  client: EnterpriseDispatchTenantClient,
+  tenantId: string,
+) {
+  const now = Date.now();
+  let nearest: BookingRecord | null = null;
+  for (let page = 1; ; page++) {
+    const { items, pagination } = await client.queryBookings({
+      bookingStatus: "active",
+      orderStatus: OWNED_ORDER_STATUSES.filter(isEnterpriseActiveTripStatus),
+      serviceBucket: "business_dispatch",
+      subtype: "enterprise_dispatch",
+      page,
+      pageSize: 100,
+    });
+    for (const record of items) {
+      if (!isEnterpriseBooking(record, tenantId) || !isActiveTrip(record))
+        continue;
+      if (record.orderStatus === "on_trip") return record;
+      if (
+        !nearest ||
+        Math.abs(Date.parse(record.reservationWindowStart) - now) <
+          Math.abs(Date.parse(nearest.reservationWindowStart) - now)
+      )
+        nearest = record;
+    }
+    if (!items.length || !(page < pagination.totalPages)) return nearest;
+  }
 }
 
 export async function renderBookingStatus(
@@ -98,9 +131,7 @@ export async function renderBookingStatus(
   let message: TranslationKey = "submitted.status.missingId";
   try {
     if (screen === "trip" && bookingId === undefined) {
-      const active = selectActiveEnterpriseTrip(
-        await upcoming(client, session.tenantId),
-      );
+      const active = await activeTrip(client, session.tenantId);
       bookingId = active?.bookingId;
       orderId = active?.orderId;
       message = "trip.empty.title";
@@ -110,25 +141,21 @@ export async function renderBookingStatus(
       (orderId === undefined || identifier(orderId))
     ) {
       const record = await client.getBooking(bookingId);
-      if (!matchesBooking(record, session.tenantId, bookingId, orderId)) {
-        message = "bookingLifecycle.detail.notFound.title";
-      } else if (
-        screen === "trip" &&
-        !isEnterpriseActiveTripStatus(record.orderStatus)
+      if (
+        !isEnterpriseBooking(record, session.tenantId) ||
+        record.bookingId !== bookingId ||
+        (orderId !== undefined && record.orderId !== orderId)
       ) {
+        message = "bookingLifecycle.detail.notFound.title";
+      } else if (screen === "trip" && !isActiveTrip(record)) {
         message = "trip.empty.title";
       } else booking = record;
     }
   } catch (error) {
     const status = (error as { statusCode?: number } | null)?.statusCode;
-    if (status === 401 || status === 403) {
-      return (
-        <EmbedGate
-          kind={status === 401 ? "reauth-required" : "unsupported-host"}
-          locale={locale}
-        />
-      );
-    }
+    const reason = embedFailure(error);
+    if (reason !== "degraded")
+      return <EmbedGate kind={reason} locale={locale} />;
     message =
       status === 404
         ? "bookingLifecycle.detail.notFound.title"
@@ -230,7 +257,7 @@ export async function renderBookingStatus(
               {tr("trip.detail")}
             </Link>
           )}
-          {screen === "booking" && isEnterpriseActiveTripStatus(status) && (
+          {screen === "booking" && isActiveTrip(booking) && (
             <Link
               href={`/embed/trip?bookingId=${encodeURIComponent(booking.bookingId)}`}
               style={entBtnStyle(tc, { variant: "primary", block: true })}

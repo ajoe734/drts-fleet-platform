@@ -21,6 +21,7 @@ export const ENTERPRISE_DISPATCH_TENANT_API_GAP_MAP = {
     routes: [
       "GET /api/auth/session",
       "GET /api/tenant/dashboard",
+      "GET /api/tenant/bookings",
       "GET /api/tenant/passengers",
       "GET /api/tenant/addresses",
       "GET /api/tenant/cost-centers",
@@ -33,6 +34,7 @@ export const ENTERPRISE_DISPATCH_TENANT_API_GAP_MAP = {
     ],
     clientMethods: [
       "getDashboardSummary",
+      "queryBookings",
       "getBookingDirectory",
       "getBookingPolicyPreview",
       "createBooking",
