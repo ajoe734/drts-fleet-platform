@@ -75,10 +75,7 @@ export class OwnedAutonomousDispatchExecutorService {
     OwnedAutonomousDispatchExecutorService.name,
   );
   private readonly receipts = new Map<string, AutonomousDispatchReceipt>();
-  private readonly pendingOffers = new Map<
-    string,
-    Promise<AutonomousDispatchOfferResult>
-  >();
+  private readonly pendingOperations = new Map<string, Promise<unknown>>();
   private readonly inMemReservations: InMemDispatchReservation[] = [];
   private readonly outboxRecords: ConsumerNotificationOutboxRecord[] = [];
 
@@ -95,23 +92,20 @@ export class OwnedAutonomousDispatchExecutorService {
     private readonly idempotencyService?: IdempotencyService,
   ) {}
 
-  // Replays that arrive after assignment but before acceptance must wait for
-  // the final receipt, not return the intermediate pending task.
-  private async runOfferOnce(
-    key: string,
-    issue: () => Promise<AutonomousDispatchOfferResult>,
-  ): Promise<AutonomousDispatchOfferResult> {
+  // A retry can arrive while the next offer is being accepted. Coalesce
+  // identical operations until their final receipt is available. Failures
+  // without a receipt remain retryable. DB locks still arbitrate other peers.
+  private async runOnce<T>(key: string, issue: () => Promise<T>): Promise<T> {
     const receipt = this.getReceipt(key);
-    if (receipt)
-      return receipt.result as unknown as AutonomousDispatchOfferResult;
-    const pending = this.pendingOffers.get(key);
-    if (pending) return pending;
+    if (receipt) return receipt.result as T;
+    const pending = this.pendingOperations.get(key);
+    if (pending) return pending as Promise<T>;
     const work = issue();
-    this.pendingOffers.set(key, work);
+    this.pendingOperations.set(key, work);
     try {
       return await work;
     } finally {
-      this.pendingOffers.delete(key);
+      this.pendingOperations.delete(key);
     }
   }
 
@@ -125,7 +119,7 @@ export class OwnedAutonomousDispatchExecutorService {
   ): Promise<AutonomousDispatchOfferResult> {
     const opKey =
       options?.idempotencyKey ?? `order:${orderId}:request_dispatch`;
-    return this.runOfferOnce(opKey, () =>
+    return this.runOnce(opKey, () =>
       this.startDispatch(orderId, opKey, options?.requestId),
     );
   }
@@ -197,7 +191,7 @@ export class OwnedAutonomousDispatchExecutorService {
     }
 
     const offerOpKey = `job:${job.dispatchJobId}:round:${round}:offer`;
-    return this.runOfferOnce(offerOpKey, () =>
+    return this.runOnce(offerOpKey, () =>
       this.issueOffer(order, job, round, offerOpKey, options),
     );
   }
@@ -607,65 +601,56 @@ export class OwnedAutonomousDispatchExecutorService {
     );
     const rejectOpKey = `assignment:${assignment.assignmentId}:reject`;
 
-    const existingReceipt = this.getReceipt(rejectOpKey);
-    if (existingReceipt) {
-      return existingReceipt.result as unknown as {
-        status: "rejected";
-        assignmentId: string;
-        taskId: string;
-        nextRound: number;
-        nextOffer: AutonomousDispatchOfferResult;
+    return this.runOnce(rejectOpKey, async () => {
+      await this.ownedMobilityService.rejectDriverTask(
+        taskId,
+        command,
+        options?.requestId,
+      );
+
+      if (!this.ownedMobilityRepository?.isEnabled()) {
+        this.releaseInMem(assignment.assignmentId);
+      }
+
+      const currentRound = assignment.assignmentVersion ?? 1;
+      const nextRound = currentRound + 1;
+
+      // SD §7.6: Accumulate all rejected/cancelled drivers for this job across rounds
+      const priorAssignments =
+        this.ownedMobilityService.getDispatchAssignmentsForOrder(task.orderId);
+      const excludedDriverIds = [
+        ...new Set([
+          task.driverId,
+          ...priorAssignments
+            .filter((a) => ["rejected", "cancelled"].includes(a.status))
+            .map((a) => a.driverId),
+        ]),
+      ];
+
+      // Trigger next round with rejected drivers excluded
+      const nextOffer = await this.executeOfferRound(task.orderId, {
+        round: nextRound,
+        excludedDriverIds,
+        ...(options?.requestId ? { requestId: options.requestId } : {}),
+      });
+
+      const result = {
+        status: "rejected" as const,
+        assignmentId: assignment.assignmentId,
+        taskId,
+        nextRound,
+        nextOffer,
       };
-    }
 
-    await this.ownedMobilityService.rejectDriverTask(
-      taskId,
-      command,
-      options?.requestId,
-    );
+      this.recordReceipt(
+        rejectOpKey,
+        "succeeded",
+        { taskId, reasonCode: command.reasonCode },
+        result as unknown as Record<string, unknown>,
+      );
 
-    if (!this.ownedMobilityRepository?.isEnabled()) {
-      this.releaseInMem(assignment.assignmentId);
-    }
-
-    const currentRound = assignment.assignmentVersion ?? 1;
-    const nextRound = currentRound + 1;
-
-    // SD §7.6: Accumulate all rejected/cancelled drivers for this job across rounds
-    const priorAssignments =
-      this.ownedMobilityService.getDispatchAssignmentsForOrder(task.orderId);
-    const excludedDriverIds = [
-      ...new Set([
-        task.driverId,
-        ...priorAssignments
-          .filter((a) => ["rejected", "cancelled"].includes(a.status))
-          .map((a) => a.driverId),
-      ]),
-    ];
-
-    // Trigger next round with rejected drivers excluded
-    const nextOffer = await this.executeOfferRound(task.orderId, {
-      round: nextRound,
-      excludedDriverIds,
-      ...(options?.requestId ? { requestId: options.requestId } : {}),
+      return result;
     });
-
-    const result = {
-      status: "rejected" as const,
-      assignmentId: assignment.assignmentId,
-      taskId,
-      nextRound,
-      nextOffer,
-    };
-
-    this.recordReceipt(
-      rejectOpKey,
-      "succeeded",
-      { taskId, reasonCode: command.reasonCode },
-      result as unknown as Record<string, unknown>,
-    );
-
-    return result;
   }
 
   /**
@@ -678,11 +663,15 @@ export class OwnedAutonomousDispatchExecutorService {
     command: AutonomousDispatchTimeoutCommand,
   ): Promise<AutonomousDispatchTimeoutResult> {
     const timeoutOpKey = `assignment:${command.targetAssignmentId}:timeout`;
-    const existingReceipt = this.getReceipt(timeoutOpKey);
-    if (existingReceipt) {
-      return existingReceipt.result as unknown as AutonomousDispatchTimeoutResult;
-    }
+    return this.runOnce(timeoutOpKey, () =>
+      this.expireAndRetry(command, timeoutOpKey),
+    );
+  }
 
+  private async expireAndRetry(
+    command: AutonomousDispatchTimeoutCommand,
+    timeoutOpKey: string,
+  ): Promise<AutonomousDispatchTimeoutResult> {
     const currentAssignment =
       this.ownedMobilityService.getActiveDispatchAssignmentForOrder(
         command.orderId,
