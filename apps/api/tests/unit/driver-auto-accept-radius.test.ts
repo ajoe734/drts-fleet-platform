@@ -200,6 +200,42 @@ describe("automatic matching and manual assignment", () => {
     ).toEqual([]);
   });
 
+  it.each(["radius", "movement", "expiry"])(
+    "does not issue an automatic offer after a change in %s since selection",
+    async (change) => {
+      const { mobility, settings, registry, orderId } = await fixture(2);
+      const { dispatchJobId } = await mobility.dispatchOrder(orderId, {
+        mode: "auto",
+      });
+      const [pair] =
+        await mobility.listEligibleDispatchCandidatesForOrder(orderId);
+      expect(pair?.driverId).toBe(driverId);
+      vi.setSystemTime(Date.parse(now) + (change === "expiry" ? 90_001 : 1));
+      if (change === "radius")
+        await settings.updateSettings(driverId, { maxAcceptRadius: 1 });
+      if (change === "movement")
+        await registry.recordDriverLocation({
+          driverId,
+          lat: pickup.lat + 0.1,
+          lng: pickup.lng,
+        });
+      await expect(
+        mobility.createDispatchAssignment(
+          mobility.requireDispatchJob(dispatchJobId),
+          mobility.requireOrder(orderId),
+          pair!.vehicleId,
+          driverId,
+          null,
+          undefined,
+          { dispatchAttemptSequence: 1 },
+        ),
+      ).rejects.toMatchObject({
+        code: "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT",
+      });
+      expect(mobility.getDriverTasksForOrder(orderId)).toHaveLength(0);
+    },
+  );
+
   it("keeps a qualified manual assignment outside the radius pending until manually accepted", async () => {
     const { mobility, settings, orderId } = await fixture(2);
     const { dispatchJobId } = await mobility.dispatchOrder(orderId, {

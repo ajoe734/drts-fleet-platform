@@ -4,6 +4,10 @@ import type {
   DriverLocationSnapshot,
 } from "@drts/contracts";
 import type { DatabaseService } from "../../common/db";
+import {
+  dispatchLocation,
+  type DispatchLocationRow,
+} from "./owned-dispatch-radius";
 
 // Only constructed by the server after creating an autonomous offer. A JSON
 // command submitted to the driver's manual accept endpoint cannot opt into it.
@@ -20,13 +24,7 @@ export async function lockOwnedAvailability(
   driverId: string,
   vehicleId: string,
 ): Promise<DriverLocationSnapshot | null> {
-  const { rows } = await tx.query<{
-    lat: number;
-    lng: number;
-    accuracy_m: number | null;
-    recorded_at: Date;
-    updated_at: Date;
-  }>(
+  const { rows } = await tx.query<DispatchLocationRow>(
     `SELECT loc.lat, loc.lng, loc.accuracy_m, loc.recorded_at, loc.updated_at
        FROM ops.phase1_driver_locations loc
        JOIN telemetry.driver_location_events event
@@ -59,12 +57,5 @@ export async function lockOwnedAvailability(
     [driverId],
   );
   if (mirrors.rows.some((mirror) => mirror.driver_id === driverId)) return null;
-  return {
-    driverId,
-    lat: row.lat,
-    lng: row.lng,
-    accuracyM: row.accuracy_m,
-    recordedAt: row.recorded_at.toISOString(),
-    updatedAt: row.updated_at.toISOString(),
-  };
+  return dispatchLocation(driverId, row);
 }

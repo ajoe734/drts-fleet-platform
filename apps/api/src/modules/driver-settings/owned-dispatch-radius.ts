@@ -1,4 +1,43 @@
-import type { AddressPayload, DispatchCandidate } from "@drts/contracts";
+import type {
+  AddressPayload,
+  DispatchCandidate,
+  DriverLocationSnapshot,
+} from "@drts/contracts";
+import type { DatabaseService } from "../../common/db";
+
+export interface DispatchLocationRow {
+  lat: number;
+  lng: number;
+  accuracy_m: number | null;
+  recorded_at: Date;
+  updated_at: Date;
+}
+
+export function dispatchLocation(
+  driverId: string,
+  row: DispatchLocationRow,
+): DriverLocationSnapshot {
+  return {
+    driverId,
+    lat: row.lat,
+    lng: row.lng,
+    accuracyM: row.accuracy_m,
+    recordedAt: row.recorded_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+  };
+}
+
+export async function lockDispatchLocation(
+  tx: Pick<DatabaseService, "query">,
+  driverId: string,
+) {
+  const { rows } = await tx.query<DispatchLocationRow>(
+    `SELECT lat, lng, accuracy_m, recorded_at, updated_at
+       FROM ops.phase1_driver_locations WHERE driver_id = $1 FOR SHARE`,
+    [driverId],
+  );
+  return rows[0] ? dispatchLocation(driverId, rows[0]) : null;
+}
 
 // Same thresholds as RuntimeEligibilityEvaluator and driver tracking. A
 // replayed offline upload must pass both device and server freshness checks.

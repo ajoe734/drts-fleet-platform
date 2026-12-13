@@ -243,7 +243,10 @@ import {
   lockOwnedAvailability,
 } from "../driver-settings/owned-auto-accept";
 import { DriverSettingsService } from "../driver-settings/driver-settings.service";
-import { withinOwnedDispatchRadius } from "../driver-settings/owned-dispatch-radius";
+import {
+  lockDispatchLocation,
+  withinOwnedDispatchRadius,
+} from "../driver-settings/owned-dispatch-radius";
 import { PlatformPresenceService } from "../platform-presence/platform-presence.service";
 import {
   OWNED_MOBILITY_MULTI_TAXI_TRIP_COMPLETED_EVENT,
@@ -840,8 +843,12 @@ export class OwnedMobilityService
     const replay = executor.getReceipt(key);
     const offer = await executor.requestDispatch(orderId, options);
     if (!replay) await this.tryAutoAcceptOffer(offer, options?.requestId);
-    if (offer.status === "offered" && offer.assignmentId &&
-        executor.getReceipt(`assignment:${offer.assignmentId}:accept`)?.status === "succeeded")
+    if (
+      offer.status === "offered" &&
+      offer.assignmentId &&
+      executor.getReceipt(`assignment:${offer.assignmentId}:accept`)?.status ===
+        "succeeded"
+    )
       return { ...offer, status: "already_assigned" as const };
     return offer;
   }
@@ -861,7 +868,11 @@ export class OwnedMobilityService
       return;
     const executor = this.getAutonomousDispatchExecutor();
     const operationKey = `assignment:${offer.assignmentId}:auto_accept`;
-    if (executor.getReceipt(operationKey) || executor.getReceipt(`assignment:${offer.assignmentId}:accept`)) return;
+    if (
+      executor.getReceipt(operationKey) ||
+      executor.getReceipt(`assignment:${offer.assignmentId}:accept`)
+    )
+      return;
     try {
       const settings = (
         await this.driverSettingsService.readForDispatch([offer.driverId])
@@ -8090,6 +8101,7 @@ export class OwnedMobilityService
             sandboxDispatchSnapshot,
             requestId,
           );
+          await this.recheckOfferRadius(bundle, tx);
           // SD §7.6: the new assignment row must exist before it can be
           // referenced by `dispatch_resource_reservations.assignment_id`,
           // which is an immediate (non-deferrable) FK against
@@ -8228,7 +8240,10 @@ export class OwnedMobilityService
           (bundle) =>
             this.afterMaybePromise(
               this.resolveSuccessfulFareQuoteAnomalies(bundle),
-              () => this.applyDispatchAssignmentBundle(bundle, requestId),
+              () =>
+                this.afterMaybePromise(this.recheckOfferRadius(bundle), () =>
+                  this.applyDispatchAssignmentBundle(bundle, requestId),
+                ),
             ),
         ),
       );
@@ -16971,6 +16986,42 @@ export class OwnedMobilityService
         order.serviceBucket === "business_dispatch") &&
       !this.forwarderSourceMap.has(order.orderId)
     );
+  }
+
+  // Candidate selection may predate a change in the driver's position or
+  // preferences. Only autonomous offers carry a round on their assignment.
+  private recheckOfferRadius(
+    { assignment, order }: DispatchAssignmentBundle,
+    tx?: OwnedMobilityQueryExecutor,
+  ): MaybePromise<void> {
+    const settings = this.driverSettingsService;
+    if (
+      !assignment.assignmentVersion ||
+      !settings ||
+      !this.isOwnedMatching(order)
+    )
+      return;
+    const { driverId } = assignment;
+    return settings.readForDispatch([driverId], tx).then(async (rows) => {
+      const currentLocation = tx
+        ? await lockDispatchLocation(tx, driverId)
+        : (await this.regulatoryRegistryService.getDriverTrackingStatus(driverId))
+            .currentLocation;
+      const preference = tx ? rows.get(driverId) : settings.getSettings(driverId);
+      if (
+        !withinOwnedDispatchRadius(
+          order.pickup,
+          { driverId, currentLocation },
+          preference?.maxAcceptRadius,
+        )
+      )
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT",
+          "The driver is no longer within the matching radius.",
+          { driverId, reasonCodes: ["OUTSIDE_DISPATCH_RADIUS"] },
+        );
+    });
   }
 
   // Ops' manual picker and explicit assign/reassign retain their existing
