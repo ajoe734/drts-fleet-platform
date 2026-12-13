@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type {
   BookingQualification,
+  BookingRequirements,
   VoiceResolvedLocation,
 } from "@drts/contracts";
 import type { Pool } from "pg";
@@ -63,13 +64,12 @@ function location(
     },
   };
 }
-const payload = {
+const journey = {
   pickupLocation: location("Synthetic pickup", fixture.pickup),
   dropoffLocation: location("Synthetic dropoff", fixture.dropoff),
   timing: { mode: "on_demand" },
-  passengerCount: 1,
-  luggageCount: 0,
 };
+const payload = { ...journey, passengerCount: 1, luggageCount: 0 };
 const areas = new ServiceAreaService();
 let confirmedQualification: BookingQualification;
 beforeAll(async () => {
@@ -145,7 +145,13 @@ const input = {
 
 // Only the PG client is replaced. Every observation goes through production
 // session authorization, receipt resolution and loadOrderActionContext.
-function booking({ missingCommand = false } = {}) {
+function booking({
+  missingCommand = false,
+  confirmedPayload = payload,
+}: {
+  missingCommand?: boolean;
+  confirmedPayload?: typeof journey & Record<string, unknown>;
+} = {}) {
   const now = new Date();
   const expires = new Date(now.getTime() + 60_000);
   const row = {
@@ -179,7 +185,14 @@ function booking({ missingCommand = false } = {}) {
     order_id: input.orderId,
   };
   const intent = { ...row, status: "committed" };
-  const prepared = input.presentation.proposal;
+  const prepared = {
+    ...input.presentation.proposal,
+    payload: confirmedPayload,
+    payloadHash: createHash("sha256")
+      .update(JSON.stringify(confirmedPayload))
+      .digest("hex"),
+  };
+  const presentation = { ...input.presentation, proposal: prepared };
   const proposal = {
     ...row,
     status: "consumed",
@@ -241,6 +254,19 @@ function booking({ missingCommand = false } = {}) {
     },
   } as const;
   const qualification = structuredClone(confirmedQualification);
+  const caller = { callerPhone: "synthetic" };
+  const contact = { name: "Voice Caller", phone: caller.callerPhone };
+  const requirements: BookingRequirements = {
+    passengerCount: 1,
+    luggageCount: 0,
+    luggageSize: "standard",
+    requiredCapabilities: [],
+    bookerContact: { ...contact },
+    passengerContact: { ...contact },
+    driverContactRole: "passenger",
+    validationReference: input.proposalRef,
+    policyVersion: prepared.policyVersion,
+  };
   const order = {
     orderId: input.orderId,
     callId: row.call_id,
@@ -256,10 +282,10 @@ function booking({ missingCommand = false } = {}) {
     },
     status: "assigned",
     aggregateVersion: 2,
-    bookingRequirements: {
-      validationReference: input.proposalRef,
-      policyVersion: prepared.policyVersion,
-    },
+    bookingRequirements: requirements,
+    passenger: { ...contact },
+    luggageCount: 0,
+    notes: null as string | null,
     dispatchSemantics: "realtime",
     timingMode: qualification.timingMode,
     runtimeProfileCode: qualification.runtimeProfileCode,
@@ -330,6 +356,10 @@ function booking({ missingCommand = false } = {}) {
   });
   async function query(sql: string, args: unknown[]) {
     if (/^(BEGIN|SET TRANSACTION|ROLLBACK|COMMIT)/.test(sql)) return result();
+    if (sql.includes("FROM crm.phase1_call_sessions")) {
+      expect(args).toEqual([input.sessionId]);
+      return result({ record: caller });
+    }
     if (sql.includes("FROM ops.idempotency_records")) {
       expect(args).toEqual([
         "dispatch:order:order:assign",
@@ -434,6 +464,7 @@ function booking({ missingCommand = false } = {}) {
     receipts,
     operation,
     actor: order.bookingActor,
+    caller,
     requirements: order.bookingRequirements,
     work,
     workRows,
@@ -441,6 +472,7 @@ function booking({ missingCommand = false } = {}) {
     readInitial: (initialDispatchJobId = "job") =>
       createdBooking({
         ...input,
+        presentation,
         initialDispatchJobId,
         ...(closed ? { close } : {}),
       }),
@@ -450,7 +482,12 @@ function booking({ missingCommand = false } = {}) {
     assignment,
     task,
     read: (expectOffer = true) =>
-      createdBooking({ ...input, expectOffer, ...(closed ? { close } : {}) }),
+      createdBooking({
+        ...input,
+        presentation,
+        expectOffer,
+        ...(closed ? { close } : {}),
+      }),
     hangup: () => {
       closed = true;
     },
@@ -530,13 +567,13 @@ describe("confirmed booking ownership (offline PG row boundary)", () => {
       await b.readInitial();
       Object.assign(b[node], change);
       await expect(b.readInitial()).rejects.toThrow(
-        /confirmation|receipt|outside the run scope/,
+        /confirmation|receipt|requirements|outside the run scope/,
       );
       const early = booking();
       early.pending();
       Object.assign(early[node], change);
       await expect(early.read(false)).rejects.toThrow(
-        /confirmation|receipt|outside the run scope/,
+        /confirmation|receipt|requirements|outside the run scope/,
       );
     },
   );
@@ -574,6 +611,134 @@ describe("confirmed booking ownership (offline PG row boundary)", () => {
     b.operation.command_id = second.command_id;
     await expect(b.readInitial()).rejects.toThrow("receipt");
   });
+});
+
+describe("confirmed booking requirements (offline PG row boundary)", () => {
+  it("accepts omitted fields with the creation defaults and keeps contacts out of snapshots", async () => {
+    const b = booking({ confirmedPayload: journey });
+    const before = await b.readInitial();
+    expect(JSON.stringify(before)).not.toMatch(
+      /synthetic|Voice Caller|Contact|phone/i,
+    );
+    b.hangup();
+    assertHangupReplay(before, await b.readInitial(), await b.readInitial());
+  });
+
+  it("preserves explicit counts, standard luggage and passenger instructions through replay", async () => {
+    const counts = { passengerCount: 3, luggageCount: 2 };
+    const b = booking({
+      confirmedPayload: {
+        ...journey,
+        ...counts,
+        luggageSize: "standard",
+        requiredCapabilities: [],
+        passengerInstructions: "Synthetic instruction",
+      },
+    });
+    for (const record of [b.order, b.assignment, b.task])
+      Object.assign(record.bookingRequirements, counts);
+    b.order.luggageCount = counts.luggageCount;
+    b.order.notes = "Synthetic instruction";
+    const before = await b.readInitial();
+    b.hangup();
+    assertHangupReplay(before, await b.readInitial(), await b.readInitial());
+  });
+
+  it("refuses a supported change from one to three passengers on confirmation replay", async () => {
+    const b = booking();
+    b.pending();
+    assertAwaitingFirstDispatch(await b.read(false));
+    b.requirements.passengerCount = 3;
+    await expect(b.read(false)).rejects.toThrow("requirements");
+  });
+
+  it.each([
+    { passengerCount: 3 },
+    { luggageCount: 2 },
+    { driverContactRole: "booker" },
+  ])("rejects coordinated replacement of %j after hangup", async (change) => {
+    const b = booking();
+    await b.readInitial();
+    b.hangup();
+    await b.readInitial();
+    for (const record of [b.order, b.assignment, b.task])
+      Object.assign(record.bookingRequirements, change);
+    if (change.luggageCount) b.order.luggageCount = change.luggageCount;
+    await expect(b.readInitial()).rejects.toThrow("requirements");
+  });
+
+  it.each([
+    { passengerCount: 5 },
+    { luggageSize: "oversized" },
+    { requiredCapabilities: ["wheelchair"] },
+    { requiredCapabilities: ["child_seat"] },
+  ])(
+    "applies product eligibility even when all records agree on %j",
+    async (change) => {
+      const b = booking({ confirmedPayload: { ...payload, ...change } });
+      for (const record of [b.order, b.assignment, b.task])
+        Object.assign(record.bookingRequirements, change);
+      await expect(b.readInitial()).rejects.toMatchObject({
+        code: "BOOKING_REQUIREMENTS_UNSUPPORTED",
+      });
+    },
+  );
+
+  it.each([
+    { luggageSize: undefined },
+    { requiredCapabilities: null },
+    { passengerCount: 1.5 },
+    { luggageCount: -1 },
+    { bookerContact: null },
+  ])(
+    "rejects invalid stored requirements %j before dispatch",
+    async (change) => {
+      const b = booking();
+      b.pending();
+      Object.assign(b.requirements, change);
+      await expect(b.read(false)).rejects.toMatchObject({
+        code: "BOOKING_REQUIREMENTS_INVALID",
+      });
+    },
+  );
+
+  it.each([{ luggageCount: 1 }, { notes: "replacement" }, { passenger: null }])(
+    "checks the order projection independently on replay %j",
+    async (change) => {
+      const b = booking();
+      b.hangup();
+      await b.readInitial();
+      Object.assign(b.order, change);
+      await expect(b.readInitial()).rejects.toThrow("requirements");
+    },
+  );
+
+  it("rejects replaced contacts even when the entire dispatch agrees", async () => {
+    const b = booking();
+    for (const record of [b.order, b.assignment, b.task]) {
+      record.bookingRequirements.bookerContact.phone = "replacement";
+      record.bookingRequirements.passengerContact.phone = "replacement";
+    }
+    b.order.passenger.phone = "replacement";
+    await expect(b.readInitial()).rejects.toThrow(
+      /^Booking requirements differ from confirmed booking$/,
+    );
+  });
+
+  it("requires the asserted caller even if the booking records agree", async () => {
+    const b = booking();
+    b.caller.callerPhone = "unknown";
+    await expect(b.read(false)).rejects.toThrow("requirements");
+  });
+
+  it.each(["assignment", "task"] as const)(
+    "rejects an altered luggage count on the active %s alone",
+    async (node) => {
+      const b = booking();
+      b[node].bookingRequirements.luggageCount++;
+      await expect(b.readInitial()).rejects.toThrow("differs from the order");
+    },
+  );
 });
 
 describe("confirmed locations and service area (offline PG row boundary)", () => {
@@ -760,9 +925,18 @@ describe("booking dispatch readback (offline PG row boundary)", () => {
         ...assignment.bookingQualification,
         scopeVersion: 0,
       },
+      bookingRequirements: {
+        ...assignment.bookingRequirements,
+        passengerCount: 2,
+      },
       acceptanceDeadline: new Date(0).toISOString(),
     });
-    graph.driverTasks.unshift({ ...task, ...history, status: "cancelled" });
+    graph.driverTasks.unshift({
+      ...task,
+      ...history,
+      status: "cancelled",
+      bookingRequirements: { ...task.bookingRequirements, passengerCount: 2 },
+    });
     const before = await read();
     hangup();
     assertHangupReplay(before, await read(), await read());
@@ -996,6 +1170,18 @@ describe("request_dispatch work (offline PG row boundary)", () => {
     for (const target of [b.order, b.assignment, b.task]) {
       target.bookingQualification.scopeVersion++;
     }
+    const offered = await b.readInitial();
+    expect(() => assertDispatchRun(pending, runner, offered)).toThrow(
+      "pending dispatch work",
+    );
+  });
+
+  it("rejects a different confirmed load between enqueue and dispatch", async () => {
+    const { pending, runner } = await dispatch();
+    const b = booking({ confirmedPayload: { ...payload, passengerCount: 3 } });
+    for (const record of [b.order, b.assignment, b.task])
+      record.bookingRequirements.passengerCount = 3;
+    runner.result.acceptanceDeadline = b.assignment.acceptanceDeadline;
     const offered = await b.readInitial();
     expect(() => assertDispatchRun(pending, runner, offered)).toThrow(
       "pending dispatch work",

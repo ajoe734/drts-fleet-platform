@@ -16,6 +16,7 @@ import {
   type OwnedOrderActionContext,
 } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { assertAutonomousServiceArea } from "../../../../apps/api/src/modules/service-area/autonomous-service-area";
+import { validateBookingRequirements } from "../../../../apps/api/src/modules/vehicle-eligibility/booking-requirements";
 import { VoiceBookingAuthorizationService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import {
   VoiceBookingRepository,
@@ -28,6 +29,7 @@ import {
 import type { VoiceWorkExecutionResult } from "../../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
 import { resolvePublicHandoffStatus } from "../../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceLineScopeService } from "../../../../apps/api/src/modules/voice-booking/voice-line-scope.service";
+import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
 import type { VoiceAudioFixture } from "./run-fixture";
 
@@ -175,14 +177,11 @@ function matchesVoiceOrder(
   fixture: VoiceAudioFixture,
   input: CreatedBooking,
   callId: string,
-  proposal: VoiceProposalRecord,
 ) {
   return (
     order.callId === callId &&
     order.voiceIntentId === input.intentId &&
     order.customerConfirmationId === input.confirmationId &&
-    order.bookingRequirements?.validationReference === proposal.proposalRef &&
-    order.bookingRequirements.policyVersion === proposal.policyVersion &&
     order.brandId === fixture.brandId &&
     order.resourceScopeId === fixture.scopeId &&
     order.bookingActor?.type === "voice_agent" &&
@@ -192,6 +191,47 @@ function matchesVoiceOrder(
         order.bookingActor.principalId === input.presentation.principalId)) &&
     (order.tenantId === null || order.tenantId === fixture.tenantId)
   );
+}
+
+function verifyRequirements(
+  order: OwnedOrderRecord,
+  { payload, proposalRef, policyVersion }: VoiceProposalRecord,
+  assertedCaller: string | null,
+) {
+  // The active assignment and task can both inherit a corrupted order.
+  // Validate the stored shape and eligibility before checking the defaults
+  // and projections written by executeConfirmedProposalEffect.
+  const requirements = validateBookingRequirements(order.bookingRequirements);
+  const expected = {
+    passengerCount: payload.passengerCount ?? 1,
+    luggageCount: payload.luggageCount ?? 0,
+    luggageSize: payload.luggageSize ?? "standard",
+    requiredCapabilities: payload.requiredCapabilities ?? [],
+    driverContactRole: "passenger",
+    policyVersion,
+    validationReference: proposalRef,
+  };
+  const contact = { name: "Voice Caller", phone: assertedCaller };
+  const notes =
+    typeof payload.passengerInstructions === "string"
+      ? payload.passengerInstructions
+      : typeof payload.pickupNotes === "string"
+        ? payload.pickupNotes
+        : null;
+  requireState(
+    assertedCaller &&
+      isDeepStrictEqual(requirements, {
+        ...expected,
+        bookerContact: contact,
+        passengerContact: contact,
+      }) &&
+      order.luggageCount === requirements.luggageCount &&
+      isDeepStrictEqual(order.passenger, requirements.passengerContact) &&
+      order.notes === notes,
+    "Booking requirements differ from confirmed booking",
+  );
+  // No contact data or free text in the replay digest.
+  return computePayloadHash(expected);
 }
 
 function verifyQualification(
@@ -538,6 +578,7 @@ export function bindVoiceAudioReadback(
   );
   const { database } = run;
   const voice = new VoiceBookingRepository(database);
+  const sessions = new VoiceSessionRepository(database);
   const owned = new OwnedMobilityRepository(database);
   const authorization = new VoiceBookingAuthorizationService(voice);
   const queue = new VoiceHandoffQueueRepository(database);
@@ -655,16 +696,15 @@ export function bindVoiceAudioReadback(
         requireState(
           dispatch &&
             order &&
-            matchesVoiceOrder(
-              order,
-              fixture,
-              input,
-              session.callId,
-              proposal,
-            ) &&
+            matchesVoiceOrder(order, fixture, input, session.callId) &&
             order.aggregateVersion &&
             order.aggregateVersion >= receipt.resultVersion,
           "Owned order is missing or outside the run scope or service area",
+        );
+        const requirementsSha256 = verifyRequirements(
+          order,
+          proposal,
+          await sessions.findAssertedCallerPhone(session.voiceSessionId),
         );
         const qualificationSha256 = verifyQualification(
           order,
@@ -715,6 +755,7 @@ export function bindVoiceAudioReadback(
           orderVersion: order.aggregateVersion,
           orderStatus: order.status,
           qualificationSha256,
+          requirementsSha256,
           callState: session.dialogState,
           hangup: await readHangup(tx, session, fixture.brandId, input),
           dispatchWorkId: work.work_id,
@@ -899,7 +940,8 @@ export function assertDispatchRun(
       offered.confirmationId === pending.confirmationId &&
       offered.draftVersion === pending.draftVersion &&
       offered.orderId === pending.orderId &&
-      offered.qualificationSha256 === pending.qualificationSha256,
+      offered.qualificationSha256 === pending.qualificationSha256 &&
+      offered.requirementsSha256 === pending.requirementsSha256,
     "Runner did not complete the pending dispatch work for this booking",
   );
 
