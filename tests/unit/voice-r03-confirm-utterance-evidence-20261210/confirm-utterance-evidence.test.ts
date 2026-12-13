@@ -574,7 +574,9 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     // --- Step 1: caller says something ("好") well BEFORE any confirmation
     // is even proposed -- e.g. confirming an unrelated earlier question.
     route.handleInboundAudio(makeSpeechMuLawFrame());
-    route.handleInboundAudio(new Uint8Array(160).fill(0xff));
+    for (let frame = 0; frame < 15; frame++) {
+      route.handleInboundAudio(new Uint8Array(160).fill(0xff));
+    }
 
     // --- Step 2: present_confirmation is proposed and its readback plays to
     // completion. The pre-existing stale utterance ref must never reach this
@@ -1104,6 +1106,94 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       bridge.close();
     }
   });
+
+  it.each([
+    "across playback",
+    "across replay",
+    "echo",
+    "echo at onset",
+    "uncertain",
+    "uncertain at onset",
+    "cancelled",
+  ])(
+    "never requests a decision for just the tail of one utterance (%s)",
+    async (scenario) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      const wire: Uint8Array[] = [];
+      const quiet = new Uint8Array(160).fill(0xff);
+      const bridge = createR03Bridge(
+        SESSION_ID,
+        buildApiClient(stack, contexts),
+        async (_input, _signal, sent) => {
+          transmitReadback((frame) => {
+            wire.push(frame.slice());
+            sent?.(frame);
+          });
+          if (scenario === "across playback") {
+            bridge.speech();
+            bridge.speech();
+            bridge.inbound(quiet);
+          }
+          return true;
+        },
+      );
+      const present = async (count: number) => {
+        await bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await bridge.played(count);
+        expect(bridge.events.at(-1)?.event_type).toBe(
+          "confirmation_readback_completed",
+        );
+      };
+      const confirm = {
+        name: "respond_to_confirmation",
+        args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+      } as const;
+      try {
+        if (scenario === "across playback") bridge.speech();
+        await present(1);
+        if (scenario !== "across playback") {
+          if (!scenario.endsWith("at onset")) bridge.speech();
+          if (scenario === "across replay") await present(2);
+          if (scenario === "cancelled")
+            expect((await bridge.tool(confirm, null)).outcome).toBe("rejected");
+          if (scenario.startsWith("echo")) bridge.inbound(wire[0]!);
+          if (scenario.startsWith("uncertain"))
+            bridge.inbound(new Uint8Array(160).fill(0x1e));
+          // Even 280 ms of quiet cannot split a 300 ms turn. An echo
+          // itself is activity, never the first 20 ms of silence.
+          const pause =
+            scenario === "echo" ? 0 : scenario === "uncertain" ? 1 : 14;
+          for (let i = 0; i < pause; i++) bridge.inbound(quiet);
+        }
+        for (let i = 0; i < 5; i++) bridge.speech(329);
+        bridge.silence();
+        const answer = await bridge.tool(confirm);
+        expect(bridge.requests).toHaveLength(0);
+        expect(answer.outcome).toBe("rejected");
+        expect(contexts.at(-1)?.sourceUtteranceRefs).toEqual([]);
+        expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+        expect(stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+        expect(stack.getSessionState().confirmationState).toBe(
+          "awaiting_answer",
+        );
+
+        bridge.speech(329);
+        bridge.silence();
+        expect(bridge.requests).toHaveLength(1);
+        expect(bridge.requests[0]?.audio).toEqual(makeSpeechMuLawFrame(329));
+        expect((await bridge.tool(confirm)).outcome).toBe("ok");
+        expect((await bridge.tool(confirm)).outcome).toBe("rejected");
+      } finally {
+        bridge.close();
+      }
+    },
+  );
 
   it("excludes an unfinished, mixed echo or indeterminate segment and uses only one completed caller input", async () => {
     const stack = createRealConfirmationStack();
@@ -1652,10 +1742,12 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
     });
 
-    source.emit("audio.inbound", {
-      sessionId: SESSION_ID,
-      chunk: new Uint8Array(160).fill(0xff),
-    });
+    for (let frame = 0; frame < 15; frame++) {
+      source.emit("audio.inbound", {
+        sessionId: SESSION_ID,
+        chunk: new Uint8Array(160).fill(0xff),
+      });
+    }
     source.emit("audio.inbound", {
       sessionId: SESSION_ID,
       chunk: makeSpeechMuLawFrame(),

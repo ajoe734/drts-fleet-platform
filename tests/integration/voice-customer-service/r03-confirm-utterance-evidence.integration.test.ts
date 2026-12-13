@@ -450,6 +450,38 @@ describe.skipIf(!connectionString)(
       expect(await f.count()).toBe(1);
     });
 
+    it.each(["across playback", "echo", "indeterminate"])(
+      "rejects a truncated utterance (%s) and dispatches only the next complete answer",
+      async (scenario) => {
+        const wire: Uint8Array[] = [];
+        const quiet = new Uint8Array(160).fill(0xff);
+        const f = await fixture(async (_input, _signal, sent) => {
+          transmitReadback((frame) => {
+            wire.push(frame.slice());
+            sent?.(frame);
+          });
+          if (scenario === "across playback") {
+            f.bridge.speech();
+            f.bridge.speech();
+            f.bridge.inbound(quiet);
+          }
+          return true;
+        });
+        if (scenario === "across playback") f.bridge.speech();
+        await f.present();
+        if (scenario !== "across playback") {
+          f.bridge.speech();
+          if (scenario === "echo") f.bridge.inbound(wire[0]!);
+          else {
+            f.bridge.inbound(new Uint8Array(160).fill(0x1e));
+            f.bridge.inbound(quiet);
+          }
+        }
+        for (let i = 0; i < 5; i++) f.bridge.speech(329);
+        await assertEchoRejectedThenSingleCallback(f, 329);
+      },
+    );
+
     it.each([
       { gain: 0.45, frames: 1, samples: 320 },
       { gain: 0.7, frames: 1, samples: 320 },

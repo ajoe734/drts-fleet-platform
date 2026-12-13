@@ -259,6 +259,10 @@ export class NativeVoiceCallRoute {
   private pendingNativeOutput: PendingNativeOutput | undefined;
   private inSpeech = false;
   private silentSinceSpeechMs = 0;
+  // Barge-in can resume after one quiet frame and ignores echo. Confirmation
+  // needs a whole utterance. Only consecutive quiet frames reopen this gate,
+  // even across playback, cancellation or loss of the captured segment.
+  private confirmationSilenceMs = Infinity;
   private inboundFrameSeq = 0;
   private evictedBeforeConnectSeq = 0;
   private nativeInput: NativeInputTurn | undefined;
@@ -442,6 +446,11 @@ export class NativeVoiceCallRoute {
     // connection state.
     this.expireStaleReadback();
     const assessment = this.vad.assessPcm16(muLawToPcm16(chunk));
+    const turnGapMs = this.inputSilenceDurationMs();
+    const startsUtterance = this.confirmationSilenceMs >= turnGapMs;
+    this.confirmationSilenceMs = assessment.speechCandidate
+      ? 0
+      : this.confirmationSilenceMs + frameDurationMs;
     if (
       assessment.speechCandidate &&
       (assessment.likelyEcho || !assessment.echoChecked)
@@ -468,8 +477,10 @@ export class NativeVoiceCallRoute {
         // Once dispatched, every new onset retires it before any queued tool.
         if (this.confirmationDecision) this.retireConfirmationInput();
         if (
+          startsUtterance &&
           assessment.echoChecked &&
           readback &&
+          readback === this.completedReadback &&
           !this.callerSegment &&
           this.duplexSession.requestConfirmationDecision &&
           this.duplexSession.isConnected()
@@ -524,10 +535,7 @@ export class NativeVoiceCallRoute {
       segment.audio.fill(0xff, segment.length, segment.length + chunk.length);
     }
     segment.length += chunk.length;
-    if (
-      !this.inSpeech &&
-      this.silentSinceSpeechMs >= this.inputSilenceDurationMs()
-    ) {
+    if (this.confirmationSilenceMs >= turnGapMs) {
       this.requestConfirmationDecision();
     }
   }
