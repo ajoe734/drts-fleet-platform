@@ -173,6 +173,7 @@ describe("PD-01 public lookup receipt index", () => {
   it.each([
     ["ERRORED", "ERRORED", "build_errored", "build_errored"],
     ["CANCELED", "IN_QUEUE", "build_canceled", "not_finished"],
+    [TEXT, "IN_PROGRESS", "not_finished", "not_finished"],
     [
       "DENIED",
       "FINISHED",
@@ -195,8 +196,14 @@ describe("PD-01 public lookup receipt index", () => {
         build.artifactReadback.reason = URL + TEXT;
         if (build.cliFailure) build.cliFailure.classification = SECRET;
       }
-      const index = createPublicReceiptIndex(encode(receipt));
-      expect(index.status).toBe("blocked");
+      const bytes = encode(receipt);
+      const index = createPublicReceiptIndex(bytes);
+      expect(index).toMatchObject({
+        status: "blocked",
+        controlledReceiptSha256: createHash("sha256")
+          .update(bytes)
+          .digest("hex"),
+      });
       expectSafe(JSON.stringify(index));
       for (const [i, status] of [first, second].entries()) {
         const platform = i === 0 ? "ANDROID" : "IOS";
@@ -212,6 +219,18 @@ describe("PD-01 public lookup receipt index", () => {
       }
     },
   );
+
+  it("never upgrades a blocked lookup or treats an unobserved source as evidence", async () => {
+    const receipt = await fixture();
+    receipt.status = "incomplete_or_failed";
+    expect(createPublicReceiptIndex(encode(receipt)).status).toBe("blocked");
+    const failed = await fixture("ERRORED", "CANCELED");
+    failed.builds[1].metadataComparison.sourceRevision.gitCommitHash = UDID;
+    expectRejected(encode(failed), "UNEXPECTED_SOURCE");
+    const denied = await fixture("DENIED");
+    denied.builds[0].readbackStatus = TEXT;
+    expectRejected(encode(denied), "INVALID_LOOKUP_RECEIPT");
+  });
 
   it.each([0, 1])(
     "keeps a missing build or artifact in slot %i blocked despite a success summary",
@@ -240,8 +259,10 @@ describe("PD-01 public lookup receipt index", () => {
 
   it("rejects malformed JSON, non-UTF-8 and unsupported envelopes with fixed errors", async () => {
     expectRejected(Buffer.from(TEXT + URL), "INVALID_LOOKUP_RECEIPT");
-    expectRejected(Buffer.from([0xff]), "INVALID_LOOKUP_RECEIPT");
     const receipt = await fixture();
+    const invalidUtf8 = encode(receipt);
+    invalidUtf8[invalidUtf8.indexOf(TEXT)] = 0xff;
+    expectRejected(invalidUtf8, "INVALID_LOOKUP_RECEIPT");
     for (const patch of [
       { schemaVersion: 2 },
       { taskId: SECRET },

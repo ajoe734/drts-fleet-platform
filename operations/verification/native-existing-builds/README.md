@@ -6,6 +6,11 @@ Reviewer: `Gemini`
 Source Task: `NATIVE-SIGNED-BUILD-READBACK-20261123` (`SR-LIVE-DRIVER-001`)  
 Required Acceptance Key: `existing_driver_eas_hosted_readback_and_signed_artifact_evidence`
 
+**Controlled evidence.** The historical workflow and findings below predate
+[PD-01](../../../support/unblock/NATIVE-SIGNED-BUILD-READBACK-20261123/NATIVE-SIGNED-BUILD-READBACK-20261123-UNBLOCK-PLANNING-DECISION.md).
+Keep new build IDs, lookup inputs, logs and original receipts private. See
+[the offline public index](#5-offline-public-index) for the selected Driver pair.
+
 ## 1. Purpose and Scope
 
 `NATIVE-SIGNED-BUILD-READBACK-20261123` reconciled the four 2026-11-22 branded native artifacts (`c0821992b9885e5f6c0ff5970a46cd33ff987b38`) from local FINISHED snapshots, but the local VM session (`wangfuguei`) lacked EAS project `READ` authorization on `ajoe734`'s Driver project (`7f8583f8-a32d-49b8-973d-ddd34ac9b71c`) for the two 2026-11-22 13:34 six-digit Driver builds:
@@ -35,8 +40,8 @@ Because the canonical GitHub repository `ajoe734/drts-fleet-platform` already co
    - Uses only Python 3 stdlib (`zipfile`, `plistlib`, `struct`, `hashlib`) and system `openssl` (requiring zero external `pip install` packages at runtime).
    - **Android (`.apk`)**: Verifies APK Signature Scheme v2 (`0x7109871a`) 1 MiB chunk content digests, `signed_data` signature, and leaf X.509 certificate public-key binding; parses binary `AndroidManifest.xml` (`package`, `versionCode`, `versionName`, `uses-sdk`, permissions, activities, services, deep-link schemes) and embedded `assets/app.config` while omitting `<meta-data>` API keys.
    - **iOS (`.ipa`)**: Verifies `embedded.mobileprovision` CMS signature and main 64-bit Mach-O executable (`LC_CODE_SIGNATURE` SuperBlob `0xfade0cc0`) CMS signature, all `CodeDirectory` (`0xfade0c02`) executable page hashes, special slot 1/3/5/7 hashes (`Info.plist`, `CodeResources`, signed entitlements), and provisioning profile certificate/entitlement consistency while never recording device UDIDs (`device_identifiers_recorded: false`).
-4. **Zero-URL & Zero-Secret Receipt Invariant (`assertRedactedReceipt`)**:
-   - Enforces that the serialized JSON receipt contains neither `EXPO_TOKEN`, nor any `http://` or `https://` URL (including signed GCS redirect URLs, capability artifact URLs, or `logFiles` URLs), nor any private key or device UDID.
+4. **Controlled receipt checks (`assertRedactedReceipt`)**:
+   - Rejects the supplied token value, HTTP(S) URLs and selected credential markers. The receipt still contains build IDs, downstream bindings and free text. This check cannot rule out every device identifier or secret.
 
 ## 3. Acceptance & Verification Matrix (`AI_COLLABORATION_GUIDE.md` §0.7)
 
@@ -95,3 +100,62 @@ other tasks were made. Full root typecheck is **not passed**, and no baseline
 comparison is claimed for those diagnostics. Fresh hosted CI with the workflow
 dependency setup remains necessary for the candidate. These attempts and their
 limits are recorded separately in the repair JSON above.
+
+## 5. Offline public index
+
+`NATIVE-SIGNED-BUILD-READBACK-20261123-DEV` supplies a standalone projection for
+[PD-01 step 6](../../../support/unblock/NATIVE-SIGNED-BUILD-READBACK-20261123/NATIVE-SIGNED-BUILD-READBACK-20261123-UNBLOCK-PLANNING-DECISION.md).
+It covers only the 2026-12-01 Driver `preview` pair. The historical 11/22 failures
+and passenger evidence stay separate.
+
+In a controlled caller, pass the original UTF-8 JSON **Buffer** produced by
+[`lookup.cjs`](lookup.cjs) `writeReceipt`, including its trailing newline.
+
+```js
+const { createPublicReceiptIndex } = require("./public-receipt-index.cjs");
+const index = createPublicReceiptIndex(receiptBytes);
+```
+
+The function performs no file, process or network operations. It returns a new
+object. Only these fields can appear in the public index.
+
+- `schemaVersion` is 1. `expectedSourceSha` is the PD-01 build source, independent
+  of the checkout SHA used to run the inspector.
+- `controlledReceiptSha256` is computed over the exact input bytes even for
+  failures. An authorized reviewer can hash the retained original to locate and
+  compare the evidence. Reformatting changes this reference. A digest grants no
+  access and cannot establish provenance.
+- `builds` always contains `ANDROID` then `IOS`. Each row has only `platform`,
+  `status`, `sourceSha`, `sizeBytes` and `sha256`. Unobserved sources and
+  unavailable artifact fields are `null`. Only `artifact_indexed` carries size
+  and hash. The lookup and inspector values must both match the platform's
+  pinned PD-01 bytes and SHA-256. The function also checks the observed source,
+  Driver scope, terminal state and inspection result.
+- Overall `status` is `pair_indexed` only for two matching rows and a successful
+  lookup summary. Otherwise the index is `blocked`. Rows distinguish
+  `build_errored`, `build_canceled`, `not_finished`, `blocked_cli_view_failed`,
+  `skipped_after_authorization_denial`, `missing_build` and `missing_artifact`.
+  The index excludes IDs, URLs, diagnostics, device and certificate data,
+  downstream bindings and arbitrary extra fields.
+
+Malformed receipts, duplicate or unknown platforms, wrong sources, scope
+mismatches and invalid artifact evidence throw fixed error messages. Keep the
+original and record the blocker privately. Never substitute another pair or
+publish the input on error. A lookup that throws before writing a receipt
+provides no bytes to index.
+
+### Handoff to the original task
+
+After merge, the release operator for `NATIVE-SIGNED-BUILD-READBACK-20261123`
+must still verify private input, transport, logs, retention and access controls
+before any official exact-ID readback. The existing guard prints IDs and the
+workflow uploads the original receipt. This module leaves both unchanged.
+Keep the exact-ID mapping, originals and failures under those controls. Only
+the index may be referenced publicly after that review.
+
+The original owner can reference the digest in the next report revision after
+checking the controlled evidence. Neither index status grants
+`actual_eas_builds_read_back_with_artifact_identity` or `native_build_candidate`.
+The official APK v2, IPA CMS/CodeDirectory, manifest and entitlement checks,
+physical devices, background/offline/SOS, push, backend and store gates remain
+with the original tasks.
