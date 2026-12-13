@@ -685,6 +685,8 @@ class DispatchSafetyTests(unittest.TestCase):
             state = self._chair_tick(seconds, paused=True)
             self.assertNotIn(original["queue_event_id"], state["queue"]["events"])
             self._assert_approval_worker(state, "codex2", 2)
+            replacement, = (w for w in state["workers"].values() if w["status"] == "running")
+            self.assertEqual((replacement["attempt_count"], replacement["retry_count"]), (1, 0))
 
     def test_chair_approval_retry_keeps_quota_delay_without_alternative(self):
         original = self._chair_scheduled_retry()

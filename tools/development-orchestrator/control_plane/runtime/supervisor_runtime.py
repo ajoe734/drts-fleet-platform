@@ -2597,9 +2597,12 @@ def _return_codex_event_to_queue(
     attempts = [item for item in state.get("workers", {}).values() if item.get("queue_event_id") == event_id]
     if record.get("status") in {"completed", "failed"} or not all(is_terminal_worker(w) for w in attempts):
         return
-    # Both reconciliation and state reload settle events from their linked
-    # attempts. Detach terminal parents too. The activity log retains the link.
+    # A retry consumes its budget when scheduled, but only a successful
+    # launch advances attempt_count. Save both before detaching the lineage
+    # so reconciliation and reload cannot settle the event from old attempts.
     for attempt in attempts:
+        for counter in ("attempt_count", "retry_count"):
+            record[counter] = max(int(record.get(counter) or 0), int(attempt.get(counter) or 0))
         attempt["queue_event_id"] = None
     record.pop("run_id", None)
     record.pop("processed_at", None)
@@ -2690,6 +2693,7 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             request,
             queue_event_id=event_id,
             attempt_count=next_attempt,
+            retry_count=int(record.get("retry_count") or 0),
             event_id_for_log=event_id,
         )
         if not ok:
