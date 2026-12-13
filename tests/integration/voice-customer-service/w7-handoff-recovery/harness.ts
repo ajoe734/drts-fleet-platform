@@ -558,9 +558,33 @@ export function buildW7BookingSnapshot(
   return snapshot;
 }
 
+// pg-pool can remove a client from its count before the connection closes.
+// Track from connect, including clients discarded by a failed migration.
+function trackPoolShutdown(pool: Pool): () => Promise<void> {
+  const clientEnds: Promise<void>[] = [];
+  pool.on("connect", (client) => {
+    clientEnds.push(
+      new Promise<void>((resolve) => client.once("end", resolve)),
+    );
+  });
+  return async () => {
+    await pool.end();
+    await Promise.all(clientEnds);
+  };
+}
+
 export async function createW7PgHarness(
   connectionString: string,
 ): Promise<W7PgHarness> {
+  const databaseName = `voice_w7_ho_${randomUUID().replaceAll("-", "")}`;
+  const targetUrl = new URL(connectionString);
+  targetUrl.pathname = `/${databaseName}`;
+  const admin = new PgPool({ connectionString });
+  const pool = new PgPool({ connectionString: targetUrl.toString(), max: 12 });
+  const closeAdmin = trackPoolShutdown(admin);
+  const closeTarget = trackPoolShutdown(pool);
+  let created = false;
+
   const savedEnv = {
     VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION:
       process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION,
@@ -572,49 +596,69 @@ export async function createW7PgHarness(
       process.env.VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS,
   };
 
-  process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION = "w7-test-k1";
-  process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY =
-    randomBytes(32).toString("base64");
-  delete process.env.JWT_KEY_RING_JSON;
-  process.env.JWT_SECRET = `w7-handoff-test-secret-${randomBytes(16).toString("hex")}`;
-  process.env.VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS = JSON.stringify([
-    {
-      brandId: "brand-w7",
-      operatorId: "agent-w7-01",
-      endpointName: "PJSIP_agent_w7_01",
-    },
-    {
-      brandId: "brand-w7",
-      operatorId: "agent-w7-02",
-      endpointName: "PJSIP_agent_w7_02",
-    },
-  ]);
-
-  const databaseName = `voice_w7_ho_${randomUUID().replaceAll("-", "")}`;
-  const admin = new PgPool({ connectionString });
-  let pool: Pool | undefined;
-  let created = false;
-
-  try {
-    await admin.query(`CREATE DATABASE ${databaseName}`);
-    created = true;
-    const targetUrl = new URL(connectionString);
-    targetUrl.pathname = `/${databaseName}`;
-    pool = new PgPool({ connectionString: targetUrl.toString(), max: 12 });
-    await applyW7SchemaAndMigrations(pool);
-  } catch (err) {
-    if (pool) await pool.end().catch(() => undefined);
-    if (created) {
-      await admin
-        .query(`DROP DATABASE IF EXISTS ${databaseName} WITH (FORCE)`)
-        .catch(() => undefined);
+  async function close() {
+    const errors: unknown[] = [];
+    try {
+      await closeTarget();
+      if (created) await admin.query(`DROP DATABASE IF EXISTS ${databaseName}`);
+    } catch (err) {
+      errors.push(err);
     }
-    await admin.end().catch(() => undefined);
-    restoreEnv(savedEnv);
-    throw err;
+    try {
+      await closeAdmin();
+    } catch (err) {
+      errors.push(err);
+    } finally {
+      restoreEnv(savedEnv);
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) {
+      throw new AggregateError(errors, "W7 database cleanup failed");
+    }
   }
 
-  const activePool = pool;
+  try {
+    process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION = "w7-test-k1";
+    process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY =
+      randomBytes(32).toString("base64");
+    delete process.env.JWT_KEY_RING_JSON;
+    process.env.JWT_SECRET = `w7-handoff-test-secret-${randomBytes(16).toString("hex")}`;
+    process.env.VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS = JSON.stringify([
+      {
+        brandId: "brand-w7",
+        operatorId: "agent-w7-01",
+        endpointName: "PJSIP_agent_w7_01",
+      },
+      {
+        brandId: "brand-w7",
+        operatorId: "agent-w7-02",
+        endpointName: "PJSIP_agent_w7_02",
+      },
+    ]);
+
+    await admin.query(`CREATE DATABASE ${databaseName}`);
+    created = true;
+    await applyW7SchemaAndMigrations(pool);
+    return buildW7PgHarness(databaseName, pool, close);
+  } catch (err) {
+    try {
+      await close();
+    } catch (cleanupError) {
+      throw new AggregateError(
+        [err, cleanupError],
+        "W7 database setup and cleanup failed",
+        { cause: err },
+      );
+    }
+    throw err;
+  }
+}
+
+function buildW7PgHarness(
+  databaseName: string,
+  activePool: Pool,
+  close: W7PgHarness["close"],
+): W7PgHarness {
   const database = {
     isEnabled: () => true,
     query: (sql: string, values?: unknown[]) => activePool.query(sql, values),
@@ -730,11 +774,15 @@ export async function createW7PgHarness(
     {} as never,
   );
   const products = new ServiceProductService(auditService);
-  for (const serviceProductCode of ["taxi_realtime", "taxi_reservation"] as const) {
+  for (const serviceProductCode of [
+    "taxi_realtime",
+    "taxi_reservation",
+  ] as const) {
     products.createServiceProduct({
       serviceProductType: serviceProductCode,
       displayName: serviceProductCode,
-      timing: serviceProductCode === "taxi_realtime" ? "realtime" : "reservation",
+      timing:
+        serviceProductCode === "taxi_realtime" ? "realtime" : "reservation",
       active: true,
       defaultBillingMode: "meter",
     });
@@ -1125,16 +1173,7 @@ export async function createW7PgHarness(
     createGatewayForSession,
     makeTrustedContext,
     makeDialogueSnapshot,
-    async close() {
-      await activePool.end().catch(() => undefined);
-      if (created) {
-        await admin
-          .query(`DROP DATABASE IF EXISTS ${databaseName} WITH (FORCE)`)
-          .catch(() => undefined);
-      }
-      await admin.end().catch(() => undefined);
-      restoreEnv(savedEnv);
-    },
+    close,
   };
 }
 
