@@ -113,14 +113,20 @@ After stopping the idle supervisor, the controller confirms the stopped PID
 and rechecks the task, opt-in, workers, queues and current tooling version.
 It verifies the target path, detached SHA and clean tooling tree again
 before selection, holding the board, approval and event queue locks.
-If the target has changed, it keeps the previous selector and starts the
-previous service. Activation requires the launched PID and an advancing
-heartbeat. Before rollback, the controller checks the startup PID, runtime
-state, independent worker units and queues even if the supervisor exited.
-In-flight work or an uncertain identity requires operator review. Once the
-controller sees a replacement PID it leaves the service and selector alone,
-even if that process subsequently exits. No automatic acceptance evidence
-is written.
+If the target has changed and the stopped identity still matches, it keeps
+the previous selector and starts the previous service. A replacement PID
+takes priority over pending work. Once the controller sees a replacement,
+it leaves the service and selector alone even if that process later exits.
+
+Activation requires the launched PID and an advancing heartbeat. An exit
+ends the health check immediately so an idle failed launch can be stopped
+before systemd retries. If the first MainPID read is zero, recovery requires
+the original stopped state and an absent supervisor PID file. Before rollback,
+the controller checks the startup identity, independent worker units and
+queues even when the supervisor has exited. In-flight work or uncertain
+identity requires operator review. A crash can leave the original shutdown
+PID in state. The restored service must still publish its own PID and an
+advancing heartbeat. No automatic acceptance evidence is written.
 
 Check the release-lifecycle audit, the unit journal and the board to follow a
 deferred attempt. Each merge SHA gets one automatic attempt, recorded in

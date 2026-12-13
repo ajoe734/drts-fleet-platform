@@ -151,15 +151,13 @@ def recorded_pid(root):
         return None
 
 
-def check_stopped_identity(root, live, expected_pid):
-    if (live["pid"] is not None or pid() != 0 or live.get("last_pid") != expected_pid
+def check_stopped_identity(root, live, *expected_pids):
+    if (live["pid"] is not None or pid() != 0 or live.get("last_pid") not in expected_pids
             or recorded_pid(root) is not None):
         raise SupervisorChanged("different supervisor during shutdown")
 
 
-def check_idle(root, expected_pid, task, *, stopped=False):
-    # A busy original service can be restarted after a cancelled switch.
-    # A replacement must never take that recovery path, even when busy.
+def check_source_identity(root, expected_pid, *, stopped=False):
     state = load(root / ".orchestrator/state.json")
     live = state["supervisor"]
     if stopped:
@@ -167,6 +165,13 @@ def check_idle(root, expected_pid, task, *, stopped=False):
     elif (live["pid"] != expected_pid or pid() != expected_pid
           or recorded_pid(root) not in (None, str(expected_pid))):
         raise SupervisorChanged("different supervisor")
+    return state
+
+
+def check_idle(root, expected_pid, task, *, stopped=False):
+    # A busy original service can be restarted after a cancelled switch.
+    # A replacement must never take that recovery path, even when busy.
+    state = check_source_identity(root, expected_pid, stopped=stopped)
     check_work(root, state)
     board = load(root / "ai-status.json")
     rows = {row["id"]: row for row in board["tasks"]}
@@ -183,7 +188,7 @@ def check_startup_identity(root, live, previous_pids, launched, *, stale_pid=Non
     if launched == 0:
         # Type=simple may exit before the first MainPID query. Only the
         # original stopped state, with no PID file, is safe to recover.
-        check_stopped_identity(root, live, previous_pids[0])
+        check_stopped_identity(root, live, *previous_pids)
         return 0, False
     current = pid()
     if (not launched or launched in previous_pids or current not in (0, launched)
@@ -196,10 +201,14 @@ def check_startup_identity(root, live, previous_pids, launched, *, stale_pid=Non
     return current, current == live["pid"] == launched and recorded == str(launched)
 
 
-def check_rollback(root, old_pid, launched):
-    state = load(root / ".orchestrator/state.json")
-    check_work(root, state)
+def check_rollback(root, old_pid, launched, *, stopped=False):
+    path = root / ".orchestrator/state.json"
+    state = load(path)
     check_startup_identity(root, state["supervisor"], (old_pid,), launched)
+    check_work(root, state)
+    current, _ = check_startup_identity(root, load(path)["supervisor"], (old_pid,), launched)
+    if stopped and current:
+        raise SupervisorChanged("supervisor still running")
 
 
 def check_health(root, old_pid, target, launched, *, failed_pid=None):
@@ -213,7 +222,7 @@ def check_health(root, old_pid, target, launched, *, failed_pid=None):
         if launched:
             sleep(1)
         live = load(path / "state.json")["supervisor"]
-        current, ready = check_startup_identity(root, live, previous_pids, launched, stale_pid=failed_pid)
+        current, ready = check_startup_identity(root, live, previous_pids, launched, stale_pid=failed_pid or None)
         # Do not sleep through RestartSec and mistake a retry for a takeover.
         require(current, "no fresh supervisor heartbeat (supervisor exited)")
         if ready:
@@ -312,6 +321,9 @@ def switch_and_check(args, lifecycle, source, target, lock, detail, task):
     active = args.releases_dir / "active"
     selected = False
     launched = None
+    # Work checks and selector updates can take time. Recheck identity at
+    # the point of each service operation, including a cancelled switch.
+    check_source_identity(root, args.pid)
     try:
         control("stop", UNIT)
         with selection_transaction(root):
@@ -319,9 +331,10 @@ def switch_and_check(args, lifecycle, source, target, lock, detail, task):
             check_idle(root, args.pid, task, stopped=True)
             check_current_tooling(root, task["merge_sha"])
             verify_tree(target, task["merge_sha"])
-            check_stopped_identity(root, load(root / ".orchestrator/state.json")["supervisor"], args.pid)
+            check_source_identity(root, args.pid, stopped=True)
             lifecycle.select_release(args, target, verified=True, expected=source.name)
             selected = True
+        check_source_identity(root, args.pid, stopped=True)
         # Type=simple publishes MainPID before the first tick writes state.
         control("start", UNIT)
         launched = pid()
@@ -341,13 +354,13 @@ def switch_and_check(args, lifecycle, source, target, lock, detail, task):
             # Cancel a pending systemd restart even if the process has exited.
             control("stop", UNIT)
             with selection_transaction(root):
-                check_rollback(root, args.pid, launched)
-                require(pid() == 0 and active.resolve() == target, "supervisor or selector changed")
+                check_rollback(root, args.pid, launched, stopped=True)
+                require(active.resolve() == target, "selector changed")
                 lifecycle.select_release(args, source, verified=False, expected=target.name)
+                check_rollback(root, args.pid, launched, stopped=True)
+        else:
+            check_source_identity(root, args.pid, stopped=True)
         if active.resolve() == source and not pid():
-            if not selected:
-                # A replacement could have exited during a failed work or Git check.
-                check_stopped_identity(root, load(root / ".orchestrator/state.json")["supervisor"], args.pid)
             fcntl.flock(lock, fcntl.LOCK_UN)
             control("start", UNIT)
             check_health(root, args.pid, source, pid(), failed_pid=launched)

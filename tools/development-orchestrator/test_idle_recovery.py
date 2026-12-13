@@ -811,6 +811,36 @@ class Activation(unittest.TestCase):
         self.assertEqual((self.stops, self.starts), ([], []))
         self.lifecycle.select_release.assert_not_called()
 
+    def test_replacement_during_final_idle_check_prevents_stop(self):
+        def control(command, *args):
+            if command == "list-units" and rel.check_git.call_count == 2:
+                self.main = 4
+            return self.control(command, *args)
+        rel.control.side_effect = control
+        with self.assertRaises(rel.SupervisorChanged):
+            self.activate()
+        self.assertEqual((self.stops, self.starts), ([], []))
+        self.lifecycle.select_release.assert_not_called()
+
+    def replace_during_selection(self, release):
+        def select(args, target, **kwargs):
+            self.select(args, target, **kwargs)
+            if target == release:
+                self.exit_cleanly(4)
+                self.save()
+        self.lifecycle.select_release.side_effect = select
+        with self.assertRaises(rel.SupervisorChanged):
+            self.activate()
+        self.assertEqual(self.link.resolve(), release)
+
+    def test_replacement_during_selection_prevents_target_start(self):
+        self.replace_during_selection(self.new)
+        self.assertEqual((self.stops, self.starts), ([1], []))
+
+    def test_replacement_during_rollback_prevents_source_start(self):
+        self.replace_during_selection(self.old)
+        self.assertEqual((self.stops, self.starts), ([1, 2], [self.new]))
+
     def test_replacement_during_work_check_prevents_restart(self):
         def control(command, *args):
             if command == "list-units" and self.stops:
