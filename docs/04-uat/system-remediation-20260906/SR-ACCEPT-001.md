@@ -42,7 +42,37 @@
 
 ### 開發任務的唯讀重核（2026-12-13T12:01Z）
 
-對原卡 `ai-status.sh show SR-ACCEPT-001` 取得的 **107 個相依 ID** 逐項與本檔表格比對，無遺漏或重複：從 canonical `/home/lupin/workspace/drts-fleet-platform/ai-task-archive.jsonl` 以 ID 查得 92 筆 `done`；其餘 15 筆用同一 release 的 `ai-status.sh show <ID>` 唯讀核對，**11 blocked、4 acceptance、0 done**。上表的 15 個狀態與 merge SHA 均符合活動看板，7 個有候選的活動項 `candidate_sha = reviewed_sha = ci_sha`、`ci_status = success`，run/job URL 與表格相符。`git rev-list a9fe501a14bc84e17fd06f0c7728892095e9c16d` 含 92 筆歸檔來源項及 7 筆活動項記載的 merge SHA；沒有 merge SHA 的 8 筆不可捏造版本。此為 **本機 Git 物件／看板欄位核對**，不是對遠端 CI、部署、provider 或角色操作的重跑；基準為已在本工作分支歷史中的祖先，不等同最新正式環境版本。
+對原卡 `ai-status.sh show SR-ACCEPT-001` 取得的 **107 個相依 ID** 逐項與本檔表格比對，無遺漏或重複：從 canonical `/home/lupin/workspace/drts-fleet-platform/ai-task-archive.jsonl` 以 ID 查得 92 筆 `done`；其餘 15 筆用同一 release 的 `ai-status.sh show <ID>` 唯讀核對，**11 blocked、4 acceptance、0 done**。上表的 15 個狀態與 merge SHA 均符合活動看板，7 個有候選的活動項 `candidate_sha = reviewed_sha = ci_sha`、`ci_status = success`，run/job URL 與表格相符。`git rev-list a9fe501a14bc84e17fd06f0c7728892095e9c16d` 含 **88 筆歸檔來源項 + 7 筆活動項**記載的 95 個相異 merge SHA；另 **4 筆歸檔項**的 `merge_sha` 為 `not_applicable`（下方四筆表），**8 筆活動項**尚無 merge SHA（上方狀態表）。故 107 = 88 + 4 + 7 + 8；不得為不適用項或尚無版本項捏造合併版本。此為 **本機 Git 物件／看板欄位核對**，不是對遠端 CI、部署、provider 或角色操作的重跑；基準為已在本工作分支歷史中的祖先，不等同最新正式環境版本。
+
+**Codex2 退修重核（舊候選 `600ff54c698842771f3f1c4f7225e8f9507df997`，PR #3890，generation `8d5beb98f65c4f1b81b63e4e7371aa3f`）**：舊句將 92 筆 `done` 全數說成有 merge SHA，與歸檔四筆 `not_applicable` 矛盾。以 canonical 歸檔、目前 release 的逐卡 `show` 和基準歷史執行下列唯讀定位；`timeout 90s python3 - <<'PY'` 的退出碼 **0**，輸出 `PASS 107=88+4+7+8; 95 distinct ancestors`。舊候選的文字核對失敗 → 本版將不適用與尚無版本分列；此檢查不是外部驗收。重跑時看板可能更新，應同時保留執行時間與當時狀態。
+
+```bash
+# 在本 repo 工作樹執行；僅讀 canonical 歸檔、逐卡 show 與本機 Git
+# 檢查 shell 退出碼
+timeout 90s python3 - <<'PY'
+import json, re, subprocess
+from pathlib import Path
+cli = '/home/lupin/workspace/drts-fleet-platform/.artifacts/releases/orchestrator-47612d0a153f/tools/development-orchestrator/bin/ai-status.sh'
+base = 'a9fe501a14bc84e17fd06f0c7728892095e9c16d'
+def show(task):
+    return json.loads(subprocess.check_output([cli, 'show', task], text=True))
+ids = show('SR-ACCEPT-001')['depends_on']
+assert len(ids) == len(set(ids)) == 107
+archive = {x['id']: x for line in Path('/home/lupin/workspace/drts-fleet-platform/ai-task-archive.jsonl').open() if (x := json.loads(line))['id'] in ids}
+active = {id: show(id) for id in ids if id not in archive}
+sha = re.compile(r'[0-9a-f]{40}\Z')
+a = [x['merge_sha'] for x in archive.values() if sha.fullmatch(str(x.get('merge_sha')))]
+n = [x['id'] for x in archive.values() if x.get('merge_sha') == 'not_applicable']
+b = [x['merge_sha'] for x in active.values() if sha.fullmatch(str(x.get('merge_sha')))]
+c = [x['id'] for x in active.values() if not x.get('merge_sha')]
+assert len(archive) == 92 and all(x['status'] == 'done' for x in archive.values())
+assert len(active) == 15 and sorted(x['status'] for x in active.values()) == ['acceptance']*4 + ['blocked']*11
+assert (len(a), len(n), len(b), len(c)) == (88, 4, 7, 8)
+assert len(set(a+b)) == 95 and set(a+b) <= set(subprocess.check_output(['git', 'rev-list', base], text=True).splitlines())
+print('PASS 107=88+4+7+8; 95 distinct ancestors')
+PY
+```
+
 
 ## 歸檔前置的版本核對
 
@@ -254,10 +284,10 @@
 
 | SR-ACCEPT-001-DEV 驗收項 | 依據／本檔位置 | 本輪唯讀舊草稿 → 前置版查證 | 檢查與結果 | 仍待原卡／候選流程 |
 | --- | --- | --- | --- | --- |
-| 107 前置版本與狀態 | `ai-status.sh show SR-ACCEPT-001`、`ai-task-archive.jsonl`；前置兩表及歸檔 88+4 表 | 草稿 107（92+15）；本輪逐 ID 對表、merge 祖先、候選／獨審／CI 欄位一致 | 限時離線唯讀核對；92 done、11 blocked、4 acceptance；未作動態產品測試 | 原卡 15 個活動任務及正式環境驗收 |
+| 107 前置版本與狀態；Codex2 退修：舊候選 `600ff54c` 誤稱 92 筆均有 merge SHA | `ai-status.sh show SR-ACCEPT-001`、canonical `ai-task-archive.jsonl`；前置兩表及歸檔 88+4 表；上方重核指令 | 舊版 92+7 的 merge 斷言不符四筆 `not_applicable` → 本版 107=88 歸檔有版本 +4 歸檔不適用 +7 活動有版本 +8 活動尚無；95 個相異 merge 祖先。候選／獨審／CI 一致性僅適用 88+7 個有版本項，不套用四筆不適用或八筆尚無項 | `timeout 90s python3`（上方可重跑唯讀 probe），exit 0；92 done、11 blocked、4 acceptance；未作動態產品測試 | 原卡 15 個活動任務及正式環境驗收；四筆不適用者須另驗所列收據 |
 | 44 問題／134 能力 | `source/findings.json`、`source/new-gaps.json`、`source/capabilities.json`、`coverage.json`；上表 | 草稿 44 行保留；本輪 44/44 映射、134/134 ID 一致，52 有問題來源、82 無問題來源 | 限時離線 JSON／映射斷言；不是能力測試 | 逐能力通過或具來源理由的排除證據；逐問題執行收據 |
 | R5 型別與 PostgreSQL | R5 候選 `fee0b9edbb7cfad8856b08ce245e609708228224` 的工作流程及上方「R5」兩節 | 草稿所記 330 pass／15 PG 未執行／tsc exit 2 原文保留；本輪僅靜態比對候選工作流程與腳本，沒有重新取得結果 | 靜態定位 `ci.yml`／`ci-integ.yml`、`package.json`；PG／型別同範圍重驗 **未執行** | 原 run 39358325600 的 job、逐例結果、210 診斷處置及同候選結果 |
-| 文件差異、同候選 CI／獨審 | 本檔及下方交接說明 | 原草稿 hash 相符，先以獨立 WIP 提交保存，新增前置版界線與查證 | `git diff --check`（含新檔：先 `git add` 後 `git diff --cached --check`）及限時斷言；CI／Codex2 審查在交接後核對 | 同 SHA CI、獨立審查與 merge 由 candidate lifecycle 記錄，不在本文預先宣稱通過 |
+| 文件差異、同候選 CI／獨審 | 本檔及下方交接說明 | 原草稿 hash 相符（247 行、SHA256 `081d6ca0…`），先以獨立 WIP 提交保存，新增前置版界線與查證 | `git diff --check`、`git diff --cached --check`（已追蹤檔含本次變更，exit 0）；提交後重跑 `git diff --check origin/dev...HEAD`；CI／Codex2 審查在新候選交接後核對 | 同 SHA CI、獨立審查與 merge 由 candidate lifecycle 記錄，不在本文預先宣稱通過 |
 
 ## 結案核對
 
