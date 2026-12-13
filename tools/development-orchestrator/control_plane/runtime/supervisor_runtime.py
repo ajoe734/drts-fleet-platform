@@ -2264,17 +2264,23 @@ STALE_TASK_DISPATCH = frozenset({
 })
 
 
-def _task_execution_contract(task: dict[str, Any], role: str) -> tuple[bool, object, str]:
-    """Compare the instructions already rendered into the wake and the owner's workspace override."""
-    scopes = task.get("write_scopes", [])
-    if isinstance(scopes, list) and all(isinstance(path, str) for path in scopes):
-        scopes = frozenset(scopes)
-    branch = task.get("execution_branch") if role == "owner" else None
-    return (
-        task.get("mutates_canonical") is not False,
-        scopes,
-        branch.strip() if isinstance(branch, str) else "",
-    )
+def _task_contract_changed(
+    task: dict[str, Any], payload: dict[str, Any], role: str, agent_id: str,
+) -> bool:
+    """Check the rendered write permissions and owner branch independently of progress updates."""
+    default_branch = _task_branch(agent_id, str(task.get("id") or "")) if role == "owner" else ""
+
+    def contract(source: dict[str, Any]) -> tuple[bool, object, str]:
+        # Scope order and duplicates do not grant new paths. Preserve malformed
+        # values as-is so they cannot compare equal to a valid list of paths.
+        scopes = source.get("write_scopes", [])
+        if isinstance(scopes, list) and all(isinstance(path, str) for path in scopes):
+            scopes = frozenset(scopes)
+        branch = source.get("execution_branch") if role == "owner" else None
+        override = branch.strip() if isinstance(branch, str) else ""
+        return source.get("mutates_canonical") is not False, scopes, override or default_branch
+
+    return contract(payload) != contract(task)
 
 
 def _snapshot_contract_changed(snapshot: dict[str, Any], task: dict[str, Any]) -> bool:
@@ -2282,9 +2288,10 @@ def _snapshot_contract_changed(snapshot: dict[str, Any], task: dict[str, Any]) -
     role = task_role_for_dispatch_reason(snapshot.get("reason"))
     if not role:
         return False
-    payload = (snapshot.get("metadata") or {}).get("task", snapshot.get("task"))
-    payload = payload if isinstance(payload, dict) else {}
-    return _task_execution_contract(payload, role) != _task_execution_contract(task, role)
+    metadata = snapshot.get("metadata")
+    payload = metadata.get("task") if isinstance(metadata, dict) else snapshot.get("task")
+    agent_id = str(snapshot.get("agent_id") or snapshot.get("target_agent") or "")
+    return _task_contract_changed(task, payload if isinstance(payload, dict) else {}, role, agent_id)
 
 
 def start_worker_for_request(
@@ -2364,7 +2371,7 @@ def start_worker_for_request(
             return "dispatch_candidate_changed"
         # The prompt and workspace belong to the original assignment. Retire
         # it on drift so the dispatcher rebuilds both from the same new task.
-        if _task_execution_contract(task_payload, role) != _task_execution_contract(task, role):
+        if _task_contract_changed(task, task_payload, role, request.agent_id):
             return TASK_CONTRACT_CHANGED
         decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
         if decision is None or decision.reason.value != request.reason or decision.target_agent != target:
