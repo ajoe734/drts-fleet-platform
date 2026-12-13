@@ -43,23 +43,23 @@ class DispatchSafetyTests(unittest.TestCase):
             self.addCleanup(patch.stop)
         self.reload = runtime.ModelReload(str(self.base))
 
-    def _mock_launch_io(self):
+    def _mock_launch_io(self, models=("old", "new")):
         self.enterContext(mock.patch.dict(codex._PREFLIGHT, clear=True))
         self.enterContext(mock.patch.object(runtime, "ensure_task_brief"))
         self.enterContext(mock.patch.object(runtime, "ensure_execution_workspace",
                                             return_value=(self.root, None, None, "test")))
         self.enterContext(mock.patch.object(runtime, "record_worker_evidence", return_value="evidence"))
-        self.enterContext(mock.patch.object(runtime, "write_activity_log"))
+        self.activity = self.enterContext(mock.patch.object(runtime, "write_activity_log"))
         self.enterContext(mock.patch.object(runtime, "console_log"))
         self.enterContext(mock.patch.object(codex, "command_exists", return_value="/opt/codex"))
-        self.enterContext(mock.patch.object(codex.subprocess, "run", side_effect=[
+        self.probe = self.enterContext(mock.patch.object(codex.subprocess, "run", side_effect=[
             mock.Mock(stdout="codex-cli 0.177.4"),
-            mock.Mock(stdout='{"models":[{"slug":"old"},{"slug":"new"}]}'),
+            mock.Mock(stdout=json.dumps({"models": [{"slug": model} for model in models]})),
         ] * 2))
         self.enterContext(mock.patch.object(codex, "worker_result_path", return_value=self.root / "result"))
         self.enterContext(mock.patch.object(codex, "runtime_log_path", return_value=self.root / "log"))
-        return self.enterContext(mock.patch.object(codex, "spawn_background_process",
-                                                   return_value=(mock.Mock(pid=42), None)))
+        self.spawn = self.enterContext(mock.patch.object(
+            codex, "spawn_background_process", return_value=(mock.Mock(pid=42), None)))
 
     def _reload_primary(self):
         self.local.write_text('{"providers":{"codex":{"codex":{"model":"new"}}}}')
@@ -109,11 +109,14 @@ class DispatchSafetyTests(unittest.TestCase):
                 self.assertIs(self.reload.poll(self.config), self.config)
             probe.assert_not_called()
 
-    def _check_quota_after_reload(self, shared_scope):
+    def _mock_shared_login(self):
         self._mock_launch_io()
         self.enterContext(mock.patch.object(provider_permissions, "command_exists", return_value="/opt/codex"))
         self.enterContext(mock.patch.object(provider_permissions, "_codex_auth_ready", return_value=True))
         (self.root / "auth.json").write_text('{"tokens":{"account_id":"same-login"}}')
+
+    def _check_quota_after_reload(self, shared_scope):
+        self._mock_shared_login()
         self.config["ready_dispatcher"] = {"max_tasks_per_agent": 2}
         if shared_scope:
             for provider in self.config["providers"].values():
@@ -159,9 +162,7 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertEqual(fresh["providers"]["codex2"]["identity"], old_identity)
 
     def test_reloaded_model_invalidates_cache_only_once(self):
-        self._mock_launch_io()
-        self.enterContext(mock.patch.object(provider_permissions, "command_exists", return_value="/opt/codex"))
-        self.enterContext(mock.patch.object(provider_permissions, "_codex_auth_ready", return_value=True))
+        self._mock_shared_login()
         runtime.write_provider_capabilities(self.config)
         updated = self._reload_primary()
         with mock.patch.object(runtime, "build_provider_capabilities", wraps=runtime.build_provider_capabilities) as build:
@@ -179,47 +180,33 @@ class DispatchSafetyTests(unittest.TestCase):
         self._check_quota_after_reload(shared_scope=True)
 
     def test_real_queue_rechecks_same_event_and_launches_once_after_model_fix(self):
-        state = {"workers": {}, "queue": {"events": {}}}
+        self._mock_launch_io(models=["new"])
         event = {"event_id": "job", "target_agent": "codex", "message": "work", "context_files": ["x"]}
-        catalog = [mock.Mock(stdout="codex-cli 0.177.4"), mock.Mock(stdout='{"models":[{"slug":"new"}]}')]
-        with (
-            mock.patch.dict(codex._PREFLIGHT, clear=True),
-            mock.patch.object(runtime, "load_status", return_value={"tasks": []}),
-            mock.patch.object(runtime, "load_event_queue", return_value=[event]),
-            mock.patch.object(runtime, "stale_dispatch_skip_message", return_value=None),
-            mock.patch.object(runtime, "ensure_execution_workspace", return_value=(self.root, None, None, "test")),
-            mock.patch.object(runtime, "write_activity_log") as activity,
-            mock.patch.object(codex, "command_exists", return_value="/opt/codex"),
-            mock.patch.object(codex.subprocess, "run", side_effect=catalog * 2) as probe,
-            mock.patch.object(codex, "worker_result_path", return_value=self.root / "result"),
-            mock.patch.object(codex, "runtime_log_path", return_value=self.root / "log"),
-            mock.patch.object(codex, "spawn_background_process", return_value=(mock.Mock(pid=42), None)) as spawn,
-        ):
-            runtime.process_queue(self.config, state, {})
-            record = runtime.queue_status(state, "job")
-            self.assertIn("does not list", record["blocked_reason"])
-            self.assertEqual(record.get("attempt_count", 0), 0)
-            self.assertFalse(state["workers"])
-            record.pop("next_retry_at")
-            runtime.process_queue(self.config, state, {})
-            spawn.assert_not_called()
-            activity.assert_called_once()
-            self.assertEqual(probe.call_count, 2)
-            self.local.write_text('{"providers":{"codex":{"codex":{"model":"new"}}}}')
-            self.reload.poll(self.config)
-            updated = self.reload.poll(self.config)
-            record.pop("next_retry_at")
-            runtime.process_queue(updated, state, {})
-            runtime.process_queue(updated, state, {})
-            spawn.assert_called_once()
-            self.assertEqual(record["status"], "started")
-            self.assertEqual(record["attempt_count"], 1)
-            self.assertNotIn("blocked_reason", record)
-            self.assertEqual(state["workers"][record["run_id"]]["metadata"]["codex_model"], "new")
-            self.assertEqual(probe.call_count, 4)
+        runtime.enqueue_event(self.config, event)
+        state = runtime.load_runtime_state(self.config)
+        runtime.process_queue(self.config, state, {})
+        record = runtime.queue_status(state, "job")
+        self.assertIn("does not list", record["blocked_reason"])
+        self.assertEqual(record["attempt_count"], 0)
+        self.assertFalse(state["workers"])
+        record.pop("next_retry_at")
+        runtime.process_queue(self.config, state, {})
+        self.spawn.assert_not_called()
+        self.activity.assert_called_once()
+        self.assertEqual(self.probe.call_count, 2)
+        updated = self._reload_primary()
+        record.pop("next_retry_at")
+        runtime.process_queue(updated, state, {})
+        runtime.process_queue(updated, state, {})
+        self.spawn.assert_called_once()
+        self.assertEqual(record["status"], "started")
+        self.assertEqual(record["attempt_count"], 1)
+        self.assertNotIn("blocked_reason", record)
+        self.assertEqual(state["workers"][record["run_id"]]["metadata"]["codex_model"], "new")
+        self.assertEqual(self.probe.call_count, 4)
 
     def _startup_failure(self, *, sibling_status=None):
-        self.spawn = self._mock_launch_io()
+        self._mock_launch_io()
         self.task = {"id": "T", "owner": "Codex", "status": "in_progress"}
         self.enterContext(mock.patch.object(runtime, "load_status", return_value={"tasks": [self.task]}))
         event = {"event_id": "job", "target_agent": "codex", "task_id": "T", "message": "work",
@@ -260,6 +247,9 @@ class DispatchSafetyTests(unittest.TestCase):
         record["next_retry_at"] = "2000-01-01T00:00:00Z"
         runtime.process_queue(self.config, state, {})
         self.assertIn("codex_preflight:", record["blocked_reason"])
+        self._assert_single_recovery(state)
+
+    def _assert_single_recovery(self, state):
         self.spawn.assert_not_called()
         updated = self._reload_primary()
         state = self._next_tick(updated, state)
@@ -283,7 +273,8 @@ class DispatchSafetyTests(unittest.TestCase):
         state = self._next_tick(self.config, state)
         self.assertIn("job", state["queue"]["events"])
         self.assertEqual(state["queue"]["events"]["job"]["status"], "waiting_capacity")
-        self.spawn.assert_not_called()
+        state["resource_guard"]["memory_pressure_some_avg10"] = 0
+        self._assert_single_recovery(state)
 
     def test_startup_retry_survives_disk_deferral(self):
         state = self._startup_failure()
@@ -296,7 +287,9 @@ class DispatchSafetyTests(unittest.TestCase):
         state = self._next_tick(self.config, state)
         self.assertIn("job", state["queue"]["events"])
         self.assertEqual(state["queue"]["events"]["job"]["status"], "queued")
-        self.spawn.assert_not_called()
+        state["disk_guard"]["dispatch_blocked"] = False
+        self.config["supervisor"].pop("disk_guard")
+        self._assert_single_recovery(state)
 
     def test_startup_retry_prunes_stale_assignment(self):
         state = self._startup_failure()
@@ -308,6 +301,7 @@ class DispatchSafetyTests(unittest.TestCase):
     def test_startup_failure_with_retried_parent_keeps_queue_ownership(self):
         state = self._startup_failure(sibling_status="retried")
         state = self._next_tick(self.config, state)
+        self.assertIn("job", state["queue"]["events"])
         self.assertEqual(state["queue"]["events"]["job"]["status"], "waiting_capacity")
         self.assertEqual(state["workers"], {})
 
@@ -321,7 +315,7 @@ class DispatchSafetyTests(unittest.TestCase):
 
     def test_terminal_startup_failure_defers_original_event_without_account_pause(self):
         log = self.root / "worker.log"
-        log.write_text("Error: unknown configuration field " + chr(96) + "ask_for_approval" + chr(96) + " for -c/--config.\n")
+        log.write_text("Error: unknown configuration field `ask_for_approval` for -c/--config.\n")
         worker = {"mode": "codex", "provider": "codex", "run_id": "run", "status": "running",
                   "queue_event_id": "job", "log_path": str(log),
                   "metadata": {"codex_launch_key": "key", "codex_version": "0.177.4"}}
