@@ -52,8 +52,9 @@ function channelFor(
 
 /**
  * Both input lists must already be scoped by the caller. Supply the dashboard's
- * [startMs, endMs) for referenceMs explicitly. The reference is not a cutoff:
- * today includes the rest of the day and yesterday can end before the reference.
+ * [startMs, endMs) for referenceMs explicitly. The range can include completions
+ * after the reference, and yesterday can end before it. Completion timestamps
+ * must identify instants without relying on the API host's local time zone.
  */
 export function selectOpsRevenueRows(
   orders: readonly RevenueOrder[],
@@ -91,14 +92,23 @@ export function selectOpsRevenueRows(
     const { completedAt } = task;
     if (!completedAt || !isIso8601InstantWithTimezone(completedAt)) continue;
     const timestamp = Date.parse(completedAt);
-    if (!(timestamp >= startMs && timestamp < endMs)) continue;
+    if (
+      !Number.isFinite(timestamp) ||
+      timestamp < startMs ||
+      timestamp >= endMs
+    ) {
+      continue;
+    }
     if (vehicleId !== "all" && task.vehicleId !== vehicleId) continue;
 
     const order = ordersById.get(task.orderId);
-    if (serviceBucket !== "all" && order?.serviceBucket !== serviceBucket)
+    if (serviceBucket !== "all" && order?.serviceBucket !== serviceBucket) {
       continue;
+    }
 
     const fare = task.fare ?? order?.quotedFare ?? null;
+    const fareSource =
+      task.fare != null ? "task.fare" : fare ? "order.quotedFare" : null;
     rows.push({
       taskId: task.taskId,
       orderId: task.orderId,
@@ -108,9 +118,11 @@ export function selectOpsRevenueRows(
       channelKey: channelFor(order),
       isPartner: Boolean(order?.partnerId),
       fare: fare && { ...fare },
-      fareSource: task.fare ? "task.fare" : fare ? "order.quotedFare" : null,
+      fareSource,
       quotedFareSource:
-        !task.fare && fare ? (order?.quotedFareSource ?? null) : null,
+        fareSource === "order.quotedFare"
+          ? (order?.quotedFareSource ?? null)
+          : null,
     });
   }
   return rows;
