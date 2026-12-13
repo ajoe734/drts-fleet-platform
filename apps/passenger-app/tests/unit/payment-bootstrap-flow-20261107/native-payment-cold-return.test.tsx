@@ -875,6 +875,108 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
   );
 
   it(
+    "reproduces the lost-pending gap when OS kills an active 3DS bind before server materialization, then reads back via manual refresh without duplicate POST",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored = JSON.stringify(PAIR_A);
+      f.state.methodsA = [];
+      const startSpy = vi.spyOn(NativePassengerRuntime.prototype, "start");
+      const disposeSpy = vi.spyOn(NativePassengerRuntime.prototype, "dispose");
+
+      // Process 1: Passenger A runs formal card bind and launches 3DS browser.
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      expect(proc1.tree).not.toBeNull();
+      expect(present(proc1.tree!, "native-passenger-application")).toBe(true);
+      const { verifyPending: verifyInProc1 } = await collectAndStartVerify(
+        proc1.tree!,
+        "sim-cold-opaque-token-pending-A",
+      );
+      let proc1VerifySettled = false;
+      void verifyInProc1.then(
+        () => {
+          proc1VerifySettled = true;
+        },
+        () => {
+          proc1VerifySettled = true;
+        },
+      );
+
+      // Confirm active pending/outstanding state before OS kill while browser has not returned.
+      expect(f.binds()).toHaveLength(1);
+      expect(present(proc1.tree!, "payment-outstanding")).toBe(true);
+      expect(present(proc1.tree!, "payment-pending")).toBe(true);
+      expect(present(proc1.tree!, "payment-success")).toBe(false);
+      expect(external.browserResults).toHaveLength(0);
+      expect(proc1VerifySettled).toBe(false);
+
+      // OS terminates the app process while retaining same-account SecureStore.
+      await killProcess(proc1.tree!);
+      expect(proc1VerifySettled).toBe(false);
+      expect(external.browserResults).toHaveLength(0);
+      expect(disposeSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(external.stored)).toEqual(PAIR_A);
+
+      // Server still has no materialized card across cold return and opening Payment Methods.
+      expect(f.state.methodsA).toEqual([]);
+      const proc2 = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(proc2.resolvedUrl).toBe("/");
+      expect(proc2.isNotFound).toBe(false);
+      expect(proc2.serializedState).toContain('"index"');
+      expect(proc2.tree).not.toBeNull();
+      expect(startSpy).toHaveBeenCalledTimes(2);
+      expect(startSpy.mock.contexts[1]).not.toBe(startSpy.mock.contexts[0]);
+      expect(present(proc2.tree!, "native-passenger-application")).toBe(true);
+      expect(f.meGets().at(-1)?.authorization).toBe(
+        `Bearer ${PAIR_A.accessToken}`,
+      );
+      expect(present(proc2.tree!, "app-nav-account")).toBe(true);
+      expect(present(proc2.tree!, "payment-refresh")).toBe(false);
+      expect(present(proc2.tree!, "payment-pending")).toBe(false);
+      expect(present(proc2.tree!, "payment-empty")).toBe(false);
+      expect(present(proc2.tree!, "payment-success")).toBe(false);
+
+      // Navigating Account -> Payment Methods reads same-account GET with empty methodsA.
+      // Product gap 2: in-memory outstanding pending state was lost on OS kill, so UI
+      // falls back to payment-empty (without payment-pending) and never shows false payment-success.
+      const getsBeforePaymentNav = f.methodGets().length;
+      await press(proc2.tree!, "app-nav-account");
+      await press(proc2.tree!, "app-nav-payment");
+      expect(f.methodGets().length).toBe(getsBeforePaymentNav + 1);
+      expect(f.methodGets().at(-1)?.authorization).toBe(
+        `Bearer ${PAIR_A.accessToken}`,
+      );
+      expect(present(proc2.tree!, "payment-empty")).toBe(true);
+      expect(present(proc2.tree!, "payment-pending")).toBe(false);
+      expect(present(proc2.tree!, "payment-outstanding")).toBe(false);
+      expect(present(proc2.tree!, "payment-success")).toBe(false);
+      expect(f.binds()).toHaveLength(1);
+
+      // Once backend materializes the card, manual refresh reads it back without duplicate POST.
+      f.state.methodsA = [method("pm_cold_pending_settled_A", "5678")];
+      const getsBeforeRefresh = f.methodGets().length;
+      await press(proc2.tree!, "payment-refresh");
+      expect(f.methodGets().length).toBe(getsBeforeRefresh + 1);
+      expect(f.methodGets().at(-1)?.authorization).toBe(
+        `Bearer ${PAIR_A.accessToken}`,
+      );
+      expect(
+        present(proc2.tree!, "payment-method-pm_cold_pending_settled_A"),
+      ).toBe(true);
+      expect(
+        present(proc2.tree!, "payment-default-pm_cold_pending_settled_A"),
+      ).toBe(true);
+      expect(present(proc2.tree!, "payment-empty")).toBe(false);
+      expect(present(proc2.tree!, "payment-success")).toBe(false);
+      expect(f.binds()).toHaveLength(1);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
     "refreshes an expired access token on cold start before reading payment methods, never treats ?ecpay_3ds=completed|failed|unknown as binding proof, and preserves cold/warm URI isolation",
     { timeout: 15_000 },
     async () => {
@@ -898,23 +1000,56 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       });
       expect(f.refreshes()[0]?.authorization).toBeNull();
       expect(JSON.parse(external.stored)).toEqual(PAIR_A2);
-      expect(
-        external.events.indexOf(
-          `persist:drts.passenger.session.v1:${PAIR_A2.accessToken}`,
-        ),
-      ).toBeLessThan(
-        external.events.lastIndexOf(
-          `http:GET:/api/passenger-app/me:Bearer ${PAIR_A2.accessToken}`,
-        ),
+      expect(external.writes).toContainEqual(PAIR_A2);
+      const initialExpiredMeIndex = external.events.indexOf(
+        `http:GET:/api/passenger-app/me:Bearer ${PAIR_A.accessToken}`,
       );
+      const refreshEventIndex = external.events.indexOf(
+        "http:POST:/api/passenger-app/auth/refresh:none",
+      );
+      const persistA2Index = external.events.indexOf(
+        `persist:drts.passenger.session.v1:${PAIR_A2.accessToken}`,
+      );
+      const firstA2MeIndex = external.events.indexOf(
+        `http:GET:/api/passenger-app/me:Bearer ${PAIR_A2.accessToken}`,
+      );
+      const firstA2MethodsIndex = external.events.indexOf(
+        `http:GET:${METHODS}:Bearer ${PAIR_A2.accessToken}`,
+      );
+      expect(initialExpiredMeIndex).toBeGreaterThanOrEqual(0);
+      expect(refreshEventIndex).toBeGreaterThanOrEqual(0);
+      expect(persistA2Index).toBeGreaterThanOrEqual(0);
+      expect(firstA2MeIndex).toBeGreaterThanOrEqual(0);
+      expect(firstA2MethodsIndex).toBeGreaterThanOrEqual(0);
+      expect(initialExpiredMeIndex).toBeLessThan(refreshEventIndex);
+      expect(refreshEventIndex).toBeLessThan(persistA2Index);
+      expect(persistA2Index).toBeLessThan(firstA2MeIndex);
+      expect(persistA2Index).toBeLessThan(firstA2MethodsIndex);
+      expect(firstA2MeIndex).toBeLessThan(firstA2MethodsIndex);
 
-      // Navigate to Payment Methods while server still has no card:
-      // ?ecpay_3ds=completed must NOT show payment-success.
+      // Navigate to Payment Methods while server still has no card (no-bind query-param baseline):
+      // ?ecpay_3ds=completed alone must NOT show payment-success or payment-pending.
+      const getsBeforePaymentNav = f.methodGets().length;
       await press(proc.tree!, "app-nav-account");
       await press(proc.tree!, "app-nav-payment");
+      expect(f.methodGets().length).toBe(getsBeforePaymentNav + 1);
+      expect(f.methodGets().at(-1)?.authorization).toBe(
+        `Bearer ${PAIR_A2.accessToken}`,
+      );
+      const paymentNavMethodGetIndex = external.events.lastIndexOf(
+        `http:GET:${METHODS}:Bearer ${PAIR_A2.accessToken}`,
+      );
+      expect(paymentNavMethodGetIndex).toBeGreaterThan(firstA2MethodsIndex);
+      expect(persistA2Index).toBeLessThan(paymentNavMethodGetIndex);
+      expect(
+        f
+          .methodGets()
+          .every(
+            (call) => call.authorization === `Bearer ${PAIR_A2.accessToken}`,
+          ),
+      ).toBe(true);
       expect(present(proc.tree!, "payment-empty")).toBe(true);
       expect(present(proc.tree!, "payment-success")).toBe(false);
-      // Observable gap after OS kill: in-memory outstanding state is not persisted.
       expect(present(proc.tree!, "payment-pending")).toBe(false);
 
       // Once backend settles, manual refresh reads with refreshed PAIR_A2.
