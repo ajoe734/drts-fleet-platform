@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { buffer } from "node:stream/consumers";
@@ -30,7 +30,14 @@ function fakeFetch(response: Response): FetchLike {
 describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
   const bankOrigin = "https://bank.example.invalid";
   const statementPath = "/artifacts/statements/2026-08.pdf";
+  const statementUrl = `${bankOrigin}${statementPath}?bank=offline`;
   const candidateSha = "a".repeat(40);
+
+  beforeEach(() => {
+    vi.stubEnv("SR_LIVE_DOC_LIVE_TARGET_ORIGIN", bankOrigin);
+    vi.stubEnv("SR_LIVE_DOC_LIVE_STATEMENT_PATH", statementPath);
+    vi.stubEnv("CANDIDATE_SHA", candidateSha);
+  });
 
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -88,7 +95,7 @@ describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
     headers.delete("x-drts-download-url");
     headers.set("x-drts-candidate-sha", candidateSha);
     const download = await downloadArtifact(
-      bankOrigin + statementPath,
+      statementUrl,
       {},
       fakeFetch(new Response(new Uint8Array(bytes), { headers })),
     );
@@ -132,12 +139,40 @@ describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
         .toString(),
     });
     expect(outcome.exitCode).toBe(1);
+    expect(outcome.ok).toBe(false);
     expect(outcome.stderr).toContain("UnicodeDecodeError");
     expect(outcome.stdout).toBe("");
     expect(outcome.signatureStatus).toBe("UNKNOWN");
     expect(outcome.signatureVerified).toBeNull();
     expect(liveSigningGatePassed(outcome)).toBe(false);
+    expect(outcome.diagnostic).toBe("PDF_UNSUPPORTED_BY_TEXT_VERIFIER");
+    expect(outcome.hashMatch).toBeNull();
   });
+
+  it.each([
+    [undefined, candidateSha, "Missing CANDIDATE_SHA"],
+    ["unknown", "unknown", "Invalid CANDIDATE_SHA"],
+    [candidateSha, undefined, "Missing x-drts-candidate-sha"],
+    [candidateSha, " ", "Missing x-drts-candidate-sha"],
+    [candidateSha, "unconfigured", "Mismatch x-drts-candidate-sha"],
+    [candidateSha, "b".repeat(40), "Mismatch x-drts-candidate-sha"],
+  ] as const)(
+    "rejects candidate %s with response SHA %s (%s)",
+    async (expected, received, reason) => {
+      vi.stubEnv("CANDIDATE_SHA", expected);
+      vi.stubEnv("GITHUB_SHA", candidateSha);
+      vi.stubEnv("WORKFLOW_SHA", candidateSha);
+      const headers = new Headers();
+      if (received !== undefined) headers.set("x-drts-candidate-sha", received);
+      await expect(
+        downloadArtifact(
+          statementUrl,
+          {},
+          fakeFetch(new Response("statement", { headers })),
+        ),
+      ).rejects.toThrow(reason);
+    },
+  );
 });
 
 describe("SR-LIVE-DOC-RUNNER-001: live-document-runner adapters (test doubles only)", () => {
@@ -228,7 +263,9 @@ describe("SR-LIVE-DOC-RUNNER-001: live-document-runner adapters (test doubles on
     });
 
     it("does not clear the live signing gate for an explicitly UNSIGNED artifact, even though the artifact is itself valid", () => {
-      const artifactText = buildArtifactText("STATEMENT PAYLOAD: TWD 1,200");
+      const artifactText = buildArtifactText("STATEMENT PAYLOAD: TWD 1,200", {
+        signingConfig: { privateKeyPem: null },
+      });
 
       const outcome = runIndependentBankVerifier({
         verifierScriptPath: VERIFIER_SCRIPT_PATH,

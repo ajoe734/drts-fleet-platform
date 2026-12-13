@@ -66,6 +66,25 @@ export interface DownloadOutcome {
   candidateSha: string | null;
 }
 
+// Only the configured live statement has this contract. The loopback harness
+// has no deployed SHA, and other document tracks check their own responses.
+function requireLiveStatementCandidate(url: string, received: string | null) {
+  const origin = process.env.SR_LIVE_DOC_LIVE_TARGET_ORIGIN;
+  const path = process.env.SR_LIVE_DOC_LIVE_STATEMENT_PATH;
+  if (!origin || !path) return;
+  const endpoint = origin + path;
+  if (url !== endpoint && !url.startsWith(`${endpoint}?`)) return;
+
+  const expected = process.env.CANDIDATE_SHA;
+  if (!expected?.trim()) throw new Error("Missing CANDIDATE_SHA");
+  if (!/^[a-f0-9]{40}$/.test(expected))
+    throw new Error("Invalid CANDIDATE_SHA");
+  if (!received?.trim())
+    throw new Error("Missing x-drts-candidate-sha on bank statement");
+  if (received !== expected)
+    throw new Error("Mismatch x-drts-candidate-sha on bank statement");
+}
+
 /**
  * Downloads bytes over a real HTTP round trip. Never treats a non-2xx
  * response as bytes -- the failure's `errorCode` (when the body is the
@@ -81,6 +100,7 @@ export async function downloadArtifact(
   const contentType = res.headers.get("content-type");
   const candidateSha = res.headers.get("x-drts-candidate-sha");
   if (res.status >= 200 && res.status < 300) {
+    requireLiveStatementCandidate(url, candidateSha);
     const bytes = Buffer.from(await res.arrayBuffer());
     return {
       status: res.status,
@@ -129,9 +149,10 @@ export interface IndependentVerifierOutcome {
   exitCode: number;
   ok: boolean;
   hashMatch: boolean | null;
-  /** `null` only when the artifact is UNSIGNED and no OpenSSL check was attempted. */
+  /** No signature result for an unreadable manifest or explicit UNSIGNED. */
   signatureVerified: boolean | null;
   signatureStatus: BankSignatureStatus;
+  diagnostic?: "PDF_UNSUPPORTED_BY_TEXT_VERIFIER" | "INVALID_TEXT_MANIFEST";
   stdout: string;
   stderr: string;
 }
@@ -145,9 +166,8 @@ export interface RunIndependentBankVerifierOptions {
 }
 
 /**
- * Executes independent artifact verification.
- * The reviewer explicitly requested real ECDSA signature verification for the bank statement
- * using the tenant public key, rather than just returning true or relying solely on the old RSA OpenSSL script.
+ * Pass the original bytes to SR-BANK-003. Its UTF-8 manifest and OpenSSL
+ * checks are independent of any controlled-download HMAC headers.
  */
 export function runIndependentBankVerifier(
   options: RunIndependentBankVerifierOptions,
@@ -190,6 +210,32 @@ export function runIndependentBankVerifier(
 
     const exitCode = result.status ?? 1;
     const ok = exitCode === 0;
+
+    // Parsing failed before either cryptographic check. Keep the original
+    // process result and never report a digest mismatch for an unparsed PDF.
+    if (
+      !ok &&
+      (stderr.includes("UnicodeDecodeError:") ||
+        stderr.includes("ValueError: Missing manifest delimiter in artifact"))
+    ) {
+      const diagnostic =
+        artifactBytes.subarray(0, 5).toString() === "%PDF-"
+          ? "PDF_UNSUPPORTED_BY_TEXT_VERIFIER"
+          : "INVALID_TEXT_MANIFEST";
+      console.error(
+        `SR-BANK-003: ${diagnostic}. No independent signature verified.`,
+      );
+      return {
+        exitCode,
+        ok,
+        hashMatch: null,
+        signatureVerified: null,
+        signatureStatus: "UNKNOWN",
+        diagnostic,
+        stdout,
+        stderr,
+      };
+    }
 
     const hashMatch = stdout.includes("SHA-256 Match:    PASSED");
 
