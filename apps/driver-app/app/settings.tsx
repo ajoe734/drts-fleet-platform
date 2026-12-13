@@ -5,12 +5,16 @@ import {
   Alert,
   Pressable,
   StyleSheet,
-  Switch,
   Text,
   View,
 } from "react-native";
 import { Redirect, useRouter } from "expo-router";
 import type { DriverProfileRecord, DriverSettings } from "@drts/contracts";
+import {
+  PlatformAutoAcceptSettings,
+  SwitchRow,
+  ownedRadiusHint,
+} from "@/components/platform-auto-accept-settings";
 import { PlatformBinding } from "@/components/platform-binding";
 import { ActionButton } from "@/components/ui/ActionButton";
 import { AppScreen } from "@/components/ui/AppScreen";
@@ -164,34 +168,6 @@ function FormSection({ title, description, children }: FormSectionProps) {
   );
 }
 
-interface SwitchRowProps {
-  label: string;
-  description?: string;
-  value: boolean;
-  onValueChange: (value: boolean) => void;
-  disabled?: boolean;
-}
-
-function SwitchRow({
-  label,
-  description,
-  value,
-  onValueChange,
-  disabled = false,
-}: SwitchRowProps) {
-  return (
-    <View style={styles.switchRow}>
-      <View style={styles.switchTextBlock}>
-        <Text style={styles.switchLabel}>{label}</Text>
-        {description ? (
-          <Text style={styles.switchDescription}>{description}</Text>
-        ) : null}
-      </View>
-      <Switch value={value} onValueChange={onValueChange} disabled={disabled} />
-    </View>
-  );
-}
-
 interface UtilityRowProps {
   label: string;
   detail?: string;
@@ -304,6 +280,7 @@ export default function SettingsScreen() {
 
   useEffect(() => {
     const unregister = registerProtectedCacheClearHandler(() => {
+      setSettingsLoaded(false);
       setSettingsValues(DEFAULT_SETTINGS_VALUES);
       setProfileValues(DEFAULT_PROFILE_VALUES);
       setInitialSettings(DEFAULT_SETTINGS_VALUES);
@@ -509,12 +486,16 @@ export default function SettingsScreen() {
       });
 
       if (saved.includes("settings")) {
-        setInitialSettings(settingsValues);
         if (
           getDriverLocaleOwnerGeneration() === ownerAtSave &&
           isDriverIdentityProvisioned() &&
           getDriverId() === driverId
         ) {
+          const confirmed = settingsValuesFromRecord(
+            savedSettingsRecord as DriverSettings,
+          );
+          setSettingsValues(confirmed);
+          setInitialSettings(confirmed);
           commitDriverLocaleRecord(savedSettingsRecord, driverId);
         }
       }
@@ -806,7 +787,7 @@ export default function SettingsScreen() {
               placeholder={driverMessage("m0826")}
               keyboardType="numeric"
               error={localizeDriverText(settingsErrors.maxAcceptRadius)}
-              helpText={driverMessage("m1096")}
+              helpText={ownedRadiusHint(locale)}
               editable={settingsLoaded && !saving}
             />
             <View style={styles.switchCard}>
@@ -819,13 +800,12 @@ export default function SettingsScreen() {
                 }
                 disabled={!settingsLoaded || saving}
               />
-              <View style={styles.switchDivider} />
-              <SwitchRow
-                label={driverMessage("m0665")}
-                description={driverMessage("m1778")}
-                value={settingsValues.autoAcceptEnabled}
-                onValueChange={(value) =>
-                  updateSettings({ autoAcceptEnabled: value })
+              <PlatformAutoAcceptSettings
+                locale={locale}
+                allowed={settingsValues.ownedAutoAcceptAllowed}
+                value={settingsValues.ownedAutoAccept}
+                onValueChange={(ownedAutoAccept) =>
+                  updateSettings({ ownedAutoAccept })
                 }
                 disabled={!settingsLoaded || saving}
               />
@@ -956,31 +936,10 @@ const styles = StyleSheet.create({
   profileStatusChip: {
     alignSelf: "flex-start",
   },
-  switchRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingVertical: Tokens.spacing.sm,
-  },
-  switchTextBlock: { flex: 1, marginRight: Tokens.spacing.md },
-  switchLabel: {
-    ...Tokens.type.label,
-    color: Tokens.colors.textStrong,
-    fontWeight: "600",
-  },
-  switchDescription: {
-    ...Tokens.type.micro,
-    color: Tokens.colors.textMuted,
-    marginTop: 2,
-  },
   switchCard: {
     borderRadius: Tokens.radius.md,
     backgroundColor: Tokens.colors.surfaceLo,
     paddingHorizontal: Tokens.spacing.md,
-  },
-  switchDivider: {
-    height: 1,
-    backgroundColor: Tokens.colors.border,
   },
   utilityCard: {
     borderRadius: Tokens.radius.md,
