@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -8358,6 +8359,935 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           expect(negBinding.gates.native_build_candidate).toBe("fail");
           expect(negBinding.errors.length).toBeGreaterThan(0);
         }
+      });
+    });
+
+    describe("Round-12 Codex review remediations", () => {
+      const toSnakeCaseApiErrorEnvelope = (
+        code: string,
+        message: string,
+        details?: Record<string, unknown>,
+        retryable = false,
+      ): Record<string, unknown> => ({
+        error: deepToSnake({
+          code,
+          message,
+          ...(details !== undefined ? { details } : {}),
+          retryable,
+          traceId: "TRACE-R12-001",
+        }),
+      });
+
+      const taskEnvelopePayload = {
+        taskId: "TASK-AND-001",
+        orderId: "TEST-ORDER-AND-001",
+        status: "accepted",
+        acceptedAt: "2026-12-13T10:12:10Z",
+        driverId: "TEST-DRIVER-01",
+      };
+
+      const validPush = {
+        pushEventId: "PUSH-ANDROID-001",
+        deliveryStatus: "delivered",
+        deliveredAt: "2026-12-13T10:18:24Z",
+        deviceReceiptObserved: true,
+      };
+
+      it("1. parses, binds, and aggregates API envelopes inside attachment server_readback while preserving flat sr", () => {
+        const mergeEnvelopeIntoSr = (
+          targetIdx: number,
+          envelope: Record<string, unknown>,
+          mutateBundle?: (b: DriverLiveEvidenceBundleInput) => void,
+        ) =>
+          runRound9Case(mutateBundle, (idx, payload) => {
+            if (idx !== targetIdx) {
+              return false;
+            }
+            const sr = payload.server_readback as Record<string, unknown>;
+            Object.assign(sr, envelope);
+            return true;
+          });
+
+        // Positive controls: flat sr (baseline), [4] merged task envelope, [16] merged push envelope
+        const posFlat = runRound9Case();
+        expect(posFlat.passed).toBe(true);
+        expect(posFlat.liveAcceptanceEligible).toBe(true);
+        expect(posFlat.canAutoRecordAcceptance).toBe(false);
+        expect(posFlat.errors).toEqual([]);
+
+        const posTaskEnv = mergeEnvelopeIntoSr(
+          4,
+          toSnakeCaseApiEnvelope(
+            taskEnvelopePayload,
+            "REQ-R12-TASK-POS",
+            "2026-12-13T10:12:30Z",
+          ),
+        );
+        expect(posTaskEnv.passed).toBe(true);
+        expect(posTaskEnv.liveAcceptanceEligible).toBe(true);
+        expect(posTaskEnv.canAutoRecordAcceptance).toBe(false);
+        expect(posTaskEnv.errors).toEqual([]);
+
+        const posPushEnv = mergeEnvelopeIntoSr(
+          16,
+          toSnakeCaseApiEnvelope(
+            validPush,
+            "REQ-R12-PUSH-POS",
+            "2026-12-13T10:18:30Z",
+          ),
+        );
+        expect(posPushEnv.passed).toBe(true);
+        expect(posPushEnv.liveAcceptanceEligible).toBe(true);
+        expect(posPushEnv.canAutoRecordAcceptance).toBe(false);
+        expect(posPushEnv.errors).toEqual([]);
+
+        // All 13 negative cases in attachment server_readback:
+        const negativeEnvelopes: Array<{
+          idx: number;
+          envelope: Record<string, unknown>;
+        }> = [
+          // 1. [4] DRIVER_TASK_NOT_FOUND error envelope
+          {
+            idx: 4,
+            envelope: toSnakeCaseApiErrorEnvelope(
+              "DRIVER_TASK_NOT_FOUND",
+              "Driver task was not found.",
+            ),
+          },
+          // 2. [4] task.status = cancelled
+          {
+            idx: 4,
+            envelope: toSnakeCaseApiEnvelope(
+              { ...taskEnvelopePayload, status: "cancelled" },
+              "REQ-R12-TASK-CANCEL",
+              "2026-12-13T10:12:30Z",
+            ),
+          },
+          // 3. [16] deliveryStatus = not_delivered & deliveredAt = null
+          {
+            idx: 16,
+            envelope: toSnakeCaseApiEnvelope(
+              {
+                ...validPush,
+                deliveryStatus: "not_delivered",
+                deliveredAt: null,
+              },
+              "REQ-R12-PUSH-NOTDEL",
+              "2026-12-13T10:18:30Z",
+            ),
+          },
+          // 4. [16] platform = IOS
+          {
+            idx: 16,
+            envelope: toSnakeCaseApiEnvelope(
+              { ...validPush, platform: "IOS" },
+              "REQ-R12-PUSH-PLAT",
+              "2026-12-13T10:18:30Z",
+            ),
+          },
+          // 5. [16] sourceSha = CHECKER_SHA
+          {
+            idx: 16,
+            envelope: toSnakeCaseApiEnvelope(
+              { ...validPush, sourceSha: CHECKER_SHA },
+              "REQ-R12-PUSH-SRC",
+              "2026-12-13T10:18:30Z",
+            ),
+          },
+          // 6. [16] observedRuntimeSha = CHECKER_SHA
+          {
+            idx: 16,
+            envelope: toSnakeCaseApiEnvelope(
+              { ...validPush, observedRuntimeSha: CHECKER_SHA },
+              "REQ-R12-PUSH-RUN",
+              "2026-12-13T10:18:30Z",
+            ),
+          },
+          // 7. [16] scenario = device_reboot_recovery
+          {
+            idx: 16,
+            envelope: toSnakeCaseApiEnvelope(
+              { ...validPush, scenario: "device_reboot_recovery" },
+              "REQ-R12-PUSH-SCEN",
+              "2026-12-13T10:18:30Z",
+            ),
+          },
+          // 8-10. [4] data = null, {}, meta.timestamp = 10:00:00Z
+          {
+            idx: 4,
+            envelope: {
+              data: null,
+              meta: {
+                request_id: "REQ-R12-TASK-NULL",
+                timestamp: "2026-12-13T10:12:30Z",
+              },
+            },
+          },
+          {
+            idx: 4,
+            envelope: {
+              data: {},
+              meta: {
+                request_id: "REQ-R12-TASK-EMPTY",
+                timestamp: "2026-12-13T10:12:30Z",
+              },
+            },
+          },
+          {
+            idx: 4,
+            envelope: toSnakeCaseApiEnvelope(
+              taskEnvelopePayload,
+              "REQ-R12-TASK-TS",
+              "2026-12-13T10:00:00Z",
+            ),
+          },
+          // 11-13. [16] data = null, {}, meta.timestamp = 10:00:00Z
+          {
+            idx: 16,
+            envelope: {
+              data: null,
+              meta: {
+                request_id: "REQ-R12-PUSH-NULL",
+                timestamp: "2026-12-13T10:18:30Z",
+              },
+            },
+          },
+          {
+            idx: 16,
+            envelope: {
+              data: {},
+              meta: {
+                request_id: "REQ-R12-PUSH-EMPTY",
+                timestamp: "2026-12-13T10:18:30Z",
+              },
+            },
+          },
+          {
+            idx: 16,
+            envelope: toSnakeCaseApiEnvelope(
+              validPush,
+              "REQ-R12-PUSH-TS",
+              "2026-12-13T10:00:00Z",
+            ),
+          },
+        ];
+
+        for (const item of negativeEnvelopes) {
+          const res = mergeEnvelopeIntoSr(item.idx, item.envelope);
+          expect(res.passed).toBe(false);
+          expect(res.liveAcceptanceEligible).toBe(false);
+          expect(res.canAutoRecordAcceptance).toBe(false);
+          expect(res.errors.length).toBeGreaterThan(0);
+        }
+
+        // Cross-scenario aggregation check: [2] login TEST-DRIVER-01 vs [4] sr.data driverId TEST-DRIVER-02
+        const crossDriverMismatch = mergeEnvelopeIntoSr(
+          4,
+          toSnakeCaseApiEnvelope(
+            { ...taskEnvelopePayload, driverId: "TEST-DRIVER-02" },
+            "REQ-R12-TASK-DRV",
+            "2026-12-13T10:12:30Z",
+          ),
+          (b) => {
+            b.scenarios[2]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                { ...loginPayload, driverId: "TEST-DRIVER-01" },
+                "REQ-R12-AUTH-DRV",
+                "2026-12-13T10:11:25Z",
+              ),
+            );
+          },
+        );
+        expect(crossDriverMismatch.passed).toBe(false);
+        expect(crossDriverMismatch.liveAcceptanceEligible).toBe(false);
+        expect(crossDriverMismatch.canAutoRecordAcceptance).toBe(false);
+        expect(crossDriverMismatch.errors.length).toBeGreaterThan(0);
+      });
+
+      it("2. validates receipt status and task_status/order_status separately across same-order scenarios", () => {
+        const sameOrderIndices = [4, 6, 8, 10, 12, 14] as const;
+
+        // Positive controls: receipt status (accepted/confirmed) alongside accepted task_status/order_status
+        for (const idx of sameOrderIndices) {
+          const pos = runRound9Case(undefined, (i, payload) => {
+            if (i !== idx) {
+              return false;
+            }
+            const sr = payload.server_readback as Record<string, unknown>;
+            sr.task_status = "accepted";
+            sr.order_status = "accepted";
+            return true;
+          });
+          expect(pos.passed).toBe(true);
+          expect(pos.liveAcceptanceEligible).toBe(true);
+          expect(pos.canAutoRecordAcceptance).toBe(false);
+          expect(pos.errors).toEqual([]);
+        }
+
+        // 12 negative cases: sr.task_status = "cancelled" or sr.order_status = "rejected" alongside sr.status = accepted/confirmed
+        for (const idx of sameOrderIndices) {
+          for (const patch of [
+            { task_status: "cancelled" },
+            { order_status: "rejected" },
+          ] as const) {
+            const neg = runRound9Case(undefined, (i, payload) => {
+              if (i !== idx) {
+                return false;
+              }
+              const sr = payload.server_readback as Record<string, unknown>;
+              Object.assign(sr, patch);
+              return true;
+            });
+            expect(neg.passed).toBe(false);
+            expect(neg.liveAcceptanceEligible).toBe(false);
+            expect(neg.canAutoRecordAcceptance).toBe(false);
+            expect(neg.errors.length).toBeGreaterThan(0);
+          }
+        }
+      });
+
+      it("3. rejects top-level bundle negative outcome/status and unrelated [0] permissions observations while preserving denied-then-regranted", () => {
+        // Positive controls: top-level pass/verified and legitimate denied-then-regranted text
+        const posTop = runRound9Case((b) => {
+          (b as unknown as Record<string, unknown>).outcome = "pass";
+          (b as unknown as Record<string, unknown>).status = "verified";
+          b.scenarios[0]!.observed_client =
+            "Location, camera, and notifications denied first, then regranted in OS settings";
+        });
+        expect(posTop.passed).toBe(true);
+        expect(posTop.liveAcceptanceEligible).toBe(true);
+        expect(posTop.canAutoRecordAcceptance).toBe(false);
+        expect(posTop.errors).toEqual([]);
+
+        // 3 negative top-level bundle outcome/status cases
+        for (const patch of [
+          { outcome: "fail" },
+          { outcome: "not_run" },
+          { status: "failed" },
+        ] as const) {
+          const negTop = runRound9Case((b) => {
+            Object.assign(b as unknown as Record<string, unknown>, patch);
+          });
+          expect(negTop.passed).toBe(false);
+          expect(negTop.liveAcceptanceEligible).toBe(false);
+          expect(negTop.canAutoRecordAcceptance).toBe(false);
+          expect(negTop.errors.length).toBeGreaterThan(0);
+        }
+
+        // Positive controls for [0] permissions JSON envelope in observed_client, observed_server_or_recipient, and both
+        const positions = ["client", "server", "both"] as const;
+        for (const posTarget of positions) {
+          const posPerm = runRound9Case((b) => {
+            const envStr = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                { permissions_detail: b.scenarios[0]!.permissions_detail },
+                "REQ-R12-PERM-POS",
+                "2026-12-13T10:10:30Z",
+              ),
+            );
+            if (posTarget === "client" || posTarget === "both") {
+              b.scenarios[0]!.observed_client = envStr;
+            }
+            if (posTarget === "server" || posTarget === "both") {
+              b.scenarios[0]!.observed_server_or_recipient = envStr;
+            }
+          });
+          expect(posPerm.passed).toBe(true);
+          expect(posPerm.liveAcceptanceEligible).toBe(true);
+          expect(posPerm.canAutoRecordAcceptance).toBe(false);
+          expect(posPerm.errors).toEqual([]);
+        }
+
+        // 6 negative cases for [0]: unrelated object or order-acceptance task in client, server, or both
+        for (const posTarget of positions) {
+          for (const badData of [
+            { unrelated: "other-data" },
+            taskEnvelopePayload,
+          ]) {
+            const negPerm = runRound9Case((b) => {
+              const envStr = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  badData,
+                  "REQ-R12-PERM-NEG",
+                  "2026-12-13T10:10:30Z",
+                ),
+              );
+              if (posTarget === "client" || posTarget === "both") {
+                b.scenarios[0]!.observed_client = envStr;
+              }
+              if (posTarget === "server" || posTarget === "both") {
+                b.scenarios[0]!.observed_server_or_recipient = envStr;
+              }
+            });
+            expect(negPerm.passed).toBe(false);
+            expect(negPerm.liveAcceptanceEligible).toBe(false);
+            expect(negPerm.canAutoRecordAcceptance).toBe(false);
+            expect(negPerm.errors.length).toBeGreaterThan(0);
+          }
+        }
+      });
+
+      it("4. enforces 7-field SOS receipt completeness and incident_created/duty_acknowledged timeline payload & chronology", () => {
+        const makeFullSosWithTimeline = (duplicate = true) => {
+          const base = makeBaseSosWithDriver("TEST-DRIVER-01");
+          const fullEvent = {
+            ...base.event,
+            clientEventId: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+            eventNo: "SOS-20261213101920-AND001",
+            incidentId: "INC-AND-001",
+            createdAt: "2026-12-13T10:19:20Z",
+            fleetReportConfirmedAt: "2026-12-13T10:19:20Z",
+          };
+          return {
+            event: fullEvent,
+            receipt: {
+              sosEventId: fullEvent.sosEventId,
+              incidentId: fullEvent.incidentId,
+              clientEventId: fullEvent.clientEventId,
+              eventNo: fullEvent.eventNo,
+              duplicate,
+              serverReceivedAt: fullEvent.serverReceivedAt,
+              fleetReportConfirmedAt: fullEvent.fleetReportConfirmedAt,
+            },
+            timeline: [
+              {
+                timelineId: "TL-AND-000",
+                sosEventId: "SOS-ANDROID-001",
+                eventType: "incident_created",
+                actorType: "system",
+                actorId: "system.driver-sos",
+                occurredAt: "2026-12-13T10:19:20Z",
+                recordedAt: "2026-12-13T10:19:20Z",
+                payload: {
+                  incidentId: fullEvent.incidentId,
+                  eventNo: fullEvent.eventNo,
+                  urgentAlertOutboxId: "OUTBOX-AND-01",
+                  urgentAlertStatus: "pending",
+                },
+              },
+              {
+                ...base.timeline[0]!,
+                payload: {
+                  incidentId: fullEvent.incidentId,
+                  acknowledgedByActorId: "DUTY-TEST-01",
+                  note: null,
+                },
+              },
+            ],
+          };
+        };
+
+        const runSosPlacement = (
+          placement: "obs" | "sr",
+          buildSos: () => Record<string, unknown>,
+        ) => {
+          const data = buildSos();
+          return runRound9Case(
+            (b) => {
+              if (placement === "obs") {
+                b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+                  toSnakeCaseApiEnvelope(
+                    data,
+                    "REQ-R12-SOS",
+                    "2026-12-13T10:19:45Z",
+                  ),
+                );
+              }
+            },
+            (idx, payload) => {
+              if (placement !== "sr" || idx !== 18) {
+                return false;
+              }
+              const sr = payload.server_readback as Record<string, unknown>;
+              Object.assign(sr, deepToSnake(data) as Record<string, unknown>);
+              return true;
+            },
+          );
+        };
+
+        // Positive controls: duplicate=true/false in obs and merged into sr
+        for (const dup of [true, false] as const) {
+          for (const placement of ["obs", "sr"] as const) {
+            const pos = runSosPlacement(placement, () =>
+              makeFullSosWithTimeline(dup),
+            );
+            expect(pos.passed).toBe(true);
+            expect(pos.liveAcceptanceEligible).toBe(true);
+            expect(pos.canAutoRecordAcceptance).toBe(false);
+            expect(pos.errors).toEqual([]);
+          }
+        }
+
+        // 10 negative cases across obs and sr (5 mutations * 2 placements)
+        const sosMutators: Array<
+          (d: ReturnType<typeof makeFullSosWithTimeline>) => void
+        > = [
+          (d) => {
+            (d as Record<string, unknown>).receipt = { duplicate: true };
+          },
+          (d) => {
+            (d.timeline[0]!.payload as Record<string, unknown>).incidentId =
+              "INC-IOS-001";
+          },
+          (d) => {
+            (d.timeline[1]!.payload as Record<string, unknown>).incidentId =
+              "INC-IOS-001";
+          },
+          (d) => {
+            (d.timeline[0]!.payload as Record<string, unknown>).eventNo =
+              "SOS-20261213103420-IOS001";
+          },
+          (d) => {
+            d.timeline[0]!.occurredAt = "2026-12-13T10:19:07Z";
+            d.timeline[0]!.recordedAt = "2026-12-13T10:19:07Z";
+          },
+        ];
+        for (const placement of ["obs", "sr"] as const) {
+          for (const mutateSos of sosMutators) {
+            const neg = runSosPlacement(placement, () => {
+              const d = makeFullSosWithTimeline(true);
+              mutateSos(d);
+              return d;
+            });
+            expect(neg.passed).toBe(false);
+            expect(neg.liveAcceptanceEligible).toBe(false);
+            expect(neg.canAutoRecordAcceptance).toBe(false);
+            expect(neg.errors.length).toBeGreaterThan(0);
+          }
+        }
+
+        // 7 negative cases: delete each of the 7 receipt fields one by one in obs
+        const receiptFields = [
+          "sosEventId",
+          "incidentId",
+          "clientEventId",
+          "eventNo",
+          "duplicate",
+          "serverReceivedAt",
+          "fleetReportConfirmedAt",
+        ] as const;
+        for (const fieldToDelete of receiptFields) {
+          const negDel = runSosPlacement("obs", () => {
+            const d = makeFullSosWithTimeline(true);
+            delete (d.receipt as Record<string, unknown>)[fieldToDelete];
+            return d;
+          });
+          expect(negDel.passed).toBe(false);
+          expect(negDel.liveAcceptanceEligible).toBe(false);
+          expect(negDel.canAutoRecordAcceptance).toBe(false);
+          expect(negDel.errors.length).toBeGreaterThan(0);
+        }
+      });
+
+      it("5. detects and redacts partner UI labels and PartnerBookingDetails camel/snake PII without diagnostic echo", () => {
+        const uiLeakStrings = [
+          "行程資訊 接車聯絡人姓名：TEST-PERSON-789",
+          "行程資訊 旅客名單：TEST-PERSON-789",
+          "行程資訊 領隊／導遊聯絡人：TEST-PERSON-789",
+          "行程資訊 代步使用人：TEST-PERSON-789",
+          "行程資訊 案件聯絡人：TEST-PERSON-789",
+          "行程資訊 姓氏（自行提供）：TEST-PERSON-789",
+        ] as const;
+
+        const apiLeakPayloads: Array<{
+          token: string;
+          camel: Record<string, unknown>;
+          snake: Record<string, unknown>;
+        }> = [
+          {
+            token: "TEST-PERSON-789",
+            camel: {
+              orderId: "TEST-ORDER-AND-001",
+              partnerBookingDetails: {
+                subtype: "travel_agency_transfer",
+                guideName: "TEST-PERSON-789",
+              },
+            },
+            snake: {
+              order_id: "TEST-ORDER-AND-001",
+              partner_booking_details: {
+                subtype: "travel_agency_transfer",
+                guide_name: "TEST-PERSON-789",
+              },
+            },
+          },
+          {
+            token: "TEST-PERSON-789",
+            camel: {
+              orderId: "TEST-ORDER-AND-001",
+              partnerBookingDetails: {
+                subtype: "travel_agency_transfer",
+                rosterPassengers: ["TEST-PERSON-789"],
+              },
+            },
+            snake: {
+              order_id: "TEST-ORDER-AND-001",
+              partner_booking_details: {
+                subtype: "travel_agency_transfer",
+                roster_passengers: ["TEST-PERSON-789"],
+              },
+            },
+          },
+          {
+            token: "TEST-PERSON-789",
+            camel: {
+              orderId: "TEST-ORDER-AND-001",
+              partnerBookingDetails: {
+                subtype: "insurance_replacement_vehicle",
+                claimantName: "TEST-PERSON-789",
+              },
+            },
+            snake: {
+              order_id: "TEST-ORDER-AND-001",
+              partner_booking_details: {
+                subtype: "insurance_replacement_vehicle",
+                claimant_name: "TEST-PERSON-789",
+              },
+            },
+          },
+          {
+            token: "TEST-PERSON-789",
+            camel: {
+              orderId: "TEST-ORDER-AND-001",
+              partnerBookingDetails: {
+                subtype: "insurance_replacement_vehicle",
+                caseHandler: "TEST-PERSON-789",
+              },
+            },
+            snake: {
+              order_id: "TEST-ORDER-AND-001",
+              partner_booking_details: {
+                subtype: "insurance_replacement_vehicle",
+                case_handler: "TEST-PERSON-789",
+              },
+            },
+          },
+          {
+            token: "TEST-STREET-789",
+            camel: {
+              orderId: "TEST-ORDER-AND-001",
+              partnerBookingDetails: {
+                subtype: "travel_agency_transfer",
+                planPickupAddress: "TEST-STREET-789",
+              },
+            },
+            snake: {
+              order_id: "TEST-ORDER-AND-001",
+              partner_booking_details: {
+                subtype: "travel_agency_transfer",
+                plan_pickup_address: "TEST-STREET-789",
+              },
+            },
+          },
+          {
+            token: "TEST-STREET-789",
+            camel: {
+              orderId: "TEST-ORDER-AND-001",
+              partnerBookingDetails: {
+                subtype: "travel_agency_transfer",
+                planDropoffAddress: "TEST-STREET-789",
+              },
+            },
+            snake: {
+              order_id: "TEST-ORDER-AND-001",
+              partner_booking_details: {
+                subtype: "travel_agency_transfer",
+                plan_dropoff_address: "TEST-STREET-789",
+              },
+            },
+          },
+        ];
+
+        const assertRedactedAndZeroEcho = (
+          rawText: string,
+          token: string,
+          structuredObj?: Record<string, unknown>,
+        ) => {
+          expect(redactDriverEvidenceText(rawText)).not.toContain(token);
+          if (structuredObj !== undefined) {
+            expect(
+              JSON.stringify(redactDriverEvidenceObject(structuredObj)),
+            ).not.toContain(token);
+          }
+
+          const res = runRound9Case((b) => {
+            b.scenarios[4]!.observed_client = rawText;
+            b.unverifiedDeclarations = [
+              {
+                gate: "background_offline_sos_evidence",
+                path: "$.scenarios[4].observed_client",
+                code: "PARTNER_PII_CHECK",
+                blocksLiveAcceptance: true,
+                message: rawText,
+              },
+            ];
+          });
+          expect(res.passed).toBe(false);
+          expect(res.liveAcceptanceEligible).toBe(false);
+          expect(res.canAutoRecordAcceptance).toBe(false);
+          expect(res.sensitiveLeaks.length).toBeGreaterThan(0);
+          expect(res.errors.map((e) => e.code)).toContain(
+            "SENSITIVE_DATA_LEAK",
+          );
+          expect(JSON.stringify(res.errors)).not.toContain(token);
+          expect(JSON.stringify(res.unverifiedItems)).not.toContain(token);
+          expect(formatEvaluationFailureSummary(res)).not.toContain(token);
+        };
+
+        for (const uiText of uiLeakStrings) {
+          assertRedactedAndZeroEcho(uiText, "TEST-PERSON-789");
+        }
+        for (const item of apiLeakPayloads) {
+          const camelEnv = {
+            data: item.camel,
+            meta: {
+              requestId: "REQ-R12-PII-CAMEL",
+              timestamp: "2026-12-13T10:12:30Z",
+            },
+          };
+          const snakeEnv = {
+            data: item.snake,
+            meta: {
+              request_id: "REQ-R12-PII-SNAKE",
+              timestamp: "2026-12-13T10:12:30Z",
+            },
+          };
+          assertRedactedAndZeroEcho(
+            JSON.stringify(camelEnv),
+            item.token,
+            camelEnv,
+          );
+          assertRedactedAndZeroEcho(
+            JSON.stringify(snakeEnv),
+            item.token,
+            snakeEnv,
+          );
+        }
+
+        // Positive controls: [REDACTED] preserved across UI labels and camel/snake PartnerBookingDetails
+        const redactedUiStrings = [
+          "行程資訊 接車聯絡人姓名：[REDACTED]",
+          "行程資訊 旅客名單：[REDACTED]",
+          "行程資訊 領隊／導遊聯絡人：[REDACTED]",
+          "行程資訊 代步使用人：[REDACTED]",
+          "行程資訊 案件聯絡人：[REDACTED]",
+          "行程資訊 姓氏（自行提供）：[REDACTED]",
+        ];
+        for (const okText of redactedUiStrings) {
+          const res = runRound9Case((b) => {
+            b.scenarios[4]!.observed_client = okText;
+          });
+          expect(res.passed).toBe(true);
+          expect(res.sensitiveLeaks).toEqual([]);
+          expect(res.errors).toEqual([]);
+        }
+
+        const redactedApiCamel = {
+          data: {
+            orderId: "TEST-ORDER-AND-001",
+            partnerBookingDetails: {
+              subtype: "travel_agency_transfer",
+              guideName: "[REDACTED]",
+              rosterPassengers: ["[REDACTED]"],
+              planPickupAddress: "[REDACTED]",
+              planDropoffAddress: "[REDACTED]",
+            },
+          },
+          meta: {
+            requestId: "REQ-R12-PII-OK-C",
+            timestamp: "2026-12-13T10:12:30Z",
+          },
+        };
+        const redactedApiSnake = {
+          data: {
+            order_id: "TEST-ORDER-AND-001",
+            partner_booking_details: {
+              subtype: "insurance_replacement_vehicle",
+              claimant_name: "[REDACTED]",
+              case_handler: "[REDACTED]",
+            },
+          },
+          meta: {
+            request_id: "REQ-R12-PII-OK-S",
+            timestamp: "2026-12-13T10:12:30Z",
+          },
+        };
+        for (const okEnv of [redactedApiCamel, redactedApiSnake]) {
+          expect(redactDriverEvidenceObject(okEnv)).toEqual(okEnv);
+          const okStr = JSON.stringify(okEnv);
+          expect(redactDriverEvidenceText(okStr)).toBe(okStr);
+          const res = runRound9Case((b) => {
+            b.scenarios[4]!.observed_client = okStr;
+          });
+          expect(res.passed).toBe(true);
+          expect(res.sensitiveLeaks).toEqual([]);
+          expect(res.errors).toEqual([]);
+        }
+      });
+
+      it("6. rejects lookup.cjs compareBuildViewMetadata contradictions and awaitingOperatorAction=true", () => {
+        const nodeRequire = createRequire(import.meta.url);
+        const lookupCjs = nodeRequire(
+          "../../../../operations/verification/native-existing-builds/lookup.cjs",
+        ) as {
+          compareBuildViewMetadata: (
+            rawBuild: Record<string, unknown>,
+            expectedPlatform: NativePlatform,
+            requestedBuildId: string,
+            config: Record<string, unknown>,
+            gitRelation: Record<string, unknown>,
+          ) => Record<string, unknown>;
+          sanitizeArtifactUrl: (
+            rawUrl: string | null,
+          ) => Record<string, unknown>;
+        };
+
+        const buildLookupMetadata = (platform: NativePlatform) => {
+          const isAndroid = platform === "ANDROID";
+          const buildId = isAndroid ? ANDROID_BUILD_ID : IOS_BUILD_ID;
+          const appBuildVersion = isAndroid
+            ? EXPECTED_DRIVER_APP.androidVersionCode
+            : EXPECTED_DRIVER_APP.iosBuildNumber;
+          const archiveUrl = isAndroid
+            ? "https://artifacts.expo.dev/test-driver-android.apk"
+            : "https://artifacts.expo.dev/test-driver-ios.ipa";
+          return lookupCjs.compareBuildViewMetadata(
+            {
+              id: buildId,
+              platform,
+              status: "FINISHED",
+              project: {
+                id: EXPECTED_DRIVER_APP.projectId,
+                slug: EXPECTED_DRIVER_APP.slug,
+                name: "drts-driver-app",
+                ownerAccount: { name: EXPECTED_DRIVER_APP.ownerAccount },
+              },
+              appIdentifier: EXPECTED_DRIVER_APP.appIdentifier,
+              buildProfile: "preview",
+              distribution: "INTERNAL",
+              isForIosSimulator: false,
+              appVersion: EXPECTED_DRIVER_APP.appVersion,
+              appBuildVersion,
+              gitCommitHash: ARTIFACT_SOURCE_SHA,
+              createdAt: "2026-12-13T09:00:00Z",
+              updatedAt: "2026-12-13T09:15:00Z",
+              completedAt: "2026-12-13T09:15:00Z",
+              expirationDate: "2027-01-13T09:15:00Z",
+              artifacts: { applicationArchiveUrl: archiveUrl },
+            },
+            platform,
+            buildId,
+            {
+              projectId: EXPECTED_DRIVER_APP.projectId,
+              expectedSourceSha: ARTIFACT_SOURCE_SHA,
+              headSha: CHECKER_SHA,
+              checkedOutAppVersion: EXPECTED_DRIVER_APP.appVersion,
+              checkedOutAndroidVersionCode:
+                EXPECTED_DRIVER_APP.androidVersionCode,
+              checkedOutIosBuildNumber: EXPECTED_DRIVER_APP.iosBuildNumber,
+            },
+            {
+              commitHashValid: true,
+              resolvableInCurrentCheckout: true,
+              isAncestorOfCurrentCheckout: true,
+              matchesCurrentCheckoutHead: false,
+            },
+          );
+        };
+
+        const attachLookupReceiptFields = (
+          b: DriverLiveEvidenceBundleInput,
+          mutate?: (receipt: Record<string, unknown>) => void,
+        ) => {
+          const receipt = b.buildReceipt as unknown as Record<string, unknown>;
+          receipt.awaitingOperatorAction = false;
+          const builds = receipt.builds as Array<Record<string, unknown>>;
+          builds[0]!.cliFailure = null;
+          builds[1]!.cliFailure = null;
+          builds[0]!.metadataComparison = JSON.parse(
+            JSON.stringify(buildLookupMetadata("ANDROID")),
+          );
+          builds[1]!.metadataComparison = JSON.parse(
+            JSON.stringify(buildLookupMetadata("IOS")),
+          );
+          mutate?.(receipt);
+        };
+
+        // Positive control: full lookup.cjs metadataComparison + awaitingOperatorAction=false
+        const pos = runRound9Case((b) => {
+          attachLookupReceiptFields(b);
+        });
+        expect(pos.passed).toBe(true);
+        expect(pos.liveAcceptanceEligible).toBe(true);
+        expect(pos.canAutoRecordAcceptance).toBe(false);
+        expect(pos.gates.native_build_candidate).toBe("pass");
+        expect(pos.errors).toEqual([]);
+
+        // 12 per-platform negative cases (6 contradictions * 2 builds)
+        for (const buildIdx of [0, 1] as const) {
+          const mutations: Array<(entry: Record<string, unknown>) => void> = [
+            (entry) => {
+              (
+                entry.metadataComparison as Record<string, unknown>
+              ).artifactDescriptor = JSON.parse(
+                JSON.stringify(lookupCjs.sanitizeArtifactUrl(null)),
+              );
+            },
+            (entry) => {
+              (
+                (entry.metadataComparison as Record<string, unknown>)
+                  .artifactDescriptor as Record<string, unknown>
+              ).rawUrlRecorded = true;
+            },
+            (entry) => {
+              (
+                (entry.metadataComparison as Record<string, unknown>)
+                  .artifactDescriptor as Record<string, unknown>
+              ).signedUrlRecorded = true;
+            },
+            (entry) => {
+              entry.cliFailure = { isAuthorizationDenial: true };
+            },
+            (entry) => {
+              (
+                (entry.metadataComparison as Record<string, unknown>)
+                  .sourceRevision as Record<string, unknown>
+              ).commitHashValid = false;
+            },
+            (entry) => {
+              (
+                (entry.metadataComparison as Record<string, unknown>)
+                  .sourceRevision as Record<string, unknown>
+              ).matchesCurrentCheckoutHead = true;
+            },
+          ];
+
+          for (const mutateEntry of mutations) {
+            const neg = runRound9Case((b) => {
+              attachLookupReceiptFields(b, (receipt) => {
+                const builds = receipt.builds as Array<Record<string, unknown>>;
+                mutateEntry(builds[buildIdx]!);
+              });
+            });
+            expect(neg.passed).toBe(false);
+            expect(neg.liveAcceptanceEligible).toBe(false);
+            expect(neg.canAutoRecordAcceptance).toBe(false);
+            expect(neg.gates.native_build_candidate).toBe("fail");
+            expect(neg.errors.length).toBeGreaterThan(0);
+          }
+        }
+
+        // 13th negative case: receipt.awaitingOperatorAction = true
+        const negAwaiting = runRound9Case((b) => {
+          attachLookupReceiptFields(b, (receipt) => {
+            receipt.awaitingOperatorAction = true;
+          });
+        });
+        expect(negAwaiting.passed).toBe(false);
+        expect(negAwaiting.liveAcceptanceEligible).toBe(false);
+        expect(negAwaiting.canAutoRecordAcceptance).toBe(false);
+        expect(negAwaiting.gates.native_build_candidate).toBe("fail");
+        expect(negAwaiting.errors.length).toBeGreaterThan(0);
       });
     });
   });
