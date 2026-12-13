@@ -1154,9 +1154,9 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
     pbx.emit("call.media_attached", { sessionId: SESSION_ID });
 
     await waitFor(() => expect(geminiTransports.length).toBe(1));
-    const gemini = geminiTransports[0]!;
+    const primaryGemini = geminiTransports[0]!;
 
-    gemini.emitMessage({
+    primaryGemini.emitMessage({
       toolCall: {
         functionCalls: [
           {
@@ -1185,13 +1185,24 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
     expect(pbx.boundaryAwaitCount).toBe(1);
 
     // Finish Gemini Live turn 1 cleanly before the caller's confirmation turn begins.
-    gemini.emitMessage({ serverContent: { turnComplete: true } });
+    primaryGemini.emitMessage({ serverContent: { turnComplete: true } });
 
     pbx.emit("audio.inbound", {
       sessionId: SESSION_ID,
       chunk: makeSpeechMuLawFrame(),
     });
 
+    for (let frame = 0; frame < 15; ++frame) {
+      pbx.emit("audio.inbound", { sessionId: SESSION_ID, chunk: makeSilenceMuLawFrame() });
+    }
+    // Reply only on the fresh connection after the worker has sent its
+    // single caller input and marked the end of that activity.
+    await waitFor(() => {
+      const sent = geminiTransports[1]?.sentMessages;
+      if (!sent?.some(msg => (msg.realtimeInput as { activityEnd?: unknown })?.activityEnd))
+        throw new Error("Waiting for isolated Gemini input");
+    });
+    const gemini = geminiTransports[1]!;
     gemini.emitMessage({
       toolCall: {
         functionCalls: [
