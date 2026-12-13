@@ -56,6 +56,7 @@ function gatewayConfirm(
       executionRef: "execute_" + ref,
       sourceUtteranceRefs,
       lastProcessedInputSequence: 12,
+      ...h.speech(sourceUtteranceRefs[0]!),
       ...extra,
     },
   });
@@ -68,9 +69,9 @@ describe("Codex review of 8ddf5b137", () => {
     await h.arm(oldRef);
     h.session.inputEpoch = 2;
     const sources = ["request", "utt_call-session_2"];
-    expect((await gatewayConfirm(h, oldRef, sources)).data.status).toBe(
-      "cancelled",
-    );
+    expect(
+      (await gatewayConfirm(h, oldRef, ["utt_call-session_2"])).data.status,
+    ).toBe("cancelled");
     const second = await h.arm(newRef, sources);
     second.playback_generation = 4;
     second.input_epoch = 2;
@@ -81,6 +82,73 @@ describe("Codex review of 8ddf5b137", () => {
     expect.soft(result.outcome).toBe("rejected");
     expect(h.create).not.toHaveBeenCalled();
   });
+
+  it.each(["cancel", "create"])(
+    "only accepts one fresh answer for %s, then replays its receipt",
+    async (step) => {
+      const h = fixture();
+      const { oldRef, newRef } = await h.pair();
+      h.session.inputEpoch = 0;
+      const first = await h.arm(oldRef);
+      const prior = "utt_call-session_2";
+      if (step === "create") {
+        expect((await gatewayConfirm(h, oldRef, [prior])).data.status).toBe(
+          "cancelled",
+        );
+        await h.arm(newRef);
+      }
+      const ref = step === "create" ? newRef : oldRef;
+      const source = step === "create" ? "utt_call-session_3" : prior;
+      const proof = h.speech(source);
+      const answer = proof.confirmationUtterance!;
+      const previous = (first.evidence as typeof proof).confirmationUtterance;
+      const invalid = [
+        { confirmationUtterance: undefined },
+        { inputEpoch: 1 },
+        { sourceUtteranceRefs: [source, "item:late"] },
+        { sourceUtteranceRefs: ["utt_call-session_9"] },
+        { providerCallId: "other" },
+        { providerResponseId: "other" },
+        ...[
+          { callerLegId: "other" },
+          { confirmationId: "old" },
+          { echoFiltered: false },
+          { startedAfterPlaybackSeq: answer.startedAfterPlaybackSeq - 1 },
+          { playbackGeneration: answer.playbackGeneration + 1 },
+          ...(previous
+            ? [
+                { requestId: previous.requestId },
+                { providerItemId: previous.providerItemId },
+              ]
+            : []),
+        ].map((change) => ({
+          confirmationUtterance: { ...answer, ...change },
+        })),
+      ];
+      for (const extra of invalid) {
+        expect(
+          (await gatewayConfirm(h, ref, [source], { ...proof, ...extra }))
+            .outcome,
+        ).toBe("rejected");
+      }
+      for (const alias of [
+        "item:late_for_2",
+        "utt_call-session_1",
+        ...(previous ? [prior] : []),
+      ]) {
+        expect((await gatewayConfirm(h, ref, [alias])).outcome).toBe(
+          "rejected",
+        );
+      }
+      const write = step === "create" ? h.create : h.cancel;
+      expect(write).not.toHaveBeenCalled();
+      expect((await gatewayConfirm(h, ref, [source])).outcome).toBe("ok");
+      expect((await gatewayConfirm(h, ref, [])).data.idempotent_replay).toBe(
+        true,
+      );
+      expect(write).toHaveBeenCalledOnce();
+    },
+  );
 
   it.each([
     { required_capabilities: ["wheelchair"] },

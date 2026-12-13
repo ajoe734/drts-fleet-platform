@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { expect, vi } from "vitest";
 import {
   voiceAgentToolCallSchema,
@@ -106,6 +107,10 @@ export function fixture() {
       ) {
         Object.assign(slot, {
           state: "awaiting_answer",
+          evidence: {
+            ...(slot.evidence as object),
+            armedAtInputEpoch: session.inputEpoch,
+          },
           armed_after_playback_seq: v[2],
           playback_generation: v[3],
         });
@@ -116,6 +121,10 @@ export function fixture() {
           state: "consumed",
           decision: "confirm",
           source_utterance_refs: JSON.parse(String(v[1])),
+          evidence: {
+            ...(slot.evidence as object),
+            ...JSON.parse(String(v[3] ?? "{}")),
+          },
           confirmed_at: v[2],
         });
       }
@@ -320,7 +329,33 @@ export function fixture() {
   );
   let sequence = 0;
   const authorized = ["original", "other"];
-  const run = (name: string, args: object, utterances = ["request"]) =>
+  const speech = (source: string) => {
+    const slot = slots.get(session.activeConfirmationId ?? "");
+    if (!slot) return {};
+    const providerResponseId = "response_" + source;
+    const providerCallId = "call_" + source;
+    return {
+      providerResponseId,
+      providerCallId,
+      confirmationUtterance: {
+        requestId: randomUUID(),
+        providerResponseId,
+        providerCallId,
+        providerItemId: "item_" + source,
+        sourceUtteranceRef: source,
+        callerLegId: sid,
+        confirmationId: String(slot.confirmation_id),
+        startedAfterPlaybackSeq: Number(slot.armed_after_playback_seq),
+        playbackGeneration: Number(slot.playback_generation),
+        echoFiltered: true,
+      },
+    };
+  };
+  const run = (
+    name: string,
+    args: object,
+    utterances = ["utt_call-session_1"],
+  ) =>
     ports.executeToolCall(voiceAgentToolCallSchema.parse({ name, args }), {
       claims: {
         voiceSessionId: sid,
@@ -333,7 +368,9 @@ export function fixture() {
         executionRef: "execution_" + ++sequence,
         sourceUtteranceRefs: utterances,
         leaseEpoch: session.leaseEpoch,
-        inputEpoch: 1,
+        inputEpoch: session.inputEpoch,
+        resourceScopeId: scope.scopeId,
+        ...(name === "respond_to_confirmation" ? speech(utterances[0]!) : {}),
         lastProcessedInputSequence: sequence,
         // NativeVoiceRoute.handleBargeIn clears the output fence when
         // the caller starts speaking after the completed playback.
@@ -399,10 +436,17 @@ export function fixture() {
         proposal_ref: ref,
         decision: "confirm",
       },
-      ["request", answer],
+      [
+        answer === "request"
+          ? "utt_call-session_1"
+          : answer === "yes-cancel"
+            ? "utt_call-session_2"
+            : "utt_call-session_3",
+      ],
     );
   return {
     run,
+    speech,
     access,
     ports,
     change,

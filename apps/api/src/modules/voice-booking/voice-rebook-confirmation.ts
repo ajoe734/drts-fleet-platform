@@ -1,4 +1,7 @@
-import type { TrustedExecutionContext } from "@drts/contracts";
+import {
+  nativeConfirmationUtteranceSchema,
+  type TrustedExecutionContext,
+} from "@drts/contracts";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import type {
   VoiceBookingRepository,
@@ -41,6 +44,64 @@ function matchesPlayback(
     evidence.readbackVersion === proposal.readbackVersion &&
     evidence.authoritativeReadback === proposal.authoritativeReadback
   );
+}
+
+// NativeVoiceRoute assigns a per-leg increasing local VAD sequence. A late
+// provider item is an alias of speech, never a second local speech onset.
+function onset(ref: string, sid: string) {
+  const prefix = `utt_${sid}_`;
+  if (!ref.startsWith(prefix)) return 0;
+  const value = ref.slice(prefix.length);
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 && String(n) === value ? n : 0;
+}
+
+function playbackAnswer(
+  slot: VoiceConfirmationRecord,
+  session: VoiceSessionRecord,
+  context?: TrustedExecutionContext,
+) {
+  const sid = session.voiceSessionId;
+  const evidence = slot.evidence as Record<string, unknown> | null;
+  const armed = evidence?.armedAtInputEpoch;
+  const prior = evidence?.priorUtteranceRefs;
+  const sources = context
+    ? context.sourceUtteranceRefs
+    : slot.sourceUtteranceRefs;
+  const parsed = nativeConfirmationUtteranceSchema.safeParse(
+    context ? context.confirmationUtterance : evidence?.confirmationUtterance,
+  );
+  if (!parsed.success) return null;
+  const answer = parsed.data;
+  const sequence = onset(answer.sourceUtteranceRef, sid);
+  if (
+    typeof armed !== "number" ||
+    !Number.isSafeInteger(armed) ||
+    armed < 0 ||
+    armed < slot.inputEpoch ||
+    armed > session.inputEpoch ||
+    !answer.echoFiltered ||
+    answer.callerLegId !== sid ||
+    answer.confirmationId !== slot.confirmationId ||
+    answer.startedAfterPlaybackSeq !== slot.armedAfterPlaybackSeq ||
+    answer.playbackGeneration !== slot.playbackGeneration ||
+    sources?.length !== 1 ||
+    sources[0] !== answer.sourceUtteranceRef ||
+    !sequence ||
+    !Array.isArray(prior) ||
+    prior.some(
+      (ref) => typeof ref !== "string" || onset(ref, sid) >= sequence,
+    ) ||
+    (context &&
+      (context.voiceSessionId !== sid ||
+        context.inputEpoch !== session.inputEpoch ||
+        context.providerResponseId !== answer.providerResponseId ||
+        context.providerCallId !== answer.providerCallId ||
+        !Number.isSafeInteger(context.providerConnectionGeneration) ||
+        context.providerConnectionGeneration < answer.playbackGeneration))
+  )
+    return null;
+  return answer;
 }
 
 // Called under the session lock at presentation and again immediately before
@@ -95,28 +156,15 @@ export async function canConfirmRebookStep(
   )
     return false;
 
-  // The media worker sends a rolling window of source refs. The newest answer
-  // must be new since this particular readback and distinct from cancellation.
-  const lastAnswer = context.trustedContext.sourceUtteranceRefs.at(-1);
-  if (active) {
-    const prior = (active.evidence as { priorUtteranceRefs?: unknown } | null)
-      ?.priorUtteranceRefs;
-    if (
-      !matchesPlayback(active, proposal, b.lease) ||
+  const answer =
+    active && playbackAnswer(active, session, context.trustedContext);
+  if (
+    active &&
+    (!matchesPlayback(active, proposal, b.lease) ||
       session.activeConfirmationId !== active.confirmationId ||
-      // NativeVoiceRoute clears the output generation at speech onset.
-      // An answer may be newer than playback, never older.
-      !Number.isSafeInteger(
-        context.trustedContext.providerConnectionGeneration,
-      ) ||
-      active.playbackGeneration! >
-        context.trustedContext.providerConnectionGeneration ||
-      !lastAnswer ||
-      !Array.isArray(prior) ||
-      prior.includes(lastAnswer)
-    )
-      return false;
-  }
+      !answer)
+  )
+    return false;
   const refs = rebookRefs(b.attemptRef);
   const cancelling = proposal.effect === "cancel_booking";
   const other = await repo.findProposalByRef(
@@ -143,6 +191,7 @@ export async function canConfirmRebookStep(
     other.proposalId,
     tx,
   );
+  const first = previous && playbackAnswer(previous, session);
   return (
     other.payload.replacementHash === proposal.payloadHash &&
     receipt?.effect === "cancel_booking" &&
@@ -153,8 +202,13 @@ export async function canConfirmRebookStep(
     !!previous &&
     matchesPlayback(previous, other, b.lease) &&
     previous.decision === "confirm" &&
-    !!previous.sourceUtteranceRefs?.length &&
-    (!active ||
-      (!!lastAnswer && !previous.sourceUtteranceRefs.includes(lastAnswer)))
+    !!first &&
+    (!answer ||
+      (onset(answer.sourceUtteranceRef, sid) >
+        onset(first.sourceUtteranceRef, sid) &&
+        answer.requestId !== first.requestId &&
+        answer.providerItemId !== first.providerItemId &&
+        answer.providerResponseId !== first.providerResponseId &&
+        answer.providerCallId !== first.providerCallId))
   );
 }

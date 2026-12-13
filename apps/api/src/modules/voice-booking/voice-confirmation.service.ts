@@ -1004,11 +1004,18 @@ export class VoiceConfirmationService {
     playbackGeneration: number;
   }): Promise<boolean> {
     return this.repository.withTransaction(async (tx) => {
+      // Preserve the rollout watermark, including a genuine inputEpoch=0.
+      // Native speech confirmation uses the worker's local-VAD playback
+      // boundary below: production speech_llm need not advance input_epoch.
       const updated = await tx.query(
         `UPDATE voice.confirmation
          SET state = 'awaiting_answer',
              armed_after_playback_seq = $3,
-             playback_generation = $4
+             playback_generation = $4,
+             evidence = COALESCE(evidence, '{}'::jsonb) || jsonb_build_object(
+               'armedAtInputEpoch',
+               (SELECT input_epoch FROM voice.session WHERE voice_session_id = $2)
+             )
          WHERE confirmation_id = $1
            AND voice_session_id = $2
            AND state = 'readback_playing'
@@ -1261,17 +1268,6 @@ export class VoiceConfirmationService {
         };
       }
       if (
-        session.pendingInput ||
-        input.trustedContext.inputEpoch < session.inputEpoch
-      ) {
-        return {
-          ok: false,
-          errorCode: "NEWER_INPUT_PENDING",
-          message: "A newer caller utterance arrived before confirmation.",
-        };
-      }
-
-      if (
         !(await canConfirmRebookStep(
           this.repository,
           tx,
@@ -1288,18 +1284,38 @@ export class VoiceConfirmationService {
         };
       }
 
+      if (
+        session.pendingInput ||
+        input.trustedContext.inputEpoch < session.inputEpoch
+      ) {
+        return {
+          ok: false,
+          errorCode: "NEWER_INPUT_PENDING",
+          message: "A newer caller utterance arrived before confirmation.",
+        };
+      }
+
       const confirmedAt = new Date().toISOString();
       await tx.query(
         `UPDATE voice.confirmation
          SET state = 'consumed',
              decision = 'confirm',
              source_utterance_refs = $2::jsonb,
+             evidence = evidence || $4::jsonb,
              confirmed_at = $3
          WHERE confirmation_id = $1`,
         [
           active.confirmationId,
           JSON.stringify(input.trustedContext.sourceUtteranceRefs),
           confirmedAt,
+          JSON.stringify(
+            isRebook(proposal)
+              ? {
+                  confirmationUtterance:
+                    input.trustedContext.confirmationUtterance,
+                }
+              : {},
+          ),
         ],
       );
       await this.repository.updateProposalStatus(
