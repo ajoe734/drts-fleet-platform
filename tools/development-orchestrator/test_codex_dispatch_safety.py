@@ -395,6 +395,48 @@ class DispatchSafetyTests(unittest.TestCase):
     def test_explicit_shared_scope_wins_over_event_preference(self):
         self._check_model_preference("event", shared=True)
 
+    def test_queued_override_keeps_its_pause_when_both_lane_defaults_move(self):
+        self._mock_shared_login()
+        self.config["providers"]["codex2"]["codex"]["model"] = "new"
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 3}
+        self.base.write_text(json.dumps(self.config))
+        self.reload = runtime.ModelReload(str(self.base))
+        state = runtime.load_runtime_state(self.config)
+        old = runtime.load_provider_report(self.config)["providers"]["codex"]["identity"]
+        runtime.pause_provider(state, "codex", "quota", kind="quota", reset_seconds=3600, identity=old)
+        event = {"target_agent": "codex", "message": "work", "context_files": ["x"]}
+        runtime.enqueue_event(self.config, dict(event, event_id="pinned", metadata={"model_preference": "old"}))
+        runtime.enqueue_event(self.config, dict(event, event_id="default"))
+        config = self._reload_primary()
+        state = self._next_tick(config, state)
+        report = runtime.load_provider_report(config)
+        runtime.prune_unmatched_provider_pauses(config, config, state, report)
+        runtime.process_queue(config, state, report)
+        pinned = runtime.queue_status(state, "pinned")
+        self.assertEqual((pinned["status"], pinned["attempt_count"]), ("waiting_capacity", 0))
+        self.spawn.assert_called_once()
+        default = state["workers"][runtime.queue_status(state, "default")["run_id"]]
+        self.assertEqual(default["metadata"]["codex_model"], "new")
+        runtime.clear_provider_pause(state, "codex")
+        pinned["next_retry_at"] = "2000-01-01T00:00:00Z"
+        runtime.process_queue(config, state, report)
+        worker = state["workers"][pinned["run_id"]]
+        self.assertEqual(worker["identity"], old)
+        runtime.schedule_worker_retry(config, worker, "transient")
+        runtime.pause_provider(state, "codex", "quota", kind="quota", reset_seconds=3600, identity=old)
+        state = self._next_tick(config, state)
+        runtime.prune_unmatched_provider_pauses(config, config, state, report)
+        retry = state["workers"][worker["run_id"]]
+        retry["next_retry_at"] = "2000-01-01T00:00:00Z"
+        runtime.retry_due_workers(config, state, report, datetime.now(timezone.utc))
+        self.assertEqual((retry["status"], self.spawn.call_count), ("retry_backoff", 2))
+        runtime.clear_provider_pause(state, "codex")
+        retry["next_retry_at"] = "2000-01-01T00:00:00Z"
+        runtime.retry_due_workers(config, state, report, datetime.now(timezone.utc))
+        self.assertEqual(self.spawn.call_count, 3)
+        self.assertEqual(state["workers"][retry["superseded_by_run_id"]]["identity"], old)
+        self.assertEqual(default["identity"], report["providers"]["codex"]["identity"])
+
     def test_startup_failure_survives_reload_and_retries_original_event_once(self):
         state = self._startup_failure()
         retry_at = runtime.queue_status(state, "job")["next_retry_at"]

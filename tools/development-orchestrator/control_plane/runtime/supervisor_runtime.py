@@ -2485,7 +2485,7 @@ def start_worker_for_request(
         "run_id": worker_run_id,
         "provider": request.provider,
         "agent_id": agent["id"],
-        "identity": provider_identity if isinstance(provider_identity, dict) else None,
+        "identity": provider_identity,
         "role": "chair" if request_metadata.get("control_role") == "chair" else "worker",
         "task_id": request.task_id,
         "session_id": result.session_id,
@@ -3309,6 +3309,40 @@ def _dispatch_identity(
     return {**identity, "quota_pool": pool}
 
 
+def _codex_override_pools(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    report: dict[str, Any],
+    *,
+    agent_id: str | None = None,
+    include_queued: bool = False,
+) -> set[str]:
+    """Find pools pinned by requests that can outlive a lane default."""
+    requests = [
+        worker.get("request_snapshot") or {}
+        for worker in state.get("workers", {}).values()
+        if worker.get("mode") == "codex" and is_active_worker(worker)
+        and (agent_id is None or worker.get("agent_id") == agent_id)
+    ]
+    if include_queued and (config.get("paths") or {}).get("event_queue"):
+        records = (state.get("queue") or {}).get("events", {})
+        requests.extend(event for event in load_event_queue(config)
+                        if records.get(event.get("event_id"), {}).get("status")
+                        not in {"completed", "failed"})
+    pools = set()
+    for request in requests:
+        metadata = request.get("metadata")
+        if not isinstance(metadata, dict) or "model_preference" not in metadata:
+            continue
+        lane = request.get("target_agent") or request.get("agent_id")
+        if not lane or agent_config_for(config, lane).get("adapter") != "codex":
+            continue
+        identity = _dispatch_identity(config, report, lane, metadata)
+        if identity and identity.get("quota_pool"):
+            pools.add(identity["quota_pool"])
+    return pools
+
+
 def pause_covers_lane(
     config: dict[str, Any],
     provider_report: dict[str, Any],
@@ -3364,11 +3398,19 @@ def is_agent_dispatch_paused(
     provider_info = provider_info_for_agent(config, report, normalized)
     if provider_info.get("auth_ready") is False:
         return True
+    active_pools = None
     for entry in provider_pause_registry(state).values():
         if not isinstance(entry, dict):
             continue
         if not pause_covers_lane(config, report, entry, normalized, request_metadata=request_metadata):
-            continue
+            # A lane-level health query also covers its active overrides. An
+            # individual delivery checks only its own model, never a sibling's.
+            if request_metadata is not None or entry.get("scope") != "quota_pool":
+                continue
+            if active_pools is None:
+                active_pools = _codex_override_pools(config, state, report, agent_id=normalized)
+            if entry.get("quota_pool") not in active_pools:
+                continue
         if str(entry.get("kind") or "") == "auth":
             return True
         if str(entry.get("resume_at_source") or "") == "reason_hint":
@@ -4093,6 +4135,7 @@ def prune_unmatched_provider_pauses(
     )
     kept: dict[str, Any] = {}
     retired: list[str] = []
+    override_pools = None
     for key, entry in registry.items():
         if not isinstance(entry, dict):
             retired.append(key)
@@ -4103,6 +4146,13 @@ def prune_unmatched_provider_pauses(
         if any(pause_covers_lane(config, provider_report, entry, agent_id) for agent_id in agent_ids):
             kept[key] = entry
             continue
+        # An event can still request a pool no lane selects by default.
+        if entry.get("scope") == "quota_pool":
+            if override_pools is None:
+                override_pools = _codex_override_pools(config, state, provider_report, include_queued=True)
+            if entry.get("quota_pool") in override_pools:
+                kept[key] = entry
+                continue
         retired.append(key)
     if not retired:
         return False
