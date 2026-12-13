@@ -811,5 +811,109 @@ describe.skipIf(!process.env.DATABASE_URL)(
         }),
       );
     });
+
+    it("protects busy status against delayed cross-instance driver setOnline and setOffline on the same binding epoch on real PG", async () => {
+      const database = new DatabaseService();
+      databases.push(database);
+      const service1 = makeService(database);
+      const service2 = makeService(database);
+      const driverId = trackDriver(freshId("drv_pg_busy_guard"));
+
+      const bound = await service1.bindAccount(
+        driverId,
+        "forwarder_sandbox",
+        "sandbox-pg-busy",
+      );
+
+      function interceptNextPresenceUpdate() {
+        const originalQuery = database.query.bind(database);
+        let delayNext = true;
+        let arrived!: () => void;
+        const arrivedPromise = new Promise<void>((resolve) => {
+          arrived = resolve;
+        });
+        let release!: () => void;
+        const releasePromise = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        (database as unknown as { query: typeof database.query }).query = (async (
+          text: string,
+          values?: readonly unknown[],
+        ) => {
+          if (
+            delayNext &&
+            typeof text === "string" &&
+            text.includes("UPDATE ops.phase1_platform_presence")
+          ) {
+            delayNext = false;
+            (database as unknown as { query: typeof database.query }).query =
+              originalQuery;
+            arrived();
+            await releasePromise;
+          }
+          return originalQuery(text, values);
+        }) as typeof database.query;
+        return { arrivedPromise, release };
+      }
+
+      // 1) Delayed driver self-service setOnline loses race to setBusy -> 409 PLATFORM_DRIVER_BUSY, row remains busy
+      const onlineIntercept = interceptNextPresenceUpdate();
+      const delayedOnline = service2.setOnline(
+        driverId,
+        "forwarder_sandbox",
+        undefined,
+        {
+          expectedAccountId: bound.accountId,
+          expectedBindingEpoch: bound.bindingEpoch,
+          enforceDriverSelfService: true,
+        },
+      );
+      await onlineIntercept.arrivedPromise;
+      await service1.setBusy(driverId, "forwarder_sandbox");
+      onlineIntercept.release();
+      await expect(delayedOnline).rejects.toMatchObject({
+        status: 409,
+        code: "PLATFORM_DRIVER_BUSY",
+      });
+
+      let reread = await makeService(database).summary(driverId);
+      expect(reread.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          status: "busy",
+          canReceiveOrders: false,
+        }),
+      );
+
+      // 2) Internal/system setOnline clears busy legally; then delayed driver setOffline loses race to setBusy
+      const cleared = await service1.setOnline(driverId, "forwarder_sandbox");
+      expect(cleared.status).toBe("online");
+      const offlineIntercept = interceptNextPresenceUpdate();
+      const delayedOffline = service2.setOffline(
+        driverId,
+        "forwarder_sandbox",
+        {
+          expectedAccountId: bound.accountId,
+          expectedBindingEpoch: bound.bindingEpoch,
+          enforceDriverSelfService: true,
+        },
+      );
+      await offlineIntercept.arrivedPromise;
+      await service1.setBusy(driverId, "forwarder_sandbox");
+      offlineIntercept.release();
+      await expect(delayedOffline).rejects.toMatchObject({
+        status: 409,
+        code: "PLATFORM_DRIVER_BUSY",
+      });
+
+      reread = await makeService(database).summary(driverId);
+      expect(reread.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          status: "busy",
+          canReceiveOrders: false,
+        }),
+      );
+    });
   },
 );

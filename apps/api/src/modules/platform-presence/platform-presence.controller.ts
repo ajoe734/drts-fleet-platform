@@ -170,9 +170,13 @@ export class PlatformPresenceController {
     const driverId = this.resolveDriverId(identity, requestedDriverId);
 
     const rec = await this.service.unbindAccount(driverId, body.platformCode, {
-      expectedAccountId: body.expectedAccountId,
-      expectedBindingEpoch: body.expectedBindingEpoch,
-      reason: body.reason,
+      ...(body.expectedAccountId !== undefined
+        ? { expectedAccountId: body.expectedAccountId }
+        : {}),
+      ...(body.expectedBindingEpoch !== undefined
+        ? { expectedBindingEpoch: body.expectedBindingEpoch }
+        : {}),
+      ...(body.reason !== undefined ? { reason: body.reason } : {}),
       enforceDriverSelfService: this.isDriverCaller(identity),
     });
     return toApiSuccessEnvelope(rec, requestId);
@@ -195,8 +199,12 @@ export class PlatformPresenceController {
       body.platformCode,
       body.tokenExpiresAt,
       {
-        expectedAccountId: body.expectedAccountId,
-        expectedBindingEpoch: body.expectedBindingEpoch,
+        ...(body.expectedAccountId !== undefined
+          ? { expectedAccountId: body.expectedAccountId }
+          : {}),
+        ...(body.expectedBindingEpoch !== undefined
+          ? { expectedBindingEpoch: body.expectedBindingEpoch }
+          : {}),
         enforceDriverSelfService: this.isDriverCaller(identity),
       },
     );
@@ -216,8 +224,12 @@ export class PlatformPresenceController {
     const driverId = this.resolveDriverId(identity, requestedDriverId);
 
     const rec = await this.service.setOffline(driverId, body.platformCode, {
-      expectedAccountId: body.expectedAccountId,
-      expectedBindingEpoch: body.expectedBindingEpoch,
+      ...(body.expectedAccountId !== undefined
+        ? { expectedAccountId: body.expectedAccountId }
+        : {}),
+      ...(body.expectedBindingEpoch !== undefined
+        ? { expectedBindingEpoch: body.expectedBindingEpoch }
+        : {}),
       enforceDriverSelfService: this.isDriverCaller(identity),
     });
     return toApiSuccessEnvelope(rec, requestId);

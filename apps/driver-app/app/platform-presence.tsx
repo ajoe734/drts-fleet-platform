@@ -137,7 +137,10 @@ function getRecordAction(
   actionName: string,
 ): ResourceActionDescriptor | null {
   if (
-    (actionName === "bind" || actionName === "unbind") &&
+    (actionName === "bind" ||
+      actionName === "unbind" ||
+      actionName === "go_online" ||
+      actionName === "go_offline") &&
     record.driverSelfServiceBinding === false
   ) {
     return null;
@@ -992,6 +995,13 @@ function PlatformCard({
   );
   const confirmingThisCard =
     pendingConfirmation?.platformCode === item.record.platformCode;
+  const confirmActionDescriptor =
+    confirmingThisCard && pendingConfirmation
+      ? getRecordAction(item.record, pendingConfirmation.action)
+      : null;
+  const confirmActionAllowed = Boolean(
+    confirmActionDescriptor && confirmActionDescriptor.enabled,
+  );
 
   return (
     <Card
@@ -1206,7 +1216,7 @@ function PlatformCard({
         </View>
       ) : null}
 
-      {confirmingThisCard && pendingConfirmation ? (
+      {confirmingThisCard && pendingConfirmation && confirmActionAllowed ? (
         <View
           style={[
             styles.confirmPanel,
@@ -1283,7 +1293,7 @@ function PlatformCard({
               theme={THEME}
               variant="primary"
               size="sm"
-              disabled={pending || isOffline}
+              disabled={pending || isOffline || !confirmActionAllowed}
               onPress={onSubmitConfirm}
             >
               {pendingConfirmation.action === "bind"
@@ -1334,6 +1344,8 @@ export default function PlatformPresenceScreen() {
   >(null);
   const pendingConfirmationRef = useRef<PendingConfirmationState | null>(null);
   pendingConfirmationRef.current = pendingConfirmation;
+  const latestPresencesRef = useRef<PlatformPresenceRecord[]>([]);
+  latestPresencesRef.current = summary?.presences ?? [];
   const mountedRef = useRef(true);
   const requestEpochRef = useRef(0);
   const sessionEpochRef = useRef(0);
@@ -1379,27 +1391,44 @@ export default function PlatformPresenceScreen() {
     }
     const nextAccountId = updated.accountId?.trim() || null;
     const nextEpoch = updated.bindingEpoch ?? null;
-    if (open.action === "bind" && nextAccountId !== null) {
-      setPendingConfirmation(null);
-      setConfirmReason("");
-      setConfirmValidationError(null);
+    const liveAction = getRecordAction(
+      updated as PlatformPresenceViewRecord,
+      open.action,
+    );
+    const actionAvailable = Boolean(liveAction && liveAction.enabled);
+    if (open.action === "bind") {
+      if (nextAccountId !== null || !actionAvailable) {
+        pendingConfirmationRef.current = null;
+        setPendingConfirmation(null);
+        setConfirmReason("");
+        setConfirmValidationError(null);
+      }
       return;
     }
     if (
-      (open.action === "unbind" ||
-        open.action === "go_online" ||
-        open.action === "go_offline") &&
-      (nextAccountId !== open.expectedAccountId ||
-        (open.expectedBindingEpoch !== undefined &&
-          nextEpoch !== open.expectedBindingEpoch) ||
-        (open.action === "go_online" && updated.status !== "offline") ||
-        (open.action === "go_offline" && updated.status !== "online"))
+      open.action === "unbind" ||
+      open.action === "go_online" ||
+      open.action === "go_offline"
     ) {
-      setPendingConfirmation(null);
-      setConfirmReason("");
-      setConfirmValidationError(null);
-      if (nextAccountId !== open.expectedAccountId && nextAccountId !== null) {
-        setActionError(() => () => driverMessage("m2064"));
+      const bindingChanged =
+        nextAccountId !== open.expectedAccountId ||
+        (open.expectedBindingEpoch !== undefined &&
+          nextEpoch !== open.expectedBindingEpoch);
+      const statusInvalid =
+        (open.action === "go_online" && updated.status !== "offline") ||
+        (open.action === "go_offline" && updated.status !== "online");
+      if (bindingChanged || statusInvalid || !actionAvailable) {
+        pendingConfirmationRef.current = null;
+        setPendingConfirmation(null);
+        setConfirmReason("");
+        setConfirmValidationError(null);
+        if (
+          bindingChanged &&
+          nextAccountId !== open.expectedAccountId &&
+          nextAccountId !== null
+        ) {
+          setActionError(() => () => driverMessage("m2064"));
+        }
       }
     }
   };
@@ -1428,7 +1457,10 @@ export default function PlatformPresenceScreen() {
         return;
       }
       currentDriverIdRef.current = null;
+      latestPresencesRef.current = [];
+      pendingConfirmationRef.current = null;
       setSummary(null);
+      setPendingConfirmation(null);
       setLoading(false);
       return;
     }
@@ -1452,6 +1484,7 @@ export default function PlatformPresenceScreen() {
         currentDriverIdRef.current;
       currentDriverIdRef.current = resolvedDriverId;
       const mergedRecords = mergeVisiblePresences(nextSummary);
+      latestPresencesRef.current = mergedRecords;
       setSummary({
         ...nextSummary,
         // Unbound leftovers from the old in-app bind form are not bindings,
@@ -1470,6 +1503,7 @@ export default function PlatformPresenceScreen() {
         if (matchedOpen) {
           reconcileConfirmationForRecord(matchedOpen);
         } else {
+          pendingConfirmationRef.current = null;
           setPendingConfirmation(null);
           setConfirmReason("");
           setConfirmValidationError(null);
@@ -1578,7 +1612,10 @@ export default function PlatformPresenceScreen() {
         driverMessage("m0355", [toErrorMessage(loadError)]),
       );
       if (!silent) {
+        latestPresencesRef.current = [];
+        pendingConfirmationRef.current = null;
         setSummary(null);
+        setPendingConfirmation(null);
       }
     } finally {
       if (
@@ -1618,6 +1655,8 @@ export default function PlatformPresenceScreen() {
       lastAdoptedUncertainTokenRef.current = 0;
       lastAppliedSyncSeqRef.current = getPlatformPresenceSyncBus().nextSeq;
       clearPlatformPresenceSyncBus();
+      latestPresencesRef.current = [];
+      pendingConfirmationRef.current = null;
       setSummary(null);
       setPendingPlatformCode(null);
       setStalePlatformCode(null);
@@ -2051,9 +2090,7 @@ export default function PlatformPresenceScreen() {
     if (updated.driverId) {
       currentDriverIdRef.current = updated.driverId;
     }
-    setSummary((prev) => {
-      if (!prev) return prev;
-      const existing = prev.presences ?? [];
+    const updatePresences = (existing: PlatformPresenceRecord[]) => {
       const index = existing.findIndex(
         (entry) => entry.platformCode === updated.platformCode,
       );
@@ -2061,12 +2098,17 @@ export default function PlatformPresenceScreen() {
         index === -1
           ? [...existing, updated]
           : existing.map((entry, idx) => (idx === index ? updated : entry));
+      return filterVisiblePresences(nextPresences);
+    };
+    latestPresencesRef.current = updatePresences(latestPresencesRef.current);
+    setSummary((prev) => {
+      if (!prev) return prev;
       const nextBindable = prev.bindablePlatforms?.map((entry) =>
         entry.platformCode === updated.platformCode ? updated : entry,
       );
       return {
         ...prev,
-        presences: filterVisiblePresences(nextPresences),
+        presences: updatePresences(prev.presences ?? []),
         ...(nextBindable ? { bindablePlatforms: nextBindable } : {}),
       };
     });
@@ -2402,7 +2444,7 @@ export default function PlatformPresenceScreen() {
   };
 
   const submitConfirmedAction = async () => {
-    const confirmation = pendingConfirmation;
+    const confirmation = pendingConfirmationRef.current ?? pendingConfirmation;
     if (!confirmation) {
       return;
     }
@@ -2410,7 +2452,24 @@ export default function PlatformPresenceScreen() {
       setActionError(() => () => driverMessage("m2065"));
       return;
     }
+    const liveRecord = latestPresencesRef.current.find(
+      (entry) => entry.platformCode === confirmation.platformCode,
+    ) as PlatformPresenceViewRecord | undefined;
+    const liveAction = liveRecord
+      ? getRecordAction(liveRecord, confirmation.action)
+      : null;
+    if (!liveRecord || !liveAction || !liveAction.enabled) {
+      pendingConfirmationRef.current = null;
+      cancelConfirmation();
+      return;
+    }
     if (confirmation.action === "bind") {
+      if (liveRecord.accountId?.trim()) {
+        pendingConfirmationRef.current = null;
+        cancelConfirmation();
+        return;
+      }
+      pendingConfirmationRef.current = null;
       setPendingConfirmation(null);
       await runPresenceMutation(
         confirmation.platformCode,
@@ -2419,7 +2478,29 @@ export default function PlatformPresenceScreen() {
       );
       return;
     }
+    const liveAccountId = liveRecord.accountId?.trim() || null;
+    const liveEpoch = liveRecord.bindingEpoch ?? null;
+    const bindingChanged =
+      liveAccountId !== confirmation.expectedAccountId ||
+      (confirmation.expectedBindingEpoch !== undefined &&
+        liveEpoch !== confirmation.expectedBindingEpoch);
+    const statusInvalid =
+      (confirmation.action === "go_online" && liveRecord.status !== "offline") ||
+      (confirmation.action === "go_offline" && liveRecord.status !== "online");
+    if (bindingChanged || statusInvalid) {
+      pendingConfirmationRef.current = null;
+      cancelConfirmation();
+      if (
+        bindingChanged &&
+        liveAccountId !== confirmation.expectedAccountId &&
+        liveAccountId !== null
+      ) {
+        setActionError(() => () => driverMessage("m2064"));
+      }
+      return;
+    }
     if (confirmation.action === "go_online") {
+      pendingConfirmationRef.current = null;
       setPendingConfirmation(null);
       await runPresenceMutation(
         confirmation.platformCode,
@@ -2433,6 +2514,7 @@ export default function PlatformPresenceScreen() {
       return;
     }
     if (confirmation.action === "go_offline") {
+      pendingConfirmationRef.current = null;
       setPendingConfirmation(null);
       await runPresenceMutation(
         confirmation.platformCode,
@@ -2446,11 +2528,14 @@ export default function PlatformPresenceScreen() {
       return;
     }
     const trimmedReason = confirmReason.trim();
-    if (confirmation.requiresReason && !trimmedReason) {
+    const requiresReason =
+      liveAction.requiresReason ?? confirmation.requiresReason;
+    if (requiresReason && !trimmedReason) {
       setConfirmValidationError(() => () => driverMessage("m2057"));
       return;
     }
     setConfirmValidationError(null);
+    pendingConfirmationRef.current = null;
     setPendingConfirmation(null);
     setConfirmReason("");
     await runPresenceMutation(

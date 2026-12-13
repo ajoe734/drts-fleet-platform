@@ -21,6 +21,7 @@ export interface BoundStatusUpdateInput {
   status: "online" | "offline" | "busy";
   tokenExpiresAt?: string | undefined;
   reauthRequired?: boolean | undefined;
+  rejectIfBusy?: boolean | undefined;
   reauthCutoff: string;
   nowIso: string;
 }
@@ -210,6 +211,9 @@ export class PlatformPresenceRepository {
 
     const expectedBindingEpoch = input.expectedToken?.bindingEpoch ?? null;
     const nowDate = new Date(input.nowIso);
+    const busyGuardClause = input.rejectIfBusy
+      ? "\n           AND online_status <> 'busy'"
+      : "";
 
     if (input.status === "online" && input.tokenExpiresAt !== undefined) {
       const result = await this.db!.query<PresenceRow>(
@@ -235,7 +239,7 @@ export class PlatformPresenceRepository {
            AND account_id = $3
            AND account_id IS NOT NULL
            AND BTRIM(account_id) <> ''
-           AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $9::text)
+           AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $9::text)${busyGuardClause}
          RETURNING driver_id, platform_code, account_id, online_status, eligibility,
                    token_expires_at, reauth_required, last_online_at, last_offline_at,
                    last_heartbeat_at, updated_at, record`,
@@ -285,7 +289,7 @@ export class PlatformPresenceRepository {
            AND account_id = $3
            AND account_id IS NOT NULL
            AND BTRIM(account_id) <> ''
-           AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $7::text)
+           AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $7::text)${busyGuardClause}
          RETURNING driver_id, platform_code, account_id, online_status, eligibility,
                    token_expires_at, reauth_required, last_online_at, last_offline_at,
                    last_heartbeat_at, updated_at, record`,
@@ -331,7 +335,7 @@ export class PlatformPresenceRepository {
            AND account_id = $3
            AND account_id IS NOT NULL
            AND BTRIM(account_id) <> ''
-           AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $7::text)
+           AND (record->>'_bindingEpoch' IS NOT DISTINCT FROM $7::text)${busyGuardClause}
          RETURNING driver_id, platform_code, account_id, online_status, eligibility,
                    token_expires_at, reauth_required, last_online_at, last_offline_at,
                    last_heartbeat_at, updated_at, record`,

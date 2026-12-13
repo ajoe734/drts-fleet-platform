@@ -160,6 +160,7 @@ interface MockServerState {
   sandboxAccountId: string | null;
   sandboxEpoch: string | null;
   sandboxOnline: boolean;
+  sandboxBusy: boolean;
   incidentHeld: boolean;
   onLeave: boolean;
   reauthRequired: boolean;
@@ -184,6 +185,7 @@ function setupContractFetchHarness(options?: Partial<MockServerState>) {
     sandboxAccountId: options?.sandboxAccountId ?? null,
     sandboxEpoch: options?.sandboxEpoch ?? null,
     sandboxOnline: options?.sandboxOnline ?? false,
+    sandboxBusy: options?.sandboxBusy ?? false,
     incidentHeld: options?.incidentHeld ?? false,
     onLeave: options?.onLeave ?? false,
     reauthRequired: options?.reauthRequired ?? false,
@@ -206,7 +208,14 @@ function setupContractFetchHarness(options?: Partial<MockServerState>) {
       return [{ action: "bind", enabled: true, riskLevel: "medium" }];
     }
     const actions: ResourceActionDescriptor[] = [];
-    if (state.sandboxOnline) {
+    if (state.sandboxBusy) {
+      actions.push({
+        action: "go_offline",
+        enabled: false,
+        disabledReasonCode: "DRIVER_BUSY",
+        riskLevel: "medium",
+      });
+    } else if (state.sandboxOnline) {
       actions.push({ action: "go_offline", enabled: true, riskLevel: "medium" });
     } else {
       let disabledReasonCode: string | undefined;
@@ -245,7 +254,9 @@ function setupContractFetchHarness(options?: Partial<MockServerState>) {
     if (state.sandboxOnline && state.adapterStatus !== "healthy") {
       return "degraded";
     }
-    return state.sandboxOnline ? "bound_online" : "bound_offline";
+    return state.sandboxBusy || state.sandboxOnline
+      ? "bound_online"
+      : "bound_offline";
   }
 
   function buildSandboxRecord(): PlatformPresenceRecord {
@@ -253,9 +264,11 @@ function setupContractFetchHarness(options?: Partial<MockServerState>) {
     const bindingState = computeSandboxBindingState();
     const status = !bound
       ? "offline"
-      : state.sandboxOnline
-        ? "online"
-        : "offline";
+      : state.sandboxBusy
+        ? "busy"
+        : state.sandboxOnline
+          ? "online"
+          : "offline";
     return {
       driverId: state.driverId,
       platformCode: "forwarder_sandbox",
@@ -272,9 +285,10 @@ function setupContractFetchHarness(options?: Partial<MockServerState>) {
       tokenExpiresAt: null,
       lastOnlineAt: null,
       lastOfflineAt: null,
-      lastHeartbeatAt: state.sandboxOnline ? "2026-12-13T10:00:00Z" : null,
+      lastHeartbeatAt:
+        state.sandboxBusy || state.sandboxOnline ? "2026-12-13T10:00:00Z" : null,
       updatedAt: "2026-12-13T10:00:00Z",
-      canReceiveOrders: bindingState === "bound_online",
+      canReceiveOrders: bindingState === "bound_online" && !state.sandboxBusy,
     };
   }
 
@@ -344,12 +358,23 @@ function setupContractFetchHarness(options?: Partial<MockServerState>) {
   }
 
   function verifyExpected(body: Record<string, unknown> | undefined): unknown {
-    const expAccount = body?.expectedAccountId as string | null | undefined;
-    const expEpoch = body?.expectedBindingEpoch as string | null | undefined;
+    const expAccount = body?.expectedAccountId;
+    const expEpoch = body?.expectedBindingEpoch;
     if (
-      (expAccount !== undefined && expAccount !== state.sandboxAccountId) ||
-      (expEpoch !== undefined && expEpoch !== state.sandboxEpoch)
+      typeof expAccount !== "string" ||
+      !expAccount.trim() ||
+      expEpoch === undefined ||
+      (expEpoch !== null && (typeof expEpoch !== "string" || !expEpoch.trim()))
     ) {
+      return jsonResponse(400, {
+        ok: false,
+        error: {
+          code: "PLATFORM_BINDING_CONFIRMATION_REQUIRED",
+          message: "Confirmation target and epoch are required.",
+        },
+      });
+    }
+    if (expAccount.trim() !== state.sandboxAccountId || expEpoch !== state.sandboxEpoch) {
       return jsonResponse(409, {
         ok: false,
         error: {
@@ -452,6 +477,15 @@ function setupContractFetchHarness(options?: Partial<MockServerState>) {
       }
       const conflict = verifyExpected(body);
       if (conflict) return conflict;
+      if (state.sandboxBusy) {
+        return jsonResponse(409, {
+          ok: false,
+          error: {
+            code: "PLATFORM_DRIVER_BUSY",
+            message: "Platform forwarder_sandbox cannot go online while a trip is active.",
+          },
+        });
+      }
       if (state.incidentHeld) {
         return jsonResponse(409, {
           ok: false,
@@ -486,6 +520,15 @@ function setupContractFetchHarness(options?: Partial<MockServerState>) {
       }
       const conflict = verifyExpected(body);
       if (conflict) return conflict;
+      if (state.sandboxBusy) {
+        return jsonResponse(409, {
+          ok: false,
+          error: {
+            code: "PLATFORM_DRIVER_BUSY",
+            message: "Platform forwarder_sandbox cannot go offline while a trip is active.",
+          },
+        });
+      }
       state.sandboxOnline = false;
       return jsonResponse(200, { ok: true, data: buildSandboxRecord() });
     }
@@ -1103,4 +1146,204 @@ describe("Finding 3: backend-authoritative availableActions, absent adapter, and
       }
     },
   );
+});
+
+describe("Round 12 Finding 3 & 4: busy protection and confirmation revalidation on revoked/disabled actions", () => {
+  it("protects busy status when a stale go_online confirmation is clicked before poll and reloads to busy", async () => {
+    const { state, requests } = setupContractFetchHarness({
+      sandboxAccountId: "sandbox-busy-ui",
+      sandboxEpoch: "epoch-busy-1",
+      sandboxOnline: false,
+    });
+
+    let presence!: Renderer;
+    await act(async () => {
+      presence = create(<PlatformPresenceScreen />) as Renderer;
+    });
+    await flush();
+
+    try {
+      await act(async () => {
+        (findButtonByText(presence, "上線").props.onPress as () => void)();
+      });
+
+      // Backend transitions to busy while confirmation panel is open before next poll
+      state.sandboxBusy = true;
+
+      await act(async () => {
+        (
+          findButtonByText(presence, "確認切換平台上線").props
+            .onPress as () => void
+        )();
+      });
+      await flush();
+
+      expect(requests.filter((r) => r.url.endsWith("/online"))).toHaveLength(1);
+      expect(state.sandboxBusy).toBe(true);
+      expect(state.sandboxOnline).toBe(false);
+      expect(findButtonsByText(presence, "上線")).toHaveLength(0);
+      expect(
+        findButtonsByText(presence, "下線", { includeDisabled: true }),
+      ).toHaveLength(1);
+      expect(visibleTexts(presence).join("\n")).toContain(
+        "目前外部平台行程進行中，暫時無法切換下線。",
+      );
+    } finally {
+      await act(async () => {
+        presence.unmount();
+      });
+    }
+  });
+
+  it("cancels/disables open unbind confirmations on both screens when focus GET revokes self-service or write permissions (0 POSTs) and requires fresh confirmation after restore", async () => {
+    const { state, requests } = setupContractFetchHarness({
+      sandboxAccountId: "sandbox-revoke-01",
+      sandboxEpoch: "epoch-revoke-1",
+      sandboxOnline: false,
+    });
+
+    let settings!: Renderer;
+    let presence!: Renderer;
+    await act(async () => {
+      settings = create(<PlatformBinding />) as Renderer;
+      presence = create(<PlatformPresenceScreen />) as Renderer;
+    });
+    await flush();
+
+    try {
+      const postCount = () => requests.filter((r) => r.method === "POST").length;
+
+      // 1) Open unbind + fill reason, then backend disables selfServiceEnabled -> focus GET
+      await act(async () => {
+        (findButtonByText(settings, "解除綁定").props.onPress as () => void)();
+        (findButtonByText(presence, "解除綁定").props.onPress as () => void)();
+      });
+      await act(async () => {
+        (
+          settings.root.findAll((n) => n.type === "TextInput")[0]!.props
+            .onChangeText as (v: string) => void
+        )("停用前填寫原因");
+        (
+          presence.root.findAll((n) => n.type === "TextInput")[0]!.props
+            .onChangeText as (v: string) => void
+        )("停用前填寫原因");
+      });
+
+      state.selfServiceEnabled = false;
+      await act(async () => {
+        for (const cb of focusCallbacks) cb();
+      });
+      await flush();
+
+      expect(findButtonsByText(settings, "確認解除綁定")).toHaveLength(0);
+      expect(findButtonsByText(presence, "確認解除綁定")).toHaveLength(0);
+      expect(postCount()).toBe(0);
+
+      // 2) Restore -> reopen unbind -> backend strips actions (read-only scope) -> focus GET
+      state.selfServiceEnabled = true;
+      await act(async () => {
+        for (const cb of focusCallbacks) cb();
+      });
+      await flush();
+
+      await act(async () => {
+        (findButtonByText(settings, "解除綁定").props.onPress as () => void)();
+        (findButtonByText(presence, "解除綁定").props.onPress as () => void)();
+      });
+      state.stripActions = true;
+      await act(async () => {
+        for (const cb of focusCallbacks) cb();
+      });
+      await flush();
+
+      expect(findButtonsByText(settings, "確認解除綁定")).toHaveLength(0);
+      expect(findButtonsByText(presence, "確認解除綁定")).toHaveLength(0);
+      expect(postCount()).toBe(0);
+
+      // 3) Restore permissions -> focus GET -> old form stays closed; driver must re-open & confirm freshly
+      state.stripActions = false;
+      await act(async () => {
+        for (const cb of focusCallbacks) cb();
+      });
+      await flush();
+
+      expect(findButtonsByText(settings, "確認解除綁定")).toHaveLength(0);
+      expect(findButtonsByText(settings, "解除綁定")).toHaveLength(1);
+      await act(async () => {
+        (findButtonByText(settings, "解除綁定").props.onPress as () => void)();
+      });
+      await act(async () => {
+        (
+          settings.root.findAll((n) => n.type === "TextInput")[0]!.props
+            .onChangeText as (v: string) => void
+        )("恢復後重新確認解綁");
+      });
+      await act(async () => {
+        (findButtonByText(settings, "確認解除綁定").props.onPress as () => void)();
+      });
+      await flush();
+
+      expect(postCount()).toBe(1);
+      expect(state.sandboxAccountId).toBeNull();
+    } finally {
+      await act(async () => {
+        settings.unmount();
+        presence.unmount();
+      });
+    }
+  });
+
+  it("cancels open go_online confirmation on 15s poll when incident hold activates (0 POSTs) and requires fresh confirmation after hold is lifted", async () => {
+    const { state, requests } = setupContractFetchHarness({
+      sandboxAccountId: "sandbox-hold-poll",
+      sandboxEpoch: "epoch-hold-1",
+      sandboxOnline: false,
+    });
+
+    let presence!: Renderer;
+    await act(async () => {
+      presence = create(<PlatformPresenceScreen />) as Renderer;
+    });
+    await flush();
+
+    try {
+      await act(async () => {
+        (findButtonByText(presence, "上線").props.onPress as () => void)();
+      });
+      expect(findButtonsByText(presence, "確認切換平台上線")).toHaveLength(1);
+
+      state.incidentHeld = true;
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await flush();
+
+      expect(visibleTexts(presence)).toContain("事故暫停中");
+      expect(findButtonsByText(presence, "確認切換平台上線")).toHaveLength(0);
+      expect(requests.filter((r) => r.method === "POST")).toHaveLength(0);
+
+      // Lift incident hold -> poll refreshes -> old confirmation stays closed, fresh flow succeeds
+      state.incidentHeld = false;
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await flush();
+
+      expect(findButtonsByText(presence, "確認切換平台上線")).toHaveLength(0);
+      await act(async () => {
+        (findButtonByText(presence, "上線").props.onPress as () => void)();
+      });
+      await act(async () => {
+        (findButtonByText(presence, "確認切換平台上線").props.onPress as () => void)();
+      });
+      await flush();
+
+      expect(state.sandboxOnline).toBe(true);
+      expect(requests.filter((r) => r.url.endsWith("/online"))).toHaveLength(1);
+    } finally {
+      await act(async () => {
+        presence.unmount();
+      });
+    }
+  });
 });

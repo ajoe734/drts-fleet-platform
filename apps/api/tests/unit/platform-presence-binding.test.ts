@@ -255,11 +255,20 @@ describe("PlatformPresenceService account binding", () => {
     // cleared account.
     const { controller } = makeController(new SandboxAdapter());
     const platformCode = "forwarder_sandbox" as const;
-    await controller.bindAccount(driver, { platformCode });
+    const bound = await controller.bindAccount(driver, { platformCode });
 
     const [unbindResult, onlineResult] = await Promise.allSettled([
-      controller.unbindAccount(driver, { platformCode }),
-      controller.setOnline(driver, { platformCode }),
+      controller.unbindAccount(driver, {
+        platformCode,
+        expectedAccountId: bound.data.accountId,
+        expectedBindingEpoch: bound.data.bindingEpoch,
+        reason: "併發解綁測試",
+      }),
+      controller.setOnline(driver, {
+        platformCode,
+        expectedAccountId: bound.data.accountId,
+        expectedBindingEpoch: bound.data.bindingEpoch,
+      }),
     ]);
 
     expect(unbindResult.status).toBe("fulfilled");
@@ -445,7 +454,9 @@ describe("PlatformPresenceController.getSummary ops/driver differentiation", () 
       scopes: ["driver:read"],
     };
 
-    await controller.bindAccount(driver, { platformCode: "forwarder_sandbox" });
+    const bound = await controller.bindAccount(driver, {
+      platformCode: "forwarder_sandbox",
+    });
     const boundOpsView = await controller.getSummary(
       opsIdentity,
       driver.actorId!,
@@ -458,7 +469,12 @@ describe("PlatformPresenceController.getSummary ops/driver differentiation", () 
       bindingState: "bound_offline",
     });
 
-    await controller.unbindAccount(driver, { platformCode: "forwarder_sandbox" });
+    await controller.unbindAccount(driver, {
+      platformCode: "forwarder_sandbox",
+      expectedAccountId: bound.data.accountId,
+      expectedBindingEpoch: bound.data.bindingEpoch,
+      reason: "測試解綁",
+    });
     const unboundOpsView = await controller.getSummary(
       opsIdentity,
       driver.actorId!,
@@ -499,6 +515,8 @@ describe("PR #3875 review findings regression suite", () => {
 
     const online = await controller.setOnline(driver, {
       platformCode: "forwarder_sandbox",
+      expectedAccountId: bound.data.accountId,
+      expectedBindingEpoch: bound.data.bindingEpoch,
     });
     expect(online.data).toMatchObject({
       bindingState: "bound_online",
@@ -748,10 +766,15 @@ describe("PR #3875 review findings regression suite", () => {
     const body = { platformCode: "forwarder_sandbox" as const };
 
     // Race unbind vs setOnline
-    await c1.bindAccount(driver, body);
+    const boundForOn = await c1.bindAccount(driver, body);
+    const cmdOn = {
+      ...body,
+      expectedAccountId: boundForOn.data.accountId,
+      expectedBindingEpoch: boundForOn.data.bindingEpoch,
+    };
     const [u1, on2] = await Promise.allSettled([
-      c1.unbindAccount(driver, body),
-      c2.setOnline(driver, body),
+      c1.unbindAccount(driver, { ...cmdOn, reason: "併發解綁" }),
+      c2.setOnline(driver, cmdOn),
     ]);
     expect(u1.status).toBe("fulfilled");
     expect(on2.status).toBe("rejected");
@@ -764,10 +787,15 @@ describe("PR #3875 review findings regression suite", () => {
     });
 
     // Race unbind vs setOffline
-    await c1.bindAccount(driver, body);
+    const boundForOff = await c1.bindAccount(driver, body);
+    const cmdOff = {
+      ...body,
+      expectedAccountId: boundForOff.data.accountId,
+      expectedBindingEpoch: boundForOff.data.bindingEpoch,
+    };
     const [u2, off2] = await Promise.allSettled([
-      c1.unbindAccount(driver, body),
-      c2.setOffline(driver, body),
+      c1.unbindAccount(driver, { ...cmdOff, reason: "併發解綁" }),
+      c2.setOffline(driver, cmdOff),
     ]);
     expect(u2.status).toBe("fulfilled");
     expect(off2.status).toBe("rejected");
@@ -778,9 +806,14 @@ describe("PR #3875 review findings regression suite", () => {
     });
 
     // Race unbind vs setBusy
-    await c1.bindAccount(driver, body);
+    const boundForBusy = await c1.bindAccount(driver, body);
     const [u3, busy2] = await Promise.allSettled([
-      c1.unbindAccount(driver, body),
+      c1.unbindAccount(driver, {
+        ...body,
+        expectedAccountId: boundForBusy.data.accountId,
+        expectedBindingEpoch: boundForBusy.data.bindingEpoch,
+        reason: "併發解綁",
+      }),
       c2.setBusy(driver, body),
     ]);
     expect(u3.status).toBe("fulfilled");
@@ -792,9 +825,14 @@ describe("PR #3875 review findings regression suite", () => {
     });
 
     // Race unbind vs recordHeartbeat
-    await c1.bindAccount(driver, body);
+    const boundForHb = await c1.bindAccount(driver, body);
     const [u4, hb2] = await Promise.allSettled([
-      c1.unbindAccount(driver, body),
+      c1.unbindAccount(driver, {
+        ...body,
+        expectedAccountId: boundForHb.data.accountId,
+        expectedBindingEpoch: boundForHb.data.bindingEpoch,
+        reason: "併發解綁",
+      }),
       c2.recordHeartbeat(driver, body),
     ]);
     expect(u4.status).toBe("fulfilled");
@@ -1035,8 +1073,13 @@ describe("PR #3875 review findings regression suite", () => {
       const b = { platformCode: "forwarder_sandbox" as const };
       const expiresAt = new Date(start.getTime() + 73 * 60 * 60 * 1000).toISOString();
 
-      await controller.bindAccount(driver, b);
-      await controller.setOnline(driver, { ...b, tokenExpiresAt: expiresAt });
+      const bound = await controller.bindAccount(driver, b);
+      const cmd = {
+        ...b,
+        expectedAccountId: bound.data.accountId,
+        expectedBindingEpoch: bound.data.bindingEpoch,
+      };
+      await controller.setOnline(driver, { ...cmd, tokenExpiresAt: expiresAt });
 
       // Advance T+2h into the 72h reauth window.
       vi.setSystemTime(new Date(start.getTime() + 2 * 60 * 60 * 1000));
@@ -1050,7 +1093,7 @@ describe("PR #3875 review findings regression suite", () => {
       });
 
       // Retry setOnline omitting tokenExpiresAt -> must NOT clear tokenExpiresAt or reauth_required.
-      const retryOmitted = await controller.setOnline(driver, b);
+      const retryOmitted = await controller.setOnline(driver, cmd);
       expect(retryOmitted.data).toMatchObject({
         bindingState: "reauth_required",
         canReceiveOrders: false,
@@ -1060,7 +1103,7 @@ describe("PR #3875 review findings regression suite", () => {
 
       // Retry setOnline with explicit null -> must also preserve existing tokenExpiresAt and reauth_required.
       const retryNull = await controller.setOnline(driver, {
-        ...b,
+        ...cmd,
         tokenExpiresAt: null,
       });
       expect(retryNull.data).toMatchObject({
@@ -1084,7 +1127,7 @@ describe("PR #3875 review findings regression suite", () => {
       // Only a genuine non-empty new tokenExpiresAt beyond 72h restores bound_online.
       const renewedExpiry = new Date(start.getTime() + 200 * 60 * 60 * 1000).toISOString();
       const renewed = await controller.setOnline(driver, {
-        ...b,
+        ...cmd,
         tokenExpiresAt: renewedExpiry,
       });
       expect(renewed.data).toMatchObject({
@@ -1446,10 +1489,16 @@ describe("PR #3875 review findings regression suite", () => {
     // Retry bind succeeds cleanly.
     const bound = await controller.bindAccount(driver, b);
     expect(bound.data.bindingState).toBe("bound_offline");
+    const cmd = {
+      ...b,
+      expectedAccountId: bound.data.accountId,
+      expectedBindingEpoch: bound.data.bindingEpoch,
+      reason: "測試解綁失敗回復",
+    };
 
     // 2) Failure during unbindAccount must not persist accountId=null.
     failHoldCheck = true;
-    await expect(controller.unbindAccount(driver, b)).rejects.toThrow(
+    await expect(controller.unbindAccount(driver, cmd)).rejects.toThrow(
       /incident suppression query failed/,
     );
     const afterFailedUnbind = (await controller.getSummary(driver)).data.presences.find(
@@ -1459,7 +1508,7 @@ describe("PR #3875 review findings regression suite", () => {
     expect(afterFailedUnbind?.accountId).toBe(`sandbox-${driver.actorId}`);
 
     // Retry unbind succeeds cleanly without 409.
-    const unbound = await controller.unbindAccount(driver, b);
+    const unbound = await controller.unbindAccount(driver, cmd);
     expect(unbound.data.bindingState).toBe("not_bound");
   });
 
@@ -1473,9 +1522,14 @@ describe("PR #3875 review findings regression suite", () => {
       const expiredIso = new Date(start.getTime() - 60 * 60 * 1000).toISOString();
       const futureIso = new Date(start.getTime() + 120 * 60 * 60 * 1000).toISOString();
 
-      await controller.bindAccount(driver, b);
-      const initial = await controller.setOnline(driver, {
+      const bound = await controller.bindAccount(driver, b);
+      const cmd = {
         ...b,
+        expectedAccountId: bound.data.accountId,
+        expectedBindingEpoch: bound.data.bindingEpoch,
+      };
+      const initial = await controller.setOnline(driver, {
+        ...cmd,
         tokenExpiresAt: expiredIso,
       });
       expect(initial.data).toMatchObject({
@@ -1487,7 +1541,7 @@ describe("PR #3875 review findings regression suite", () => {
 
       // Invalid date string must reject with 400 and leave state untouched.
       await expect(
-        controller.setOnline(driver, { ...b, tokenExpiresAt: "not-a-date" }),
+        controller.setOnline(driver, { ...cmd, tokenExpiresAt: "not-a-date" }),
       ).rejects.toMatchObject({
         status: 400,
         code: "INVALID_TOKEN_EXPIRES_AT",
@@ -1495,7 +1549,7 @@ describe("PR #3875 review findings regression suite", () => {
 
       // Blank string must also reject rather than silently clearing expiry.
       await expect(
-        controller.setOnline(driver, { ...b, tokenExpiresAt: "   " }),
+        controller.setOnline(driver, { ...cmd, tokenExpiresAt: "   " }),
       ).rejects.toMatchObject({
         status: 400,
         code: "INVALID_TOKEN_EXPIRES_AT",
@@ -1503,7 +1557,7 @@ describe("PR #3875 review findings regression suite", () => {
 
       // Rollover calendar date must also reject.
       await expect(
-        controller.setOnline(driver, { ...b, tokenExpiresAt: "2026-02-30T00:00:00Z" }),
+        controller.setOnline(driver, { ...cmd, tokenExpiresAt: "2026-02-30T00:00:00Z" }),
       ).rejects.toMatchObject({
         status: 400,
         code: "INVALID_TOKEN_EXPIRES_AT",
@@ -1546,7 +1600,7 @@ describe("PR #3875 review findings regression suite", () => {
       expect(dbQueries.some((q) => q.includes("UPDATE") || q.includes("INSERT"))).toBe(false);
 
       // Omitted and explicit null preserve existing expiredIso and reauth_required.
-      const omitted = await controller.setOnline(driver, b);
+      const omitted = await controller.setOnline(driver, cmd);
       expect(omitted.data).toMatchObject({
         bindingState: "reauth_required",
         reauthRequired: true,
@@ -1554,7 +1608,7 @@ describe("PR #3875 review findings regression suite", () => {
         tokenExpiresAt: expiredIso,
       });
       const explicitNull = await controller.setOnline(driver, {
-        ...b,
+        ...cmd,
         tokenExpiresAt: null,
       });
       expect(explicitNull.data).toMatchObject({
@@ -1566,7 +1620,7 @@ describe("PR #3875 review findings regression suite", () => {
 
       // Valid future ISO clears reauth_required and restores bound_online.
       const renewed = await controller.setOnline(driver, {
-        ...b,
+        ...cmd,
         tokenExpiresAt: futureIso,
       });
       expect(renewed.data).toMatchObject({
@@ -1951,6 +2005,9 @@ describe("PR #3875 review findings regression suite", () => {
     // Instance 1 unbinds before instance 2 finishes.
     await controller1.unbindAccount(raceDriver, {
       platformCode: "forwarder_sandbox",
+      expectedAccountId: initialBound.data.accountId,
+      expectedBindingEpoch: initialBound.data.bindingEpoch,
+      reason: "併發解綁測試 1",
     });
     const writesAtUnbind = writeCalls.length;
 
@@ -1973,7 +2030,7 @@ describe("PR #3875 review findings regression suite", () => {
     );
 
     // 2) Same race with explicit accountId="custom-sandbox-binding": bind -> pause -> unbind -> release -> 409 and stays unbound.
-    await controller1.bindAccount(raceDriver, {
+    const secondBound = await controller1.bindAccount(raceDriver, {
       platformCode: "forwarder_sandbox",
       accountId: "custom-sandbox-binding",
     });
@@ -1985,6 +2042,9 @@ describe("PR #3875 review findings regression suite", () => {
     await pauseExplicit.arrivedPromise;
     await controller1.unbindAccount(raceDriver, {
       platformCode: "forwarder_sandbox",
+      expectedAccountId: secondBound.data.accountId,
+      expectedBindingEpoch: secondBound.data.bindingEpoch,
+      reason: "併發解綁測試 2",
     });
     const writesAtExplicitUnbind = writeCalls.length;
     pauseExplicit.release();
@@ -2075,6 +2135,8 @@ describe("Round 10 Finding 1: driver-level suppression and ownedDispatchBlock in
     await expect(
       controller.setOnline(heldDriver, {
         platformCode: "forwarder_sandbox",
+        expectedAccountId: boundWhileHeld.data.accountId,
+        expectedBindingEpoch: boundWhileHeld.data.bindingEpoch,
       }),
     ).rejects.toMatchObject({
       status: 409,
@@ -2084,6 +2146,9 @@ describe("Round 10 Finding 1: driver-level suppression and ownedDispatchBlock in
     // 3) Unbind while incident hold remains active -> catalog stays not_bound (not turned into bound/incident_hold), driverSuppression stays incidentHeld: true
     await controller.unbindAccount(heldDriver, {
       platformCode: "forwarder_sandbox",
+      expectedAccountId: boundWhileHeld.data.accountId,
+      expectedBindingEpoch: boundWhileHeld.data.bindingEpoch,
+      reason: "事故期間解除綁定",
     });
     const unboundWhileHeld = await controller.getSummary(heldDriver);
     expect(unboundWhileHeld.data.presences).toEqual([]);
@@ -2152,11 +2217,13 @@ describe("Round 10 Finding 1: driver-level suppression and ownedDispatchBlock in
     expect(freshUberSummary.data.ownedDispatchBlock).toBeNull();
 
     // 7) Bound forwarder_sandbox online with stale heartbeat 6 minutes ago -> ownedDispatchBlock remains null (sandbox isolated)
-    await controller.bindAccount(heldDriver, {
+    const sandboxBound = await controller.bindAccount(heldDriver, {
       platformCode: "forwarder_sandbox",
     });
     await controller.setOnline(heldDriver, {
       platformCode: "forwarder_sandbox",
+      expectedAccountId: sandboxBound.data.accountId,
+      expectedBindingEpoch: sandboxBound.data.bindingEpoch,
     });
     const sandboxRecord = (await service.listForDriver(heldDriver.actorId!)).find(
       (entry) => entry.platformCode === "forwarder_sandbox",
@@ -2307,6 +2374,8 @@ describe("Round 10 Finding 3: isolates legacy unbound online rows from driver bi
 
     await controller.setOnline(legacyDriver, {
       platformCode: "forwarder_sandbox",
+      expectedAccountId: bound.data.accountId,
+      expectedBindingEpoch: bound.data.bindingEpoch,
       tokenExpiresAt: "2020-01-01T00:00:00Z",
     });
     const driverWithRealReauth = await controller.getSummary(legacyDriver);
@@ -2356,8 +2425,13 @@ describe("Round 11 Finding 1: binding identity/epoch check, maskedAccountId, and
       bindingEpoch: boundA.data.bindingEpoch,
     });
 
-    // 2) Another entry unbinds A and binds B -> B is bound_offline with epoch E2
-    await controller.unbindAccount(d, b);
+    // 2) Another entry unbinds A (with full confirmation + reason) and binds B -> B is bound_offline with epoch E2
+    await controller.unbindAccount(d, {
+      ...b,
+      expectedAccountId: boundA.data.accountId,
+      expectedBindingEpoch: boundA.data.bindingEpoch,
+      reason: "換綁帳號 B",
+    });
     const boundB = await controller.bindAccount(d, {
       ...b,
       accountId: "sandbox-B5678",
@@ -2672,6 +2746,8 @@ describe("Round 11 Finding 2 & 3: driver online/offline controls, availableActio
     await expect(
       fullController.setOnline(fullDriver, {
         platformCode: "forwarder_sandbox",
+        expectedAccountId: offline.data.accountId,
+        expectedBindingEpoch: offline.data.bindingEpoch,
       }),
     ).rejects.toMatchObject({ status: 409, code: "PLATFORM_INCIDENT_HOLD" });
     incidentHeld = false;
@@ -2686,6 +2762,8 @@ describe("Round 11 Finding 2 & 3: driver online/offline controls, availableActio
     await expect(
       fullController.setOnline(fullDriver, {
         platformCode: "forwarder_sandbox",
+        expectedAccountId: offline.data.accountId,
+        expectedBindingEpoch: offline.data.bindingEpoch,
       }),
     ).rejects.toMatchObject({ status: 409, code: "PLATFORM_DRIVER_ON_LEAVE" });
     onLeave = false;
@@ -2700,6 +2778,8 @@ describe("Round 11 Finding 2 & 3: driver online/offline controls, availableActio
     await expect(
       fullController.setOnline(fullDriver, {
         platformCode: "forwarder_sandbox",
+        expectedAccountId: offline.data.accountId,
+        expectedBindingEpoch: offline.data.bindingEpoch,
       }),
     ).rejects.toMatchObject({ status: 503, code: "PLATFORM_ADAPTER_UNAVAILABLE" });
     adapterHealthStatus = "healthy";
@@ -2719,5 +2799,430 @@ describe("Round 11 Finding 2 & 3: driver online/offline controls, availableActio
     await expect(
       fullController.setOffline(fullDriver, { platformCode: "uber" }),
     ).rejects.toMatchObject({ status: 400, code: "PLATFORM_BINDING_UNSUPPORTED" });
+  });
+});
+
+describe("Round 12 Finding 2: strict driver confirmation fields, unbind reason, legacy null epoch vs missing, and system path compatibility", () => {
+  it("rejects bare/missing confirmation identifiers and missing unbind reason for drivers while preserving newer bindings and system paths", async () => {
+    const { service, controller } = makeController(new SandboxAdapter());
+    const d: BootstrapRequestIdentity = {
+      ...driver,
+      actorId: "driver-r12-f2-strict",
+    };
+    const sys: BootstrapRequestIdentity = {
+      authMode: "bootstrap_headers",
+      actorType: "system",
+      actorId: "system-worker-01",
+      realm: "system",
+      tenantId: null,
+      roleFamilies: [],
+      roles: [],
+      scopes: ["driver:write"],
+    };
+    const b = { platformCode: "forwarder_sandbox" as const };
+    const cmd = (r: { accountId: string | null; bindingEpoch?: string | null }) => ({
+      ...b,
+      expectedAccountId: r.accountId,
+      expectedBindingEpoch: r.bindingEpoch,
+    });
+
+    // 1) A -> online -> unbind -> B
+    const boundA = await controller.bindAccount(d, { ...b, accountId: "sandbox-A1234" });
+    await controller.setOnline(d, cmd(boundA.data));
+    await controller.unbindAccount(d, { ...cmd(boundA.data), reason: "換帳號" });
+    const boundB = await controller.bindAccount(d, { ...b, accountId: "sandbox-B5678" });
+
+    // A -> B omitting both identifiers across unbind (with and without reason), setOnline, setOffline
+    await expect(controller.unbindAccount(d, b)).rejects.toMatchObject({
+      status: 400,
+      code: "PLATFORM_BINDING_CONFIRMATION_REQUIRED",
+    });
+    await expect(
+      controller.unbindAccount(d, { ...b, reason: "舊版請求解綁" }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "PLATFORM_BINDING_CONFIRMATION_REQUIRED",
+    });
+    await expect(controller.setOnline(d, b)).rejects.toMatchObject({
+      status: 400,
+      code: "PLATFORM_BINDING_CONFIRMATION_REQUIRED",
+    });
+    await controller.setOnline(d, cmd(boundB.data));
+    await expect(controller.setOffline(d, b)).rejects.toMatchObject({
+      status: 400,
+      code: "PLATFORM_BINDING_CONFIRMATION_REQUIRED",
+    });
+    expect((await controller.getSummary(d)).data.bindablePlatforms?.[0]).toMatchObject({
+      accountId: "sandbox-B5678",
+      bindingState: "bound_online",
+      bindingEpoch: boundB.data.bindingEpoch,
+    });
+
+    // 2) A -> A rebind passing only expectedAccountId (omitting expectedBindingEpoch)
+    await controller.unbindAccount(d, { ...cmd(boundB.data), reason: "切回 A" });
+    const reboundA = await controller.bindAccount(d, { ...b, accountId: "sandbox-A1234" });
+    await expect(
+      controller.unbindAccount(d, {
+        ...b,
+        expectedAccountId: "sandbox-A1234",
+        reason: "無 epoch 解綁",
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "PLATFORM_BINDING_CONFIRMATION_REQUIRED",
+    });
+    await expect(
+      controller.setOnline(d, { ...b, expectedAccountId: "sandbox-A1234" }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "PLATFORM_BINDING_CONFIRMATION_REQUIRED",
+    });
+    await controller.setOnline(d, cmd(reboundA.data));
+    await expect(
+      controller.setOffline(d, { ...b, expectedAccountId: "sandbox-A1234" }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "PLATFORM_BINDING_CONFIRMATION_REQUIRED",
+    });
+
+    // 3) Driver unbind with valid account+epoch but missing/null/blank reason -> 400 PLATFORM_UNBIND_REASON_REQUIRED
+    await expect(controller.unbindAccount(d, cmd(reboundA.data))).rejects.toMatchObject({
+      status: 400,
+      code: "PLATFORM_UNBIND_REASON_REQUIRED",
+    });
+    await expect(
+      controller.unbindAccount(d, { ...cmd(reboundA.data), reason: null }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "PLATFORM_UNBIND_REASON_REQUIRED",
+    });
+    expect((await controller.getSummary(d)).data.bindablePlatforms?.[0]).toMatchObject({
+      accountId: "sandbox-A1234",
+      bindingState: "bound_online",
+    });
+
+    // Passing explicit null epoch against a binding with a real UUID epoch -> 409 PLATFORM_BINDING_CHANGED
+    await expect(
+      controller.setOffline(d, {
+        ...b,
+        expectedAccountId: "sandbox-A1234",
+        expectedBindingEpoch: null,
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_BINDING_CHANGED",
+    });
+
+    // 4) Legacy row with bindingEpoch: null: omitted or blank epoch rejects 400, explicit null succeeds
+    const legacyId = "driver-r12-legacy-null-epoch";
+    const legacyDriver: BootstrapRequestIdentity = { ...driver, actorId: legacyId };
+    const serviceMemory = (
+      service as unknown as {
+        memory: Map<string, Map<string, Record<string, unknown>>>;
+      }
+    ).memory;
+    serviceMemory.set(
+      legacyId,
+      new Map([
+        [
+          "forwarder_sandbox",
+          {
+            driverId: legacyId,
+            platformCode: "forwarder_sandbox",
+            accountId: "legacy-acct-001",
+            status: "offline",
+            eligibility: "eligible",
+            tokenExpiresAt: null,
+            reauthRequired: false,
+            lastOnlineAt: null,
+            lastOfflineAt: null,
+            lastHeartbeatAt: null,
+            updatedAt: "2026-12-13T08:00:00Z",
+          },
+        ],
+      ]),
+    );
+
+    await expect(
+      controller.setOnline(legacyDriver, {
+        ...b,
+        expectedAccountId: "legacy-acct-001",
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "PLATFORM_BINDING_CONFIRMATION_REQUIRED",
+    });
+    await expect(
+      controller.setOnline(legacyDriver, {
+        ...b,
+        expectedAccountId: "legacy-acct-001",
+        expectedBindingEpoch: "   ",
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "PLATFORM_BINDING_CONFIRMATION_REQUIRED",
+    });
+    const legacyOnline = await controller.setOnline(legacyDriver, {
+      ...b,
+      expectedAccountId: "legacy-acct-001",
+      expectedBindingEpoch: null,
+    });
+    expect(legacyOnline.data.bindingState).toBe("bound_online");
+    const legacyUnbound = await controller.unbindAccount(legacyDriver, {
+      ...b,
+      expectedAccountId: "legacy-acct-001",
+      expectedBindingEpoch: null,
+      reason: "清除舊版帳號",
+    });
+    expect(legacyUnbound.data.bindingState).toBe("not_bound");
+
+    // 5) System/internal caller without driver self-service restriction retains bare command compatibility
+    await controller.setOffline(sys, b, d.actorId!);
+    const afterSysOffline = (await controller.getSummary(d)).data.bindablePlatforms?.[0];
+    expect(afterSysOffline?.bindingState).toBe("bound_offline");
+    await controller.setOnline(sys, b, d.actorId!);
+    expect((await controller.getSummary(d)).data.bindablePlatforms?.[0]?.bindingState).toBe(
+      "bound_online",
+    );
+    await controller.unbindAccount(sys, b, d.actorId!);
+    expect((await controller.getSummary(d)).data.bindablePlatforms?.[0]?.bindingState).toBe(
+      "not_bound",
+    );
+  });
+});
+
+describe("Round 12 Finding 3: busy protection on driver online/offline (service + SQL atomic guard)", () => {
+  it("rejects driver setOnline and setOffline with 409 PLATFORM_DRIVER_BUSY while preserving busy, keeps sandbox dispatch isolated, and allows internal transitions", async () => {
+    const { service, controller } = makeController(new SandboxAdapter());
+    const d: BootstrapRequestIdentity = {
+      ...driver,
+      actorId: "driver-r12-f3-busy",
+    };
+    const b = { platformCode: "forwarder_sandbox" as const };
+
+    const bound = await controller.bindAccount(d, { ...b, accountId: "sandbox-busy-01" });
+    const cmd = {
+      ...b,
+      expectedAccountId: bound.data.accountId,
+      expectedBindingEpoch: bound.data.bindingEpoch,
+    };
+    await controller.setBusy(d, b);
+
+    await expect(controller.setOnline(d, cmd)).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_DRIVER_BUSY",
+    });
+    await expect(controller.setOffline(d, cmd)).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_DRIVER_BUSY",
+    });
+
+    const summary = await controller.getSummary(d);
+    expect(summary.data.presences[0]).toMatchObject({
+      status: "busy",
+      canReceiveOrders: false,
+      availableActions: [
+        {
+          action: "go_offline",
+          enabled: false,
+          disabledReasonCode: "DRIVER_BUSY",
+          riskLevel: "medium",
+        },
+        {
+          action: "unbind",
+          enabled: true,
+          requiresReason: true,
+          riskLevel: "high",
+        },
+      ],
+    });
+    expect(await service.findDispatchBlockingPresence(d.actorId!)).toBeNull();
+
+    // System/internal path can legally clear busy
+    const cleared = await service.setOnline(d.actorId!, "forwarder_sandbox");
+    expect(cleared.status).toBe("online");
+    expect(cleared.canReceiveOrders).toBe(true);
+  });
+
+  it("enforces SQL-level online_status <> 'busy' guard when cross-instance driver setOnline/setOffline UPDATE lands after setBusy on the same epoch", async () => {
+    type StoredRow = {
+      driver_id: string;
+      platform_code: string;
+      account_id: string | null;
+      online_status: string;
+      eligibility: string;
+      token_expires_at: Date | null;
+      reauth_required: boolean;
+      last_online_at: Date | null;
+      last_offline_at: Date | null;
+      last_heartbeat_at: Date | null;
+      updated_at: Date;
+      record: Record<string, unknown>;
+    };
+    const rows = new Map<string, StoredRow>();
+    const observedUpdateSqls: string[] = [];
+
+    function executeSql(sql: string, values: readonly unknown[] = []) {
+      const normalized = sql.replace(/\s+/g, " ").trim();
+      if (normalized.startsWith("SELECT") && normalized.includes("FROM ops.phase1_platform_presence")) {
+        const driverId = String(values[0]);
+        const matched = [...rows.values()].filter((r) => r.driver_id === driverId);
+        return { rows: matched, rowCount: matched.length };
+      }
+      if (normalized.startsWith("INSERT INTO ops.phase1_platform_presence")) {
+        const key = `${values[0]}:${values[1]}`;
+        const parsedRecord =
+          typeof values[10] === "string"
+            ? (JSON.parse(values[10]) as Record<string, unknown>)
+            : (values[10] as Record<string, unknown>);
+        const next: StoredRow = {
+          driver_id: String(values[0]),
+          platform_code: String(values[1]),
+          account_id: (values[2] as string | null) ?? null,
+          online_status: String(values[3]),
+          eligibility: String(values[4]),
+          token_expires_at: (values[5] as Date | null) ?? null,
+          reauth_required: Boolean(values[6]),
+          last_online_at: (values[7] as Date | null) ?? null,
+          last_offline_at: (values[8] as Date | null) ?? null,
+          last_heartbeat_at: (values[9] as Date | null) ?? null,
+          updated_at: new Date(),
+          record: parsedRecord,
+        };
+        rows.set(key, next);
+        return { rows: [next], rowCount: 1 };
+      }
+      if (normalized.startsWith("UPDATE ops.phase1_platform_presence")) {
+        observedUpdateSqls.push(normalized);
+        const key = `${values[0]}:${values[1]}`;
+        const existing = rows.get(key);
+        const expectedAccountId = String(values[2]);
+        const expectedEpoch = values[values.length - 1] as string | null;
+        const currentEpoch = (existing?.record?._bindingEpoch as string | null) ?? null;
+        if (
+          !existing ||
+          existing.account_id !== expectedAccountId ||
+          currentEpoch !== expectedEpoch
+        ) {
+          return { rows: [], rowCount: 0 };
+        }
+        if (normalized.includes("online_status <> 'busy'") && existing.online_status === "busy") {
+          return { rows: [], rowCount: 0 };
+        }
+        const nextStatus = normalized.includes("online_status = 'online'")
+          ? "online"
+          : normalized.includes("online_status = 'offline'")
+            ? "offline"
+            : "busy";
+        const next: StoredRow = {
+          ...existing,
+          online_status: nextStatus,
+          updated_at: new Date(),
+          record: {
+            ...existing.record,
+            status: nextStatus,
+            _rowVersion: Number(existing.record._rowVersion ?? 0) + 1,
+          },
+        };
+        rows.set(key, next);
+        return { rows: [next], rowCount: 1 };
+      }
+      if (normalized.includes("FROM ops.phase1_driver_matching_suppressions")) {
+        return { rows: [{ held: false }], rowCount: 1 };
+      }
+      throw new Error(`Unexpected SQL: ${normalized}`);
+    }
+
+    let delayNextUpdate = false;
+    let updateArrived!: () => void;
+    let updateArrivedPromise = new Promise<void>((r) => {
+      updateArrived = r;
+    });
+    let releaseUpdate!: () => void;
+    let releaseUpdatePromise = new Promise<void>((r) => {
+      releaseUpdate = r;
+    });
+
+    const db1 = {
+      isEnabled: () => true,
+      query: async (sql: string, values?: readonly unknown[]) => executeSql(sql, values),
+    } as unknown as DatabaseService;
+    const db2 = {
+      isEnabled: () => true,
+      query: async (sql: string, values?: readonly unknown[]) => {
+        if (delayNextUpdate && sql.includes("UPDATE ops.phase1_platform_presence")) {
+          delayNextUpdate = false;
+          updateArrived();
+          await releaseUpdatePromise;
+        }
+        return executeSql(sql, values);
+      },
+    } as unknown as DatabaseService;
+
+    const adapter = new SandboxAdapter();
+    const s1 = new PlatformPresenceService(
+      new PlatformPresenceRepository(db1),
+      undefined,
+      undefined,
+      adapter,
+    );
+    const s2 = new PlatformPresenceService(
+      new PlatformPresenceRepository(db2),
+      undefined,
+      undefined,
+      adapter,
+    );
+    const c2 = new PlatformPresenceController(s2);
+    const raceDriver: BootstrapRequestIdentity = {
+      ...driver,
+      actorId: "driver-r12-sql-busy",
+    };
+
+    const bound = await s1.bindAccount(
+      raceDriver.actorId!,
+      "forwarder_sandbox",
+      "sandbox-sql-busy",
+    );
+    const cmd = {
+      platformCode: "forwarder_sandbox" as const,
+      expectedAccountId: bound.accountId,
+      expectedBindingEpoch: bound.bindingEpoch,
+    };
+
+    // 1) Delayed driver setOnline collides with setBusy -> rejected 409 PLATFORM_DRIVER_BUSY
+    delayNextUpdate = true;
+    const delayedOnline = c2.setOnline(raceDriver, cmd);
+    await updateArrivedPromise;
+    await s1.setBusy(raceDriver.actorId!, "forwarder_sandbox");
+    releaseUpdate();
+    await expect(delayedOnline).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_DRIVER_BUSY",
+    });
+    expect(observedUpdateSqls[0]).toContain("online_status = 'busy'");
+    expect(observedUpdateSqls[1]).toContain("online_status <> 'busy'");
+    expect(rows.get(`${raceDriver.actorId!}:forwarder_sandbox`)?.online_status).toBe("busy");
+
+    // 2) Reset to online, then delayed driver setOffline collides with setBusy -> rejected 409 PLATFORM_DRIVER_BUSY
+    await s1.setOnline(raceDriver.actorId!, "forwarder_sandbox");
+    expect(observedUpdateSqls[2]).not.toContain("online_status <> 'busy'");
+    updateArrivedPromise = new Promise<void>((r) => {
+      updateArrived = r;
+    });
+    releaseUpdatePromise = new Promise<void>((r) => {
+      releaseUpdate = r;
+    });
+    delayNextUpdate = true;
+    const delayedOffline = c2.setOffline(raceDriver, cmd);
+    await updateArrivedPromise;
+    await s1.setBusy(raceDriver.actorId!, "forwarder_sandbox");
+    releaseUpdate();
+    await expect(delayedOffline).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_DRIVER_BUSY",
+    });
+    expect(observedUpdateSqls[3]).toContain("online_status = 'busy'");
+    expect(observedUpdateSqls[4]).toContain("online_status <> 'busy'");
+    expect(rows.get(`${raceDriver.actorId!}:forwarder_sandbox`)?.online_status).toBe("busy");
   });
 });

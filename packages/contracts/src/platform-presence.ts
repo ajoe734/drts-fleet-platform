@@ -104,13 +104,17 @@ export interface PlatformPresenceSummary {
 export interface SetPlatformOnlineCommand {
   platformCode: PlatformCode;
   tokenExpiresAt?: string | null;
+  /** Required for driver self-service mutations to confirm the active bound account. */
   expectedAccountId?: string | null;
+  /** Required for driver self-service mutations; pass explicit `null` only for legacy bindings with `bindingEpoch: null`. */
   expectedBindingEpoch?: string | null;
 }
 
 export interface SetPlatformOfflineCommand {
   platformCode: PlatformCode;
+  /** Required for driver self-service mutations to confirm the active bound account. */
   expectedAccountId?: string | null;
+  /** Required for driver self-service mutations; pass explicit `null` only for legacy bindings with `bindingEpoch: null`. */
   expectedBindingEpoch?: string | null;
 }
 
@@ -131,7 +135,10 @@ export interface BindPlatformAccountCommand {
 
 export interface UnbindPlatformAccountCommand {
   platformCode: PlatformCode;
+  /** Required for driver self-service unbind to confirm the active bound account. */
   expectedAccountId?: string | null;
+  /** Required for driver self-service unbind; pass explicit `null` only for legacy bindings with `bindingEpoch: null`. */
   expectedBindingEpoch?: string | null;
+  /** Required non-empty reason for driver self-service unbind. */
   reason?: string | null;
 }

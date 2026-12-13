@@ -282,6 +282,7 @@ export class PlatformPresenceService {
     status: "online" | "offline" | "busy";
     tokenExpiresAt?: string | undefined;
     reauthRequired?: boolean | undefined;
+    rejectIfBusy?: boolean | undefined;
     nowIso: string;
   }): Promise<PlatformPresenceRecord | null> {
     const reauthCutoff = new Date(
@@ -308,6 +309,9 @@ export class PlatformPresenceService {
       input.expectedToken &&
       currentToken.bindingEpoch !== input.expectedToken.bindingEpoch
     ) {
+      return null;
+    }
+    if (input.rejectIfBusy && current.status === "busy") {
       return null;
     }
 
@@ -523,12 +527,49 @@ export class PlatformPresenceService {
     existingAccountId: string,
     existingToken: PresenceConcurrencyToken | undefined,
     expected?: {
-      expectedAccountId?: string | null;
-      expectedBindingEpoch?: string | null;
+      expectedAccountId?: string | null | undefined;
+      expectedBindingEpoch?: string | null | undefined;
+      requireConfirmation?: boolean | undefined;
     },
   ): void {
+    if (expected?.requireConfirmation) {
+      const hasAccountId =
+        typeof expected.expectedAccountId === "string" &&
+        expected.expectedAccountId.trim().length > 0;
+      if (!hasAccountId) {
+        throw new ApiRequestError(
+          HttpStatus.BAD_REQUEST,
+          "PLATFORM_BINDING_CONFIRMATION_REQUIRED",
+          `Confirm the currently bound ${platformCode} account before continuing.`,
+          { driverId, platformCode, missingField: "expectedAccountId" },
+        );
+      }
+      if (expected.expectedBindingEpoch === undefined) {
+        throw new ApiRequestError(
+          HttpStatus.BAD_REQUEST,
+          "PLATFORM_BINDING_CONFIRMATION_REQUIRED",
+          `Confirm the current ${platformCode} binding session before continuing.`,
+          { driverId, platformCode, missingField: "expectedBindingEpoch" },
+        );
+      }
+      if (
+        expected.expectedBindingEpoch !== null &&
+        (typeof expected.expectedBindingEpoch !== "string" ||
+          expected.expectedBindingEpoch.trim().length === 0)
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.BAD_REQUEST,
+          "PLATFORM_BINDING_CONFIRMATION_REQUIRED",
+          `Confirm the current ${platformCode} binding session before continuing.`,
+          { driverId, platformCode, missingField: "expectedBindingEpoch" },
+        );
+      }
+    }
     if (expected?.expectedAccountId !== undefined) {
-      const targetAccountId = expected.expectedAccountId?.trim() || null;
+      const targetAccountId =
+        typeof expected.expectedAccountId === "string"
+          ? expected.expectedAccountId.trim()
+          : "";
       if (!targetAccountId || existingAccountId !== targetAccountId) {
         throw new ApiRequestError(
           HttpStatus.CONFLICT,
@@ -537,7 +578,7 @@ export class PlatformPresenceService {
           {
             driverId,
             platformCode,
-            expectedAccountId: targetAccountId,
+            expectedAccountId: targetAccountId || null,
             currentAccountId: existingAccountId,
             expectedBindingEpoch: expected.expectedBindingEpoch ?? null,
             currentBindingEpoch: existingToken?.bindingEpoch ?? null,
@@ -546,7 +587,12 @@ export class PlatformPresenceService {
       }
     }
     if (expected?.expectedBindingEpoch !== undefined) {
-      const targetEpoch = expected.expectedBindingEpoch?.trim() || null;
+      const targetEpoch =
+        expected.expectedBindingEpoch === null
+          ? null
+          : typeof expected.expectedBindingEpoch === "string"
+            ? expected.expectedBindingEpoch.trim()
+            : "";
       const currentEpoch = existingToken?.bindingEpoch ?? null;
       if (targetEpoch !== currentEpoch) {
         throw new ApiRequestError(
@@ -584,12 +630,38 @@ export class PlatformPresenceService {
     driverId: string,
     platformCode: PlatformCode,
     notBoundMessage: string,
+    context?: {
+      expectedAccountId?: string | null | undefined;
+      expectedBindingEpoch?: string | null | undefined;
+      rejectIfBusy?: boolean | undefined;
+      busyMessage?: string | undefined;
+    },
   ): Promise<never> {
     const latest = (await this.listStoredForDriver(driverId)).find(
       (r) => r.platformCode === platformCode,
     );
     const latestAccountId = latest?.accountId?.trim() || null;
     if (latestAccountId) {
+      const latestEpoch = this.getConcurrencyToken(latest)?.bindingEpoch ?? null;
+      if (
+        context?.rejectIfBusy &&
+        latest?.status === "busy" &&
+        latestAccountId === context.expectedAccountId &&
+        latestEpoch === (context.expectedBindingEpoch ?? null)
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "PLATFORM_DRIVER_BUSY",
+          context.busyMessage ??
+            `Platform ${platformCode} cannot change status while a trip is active.`,
+          {
+            driverId,
+            platformCode,
+            currentAccountId: latestAccountId,
+            currentBindingEpoch: latestEpoch,
+          },
+        );
+      }
       throw new ApiRequestError(
         HttpStatus.CONFLICT,
         "PLATFORM_BINDING_CHANGED",
@@ -598,7 +670,7 @@ export class PlatformPresenceService {
           driverId,
           platformCode,
           currentAccountId: latestAccountId,
-          currentBindingEpoch: this.getConcurrencyToken(latest)?.bindingEpoch ?? null,
+          currentBindingEpoch: latestEpoch,
         },
       );
     }
@@ -610,9 +682,9 @@ export class PlatformPresenceService {
     platformCode: PlatformCode,
     tokenExpiresAt?: string | null,
     options?: {
-      expectedAccountId?: string | null;
-      expectedBindingEpoch?: string | null;
-      enforceDriverSelfService?: boolean;
+      expectedAccountId?: string | null | undefined;
+      expectedBindingEpoch?: string | null | undefined;
+      enforceDriverSelfService?: boolean | undefined;
     },
   ): Promise<PlatformPresenceRecord> {
     const providedTokenExpiresAt = this.parseOptionalTokenExpiresAt(
@@ -646,7 +718,10 @@ export class PlatformPresenceService {
           platformCode,
           existingAccountId,
           existingToken,
-          options,
+          {
+            ...(options ?? {}),
+            requireConfirmation: Boolean(options?.enforceDriverSelfService),
+          },
         );
       }
       const suspensionContext = await this.resolveSuspensionContext(driverId);
@@ -655,6 +730,14 @@ export class PlatformPresenceService {
         this.listAdapterHealthSafely(),
       );
       if (options?.enforceDriverSelfService) {
+        if (existing?.status === "busy") {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "PLATFORM_DRIVER_BUSY",
+            `Platform ${platformCode} cannot go online while a trip is active.`,
+            { driverId, platformCode },
+          );
+        }
         if (suspensionContext.incidentHeld) {
           throw new ApiRequestError(
             HttpStatus.CONFLICT,
@@ -724,6 +807,7 @@ export class PlatformPresenceService {
                 ),
               }
             : {}),
+          ...(options?.enforceDriverSelfService ? { rejectIfBusy: true } : {}),
           nowIso,
         });
       } else {
@@ -752,10 +836,16 @@ export class PlatformPresenceService {
         });
       }
       if (!saved) {
-        await this.throwBindingConflictAfterFailedWrite(
+        return await this.throwBindingConflictAfterFailedWrite(
           driverId,
           platformCode,
           `Bind a ${platformCode} account before going online.`,
+          {
+            expectedAccountId: existingAccountId,
+            expectedBindingEpoch: existingToken?.bindingEpoch ?? null,
+            rejectIfBusy: Boolean(options?.enforceDriverSelfService),
+            busyMessage: `Platform ${platformCode} cannot go online while a trip is active.`,
+          },
         );
       }
       return this.attachBindingState(saved, suspensionContext, {
@@ -905,10 +995,10 @@ export class PlatformPresenceService {
     driverId: string,
     platformCode: PlatformCode,
     options?: {
-      expectedAccountId?: string | null;
-      expectedBindingEpoch?: string | null;
-      reason?: string | null;
-      enforceDriverSelfService?: boolean;
+      expectedAccountId?: string | null | undefined;
+      expectedBindingEpoch?: string | null | undefined;
+      reason?: string | null | undefined;
+      enforceDriverSelfService?: boolean | undefined;
     },
   ): Promise<PlatformPresenceRecord> {
     return this.runExclusive(driverId, platformCode, async () => {
@@ -929,20 +1019,6 @@ export class PlatformPresenceService {
         );
       }
 
-      let trimmedReason: string | undefined;
-      if (options?.reason !== undefined) {
-        trimmedReason =
-          typeof options.reason === "string" ? options.reason.trim() : "";
-        if (!trimmedReason) {
-          throw new ApiRequestError(
-            HttpStatus.BAD_REQUEST,
-            "PLATFORM_UNBIND_REASON_REQUIRED",
-            `A non-empty reason is required to unbind ${platformCode}.`,
-            { driverId, platformCode },
-          );
-        }
-      }
-
       const existing = (await this.listStoredForDriver(driverId)).find(
         (r) => r.platformCode === platformCode,
       );
@@ -961,8 +1037,25 @@ export class PlatformPresenceService {
         platformCode,
         existingAccountId,
         existingToken,
-        options,
+        {
+          ...(options ?? {}),
+          requireConfirmation: Boolean(options?.enforceDriverSelfService),
+        },
       );
+
+      let trimmedReason: string | undefined;
+      if (options?.enforceDriverSelfService || options?.reason !== undefined) {
+        trimmedReason =
+          typeof options?.reason === "string" ? options.reason.trim() : "";
+        if (!trimmedReason) {
+          throw new ApiRequestError(
+            HttpStatus.BAD_REQUEST,
+            "PLATFORM_UNBIND_REASON_REQUIRED",
+            `A non-empty reason is required to unbind ${platformCode}.`,
+            { driverId, platformCode },
+          );
+        }
+      }
 
       // Resolve suspension signals before mutating adapter or DB state so a
       // transient read failure never leaves an unbind persisted while the
@@ -998,7 +1091,7 @@ export class PlatformPresenceService {
         existingToken,
       );
       if (!saved) {
-        await this.throwBindingConflictAfterFailedWrite(
+        return await this.throwBindingConflictAfterFailedWrite(
           driverId,
           platformCode,
           `No ${platformCode} account is bound for this driver.`,
@@ -1014,9 +1107,9 @@ export class PlatformPresenceService {
     driverId: string,
     platformCode: PlatformCode,
     options?: {
-      expectedAccountId?: string | null;
-      expectedBindingEpoch?: string | null;
-      enforceDriverSelfService?: boolean;
+      expectedAccountId?: string | null | undefined;
+      expectedBindingEpoch?: string | null | undefined;
+      enforceDriverSelfService?: boolean | undefined;
     },
   ): Promise<PlatformPresenceRecord> {
     return this.runExclusive(driverId, platformCode, async () => {
@@ -1043,7 +1136,10 @@ export class PlatformPresenceService {
           platformCode,
           existingAccountId,
           existingToken,
-          options,
+          {
+            ...(options ?? {}),
+            requireConfirmation: Boolean(options?.enforceDriverSelfService),
+          },
         );
       }
       if (options?.enforceDriverSelfService && existing?.status === "busy") {
@@ -1065,6 +1161,7 @@ export class PlatformPresenceService {
             expectedAccountId: existingAccountId!,
             expectedToken: existingToken,
             status: "offline",
+            ...(options?.enforceDriverSelfService ? { rejectIfBusy: true } : {}),
             nowIso,
           })
         : await this.persistUnboundLegacyMutation({
@@ -1085,10 +1182,16 @@ export class PlatformPresenceService {
             updatedAt: nowIso,
           });
       if (!saved) {
-        await this.throwBindingConflictAfterFailedWrite(
+        return await this.throwBindingConflictAfterFailedWrite(
           driverId,
           platformCode,
           `Bind a ${platformCode} account before going offline.`,
+          {
+            expectedAccountId: existingAccountId,
+            expectedBindingEpoch: existingToken?.bindingEpoch ?? null,
+            rejectIfBusy: Boolean(options?.enforceDriverSelfService),
+            busyMessage: `Platform ${platformCode} cannot go offline while a trip is active.`,
+          },
         );
       }
       return this.attachBindingState(saved, suspensionContext, {
@@ -1361,7 +1464,7 @@ export class PlatformPresenceService {
       context,
       effectiveEligibility,
       effectiveReauthRequired,
-      adapterStatus,
+      ...(adapterStatus !== undefined ? { adapterStatus } : {}),
     });
     return {
       ...effectiveRecord,
