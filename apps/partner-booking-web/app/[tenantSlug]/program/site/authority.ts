@@ -165,7 +165,12 @@ export function siteDecision(
   const contract = entry.eligibilityContract;
   if (
     record.verificationStatus !== "eligible" ||
-    record.manualFallback?.required ||
+    record.manualFallback?.required !== false ||
+    (record.decisionSource !== "ops_manual_review" &&
+      record.decisionSource !==
+        (entry.eligibilityMode === "bank_card_inline"
+          ? "issuer_realtime"
+          : "issuer_reference_lookup")) ||
     !contract ||
     record.contractSnapshot?.contractId !== contract.contractId ||
     record.adapterCode !== contract.adapterCode ||

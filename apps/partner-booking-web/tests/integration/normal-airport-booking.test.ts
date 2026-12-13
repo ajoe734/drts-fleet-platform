@@ -334,7 +334,10 @@ function fixture(mode = "bank_card_inline") {
           },
         });
       if (url.pathname === "/api/partner/eligibility/" + verificationId)
-        return envelope({ ...verification, verificationStatus });
+        return Response.json(
+          { error: { code: "EVIDENCE_ACCESS_FORBIDDEN" } },
+          { status: 403 },
+        );
       if (url.pathname === "/api/partner/eligibility/verify") {
         if (verificationFailure)
           return Response.json(
@@ -1337,6 +1340,11 @@ describe("standalone airport site", () => {
       expect(call.headers.get("x-tenant-id")).toBe(f.entry.tenantId);
     }
     cleanup();
+    expect(
+      f.calls
+        .filter((c) => c.path.startsWith("/api/partner/eligibility/"))
+        .map((c) => c.path),
+    ).toEqual(["/api/partner/eligibility/verify"]);
     render(
       await ConfirmedPage({
         params: args().params,
@@ -1391,18 +1399,21 @@ describe("standalone airport site", () => {
     expect(f.commands).toHaveLength(0);
   });
 
-  it("rejects client replacement, changed authority decision, account switch, logout and program changes before booking", async () => {
+  it("rejects client replacement, changed card program, account switch, logout and program changes before booking", async () => {
     const f = fixture();
     jar.set(siteCookie, "session");
     const submit = await approvedForm(f);
     expect(
       await submit({ ...f.submission, eligibilityVerificationId: "other" }),
     ).toMatchObject({ errorCode: "ELIGIBILITY_VERIFICATION_MISMATCH" });
-    f.setVerification("manual_review");
-    expect(await submit(f.submission)).toMatchObject({
-      errorCode: "ELIGIBILITY_NOT_APPROVED",
+    expect(
+      await submit({
+        ...f.submission,
+        draft: { ...f.submission.draft, cardTier: "changed" },
+      }),
+    ).toMatchObject({
+      errorCode: "ELIGIBILITY_VERIFICATION_MISMATCH",
     });
-    f.setVerification("eligible");
     f.principal.actorId = "other";
     expect(await submit(f.submission)).toMatchObject({
       errorCode: "PARTNER_SESSION_UNAVAILABLE",
@@ -1418,6 +1429,24 @@ describe("standalone airport site", () => {
       errorCode: "PARTNER_SESSION_UNAVAILABLE",
     });
     expect(f.commands).toHaveLength(0);
+  });
+
+  it("blocks an expired form before posting a booking", async () => {
+    const f = fixture();
+    jar.set(siteCookie, "session");
+    const submit = await approvedForm(f);
+    const now = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.parse("2100-01-01T00:00:00Z"));
+    try {
+      expect(await submit(f.submission)).toMatchObject({
+        ok: false,
+        errorCode: "ELIGIBILITY_VERIFICATION_EXPIRED",
+      });
+      expect(f.commands).toHaveLength(0);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it("rejects an otherwise matching read from another program", async () => {

@@ -225,7 +225,10 @@ function transport(
         return envelope(verification());
       }
       if (path === "/api/partner/eligibility/SIM-verified-1")
-        return envelope(verification());
+        return Response.json(
+          { error: { code: "EVIDENCE_ACCESS_FORBIDDEN" } },
+          { status: 403 },
+        );
       if (path === "/api/partner/bookings") {
         commands.push(body!);
         if (createFailures-- > 0)

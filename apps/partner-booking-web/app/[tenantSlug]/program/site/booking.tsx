@@ -1,6 +1,5 @@
 import { PartnerBookingForm } from "@/components/partner-booking-form";
 import {
-  getPartnerEligibility,
   resolvePartnerBrand,
   verifyPartnerEligibility,
 } from "@/lib/api-client";
@@ -30,6 +29,7 @@ export async function prepareBooking(
   const { entrySlug, eligibilityMode, businessDispatchSubtype, programCode } =
     entry;
   let verificationId: string | null = null;
+  let expiresAt: string | null = null;
   let cardProgram: string | null = null;
   if (eligibilityMode !== "none") {
     const code = value.trim();
@@ -47,6 +47,7 @@ export async function prepareBooking(
     const status = siteDecision(entry, record);
     if (status !== "eligible") return { status } as const;
     verificationId = record.eligibilityVerificationId;
+    expiresAt = record.expiresAt;
     if (businessDispatchSubtype === "credit_card_airport_transfer")
       cardProgram = record.cardProgramCode;
   }
@@ -67,20 +68,12 @@ export async function prepareBooking(
       submission.eligibilityVerificationId !== verificationId
     )
       return reject("ELIGIBILITY_VERIFICATION_MISMATCH");
-    if (verificationId) {
-      const latest = await getPartnerEligibility(current, verificationId).catch(
-        () => null,
-      );
-      if (
-        !latest ||
-        latest.eligibilityVerificationId !== verificationId ||
-        siteDecision(current.partnerEntry, latest) !== "eligible" ||
-        (cardProgram &&
-          (latest.cardProgramCode !== cardProgram ||
-            submission.draft.cardTier !== cardProgram))
-      )
-        return reject("ELIGIBILITY_NOT_APPROVED");
-    }
+    // The passenger cannot GET eligibility audit evidence. The booking API
+    // hydrates this bound verification ID and rechecks scope, state and expiry.
+    if (expiresAt !== null && !(Date.parse(expiresAt) > Date.now()))
+      return reject("ELIGIBILITY_VERIFICATION_EXPIRED");
+    if (cardProgram && submission.draft.cardTier !== cardProgram)
+      return reject("ELIGIBILITY_VERIFICATION_MISMATCH");
     return submitPartnerProgramBooking({
       tenantSlug: context.slug,
       partnerUserRef: null,

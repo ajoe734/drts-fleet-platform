@@ -735,16 +735,6 @@ export async function verifyPartnerEligibility(
   );
 }
 
-export async function getPartnerEligibility(
-  session: PartnerSessionRecord,
-  verificationId: string,
-): Promise<PartnerEligibilityVerificationRecord> {
-  return requestAuthority<PartnerEligibilityVerificationRecord>(
-    "/api/partner/eligibility/" + encodeURIComponent(verificationId),
-    { method: "GET", headers: buildPartnerHeaders(session) },
-  );
-}
-
 export async function createPartnerBooking(
   session: PartnerSessionRecord,
   command: CreateTenantBookingCommand,
