@@ -81,6 +81,13 @@ describe("R03 provider confirmation correlation", () => {
     try {
       const cancel = new AbortController();
       const audio = makeSpeechMuLawFrame();
+      session.beginConfirmationInput(cancel.signal);
+      expect(socket.sent.at(-1)).toMatchObject({
+        type: "session.update",
+        session: {
+          audio: { input: { turn_detection: { create_response: false } } },
+        },
+      });
       session.requestConfirmationDecision(
         { requestId: randomUUID(), audio, instructions: "確認" },
         cancel.signal,
@@ -156,6 +163,13 @@ describe("R03 provider confirmation correlation", () => {
           itemId: "item",
         });
       } else expect(correlated).toHaveLength(0);
+      cancel.abort();
+      expect(socket.sent.at(-1)).toMatchObject({
+        type: "session.update",
+        session: {
+          audio: { input: { turn_detection: { create_response: true } } },
+        },
+      });
     } finally {
       session.terminate();
     }

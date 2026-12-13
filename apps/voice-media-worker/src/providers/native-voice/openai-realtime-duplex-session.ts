@@ -646,6 +646,43 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     });
   }
 
+  beginConfirmationInput(signal: AbortSignal): void {
+    signal.throwIfAborted();
+    const generation = this.connectGeneration;
+    const input = this.sessionConfig.audio?.input;
+    const detection = input?.turn_detection;
+    if (!input || !detection || detection.create_response === false) return;
+    // Keep server speech events, but reserve the conversation's single
+    // response slot for the explicit input while local VAD is collecting it.
+    const configure = (create_response: boolean) =>
+      this.sendClientEvent({
+        type: "session.update",
+        session: {
+          type: "realtime",
+          audio: {
+            input: {
+              format: input.format,
+              turn_detection: { ...detection, create_response },
+            },
+          },
+        },
+      });
+    configure(false);
+    signal.addEventListener(
+      "abort",
+      () => {
+        if (this.connectGeneration !== generation || !this.isConnected())
+          return;
+        try {
+          configure(true);
+        } catch {
+          // A transport that closed while retiring this input cannot be reused.
+        }
+      },
+      { once: true },
+    );
+  }
+
   requestConfirmationDecision(
     input: NativeConfirmationInput,
     signal: AbortSignal,
@@ -984,10 +1021,17 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         return;
       }
       case "session.updated": {
-        this.sessionConfig = {
-          ...this.sessionConfig,
-          ...toClientWritableSessionConfig(event.session),
-        };
+        const update = toClientWritableSessionConfig(event.session);
+        // A temporary VAD hold belongs only to this transport. It must
+        // neither mask the next hold nor survive reconnect.
+        const detection = update.audio?.input?.turn_detection;
+        if (
+          detection?.create_response === false &&
+          this.profile.turnDetection.create_response !== false
+        ) {
+          detection.create_response = true;
+        }
+        this.sessionConfig = { ...this.sessionConfig, ...update };
         return;
       }
       case "response.created": {

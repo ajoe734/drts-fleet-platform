@@ -35,6 +35,7 @@ export interface NativeVoiceTurnDetection {
   threshold: number;
   prefix_padding_ms?: number;
   silence_duration_ms: number;
+  create_response?: boolean;
 }
 
 export interface NativeVoiceProfile {

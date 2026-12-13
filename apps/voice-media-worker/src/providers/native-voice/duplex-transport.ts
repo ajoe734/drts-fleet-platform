@@ -227,6 +227,8 @@ export interface NativeAudioDuplexSession {
   commitInput(): void;
   clearInput(): void;
   requestResponse(): void;
+  /** Defer automatic responses on sessions that support explicit generation. */
+  beginConfirmationInput?(signal: AbortSignal): void;
   requestConfirmationDecision?(
     input: NativeConfirmationInput,
     signal: AbortSignal,

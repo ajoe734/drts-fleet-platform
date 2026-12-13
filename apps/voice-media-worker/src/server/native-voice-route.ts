@@ -275,6 +275,8 @@ export class NativeVoiceCallRoute {
   private callerSegment:
     | {
         ref: string;
+        cancel: AbortController;
+        signal: AbortSignal;
         audio: Uint8Array;
         length: number;
         speechEnd: number;
@@ -428,12 +430,24 @@ export class NativeVoiceCallRoute {
           this.duplexSession.requestConfirmationDecision &&
           this.duplexSession.isConnected()
         ) {
-          this.callerSegment = {
-            ref,
-            audio: new Uint8Array(MAX_CONFIRMATION_INPUT_BYTES),
-            length: 0,
-            speechEnd: 0,
-          };
+          const cancel = new AbortController();
+          const signal = AbortSignal.any([
+            cancel.signal,
+            AbortSignal.timeout(10_000),
+          ]);
+          try {
+            this.duplexSession.beginConfirmationInput?.(signal);
+            this.callerSegment = {
+              ref,
+              cancel,
+              signal,
+              audio: new Uint8Array(MAX_CONFIRMATION_INPUT_BYTES),
+              length: 0,
+              speechEnd: 0,
+            };
+          } catch {
+            cancel.abort();
+          }
         }
       } else {
         this.silentSinceSpeechMs = 0;
@@ -451,6 +465,7 @@ export class NativeVoiceCallRoute {
     const segment = this.callerSegment;
     if (!segment) return;
     if (
+      segment.signal.aborted ||
       !this.duplexSession.isConnected() ||
       segment.length + chunk.length > segment.audio.length
     ) {
@@ -964,6 +979,7 @@ export class NativeVoiceCallRoute {
   }
 
   private retireConfirmationInput(): void {
+    this.callerSegment?.cancel.abort();
     this.callerSegment?.audio.fill(0);
     this.callerSegment = undefined;
     const previous = this.confirmationDecision;
@@ -981,12 +997,8 @@ export class NativeVoiceCallRoute {
     )
       return;
     this.callerSegment = undefined;
-    const cancel = new AbortController();
+    const { cancel, signal } = segment;
     const requestId = randomUUID();
-    const signal = AbortSignal.any([
-      cancel.signal,
-      AbortSignal.timeout(10_000),
-    ]);
     this.confirmationDecision = {
       requestId,
       readback,
