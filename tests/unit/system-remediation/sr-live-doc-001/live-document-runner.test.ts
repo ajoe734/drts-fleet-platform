@@ -1,7 +1,13 @@
-import { describe, expect, it } from "vitest";
-import { generateKeyPairSync } from "node:crypto";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { join } from "node:path";
+import { buffer } from "node:stream/consumers";
 
+import { getIamTenantRoleScopes } from "@drts/contracts";
+import { verifyControlledDownloadSignature } from "../../../../apps/api/src/common/controlled-download";
+import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { BillingSettlementController } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.controller";
+import { BillingSettlementService } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.service";
 import { buildArtifactText } from "../../../../apps/bank-console-web/app/artifacts/artifact-crypto";
 import {
   downloadArtifact,
@@ -20,6 +26,119 @@ const VERIFIER_SCRIPT_PATH = join(
 function fakeFetch(response: Response): FetchLike {
   return (async () => response) as unknown as FetchLike;
 }
+
+describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
+  const bankOrigin = "https://bank.example.invalid";
+  const statementPath = "/artifacts/statements/2026-08.pdf";
+  const candidateSha = "a".repeat(40);
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("verifies the PDF download HMAC but rejects the same bytes for independent signing", async () => {
+    const tenantId = "tenant-offline";
+    const signingSecret = randomBytes(32).toString("hex");
+    vi.stubEnv("CONTROLLED_DOWNLOAD_SIGNING_SECRET", signingSecret);
+    const service = new BillingSettlementService(
+      new AuditNotificationService(),
+    );
+    await service.handleOwnedMobilityTripCompleted({
+      tenantId,
+      driverId: "driver-offline",
+      orderId: "trip-offline",
+      bookingId: null,
+      completedAt: "2026-08-10T03:00:00Z",
+      grossEarning: { amountMinor: 120000, currency: "TWD" },
+      orderSource: "portal",
+      serviceBucket: "business_dispatch",
+      businessDispatchSubtype: "credit_card_airport_transfer",
+      costCenterCode: null,
+      riderId: null,
+      partnerId: "issuer-offline",
+      partnerProgramId: null,
+      partnerEntrySlug: null,
+      eligibilityVerificationId: null,
+      issuerAuthorizationRef: "auth-offline",
+      benefitReference: "benefit-offline",
+    });
+    const controller = new BillingSettlementController(service);
+    const headers = new Headers();
+    const file = await controller.downloadTenantSettlementStatementArtifact(
+      "2026-08",
+      tenantId,
+      "request-offline",
+      {
+        authMode: "bootstrap_headers",
+        actorType: "tenant_admin",
+        actorId: "finance-offline",
+        realm: "tenant",
+        tenantId,
+        roleFamilies: ["tenant"],
+        roles: ["tenant_finance_admin"],
+        scopes: [...(getIamTenantRoleScopes("tenant_finance_admin") ?? [])],
+        requestId: "request-offline",
+      },
+      { setHeader: (name, value) => headers.set(name, value) },
+    );
+
+    // Stand in for HTTP and the bank console's forwarding boundary only.
+    const bytes = await buffer(file.getStream());
+    headers.set("content-type", file.getHeaders().type ?? "");
+    headers.delete("x-drts-download-url");
+    headers.set("x-drts-candidate-sha", candidateSha);
+    const download = await downloadArtifact(
+      bankOrigin + statementPath,
+      {},
+      fakeFetch(new Response(new Uint8Array(bytes), { headers })),
+    );
+    expect(download.status).toBe(200);
+    expect(download.candidateSha).toBe(candidateSha);
+    expect(download.contentType).toBe("application/pdf");
+    expect(download.bytes!.equals(bytes)).toBe(true);
+    expect(download.bytes!.subarray(0, 5).toString()).toBe("%PDF-");
+    const claims = {
+      kind: "report",
+      subjectId: headers.get("x-drts-artifact-id")!,
+      manifestHash: headers.get("x-drts-artifact-sha256")!,
+      signedAt: headers.get("x-drts-signed-at")!,
+      expiresAt: headers.get("x-drts-expires-at")!,
+      keyId: headers.get("x-drts-signature-key-id")!,
+      signatureVersion: Number(headers.get("x-drts-signature-version")),
+      signature: headers.get("x-drts-signature")!,
+    };
+    expect(claims.subjectId).toBe(`settlement-statement-${tenantId}-2026-08`);
+    expect(claims.manifestHash).toBe(sha256Hex(download.bytes!));
+    expect(
+      verifyControlledDownloadSignature(claims, { signingSecret }),
+    ).toEqual({
+      ok: true,
+    });
+    const statementHash = headers.get("x-drts-statement-manifest-hash")!;
+    expect(statementHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(
+      verifyControlledDownloadSignature(
+        { ...claims, manifestHash: statementHash },
+        { signingSecret },
+      ),
+    ).toEqual({ ok: false, reason: "signature_invalid" });
+
+    const { publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const outcome = runIndependentBankVerifier({
+      verifierScriptPath: VERIFIER_SCRIPT_PATH,
+      artifactBytes: download.bytes!,
+      publicKeyPem: publicKey
+        .export({ type: "spki", format: "pem" })
+        .toString(),
+    });
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.stderr).toContain("UnicodeDecodeError");
+    expect(outcome.stdout).toBe("");
+    expect(outcome.signatureStatus).toBe("UNKNOWN");
+    expect(outcome.signatureVerified).toBeNull();
+    expect(liveSigningGatePassed(outcome)).toBe(false);
+  });
+});
 
 describe("SR-LIVE-DOC-RUNNER-001: live-document-runner adapters (test doubles only)", () => {
   describe("sha256Hex", () => {
