@@ -48,6 +48,8 @@ interface CreatedBooking {
   /** The D1 caller retains these in memory from admission and presentation. */
   presentation?: {
     callId: string;
+    /** Synthetic D1 input. Never return it in evidence. */
+    assertedCallerPhone?: string;
     principalId: string;
     playbackId: string;
     playbackGeneration: number;
@@ -197,6 +199,7 @@ function verifyRequirements(
   order: OwnedOrderRecord,
   { payload, proposalRef, policyVersion }: VoiceProposalRecord,
   assertedCaller: string | null,
+  originalCaller?: string,
 ) {
   // The active assignment and task can both inherit a corrupted order.
   // Validate the stored shape and eligibility before checking the defaults
@@ -220,6 +223,7 @@ function verifyRequirements(
         : null;
   requireState(
     assertedCaller &&
+      (originalCaller === undefined || originalCaller === assertedCaller) &&
       isDeepStrictEqual(requirements, {
         ...expected,
         bookerContact: contact,
@@ -719,6 +723,7 @@ export function bindVoiceAudioReadback(
           order,
           proposal,
           await sessions.findAssertedCallerPhone(session.voiceSessionId),
+          input.presentation?.assertedCallerPhone,
         );
         const qualificationSha256 = verifyQualification(
           order,

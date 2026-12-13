@@ -232,11 +232,12 @@ export async function verifyBooking(
   );
 
   // The provider-free D1 adapter supplies only initial caller/transport inputs.
+  const assertedCallerPhone = "+12025550101";
   await database.query(
     `UPDATE crm.phase1_call_sessions
         SET record = jsonb_set(record, '{callerPhone}', to_jsonb($2::text))
       WHERE call_id = $1`,
-    [session.callId, "+12025550101"],
+    [session.callId, assertedCallerPhone],
   );
   const legId = admission.carrierLegId;
   if (!legId) throw new Error("Admission did not create a carrier leg");
@@ -426,6 +427,7 @@ export async function verifyBooking(
     sessionId,
     presentation: {
       callId: session.callId,
+      assertedCallerPhone,
       principalId: admission.lineCapability.claims.servicePrincipalId,
       playbackId,
       ...playback,

@@ -125,6 +125,7 @@ const input = {
   expectOffer: true,
   presentation: {
     callId: "call",
+    assertedCallerPhone: "synthetic",
     principalId: "voice-principal",
     playbackId: "playback",
     playbackSequence: 1,
@@ -257,7 +258,7 @@ function booking({
     },
   } as const;
   const qualification = structuredClone(confirmedQualification);
-  const caller = { callerPhone: "synthetic" };
+  const caller = { callerPhone: input.presentation.assertedCallerPhone };
   const contact = { name: "Voice Caller", phone: caller.callerPhone };
   const requirements: BookingRequirements = {
     passengerCount: 1,
@@ -838,17 +839,53 @@ describe("confirmed booking requirements (offline PG row boundary)", () => {
     },
   );
 
-  it("rejects replaced contacts even when the entire dispatch agrees", async () => {
-    const b = booking();
-    for (const record of [b.order, b.assignment, b.task]) {
-      record.bookingRequirements.bookerContact.phone = "replacement";
-      record.bookingRequirements.passengerContact.phone = "replacement";
-    }
-    b.order.passenger.phone = "replacement";
-    await expect(b.readInitial()).rejects.toThrow(
-      /^Booking requirements differ from confirmed booking$/,
-    );
+  it.each([
+    { luggageSize: "oversized" },
+    { requiredCapabilities: ["wheelchair"] },
+    { luggageCount: 2 },
+  ])(
+    "rejects a confirmed requirement dropped before dispatch %j",
+    async (change) => {
+      const b = booking({ confirmedPayload: { ...payload, ...change } });
+      b.pending();
+      await expect(b.read(false)).rejects.toThrow("requirements");
+    },
+  );
+
+  it("uses pickup notes only when passenger instructions are absent", async () => {
+    const pickupNotes = "Synthetic pickup note";
+    const b = booking({ confirmedPayload: { ...payload, pickupNotes } });
+    b.order.notes = pickupNotes;
+    expect(JSON.stringify(await b.readInitial())).not.toContain(pickupNotes);
+    const other = booking({
+      confirmedPayload: {
+        ...payload,
+        pickupNotes,
+        passengerInstructions: "different",
+      },
+    });
+    other.order.notes = pickupNotes;
+    await expect(other.readInitial()).rejects.toThrow("requirements");
   });
+
+  it.each([false, true])(
+    "rejects replaced contacts across the dispatch, caller also replaced = %s",
+    async (replaceCaller) => {
+      const b = booking();
+      await b.readInitial();
+      b.hangup();
+      await b.readInitial();
+      if (replaceCaller) b.caller.callerPhone = "replacement";
+      for (const record of [b.order, b.assignment, b.task]) {
+        record.bookingRequirements.bookerContact.phone = "replacement";
+        record.bookingRequirements.passengerContact.phone = "replacement";
+      }
+      b.order.passenger.phone = "replacement";
+      await expect(b.readInitial()).rejects.toThrow(
+        /^Booking requirements differ from confirmed booking$/,
+      );
+    },
+  );
 
   it("requires the asserted caller even if the booking records agree", async () => {
     const b = booking();
