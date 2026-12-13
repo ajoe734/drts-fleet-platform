@@ -494,11 +494,14 @@ class DispatchSafetyTests(unittest.TestCase):
         self.alive.side_effect = lambda pid: pid != worker["pid"]
         return original
 
-    def _chair_timeout_retry(self, slots=1):
-        self.config["worker_retry"] = dict(ONE_RETRY)
+    def _enable_disk_guard(self):
         self.config["supervisor"]["disk_guard"] = {"enabled": True}
         self.enterContext(mock.patch.object(runtime, "disk_usage_snapshot",
                                             return_value={"usage_percent": 50, "free_gb": 80}))
+
+    def _chair_timeout_retry(self, slots=1):
+        self.config["worker_retry"] = dict(ONE_RETRY)
+        self._enable_disk_guard()
         state, original = self._chair_first_attempt(slots, ("new",))
         state = self._chair_exit(state, TIMEOUT_LOG, seconds=66)
         worker, = state["workers"].values()
@@ -518,11 +521,12 @@ class DispatchSafetyTests(unittest.TestCase):
         if delay == "startup":
             self._assert_approval_worker(state, "codex", 2)
             state = self._chair_exit(state, seconds=131)
-        for seconds in {"direct": (), "quota": (146,), "preflight": (146, 200, 265, 330, 395),
-                        "startup": (200, 265, 330, 395, 460)}[delay]:
-            self.assertEqual(self.spawn.call_count, 2 if delay == "startup" else 1)
-            state = self._chair_tick(seconds)
         expected = 3 if delay == "startup" else 2
+        ticks = {"direct": (), "quota": (146,), "preflight": (146, 200, 265, 330, 395),
+                 "startup": (200, 265, 330, 395, 460)}
+        for seconds in ticks[delay]:
+            self.assertEqual(self.spawn.call_count, expected - 1)
+            state = self._chair_tick(seconds)
         self._assert_approval_worker(state, "codex", expected)
         running, = (w for w in state["workers"].values() if w["status"] == "running")
         self.assertEqual(running["queue_event_id"], event_id)
@@ -661,7 +665,7 @@ class DispatchSafetyTests(unittest.TestCase):
             state = self._chair_tick(0, approval=True)
         event_id, = (c.args[1]["queue_event_id"] for c in self.activity.call_args_list
                      if c.args[1]["type"] == "chair_review_queued")
-        self.spawn.assert_not_called()
+        self.assertEqual(self.spawn.call_count, 0)
         self._assert_retired_approval(state, event_id, 0)
 
     def test_chair_approval_resolved_before_due_retry(self):
@@ -1073,14 +1077,44 @@ class DispatchSafetyTests(unittest.TestCase):
             runtime.dispatch_ready_tasks(config, state, report)
             runtime.process_queue(config, state, report)
 
-    def _check_job_retry_budget(self, *, startup):
+    def _job_after_timeout(self):
         self.config["worker_retry"] = dict(ONE_RETRY, fallback_mode="none")
         state, report = self._quota_job("new")
         self._mock_clock()
+        self.alive = self.enterContext(mock.patch.object(runtime, "pid_is_alive", return_value=False))
         runtime.process_queue(self.config, state, report)
         first, = state["workers"].values()
         self.seconds = 1
         self._fail_job(state, first, TIMEOUT_LOG)
+        return state
+
+    def _check_job_retry_disk_guard(self, slots, *, parent_alive=False):
+        self._enable_disk_guard()
+        state = self._job_after_timeout()
+        self.config["ready_dispatcher"]["max_tasks_per_agent"] = slots
+        starts = []
+        for self.seconds in (10, 13, 15, 35, 55):
+            state["disk_guard"]["dispatch_blocked"] = self.seconds < 15
+            self.alive.return_value = parent_alive and self.seconds == 15
+            state, report = self._quota_tick(self.config, state)
+            runtime.retry_due_workers(self.config, state, report, runtime.datetime.now(timezone.utc))
+            self._dispatch_twice(self.config, state, report)
+            starts.append(self.spawn.call_count)
+        self.assertEqual(starts, [1, 1, 1 if parent_alive else 2, 2, 2])
+        worker, = (w for w in state["workers"].values() if w["status"] == "running")
+        self.assertEqual((worker["queue_event_id"], worker["attempt_count"], worker["retry_count"]), ("job", 2, 1))
+
+    def test_job_retry_disk_guard_single_slot(self):
+        self._check_job_retry_disk_guard(1)
+
+    def test_job_retry_disk_guard_spare_slots(self):
+        self._check_job_retry_disk_guard(3)
+
+    def test_job_retry_disk_guard_live_parent_keeps_slot(self):
+        self._check_job_retry_disk_guard(1, parent_alive=True)
+
+    def _check_job_retry_budget(self, *, startup):
+        state = self._job_after_timeout()
         self.seconds = 10
         state, report = self._quota_tick(self.config, state)
         runtime.retry_due_workers(self.config, state, report, runtime.datetime.now(timezone.utc))
