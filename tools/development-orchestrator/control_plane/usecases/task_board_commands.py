@@ -13,6 +13,7 @@ from types import ModuleType
 from typing import Any, Callable, Iterator, Mapping
 
 from control_plane.infra.task_board_repo import task_board_transaction
+from control_plane.domain.dispatch_policy import material_task_fingerprint
 from control_plane.domain.task_records import task_is_dispatch_eligible_for_agent
 
 
@@ -133,7 +134,13 @@ class TaskBoardCommandExecutor:
                             "role": os.environ.get("ORCH_DISPATCH_ROLE", ""),
                             "candidate_sha": task.get("candidate_sha"),
                             "candidate_generation": task.get("candidate_generation"),
-                            "summary": str(args[-1]), "at": task.get("last_update")}
+                            "summary": str(args[1] if command in {"progress", "blocker"} else args[-1]),
+                            "at": task.get("last_update")}
+        if outcomes[command] == "progress":
+            # Snapshot the committed wait, before another transaction can
+            # grant a scope or finish a dependency while the worker exits.
+            tasks = {row["id"]: row for row in state.get("tasks", [])}
+            receipts[run_id]["progress_fingerprint"] = material_task_fingerprint(task, tasks)
         # Bound task history; one receipt per run, newer entries survive restart.
         while len(receipts) > 32:
             receipts.pop(next(iter(receipts)))

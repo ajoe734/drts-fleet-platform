@@ -351,6 +351,18 @@ export function createLiveObservationBridge({
       }
     },
 
+    onProviderSchemaRejection(observation) {
+      if (activeCaseId !== "VA-C07" || observation?.case_id !== activeCaseId)
+        return;
+      recordEvent({
+        case_id: activeCaseId,
+        event_type: "provider_schema_rejected",
+        correlation_sha256: observation.call_id_sha256,
+        generation: observation.generation,
+      });
+      apiObservations.push(observation);
+    },
+
     onAriOutboundAudio({ caseId, connectionId, rms }) {
       const targetCaseId = caseId ?? activeCaseId;
       if (

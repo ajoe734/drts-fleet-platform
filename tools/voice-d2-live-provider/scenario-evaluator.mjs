@@ -1,4 +1,6 @@
 import { evaluateSameTurnResults } from "./same-turn-results.mjs";
+import { PREPARED_CASE_IDS } from "./prepared-case-requirements.mjs";
+import { evaluatePreparedCase } from "./prepared-case-caller.mjs";
 import { D2_CASE_IDS } from "./offline-contract.mjs";
 
 /**
@@ -41,7 +43,10 @@ export function evaluateAllCases({
   const selectedSet = new Set(selectedCases);
   const results = {};
 
-  for (const caseId of D2_CASE_IDS) {
+  for (const caseId of [
+    ...D2_CASE_IDS,
+    ...PREPARED_CASE_IDS.filter((id) => selectedSet.has(id)),
+  ]) {
     if (!selectedSet.has(caseId)) {
       results[caseId] = {
         status: "not_run",
@@ -71,6 +76,16 @@ export function evaluateAllCases({
 
     const caseEvents = events.filter((e) => e.case_id === caseId);
     const hasEvent = (type) => caseEvents.some((e) => e.event_type === type);
+
+    if (PREPARED_CASE_IDS.includes(caseId)) {
+      results[caseId] = evaluatePreparedCase(
+        caseId,
+        caseEvents,
+        apiObservations,
+        fixtureStatus[caseId],
+      );
+      continue;
+    }
 
     if (caseId === "VA-R01") {
       if (provider === "gemini_live") {

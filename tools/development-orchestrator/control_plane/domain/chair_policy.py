@@ -35,6 +35,15 @@ CHAIR_REVIEW_OUTPUT_KEYS = frozenset(
 )
 
 
+def open_task_blockers(blockers: Iterable[Any] | None, task_id: str) -> list[dict[str, Any]]:
+    return [
+        row for row in blockers or []
+        if isinstance(row, dict)
+        and row.get("task_id") == task_id
+        and str(row.get("status") or "").lower() == "open"
+    ]
+
+
 def open_blocker_fingerprint(blockers: Iterable[Any] | None, task_id: str) -> tuple[str, int]:
     """Digest the exact open blocker records of one task, order-independently.
 
@@ -43,10 +52,7 @@ def open_blocker_fingerprint(blockers: Iterable[Any] | None, task_id: str) -> tu
     """
     rows = sorted(
         json.dumps(blocker, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        for blocker in blockers or []
-        if isinstance(blocker, dict)
-        and blocker.get("task_id") == task_id
-        and str(blocker.get("status") or "").lower() == "open"
+        for blocker in open_task_blockers(blockers, task_id)
     )
     digest = hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode("utf-8")).hexdigest()
     return digest, len(rows)
@@ -65,6 +71,24 @@ def candidate_ci_recovery_identity(task: Mapping[str, Any]) -> dict[str, str] | 
     if task.get("candidate_review_handoff") != handoff:
         return None
     return identity
+
+
+def candidate_ci_blockers_recoverable(
+    blockers: Iterable[Any] | None, task: Mapping[str, Any], identity: Mapping[str, str],
+) -> bool:
+    """Keep the explicit single legacy-blocker route and require positive proof for a set.
+
+    Current writers label general blockers explicitly. Every open typed row
+    must be a CI blocker bound to the retained candidate on the exact PR.
+    """
+    rows = open_task_blockers(blockers, str(task.get("id") or ""))
+    if len(rows) == 1 and "kind" not in rows[0] and "candidate_ci_identity" not in rows[0]:
+        return True
+    return bool(rows) and all(
+        row.get("kind") == "candidate_ci"
+        and row.get("candidate_ci_identity") == identity
+        for row in rows
+    )
 
 
 MERGED_ACCEPTANCE_RESUME_ACTION_KEYS = frozenset(

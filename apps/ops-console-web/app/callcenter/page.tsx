@@ -1487,8 +1487,8 @@ export default function CallcenterPage() {
       completedCount: completed,
       breachedCount: breached,
       averageFirstContactSeconds,
-    });
-  }, [callbacks]);
+    }, currentLocale);
+  }, [callbacks, currentLocale]);
 
   const cohortMetrics = useMemo(() => {
     if (serverCohort) {
@@ -1566,8 +1566,8 @@ export default function CallcenterPage() {
       transferCalls,
       errorBookings,
       totalCostTwd,
-    });
-  }, [sessions, serverCohort, usageRecords]);
+    }, currentLocale);
+  }, [sessions, serverCohort, usageRecords, currentLocale]);
 
   useEffect(() => {
     setOrderForm(INITIAL_ORDER_FORM);
@@ -1629,7 +1629,7 @@ export default function CallcenterPage() {
 
   useEffect(() => {
     void loadData();
-  }, []);
+  }, [currentLocale]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1661,7 +1661,7 @@ export default function CallcenterPage() {
     }, CALLCENTER_REFRESH_INTERVAL_MS);
 
     return () => window.clearInterval(intervalId);
-  }, [selectedCallId]);
+  }, [selectedCallId, currentLocale]);
 
   useEffect(() => {
     const linkedOrderId = selectedSession?.linkedOrderId;
@@ -1721,6 +1721,7 @@ export default function CallcenterPage() {
             buildDefaultVoiceObservationWindow(),
             {},
             { serverCohort, usageRecords },
+            currentLocale,
           ),
         ]);
 

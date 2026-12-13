@@ -157,13 +157,13 @@ describe("C067 actual immutable reply recovery and closed display", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Reply content" }), {
       target: { value: "Same-case real reply content" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /送出回覆/ }));
-    await screen.findByText("ACK lost after committed reply");
+    fireEvent.click(screen.getByRole("button", { name: /^Submit reply\b/ }));
+    await screen.findByText("Network error, unable to connect");
     expect(h.refresh).not.toHaveBeenCalled();
     expect(notes).toHaveLength(1);
     now = 2000;
-    fireEvent.click(screen.getByRole("button", { name: "重試送出" }));
-    await screen.findByText("回覆已送出 · CASE_REPLY_RECEIVED");
+    fireEvent.click(screen.getByRole("button", { name: "Retry send" }));
+    await screen.findByText("Reply sent · CASE_REPLY_RECEIVED");
     expect(requests).toHaveBeenCalledTimes(2);
     expect.soft(bodies[1]).toEqual(bodies[0]);
     expect.soft(notes).toHaveLength(1);
@@ -240,8 +240,8 @@ describe("C067 actual immutable reply recovery and closed display", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Reply content" }), {
       target: { value: "Original operation body" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /送出回覆/ }));
-    await screen.findByText("original reply ACK unknown");
+    fireEvent.click(screen.getByRole("button", { name: /^Submit reply\b/ }));
+    await screen.findByText("Network error, unable to connect");
     fireEvent.change(screen.getByRole("textbox", { name: "Reply content" }), {
       target: { value: "Edited draft is not the pending operation" },
     });
@@ -252,9 +252,9 @@ describe("C067 actual immutable reply recovery and closed display", () => {
     });
     await screen.findByText("unit-B.txt");
     // The normal upload path must finish its real confirm handler before retry.
-    await vi.waitFor(() => expect(screen.queryByText("上傳中")).toBeNull());
-    fireEvent.click(screen.getByRole("button", { name: "重試送出" }));
-    await screen.findByText("回覆已送出 · CASE_REPLY_RECEIVED");
+    await vi.waitFor(() => expect(screen.queryByText("Uploading")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Retry send" }));
+    await screen.findByText("Reply sent · CASE_REPLY_RECEIVED");
     expect(bodies).toHaveLength(2);
     expect(bodies[0]?.attachmentIds).toEqual(["unit-A"]);
     expect(bodies[1]).toEqual(bodies[0]);
@@ -290,8 +290,8 @@ describe("C067 actual immutable reply recovery and closed display", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Reply content" }), {
       target: { value: "First acknowledged reply" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /送出回覆/ }));
-    await screen.findByText("回覆已送出 · CASE_REPLY_RECEIVED");
+    fireEvent.click(screen.getByRole("button", { name: /^Submit reply\b/ }));
+    await screen.findByText("Reply sent · CASE_REPLY_RECEIVED");
     fireEvent.click(screen.getByRole("button", { name: "Respond" }));
     expect(
       screen.getByRole("textbox", { name: "Reply content" }),
@@ -299,8 +299,8 @@ describe("C067 actual immutable reply recovery and closed display", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Reply content" }), {
       target: { value: "Second legal additional reply" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /送出回覆/ }));
-    await screen.findByText("回覆已送出 · CASE_REPLY_RECEIVED");
+    fireEvent.click(screen.getByRole("button", { name: /^Submit reply\b/ }));
+    await screen.findByText("Reply sent · CASE_REPLY_RECEIVED");
     expect(bodies).toHaveLength(2);
     expect(bodies[1]?.idempotencyKey).not.toBe(bodies[0]?.idempotencyKey);
     expect(bodies[1]?.content).toBe("Second legal additional reply");
@@ -331,7 +331,7 @@ describe("C067 actual immutable reply recovery and closed display", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Reply content" }), {
       target: { value: "Old-case pending body" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /送出回覆/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Submit reply\b/ }));
     await vi.waitFor(() => expect(bodies).toHaveLength(1));
     h.rerenderCase({
       ...caseDetail,
@@ -345,16 +345,15 @@ describe("C067 actual immutable reply recovery and closed display", () => {
       finishOld(Response.json({ data: { replyId: "late-old-reply" } }));
     });
     await vi.waitFor(() =>
-      expect(screen.getByRole("button", { name: /送出回覆/ })).toHaveProperty(
-        "disabled",
-        true,
-      ),
+      expect(
+        screen.getByRole("button", { name: /^Submit reply\b/ }),
+      ).toHaveProperty("disabled", true),
     );
     fireEvent.change(screen.getByRole("textbox", { name: "Reply content" }), {
       target: { value: "New-case distinct reply" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /送出回覆/ }));
-    await screen.findByText("回覆已送出 · CASE_REPLY_RECEIVED");
+    fireEvent.click(screen.getByRole("button", { name: /^Submit reply\b/ }));
+    await screen.findByText("Reply sent · CASE_REPLY_RECEIVED");
     expect(bodies).toHaveLength(2);
     expect(bodies[1]?.content).toBe("New-case distinct reply");
     expect(bodies[1]?.idempotencyKey).toContain("unit-other-case");
@@ -385,9 +384,9 @@ describe("C067 actual immutable reply recovery and closed display", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Reply content" }), {
       target: { value: "Already acknowledged reply" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /送出回覆/ }));
-    await screen.findByText("回覆已送出 · CASE_REPLY_RECEIVED");
-    expect(screen.queryByRole("button", { name: "重試送出" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Submit reply\b/ }));
+    await screen.findByText("Reply sent · CASE_REPLY_RECEIVED");
+    expect(screen.queryByRole("button", { name: "Retry send" })).toBeNull();
     expect(requests).toHaveBeenCalledTimes(1);
     expect(notes).toHaveLength(1);
   });
