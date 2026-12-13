@@ -241,8 +241,10 @@ function verifyRequirements(
           resourceScopeId: q.resourceScopeId,
           scopeVersion: q.scopeVersion,
         }) &&
-        voiceAbsoluteTimeSchema.safeParse(runtimePolicyUpdatedAt).success &&
-        voiceAbsoluteTimeSchema.safeParse(serviceProductUpdatedAt).success &&
+        bookingInstant(runtimePolicyUpdatedAt) <=
+          bookingInstant(order.createdAt) &&
+        bookingInstant(serviceProductUpdatedAt) <=
+          bookingInstant(order.createdAt) &&
         requirements.validationReference !== proposalRef &&
         /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
           requirements.validationReference,
@@ -335,20 +337,24 @@ function verifyQualification(
   const requested = Date.parse(qualification.requestedAt);
   const validated = bookingInstant(qualification.validatedAt);
   if (!legacy) {
+    const created = bookingInstant(order.createdAt);
     const expiry = bookingInstant(qualification.validUntil);
+    // D1 gives both stops a two-minute lifetime before presenting them.
+    // Their earlier expiry must cap the later qualification window.
     requireState(
-      validated >= bookingInstant(order.createdAt) &&
+      validated >= created &&
         validated < expiry &&
-        expiry <= bookingInstant(order.createdAt) + 120_000 &&
+        expiry <= created + 120_000 &&
         expiry ===
           Math.min(
-            bookingInstant(qualification.pickup.validUntil),
-            bookingInstant(qualification.dropoff.validUntil),
+            bookingInstant(qualification.pickup?.validUntil),
+            bookingInstant(qualification.dropoff?.validUntil),
           ),
       "Booking qualification timing is outside the confirmed location window",
     );
     requireState(
       locationEvidenceRefs.length === 2 &&
+        locationEvidenceRefs.every((ref) => ref.trim().length > 0) &&
         locationEvidenceRefs[0] !== locationEvidenceRefs[1],
       "Missing distinct confirmed location references",
     );

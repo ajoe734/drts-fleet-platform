@@ -363,7 +363,7 @@ export async function verifyBooking(
       ...location(`Synthetic ${field}`, fixture[field]),
       locationRef,
     };
-    await voice.upsertLocationTask({
+    const task = await voice.upsertLocationTask({
       voiceSessionId: sessionId,
       taskRef,
       field,
@@ -379,6 +379,13 @@ export async function verifyBooking(
       pickupPlan: null,
       operationalStatus: "eligible",
       expiresAt,
+    });
+    expect(task).toMatchObject({
+      voiceSessionId: sessionId,
+      taskRef,
+      field,
+      locationRef,
+      operationalStatus: "eligible",
     });
     const snapshot = await voice.findResolvedLocationByRef(
       sessionId,
