@@ -7636,7 +7636,7 @@ def queue_chair_review(
             chair_state["active_review"] = None
             return True
         # A reload can have repaired this launch as well as its alternatives.
-        if _chair_launch_available(config, active["agent_id"]):
+        if active.get("agent_id") and _chair_launch_available(config, active["agent_id"]):
             return False
     ready_blocked_tasks = dependency_ready_blocked_task_records(config, status, limit=1)
     reason = chair_review_reason(state, approval_state, status=status, config=config)
@@ -7778,6 +7778,7 @@ def queue_chair_review(
             "target_agent": display_name,
             "message": f"Queued chairman review for {reason}.",
             "queue_event_id": queue_payload["event_id"],
+            **({"replaces_queue_event_id": active["queue_event_id"]} if active else {}),
         },
     )
     return True

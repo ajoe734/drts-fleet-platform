@@ -6,7 +6,6 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
-from itertools import cycle
 from pathlib import Path
 from unittest import mock
 
@@ -56,10 +55,14 @@ class DispatchSafetyTests(unittest.TestCase):
         self.activity = self.enterContext(mock.patch.object(runtime, "write_activity_log"))
         self.enterContext(mock.patch.object(runtime, "console_log"))
         self.enterContext(mock.patch.object(codex, "command_exists", return_value="/opt/codex"))
-        self.probe = self.enterContext(mock.patch.object(codex.subprocess, "run", side_effect=cycle([
-            mock.Mock(stdout="codex-cli 0.177.4"),
-            mock.Mock(stdout=json.dumps({"models": [{"slug": model} for model in models]})),
-        ])))
+
+        def probe(command, **kwargs):
+            if command == ["/opt/codex", "--version"]:
+                return mock.Mock(stdout="codex-cli 0.177.4")
+            self.assertEqual(command, ["/opt/codex", "debug", "models"])
+            return mock.Mock(stdout=json.dumps({"models": [{"slug": model} for model in models]}))
+
+        self.probe = self.enterContext(mock.patch.object(codex.subprocess, "run", side_effect=probe))
         self.enterContext(mock.patch.object(codex, "worker_result_path", return_value=self.root / "result"))
         self.enterContext(mock.patch.object(codex, "runtime_log_path", return_value=self.root / "log"))
         self.spawn = self.enterContext(mock.patch.object(
@@ -207,6 +210,8 @@ class DispatchSafetyTests(unittest.TestCase):
         state = self._chair_tick(self.seconds + 2, approval=True)
         self.assertEqual(state["chair_review"]["active_review"]["agent_id"], "codex2")
         self.assertEqual(self.terminate.call_count, int(source == "running"))
+        with self.subTest(stage="preemption"):
+            self.assertNotIn(original["queue_event_id"], state["queue"]["events"])
         self.config = self._reload_primary()
         for seconds in (65, 67):
             state = self._chair_tick(seconds)
@@ -268,7 +273,8 @@ class DispatchSafetyTests(unittest.TestCase):
         self.spawn.assert_not_called()
         for seconds in (65, 130, 960, 1800):
             state = self._chair_tick(seconds)
-        self._assert_approval_worker(state, "codex2", 1)
+            with self.subTest(seconds=seconds):
+                self._assert_approval_worker(state, "codex2", 1)
         # At most one new check per model after the 60s cache expires.
         self.assertLessEqual(self.probe.call_count, 6)
 
