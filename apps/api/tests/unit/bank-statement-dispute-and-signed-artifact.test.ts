@@ -2243,6 +2243,54 @@ describe("Bank settlement statement dispute reporting and signed PDF artifact do
     expect(Buffer.compare(reverseArtifact.bytes, forwardArtifact.bytes)).toBe(
       0,
     );
+
+    const forwardList =
+      await forwardHarness.controller.listTenantSettlementStatements(
+        tenantId,
+        "req-r34-list",
+        financeIdentity,
+      );
+    const forwardListItem = forwardList.data.items.find(
+      (item) => item.period === "2026-08",
+    );
+    expect(forwardListItem).toBeDefined();
+    expect(forwardListItem!.lines.map((l) => l.tripId)).toEqual([
+      "trip-acme-0810",
+      "trip-acme-0811",
+    ]);
+    expect(forwardListItem!.artifactRef.available).toBe(true);
+    expect(forwardListItem!.artifactRef.contentType).toBe("application/pdf");
+    expect(forwardListItem!.artifactRef.filename).toBe(
+      reverseArtifact.filename,
+    );
+
+    const reverseHeaders = new Map<string, string>();
+    const reverseStreamable =
+      await reverseHarness.controller.downloadTenantSettlementStatementArtifact(
+        "2026-08",
+        tenantId,
+        "req-r34-pdf",
+        financeIdentity,
+        {
+          setHeader: (name, value) =>
+            reverseHeaders.set(name.toLowerCase(), value),
+        },
+      );
+    expect(reverseStreamable.getHeaders()).toMatchObject({
+      type: "application/pdf",
+      disposition: `attachment; filename="${reverseArtifact.filename}"`,
+    });
+    const reverseStreamBytes = await readStreamableBytes(reverseStreamable);
+    expect(Buffer.compare(reverseStreamBytes, forwardArtifact.bytes)).toBe(0);
+    expect(reverseHeaders.get("x-drts-artifact-id")).toBe(
+      forwardListItem!.artifactRef.artifactId,
+    );
+    expect(reverseHeaders.get("x-drts-statement-manifest-hash")).toBe(
+      forwardListItem!.artifactRef.manifestHash,
+    );
+    expect(reverseHeaders.get("x-drts-artifact-sha256")).toBe(
+      createHash("sha256").update(reverseStreamBytes).digest("hex"),
+    );
   });
 
   it("R3.1: masks reference codes for tenant audit callers, strips dispute summary without tenant:billing:write, preserves internal audit, covers historical records, and enforces cross-tenant isolation", async () => {

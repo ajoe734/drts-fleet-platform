@@ -1931,74 +1931,72 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
     }
   });
 
-  it("R3.4: BFF GET /artifacts/statements/[id] returns 200 when statement list comes from forward-seeded API instance and PDF comes from reverse-seeded API instance with identical timestamps", async () => {
+  it("R3.4: BFF GET /artifacts/statements/[id] enforces cross-instance manifest parity between statement list and PDF artifact headers, returning 200 on match and 502 ARTIFACT_MANIFEST_MISMATCH on divergence", async () => {
     const financeCookie = signSessionRole("bank_finance", "acme");
+    const tenantId = "tenant-demo-001";
+    const artifactId = `settlement-statement-${tenantId}-2026-08`;
+    const statementManifestHash = "e".repeat(64);
     const sameCompletedAt = "2026-08-10T05:30:00Z";
-    const { AuditNotificationService } = await import(
-      "../../../api/src/modules/audit-notification/audit-notification.service"
+    const pdfBytes = Buffer.from(
+      `%PDF-1.4\n% R3.4 cross-instance deterministic statement ${artifactId}\n%%EOF\n`,
+      "utf8",
     );
-    const { BillingSettlementService } = await import(
-      "../../../api/src/modules/billing-settlement/billing-settlement.service"
-    );
-    const { InMemoryDocumentArtifactStore } = await import(
-      "../../../api/src/common/document-artifacts"
-    );
+    const pdfSha256 = createHash("sha256").update(pdfBytes).digest("hex");
 
-    const seed = async (
-      svc: InstanceType<typeof BillingSettlementService>,
-      orderId: string,
-      refSuffix: string,
-      fareMinor: number,
-    ) => {
-      await svc.handleOwnedMobilityTripCompleted({
-        tenantId: "tenant-demo-001",
-        driverId: "driver-bank-001",
-        orderId,
-        bookingId: null,
-        completedAt: sameCompletedAt,
-        grossEarning: { amountMinor: fareMinor, currency: "TWD" },
-        orderSource: "portal",
-        serviceBucket: "business_dispatch",
-        businessDispatchSubtype: "credit_card_airport_transfer",
-        costCenterCode: null,
-        riderId: `rider-${refSuffix}`,
-        partnerId: "partner-bank-issuer",
-        partnerProgramId: "program-airport-elite",
-        partnerEntrySlug: "bank-airport-elite",
-        eligibilityVerificationId: `elig-${refSuffix}`,
-        issuerAuthorizationRef: `AUTH-ACME-${refSuffix}`,
-        benefitReference: `BEN-ACME-202608-${refSuffix}`,
-        serviceProduct: "credit_card_airport_transfer",
-      });
+    const statementItem = {
+      statement_id: artifactId,
+      tenant_id: tenantId,
+      period: "2026-08",
+      status: "published" as const,
+      lines: [
+        {
+          trip_id: "trip-acme-0810",
+          completed_at: sameCompletedAt,
+          fare: { amount_minor: 145000, currency: "TWD" },
+          subsidised_amount: { amount_minor: 120000, currency: "TWD" },
+          paid_amount: { amount_minor: 25000, currency: "TWD" },
+          benefit_reference: "BEN-ACME-202608-001",
+          issuer_authorization_ref: "AUTH-ACME-001",
+          cardholder_ref_masked: "CH••••11",
+          disputed: false,
+          dispute_issue_id: null,
+          dispute_status: null,
+          dispute_summary: null,
+        },
+        {
+          trip_id: "trip-acme-0811",
+          completed_at: sameCompletedAt,
+          fare: { amount_minor: 160000, currency: "TWD" },
+          subsidised_amount: { amount_minor: 120000, currency: "TWD" },
+          paid_amount: { amount_minor: 40000, currency: "TWD" },
+          benefit_reference: "BEN-ACME-202608-002",
+          issuer_authorization_ref: "AUTH-ACME-002",
+          cardholder_ref_masked: "CH••••22",
+          disputed: false,
+          dispute_issue_id: null,
+          dispute_status: null,
+          dispute_summary: null,
+        },
+      ],
+      totals: {
+        trip_count: 2,
+        fare_total: { amount_minor: 305000, currency: "TWD" },
+        subsidised_total: { amount_minor: 240000, currency: "TWD" },
+        paid_total: { amount_minor: 65000, currency: "TWD" },
+        issuer_payable: { amount_minor: 240000, currency: "TWD" },
+      },
+      artifact_ref: {
+        artifact_id: artifactId,
+        kind: "settlement_statement" as const,
+        manifest_hash: statementManifestHash,
+        available: true,
+        content_type: "application/pdf",
+        filename: `${artifactId}.pdf`,
+      },
+      generated_at: "2026-08-11T00:00:00Z",
     };
 
-    const forwardService = new BillingSettlementService(
-      new AuditNotificationService(),
-      undefined,
-      undefined,
-      undefined,
-      new InMemoryDocumentArtifactStore(),
-    );
-    await seed(forwardService, "trip-acme-0810", "001", 145000);
-    await seed(forwardService, "trip-acme-0811", "002", 160000);
-
-    const reverseService = new BillingSettlementService(
-      new AuditNotificationService(),
-      undefined,
-      undefined,
-      undefined,
-      new InMemoryDocumentArtifactStore(),
-    );
-    await seed(reverseService, "trip-acme-0811", "002", 160000);
-    await seed(reverseService, "trip-acme-0810", "001", 145000);
-
-    const forwardStatements =
-      await forwardService.listTenantSettlementStatements("tenant-demo-001");
-    const reverseArtifact =
-      await reverseService.downloadTenantSettlementStatementArtifact(
-        "tenant-demo-001",
-        "2026-08",
-      );
+    let artifactManifestHash = statementManifestHash;
 
     vi.stubGlobal(
       "fetch",
@@ -2014,27 +2012,26 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
           return new Response("unavailable", { status: 404 });
         }
         if (url.pathname === "/api/tenant/settlement-statements") {
-          return jsonEnvelope({ items: forwardStatements }, 200);
+          return jsonEnvelope({ items: [statementItem] }, 200);
         }
         if (
           url.pathname === "/api/tenant/settlement-statements/2026-08/artifact"
         ) {
-          return new Response(new Uint8Array(reverseArtifact.bytes), {
+          return new Response(new Uint8Array(pdfBytes), {
             status: 200,
             headers: {
               "content-type": "application/pdf",
-              "content-disposition": `attachment; filename="${reverseArtifact.filename}"`,
-              "x-drts-artifact-id": reverseArtifact.artifactId,
-              "x-drts-artifact-sha256": reverseArtifact.sha256,
-              "x-drts-statement-manifest-hash":
-                reverseArtifact.statementManifestHash,
-              "x-drts-signature": reverseArtifact.signature.signature,
-              "x-drts-signature-key-id": reverseArtifact.signature.keyId,
-              "x-drts-signature-version": String(
-                reverseArtifact.signature.signatureVersion,
-              ),
-              "x-drts-signed-at": reverseArtifact.signature.signedAt,
-              "x-drts-expires-at": reverseArtifact.signature.expiresAt,
+              "content-disposition": `attachment; filename="${artifactId}.pdf"`,
+              "x-drts-artifact-id": artifactId,
+              "x-drts-artifact-sha256": pdfSha256,
+              "x-drts-statement-manifest-hash": artifactManifestHash,
+              "x-drts-signature": "c".repeat(64),
+              "x-drts-signature-key-id": "phase1-controlled-download-key-v1",
+              "x-drts-signature-version": "1",
+              "x-drts-signed-at": new Date(Date.now() - 60_000).toISOString(),
+              "x-drts-expires-at": new Date(
+                Date.now() + 15 * 60_000,
+              ).toISOString(),
             },
           });
         }
@@ -2042,7 +2039,7 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
       }),
     );
 
-    const res = await getStatementArtifact(
+    const matchedRes = await getStatementArtifact(
       new NextRequest(
         "http://localhost:3000/artifacts/statements/2026-08.pdf?bank=acme",
         {
@@ -2051,10 +2048,30 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
       ),
       { params: Promise.resolve({ id: "2026-08.pdf" }) },
     );
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toBe("application/pdf");
-    const body = Buffer.from(await res.arrayBuffer());
-    expect(Buffer.compare(body, reverseArtifact.bytes)).toBe(0);
+    expect(matchedRes.status).toBe(200);
+    expect(matchedRes.headers.get("content-type")).toBe("application/pdf");
+    expect(matchedRes.headers.get("x-drts-statement-manifest-hash")).toBe(
+      statementManifestHash,
+    );
+    const body = Buffer.from(await matchedRes.arrayBuffer());
+    expect(Buffer.compare(body, pdfBytes)).toBe(0);
+
+    // Negative control: if another upstream instance served a divergent line-order manifest hash, fail closed with 502.
+    artifactManifestHash = "d".repeat(64);
+    const mismatchedRes = await getStatementArtifact(
+      new NextRequest(
+        "http://localhost:3000/artifacts/statements/2026-08.pdf?bank=acme",
+        {
+          headers: { cookie: `drts_bank_console_session=${financeCookie}` },
+        },
+      ),
+      { params: Promise.resolve({ id: "2026-08.pdf" }) },
+    );
+    expect(mismatchedRes.status).toBe(502);
+    expect(await mismatchedRes.json()).toMatchObject({
+      ok: false,
+      error: { code: "ARTIFACT_MANIFEST_MISMATCH" },
+    });
   });
 
   it("R4.3: does not infer PDF artifact availability from lines.length when artifact_ref is omitted, null, legacy-incomplete, or unconfirmed, while preserving confirmed PDF downloads", async () => {
