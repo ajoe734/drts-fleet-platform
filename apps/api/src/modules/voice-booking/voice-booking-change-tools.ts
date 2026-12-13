@@ -7,6 +7,7 @@ import type {
   VoiceToolErrorCode,
   VoiceToolExecutionResult,
 } from "@drts/contracts";
+import { isRebook, isReplacementTask } from "./voice-rebook-preflight";
 import { ApiRequestError } from "../../common/api-envelope";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import type {
@@ -83,7 +84,9 @@ function ok(
     outcome: "ok",
     data,
     correlation_ref: correlationRef,
-    ...(suggestedNextActions ? { suggested_next_actions: suggestedNextActions } : {}),
+    ...(suggestedNextActions
+      ? { suggested_next_actions: suggestedNextActions }
+      : {}),
   };
 }
 
@@ -280,12 +283,22 @@ export function createVoiceBookingChangeToolPort(
       ctx: VoiceVerifiedExecutionContext,
     ): Promise<VoiceToolExecutionResult> {
       const corr = ctx.trusted.executionRef;
+      // Only the composed gateway owns the paired transaction and readbacks.
+      if (isReplacementTask(args.task_ref)) {
+        return rejected(
+          "prepare_booking_change",
+          "CAPABILITY_UNAVAILABLE",
+          "Use the session's replacement workflow.",
+          corr,
+        );
+      }
       const { voiceSessionId, resourceScopeId } = ctx.trusted;
 
-      const authorizedOrderIds = await options.authorization.listAuthorizedOrderIds(
-        voiceSessionId,
-        resourceScopeId,
-      );
+      const authorizedOrderIds =
+        await options.authorization.listAuthorizedOrderIds(
+          voiceSessionId,
+          resourceScopeId,
+        );
       if (!authorizedOrderIds.includes(args.booking_ref)) {
         return rejected(
           "prepare_booking_change",
@@ -418,12 +431,22 @@ export function createVoiceBookingChangeToolPort(
       ctx: VoiceVerifiedExecutionContext,
     ): Promise<VoiceToolExecutionResult> {
       const corr = ctx.trusted.executionRef;
+      // Only the composed gateway owns the paired transaction and readbacks.
+      if (isReplacementTask(args.task_ref)) {
+        return rejected(
+          "prepare_booking_cancellation",
+          "CAPABILITY_UNAVAILABLE",
+          "Use the session's replacement workflow.",
+          corr,
+        );
+      }
       const { voiceSessionId, resourceScopeId } = ctx.trusted;
 
-      const authorizedOrderIds = await options.authorization.listAuthorizedOrderIds(
-        voiceSessionId,
-        resourceScopeId,
-      );
+      const authorizedOrderIds =
+        await options.authorization.listAuthorizedOrderIds(
+          voiceSessionId,
+          resourceScopeId,
+        );
       if (!authorizedOrderIds.includes(args.booking_ref)) {
         return rejected(
           "prepare_booking_cancellation",
@@ -606,7 +629,11 @@ export function createVoiceBookingChangeEffectHandler(
       const stored = await options.repository.findProposalByRef(
         input.proposal.proposalRef,
       );
-      if (!stored || stored.payloadHash !== input.proposal.payloadHash) {
+      if (
+        !stored ||
+        isRebook(stored) ||
+        stored.payloadHash !== input.proposal.payloadHash
+      ) {
         throw new ApiRequestError(
           409,
           "VOICE_ACTION_PAYLOAD_CONFLICT",
@@ -707,7 +734,9 @@ export function createVoiceBookingChangeEffectHandler(
                 }
               : current.bookingRequirements;
           const resolvedPickupAddress = updatedPickup
-            ? ((updatedPickup.address as OwnedOrderRecord["pickup"] | undefined) ??
+            ? ((updatedPickup.address as
+                | OwnedOrderRecord["pickup"]
+                | undefined) ??
               (updatedPickup as unknown as OwnedOrderRecord["pickup"]))
             : current.pickup;
           const nextPickup =
@@ -720,7 +749,9 @@ export function createVoiceBookingChangeEffectHandler(
                 ? resolvedPickupAddress
                 : undefined;
           const resolvedDropoffAddress = updatedDropoff
-            ? ((updatedDropoff.address as OwnedOrderRecord["dropoff"] | undefined) ??
+            ? ((updatedDropoff.address as
+                | OwnedOrderRecord["dropoff"]
+                | undefined) ??
               (updatedDropoff as unknown as OwnedOrderRecord["dropoff"]))
             : undefined;
           const changedTiming =
@@ -816,7 +847,11 @@ export function createVoiceBookingCancellationEffectHandler(
       const stored = await options.repository.findProposalByRef(
         input.proposal.proposalRef,
       );
-      if (!stored || stored.payloadHash !== input.proposal.payloadHash) {
+      if (
+        !stored ||
+        isRebook(stored) ||
+        stored.payloadHash !== input.proposal.payloadHash
+      ) {
         throw new ApiRequestError(
           409,
           "VOICE_ACTION_PAYLOAD_CONFLICT",
@@ -875,7 +910,11 @@ export function createVoiceBookingCancellationEffectHandler(
       }
       const reEvaluated = isOrderCancelableWindow(currentOrder);
       if (!reEvaluated.cancelable) {
-        throw new ApiRequestError(409, "ORDER_VERSION_CHANGED", reEvaluated.policyNote);
+        throw new ApiRequestError(
+          409,
+          "ORDER_VERSION_CHANGED",
+          reEvaluated.policyNote,
+        );
       }
       if (
         reEvaluated.feeKnown !== expectedFeeKnown ||

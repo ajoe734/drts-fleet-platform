@@ -15,6 +15,7 @@ import {
 } from "@drts/contracts";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import {
+  beginPreflight,
   bookingCommand,
   isRebook,
   latestRequest,
@@ -31,7 +32,6 @@ import {
   verifiedBinding,
   type RebookBinding,
   type RebookRequest,
-  beginPreflight,
 } from "./voice-rebook-preflight";
 import { ApiRequestError } from "../../common/api-envelope";
 import { GeoService } from "../geo/geo.service";
@@ -1447,7 +1447,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const { voiceSessionId: sid, leaseEpoch } = context.claims;
     const corr = context.trustedContext.executionRef;
     const repo = this.booking!.repository;
-    const bookingRef = request?.publicProjection.booking_ref;
+    const bookingRef = request.publicProjection.booking_ref;
     if (
       !request.attemptRef ||
       !request.taskRef ||
@@ -1501,6 +1501,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const result = await this.qualifyReplacement(payload, locations, context);
     if (
       !result ||
+      // R03 supports a timing-only edit on an already qualified ordinary
+      // taxi. Do not turn that edit into a destructive two-step workflow.
+      (order.runtimeProfileCode === "ordinary_taxi" &&
+        order.bookingQualification &&
+        order.bookingRequirements &&
+        (order.serviceProductCode === "taxi_realtime" ||
+          order.serviceProductCode === "taxi_reservation")) ||
       result.bookingQualification.serviceProductCode ===
         order.serviceProductCode ||
       args.booker_contact_ref ||
@@ -1532,7 +1539,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     };
     const refs = rebookRefs(request.attemptRef);
     const summary = `一般計程車，${trip}`;
-    const readback = `原訂單 ${bookingRef} 已取消。請另行確認是否建立新訂單：${summary}。新單與派車都不保證成功。`;
+    const readback = `原訂單 ${bookingRef} 的取消與重訂分開處理。請另行確認是否建立新訂單：${summary}。新單與派車都不保證成功。`;
     const sealed = {
       ...payload,
       rebook,
@@ -2662,6 +2669,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             tx,
           );
           if (!effectOutcome.ok) {
+            if (proposal.effect === "create_booking" && isRebook(proposal)) {
+              const binding = proposal.payload.rebook as RebookBinding;
+              throw new ConfirmedEffectRejectedError({
+                ...effectOutcome,
+                data: {
+                  original_booking_ref: binding.bookingRef,
+                  original_status: "cancelled",
+                  cancellation_operation_ref: rebookRefs(binding.attemptRef)
+                    .cancelOp,
+                  operation_ref: proposal.operationRef,
+                  receipt_status: "failed",
+                },
+              });
+            }
             throw new ConfirmedEffectRejectedError(effectOutcome);
           }
           onConfirmedResult = effectOutcome;
@@ -2854,6 +2875,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           message:
             "Verified or asserted caller phone number is required to create a booking.",
         };
+      }
+      if (rebook) {
+        const original = await this.domain.ownedMobility
+          .getOrderForRead(rebook.bookingRef)
+          .catch(() => null);
+        if (
+          !original ||
+          original.orderId !== rebook.bookingRef ||
+          original.status !== "cancelled" ||
+          original.aggregateVersion !== rebook.originalVersion + 1
+        ) {
+          return {
+            ok: false,
+            errorCode: "ORDER_VERSION_CHANGED",
+            message: "請查詢原單的取消收據與最新狀態，未建立新單。",
+          };
+        }
       }
       const orderId = `ord_v_${randomUUID().slice(0, 12)}`;
       const payload = proposal.payload;
@@ -3053,7 +3091,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           const existing =
             await this.domain.ownedMobility.findOrderByVoiceIntentOrCallId(
               proposal.intentId,
-              callId,
+              rebook ? null : callId,
               tx,
             );
           if (!existing) throw err;
@@ -3061,6 +3099,19 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         } else {
           throw err;
         }
+      }
+      if (
+        rebook &&
+        (created.orderId === rebook.bookingRef ||
+          created.voiceIntentId !== proposal.intentId ||
+          created.callId !== callId ||
+          created.serviceProductCode !== rebook.product)
+      ) {
+        return {
+          ok: false,
+          errorCode: "ORDER_VERSION_CHANGED",
+          message: "新單與本次換車意圖不符，請查詢兩筆操作結果。",
+        };
       }
       await repo.bindIntentResource(
         {

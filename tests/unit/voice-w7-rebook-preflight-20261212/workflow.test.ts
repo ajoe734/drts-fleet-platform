@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { createVoiceBookingCancellationEffectHandler } from "../../../apps/api/src/modules/voice-booking/voice-booking-change-tools";
+import { createVoiceBookingCreateEffectHandler } from "../../../apps/api/src/modules/voice-booking/voice-booking-create-tools";
 import { fixture } from "./fixture";
 
 describe("VA-B11 guarded replacement through the production voice ports", () => {
@@ -258,6 +260,69 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
     }
   });
 
+  it("does not allow legacy independent handlers to consume either half of a replacement", async () => {
+    const h = fixture();
+    const { oldRef, newRef } = await h.pair();
+    const cancel = createVoiceBookingCancellationEffectHandler({
+      repository: h.repo,
+      orders: {} as never,
+    });
+    const create = createVoiceBookingCreateEffectHandler({
+      repository: h.repo,
+      ownedMobility: {} as never,
+      dbExecutor: {} as never,
+    });
+    for (const [handler, ref] of [
+      [cancel, oldRef],
+      [create, newRef],
+    ] as const) {
+      await expect(
+        handler.executeConfirmedEffect({
+          proposal: h.proposals.get(ref),
+        } as never),
+      ).rejects.toMatchObject({ code: "VOICE_ACTION_PAYLOAD_CONFLICT" });
+    }
+  });
+
+  it("does not consume an unanswered readback, including a rejected or corrected one", async () => {
+    const h = fixture();
+    const { oldRef } = await h.pair();
+    await h.present(oldRef);
+    expect((await h.confirm(oldRef)).error_code).toBe("CONFIRMATION_NOT_ARMED");
+    await h.arm(oldRef);
+    await h.run("respond_to_confirmation", {
+      proposal_ref: oldRef,
+      decision: "correct",
+    });
+    expect((await h.confirm(oldRef)).outcome).toBe("rejected");
+    expect(h.cancel).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "stale version",
+    "missing confirmation",
+    "foreign receipt",
+    "expired grant",
+  ])("will not reuse a cancellation for rebooking with %s", async (mode) => {
+    const h = fixture();
+    const { oldRef, newRef } = await h.pair();
+    const slot = await h.arm(oldRef);
+    expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
+    await h.arm(newRef);
+    if (mode === "stale version") h.order.aggregateVersion++;
+    if (mode === "missing confirmation")
+      h.slots.delete(String(slot.confirmation_id));
+    if (mode === "foreign receipt")
+      h.intents.get(h.proposals.get(oldRef)!.intentId)!.boundOrderId = "other";
+    if (mode === "expired grant") {
+      h.authorized.splice(0, 1);
+      expect((await h.confirm(oldRef)).outcome).toBe("rejected");
+    }
+    expect((await h.confirm(newRef, "yes-create")).outcome).toBe("rejected");
+    expect(h.create).not.toHaveBeenCalled();
+    expect(h.cancel).toHaveBeenCalledOnce();
+  });
+
   it("rechecks the second action after cancellation and never projects a failed creation as success", async () => {
     const h = fixture();
     const { oldRef, newRef } = await h.pair();
@@ -268,6 +333,13 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
     const result = await h.confirm(newRef, "yes-create");
     expect(result.error_code).toBe("CAPABILITY_UNAVAILABLE");
     expect(result.error_message).toContain("原單已取消");
+    expect(result.data).toMatchObject({
+      original_booking_ref: "original",
+      original_status: "cancelled",
+      cancellation_operation_ref: h.proposals.get(oldRef)!.operationRef,
+      operation_ref: h.proposals.get(newRef)!.operationRef,
+      receipt_status: "failed",
+    });
     expect(h.order.status).toBe("cancelled");
     expect(h.create).not.toHaveBeenCalled();
     expect(h.commands).toHaveLength(0);

@@ -9,6 +9,7 @@ import type {
   VoiceToolErrorCode,
   VoiceToolExecutionResult,
 } from "@drts/contracts";
+import { isRebook, isReplacementTask } from "./voice-rebook-preflight";
 import { ApiRequestError } from "../../common/api-envelope";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import { readFinalizedCallRecording } from "./voice-recording-context";
@@ -110,7 +111,9 @@ function ok(
     outcome: "ok",
     data,
     correlation_ref: correlationRef,
-    ...(suggestedNextActions ? { suggested_next_actions: suggestedNextActions } : {}),
+    ...(suggestedNextActions
+      ? { suggested_next_actions: suggestedNextActions }
+      : {}),
   };
 }
 
@@ -128,7 +131,9 @@ function rejected(
     error_message: message,
     data: {},
     correlation_ref: correlationRef,
-    ...(suggestedNextActions ? { suggested_next_actions: suggestedNextActions } : {}),
+    ...(suggestedNextActions
+      ? { suggested_next_actions: suggestedNextActions }
+      : {}),
   };
 }
 
@@ -205,6 +210,15 @@ export function createVoiceBookingCreateToolPort(
       ctx: VoiceVerifiedExecutionContext,
     ): Promise<VoiceToolExecutionResult> {
       const corr = ctx.trusted.executionRef;
+      // Only the composed gateway owns the paired transaction and readbacks.
+      if (isReplacementTask(args.task_ref)) {
+        return rejected(
+          "prepare_booking",
+          "CAPABILITY_UNAVAILABLE",
+          "Use the session's replacement workflow.",
+          corr,
+        );
+      }
       const voiceSessionId = ctx.trusted.voiceSessionId;
 
       const [pickupResolved, dropoffResolved] = await Promise.all([
@@ -328,15 +342,15 @@ export function createVoiceBookingCreateToolPort(
         payloadHash: computePayloadHash(payload),
         resourceVersions: {},
         policyVersion: qualified.bookingRequirements.policyVersion,
-        locationEvidenceRefs: [args.pickup_location_ref, args.dropoff_location_ref],
+        locationEvidenceRefs: [
+          args.pickup_location_ref,
+          args.dropoff_location_ref,
+        ],
         authoritativeReadback,
         readbackVersion: "v1",
         confirmationPurpose: "create_booking",
         expiresAt: new Date(
-          Math.min(
-            Date.parse(expiresAt),
-            nowFn() + proposalTtlMs,
-          ),
+          Math.min(Date.parse(expiresAt), nowFn() + proposalTtlMs),
         ).toISOString(),
       });
 
@@ -348,7 +362,8 @@ export function createVoiceBookingCreateToolPort(
           proposal_ref: proposal.proposalRef,
           effect: "create_booking",
           timing_mode: qualified.bookingQualification.timingMode,
-          service_product_code: qualified.bookingQualification.serviceProductCode,
+          service_product_code:
+            qualified.bookingQualification.serviceProductCode,
           authoritative_readback: authoritativeReadback,
           expires_at: proposal.expiresAt,
         },
@@ -360,7 +375,10 @@ export function createVoiceBookingCreateToolPort(
 }
 
 export interface CreateVoiceBookingCreateEffectHandlerOptions {
-  readonly repository: Pick<VoiceBookingRepository, "findProposalByRef" | "findSessionById">;
+  readonly repository: Pick<
+    VoiceBookingRepository,
+    "findProposalByRef" | "findSessionById"
+  >;
   readonly ownedMobility: {
     createVoiceOrder(
       order: OwnedOrderRecord,
@@ -410,7 +428,11 @@ export function createVoiceBookingCreateEffectHandler(
       const stored = await options.repository.findProposalByRef(
         input.proposal.proposalRef,
       );
-      if (!stored || stored.payloadHash !== input.proposal.payloadHash) {
+      if (
+        !stored ||
+        isRebook(stored) ||
+        stored.payloadHash !== input.proposal.payloadHash
+      ) {
         throw new ApiRequestError(
           409,
           "VOICE_ACTION_PAYLOAD_CONFLICT",
@@ -486,7 +508,10 @@ export function createVoiceBookingCreateEffectHandler(
           "voice-booking-create-tools:create_booking",
         );
       } catch (error) {
-        if (error instanceof ApiRequestError && error.code === "VOICE_ORDER_DUPLICATE_LINK") {
+        if (
+          error instanceof ApiRequestError &&
+          error.code === "VOICE_ORDER_DUPLICATE_LINK"
+        ) {
           created = await options.ownedMobility.getOrderForRead(orderId);
         } else {
           throw error;

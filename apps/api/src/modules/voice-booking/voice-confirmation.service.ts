@@ -35,7 +35,7 @@ import {
 } from "./voice-booking-draft.service";
 import { assertAutonomousServiceArea } from "../service-area/autonomous-service-area";
 import { canConfirmRebookStep } from "./voice-rebook-confirmation";
-import { isRebook } from "./voice-rebook-preflight";
+import { isRebook, type RebookBinding } from "./voice-rebook-preflight";
 import { VoiceEvidenceService } from "./voice-evidence.service";
 
 export const VOICE_CONFIRMATION_ACCESS = Symbol("VOICE_CONFIRMATION_ACCESS");
@@ -1114,6 +1114,30 @@ export class VoiceConfirmationService {
             tx,
           );
         if (recoveredReceipt && input.onConfirmed) {
+          if (isRebook(proposal)) {
+            const binding = proposal.payload.rebook as
+              | RebookBinding
+              | undefined;
+            if (
+              !binding ||
+              binding.callId !== session.callId ||
+              binding.lease !== session.leaseEpoch ||
+              !input.authorizedOrderIds?.includes(binding.bookingRef) ||
+              recoveredReceipt.operationRef !== proposal.operationRef ||
+              recoveredReceipt.taskRef !== proposal.taskRef ||
+              recoveredReceipt.effect !== proposal.effect ||
+              recoveredReceipt.state !== "succeeded" ||
+              !recoveredReceipt.resourceRef ||
+              (proposal.effect === "cancel_booking") !==
+                (recoveredReceipt.resourceRef === binding.bookingRef)
+            ) {
+              return {
+                ok: false,
+                errorCode: "RESOURCE_NOT_ACCESSIBLE",
+                message: "無法核對本次換車操作收據。",
+              };
+            }
+          }
           const priorConfirmation = await tx.query<{
             confirmation_id: string;
           }>(
