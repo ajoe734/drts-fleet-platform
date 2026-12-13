@@ -163,29 +163,34 @@ def check_idle(root, expected_pid, task, *, stopped=False):
         "auto_activate_reviewed_tooling") is True, "activation disabled")
 
 
-def check_startup_identity(root, live, old_pid, launched):
+def check_startup_identity(root, live, previous_pids, launched, *, stale_pid=None):
     """Allow a missing first tick or clean exit, but never a replacement."""
     current = pid()
-    if (not launched or launched == old_pid or current not in (0, launched)
-            or live["pid"] not in (None, launched)
-            or live.get("last_pid") not in (None, old_pid, launched)):
+    if (not launched or launched in previous_pids or current not in (0, launched)
+            or live["pid"] not in (None, launched, stale_pid)
+            or live.get("last_pid") not in (None, launched, *previous_pids)):
         raise SupervisorChanged("different supervisor")
     try:
         recorded = (root / ".orchestrator/supervisor.pid").read_text().strip()
     except FileNotFoundError:
         recorded = None
-    if recorded is not None and recorded != str(launched):
+    if recorded is not None and recorded != str(launched) and not (stale_pid and recorded == str(stale_pid)):
         raise SupervisorChanged("different supervisor PID file")
-    return current == live["pid"] == launched and recorded is not None
+    return current == live["pid"] == launched and recorded == str(launched)
 
 
-def check_health(root, old_pid, target, launched):
+def check_health(root, old_pid, target, launched, *, failed_pid=None):
     path = root / ".orchestrator"
+    # Only graceful shutdown writes last_pid. A crash can leave both the
+    # original shutdown record and the failed process's files until the
+    # restored supervisor publishes its own PID and first tick.
+    previous_pids = (old_pid, failed_pid) if failed_pid else (old_pid,)
     first = None
     for _ in range(45):
         sleep(1)
         live = load(path / "state.json")["supervisor"]
-        if check_startup_identity(root, live, old_pid, launched):
+        if check_startup_identity(root, live, previous_pids, launched, stale_pid=failed_pid):
+            failed_pid = None
             stamp = live["last_heartbeat_at"]
             if first and stamp > first:
                 require((root / ".artifacts/releases/active").resolve() == target, "selector changed")
@@ -304,15 +309,15 @@ def switch_and_check(args, lifecycle, source, target, lock, detail, task):
         fcntl.flock(lock, fcntl.LOCK_EX)
         if selected:
             require(active.resolve() == target, "selector changed")
-            check_startup_identity(root, check_work(root), args.pid, launched)
+            check_startup_identity(root, check_work(root), (args.pid,), launched)
             # Cancel a pending systemd restart even if the process has exited.
             control("stop", UNIT)
             with selection_transaction(root):
-                check_startup_identity(root, check_work(root), args.pid, launched)
+                check_startup_identity(root, check_work(root), (args.pid,), launched)
                 require(pid() == 0 and active.resolve() == target, "supervisor or selector changed")
                 lifecycle.select_release(args, source, verified=False, expected=target.name)
         if active.resolve() == source and not pid():
             fcntl.flock(lock, fcntl.LOCK_UN)
             control("start", UNIT)
-            check_health(root, launched or args.pid, source, pid())
+            check_health(root, args.pid, source, pid(), failed_pid=launched)
         raise

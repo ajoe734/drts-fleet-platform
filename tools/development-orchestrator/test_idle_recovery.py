@@ -554,10 +554,10 @@ class Activation(unittest.TestCase):
             return self.units
         if command == "stop":
             self.stops.append(self.main)
-            self.main = 0
-            live.update(last_pid=live["pid"], pid=None)
-            (self.runtime / "supervisor.pid").unlink(missing_ok=True)
-            self.save()
+            # A dead process cannot handle SIGTERM or clear its PID file.
+            if self.main:
+                self.exit_cleanly(live["pid"])
+                self.save()
             if len(self.stops) == 1:
                 self.after_stop()
         elif command == "start":
@@ -596,6 +596,46 @@ class Activation(unittest.TestCase):
     def test_dead_idle_process_rolls_back(self):
         self.on_tick = lambda: setattr(self, "main", 0)
         self.assert_rollback()
+        self.assertEqual(self.stops, [1, 0])
+        live = self.state["supervisor"]
+        self.assertEqual((live["last_pid"], live["pid"], live["last_heartbeat_at"]), (1, 3, "2"))
+
+    def test_crash_after_first_heartbeat_keeps_original_shutdown_record(self):
+        def crash():
+            if self.main:
+                self.heartbeat()
+                self.main = 0
+        self.on_tick = crash
+        self.assert_rollback()
+        live = self.state["supervisor"]
+        self.assertEqual((live["last_pid"], live["pid"], live["last_heartbeat_at"]), (1, 3, "3"))
+
+    def test_rollback_waits_for_crashed_pid_to_be_replaced_in_state(self):
+        def crash():
+            self.state["supervisor"].update(pid=2, last_heartbeat_at="1")
+            self.main = 0
+        def delayed_tick(seconds):
+            if self.starts[-1] == self.old:
+                # The restarted service has written its PID file, but its
+                # first tick has not yet persisted state.json.
+                rel.sleep.side_effect = self.tick
+                return
+            self.tick(seconds)
+        self.on_tick = crash
+        rel.sleep.side_effect = delayed_tick
+        self.assert_rollback()
+        self.assertEqual(self.state["supervisor"]["last_heartbeat_at"], "3")
+
+    def test_rollback_rejects_unrelated_shutdown_record(self):
+        def foreign_exit(seconds):
+            if self.starts[-1] == self.old:
+                self.state["supervisor"]["last_pid"] = 4
+            self.tick(seconds)
+        rel.sleep.side_effect = foreign_exit
+        self.on_tick = lambda: setattr(self, "main", 0)
+        with self.assertRaises(rel.SupervisorChanged):
+            self.activate()
+        self.assertEqual(self.starts, [self.new, self.old])
 
     def exit_cleanly(self, previous):
         self.main = 0
