@@ -20,6 +20,7 @@ import {
   assertHangupReplay,
   bindVoiceAudioReadback,
 } from "./readback";
+import { recordingFixture } from "./recording-fixture";
 import type { VoiceAudioFixture } from "./run-fixture";
 
 const tenantId = randomUUID();
@@ -298,6 +299,9 @@ function booking({
     },
     status: "assigned",
     aggregateVersion: 2,
+    recordingId: null as string | null,
+    recordingEvidenceRef: undefined as string | undefined,
+    complianceFlags: ["recording_pending"],
     bookingRequirements: requirements,
     passenger: { ...contact },
     luggageCount: 0,
@@ -593,6 +597,7 @@ function booking({
     intents,
     orderLinks,
     recording,
+    storage: { row, query, close, order },
     database: run.database,
     columns,
     taskReads,
@@ -1926,4 +1931,115 @@ describe("initial on-demand dispatch command (offline PG row boundary)", () => {
       "changed the committed booking or dispatch",
     );
   });
+});
+
+describe("recording completion during hangup replay (offline PG rows)", () => {
+  it.each(["before first read", "between reads", "already bound"])(
+    "checks the runner's session increment and order write (%s)",
+    async (timing) => {
+      const b = booking();
+      const { close } = b.storage;
+      const bound = timing === "already bound";
+      if (bound) {
+        Object.assign(b.order, {
+          recordingId: close.recordingId,
+          recordingEvidenceRef: "synthetic/manifest",
+          complianceFlags: ["recording_bound"],
+        });
+      } else b.pending();
+      const f = recordingFixture(fixture, b.storage);
+      const observe = () =>
+        f.reader.createdBooking({
+          ...input,
+          expectOffer: bound,
+          ...(bound && { initialDispatchJobId: "job" }),
+          ...(f.events.length && { close }),
+        });
+      const before = await observe();
+      const hangup = () =>
+        f.service.closeSessionWithFinalizeRecording({
+          ...close,
+          expectedSessionVersion: 4,
+          expectedLeaseEpoch: 1,
+        });
+      expect(await hangup()).toMatchObject({ deduped: false });
+      const early = timing === "before first read";
+      const pending = early ? null : await observe();
+      await f.appendClosure();
+      await f.complete();
+      const closed = pending ?? (await observe());
+      expect(await hangup()).toMatchObject({
+        deduped: true,
+        workItemEnqueued: false,
+      });
+      const after = await observe();
+      expect(f.events).toHaveLength(1);
+      expect(f.jobs).toHaveLength(1);
+      expect(f.patches).toHaveLength(bound ? 0 : 1);
+      expect(b.order.complianceFlags).toEqual(["recording_bound"]);
+      expect([
+        closed.hangup?.sessionVersion,
+        after.hangup?.sessionVersion,
+      ]).toEqual([early ? 6 : 5, 6]);
+      expect([
+        before.orderVersion,
+        closed.orderVersion,
+        after.orderVersion,
+      ]).toEqual(bound ? [2, 2, 2] : early ? [1, 2, 2] : [1, 1, 2]);
+      assertHangupReplay(before, closed, after);
+      assertHangupReplay(before, after, await observe());
+
+      const rejects = (changed: typeof after) =>
+        expect(() =>
+          assertHangupReplay(before, early ? changed : closed, changed),
+        ).toThrow();
+      for (const change of [
+        { orderVersion: 1 },
+        { orderVersion: 3 },
+        { orderRecordingSha256: "e".repeat(64) },
+        { receiptId: "different" },
+        { dispatchWorkId: "different" },
+        { dispatchJobs: [{ id: "different", status: "assigned" }] },
+      ])
+        rejects({ ...after, ...change });
+      if (!bound) {
+        const replaced = {
+          ...before,
+          orderRecordingSha256: computePayloadHash({
+            recordingId: "old",
+            recordingEvidenceRef: "old/manifest",
+          }),
+        };
+        expect(() =>
+          assertHangupReplay(
+            replaced,
+            early
+              ? closed
+              : {
+                  ...closed,
+                  orderRecordingSha256: replaced.orderRecordingSha256,
+                },
+            after,
+          ),
+        ).toThrow();
+        const unfinished = {
+          ...after,
+          hangup: { ...after.hangup!, completion: null, sessionVersion: 5 },
+        };
+        rejects(unfinished);
+      }
+      for (const flags of [
+        [],
+        ["recording_pending"],
+        ["recording_bound", "recording_pending"],
+        ["recording_bound", "recording_bound"],
+      ]) {
+        b.order.complianceFlags = flags;
+        await expect(observe()).rejects.toThrow("recording");
+      }
+      b.order.complianceFlags = ["recording_bound"];
+      b.order.recordingEvidenceRef = "other";
+      await expect(observe()).rejects.toThrow("differs from the order");
+    },
+  );
 });

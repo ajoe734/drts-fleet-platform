@@ -2,15 +2,7 @@ import type { Pool } from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseService } from "../../../../apps/api/src/common/db";
 import { computePayloadHash } from "../../../../apps/api/src/common/idempotency";
-import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
-import { OwnedMobilityRepository } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
-import { ServiceAreaService } from "../../../../apps/api/src/modules/service-area/service-area.service";
-import { ServiceProductService } from "../../../../apps/api/src/modules/service-product/service-product.service";
-import { VoiceBookingCommandService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
 import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
-import { VoiceCheckpointRepository } from "../../../../apps/api/src/modules/voice-booking/voice-checkpoint.repository";
-import { VoiceCommandRunnerService } from "../../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
-import { VoiceEvidenceService } from "../../../../apps/api/src/modules/voice-booking/voice-evidence.service";
 import { hostedControlUrl, withVoiceAudioDatabase } from "./postgres-run";
 import { assertHangupReplay, readHangup } from "./readback";
 
@@ -30,6 +22,7 @@ const replayFixture: Parameters<typeof assertHangupReplay>[0] = {
     recordingId: "recording",
     recordingEvidenceRef: "synthetic/manifest",
   }),
+  otherComplianceSha256: computePayloadHash([]),
   qualificationSha256: "a".repeat(64),
   requirementsSha256: "c".repeat(64),
   callState: "awaiting_dispatch",
@@ -392,144 +385,6 @@ describe("hangup readback (offline PG row boundary)", () => {
       await expect(replayWithStatus(status)).resolves.toBeUndefined();
     },
   );
-  it("accepts one session increment from the runner completing the same finalize_recording", async () => {
-    const job = {
-      ...work,
-      voice_session_id: session.voiceSessionId,
-      work_type: "finalize_recording",
-      attempt: 0,
-      lease_epoch: 0,
-    };
-    const observed = { ...session };
-    const audits: (typeof terminal)[] = [];
-    const call = { ...bound };
-    const first = await read([event], [setup, job]);
-    // Only the PG client and recorder are synthetic. Feed the runner's actual
-    // lease, completion, audit and session writes into the second observation.
-    const rows = (...values: unknown[]) => ({
-      rows: structuredClone(values),
-      rowCount: values.length,
-    });
-    async function query(text: string, params: unknown[] = []) {
-      const sql = text.trim().replace(/\s+/g, " ");
-      if (/^(BEGIN|COMMIT|ROLLBACK|SET LOCAL)/.test(sql)) return rows();
-      if (sql.startsWith("WITH candidate AS")) {
-        Object.assign(job, { status: "leased", attempt: 1, lease_epoch: 1 });
-        return rows(job);
-      }
-      if (sql.includes("to_regclass")) return rows({ exists: true });
-      if (sql.startsWith("INSERT INTO voice.phase1_work_item_attempt_audits")) {
-        if (sql.includes("'terminal', 'completed'")) {
-          expect(params).toEqual([job.work_id, job.attempt, job.lease_epoch]);
-          audits.push(terminal);
-        }
-        return rows();
-      }
-      if (sql.startsWith("SELECT s.call_id, scope.brand_id"))
-        return rows({
-          call_id: scope.callId,
-          brand_id: scope.brandId,
-          bound_order_id: payload.linkedOrderId,
-        });
-      if (
-        sql.startsWith("SELECT payload FROM voice.recording_continuation_event")
-      )
-        return rows({ payload: closure });
-      if (sql.startsWith("UPDATE voice.work_item SET status = 'completed'")) {
-        expect(params).toEqual([job.work_id, job.lease_epoch]);
-        expect(job.status).toBe("leased");
-        job.status = "completed";
-        return rows(job);
-      }
-      if (sql.startsWith("SELECT voice_session_id FROM voice.session"))
-        return rows({ voice_session_id: job.voice_session_id });
-      if (sql.startsWith("SELECT record FROM crm.phase1_call_sessions"))
-        return rows({ record: call });
-      if (sql.startsWith("UPDATE crm.phase1_call_sessions")) {
-        Object.assign(call, JSON.parse(String(params[1])));
-        return rows();
-      }
-      if (
-        sql.startsWith("UPDATE voice.session SET recording_state = 'finalized'")
-      ) {
-        expect(params).toEqual([session.voiceSessionId]);
-        expect(sql).toContain("session_version = session_version + 1");
-        observed.recordingState = "finalized";
-        observed.sessionVersion++;
-        return rows();
-      }
-      if (
-        sql.startsWith(
-          "SELECT record, aggregate_version FROM ops.phase1_owned_orders",
-        )
-      )
-        return rows({
-          record: { ...bound, complianceFlags: ["recording_bound"] },
-          aggregate_version: 2,
-        });
-      throw new Error("Unexpected recording query or order rewrite");
-    }
-    const db = new DatabaseService({
-      query,
-      connect: async () => ({ query, release() {} }),
-    } as unknown as Pool);
-    const voice = new VoiceBookingRepository(db);
-    const commands = new VoiceBookingCommandService(
-      voice,
-      new VoiceEvidenceService(new VoiceCheckpointRepository(db), voice),
-      new ServiceProductService(new AuditNotificationService()),
-      new ServiceAreaService(),
-    );
-    const runner = new VoiceCommandRunnerService(
-      commands,
-      new OwnedMobilityRepository(db),
-      undefined,
-      undefined,
-      undefined,
-      {
-        async finalizeRecording(args) {
-          expect(args.scope).toEqual(scope);
-          const { endedAt, closedEventId, endMs } = closure.payload;
-          return {
-            scope,
-            recordingId: scope.recordingId,
-            verifiedAt: endedAt,
-            coverage: {
-              startMs: 0,
-              endMs,
-              channels: ["inbound", "outbound"],
-              closedEventId,
-              endedAt,
-            },
-            manifestRef: {
-              objectKey: bound.recordingEvidenceRef,
-              objectVersion: "1",
-              checksum: "a".repeat(64),
-              byteLength: 64,
-              durableAt: endedAt,
-            },
-          };
-        },
-      },
-    );
-    expect(
-      await runner.runOnce({ supportedTypes: ["finalize_recording"] }),
-    ).toMatchObject({ success: true, workId: work.work_id });
-    expect(job.status).toBe("completed");
-    expect(audits).toHaveLength(1);
-    expect(observed.sessionVersion).toBe(session.sessionVersion + 1);
-    const after = await read([event], [setup, job], [closure], {
-      observed,
-      audits,
-      call,
-    });
-    assertHangupReplay(
-      replayFixture,
-      { ...closed, hangup: first },
-      { ...closed, hangup: after },
-    );
-  });
-
   it.each([
     { fault: "missing terminal audit", audits: [] },
     {

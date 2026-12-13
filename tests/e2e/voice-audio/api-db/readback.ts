@@ -534,6 +534,40 @@ async function readInitialDispatchId(
   return record.recordId;
 }
 
+// executeConfirmedProposalEffect omits the manifest until the first binding.
+// Reserve this digest for that exact, validated state.
+const pendingRecordingSha256 = computePayloadHash({ recordingId: null });
+
+function readOrderRecording(order: OwnedOrderRecord) {
+  const { recordingId, complianceFlags } = order;
+  const manifest =
+    "recordingEvidenceRef" in order ? order.recordingEvidenceRef : undefined;
+  const pending = recordingId === null;
+  requireState(
+    Array.isArray(complianceFlags) &&
+      complianceFlags.every((flag) => typeof flag === "string") &&
+      isDeepStrictEqual(
+        complianceFlags.filter((flag) => flag.startsWith("recording_")),
+        [pending ? "recording_pending" : "recording_bound"],
+      ) &&
+      (pending
+        ? manifest === undefined
+        : typeof recordingId === "string" &&
+          recordingId.trim() &&
+          typeof manifest === "string" &&
+          manifest.trim()),
+    "Order recording identity, manifest and compliance flags disagree",
+  );
+  return {
+    orderRecordingSha256: pending
+      ? pendingRecordingSha256
+      : computePayloadHash({ recordingId, recordingEvidenceRef: manifest }),
+    otherComplianceSha256: computePayloadHash(
+      complianceFlags.filter((flag) => !flag.startsWith("recording_")),
+    ),
+  };
+}
+
 interface FinalizationWork {
   work_id: string;
   dedupe_key: string;
@@ -976,16 +1010,11 @@ export function bindVoiceAudioReadback(
           input,
           voice,
         );
-        const orderRecordingSha256 = computePayloadHash({
-          recordingId: order.recordingId,
-          recordingEvidenceRef:
-            "recordingEvidenceRef" in order
-              ? order.recordingEvidenceRef
-              : undefined,
-        });
+        const recording = readOrderRecording(order);
         requireState(
           !hangup?.completion ||
-            hangup.completion.recordingSha256 === orderRecordingSha256,
+            hangup.completion.recordingSha256 ===
+              recording.orderRecordingSha256,
           "Completed finalize_recording differs from the order's recording",
         );
         return {
@@ -1000,7 +1029,7 @@ export function bindVoiceAudioReadback(
           orderId: order.orderId,
           orderVersion: order.aggregateVersion,
           orderStatus: order.status,
-          orderRecordingSha256,
+          ...recording,
           qualificationSha256,
           requirementsSha256,
           callState: session.dialogState,
@@ -1247,25 +1276,38 @@ export function assertHangupReplay(
     closureSha256: closed.hangup.closureSha256 ?? after.hangup.closureSha256,
   };
   requireState(
-    (!completedNow ||
-      (completedNow.attemptId &&
-        after.hangup.closureSha256 &&
-        completedNow.recordingSha256 === closed.orderRecordingSha256)) &&
-      isDeepStrictEqual(expectedHangup, after.hangup),
+    isDeepStrictEqual(expectedHangup, after.hangup),
     "Hangup replay changed the close event or finalize_recording work",
   );
-  // The comparison happens after real replay through the normal API. A
-  // changed receipt, second order, dispatch job, assignment or task fails.
-  if (
-    !isDeepStrictEqual(
-      { ...before, callState: "closed", hangup: closed.hangup },
-      closed,
-    ) ||
-    !isDeepStrictEqual({ ...closed, hangup: expectedHangup }, after)
-  ) {
-    // Keep discrepancies out of the error text. Rows are returned as safe
-    // evidence by createdBooking when the caller needs to diagnose a failure.
-    throw new Error(
+
+  // The runner can commit on either side of the first post-close read.
+  // Derive both expected orders from the original, so the binding can
+  // advance the version exactly once and never replace a prior recording.
+  for (const snapshot of [closed, after]) {
+    const hangup = snapshot.hangup!;
+    const completion = hangup.completion;
+    requireState(
+      !completion ||
+        (completion.attemptId &&
+          hangup.closureSha256 &&
+          hangup.recordingState === "finalized" &&
+          completion.recordingSha256 !== pendingRecordingSha256 &&
+          completion.recordingSha256 === snapshot.orderRecordingSha256),
+      "Hangup replay changed the close event or finalize_recording work",
+    );
+    const firstBinding =
+      before.orderRecordingSha256 === pendingRecordingSha256 && completion;
+    const expected = {
+      ...before,
+      callState: "closed",
+      hangup,
+      ...(firstBinding && {
+        orderRecordingSha256: firstBinding.recordingSha256,
+        orderVersion: before.orderVersion + 1,
+      }),
+    };
+    requireState(
+      isDeepStrictEqual(expected, snapshot),
       "Hangup replay changed the committed booking or dispatch readback",
     );
   }
