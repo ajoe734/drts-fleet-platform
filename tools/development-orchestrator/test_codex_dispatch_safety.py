@@ -346,7 +346,7 @@ class DispatchSafetyTests(unittest.TestCase):
     def test_invalid_approval_value_cools_only_after_exit(self):
         log = self.root / "worker.log"
         log.write_text("error: invalid value 'on-failure' for '--ask-for-approval <APPROVAL_POLICY>'\n"
-                       "  [possible values: untrusted, on-request, never]\n")
+                       "  [possible values: on-request, never]\n")
         worker = {"mode": "codex", "log_path": str(log), "status": "running",
                   "metadata": {"codex_launch_key": "launch"}}
         signal = runtime.detect_worker_failure_signal(worker)
@@ -373,14 +373,20 @@ class DispatchSafetyTests(unittest.TestCase):
             json.dumps({"type": "turn.failed", "error": {
                 "message": "The 'old' model is not supported when using Codex with a ChatGPT account."}}),
         ])
-        log.write_text(rejection)
+        log.write_text("Reading additional input from stdin...\n" + rejection)
         self.assertEqual(runtime.detect_worker_failure_signal(worker).source, "codex_startup")
         invalid = "error: invalid value 'on-failure' for '--ask-for-approval <APPROVAL_POLICY>'"
-        for output in (rejection, invalid):
+        sandbox = "error: invalid value 'invalid' for '--sandbox <SANDBOX_MODE>'"
+        log.write_text(sandbox)
+        with self.subTest(native="sandbox"):
+            self.assertIsNotNone(runtime.detect_worker_failure_signal(worker))
+            self.assertEqual(runtime.detect_worker_failure_signal(worker).source, "codex_startup")
+        for output in (rejection, invalid, sandbox):
             tool = json.dumps({"type": "item.completed", "item": {"type": "command_execution",
                                                                  "aggregated_output": output}})
             for text in ('exec\n/bin/bash -lc "cat old.log" in /repo\n succeeded in 0ms:\n' + output,
-                         'tokens used\n' + output, tool, tool + "\n" + rejection):
+                         'tokens used\n' + output, "Here is the previous run:\n" + output,
+                         tool, tool + "\n" + rejection, output + '\n{"type":"turn.completed"}'):
                 with self.subTest(text=text):
                     log.write_text(text)
                     self.assertIsNone(runtime.detect_worker_failure_signal(worker))
