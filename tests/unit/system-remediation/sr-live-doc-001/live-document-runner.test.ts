@@ -43,10 +43,7 @@ describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
     vi.unstubAllEnvs();
   });
 
-  it("verifies the PDF download HMAC but rejects the same bytes for independent signing", async () => {
-    const tenantId = "tenant-offline";
-    const signingSecret = randomBytes(32).toString("hex");
-    vi.stubEnv("CONTROLLED_DOWNLOAD_SIGNING_SECRET", signingSecret);
+  async function renderStatement(tenantId: string) {
     const service = new BillingSettlementService(
       new AuditNotificationService(),
     );
@@ -94,6 +91,14 @@ describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
     headers.set("content-type", file.getHeaders().type ?? "");
     headers.delete("x-drts-download-url");
     headers.set("x-drts-candidate-sha", candidateSha);
+    return { bytes, headers };
+  }
+
+  it("verifies the PDF download HMAC but rejects the same bytes for independent signing", async () => {
+    const tenantId = "tenant-offline";
+    const signingSecret = randomBytes(32).toString("hex");
+    vi.stubEnv("CONTROLLED_DOWNLOAD_SIGNING_SECRET", signingSecret);
+    const { bytes, headers } = await renderStatement(tenantId);
     const download = await downloadArtifact(
       statementUrl,
       {},
@@ -116,6 +121,7 @@ describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
     };
     expect(claims.subjectId).toBe(`settlement-statement-${tenantId}-2026-08`);
     expect(claims.manifestHash).toBe(sha256Hex(download.bytes!));
+    expect(claims.signature).toMatch(/^[a-f0-9]{64}$/);
     expect(
       verifyControlledDownloadSignature(claims, { signingSecret }),
     ).toEqual({
@@ -236,6 +242,21 @@ describe("SR-LIVE-DOC-RUNNER-001: live-document-runner adapters (test doubles on
   });
 
   describe("runIndependentBankVerifier + liveSigningGatePassed", () => {
+    it("distinguishes a missing text manifest from a PDF or a proven digest mismatch", () => {
+      const outcome = runIndependentBankVerifier({
+        verifierScriptPath: VERIFIER_SCRIPT_PATH,
+        artifactBytes: Buffer.from("Statement without a manifest"),
+      });
+      expect(outcome.exitCode).toBe(1);
+      expect(outcome.stderr).toContain(
+        "Missing manifest delimiter in artifact",
+      );
+      expect(outcome.diagnostic).toBe("INVALID_TEXT_MANIFEST");
+      expect(outcome.hashMatch).toBeNull();
+      expect(outcome.signatureVerified).toBeNull();
+      expect(liveSigningGatePassed(outcome)).toBe(false);
+    });
+
     it("clears the live signing gate for a genuinely SIGNED, untampered artifact with the correct public key", () => {
       const keyPair = generateKeyPairSync("rsa", {
         modulusLength: 2048,
@@ -260,6 +281,37 @@ describe("SR-LIVE-DOC-RUNNER-001: live-document-runner adapters (test doubles on
       expect(outcome.signatureVerified).toBe(true);
       expect(outcome.signatureStatus).toBe("SIGNED");
       expect(liveSigningGatePassed(outcome)).toBe(true);
+    });
+
+    it("rejects a SIGNED manifest without the public key or signature bytes", () => {
+      const { publicKey, privateKey } = generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      const text = buildArtifactText("OFFLINE STATEMENT", {
+        signingConfig: { privateKeyPem: privateKey, keyId: "offline" },
+      });
+      const noKey = runIndependentBankVerifier({
+        verifierScriptPath: VERIFIER_SCRIPT_PATH,
+        artifactBytes: Buffer.from(text),
+      });
+      expect(noKey.stdout).toContain("no public key was supplied");
+      expect(noKey.exitCode).toBe(1);
+      expect(liveSigningGatePassed(noKey)).toBe(false);
+
+      const noSignature = runIndependentBankVerifier({
+        verifierScriptPath: VERIFIER_SCRIPT_PATH,
+        artifactBytes: Buffer.from(text.replace(/^Digital Signature.*$/m, "")),
+        publicKeyPem: publicKey,
+      });
+      expect(noSignature.exitCode).toBe(1);
+      expect(noSignature.hashMatch).toBe(true);
+      expect(noSignature.signatureVerified).toBe(false);
+      expect(noSignature.stdout).toContain(
+        "OpenSSL Signature Verification: FAILED",
+      );
+      expect(liveSigningGatePassed(noSignature)).toBe(false);
     });
 
     it("does not clear the live signing gate for an explicitly UNSIGNED artifact, even though the artifact is itself valid", () => {

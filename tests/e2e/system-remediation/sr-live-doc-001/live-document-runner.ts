@@ -215,6 +215,7 @@ export function runIndependentBankVerifier(
     // process result and never report a digest mismatch for an unparsed PDF.
     if (
       !ok &&
+      !stdout &&
       (stderr.includes("UnicodeDecodeError:") ||
         stderr.includes("ValueError: Missing manifest delimiter in artifact"))
     ) {
