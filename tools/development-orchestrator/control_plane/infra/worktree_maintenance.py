@@ -331,7 +331,6 @@ def _worktree_changed_paths_for_archive(worktree: Path) -> list[str]:
 
 
 def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[Path | None, list[str]]:
-    warnings: list[str] = []
     archive_root = _worktree_archive_root(settings)
     try:
         archive_root.mkdir(parents=True, exist_ok=True)
@@ -346,6 +345,22 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
     except OSError as exc:
         return None, [f"archive directory unavailable: {exc}"]
 
+    # Only this attempt's directory belongs to us. A failed retry must not
+    # consume the retention budget of earlier, recoverable archives.
+    complete = False
+    try:
+        warnings = _write_worktree_archive(worktree, archive_dir, settings)
+        if warnings:
+            return None, warnings
+        complete = True
+        return archive_dir, warnings
+    finally:
+        if not complete:
+            shutil.rmtree(archive_dir, ignore_errors=True)
+
+
+def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[str, Any]) -> list[str]:
+    warnings: list[str] = []
     snapshots = (
         (["status", "--short", "--branch", "--untracked-files=all"], "git-status.txt"),
         (["diff", "--binary", "--full-index"], "git-diff.patch"),
@@ -363,7 +378,7 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
                 )
                 os.fsync(snapshot.fileno())
         except (OSError, subprocess.SubprocessError) as exc:
-            return None, [f"{filename}: {exc}"]
+            return [f"{filename}: {exc}"]
 
     max_files = max(0, int(settings.get("max_copied_files_per_archive", 200)))
     max_file_bytes = max(0, int(settings.get("max_copied_file_bytes", 2 * 1024 * 1024)))
@@ -388,7 +403,7 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
             try:
                 target = os.readlink(source)
             except OSError as exc:
-                return None, [f"readlink {rel_path}: {exc}"]
+                return [f"readlink {rel_path}: {exc}"]
             manifest["copied_files"].append({"path": rel_path, "kind": "symlink", "target": target})
             copied_entries += 1
             continue
@@ -408,7 +423,7 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
         try:
             size = source.stat().st_size
         except OSError as exc:
-            return None, [f"stat {rel_path}: {exc}"]
+            return [f"stat {rel_path}: {exc}"]
         if max_file_bytes and size > max_file_bytes:
             manifest["skipped_files"].append({"path": rel_path, "reason": f"file_too_large:{size}"})
             continue
@@ -420,7 +435,7 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
         except OSError as exc:
-            return None, [f"copy {rel_path}: {exc}"]
+            return [f"copy {rel_path}: {exc}"]
         manifest["copied_files"].append({"path": rel_path, "kind": "file", "size": size})
         copied_entries += 1
         copied_bytes += size
@@ -432,8 +447,8 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
             encoding="utf-8",
         )
     except OSError as exc:
-        return None, [f"manifest.json: {exc}"]
-    return archive_dir, warnings
+        return [f"manifest.json: {exc}"]
+    return warnings
 
 
 def _cleanup_registered_worktree(

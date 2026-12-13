@@ -208,9 +208,10 @@ class DiskGuardTests(unittest.TestCase):
             for path in (dirty, clean):
                 _git(root, "worktree", "add", "--detach", str(path), "dev")
             (dirty / "scratch").write_bytes(b"keep \xff\r\n")
+            archive_root = Path(tmpdir) / "archive"
             with mock.patch.object(worktree_maintenance.os, "fsync", side_effect=OSError("disk full")):
                 outcome = worktree_maintenance.release_inactive_worker_worktrees(
-                    self._repo_config(root), {"workers": {}}, {"archive_root": str(Path(tmpdir) / "archive")},
+                    self._repo_config(root), {"workers": {}}, {"archive_root": str(archive_root)},
                 )
             self.assertEqual(outcome["failed"], 1)
             self.assertEqual(outcome["removed"], 1)
@@ -218,35 +219,67 @@ class DiskGuardTests(unittest.TestCase):
             self.assertIn("disk full", str(outcome["errors"]))
             self.assertFalse(clean.exists())
             self.assertEqual((dirty / "scratch").read_bytes(), b"keep \xff\r\n")
+            self.assertEqual(list(archive_root.iterdir()), [])
 
-    def test_snapshot_command_copy_and_manifest_failures_never_authorize_removal(self) -> None:
+    def test_failed_archive_retries_keep_only_the_previous_complete_archive(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "repo"
             root.mkdir()
             self._init_repo(root)
             dirty = root / "dirty"
             _git(root, "worktree", "add", "--detach", str(dirty), "dev")
+            archive_root = Path(tmpdir) / "archive"
+            settings = {"archive_root": str(archive_root), "remove_dirty_worktrees": True}
+            (dirty / "scratch").write_bytes(b"previous")
+            previous, warnings = worktree_maintenance._archive_dirty_worktree(dirty, settings)
+            self.assertEqual(warnings, [])
+            self.assertIsNotNone(previous)
             (dirty / "scratch").write_bytes(b"local-only")
             run = subprocess.run
 
-            def fail_snapshot(*args, **kwargs):
-                if "stdout" in kwargs and kwargs["stdout"] is not None:
-                    raise subprocess.CalledProcessError(1, args[0])
-                return run(*args, **kwargs)
+            def fail_git_command(*args):
+                def run_git(command, **kwargs):
+                    if command == ["git", *args]:
+                        if kwargs.get("check"):
+                            raise subprocess.CalledProcessError(1, command)
+                        return subprocess.CompletedProcess(command, 1, "", "failed")
+                    return run(command, **kwargs)
 
-            for failure in (
-                mock.patch.object(subprocess, "run", side_effect=fail_snapshot),
-                mock.patch.object(worktree_maintenance.shutil, "copy2", side_effect=OSError("copy failed")),
-                mock.patch.object(Path, "write_text", side_effect=OSError("manifest failed")),
+                return mock.patch.object(subprocess, "run", side_effect=run_git)
+
+            for error, failure in (
+                ("git-diff-cached.patch", fail_git_command("diff", "--cached", "--binary", "--full-index")),
+                ("--name-only", fail_git_command("diff", "--name-only")),
+                ("copy failed", mock.patch.object(worktree_maintenance.shutil, "copy2", side_effect=OSError("copy failed"))),
+                ("manifest failed", mock.patch.object(Path, "write_text", side_effect=OSError("manifest failed"))),
             ):
-                with self.subTest(failure=failure), failure:
-                    outcome = worktree_maintenance._cleanup_registered_worktree(
-                        root, dirty, {"archive_root": str(Path(tmpdir) / "archive"), "remove_dirty_worktrees": True},
-                    )
+                with self.subTest(error=error), failure:
+                    outcome = worktree_maintenance._cleanup_registered_worktree(root, dirty, settings)
                     self.assertFalse(outcome["removed"])
                     self.assertIsNone(outcome["archived"])
-                    self.assertTrue(outcome["error"])
+                    self.assertIn(error, outcome["error"])
                     self.assertEqual((dirty / "scratch").read_bytes(), b"local-only")
+                    self.assertEqual(list(archive_root.iterdir()), [previous])
+                    self.assertEqual((previous / "files" / "scratch").read_bytes(), b"previous")
+
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued symlink targets")
+    def test_manifest_encoding_error_discards_only_the_partial_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            self._init_repo(root)
+            dirty = root / "dirty"
+            _git(root, "worktree", "add", "--detach", str(dirty), "dev")
+            os.symlink(b"target-\xff", dirty / "link")
+            archive_root = Path(tmpdir) / "archive"
+            outcome = worktree_maintenance._cleanup_registered_worktree(
+                root, dirty, {"archive_root": str(archive_root)},
+            )
+            self.assertFalse(outcome["removed"])
+            self.assertIsNone(outcome["archived"])
+            self.assertIn("encode", outcome["error"])
+            self.assertEqual(os.readlink(os.fsencode(dirty / "link")), b"target-\xff")
+            self.assertEqual(list(archive_root.iterdir()), [])
 
     def test_release_skips_worktree_whose_add_is_still_in_progress(self) -> None:
         """A live `git worktree add` holds `initializing`; do not race it."""
