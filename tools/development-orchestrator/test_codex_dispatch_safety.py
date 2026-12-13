@@ -1210,6 +1210,127 @@ class DispatchSafetyTests(unittest.TestCase):
         return {"id": "T", "status": "in_progress", "owner": "Codex", "reviewer": "Codex2",
                 "mutates_canonical": True, "write_scopes": ["a.py", "b.py"], "execution_branch": "codex/original"}
 
+    def _startup_tasks(self, secondary="old"):
+        task = self._writing_task()
+        self._task_tick_setup(task)
+        self.config["providers"]["codex2"]["codex"]["model"] = secondary
+        self.base.write_text(json.dumps(self.config))
+        self.reload = runtime.ModelReload(str(self.base))
+        other = dict(task, id="U", write_scopes=["u.py"], execution_branch="codex2/u",
+                     owner="Codex2", reviewer="Codex")
+        return task, other, self._chair_tick(0)
+
+    def _model_rejection(self, worker):
+        model = worker["metadata"]["codex_model"]
+        message = f"The '{model}' model is not supported when using Codex with a ChatGPT account."
+        return json.dumps({"type": "turn.failed", "error": {"message": message}})
+
+    def _check_startup_replacement(self, *, blocked=False, secondary="old"):
+        task, other, state = self._startup_tasks(secondary)
+        failed, = state["workers"].values()
+        key = failed["metadata"]["codex_launch_key"]
+        if blocked:
+            task["status"] = "blocked"
+            self.board["tasks"].append(dict(other, owner="Codex", reviewer="Codex2", execution_branch="codex/u"))
+        else:
+            task.update(owner="Codex2", reviewer="Codex")
+        state = self._chair_exit(state, self._model_rejection(failed) if blocked else STARTUP_LOG)
+        self.assertNotIn(failed["queue_event_id"], state["queue"]["events"])
+        replacement, = state["queue"]["events"]
+        state = self._chair_tick(4)
+        if secondary == "old":
+            self.spawn.assert_called_once()
+            self.assertEqual(state["queue"]["events"][replacement]["status"], "waiting_capacity")
+        self.assertEqual(codex._PREFLIGHT[key][0], 302)
+        if blocked:
+            self.config = self._reload_primary()
+            resume = 62
+        elif secondary == "old":
+            for seconds in (242, 301):
+                self._chair_tick(seconds)
+                self.spawn.assert_called_once()
+            resume = 302
+        else:
+            resume = 4
+        for seconds in (resume, resume + 2):
+            state = self._chair_tick(seconds)
+            self.assertEqual(list(state["queue"]["events"]), [replacement])
+            worker, = (w for w in state["workers"].values() if w["status"] == "running")
+            self.assertEqual((worker["queue_event_id"], worker["task_id"], worker["agent_id"]),
+                             (replacement, "U", "codex") if blocked else (replacement, "T", "codex2"))
+            self.assertEqual((worker["attempt_count"], worker["retry_count"]), (1, 0))
+            self.assertEqual(worker["metadata"]["codex_launch_key"] == key, resume == 302)
+            self.assertEqual(self.spawn.call_count, 2)
+
+    def test_startup_reassigned_waits_until_expiry(self):
+        self._check_startup_replacement()
+
+    def test_startup_blocked_releases_slot_for_repaired_model(self):
+        self._check_startup_replacement(blocked=True)
+
+    def test_startup_reassigned_to_other_model_keeps_old_cooldown(self):
+        self._check_startup_replacement(secondary="new")
+
+    def _check_startup_before_retry(self, *, secondary="old", reload=False, live=False, quoted=False):
+        _, other, state = self._startup_tasks(secondary)
+        state = self._chair_exit(state, TIMEOUT_LOG, seconds=1)
+        parent, = state["workers"].values()
+        self.assertEqual(parent["status"], "retry_backoff")
+        self.board["tasks"].append(other)
+        state = self._chair_tick(2)
+        sibling, = (w for w in state["workers"].values() if w["status"] == "running")
+        if reload:
+            self.config = self._reload_primary()
+        log = Path(sibling["log_path"])
+        diagnostic = self._model_rejection(sibling) if reload else STARTUP_LOG
+        if quoted:
+            diagnostic = json.dumps({"type": "item.completed", "item": {
+                "type": "command_execution", "aggregated_output": diagnostic}})
+            other["status"] = "blocked"
+        log.write_text(diagnostic + "\n")
+        if not live:
+            self.alive.side_effect = lambda pid: pid > sibling["pid"]
+        if not quoted:
+            self.assertEqual(runtime.detect_worker_failure_signal(sibling).source, "codex_startup")
+        state = self._chair_tick(6)
+        log.unlink()
+        key = sibling["metadata"]["codex_launch_key"]
+        held = not live and not quoted and (secondary == "old" or reload)
+        if held:
+            for seconds in (8, 246, 291, 305):
+                self.assertEqual(self.spawn.call_count, 2)
+                self.assertEqual(codex._PREFLIGHT[key][0], 306)
+                waiting = state["workers"][parent["run_id"]]
+                self.assertEqual((waiting["status"], waiting["queue_event_id"], waiting["attempt_count"],
+                                  waiting["retry_count"]), ("retry_backoff", parent["queue_event_id"], 1, 1))
+                self.assertEqual(state["queue"]["events"][sibling["queue_event_id"]]["status"], "waiting_capacity")
+                state = self._chair_tick(seconds)
+            self.assertEqual(self.spawn.call_count, 2)
+            state = self._chair_tick(306)
+        elif live or quoted:
+            self.assertFalse(codex._PREFLIGHT[key][2])
+        for current in (state, self._chair_tick(308 if held else 8)):
+            retried, = (w for w in current["workers"].values() if w["task_id"] == "T" and w["status"] == "running")
+            self.assertEqual((retried["queue_event_id"], retried["attempt_count"], retried["retry_count"]),
+                             (parent["queue_event_id"], 2, 1))
+            self.assertEqual(retried["metadata"]["codex_model"], "new" if reload else "old")
+            self.assertEqual(self.spawn.call_count, 4 if held else 3)
+
+    def test_startup_exit_precedes_due_retry(self):
+        self._check_startup_before_retry()
+
+    def test_startup_exit_precedes_retry_reloaded_to_same_model(self):
+        self._check_startup_before_retry(secondary="new", reload=True)
+
+    def test_startup_exit_allows_retry_on_different_model(self):
+        self._check_startup_before_retry(secondary="new")
+
+    def test_startup_live_sibling_does_not_delay_retry(self):
+        self._check_startup_before_retry(live=True)
+
+    def test_startup_quoted_tool_output_does_not_delay_retry(self):
+        self._check_startup_before_retry(quoted=True)
+
     def test_task_contract_probe_scope_reduced(self):
         self._check_task_model_probe(self._writing_task(), change={"write_scopes": ["a.py"]})
 
