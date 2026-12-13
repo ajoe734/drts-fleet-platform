@@ -268,7 +268,63 @@ class DispatchSafetyTests(unittest.TestCase):
         for seconds in (65, 130, 960, 1800):
             state = self._chair_tick(seconds)
         self._assert_approval_worker(state, "codex2", 1)
-        self.assertEqual(self.probe.call_count, 4)
+        # At most one new check per model after the 60s cache expires.
+        self.assertLessEqual(self.probe.call_count, 6)
+
+    def test_chair_approval_uses_spare_slot_without_displacing_work(self):
+        self._chair_setup()
+        runtime.enqueue_event(self.config, {"event_id": "job", "target_agent": "codex2",
+                                            "message": "unrelated", "context_files": ["x"]})
+        state = self._chair_tick(0, approval=True)
+        busy, = state["workers"].values()
+        self.assertEqual(busy["queue_event_id"], "job")
+        self._chair_tick(2)
+        self.spawn.assert_called_once()
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent_by_lane": {"codex2": 2}}
+        for seconds in (4, 65):
+            state = self._chair_tick(seconds)
+            active = state["chair_review"]["active_review"]
+            self.assertEqual(active["agent_id"], "codex2")
+            self.assertEqual(state["workers"][busy["run_id"]]["status"], "running")
+            self.assertEqual({w["queue_event_id"] for w in state["workers"].values()},
+                             {"job", active["queue_event_id"]})
+            self.assertEqual(self.spawn.call_count, 2)
+
+    def test_chair_approval_keeps_original_if_both_lanes_recover(self):
+        self._chair_setup(secondary="old")
+        original = self._chair_tick(0, approval=True)["chair_review"]["active_review"]
+        self.local.write_text(json.dumps({"providers": {
+            lane: {"codex": {"model": "new"}} for lane in ("codex", "codex2")}}))
+        self.assertIs(self.reload.poll(self.config), self.config)
+        self.config = self.reload.poll(self.config)
+        for seconds in (65, 67):
+            state = self._chair_tick(seconds)
+            self.assertEqual(state["chair_review"]["active_review"], original)
+            self._assert_approval_worker(state, "codex", 1)
+
+    def test_chair_approval_resolved_during_wait_is_not_dispatched(self):
+        self._chair_setup()
+        state = self._chair_tick(0, approval=True)
+        original = state["chair_review"]["active_review"]
+        runtime.resolve_approval(self.config, "A", decision="deny")
+        self.config = self._reload_primary()
+        state = self._chair_tick(65)
+        self.assertNotIn(original["queue_event_id"], state["queue"]["events"])
+        self.assertFalse(any(w["request_snapshot"]["reason"] == "chair_review:approval_triage"
+                             for w in state["workers"].values()))
+
+    def test_chair_approval_rotates_when_due_retry_fails_preflight(self):
+        self._chair_setup(models=("old", "new"))
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 2}
+        state = self._chair_tick(0, approval=True)
+        worker, = state["workers"].values()
+        runtime.schedule_worker_retry(self.config, worker, "transient")
+        runtime.save_runtime_state(self.config, state)
+        self.alive.side_effect = lambda pid: pid != worker["pid"]
+        # Another run has since reported a native rejection of this exact launch.
+        codex.note_startup_failure(worker["metadata"], "same launch failed")
+        for seconds in (65, 67):
+            self._assert_approval_worker(self._chair_tick(seconds), "codex2", 2)
 
     def test_chair_approval_rotates_after_native_exit_and_resolves_once(self):
         self._chair_setup(models=("old", "new"))
