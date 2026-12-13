@@ -29,7 +29,7 @@ if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
 from adapters import build_adapter
-from adapters.codex import PREFLIGHT_PREFIX, note_startup_failure, preflight
+from adapters.codex import PREFLIGHT_PREFIX, note_startup_failure, preflight, resolve_codex_model
 from approval_queue import prune_stale_approvals, resolve_approval
 from adapters.base import DeliveryRequest
 from branch_routing import route_task
@@ -64,7 +64,7 @@ from control_plane.domain.failure_policy import (
     retry_settings as domain_retry_settings,
 )
 from control_plane.domain.resource_admission import decide as resource_admission_decision
-from control_plane.domain.lane_health import pause_matches_lane
+from control_plane.domain.lane_health import pause_matches_lane, quota_pool_key
 from control_plane.domain.unblock_resolution import (
     MERGED_RUNTIME_ACCEPTANCE_READY,
     acceptance_review_request_blocks_resume,
@@ -2307,6 +2307,7 @@ def start_worker_for_request(
     adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
     if adapter_name == "codex" and is_agent_dispatch_paused(
         config, state, agent["id"], provider_report=provider_report or {"providers": {}},
+        request_metadata=request_metadata,
     ):
         return False, CODEX_DISPATCH_PAUSED, None
     admission = resource_admission_decision(config, state, request_metadata, agent_id=agent["id"])
@@ -2475,7 +2476,7 @@ def start_worker_for_request(
         return False, result.error or result.notes or "Worker delivery failed.", None
 
     worker_run_id = result.run_id or new_runtime_id(request.provider)
-    provider_identity = provider_info_for_agent(config, provider_report, agent["id"]).get("identity")
+    provider_identity = _dispatch_identity(config, provider_report, agent["id"], request_metadata)
     # Branch-strategy routing: stamp the worker record with the integration
     # track it belongs to so the dashboard, promote-nightly workflow, and
     # any downstream PR-creation can see where this work is supposed to land.
@@ -3285,11 +3286,36 @@ def lane_has_recorded_pause(state: dict[str, Any], agent_id: str) -> bool:
     )
 
 
+def _dispatch_identity(
+    config: dict[str, Any],
+    provider_report: dict[str, Any],
+    agent_id: str,
+    request_metadata: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Keep the probed account, but scope its quota to the model being sent."""
+    identity = provider_info_for_agent(config, provider_report, agent_id).get("identity")
+    if not isinstance(identity, dict):
+        return None
+    agent = agent_config_for(config, agent_id)
+    if agent.get("adapter") != "codex" or not identity.get("fingerprint"):
+        return identity
+    settings = config.get("providers", {}).get(agent.get("provider", "codex"), {}).get("codex", {})
+    # build_request has already applied lane defaults to concrete requests.
+    # A retry must use the saved request, including an explicit empty override.
+    preference = (resolve_agent_model_preference(config, agent) if request_metadata is None
+                  else request_metadata.get("model_preference"))
+    scope = settings.get("quota_scope") or resolve_codex_model(settings, preference)
+    pool = quota_pool_key("codex", identity["fingerprint"], scope)
+    return {**identity, "quota_pool": pool}
+
+
 def pause_covers_lane(
     config: dict[str, Any],
     provider_report: dict[str, Any],
     pause: dict[str, Any],
     agent_id: str,
+    *,
+    request_metadata: dict[str, Any] | None = None,
 ) -> bool:
     """Whether one pause entry applies to one lane.
 
@@ -3303,8 +3329,7 @@ def pause_covers_lane(
     dispatcher was silently refusing.
     """
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
-    provider_info = provider_info_for_agent(config, provider_report, normalized)
-    identity = provider_info.get("identity") if isinstance(provider_info.get("identity"), dict) else None
+    identity = _dispatch_identity(config, provider_report, normalized, request_metadata)
     pool = str((identity or {}).get("quota_pool") or "") or None
     if not pause_matches_lane(pause, identity, pool, normalized):
         return False
@@ -3332,6 +3357,7 @@ def is_agent_dispatch_paused(
     agent_id: str,
     *,
     provider_report: dict[str, Any] | None = None,
+    request_metadata: dict[str, Any] | None = None,
 ) -> bool:
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
     report = provider_report or load_provider_report(config)
@@ -3339,7 +3365,9 @@ def is_agent_dispatch_paused(
     if provider_info.get("auth_ready") is False:
         return True
     for entry in provider_pause_registry(state).values():
-        if not isinstance(entry, dict) or not pause_covers_lane(config, report, entry, normalized):
+        if not isinstance(entry, dict):
+            continue
+        if not pause_covers_lane(config, report, entry, normalized, request_metadata=request_metadata):
             continue
         if str(entry.get("kind") or "") == "auth":
             return True

@@ -30,6 +30,11 @@ _PREFLIGHT: dict[str, tuple[float, str, str]] = {}
 PREFLIGHT_PREFIX = "codex_preflight:"
 
 
+def resolve_codex_model(settings: dict, preference: object) -> str:
+    """Use the same model for quota admission, CLI preflight and delivery."""
+    return str(preference or settings.get("model") or "").strip()
+
+
 def codex_env(settings: dict) -> dict[str, str]:
     env = os.environ.copy()
     if settings.get("config_home"):
@@ -123,7 +128,7 @@ class CodexAdapter(BaseAdapter):
     def deliver(self, request: DeliveryRequest) -> DeliveryResult:
         codex_settings = self._settings(request.agent_id)
         workspace_root = delivery_workspace_root(self.config, request.metadata)
-        codex_model = str(request.metadata.get("model_preference") or codex_settings.get("model") or "").strip()
+        codex_model = resolve_codex_model(codex_settings, request.metadata.get("model_preference"))
         cli, key, version, error = preflight(codex_settings, codex_model, workspace_root)
         if error:
             return DeliveryResult(
