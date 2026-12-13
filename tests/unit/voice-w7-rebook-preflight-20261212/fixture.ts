@@ -4,6 +4,7 @@ import {
   voiceAgentToolCallSchema,
   type OwnedOrderRecord,
 } from "@drts/contracts";
+import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
 import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
@@ -269,7 +270,22 @@ export function fixture() {
         : [];
     },
   });
-  const products = new ServiceProductService({} as never);
+  const products = new ServiceProductService(new AuditNotificationService());
+  function offerReservation() {
+    products.createServiceProduct({
+      serviceProductType: "taxi_reservation",
+      displayName: "Taxi Reservation",
+      timing: "reservation",
+      defaultBillingMode: "meter",
+      active: true,
+    });
+    products.upsertRuntimeProfilePolicy({
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+      active: true,
+      effectiveFrom: "2026-01-01T00:00:00Z",
+    });
+  }
   function setActive(active: boolean) {
     products.upsertRuntimeProfilePolicy({
       runtimeProfileCode: "ordinary_taxi",
@@ -404,7 +420,7 @@ export function fixture() {
       task_ref: taskRef,
     });
   async function pair() {
-    const request = await change();
+    const request = await change({ timing: { mode: "on_demand" } });
     const replacement = await preview(request.data.task_ref);
     expect(replacement.outcome).toBe("ok");
     const removal = await cancellation(replacement.data.task_ref);
@@ -465,6 +481,7 @@ export function fixture() {
     locked,
     scope,
     setActive,
+    offerReservation,
     pickup,
     dropoff,
     proposals,

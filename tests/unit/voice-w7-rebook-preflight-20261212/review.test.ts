@@ -248,3 +248,116 @@ describe("Codex review of 8ddf5b137", () => {
     expect(h.order.status).toBe("created");
   });
 });
+
+describe("authoritative original trip", () => {
+  it.each(["unchanged", "explicit changes"])(
+    "preserves a scheduled trip and luggage unless changed (%s)",
+    async (mode) => {
+      const h = fixture();
+      h.offerReservation();
+      h.order.luggageCount = 3;
+      const keep = mode === "unchanged";
+      const changes = keep
+        ? {}
+        : { timing: { mode: "on_demand" }, luggage_count: 1 };
+      const change = await h.change(changes);
+      const replacement = await h.preview(
+        change.data.task_ref,
+        keep
+          ? {
+              timing: {
+                mode: "scheduled",
+                pickup_at: h.order.reservationWindowStart,
+                time_zone: "Asia/Taipei",
+              },
+              product_preference: "taxi_reservation",
+              luggage_count: 3,
+            }
+          : changes,
+      );
+      expect(replacement.outcome).toBe("ok");
+      const removal = await h.cancellation(change.data.task_ref);
+      const oldRef = String(removal.data.proposal_ref);
+      const newRef = String(replacement.data.proposal_ref);
+      for (const ref of [oldRef, newRef]) {
+        const summary = h.proposals.get(ref)!.authoritativeReadback;
+        expect(summary).toContain(
+          keep ? h.order.reservationWindowStart : "即時叫車",
+        );
+        expect(summary).toContain(keep ? "行李 3 件" : "行李 1 件");
+      }
+      await h.arm(oldRef);
+      expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
+      await h.arm(newRef);
+      expect((await h.confirm(newRef, "yes-create")).data.receipt_status).toBe(
+        "succeeded",
+      );
+      expect(h.create.mock.calls[0]![0]).toMatchObject({
+        reservationWindowStart: keep ? h.order.reservationWindowStart : null,
+        luggageCount: keep ? 3 : 1,
+        bookingRequirements: { passengerCount: 3, luggageCount: keep ? 3 : 1 },
+      });
+    },
+  );
+
+  it.each([
+    "missing time",
+    "unknown count",
+    "wrong time",
+    "wrong count",
+    "pickup",
+    "dropoff",
+    "passenger",
+    "instructions",
+  ])(
+    "blocks a mismatched or unverifiable %s before cancellation",
+    async (mode) => {
+      const h = fixture();
+      h.offerReservation();
+      h.order.luggageCount = 3;
+      const timing = {
+        mode: "scheduled",
+        pickup_at: h.order.reservationWindowStart,
+        time_zone: "Asia/Taipei",
+      };
+      if (mode === "missing time")
+        Object.assign(h.order, { reservationWindowStart: null });
+      if (mode === "unknown count")
+        Object.assign(h.order, { luggageCount: null });
+      if (mode === "wrong time")
+        timing.pickup_at = new Date(Date.now() + 3_600_000).toISOString();
+      if (mode === "pickup") h.pickup.address.lat += 0.001;
+      if (mode === "dropoff") h.dropoff.address.address = "不同門";
+      if (mode === "instructions")
+        Object.assign(h.order, { notes: "請在側門接人" });
+      const change = await h.run("prepare_booking_change", {
+        booking_ref: "original",
+        changes:
+          mode === "passenger" ? { luggage_count: 3 } : { passenger_count: 3 },
+      });
+      expect(change.data.requires_rebooking).toBe(true);
+      const task = change.data.task_ref;
+      const preview = await h.preview(task, {
+        timing,
+        product_preference: "taxi_reservation",
+        luggage_count: mode === "wrong count" ? 0 : 3,
+      });
+      expect(preview.outcome).not.toBe("ok");
+      expect((await h.cancellation(task)).outcome).not.toBe("ok");
+      expect(h.cancel).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { luggageCount: 3 },
+    { reservationWindowStart: null },
+    { pickup: { address: "丙" } },
+  ])("checks original trip under the order lock %j", async (change) => {
+    const h = fixture();
+    const { oldRef } = await h.pair();
+    await h.arm(oldRef);
+    h.locked.override = change;
+    expect((await h.confirm(oldRef)).outcome).toBe("rejected");
+    expect(h.order.status).toBe("created");
+  });
+});

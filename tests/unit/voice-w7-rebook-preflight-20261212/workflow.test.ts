@@ -119,7 +119,10 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
       passenger_count: 6,
       required_capabilities: ["wheelchair"],
     };
-    const change = await h.change(changes);
+    const change = await h.change({
+      ...changes,
+      timing: { mode: "on_demand" },
+    });
     const task = change.data.task_ref;
     for (const args of [
       changes,
@@ -170,7 +173,7 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
           : mode === "point"
             ? { pickup_point_ref: "unknown" }
             : {};
-    const request = await h.change(args);
+    const request = await h.change({ ...args, timing: { mode: "on_demand" } });
     const result = await h.preview(
       request.data.task_ref,
       mode === "unlisted" ? { product_preference: "van" } : args,
@@ -184,7 +187,7 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
 
   it("rejects other orders, wrong tasks, obsolete versions and an unrelated booking preview", async () => {
     const h = fixture();
-    const request = await h.change();
+    const request = await h.change({ timing: { mode: "on_demand" } });
     const task = request.data.task_ref;
     expect((await h.preview(task)).outcome).toBe("ok");
     expect((await h.cancellation(task, "other")).outcome).not.toBe("ok");
