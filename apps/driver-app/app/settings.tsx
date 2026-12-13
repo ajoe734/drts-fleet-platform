@@ -792,6 +792,7 @@ export default function SettingsScreen() {
             />
             <View style={styles.switchCard}>
               <SwitchRow
+                testID="driver-settings-notifications"
                 label={driverMessage("m1237")}
                 description={driverMessage("m1666")}
                 value={settingsValues.notificationsEnabled}

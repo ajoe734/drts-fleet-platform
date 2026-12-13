@@ -18,6 +18,7 @@ const { act, create } = appRequire("react-test-renderer");
 const [scenarioArg] = process.argv.slice(2);
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 process.env.EXPO_PUBLIC_API_URL = "https://example.invalid";
+process.env.DRTS_OWNED_AUTO_ACCEPT_ALLOWED = "true";
 delete process.env.EXPO_PUBLIC_DRIVER_ID;
 delete process.env.EXPO_PUBLIC_DRIVER_ACTOR_ID;
 
@@ -333,7 +334,8 @@ const field = (r, placeholder) =>
   r.root.findAll(
     (n) => n.type === "TextInput" && n.props.placeholder === placeholder,
   )[0];
-const switches = (r) => r.root.findAll((n) => n.type === "Switch");
+const settingsSwitch = (r, testID) =>
+  r.root.find((n) => n.type === "Switch" && n.props.testID === testID);
 const { ActionButton } = require(
   path.join(app, "components/ui/ActionButton.tsx"),
 );
@@ -399,9 +401,15 @@ async function press(r) {
         "settings.tsx must not offer a free-text interface-language field",
       );
       await enter(field(r, "例如：10"), "18");
-      // First Switch is "通知" (notificationsEnabled), second is "自動接單（全平台）" (autoAcceptEnabled)
-      await toggleSwitch(switches(r)[0], false);
-      await toggleSwitch(switches(r)[1], true);
+      const original = settingsService.getSettings(session.driverId);
+      assert.equal(original.autoAcceptAllowed.owned, true);
+      assert.equal(original.autoAcceptEnabled, false);
+      assert.equal(settingsSwitch(r, "auto-accept-owned").props.value, false);
+      await toggleSwitch(
+        settingsSwitch(r, "driver-settings-notifications"),
+        false,
+      );
+      await toggleSwitch(settingsSwitch(r, "auto-accept-owned"), true);
 
       let savePromise;
       await act(async () => {
@@ -414,6 +422,27 @@ async function press(r) {
         1,
         "PATCH must reach DriverSettingsRepository.upsert",
       );
+      const patch = requests.find(
+        (req) =>
+          req.method === "PATCH" &&
+          req.route === "/api/driver-settings/fixture-driver",
+      ).body;
+      assert.deepEqual(patch.autoAcceptByPlatform, { owned: true });
+      assert.equal("autoAcceptEnabled" in patch, false);
+      assert.equal("autoAcceptAllowed" in patch, false);
+      assert.deepEqual(pendingSettingsWrites[0].record.autoAcceptByPlatform, {
+        owned: true,
+      });
+      assert.equal(
+        pendingSettingsWrites[0].record.autoAcceptEnabled,
+        original.autoAcceptEnabled,
+      );
+      assert.deepEqual(
+        settingsService.getSettings(session.driverId).autoAcceptByPlatform,
+        original.autoAcceptByPlatform,
+        "Unacknowledged opt-in must stay out of the service cache",
+      );
+      assert.equal(settingsSwitch(r, "auto-accept-owned").props.disabled, true);
       assert.equal(
         alerts.some((a) => a[0] === "儲存成功"),
         false,
@@ -454,10 +483,9 @@ async function press(r) {
         settingsService.getSettings("fixture-driver").notificationsEnabled,
         false,
       );
-      assert.equal(
-        settingsService.getSettings("fixture-driver").autoAcceptEnabled,
-        true,
-      );
+      const committed = settingsService.getSettings(session.driverId);
+      assert.deepEqual(committed.autoAcceptByPlatform, { owned: true });
+      assert.equal(committed.autoAcceptEnabled, original.autoAcceptEnabled);
     }
 
     // 2. Rejected preference write surfaces error in mounted settings.tsx, preserves dirty state and committed settings, then succeeds on retry
@@ -517,6 +545,7 @@ async function press(r) {
       settingsWriteMode = "reject";
       await enter(field(r, "driver@example.com"), "partial-ok@example.com");
       await enter(field(r, "例如：10"), "30");
+      await toggleSwitch(settingsSwitch(r, "auto-accept-owned"), false);
       await press(r);
 
       assert.equal(
@@ -563,15 +592,18 @@ async function press(r) {
         "Reconstructed service must keep the stored language untouched when other fields save",
       );
       assert.equal(
-        switches(r)[0].props.value,
+        settingsSwitch(r, "driver-settings-notifications").props.value,
         false,
         "Remounted SettingsScreen must preserve committed notificationsEnabled=false",
       );
       assert.equal(
-        switches(r)[1].props.value,
+        settingsSwitch(r, "auto-accept-owned").props.value,
         true,
-        "Remounted SettingsScreen must preserve committed autoAcceptEnabled=true",
+        "Remount must show the committed owned opt-in after the rejected change",
       );
+      const restored = settingsService.getSettings(session.driverId);
+      assert.deepEqual(restored.autoAcceptByPlatform, { owned: true });
+      assert.equal(restored.autoAcceptEnabled, false);
     }
 
     console.log("PASS settings-preferences-caller-probe");
