@@ -117,6 +117,21 @@ export async function startSipAriBridge({
   let rtpSeq = randomInt(1, 10000);
   let rtpTs = randomInt(1000, 100000);
   let inboundFramesQueued = [];
+  let callAriOutboundFrames = 0;
+  let callAriOutboundNonSilentFrames = 0;
+  let callRtpForwarded = 0;
+  let totalAriOutboundFrames = 0;
+  let totalAriOutboundNonSilentFrames = 0;
+  let totalRtpForwarded = 0;
+
+  ariServer.core.on("outbound_audio", ({ rms }) => {
+    callAriOutboundFrames += 1;
+    totalAriOutboundFrames += 1;
+    if (rms >= 0.01) {
+      callAriOutboundNonSilentFrames += 1;
+      totalAriOutboundNonSilentFrames += 1;
+    }
+  });
 
   ariServer.core.on("ari_ws_connected", () => {
     ariWsConnected = true;
@@ -157,6 +172,8 @@ export async function startSipAriBridge({
           });
           rtpSeq = (rtpSeq + 1) & 0xffff;
           rtpTs = (rtpTs + slice.byteLength) >>> 0;
+          callRtpForwarded += 1;
+          totalRtpForwarded += 1;
           rtpSock.send(pkt, target.port, target.host);
         }
       }
@@ -261,6 +278,21 @@ export async function startSipAriBridge({
     isAriConnected: () => ariWsConnected,
     setNoReturnMode(enabled) {
       noReturnMode = Boolean(enabled);
+    },
+    resetCallOutboundStats() {
+      callAriOutboundFrames = 0;
+      callAriOutboundNonSilentFrames = 0;
+      callRtpForwarded = 0;
+    },
+    getOutboundStats() {
+      return {
+        callAriOutboundFrames,
+        callAriOutboundNonSilentFrames,
+        callRtpForwarded,
+        totalAriOutboundFrames,
+        totalAriOutboundNonSilentFrames,
+        totalRtpForwarded,
+      };
     },
     async close() {
       activeCall?.cancelOkTimer?.();

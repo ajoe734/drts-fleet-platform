@@ -151,7 +151,7 @@ export function mixAdditiveNoise(ulawBytes, noiseProfile = "quiet_indoor") {
   if (noiseProfile === "quiet_indoor" || ulawBytes.byteLength === 0) {
     return ulawBytes;
   }
-  const amplitude = noiseProfile === "street_traffic" ? 260 : 140;
+  const amplitude = noiseProfile === "street_traffic" ? 120 : 80;
   const pcm = Buffer.from(ulawToPcm16Le(ulawBytes));
   let seed = 0x9e3779b9;
   for (let i = 0; i + 1 < pcm.byteLength; i += 2) {

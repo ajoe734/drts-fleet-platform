@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { synthesizeSpeechToUlawFrames } from "./audio-synth.mjs";
 import { startSipAriBridge } from "./pbx-sip-ari-bridge.mjs";
 import { placeSipCall } from "./sip-rtp-ua.mjs";
@@ -100,33 +101,71 @@ async function runSimulation() {
 
   const workerPort = 13002;
   const workerLogs = [];
-  const workerChild = spawn(process.execPath, [workerEntrypoint], {
-    stdio: ["ignore", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      NODE_ENV: "production",
-      DRTS_ENV: "development",
-      VOICE_MEDIA_PORT: String(workerPort),
-      VOICE_API_BASE_URL: apiGateway.baseUrl,
-      VOICE_API_WORKLOAD_AUDIENCE:
-        process.env.VOICE_API_WORKLOAD_AUDIENCE?.trim() ||
-        "https://drts-dev-api-r6ykdme3wa-uc.a.run.app",
-      VOICE_PBX_ARI_HTTP_BASE_URL: bridge.ariServer.httpBaseUrl,
-      VOICE_PBX_ARI_WS_BASE_URL: bridge.ariServer.wsBaseUrl,
-      VOICE_PBX_ARI_USERNAME: ariUser,
-      VOICE_PBX_ARI_PASSWORD: ariPass,
-      VOICE_PBX_STASIS_APP_NAME: stasisAppName,
-      VOICE_PBX_CARRIER_ENDPOINT_NAME: carrierEndpointName,
-      VOICE_PBX_NEGOTIATED_FORMAT: "ulaw",
-      VOICE_NATIVE_ROUTE_ENABLED: "true",
-      VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
-      VOICE_NATIVE_PROVIDER: "gemini_live",
-      VOICE_NATIVE_GEMINI_PROJECT: projectId,
-      VOICE_NATIVE_GEMINI_LOCATION: location,
-      VOICE_NATIVE_GEMINI_MODEL_ID: modelId,
-      VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN: "true",
-      VOICE_CONFIRMATION_READBACK_MODE: "auto",
+  const providerEventCounts = {};
+  const providerErrors = [];
+  const seenProviderErrorKeys = new Set();
+  const observerPath = fileURLToPath(
+    new URL("./provider-observer.mjs", import.meta.url),
+  );
+  const workerChild = spawn(
+    process.execPath,
+    ["--import", observerPath, workerEntrypoint],
+    {
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+      env: {
+        ...process.env,
+        NODE_ENV: "production",
+        DRTS_ENV: "development",
+        SIM_OBSERVE_PROVIDER: "1",
+        SIM_WORKER_ENTRYPOINT: workerEntrypoint,
+        VOICE_MEDIA_PORT: String(workerPort),
+        VOICE_API_BASE_URL: apiGateway.baseUrl,
+        VOICE_API_WORKLOAD_AUDIENCE:
+          process.env.VOICE_API_WORKLOAD_AUDIENCE?.trim() ||
+          "https://drts-dev-api-r6ykdme3wa-uc.a.run.app",
+        VOICE_PBX_ARI_HTTP_BASE_URL: bridge.ariServer.httpBaseUrl,
+        VOICE_PBX_ARI_WS_BASE_URL: bridge.ariServer.wsBaseUrl,
+        VOICE_PBX_ARI_USERNAME: ariUser,
+        VOICE_PBX_ARI_PASSWORD: ariPass,
+        VOICE_PBX_STASIS_APP_NAME: stasisAppName,
+        VOICE_PBX_CARRIER_ENDPOINT_NAME: carrierEndpointName,
+        VOICE_PBX_NEGOTIATED_FORMAT: "ulaw",
+        VOICE_NATIVE_ROUTE_ENABLED: "true",
+        VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
+        VOICE_NATIVE_PROVIDER: "gemini_live",
+        VOICE_NATIVE_GEMINI_PROJECT: projectId,
+        VOICE_NATIVE_GEMINI_LOCATION: location,
+        VOICE_NATIVE_GEMINI_MODEL_ID: modelId,
+        VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN: "true",
+        VOICE_CONFIRMATION_READBACK_MODE: "auto",
+      },
     },
+  );
+
+  workerChild.on("message", (msg) => {
+    if (!msg || typeof msg !== "object" || msg.channel !== "sim_obs") return;
+    const key =
+      msg.source === "transport"
+        ? `transport:${msg.event_type}${msg.termination ? `:${msg.termination}` : ""}`
+        : `${msg.source}:${msg.kind}`;
+    providerEventCounts[key] = (providerEventCounts[key] || 0) + 1;
+    if (
+      (msg.kind === "error" || msg.kind === "ended" || msg.kind === "goAway") &&
+      providerErrors.length < 10
+    ) {
+      const errEntry = {
+        source: msg.source,
+        kind: msg.kind,
+        ...(msg.code ? { code: msg.code } : {}),
+        ...(msg.message ? { message: msg.message } : {}),
+        ...(msg.reason ? { reason: msg.reason } : {}),
+      };
+      const sig = JSON.stringify(errEntry);
+      if (!seenProviderErrorKeys.has(sig)) {
+        seenProviderErrorKeys.add(sig);
+        providerErrors.push(errEntry);
+      }
+    }
   });
 
   const captureLog = (chunk) => {
@@ -212,6 +251,7 @@ async function runSimulation() {
 
       const execBefore = apiGateway.state.toolExecutions.length;
       const admissionsBefore = apiGateway.state.admissions.length;
+      bridge.resetCallOutboundStats();
       bridge.setNoReturnMode(def.noReturn);
 
       const callResult = await placeSipCall({
@@ -227,6 +267,7 @@ async function runSimulation() {
       await new Promise((r) => setTimeout(r, 1000));
       const newAdmissions = apiGateway.state.admissions.slice(admissionsBefore);
       const newTools = apiGateway.state.toolExecutions.slice(execBefore);
+      const outboundStats = bridge.getOutboundStats();
 
       const passed =
         callResult.sipInviteStatus === 200 &&
@@ -250,6 +291,10 @@ async function runSimulation() {
         sip_bye_status: callResult.sipByeStatus,
         admitted_sessions: newAdmissions.length,
         tx_rtp_packets: callResult.txRtpPackets,
+        ari_outbound_frames: outboundStats.callAriOutboundFrames,
+        ari_outbound_non_silent_frames:
+          outboundStats.callAriOutboundNonSilentFrames,
+        bridge_rtp_forwarded: outboundStats.callRtpForwarded,
         rx_rtp_packets: callResult.rxRtpPackets,
         rx_non_silent_packets: callResult.rxNonSilentPackets,
         rx_duration_ms: callResult.rxDurationMs,
@@ -303,6 +348,8 @@ async function runSimulation() {
       }, {}),
       api_request_counts: apiGateway.state.requestCounts,
       ari_event_counts: ariEventCounts,
+      provider_event_counts: providerEventCounts,
+      provider_errors: providerErrors,
       scenarios,
       overall_passed: overallPassed,
       honest_scope_note:
