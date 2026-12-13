@@ -2338,7 +2338,10 @@ def start_worker_for_request(
         parent = workers.get(parent_run_id, {})
         if (parent.get("status") == "retry_backoff" and parent.get("queue_event_id") == queue_event_id
                 and not pid_is_alive(parent.get("pid"))):
-            admission_state = {**state, "workers": {key: item for key, item in workers.items() if key != parent_run_id}}
+            admission_state = {
+                **state,
+                "workers": {key: item for key, item in workers.items() if key != parent_run_id},
+            }
     admission = resource_admission_decision(config, admission_state, request_metadata, agent_id=agent["id"])
     if not admission.allowed:
         reason = f"resource_admission:{admission.reason}"
@@ -2574,13 +2577,20 @@ def start_worker_for_request(
     return True, worker_run_id, result.as_dict()
 
 
-def defer_codex_dispatch(record: dict[str, Any], reason: str) -> None:
-    retry_at = datetime.now(timezone.utc) + timedelta(seconds=60)
+def _dispatch_defer_retry_seconds(config: dict[str, Any]) -> int:
+    return max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
+
+
+def _defer_queue_dispatch(config: dict[str, Any], record: dict[str, Any], reason: str) -> None:
+    seconds = 60 if reason.startswith(PREFLIGHT_PREFIX) else _dispatch_defer_retry_seconds(config)
+    retry_at = datetime.now(timezone.utc) + timedelta(seconds=seconds)
     record.update(status="waiting_capacity", error=reason, blocked_reason=reason,
                   next_retry_at=retry_at.replace(microsecond=0).isoformat().replace("+00:00", "Z"))
 
 
-def _return_codex_event_to_queue(state: dict[str, Any], event_id: str | None, reason: str) -> None:
+def _return_codex_event_to_queue(
+    config: dict[str, Any], state: dict[str, Any], event_id: str | None, reason: str,
+) -> None:
     if not event_id:
         return
     record = queue_status(state, event_id)
@@ -2593,7 +2603,7 @@ def _return_codex_event_to_queue(state: dict[str, Any], event_id: str | None, re
         attempt["queue_event_id"] = None
     record.pop("run_id", None)
     record.pop("processed_at", None)
-    defer_codex_dispatch(record, reason)
+    _defer_queue_dispatch(config, record, reason)
 
 
 def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report: dict[str, Any]) -> bool:
@@ -2686,21 +2696,12 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             if outcome == CHAIR_APPROVAL_RESOLVED:
                 changed = True
                 continue
-            if (outcome or "").startswith(PREFLIGHT_PREFIX):
-                defer_codex_dispatch(record, outcome)
-                changed = True
-                continue
-            deferred = outcome == CODEX_DISPATCH_PAUSED or str(outcome or "").startswith(
-                ("resource_admission:", "reviewer_workspace_unavailable:")
-            )
-            record["status"] = "waiting_capacity" if deferred else "failed"
-            record["error"] = outcome
-            if deferred:
-                seconds = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
-                record["next_retry_at"] = (
-                    datetime.now(timezone.utc) + timedelta(seconds=seconds)
-                ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-                record["blocked_reason"] = outcome
+            if outcome and (outcome == CODEX_DISPATCH_PAUSED or outcome.startswith(
+                (PREFLIGHT_PREFIX, "resource_admission:", "reviewer_workspace_unavailable:")
+            )):
+                _defer_queue_dispatch(config, record, outcome)
+            else:
+                record.update(status="failed", error=outcome)
             changed = True
             continue
 
@@ -5282,10 +5283,10 @@ def retry_due_workers(
             kind = CODEX_DISPATCH_PAUSED if outcome == CODEX_DISPATCH_PAUSED else "codex_preflight"
             worker.update(status="interrupted", last_error_kind=kind,
                           last_error=outcome, last_event_at=utc_now())
-            _return_codex_event_to_queue(state, queue_event_id, outcome)
+            _return_codex_event_to_queue(config, state, queue_event_id, outcome)
         else:
             if outcome == CODEX_DISPATCH_PAUSED or str(outcome or "").startswith(("resource_admission:", PREFLIGHT_PREFIX)):
-                delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
+                delay = _dispatch_defer_retry_seconds(config)
                 worker["status"] = "retry_backoff"
                 worker["next_retry_at"] = (
                     datetime.now(timezone.utc) + timedelta(seconds=delay)
@@ -5435,7 +5436,7 @@ def handle_worker_failure_signal(
         worker.update(status="interrupted", last_error_kind="codex_startup", last_error=reason,
                       last_event_at=utc_now(), last_evidence_ref=record_worker_evidence(config, worker, reason))
         event_id = worker.get("queue_event_id")
-        _return_codex_event_to_queue(state, event_id, reason)
+        _return_codex_event_to_queue(config, state, event_id, reason)
         write_activity_log(config, {"type": "worker_dispatch_deferred", "provider": worker.get("provider"),
                                     "task_id": worker.get("task_id"), "worker_run_id": worker.get("run_id"),
                                     "queue_event_id": event_id, "message": reason})
@@ -7681,20 +7682,20 @@ def queue_chair_review(
         return False
     chair_state = state.setdefault("chair_review", {})
     active = chair_state.get("active_review")
+    if active and (not isinstance(active, dict) or active.get("reason") != "approval_triage"):
+        return False
     approval_state = safe_load_approval_state(config)
     if active:
-        if not isinstance(active, dict) or active.get("reason") != "approval_triage":
-            return False
         event_id = active.get("queue_event_id")
         record = state.get("queue", {}).get("events", {}).get(event_id, {})
         if not event_id or record.get("status") in {"completed", "failed"}:
             return False
         if _retire_resolved_approval_review(config, state, active, approval_state):
             return True
-        blocked = str(record.get("blocked_reason") or "")
+        blocked_reason = str(record.get("blocked_reason") or "")
         if (
             record.get("status") != "waiting_capacity"
-            or not (blocked.startswith(PREFLIGHT_PREFIX) or blocked == CODEX_DISPATCH_PAUSED)
+            or not (blocked_reason.startswith(PREFLIGHT_PREFIX) or blocked_reason == CODEX_DISPATCH_PAUSED)
             or _chair_review_active_worker(state, event_id, set(ACTIVE_RUNTIME_STATUSES))
         ):
             return False
