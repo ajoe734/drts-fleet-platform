@@ -60,6 +60,77 @@ const cardAirportEmbedIssuers = [
 ] as const;
 
 test.describe("partner booking program surfaces", () => {
+  test("keeps public branding, trip guidance and help scoped to each entry", async ({
+    page,
+  }) => {
+    for (const entry of [
+      {
+        slug: "acme",
+        name: "艾克米銀行世界卡機場接送",
+        program: "ACME-WE",
+        phone: "0800-000-001",
+        email: "airport-service@acme.invalid",
+      },
+      {
+        slug: "tailspin",
+        name: "泰思賓產險理賠代步",
+        program: "TAILSPIN-CLAIM",
+        phone: "0800-009-888",
+        email: "claim-service@tailspin.invalid",
+      },
+    ]) {
+      const path = `/${entry.slug}`;
+      const response = await page.goto(
+        `${path}?partnerUserRef=unverified-query-ref`,
+      );
+      expect(response?.status(), entry.slug).toBe(200);
+      const main = page.getByRole("main");
+      const banner = page.getByRole("banner");
+      await expect(page.locator("[data-partner-entry-source]")).toHaveAttribute(
+        "data-partner-entry-source",
+        /^authority(_cache)?$/,
+      );
+      const heading = main.getByRole("heading", { level: 1 });
+      await expect(heading).toHaveText(/\S/);
+      const name = await heading.innerText();
+      await expect(banner).toContainText(name);
+      await expect(main).toContainText("請從原本的合作預約連結查看您的行程。");
+      await expect(page.locator("body")).not.toContainText(
+        /••••|PB_Landing|unverified-query-ref/,
+      );
+      if (usesLocalPartnerBookingAuthority) {
+        expect(name).toBe(entry.name);
+        await expect(main).toContainText(entry.program);
+        await expect(banner).toContainText(entry.phone);
+      }
+
+      const help = main.getByRole("link", { name: "預約協助" });
+      await expect(help).toHaveAttribute("href", `${path}/help`);
+      await help.click();
+      await expect(main.getByRole("heading", { level: 1 })).toHaveText(
+        "預約協助",
+      );
+      await expect(main).toContainText(name);
+      await expect(
+        main.getByRole("link", { name: "合作預約首頁" }),
+      ).toHaveAttribute("href", path);
+      await expect(page.locator("body")).not.toContainText(
+        /••••|PB_Help|24 小時禮賓專線/,
+      );
+      if (usesLocalPartnerBookingAuthority) {
+        await expect(
+          main.getByRole("link", { name: entry.phone }),
+        ).toHaveAttribute("href", `tel:${entry.phone.replaceAll("-", "")}`);
+        await expect(
+          main.getByRole("link", { name: entry.email }),
+        ).toHaveAttribute("href", `mailto:${entry.email}`);
+        await expect(page.locator("body")).not.toContainText(
+          /0800-000-10[14]|8842|8814/,
+        );
+      }
+    }
+  });
+
   test("keeps every airport issuer embed backed by partner authority", async ({
     page,
   }) => {
@@ -227,7 +298,9 @@ test.describe("partner booking program surfaces", () => {
     const tailspinEmbed = await page.goto("/tailspin/program/embed");
     expect(tailspinEmbed?.status()).toBe(404);
 
-    const lionEmbed = await page.goto("/adventureworks/program/embed/embed-handoff");
+    const lionEmbed = await page.goto(
+      "/adventureworks/program/embed/embed-handoff",
+    );
     expect(lionEmbed?.status()).toBe(404);
   });
 
@@ -235,7 +308,9 @@ test.describe("partner booking program surfaces", () => {
     page,
   }) => {
     for (const state of insuranceBlockedStates) {
-      const response = await page.goto(`/tailspin/program/site/${state.segment}`);
+      const response = await page.goto(
+        `/tailspin/program/site/${state.segment}`,
+      );
       expect(response?.status(), state.segment).toBe(200);
       await expect(
         page.locator("[data-program-kind='insurance']"),

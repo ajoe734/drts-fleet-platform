@@ -51,9 +51,13 @@ credit-card airport transfer release extension:
   partner link for trip history. `book`, `confirmed`, `trips`, and `receipt`
   sit in `(authenticated)/` and use the Partner booking data plane.
 - `app/[tenantSlug]/layout.tsx` resolves entry branding via
-  `lib/api-client.ts`. `@drts/ui-tokens` supplies theme and reference art.
-  The public pages return 404 for unknown entries and send inactive entries
-  to the inactive gate.
+  `lib/api-client.ts`. The header and metadata use the active entry for the
+  requested slug. Theme tokens supply colors. The public pages and eligibility
+  gates omit reference cards, sample balances and template hotlines.
+- Home and help return 404 for unknown or revoked entries and send inactive
+  entries to the inactive gate. They show a temporary unavailability notice
+  if the registry is unreachable, the slug differs or both names are blank.
+  Help shows an explicit message when neither contact is published.
 
 ## Dev / Build / Lint / Typecheck
 
