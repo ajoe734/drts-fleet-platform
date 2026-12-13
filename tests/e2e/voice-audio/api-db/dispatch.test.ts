@@ -8,6 +8,7 @@ import type { Pool } from "pg";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { DatabaseService } from "../../../../apps/api/src/common/db";
 import { computePayloadHash } from "../../../../apps/api/src/common/idempotency";
+import { OwnedMobilityRepository } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { assertAutonomousServiceArea } from "../../../../apps/api/src/modules/service-area/autonomous-service-area";
 import { ServiceAreaService } from "../../../../apps/api/src/modules/service-area/service-area.service";
 import { VoiceBookingAuthorizationService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
@@ -355,6 +356,27 @@ function booking({
   };
   const workRows = [work];
   const orders = [order];
+  // Model physical columns independently of the JSON returned by the
+  // aggregate query. A broken key must also affect the repository lookup.
+  type StoredColumns = Partial<
+    Record<"assignment_id" | "dispatch_job_id" | "task_id" | "status", string>
+  >;
+  const columns: Record<"job" | "assignment" | "task", StoredColumns> = {
+    job: {},
+    assignment: {},
+    task: {},
+  };
+  const taskRows = () =>
+    graph.driverTasks.map((record) => ({
+      record,
+      task_id: record.taskId,
+      assignment_id: record.assignmentId,
+      dispatch_job_id: record.dispatchJobId,
+      status: record.status,
+      ...(record === task ? columns.task : {}),
+    }));
+  const taskReads: unknown[] = [];
+  let taskReadOverride: typeof task | null | undefined;
   let inReadTransaction = false;
   let closed = false;
   const result = (value?: unknown) => ({
@@ -365,6 +387,50 @@ function booking({
       inReadTransaction = true;
     if (/^(ROLLBACK|COMMIT)/.test(sql)) inReadTransaction = false;
     if (/^(BEGIN|SET TRANSACTION|ROLLBACK|COMMIT)/.test(sql)) return result();
+    if (sql.includes("FROM ops.phase1_driver_tasks WHERE task_id = $1")) {
+      const hit = taskRows().find((item) => item.task_id === args[0]);
+      if (sql.includes("jsonb_build_object"))
+        return result(hit && { record: graph });
+      expect(inReadTransaction).toEqual(true);
+      taskReads.push(args[0]);
+      const record =
+        taskReadOverride === undefined ? hit?.record : taskReadOverride;
+      return result(record && { record });
+    }
+    if (
+      sql.includes("FROM ops.phase1_dispatch_jobs") &&
+      sql.includes("UNION ALL")
+    ) {
+      expect(inReadTransaction).toEqual(true);
+      expect(args).toEqual([input.orderId]);
+      return {
+        rows: [
+          ...graph.dispatchJobs.map((record) => ({
+            kind: "job",
+            record_id: record.dispatchJobId,
+            dispatch_job_id: record.dispatchJobId,
+            status: record.status,
+            assignment_id: null,
+            task_id: null,
+            ...(record === job ? columns.job : {}),
+          })),
+          ...graph.dispatchAssignments.map((record) => ({
+            kind: "assignment",
+            record_id: record.assignmentId,
+            dispatch_job_id: record.dispatchJobId,
+            assignment_id: record.assignmentId,
+            task_id: record.taskId,
+            status: record.status,
+            ...(record === assignment ? columns.assignment : {}),
+          })),
+          ...taskRows().map(({ record, ...keys }) => ({
+            kind: "task",
+            record_id: record.taskId,
+            ...keys,
+          })),
+        ],
+      };
+    }
     if (sql.includes("FROM crm.phase1_call_sessions")) {
       expect(args).toEqual([input.sessionId]);
       return result({ record: caller });
@@ -489,6 +555,11 @@ function booking({
     orders,
     intents,
     database: run.database,
+    columns,
+    taskReads,
+    overrideTaskRead: (value: typeof task | null) => {
+      taskReadOverride = value;
+    },
     intent,
     proposal,
     evidence,
@@ -1056,6 +1127,75 @@ describe("confirmed locations and service area (offline PG row boundary)", () =>
   });
 });
 
+describe("physical dispatch keys (offline PG row boundary)", () => {
+  it("requires the task to be readable by the driver's key on every read", async () => {
+    const b = booking();
+    const before = await b.readInitial();
+    b.hangup();
+    assertHangupReplay(before, await b.readInitial(), await b.readInitial());
+    expect(b.taskReads).toEqual(Array(3).fill(b.task.taskId));
+  });
+
+  it("rejects a changed task primary key even when the order graph is identical", async () => {
+    const b = booking();
+    const repo = new OwnedMobilityRepository(b.database);
+    const taskId = b.task.taskId;
+    const byTask = () =>
+      b.database.withTransaction(async (tx) => {
+        await tx.query(
+          "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        );
+        return [
+          await repo.findDriverTaskForRead(taskId),
+          await repo.loadOrderActionContext({ taskId }),
+        ];
+      });
+    expect(await byTask()).toEqual([b.task, b.graph]);
+    b.columns.task.task_id = "different-key";
+    expect(await byTask()).toEqual([null, null]);
+    await expect(b.readInitial()).rejects.toThrow("dispatch key");
+  });
+
+  it.each([
+    ["job", "dispatch_job_id"],
+    ["job", "status"],
+    ["assignment", "assignment_id"],
+    ["assignment", "task_id"],
+    ["assignment", "dispatch_job_id"],
+    ["assignment", "status"],
+    ["task", "task_id"],
+    ["task", "assignment_id"],
+    ["task", "dispatch_job_id"],
+    ["task", "status"],
+  ] as const)(
+    "rejects a changed %s.%s with intact JSON at first offer and on replay",
+    async (node, column) => {
+      const b = booking();
+      const change = { [column]: "other" };
+      Object.assign(b.columns[node], change);
+      await expect(b.readInitial()).rejects.toThrow("dispatch key");
+      Reflect.deleteProperty(b.columns[node], column);
+      await b.readInitial();
+      b.hangup();
+      await b.readInitial();
+      Object.assign(b.columns[node], change);
+      await expect(b.readInitial()).rejects.toThrow("dispatch key");
+      await expect(b.read(false)).rejects.toThrow("dispatch key");
+    },
+  );
+
+  it.each(["missing", "different"])(
+    "rejects a %s task returned by the driver lookup",
+    async (condition) => {
+      const b = booking();
+      b.overrideTaskRead(
+        condition === "missing" ? null : { ...b.task, driverId: "different" },
+      );
+      await expect(b.readInitial()).rejects.toThrow("driver task lookup");
+    },
+  );
+});
+
 describe("booking dispatch readback (offline PG row boundary)", () => {
   it("allows the authorized booking before dispatch with no offer yet", async () => {
     const { pending, read } = booking();
@@ -1068,7 +1208,8 @@ describe("booking dispatch readback (offline PG row boundary)", () => {
   });
 
   it("preserves a live offer through both closed reads alongside a historical failure", async () => {
-    const { graph, job, assignment, task, read, hangup } = booking();
+    const { graph, job, assignment, task, read, hangup, taskReads, columns } =
+      booking();
     const history = {
       dispatchJobId: "previous",
       assignmentId: "old-assignment",
@@ -1100,8 +1241,11 @@ describe("booking dispatch readback (offline PG row boundary)", () => {
       bookingRequirements: { ...task.bookingRequirements, passengerCount: 2 },
     });
     const before = await read();
+    expect(taskReads).toEqual([history.taskId, task.taskId]);
     hangup();
     assertHangupReplay(before, await read(), await read());
+    columns.assignment.task_id = history.taskId;
+    await expect(read()).rejects.toThrow("dispatch key");
   });
 
   it.each(["order", "job", "assignment", "task"] as const)(

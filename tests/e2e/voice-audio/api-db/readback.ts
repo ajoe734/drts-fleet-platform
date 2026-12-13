@@ -308,7 +308,9 @@ function hasLiveDeadline(value: string | null | undefined, now: number) {
   return Date.parse(value) > now && new Date(day).toISOString().startsWith(day);
 }
 
-function verifyDispatch(
+async function verifyDispatch(
+  tx: VoiceQueryExecutor,
+  owned: OwnedMobilityRepository,
   dispatch: OwnedOrderActionContext,
   fixture: VoiceAudioFixture,
   { orderId, expectOffer, initialDispatchJobId }: CreatedBooking,
@@ -338,11 +340,11 @@ function verifyDispatch(
   );
   const assignments = dispatch.dispatchAssignments;
   const order = dispatch.orders[0];
-  const ids = new Set(assignments.map((assignment) => assignment.assignmentId));
+  const byAssignment = new Map(assignments.map((a) => [a.assignmentId, a]));
   requireState(
     jobs.size === dispatch.dispatchJobs.length &&
       tasks.size === dispatch.driverTasks.length &&
-      ids.size === assignments.length &&
+      byAssignment.size === assignments.length &&
       tasks.size === assignments.length &&
       assignments.every((assignment) => {
         const task = tasks.get(assignment.taskId);
@@ -361,6 +363,57 @@ function verifyDispatch(
       }),
     "Dispatch assignment or task is outside the run supply pair or has broken links",
   );
+
+  // V0011 stores the lookup keys separately from record. Match each row to
+  // its own JSON identity, even if two historical keys have been swapped.
+  const { rows } = await tx.query<{
+    kind: "job" | "assignment" | "task";
+    record_id: string;
+    dispatch_job_id: string;
+    assignment_id: string | null;
+    task_id: string | null;
+    status: string;
+  }>(
+    `SELECT 'job' AS kind, record->>'dispatchJobId' AS record_id,
+            dispatch_job_id, NULL::varchar AS assignment_id, NULL::varchar AS task_id, status
+       FROM ops.phase1_dispatch_jobs WHERE order_id = $1
+     UNION ALL
+     SELECT 'assignment', record->>'assignmentId', dispatch_job_id, assignment_id, task_id, status
+       FROM ops.phase1_dispatch_assignments WHERE order_id = $1
+     UNION ALL
+     SELECT 'task', record->>'taskId', dispatch_job_id, assignment_id, task_id, status
+       FROM ops.phase1_driver_tasks WHERE order_id = $1`,
+    [orderId],
+  );
+  requireState(
+    rows.length === jobs.size + byAssignment.size + tasks.size &&
+      rows.every((row) => {
+        if (row.kind === "job") {
+          return (
+            row.record_id === row.dispatch_job_id &&
+            jobs.get(row.record_id)?.status === row.status
+          );
+        }
+        const record =
+          row.kind === "assignment"
+            ? byAssignment.get(row.record_id)
+            : tasks.get(row.record_id);
+        return (
+          record &&
+          record.dispatchJobId === row.dispatch_job_id &&
+          record.assignmentId === row.assignment_id &&
+          record.taskId === row.task_id &&
+          record.status === row.status
+        );
+      }),
+    "Stored dispatch keys or statuses disagree with the order records",
+  );
+  for (const task of tasks.values()) {
+    requireState(
+      isDeepStrictEqual(await owned.findDriverTaskForRead(task.taskId), task),
+      "The driver task lookup did not return the same task",
+    );
+  }
   // buildDispatchAssignmentBundle copies both snapshots. A terminal offer
   // can retain an older qualification after a change or redispatch.
   for (const assignment of assignments) {
@@ -759,7 +812,7 @@ export function bindVoiceAudioReadback(
               work.status === "completed"),
           "Expected one durable voice dispatch work item for the session and command",
         );
-        verifyDispatch(dispatch, fixture, input, work.status);
+        await verifyDispatch(tx, owned, dispatch, fixture, input, work.status);
 
         return {
           action: intent.action,
