@@ -9102,7 +9102,6 @@ def apply_chair_provider_action(
     if agent_id not in (config.get("agents", {}) or {}):
         return False
     lane_pauses = {key: entry for key, entry in _lane_pause_items(state) if entry.get("lane_id") == agent_id}
-    existing = next(iter(lane_pauses.values()), None)
     reason = str(action.get("reason") or "").strip()
     if action_name == "pause":
         kind = str(action.get("kind") or "").strip()
@@ -9122,6 +9121,7 @@ def apply_chair_provider_action(
             )
             return False
         reset_seconds = action.get("reset_seconds")
+        existing = next(iter(lane_pauses.values()), None)
         if (
             isinstance(existing, dict)
             and reset_seconds is None
@@ -9165,7 +9165,9 @@ def apply_chair_provider_action(
             },
         )
         return True
-    if isinstance(existing, dict):
+    # A lane can have both an auth pause and one or more quota deadlines.
+    # Check every pause this action would clear, regardless of insertion order.
+    for existing in lane_pauses.values():
         resume_at = existing.get("resume_at")
         if resume_at is not None and float(resume_at) > datetime.now(timezone.utc).timestamp():
             write_activity_log(
@@ -9185,7 +9187,7 @@ def apply_chair_provider_action(
             return False
         if str(existing.get("kind") or "") == "auth" and not reason:
             return False
-    if existing is not None:
+    if lane_pauses:
         clear_provider_pause(state, agent_id, pause_keys=list(lane_pauses))
         write_activity_log(
             config,

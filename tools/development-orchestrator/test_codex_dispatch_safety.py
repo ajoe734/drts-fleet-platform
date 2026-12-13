@@ -361,6 +361,19 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertEqual(self._paused_lanes(config, state, report), [False, False])
         self.assertEqual(set(state["provider_pauses"]), {"pool:" + old["quota_pool"]})
 
+    def test_quota_survives_lane_clear_and_deadlock_probe_with_an_earlier_auth_pause(self):
+        self._mock_shared_login()
+        state = runtime.load_runtime_state(self.config)
+        report = runtime.load_provider_report(self.config)
+        identity = report["providers"]["codex"]["identity"]
+        runtime.pause_provider(state, "codex", "login expired", kind="auth", identity=identity)
+        runtime.pause_provider(state, "codex", "quota", kind="quota", reset_seconds=3600, identity=identity)
+        self.assertFalse(runtime.apply_chair_provider_action(
+            self.config, state, {"agent": "Codex", "action": "clear_pause", "reason": "login restored"}))
+        self.assertTrue(runtime.break_full_deadlock(self.config, state, {"tasks": [{"id": "T", "status": "todo"}]}))
+        self.assertEqual(set(state["provider_pauses"]), {"pool:" + identity["quota_pool"]})
+        self.assertEqual(self._paused_lanes(self.config, state, report), [True, True])
+
     def _failed_quota_job(self, secondary_model="old"):
         state, report = self._quota_job(secondary_model)
         runtime.process_queue(self.config, state, report)
