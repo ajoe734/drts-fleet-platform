@@ -1,0 +1,261 @@
+import Link from "next/link";
+import {
+  BOOKING_STATUSES,
+  OWNED_ORDER_STATUSES,
+  type BookingRecord,
+} from "@drts/contracts";
+import { EmbedFrame, EmbedGate } from "@/components/ent-embed-screens";
+import { ECard, EPill, ERow, entBtnStyle } from "@/components/ent-kit";
+import {
+  createEnterpriseDispatchSessionClient,
+  formatEnterpriseBookingTime,
+  getEnterpriseOrderStatusTone,
+  isEnterpriseActiveTripStatus,
+  selectActiveEnterpriseTrip,
+  type EnterpriseDispatchTenantClient,
+} from "@/lib/api-client";
+import { enterpriseThemeCompact as tc } from "@/lib/enterprise-theme";
+import { getServerLocale } from "@/lib/server-locale";
+import { t, type TranslationKey } from "@/lib/translations";
+import { getEmbedAccess } from "./access.server";
+
+export type BookingQuery = {
+  bookingId?: string | string[];
+  orderId?: string | string[];
+};
+
+function identifier(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    value !== "." &&
+    value !== ".."
+  );
+}
+
+export async function upcoming(
+  client: EnterpriseDispatchTenantClient,
+  tenantId: string,
+) {
+  const dashboard = await client.getDashboardSummary();
+  if (dashboard.tenantId !== tenantId) throw new Error("Mismatched dashboard");
+  return dashboard.upcomingBookings.filter(
+    (item) =>
+      item.serviceProduct === "enterprise_dispatch" &&
+      identifier(item.bookingId) &&
+      identifier(item.orderId),
+  );
+}
+
+function matchesBooking(
+  record: BookingRecord,
+  tenantId: string,
+  bookingId: string,
+  orderId: unknown,
+) {
+  return (
+    record?.tenantId === tenantId &&
+    record.bookingId === bookingId &&
+    identifier(record.orderId) &&
+    (orderId === undefined || orderId === record.orderId) &&
+    record.serviceBucket === "business_dispatch" &&
+    record.businessDispatchSubtype === "enterprise_dispatch" &&
+    BOOKING_STATUSES.includes(record.status) &&
+    OWNED_ORDER_STATUSES.includes(record.orderStatus) &&
+    typeof record.approvalState === "string" &&
+    typeof record.pickup?.address === "string" &&
+    typeof record.dropoff?.address === "string" &&
+    typeof record.passenger?.name === "string"
+  );
+}
+
+export async function renderBookingStatus(
+  screen: "submitted" | "booking" | "trip",
+  query: BookingQuery,
+) {
+  const locale = await getServerLocale();
+  const tr = (key: TranslationKey) => t(key, undefined, locale);
+  const access = await getEmbedAccess();
+  if (access.kind !== "handoff-ok")
+    return <EmbedGate kind={access.kind} locale={locale} />;
+  const { session, host } = access;
+  const client = createEnterpriseDispatchSessionClient(session);
+  let { bookingId, orderId } = query;
+  let booking: BookingRecord | null = null;
+  let message: TranslationKey = "submitted.status.missingId";
+  try {
+    if (screen === "trip" && bookingId === undefined) {
+      const active = selectActiveEnterpriseTrip(
+        await upcoming(client, session.tenantId),
+      );
+      bookingId = active?.bookingId;
+      orderId = active?.orderId;
+      message = "trip.empty.title";
+    }
+    if (
+      identifier(bookingId) &&
+      (orderId === undefined || identifier(orderId))
+    ) {
+      const record = await client.getBooking(bookingId);
+      if (!matchesBooking(record, session.tenantId, bookingId, orderId)) {
+        message = "bookingLifecycle.detail.notFound.title";
+      } else if (
+        screen === "trip" &&
+        !isEnterpriseActiveTripStatus(record.orderStatus)
+      ) {
+        message = "trip.empty.title";
+      } else booking = record;
+    }
+  } catch (error) {
+    const status = (error as { statusCode?: number } | null)?.statusCode;
+    if (status === 401 || status === 403) {
+      return (
+        <EmbedGate
+          kind={status === 401 ? "reauth-required" : "unsupported-host"}
+          locale={locale}
+        />
+      );
+    }
+    message =
+      status === 404
+        ? "bookingLifecycle.detail.notFound.title"
+        : "submitted.status.readUnavailable";
+  }
+
+  const detail = booking
+    ? `/embed/booking/${encodeURIComponent(booking.bookingId)}`
+    : "";
+  const status = booking?.orderStatus;
+  const received =
+    screen === "submitted" &&
+    booking &&
+    booking.status !== "cancelled" &&
+    booking.approvalState !== "rejected" &&
+    booking.approvalState !== "blocked" &&
+    status !== "cancelled";
+  return (
+    <EmbedFrame
+      locale={locale}
+      host={host}
+      tenant={session.tenantName ?? session.tenantId}
+    >
+      {booking && status ? (
+        <>
+          <div data-booking-status={status}>
+            <h1 style={{ fontSize: 21, margin: "4px 0 10px" }}>
+              {tr(
+                received
+                  ? "submitted.title"
+                  : screen === "trip"
+                    ? "trip.title"
+                    : "embed.readback",
+              )}
+            </h1>
+            <EPill t={tc} tone={getEnterpriseOrderStatusTone(status)} dot>
+              {tr(`status.order.${status}`)}
+            </EPill>
+            {received && <p>{tr("submitted.banner.body")}</p>}
+          </div>
+          <ECard t={tc} title={tr("submitted.card.summary")}>
+            <ERow
+              t={tc}
+              k={tr("submitted.summary.bookingId")}
+              v={booking.bookingId}
+              mono
+            />
+            <ERow
+              t={tc}
+              k={tr("submitted.summary.orderId")}
+              v={booking.orderId}
+              mono
+            />
+            <ERow
+              t={tc}
+              k={tr("detail.approval")}
+              v={tr(`submitted.approval.${booking.approvalState}`)}
+              strong
+            />
+            <ERow
+              t={tc}
+              k={tr("new.field.costCenter")}
+              v={booking.costCenter || "—"}
+            />
+            <ERow
+              t={tc}
+              k={tr("new.field.passenger")}
+              v={booking.passenger.name}
+            />
+            <ERow
+              t={tc}
+              k={tr("new.field.bookedBy")}
+              v={booking.bookedBy?.name || "—"}
+            />
+            <ERow
+              t={tc}
+              k={tr("new.field.pickup")}
+              v={booking.pickup.address}
+            />
+            <ERow
+              t={tc}
+              k={tr("new.field.dropoff")}
+              v={booking.dropoff.address}
+            />
+            <ERow
+              t={tc}
+              k={tr("new.field.window")}
+              v={formatEnterpriseBookingTime(booking.reservationWindowStart)}
+              last
+            />
+          </ECard>
+          {screen !== "booking" && (
+            <Link
+              href={detail}
+              style={entBtnStyle(tc, { variant: "primary", block: true })}
+            >
+              {tr("trip.detail")}
+            </Link>
+          )}
+          {screen === "booking" && isEnterpriseActiveTripStatus(status) && (
+            <Link
+              href={`/embed/trip?bookingId=${encodeURIComponent(booking.bookingId)}`}
+              style={entBtnStyle(tc, { variant: "primary", block: true })}
+            >
+              {tr("home.activeTrip.cta")}
+            </Link>
+          )}
+        </>
+      ) : (
+        <ECard t={tc} accent={tc.warn}>
+          <h1 style={{ fontSize: 20 }}>
+            {tr(
+              message === "trip.empty.title"
+                ? message
+                : "submitted.status.unconfirmed",
+            )}
+          </h1>
+          <p role="status">
+            {tr(message === "trip.empty.title" ? "trip.empty.body" : message)}
+          </p>
+        </ECard>
+      )}
+      {/* A full document read avoids reusing router-cached order state. */}
+      <form method="get">
+        {identifier(bookingId) && (
+          <input type="hidden" name="bookingId" value={bookingId} />
+        )}
+        {identifier(orderId) && (
+          <input type="hidden" name="orderId" value={orderId} />
+        )}
+        <button style={entBtnStyle(tc, { block: true })} type="submit">
+          {tr("submitted.refresh")}
+        </button>
+      </form>
+      <Link
+        href="/embed/home"
+        style={entBtnStyle(tc, { variant: "ghost", block: true })}
+      >
+        {tr("home.cta.backHome")}
+      </Link>
+    </EmbedFrame>
+  );
+}

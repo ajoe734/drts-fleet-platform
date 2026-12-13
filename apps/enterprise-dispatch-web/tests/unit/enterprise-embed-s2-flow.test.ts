@@ -24,7 +24,7 @@ const identity = {
   authMode: "jwt_bearer",
   realm: "tenant",
   tenantId: booking.tenantId,
-  subject: "employee-sub",
+  subject: "employee-01",
   sessionId: "session-01",
   actorId: "employee-01",
   displayName: "Avery",
@@ -32,6 +32,7 @@ const identity = {
   expiresAt: "2099-03-01T00:00:00Z",
 };
 const grant: EnterpriseAppHandoff = {
+  hostVerified: true,
   host: "employee-app",
   tenantId: identity.tenantId,
   subject: identity.subject,
@@ -89,9 +90,9 @@ function routes(simulateAuthority = false) {
 const real = routes();
 const app = routes(true);
 const respond = (data: unknown) => Response.json({ data });
-const fetchBoundary = vi.fn(async (_url: URL | string, _init?: RequestInit) =>
-  respond({ active: true, identity }),
-);
+const fetchBoundary = vi.fn<
+  (url: URL | string, init?: RequestInit) => Promise<Response>
+>(async () => respond({ active: true, identity }));
 beforeEach(() => {
   cookie = "tenant-session";
   handoff = { ...grant };
@@ -152,6 +153,10 @@ it.each([
   { override: { tenantId: "another" }, state: "unsupported-host" },
   { override: { sessionId: "previous" }, state: "unsupported-host" },
   { override: { subject: "other" }, state: "unsupported-host" },
+  {
+    override: { hostVerified: false, host: "other-app" },
+    state: "unsupported-host",
+  },
   { override: { host: "" }, state: "unsupported-host" },
   { override: { expiresAt: "invalid" }, state: "reauth-required" },
   { override: { expiresAt: "2001-01-01T00:00:00Z" }, state: "reauth-required" },
@@ -400,6 +405,7 @@ it.each([
   if (change === "logout") cookie = undefined;
   if (change === "switch") {
     state.identity.subject = "another-employee";
+    state.identity.actorId = state.identity.subject;
     handoff = { ...grant, subject: state.identity.subject };
   }
   if (change === "consent") handoff = { ...grant, consent: "required" };
@@ -422,4 +428,109 @@ it("does not reconstruct a review from URL parameters", async () => {
   render(wrapped(await app.page("review")));
   expect(screen.queryByRole("button")).toBeNull();
   expect(screen.getByRole("link").getAttribute("href")).toBe("/embed/new");
+});
+
+it("reads pending submission and then refreshes the actual booking and active trip", async () => {
+  const state = bookingApi();
+  const view = await toReview();
+  submit();
+  await waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+  const url = new URL(replace.mock.calls[0]![0], "https://dispatch.invalid");
+  const id = url.searchParams.get("bookingId")!;
+  view.rerender(
+    wrapped(await app.page("submitted", id, url.searchParams.get("orderId")!)),
+  );
+  expect(view.container.textContent).toMatch(
+    /已受理.*已建立.*booking-001.*order-001.*待審批/,
+  );
+  expect(view.container.textContent).not.toContain("已完成");
+  expect(
+    view.container.querySelector('a[href="/embed/booking/booking-001"]'),
+  ).not.toBeNull();
+  const lookup = fetchBoundary.mock.calls.find(([url]) =>
+    String(url).endsWith("/bookings/booking-001"),
+  );
+  expect(lookup?.[1]?.method).toBe("GET");
+  expect(new Headers(lookup?.[1]?.headers).get("x-tenant-id")).toBe(
+    booking.tenantId,
+  );
+  state.record.orderStatus = "assigned";
+  state.record.approvalState = "approved";
+  view.rerender(wrapped(await app.page("booking/[bookingId]", id)));
+  expect(view.container.textContent).toMatch(/已派車.*已核准/);
+  expect(
+    view.container.querySelector('a[href="/embed/trip?bookingId=booking-001"]'),
+  ).not.toBeNull();
+  view.rerender(wrapped(await app.page("trip", id)));
+  expect(view.container.textContent).toContain(state.record.passenger.name);
+  view.rerender(wrapped(await app.page("home")));
+  expect(view.container.textContent).toContain("Start → End");
+  expect(state.posts).toHaveLength(1);
+});
+it.each([
+  "tenant",
+  "id",
+  "order",
+  "type",
+  "missing",
+  "not-found",
+  "outage",
+  "logout",
+] as const)(
+  "does not show false proof or fall back to sample data for %s",
+  async (reason) => {
+    const state = bookingApi();
+    if (reason === "tenant") state.record.tenantId = "other";
+    if (reason === "id") state.record.bookingId = "different";
+    if (reason === "order") state.record.orderId = "different";
+    if (reason === "type")
+      state.record.businessDispatchSubtype = "credit_card_airport_transfer";
+    if (reason === "not-found") state.status = 404;
+    if (reason === "outage") state.status = 503;
+    if (reason === "logout") state.status = 401;
+    const view = render(
+      await app.page(
+        "submitted",
+        reason === "missing" ? "" : booking.bookingId,
+        booking.orderId,
+      ),
+    );
+    expect(view.container.textContent).not.toMatch(
+      /已受理|Taylor Dispatch|EB-7K2E1D/,
+    );
+    expect(
+      view.container.querySelector("a[href^='/embed/booking/']"),
+    ).toBeNull();
+    expect(view.container.textContent).toContain(
+      reason === "logout" ? "登入狀態已逾時" : "預約尚未確認",
+    );
+    if (reason === "missing") expect(fetchBoundary).toHaveBeenCalledTimes(1);
+  },
+);
+it("keeps the actual adapter closed even for direct Server Actions", async () => {
+  const state = bookingApi();
+  const actions = real.load<typeof import("@/app/embed/actions")>(
+    resolve(root, "app/embed/actions.ts"),
+  );
+  const draft = new FormData();
+  draft.set("tenantId", identity.tenantId);
+  draft.set("consent", "granted");
+  expect(await actions.reviewEmbedBooking("ignored", draft)).toEqual({
+    kind: "denied",
+    reason: "fallback-to-web",
+  });
+  expect(
+    await actions.submitEmbedBooking(
+      "ignored",
+      draft,
+      "ignored",
+      "enterprise-embed-attempt123",
+    ),
+  ).toEqual({ kind: "denied", reason: "fallback-to-web" });
+  expect(state.posts).toHaveLength(0);
+  expect(
+    fetchBoundary.mock.calls.every(([url]) =>
+      String(url).endsWith("/api/auth/session"),
+    ),
+  ).toBe(true);
 });

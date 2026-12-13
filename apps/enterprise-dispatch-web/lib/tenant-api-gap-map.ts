@@ -17,11 +17,26 @@ export const ENTERPRISE_DISPATCH_TENANT_API_GAP_MAP = {
     note: "No dedicated /api/tenant/* gate endpoint is present; dispatch gate state is derived from booking.complianceGates.",
   },
   embed: {
-    status: "unsupported",
-    routes: [],
-    clientMethods: [],
-    adapter: "resolveDispatchEmbedDisposition",
-    note: "Phase 1 cross-app movement uses deep links and CrossAppResourceLink, not embedded sub-apps.",
+    status: "gated",
+    routes: [
+      "GET /api/auth/session",
+      "GET /api/tenant/dashboard",
+      "POST /api/tenant/bookings/fare-preview",
+      "POST /api/tenant/quotas/preview",
+      "POST /api/tenant/approval-rules/evaluate",
+      "POST /api/tenant/bookings",
+      "GET /api/tenant/bookings/:bookingId",
+    ],
+    clientMethods: [
+      "getDashboardSummary",
+      "getBookingDirectory",
+      "listCostCenters",
+      "getBookingPolicyPreview",
+      "createBooking",
+      "getBooking",
+    ],
+    adapter: "getEmbedAccess",
+    note: "S2 uses tenant bookings. Launch remains closed until the enterprise App authority verifies the host, tenant OIDC session, subject, expiry and consent. CrossAppResourceLink remains deep-link-only.",
   },
 } as const;
 

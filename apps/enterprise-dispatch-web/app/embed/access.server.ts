@@ -44,9 +44,11 @@ export async function getEmbedAccess(): Promise<EmbedAccess> {
   const handoff = await readEnterpriseAppHandoff(session);
   if (!handoff) return { kind: "fallback-to-web" };
   if (
+    handoff.hostVerified !== true ||
     !handoff.host?.trim() ||
     session.authMode !== "jwt_bearer" ||
     !session.subject ||
+    session.actorId !== session.subject ||
     !session.sessionId ||
     !session.scopes?.includes("tenant:read") ||
     handoff.tenantId !== session.tenantId ||
