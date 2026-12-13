@@ -6,7 +6,13 @@ import {
 } from "../../../../infra/gcp/voice-pbx/lib/constants.ts";
 
 const prefix = "opt/drts-pbx";
+const daemon = `${prefix}/sbin/asterisk`;
 const lib = `${prefix}/lib`;
+const libraryLinks = {
+  "libasteriskpj.so": "libasteriskpj.so.2",
+  "libasteriskssl.so": "libasteriskssl.so.1",
+  "libsrtp2.so": "libsrtp2.so.1",
+};
 const moduleDir = `${lib}/asterisk/modules`;
 const modules = [
   ...ASTERISK_REQUIRED_MODULES,
@@ -47,18 +53,17 @@ export function generateConfig(root) {
   return {
     root,
     requiredFiles: [
-      `${prefix}/sbin/asterisk`,
+      daemon,
       `${prefix}/share/drts-build.json`,
-      `${lib}/libasteriskpj.so.2`,
-      `${lib}/libasteriskssl.so.1`,
-      `${lib}/libsrtp2.so.1`,
+      ...Object.values(libraryLinks).map((name) => `${lib}/${name}`),
       ...modules.map((name) => `${moduleDir}/${name}`),
     ],
-    libraryLinks: {
-      [`${lib}/libasteriskpj.so`]: "libasteriskpj.so.2",
-      [`${lib}/libasteriskssl.so`]: "libasteriskssl.so.1",
-      [`${lib}/libsrtp2.so`]: "libsrtp2.so.1",
-    },
+    libraryLinks: Object.fromEntries(
+      Object.entries(libraryLinks).map(([name, target]) => [
+        `${lib}/${name}`,
+        target,
+      ]),
+    ),
     createDirectories: [
       ...new Set(
         Object.values(directories).filter((dir) => !dir.startsWith("opt/")),
@@ -158,9 +163,24 @@ export function validateConfig(root, plan) {
   }
   for (const file of expected.requiredFiles) {
     const stat = lstatSync(`${root}/${file}`);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size === 0) {
+    if (
+      !stat.isFile() ||
+      stat.nlink !== 1 ||
+      stat.size === 0 ||
+      (file === daemon && !(stat.mode & 0o100))
+    ) {
       throw new Error(`Invalid required package file: ${file}`);
     }
+  }
+  const libraryEntries = [
+    "asterisk",
+    ...Object.keys(libraryLinks),
+    ...Object.values(libraryLinks),
+  ].sort();
+  if (
+    !isDeepStrictEqual(readdirSync(`${root}/${lib}`).sort(), libraryEntries)
+  ) {
+    throw new Error("Unexpected private library set");
   }
   for (const [file, target] of Object.entries(expected.libraryLinks)) {
     if (readlinkSync(`${root}/${file}`) !== target) {

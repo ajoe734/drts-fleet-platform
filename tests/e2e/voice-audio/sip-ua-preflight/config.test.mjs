@@ -325,3 +325,22 @@ test("rejects a missing daemon, manifest or shared library", (t) => {
     renameSync(removed, path);
   }
 });
+
+test("refuses a non-executable daemon", (t) => {
+  const { root, plan } = stage(t);
+  const daemon = join(root, prefix, "sbin/asterisk");
+  chmodSync(daemon, 0o644);
+  assert.throws(
+    () => validateConfig(root, plan),
+    /Invalid required package file/,
+  );
+});
+
+test("refuses unlisted library redirects", (t) => {
+  const { root, parent, plan } = stage(t);
+  symlinkSync(parent, join(root, prefix, "lib/unlisted.so"));
+  assert.throws(
+    () => validateConfig(root, plan),
+    /Unexpected private library set/,
+  );
+});
