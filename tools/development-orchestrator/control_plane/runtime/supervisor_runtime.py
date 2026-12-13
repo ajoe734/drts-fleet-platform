@@ -2257,9 +2257,24 @@ CODEX_DISPATCH_PAUSED = "codex_provider_paused"
 CHAIR_APPROVAL_RESOLVED = "chair_approval_resolved"
 CHAIR_REVIEW_CHANGED = "dispatch_chair_review_changed"
 ORIGINAL_TASK_ACTIVE = "dispatch_original_task_active"
+TASK_CONTRACT_CHANGED = "dispatch_execution_contract_changed"
 STALE_TASK_DISPATCH = frozenset({
     "dispatch_role_contract_changed", "dispatch_candidate_changed", "dispatch_acceptance_review_changed",
+    TASK_CONTRACT_CHANGED,
 })
+
+
+def _task_execution_contract(task: dict[str, Any], role: str) -> tuple[bool, object, str]:
+    """Compare the instructions already rendered into the wake and the owner's workspace override."""
+    scopes = task.get("write_scopes", [])
+    if isinstance(scopes, list) and all(isinstance(path, str) for path in scopes):
+        scopes = frozenset(scopes)
+    branch = task.get("execution_branch") if role == "owner" else None
+    return (
+        task.get("mutates_canonical") is not False,
+        scopes,
+        branch.strip() if isinstance(branch, str) else "",
+    )
 
 
 def start_worker_for_request(
@@ -2337,6 +2352,10 @@ def start_worker_for_request(
             return "dispatch_role_contract_changed"
         if any(task_payload.get(key) != task.get(key) for key in ("candidate_sha", "candidate_generation")):
             return "dispatch_candidate_changed"
+        # The prompt and workspace belong to the original assignment. Retire
+        # it on drift so the dispatcher rebuilds both from the same new task.
+        if _task_execution_contract(task_payload, role) != _task_execution_contract(task, role):
+            return TASK_CONTRACT_CHANGED
         decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
         if decision is None or decision.reason.value != request.reason or decision.target_agent != target:
             if acceptance_review_dispatch or request.reason == "acceptance_ready_dispatch":
