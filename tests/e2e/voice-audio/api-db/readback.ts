@@ -1,4 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
+import {
+  isIso8601InstantWithTimezone,
+  type OwnedOrderRecord,
+} from "@drts/contracts";
 import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
 import {
   computePayloadHash,
@@ -55,6 +59,7 @@ function verifyDispatch(
   dispatch: OwnedOrderActionContext,
   fixture: VoiceAudioFixture,
   { orderId, expectOffer, initialDispatchJobId }: CreatedBooking,
+  workStatus: string,
 ) {
   // The repository filters by relational order_id but returns JSON records.
   // Check even historical records before projecting away their order IDs.
@@ -103,6 +108,10 @@ function verifyDispatch(
     "Dispatch assignment or task is outside the run supply pair or has broken links",
   );
   if (!expectOffer && initialDispatchJobId === undefined) return;
+  requireState(
+    workStatus === "completed",
+    "Voice dispatch work has not completed",
+  );
 
   // Only a live offer needs an assigned job. A previous round can be terminal.
   const now = Date.now();
@@ -116,6 +125,7 @@ function verifyDispatch(
           jobs.get(dispatchJobId)?.status === "assigned" &&
           tasks.get(taskId)?.status === "pending_acceptance" &&
           typeof acceptanceDeadline === "string" &&
+          isIso8601InstantWithTimezone(acceptanceDeadline) &&
           Date.parse(acceptanceDeadline) > now,
       ),
     "No active offer with an assigned order, matching job and pending driver task",
@@ -124,10 +134,7 @@ function verifyDispatch(
 
 async function readInitialDispatchId(
   database: VoiceAudioDatabaseRun["database"],
-  {
-    orderId,
-    tenantId,
-  }: Pick<OwnedOrderActionContext["orders"][number], "orderId" | "tenantId">,
+  { orderId, tenantId }: OwnedOrderRecord,
   dispatchJobId: string,
 ) {
   const scope = `dispatch:order:${orderId}:assign`;
@@ -416,17 +423,12 @@ export function bindVoiceAudioReadback(
           "SELECT status FROM voice.work_item WHERE command_id = $1 AND work_type = 'request_dispatch'",
           [receipt.commandId],
         );
+        const work = dispatchWork[0];
         requireState(
-          dispatchWork.length === 1,
+          work && dispatchWork.length === 1,
           "Expected one durable voice dispatch work item",
         );
-        if (input.expectOffer || input.initialDispatchJobId !== undefined) {
-          requireState(
-            dispatchWork[0]?.status === "completed",
-            "Voice dispatch work has not completed",
-          );
-        }
-        verifyDispatch(dispatch, fixture, input);
+        verifyDispatch(dispatch, fixture, input, work.status);
 
         return {
           action: intent.action,
@@ -442,7 +444,7 @@ export function bindVoiceAudioReadback(
           orderStatus: order.status,
           callState: session.dialogState,
           hangup: await readHangup(tx, session, fixture.brandId, input),
-          dispatchWorkStatus: dispatchWork[0]!.status,
+          dispatchWorkStatus: work.status,
           dispatchCommandId:
             input.initialDispatchJobId === undefined
               ? null

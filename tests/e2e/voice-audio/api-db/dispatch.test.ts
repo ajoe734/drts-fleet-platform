@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseService } from "../../../../apps/api/src/common/db";
@@ -6,15 +7,16 @@ import type { VoiceAudioDatabaseRun } from "./postgres-run";
 import { assertHangupReplay, bindVoiceAudioReadback } from "./readback";
 import type { VoiceAudioFixture } from "./run-fixture";
 
+const tenantId = randomUUID();
 const fixture: VoiceAudioFixture = {
   runId: "run",
-  tenantId: "scope",
-  scopeId: "scope",
+  tenantId,
+  scopeId: tenantId,
   brandId: "brand",
   providerAccountId: "provider",
   dnis: "700000",
   lineBindingId: "line",
-  routeProfileId: "route",
+  routeProfileId: randomUUID(),
   routeProfileVersion: 1,
   queueId: "queue",
   serviceAreaId: "area",
@@ -40,7 +42,7 @@ const input = {
 
 // Only the PG client is replaced. Every observation goes through production
 // session authorization, receipt resolution and loadOrderActionContext.
-function booking() {
+function booking({ missingCommand = false } = {}) {
   const now = new Date();
   const expires = new Date(now.getTime() + 60_000);
   const row = {
@@ -153,7 +155,7 @@ function booking() {
         "dispatch:order:order:assign",
         "order:order:request_dispatch",
       ]);
-      return result(command);
+      return result(!missingCommand && command);
     }
     if (sql.includes("FROM ops.phase1_owned_orders")) {
       expect(args).toEqual([input.orderId]);
@@ -319,6 +321,37 @@ describe("booking dispatch readback (offline PG row boundary)", () => {
   );
 
   it.each([
+    "dispatchAttempts",
+    "dispatchTraceLogs",
+    "passengerDisclosureSnapshots",
+  ] as const)(
+    "checks ownership even for unprojected %s",
+    async (collection) => {
+      const { graph, read } = booking();
+      const foreign = { orderId: "other", dispatchJobId: "job" };
+      graph[collection] = [foreign];
+      await expect(read(false)).rejects.toThrow("authorized order");
+    },
+  );
+
+  it.each([
+    { assignmentId: "foreign" },
+    { dispatchJobId: "foreign" },
+    { driverId: "foreign" },
+    { vehicleId: "foreign" },
+  ])("rejects a task with broken links or supply %j", async (change) => {
+    const { task, read } = booking();
+    Object.assign(task, change);
+    await expect(read()).rejects.toThrow("supply pair");
+  });
+
+  it("rejects a duplicate job identity even with a valid offer", async () => {
+    const { job, graph, read } = booking();
+    graph.dispatchJobs.push({ ...job, status: "failed" });
+    await expect(read()).rejects.toThrow("broken links");
+  });
+
+  it.each([
     ["job", "failed"],
     ["order", "cancelled"],
     ["assignment", "accepted"],
@@ -336,14 +369,17 @@ describe("booking dispatch readback (offline PG row boundary)", () => {
     await expect(read()).rejects.toThrow("offer");
   });
 
-  it.each(["invalid", "", new Date(0).toISOString()])(
-    "rejects an invalid or expired deadline %j",
-    async (deadline) => {
-      const { assignment, read } = booking();
-      assignment.acceptanceDeadline = deadline;
-      await expect(read()).rejects.toThrow("offer");
-    },
-  );
+  it.each([
+    "invalid",
+    "",
+    "2099",
+    "2099-12-13T12:30:00",
+    new Date(0).toISOString(),
+  ])("rejects an invalid or expired deadline %j", async (deadline) => {
+    const { assignment, read } = booking();
+    assignment.acceptanceDeadline = deadline;
+    await expect(read()).rejects.toThrow("offer");
+  });
 
   it("rechecks expiration at the exact deadline after closure", async () => {
     const { assignment, read, hangup } = booking();
@@ -361,6 +397,12 @@ describe("booking dispatch readback (offline PG row boundary)", () => {
 });
 
 describe("initial on-demand dispatch command (offline PG row boundary)", () => {
+  it("rejects an absent command even with a completed work item", async () => {
+    await expect(
+      booking({ missingCommand: true }).readInitial(),
+    ).rejects.toThrow("dispatch command");
+  });
+
   it("reads the initial matching response even after the job was assigned", async () => {
     const { readInitial, hangup } = booking();
     const before = await readInitial();
