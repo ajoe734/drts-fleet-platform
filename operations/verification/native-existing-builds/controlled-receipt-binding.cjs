@@ -3,12 +3,38 @@ const { isDeepStrictEqual } = require("node:util");
 const { createPublicReceiptIndex } = require("./public-receipt-index.cjs");
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const HEAD = /^[0-9a-f]{40}$/;
+const SHA = /^[0-9a-f]{40}$/;
 
 /**
  * @typedef {{androidBuildId: string, iosBuildId: string, reviewedHeadSha: string}} Expected
  * @typedef {ReturnType<typeof createPublicReceiptIndex>} PublicIndex
  */
+
+/**
+ * Read each expectation once. A caller's property access errors can contain
+ * the same private data as the receipt itself.
+ * @param {Expected} expected
+ * @param {string} sourceSha
+ */
+function readExpectations(expected, sourceSha) {
+  try {
+    const { androidBuildId, iosBuildId, reviewedHeadSha } = expected;
+    if (
+      typeof androidBuildId === "string" &&
+      UUID.test(androidBuildId) &&
+      typeof iosBuildId === "string" &&
+      UUID.test(iosBuildId) &&
+      androidBuildId !== iosBuildId &&
+      typeof reviewedHeadSha === "string" &&
+      SHA.test(reviewedHeadSha) &&
+      reviewedHeadSha !== sourceSha
+    )
+      return { androidBuildId, iosBuildId, reviewedHeadSha };
+  } catch {
+    // Use the same fixed error as a malformed value.
+  }
+  throw new Error("INVALID_EXPECTATIONS");
+}
 
 /**
  * Compare the two projections written by lookupExistingBuilds. In particular,
@@ -120,27 +146,23 @@ function bindingFailure(receipt, index, expected) {
  * @param {Expected} expected
  */
 function verifyControlledReceiptBinding(receiptBytes, retainedIndex, expected) {
-  const index = createPublicReceiptIndex(receiptBytes);
-  if (!isDeepStrictEqual(index, retainedIndex))
-    throw new Error("PUBLIC_INDEX_MISMATCH");
-  const { androidBuildId, iosBuildId, reviewedHeadSha } = expected ?? {};
-  if (
-    typeof androidBuildId !== "string" ||
-    !UUID.test(androidBuildId) ||
-    typeof iosBuildId !== "string" ||
-    !UUID.test(iosBuildId) ||
-    androidBuildId === iosBuildId ||
-    typeof reviewedHeadSha !== "string" ||
-    !HEAD.test(reviewedHeadSha) ||
-    reviewedHeadSha === index.expectedSourceSha
-  )
-    throw new Error("INVALID_EXPECTATIONS");
-
-  // The public projection validates UTF-8/JSON and hashes the exact Buffer.
+  // Use the same snapshot for the public projection and the private fields.
+  if (!Buffer.isBuffer(receiptBytes)) throw new Error("INVALID_LOOKUP_RECEIPT");
+  const bytes = Buffer.from(receiptBytes);
+  const index = createPublicReceiptIndex(bytes);
   const receipt = JSON.parse(
-    new TextDecoder("utf-8", { fatal: true }).decode(receiptBytes),
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes),
   );
-  const reason = bindingFailure(receipt, index, expected);
+  let matchesIndex;
+  try {
+    matchesIndex = isDeepStrictEqual(index, retainedIndex);
+  } catch {
+    matchesIndex = false;
+  }
+  if (!matchesIndex) throw new Error("PUBLIC_INDEX_MISMATCH");
+
+  const inputs = readExpectations(expected, index.expectedSourceSha);
+  const reason = bindingFailure(receipt, index, inputs);
   return {
     status: reason === null ? "binding_matched" : "blocked",
     reason,

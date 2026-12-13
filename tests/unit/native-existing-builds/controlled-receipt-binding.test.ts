@@ -415,4 +415,28 @@ describe("controlled PD-01 receipt binding", () => {
     receipt.expectedSourceSha = HEAD;
     rejects(() => check(receipt), "UNEXPECTED_SOURCE");
   });
+
+  it("does not forward exceptions from caller-provided inputs", async () => {
+    const bytes = encode(await fixture());
+    const index = createPublicReceiptIndex(bytes);
+    const unreadable = {
+      get androidBuildId() {
+        throw new Error(PRIVATE);
+      },
+    };
+    rejects(
+      () => verifyControlledReceiptBinding(bytes, index, unreadable),
+      "INVALID_EXPECTATIONS",
+    );
+    const badIndex = {
+      ...index,
+      get builds() {
+        throw new Error(PRIVATE);
+      },
+    };
+    rejects(
+      () => verifyControlledReceiptBinding(bytes, badIndex, EXPECTED),
+      "PUBLIC_INDEX_MISMATCH",
+    );
+  });
 });
