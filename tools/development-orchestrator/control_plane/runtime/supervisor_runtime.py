@@ -37,6 +37,9 @@ from control_plane.domain.dispatch_policy import (
     ReadyDispatchPolicy,
     build_dispatch_event as build_domain_dispatch_event,
     material_task_fingerprint,
+    claim_snapshot,
+    immediate_unlock_counts,
+    transferable_acceptance,
     pending_acceptance_review,
     ready_dispatch_signature as domain_ready_dispatch_signature,
     resolve_dispatch_target as resolve_domain_dispatch_target,
@@ -65,6 +68,7 @@ from control_plane.domain.resource_admission import decide as resource_admission
 from control_plane.domain.lane_health import pause_matches_lane
 from control_plane.domain.unblock_resolution import (
     MERGED_RUNTIME_ACCEPTANCE_READY,
+    approved_scope_path,
     acceptance_review_request_blocks_resume,
     merged_acceptance_resume_identity,
     parent_resume_blocker,
@@ -4157,13 +4161,24 @@ def proactive_claim_plan_for_idle_agent(
 ) -> dict[str, str] | None:
     if not helper_settings.get("enabled", True):
         return None
-    if task.get("status") == "acceptance" and task.get("acceptance_review_request") is not None:
+    if task.get("external_gate") or task.get("waiting_for"):
+        return None
+    if task.get("status") == "acceptance" and not transferable_acceptance(task):
         return None
 
     allowed_statuses = {str(value).lower() for value in helper_settings.get("task_statuses", ["backlog", "todo", "in_progress", "review"])}
     task_status = str(task.get("status") or "").lower()
     if task_status not in allowed_statuses:
         return None
+    if task_status == "review":
+        receipts = task.get("worker_outcomes") or {}
+        if task.get("reviewed_sha") or not isinstance(receipts, dict) or any(
+            isinstance(row, dict) and row.get("role") == "reviewer"
+            and row.get("candidate_generation") == task.get("candidate_generation")
+            and row.get("candidate_sha") == task.get("candidate_sha")
+            for row in receipts.values()
+        ):
+            return None
     decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
     if decision is None or decision.target_agent == idle_agent_name:
         return None
@@ -4174,11 +4189,44 @@ def proactive_claim_plan_for_idle_agent(
     counterpart_agent = str(task.get("owner") or "") if reason == "review_ready_dispatch" else str(task.get("reviewer") or "")
     claim_role = "reviewer" if reason == "review_ready_dispatch" else "owner"
 
+    if state is not None and redispatch_is_deferred(
+        state.get("workers", {}), task["id"], assigned_agent, task=task, tasks_by_id=task_map
+    ):
+        return None
     if not task_is_dispatch_eligible_for_agent(task, idle_agent_name, claim_role):
         return None
 
     if chair_reassignment_guard_active(state, str(task.get("id") or ""), claim_role, assigned_agent):
         return None
+
+    # A saturated lane is not equivalent to a quota outage. Move only
+    # frozen evidence collection, and only to an explicit standby account.
+    if task_status == "acceptance":
+        standbys = helper_settings.get("acceptance_fallbacks") or {}
+        siblings = standbys.get(assigned_agent) if isinstance(standbys, dict) else None
+        if not state or not isinstance(siblings, list) or idle_agent_name not in siblings:
+            return None
+        if assigned_agent in idle_agent_names or idle_agent_name == reviewer:
+            return None
+        # Use the existing expiry, model and account matching rules with a
+        # quota-only view. A stale quota record plus an auth outage cannot
+        # authorize a transfer.
+        report = load_provider_report(config)
+        if provider_info_for_agent(config, report, assigned_agent).get("auth_ready") is False:
+            return None
+        quotas = {
+            key: pause for key, pause in provider_pause_registry(state).items()
+            if isinstance(pause, dict) and pause.get("kind") == "quota"
+        }
+        if not quotas or not is_agent_dispatch_paused(
+            config, {**state, "provider_pauses": quotas}, assigned_agent, provider_report=report
+        ):
+            return None
+        return {
+            "reason": reason, "claim_role": "owner", "assigned_agent": assigned_agent,
+            "claim_agent": idle_agent_name, "new_owner": idle_agent_name, "new_reviewer": reviewer,
+            "handoff_from": assigned_agent, "handoff_to": idle_agent_name,
+        }
 
     if helper_settings.get("prefer_assigned_when_idle", True) and assigned_agent in idle_agent_names:
         return None
@@ -4225,9 +4273,21 @@ def proactive_claim_plan_for_idle_agent(
         fallback_candidates = normalized_mapping_values(reassignment_settings.get("reviewer_fallbacks", {}), assigned_agent)
     else:
         fallback_candidates = normalized_mapping_values(reassignment_settings.get("owner_fallbacks", {}), assigned_agent)
-    candidate_order = list(fallback_candidates)
+    # Full lanes are otherwise considered viable and shadow the next idle fallback.
+    candidate_order = [name for name in fallback_candidates if name in ordered_idle]
     if helper_settings.get("availability_first", True) or helper_settings.get("allow_any_idle_lane", True):
         candidate_order.extend(ordered_idle)
+    # Optional soft targets only rank eligible idle helpers. Hard capacity and
+    # the original fallback order (for ties) still apply.
+    targets = helper_settings.get("target_load_by_lane")
+    if isinstance(targets, dict) and targets:
+        def relative_load(name: str) -> float:
+            target = targets.get(normalize_agent_id(name))
+            if type(target) is not int or target <= 0:
+                return float("inf")
+            return len(agent_loads.get(name, [])) / target
+
+        candidate_order.sort(key=relative_load)
     best_agent = first_viable_agent(
         config,
         candidate_order,
@@ -4332,6 +4392,7 @@ def persist_task_reassignment(
     handoff_to: str | None = None,
     handoff_from: str | None = None,
     evidence_ref: str | None = None,
+    observed: dict[str, Any] | None = None,
 ) -> bool:
     status = load_status(config)
     task = next((item for item in status.get("tasks", []) or [] if item.get("id") == task_id), None)
@@ -4343,6 +4404,8 @@ def persist_task_reassignment(
         "TASK_EXPECTED_OWNER": str(task.get("owner") or ""),
         "TASK_EXPECTED_REVIEWER": str(task.get("reviewer") or ""),
     }
+    if observed is not None:
+        environ["TASK_CLAIM_SNAPSHOT"] = claim_snapshot(observed)
     if evidence_ref:
         environ["TASK_EVIDENCE_REF"] = evidence_ref
     if handoff_to:
@@ -4356,6 +4419,13 @@ def persist_task_reassignment(
         environ=environ,
     )
     if result.ok:
+        if observed is not None:
+            # The task-board clock is authoritative for the event signature.
+            current = task_index_from_status(config, load_status(config)).get(task_id)
+            if (not current or current.get("owner") != new_owner or current.get("reviewer") != new_reviewer
+                    or any(current.get(k) != observed.get(k) for k in ("status", "candidate_sha", "candidate_generation"))):
+                return False
+            observed.update(current)
         return True
     write_activity_log(
         config,
@@ -6285,10 +6355,9 @@ def higher_priority_ready_task_exists(
             return False
         _active_agents, active_task_agents = active_worker_indexes(state, normalized_active_statuses)
 
+    occupied = {tid for tid, _ in active_task_agents | pending_task_agents}
     for task_id, task in task_map.items():
-        if task_id == current_task_id:
-            continue
-        if (task_id, agent_id) in active_task_agents or (task_id, agent_id) in pending_task_agents:
+        if task_id == current_task_id or task_id in occupied:
             continue
         decision = resolve_domain_dispatch_target(task, task_map, policy)
         if decision is None or decision.target_agent != agent_name:
@@ -8831,9 +8900,7 @@ def apply_chair_task_action(
     _active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
     _active_agents, active_task_agents = active_worker_indexes(state, _active_statuses)
     _pending_agents, pending_task_agents, pending_event_keys = outstanding_delivery_indexes(config, state)
-    if (task_id, agent_id) in active_task_agents or (task_id, agent_id) in pending_task_agents:
-        return False
-    if pending_acceptance_review(task) and any(tid == task_id for tid, _ in active_task_agents | pending_task_agents):
+    if any(tid == task_id for tid, _ in active_task_agents | pending_task_agents):
         return False
     if not task_is_dispatch_eligible_for_agent(task, target_agent):
         return False
@@ -9327,6 +9394,27 @@ def refresh_chair_review_state(
     )
 
 
+def resume_approved_scopes(config: dict[str, Any], board: dict[str, Any], busy: set[str]) -> bool:
+    """Use the existing blocked-task transaction. No file grants from free text."""
+    for task in board.get("tasks", []):
+        if task.get("status") != "blocked" or task["id"] in busy or not task.get("auto_scope_extensions"):
+            continue
+        path = approved_scope_path(board, task, config_path(config, "status_file").parent.resolve())
+        if not path:
+            continue
+        fingerprint, _ = open_blocker_fingerprint(board["blockers"], task["id"])
+        result = run_task_board_command(
+            config, "resume-blocked", [task["id"], "in_progress", task["next"]],
+            environ={"AI_NAME": "Supervisor", "TASK_RESUME_BASIS": "approved_scope",
+                     "TASK_CLAIM_SNAPSHOT": claim_snapshot(task), "TASK_SCOPE_BLOCKER": fingerprint,
+                     "TASK_SCOPE_PATH": path},
+        )
+        if result.ok:
+            write_activity_log(config, {"type": "approved_scope_resumed", "task_id": task["id"], "path": path})
+            return True  # Reload the committed board on the next tick.
+    return False
+
+
 def dispatch_ready_tasks(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -9361,14 +9449,18 @@ def dispatch_ready_tasks(
         except (TypeError, ValueError):
             start_cursor = 0
     ordered_agent_ids = agent_ids[start_cursor:] + agent_ids[:start_cursor]
-    active_agents, active_task_agents = active_worker_indexes(state, active_statuses)
-    pending_agents, pending_task_agents, pending_event_keys = outstanding_delivery_indexes(config, state)
+    _, active_task_agents = active_worker_indexes(state, active_statuses)
+    _, pending_task_agents, pending_event_keys = outstanding_delivery_indexes(config, state)
     active_agent_counts = active_worker_agent_counts(state, active_statuses)
     pending_agent_counts = outstanding_delivery_agent_counts(config, state)
-    active_task_ids = {task_id for task_id, _agent_id in active_task_agents if task_id}
-    pending_task_ids = {task_id for task_id, _agent_id in pending_task_agents if task_id}
+    occupied = {tid for tid, _ in active_task_agents | pending_task_agents if tid}
     agent_loads = agent_dispatch_loads(config, state, active_statuses)
     helper_settings = helper_claim_settings(config)
+    claim_statuses = {str(v).lower() for v in helper_settings["task_statuses"]}
+    if resume_approved_scopes(config, status, occupied):
+        return True
+    unlocks = immediate_unlock_counts(task_map, domain_policy.dependency_done_statuses)
+    priority_order = {"p0": 0, "critical": 0, "p1": 1, "high": 1, "p2": 2, "normal": 2, "p3": 3, "low": 3}
     seen = state.setdefault("seen_event_keys", {})
     changed = False
     dispatches = 0
@@ -9377,10 +9469,7 @@ def dispatch_ready_tasks(
     def record_pending_dispatch(agent_id: str, target_agent: str, task_id: str, reason: str, event_key: str) -> None:
         seen[event_key] = utc_now()
         pending_event_keys.add(event_key)
-        pending_agents.add(agent_id)
-        pending_task_agents.add((task_id, agent_id))
-        pending_task_ids.add(task_id)
-        active_task_ids.add(task_id)
+        occupied.add(task_id)
         pending_agent_counts[agent_id] = pending_agent_counts.get(agent_id, 0) + 1
         priority = dispatch_reason_priority(reason)
         if priority is not None:
@@ -9416,11 +9505,10 @@ def dispatch_ready_tasks(
             target_agent = display_name_for(config, agent_id)
             if not target_agent or display_name_is_legacy_alias(target_agent):
                 continue
-            candidates: list[tuple[int, int, dict[str, Any], str]] = []
-            helper_claim_queued = False
+            candidates = []
             for index, task in enumerate(tasks):
                 task_id = str(task.get(task_id_field) or "")
-                if not task_id:
+                if not task_id or task.get("external_gate") or task.get("waiting_for"):
                     continue
                 if redispatch_is_deferred(
                     state.get("workers", {}), task_id, target_agent, task=task, tasks_by_id=task_map
@@ -9430,9 +9518,8 @@ def dispatch_ready_tasks(
                 task_owner = task.get(owner_field)
                 task_reviewer = task.get(reviewer_field)
 
-                if (task_id, agent_id) in active_task_agents or (task_id, agent_id) in pending_task_agents:
-                    continue
-                if pending_acceptance_review(task) and (task_id in active_task_ids or task_id in pending_task_ids):
+                # Keep one running or queued worker per task, even across role changes.
+                if task_id in occupied:
                     continue
                 if not task_is_dispatch_eligible_for_agent(task, target_agent):
                     continue
@@ -9456,12 +9543,10 @@ def dispatch_ready_tasks(
                 if reason and task_waiting_on_chair_reassignment(state, task, reason=reason, target_agent=target_agent):
                     continue
 
-                helper_claim_allowed_statuses = {str(v).lower() for v in helper_settings.get("task_statuses", ["backlog", "todo", "in_progress", "review"])}
                 helper_claim_plan = None
                 if (
-                    task_status in helper_claim_allowed_statuses
-                    and task_id not in active_task_ids
-                    and task_id not in pending_task_ids
+                    reason is None
+                    and task_status in claim_statuses
                     and not task_waiting_on_chair_reassignment(state, task, reason=reason or "", target_agent=target_agent)
                 ):
                     helper_claim_plan = proactive_claim_plan_for_idle_agent(
@@ -9476,91 +9561,59 @@ def dispatch_ready_tasks(
                     )
 
                 if helper_claim_plan:
-                    helper_message = (
-                        f"Availability-first reassignment: {helper_claim_plan['claim_agent']} claimed "
-                        f"{task_id} while {helper_claim_plan['assigned_agent']} was unavailable or occupied."
-                    )
-                    if persist_task_reassignment(
-                        config,
-                        task_id=task_id,
-                        new_owner=helper_claim_plan["new_owner"],
-                        new_reviewer=helper_claim_plan["new_reviewer"],
-                        message=helper_message,
-                        handoff_to=helper_claim_plan["handoff_to"],
-                        handoff_from=helper_claim_plan["handoff_from"],
-                    ):
-                        task[owner_field] = helper_claim_plan["new_owner"]
-                        task[reviewer_field] = helper_claim_plan["new_reviewer"]
-                        task["last_update"] = utc_now()
-                        task["next"] = helper_message
-                        # Anti-flap: record a reassignment guard so this task cannot be
-                        # availability-stolen straight back off the lane it was just handed
-                        # to. Without this, claude/claude2/codex/codex2 ping-pong the same
-                        # task every tick, each cutting a fresh empty `{agent}/{task}` branch
-                        # off the same base SHA — the duplicate-branch thrash + stranded work.
-                        # The chair reassignment path already records this guard (see
-                        # create_chair_unblock flow); the proactive path was the gap. The
-                        # planner honours it at proactive_claim_plan_for_idle_agent's
-                        # chair_reassignment_guard_active() check.
-                        remember_chair_reassignment_guard(
-                            config,
-                            state,
-                            task_id=task_id,
-                            role=helper_claim_plan["claim_role"],
-                            from_agent=helper_claim_plan["handoff_from"],
-                            to_agent=helper_claim_plan["handoff_to"],
-                        )
-                        claim_reason = helper_claim_plan["reason"]
-                        event = build_dispatch_event(task, target_agent, claim_reason, task_map)
-                        if event["key"] not in pending_event_keys and queue_delivery_event(config, event):
-                            record_pending_dispatch(agent_id, target_agent, task_id, claim_reason, event["key"])
-                            changed = True
-                            round_progress = True
-                            helper_claim_queued = True
-                            last_dispatched_agent_id = agent_id
-                            dispatches += 1
-                            write_activity_log(
-                                config,
-                                {
-                                    "type": "task_proactive_rebalanced",
-                                    "task_id": task_id,
-                                    "message": helper_message,
-                                    "from_owner": task_owner,
-                                    "to_owner": helper_claim_plan["new_owner"],
-                                    "from_reviewer": task_reviewer,
-                                    "to_reviewer": helper_claim_plan["new_reviewer"],
-                                    "claim_role": helper_claim_plan["claim_role"],
-                                },
-                            )
-                            console_log(
-                                f"availability-first claim: task={task_id} role={helper_claim_plan['claim_role']} to={target_agent}",
-                                quiet=SUPERVISOR_LOG_QUIET,
-                            )
-                            break
-
+                    reason = helper_claim_plan["reason"]
+                    priority = dispatch_reason_priority(reason)
                 if reason is None or priority is None:
                     continue
-
                 event = build_dispatch_event(task, target_agent, reason, task_map)
                 if event["key"] in pending_event_keys:
                     continue
-                candidates.append((priority, index, task, reason))
 
-            if helper_claim_queued:
-                continue
+                # Rank before mutating ownership. A helper cannot jump the queue
+                # just because its task happened to occur first in the JSON.
+                urgency = priority_order.get(str(task.get("priority") or "").lower(), 2)
+                # Fill otherwise equivalent helper slots with existing independent
+                # verification work. Never mint an extra task for an idle lane.
+                verification = (task.get("task_class") == "verification"
+                                and task.get("mutates_canonical") is False)
+                rank = (priority, urgency, -unlocks.get(task_id, 0), bool(helper_claim_plan),
+                        bool(helper_claim_plan) and not verification, index)
+                candidates.append((rank, task, reason, helper_claim_plan, event))
 
-            candidates.sort(key=lambda item: (item[0], item[1]))
-            if not candidates:
-                continue
-            _priority, _index, task, reason = candidates[0]
-            task_id = str(task.get(task_id_field) or "")
-            event = build_dispatch_event(task, target_agent, reason, task_map)
-            if queue_delivery_event(config, event):
-                record_pending_dispatch(agent_id, target_agent, task_id, reason, event["key"])
-                changed = True
-                round_progress = True
-                last_dispatched_agent_id = agent_id
-                dispatches += 1
+            for _, task, reason, plan, event in sorted(candidates, key=lambda item: item[0]):
+                task_id = str(task[task_id_field])
+                if plan:
+                    before_owner, before_reviewer = task.get(owner_field), task.get(reviewer_field)
+                    message = (f"Availability-first reassignment: {target_agent} claimed {task_id} "
+                               f"while {plan['assigned_agent']} was unavailable or occupied.")
+                    if not persist_task_reassignment(
+                        config, task_id=task_id, new_owner=plan["new_owner"], new_reviewer=plan["new_reviewer"],
+                        message=message, handoff_to=plan["handoff_to"], handoff_from=plan["handoff_from"],
+                        observed=task,
+                    ):
+                        continue
+                    task[owner_field], task[reviewer_field] = plan["new_owner"], plan["new_reviewer"]
+                    remember_chair_reassignment_guard(
+                        config, state, task_id=task_id, role=plan["claim_role"],
+                        from_agent=plan["handoff_from"], to_agent=plan["handoff_to"],
+                    )
+                    changed = True
+                    write_activity_log(config, {
+                        "type": "task_proactive_rebalanced", "task_id": task_id, "message": message,
+                        "from_owner": before_owner, "to_owner": plan["new_owner"],
+                        "from_reviewer": before_reviewer, "to_reviewer": plan["new_reviewer"],
+                        "claim_role": plan["claim_role"],
+                    })
+                    event = build_dispatch_event(task, target_agent, reason, task_map)
+                if event["key"] not in pending_event_keys and queue_delivery_event(config, event):
+                    record_pending_dispatch(agent_id, target_agent, task_id, reason, event["key"])
+                    changed = True
+                    round_progress = True
+                    last_dispatched_agent_id = agent_id
+                    dispatches += 1
+                    if lane_load + 1 >= lane_capacity and target_agent in idle_agent_names:
+                        idle_agent_names.remove(target_agent)
+                break
 
         if not round_progress:
             break

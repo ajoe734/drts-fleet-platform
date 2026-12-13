@@ -39,11 +39,14 @@ from control_plane.domain.task_records import implementation_owners, validate_ta
 from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.dispatch_policy import (
     acceptance_review_snapshot,
+    transferable_acceptance,
+    claim_snapshot,
     dependencies_satisfied,
     pending_acceptance_review,
 )
 from control_plane.domain.unblock_resolution import (  # noqa: E402
     MERGED_RUNTIME_ACCEPTANCE_READY,
+    approved_scope_path,
     acceptance_review_request_blocks_resume,
     merged_acceptance_resume_identity,
     parent_resume_blocker,
@@ -1854,6 +1857,8 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
     title = args[3] if len(args) > 3 else os.environ.get("TASK_TITLE")
     summary_zh = os.environ.get("TASK_SUMMARY_ZH")
     metadata = task_metadata_from_env()
+    if "auto_scope_extensions" in metadata and current_actor() != "Supervisor":
+        raise SystemExit("Only Supervisor can preauthorize scope extensions")
     ensure_agent(owner)
     ensure_agent(reviewer)
     if owner == reviewer:
@@ -1951,12 +1956,27 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     owner_changed = owner != old_owner
     reviewer_changed = reviewer != old_reviewer
     status = str(task.get("status") or "").lower()
-    if owner_changed and status not in {"backlog", "todo", "in_progress"}:
+    # Automatic claims are conditional on the entire observed record, not
+    # just the two role names. Recheck inside the board transaction.
+    expected = os.environ.get("TASK_CLAIM_SNAPSHOT")
+    if expected and (expected != claim_snapshot(task) or open_task_blockers(state.get("blockers"), task_id)):
+        raise SystemExit("Task changed before automatic claim")
+    acceptance_move = (
+        status == "acceptance" and expected and owner_changed and not reviewer_changed
+        and transferable_acceptance(task) and not os.environ.get("TASK_REASSIGN_REOPEN")
+        and all((get_task(state, dep) or {}).get("status") == "done" for dep in task.get("depends_on", []))
+    )
+    if owner_changed and status not in {"backlog", "todo", "in_progress"} and not acceptance_move:
         raise SystemExit(f"Owner reassignment is not allowed while {task_id} is {status}")
     if reviewer_changed and status not in {"backlog", "todo", "in_progress", "review"}:
         raise SystemExit(f"Reviewer reassignment is not allowed while {task_id} is {status}")
 
     validate_role_change(task, owner, reviewer)
+    if status == "review" and reviewer_changed and candidate_review_handoff_is_current(task):
+        task["candidate_review_handoff"] = {
+            "owner": owner, "reviewer": reviewer, "candidate_sha": task["candidate_sha"],
+            "candidate_branch": task["candidate_branch"], "candidate_generation": task["candidate_generation"],
+        }
     timestamp = iso_now()
     task["owner"] = owner
     task["reviewer"] = reviewer
@@ -1964,7 +1984,8 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
         task["status"] = "todo"
         clear_candidate_evidence(task)
     task["last_update"] = timestamp
-    task["next"] = message
+    if not expected or not task.get("next"):
+        task["next"] = message
     task.setdefault("candidate_lifecycle_version", 1)
 
     evidence_ref = os.environ.get("TASK_EVIDENCE_REF", "").strip()
@@ -2028,7 +2049,15 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("status") != "blocked":
         raise SystemExit(f"{task_id} is not blocked")
-    if merged_acceptance:
+    if resume_basis == "approved_scope":
+        path = approved_scope_path(state, task, ROOT)
+        if (resume_status != "in_progress" or not path or os.environ.get("TASK_RESUME_HELPER_ID")
+                or path != os.environ.get("TASK_SCOPE_PATH")
+                or os.environ.get("TASK_CLAIM_SNAPSHOT") != claim_snapshot(task)
+                or os.environ.get("TASK_SCOPE_BLOCKER") != open_blocker_fingerprint(state["blockers"], task_id)[0]):
+            raise SystemExit("Scope request changed or no longer safe")
+        task["write_scopes"].append(path)
+    elif merged_acceptance:
         validate_merged_acceptance_resume(state, task)
     elif resume_basis:
         # Every check runs before any mutation or log append: a rejected
@@ -2061,7 +2090,7 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
         transition_after_merge(state, task, message=message, timestamp=timestamp)
         if task.get("status") != "acceptance":
             raise SystemExit("Merged acceptance resume did not restore the acceptance phase")
-    elif resume_basis:
+    elif resume_basis == CANDIDATE_CI_RECOVERED:
         # Same locked transaction: restore the retained review route through
         # the canonical reconcile path. No new handoff or owner authoring.
         command_reconcile_candidate(state, [task_id, message])
@@ -2509,8 +2538,9 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
 
 
 def command_blocker(state: dict[str, Any], args: list[str]) -> None:
-    if len(args) < 3 or (len(args) > 3 and args[3:] != ["--candidate-ci"]):
-        raise SystemExit("Usage: blocker <task-id> <message> <waiting-for> [--candidate-ci]")
+    scope_request = len(args) == 5 and args[3] == "--scope" and bool(args[4].strip())
+    if not scope_request and len(args) != 3 and args[3:] != ["--candidate-ci"]:
+        raise SystemExit("Usage: blocker <task-id> <message> <waiting-for> [--candidate-ci | --scope <file>]")
     task_id, message, waiting_for = args[0], args[1], canonical_agent_name(args[2])
     validate_next_text(message)
     actor = current_actor()
@@ -2521,6 +2551,8 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can block {task_id}")
+    if scope_request and (task.get("status") != "in_progress" or task.get("candidate_sha") or task.get("merge_sha")):
+        raise SystemExit("Scope requests require active implementation without a locked candidate")
     ci_identity = None
     if len(args) == 4:
         ci_identity = candidate_ci_recovery_identity(task)
@@ -2546,7 +2578,8 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
             "waiting_for": waiting_for,
             "message": message,
             "status": "open",
-            "kind": "candidate_ci" if ci_identity else "general",
+            "kind": "scope" if scope_request else "candidate_ci" if ci_identity else "general",
+            **({"scope_path": args[4]} if scope_request else {}),
             "created_at": timestamp,
             **({"candidate_ci_identity": ci_identity} if ci_identity else {}),
         }
