@@ -1362,7 +1362,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
             for (let i = 0; i < wire.length; i += 160)
               bridge.inbound(wire.subarray(i, i + 160));
           } else {
-            bridge.speech();
+            bridge.speech(329);
           }
           bridge.silence();
           expect((await respond()).outcome).toBe("rejected");
@@ -1379,7 +1379,13 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
           // cannot be assigned to either reference. Require a clean replay.
           if (delivery === "old playback") await present(3);
           if (delivery === "throw" || delivery === "unknown") await present(2);
-          bridge.speech();
+          if (delivery === "immediate" || delivery === "drain") {
+            // A 233 Hz fundamental closely matches the sent square wave.
+            bridge.speech(233);
+            bridge.silence();
+            expect(bridge.requests).toHaveLength(0);
+          }
+          bridge.speech(329);
         }
         bridge.silence();
         expect((await respond()).outcome).toBe("ok");
@@ -1414,7 +1420,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       await bridge.played(count + 1);
     };
     const confirm = () => {
-      bridge.speech();
+      bridge.speech(329);
       bridge.silence();
       return bridge.tool({
         name: "respond_to_confirmation",

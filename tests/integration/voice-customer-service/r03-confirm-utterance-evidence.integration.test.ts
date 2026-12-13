@@ -488,11 +488,12 @@ describe.skipIf(!connectionString)(
       );
       expect(f.bridge.sentFrames).toHaveLength(10);
       for (const frame of f.bridge.sentFrames) f.bridge.inbound(frame);
-      await assertEchoRejectedThenSingleCallback(f);
+      await assertEchoRejectedThenSingleCallback(f, 329);
     });
 
     async function assertEchoRejectedThenSingleCallback(
       f: Awaited<ReturnType<typeof fixture>>,
+      frequency?: number,
     ) {
       f.bridge.silence();
 
@@ -511,7 +512,7 @@ describe.skipIf(!connectionString)(
       ).toBe("awaiting_confirmation");
       expect(await f.count()).toBe(0);
 
-      f.bridge.speech();
+      f.bridge.speech(frequency);
       f.bridge.silence();
       expect(await f.respond()).toMatchObject({ outcome: "ok" });
       expect(

@@ -77,18 +77,19 @@ export function reflectReadback(
   );
 }
 
-export function makeSpeechMuLawFrame(): Uint8Array {
+export function makeSpeechMuLawFrame(frequency = 233): Uint8Array {
   return pcm16ToMuLaw(
     Int16Array.from({ length: 160 }, (_, i) => {
       const t = (2 * Math.PI * i) / 8_000;
       return Math.round(
-        7_000 * Math.sin(233 * t) + 2_500 * Math.sin(1_123 * t),
+        7_000 * Math.sin(frequency * t) + 2_500 * Math.sin(1_123 * t),
       );
     }),
   );
 }
 
-// Distinct from both the 413/727 Hz prompt and the 233/1123 Hz caller.
+// Same 34-sample period as the post-arm OpenAI and Gemini probes.
+// Its fundamental is close to 233 Hz, so use 329 Hz for a distinct caller.
 export function followUpAudio() {
   return Uint8Array.from({ length: 1600 }, (_, i) =>
     i % 34 < 17 ? 0x1e : 0x9e,
@@ -235,7 +236,7 @@ export function createR03Bridge(
       );
       emit({ kind: "response_terminal", responseId, status: "completed" });
     },
-    speech: () => inbound(makeSpeechMuLawFrame()),
+    speech: (frequency?: number) => inbound(makeSpeechMuLawFrame(frequency)),
     silence: () => {
       for (let i = 0; i < 15; ++i) inbound(new Uint8Array(160).fill(0xff));
     },
