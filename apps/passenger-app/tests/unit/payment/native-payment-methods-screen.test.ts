@@ -772,16 +772,25 @@ describe("Native payment methods actual SDK and rendered actions with external b
     expect(exists(r2, "payment-success")).toBe(false);
     expect(button(r2, "payment-add").disabled).toBe(false);
   });
-  it("persists only minimal bind intent without actionUrl and skips persistence on card_declined or empty credential", async () => {
+  it("persists minimal bind intent before sending HTTP, clears it on definite failures without false success, and skips empty credentials", async () => {
+    const events: string[] = [];
     const pendingBind = {
       read: vi.fn(async () => null),
-      write: vi.fn(async () => {}),
-      clear: vi.fn(async () => {}),
+      write: vi.fn(async () => {
+        events.push("write");
+      }),
+      clear: vi.fn(async () => {
+        events.push("clear");
+      }),
     };
     let attempt = 0;
     const f = fixture([], async (_url, options) => {
       if (options.method !== "POST") return;
-      if (++attempt === 1) return fault("card_declined", 422);
+      events.push("post");
+      attempt += 1;
+      if (attempt === 1) return fault("card_declined", 422);
+      if (attempt === 2) return fault("card_limit_exceeded", 409);
+      if (attempt === 3) return fault("invalid_credential", 400);
       return ok({
         status: "action_required",
         next_action_url: "https://provider.example.invalid/sensitive-3ds-url",
@@ -790,12 +799,170 @@ describe("Native payment methods actual SDK and rendered actions with external b
     f.collectCredential.mockResolvedValueOnce({ providerToken: "" });
     const { r } = await mount(f, { pendingBind });
     await press(r, "payment-add");
+
+    // Local empty credential check happens before writing pending store or sending HTTP.
     await press(r, "payment-bind");
     expect(pendingBind.write).not.toHaveBeenCalled();
+    expect(pendingBind.clear).not.toHaveBeenCalled();
+    expect(sent(f, "POST")).toHaveLength(0);
+
+    // Definite failures (card_declined, card_limit_exceeded, invalid_credential) pre-persist, then clear.
+    for (let i = 0; i < 3; i += 1) {
+      await press(r, "payment-bind");
+      expect(exists(r, "payment-pending")).toBe(false);
+      expect(exists(r, "payment-error")).toBe(true);
+      expect(button(r, "payment-bind").disabled).toBe(false);
+    }
+    expect(pendingBind.write).toHaveBeenCalledTimes(3);
+    expect(pendingBind.clear).toHaveBeenCalledTimes(3);
+    expect(events).toEqual([
+      "write",
+      "post",
+      "clear",
+      "write",
+      "post",
+      "clear",
+      "write",
+      "post",
+      "clear",
+    ]);
+
+    // An unrelated card appearing on server after definite failure must NOT trigger false success.
+    await press(r, "payment-back");
+    f.state.methods = [method("CARD-UNRELATED", true)];
+    await press(r, "payment-refresh");
+    expect(exists(r, "payment-method-CARD-UNRELATED")).toBe(true);
+    expect(exists(r, "payment-success")).toBe(false);
+
+    // Successful action_required keeps pre-persisted intent without storing actionUrl.
+    await press(r, "payment-add");
     await press(r, "payment-bind");
-    expect(pendingBind.write).not.toHaveBeenCalled();
-    await press(r, "payment-bind");
-    expect(pendingBind.write).toHaveBeenCalledTimes(1);
-    expect(pendingBind.write).toHaveBeenCalledWith({ beforeIds: [] });
+    expect(pendingBind.write).toHaveBeenCalledTimes(4);
+    expect(pendingBind.write).toHaveBeenLastCalledWith({
+      beforeIds: ["CARD-UNRELATED"],
+    });
+    expect(pendingBind.clear).toHaveBeenCalledTimes(3);
+  });
+
+  it("retains pre-persisted pending intent if unmounted mid-POST and cleans up if fields become unavailable after pre-persist", async () => {
+    // Mid-POST unmount keeps pre-persisted intent.
+    const postGate = deferred<FetchResponse>();
+    const pendingBind1 = {
+      read: vi.fn(async () => null),
+      write: vi.fn(async () => {}),
+      clear: vi.fn(async () => {}),
+    };
+    const f1 = fixture([], async (_url, options) =>
+      options.method === "POST" ? postGate.promise : undefined,
+    );
+    const { r: r1 } = await mount(f1, { pendingBind: pendingBind1 });
+    await press(r1, "payment-add");
+    let running!: void | Promise<void>;
+    await act(async () => {
+      running = button(r1, "payment-bind").onPress();
+    });
+    expect(pendingBind1.write).toHaveBeenCalledTimes(1);
+    expect(sent(f1, "POST")).toHaveLength(1);
+    await act(() => {
+      r1.unmount();
+    });
+    mounted.splice(mounted.indexOf(r1), 1);
+    await act(async () => {
+      postGate.resolve(
+        ok({
+          status: "action_required",
+          next_action_url: "https://provider.example.invalid/3ds",
+        }),
+      );
+      await running;
+    });
+    expect(pendingBind1.clear).not.toHaveBeenCalled();
+
+    // Pre-send write followed by fields becoming unavailable cleans up and sends 0 POSTs.
+    const writeGate = deferred<void>();
+    const pendingBind2 = {
+      read: vi.fn(async () => null),
+      write: vi.fn(() => writeGate.promise),
+      clear: vi.fn(async () => {}),
+    };
+    const f2 = fixture();
+    const { r: r2, props: props2 } = await mount(f2, {
+      pendingBind: pendingBind2,
+    });
+    await press(r2, "payment-add");
+    let running2!: void | Promise<void>;
+    await act(async () => {
+      running2 = button(r2, "payment-bind").onPress();
+    });
+    expect(pendingBind2.write).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      r2.update(
+        React.createElement(NativePaymentMethodsScreen, {
+          ...props2,
+          fields: { status: "unavailable" },
+        }),
+      );
+    });
+    await act(async () => {
+      writeGate.resolve();
+      await running2;
+    });
+    expect(sent(f2, "POST")).toHaveLength(0);
+    expect(pendingBind2.clear).toHaveBeenCalledTimes(1);
+    expect(text(r2, "payment-error")).toContain("介面已停用");
+  });
+
+  it("handles pending store read, write, and clear failures safely without silent duplicate bind", async () => {
+    // Read failure on mount blocks add, then recovers on refresh.
+    const pendingRead = {
+      read: vi
+        .fn<
+          () => Promise<{ beforeIds: string[]; expectedId?: string } | null>
+        >()
+        .mockRejectedValueOnce(new Error("read failed"))
+        .mockResolvedValueOnce({ beforeIds: [] }),
+      write: vi.fn(async () => {}),
+      clear: vi.fn(async () => {}),
+    };
+    const f1 = fixture([]);
+    const { r: r1 } = await mount(f1, { pendingBind: pendingRead });
+    expect(exists(r1, "payment-error")).toBe(true);
+    expect(button(r1, "payment-add").disabled).toBe(true);
+    await press(r1, "payment-refresh");
+    expect(exists(r1, "payment-pending")).toBe(true);
+    expect(exists(r1, "payment-dismiss-pending")).toBe(true);
+    expect(button(r1, "payment-add").disabled).toBe(true);
+
+    // Write failure aborts POST and stays on add screen with error.
+    const pendingWrite = {
+      read: vi.fn(async () => null),
+      write: vi.fn(async () => {
+        throw new Error("write failed");
+      }),
+      clear: vi.fn(async () => {}),
+    };
+    const f2 = fixture([]);
+    const { r: r2 } = await mount(f2, { pendingBind: pendingWrite });
+    await press(r2, "payment-add");
+    await press(r2, "payment-bind");
+    expect(sent(f2, "POST")).toHaveLength(0);
+    expect(exists(r2, "payment-error")).toBe(true);
+    expect(exists(r2, "payment-pending")).toBe(false);
+
+    // Clear failure during dismissPending preserves pending state and shows error.
+    const pendingClear = {
+      read: vi.fn(async () => ({ beforeIds: [] })),
+      write: vi.fn(async () => {}),
+      clear: vi.fn(async () => {
+        throw new Error("clear failed");
+      }),
+    };
+    const f3 = fixture([]);
+    const { r: r3 } = await mount(f3, { pendingBind: pendingClear });
+    expect(exists(r3, "payment-pending")).toBe(true);
+    await press(r3, "payment-dismiss-pending");
+    expect(exists(r3, "payment-pending")).toBe(true);
+    expect(exists(r3, "payment-error")).toBe(true);
+    expect(button(r3, "payment-add").disabled).toBe(true);
   });
 });

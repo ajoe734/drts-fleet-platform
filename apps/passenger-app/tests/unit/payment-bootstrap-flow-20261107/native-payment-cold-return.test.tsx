@@ -26,6 +26,15 @@ const external = vi.hoisted(() => ({
     | null
     | ((url: string, callback: string) => Promise<unknown>),
   sequence: 0,
+  onSecureStoreGet: null as
+    | null
+    | ((key: string, fallback: () => string | null) => Promise<string | null>),
+  onSecureStoreSet: null as
+    | null
+    | ((key: string, value: string, fallback: () => void) => Promise<void>),
+  onSecureStoreDelete: null as
+    | null
+    | ((key: string, fallback: () => void) => Promise<void>),
 }));
 
 vi.mock("react-native-safe-area-context", () => ({
@@ -76,29 +85,49 @@ vi.mock("react-native-webview", async () => {
   };
 });
 vi.mock("expo-secure-store", () => ({
-  getItemAsync: async (key: string) => external.stored.get(key) ?? null,
-  setItemAsync: async (key: string, value: string) => {
-    const parsed = JSON.parse(value) as {
-      accessToken?: string;
-      refreshToken?: string;
-    };
-    if (
-      typeof parsed.accessToken === "string" &&
-      typeof parsed.refreshToken === "string"
-    ) {
-      external.writes.push({
-        accessToken: parsed.accessToken,
-        refreshToken: parsed.refreshToken,
-      });
-      external.events.push(`persist:${key}:${parsed.accessToken}`);
-    } else {
-      external.events.push(`persist:${key}`);
+  getItemAsync: async (key: string) => {
+    const fallback = () => external.stored.get(key) ?? null;
+    if (external.onSecureStoreGet) {
+      return external.onSecureStoreGet(key, fallback);
     }
-    external.stored.set(key, value);
+    return fallback();
+  },
+  setItemAsync: async (key: string, value: string) => {
+    const apply = () => {
+      const parsed = JSON.parse(value) as {
+        accessToken?: string;
+        refreshToken?: string;
+      };
+      if (
+        typeof parsed.accessToken === "string" &&
+        typeof parsed.refreshToken === "string"
+      ) {
+        external.writes.push({
+          accessToken: parsed.accessToken,
+          refreshToken: parsed.refreshToken,
+        });
+        external.events.push(`persist:${key}:${parsed.accessToken}`);
+      } else {
+        external.events.push(`persist:${key}`);
+      }
+      external.stored.set(key, value);
+    };
+    if (external.onSecureStoreSet) {
+      await external.onSecureStoreSet(key, value, apply);
+      return;
+    }
+    apply();
   },
   deleteItemAsync: async (key: string) => {
-    external.events.push(`clear:${key}`);
-    external.stored.delete(key);
+    const apply = () => {
+      external.events.push(`clear:${key}`);
+      external.stored.delete(key);
+    };
+    if (external.onSecureStoreDelete) {
+      await external.onSecureStoreDelete(key, apply);
+      return;
+    }
+    apply();
   },
 }));
 vi.mock("expo-web-browser", () => ({
@@ -218,6 +247,12 @@ function httpBoundary() {
     revokeA: false,
     merchantSequence: 0,
     unexpected: [] as string[],
+    onBindPost: null as
+      | null
+      | ((
+          call: HttpCall,
+          owner: "A" | "B",
+        ) => Promise<Response> | Response | undefined),
   };
   const calls: HttpCall[] = [];
 
@@ -337,6 +372,10 @@ function httpBoundary() {
         const owner = resolveOwner(call.authorization);
         if (!owner) {
           return jsonResponse({ error: { code: "unauthorized" } }, 401);
+        }
+        if (state.onBindPost) {
+          const custom = await state.onBindPost(call, owner);
+          if (custom) return custom;
         }
         return jsonResponse({
           data: {
@@ -610,6 +649,16 @@ async function flush() {
   for (let i = 0; i < 80; ++i) await Promise.resolve();
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 function present(tree: Renderer, id: string) {
   return tree.root.findAllByProps({ testID: id }).length > 0;
 }
@@ -648,7 +697,10 @@ async function sendWebView(
   });
 }
 
-async function collectAndStartVerify(tree: Renderer, providerToken: string) {
+async function collectAndSubmitBind(
+  tree: Renderer,
+  providerToken: string,
+): Promise<{ pending: Promise<void> }> {
   await press(tree, "app-nav-account");
   await press(tree, "app-nav-payment");
   await press(tree, "payment-add");
@@ -669,11 +721,27 @@ async function collectAndStartVerify(tree: Renderer, providerToken: string) {
     external.injections[beforeInject]!,
   );
   expect(captured).not.toBeNull();
-  await sendWebView(view, {
-    type: "credential",
-    requestId: captured![2]!,
-    providerToken,
+  await act(async () => {
+    view.props.onMessage({
+      nativeEvent: {
+        data: JSON.stringify({
+          channel: CHANNEL,
+          type: "credential",
+          requestId: captured![2]!,
+          providerToken,
+        }),
+      },
+    });
+    await flush();
   });
+  return { pending: collectPending };
+}
+
+async function collectAndStartVerify(tree: Renderer, providerToken: string) {
+  const { pending: collectPending } = await collectAndSubmitBind(
+    tree,
+    providerToken,
+  );
   await act(async () => {
     await collectPending;
     await flush();
@@ -790,6 +858,9 @@ beforeEach(() => {
   external.browserResults.length = 0;
   external.sdkBrowser = null;
   external.sequence = 0;
+  external.onSecureStoreGet = null;
+  external.onSecureStoreSet = null;
+  external.onSecureStoreDelete = null;
   vi.stubGlobal("window", {});
   vi.stubGlobal("expo", undefined);
   vi.stubEnv("EXPO_PUBLIC_PASSENGER_MODE", "configured");
@@ -1312,6 +1383,441 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       expect(present(procAfterLogout.tree!, "payment-pending")).toBe(false);
       expect(present(procAfterLogout.tree!, "payment-success")).toBe(false);
       expect(f.methodGets()).toHaveLength(methodGetsBeforeLogoutCold);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "F1: persists minimal pending bind before sending POST so an OS kill mid-POST recovers pending state and blocks duplicate POST",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      const postGate = deferred<Response>();
+      f.state.onBindPost = () => postGate.promise;
+
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      const { pending: bindPending } = await collectAndSubmitBind(
+        proc1.tree!,
+        "sim-cold-opaque-token-f1-A",
+      );
+
+      // POST arrived at httpBoundary and is suspended; pending key must already be persisted.
+      expect(f.binds()).toHaveLength(1);
+      expect(JSON.parse(external.stored.get(PENDING_BIND_KEY)!)).toEqual({
+        kind: "payment_bind_pending",
+        passengerId: ACCOUNT_A.drtsPassengerId,
+        beforeIds: [],
+      });
+
+      // Kill OS process while bind POST is still in flight, then release POST response.
+      await killProcess(proc1.tree!);
+      await act(async () => {
+        postGate.resolve(
+          jsonResponse({
+            data: {
+              status: "action_required",
+              next_action_url: PAYMENT_3DS_URL,
+            },
+          }),
+        );
+        await bindPending;
+        await flush();
+      });
+
+      // Restart Account A normally and navigate to Payment Methods with GET still empty.
+      f.state.onBindPost = null;
+      const proc2 = await coldStartWithInitialUrl(null, f);
+      await press(proc2.tree!, "app-nav-account");
+      await press(proc2.tree!, "app-nav-payment");
+
+      expect(JSON.parse(external.stored.get(PENDING_BIND_KEY)!)).toEqual({
+        kind: "payment_bind_pending",
+        passengerId: ACCOUNT_A.drtsPassengerId,
+        beforeIds: [],
+      });
+      expect(present(proc2.tree!, "payment-outstanding")).toBe(true);
+      expect(present(proc2.tree!, "payment-pending")).toBe(true);
+      expect(
+        proc2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+      await press(proc2.tree!, "payment-add");
+      expect(f.binds()).toHaveLength(1);
+
+      // Server materializes card -> manual refresh confirms and clears pending state.
+      f.state.methodsA = [method("pm_f1_card_A", "1234")];
+      await press(proc2.tree!, "payment-refresh");
+      expect(present(proc2.tree!, "payment-method-pm_f1_card_A")).toBe(true);
+      expect(present(proc2.tree!, "payment-success")).toBe(true);
+      expect(present(proc2.tree!, "payment-pending")).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      expect(f.binds()).toHaveLength(1);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "F2a: treats 409 card_limit_exceeded as a definite failure without retaining pending state or showing false success on later unrelated card",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      f.state.onBindPost = () =>
+        jsonResponse({ error: { code: "card_limit_exceeded" } }, 409);
+
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      const { pending: bindPending } = await collectAndSubmitBind(
+        proc1.tree!,
+        "sim-cold-opaque-token-f2a-A",
+      );
+      await act(async () => {
+        await bindPending;
+        await flush();
+      });
+
+      expect(present(proc1.tree!, "payment-error")).toBe(true);
+      expect(present(proc1.tree!, "payment-pending")).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      await killProcess(proc1.tree!);
+
+      const proc2 = await coldStartWithInitialUrl(null, f);
+      await press(proc2.tree!, "app-nav-account");
+      await press(proc2.tree!, "app-nav-payment");
+      expect(present(proc2.tree!, "payment-pending")).toBe(false);
+      expect(
+        proc2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(false);
+
+      f.state.methodsA = [method("pm_other_A", "8888")];
+      await press(proc2.tree!, "payment-refresh");
+      expect(present(proc2.tree!, "payment-method-pm_other_A")).toBe(true);
+      expect(present(proc2.tree!, "payment-success")).toBe(false);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "F2b: treats 400 invalid_credential as a definite failure while keeping 503 payment_unavailable as unknown pending with duplicate-send protection",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      f.state.onBindPost = () =>
+        jsonResponse({ error: { code: "invalid_credential" } }, 400);
+
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      const { pending: bindPending } = await collectAndSubmitBind(
+        proc1.tree!,
+        "sim-cold-opaque-token-f2b-invalid",
+      );
+      await act(async () => {
+        await bindPending;
+        await flush();
+      });
+
+      expect(present(proc1.tree!, "payment-error")).toBe(true);
+      expect(present(proc1.tree!, "payment-pending")).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      await killProcess(proc1.tree!);
+
+      const proc2 = await coldStartWithInitialUrl(null, f);
+      await press(proc2.tree!, "app-nav-account");
+      await press(proc2.tree!, "app-nav-payment");
+      expect(present(proc2.tree!, "payment-pending")).toBe(false);
+      expect(
+        proc2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(false);
+
+      f.state.methodsA = [method("pm_other_after_invalid", "7777")];
+      await press(proc2.tree!, "payment-refresh");
+      expect(
+        present(proc2.tree!, "payment-method-pm_other_after_invalid"),
+      ).toBe(true);
+      expect(present(proc2.tree!, "payment-success")).toBe(false);
+      await killProcess(proc2.tree!);
+
+      // Unknown 503 payment_unavailable outcome must retain pending state across restart.
+      f.state.methodsA = [];
+      f.state.onBindPost = () =>
+        jsonResponse({ error: { code: "payment_unavailable" } }, 503);
+      const proc3 = await coldStartWithInitialUrl(null, f);
+      const { pending: unknownPending } = await collectAndSubmitBind(
+        proc3.tree!,
+        "sim-cold-opaque-token-f2b-503",
+      );
+      await act(async () => {
+        await unknownPending;
+        await flush();
+      });
+      expect(present(proc3.tree!, "payment-pending")).toBe(true);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(true);
+      await killProcess(proc3.tree!);
+
+      const proc4 = await coldStartWithInitialUrl(null, f);
+      await press(proc4.tree!, "app-nav-account");
+      await press(proc4.tree!, "app-nav-payment");
+      expect(present(proc4.tree!, "payment-pending")).toBe(true);
+      expect(
+        proc4.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+      expect(f.binds()).toHaveLength(2);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "F3a: reuses verified same-account pending intent on transient read failure and blocks duplicate bind with retryable error when all reads fail",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      await collectAndStartVerify(proc1.tree!, "sim-cold-opaque-token-f3a");
+      expect(f.binds()).toHaveLength(1);
+      await killProcess(proc1.tree!);
+
+      // Case 1: Initial restore read succeeds, later pending-key read(s) throw transiently.
+      let pendingReads = 0;
+      external.onSecureStoreGet = async (key, fallback) => {
+        if (key === PENDING_BIND_KEY && ++pendingReads >= 2) {
+          throw new Error("transient_secure_store_read_error");
+        }
+        return fallback();
+      };
+      const proc2 = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(present(proc2.tree!, "payment-pending")).toBe(true);
+      expect(
+        proc2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+      await press(proc2.tree!, "payment-refresh");
+      expect(
+        proc2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+      expect(f.binds()).toHaveLength(1);
+      await killProcess(proc2.tree!);
+
+      // Case 2: Every pending-key read fails on cold start -> blocks add with error, then recovers on refresh.
+      external.onSecureStoreGet = async (key, fallback) => {
+        if (key === PENDING_BIND_KEY) {
+          throw new Error("persistent_secure_store_read_error");
+        }
+        return fallback();
+      };
+      const proc3 = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(present(proc3.tree!, "payment-error")).toBe(true);
+      expect(
+        proc3.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(true);
+
+      external.onSecureStoreGet = null;
+      await press(proc3.tree!, "payment-refresh");
+      expect(present(proc3.tree!, "payment-pending")).toBe(true);
+      expect(present(proc3.tree!, "payment-dismiss-pending")).toBe(true);
+      expect(
+        proc3.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+      expect(f.binds()).toHaveLength(1);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "F3b: blocks bind POST and browser verification when pending key write fails, and succeeds once storage recovers",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      await press(proc1.tree!, "app-nav-account");
+      await press(proc1.tree!, "app-nav-payment");
+      await press(proc1.tree!, "payment-add");
+      const view = webview(proc1.tree!);
+      await sendWebView(view, { type: "ready" });
+
+      external.onSecureStoreSet = async (key, _value, apply) => {
+        if (key === PENDING_BIND_KEY) {
+          throw new Error("keychain write failed");
+        }
+        apply();
+      };
+
+      const beforeInject = external.injections.length;
+      let collectPending!: Promise<void>;
+      await act(async () => {
+        collectPending = (
+          proc1.tree!.root.findByProps({ testID: "payment-bind" }).props as {
+            onPress(): Promise<void>;
+          }
+        ).onPress();
+        await flush();
+      });
+      const captured = /collect\((["'])([^"']+)\1\)/.exec(
+        external.injections[beforeInject]!,
+      );
+      await sendWebView(view, {
+        type: "credential",
+        requestId: captured![2]!,
+        providerToken: "sim-cold-opaque-token-f3b-fail",
+      });
+      await act(async () => {
+        await collectPending;
+        await flush();
+      });
+
+      expect(present(proc1.tree!, "payment-error")).toBe(true);
+      expect(present(proc1.tree!, "payment-verify")).toBe(false);
+      expect(f.binds()).toHaveLength(0);
+      expect(external.browserCalls).toHaveLength(0);
+
+      // Recover storage write and retry with a fresh credential.
+      external.onSecureStoreSet = null;
+      const beforeRetryInject = external.injections.length;
+      await act(async () => {
+        collectPending = (
+          proc1.tree!.root.findByProps({ testID: "payment-bind" }).props as {
+            onPress(): Promise<void>;
+          }
+        ).onPress();
+        await flush();
+      });
+      const retryCaptured = /collect\((["'])([^"']+)\1\)/.exec(
+        external.injections[beforeRetryInject]!,
+      );
+      await sendWebView(view, {
+        type: "credential",
+        requestId: retryCaptured![2]!,
+        providerToken: "sim-cold-opaque-token-f3b-ok",
+      });
+      await act(async () => {
+        await collectPending;
+        await flush();
+      });
+
+      expect(f.binds()).toHaveLength(1);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(true);
+      expect(present(proc1.tree!, "payment-verify")).toBe(true);
+      await killProcess(proc1.tree!);
+
+      const proc2 = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(present(proc2.tree!, "payment-pending")).toBe(true);
+      expect(
+        proc2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "F4: awaits and serializes pending-bind cleanup across account-logout and prevents stale A operations from deleting B's pending key",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      const startSpy = vi.spyOn(NativePassengerRuntime.prototype, "start");
+
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      const runtime = startSpy.mock.contexts[0] as NativePassengerRuntime;
+      const versionA = runtime.getSnapshot().identityVersion;
+      const stalePortA = runtime.pendingPaymentBindPort(
+        ACCOUNT_A.drtsPassengerId,
+        versionA,
+      );
+      expect(stalePortA).toBeDefined();
+
+      await collectAndStartVerify(proc1.tree!, "sim-cold-opaque-token-f4-A");
+      expect(
+        JSON.parse(external.stored.get(PENDING_BIND_KEY)!).passengerId,
+      ).toBe(ACCOUNT_A.drtsPassengerId);
+
+      // Navigate to Account and hold the logout SecureStore read of PENDING_BIND_KEY.
+      await press(proc1.tree!, "app-nav-account");
+      const logoutReadGate = deferred<string | null>();
+      let pausedOldRead = false;
+      external.onSecureStoreGet = async (key, fallback) => {
+        if (key === PENDING_BIND_KEY && !pausedOldRead) {
+          pausedOldRead = true;
+          return logoutReadGate.promise;
+        }
+        return fallback();
+      };
+
+      let logoutPending!: Promise<void>;
+      await act(async () => {
+        logoutPending = (
+          proc1.tree!.root.findByProps({ testID: "account-logout" }).props as {
+            onPress(): Promise<void>;
+          }
+        ).onPress();
+        await flush();
+      });
+
+      // Logout must await pending-bind cleanup before exposing the login screen.
+      expect(pausedOldRead).toBe(true);
+      expect(present(proc1.tree!, "app-login")).toBe(false);
+
+      // Release A's logout read and complete sign-out.
+      external.onSecureStoreGet = null;
+      await act(async () => {
+        logoutReadGate.resolve(
+          JSON.stringify({
+            kind: "payment_bind_pending",
+            passengerId: ACCOUNT_A.drtsPassengerId,
+            beforeIds: [],
+          }),
+        );
+        await logoutPending;
+        await flush();
+      });
+      expect(present(proc1.tree!, "app-login")).toBe(true);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+
+      // Account B adopts session, authenticates, and binds a card.
+      await act(async () => {
+        await runtime.session.adopt(PAIR_B);
+        const accountB = await runtime.passenger.getAccount();
+        await runtime.authenticate(accountB);
+        await flush();
+      });
+      await collectAndStartVerify(proc1.tree!, "sim-cold-opaque-token-f4-B");
+      expect(
+        JSON.parse(external.stored.get(PENDING_BIND_KEY)!).passengerId,
+      ).toBe(ACCOUNT_B.drtsPassengerId);
+
+      // Stale A port operations must not clear or overwrite B's pending key.
+      await stalePortA!.clear();
+      await expect(
+        stalePortA!.write({ beforeIds: ["stale-A"] }),
+      ).rejects.toThrow();
+      expect(
+        JSON.parse(external.stored.get(PENDING_BIND_KEY)!).passengerId,
+      ).toBe(ACCOUNT_B.drtsPassengerId);
+
+      // Also verify delayed cleanup from a stale signedOut/sessionUnavailable cannot delete B's key.
+      await runtime.signedOut({ reason: "logout", message: "stale" }, versionA);
+      expect(
+        JSON.parse(external.stored.get(PENDING_BIND_KEY)!).passengerId,
+      ).toBe(ACCOUNT_B.drtsPassengerId);
+
+      // Cold-start B on payment return -> B still recovers pending state and blocks duplicate bind.
+      await killProcess(proc1.tree!);
+      const proc2 = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(present(proc2.tree!, "payment-pending")).toBe(true);
+      expect(
+        proc2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
       expect(f.state.unexpected).toEqual([]);
     },
   );
