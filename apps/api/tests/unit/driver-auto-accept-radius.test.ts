@@ -14,6 +14,7 @@ import { ShiftAttendanceService } from "../../src/modules/shift-attendance/shift
 import { CallcenterService } from "../../src/modules/callcenter/callcenter.service";
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
 import { DriverSettingsService } from "../../src/modules/driver-settings/driver-settings.service";
+import { OwnedAutonomousDispatchExecutorService } from "../../src/modules/owned-mobility/owned-autonomous-dispatch-executor.service";
 import { OwnedMobilityTaskEventsService } from "../../src/modules/owned-mobility/owned-mobility-task-events.service";
 import { OwnedMobilityService } from "../../src/modules/owned-mobility/owned-mobility.service";
 import { RegulatoryRegistryService } from "../../src/modules/regulatory-registry/regulatory-registry.service";
@@ -372,6 +373,169 @@ describe("automatic acceptance of a new owned offer", () => {
       "pending_acceptance",
     );
   });
+});
+
+const firstDriver = "drv-demo-002";
+
+async function pairedDrivers() {
+  const f = await readyDriver();
+  // Two eligible drivers share the taxi. The second can only receive an
+  // offer once both the original driver and the vehicle have been released.
+  f.registry.updateDriverWorkState(firstDriver, { workState: "available" });
+  f.registry.publishCommittedSupplyPair({
+    vehicleId: "veh-demo-001",
+    driverId: firstDriver,
+    etaMinutes: 1,
+  });
+  await f.registry.recordDriverLocation({
+    driverId: firstDriver,
+    lat: pickup.lat + 0.02,
+    lng: pickup.lng,
+    accuracyM: 10,
+  });
+  expect(await f.candidates()).toEqual([firstDriver, driverId]);
+  return { ...f, executor: f.mobility.getAutonomousDispatchExecutor() };
+}
+
+describe("autonomous offer rounds", () => {
+  it("returns the committed acceptance from direct dispatch and both receipt replays", async () => {
+    const { mobility, orderId, audit } = await readyDriver();
+    const executor = new OwnedAutonomousDispatchExecutorService(mobility);
+    const first = await executor.requestDispatch(orderId);
+    expect(mobility.getDriverTask(first.taskId!).status).toBe("accepted");
+    expect(first.status).toBe("already_assigned");
+    expect(await executor.requestDispatch(orderId)).toEqual(first);
+    expect(await executor.executeOfferRound(orderId)).toEqual(first);
+    for (const key of [
+      first.operationKey!,
+      `order:${orderId}:request_dispatch`,
+    ])
+      expect(executor.getReceipt(key)?.result).toEqual(first);
+    expect(
+      executor.getReceipt(`assignment:${first.assignmentId}:accept`)?.status,
+    ).toBe("succeeded");
+    expect(executor.getOutboxRecords()).toMatchObject([
+      { outboxId: first.outboxId },
+    ]);
+    expect(executor.getInMemReservations().map((r) => r.status)).toEqual([
+      "occupied",
+      "occupied",
+    ]);
+    expect(
+      audit
+        .listAuditLogs()
+        .filter((log) => log.actionName === "auto_accept_task"),
+    ).toHaveLength(1);
+  });
+
+  it("keeps an unapproved offer pending even when the platform allows it on replay", async () => {
+    const { mobility, orderId, audit } = await readyDriver();
+    vi.stubEnv("DRTS_OWNED_AUTO_ACCEPT_ALLOWED", "false");
+    const executor = mobility.getAutonomousDispatchExecutor();
+    const offer = await executor.requestDispatch(orderId);
+    expect(offer.status).toBe("offered");
+    vi.stubEnv("DRTS_OWNED_AUTO_ACCEPT_ALLOWED", "true");
+    expect(await mobility.executeAutoDispatch(orderId)).toEqual(offer);
+    expect(await executor.executeOfferRound(orderId)).toEqual(offer);
+    expect(mobility.getDriverTask(offer.taskId!).status).toBe(
+      "pending_acceptance",
+    );
+    expect(executor.getOutboxRecords()).toHaveLength(1);
+    expect(
+      audit
+        .listAuditLogs()
+        .some((log) => log.actionName === "auto_accept_task"),
+    ).toBe(false);
+  });
+
+  it.each(["reject", "timeout"])(
+    "accepts and replays the next offer after %s",
+    async (action) => {
+      vi.stubEnv("DISPATCH_ACCEPTANCE_TIMEOUT_MS", "60000");
+      const { executor, mobility, orderId, audit } = await pairedDrivers();
+      const offer = await executor.requestDispatch(orderId);
+      expect(offer).toMatchObject({ driverId: firstDriver, status: "offered" });
+      if (action === "timeout")
+        vi.setSystemTime(new Date(offer.acceptanceDeadline!));
+      const retry = () =>
+        action === "reject"
+          ? executor.handleDriverReject(offer.taskId!, {
+              reasonCode: "declined",
+            })
+          : executor.handleOfferTimeout({
+              orderId,
+              round: offer.round,
+              targetJobId: offer.dispatchJobId,
+              targetAssignmentId: offer.assignmentId!,
+              assignmentVersion: offer.round,
+              acceptanceDeadline: offer.acceptanceDeadline!,
+            });
+      const result = await retry();
+      const next = result.nextOffer!;
+      expect(next).toMatchObject({
+        driverId,
+        round: 2,
+        status: "already_assigned",
+      });
+      expect(mobility.getDriverTask(next.taskId!).status).toBe("accepted");
+      expect(await retry()).toEqual(result);
+      expect(await executor.executeOfferRound(orderId, { round: 2 })).toEqual(
+        next,
+      );
+      expect(executor.getReceipt(next.operationKey!)?.result).toEqual(next);
+      expect(executor.getOutboxRecords().map((r) => r.outboxId)).toEqual([
+        offer.outboxId,
+        next.outboxId,
+      ]);
+      expect(executor.getInMemReservations().map((r) => r.status)).toEqual([
+        "released",
+        "released",
+        "occupied",
+        "occupied",
+      ]);
+      expect(
+        audit
+          .listAuditLogs()
+          .filter((log) => log.actionName === "auto_accept_task"),
+      ).toHaveLength(1);
+    },
+  );
+
+  it.each([true, false])(
+    "releases provisional capacity on a radius change (alternate available: %s)",
+    async (alternate) => {
+      const { executor, mobility, settings, orderId, presence } =
+        await pairedDrivers();
+      const job = await mobility.dispatchOrder(orderId, { mode: "auto" });
+      // Interleave a real preference save with the presence lookup on the
+      // provisional hold. All eligibility and assignment checks run normally.
+      const check = presence.findDispatchBlockingPresence.bind(presence);
+      vi.spyOn(presence, "findDispatchBlockingPresence").mockImplementation(
+        async (id) => {
+          if (id === firstDriver && executor.getInMemReservations().length)
+            await settings.updateSettings(id, { maxAcceptRadius: 1 });
+          return check(id);
+        },
+      );
+      const options = { excludedDriverIds: alternate ? [] : [driverId] };
+      const result = await executor.executeOfferRound(orderId, options);
+      expect(result.dispatchJobId).toBe(job.dispatchJobId);
+      expect(settings.getSettings(firstDriver).maxAcceptRadius).toBe(1);
+      expect(await executor.executeOfferRound(orderId, options)).toEqual(
+        result,
+      );
+      expect(
+        mobility.getDriverTasksForOrder(orderId).map((t) => t.driverId),
+      ).toEqual(alternate ? [driverId] : []);
+      expect(executor.getOutboxRecords()).toHaveLength(alternate ? 1 : 0);
+      expect(executor.getInMemReservations().map((r) => r.status)).toEqual(
+        alternate ? ["occupied", "occupied"] : [],
+      );
+      expect(result.status).toBe(alternate ? "already_assigned" : "no_supply");
+      if (!alternate)
+        expect(mobility.getOrder(orderId).status).toBe("delayed_queue");
+    },
+  );
 });
 
 // Stop after the executor has published the offer to exercise competing

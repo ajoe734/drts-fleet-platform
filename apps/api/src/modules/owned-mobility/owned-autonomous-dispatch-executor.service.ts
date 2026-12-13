@@ -251,6 +251,7 @@ export class OwnedAutonomousDispatchExecutorService {
     }
 
     // Try candidates in order
+    let reservationConflict = false;
     for (const candidate of availableCandidates) {
       let provisionalReservation: { reservationId: string } | null = null;
       let createdAssignmentId: string | null = null;
@@ -378,6 +379,16 @@ export class OwnedAutonomousDispatchExecutorService {
             previousJobSnapshot,
           );
         }
+        // The assignment transaction has rolled back (or the provisional
+        // pair above was released). Only retry a pre-commit eligibility
+        // change, never a failure to read the authoritative settings.
+        if (
+          !createdAssignmentId &&
+          error instanceof ApiRequestError &&
+          error.code === "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT"
+        ) {
+          continue;
+        }
         if (
           error instanceof DispatchResourceReservationConflictError ||
           (error as { name?: string })?.name ===
@@ -388,7 +399,7 @@ export class OwnedAutonomousDispatchExecutorService {
           this.logger.warn(
             `Resource reservation conflict on driver ${candidate.driverId} / vehicle ${candidate.vehicleId}; rolling back and trying next candidate`,
           );
-          excluded.add(candidate.driverId);
+          reservationConflict = true;
           continue;
         }
         throw error;
@@ -397,10 +408,13 @@ export class OwnedAutonomousDispatchExecutorService {
 
     // Capacity may have changed after matching; persist the original policy
     // before acknowledging the exhausted round or completing its work item.
+    const reason = reservationConflict
+      ? "reservation_conflicts_exhausted"
+      : "no_eligible_candidate";
     await this.ownedMobilityService.completeAutonomousNoSupply(
       orderId,
       job.dispatchJobId,
-      "reservation_conflicts_exhausted",
+      reason,
       options?.requestId,
     );
 
@@ -416,7 +430,7 @@ export class OwnedAutonomousDispatchExecutorService {
     this.recordReceipt(
       offerOpKey,
       "failed",
-      { orderId, round, reason: "reservation_conflicts_exhausted" },
+      { orderId, round, reason },
       noSupplyResult as unknown as Record<string, unknown>,
     );
 
