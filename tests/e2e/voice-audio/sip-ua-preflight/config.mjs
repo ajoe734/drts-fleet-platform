@@ -56,6 +56,7 @@ export function generateConfig(root) {
     ],
     libraryLinks: {
       [`${lib}/libasteriskpj.so`]: "libasteriskpj.so.2",
+      [`${lib}/libasteriskssl.so`]: "libasteriskssl.so.1",
       [`${lib}/libsrtp2.so`]: "libsrtp2.so.1",
     },
     createDirectories: [
