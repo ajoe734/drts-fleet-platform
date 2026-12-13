@@ -2,33 +2,63 @@ import { notFound, redirect } from "next/navigation";
 import {
   getPartnerRouteContext,
   PartnerAuthorityError,
+  type PartnerRouteContext,
 } from "@/lib/api-client";
 
-export async function loadPublicBookingEntry(tenantSlug: string) {
-  const tenantPath = `/${encodeURIComponent(tenantSlug)}`;
+export function isMissingPublicEntry(error: unknown) {
+  return (
+    error instanceof PartnerAuthorityError &&
+    (error.code === "PARTNER_ENTRY_NOT_FOUND" ||
+      error.code === "PARTNER_ENTRY_REVOKED")
+  );
+}
 
+// Brand templates supply colors, but also contain example issuer and card data.
+// Only use the matching, active registry entry for public text and contacts.
+export function publicBookingDetails(
+  tenantSlug: string,
+  entry: PartnerRouteContext["entry"],
+) {
+  if (
+    !entry ||
+    entry.entrySlug !== tenantSlug ||
+    entry.status !== "active" ||
+    !entry.activeFlag
+  ) {
+    return null;
+  }
+  const branding = entry.brandingMetadata;
+  const displayName = branding?.displayName.trim() || entry.displayName.trim();
+  if (!displayName) return null;
+
+  return {
+    displayName,
+    tenantPath: `/${encodeURIComponent(tenantSlug)}`,
+    programCode: entry.programCode?.trim() || null,
+    supportEmail: branding?.supportEmail?.trim() || null,
+    supportPhone: branding?.supportPhone?.trim() || null,
+  };
+}
+
+export async function loadPublicBookingEntry(tenantSlug: string) {
   try {
     const { entry } = await getPartnerRouteContext(tenantSlug, {
       allowAuthorityOutage: true,
     });
-    if (!entry) return null;
-    if (entry.status !== "active" || !entry.activeFlag) {
-      redirect(`${tenantPath}/inactive`);
+    if (
+      entry?.entrySlug === tenantSlug &&
+      (entry.status !== "active" || !entry.activeFlag)
+    ) {
+      redirect(`/${encodeURIComponent(tenantSlug)}/inactive`);
     }
-    return {
-      tenantPath,
-      displayName:
-        entry.brandingMetadata?.displayName.trim() || entry.displayName,
-      programCode: entry.programCode?.trim() || null,
-      supportEmail: entry.brandingMetadata?.supportEmail?.trim() || null,
-      supportPhone: entry.brandingMetadata?.supportPhone?.trim() || null,
-    };
+    return publicBookingDetails(tenantSlug, entry);
   } catch (error) {
-    if (error instanceof PartnerAuthorityError) {
-      if (error.code === "PARTNER_ENTRY_NOT_FOUND") notFound();
-      if (error.code === "PARTNER_ENTRY_INACTIVE") {
-        redirect(`${tenantPath}/inactive`);
-      }
+    if (isMissingPublicEntry(error)) notFound();
+    if (
+      error instanceof PartnerAuthorityError &&
+      error.code === "PARTNER_ENTRY_INACTIVE"
+    ) {
+      redirect(`/${encodeURIComponent(tenantSlug)}/inactive`);
     }
     throw error;
   }
