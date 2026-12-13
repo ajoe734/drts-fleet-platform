@@ -7253,6 +7253,1113 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         expect(pos.errors).toEqual([]);
       });
     });
+
+    describe("Round-11 Codex review remediations", () => {
+      it("1. validates SOS receipt correlation across event and receipt while preserving duplicate=true replay", () => {
+        const makeSosWithReceipt = (duplicate = true) => {
+          const base = makeBaseSosWithDriver("TEST-DRIVER-01");
+          const fullEvent = {
+            ...base.event,
+            clientEventId: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+            eventNo: "SOS-20261213101920-AND001",
+            incidentId: "INC-AND-001",
+            createdAt: "2026-12-13T10:19:20Z",
+            fleetReportConfirmedAt: "2026-12-13T10:19:20Z",
+          };
+          return {
+            event: fullEvent,
+            receipt: {
+              sosEventId: fullEvent.sosEventId,
+              incidentId: fullEvent.incidentId,
+              clientEventId: fullEvent.clientEventId,
+              eventNo: fullEvent.eventNo,
+              duplicate,
+              serverReceivedAt: fullEvent.serverReceivedAt,
+              fleetReportConfirmedAt: fullEvent.fleetReportConfirmedAt,
+            },
+            timeline: base.timeline,
+          };
+        };
+
+        // Positive controls: observation envelope with duplicate=true and merged into sr
+        const posObs = runRound9Case((b) => {
+          b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              makeSosWithReceipt(true),
+              "REQ-R11-SOS-POS-OBS",
+              "2026-12-13T10:19:45Z",
+            ),
+          );
+        });
+        expect(posObs.passed).toBe(true);
+        expect(posObs.errors).toEqual([]);
+
+        const posSr = runRound9Case(
+          (b) => {
+            b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                makeSosWithReceipt(true),
+                "REQ-R11-SOS-POS-SR",
+                "2026-12-13T10:19:45Z",
+              ),
+            );
+          },
+          (idx, p) => {
+            if (idx === 18) {
+              const sr = p.server_readback as Record<string, unknown>;
+              const data = makeSosWithReceipt(true);
+              sr.event = deepToSnake(data.event);
+              sr.receipt = deepToSnake(data.receipt);
+              return true;
+            }
+            return false;
+          },
+        );
+        expect(posSr.passed).toBe(true);
+        expect(posSr.errors).toEqual([]);
+
+        const receiptMutations: Array<(r: Record<string, unknown>) => void> = [
+          (r) => {
+            r.sosEventId = "SOS-IOS-001";
+          },
+          (r) => {
+            r.clientEventId = "f1e2d3c4-b5a6-4d7c-8e9f-0a1b2c3d4e5f";
+          },
+          (r) => {
+            r.incidentId = "INC-OTHER-999";
+          },
+          (r) => {
+            r.eventNo = "SOS-20261213101920-OTH999";
+          },
+          (r) => {
+            r.serverReceivedAt = "2026-12-13T10:19:28Z";
+          },
+          (r) => {
+            r.fleetReportConfirmedAt = "2026-12-13T10:19:04Z";
+          },
+        ];
+
+        for (const mutateReceipt of receiptMutations) {
+          const negObsPayload = makeSosWithReceipt(true);
+          mutateReceipt(
+            negObsPayload.receipt as unknown as Record<string, unknown>,
+          );
+          const negObs = runRound9Case((b) => {
+            b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                negObsPayload,
+                "REQ-R11-SOS-NEG-OBS",
+                "2026-12-13T10:19:45Z",
+              ),
+            );
+          });
+          expect(negObs.passed).toBe(false);
+          expect(negObs.liveAcceptanceEligible).toBe(false);
+          expect(negObs.canAutoRecordAcceptance).toBe(false);
+          expect(negObs.errors.length).toBeGreaterThan(0);
+
+          const negSr = runRound9Case(
+            (b) => {
+              b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  makeSosWithReceipt(true),
+                  "REQ-R11-SOS-NEG-SR",
+                  "2026-12-13T10:19:45Z",
+                ),
+              );
+            },
+            (idx, p) => {
+              if (idx === 18) {
+                const sr = p.server_readback as Record<string, unknown>;
+                const data = makeSosWithReceipt(true);
+                mutateReceipt(
+                  data.receipt as unknown as Record<string, unknown>,
+                );
+                sr.event = deepToSnake(data.event);
+                sr.receipt = deepToSnake(data.receipt);
+                return true;
+              }
+              return false;
+            },
+          );
+          expect(negSr.passed).toBe(false);
+          expect(negSr.liveAcceptanceEligible).toBe(false);
+          expect(negSr.canAutoRecordAcceptance).toBe(false);
+          expect(negSr.errors.length).toBeGreaterThan(0);
+        }
+      });
+
+      it("2. rejects cross-platform SOS (driver_id, client_event_id) and timeline_id reuse while allowing same clientEventId across distinct drivers", () => {
+        const makeAndroidSos = (clientEventId: string) => {
+          const base = makeBaseSosWithDriver("TEST-DRIVER-01");
+          return {
+            ...base,
+            event: {
+              ...base.event,
+              clientEventId,
+            },
+          };
+        };
+        const makeIosSos = (
+          driverId: string,
+          clientEventId: string,
+          timelineId: string,
+        ) => ({
+          event: {
+            sosEventId: "SOS-IOS-001",
+            driverId,
+            clientEventId,
+            status: "closed",
+            offlineAtTrigger: true,
+            originalTriggeredAt: "2026-12-13T10:34:05Z",
+            serverReceivedAt: "2026-12-13T10:34:20Z",
+            dutyAcknowledgement: {
+              acknowledgedAt: "2026-12-13T10:34:30Z",
+              acknowledgedByActorId: "DUTY-TEST-01",
+            },
+            updatedAt: "2026-12-13T10:34:40Z",
+          },
+          timeline: [
+            {
+              timelineId,
+              sosEventId: "SOS-IOS-001",
+              eventType: "duty_acknowledged",
+              actorType: "ops",
+              actorId: "DUTY-TEST-01",
+              occurredAt: "2026-12-13T10:34:30Z",
+              recordedAt: "2026-12-13T10:34:30Z",
+              payload: {},
+            },
+          ],
+        });
+
+        const clientUuidA = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+        const clientUuidB = "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e";
+
+        const runPair = (
+          iosDriverId: string,
+          iosClientEventId: string,
+          iosTimelineId: string,
+        ) =>
+          runRound9Case((b) => {
+            b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                makeAndroidSos(clientUuidA),
+                "REQ-R11-SOS-AND",
+                "2026-12-13T10:19:45Z",
+              ),
+            );
+            b.scenarios[19]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                makeIosSos(iosDriverId, iosClientEventId, iosTimelineId),
+                "REQ-R11-SOS-IOS",
+                "2026-12-13T10:34:45Z",
+              ),
+            );
+          });
+
+        // Positive 1: same driver with distinct clientEventId and distinct timelineId
+        const posSameDriver = runPair(
+          "TEST-DRIVER-01",
+          clientUuidB,
+          "TL-IOS-001",
+        );
+        expect(posSameDriver.passed).toBe(true);
+        expect(posSameDriver.errors).toEqual([]);
+
+        // Positive 2: different drivers may share clientEventId when timelineId is distinct
+        const posDiffDriver = runPair(
+          "TEST-DRIVER-02",
+          clientUuidA,
+          "TL-IOS-001",
+        );
+        expect(posDiffDriver.passed).toBe(true);
+        expect(posDiffDriver.errors).toEqual([]);
+
+        // Negative 1: same driver reusing clientEventId across platforms
+        const negSameDriverClientReuse = runPair(
+          "TEST-DRIVER-01",
+          clientUuidA,
+          "TL-IOS-001",
+        );
+        expect(negSameDriverClientReuse.passed).toBe(false);
+        expect(negSameDriverClientReuse.liveAcceptanceEligible).toBe(false);
+        expect(negSameDriverClientReuse.canAutoRecordAcceptance).toBe(false);
+        expect(negSameDriverClientReuse.errors.length).toBeGreaterThan(0);
+
+        // Negative 2: same driver reusing timelineId across platforms
+        const negSameDriverTlReuse = runPair(
+          "TEST-DRIVER-01",
+          clientUuidB,
+          "TL-AND-001",
+        );
+        expect(negSameDriverTlReuse.passed).toBe(false);
+        expect(negSameDriverTlReuse.liveAcceptanceEligible).toBe(false);
+        expect(negSameDriverTlReuse.canAutoRecordAcceptance).toBe(false);
+        expect(negSameDriverTlReuse.errors.length).toBeGreaterThan(0);
+
+        // Negative 3: different drivers reusing timelineId across platforms
+        const negDiffDriverTlReuse = runPair(
+          "TEST-DRIVER-02",
+          clientUuidB,
+          "TL-AND-001",
+        );
+        expect(negDiffDriverTlReuse.passed).toBe(false);
+        expect(negDiffDriverTlReuse.liveAcceptanceEligible).toBe(false);
+        expect(negDiffDriverTlReuse.canAutoRecordAcceptance).toBe(false);
+        expect(negDiffDriverTlReuse.errors.length).toBeGreaterThan(0);
+      });
+
+      it("3. enforces shared observation platform/version/scenario metadata and push delivery vs readback chronology", () => {
+        const validPush = {
+          pushEventId: "PUSH-ANDROID-001",
+          deliveryStatus: "delivered",
+          deliveredAt: "2026-12-13T10:18:24Z",
+          deviceReceiptObserved: true,
+        };
+
+        // Positive controls: matching binding metadata in obs & client, and aligned push delivery/readback timestamps
+        const posMeta = runRound9Case((b) => {
+          const matchingPayload = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              {
+                ...validPush,
+                platform: "ANDROID",
+                sourceSha: ARTIFACT_SOURCE_SHA,
+                observedRuntimeSha: LIVE_RUNTIME_SHA,
+                scenario: "push_notification_delivery",
+              },
+              "REQ-R11-PUSH-META-POS",
+              "2026-12-13T10:18:30Z",
+            ),
+          );
+          b.scenarios[16]!.observed_server_or_recipient = matchingPayload;
+          b.scenarios[16]!.observed_client = matchingPayload;
+        });
+        expect(posMeta.passed).toBe(true);
+        expect(posMeta.errors).toEqual([]);
+
+        const posChrono = runRound9Case(
+          (b) => {
+            b.scenarios[16]!.push_detail = {
+              ...b.scenarios[16]!.push_detail!,
+              delivered_at_utc: "2026-12-13T10:18:24Z",
+            };
+            b.scenarios[16]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                validPush,
+                "REQ-R11-PUSH-CHRONO-POS",
+                "2026-12-13T10:18:30Z",
+              ),
+            );
+          },
+          (idx, p) => {
+            if (idx === 16) {
+              const sr = p.server_readback as Record<string, unknown>;
+              Object.assign(
+                sr,
+                deepToSnake(validPush) as Record<string, unknown>,
+              );
+              return true;
+            }
+            return false;
+          },
+        );
+        expect(posChrono.passed).toBe(true);
+        expect(posChrono.errors).toEqual([]);
+
+        const metadataMismatches: Array<Record<string, unknown>> = [
+          { platform: "IOS" },
+          { sourceSha: CHECKER_SHA },
+          { observedRuntimeSha: CHECKER_SHA },
+          { scenario: "device_reboot_recovery" },
+        ];
+
+        for (const extra of metadataMismatches) {
+          const envelope = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              { ...validPush, ...extra },
+              "REQ-R11-PUSH-META-NEG",
+              "2026-12-13T10:18:30Z",
+            ),
+          );
+          const negServer = runRound9Case((b) => {
+            b.scenarios[16]!.observed_server_or_recipient = envelope;
+          });
+          expect(negServer.passed).toBe(false);
+          expect(negServer.liveAcceptanceEligible).toBe(false);
+          expect(negServer.canAutoRecordAcceptance).toBe(false);
+          expect(negServer.errors.length).toBeGreaterThan(0);
+
+          const negClient = runRound9Case((b) => {
+            b.scenarios[16]!.observed_client = envelope;
+          });
+          expect(negClient.passed).toBe(false);
+          expect(negClient.liveAcceptanceEligible).toBe(false);
+          expect(negClient.canAutoRecordAcceptance).toBe(false);
+          expect(negClient.errors.length).toBeGreaterThan(0);
+        }
+
+        // Negative: observation deliveredAt=10:18:24Z vs sr.delivered_at=10:18:38Z
+        const negSrDeliveredDivergence = runRound9Case(
+          (b) => {
+            b.scenarios[16]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                validPush,
+                "REQ-R11-PUSH-DIV",
+                "2026-12-13T10:18:30Z",
+              ),
+            );
+          },
+          (idx, p) => {
+            if (idx === 16) {
+              const sr = p.server_readback as Record<string, unknown>;
+              Object.assign(
+                sr,
+                deepToSnake({
+                  ...validPush,
+                  deliveredAt: "2026-12-13T10:18:38Z",
+                }) as Record<string, unknown>,
+              );
+              return true;
+            }
+            return false;
+          },
+        );
+        expect(negSrDeliveredDivergence.passed).toBe(false);
+        expect(negSrDeliveredDivergence.liveAcceptanceEligible).toBe(false);
+        expect(negSrDeliveredDivergence.canAutoRecordAcceptance).toBe(false);
+        expect(negSrDeliveredDivergence.errors.length).toBeGreaterThan(0);
+
+        // Negative: push_detail.delivered_at_utc=10:18:40Z while sr.observed_at_utc=10:18:15Z
+        const negSrBeforeDelivery = runRound9Case(
+          (b) => {
+            b.scenarios[16]!.push_detail = {
+              ...b.scenarios[16]!.push_detail!,
+              delivered_at_utc: "2026-12-13T10:18:40Z",
+            };
+          },
+          (idx, p) => {
+            if (idx === 16) {
+              const sr = p.server_readback as Record<string, unknown>;
+              sr.observed_at_utc = "2026-12-13T10:18:15Z";
+              return true;
+            }
+            return false;
+          },
+        );
+        expect(negSrBeforeDelivery.passed).toBe(false);
+        expect(negSrBeforeDelivery.liveAcceptanceEligible).toBe(false);
+        expect(negSrBeforeDelivery.canAutoRecordAcceptance).toBe(false);
+        expect(negSrBeforeDelivery.errors.length).toBeGreaterThan(0);
+      });
+
+      it("4. rejects empty nested task/identity payloads, contradictory embedded detail objects, and negative scenario flags", () => {
+        const validPermissionsDetail = {
+          location: { denied_observed: true, regranted_observed: true },
+          camera: { denied_observed: true, regranted_observed: true },
+          notifications: { denied_observed: true, regranted_observed: true },
+        };
+
+        // Positive control: valid permissions_detail in [0] observations passes
+        const posPerms = runRound9Case((b) => {
+          const env = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              { permissions_detail: validPermissionsDetail },
+              "REQ-R11-PERM-POS",
+              "2026-12-13T10:10:30Z",
+            ),
+          );
+          b.scenarios[0]!.observed_server_or_recipient = env;
+          b.scenarios[0]!.observed_client = env;
+        });
+        expect(posPerms.passed).toBe(true);
+        expect(posPerms.errors).toEqual([]);
+
+        // Negative 1: permissions_detail camera.regranted_observed=false in both ends
+        const negPermsEnv = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            {
+              permissions_detail: {
+                ...validPermissionsDetail,
+                camera: { denied_observed: true, regranted_observed: false },
+              },
+            },
+            "REQ-R11-PERM-NEG",
+            "2026-12-13T10:10:30Z",
+          ),
+        );
+        for (const field of [
+          "observed_server_or_recipient",
+          "observed_client",
+        ] as const) {
+          const res = runRound9Case((b) => {
+            b.scenarios[0]![field] = negPermsEnv;
+          });
+          expect(res.passed).toBe(false);
+          expect(res.liveAcceptanceEligible).toBe(false);
+          expect(res.canAutoRecordAcceptance).toBe(false);
+          expect(res.errors.length).toBeGreaterThan(0);
+        }
+
+        // Negative 2: [2] data={identity:{}}
+        const negEmptyIdentity = runRound9Case((b) => {
+          b.scenarios[2]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              { identity: {} },
+              "REQ-R11-ID-EMPTY",
+              "2026-12-13T10:11:25Z",
+            ),
+          );
+        });
+        expect(negEmptyIdentity.passed).toBe(false);
+        expect(negEmptyIdentity.liveAcceptanceEligible).toBe(false);
+        expect(negEmptyIdentity.canAutoRecordAcceptance).toBe(false);
+        expect(negEmptyIdentity.errors.length).toBeGreaterThan(0);
+
+        // Negative 3: [4]/[10]/[12]/[14] data={task:{}}
+        const emptyTaskCases: Array<[number, string]> = [
+          [4, "2026-12-13T10:12:30Z"],
+          [10, "2026-12-13T10:15:30Z"],
+          [12, "2026-12-13T10:16:30Z"],
+          [14, "2026-12-13T10:17:30Z"],
+        ];
+        for (const [idx, ts] of emptyTaskCases) {
+          const negEmptyTask = runRound9Case((b) => {
+            b.scenarios[idx]!.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope({ task: {} }, `REQ-R11-TASK-${idx}`, ts),
+            );
+          });
+          expect(negEmptyTask.passed).toBe(false);
+          expect(negEmptyTask.liveAcceptanceEligible).toBe(false);
+          expect(negEmptyTask.canAutoRecordAcceptance).toBe(false);
+          expect(negEmptyTask.errors.length).toBeGreaterThan(0);
+        }
+
+        // Negative 4: [10] sr.lifecycle_detail duplicate_detected=true and direct sr.duplicate_detected=true
+        const negSrLifecycleNested = runRound9Case(undefined, (idx, p) => {
+          if (idx === 10) {
+            const sr = p.server_readback as Record<string, unknown>;
+            sr.lifecycle_detail = {
+              ...(p.lifecycle_detail as Record<string, unknown>),
+              duplicate_detected: true,
+            };
+            return true;
+          }
+          return false;
+        });
+        expect(negSrLifecycleNested.passed).toBe(false);
+        expect(negSrLifecycleNested.liveAcceptanceEligible).toBe(false);
+        expect(negSrLifecycleNested.canAutoRecordAcceptance).toBe(false);
+        expect(negSrLifecycleNested.errors.length).toBeGreaterThan(0);
+
+        const negSrLifecycleDirect = runRound9Case(undefined, (idx, p) => {
+          if (idx === 10) {
+            const sr = p.server_readback as Record<string, unknown>;
+            sr.duplicate_detected = true;
+            return true;
+          }
+          return false;
+        });
+        expect(negSrLifecycleDirect.passed).toBe(false);
+        expect(negSrLifecycleDirect.liveAcceptanceEligible).toBe(false);
+        expect(negSrLifecycleDirect.canAutoRecordAcceptance).toBe(false);
+        expect(negSrLifecycleDirect.errors.length).toBeGreaterThan(0);
+
+        // Negative 5: [18] sr.sos_detail production_emergency_not_triggered=false and direct sr flag
+        const negSrSosNested = runRound9Case(undefined, (idx, p) => {
+          if (idx === 18) {
+            const sr = p.server_readback as Record<string, unknown>;
+            sr.sos_detail = {
+              ...(p.sos_detail as Record<string, unknown>),
+              production_emergency_not_triggered: false,
+            };
+            return true;
+          }
+          return false;
+        });
+        expect(negSrSosNested.passed).toBe(false);
+        expect(negSrSosNested.liveAcceptanceEligible).toBe(false);
+        expect(negSrSosNested.canAutoRecordAcceptance).toBe(false);
+        expect(negSrSosNested.errors.length).toBeGreaterThan(0);
+
+        const negSrSosDirect = runRound9Case(undefined, (idx, p) => {
+          if (idx === 18) {
+            const sr = p.server_readback as Record<string, unknown>;
+            sr.production_emergency_not_triggered = false;
+            return true;
+          }
+          return false;
+        });
+        expect(negSrSosDirect.passed).toBe(false);
+        expect(negSrSosDirect.liveAcceptanceEligible).toBe(false);
+        expect(negSrSosDirect.canAutoRecordAcceptance).toBe(false);
+        expect(negSrSosDirect.errors.length).toBeGreaterThan(0);
+
+        // Negative 6: [0] main scenario record with skipped=true, not_run=true, readback_observed=false
+        for (const flagPatch of [
+          { skipped: true },
+          { not_run: true },
+          { readback_observed: false },
+        ] as Array<Record<string, unknown>>) {
+          const negMainFlag = runRound9Case((b) => {
+            Object.assign(
+              b.scenarios[0] as unknown as Record<string, unknown>,
+              flagPatch,
+            );
+          });
+          expect(negMainFlag.passed).toBe(false);
+          expect(negMainFlag.liveAcceptanceEligible).toBe(false);
+          expect(negMainFlag.canAutoRecordAcceptance).toBe(false);
+          expect(negMainFlag.errors.length).toBeGreaterThan(0);
+        }
+      });
+
+      it("5. rejects active session_status/binding_status alongside sr.status=confirmed and rejects conflicting deviceId for same historical bindingId", () => {
+        const bindingA = {
+          bindingId: "TEST-BIND-AND-01",
+          deviceId: "driver-android-01",
+          deviceLabel: null,
+          status: "revoked",
+          issuedAt: "2026-12-13T10:11:25Z",
+          refreshedAt: "2026-12-13T10:20:25Z",
+          revokedAt: "2026-12-13T10:20:25Z",
+        };
+
+        const runWithCleanupSr = (srPatch?: Record<string, unknown>) =>
+          runRound9Case(
+            (b) => {
+              b.scenarios[2]!.observed_server_or_recipient = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  loginPayload,
+                  "REQ-R11-CLN-AUTH",
+                  "2026-12-13T10:11:25Z",
+                ),
+              );
+              b.scenarios[20]!.observed_server_or_recipient = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  {
+                    driverId: "TEST-DRIVER-01",
+                    deviceBindings: [bindingA],
+                    updatedAt: "2026-12-13T10:20:25Z",
+                  },
+                  "REQ-R11-CLN-PROF",
+                  "2026-12-13T10:20:30Z",
+                ),
+              );
+            },
+            (idx, p) => {
+              if (idx === 20) {
+                const sr = p.server_readback as Record<string, unknown>;
+                sr.binding_id = "TEST-BIND-AND-01";
+                sr.status = "confirmed";
+                if (srPatch) {
+                  Object.assign(sr, srPatch);
+                }
+                return true;
+              }
+              return false;
+            },
+          );
+
+        // Positive control
+        const pos = runWithCleanupSr();
+        expect(pos.passed).toBe(true);
+        expect(pos.errors).toEqual([]);
+
+        // Negatives: sr.session_status="active" or sr.binding_status="active" alongside sr.status="confirmed"
+        for (const activePatch of [
+          { session_status: "active" },
+          { binding_status: "active" },
+        ] as Array<Record<string, unknown>>) {
+          const neg = runWithCleanupSr(activePatch);
+          expect(neg.passed).toBe(false);
+          expect(neg.liveAcceptanceEligible).toBe(false);
+          expect(neg.canAutoRecordAcceptance).toBe(false);
+          expect(neg.errors.length).toBeGreaterThan(0);
+        }
+
+        // Negative: historical Android binding in [21] iOS profile keeps bindingId TEST-BIND-AND-01 but mutates deviceId to TEST-DEVICE-C
+        const negHistoryDeviceSwap = runRound9Case((b) => {
+          b.scenarios[2]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              {
+                ...loginPayload,
+                deviceId: "TEST-DEVICE-A",
+              },
+              "REQ-R11-HIST-AND-AUTH",
+              "2026-12-13T10:11:25Z",
+            ),
+          );
+          b.scenarios[3]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              {
+                bindingId: "TEST-BIND-IOS-01",
+                deviceId: "TEST-DEVICE-B",
+                driverId: "TEST-DRIVER-01",
+                issuedAt: "2026-12-13T10:26:25Z",
+              },
+              "REQ-R11-HIST-IOS-AUTH",
+              "2026-12-13T10:26:25Z",
+            ),
+          );
+          b.scenarios[20]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              {
+                driverId: "TEST-DRIVER-01",
+                deviceBindings: [
+                  {
+                    ...bindingA,
+                    deviceId: "TEST-DEVICE-A",
+                  },
+                ],
+                updatedAt: "2026-12-13T10:20:25Z",
+              },
+              "REQ-R11-HIST-AND-PROF",
+              "2026-12-13T10:20:30Z",
+            ),
+          );
+          b.scenarios[21]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              {
+                driverId: "TEST-DRIVER-01",
+                deviceBindings: [
+                  {
+                    bindingId: "TEST-BIND-IOS-01",
+                    deviceId: "TEST-DEVICE-B",
+                    deviceLabel: null,
+                    status: "revoked",
+                    issuedAt: "2026-12-13T10:26:25Z",
+                    refreshedAt: "2026-12-13T10:35:25Z",
+                    revokedAt: "2026-12-13T10:35:25Z",
+                  },
+                  {
+                    ...bindingA,
+                    deviceId: "TEST-DEVICE-C",
+                  },
+                ],
+                updatedAt: "2026-12-13T10:35:25Z",
+              },
+              "REQ-R11-HIST-IOS-PROF",
+              "2026-12-13T10:35:30Z",
+            ),
+          );
+        });
+        expect(negHistoryDeviceSwap.passed).toBe(false);
+        expect(negHistoryDeviceSwap.liveAcceptanceEligible).toBe(false);
+        expect(negHistoryDeviceSwap.canAutoRecordAcceptance).toBe(false);
+        expect(negHistoryDeviceSwap.errors.length).toBeGreaterThan(0);
+      });
+
+      it("6. detects and redacts reverseGeocodedAddress, plateNo, and driver profile name fields with zero diagnostic echo while preserving [REDACTED] and build names", () => {
+        const leakCases: Array<{
+          token: string;
+          applyToBundle: (b: DriverLiveEvidenceBundleInput) => string;
+        }> = [
+          {
+            token: "TEST-STREET-789",
+            applyToBundle: (b) => {
+              const base = makeBaseSosWithDriver("TEST-DRIVER-01");
+              const env = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  {
+                    ...base,
+                    event: {
+                      ...base.event,
+                      location: {
+                        lat: "[REDACTED_COORDINATES]",
+                        lng: "[REDACTED_COORDINATES]",
+                        accuracyM: 12,
+                        recordedAt: "2026-12-13T10:19:05Z",
+                        reverseGeocodedAddress: "TEST-STREET-789",
+                        geocodeProvider: "test",
+                      },
+                    },
+                  },
+                  "REQ-R11-PII-ADDR",
+                  "2026-12-13T10:19:45Z",
+                ),
+              );
+              b.scenarios[18]!.observed_server_or_recipient = env;
+              return env;
+            },
+          },
+          {
+            token: "TEST-PLATE-789",
+            applyToBundle: (b) => {
+              const base = makeBaseSosWithDriver("TEST-DRIVER-01");
+              const env = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  {
+                    ...base,
+                    event: {
+                      ...base.event,
+                      plateNo: "TEST-PLATE-789",
+                    },
+                  },
+                  "REQ-R11-PII-PLATE",
+                  "2026-12-13T10:19:45Z",
+                ),
+              );
+              b.scenarios[18]!.observed_server_or_recipient = env;
+              return env;
+            },
+          },
+          {
+            token: "TEST-DRIVER-FULLNAME-01",
+            applyToBundle: (b) => {
+              const env = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  {
+                    driverId: "TEST-DRIVER-01",
+                    name: "TEST-DRIVER-FULLNAME-01",
+                    phone: "[REDACTED]",
+                    email: "[REDACTED]",
+                    photoUrl: null,
+                    deviceBindings: [
+                      {
+                        bindingId: "TEST-BIND-IOS-01",
+                        deviceId: "driver-ios-01",
+                        deviceLabel: null,
+                        status: "revoked",
+                        issuedAt: "2026-12-13T10:26:25Z",
+                        refreshedAt: "2026-12-13T10:35:25Z",
+                        revokedAt: "2026-12-13T10:35:25Z",
+                      },
+                    ],
+                    updatedAt: "2026-12-13T10:35:25Z",
+                  },
+                  "REQ-R11-PII-NAME",
+                  "2026-12-13T10:35:30Z",
+                ),
+              );
+              b.scenarios[21]!.observed_server_or_recipient = env;
+              return env;
+            },
+          },
+          {
+            token: "TEST-SURNAME-01",
+            applyToBundle: (b) => {
+              const env = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  {
+                    driverId: "TEST-DRIVER-01",
+                    name: "[REDACTED]",
+                    driverSurname: "TEST-SURNAME-01",
+                    phone: "[REDACTED]",
+                    email: "[REDACTED]",
+                    photoUrl: null,
+                    deviceBindings: [
+                      {
+                        bindingId: "TEST-BIND-IOS-01",
+                        deviceId: "driver-ios-01",
+                        deviceLabel: null,
+                        status: "revoked",
+                        issuedAt: "2026-12-13T10:26:25Z",
+                        refreshedAt: "2026-12-13T10:35:25Z",
+                        revokedAt: "2026-12-13T10:35:25Z",
+                      },
+                    ],
+                    updatedAt: "2026-12-13T10:35:25Z",
+                  },
+                  "REQ-R11-PII-SURNAME",
+                  "2026-12-13T10:35:30Z",
+                ),
+              );
+              b.scenarios[21]!.observed_server_or_recipient = env;
+              return env;
+            },
+          },
+          {
+            token: "TEST-EC-NAME-01",
+            applyToBundle: (b) => {
+              const env = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  {
+                    driverId: "TEST-DRIVER-01",
+                    name: "[REDACTED]",
+                    phone: "[REDACTED]",
+                    email: "[REDACTED]",
+                    photoUrl: null,
+                    emergencyContact: {
+                      name: "TEST-EC-NAME-01",
+                      phone: "[REDACTED]",
+                      relationship: "family",
+                    },
+                    deviceBindings: [
+                      {
+                        bindingId: "TEST-BIND-IOS-01",
+                        deviceId: "driver-ios-01",
+                        deviceLabel: null,
+                        status: "revoked",
+                        issuedAt: "2026-12-13T10:26:25Z",
+                        refreshedAt: "2026-12-13T10:35:25Z",
+                        revokedAt: "2026-12-13T10:35:25Z",
+                      },
+                    ],
+                    updatedAt: "2026-12-13T10:35:25Z",
+                  },
+                  "REQ-R11-PII-ECNAME",
+                  "2026-12-13T10:35:30Z",
+                ),
+              );
+              b.scenarios[21]!.observed_server_or_recipient = env;
+              return env;
+            },
+          },
+          {
+            token: "TEST-ACCT-HOLDER-01",
+            applyToBundle: (b) => {
+              const env = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  {
+                    driverId: "TEST-DRIVER-01",
+                    name: "[REDACTED]",
+                    phone: "[REDACTED]",
+                    email: "[REDACTED]",
+                    photoUrl: null,
+                    bankAccount: {
+                      bankName: "TEST-BANK-SYNTH-01",
+                      accountName: "TEST-ACCT-HOLDER-01",
+                      accountNumberMasked: "****0000",
+                    },
+                    deviceBindings: [
+                      {
+                        bindingId: "TEST-BIND-IOS-01",
+                        deviceId: "driver-ios-01",
+                        deviceLabel: null,
+                        status: "revoked",
+                        issuedAt: "2026-12-13T10:26:25Z",
+                        refreshedAt: "2026-12-13T10:35:25Z",
+                        revokedAt: "2026-12-13T10:35:25Z",
+                      },
+                    ],
+                    updatedAt: "2026-12-13T10:35:25Z",
+                  },
+                  "REQ-R11-PII-ACCTNAME",
+                  "2026-12-13T10:35:30Z",
+                ),
+              );
+              b.scenarios[21]!.observed_server_or_recipient = env;
+              return env;
+            },
+          },
+        ];
+
+        for (const item of leakCases) {
+          let capturedEnvelope = "";
+          const obsLeak = runRound9Case((b) => {
+            capturedEnvelope = item.applyToBundle(b);
+          });
+          expect(obsLeak.passed).toBe(false);
+          expect(obsLeak.liveAcceptanceEligible).toBe(false);
+          expect(obsLeak.canAutoRecordAcceptance).toBe(false);
+          expect(obsLeak.errors.map((e) => e.code)).toContain(
+            "SENSITIVE_DATA_LEAK",
+          );
+          expect(obsLeak.sensitiveLeaks.length).toBeGreaterThan(0);
+
+          expect(redactDriverEvidenceText(capturedEnvelope)).not.toContain(
+            item.token,
+          );
+          expect(
+            JSON.stringify(
+              redactDriverEvidenceObject(JSON.parse(capturedEnvelope)),
+            ),
+          ).not.toContain(item.token);
+
+          const declLeak = runRound9Case((b) => {
+            b.unverifiedDeclarations = [
+              {
+                gate: "bundle",
+                path: "$",
+                code: "PII_LEAK",
+                blocksLiveAcceptance: true,
+                message: capturedEnvelope,
+              },
+            ];
+          });
+          expect(declLeak.passed).toBe(false);
+          expect(declLeak.canAutoRecordAcceptance).toBe(false);
+          const summary = formatEvaluationFailureSummary(declLeak);
+          expect(summary).not.toContain(item.token);
+          for (const err of declLeak.errors) {
+            expect(err.message).not.toContain(item.token);
+          }
+          for (const uItem of declLeak.unverifiedItems) {
+            expect(uItem.message).not.toContain(item.token);
+          }
+        }
+
+        // Positive control: redacted fields + preserved build/project/profile names
+        const redactedSos = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            {
+              ...makeBaseSosWithDriver("TEST-DRIVER-01"),
+              event: {
+                ...makeBaseSosWithDriver("TEST-DRIVER-01").event,
+                plateNo: "[REDACTED]",
+                location: {
+                  lat: "[REDACTED_COORDINATES]",
+                  lng: "[REDACTED_COORDINATES]",
+                  accuracyM: 12,
+                  recordedAt: "2026-12-13T10:19:05Z",
+                  reverseGeocodedAddress: "[REDACTED]",
+                  geocodeProvider: "test",
+                },
+              },
+            },
+            "REQ-R11-PII-POS-SOS",
+            "2026-12-13T10:19:45Z",
+          ),
+        );
+        const redactedProfile = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            {
+              driverId: "TEST-DRIVER-01",
+              name: "[REDACTED]",
+              driverSurname: "[REDACTED]",
+              phone: "[REDACTED]",
+              email: "[REDACTED]",
+              photoUrl: null,
+              emergencyContact: {
+                name: "[REDACTED]",
+                phone: "[REDACTED]",
+                relationship: "family",
+              },
+              bankAccount: {
+                bankName: "[REDACTED]",
+                accountName: "[REDACTED]",
+                accountNumberMasked: "****0000",
+              },
+              deviceBindings: [
+                {
+                  bindingId: "TEST-BIND-IOS-01",
+                  deviceId: "driver-ios-01",
+                  deviceLabel: null,
+                  status: "revoked",
+                  issuedAt: "2026-12-13T10:26:25Z",
+                  refreshedAt: "2026-12-13T10:35:25Z",
+                  revokedAt: "2026-12-13T10:35:25Z",
+                },
+              ],
+              updatedAt: "2026-12-13T10:35:25Z",
+            },
+            "REQ-R11-PII-POS-PROF",
+            "2026-12-13T10:35:30Z",
+          ),
+        );
+        expect(redactDriverEvidenceText(redactedSos)).toBe(redactedSos);
+        expect(redactDriverEvidenceText(redactedProfile)).toBe(redactedProfile);
+
+        const posWithBuildNames = runRound9Case((b) => {
+          b.scenarios[18]!.observed_server_or_recipient = redactedSos;
+          b.scenarios[21]!.observed_server_or_recipient = redactedProfile;
+          const androidBuild = b.buildReceipt!.builds![0]!;
+          androidBuild.metadataComparison!.project!.name = "DRTS Driver App";
+          androidBuild.artifactReadback!.inspection!.embedded_expo_config = {
+            name: "DRTS Driver App",
+            slug: EXPECTED_DRIVER_APP.slug,
+            eas_project_id: EXPECTED_DRIVER_APP.projectId,
+            version: EXPECTED_DRIVER_APP.appVersion,
+            android_package: EXPECTED_DRIVER_APP.appIdentifier,
+            android_version_code: EXPECTED_DRIVER_APP.androidVersionCode,
+          };
+          const iosBuild = b.buildReceipt!.builds![1]!;
+          iosBuild.artifactReadback!.inspection!.provisioning_profile!.Name =
+            "TEST-ADHOC-PROFILE";
+          const redactedReceipt = redactDriverEvidenceObject(b.buildReceipt!);
+          expect(
+            redactedReceipt.builds![0]!.metadataComparison!.project!.name,
+          ).toBe("DRTS Driver App");
+          expect(
+            redactedReceipt.builds![0]!.artifactReadback!.inspection!
+              .embedded_expo_config!.name,
+          ).toBe("DRTS Driver App");
+          expect(
+            redactedReceipt.builds![1]!.artifactReadback!.inspection!
+              .provisioning_profile!.Name,
+          ).toBe("TEST-ADHOC-PROFILE");
+        });
+        expect(posWithBuildNames.passed).toBe(true);
+        expect(posWithBuildNames.liveAcceptanceEligible).toBe(true);
+        expect(posWithBuildNames.canAutoRecordAcceptance).toBe(false);
+        expect(posWithBuildNames.sensitiveLeaks).toEqual([]);
+        expect(posWithBuildNames.errors).toEqual([]);
+      });
+
+      it("7. validates build terminalState timestamps against test windows and checks NATIVE-SIGNED-BUILD-READBACK-20261123 binding fields", () => {
+        const attachValidReadbackBinding = (
+          b: DriverLiveEvidenceBundleInput,
+        ) => {
+          b.buildReceipt!.builds![0]!.metadataComparison!.terminalState!.createdAt =
+            "2026-12-13T09:40:00Z";
+          b.buildReceipt!.builds![0]!.metadataComparison!.terminalState!.completedAt =
+            "2026-12-13T09:50:00Z";
+          b.buildReceipt!.builds![1]!.metadataComparison!.terminalState!.createdAt =
+            "2026-12-13T09:40:00Z";
+          b.buildReceipt!.builds![1]!.metadataComparison!.terminalState!.completedAt =
+            "2026-12-13T09:50:00Z";
+          b.buildReceipt!.downstreamCardBindings![
+            "NATIVE-SIGNED-BUILD-READBACK-20261123"
+          ] = {
+            requiredAcceptanceKey:
+              "actual_eas_builds_read_back_with_artifact_identity",
+            targetBuildIds: [ANDROID_BUILD_ID, IOS_BUILD_ID],
+            terminalStateReadBack: true,
+            signedArtifactsVerified: true,
+            status: "satisfied_by_hosted_eas_readback",
+          };
+        };
+
+        // Positive control
+        const pos = runRound9Case((b) => {
+          attachValidReadbackBinding(b);
+        });
+        expect(pos.passed).toBe(true);
+        expect(pos.errors).toEqual([]);
+
+        // Negatives 1 & 2: builds[0] or builds[1] completedAt = 13:00:00Z (after test window / execution)
+        for (const buildIdx of [0, 1] as const) {
+          const negCompletedAt = runRound9Case((b) => {
+            attachValidReadbackBinding(b);
+            b.buildReceipt!.builds![
+              buildIdx
+            ]!.metadataComparison!.terminalState!.completedAt =
+              "2026-12-13T13:00:00Z";
+          });
+          expect(negCompletedAt.passed).toBe(false);
+          expect(negCompletedAt.liveAcceptanceEligible).toBe(false);
+          expect(negCompletedAt.canAutoRecordAcceptance).toBe(false);
+          expect(negCompletedAt.gates.native_build_candidate).toBe("fail");
+          expect(negCompletedAt.errors.length).toBeGreaterThan(0);
+        }
+
+        // Negatives 3-6: contradictory NATIVE-SIGNED-BUILD-READBACK-20261123 binding fields
+        const readbackBindingMutations: Array<Record<string, unknown>> = [
+          { signedArtifactsVerified: false },
+          { terminalStateReadBack: false },
+          { status: "terminal_build_error_observed" },
+          { targetBuildIds: [...KNOWN_HISTORICAL_ERRORED_BUILD_IDS] },
+        ];
+        for (const patch of readbackBindingMutations) {
+          const negBinding = runRound9Case((b) => {
+            attachValidReadbackBinding(b);
+            Object.assign(
+              b.buildReceipt!.downstreamCardBindings![
+                "NATIVE-SIGNED-BUILD-READBACK-20261123"
+              ]!,
+              patch,
+            );
+          });
+          expect(negBinding.passed).toBe(false);
+          expect(negBinding.liveAcceptanceEligible).toBe(false);
+          expect(negBinding.canAutoRecordAcceptance).toBe(false);
+          expect(negBinding.gates.native_build_candidate).toBe("fail");
+          expect(negBinding.errors.length).toBeGreaterThan(0);
+        }
+      });
+    });
   });
 });
 
