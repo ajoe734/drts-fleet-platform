@@ -2208,6 +2208,20 @@ export class VoiceBookingRepository {
     return row ? mapConfirmationRow(row) : null;
   }
 
+  async findConsumedProposalConfirmation(
+    voiceSessionId: string,
+    proposalId: string,
+    executor: VoiceQueryExecutor,
+  ): Promise<VoiceConfirmationRecord | null> {
+    const result = await executor.query<VoiceConfirmationRow>(
+      `SELECT * FROM voice.confirmation
+       WHERE voice_session_id = $1 AND proposal_id = $2 AND state = 'consumed'
+       ORDER BY created_at DESC LIMIT 1`,
+      [voiceSessionId, proposalId],
+    );
+    return result.rows[0] ? mapConfirmationRow(result.rows[0]) : null;
+  }
+
   async findConfirmationById(
     confirmationId: string,
     executor?: VoiceQueryExecutor,

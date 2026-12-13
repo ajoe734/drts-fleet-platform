@@ -16,6 +16,7 @@ import {
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import {
   bookingCommand,
+  isRebook,
   latestRequest,
   matchesRequest,
   needsReplacement,
@@ -1303,7 +1304,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     }
     if (
       args.task_ref &&
-      repo.listApplicationEvents &&
+      typeof repo.listApplicationEvents === "function" &&
       (await latestRequest(repo, context.claims.voiceSessionId, {
         taskRef: args.task_ref,
       }))
@@ -1983,7 +1984,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
     const sid = context.claims.voiceSessionId;
     const request =
-      repo.listApplicationEvents &&
+      typeof repo.listApplicationEvents === "function" &&
       (await latestRequest(repo, sid, {
         bookingRef: args.booking_ref,
         ...(args.task_ref ? { taskRef: args.task_ref } : {}),
@@ -2556,6 +2557,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       voiceSessionId: context.claims.voiceSessionId,
       proposalRef,
       trustedContext: context.trustedContext,
+      authorizedOrderIds: context.authorizedOrderIds,
     });
     if (!res.ok) {
       return this.rejected(
@@ -2618,6 +2620,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         proposalRef: args.proposal_ref,
         decision: args.decision,
         trustedContext: context.trustedContext,
+        authorizedOrderIds: context.authorizedOrderIds,
         onConfirmed: async (tx, proposal, confirmationId) => {
           onConfirmedInvoked = true;
           const effectOutcome = await this.executeConfirmedProposalEffect(
@@ -2783,6 +2786,22 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         ?.findAssertedCallerPhone(sid)
         .catch(() => null)) ?? null;
 
+    const rebook = isRebook(proposal)
+      ? (proposal.payload.rebook as RebookBinding)
+      : null;
+    if (
+      rebook &&
+      (!tx ||
+        rebook.callId !== callId ||
+        rebook.lease !== context.claims.leaseEpoch ||
+        !context.authorizedOrderIds.includes(rebook.bookingRef))
+    ) {
+      return {
+        ok: false,
+        errorCode: "RESOURCE_NOT_ACCESSIBLE",
+        message: "換車授權已失效。",
+      };
+    }
     if (proposal.effect === "create_booking") {
       if (!this.domain?.ownedMobility) {
         return {
@@ -2869,9 +2888,27 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           tx,
         );
       } catch (err) {
+        if (rebook && err instanceof ApiRequestError) {
+          return {
+            ok: false,
+            errorCode: "CAPABILITY_UNAVAILABLE",
+            message: "原單已取消，新方案資格已變動，未建立新單。請協助追蹤。",
+          };
+        }
         const mapped = this.mapQualificationError(err);
         if (mapped) return mapped;
         throw err;
+      }
+      if (
+        rebook &&
+        (qualificationHash(qualifyResult) !== rebook.qualificationHash ||
+          !(Date.parse(rebook.expiresAt) > Date.now()))
+      ) {
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
+          message: "原單已取消，新方案已變更或過期，未建立新單。",
+        };
       }
       const requirements = qualifyResult.bookingRequirements;
       const qualification = qualifyResult.bookingQualification;
@@ -3499,6 +3536,34 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             "Cancellation fee or policy changed after preview; please re-confirm.",
         };
       }
+      if (rebook) {
+        const replacement = await repo.findProposalByRef(
+          rebookRefs(rebook.requestRef).create,
+          tx,
+        );
+        const qualified =
+          replacement &&
+          replacement.status === "prepared" &&
+          replacement.payloadHash === proposal.payload.replacementHash &&
+          (await this.qualifyReplacement(
+            replacement.payload,
+            replacement.locationEvidenceRefs,
+            context,
+            tx,
+          ));
+        if (
+          !qualified ||
+          qualificationHash(qualified) !== rebook.qualificationHash ||
+          !assertedCallerPhone ||
+          rebook.product === currentOrder.serviceProductCode
+        ) {
+          return {
+            ok: false,
+            errorCode: "CAPABILITY_UNAVAILABLE",
+            message: "新方案已失效，未取消原訂單。",
+          };
+        }
+      }
       // The checks above ran against `currentOrder`, read before this call
       // took the `FOR UPDATE` lock -- a stale-read race, not a guarantee.
       // `verifyAggregatePrecondition` re-runs the same comparison against
@@ -3506,6 +3571,17 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       // as the voice.session lock, so a real concurrent change is always
       // caught even when the fast check above happened to pass.
       const verifyAggregatePrecondition = (lockedOrder: OwnedOrderRecord) => {
+        if (
+          rebook &&
+          (originalConditions(lockedOrder) !== rebook.originalHash ||
+            !(Date.parse(rebook.expiresAt) > Date.now()))
+        ) {
+          throw new ApiRequestError(
+            409,
+            "ORDER_VERSION_CHANGED",
+            "原單條件已變更或預查已過期。",
+          );
+        }
         if (
           expectedVersion !== null &&
           (lockedOrder.aggregateVersion ?? 1) !== expectedVersion
@@ -3605,6 +3681,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           effect: "cancel_booking",
           booking_ref: bookingRef,
           operation_ref: proposal.operationRef,
+          ...(rebook
+            ? {
+                replacement_proposal_ref: rebookRefs(rebook.requestRef).create,
+                replacement_operation_ref: rebookRefs(rebook.requestRef)
+                  .createOp,
+                replacement_status: "awaiting_separate_confirmation",
+              }
+            : {}),
           status: cancelled.status ?? "cancelled",
           fee_minor: proposal.amountMinor ?? null,
           fee_known: Boolean(

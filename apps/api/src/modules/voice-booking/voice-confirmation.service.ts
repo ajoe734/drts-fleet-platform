@@ -34,6 +34,8 @@ import {
   type QualifyVoiceBookingCommand,
 } from "./voice-booking-draft.service";
 import { assertAutonomousServiceArea } from "../service-area/autonomous-service-area";
+import { canConfirmRebookStep } from "./voice-rebook-confirmation";
+import { isRebook } from "./voice-rebook-preflight";
 import { VoiceEvidenceService } from "./voice-evidence.service";
 
 export const VOICE_CONFIRMATION_ACCESS = Symbol("VOICE_CONFIRMATION_ACCESS");
@@ -811,6 +813,7 @@ export class VoiceConfirmationService {
     voiceSessionId: string;
     proposalRef: string;
     trustedContext: TrustedExecutionContext;
+    authorizedOrderIds?: string[];
   }): Promise<
     | {
         ok: true;
@@ -877,6 +880,22 @@ export class VoiceConfirmationService {
         };
       }
 
+      if (
+        !(await canConfirmRebookStep(
+          this.repository,
+          tx,
+          session,
+          proposal,
+          input,
+        ))
+      ) {
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
+          message: "無法核對換車方案、授權或原單取消結果，請先查詢訂單狀態。",
+        };
+      }
+
       // Invalidate any prior active confirmation slot for a different proposal
       await tx.query(
         `UPDATE voice.confirmation
@@ -940,6 +959,9 @@ export class VoiceConfirmationService {
             proposalVersion: proposal.proposalVersion,
             effect: proposal.effect,
             readbackVersion: proposal.readbackVersion,
+            ...(isRebook(proposal)
+              ? { priorUtteranceRefs: input.trustedContext.sourceUtteranceRefs }
+              : {}),
             authoritativeReadback: proposal.authoritativeReadback,
           }),
           proposal.expiresAt,
@@ -1020,6 +1042,7 @@ export class VoiceConfirmationService {
     proposalRef: string;
     decision: VoiceConfirmationDecision;
     trustedContext: TrustedExecutionContext;
+    authorizedOrderIds?: string[];
     onConfirmed?: (
       tx: VoiceQueryExecutor,
       proposal: VoiceProposalRecord,
@@ -1221,6 +1244,23 @@ export class VoiceConfirmationService {
           ok: false,
           errorCode: "NEWER_INPUT_PENDING",
           message: "A newer caller utterance arrived before confirmation.",
+        };
+      }
+
+      if (
+        !(await canConfirmRebookStep(
+          this.repository,
+          tx,
+          session,
+          proposal,
+          input,
+          active,
+        ))
+      ) {
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
+          message: "缺少有效換車方案、授權或本次覆誦後的獨立確認。",
         };
       }
 
