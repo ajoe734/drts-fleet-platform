@@ -7500,13 +7500,17 @@ def operational_review_is_redundant(
     return ((now or datetime.now(timezone.utc)) - last_review).total_seconds() < floor
 
 
-def _chair_launch_available(config: dict[str, Any], agent_id: str) -> bool:
+def _chair_launch_available(
+    config: dict[str, Any], agent_id: str, request_metadata: dict[str, Any] | None = None,
+) -> bool:
     """Use the delivery preflight and its per-launch cache for Chair selection."""
     agent = agent_config_for(config, agent_id)
     if agent.get("adapter") != "codex":
         return True
     settings = config.get("providers", {}).get(agent.get("provider", "codex"), {}).get("codex", {})
-    model = resolve_codex_model(settings, resolve_agent_model_preference(config, agent))
+    if request_metadata is None:
+        request_metadata = _new_request_metadata(config, agent)
+    model = resolve_codex_model(settings, request_metadata.get("model_preference"))
     _, _, _, error = preflight(settings, model, config_path(config, "status_file").parent)
     return not error
 
@@ -7554,15 +7558,18 @@ def choose_chair_reviewer(
         # chair review. Pi sat that way from 2026-10-04 to 2026-10-06.
         if max_tasks_per_agent_for_lane(settings, normalized) <= 0:
             continue
-        if normalized in pending_agents:
+        if normalized in pending_agents or (normalized in active_agents and not allow_primary_work_fallback):
+            continue
+        # A busy lane may be running a model override in a different pool.
+        # This new Chair request will use the lane's own defaults.
+        if is_agent_dispatch_paused(
+            config, state, agent_id, provider_report=provider_report,
+            request_metadata=_new_request_metadata(config, agent_config_for(config, agent_id)),
+        ):
+            continue
+        if not agent_supports_auto_delivery(config, provider_report, agent_id):
             continue
         if normalized in active_agents:
-            if not allow_primary_work_fallback:
-                continue
-            if is_agent_dispatch_paused(config, state, agent_id, provider_report=provider_report):
-                continue
-            if not agent_supports_auto_delivery(config, provider_report, agent_id):
-                continue
             lane_capacity = max_tasks_per_agent_for_lane(settings, normalized)
             lane_load = active_agent_counts.get(normalized, 0) + pending_agent_counts.get(normalized, 0)
             if lane_load < lane_capacity:
@@ -7570,10 +7577,6 @@ def choose_chair_reviewer(
                     demoted_fallback_candidates.append((normalized, display_name))
                 else:
                     active_recovery_candidates.append((normalized, display_name))
-            continue
-        if is_agent_dispatch_paused(config, state, agent_id, provider_report=provider_report):
-            continue
-        if not agent_supports_auto_delivery(config, provider_report, agent_id):
             continue
         if agent_has_dispatchable_primary_work(config, status, display_name, task_map):
             if allow_primary_work_fallback:
@@ -7619,9 +7622,10 @@ def queue_chair_review(
             return False
         event_id = active.get("queue_event_id")
         record = state.get("queue", {}).get("events", {}).get(event_id, {})
+        blocked = str(record.get("blocked_reason") or "")
         if (
             record.get("status") != "waiting_capacity"
-            or not str(record.get("blocked_reason") or "").startswith(PREFLIGHT_PREFIX)
+            or not (blocked.startswith(PREFLIGHT_PREFIX) or blocked == CODEX_DISPATCH_PAUSED)
             or _chair_review_active_worker(state, event_id, set(ACTIVE_RUNTIME_STATUSES))
         ):
             return False
@@ -7635,8 +7639,16 @@ def queue_chair_review(
             finalize_queue_event_record(config, state, active, "completed", "Briefed approvals are no longer pending.")
             chair_state["active_review"] = None
             return True
-        # A reload can have repaired this launch as well as its alternatives.
-        if active.get("agent_id") and _chair_launch_available(config, active["agent_id"]):
+        # A reload can repair the CLI check but move this event into a
+        # paused pool. Rebuild the same effective metadata as build_request.
+        event = next((item for item in load_event_queue(config) if item.get("event_id") == event_id), None)
+        agent_id = active.get("agent_id")
+        if not event or not agent_id:
+            return False
+        metadata = _new_request_metadata(config, agent_config_for(config, agent_id), event.get("metadata"))
+        if not is_agent_dispatch_paused(
+            config, state, agent_id, provider_report=provider_report, request_metadata=metadata,
+        ) and _chair_launch_available(config, agent_id, metadata):
             return False
     ready_blocked_tasks = dependency_ready_blocked_task_records(config, status, limit=1)
     reason = chair_review_reason(state, approval_state, status=status, config=config)
