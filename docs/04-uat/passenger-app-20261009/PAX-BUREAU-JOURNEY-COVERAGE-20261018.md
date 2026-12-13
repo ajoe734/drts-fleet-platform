@@ -37,7 +37,7 @@ Supervisor 正常補配兩個 API 原檔後，`passenger-booking.service.ts` 用
 
 | 案例                    | 保留的既有信用／這次 Source                                                                                                                                                                                                                      | 待執行或具體未解條件                                                                                                                                             |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| UC01 首次使用與正常預約 | 五 OTP／terms 案例；trip／reliability／matching 都沿普通 OTP／first consent                                                                                                                                                                      | 新版五項 hosted、shared fresh account；真正 session 自然到期的完整瀏覽器旅程另驗，不能用壞 token 代替。                                                          |
+| UC01 首次使用與正常預約 | 五 OTP／terms 案例；trip／reliability／matching／crossAccount 各用獨立門號走普通 OTP／首次同意                                                                                                                                                                      | 新版五項 hosted、shared fresh account；真正 session 自然到期的完整瀏覽器旅程另驗，不能用壞 token 代替。                                                          |
 | UC02 回訪付款與歷史     | default switch、放棄刪卡零 DELETE、在途卡真 409、取消後可刪；另一時區 context 真 OTP 讀同 account/method/order；401 後同／不同帳戶恢復 unit                                                                                                      | 新版完整 UI／PG／shared 證據；其他已結清歷史畫面與真自然到期回訪仍需適用操作。測試既有 UI 屬原 test/helper scope，不要求預先新增 payment/account 產品權限。      |
 | UC03 費用確認           | 原未勾不能送出保留；返回修改／新報價清舊勾選，新確認才送出                                                                                                                                                                                       | own hosted／shared；演練費用文案不是正式營運採認。                                                                                                               |
 | UC04 時間／quote TTL    | 原 .6 I 真十五分鐘過期、拒單、重新報價、唯一新單信用保留；新 reliability 選下一日午夜並由 UTC 第二裝置讀同絕對原單                                                                                                                               | 新版實際十五分鐘專用 suite／不同日曆操作；不借 .6 當新版本通過，原 15 分鐘及最少提前規則不改。                                                                   |
@@ -52,7 +52,7 @@ Supervisor 正常補配兩個 API 原檔後，`passenger-booking.service.ts` 用
 | UC13 高分／不可改       | 新五星真 UI、兩次真改分409、原 rating 不變、重整隱藏入口；原 E 低分 first-write 信用保留                                                                                                                                                         | own hosted／shared；其他合法星等、標籤與文字組合不由兩分／五分自動算全驗。                                                                                       |
 | UC14 低分／聯絡意願     | 原 .6 B contact=true、E false／無案內部結果保留                                                                                                                                                                                                  | 同版共享及適用回歸；真人接案／通知送達／聯繫成功未驗，無需重造 CRM。                                                                                             |
 | UC15 三類申訴           | 原 lost-item 內部處理保留；新 fare／service 原表單→原單→Ops 五歷程與四次真稽核回執                                                                                                                                                               | own hosted／shared；PAX 失物同單 voice callback／真人聯繫／物品返還不能借另一 Voice 原單證明。                                                                   |
-| UC16 福利／輪椅         | 七既有產品映射如下；輪椅 production 是能力需求及真 409 轉人工，不是普通車替代                                                                                                                                                                    | 未有明確福利方案、資格／區域／費用來源與真專車供給證據；未提供依據列未解，不新增產品或刪除原需求。                                                               |
+| UC16 福利／輪椅         | 一般乘客預約已用合成供給驗到同單保留輪椅需求並完程。語音資格遇到輪椅能力需求時拒絕自動處理，須轉人工。 | 同版共享旅程、實車設備、合格車司、人工轉介與福利方案仍待驗，詳見下方兩條路徑。 |
 
 ## UC16：七既有產品、資格與供給來源
 
@@ -60,8 +60,8 @@ Supervisor 正常補配兩個 API 原檔後，`passenger-booking.service.ts` 用
 
 | Service product               | 真正入口／runtime 對應                                                                                                                       | 資格／費用來源與界線                                                                                                                                                                                        |
 | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| taxi_realtime                 | 既有 ordinary API／Voice。`applyVoiceBookingQualification` 明確限制 ordinary_taxi／taxi_realtime／on_demand，不能轉換其他產品或 reservation  | 原 service-area qualification、vehicle eligibility、meter catalog；不由此推有福利身分。新 matching case 只驗 existing ordinary API/Driver/Ops，沒有宣稱 Passenger 可即時叫車。                              |
-| taxi_reservation              | 普通 Passenger `/login`→quote/create；`PassengerBookingService` 拒非 scheduled snapshot；原 create stamp multi_taxi_direct／taxi_reservation | 原 multi-taxi authorization、owned payment／fare snapshot；create 的 benefitReference 為 null。`prepareRuntimeProfileServiceProduct` 與真 authorization 必須通過，不從 seed active=false 推論 live 不支援。 |
+| taxi_realtime                 | 一般即時 API 與語音。語音使用 `ordinary_taxi` / `taxi_realtime` / `on_demand`。 | 服務區、車輛資格與跳表規則依原產品。UC06 媒合測試走一般 API、Driver、Ops，未涵蓋乘客網頁即時叫車或福利資格。 |
+| taxi_reservation              | 乘客網頁只接受預約，使用 `multi_taxi_direct` / `taxi_reservation` / `scheduled`。語音預約使用 `ordinary_taxi` / `taxi_reservation` / `scheduled`。 | 乘客建單須核對營運授權、付款與報價歸屬。缺預約時間的快照回 `400 FARE_QUOTE_NOT_SCHEDULED`，建單的 `benefitReference` 為 null。語音資格另見下表。 |
 | enterprise_dispatch           | tenant／partner 既有 booking；business_dispatch serviceBucket＋enterprise_dispatch subtype                                                   | `listTenantServicePrograms` 的 allowedServiceProducts、pricingPlan／eligibilityRule／serviceRuleSet；企業預設月結或該 partner 合約各自採認，不當福利方案證據。                                              |
 | credit_card_airport_transfer  | partner entry→eligibility→booking，business_dispatch＋同名 subtype                                                                           | bank_card_inline／reference_required 合約、真 eligibility verification、issuerAuthorizationRef／benefitReference；卡友機場權益不能自動等同福利身分；航班、區域、固定價／車輛 permit 依原規則。              |
 | insurance_replacement_vehicle | 原 tenant／partner booking capability，需 active product／entry；business_dispatch＋同名 subtype                                             | 原 partner program／qualification／settlement；不從 inactive catalog default 推 live availability，也不造保險或福利憑證。                                                                                   |
@@ -70,7 +70,31 @@ Supervisor 正常補配兩個 API 原檔後，`passenger-booking.service.ts` 用
 
 `TenantPartnerService.verifyPartnerEligibility` 先檢 accessible entry 與既有 identity，再執行既有合約，verification 綁 entry／program／business subtype，保存 benefitReference、issuerAuthorizationRef、decision／manual fallback。這只證既有機制存在。福利須原方案明確提供「服務產品、適用身分、區域、費用來源、入口、合格／不符／無供給／取消」對應；當前沒有該完整輸入或當次旅程 UUID，明列未驗。
 
-`packages/contracts/src/booking-requirements.ts` 的 wheelchair／child_seat 是 requiredCapabilities。`validateBookingRequirements` 對非空能力、超四人或 oversized luggage 真回 `409 BOOKING_REQUIREMENTS_UNSUPPORTED`，訊息要求 verified capabilities 與 human handling。license-class defaults／matrix seed 不證設備或座位實測，也不證目前可派的專車。原 production 拒絕已有既有 unit；人工轉介後完整服務與真正專車正向、資格不符、無供給、取消及照護者協助仍缺具體 producer／供給與實跑。不用 409 當完整無障礙旅程通過。
+### 語音即時與預約的資格
+
+[#3804](https://github.com/ajoe734/drts-fleet-platform/pull/3804) 合入後，`voice-domain-tool-ports.ts` 的 `executeConfirmedProposalEffect` 在確認建單與改單的交易內都呼叫 `VoiceBookingDraftService.qualifyResolved`。它會重查通話、資源範圍與版本、產品是否啟用、時段及政策，並驗證地點效期、服務區和乘車需求。這兩種語音單都用 `ordinary_taxi`，不能帶多車隊的 `operatingAuthorizationId`。以 `Asia/Taipei` 核對含時區的絕對時間，以下時限只適用於語音資格。
+
+| 語音產品 | 派遣語意 / 時間模式 | `requestedAt` 與時窗 |
+| --- | --- | --- |
+| `taxi_realtime` | `realtime` / `on_demand` | 與現在相差至多 120 秒，無預約起迄時窗。 |
+| `taxi_reservation` | `reservation` / `scheduled` | 時間須可解析，距現在超過 5 分鐘且不超過 30 天。 |
+
+在 `voice-order-preparation.ts` 路徑，`prepareVoiceOrder` 依確認過的時間模式決定派遣語意。`applyVoiceBookingQualification` 核對 `owned` / `phone` / `standard_taxi` 訂單的產品與資格，拒絕不相符的組合（`409 VOICE_PRODUCT_HANDOFF_REQUIRED`）或過期資格（`409 VOICE_QUALIFICATION_STALE`）。預約不能直接套用即時資格。明確改單切換時段時，須按變更後的資料重新判定。
+
+### UC16 輪椅需求的兩條路徑
+
+**乘客網頁預約。** `booking-screen.tsx` 試算時送出 `serviceSelection.accessible=true`，報價未回傳輪椅需求時無法確認。`PassengerBookingService.createRide` 取用該乘客的報價快照。`OwnedMobilityService.bookingRequirementCandidateAllowed` 要求車輛能力啟用且車型為 `accessible`，供給不足時不得改派普通車。
+
+`tests/e2e/pax-review-shared-order-demo.spec.ts` 的 `wheelchair-review-b-same-order-facts` 可從報價快照追到原單、指派與司機任務。下列兩案均由 Ops 手動指派合成車司 B，Driver 完程後原單與任務仍保留輪椅需求。
+
+| 環境與原始附件 | 訂單 UUID | 任務 UUID |
+| --- | --- | --- |
+| 12 月 10 日舊共享 `2e8270f6c` · [16442446003](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48611000413/artifacts/16442446003) | `aa78d316-16fd-4f9c-ba84-82d04b03b164` | `9be2d16f-049c-495b-bb24-3ad343093315` |
+| #3786 隔離測試合併版 `d5d41aa64` · [16517891622](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48766616836/artifacts/16517891622) | `5599c315-ae63-41e6-b8c0-270a0a6f0ef2` | `a790709d-897f-4c1d-aeef-b2673983c04f` |
+
+**語音能力需求。** `packages/contracts/src/booking-requirements.ts` 將 `wheelchair`、`child_seat` 列為 `requiredCapabilities`。對格式有效的需求，`vehicle-eligibility/booking-requirements.ts` 的 `validateBookingRequirements` 遇到非空能力清單、超過四人或 `oversized` 行李時，拋出 `409 BOOKING_REQUIREMENTS_UNSUPPORTED`，須人工處理。這只驗到自動建單或改單遭拒，人工轉介結果仍待驗。
+
+兩筆完程的設備與資格、簡訊、支付、GPS 及跳表值均為模擬。仍缺同版共享旅程、實車設備與座位查核、營運中合格車司、照護者協助、人工轉介後履約，以及特定福利方案的身分、區域、費用、合格／不符、無供給與取消實證。
 
 ## 執行契約與證據
 
@@ -101,7 +125,7 @@ gh workflow run ci-integ.yml --ref "$PUBLISH_REF" \
 
 job 首先驗 definition／實際 checkout 完整 SHA、現行 project／region；再唯讀核 API／Ops／Passenger 都將 100% traffic 指向 ready revision，且各 `DRTS_CANDIDATE_SHA` 符合 runtime SHA。Ops 必須仍 private、Passenger 必須仍 public-only。之後只 mint Ops origin audience，供 Ops／private Driver；匿名 Passenger `/login` 與帶各自 credential 的 Ops／Driver 入口都須真 HTTP200 且 `x-drts-candidate-sha` 相符，才執行 suite。Passenger request 與 browser context 都不附 GCP token。
 
-shared config 的 `webServer=[]`，不啟本機產品或 PG。Google 外部故障／disclosure fixture 如無 shared 控制則保留具體未執行 attachment，ordinary90 只有 live 設定已驗90秒才執行，其他設定明示 skip；供給缺漏或背景排程失敗保留真失敗，不能因其他案例成功授予這些分支信用。九號互異只證明分配未重複。需要首次同意的案例必須實際看到條款，缺少就記失敗，不清帳戶、不偽造驗證或注入 storageState。
+shared config 的 `webServer=[]`，不啟本機產品或 PG。Google 外部故障／disclosure fixture 如無 shared 控制則保留具體未執行 attachment，ordinary90 只有 live 設定已驗90秒才執行，其他設定明示 skip；供給缺漏或背景排程失敗保留真失敗，不能因其他案例成功授予這些分支信用。九個號碼互異只證明本輪分配未重複。需要首次同意的案例必須實際看到條款，缺少就記失敗，不清帳戶、不偽造驗證或注入 storageState。
 
 結束後再核三端 revisions 未變；artifact `shared-pax-bureau-<runtimeSHA>-<runId>` 保存 before／after runtime manifest、served-entry 事實、Playwright report、原圖、readback 與未執行原因。definition／runtime 不符、途中換版、產品斷言失敗都是真失敗。原卡仍需逐案保存原單 UUID、畫面、讀回與通過／失敗／未執行原因。舊版共享與新版隔離結果分列。
 
@@ -451,7 +475,7 @@ Reviewer Gemini2 先核准候選 `86df25c6abb885418457ad46955f2cace95e85b1`（`r
 
 ### bureau-reserved 門號分配規則
 
-> 本節保留 12 月 9 日分池時的背景。#3786 起請依上方[共享驗收入口](#可執行的-shared-hosted-入口)的九鍵與最新清冊分配。早期八鍵、當時的耗用狀態和派送示例僅供追溯。
+#3786 起請依上方[共享驗收入口](#可執行的-shared-hosted-入口)的九鍵與最新清冊分配。12 月 9 日的八鍵與空表只記錄分池當天的狀態。
 
 - `0900000000`–`0900000099`：保留給 deploy-dev rehearsal 專用（`rehearsal-passenger.ts` 的 `rehearsalPhones`），bureau 不得分配。`shared-runtime-check.py`、`review-runtime.ts` 的 `bureauPhone` 均唯讀檢查並拒絕此區段用於 `PAX_BUREAU_PHONES`。
 - `0900000100`–`0900000999`：新保留給 bureau shared run 專用（`PAX_BUREAU_PHONES` 的 consent／wrong／resend／expiry／returning／trip／reliability／matching 八個 keys）。兩區段互斥，故 bureau 與同時進行的 rehearsal 不再共用帳戶狀態（OTP 嘗試次數、first-consent、contactPhoneVerified 等皆為逐號碼累積）。
