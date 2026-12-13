@@ -122,4 +122,29 @@ export class SandboxAdapter implements ForwarderAdapterInterface {
       checkedAt: new Date().toISOString(),
     };
   }
+
+  // Account binding confirmation for the Driver App platform binding flow.
+  // Not part of ForwarderAdapterInterface: the sandbox is the only adapter
+  // with a confirmed binding step today, so platform-presence talks to this
+  // concrete class directly rather than through the shared adapter lookup.
+  async bindAccount(input: {
+    driverId: string;
+    accountId: string | null;
+  }): Promise<{ accountId: string }> {
+    const accountId = input.accountId?.trim() || `sandbox-${input.driverId}`;
+    this.logger.log(
+      `Sandbox bind account ${accountId} for driver ${input.driverId}.`,
+    );
+    return { accountId };
+  }
+
+  async unbindAccount(input: {
+    driverId: string;
+    accountId: string | null;
+  }): Promise<{ acknowledged: true }> {
+    this.logger.log(
+      `Sandbox unbind account ${input.accountId ?? ""} for driver ${input.driverId}.`,
+    );
+    return { acknowledged: true };
+  }
 }

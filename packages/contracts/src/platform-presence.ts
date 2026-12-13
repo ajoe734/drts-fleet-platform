@@ -4,6 +4,19 @@ export type PlatformPresenceStatus = "online" | "offline" | "busy";
 
 export type PlatformEligibility = "eligible" | "ineligible" | "pending";
 
+/** The 7 driver platform binding states from
+ * docs/02-architecture/driver-platform-binding-and-offline-contract-20260524.md
+ * §4. Backend-derived from the presence record and adapter health; never
+ * set directly by the Driver App. */
+export type PlatformBindingState =
+  | "not_bound"
+  | "bound_offline"
+  | "bound_online"
+  | "reauth_required"
+  | "suspended"
+  | "incident_hold"
+  | "degraded";
+
 export interface PlatformPresenceRecord {
   driverId: string;
   platformCode: PlatformCode;
@@ -18,6 +31,10 @@ export interface PlatformPresenceRecord {
    * "online"/"busy" status whose app has stopped reporting in. */
   lastHeartbeatAt: string | null;
   updatedAt: string;
+  /** Backend-derived; optional so existing producers of this record type do
+   * not have to be updated to keep compiling. Always present on records
+   * returned from the platform-presence summary and bind/unbind endpoints. */
+  bindingState?: PlatformBindingState;
 }
 
 /** Reason a driver's cross-platform presence blocks a new owned-fleet
@@ -67,5 +84,16 @@ export interface SetPlatformBusyCommand {
 }
 
 export interface RecordPlatformHeartbeatCommand {
+  platformCode: PlatformCode;
+}
+
+export interface BindPlatformAccountCommand {
+  platformCode: PlatformCode;
+  /** Omitted for adapters (e.g. the forwarder sandbox) that assign the
+   * account id themselves on confirmation. */
+  accountId?: string | null;
+}
+
+export interface UnbindPlatformAccountCommand {
   platformCode: PlatformCode;
 }

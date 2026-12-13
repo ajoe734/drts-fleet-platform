@@ -11,8 +11,10 @@ import {
   View,
 } from "react-native";
 import {
+  PLATFORM_CODE_FORWARDER_SANDBOX,
   PLATFORM_CODE_REGISTRY,
   type EmptyReason,
+  type PlatformCode,
   type PlatformPresenceAdapterStatusRecord,
   type PlatformPresenceRecord,
 } from "@drts/contracts";
@@ -176,6 +178,12 @@ function getPlatformDisplayName(record: PlatformPresenceRecord): string {
     PLATFORM_CODE_REGISTRY[record.platformCode]?.displayName ??
     record.platformCode
   );
+}
+
+// Only the forwarder sandbox has a backend-confirmed bind/unbind flow today;
+// other platform codes have no adapter wired to confirm an account.
+function isBindablePlatform(platformCode: PlatformCode): boolean {
+  return platformCode === PLATFORM_CODE_FORWARDER_SANDBOX;
 }
 
 function getStatusLabel(item: EnrichedPresence): string {
@@ -361,9 +369,15 @@ function PresenceFilterTabs({
 function PlatformCard({
   item,
   onReauth,
+  onBind,
+  onUnbind,
+  pending,
 }: {
   item: EnrichedPresence;
   onReauth: (item: EnrichedPresence) => void;
+  onBind: (item: EnrichedPresence) => void;
+  onUnbind: (item: EnrichedPresence) => void;
+  pending: boolean;
 }) {
   useDriverLocale();
   const { driverStrings } = useDriverStringResources();
@@ -507,6 +521,29 @@ function PlatformCard({
           </Text>
         )
       ) : null}
+
+      {/* Only the forwarder sandbox has a backend-confirmed bind/unbind
+          flow today; other platforms stay read-only (see the note above
+          about going on/off line being backend-owned). */}
+      {isBindablePlatform(item.record.platformCode) ? (
+        <View style={styles.platformActions}>
+          <Btn
+            theme={THEME}
+            variant={item.record.accountId ? "secondary" : "primary"}
+            size="sm"
+            disabled={pending}
+            onPress={() =>
+              item.record.accountId ? onUnbind(item) : onBind(item)
+            }
+          >
+            {pending
+              ? driverMessage("m2025")
+              : item.record.accountId
+                ? driverMessage("m2024")
+                : driverMessage("m2023")}
+          </Btn>
+        </View>
+      ) : null}
     </Card>
   );
 }
@@ -526,6 +563,11 @@ export default function PlatformPresenceScreen() {
   const [error, setError] = useState<string | (() => string) | null>(null);
   const [filter, setFilter] = useState<PresenceFilter>("all");
   const [lastLoadedAt, setLastLoadedAt] = useState<string | null>(null);
+  const [pendingPlatformCode, setPendingPlatformCode] =
+    useState<PlatformCode | null>(null);
+  const [actionError, setActionError] = useState<string | (() => string) | null>(
+    null,
+  );
 
   const isProvisioned = isDriverIdentityProvisioned();
 
@@ -552,8 +594,14 @@ export default function PlatformPresenceScreen() {
         (await client.getPlatformPresence()) as PlatformPresenceViewSummary;
       setSummary({
         ...nextSummary,
-        // Unbound leftovers from the old in-app bind form are not bindings.
-        presences: (nextSummary.presences ?? []).filter(isRealPlatformPresence),
+        // Unbound leftovers from the old in-app bind form are not bindings,
+        // but a backend-synthesized `not_bound` row for a bindable platform
+        // is kept so the driver can still be offered the bind action.
+        presences: (nextSummary.presences ?? []).filter(
+          (record) =>
+            isRealPlatformPresence(record) ||
+            record.bindingState === "not_bound",
+        ),
         refreshTier: nextSummary.refreshTier ?? "medium",
       });
       setError(null);
@@ -724,6 +772,40 @@ export default function PlatformPresenceScreen() {
     }
   };
 
+  const handleBind = async (item: EnrichedPresence) => {
+    setPendingPlatformCode(item.record.platformCode);
+    setActionError(null);
+    try {
+      await getDriverClient().post("/api/platform-presence/bind", {
+        body: { platformCode: item.record.platformCode },
+      });
+      await loadPresence({ silent: true });
+    } catch (bindError) {
+      setActionError(() => () =>
+        driverMessage("m2026", [toErrorMessage(bindError)]),
+      );
+    } finally {
+      setPendingPlatformCode(null);
+    }
+  };
+
+  const handleUnbind = async (item: EnrichedPresence) => {
+    setPendingPlatformCode(item.record.platformCode);
+    setActionError(null);
+    try {
+      await getDriverClient().post("/api/platform-presence/unbind", {
+        body: { platformCode: item.record.platformCode },
+      });
+      await loadPresence({ silent: true });
+    } catch (unbindError) {
+      setActionError(() => () =>
+        driverMessage("m2027", [toErrorMessage(unbindError)]),
+      );
+    } finally {
+      setPendingPlatformCode(null);
+    }
+  };
+
   if (!isProvisioned) {
     return <Redirect href="/onboarding" />;
   }
@@ -789,6 +871,16 @@ export default function PlatformPresenceScreen() {
         />
       ) : null}
 
+      {actionError ? (
+        <Banner
+          theme={THEME}
+          tone="danger"
+          title={driverMessage("m1256")}
+          body={localizeDriverText(actionError)}
+          icon={<Ionicons name="alert-circle" size={16} color={THEME.danger} />}
+        />
+      ) : null}
+
       {emptyState ? (
         <Banner
           theme={THEME}
@@ -826,6 +918,9 @@ export default function PlatformPresenceScreen() {
               key={item.record.platformCode}
               item={item}
               onReauth={(next) => void handleReauth(next)}
+              onBind={(next) => void handleBind(next)}
+              onUnbind={(next) => void handleUnbind(next)}
+              pending={pendingPlatformCode === item.record.platformCode}
             />
           ))}
         </View>

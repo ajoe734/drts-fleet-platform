@@ -9,11 +9,13 @@ import {
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 import type {
+  BindPlatformAccountCommand,
   PlatformPresenceSummary,
   RecordPlatformHeartbeatCommand,
   SetPlatformBusyCommand,
   SetPlatformOfflineCommand,
   SetPlatformOnlineCommand,
+  UnbindPlatformAccountCommand,
 } from "@drts/contracts";
 import {
   ApiRequestError,
@@ -85,8 +87,42 @@ export class PlatformPresenceController {
   ) {
     const driverId = this.resolveDriverId(identity, requestedDriverId);
 
-    const summary = await this.service.summary(driverId);
+    const summary = await this.service.summaryWithBindableCatalog(driverId);
     return toApiSuccessEnvelope<PlatformPresenceSummary>(summary, requestId);
+  }
+
+  @Post("bind")
+  @RequireRealms("system", "driver")
+  @RequireScopes("driver:write")
+  async bindAccount(
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Body() body: BindPlatformAccountCommand,
+    @Query("driverId") requestedDriverId?: string,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const driverId = this.resolveDriverId(identity, requestedDriverId);
+
+    const rec = await this.service.bindAccount(
+      driverId,
+      body.platformCode,
+      body.accountId ?? null,
+    );
+    return toApiSuccessEnvelope(rec, requestId);
+  }
+
+  @Post("unbind")
+  @RequireRealms("system", "driver")
+  @RequireScopes("driver:write")
+  async unbindAccount(
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Body() body: UnbindPlatformAccountCommand,
+    @Query("driverId") requestedDriverId?: string,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const driverId = this.resolveDriverId(identity, requestedDriverId);
+
+    const rec = await this.service.unbindAccount(driverId, body.platformCode);
+    return toApiSuccessEnvelope(rec, requestId);
   }
 
   @Post("online")

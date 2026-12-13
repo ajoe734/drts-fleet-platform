@@ -35,6 +35,10 @@ import { SandboxAdapter } from "./sandbox.adapter";
       inject: [GrabTaiwanAdapter, SandboxAdapter],
     },
   ],
-  exports: [ForwarderService],
+  // SandboxAdapter is also exported directly (not just through
+  // ForwarderService) so PlatformPresenceModule can inject the same
+  // instance for driver-initiated account binding/unbinding, instead of
+  // standing up a second adapter instance.
+  exports: [ForwarderService, SandboxAdapter],
 })
 export class ForwarderModule {}

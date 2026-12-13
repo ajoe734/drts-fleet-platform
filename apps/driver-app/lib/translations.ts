@@ -8087,6 +8087,50 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "無法取得裝置定位（權限被拒絕），請手動輸入目前位置。",
     en: "Couldn't get your device location (permission denied) — please enter your current location manually.",
   },
+  m2023: {
+    zhTW: "綁定帳號",
+    en: "Bind account",
+  },
+  m2024: {
+    zhTW: "解除綁定",
+    en: "Unbind",
+  },
+  m2025: {
+    zhTW: "處理中…",
+    en: "Working…",
+  },
+  m2026: {
+    zhTW: "綁定失敗：{0}",
+    en: "Binding failed: {0}",
+  },
+  m2027: {
+    zhTW: "解除綁定失敗：{0}",
+    en: "Unbinding failed: {0}",
+  },
+  m2028: {
+    zhTW: "尚未綁定",
+    en: "Not bound",
+  },
+  m2029: {
+    zhTW: "已綁定．離線",
+    en: "Bound · Offline",
+  },
+  m2030: {
+    zhTW: "已綁定．上線",
+    en: "Bound · Online",
+  },
+  m2031: {
+    zhTW: "帳號已停權",
+    en: "Account suspended",
+  },
+  m2032: {
+    zhTW: "事故暫停中",
+    en: "Incident hold",
+  },
+  m2033: {
+    zhTW: "平台連線不穩定",
+    en: "Platform connection degraded",
+  },
 } as const;
 
 export type DriverMessageKey = keyof typeof DRIVER_UI_MESSAGES;

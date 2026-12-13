@@ -1,7 +1,8 @@
-import { Injectable, Logger, Optional } from "@nestjs/common";
+import { HttpStatus, Injectable, Logger, Optional } from "@nestjs/common";
 import type {
   AdapterHealthRecord,
   PlatformEligibility,
+  PlatformBindingState,
   PlatformCode,
   PlatformPresenceAdapterStatusRecord,
   PlatformPresenceDispatchBlock,
@@ -9,8 +10,13 @@ import type {
   PlatformPresenceSummary,
 } from "@drts/contracts";
 import { PLATFORM_CODE_REGISTRY } from "@drts/contracts";
+import { ApiRequestError } from "../../common/api-envelope";
 import { DriverLeaveService } from "../driver-leave/driver-leave.service";
 import { ForwarderService } from "../forwarder/forwarder.service";
+import {
+  FORWARDER_SANDBOX_PLATFORM_CODE,
+  SandboxAdapter,
+} from "../forwarder/sandbox.adapter";
 import { PlatformPresenceRepository } from "./platform-presence.repository";
 
 function isoNow() {
@@ -35,6 +41,7 @@ export class PlatformPresenceService {
     @Optional() private readonly forwarderService?: ForwarderService,
     // Nest must resolve the leave authority in the application graph.
     private readonly driverLeaveService?: DriverLeaveService,
+    @Optional() private readonly sandboxAdapter?: SandboxAdapter,
   ) {}
 
   private dbEnabled(): boolean {
@@ -85,6 +92,23 @@ export class PlatformPresenceService {
     return expires <= now + thresholdMs;
   }
 
+  // Platforms with a confirmed bind/unbind flow (currently only the
+  // forwarder sandbox); other platform codes have no adapter wired for
+  // account confirmation yet, so presence on them is not gated on binding.
+  private bindableAdapterPlatformCodes(): PlatformCode[] {
+    return [this.sandboxAdapter?.platformCode ?? FORWARDER_SANDBOX_PLATFORM_CODE];
+  }
+
+  private requiresAccountBinding(platformCode: PlatformCode): boolean {
+    return this.bindableAdapterPlatformCodes().includes(platformCode);
+  }
+
+  private resolveBindableAdapter(platformCode: PlatformCode): SandboxAdapter | null {
+    return this.sandboxAdapter && this.sandboxAdapter.platformCode === platformCode
+      ? this.sandboxAdapter
+      : null;
+  }
+
   async setOnline(
     driverId: string,
     platformCode: PlatformCode,
@@ -94,6 +118,15 @@ export class PlatformPresenceService {
     const existing = (await this.listStoredForDriver(driverId)).find(
       (r) => r.platformCode === platformCode,
     );
+
+    if (this.requiresAccountBinding(platformCode) && !existing?.accountId?.trim()) {
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "PLATFORM_ACCOUNT_NOT_BOUND",
+        `Bind a ${platformCode} account before going online.`,
+        { driverId, platformCode },
+      );
+    }
 
     const record: PlatformPresenceRecord = {
       driverId,
@@ -112,11 +145,100 @@ export class PlatformPresenceService {
     };
 
     if (this.dbEnabled()) {
-      return this.repo!.upsert(record);
+      const saved = await this.repo!.upsert(record);
+      return this.attachBindingState(saved);
     }
     const bucket = this.getMemoryBucket(driverId);
     bucket.set(platformCode, record);
-    return record;
+    return this.attachBindingState(record);
+  }
+
+  async bindAccount(
+    driverId: string,
+    platformCode: PlatformCode,
+    accountId: string | null,
+  ): Promise<PlatformPresenceRecord> {
+    const adapter = this.resolveBindableAdapter(platformCode);
+    if (!adapter) {
+      throw new ApiRequestError(
+        HttpStatus.BAD_REQUEST,
+        "PLATFORM_BINDING_UNSUPPORTED",
+        `Account binding is not available for platform ${platformCode}.`,
+        { driverId, platformCode },
+      );
+    }
+
+    const confirmed = await adapter.bindAccount({ driverId, accountId });
+    const existing = (await this.listStoredForDriver(driverId)).find(
+      (r) => r.platformCode === platformCode,
+    );
+
+    const record: PlatformPresenceRecord = {
+      driverId,
+      platformCode,
+      accountId: confirmed.accountId,
+      status: existing?.status ?? "offline",
+      eligibility: "eligible",
+      tokenExpiresAt: existing?.tokenExpiresAt ?? null,
+      reauthRequired: false,
+      lastOnlineAt: existing?.lastOnlineAt ?? null,
+      lastOfflineAt: existing?.lastOfflineAt ?? null,
+      lastHeartbeatAt: existing?.lastHeartbeatAt ?? null,
+      updatedAt: isoNow(),
+    };
+
+    if (this.dbEnabled()) {
+      const saved = await this.repo!.upsert(record);
+      return this.attachBindingState(saved);
+    }
+    this.getMemoryBucket(driverId).set(platformCode, record);
+    return this.attachBindingState(record);
+  }
+
+  async unbindAccount(
+    driverId: string,
+    platformCode: PlatformCode,
+  ): Promise<PlatformPresenceRecord> {
+    const existing = (await this.listStoredForDriver(driverId)).find(
+      (r) => r.platformCode === platformCode,
+    );
+    if (!existing?.accountId?.trim()) {
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "PLATFORM_ACCOUNT_NOT_BOUND",
+        `No ${platformCode} account is bound for this driver.`,
+        { driverId, platformCode },
+      );
+    }
+
+    const adapter = this.resolveBindableAdapter(platformCode);
+    if (adapter) {
+      await adapter.unbindAccount({ driverId, accountId: existing.accountId });
+    }
+
+    // Unbinding also takes the platform offline: an "online" status with no
+    // bound account is meaningless, and the driver can no longer be live on
+    // a platform it is no longer bound to.
+    const record: PlatformPresenceRecord = {
+      driverId,
+      platformCode,
+      accountId: null,
+      status: "offline",
+      eligibility: "pending",
+      tokenExpiresAt: null,
+      reauthRequired: false,
+      lastOnlineAt: existing.lastOnlineAt,
+      lastOfflineAt: isoNow(),
+      lastHeartbeatAt: null,
+      updatedAt: isoNow(),
+    };
+
+    if (this.dbEnabled()) {
+      const saved = await this.repo!.upsert(record);
+      return this.attachBindingState(saved);
+    }
+    this.getMemoryBucket(driverId).set(platformCode, record);
+    return this.attachBindingState(record);
   }
 
   async setOffline(
@@ -144,11 +266,12 @@ export class PlatformPresenceService {
     };
 
     if (this.dbEnabled()) {
-      return this.repo!.upsert(record);
+      const saved = await this.repo!.upsert(record);
+      return this.attachBindingState(saved);
     }
     const bucket = this.getMemoryBucket(driverId);
     bucket.set(platformCode, record);
-    return record;
+    return this.attachBindingState(record);
   }
 
   // Set when a forwarder-integrated platform reports the driver as actively
@@ -180,11 +303,12 @@ export class PlatformPresenceService {
     };
 
     if (this.dbEnabled()) {
-      return this.repo!.upsert(record);
+      const saved = await this.repo!.upsert(record);
+      return this.attachBindingState(saved);
     }
     const bucket = this.getMemoryBucket(driverId);
     bucket.set(platformCode, record);
-    return record;
+    return this.attachBindingState(record);
   }
 
   // Liveness ping for a platform binding, independent of an online/offline
@@ -208,11 +332,67 @@ export class PlatformPresenceService {
     };
 
     if (this.dbEnabled()) {
-      return this.repo!.upsert(record);
+      const saved = await this.repo!.upsert(record);
+      return this.attachBindingState(saved);
     }
     const bucket = this.getMemoryBucket(driverId);
     bucket.set(platformCode, record);
-    return record;
+    return this.attachBindingState(record);
+  }
+
+  // Pure derivation of the 7 binding states from the already-owned presence
+  // fields and (if known) adapter health; never persisted as its own
+  // column, so it is always fresh and needs no migration.
+  private computeBindingState(
+    record: PlatformPresenceRecord,
+    adapterStatus?: PlatformPresenceAdapterStatusRecord,
+  ): PlatformBindingState {
+    if (!record.accountId?.trim()) {
+      return "not_bound";
+    }
+    if (record.eligibility === "ineligible") {
+      return "suspended";
+    }
+    if (record.reauthRequired) {
+      return "reauth_required";
+    }
+    if (adapterStatus?.status === "degraded" || adapterStatus?.status === "down") {
+      return "degraded";
+    }
+    return record.status === "offline" ? "bound_offline" : "bound_online";
+  }
+
+  private attachBindingState(
+    record: PlatformPresenceRecord,
+  ): PlatformPresenceRecord {
+    const adapterStatus = this.mapAdapterStatus(
+      record.platformCode,
+      this.listAdapterHealthSafely(),
+    );
+    return {
+      ...record,
+      bindingState: this.computeBindingState(record, adapterStatus),
+    };
+  }
+
+  private buildNotBoundRecord(
+    driverId: string,
+    platformCode: PlatformCode,
+  ): PlatformPresenceRecord {
+    return {
+      driverId,
+      platformCode,
+      accountId: null,
+      status: "offline",
+      eligibility: "pending",
+      tokenExpiresAt: null,
+      reauthRequired: false,
+      lastOnlineAt: null,
+      lastOfflineAt: null,
+      lastHeartbeatAt: null,
+      updatedAt: isoNow(),
+      bindingState: "not_bound",
+    };
   }
 
   private isHeartbeatStale(
@@ -341,15 +521,50 @@ export class PlatformPresenceService {
   async summary(driverId: string): Promise<PlatformPresenceSummary> {
     const presences = await this.listForDriver(driverId);
     const adapterHealth = this.listAdapterHealthSafely();
+    const adapterStatuses = presences.map((presence) =>
+      this.mapAdapterStatus(presence.platformCode, adapterHealth),
+    );
     return {
       driverId,
-      presences,
-      adapterStatuses: presences.map((presence) =>
-        this.mapAdapterStatus(presence.platformCode, adapterHealth),
-      ),
+      presences: presences.map((presence, index) => ({
+        ...presence,
+        bindingState: this.computeBindingState(presence, adapterStatuses[index]),
+      })),
+      adapterStatuses,
       // Drivers read this summary in the app; storage and endpoint details
       // are not theirs to act on. The field stays for contract stability.
       notes: [],
+    };
+  }
+
+  // Driver-facing view of the summary: also lists platforms the driver has
+  // never touched but could bind to, as a "not_bound" card, so the Driver
+  // App can offer the action instead of only ever showing rows the driver
+  // already has presence data for. `summary()` itself stays exactly "what
+  // is on file" for other/internal callers.
+  async summaryWithBindableCatalog(
+    driverId: string,
+  ): Promise<PlatformPresenceSummary> {
+    const base = await this.summary(driverId);
+    const existingCodes = new Set(base.presences.map((p) => p.platformCode));
+    const missingCodes = this.bindableAdapterPlatformCodes().filter(
+      (code) => !existingCodes.has(code),
+    );
+    if (missingCodes.length === 0) {
+      return base;
+    }
+
+    const adapterHealth = this.listAdapterHealthSafely();
+    return {
+      ...base,
+      presences: [
+        ...base.presences,
+        ...missingCodes.map((code) => this.buildNotBoundRecord(driverId, code)),
+      ],
+      adapterStatuses: [
+        ...(base.adapterStatuses ?? []),
+        ...missingCodes.map((code) => this.mapAdapterStatus(code, adapterHealth)),
+      ],
     };
   }
 }
