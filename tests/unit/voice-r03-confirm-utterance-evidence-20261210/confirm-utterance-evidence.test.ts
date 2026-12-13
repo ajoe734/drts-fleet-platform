@@ -907,6 +907,46 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     }
   });
 
+  it("rejects a delayed old answer after an unrelated new onset, then accepts a fresh bound answer", async () => {
+    const stack = createRealConfirmationStack();
+    const contexts: TrustedExecutionContext[] = [];
+    const bridge = createR03Bridge(SESSION_ID, buildApiClient(stack, contexts), undefined, true);
+    const confirm = { name: "respond_to_confirmation", args: { proposal_ref: "prop_r03_1", decision: "confirm" } } as const;
+    try {
+      bridge.speech();
+      bridge.emit({ kind: "input_speech_started", itemId: "old" });
+      bridge.silence();
+      bridge.emit({ kind: "input_speech_stopped", itemId: "old" });
+      await bridge.tool({ name: "present_confirmation", args: { proposal_ref: "prop_r03_1" } });
+      await bridge.played(1);
+      bridge.speech();
+      bridge.silence();
+      bridge.emit({ kind: "input_transcript", itemId: "old", transcript: "好" });
+      bridge.emit({ kind: "response_started", responseId: "resp_2" });
+      expect(await bridge.tool(confirm, null)).toMatchObject({
+        outcome: "rejected",
+        error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+      });
+      expect(contexts.at(-1)?.sourceUtteranceRefs).toEqual([]);
+      expect(stack.getProposal("prop_r03_1")?.status).toBe("awaiting_confirmation");
+      expect(bridge.requests).toHaveLength(1);
+      expect(bridge.requests[0]?.signal.aborted).toBe(true);
+      bridge.speech();
+      bridge.silence();
+      expect((await bridge.tool(confirm)).outcome).toBe("ok");
+      const ctx = contexts.at(-1)!;
+      expect(ctx.sourceUtteranceRefs).toEqual([`utt_${SESSION_ID}_3`]);
+      expect(ctx.confirmationUtterance).toMatchObject({
+        requestId: bridge.requests[1]!.requestId,
+        providerResponseId: "resp_3",
+        providerCallId: "r03_call_3",
+      });
+      expect(stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+    } finally {
+      bridge.close();
+    }
+  });
+
   it.each(["reconnected", "late-frame"])(
     "retires a prior playback reference on %s without consuming the proposal",
     async (scenario) => {

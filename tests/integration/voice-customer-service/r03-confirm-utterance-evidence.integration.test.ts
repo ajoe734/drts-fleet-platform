@@ -409,6 +409,32 @@ describe.skipIf(!connectionString)(
       },
     );
 
+    it("rejects the old answer after an unrelated post-readback onset and dispatches only the fresh answer", async () => {
+      const f = await fixture(undefined, true);
+      f.bridge.speech();
+      f.bridge.emit({ kind: "input_speech_started", itemId: "earlier-answer" });
+      f.bridge.silence();
+      f.bridge.emit({ kind: "input_speech_stopped", itemId: "earlier-answer" });
+      await f.present();
+      f.bridge.speech();
+      f.bridge.silence();
+      f.bridge.emit({ kind: "input_transcript", itemId: "earlier-answer", transcript: "好" });
+      f.bridge.emit({ kind: "response_started", responseId: "resp_2" });
+      const old = await f.bridge.tool({
+        name: "respond_to_confirmation",
+        args: { proposal_ref: f.p.proposalRef, decision: "confirm" },
+      }, null);
+      expect(old).toMatchObject({ outcome: "rejected", error_code: "CONFIRMATION_SOURCE_AMBIGUOUS" });
+      expect(f.contexts.at(-1)?.sourceUtteranceRefs).toEqual([]);
+      expect((await repository.findProposalByRef(f.p.proposalRef))?.status).toBe("awaiting_confirmation");
+      expect(await f.count()).toBe(0);
+      f.bridge.speech();
+      f.bridge.silence();
+      expect((await f.respond()).outcome).toBe("ok");
+      expect((await repository.findProposalByRef(f.p.proposalRef))?.status).toBe("consumed");
+      expect(await f.count()).toBe(1);
+    });
+
     it("rejects reflected TTS without consuming, then accepts a distinct caller", async () => {
       const sent: Uint8Array[] = [];
       const player = createPbxConfirmationReadbackAudioPlayer(

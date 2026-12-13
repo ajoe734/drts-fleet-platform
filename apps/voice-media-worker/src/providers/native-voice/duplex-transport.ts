@@ -118,7 +118,18 @@ export interface NativeVoiceInputTranscriptEvent {
   transcript: string;
 }
 
+/** Exactly one locally screened, completed G.711 caller segment. The worker
+ * owns the identifier. Never accept it from model-generated tool arguments. */
+export interface NativeConfirmationInput {
+  readonly requestId: string;
+  readonly audio: Uint8Array;
+  readonly instructions: string;
+}
+
 export interface NativeVoiceToolProposalEvent {
+  readonly confirmationRequestId?: string;
+  /** Provider cancellation can race the serialized mutation queue. */
+  readonly isConfirmationCurrent?: () => boolean;
   kind: "tool_proposal";
   responseId: string;
   itemId: string;
@@ -216,6 +227,10 @@ export interface NativeAudioDuplexSession {
   commitInput(): void;
   clearInput(): void;
   requestResponse(): void;
+  requestConfirmationDecision?(
+    input: NativeConfirmationInput,
+    signal: AbortSignal,
+  ): void;
   submitToolResult?(callId: string, result: VoiceToolExecutionResult): void;
   appendApplicationEvent?(event: DurableApplicationEvent): void;
   /** Rejects (without sending anything) a `responseId` that is not the
