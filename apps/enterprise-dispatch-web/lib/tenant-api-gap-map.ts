@@ -34,7 +34,6 @@ export const ENTERPRISE_DISPATCH_TENANT_API_GAP_MAP = {
     clientMethods: [
       "getDashboardSummary",
       "getBookingDirectory",
-      "listCostCenters",
       "getBookingPolicyPreview",
       "createBooking",
       "getBooking",

@@ -13,6 +13,7 @@ import {
   type EnterpriseBookingDraftForm,
 } from "@/lib/enterprise-booking-draft";
 import { getServerLocale } from "@/lib/server-locale";
+import { embedDirectory } from "./directory";
 import { getEmbedAccess, type EmbedDenial } from "./access.server";
 
 type Failure =
@@ -22,6 +23,7 @@ export type EmbedReviewData = {
   kind: "review";
   draft: EnterpriseBookingDraftForm;
   policy: ReturnType<typeof formatEnterpriseBookingPolicyPreview>;
+  passengerLabel: string;
   blocked: boolean;
   version: string;
   idempotencyKey: string;
@@ -71,6 +73,9 @@ function readDraft(
     reservationDate,
     reservationTime,
     passenger: passengerMode === "self" ? bookedBy : text("passenger"),
+    passengerId: text("passengerId") || undefined,
+    pickupAddressId: text("pickupAddressId") || undefined,
+    dropoffAddressId: text("dropoffAddressId") || undefined,
     pickup: text("pickup"),
     dropoff: text("dropoff"),
     onsiteContactPhone: text("onsiteContactPhone"),
@@ -103,9 +108,28 @@ async function processBooking(
   const locale = await getServerLocale();
   let posting = false;
   try {
-    const centers = (await client.listCostCenters()).filter(
-      (row) => row.activeFlag && row.tenantId === session.tenantId,
+    const { passengers, addresses, centers } = embedDirectory(
+      await client.getBookingDirectory(),
+      session.tenantId,
     );
+    const passenger = passengers.find((row) => row.id === draft.passengerId);
+    if (
+      (draft.passengerId &&
+        (draft.passengerMode !== "other" ||
+          passenger?.text !== draft.passenger)) ||
+      (draft.pickupAddressId &&
+        !addresses.some(
+          (row) =>
+            row.id === draft.pickupAddressId && row.text === draft.pickup,
+        )) ||
+      (draft.dropoffAddressId &&
+        !addresses.some(
+          (row) =>
+            row.id === draft.dropoffAddressId && row.text === draft.dropoff,
+        ))
+    )
+      return { kind: "invalid" };
+    const passengerLabel = passenger?.label ?? draft.passenger;
     const center = centers.find((row) => row.code === draft.costCenterCode);
     if (draft.costCenterCode && !center) return { kind: "invalid" };
     if (center) draft.costCenterLabel = `${center.code} · ${center.name}`;
@@ -128,13 +152,16 @@ async function processBooking(
     // Compare what the user actually reviewed. Always re-resolve policy,
     // directory and the command on the server, even for a retried click.
     const version = createHash("sha256")
-      .update(JSON.stringify([binding, draft, preview, blocked]))
+      .update(
+        JSON.stringify([binding, draft, passengerLabel, preview, blocked]),
+      )
       .digest("hex");
     if (!confirmation || blocked || confirmation.version !== version) {
       return {
         kind: "review",
         draft,
         policy: preview,
+        passengerLabel,
         blocked,
         version,
         idempotencyKey:

@@ -22,6 +22,7 @@ import {
   submitEmbedBooking,
   type EmbedReviewData,
 } from "./actions";
+import type { DirectoryOption } from "./directory";
 import type { EmbedDenial } from "./access.server";
 
 type PendingBooking = {
@@ -123,6 +124,71 @@ const control = {
 };
 const stack = { display: "grid", gap: tc.gap, fontSize: 14, minWidth: 0 };
 
+function DirectoryField({
+  name,
+  options,
+  initialId,
+  initialText,
+  locale,
+}: {
+  name: "passenger" | "pickup" | "dropoff";
+  options: DirectoryOption[];
+  initialId?: string | undefined;
+  initialText?: string | undefined;
+  locale: Locale;
+}) {
+  const [id, setId] = useState(initialId ?? "");
+  const [text, setText] = useState(initialText ?? "");
+  const tr = (key: TranslationKey) => t(key, undefined, locale);
+  const label = tr(`new.field.${name}`);
+  return (
+    <div>
+      {(options.length > 0 || id) && (
+        <label>
+          {name === "passenger"
+            ? tr("new.passenger.choose")
+            : label + " · " + tr("new.saved.addresses")}
+          <select
+            style={control}
+            name={name === "passenger" ? "passengerId" : name + "AddressId"}
+            value={id}
+            onChange={(event) => {
+              const choice = options.find(
+                (item) => item.id === event.target.value,
+              );
+              setId(choice?.id ?? "");
+              setText(choice?.text ?? "");
+            }}
+          >
+            <option value="">{tr("embed.manual")}</option>
+            {id && !options.some((item) => item.id === id) && (
+              <option value={id}>{tr("embed.stale")}</option>
+            )}
+            {options.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <label>
+        {label}
+        <input
+          required
+          name={name}
+          value={text}
+          style={control}
+          onChange={(event) => {
+            setId("");
+            setText(event.target.value);
+          }}
+        />
+      </label>
+    </div>
+  );
+}
+
 export function EmbedNew({
   locale,
   binding,
@@ -134,8 +200,8 @@ export function EmbedNew({
   locale: Locale;
   binding: string;
   bookedBy: string;
-  passengers: string[];
-  addresses: string[];
+  passengers: DirectoryOption[];
+  addresses: DirectoryOption[];
   centers: { code: string; name: string }[];
 }) {
   const { pending, save, run, busy, tr, error, setError } = useBooking(
@@ -189,23 +255,15 @@ export function EmbedNew({
               </select>
             </label>
             {other && (
-              <label>
-                {tr("new.passenger.choose")}
-                <input
-                  required
-                  list="passengers"
-                  name="passenger"
-                  defaultValue={
-                    draft?.passengerMode === "other" ? draft.passenger : ""
-                  }
-                  style={control}
-                />
-                <datalist id="passengers">
-                  {passengers.map((name, i) => (
-                    <option key={i} value={name} />
-                  ))}
-                </datalist>
-              </label>
+              <DirectoryField
+                name="passenger"
+                locale={locale}
+                options={passengers}
+                initialId={draft?.passengerId}
+                initialText={
+                  draft?.passengerMode === "other" ? draft.passenger : ""
+                }
+              />
             )}
             <label>
               {tr("new.field.contact")}
@@ -222,22 +280,19 @@ export function EmbedNew({
         <ECard t={tc} title={tr("new.card.booking")}>
           <div style={stack}>
             {(["pickup", "dropoff"] as const).map((field) => (
-              <label key={field}>
-                {tr(`new.field.${field}`)}
-                <input
-                  required
-                  list="addresses"
-                  name={field}
-                  defaultValue={draft?.[field]}
-                  style={control}
-                />
-              </label>
+              <DirectoryField
+                key={field}
+                name={field}
+                locale={locale}
+                options={addresses}
+                initialId={
+                  draft?.[
+                    field === "pickup" ? "pickupAddressId" : "dropoffAddressId"
+                  ]
+                }
+                initialText={draft?.[field]}
+              />
             ))}
-            <datalist id="addresses">
-              {addresses.map((address, i) => (
-                <option key={i} value={address} />
-              ))}
-            </datalist>
             <label>
               {tr("embed.date")}
               <input
@@ -443,7 +498,12 @@ export function EmbedReview({
         />
       </ECard>
       <ECard t={tc} title={tr("review.card.summary")}>
-        <ERow t={tc} k={tr("new.field.passenger")} v={draft.passenger} strong />
+        <ERow
+          t={tc}
+          k={tr("new.field.passenger")}
+          v={review.passengerLabel}
+          strong
+        />
         <ERow t={tc} k={tr("new.field.bookedBy")} v={draft.bookedBy} />
         <ERow t={tc} k={tr("new.field.contact")} v={draft.onsiteContactPhone} />
         <ERow t={tc} k={tr("new.field.pickup")} v={draft.pickup} />

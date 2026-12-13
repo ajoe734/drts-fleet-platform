@@ -959,3 +959,31 @@ it.each(failures)(
     expect(state.posts).toHaveLength(0);
   },
 );
+
+it("distinguishes duplicate directory labels and excludes inactive and foreign options", async () => {
+  const state = bookingApi();
+  state.passengers[1]!.employeeNo = "A01";
+  state.passengers.push({
+    ...state.passengers[0]!,
+    passengerId: "disabled",
+    activeFlag: false,
+  });
+  state.addresses.push({
+    ...state.addresses[0]!,
+    addressId: "foreign",
+    tenantId: "another",
+  });
+  const view = render(wrapped(await app.page("new")));
+  fireEvent.change(view.container.querySelector('[name="passengerMode"]')!, {
+    target: { value: "other" },
+  });
+  const labels = [
+    ...view.container.querySelectorAll('select[name="passengerId"] option'),
+  ].map((row) => row.textContent);
+  expect(labels).toEqual([
+    expect.any(String),
+    "Jordan · A01 · p1",
+    "Jordan · A01 · p2",
+  ]);
+  expect(view.container.querySelector('option[value="foreign"]')).toBeNull();
+});
