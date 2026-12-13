@@ -2256,6 +2256,7 @@ def request_from_snapshot(snapshot: dict[str, Any]) -> DeliveryRequest:
 CODEX_DISPATCH_PAUSED = "codex_provider_paused"
 CHAIR_APPROVAL_RESOLVED = "chair_approval_resolved"
 CHAIR_REVIEW_CHANGED = "dispatch_chair_review_changed"
+ORIGINAL_TASK_ACTIVE = "dispatch_original_task_active"
 STALE_TASK_DISPATCH = frozenset({
     "dispatch_role_contract_changed", "dispatch_candidate_changed", "dispatch_acceptance_review_changed",
 })
@@ -2304,6 +2305,7 @@ def start_worker_for_request(
         and isinstance(review_request, dict) and review_request.get("state") == "pending"
     )
     admission_state = state
+    replaced_parent = None
     if parent_run_id and queue_event_id and (
         adapter_name == "codex" or request.reason == "chair_review:approval_triage"
     ):
@@ -2313,6 +2315,7 @@ def start_worker_for_request(
         parent = workers.get(parent_run_id, {})
         if (parent.get("status") == "retry_backoff" and parent.get("queue_event_id") == queue_event_id
                 and not pid_is_alive(parent.get("pid"))):
+            replaced_parent = parent
             admission_state = {
                 **state,
                 "workers": {key: item for key, item in workers.items() if key != parent_run_id},
@@ -2338,9 +2341,9 @@ def start_worker_for_request(
             current_request = pending_acceptance_review(task)
             if current_request is None or review_request != current_request:
                 return "dispatch_acceptance_review_changed"
-            if any(w.get("task_id") == request.task_id and is_active_worker(w)
-                   for w in admission_state.get("workers", {}).values()):
-                return "dispatch_original_task_active"
+            if any(w is not replaced_parent and w.get("task_id") == request.task_id and is_active_worker(w)
+                   for w in state.get("workers", {}).values()):
+                return ORIGINAL_TASK_ACTIVE
         return None
 
     launch_guard = check_chair_review if is_chair_review else None
@@ -2497,7 +2500,7 @@ def start_worker_for_request(
         result = adapter.deliver(request)
     if not result.ok:
         if result.error in STALE_TASK_DISPATCH or result.error in {
-            CHAIR_APPROVAL_RESOLVED, CHAIR_REVIEW_CHANGED, "dispatch_original_task_active",
+            CHAIR_APPROVAL_RESOLVED, CHAIR_REVIEW_CHANGED, ORIGINAL_TASK_ACTIVE,
         }:
             return False, result.error, None
         if (result.error or "").startswith(PREFLIGHT_PREFIX):
@@ -5301,11 +5304,17 @@ def retry_due_workers(
             worker["status"] = "retried"
             worker["superseded_by_run_id"] = outcome
             worker["last_event_at"] = utc_now()
+        elif outcome == ORIGINAL_TASK_ACTIVE and pid_is_alive(worker.get("pid")):
+            # A live acceptance reviewer still owns its slot. Failing the
+            # attempt here would let the dispatcher create a duplicate event.
+            continue
         elif outcome in STALE_TASK_DISPATCH:
             # Release this event for the ready dispatcher without counting
             # an obsolete assignment as a failed launch or killing a live PID.
             if not pid_is_alive(worker.get("pid")):
-                changed = supersede_worker(config, state, worker, alive=False, reason=outcome, console_reason="") or changed
+                changed = supersede_worker(
+                    config, state, worker, alive=False, reason=outcome, console_reason="",
+                ) or changed
             continue
         elif outcome == CHAIR_APPROVAL_RESOLVED:
             # The review and its backoff attempts were retired together.
