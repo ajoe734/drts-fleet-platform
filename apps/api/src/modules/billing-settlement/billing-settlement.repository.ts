@@ -29,6 +29,29 @@ import { DatabaseService } from "../../common/db";
 import type { ControlledDownloadMetadata } from "../reporting-filing/download-signing.util";
 import type { PaymentRecoveryAction } from "./payment-recovery.port";
 
+export const BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN =
+  "bank_statement_dispute" as const;
+
+export type StoredReconciliationIssueRecord = ReconciliationIssueRecord & {
+  settlementStatementDispute?: {
+    origin: typeof BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN;
+    statementId: string;
+    period: string;
+  };
+};
+
+export function isBankSettlementStatementDispute(
+  issue:
+    | Pick<StoredReconciliationIssueRecord, "settlementStatementDispute">
+    | null
+    | undefined,
+): boolean {
+  return (
+    issue?.settlementStatementDispute?.origin ===
+    BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN
+  );
+}
+
 type JsonRecordRow = {
   record: unknown;
 };
@@ -594,10 +617,13 @@ export class BillingSettlementRepository {
           )
           .find((candidate) => candidate.issueId === issueId) ?? null;
 
-      const candidateIssue = issue ?? options?.fallbackIssue ?? null;
+      const candidateIssue = (issue ?? options?.fallbackIssue ?? null) as
+        | StoredReconciliationIssueRecord
+        | null;
       const requiresSettlementDisputeDedup = Boolean(
         options?.enforceSingleActiveSettlementDispute &&
           candidateIssue &&
+          isBankSettlementStatementDispute(candidateIssue) &&
           candidateIssue.status === "resolved" &&
           candidateIssue.channelKey === "partner_airport" &&
           candidateIssue.tenantId &&
@@ -629,16 +655,23 @@ export class BillingSettlementRepository {
           WHERE channel_key = $1
             AND COALESCE(record->>'tenantId', '') = $2
             AND COALESCE(record->>'orderId', '') = $3
+            AND COALESCE(record->'settlementStatementDispute'->>'origin', '') = $5
             AND issue_id <> $4
             AND status <> 'resolved'
-          ORDER BY updated_at DESC, created_at DESC
+          ORDER BY updated_at DESC, created_at DESC, issue_id ASC
           LIMIT 1`,
-        [disputeChannelKey, disputeTenantId, disputeOrderId, issueId],
+        [
+          disputeChannelKey,
+          disputeTenantId,
+          disputeOrderId,
+          issueId,
+          BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN,
+        ],
       );
       const conflictingActiveDispute =
         conflictResult.rows
           .map((row) =>
-            this.parseRecord<ReconciliationIssueRecord>(
+            this.parseRecord<StoredReconciliationIssueRecord>(
               row.record,
               "billing.phase1_reconciliation_issues",
             ),
@@ -649,6 +682,7 @@ export class BillingSettlementRepository {
               candidate.channelKey === disputeChannelKey &&
               candidate.tenantId === disputeTenantId &&
               candidate.orderId === disputeOrderId &&
+              isBankSettlementStatementDispute(candidate) &&
               candidate.status !== "resolved",
           ) ?? null;
 
@@ -1238,21 +1272,24 @@ export class BillingSettlementRepository {
   async listCommittedReconciliationIssuesForTenantChannel(
     tenantId: string,
     channelKey: string,
-  ): Promise<ReconciliationIssueRecord[]> {
+  ): Promise<StoredReconciliationIssueRecord[]> {
     const result = await this.databaseService!.query<JsonRecordRow>(
       `SELECT record
          FROM billing.phase1_reconciliation_issues
         WHERE channel_key = $1
           AND COALESCE(record->>'tenantId', '') = $2
-        ORDER BY updated_at DESC, created_at DESC`,
-      [channelKey, tenantId],
+          AND COALESCE(record->'settlementStatementDispute'->>'origin', '') = $3
+        ORDER BY updated_at DESC, created_at DESC, issue_id ASC`,
+      [channelKey, tenantId, BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN],
     );
-    return result.rows.map((row) =>
-      this.parseRecord<ReconciliationIssueRecord>(
-        row.record,
-        "billing.phase1_reconciliation_issues",
-      ),
-    );
+    return result.rows
+      .map((row) =>
+        this.parseRecord<StoredReconciliationIssueRecord>(
+          row.record,
+          "billing.phase1_reconciliation_issues",
+        ),
+      )
+      .filter((issue) => isBankSettlementStatementDispute(issue));
   }
 
   /**
@@ -1265,10 +1302,10 @@ export class BillingSettlementRepository {
     period: string;
     tripId: string;
     channelKey: string;
-    issue: ReconciliationIssueRecord;
+    issue: StoredReconciliationIssueRecord;
   }): Promise<
-    | { created: true; issue: ReconciliationIssueRecord }
-    | { created: false; existingIssue: ReconciliationIssueRecord }
+    | { created: true; issue: StoredReconciliationIssueRecord }
+    | { created: false; existingIssue: StoredReconciliationIssueRecord }
   > {
     if (!this.isEnabled()) {
       throw new Error("Billing settlement persistence is unavailable.");
@@ -1290,19 +1327,29 @@ export class BillingSettlementRepository {
           WHERE channel_key = $1
             AND COALESCE(record->>'tenantId', '') = $2
             AND COALESCE(record->>'orderId', '') = $3
+            AND COALESCE(record->'settlementStatementDispute'->>'origin', '') = $4
             AND status <> 'resolved'
-          ORDER BY updated_at DESC, created_at DESC
+          ORDER BY updated_at DESC, created_at DESC, issue_id ASC
           LIMIT 1`,
-        [input.channelKey, input.tenantId, input.tripId],
+        [
+          input.channelKey,
+          input.tenantId,
+          input.tripId,
+          BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN,
+        ],
       );
       const existingIssue = existingResult.rows
         .map((row) =>
-          this.parseRecord<ReconciliationIssueRecord>(
+          this.parseRecord<StoredReconciliationIssueRecord>(
             row.record,
             "billing.phase1_reconciliation_issues",
           ),
         )
-        .find((issue) => issue.status !== "resolved");
+        .find(
+          (issue) =>
+            issue.status !== "resolved" &&
+            isBankSettlementStatementDispute(issue),
+        );
       if (existingIssue) {
         await client.query("COMMIT");
         inTransaction = false;
@@ -1553,7 +1600,7 @@ export class BillingSettlementRepository {
           AND COALESCE(orders.record->>'serviceBucket', '') = 'business_dispatch'
           AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} >= $2
           AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} <= $3
-        ORDER BY ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} DESC
+        ORDER BY ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} DESC, orders.order_id ASC
       `,
       [tenantId, periodStart, periodEnd],
     );

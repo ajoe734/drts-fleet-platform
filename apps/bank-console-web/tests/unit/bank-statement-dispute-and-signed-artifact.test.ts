@@ -1832,4 +1832,228 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
       }
     }
   });
+
+  it("R3.5: BFF dispute route strictly requires string issueType='partner_sponsor_mismatch' and channelKey='partner_airport' (rejects missing, numeric, or mismatched with 502 while preserving 201)", async () => {
+    const financeCookie = signSessionRole("bank_finance", "acme");
+    const validUpstreamReceipt: Record<string, unknown> = {
+      issue_id: "recon-partner_sponsor_mismatch-r35-ok",
+      statement_id: "settlement-statement-tenant-demo-001-2026-08",
+      tenant_id: "tenant-demo-001",
+      period: "2026-08",
+      trip_id: "trip_acme_r35",
+      issue_type: "partner_sponsor_mismatch",
+      channel_key: "partner_airport",
+      status: "open",
+      summary: "Expected subsidy TWD 1234.56",
+      benefit_reference_masked: "BEN-...01",
+      issuer_authorization_ref_masked: "AUTH...01",
+      opened_by: "bank-console:acme:bank_finance",
+      created_at: "2026-08-12T00:00:00Z",
+    };
+
+    const callPost = async (upstreamReceipt: Record<string, unknown>) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: string | URL | Request) => {
+          const url = new URL(
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url,
+          );
+          if (url.hostname === "metadata.google.internal") {
+            return new Response("unavailable", { status: 404 });
+          }
+          return jsonEnvelope(upstreamReceipt, 201);
+        }),
+      );
+      return reportStatementDispute(
+        new NextRequest(
+          "http://localhost:3000/statements/2026-08/disputes?bank=acme",
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              cookie: `drts_bank_console_session=${financeCookie}`,
+            },
+            body: JSON.stringify({
+              tripId: "trip_acme_r35",
+              reason: "Expected subsidy TWD 1234.56",
+            }),
+          },
+        ),
+        { params: Promise.resolve({ period: "2026-08" }) },
+      );
+    };
+
+    // Valid snake_case receipt -> 201 ok:true
+    const okRes = await callPost(validUpstreamReceipt);
+    expect(okRes.status).toBe(201);
+    expect(await okRes.json()).toMatchObject({
+      ok: true,
+      data: {
+        issueId: "recon-partner_sponsor_mismatch-r35-ok",
+        issueType: "partner_sponsor_mismatch",
+        channelKey: "partner_airport",
+      },
+    });
+
+    // Missing issue_type / channel_key, numeric 33 / 22, or wrong values -> 502 INVALID_UPSTREAM_RESPONSE
+    const withoutBoth = { ...validUpstreamReceipt };
+    delete withoutBoth.issue_type;
+    delete withoutBoth.channel_key;
+
+    const withoutIssueType = { ...validUpstreamReceipt };
+    delete withoutIssueType.issue_type;
+
+    const withoutChannelKey = { ...validUpstreamReceipt };
+    delete withoutChannelKey.channel_key;
+
+    const invalidCases: Array<Record<string, unknown>> = [
+      withoutBoth,
+      withoutIssueType,
+      withoutChannelKey,
+      { ...validUpstreamReceipt, issue_type: 33, channel_key: 22 },
+      { ...validUpstreamReceipt, issue_type: 33 },
+      { ...validUpstreamReceipt, channel_key: 22 },
+      { ...validUpstreamReceipt, issue_type: "forwarder_status_mismatch" },
+      { ...validUpstreamReceipt, channel_key: "enterprise_dispatch" },
+    ];
+
+    for (const badReceipt of invalidCases) {
+      const badRes = await callPost(badReceipt);
+      expect(badRes.status).toBe(502);
+      expect(await badRes.json()).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_UPSTREAM_RESPONSE" },
+      });
+    }
+  });
+
+  it("R3.4: BFF GET /artifacts/statements/[id] returns 200 when statement list comes from forward-seeded API instance and PDF comes from reverse-seeded API instance with identical timestamps", async () => {
+    const financeCookie = signSessionRole("bank_finance", "acme");
+    const sameCompletedAt = "2026-08-10T05:30:00Z";
+    const { AuditNotificationService } = await import(
+      "../../../api/src/modules/audit-notification/audit-notification.service"
+    );
+    const { BillingSettlementService } = await import(
+      "../../../api/src/modules/billing-settlement/billing-settlement.service"
+    );
+    const { InMemoryDocumentArtifactStore } = await import(
+      "../../../api/src/common/document-artifacts"
+    );
+
+    const seed = async (
+      svc: InstanceType<typeof BillingSettlementService>,
+      orderId: string,
+      refSuffix: string,
+      fareMinor: number,
+    ) => {
+      await svc.handleOwnedMobilityTripCompleted({
+        tenantId: "tenant-demo-001",
+        driverId: "driver-bank-001",
+        orderId,
+        bookingId: null,
+        completedAt: sameCompletedAt,
+        grossEarning: { amountMinor: fareMinor, currency: "TWD" },
+        orderSource: "portal",
+        serviceBucket: "business_dispatch",
+        businessDispatchSubtype: "credit_card_airport_transfer",
+        costCenterCode: null,
+        riderId: `rider-${refSuffix}`,
+        partnerId: "partner-bank-issuer",
+        partnerProgramId: "program-airport-elite",
+        partnerEntrySlug: "bank-airport-elite",
+        eligibilityVerificationId: `elig-${refSuffix}`,
+        issuerAuthorizationRef: `AUTH-ACME-${refSuffix}`,
+        benefitReference: `BEN-ACME-202608-${refSuffix}`,
+        serviceProduct: "credit_card_airport_transfer",
+      });
+    };
+
+    const forwardService = new BillingSettlementService(
+      new AuditNotificationService(),
+      undefined,
+      undefined,
+      undefined,
+      new InMemoryDocumentArtifactStore(),
+    );
+    await seed(forwardService, "trip-acme-0810", "001", 145000);
+    await seed(forwardService, "trip-acme-0811", "002", 160000);
+
+    const reverseService = new BillingSettlementService(
+      new AuditNotificationService(),
+      undefined,
+      undefined,
+      undefined,
+      new InMemoryDocumentArtifactStore(),
+    );
+    await seed(reverseService, "trip-acme-0811", "002", 160000);
+    await seed(reverseService, "trip-acme-0810", "001", 145000);
+
+    const forwardStatements =
+      await forwardService.listTenantSettlementStatements("tenant-demo-001");
+    const reverseArtifact =
+      await reverseService.downloadTenantSettlementStatementArtifact(
+        "tenant-demo-001",
+        "2026-08",
+      );
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url = new URL(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url,
+        );
+        if (url.hostname === "metadata.google.internal") {
+          return new Response("unavailable", { status: 404 });
+        }
+        if (url.pathname === "/api/tenant/settlement-statements") {
+          return jsonEnvelope({ items: forwardStatements }, 200);
+        }
+        if (
+          url.pathname === "/api/tenant/settlement-statements/2026-08/artifact"
+        ) {
+          return new Response(new Uint8Array(reverseArtifact.bytes), {
+            status: 200,
+            headers: {
+              "content-type": "application/pdf",
+              "content-disposition": `attachment; filename="${reverseArtifact.filename}"`,
+              "x-drts-artifact-id": reverseArtifact.artifactId,
+              "x-drts-artifact-sha256": reverseArtifact.sha256,
+              "x-drts-statement-manifest-hash":
+                reverseArtifact.statementManifestHash,
+              "x-drts-signature": reverseArtifact.signature.signature,
+              "x-drts-signature-key-id": reverseArtifact.signature.keyId,
+              "x-drts-signature-version": String(
+                reverseArtifact.signature.signatureVersion,
+              ),
+              "x-drts-signed-at": reverseArtifact.signature.signedAt,
+              "x-drts-expires-at": reverseArtifact.signature.expiresAt,
+            },
+          });
+        }
+        return jsonEnvelope({ items: [] }, 200);
+      }),
+    );
+
+    const res = await getStatementArtifact(
+      new NextRequest(
+        "http://localhost:3000/artifacts/statements/2026-08.pdf?bank=acme",
+        {
+          headers: { cookie: `drts_bank_console_session=${financeCookie}` },
+        },
+      ),
+      { params: Promise.resolve({ id: "2026-08.pdf" }) },
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/pdf");
+    const body = Buffer.from(await res.arrayBuffer());
+    expect(Buffer.compare(body, reverseArtifact.bytes)).toBe(0);
+  });
 });

@@ -490,5 +490,177 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(reopenedA3.status).toBe("reopened");
       expect(reopenedA3.reopenCount).toBe(1);
     });
+
+    it("R3.2 PG dual-connection: isolates bank statement disputes from platform manual reconciliation issues across both orders, concurrency, and unrelated trips", async () => {
+      const { dbA, controllerA, controllerB } = createDualInstances();
+      const tenantId = `tenant-pg-r32-${randomUUID()}`;
+      const tripBankFirst = `trip-pg-r32-bank-first-${randomUUID()}`;
+      const tripOpsFirst = `trip-pg-r32-ops-first-${randomUUID()}`;
+      const tripConcurrent = `trip-pg-r32-concurrent-${randomUUID()}`;
+      const tripUnrelated = `trip-pg-r32-unrelated-${randomUUID()}`;
+      const financeId = buildFinanceIdentity(tenantId);
+      const platformId = buildPlatformIdentity();
+
+      for (const [orderId, ts] of [
+        [tripBankFirst, "2026-08-10T05:31:00Z"],
+        [tripOpsFirst, "2026-08-10T05:32:00Z"],
+        [tripConcurrent, "2026-08-10T05:33:00Z"],
+        [tripUnrelated, "2026-08-10T05:34:00Z"],
+      ] as const) {
+        await seedCompletedCardBenefitTrip(dbA, {
+          tenantId,
+          orderId,
+          completedAt: ts,
+        });
+      }
+
+      // 1. Bank on pool A -> Platform manual create on pool B
+      const bankA = (
+        await controllerA.reportTenantSettlementStatementDispute(
+          "2026-08",
+          { tripId: tripBankFirst, reason: "PG Bank dispute A" },
+          tenantId,
+          `idem-r32-a-${randomUUID()}`,
+          "req-r32-a",
+          financeId,
+        )
+      ).data;
+      await controllerB.createReconciliationIssue(
+        {
+          tenantId,
+          orderId: tripBankFirst,
+          issueType: "partner_sponsor_mismatch",
+          channelKey: "partner_airport",
+          openedBy: platformId.actorId!,
+          summary: "PG Ops-only adjustment TWD 9123",
+        },
+        platformId,
+      );
+
+      // Statement readback from pool B must still show ONLY bank dispute A.
+      const detailPoolB = (
+        await controllerB.getTenantSettlementStatement(
+          "2026-08",
+          tenantId,
+          undefined,
+          financeId,
+        )
+      ).data;
+      expect(
+        detailPoolB.lines.find((l) => l.tripId === tripBankFirst),
+      ).toMatchObject({
+        disputed: true,
+        disputeIssueId: bankA.issueId,
+        disputeSummary: "PG Bank dispute A",
+      });
+      expect(JSON.stringify(detailPoolB)).not.toContain(
+        "PG Ops-only adjustment TWD 9123",
+      );
+
+      // 2. Platform manual create on pool A -> Bank POST on pool B (must succeed, no 409)
+      await controllerA.createReconciliationIssue(
+        {
+          tenantId,
+          orderId: tripOpsFirst,
+          issueType: "partner_sponsor_mismatch",
+          channelKey: "partner_airport",
+          openedBy: platformId.actorId!,
+          summary: "PG Ops-only pre-existing note",
+        },
+        platformId,
+      );
+      const bankOnOpsFirst = (
+        await controllerB.reportTenantSettlementStatementDispute(
+          "2026-08",
+          { tripId: tripOpsFirst, reason: "PG Bank dispute after ops" },
+          tenantId,
+          `idem-r32-b-${randomUUID()}`,
+          "req-r32-b",
+          financeId,
+        )
+      ).data;
+      const lineOpsFirst = (
+        await controllerA.getTenantSettlementStatement(
+          "2026-08",
+          tenantId,
+          undefined,
+          financeId,
+        )
+      ).data.lines.find((l) => l.tripId === tripOpsFirst);
+      expect(lineOpsFirst).toMatchObject({
+        disputed: true,
+        disputeIssueId: bankOnOpsFirst.issueId,
+        disputeSummary: "PG Bank dispute after ops",
+      });
+
+      // 3. Concurrency across two pools: Bank POST on pool A + Platform manual create on pool B
+      const [concBank, concOps] = await Promise.all([
+        controllerA.reportTenantSettlementStatementDispute(
+          "2026-08",
+          { tripId: tripConcurrent, reason: "PG Concurrent bank dispute" },
+          tenantId,
+          `idem-r32-c-${randomUUID()}`,
+          "req-r32-c",
+          financeId,
+        ),
+        controllerB.createReconciliationIssue(
+          {
+            tenantId,
+            orderId: tripConcurrent,
+            issueType: "partner_sponsor_mismatch",
+            channelKey: "partner_airport",
+            openedBy: platformId.actorId!,
+            summary: "PG Concurrent ops internal note",
+          },
+          platformId,
+        ),
+      ]);
+      expect(concOps.data.status).toBe("open");
+      const concLine = (
+        await controllerB.getTenantSettlementStatement(
+          "2026-08",
+          tenantId,
+          undefined,
+          financeId,
+        )
+      ).data.lines.find((l) => l.tripId === tripConcurrent);
+      expect(concLine).toMatchObject({
+        disputed: true,
+        disputeIssueId: concBank.data.issueId,
+        disputeSummary: "PG Concurrent bank dispute",
+      });
+
+      // Second bank POST on pool B still gets 409.
+      await expect(
+        controllerB.reportTenantSettlementStatementDispute(
+          "2026-08",
+          { tripId: tripConcurrent, reason: "PG Duplicate bank dispute" },
+          tenantId,
+          `idem-r32-c2-${randomUUID()}`,
+          "req-r32-c2",
+          financeId,
+        ),
+      ).rejects.toMatchObject({
+        status: 409,
+        response: {
+          error: { code: "SETTLEMENT_STATEMENT_DISPUTE_ALREADY_OPEN" },
+        },
+      });
+
+      // 4. Unrelated trip remains clean.
+      const unrelatedLine = (
+        await controllerA.getTenantSettlementStatement(
+          "2026-08",
+          tenantId,
+          undefined,
+          financeId,
+        )
+      ).data.lines.find((l) => l.tripId === tripUnrelated);
+      expect(unrelatedLine).toMatchObject({
+        disputed: false,
+        disputeIssueId: null,
+        disputeSummary: null,
+      });
+    });
   },
 );

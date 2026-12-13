@@ -77,12 +77,15 @@ import {
 } from "../../common/document-artifacts";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
 import {
+  BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN,
   BillingSettlementRepository,
+  isBankSettlementStatementDispute,
   type LiveSettlementTripRecord,
   type MultiTaxiPaymentAuditRecord,
   type MultiTaxiPaymentExceptionRecord,
   type PaymentRecoveryState,
   type PersistBillingSettlementChanges,
+  type StoredReconciliationIssueRecord,
   type DriverStatementTargetProposal,
   type DriverStatementTargetState,
   type DriverStatementTargetPersistence,
@@ -3449,6 +3452,7 @@ export class BillingSettlementService implements OnModuleInit {
         ) ?? this.findSeedReconciliationIssue(issueId);
       if (
         known &&
+        isBankSettlementStatementDispute(known) &&
         known.channelKey === SETTLEMENT_STATEMENT_CHANNEL_KEY &&
         known.tenantId &&
         known.orderId
@@ -4215,10 +4219,16 @@ export class BillingSettlementService implements OnModuleInit {
     tenantId: string,
   ): Promise<SettlementStatementRecord[]> {
     const periodMonths = await this.listTenantSettlementPeriodMonths(tenantId);
+    const authoritativeInvoices =
+      await this.listAuthoritativeTenantInvoicesForSettlement(tenantId, {
+        requireAuthoritativeRead: true,
+      });
     const statements: SettlementStatementRecord[] = [];
     for (const periodMonth of periodMonths) {
       statements.push(
-        await this.buildTenantSettlementStatement(tenantId, periodMonth),
+        await this.buildTenantSettlementStatement(tenantId, periodMonth, {
+          authoritativeInvoices,
+        }),
       );
     }
     return statements;
@@ -4421,7 +4431,7 @@ export class BillingSettlementService implements OnModuleInit {
         detail ? `${reason}\n${detail}` : reason,
       ].join("\n");
 
-      const issue: ReconciliationIssueRecord = {
+      const issue: StoredReconciliationIssueRecord = {
         issueId,
         issueType: "partner_sponsor_mismatch",
         source: "finance_manual",
@@ -4456,6 +4466,11 @@ export class BillingSettlementService implements OnModuleInit {
         ],
         createdAt: now,
         updatedAt: now,
+        settlementStatementDispute: {
+          origin: BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN,
+          statementId: statement.statementId,
+          period: normalizedPeriod,
+        },
       };
 
       const atomicCreate =
@@ -4750,14 +4765,20 @@ export class BillingSettlementService implements OnModuleInit {
       issues = this.reconciliationIssues.filter(
         (issue) =>
           issue.tenantId === tenantId &&
-          issue.channelKey === SETTLEMENT_STATEMENT_CHANNEL_KEY,
+          issue.channelKey === SETTLEMENT_STATEMENT_CHANNEL_KEY &&
+          isBankSettlementStatementDispute(issue),
       );
     }
 
-    const byOrderId = new Map<string, ReconciliationIssueRecord>();
-    const sorted = [...issues].sort((left, right) =>
-      right.updatedAt.localeCompare(left.updatedAt),
-    );
+    const byOrderId = new Map<string, StoredReconciliationIssueRecord>();
+    const sorted = [...issues]
+      .filter((issue) => isBankSettlementStatementDispute(issue))
+      .sort(
+        (left, right) =>
+          right.updatedAt.localeCompare(left.updatedAt) ||
+          right.createdAt.localeCompare(left.createdAt) ||
+          left.issueId.localeCompare(right.issueId),
+      );
     for (const issue of sorted) {
       if (!issue.orderId) {
         continue;
@@ -4775,9 +4796,51 @@ export class BillingSettlementService implements OnModuleInit {
     return byOrderId;
   }
 
+  private async listAuthoritativeTenantInvoicesForSettlement(
+    tenantId: string,
+    options?: { requireAuthoritativeRead?: boolean },
+  ): Promise<TenantInvoiceRecord[]> {
+    const listInvoicesForTenant =
+      this.billingSettlementRepository?.isEnabled() &&
+      typeof this.billingSettlementRepository.listInvoicesForTenant ===
+        "function"
+        ? this.billingSettlementRepository.listInvoicesForTenant.bind(
+            this.billingSettlementRepository,
+          )
+        : null;
+    if (!listInvoicesForTenant) {
+      return this.listTenantInvoices(tenantId);
+    }
+
+    try {
+      const invoices = await listInvoicesForTenant(tenantId);
+      return invoices.map((invoice) => this.cloneInvoice(invoice));
+    } catch (error) {
+      this.billingSettlementRepository!.reportPersistenceFailure(
+        error,
+        "list_tenant_invoices_for_settlement_statement",
+      );
+      if (options?.requireAuthoritativeRead) {
+        if (error instanceof ApiRequestError) {
+          throw error;
+        }
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new ApiRequestError(
+          HttpStatus.SERVICE_UNAVAILABLE,
+          "SETTLEMENT_STATEMENT_INVOICE_READ_UNAVAILABLE",
+          `Authoritative tenant invoice query for settlement statement failed: ${detail}`,
+          { tenantId },
+          true,
+        );
+      }
+      return this.listTenantInvoices(tenantId);
+    }
+  }
+
   private async buildTenantSettlementStatement(
     tenantId: string,
     periodMonth: string,
+    options?: { authoritativeInvoices?: readonly TenantInvoiceRecord[] },
   ): Promise<SettlementStatementRecord> {
     const { periodStart, periodEnd } = this.getPeriodMonthRange(periodMonth);
     const trips = (
@@ -4787,10 +4850,27 @@ export class BillingSettlementService implements OnModuleInit {
         periodEnd,
         { requireAuthoritativeRead: true },
       )
-    ).filter((trip) => this.isCardBenefitSettlementTrip(trip));
+    )
+      .filter((trip) => this.isCardBenefitSettlementTrip(trip))
+      .sort(
+        (left, right) =>
+          right.completedAt.localeCompare(left.completedAt) ||
+          left.orderId.localeCompare(right.orderId) ||
+          left.settlementId.localeCompare(right.settlementId),
+      );
     const disputesByOrderId = await this.listTenantSettlementDisputesByOrderId(
       tenantId,
       { requireAuthoritativeRead: true },
+    );
+    const authoritativeInvoices =
+      options?.authoritativeInvoices ??
+      (await this.listAuthoritativeTenantInvoicesForSettlement(tenantId, {
+        requireAuthoritativeRead: true,
+      }));
+    const status = this.resolveSettlementStatementStatus(
+      tenantId,
+      periodMonth,
+      authoritativeInvoices,
     );
 
     const lines = trips.map((trip) =>
@@ -4808,6 +4888,7 @@ export class BillingSettlementService implements OnModuleInit {
       tenantId,
       period: periodMonth,
       direction: SETTLEMENT_STATEMENT_DIRECTION,
+      status,
       lines,
     });
     const artifactId = `settlement-statement-${tenantId}-${periodMonth}`;
@@ -4822,7 +4903,7 @@ export class BillingSettlementService implements OnModuleInit {
       channelKey: SETTLEMENT_STATEMENT_CHANNEL_KEY,
       direction: SETTLEMENT_STATEMENT_DIRECTION,
       currency: DEFAULT_CURRENCY,
-      status: this.resolveSettlementStatementStatus(tenantId, periodMonth),
+      status,
       lines,
       totals: {
         tripCount: lines.length,
@@ -5150,10 +5231,12 @@ export class BillingSettlementService implements OnModuleInit {
   private resolveSettlementStatementStatus(
     tenantId: string,
     periodMonth: string,
+    tenantInvoices?: readonly TenantInvoiceRecord[],
   ): SettlementStatementStatus {
     const invoiceStatus = this.resolveTenantInvoiceStatusForPeriod(
       tenantId,
       periodMonth,
+      tenantInvoices,
     );
     if (invoiceStatus === "paid") {
       return "paid";
@@ -5237,8 +5320,11 @@ export class BillingSettlementService implements OnModuleInit {
       tripMap.set(trip.orderId, trip);
     }
 
-    return [...tripMap.values()].sort((left, right) =>
-      right.completedAt.localeCompare(left.completedAt),
+    return [...tripMap.values()].sort(
+      (left, right) =>
+        right.completedAt.localeCompare(left.completedAt) ||
+        left.orderId.localeCompare(right.orderId) ||
+        left.settlementId.localeCompare(right.settlementId),
     );
   }
 
@@ -5266,8 +5352,11 @@ export class BillingSettlementService implements OnModuleInit {
       tripMap.set(trip.orderId, trip);
     }
 
-    return [...tripMap.values()].sort((left, right) =>
-      right.completedAt.localeCompare(left.completedAt),
+    return [...tripMap.values()].sort(
+      (left, right) =>
+        right.completedAt.localeCompare(left.completedAt) ||
+        left.orderId.localeCompare(right.orderId) ||
+        left.settlementId.localeCompare(right.settlementId),
     );
   }
 
@@ -5448,8 +5537,11 @@ export class BillingSettlementService implements OnModuleInit {
   private resolveTenantInvoiceStatusForPeriod(
     tenantId: string,
     periodMonth: string,
+    tenantInvoices?: readonly TenantInvoiceRecord[],
   ): TenantPayableInvoiceStatus {
-    const invoices = this.listTenantInvoices(tenantId).filter(
+    const invoices = (
+      tenantInvoices ?? this.listTenantInvoices(tenantId)
+    ).filter(
       (invoice) => this.toPeriodMonth(invoice.periodStart) === periodMonth,
     );
     if (invoices.length === 0) {
@@ -5796,6 +5888,7 @@ export class BillingSettlementService implements OnModuleInit {
         const current = this.requireReconciliationIssue(issueId);
         if (
           options?.enforceSingleActiveSettlementDispute &&
+          isBankSettlementStatementDispute(current) &&
           current.status === "resolved" &&
           current.channelKey === SETTLEMENT_STATEMENT_CHANNEL_KEY &&
           current.tenantId &&
@@ -5807,6 +5900,7 @@ export class BillingSettlementService implements OnModuleInit {
               candidate.channelKey === SETTLEMENT_STATEMENT_CHANNEL_KEY &&
               candidate.tenantId === current.tenantId &&
               candidate.orderId === current.orderId &&
+              isBankSettlementStatementDispute(candidate) &&
               candidate.status !== "resolved",
           );
           if (conflicting) {
@@ -6104,10 +6198,17 @@ export class BillingSettlementService implements OnModuleInit {
   }
 
   private cloneReconciliationIssue(
-    issue: ReconciliationIssueRecord,
-  ): ReconciliationIssueRecord {
+    issue: StoredReconciliationIssueRecord,
+  ): StoredReconciliationIssueRecord {
     return {
       ...issue,
+      ...(issue.settlementStatementDispute
+        ? {
+            settlementStatementDispute: {
+              ...issue.settlementStatementDispute,
+            },
+          }
+        : {}),
       forwardedFinanceContext: issue.forwardedFinanceContext
         ? { ...issue.forwardedFinanceContext }
         : null,

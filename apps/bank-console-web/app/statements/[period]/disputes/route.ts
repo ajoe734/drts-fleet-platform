@@ -327,9 +327,8 @@ export async function POST(
       receiptTripId !== tripId ||
       !receiptStatus ||
       !ACTIVE_DISPUTE_STATUSES.has(receiptStatus) ||
-      (receiptIssueType !== null &&
-        receiptIssueType !== "partner_sponsor_mismatch") ||
-      (receiptChannelKey !== null && receiptChannelKey !== "partner_airport") ||
+      receiptIssueType !== "partner_sponsor_mismatch" ||
+      receiptChannelKey !== "partner_airport" ||
       !receiptSummary ||
       !createdAt
     ) {
@@ -352,8 +351,8 @@ export async function POST(
       tenantId: receiptTenantId,
       period: receiptPeriod,
       tripId: receiptTripId,
-      issueType: receiptIssueType ?? "partner_sponsor_mismatch",
-      channelKey: receiptChannelKey ?? "partner_airport",
+      issueType: receiptIssueType,
+      channelKey: receiptChannelKey,
       status: receiptStatus,
       summary: receiptSummary,
       benefitReferenceMasked: maskDisputeReference(

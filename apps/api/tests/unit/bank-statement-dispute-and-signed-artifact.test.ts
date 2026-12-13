@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { getIamTenantRoleScopes, type ReconciliationIssueRecord } from "@drts/contracts";
 import type { Pool, PoolClient } from "pg";
 import * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
@@ -841,7 +841,12 @@ describe("Bank settlement statement dispute reporting and signed PDF artifact do
       comments: [],
       createdAt: "2026-08-10T06:00:00Z",
       updatedAt: "2026-08-10T06:00:00Z",
-    });
+      settlementStatementDispute: {
+        origin: "bank_statement_dispute",
+        statementId: `settlement-statement-${TENANT_ACME}-2026-08`,
+        period: "2026-08",
+      },
+    } as ReconciliationIssueRecord);
 
     // Healthy baseline: active dispute is visible, PDF download succeeds, empty period returns 404.
     const healthyStatement = await service.getTenantSettlementStatement(
@@ -1581,5 +1586,620 @@ describe("Bank settlement statement dispute reporting and signed PDF artifact do
           issue.status !== "resolved",
       );
     expect(raceActive).toHaveLength(1);
+  });
+
+  it("R3.2: isolates bank settlement statement disputes from platform manual reconciliation issues across both orders, concurrency, reopen, and unrelated trips", async () => {
+    const { service, controller } = createHarness();
+    const tenantId = "tenant-demo-001";
+    const financeIdentity = buildTenantIdentity(tenantId, "tenant_finance_admin");
+    const platformIdentity: BootstrapRequestIdentity = {
+      actorType: "platform_admin",
+      actorId: "ops-r32-operator",
+      realm: "platform",
+      tenantId: null,
+      partnerId: null,
+      fleetId: null,
+      roles: ["platform_admin"],
+      scopes: ["billing:read", "billing:write"],
+      authSource: "trusted_header",
+    };
+
+    // Seed four trips: Order 1 (bank->platform), Order 2 (platform->bank), Concurrent, Unrelated.
+    for (const [orderId, idx] of [
+      ["trip-acme-r32-bank-first", "01"],
+      ["trip-acme-r32-ops-first", "02"],
+      ["trip-acme-r32-concurrent", "03"],
+      ["trip-acme-r32-unrelated", "04"],
+    ] as const) {
+      await seedCardBenefitTrip(service, {
+        tenantId,
+        orderId,
+        completedAt: `2026-08-10T05:3${idx.slice(-1)}:00Z`,
+        benefitReference: `BEN-ACME-R32-${idx}`,
+        issuerAuthorizationRef: `AUTH-ACME-R32-${idx}`,
+      });
+    }
+
+    // 1. Order 1: Bank reports A first, then platform creates manual ops issue B on same trip.
+    const bankA = (
+      await controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        {
+          tripId: "trip-acme-r32-bank-first",
+          reason: "Expected subsidy TWD 1234.56",
+        },
+        tenantId,
+        "idem-r32-bank-first-a",
+        "req-r32-bank-first-a",
+        financeIdentity,
+      )
+    ).data;
+    const opsB = (
+      await controller.createReconciliationIssue(
+        {
+          tenantId,
+          orderId: "trip-acme-r32-bank-first",
+          issueType: "partner_sponsor_mismatch",
+          channelKey: "partner_airport",
+          openedBy: "ops-r23-operator",
+          summary: "Ops-only sponsor adjustment TWD 9123",
+        },
+        platformIdentity,
+      )
+    ).data;
+
+    // Platform internal queue preserves both A and B.
+    const order1Issues = (
+      await controller.listReconciliationIssues(
+        "open",
+        "partner_sponsor_mismatch",
+        "partner_airport",
+        platformIdentity,
+      )
+    ).data.items.filter((i) => i.orderId === "trip-acme-r32-bank-first");
+    expect(order1Issues.map((i) => i.issueId).sort()).toEqual(
+      [bankA.issueId, opsB.issueId].sort(),
+    );
+
+    // Finance statement detail and list must still show bank dispute A, NEVER internal ops B.
+    const detailAfterOrder1 = (
+      await controller.getTenantSettlementStatement(
+        "2026-08",
+        tenantId,
+        undefined,
+        financeIdentity,
+      )
+    ).data;
+    const lineOrder1 = detailAfterOrder1.lines.find(
+      (l) => l.tripId === "trip-acme-r32-bank-first",
+    );
+    expect(lineOrder1).toMatchObject({
+      disputed: true,
+      disputeIssueId: bankA.issueId,
+      disputeSummary: "Expected subsidy TWD 1234.56",
+    });
+    expect(JSON.stringify(detailAfterOrder1)).not.toContain(
+      "Ops-only sponsor adjustment TWD 9123",
+    );
+
+    // 2. Order 2: Platform creates ops issue first; bank statement must NOT show it as bank dispute,
+    //    and bank POST must succeed (not 409) and show only the bank dispute.
+    const opsFirst = (
+      await controller.createReconciliationIssue(
+        {
+          tenantId,
+          orderId: "trip-acme-r32-ops-first",
+          issueType: "partner_sponsor_mismatch",
+          channelKey: "partner_airport",
+          openedBy: "ops-r23-operator",
+          summary: "Ops-only pre-existing note TWD 8888",
+        },
+        platformIdentity,
+      )
+    ).data;
+    expect(opsFirst.status).toBe("open");
+
+    const beforeBankOrder2 = (
+      await controller.getTenantSettlementStatement(
+        "2026-08",
+        tenantId,
+        undefined,
+        financeIdentity,
+      )
+    ).data.lines.find((l) => l.tripId === "trip-acme-r32-ops-first");
+    expect(beforeBankOrder2).toMatchObject({
+      disputed: false,
+      disputeIssueId: null,
+      disputeStatus: null,
+      disputeSummary: null,
+    });
+
+    const bankOrder2 = (
+      await controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        {
+          tripId: "trip-acme-r32-ops-first",
+          reason: "Bank dispute after ops issue",
+        },
+        tenantId,
+        "idem-r32-ops-first-bank",
+        "req-r32-ops-first-bank",
+        financeIdentity,
+      )
+    ).data;
+    expect(bankOrder2.summary).toBe("Bank dispute after ops issue");
+
+    const afterBankOrder2 = (
+      await controller.getTenantSettlementStatement(
+        "2026-08",
+        tenantId,
+        undefined,
+        financeIdentity,
+      )
+    ).data.lines.find((l) => l.tripId === "trip-acme-r32-ops-first");
+    expect(afterBankOrder2).toMatchObject({
+      disputed: true,
+      disputeIssueId: bankOrder2.issueId,
+      disputeSummary: "Bank dispute after ops issue",
+    });
+
+    // Platform resolving & reopening its own internal ops issue must not conflict with bank dispute
+    // and must not overwrite bank statement readback.
+    await controller.resolveReconciliationIssue(
+      opsFirst.issueId,
+      {
+        actorId: "ops-r23-operator",
+        resolutionCode: "no_action_required",
+        resolutionSummary: "Internal ops check done",
+      },
+      platformIdentity,
+    );
+    const reopenedOps = (
+      await controller.reopenReconciliationIssue(
+        opsFirst.issueId,
+        { actorId: "ops-r23-operator", reason: "Reopen internal ops check" },
+        platformIdentity,
+      )
+    ).data;
+    expect(reopenedOps.status).toBe("reopened");
+
+    const afterOpsReopen = (
+      await controller.getTenantSettlementStatement(
+        "2026-08",
+        tenantId,
+        undefined,
+        financeIdentity,
+      )
+    ).data.lines.find((l) => l.tripId === "trip-acme-r32-ops-first");
+    expect(afterOpsReopen).toMatchObject({
+      disputed: true,
+      disputeIssueId: bankOrder2.issueId,
+      disputeSummary: "Bank dispute after ops issue",
+    });
+
+    // 3. Concurrency: Bank POST + Platform manual create on same trip succeed independently;
+    //    statement still reads bank dispute, and a second bank POST is still rejected with 409.
+    const [concurrentBank, concurrentOps] = await Promise.all([
+      controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        {
+          tripId: "trip-acme-r32-concurrent",
+          reason: "Concurrent bank dispute",
+        },
+        tenantId,
+        "idem-r32-concurrent-bank",
+        "req-r32-concurrent-bank",
+        financeIdentity,
+      ),
+      controller.createReconciliationIssue(
+        {
+          tenantId,
+          orderId: "trip-acme-r32-concurrent",
+          issueType: "partner_sponsor_mismatch",
+          channelKey: "partner_airport",
+          openedBy: "ops-r23-operator",
+          summary: "Concurrent ops internal issue TWD 7777",
+        },
+        platformIdentity,
+      ),
+    ]);
+    expect(concurrentOps.data.status).toBe("open");
+    const concurrentLine = (
+      await controller.getTenantSettlementStatement(
+        "2026-08",
+        tenantId,
+        undefined,
+        financeIdentity,
+      )
+    ).data.lines.find((l) => l.tripId === "trip-acme-r32-concurrent");
+    expect(concurrentLine).toMatchObject({
+      disputed: true,
+      disputeIssueId: concurrentBank.data.issueId,
+      disputeSummary: "Concurrent bank dispute",
+    });
+
+    await expect(
+      controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        {
+          tripId: "trip-acme-r32-concurrent",
+          reason: "Duplicate bank dispute",
+        },
+        tenantId,
+        "idem-r32-concurrent-dup",
+        "req-r32-concurrent-dup",
+        financeIdentity,
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { error: { code: "SETTLEMENT_STATEMENT_DISPUTE_ALREADY_OPEN" } },
+    });
+
+    // 4. Unrelated trip remains clean and unaffected.
+    const unrelatedLine = (
+      await controller.getTenantSettlementStatement(
+        "2026-08",
+        tenantId,
+        undefined,
+        financeIdentity,
+      )
+    ).data.lines.find((l) => l.tripId === "trip-acme-r32-unrelated");
+    expect(unrelatedLine).toMatchObject({
+      disputed: false,
+      disputeIssueId: null,
+      disputeSummary: null,
+    });
+  });
+
+  it("R3.3: resolves authoritative tenant invoice status across instances in list/detail/download/rebuild, changes manifestHash on status change, handles unbilled period, and fails closed on invoice query failure", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-13T00:00:00.000Z"));
+      const tenantId = "tenant-demo-001";
+      const financeIdentity = buildTenantIdentity(
+        tenantId,
+        "tenant_finance_admin",
+      );
+
+      // Instance A generates an issued 2026-11 invoice after trip completion.
+      const harnessA = createHarness();
+      await seedCardBenefitTrip(harnessA.service, {
+        tenantId,
+        orderId: "trip-acme-1110",
+        completedAt: "2026-11-10T05:30:00Z",
+        benefitReference: "BEN-ACME-202611-001",
+        issuerAuthorizationRef: "AUTH-ACME-1101",
+      });
+      // Unbilled status before invoice issuance -> "due".
+      const unbilledStatement = (
+        await harnessA.controller.getTenantSettlementStatement(
+          "2026-11",
+          tenantId,
+          undefined,
+          financeIdentity,
+        )
+      ).data;
+      expect(unbilledStatement.status).toBe("due");
+
+      const issuedInvoice = await harnessA.service.generateTenantInvoice(
+        tenantId,
+        {
+          tenantId,
+          periodStart: "2026-11-01T00:00:00.000Z",
+          periodEnd: "2026-11-30T23:59:59.999Z",
+          status: "issued",
+        },
+        "req-r33-invoice",
+      );
+      expect(issuedInvoice.status).toBe("issued");
+
+      const statementA = (
+        await harnessA.controller.getTenantSettlementStatement(
+          "2026-11",
+          tenantId,
+          undefined,
+          financeIdentity,
+        )
+      ).data;
+      expect(statementA.status).toBe("published");
+      // Status change due -> published MUST change manifestHash so stale status mismatches are caught.
+      expect(statementA.artifactRef.manifestHash).not.toBe(
+        unbilledStatement.artifactRef.manifestHash,
+      );
+      const artifactA =
+        await harnessA.service.downloadTenantSettlementStatementArtifact(
+          tenantId,
+          "2026-11",
+          financeIdentity,
+        );
+
+      // Instance B uses production BillingSettlementRepository + DatabaseService,
+      // mocking ONLY pool.query so listInvoicesForTenant returns Instance A's issued invoice.
+      let failInvoiceQuery = false;
+      let invoiceRows: Array<{ record: unknown }> = [{ record: issuedInvoice }];
+      const fakePool = {
+        query: async (sql: string) => {
+          if (sql.includes("billing.phase1_tenant_invoices")) {
+            if (failInvoiceQuery) {
+              throw new Error("PG connection reset on phase1_tenant_invoices");
+            }
+            return { rows: invoiceRows };
+          }
+          return { rows: [] };
+        },
+        connect: async () => ({
+          query: async () => ({ rows: [] }),
+          release: () => undefined,
+        }),
+        end: async () => undefined,
+      } as unknown as Pool;
+
+      const dbB = new DatabaseService(fakePool);
+      const repoB = new BillingSettlementRepository(dbB);
+      const auditB = new AuditNotificationService();
+      const artifactStoreB = new InMemoryDocumentArtifactStore();
+      const rebuildRegistryB = new DocumentArtifactRebuildRegistry();
+      const serviceB = new BillingSettlementService(
+        auditB,
+        repoB,
+        undefined,
+        undefined,
+        artifactStoreB,
+        undefined,
+        rebuildRegistryB,
+      );
+      const controllerB = new BillingSettlementController(serviceB);
+
+      // Same completed trip event on Instance B, NO local invoice generated on B.
+      await seedCardBenefitTrip(serviceB, {
+        tenantId,
+        orderId: "trip-acme-1110",
+        completedAt: "2026-11-10T05:30:00Z",
+        benefitReference: "BEN-ACME-202611-001",
+        issuerAuthorizationRef: "AUTH-ACME-1101",
+      });
+
+      // List, detail, download, and rebuild on B must ALL see authoritative "published" status.
+      const listB = (
+        await controllerB.listTenantSettlementStatements(
+          tenantId,
+          undefined,
+          financeIdentity,
+        )
+      ).data.items.find((item) => item.period === "2026-11");
+      const detailB = (
+        await controllerB.getTenantSettlementStatement(
+          "2026-11",
+          tenantId,
+          undefined,
+          financeIdentity,
+        )
+      ).data;
+      expect(listB?.status).toBe("published");
+      expect(detailB.status).toBe("published");
+      expect(listB?.artifactRef.manifestHash).toBe(
+        statementA.artifactRef.manifestHash,
+      );
+      expect(detailB.artifactRef.manifestHash).toBe(
+        statementA.artifactRef.manifestHash,
+      );
+
+      const artifactB = await serviceB.downloadTenantSettlementStatementArtifact(
+        tenantId,
+        "2026-11",
+        financeIdentity,
+      );
+      expect(artifactB.statementManifestHash).toBe(
+        statementA.artifactRef.manifestHash,
+      );
+      expect(artifactB.sha256).toBe(artifactA.sha256);
+      const pdfTextB = await extractPdfReadableText(artifactB.bytes);
+      expect(pdfTextB).toContain("Status: published");
+      expect(pdfTextB).not.toContain("Status: due");
+
+      // Cold rebuild on fresh Instance B artifactStore must also produce "Status: published" PDF.
+      const coldStoreB = new InMemoryDocumentArtifactStore();
+      const coldRegistryB = new DocumentArtifactRebuildRegistry();
+      const coldServiceB = new BillingSettlementService(
+        new AuditNotificationService(),
+        repoB,
+        undefined,
+        undefined,
+        coldStoreB,
+        undefined,
+        coldRegistryB,
+      );
+      await seedCardBenefitTrip(coldServiceB, {
+        tenantId,
+        orderId: "trip-acme-1110",
+        completedAt: "2026-11-10T05:30:00Z",
+        benefitReference: "BEN-ACME-202611-001",
+        issuerAuthorizationRef: "AUTH-ACME-1101",
+      });
+      const coldDownloadController = new ControlledDownloadController(
+        coldStoreB,
+        coldRegistryB,
+      );
+      const signedUrl = new URL(
+        artifactB.signature.downloadUrl,
+        "https://downloads.drts.local",
+      );
+      const rebuiltStream = await coldDownloadController.resolve(
+        "report",
+        artifactB.artifactId,
+        signedUrl.searchParams.get("signed_at") ?? undefined,
+        signedUrl.searchParams.get("expires_at") ?? undefined,
+        signedUrl.searchParams.get("key_id") ?? undefined,
+        signedUrl.searchParams.get("manifest_hash") ?? undefined,
+        signedUrl.searchParams.get("sig") ?? undefined,
+        signedUrl.searchParams.get("sig_v") ?? undefined,
+      );
+      const rebuiltBytes = await readStreamableBytes(rebuiltStream);
+      const rebuiltSha = createHash("sha256").update(rebuiltBytes).digest("hex");
+      expect(rebuiltSha).toBe(artifactA.sha256);
+      expect(await extractPdfReadableText(rebuiltBytes)).toContain(
+        "Status: published",
+      );
+
+      // Unbilled period on Instance B (empty invoice table): legitimately returns "due".
+      invoiceRows = [];
+      const unbilledB = (
+        await controllerB.getTenantSettlementStatement(
+          "2026-11",
+          tenantId,
+          undefined,
+          financeIdentity,
+        )
+      ).data;
+      expect(unbilledB.status).toBe("due");
+      expect(unbilledB.artifactRef.manifestHash).toBe(
+        unbilledStatement.artifactRef.manifestHash,
+      );
+
+      // Authoritative invoice query failure MUST fail closed (503) across list, detail, download, rebuild.
+      failInvoiceQuery = true;
+      await expect(
+        controllerB.listTenantSettlementStatements(
+          tenantId,
+          undefined,
+          financeIdentity,
+        ),
+      ).rejects.toMatchObject({ status: 503 });
+      await expect(
+        controllerB.getTenantSettlementStatement(
+          "2026-11",
+          tenantId,
+          undefined,
+          financeIdentity,
+        ),
+      ).rejects.toMatchObject({ status: 503 });
+      await expect(
+        serviceB.downloadTenantSettlementStatementArtifact(
+          tenantId,
+          "2026-11",
+          financeIdentity,
+        ),
+      ).rejects.toMatchObject({ status: 503 });
+
+      const failColdStoreB = new InMemoryDocumentArtifactStore();
+      const failColdRegistryB = new DocumentArtifactRebuildRegistry();
+      const failColdServiceB = new BillingSettlementService(
+        new AuditNotificationService(),
+        repoB,
+        undefined,
+        undefined,
+        failColdStoreB,
+        undefined,
+        failColdRegistryB,
+      );
+      await seedCardBenefitTrip(failColdServiceB, {
+        tenantId,
+        orderId: "trip-acme-1110",
+        completedAt: "2026-11-10T05:30:00Z",
+        benefitReference: "BEN-ACME-202611-001",
+        issuerAuthorizationRef: "AUTH-ACME-1101",
+      });
+      const failColdDownloadController = new ControlledDownloadController(
+        failColdStoreB,
+        failColdRegistryB,
+      );
+      await expect(
+        failColdDownloadController.resolve(
+          "report",
+          artifactB.artifactId,
+          signedUrl.searchParams.get("signed_at") ?? undefined,
+          signedUrl.searchParams.get("expires_at") ?? undefined,
+          signedUrl.searchParams.get("key_id") ?? undefined,
+          signedUrl.searchParams.get("manifest_hash") ?? undefined,
+          signedUrl.searchParams.get("sig") ?? undefined,
+          signedUrl.searchParams.get("sig_v") ?? undefined,
+        ),
+      ).rejects.toMatchObject({ status: 503 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("R3.4: produces identical line order, manifestHash, and PDF bytes when equal-timestamp trips are seeded in opposite orders", async () => {
+    const tenantId = "tenant-demo-001";
+    const financeIdentity = buildTenantIdentity(
+      tenantId,
+      "tenant_finance_admin",
+    );
+    const sameCompletedAt = "2026-08-10T05:30:00Z";
+    const trip1 = {
+      tenantId,
+      orderId: "trip-acme-0810",
+      completedAt: sameCompletedAt,
+      benefitReference: "BEN-ACME-202608-001",
+      issuerAuthorizationRef: "AUTH-ACME-001",
+      fareMinor: 145000,
+    };
+    const trip2 = {
+      tenantId,
+      orderId: "trip-acme-0811",
+      completedAt: sameCompletedAt,
+      benefitReference: "BEN-ACME-202608-002",
+      issuerAuthorizationRef: "AUTH-ACME-002",
+      fareMinor: 160000,
+    };
+
+    const forwardHarness = createHarness();
+    await seedCardBenefitTrip(forwardHarness.service, trip1);
+    await seedCardBenefitTrip(forwardHarness.service, trip2);
+
+    const reverseHarness = createHarness();
+    await seedCardBenefitTrip(reverseHarness.service, trip2);
+    await seedCardBenefitTrip(reverseHarness.service, trip1);
+
+    const forwardStatement = (
+      await forwardHarness.controller.getTenantSettlementStatement(
+        "2026-08",
+        tenantId,
+        undefined,
+        financeIdentity,
+      )
+    ).data;
+    const reverseStatement = (
+      await reverseHarness.controller.getTenantSettlementStatement(
+        "2026-08",
+        tenantId,
+        undefined,
+        financeIdentity,
+      )
+    ).data;
+
+    expect(forwardStatement.lines.map((l) => l.tripId)).toEqual([
+      "trip-acme-0810",
+      "trip-acme-0811",
+    ]);
+    expect(reverseStatement.lines.map((l) => l.tripId)).toEqual([
+      "trip-acme-0810",
+      "trip-acme-0811",
+    ]);
+    expect(reverseStatement.artifactRef.manifestHash).toBe(
+      forwardStatement.artifactRef.manifestHash,
+    );
+
+    const forwardArtifact =
+      await forwardHarness.service.downloadTenantSettlementStatementArtifact(
+        tenantId,
+        "2026-08",
+        financeIdentity,
+      );
+    const reverseArtifact =
+      await reverseHarness.service.downloadTenantSettlementStatementArtifact(
+        tenantId,
+        "2026-08",
+        financeIdentity,
+      );
+
+    expect(reverseArtifact.statementManifestHash).toBe(
+      forwardArtifact.statementManifestHash,
+    );
+    expect(reverseArtifact.sha256).toBe(forwardArtifact.sha256);
+    expect(Buffer.compare(reverseArtifact.bytes, forwardArtifact.bytes)).toBe(
+      0,
+    );
   });
 });
