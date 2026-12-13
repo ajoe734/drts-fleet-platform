@@ -114,7 +114,19 @@ export function createR03Bridge(
   const listeners = new Set<(event: NativeVoiceDuplexEvent) => void>();
   const results = new Map<string, VoiceToolExecutionResult>();
   const events: Array<{ event_type: string }> = [];
+  const requests: {
+    requestId: string;
+    audio: Uint8Array;
+    signal: AbortSignal;
+  }[] = [];
   const session: NativeAudioDuplexSession = {
+    requestConfirmationDecision(input, signal) {
+      requests.push({
+        requestId: input.requestId,
+        audio: input.audio.slice(),
+        signal,
+      });
+    },
     candidateId: "r03-external-provider",
     supportsInputTranscript,
     isConnected: () => true,
@@ -181,13 +193,22 @@ export function createR03Bridge(
     bridge,
     emit,
     inbound,
+    requests,
     speech: () => inbound(makeSpeechMuLawFrame()),
-    silence: () => inbound(new Uint8Array(160).fill(0xff)),
-    async tool(proposal: VoiceAgentToolCall) {
+    silence: () => {
+      for (let i = 0; i < 15; ++i) inbound(new Uint8Array(160).fill(0xff));
+    },
+    async tool(
+      proposal: VoiceAgentToolCall,
+      requestId: string | null | undefined = requests.at(-1)?.requestId,
+    ) {
       const callId = `r03_call_${++sequence}`;
       emit({
         kind: "tool_proposal",
         callId,
+        ...(proposal.name === "respond_to_confirmation" && requestId
+          ? { confirmationRequestId: requestId }
+          : {}),
         responseId: `resp_${sequence}`,
         itemId: `tool_${sequence}`,
         proposal,
@@ -228,7 +249,10 @@ export async function captureR03CallerEvidence(
   let captured:
     | Pick<
         import("@drts/contracts").TrustedExecutionContext,
-        "sourceUtteranceRefs" | "confirmationUtterance"
+        | "sourceUtteranceRefs"
+        | "confirmationUtterance"
+        | "providerCallId"
+        | "providerResponseId"
       >
     | undefined;
   const api: Parameters<typeof createR03Bridge>[1] = {
@@ -265,6 +289,8 @@ export async function captureR03CallerEvidence(
       captured = {
         sourceUtteranceRefs: [...req.trustedContext.sourceUtteranceRefs],
         confirmationUtterance: req.trustedContext.confirmationUtterance,
+        providerCallId: req.trustedContext.providerCallId,
+        providerResponseId: req.trustedContext.providerResponseId,
       };
       return {
         tool: req.toolCall.name,

@@ -38,6 +38,8 @@ RUN pnpm --filter @drts/voice-media-worker --prod deploy --legacy --config.allow
 
 FROM node:${NODE_VERSION} AS runtime
 
+RUN apk add --no-cache postgresql-client
+
 ENV NODE_ENV=production \
     D2_CANDIDATE_ROOT=/app/candidate \
     D2_WORKER_ENTRYPOINT=/app/worker/dist/server.js \
@@ -60,6 +62,8 @@ COPY infra/migrations/ ./candidate/infra/migrations/
 
 # Schema fixture and harness modules mounted via explicit build-contexts
 COPY --from=fixtures cohort-report.schema.json ./fixtures/cohort-report.schema.json
+COPY --from=prepared voice-no-pbx-acceptance/scenario-inputs.json /tests/fixtures/voice-no-pbx-acceptance/scenario-inputs.json
+COPY --from=prepared voice-customer-service/cases-86.json /tests/fixtures/voice-customer-service/cases-86.json
 COPY --from=harness . ./harness/
 
 ENTRYPOINT ["node", "/app/harness/job-runner.mjs"]

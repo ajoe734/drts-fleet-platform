@@ -394,6 +394,14 @@
       "support",
       "tests",
       "tools"
+    ],
+    "copyExceptions": [
+      {
+        "dockerfile": "apps/platform-admin-web/Dockerfile",
+        "stage": "build",
+        "source": "tests/unit/system-remediation/sr-wire-001/ui-module-loader.ts",
+        "destination": "tests/unit/system-remediation/sr-wire-001/"
+      }
     ]
   }
 }

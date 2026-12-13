@@ -119,6 +119,11 @@ export function createNativeToolCallExecutor(
       },
       signal,
     );
+    // A new onset or ownership change during either await invalidates the
+    // queued decision. Let the API reject the unproven call without consuming.
+    const evidence = meta?.isConfirmationCurrent?.(session.leaseEpoch)
+      ? meta.confirmationUtterance
+      : undefined;
     return voiceApiClient.executeToolCall(
       sessionId,
       capability.token,
@@ -132,10 +137,14 @@ export function createNativeToolCallExecutor(
           sessionVersion: session.sessionVersion,
           inputEpoch: session.inputEpoch ?? 0,
           lastProcessedInputSequence: session.lastAppliedControlSequence ?? 0,
-          sourceUtteranceRefs: meta?.sourceUtteranceRefs
-            ? [...meta.sourceUtteranceRefs]
-            : [],
-          confirmationUtterance: meta?.confirmationUtterance,
+          sourceUtteranceRefs:
+            meta?.confirmationUtterance && !evidence
+              ? []
+              : [...(meta?.sourceUtteranceRefs ?? [])],
+          confirmationUtterance: evidence,
+          ...(evidence
+            ? { providerResponseId: evidence.providerResponseId }
+            : {}),
           providerConnectionGeneration: meta?.playbackGeneration ?? 1,
           providerCallId: callId,
         }),
@@ -208,7 +217,16 @@ export function createNativeConfirmationReadbackPlayer(options: {
       },
       signal,
     );
-    return Boolean(ack.armed);
+    if (
+      signal.aborted ||
+      ack.armed !== true ||
+      ack.confirmationId !== confirmationId ||
+      ack.playbackSequence !== (meta?.playbackSequence ?? 1) ||
+      ack.playbackGeneration !== (meta?.playbackGeneration ?? 1)
+    )
+      return false;
+    meta?.onArmed?.(session.leaseEpoch);
+    return true;
   };
 }
 

@@ -643,6 +643,24 @@ function createFakeRealtimeTransport(): FakeRealtimeTransport {
   };
 }
 
+// The provider acknowledges the explicit input sent by the worker. An
+// automatic response from the continuous stream carries no such identifier.
+function confirmationMetadata(transport: FakeRealtimeTransport) {
+  const sent = [...transport.sentEvents]
+    .reverse()
+    .find(
+      (event) =>
+        event.type === "response.create" &&
+        (event.response as { input?: unknown[] })?.input?.length === 1,
+    );
+  const response = sent?.response as
+    | { metadata?: Record<string, string> }
+    | undefined;
+  if (!response?.metadata?.confirmation_request_id)
+    throw new Error("Missing confirmation input");
+  return response.metadata;
+}
+
 function createFakeGeminiTransport() {
   const listeners = new Map<
     string,
@@ -881,9 +899,19 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
       chunk: makeSpeechMuLawFrame(),
     });
 
+    for (let frame = 0; frame < 15; ++frame) {
+      pbx.emit("audio.inbound", {
+        sessionId: SESSION_ID,
+        chunk: makeSilenceMuLawFrame(),
+      });
+    }
     callTransport.emitServerEvent({
       type: "response.created",
-      response: { id: "resp_call_2", status: "in_progress" },
+      response: {
+        id: "resp_call_2",
+        status: "in_progress",
+        metadata: confirmationMetadata(callTransport),
+      },
     });
     callTransport.emitServerEvent({
       type: "response.function_call_arguments.done",
@@ -898,7 +926,22 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
     });
     callTransport.emitServerEvent({
       type: "response.done",
-      response: { id: "resp_call_2", status: "completed" },
+      response: {
+        id: "resp_call_2",
+        status: "completed",
+        output: [
+          {
+            type: "function_call",
+            name: "respond_to_confirmation",
+            id: "item_fc_2",
+            call_id: "call_confirm_1",
+            arguments: JSON.stringify({
+              proposal_ref: "prop_wire_1",
+              decision: "confirm",
+            }),
+          },
+        ],
+      },
     });
 
     await waitFor(() => {
@@ -1029,9 +1072,19 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
         chunk: makeSpeechMuLawFrame(),
       });
 
+      for (let frame = 0; frame < 15; ++frame) {
+        pbx.emit("audio.inbound", {
+          sessionId: SESSION_ID,
+          chunk: makeSilenceMuLawFrame(),
+        });
+      }
       callTransport.emitServerEvent({
         type: "response.created",
-        response: { id: `resp_c_${i}`, status: "in_progress" },
+        response: {
+          id: `resp_c_${i}`,
+          status: "in_progress",
+          metadata: confirmationMetadata(callTransport),
+        },
       });
       callTransport.emitServerEvent({
         type: "response.function_call_arguments.done",
@@ -1046,7 +1099,22 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
       });
       callTransport.emitServerEvent({
         type: "response.done",
-        response: { id: `resp_c_${i}`, status: "completed" },
+        response: {
+          id: `resp_c_${i}`,
+          status: "completed",
+          output: [
+            {
+              type: "function_call",
+              name: "respond_to_confirmation",
+              id: `item_c_${i}`,
+              call_id: confirmCallId,
+              arguments: JSON.stringify({
+                proposal_ref: prop.proposalRef,
+                decision: "confirm",
+              }),
+            },
+          ],
+        },
       });
 
       await waitFor(() => {
@@ -1138,9 +1206,9 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
     pbx.emit("call.media_attached", { sessionId: SESSION_ID });
 
     await waitFor(() => expect(geminiTransports.length).toBe(1));
-    const gemini = geminiTransports[0]!;
+    const primaryGemini = geminiTransports[0]!;
 
-    gemini.emitMessage({
+    primaryGemini.emitMessage({
       toolCall: {
         functionCalls: [
           {
@@ -1169,13 +1237,32 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
     expect(pbx.boundaryAwaitCount).toBe(1);
 
     // Finish Gemini Live turn 1 cleanly before the caller's confirmation turn begins.
-    gemini.emitMessage({ serverContent: { turnComplete: true } });
+    primaryGemini.emitMessage({ serverContent: { turnComplete: true } });
 
     pbx.emit("audio.inbound", {
       sessionId: SESSION_ID,
       chunk: makeSpeechMuLawFrame(),
     });
 
+    for (let frame = 0; frame < 15; ++frame) {
+      pbx.emit("audio.inbound", {
+        sessionId: SESSION_ID,
+        chunk: makeSilenceMuLawFrame(),
+      });
+    }
+    // Reply only on the fresh connection after the worker has sent its
+    // single caller input and marked the end of that activity.
+    await waitFor(() => {
+      const sent = geminiTransports[1]?.sentMessages;
+      if (
+        !sent?.some(
+          (msg) =>
+            (msg.realtimeInput as { activityEnd?: unknown })?.activityEnd,
+        )
+      )
+        throw new Error("Waiting for isolated Gemini input");
+    });
+    const gemini = geminiTransports[1]!;
     gemini.emitMessage({
       toolCall: {
         functionCalls: [

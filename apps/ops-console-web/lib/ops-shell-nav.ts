@@ -1,5 +1,5 @@
 import type { CanvasShellNavItem } from "@drts/ui-web";
-import { t, type Locale } from "@/lib/translations";
+import { t, type Locale } from "./translations";
 
 const APPROVAL_QUEUE_ALLOWED_ROLES = new Set([
   "ops_approval_triage",
@@ -27,6 +27,39 @@ function compactNav(nav: CanvasShellNavItem[]): CanvasShellNavItem[] {
   return compacted;
 }
 
+export function buildOpsSosNav(locale: Locale): CanvasShellNavItem[] {
+  return [
+    {
+      key: "sos-duty",
+      divider: t("sos.nav.duty", locale, { appName: t("app.name", locale) }),
+    },
+    {
+      key: "sos-board",
+      href: "/sos/board",
+      icon: "dispatch",
+      label: t("sos.nav.board", locale),
+    },
+    {
+      key: "sos",
+      href: "/sos",
+      icon: "incidents",
+      label: t("sos.nav.sos", locale),
+    },
+    {
+      key: "sos-trips",
+      href: "/sos/trips",
+      icon: "reports",
+      label: t("sos.nav.trips", locale),
+    },
+    {
+      key: "sos-records",
+      href: "/sos/records",
+      icon: "audit",
+      label: t("sos.nav.records", locale),
+    },
+  ];
+}
+
 export function buildOpsShellNav(
   locale: Locale,
   roles: readonly string[] = [],
@@ -34,6 +67,12 @@ export function buildOpsShellNav(
   const canAccessApprovalQueue = roles.some((role) =>
     APPROVAL_QUEUE_ALLOWED_ROLES.has(role),
   );
+  // DRTS_ENV is the deployment authority; an explicit unknown/empty value
+  // must not fall back to a development NODE_ENV and expose demo navigation.
+  const runtimeEnv = (process.env.DRTS_ENV ?? process.env.NODE_ENV ?? "")
+    .trim()
+    .toLowerCase();
+  const showDemo = ["dev", "development", "demo"].includes(runtimeEnv);
 
   return compactNav([
     { divider: t("nav.group.workspaces", locale) },
@@ -43,13 +82,17 @@ export function buildOpsShellNav(
       icon: "dashboard",
       label: t("nav.dashboard", locale),
     },
-    {
-      key: "external-service-demo",
-      href: "/demo",
-      icon: "reports",
-      label: t("nav.externalServiceDemo", locale),
-      matchPaths: ["/demo"],
-    },
+    ...(showDemo
+      ? [
+          {
+            key: "external-service-demo",
+            href: "/demo",
+            icon: "reports",
+            label: t("nav.externalServiceDemo", locale),
+            matchPaths: ["/demo"],
+          } satisfies CanvasShellNavItem,
+        ]
+      : []),
     { divider: t("nav.group.liveOps", locale) },
     {
       key: "dispatch",
@@ -71,6 +114,7 @@ export function buildOpsShellNav(
       label: t("nav.avFallback", locale),
       matchPaths: ["/av-fallback"],
     },
+    ...buildOpsSosNav(locale),
     { divider: t("nav.group.casework", locale) },
     {
       key: "complaints",

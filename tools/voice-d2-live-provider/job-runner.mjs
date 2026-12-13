@@ -1,11 +1,19 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { hostedC07Query, openC07Fixture } from "./c07-fixture.mjs";
+import { createG08Fixture, hostedG08Query } from "./g08-fixture.mjs";
+import { preparedUtterance } from "./prepared-case-caller.mjs";
+import {
+  PREPARED_CASE_IDS,
+  readPreparedGrant,
+} from "./prepared-case-requirements.mjs";
 import { parseDispatchInputs } from "./offline-contract.mjs";
 import {
   EXECUTION_ENVELOPE,
   formatSafeStructuredLog,
+  hashOpaqueId,
   reserveRunBudget,
   scanObjectForDeniedPatterns,
 } from "./budget-and-privacy.mjs";
@@ -25,6 +33,8 @@ import {
 import { createLiveObservationBridge } from "./live-observation-bridge.mjs";
 import { evaluateAllCases } from "./scenario-evaluator.mjs";
 import {
+  callerPcmDigest,
+  synthesizePreparedCaller,
   SYNTHETIC_AUDIO_CATALOG_VERSION,
   SYNTHETIC_UTTERANCES,
   getUtteranceProvenance,
@@ -249,6 +259,13 @@ async function runJob() {
     cases: process.env.CASES,
     dry_run: process.env.DRY_RUN ?? "true",
   });
+  if (
+    inputs.prepared_budget &&
+    hashOpaqueId(process.env.D2_PREPARED_GRANT_BASE64) !==
+      process.env.D2_PREPARED_GRANT_SHA256
+  ) {
+    throw new Error("prepared_grant_digest_mismatch");
+  }
 
   const candidateRoot = process.env.D2_CANDIDATE_ROOT || "/app/candidate";
   const workerEntrypoint =
@@ -269,6 +286,7 @@ async function runJob() {
     dry_run: inputs.dry_run,
     provider,
     includes_tts: !inputs.dry_run,
+    prepared_budget: inputs.prepared_budget,
   });
 
   const metadataCheck = await probeMetadataTokenPresence();
@@ -300,6 +318,7 @@ async function runJob() {
 
   const bridge = createLiveObservationBridge({ startedAtMs });
   const fixtureStatus = {};
+  const preparedAudio = {};
   let executedSyntheticCalls = 0;
   let defaultNotRunReason = inputs.dry_run ? "dry_run" : "no_hosted_evidence";
 
@@ -354,30 +373,48 @@ async function runJob() {
       });
 
       const workerPort = 15000 + Math.floor(Math.random() * 5000);
-      const workerChild = spawn(process.execPath, [workerEntrypoint], {
-        stdio: ["ignore", "pipe", "pipe"],
-        env: {
-          ...process.env,
-          NODE_ENV: "production",
-          DRTS_ENV: "development",
-          VOICE_MEDIA_PORT: String(workerPort),
-          VOICE_API_BASE_URL: apiProxy.baseUrl,
-          VOICE_API_WORKLOAD_AUDIENCE: process.env.VOICE_API_BASE_URL.trim(),
-          VOICE_PBX_ARI_HTTP_BASE_URL: ariServer.httpBaseUrl,
-          VOICE_PBX_ARI_WS_BASE_URL: ariServer.wsBaseUrl,
-          VOICE_PBX_ARI_USERNAME: ariUser,
-          VOICE_PBX_ARI_PASSWORD: ariPass,
-          VOICE_PBX_STASIS_APP_NAME: stasisAppName,
-          VOICE_PBX_CARRIER_ENDPOINT_NAME: carrierEndpoint,
-          VOICE_PBX_NEGOTIATED_FORMAT: "ulaw",
-          VOICE_NATIVE_ROUTE_ENABLED: "true",
-          VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
-          VOICE_NATIVE_PROVIDER: provider,
+      const c07Selected = inputs.cases.includes("VA-C07");
+      const observer = fileURLToPath(
+        new URL("./c07-provider-observer.mjs", import.meta.url),
+      );
+      const workerEnv = { ...process.env };
+      delete workerEnv.D2_PREPARED_GRANT_BASE64;
+      let activeC07Fixture;
+      const workerChild = spawn(
+        process.execPath,
+        [...(c07Selected ? ["--import", observer] : []), workerEntrypoint],
+        {
+          stdio: ["ignore", "pipe", "pipe", ...(c07Selected ? ["ipc"] : [])],
+          env: {
+            ...workerEnv,
+            ...(c07Selected ? { D2_C07_OBSERVE: "1" } : {}),
+            NODE_ENV: "production",
+            DRTS_ENV: "development",
+            VOICE_MEDIA_PORT: String(workerPort),
+            VOICE_API_BASE_URL: apiProxy.baseUrl,
+            VOICE_API_WORKLOAD_AUDIENCE: process.env.VOICE_API_BASE_URL.trim(),
+            VOICE_PBX_ARI_HTTP_BASE_URL: ariServer.httpBaseUrl,
+            VOICE_PBX_ARI_WS_BASE_URL: ariServer.wsBaseUrl,
+            VOICE_PBX_ARI_USERNAME: ariUser,
+            VOICE_PBX_ARI_PASSWORD: ariPass,
+            VOICE_PBX_STASIS_APP_NAME: stasisAppName,
+            VOICE_PBX_CARRIER_ENDPOINT_NAME: carrierEndpoint,
+            VOICE_PBX_NEGOTIATED_FORMAT: "ulaw",
+            VOICE_NATIVE_ROUTE_ENABLED: "true",
+            VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
+            VOICE_NATIVE_PROVIDER: provider,
+          },
         },
-      });
+      );
       // Never leak raw child stdout/stderr to Cloud Logging.
       workerChild.stdout.on("data", () => {});
       workerChild.stderr.on("data", () => {});
+      if (c07Selected) {
+        workerChild.on("message", (row) => {
+          const observation = activeC07Fixture?.projectProviderRejection(row);
+          if (observation) bridge.onProviderSchemaRejection(observation);
+        });
+      }
 
       try {
         // Wait for worker /health 200 and ARI WS attach.
@@ -443,8 +480,30 @@ async function runJob() {
 
             bridge.beginCase(caseId);
 
-            const utterance = SYNTHETIC_UTTERANCES[caseId];
-            if (!utterance || !ttsToken) {
+            const grant = PREPARED_CASE_IDS.includes(caseId)
+              ? readPreparedGrant(inputs.candidate_sha, inputs.cases)
+              : null;
+            const prepared = preparedUtterance(caseId, grant);
+            const utterance = SYNTHETIC_UTTERANCES[caseId] ?? prepared;
+            const c07Fixture =
+              caseId === "VA-C07"
+                ? await openC07Fixture({
+                    query: hostedC07Query(),
+                    inputs: grant.c07_fixture,
+                    dnis: syntheticDnis,
+                    account: carrierEndpoint,
+                  }).catch(() => null)
+                : null;
+            const g08Query = caseId === "VA-G08" ? hostedG08Query() : null;
+            const g08Ready =
+              caseId !== "VA-G08" ||
+              (await g08Query?.("SELECT 1;").catch(() => null)) === 1;
+            if (
+              !utterance ||
+              !ttsToken ||
+              !g08Ready ||
+              (caseId === "VA-C07" && !c07Fixture)
+            ) {
               fixtureStatus[caseId] = "fixture_unavailable";
               bridge.endCase(caseId);
               continue;
@@ -452,12 +511,19 @@ async function runJob() {
 
             let synth;
             let bargeInSynth = null;
+            let followUp;
             try {
-              synth = await synthesizeUtteranceViaCloudTts({
-                text: utterance.text,
-                languageCode: utterance.language_code,
-                accessToken: ttsToken,
-              });
+              if (prepared) {
+                [synth, followUp] = await synthesizePreparedCaller(
+                  utterance,
+                  ttsToken,
+                );
+              } else
+                synth = await synthesizeUtteranceViaCloudTts({
+                  text: utterance.text,
+                  languageCode: utterance.language_code,
+                  accessToken: ttsToken,
+                });
               if (caseId === "VA-R05" && utterance.barge_in_text) {
                 const maxFrames = Math.floor(
                   (EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds *
@@ -528,27 +594,43 @@ async function runJob() {
                     }
                   : null;
 
+            const g08Fixture = g08Query
+              ? createG08Fixture({
+                  query: g08Query,
+                  dnis: syntheticDnis,
+                  account: carrierEndpoint,
+                })
+              : null;
             apiProxy.setActiveCase(caseId, {
               faultProfile,
+              g08Fixture,
+              c07Fixture,
+              g11Descriptions: grant?.g11_geo_sandbox_search_descriptions,
               onBeforeDelayedResponse:
                 caseId === "VA-R05" ? triggerBargeInOnce : null,
             });
+            activeC07Fixture = c07Fixture;
 
             const mediaConnected = new Promise((resolve, reject) => {
-              const timer = setTimeout(
-                () => reject(new Error("media_ws_timeout")),
-                15_000,
-              );
-              ariServer.core.once("media_ws_connected", ({ connectionId }) => {
+              const onConnected = ({ connectionId, sessionId }) => {
+                if (c07Fixture && !c07Fixture.acceptsMedia(sessionId)) return;
                 clearTimeout(timer);
+                ariServer.core.off("media_ws_connected", onConnected);
                 resolve(connectionId);
-              });
+              };
+              const timer = setTimeout(() => {
+                ariServer.core.off("media_ws_connected", onConnected);
+                reject(new Error("media_ws_timeout"));
+              }, 15_000);
+              ariServer.core.on("media_ws_connected", onConnected);
             });
 
             const { channelId } = ariServer.core.triggerSyntheticInboundCall({
               dnis: syntheticDnis,
               ani: `synthetic-${caseId.toLowerCase()}`,
+              fixtureChannelId: c07Fixture?.channelId,
             });
+            g08Fixture?.bindChannel(channelId);
 
             try {
               const connectionId = await mediaConnected;
@@ -559,6 +641,29 @@ async function runJob() {
                 synth.frames,
                 20,
               );
+
+              if (prepared) {
+                await new Promise((resolve) =>
+                  setTimeout(resolve, g08Fixture ? 12_000 : 8_000),
+                );
+                if (g08Fixture && !g08Fixture.isStaged()) {
+                  fixtureStatus[caseId] = "fixture_unavailable";
+                  continue;
+                }
+                await ariServer.sendSyntheticAudioFrames(
+                  connectionId,
+                  followUp.frames,
+                  20,
+                );
+                preparedAudio[caseId] = {
+                  audio_text_sha256: getUtteranceProvenance(caseId, utterance)
+                    .text_sha256,
+                  audio_pcm_sha256: callerPcmDigest([
+                    ...synth.frames,
+                    ...followUp.frames,
+                  ]),
+                };
+              }
 
               // Bounded provider response window (<= 12s within 60s per-case cap).
               if (caseId === "VA-R05") {
@@ -580,7 +685,10 @@ async function runJob() {
                 bridge.onMediaSummary({
                   caseId,
                   audioSummary,
-                  utteranceProvenance: getUtteranceProvenance(caseId),
+                  utteranceProvenance: getUtteranceProvenance(
+                    caseId,
+                    utterance,
+                  ),
                 });
               }
             } catch {
@@ -589,6 +697,7 @@ async function runJob() {
               ariServer.core.hangupSyntheticCall(channelId);
               await apiProxy.waitForIdle(2_000);
               apiProxy.setActiveCase(null);
+              activeC07Fixture = null;
               bridge.onSessionClosed({ caseId });
               bridge.endCase(caseId);
             }
@@ -667,6 +776,8 @@ async function runJob() {
     executed_at: executedAt,
   });
 
+  if (inputs.prepared_case_requirements)
+    manifest.prepared_audio = preparedAudio;
   const cohortReport = buildCohortReport({
     report_id: `voice-d2-${inputs.candidate_sha.slice(0, 12)}-${process.env.GITHUB_RUN_ID || "local"}`,
     candidate_sha: inputs.candidate_sha,

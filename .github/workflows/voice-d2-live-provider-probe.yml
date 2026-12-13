@@ -13,7 +13,7 @@ on:
         required: true
         type: string
       cases:
-        description: "Comma-separated allowlist subset of the 8 VCS-INTEGRATION-001 cases"
+        description: "8 VCS-INTEGRATION-001 IDs or separately approved VA-C07, VA-G08, VA-G11 (comma-separated)"
         required: false
         default: "VA-R01,VA-R03,VA-R05,VA-R06,VA-A01,VA-A02,VA-A04,VA-A05"
         type: string
@@ -58,11 +58,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: dev
+    env:
+      VOICE_D2_C07_PGSERVICE_SECRET_VERSION: ${{ vars.VOICE_D2_C07_PGSERVICE_SECRET_VERSION }}
+      VOICE_D2_G08_PGSERVICE_SECRET_VERSION: ${{ vars.VOICE_D2_G08_PGSERVICE_SECRET_VERSION }}
+      TOOL_SHA: ${{ github.sha }}
+      VOICE_NATIVE_PROVIDER: ${{ vars.DEV_VOICE_NATIVE_PROVIDER || 'gemini_live' }}
 
     steps:
       - name: Checkout harness tool ref
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           path: _harness
           fetch-depth: 1
 
@@ -77,8 +83,11 @@ jobs:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           CASES: ${{ inputs.cases }}
           DRY_RUN: ${{ inputs.dry_run }}
+          # The runner masks environment secrets before it prints the step environment.
+          D2_PREPARED_GRANT_BASE64: ${{ inputs.dry_run == 'false' && (contains(inputs.cases, 'VA-C07') || contains(inputs.cases, 'VA-G08') || contains(inputs.cases, 'VA-G11')) && secrets.VOICE_D2_PREPARED_GRANT_BASE64 || '' }}
         run: |
           set -euo pipefail
+          export -n D2_PREPARED_GRANT_BASE64
 
           # Mask principals and optional sensitive fixture values before invoking node/gcloud.
           for sensitive_val in \
@@ -92,16 +101,27 @@ jobs:
             fi
           done
 
-          validated_json="$(node _harness/tools/voice-d2-live-provider/offline-contract.mjs)"
+          tool_sha="$(git -C _harness rev-parse HEAD)"
+          [[ "$tool_sha" == "$TOOL_SHA" ]] || exit 1
+          runtime_sa="${DEV_GCP_RUNTIME_SERVICE_ACCOUNT_VAR:-${DEV_GCP_RUNTIME_SERVICE_ACCOUNT_SECRET:-}}"
+          if [[ -n "$runtime_sa" ]]; then
+            D2_RUNTIME_PRINCIPAL_SHA256="$(PRINCIPAL_VALUE="$runtime_sa" node _harness/tools/voice-d2-live-provider/cli.mjs hash-principal)"
+            export D2_RUNTIME_PRINCIPAL_SHA256
+          fi
+          validated_json="$(D2_PREPARED_GRANT_BASE64="$D2_PREPARED_GRANT_BASE64" node _harness/tools/voice-d2-live-provider/offline-contract.mjs)"
           candidate_sha="$(printf '%s' "$validated_json" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.candidate_sha);')"
           cases_csv="$(printf '%s' "$validated_json" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(d.cases.join(","));')"
           dry_run_str="$(printf '%s' "$validated_json" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(String(d.dry_run));')"
-          tool_sha="$(git -C _harness rev-parse HEAD)"
+          prepared_live=false
+          if [[ "$dry_run_str" == "false" && ",$cases_csv," =~ ,VA-(C07|G08|G11), ]]; then
+            prepared_live=true
+          fi
 
           {
             echo "candidate_sha=${candidate_sha}"
             echo "cases=${cases_csv}"
             echo "dry_run=${dry_run_str}"
+            echo "prepared_live=${prepared_live}"
             echo "tool_sha=${tool_sha}"
             echo "job_name=voice-d2-probe-${GITHUB_RUN_ID}"
             echo "run_url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
@@ -177,18 +197,42 @@ jobs:
           DEV_GCP_REGION: ${{ steps.target.outputs.region }}
           D2_CANDIDATE_ROOT: candidate
           VOICE_NATIVE_PROVIDER: ${{ env.DEV_VOICE_NATIVE_PROVIDER || 'gemini_live' }}
+          D2_RUNTIME_PRINCIPAL_SHA256: ${{ steps.target.outputs.runtime_principal_sha256 }}
           D2_PREFLIGHT_OUT: .artifacts/preflight.json
+          PREPARED_LIVE: ${{ steps.inputs.outputs.prepared_live }}
+          D2_PREPARED_GRANT_BASE64: ${{ steps.inputs.outputs.prepared_live == 'true' && secrets.VOICE_D2_PREPARED_GRANT_BASE64 || '' }}
+          VOICE_D2_PREPARED_GRANT_SECRET_VERSION: ${{ vars.VOICE_D2_PREPARED_GRANT_SECRET_VERSION }}
         run: |
           set -euo pipefail
+          export -n D2_PREPARED_GRANT_BASE64
           mkdir -p .artifacts
+          if [[ "$PREPARED_LIVE" == "true" && ! "$VOICE_D2_PREPARED_GRANT_SECRET_VERSION" =~ ^[A-Za-z0-9_-]+:[1-9][0-9]*$ ]]; then
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "blocker_reason=fixture_unavailable" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$DRY_RUN" == "false" ]] && {
+            [[ ",$CASES," == *,VA-C07,* && ! "$VOICE_D2_C07_PGSERVICE_SECRET_VERSION" =~ ^[A-Za-z0-9_-]+:[1-9][0-9]*$ ]] ||
+            [[ ",$CASES," == *,VA-G08,* && ! "$VOICE_D2_G08_PGSERVICE_SECRET_VERSION" =~ ^[A-Za-z0-9_-]+:[1-9][0-9]*$ ]];
+          }; then
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "blocker_reason=fixture_unavailable" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           set +e
-          node _harness/tools/voice-d2-live-provider/cli.mjs preflight
+          D2_PREPARED_GRANT_BASE64="$D2_PREPARED_GRANT_BASE64" node _harness/tools/voice-d2-live-provider/cli.mjs preflight
           rc=$?
           set -e
           if [[ $rc -ne 0 ]]; then
             echo "ok=false" >> "$GITHUB_OUTPUT"
             echo "blocker_reason=budget_unverified" >> "$GITHUB_OUTPUT"
           else
+            if [[ "$PREPARED_LIVE" == "true" ]]; then
+              # Bind the Job's pinned secret payload to the exact receipt validated here.
+              grant_sha256="$(printf '%s' "$D2_PREPARED_GRANT_BASE64" | sha256sum | cut -d' ' -f1)"
+              echo "grant_sha256=${grant_sha256}" >> "$GITHUB_OUTPUT"
+              echo "grant_secret_version=${VOICE_D2_PREPARED_GRANT_SECRET_VERSION}" >> "$GITHUB_OUTPUT"
+            fi
             echo "ok=true" >> "$GITHUB_OUTPUT"
             echo "blocker_reason=" >> "$GITHUB_OUTPUT"
           fi
@@ -277,6 +321,7 @@ jobs:
           file: _harness/tools/voice-d2-live-provider/probe.Containerfile
           build-contexts: |
             harness=_harness/tools/voice-d2-live-provider
+            prepared=_harness/tests/fixtures
             fixtures=candidate/tests/fixtures/voice-customer-service
           push: true
           tags: |
@@ -290,6 +335,9 @@ jobs:
         env:
           RUNTIME_SA: ${{ steps.target.outputs.runtime_sa }}
           VOICE_D2_SYNTHETIC_DNIS_VAL: ${{ env.VOICE_D2_SYNTHETIC_DNIS }}
+          PREPARED_LIVE: ${{ steps.inputs.outputs.prepared_live }}
+          D2_PREPARED_GRANT_SHA256: ${{ steps.preflight.outputs.grant_sha256 }}
+          VOICE_D2_PREPARED_GRANT_SECRET_VERSION: ${{ steps.preflight.outputs.grant_secret_version }}
         run: |
           set -euo pipefail
           if [[ -n "${RUNTIME_SA:-}" ]]; then printf '::add-mask::%s\n' "$RUNTIME_SA"; fi
@@ -304,6 +352,18 @@ jobs:
           cloudsql="${{ steps.target.outputs.cloudsql }}"
 
           env_vars="^@^NODE_ENV=production@DRTS_ENV=development@CANDIDATE_SHA=${{ steps.inputs.outputs.candidate_sha }}@TOOL_SHA=${{ steps.inputs.outputs.tool_sha }}@CASES=${{ steps.inputs.outputs.cases }}@DRY_RUN=${{ steps.inputs.outputs.dry_run }}@IMAGE_DIGEST=${{ steps.build.outputs.digest }}@GITHUB_RUN_ID=${{ github.run_id }}@GITHUB_RUN_URL=${{ steps.inputs.outputs.run_url }}@DEV_GCP_PROJECT_ID=${project_id}@DEV_GCP_REGION=${region}@VOICE_API_BASE_URL=${api_url}@VOICE_API_WORKLOAD_AUDIENCE=${api_url}@VOICE_NATIVE_PROVIDER=${DEV_VOICE_NATIVE_PROVIDER:-gemini_live}@VOICE_NATIVE_GEMINI_PROJECT=${project_id}@VOICE_NATIVE_GEMINI_LOCATION=${region}@VOICE_NATIVE_GEMINI_MODEL_ID=gemini-live-2.5-flash-native-audio@VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN=true"
+          if [[ "$PREPARED_LIVE" == "true" ]]; then
+            env_vars="${env_vars}@D2_PREPARED_GRANT_SHA256=${D2_PREPARED_GRANT_SHA256}@D2_RUNTIME_PRINCIPAL_SHA256=${{ steps.target.outputs.runtime_principal_sha256 }}"
+            secret_mounts="${secret_mounts:+$secret_mounts,}D2_PREPARED_GRANT_BASE64=${VOICE_D2_PREPARED_GRANT_SECRET_VERSION}"
+          fi
+          if [[ "${{ steps.inputs.outputs.dry_run }}" == "false" && ",${{ steps.inputs.outputs.cases }}," == *,VA-G08,* ]]; then
+            fixture_mount="/var/run/drts-d2-g08/pg_service.conf=${VOICE_D2_G08_PGSERVICE_SECRET_VERSION}"
+            secret_mounts="${secret_mounts:+$secret_mounts,}$fixture_mount"
+          fi
+          if [[ "${{ steps.inputs.outputs.dry_run }}" == "false" && ",${{ steps.inputs.outputs.cases }}," == *,VA-C07,* ]]; then
+            fixture_mount="/var/run/drts-d2-c07/pg_service.conf=${VOICE_D2_C07_PGSERVICE_SECRET_VERSION}"
+            secret_mounts="${secret_mounts:+$secret_mounts,}$fixture_mount"
+          fi
           if [[ -n "${VOICE_D2_SYNTHETIC_DNIS_VAL:-}" ]]; then
             env_vars="${env_vars}@VOICE_D2_SYNTHETIC_DNIS=${VOICE_D2_SYNTHETIC_DNIS_VAL}"
           fi
@@ -377,10 +437,12 @@ jobs:
           D2_JOB_BUNDLE_PATH: .artifacts/job-sanitized-bundle.json
           D2_DEPLOYER_PRINCIPAL_SHA256: ${{ steps.target.outputs.deployer_principal_sha256 }}
           D2_RUNTIME_PRINCIPAL_SHA256: ${{ steps.target.outputs.runtime_principal_sha256 }}
+          D2_PREPARED_GRANT_BASE64: ${{ steps.inputs.outputs.prepared_live == 'true' && secrets.VOICE_D2_PREPARED_GRANT_BASE64 || '' }}
           D2_MISSING_PERMISSIONS: ${{ steps.iam_check.outputs.missing_permissions }}
           D2_BLOCKER_REASON: ${{ steps.preflight.outputs.blocker_reason || steps.run_job.outputs.blocker_reason || (steps.iam_check.outputs.ok == 'false' && 'missing_iam') || (steps.inputs.outputs.dry_run == 'true' && 'dry_run') || 'no_hosted_evidence' }}
         run: |
           set -euo pipefail
+          export -n D2_PREPARED_GRANT_BASE64
           mkdir -p .artifacts/voice-d2
 
           if [[ -n "${{ steps.run_job.outputs.execution }}" ]]; then
@@ -397,7 +459,7 @@ jobs:
             done
           fi
 
-          node _harness/tools/voice-d2-live-provider/cli.mjs collect
+          D2_PREPARED_GRANT_BASE64="$D2_PREPARED_GRANT_BASE64" node _harness/tools/voice-d2-live-provider/cli.mjs collect
 
       - name: Upload verified D2 artifact bundle (7-day retention)
         if: always() && steps.inputs.outcome == 'success' && steps.collect.outcome == 'success'
