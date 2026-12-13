@@ -1,7 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
 import { VoiceHandoffQueueRepository } from "../../../../apps/api/src/modules/callcenter/voice-handoff-queue.repository";
-import { OwnedMobilityRepository } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import {
+  OwnedMobilityRepository,
+  type OwnedOrderActionContext,
+} from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { VoiceBookingAuthorizationService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import {
   VoiceBookingRepository,
@@ -40,6 +43,75 @@ interface CreatedBooking {
       payload: unknown;
     };
   };
+}
+
+function verifyDispatch(
+  dispatch: OwnedOrderActionContext,
+  fixture: VoiceAudioFixture,
+  { orderId, expectOffer }: CreatedBooking,
+) {
+  // The repository filters by relational order_id but returns JSON records.
+  // Check even historical records before projecting away their order IDs.
+  const belongsToOrder = (record: { orderId: string }) =>
+    record.orderId === orderId;
+  requireState(
+    dispatch.orders.length === 1 &&
+      dispatch.orders.every(belongsToOrder) &&
+      dispatch.dispatchJobs.every(belongsToOrder) &&
+      dispatch.dispatchAttempts.every(belongsToOrder) &&
+      dispatch.dispatchAssignments.every(belongsToOrder) &&
+      dispatch.driverTasks.every(belongsToOrder) &&
+      dispatch.dispatchTraceLogs.every(belongsToOrder) &&
+      dispatch.passengerDisclosureSnapshots.every(belongsToOrder),
+    "Dispatch records disagree with the authorized order",
+  );
+
+  const jobs = new Map(
+    dispatch.dispatchJobs.map((job) => [job.dispatchJobId, job]),
+  );
+  const tasks = new Map(
+    dispatch.driverTasks.map((task) => [task.taskId, task]),
+  );
+  const assignments = dispatch.dispatchAssignments;
+  const ids = new Set(assignments.map((assignment) => assignment.assignmentId));
+  requireState(
+    jobs.size === dispatch.dispatchJobs.length &&
+      tasks.size === dispatch.driverTasks.length &&
+      ids.size === assignments.length &&
+      tasks.size === assignments.length &&
+      assignments.every((assignment) => {
+        const task = tasks.get(assignment.taskId);
+        return (
+          assignment.assignmentId &&
+          assignment.dispatchJobId &&
+          assignment.taskId &&
+          jobs.has(assignment.dispatchJobId) &&
+          assignment.driverId === fixture.driverId &&
+          assignment.vehicleId === fixture.vehicleId &&
+          task?.assignmentId === assignment.assignmentId &&
+          task.dispatchJobId === assignment.dispatchJobId &&
+          task.driverId === fixture.driverId &&
+          task.vehicleId === fixture.vehicleId
+        );
+      }),
+    "Dispatch assignment or task is outside the run supply pair or has broken links",
+  );
+  if (!expectOffer) return;
+
+  // Only a live offer needs an assigned job. A previous round can be terminal.
+  const now = Date.now();
+  requireState(
+    dispatch.orders[0]?.status === "assigned" &&
+      assignments.some(
+        ({ status, dispatchJobId, taskId, acceptanceDeadline }) =>
+          status === "assigned" &&
+          jobs.get(dispatchJobId)?.status === "assigned" &&
+          tasks.get(taskId)?.status === "pending_acceptance" &&
+          typeof acceptanceDeadline === "string" &&
+          Date.parse(acceptanceDeadline) > now,
+      ),
+    "No active offer with an assigned order, matching job and pending driver task",
+  );
 }
 
 export async function readHangup(
@@ -298,38 +370,6 @@ export function bindVoiceAudioReadback(
           "Owned order is missing or outside the run scope or service area",
         );
 
-        const jobIds = new Set(
-          dispatch.dispatchJobs.map((job) => job.dispatchJobId),
-        );
-        const assignments = new Map(
-          dispatch.dispatchAssignments.map((assignment) => [
-            assignment.assignmentId,
-            assignment,
-          ]),
-        );
-        requireState(
-          dispatch.dispatchAssignments.every(
-            (assignment) =>
-              jobIds.has(assignment.dispatchJobId) &&
-              assignment.driverId === fixture.driverId &&
-              assignment.vehicleId === fixture.vehicleId &&
-              dispatch.driverTasks.some(
-                (task) =>
-                  task.taskId === assignment.taskId &&
-                  task.assignmentId === assignment.assignmentId,
-              ),
-          ) &&
-            dispatch.driverTasks.every((task) => {
-              const assignment = assignments.get(task.assignmentId);
-              return (
-                assignment?.taskId === task.taskId &&
-                assignment.dispatchJobId === task.dispatchJobId &&
-                task.driverId === fixture.driverId &&
-                task.vehicleId === fixture.vehicleId
-              );
-            }),
-          "Dispatch assignment or task is outside the run supply pair or has broken links",
-        );
         const { rows: dispatchWork } = await tx.query<{ status: string }>(
           "SELECT status FROM voice.work_item WHERE command_id = $1 AND work_type = 'request_dispatch'",
           [receipt.commandId],
@@ -343,20 +383,8 @@ export function bindVoiceAudioReadback(
             dispatchWork[0]?.status === "completed",
             "Voice dispatch work has not completed",
           );
-          requireState(
-            dispatch.dispatchAssignments.some(
-              (assignment) =>
-                assignment.status === "assigned" &&
-                Boolean(assignment.acceptanceDeadline) &&
-                dispatch.driverTasks.some(
-                  (task) =>
-                    task.taskId === assignment.taskId &&
-                    task.status === "pending_acceptance",
-                ),
-            ),
-            "No durable offer and pending driver task found",
-          );
         }
+        verifyDispatch(dispatch, fixture, input);
 
         return {
           action: intent.action,

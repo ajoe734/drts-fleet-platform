@@ -1,0 +1,332 @@
+import type { Pool } from "pg";
+import { describe, expect, it, vi } from "vitest";
+import { DatabaseService } from "../../../../apps/api/src/common/db";
+import type { VoiceAudioDatabaseRun } from "./postgres-run";
+import { assertHangupReplay, bindVoiceAudioReadback } from "./readback";
+import type { VoiceAudioFixture } from "./run-fixture";
+
+const fixture: VoiceAudioFixture = {
+  runId: "run",
+  tenantId: "scope",
+  scopeId: "scope",
+  brandId: "brand",
+  providerAccountId: "provider",
+  dnis: "700000",
+  lineBindingId: "line",
+  routeProfileId: "route",
+  routeProfileVersion: 1,
+  queueId: "queue",
+  serviceAreaId: "area",
+  areaCode: "area",
+  driverId: "driver",
+  vehicleId: "vehicle",
+  agentId: "agent",
+  agentEndpoint: "endpoint",
+  handoffQueueTarget: "ops-default-queue",
+  pickup: { lat: 24.92, lng: 121.23 },
+  dropoff: { lat: 24.921, lng: 121.231 },
+};
+
+const input = {
+  sessionId: "session",
+  intentId: "intent",
+  operationRef: "operation",
+  proposalRef: "proposal",
+  confirmationId: "confirmation",
+  orderId: "order",
+  expectOffer: true,
+};
+
+// Only the PG client is replaced. Every observation goes through production
+// session authorization, receipt resolution and loadOrderActionContext.
+function booking() {
+  const now = new Date();
+  const expires = new Date(now.getTime() + 60_000);
+  const row = {
+    created_at: now,
+    updated_at: now,
+    expires_at: expires,
+    voice_session_id: input.sessionId,
+    call_id: "call",
+    resource_scope_id: fixture.scopeId,
+    scope_id: fixture.scopeId,
+    brand_id: fixture.brandId,
+    provider_account_id: fixture.providerAccountId,
+    line_binding_id: fixture.lineBindingId,
+    route_profile_id: fixture.routeProfileId,
+    route_profile_version: fixture.routeProfileVersion,
+    action: "create_owned_order",
+    effect: "create_booking",
+    intent_id: input.intentId,
+    task_ref: "task-ref",
+    operation_ref: input.operationRef,
+    proposal_id: "proposal-id",
+    proposal_ref: input.proposalRef,
+    proposal_version: 1,
+    confirmation_id: input.confirmationId,
+    command_id: "receipt",
+    current_draft_version: 0,
+    draft_version: 0,
+    result_version: 1,
+    bound_order_id: input.orderId,
+    order_id: input.orderId,
+  };
+  const close = {
+    voiceSessionId: input.sessionId,
+    pbxCarrierLegId: "leg",
+    recordingId: "recording",
+    closeEvent: {
+      source: "media_worker",
+      sourceEventId: "source",
+      occurredAt: now.toISOString(),
+      sequence: 1,
+      eventType: "call.ended",
+      payload: { reason: "caller_hangup" },
+    },
+  } as const;
+  const order = {
+    orderId: input.orderId,
+    callId: row.call_id,
+    tenantId: null,
+    voiceIntentId: input.intentId,
+    status: "assigned",
+    aggregateVersion: 2,
+    bookingQualification: {
+      resourceScopeId: fixture.scopeId,
+      serviceArea: { serviceAreaCodes: [fixture.areaCode] },
+    },
+  };
+  const job = {
+    orderId: input.orderId,
+    dispatchJobId: "job",
+    status: "assigned",
+  };
+  const link = {
+    orderId: input.orderId,
+    dispatchJobId: job.dispatchJobId,
+    assignmentId: "assignment",
+    taskId: "task",
+    driverId: fixture.driverId,
+    vehicleId: fixture.vehicleId,
+  };
+  const assignment = {
+    ...link,
+    status: "assigned",
+    acceptanceDeadline: expires.toISOString(),
+  };
+  const task = { ...link, status: "pending_acceptance" };
+  const graph = {
+    orders: [order],
+    dispatchJobs: [job],
+    dispatchAssignments: [assignment],
+    driverTasks: [task],
+    dispatchAttempts: [
+      { orderId: input.orderId, dispatchJobId: job.dispatchJobId },
+    ],
+    dispatchTraceLogs: [{ orderId: input.orderId }],
+    passengerDisclosureSnapshots: [] as { orderId: string }[],
+  };
+  let closed = false;
+  let workStatus = "completed";
+  const result = (value?: unknown) => ({
+    rows: value ? [structuredClone(value)] : [],
+  });
+  async function query(sql: string, args: unknown[]) {
+    if (/^(BEGIN|SET TRANSACTION|ROLLBACK|COMMIT)/.test(sql)) return result();
+    if (sql.includes("FROM ops.phase1_owned_orders")) {
+      expect(args).toEqual([input.orderId]);
+      return result({ record: graph });
+    }
+    if (sql.includes("LEFT JOIN voice.command_receipt"))
+      return result({
+        ...row,
+        receipt_status: "succeeded",
+        intent_status: "committed",
+        receipt_updated_at: now,
+      });
+    if (sql.includes("work_type = 'request_dispatch'")) {
+      expect(args).toEqual([row.command_id]);
+      return result({ status: workStatus });
+    }
+    if (sql.includes("work_type = 'finalize_recording'"))
+      return result(
+        closed && {
+          work_id: "work",
+          dedupe_key: "finalize_recording:ai:session",
+          status: "pending",
+          payload_ref: JSON.stringify({
+            voiceSessionId: input.sessionId,
+            callId: row.call_id,
+            brandId: fixture.brandId,
+            linkedOrderId: input.orderId,
+            recordingId: close.recordingId,
+            closedAt: close.closeEvent.occurredAt,
+          }),
+        },
+      );
+    switch (/FROM voice\.(\w+)/.exec(sql)?.[1]) {
+      case "session_event":
+        return result(
+          closed && {
+            event_id: "event",
+            leg_id: close.pbxCarrierLegId,
+            provider_account_id: fixture.providerAccountId,
+            source: close.closeEvent.source,
+            source_event_id: close.closeEvent.sourceEventId,
+            event_type: close.closeEvent.eventType,
+            sequence: "1",
+            occurred_at: now,
+            payload: close.closeEvent.payload,
+          },
+        );
+      case "session":
+        return result({
+          ...row,
+          dialog_state: closed ? "closed" : "collecting",
+          media_state: closed ? "ended" : "active",
+          last_applied_control_sequence: closed ? 1 : 0,
+          session_version: closed ? 5 : 4,
+        });
+      case "line_binding":
+        return result({ ...row, dnis: fixture.dnis, enabled: true });
+      case "resource_scope":
+        return result({ ...row, status: "active" });
+      case "intent":
+        return result({ ...row, status: "committed" });
+      case "proposal":
+        return result({ ...row, status: "consumed" });
+      case "confirmation":
+        return result({
+          ...row,
+          state: "consumed",
+          decision: "confirm",
+          confirmed_at: now,
+        });
+      case "command_receipt":
+        return result({ ...row, status: "succeeded" });
+      case "call_resource_link":
+      case "identity_grant":
+        return result();
+      default:
+        throw new Error("Unexpected booking query");
+    }
+  }
+  const pool = {
+    connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }),
+  } as unknown as Pool;
+  const run = {
+    runId: fixture.runId,
+    database: new DatabaseService(pool),
+  } as VoiceAudioDatabaseRun;
+  const { createdBooking } = bindVoiceAudioReadback(run, fixture);
+  return {
+    graph,
+    order,
+    job,
+    assignment,
+    task,
+    read: (expectOffer = true) =>
+      createdBooking({ ...input, expectOffer, ...(closed ? { close } : {}) }),
+    hangup: () => {
+      closed = true;
+    },
+    pending: () => {
+      workStatus = "pending";
+    },
+  };
+}
+
+describe("booking dispatch readback (offline PG row boundary)", () => {
+  it("allows the authorized booking before dispatch with no offer yet", async () => {
+    const { graph, order, pending, read } = booking();
+    pending();
+    order.status = "ready_for_dispatch";
+    graph.dispatchJobs = [];
+    graph.dispatchAssignments = [];
+    graph.driverTasks = [];
+    graph.dispatchAttempts = [];
+    await expect(read(false)).resolves.toMatchObject({
+      dispatchWorkStatus: "pending",
+      offers: [],
+    });
+    await expect(read()).rejects.toThrow("has not completed");
+  });
+
+  it("preserves a live offer through both closed reads alongside a historical failure", async () => {
+    const { graph, job, assignment, task, read, hangup } = booking();
+    const history = {
+      dispatchJobId: "previous",
+      assignmentId: "old-assignment",
+      taskId: "old-task",
+    };
+    graph.dispatchJobs.unshift({
+      ...job,
+      dispatchJobId: history.dispatchJobId,
+      status: "failed",
+    });
+    graph.dispatchAssignments.unshift({
+      ...assignment,
+      ...history,
+      status: "cancelled",
+      acceptanceDeadline: new Date(0).toISOString(),
+    });
+    graph.driverTasks.unshift({ ...task, ...history, status: "cancelled" });
+    const before = await read();
+    hangup();
+    assertHangupReplay(before, await read(), await read());
+  });
+
+  it.each(["order", "job", "assignment", "task"] as const)(
+    "rejects a foreign %s record after hangup and without an offer requirement",
+    async (node) => {
+      const snapshot = booking();
+      await snapshot.read();
+      snapshot.hangup();
+      await snapshot.read();
+      snapshot[node].orderId = "other";
+      await expect(snapshot.read()).rejects.toThrow("order");
+      await expect(snapshot.read(false)).rejects.toThrow("order");
+    },
+  );
+
+  it.each([
+    ["job", "failed"],
+    ["order", "cancelled"],
+    ["assignment", "accepted"],
+    ["task", "accepted"],
+  ] as const)("rejects an offer with %s status %s", async (node, status) => {
+    const snapshot = booking();
+    snapshot[node].status = status;
+    await expect(snapshot.read()).rejects.toThrow("offer");
+  });
+
+  it("does not borrow the status of an unrelated assigned job", async () => {
+    const { graph, job, read } = booking();
+    graph.dispatchJobs.push({ ...job, dispatchJobId: "other-job" });
+    job.status = "failed";
+    await expect(read()).rejects.toThrow("offer");
+  });
+
+  it.each(["invalid", "", new Date(0).toISOString()])(
+    "rejects an invalid or expired deadline %j",
+    async (deadline) => {
+      const { assignment, read } = booking();
+      assignment.acceptanceDeadline = deadline;
+      await expect(read()).rejects.toThrow("offer");
+    },
+  );
+
+  it("rechecks expiration at the exact deadline after closure", async () => {
+    const { assignment, read, hangup } = booking();
+    await read();
+    hangup();
+    const clock = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.parse(assignment.acceptanceDeadline));
+    try {
+      await expect(read()).rejects.toThrow("offer");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+});
