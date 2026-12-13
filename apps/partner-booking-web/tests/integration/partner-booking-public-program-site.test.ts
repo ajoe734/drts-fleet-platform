@@ -1,4 +1,5 @@
 /** @vitest-environment jsdom */
+import type { BusinessDispatchSubtype } from "@drts/contracts";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import Selector from "@/app/[tenantSlug]/program/page";
@@ -6,54 +7,67 @@ import Embed from "@/app/[tenantSlug]/program/embed/page";
 import ProgramSite from "@/app/[tenantSlug]/program/site/page";
 import SiteScreen from "@/app/[tenantSlug]/program/site/[screen]/page";
 import { clearPartnerEntryAuthorityCacheForTests } from "@/lib/api-client";
+import { PARTNER_LOCALE_COOKIE } from "@/lib/locale-config";
 
+let locale: "en" | undefined;
 vi.mock("next/headers", () => ({
-  cookies: async () => ({ get: () => undefined }),
+  cookies: async () => ({
+    get: (key: string) =>
+      key === PARTNER_LOCALE_COOKIE && locale ? { value: locale } : undefined,
+  }),
 }));
 
 afterEach(() => {
+  locale = undefined;
   cleanup();
   clearPartnerEntryAuthorityCacheForTests();
   vi.unstubAllGlobals();
 });
 
+function mockActiveEntry(tenantSlug: string, subtype: BusinessDispatchSubtype) {
+  const mode =
+    subtype === "credit_card_airport_transfer"
+      ? "bank_card_inline"
+      : "reference_required";
+  const fetch = vi.fn<(url: string) => Promise<Response>>(async () =>
+    Response.json({
+      data: {
+        entrySlug: tenantSlug,
+        tenantId: "tenant",
+        partnerId: "partner",
+        programId: "program",
+        displayName: "SIM persisted partner",
+        status: "active",
+        activeFlag: true,
+        businessDispatchSubtype: subtype,
+        eligibilityMode: mode,
+        authMode: "partner_api_key",
+        eligibilityContract: {
+          contractId: "sim",
+          eligibilityMode: mode,
+          adapterKind:
+            mode === "bank_card_inline"
+              ? "issuer_card_lookup"
+              : "issuer_reference_lookup",
+          adapterCode: "sim",
+          adapterVersion: "v1",
+        },
+      },
+      meta: { requestId: "sim", timestamp: "2026-12-12T00:00:00Z" },
+    }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
+
 it.each([
   ["acme", "credit_card_airport_transfer"],
   ["tailspin", "insurance_replacement_vehicle"],
   ["adventureworks", "travel_agency_transfer"],
-])(
+] as const)(
   "keeps %s and direct state links closed without a partner session",
   async (tenantSlug, subtype) => {
-    const mode =
-      tenantSlug === "acme" ? "bank_card_inline" : "reference_required";
-    const fetch = vi.fn<(url: string) => Promise<Response>>(async () =>
-      Response.json({
-        data: {
-          entrySlug: tenantSlug,
-          tenantId: "tenant",
-          partnerId: "partner",
-          programId: "program",
-          displayName: "SIM persisted partner",
-          status: "active",
-          activeFlag: true,
-          businessDispatchSubtype: subtype,
-          eligibilityMode: mode,
-          authMode: "partner_api_key",
-          eligibilityContract: {
-            contractId: "sim",
-            eligibilityMode: mode,
-            adapterKind:
-              mode === "bank_card_inline"
-                ? "issuer_card_lookup"
-                : "issuer_reference_lookup",
-            adapterCode: "sim",
-            adapterVersion: "v1",
-          },
-        },
-        meta: { requestId: "sim", timestamp: "2026-12-12T00:00:00Z" },
-      }),
-    );
-    vi.stubGlobal("fetch", fetch);
+    const fetch = mockActiveEntry(tenantSlug, subtype);
     const query = {
       searchParams: Promise.resolve({
         partnerUserRef: "self-reported",
@@ -132,5 +146,60 @@ it.each([
         "/api/partner/entries/" + tenantSlug,
       );
     }
+  },
+);
+
+it.each([
+  [
+    "bank-demo-alpha-airport",
+    "credit_card_airport_transfer",
+    "landing",
+    "Credit-card airport transfer",
+  ],
+  [
+    "tailspin",
+    "insurance_replacement_vehicle",
+    "insurance_policy",
+    "Insurance replacement vehicle",
+  ],
+  [
+    "adventureworks",
+    "travel_agency_transfer",
+    "review",
+    "Travel agency transfer",
+  ],
+] as const)(
+  "localizes the anonymous %s site from the English locale cookie",
+  async (tenantSlug, subtype, segment, title) => {
+    locale = "en";
+    const fetch = mockActiveEntry(tenantSlug, subtype);
+    const { container } = render(
+      await SiteScreen({
+        params: Promise.resolve({ tenantSlug, screen: segment }),
+      }),
+    );
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(title);
+    const status = screen.getByRole("status");
+    if (segment === "insurance_policy") {
+      expect(status.dataset.programState).toBe(segment);
+      expect(status.textContent).toContain("Booking help for Policy check");
+      expect(status.textContent).toContain(
+        "This link does not show an individual eligibility decision.",
+      );
+    } else {
+      expect(status.textContent).toBe(
+        "Sign in with your partner and reopen the booking link.",
+      );
+    }
+    expect(
+      screen.getByRole("link", { name: "Booking help" }).getAttribute("href"),
+    ).toBe(`/${tenantSlug}/help`);
+    expect(container.textContent).not.toMatch(
+      /請回到合作夥伴登入|保單驗證|預約協助|View eligibility|Policy eligibility failed|Group transfer · segment 1/,
+    );
+    expect(container.querySelector("form, button")).toBeNull();
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      `/api/partner/entries/${tenantSlug}`,
+    ]);
   },
 );
