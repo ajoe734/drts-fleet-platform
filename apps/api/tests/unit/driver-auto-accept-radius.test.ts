@@ -658,8 +658,16 @@ describe("automatic acceptance revalidates the exact offer", () => {
         vi.setSystemTime(new Date(offer.acceptanceDeadline!));
       if (change === "offline")
         registry.updateDriverWorkState(driverId, { workState: "offline" });
-      if (change === "busy")
-        await presence.setBusy(driverId, "forwarder_sandbox");
+      if (change === "busy") {
+        // Sandbox presence is excluded from production dispatch by design.
+        await presence.setBusy(driverId, "grab");
+        expect(
+          await presence.findDispatchBlockingPresence(driverId),
+        ).toMatchObject({
+          reason: "busy",
+          platformCode: "grab",
+        });
+      }
       if (change === "forwarded")
         mobility.registerForwarderSource(orderId, "forwarder_sandbox");
       if (change === "consent")
@@ -675,6 +683,28 @@ describe("automatic acceptance revalidates the exact offer", () => {
       expect(mobility.getOrder(orderId).status).toBe("assigned");
     },
   );
+
+  it("keeps a published offer pending if the final authority read fails", async () => {
+    const { executor, mobility, settings, orderId, taskId, finish } =
+      await pendingOffer();
+    const unavailable = vi
+      .spyOn(settings, "readForDispatch")
+      .mockRejectedValueOnce(new Error("settings store unavailable"));
+    const result = await finish();
+    expect(unavailable).toHaveBeenCalledOnce();
+    unavailable.mockRestore();
+    expect(result.status).toBe("offered");
+    expect(await executor.requestDispatch(orderId)).toEqual(result);
+    expect(mobility.getDriverTask(taskId).status).toBe("pending_acceptance");
+    expect(executor.getOutboxRecords()).toHaveLength(1);
+    expect(executor.getInMemReservations().map((r) => r.status)).toEqual([
+      "held",
+      "held",
+    ]);
+    expect(
+      executor.getReceipt(`assignment:${result.assignmentId}:accept`),
+    ).toBeNull();
+  });
 
   it("keeps the first result during concurrent duplicate acceptance and a late rejection", async () => {
     const { mobility, taskId, audit, orderId, executor, finish } =
