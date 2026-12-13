@@ -52,6 +52,38 @@ export const REQUIRED_LIFECYCLE_SCENARIOS = [
 export type LifecycleScenarioName =
   (typeof REQUIRED_LIFECYCLE_SCENARIOS)[number];
 
+export const ACCEPTED_DRIVER_TASK_STATUSES = [
+  "accepted",
+  "enroute_pickup",
+  "arrived_pickup",
+  "on_trip",
+  "proof_pending",
+  "completed",
+] as const;
+
+export type AcceptedDriverTaskStatus =
+  (typeof ACCEPTED_DRIVER_TASK_STATUSES)[number];
+
+const ACCEPTED_DRIVER_TASK_STATUS_SET = new Set<string>(
+  ACCEPTED_DRIVER_TASK_STATUSES,
+);
+
+const NON_ACCEPTED_DRIVER_TASK_STATUS_SET = new Set<string>([
+  "pending_acceptance",
+  "rejected",
+  "cancelled",
+  "canceled",
+  "declined",
+  "expired",
+  "failed",
+  "error",
+  "unassigned",
+  "pending",
+  "dispatched",
+  "driver_rejected",
+  "not_run",
+]);
+
 export const REQUIRED_PERMISSIONS = [
   "location",
   "camera",
@@ -98,6 +130,7 @@ export interface ScenarioServerReadbackInput {
   status: string;
   readback_observed: boolean;
   observed_at_utc: string;
+  accepted_at_utc?: string | undefined;
   recipient_ref?: string | undefined;
 }
 
@@ -220,6 +253,72 @@ export interface BuildEntryReceiptInput {
                   }
                 | null
                 | undefined;
+              manifest?:
+                | {
+                    package?: string | null | undefined;
+                    version_name?: string | null | undefined;
+                    version_code?: string | number | null | undefined;
+                  }
+                | null
+                | undefined;
+              signature_schemes?:
+                | Array<{
+                    version?: number | undefined;
+                    verified?: boolean | undefined;
+                    signers?:
+                      | Array<{
+                          content_digest_verified?: boolean | undefined;
+                          public_key_matches_certificate?: boolean | undefined;
+                        }>
+                      | undefined;
+                  }>
+                | null
+                | undefined;
+              embedded_expo_config?: Record<string, unknown> | null | undefined;
+              info_plist?:
+                | {
+                    CFBundleIdentifier?: string | null | undefined;
+                    CFBundleShortVersionString?: string | null | undefined;
+                    CFBundleVersion?: string | null | undefined;
+                  }
+                | null
+                | undefined;
+              profile_consistency?:
+                | {
+                    verified_signer_matches_profile?: boolean | undefined;
+                    verified_cms_signers_matching_profile_sha256?:
+                      | string[]
+                      | undefined;
+                    signed_entitlement_values_match_profile?:
+                      | Record<string, boolean>
+                      | undefined;
+                    aps_entitlement_present_in_executable?: boolean | undefined;
+                  }
+                | null
+                | undefined;
+              provisioning_cms_signature?:
+                | {
+                    cms_verified?: boolean | undefined;
+                    exit_code?: number | undefined;
+                  }
+                | null
+                | undefined;
+              main_executable_cms_signature?:
+                | {
+                    cms_verified?: boolean | undefined;
+                    exit_code?: number | undefined;
+                  }
+                | null
+                | undefined;
+              code_directories?:
+                | Array<{
+                    all_executable_pages_match?: boolean | undefined;
+                    special_slot_hash_matches?:
+                      | Record<string, boolean>
+                      | undefined;
+                  }>
+                | null
+                | undefined;
             }
           | null
           | undefined;
@@ -320,6 +419,9 @@ export interface PermissionMatrixEntry {
 }
 
 export interface NavigationDetail {
+  order_accepted_observed: boolean;
+  accepted_task_status: string;
+  accepted_at_utc: string;
   map_ui_observed: boolean;
   external_navigation_return_observed: boolean;
   server_order_readback_observed: boolean;
@@ -456,7 +558,8 @@ const SHA40_REGEX = /^[0-9a-f]{40}$/;
 const SHA64_REGEX = /^[0-9a-f]{64}$/;
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const ISO_UTC_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+const ISO_UTC_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?Z$/;
 
 const PLACEHOLDER_EXACT_VALUES = new Set([
   "",
@@ -585,8 +688,10 @@ const SENSITIVE_INLINE_KEY_PATTERN = [
   "national_id",
 ].join("|");
 
-const FORBIDDEN_RAW_URL_REGEX = /https?:\/\/[^\s"'<>]+/i;
-const FORBIDDEN_RAW_URL_GLOBAL_REGEX = /https?:\/\/[^\s"'<>]+/gi;
+const FORBIDDEN_RAW_URL_REGEX =
+  /https?:\/\/[^\s"'<>，。；：、！？）】」』》〉]+/i;
+const FORBIDDEN_RAW_URL_GLOBAL_REGEX =
+  /https?:\/\/[^\s"'<>，。；：、！？）】」』》〉]+/gi;
 const FORBIDDEN_SIGNED_PARAM_REGEX =
   /(?:X-Goog-Signature|X-Goog-Credential|AWSAccessKeyId|X-Amz-Signature|X-Amz-Credential)/i;
 const FORBIDDEN_SIGNED_PARAM_GLOBAL_REGEX =
@@ -618,17 +723,17 @@ const FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_GLOBAL_REGEX = new RegExp(
   "gi",
 );
 const FORBIDDEN_LABELED_DEVICE_SECRET_UNQUOTED_REGEX = new RegExp(
-  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=]\\s*)(?!["']|\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]])|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]])|null\\b|undefined\\b)([^\\s"',;}\\]]+)`,
+  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=：＝]\\s*)(?!["']|\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]，。；：、！？）】」』》〉])|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]，。；：、！？）】」』》〉])|null\\b|undefined\\b)([^\\s"',;}\\]，。；：、！？）】」』》〉]+)`,
   "i",
 );
 const FORBIDDEN_LABELED_DEVICE_SECRET_UNQUOTED_GLOBAL_REGEX = new RegExp(
-  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=]\\s*)(?!["']|\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]])|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]])|null\\b|undefined\\b)([^\\s"',;}\\]]+)`,
+  `(["']?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b["']?\\s*[:=：＝]\\s*)(?!["']|\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]，。；：、！？）】」』》〉])|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+\\[REDACTED(?:_[A-Z0-9_]+)?\\](?:$|[\\s,;}\\]，。；：、！？）】」』》〉])|null\\b|undefined\\b)([^\\s"',;}\\]，。；：、！？）】」』》〉]+)`,
   "gi",
 );
 const FORBIDDEN_AUTH_HEADER_REGEX =
-  /(["']?\b(?:proxy-)?authorization\b["']?\s*[:=]\s*["']?)(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:$|[\s,"';}\]]))(?:(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:$|[\s,"';}\]]))[^\s"',;}\]]+|(?:Digest|MAC|AWS4-HMAC-SHA256)\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\])[^\r\n"';}\]]+)/i;
+  /(["']?\b(?:proxy-)?authorization\b["']?\s*[:=]\s*["']?)(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:$|[\s,"';}\]，。；：、！？）】」』》〉]))(?:(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:$|[\s,"';}\]，。；：、！？）】」』》〉]))[^\s"',;}\]，。；：、！？）】」』》〉]+|(?:Digest|MAC|AWS4-HMAC-SHA256)\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\])[^\r\n"';}\]，。；：、！？）】」』》〉]+)/i;
 const FORBIDDEN_AUTH_HEADER_GLOBAL_REGEX =
-  /(["']?\b(?:proxy-)?authorization\b["']?\s*[:=]\s*["']?)(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:$|[\s,"';}\]]))(?:(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:$|[\s,"';}\]]))[^\s"',;}\]]+|(?:Digest|MAC|AWS4-HMAC-SHA256)\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\])[^\r\n"';}\]]+)/gi;
+  /(["']?\b(?:proxy-)?authorization\b["']?\s*[:=]\s*["']?)(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:$|[\s,"';}\]，。；：、！？）】」』》〉]))(?:(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:$|[\s,"';}\]，。；：、！？）】」』》〉]))[^\s"',;}\]，。；：、！？）】」』》〉]+|(?:Digest|MAC|AWS4-HMAC-SHA256)\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\])[^\r\n"';}\]，。；：、！？）】」』》〉]+)/gi;
 const FORBIDDEN_BEARER_TOKEN_REGEX =
   /\bBearer\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\])[A-Za-z0-9\-._~+/]+=*/i;
 const FORBIDDEN_BEARER_TOKEN_GLOBAL_REGEX =
@@ -645,11 +750,11 @@ const FORBIDDEN_EMAIL_INLINE_GLOBAL_REGEX =
 const FORBIDDEN_ROC_ID_INLINE_REGEX = /\b[A-Z][1289]\d{8}\b/;
 const FORBIDDEN_CARD_INLINE_REGEX = /\b(?:\d{4}[- ]?){3}\d{4}\b/;
 const FORBIDDEN_GPS_COORDS_REGEX =
-  /(?:^|[\s([{"':=,])(-?(?:[1-8]?\d(?:\.\d{3,})|90(?:\.0{3,})))\s*,\s*(-?(?:1[0-7]\d(?:\.\d{3,})|[1-9]?\d(?:\.\d{3,})|180(?:\.0{3,})))(?=$|[\s)\]}"',;])/g;
+  /(^|[\s([{"':=,（【「『《〈，、；：])(-?(?:[1-8]?\d(?:\.\d{3,})|90(?:\.0{3,})))\s*[,，]\s*(-?(?:1[0-7]\d(?:\.\d{3,})|[1-9]?\d(?:\.\d{3,})|180(?:\.0{3,})))(?=$|[^\w.]|\.(?!\d))/g;
 const FORBIDDEN_LABELED_GPS_COORD_REGEX =
-  /(["']?\b(?:lat|lng|latitude|longitude)\b["']?\s*[:=]\s*["']?)(-?(?:1[0-7]\d(?:\.\d+)?|180(?:\.0+)?|[1-9]?\d(?:\.\d+)?))(["']?)(?=$|[\s,;)}\]'"/])/i;
+  /(["']?\b(?:lat|lng|latitude|longitude)\b["']?\s*[:=：＝]\s*["']?)(-?(?:1[0-7]\d(?:\.\d+)?|180(?:\.0+)?|[1-9]?\d(?:\.\d+)?))(["']?)(?=$|[^\w.]|\.(?!\d))/i;
 const FORBIDDEN_LABELED_GPS_COORD_GLOBAL_REGEX =
-  /(["']?\b(?:lat|lng|latitude|longitude)\b["']?\s*[:=]\s*["']?)(-?(?:1[0-7]\d(?:\.\d+)?|180(?:\.0+)?|[1-9]?\d(?:\.\d+)?))(["']?)(?=$|[\s,;)}\]'"/])/gi;
+  /(["']?\b(?:lat|lng|latitude|longitude)\b["']?\s*[:=：＝]\s*["']?)(-?(?:1[0-7]\d(?:\.\d+)?|180(?:\.0+)?|[1-9]?\d(?:\.\d+)?))(["']?)(?=$|[^\w.]|\.(?!\d))/gi;
 
 const SAFE_DIAGNOSTIC_PATH_REGEX =
   /^\$(?:\.[A-Za-z0-9_-]+|\[\d+\]|\["[A-Za-z0-9_.-]+"\])*$/;
@@ -722,6 +827,7 @@ const VALID_SERVER_READBACK_STATUSES = new Set([
   "verified",
   "acked_and_settled",
   "delivered_and_correlated",
+  ...ACCEPTED_DRIVER_TASK_STATUSES,
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -780,7 +886,6 @@ const LIVE_READBACK_CONTRACT_KEYWORDS = [
   "fcm",
   "apns",
   "telemetry",
-  "readback",
   "webhook",
   "ingest",
   "admin",
@@ -811,6 +916,16 @@ const EXPLICIT_NEGATIVE_REFERENCE_VALUES = new Set([
   "false",
   "no",
   "ungranted",
+  "not_granted",
+  "not_consented",
+  "not_permitted",
+  "consent_missing",
+  "auth_missing",
+  "no_readback",
+  "no_readback_available",
+  "readback_unavailable",
+  "missing_readback",
+  "not_available",
   "rejected",
   "blocked",
   "invalid",
@@ -841,7 +956,10 @@ function isErasedOrRedactedLiteral(value: unknown): boolean {
   );
 }
 
-function isSyntheticOrNonLiveSource(value: unknown): boolean {
+function isSyntheticOrNonLiveSource(
+  value: unknown,
+  options?: { allowSyntheticTaskPrefix?: boolean },
+): boolean {
   if (!isNonEmptyString(value)) {
     return false;
   }
@@ -850,14 +968,29 @@ function isSyntheticOrNonLiveSource(value: unknown): boolean {
     .toLowerCase()
     .replace(/[-\s]+/g, "_");
   const segments = normalized.split(/[^a-z0-9_]+/).filter(Boolean);
-  return SYNTHETIC_SOURCE_TOKENS.some(
-    (token) =>
+  const subTokens = new Set<string>(segments);
+  for (const seg of segments) {
+    for (const part of seg.split("_")) {
+      if (part) {
+        subTokens.add(part);
+      }
+    }
+  }
+  return SYNTHETIC_SOURCE_TOKENS.some((token) => {
+    if (
+      options?.allowSyntheticTaskPrefix &&
+      token === "synthetic" &&
+      normalized !== "synthetic"
+    ) {
+      return false;
+    }
+    return (
       normalized === token ||
       normalized.includes(`_${token}`) ||
       normalized.includes(`${token}_`) ||
-      segments.includes(token) ||
-      segments.some((seg) => seg.split("_").includes(token)),
-  );
+      subTokens.has(token)
+    );
+  });
 }
 
 function isExplicitNegativeOrDeniedReference(value: string): boolean {
@@ -872,11 +1005,17 @@ function isExplicitNegativeOrDeniedReference(value: string): boolean {
     return true;
   }
   return (
-    /(?:^|_)(?:not_authorized|unauthorized|unauthorised|no_consent|without_consent|consent_denied|consent_revoked|auth_denied|not_approved|unapproved|unverified|not_verified)(?:$|_)/.test(
+    /(?:^|_)(?:not|no|without|missing|lacking|absent|never|non)_(?:granted|authorized|authorised|approved|consented|consent|permitted|allowed|confirmed|verified|available|valid|issued|assigned|active|present|observed|recorded|provided|supplied|given|obtained|readback|receipt|window|approval|ref|id)(?:$|_)/.test(
       normalized,
     ) ||
-    /(?:^|_)(?:denied|revoked|expired|rejected|ungranted)(?:$|_)/.test(
+    /(?:^|_)(?:unauthorized|unauthorised|ungranted|unapproved|unconfirmed|unverified|unpermitted|disallowed|forbidden|denied|revoked|refused|rejected|withdrawn|declined|expired|invalid|missing|unavailable|absent|omitted|skipped|blocked|cancelled|canceled|failed|pending|tbd|todo)(?:$|_)/.test(
       normalized,
+    ) ||
+    /(?:^|_)(?:consent|auth|authorization|approval|permission|window|receipt|readback)_(?:denied|revoked|refused|rejected|missing|unavailable|expired|pending|none|not_granted|not_approved|not_authorized|withdrawn|failed|absent)(?:$|_)/.test(
+      normalized,
+    ) ||
+    /(?:未授權|未核准|未同意|未簽核|未取得|未提供|無授權|無同意|無讀回|缺讀回|已撤銷|已過期|不同意|不授權|無效)/.test(
+      value,
     )
   );
 }
@@ -911,14 +1050,18 @@ function isSubstantiveText(value: unknown, minLen = 8): boolean {
   return wordTokens.length >= 2 || cjkChars.length >= 4;
 }
 
-function isValidReferenceId(value: unknown): value is string {
+function isValidReferenceId(
+  value: unknown,
+  options?: { allowSyntheticTaskPrefix?: boolean },
+): value is string {
   if (isPlaceholderValue(value) || isErasedOrRedactedLiteral(value)) {
     return false;
   }
   const trimmed = (value as string).trim();
   if (
     /\[\s*REDACTED(?:_[A-Z0-9_]+)?\s*\]/i.test(trimmed) ||
-    isExplicitNegativeOrDeniedReference(trimmed)
+    isExplicitNegativeOrDeniedReference(trimmed) ||
+    isSyntheticOrNonLiveSource(trimmed, options)
   ) {
     return false;
   }
@@ -943,7 +1086,7 @@ function classifyReadbackSource(
   if (isSyntheticOrNonLiveSource(value)) {
     return "synthetic";
   }
-  if (!isValidReferenceId(value)) {
+  if (isNegativeOrMissingReadbackText(value) || !isValidReferenceId(value)) {
     return "invalid";
   }
   const normalized = value
@@ -999,9 +1142,14 @@ const CORE_NEGATIVE_READBACK_PATTERNS: readonly RegExp[] = [
   /\bno\s+(?:readback|receipt|server|recipient|confirmation|delivery|ack|evidence|proof|data|record|log)\b/i,
   /\bnot\s+(?:available|observed|verified|received|confirmed|recorded|captured|tested|executed|run|applicable)\b/i,
   /\bunable\s+to\s+(?:verify|confirm|observe|read|correlate)\b/i,
+  /\b(?:unreceived|undelivered|unacked|unacknowledged|unsettled|unconfirmed|uncorrelated|unverified|unobserved|incomplete|failed|failure|rejected|cancelled|canceled|declined|timed[\s_-]?out|timeout|error(?:ed)?)\b/i,
+  /\b(?:not|never|still\s+not|failed\s+to|unable\s+to)\s+(?:yet\s+)?(?:received|delivered|acked|acknowledged|settled|confirmed|correlated|completed|accepted|verified|observed|recovered|restored)\b/i,
+  /\b(?:settlement|delivery|ack(?:nowledg(?:e|ement))?|receipt|readback|recovery|acceptance|correlation|sync|ingestion)\s+(?:failed|failure|pending|incomplete|missing|not\s+completed|timed\s+out|error)\b/i,
   /(?:無|缺|未|沒有|無法)(?:法)?(?:讀回|回讀|回執|簽收|驗證|核對|確認|收到|觀測|紀錄|記錄|執行|證據|收據)/,
   /(?:仍)?(?:未|沒有|無法)收(?=$|[\s，,；;。.\n])/,
   /(?:未|沒有|無法)(?:送達|結清)/,
+  /(?:失敗|未完成|尚未完成|逾時|超時|無法完成|異常終止|遭拒|被拒|拒收|拒單|未接單|尚未接單|未結清|尚未結清|未簽收|尚未簽收|未入庫|尚未入庫|未送達|尚未送達|仍未收(?:到)?|仍無(?:讀回|回執|收到))/,
+  /(?:結清|簽收|送達|讀回|回讀|回執|入庫|推播|接單|驗證|核對|恢復|復網|重連)(?:失敗|異常|逾時|超時|中斷|未完成|無效|缺失|缺少)/,
 ];
 
 function isOfflineUnreceivedPhaseClause(clause: string): boolean {
@@ -1029,15 +1177,24 @@ function isOfflineUnreceivedPhaseClause(clause: string): boolean {
   );
 }
 
-function isPostRecoveryPositiveSosClause(clause: string): boolean {
-  const hasPositiveSettlementOrAck =
-    /(?:已簽收|已結清|已送達|已回執|已確認|實收|簽收並結清|confirmed|acked|settled|received|delivered|correlat(?:ed|ion))/i.test(
-      clause,
-    );
-  if (!hasPositiveSettlementOrAck) {
+function isPostRecoveryPositiveSosClause(
+  clause: string,
+  requireSettlement = false,
+): boolean {
+  if (CORE_NEGATIVE_READBACK_PATTERNS.some((re) => re.test(clause))) {
     return false;
   }
-  return !CORE_NEGATIVE_READBACK_PATTERNS.some((re) => re.test(clause));
+  const hasPositiveReceiptOrAck =
+    /(?:已簽收|實收|已收(?:到)?|已回執|已確認|已送達|\b(?:confirmed|acked|acknowledged|received|delivered|correlat(?:ed|ion))\b)/i.test(
+      clause,
+    );
+  const hasPositiveSettlement =
+    /(?:已結清|並結清|簽收並結清|結清完成|已完成結清|\bsettled\b)/i.test(
+      clause,
+    );
+  return requireSettlement
+    ? hasPositiveReceiptOrAck || hasPositiveSettlement
+    : hasPositiveReceiptOrAck || hasPositiveSettlement;
 }
 
 function isNegativeOrMissingReadbackText(
@@ -1070,13 +1227,144 @@ function isNegativeOrMissingReadbackText(
           return true;
         }
       }
-      const hasPostRecoveryPositive = clauses
-        .slice(lastOfflineIdx + 1)
-        .some((clause) => isPostRecoveryPositiveSosClause(clause));
+      const postClauses = clauses.slice(lastOfflineIdx + 1);
+      if (options.field === "observed_server_or_recipient") {
+        const hasReceiptOrAck = postClauses.some((clause) =>
+          /(?:已簽收|實收|已收(?:到)?|已回執|已確認|已送達|\b(?:acked|acknowledged|received|confirmed|delivered)\b)/i.test(
+            clause,
+          ),
+        );
+        const hasSettled = postClauses.some((clause) =>
+          /(?:已結清|並結清|簽收並結清|結清完成|已完成結清|\bsettled\b)/i.test(
+            clause,
+          ),
+        );
+        return !(hasReceiptOrAck && hasSettled);
+      }
+      const hasPostRecoveryPositive = postClauses.some((clause) =>
+        isPostRecoveryPositiveSosClause(clause),
+      );
       return !hasPostRecoveryPositive;
     }
   }
   return CORE_NEGATIVE_READBACK_PATTERNS.some((re) => re.test(trimmed));
+}
+
+function inspectStructuredObservation(
+  value: string,
+  scenario: LifecycleScenarioName,
+  expectedTaskRef: string,
+  utcStartUs: bigint | null,
+  utcEndUs: bigint | null,
+): string | null {
+  const trimmed = value.trim();
+  if (scenario === "order_accept_trip_navigation") {
+    if (
+      /\b(?:pending_acceptance|driver_rejected|not\s+accepted|order\s+(?:rejected|cancelled|canceled|declined|pending))\b/i.test(
+        trimmed,
+      ) ||
+      /(?:拒單|未接單|尚未接單|待接單|接單失敗|訂單已取消)/.test(trimmed) ||
+      /"acceptedAt"\s*:\s*null\b/i.test(trimmed)
+    ) {
+      return "order_not_accepted";
+    }
+  }
+
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      parsed = null;
+    }
+    if (isRecord(parsed)) {
+      const rawStatus =
+        parsed.status ??
+        parsed.taskStatus ??
+        parsed.task_status ??
+        parsed.orderStatus ??
+        parsed.order_status;
+      const normalizedStatus =
+        typeof rawStatus === "string" ? rawStatus.trim().toLowerCase() : "";
+      if (
+        normalizedStatus &&
+        NON_ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedStatus)
+      ) {
+        return "negative_structured_status";
+      }
+      if (
+        parsed.rejectedAt !== undefined &&
+        parsed.rejectedAt !== null &&
+        parsed.rejectedAt !== false
+      ) {
+        return "order_rejected";
+      }
+      if (
+        parsed.rejected_at !== undefined &&
+        parsed.rejected_at !== null &&
+        parsed.rejected_at !== false
+      ) {
+        return "order_rejected";
+      }
+      if (
+        parsed.cancelledAt !== undefined &&
+        parsed.cancelledAt !== null &&
+        parsed.cancelledAt !== false
+      ) {
+        return "order_cancelled";
+      }
+      if (
+        parsed.cancelled_at !== undefined &&
+        parsed.cancelled_at !== null &&
+        parsed.cancelled_at !== false
+      ) {
+        return "order_cancelled";
+      }
+      if (parsed.reasonCode === "driver_rejected") {
+        return "order_rejected";
+      }
+
+      if (scenario === "order_accept_trip_navigation") {
+        const refCandidates = [
+          parsed.orderId,
+          parsed.order_id,
+          parsed.taskId,
+          parsed.task_id,
+        ].filter((v): v is string => typeof v === "string" && v.trim() !== "");
+        if (
+          refCandidates.length > 0 &&
+          !refCandidates.some((v) => v.trim() === expectedTaskRef)
+        ) {
+          return "order_ref_mismatch";
+        }
+        if (
+          rawStatus !== undefined &&
+          (!normalizedStatus ||
+            !ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedStatus))
+        ) {
+          return "order_not_accepted";
+        }
+        const hasAcceptedAtKey =
+          "acceptedAt" in parsed ||
+          "accepted_at" in parsed ||
+          "accepted_at_utc" in parsed;
+        if (hasAcceptedAtKey) {
+          const rawAcceptedAt =
+            parsed.acceptedAt ?? parsed.accepted_at ?? parsed.accepted_at_utc;
+          const parsedAcceptedUs = parseUtcTimestampUs(rawAcceptedAt);
+          if (
+            parsedAcceptedUs === null ||
+            (utcStartUs !== null && parsedAcceptedUs < utcStartUs) ||
+            (utcEndUs !== null && parsedAcceptedUs > utcEndUs)
+          ) {
+            return "invalid_accepted_at";
+          }
+        }
+      }
+    }
+  }
+
+  return null;
 }
 
 function normalizeSensitiveKeyName(key: string): string {
@@ -1125,41 +1413,45 @@ function isValidWeakNetworkRecoveryState(value: unknown): boolean {
   if (isPlaceholderValue(value) || isErasedOrRedactedLiteral(value)) {
     return false;
   }
-  const normalized = (value as string).trim().toLowerCase();
+  const raw = (value as string).trim();
+  const normalized = raw.toLowerCase();
   if (
     /(?:^|[\s_-])(?:online_only|always_online|normal_online)(?:$|[\s_-])/.test(
       normalized,
     ) ||
-    /(?:no|not|never|without|un|failed|still|stayed|remained|permanently)[\s_-]*(?:recover\w*|restor\w*|reconnect\w*|online)/.test(
+    /(?:^|[\s_-])(?:recovering|restoring|reconnecting|retrying|attempting|connecting|initializing|starting|pending|waiting|awaiting|queued|incomplete|unresolved|stalled|blocked|deferred|unrecovered|unrestored|unreconnected)(?:$|[\s_-])/.test(
       normalized,
     ) ||
-    /(?:recover\w*|restor\w*|reconnect\w*)[\s_-]*(?:failed|failure|none|absent|missing|pending|waiting|awaiting|queued|in[\s_-]*progress|incomplete|unresolved|stalled|timeout|timed[\s_-]*out|blocked|deferred|not[\s_-]*(?:observed|yet|completed))/.test(
+    /(?:^|[\s_-])(?:not|never|without|fail(?:ed|ure)?|unable|cannot|stayed|remained|permanently|abort(?:ed)?|cancel(?:led|ed)?|timeout|timed[\s_-]*out|in[\s_-]*progress|ongoing|partial(?:ly)?)(?:$|[\s_-])/.test(
       normalized,
     ) ||
-    /(?:pending|waiting|awaiting|queued|in[\s_-]*progress|incomplete|unresolved|stalled|timeout|timed[\s_-]*out|blocked|deferred)[\s_-]*(?:for[\s_-]*)?(?:recover\w*|restor\w*|reconnect\w*|sync\w*|online)/.test(
+    /(?:^|[\s_-])no[\s_-]*(?:recover\w*|restor\w*|reconnect\w*|online|sync\w*|replay\w*|readback)/.test(
+      normalized,
+    ) ||
+    /(?:recover\w*|restor\w*|reconnect\w*)[\s_-]*(?:none|absent|missing|pending|waiting|awaiting|queued|incomplete|unresolved|stalled|blocked|deferred|fail\w*|not[\s_-]*\w+|never[\s_-]*\w+|attempt\w*|needed|required|requested|planned|scheduled)/.test(
+      normalized,
+    ) ||
+    /(?:^|[\s_-])still[\s_-]*(?:offline|weak|degraded|disconnected|recovering|restoring|reconnecting|pending|waiting|down)/.test(
       normalized,
     ) ||
     /(?:^|[\s_-])(?:offline_only|always_offline|stayed_offline|remained_offline|still_offline)(?:$|[\s_-])/.test(
       normalized,
     ) ||
-    /(?:未|無|沒有|無法)(?:恢復|還原|重連|復原)|(?:等待|尚待|待)恢復|未完成恢復/.test(
-      normalized,
+    /(?:未|無|沒有|無法|尚未)(?:恢復|還原|重連|復原|復網|開始|完成)|(?:恢復|還原|重連|復原|復網)(?:中|失敗|未開始|未完成|逾時|中斷)|(?:正在|等待|尚待|待)(?:恢復|還原|重連|復原|復網)/.test(
+      raw,
     )
   ) {
     return false;
   }
   const hasDegradedOrOffline =
-    /(?:offline|weak|degraded|loss|airplane|disconnected|2g|3g|throttl|no_network)/.test(
+    /(?:^|[\s_-])(?:offline|weak|degraded|loss|airplane|disconnected|2g|3g|throttl\w*|no_network)(?=$|[\s_-])|(?:離線|弱網|斷網|無網路)/.test(
       normalized,
     );
-  const hasPositiveRecovery =
-    /(?:recover(?:ed)?|restor(?:ed|ation)?|reconnect(?:ed|ion)?|back_online|(?:then|to|->)[\s_-]*(?:4g|5g|lte|wifi|online))/.test(
-      normalized,
-    ) &&
-    !/(?:^|[\s_-])recovery[\s_-]*(?:pending|waiting|awaiting|queued|incomplete|blocked|deferred)(?:$|[\s_-])/.test(
+  const hasCompletedRecovery =
+    /(?:^|[\s_-])(?:recovered|restored|reconnected|back[\s_-]*online|online[\s_-]*restored|recovery[\s_-]*(?:complete|completed|succeeded|confirmed|verified|done)|(?:then|to|->)[\s_-]*(?:4g|5g|lte|wifi|wi-fi|online))(?=$|[\s_-])|(?:已恢復|已還原|已重連|已復網|恢復完成|復網完成|已連網)/.test(
       normalized,
     );
-  return hasDegradedOrOffline && hasPositiveRecovery;
+  return hasDegradedOrOffline && hasCompletedRecovery;
 }
 
 function isValidLifecycleNetworkState(value: unknown): boolean {
@@ -1176,7 +1468,7 @@ function isValidLifecycleNetworkState(value: unknown): boolean {
     return false;
   }
   if (
-    /(?:no|not|never|without|un|failed|still|stayed|remained)[\s_-]*(?:recover\w*|restor\w*|reconnect\w*)|(?:recover\w*|restor\w*|reconnect\w*)[\s_-]*(?:failed|pending|waiting|awaiting|incomplete|blocked|deferred)|(?:pending|waiting|awaiting|incomplete|blocked|deferred)[\s_-]*(?:recover\w*|restor\w*|reconnect\w*)|(?:^|[\s_-])(?:offline_only|always_offline|stayed_offline|remained_offline|still_offline)(?:$|[\s_-])|(?:未|無|沒有|無法)(?:恢復|還原|重連|復原)|(?:等待|尚待|待)恢復/.test(
+    /(?:^|[\s_-])(?:recovering|restoring|reconnecting|not_started|in_progress|incomplete|unresolved|stalled|pending|waiting|awaiting|blocked|deferred)(?:$|[\s_-])|(?:no|not|never|without|un|failed|still|stayed|remained)[\s_-]*(?:recover\w*|restor\w*|reconnect\w*)|(?:recover\w*|restor\w*|reconnect\w*)[\s_-]*(?:failed|pending|waiting|awaiting|incomplete|blocked|deferred|not[\s_-]*\w+)|(?:^|[\s_-])(?:offline_only|always_offline|stayed_offline|remained_offline|still_offline)(?:$|[\s_-])|(?:未|無|沒有|無法|尚未)(?:恢復|還原|重連|復原|復網|開始|完成)|(?:恢復|還原|重連|復原|復網)(?:中|失敗|未開始|未完成)|(?:等待|尚待|待)(?:恢復|還原|重連|復原|復網)/.test(
       normalized,
     )
   ) {
@@ -1243,12 +1535,38 @@ function isValidUuid(value: unknown): value is string {
   return typeof value === "string" && UUID_REGEX.test(value);
 }
 
-function parseUtcTimestampMs(value: unknown): number | null {
-  if (typeof value !== "string" || !ISO_UTC_REGEX.test(value)) {
+function parseUtcTimestampUs(value: unknown): bigint | null {
+  if (typeof value !== "string") {
     return null;
   }
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) ? ms : null;
+  const match = ISO_UTC_REGEX.exec(value);
+  if (!match) {
+    return null;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fracRaw = match[7] ?? "";
+  const ms = Date.UTC(year, month - 1, day, hour, minute, second, 0);
+  if (!Number.isFinite(ms)) {
+    return null;
+  }
+  const check = new Date(ms);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+  const micros = BigInt(fracRaw.padEnd(6, "0"));
+  return BigInt(ms) * 1000n + micros;
 }
 
 function isAllowedRedactedValue(value: unknown): boolean {
@@ -1319,10 +1637,10 @@ export function redactDriverEvidenceText(input: string): string {
     (_m, prefix: string, _val: string, suffix: string) =>
       `${prefix}[REDACTED_COORDINATES]${suffix}`,
   );
-  result = result.replace(FORBIDDEN_GPS_COORDS_REGEX, (full) => {
-    const leading = /^[\s([{"':=,]/.test(full) ? full[0] : "";
-    return `${leading}[REDACTED_COORDINATES]`;
-  });
+  result = result.replace(
+    FORBIDDEN_GPS_COORDS_REGEX,
+    (_full, leading: string) => `${leading}[REDACTED_COORDINATES]`,
+  );
   result = redactPii(result);
   return result;
 }
@@ -1693,10 +2011,10 @@ interface ScenarioDetailValidationContext {
   compositeKey: string;
   scenarioPath: string;
   taskRef: string;
-  utcStartMs: number | null;
-  utcEndMs: number | null;
-  devWindowStartMs: number;
-  devWindowEndMs: number;
+  utcStartUs: bigint | null;
+  utcEndUs: bigint | null;
+  devWindowStartUs: bigint | null;
+  devWindowEndUs: bigint | null;
   isolatedSosRecipientRef: string;
   pushError: (
     code: string,
@@ -1715,10 +2033,10 @@ function validateScenarioDetail(
     compositeKey,
     scenarioPath: sPath,
     taskRef,
-    utcStartMs,
-    utcEndMs,
-    devWindowStartMs,
-    devWindowEndMs,
+    utcStartUs,
+    utcEndUs,
+    devWindowStartUs,
+    devWindowEndUs,
     isolatedSosRecipientRef,
     pushError,
   } = ctx;
@@ -1781,6 +2099,30 @@ function validateScenarioDetail(
       const detail = isRecord(rawContainer.navigation_detail)
         ? rawContainer.navigation_detail
         : null;
+      const acceptedStatus =
+        detail && typeof detail.accepted_task_status === "string"
+          ? detail.accepted_task_status.trim().toLowerCase()
+          : "";
+      const acceptedAtUs = detail
+        ? parseUtcTimestampUs(detail.accepted_at_utc)
+        : null;
+      if (
+        !detail ||
+        detail.order_accepted_observed !== true ||
+        !ACCEPTED_DRIVER_TASK_STATUS_SET.has(acceptedStatus) ||
+        acceptedAtUs === null ||
+        (utcStartUs !== null && acceptedAtUs < utcStartUs) ||
+        (utcEndUs !== null && acceptedAtUs > utcEndUs) ||
+        (devWindowStartUs !== null && acceptedAtUs < devWindowStartUs) ||
+        (devWindowEndUs !== null && acceptedAtUs > devWindowEndUs)
+      ) {
+        pushError(
+          "ORDER_ACCEPTANCE_NOT_PROVEN",
+          "background_offline_sos_evidence",
+          `${sPath}.navigation_detail`,
+          `Scenario ${compositeKey} must prove actual order acceptance with accepted_task_status in [${ACCEPTED_DRIVER_TASK_STATUSES.join(", ")}] and accepted_at_utc inside the scenario/device window.`,
+        );
+      }
       if (
         !detail ||
         detail.map_ui_observed !== true ||
@@ -1973,7 +2315,7 @@ function validateScenarioDetail(
           : "";
       if (
         !detail ||
-        !isValidReferenceId(pushId) ||
+        !isValidReferenceId(pushId, { allowSyntheticTaskPrefix: true }) ||
         detail.device_receipt_observed !== true ||
         detail.server_event_correlated !== true
       ) {
@@ -2012,7 +2354,7 @@ function validateScenarioDetail(
       const sosId = isNonEmptyString(detail.sos_event_id)
         ? detail.sos_event_id.trim()
         : "";
-      if (!isValidReferenceId(sosId)) {
+      if (!isValidReferenceId(sosId, { allowSyntheticTaskPrefix: true })) {
         pushError(
           "INVALID_SOS_EVENT_ID",
           "background_offline_sos_evidence",
@@ -2059,19 +2401,19 @@ function validateScenarioDetail(
         );
       }
 
-      const emittedMs = parseUtcTimestampMs(detail.emitted_at_utc);
-      const ingestedMs = parseUtcTimestampMs(detail.server_ingested_at_utc);
-      const ackedMs = parseUtcTimestampMs(detail.recipient_acked_at_utc);
-      const settledMs = parseUtcTimestampMs(detail.recipient_settled_at_utc);
+      const emittedUs = parseUtcTimestampUs(detail.emitted_at_utc);
+      const ingestedUs = parseUtcTimestampUs(detail.server_ingested_at_utc);
+      const ackedUs = parseUtcTimestampUs(detail.recipient_acked_at_utc);
+      const settledUs = parseUtcTimestampUs(detail.recipient_settled_at_utc);
       if (
-        emittedMs === null ||
-        ingestedMs === null ||
-        ackedMs === null ||
-        settledMs === null ||
+        emittedUs === null ||
+        ingestedUs === null ||
+        ackedUs === null ||
+        settledUs === null ||
         !(
-          emittedMs <= ingestedMs &&
-          ingestedMs <= ackedMs &&
-          ackedMs <= settledMs
+          emittedUs <= ingestedUs &&
+          ingestedUs <= ackedUs &&
+          ackedUs <= settledUs
         )
       ) {
         pushError(
@@ -2082,9 +2424,9 @@ function validateScenarioDetail(
         );
       } else {
         if (
-          utcStartMs !== null &&
-          utcEndMs !== null &&
-          (emittedMs < utcStartMs || settledMs > utcEndMs)
+          utcStartUs !== null &&
+          utcEndUs !== null &&
+          (emittedUs < utcStartUs || settledUs > utcEndUs)
         ) {
           pushError(
             "SOS_TIMELINE_OUTSIDE_SCENARIO_WINDOW",
@@ -2094,9 +2436,9 @@ function validateScenarioDetail(
           );
         }
         if (
-          Number.isFinite(devWindowStartMs) &&
-          Number.isFinite(devWindowEndMs) &&
-          (emittedMs < devWindowStartMs || settledMs > devWindowEndMs)
+          devWindowStartUs !== null &&
+          devWindowEndUs !== null &&
+          (emittedUs < devWindowStartUs || settledUs > devWindowEndUs)
         ) {
           pushError(
             "SOS_TIMELINE_OUTSIDE_AUTH_WINDOW",
@@ -2242,7 +2584,7 @@ export function evaluateLiveDriverEvidence(
     vb && isValidBackendVersion(vb.observedBackendVersion)
       ? vb.observedBackendVersion.trim()
       : null;
-  const observedAtMs = vb ? parseUtcTimestampMs(vb.observedAtUtc) : null;
+  const observedAtUs = vb ? parseUtcTimestampUs(vb.observedAtUtc) : null;
 
   if (!vb) {
     pushError(
@@ -2322,7 +2664,7 @@ export function evaluateLiveDriverEvidence(
       const br = isRecord(vb.backendVersionReadback)
         ? vb.backendVersionReadback
         : null;
-      const brAtMs = br ? parseUtcTimestampMs(br.observedAtUtc) : null;
+      const brAtUs = br ? parseUtcTimestampUs(br.observedAtUtc) : null;
       const brSourceStatus = br ? classifyReadbackSource(br.source) : "invalid";
       if (brSourceStatus === "synthetic") {
         pushError(
@@ -2368,8 +2710,8 @@ export function evaluateLiveDriverEvidence(
           br.observedVersion.trim() !== observedBackendVersion) ||
         !isValidSha40(br.observedSha) ||
         (observedRuntimeSha && br.observedSha !== observedRuntimeSha) ||
-        brAtMs === null ||
-        (observedAtMs !== null && brAtMs !== observedAtMs)
+        brAtUs === null ||
+        (observedAtUs !== null && brAtUs !== observedAtUs)
       ) {
         pushError(
           "INVALID_BACKEND_VERSION_READBACK",
@@ -2379,7 +2721,7 @@ export function evaluateLiveDriverEvidence(
         );
       }
     }
-    if (observedAtMs === null) {
+    if (observedAtUs === null) {
       pushError(
         "INVALID_OBSERVED_AT_UTC",
         "live_candidate_sha",
@@ -3172,6 +3514,262 @@ export function evaluateLiveDriverEvidence(
         );
       }
 
+      if (inspection) {
+        let rawInspectionMetaMismatch = false;
+        let rawInspectionSigInvalid = false;
+
+        if (plat === "ANDROID") {
+          if (
+            inspection.info_plist !== undefined ||
+            inspection.profile_consistency !== undefined ||
+            inspection.provisioning_cms_signature !== undefined ||
+            inspection.main_executable_cms_signature !== undefined ||
+            inspection.code_directories !== undefined
+          ) {
+            rawInspectionMetaMismatch = true;
+          }
+          if (inspection.manifest !== undefined) {
+            if (!isRecord(inspection.manifest)) {
+              rawInspectionMetaMismatch = true;
+            } else {
+              const m = inspection.manifest;
+              if (
+                (m.package !== undefined &&
+                  (m.package !== EXPECTED_DRIVER_APP.appIdentifier ||
+                    (isNonEmptyString(inspection.app_identifier) &&
+                      m.package !== inspection.app_identifier))) ||
+                (m.version_name !== undefined &&
+                  ((isNonEmptyString(inspection.app_version) &&
+                    m.version_name !== inspection.app_version) ||
+                    (metaAppVersion && m.version_name !== metaAppVersion) ||
+                    (checkedOutAppVersion &&
+                      m.version_name !== checkedOutAppVersion))) ||
+                (m.version_code !== undefined &&
+                  (typeof m.version_code !== "string" ||
+                    (isNonEmptyString(inspection.app_build_version) &&
+                      m.version_code !== inspection.app_build_version) ||
+                    (metaAppBuildVersion &&
+                      m.version_code !== metaAppBuildVersion) ||
+                    (expectedPlatformBuildVersion &&
+                      m.version_code !== expectedPlatformBuildVersion)))
+              ) {
+                rawInspectionMetaMismatch = true;
+              }
+            }
+          }
+          if (inspection.signature_schemes !== undefined) {
+            if (
+              !Array.isArray(inspection.signature_schemes) ||
+              inspection.signature_schemes.length === 0
+            ) {
+              rawInspectionSigInvalid = true;
+            } else {
+              for (const scheme of inspection.signature_schemes) {
+                if (!isRecord(scheme) || scheme.verified !== true) {
+                  rawInspectionSigInvalid = true;
+                  break;
+                }
+                if (scheme.signers !== undefined) {
+                  if (
+                    !Array.isArray(scheme.signers) ||
+                    scheme.signers.length === 0
+                  ) {
+                    rawInspectionSigInvalid = true;
+                    break;
+                  }
+                  for (const signer of scheme.signers) {
+                    if (
+                      !isRecord(signer) ||
+                      (signer.content_digest_verified !== undefined &&
+                        signer.content_digest_verified !== true) ||
+                      (signer.public_key_matches_certificate !== undefined &&
+                        signer.public_key_matches_certificate !== true)
+                    ) {
+                      rawInspectionSigInvalid = true;
+                      break;
+                    }
+                  }
+                }
+                if (rawInspectionSigInvalid) {
+                  break;
+                }
+              }
+            }
+          }
+          if (
+            inspection.embedded_expo_config !== undefined &&
+            inspection.embedded_expo_config !== null
+          ) {
+            if (!isRecord(inspection.embedded_expo_config)) {
+              rawInspectionMetaMismatch = true;
+            } else {
+              const expo = inspection.embedded_expo_config;
+              if (
+                (expo.slug !== undefined &&
+                  expo.slug !== null &&
+                  expo.slug !== EXPECTED_DRIVER_APP.slug) ||
+                (expo.eas_project_id !== undefined &&
+                  expo.eas_project_id !== null &&
+                  expo.eas_project_id !== EXPECTED_DRIVER_APP.projectId) ||
+                (expo.version !== undefined &&
+                  expo.version !== null &&
+                  ((metaAppVersion && expo.version !== metaAppVersion) ||
+                    (checkedOutAppVersion &&
+                      expo.version !== checkedOutAppVersion))) ||
+                (expo.android_package !== undefined &&
+                  expo.android_package !== null &&
+                  expo.android_package !== EXPECTED_DRIVER_APP.appIdentifier) ||
+                (expo.android_version_code !== undefined &&
+                  expo.android_version_code !== null &&
+                  ((metaAppBuildVersion &&
+                    expo.android_version_code !== metaAppBuildVersion) ||
+                    (expectedPlatformBuildVersion &&
+                      expo.android_version_code !==
+                        expectedPlatformBuildVersion)))
+              ) {
+                rawInspectionMetaMismatch = true;
+              }
+            }
+          }
+        } else {
+          if (
+            inspection.manifest !== undefined ||
+            inspection.signature_schemes !== undefined
+          ) {
+            rawInspectionMetaMismatch = true;
+          }
+          if (inspection.info_plist !== undefined) {
+            if (!isRecord(inspection.info_plist)) {
+              rawInspectionMetaMismatch = true;
+            } else {
+              const plist = inspection.info_plist;
+              if (
+                (plist.CFBundleIdentifier !== undefined &&
+                  (plist.CFBundleIdentifier !==
+                    EXPECTED_DRIVER_APP.appIdentifier ||
+                    (isNonEmptyString(inspection.app_identifier) &&
+                      plist.CFBundleIdentifier !==
+                        inspection.app_identifier))) ||
+                (plist.CFBundleShortVersionString !== undefined &&
+                  ((isNonEmptyString(inspection.app_version) &&
+                    plist.CFBundleShortVersionString !==
+                      inspection.app_version) ||
+                    (metaAppVersion &&
+                      plist.CFBundleShortVersionString !== metaAppVersion) ||
+                    (checkedOutAppVersion &&
+                      plist.CFBundleShortVersionString !==
+                        checkedOutAppVersion))) ||
+                (plist.CFBundleVersion !== undefined &&
+                  ((isNonEmptyString(inspection.app_build_version) &&
+                    plist.CFBundleVersion !== inspection.app_build_version) ||
+                    (metaAppBuildVersion &&
+                      plist.CFBundleVersion !== metaAppBuildVersion) ||
+                    (expectedPlatformBuildVersion &&
+                      plist.CFBundleVersion !== expectedPlatformBuildVersion)))
+              ) {
+                rawInspectionMetaMismatch = true;
+              }
+            }
+          }
+          if (inspection.profile_consistency !== undefined) {
+            if (!isRecord(inspection.profile_consistency)) {
+              rawInspectionSigInvalid = true;
+            } else {
+              const pc = inspection.profile_consistency;
+              if (
+                pc.verified_signer_matches_profile !== undefined &&
+                pc.verified_signer_matches_profile !== true
+              ) {
+                rawInspectionSigInvalid = true;
+              }
+              if (
+                pc.verified_cms_signers_matching_profile_sha256 !== undefined
+              ) {
+                if (
+                  !Array.isArray(
+                    pc.verified_cms_signers_matching_profile_sha256,
+                  ) ||
+                  pc.verified_cms_signers_matching_profile_sha256.length ===
+                    0 ||
+                  pc.verified_cms_signers_matching_profile_sha256.some(
+                    (s) => !isNonEmptyString(s),
+                  )
+                ) {
+                  rawInspectionSigInvalid = true;
+                }
+              }
+              if (pc.signed_entitlement_values_match_profile !== undefined) {
+                if (
+                  !isRecord(pc.signed_entitlement_values_match_profile) ||
+                  Object.values(
+                    pc.signed_entitlement_values_match_profile,
+                  ).some((v) => v !== true)
+                ) {
+                  rawInspectionSigInvalid = true;
+                }
+              }
+            }
+          }
+          for (const cmsSigField of [
+            inspection.provisioning_cms_signature,
+            inspection.main_executable_cms_signature,
+          ]) {
+            if (cmsSigField !== undefined) {
+              if (
+                !isRecord(cmsSigField) ||
+                (cmsSigField.cms_verified !== undefined &&
+                  cmsSigField.cms_verified !== true) ||
+                (cmsSigField.exit_code !== undefined &&
+                  cmsSigField.exit_code !== 0)
+              ) {
+                rawInspectionSigInvalid = true;
+              }
+            }
+          }
+          if (inspection.code_directories !== undefined) {
+            if (
+              !Array.isArray(inspection.code_directories) ||
+              inspection.code_directories.length === 0
+            ) {
+              rawInspectionSigInvalid = true;
+            } else {
+              for (const cd of inspection.code_directories) {
+                if (
+                  !isRecord(cd) ||
+                  (cd.all_executable_pages_match !== undefined &&
+                    cd.all_executable_pages_match !== true) ||
+                  (cd.special_slot_hash_matches !== undefined &&
+                    (!isRecord(cd.special_slot_hash_matches) ||
+                      Object.values(cd.special_slot_hash_matches).some(
+                        (v) => v !== true,
+                      )))
+                ) {
+                  rawInspectionSigInvalid = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        if (rawInspectionMetaMismatch) {
+          pushError(
+            "ARTIFACT_INSPECTION_METADATA_MISMATCH",
+            "native_build_candidate",
+            `${bPath}.artifactReadback.inspection`,
+            `Build ${plat} raw artifact inspection fields (manifest/info_plist/embedded_expo_config) contradict receipt summary.`,
+          );
+        }
+        if (rawInspectionSigInvalid) {
+          pushError(
+            "ARTIFACT_SIGNATURE_NOT_VERIFIED",
+            "native_build_candidate",
+            `${bPath}.artifactReadback.inspection`,
+            `Build ${plat} raw artifact inspection signature/profile consistency checks failed.`,
+          );
+        }
+      }
+
       if (
         isValidUuid(buildId) &&
         buildSourceSha &&
@@ -3279,8 +3877,8 @@ export function evaluateLiveDriverEvidence(
     {
       alias: string;
       os: string;
-      windowStartMs: number;
-      windowEndMs: number;
+      windowStartUs: bigint | null;
+      windowEndUs: bigint | null;
     }
   >();
   const seenAliases = new Set<string>();
@@ -3388,9 +3986,9 @@ export function evaluateLiveDriverEvidence(
         }
       }
 
-      const startMs = parseUtcTimestampMs(dev.authorized_window_start_utc);
-      const endMs = parseUtcTimestampMs(dev.authorized_window_end_utc);
-      if (startMs === null || endMs === null || startMs >= endMs) {
+      const startUs = parseUtcTimestampUs(dev.authorized_window_start_utc);
+      const endUs = parseUtcTimestampUs(dev.authorized_window_end_utc);
+      if (startUs === null || endUs === null || startUs >= endUs) {
         pushError(
           "INVALID_AUTHORIZATION_WINDOW",
           "authorized_android_ios_devices",
@@ -3448,8 +4046,8 @@ export function evaluateLiveDriverEvidence(
       devicesByPlatform.set(plat, {
         alias,
         os: osVal,
-        windowStartMs: startMs ?? Number.NaN,
-        windowEndMs: endMs ?? Number.NaN,
+        windowStartUs: startUs,
+        windowEndUs: endUs,
       });
     }
 
@@ -3465,7 +4063,7 @@ export function evaluateLiveDriverEvidence(
     }
   }
 
-  if (observedAtMs !== null && devicesByPlatform.size > 0) {
+  if (observedAtUs !== null && devicesByPlatform.size > 0) {
     const platformObservedRaw = vb?.platformObservedAtUtc;
     if (platformObservedRaw !== undefined) {
       if (!isRecord(platformObservedRaw)) {
@@ -3477,13 +4075,13 @@ export function evaluateLiveDriverEvidence(
         );
       } else {
         for (const [plat, devInfo] of devicesByPlatform.entries()) {
-          const platTsMs = parseUtcTimestampMs(platformObservedRaw[plat]);
+          const platTsUs = parseUtcTimestampUs(platformObservedRaw[plat]);
           if (
-            platTsMs === null ||
-            (Number.isFinite(devInfo.windowStartMs) &&
-              Number.isFinite(devInfo.windowEndMs) &&
-              (platTsMs < devInfo.windowStartMs ||
-                platTsMs > devInfo.windowEndMs))
+            platTsUs === null ||
+            (devInfo.windowStartUs !== null &&
+              devInfo.windowEndUs !== null &&
+              (platTsUs < devInfo.windowStartUs ||
+                platTsUs > devInfo.windowEndUs))
           ) {
             pushError(
               "OBSERVED_AT_OUTSIDE_AUTH_WINDOW",
@@ -3495,10 +4093,10 @@ export function evaluateLiveDriverEvidence(
         }
         const inAnyWindow = Array.from(devicesByPlatform.values()).some(
           (d) =>
-            Number.isFinite(d.windowStartMs) &&
-            Number.isFinite(d.windowEndMs) &&
-            observedAtMs >= d.windowStartMs &&
-            observedAtMs <= d.windowEndMs,
+            d.windowStartUs !== null &&
+            d.windowEndUs !== null &&
+            observedAtUs >= d.windowStartUs &&
+            observedAtUs <= d.windowEndUs,
         );
         if (!inAnyWindow) {
           pushError(
@@ -3512,9 +4110,9 @@ export function evaluateLiveDriverEvidence(
     } else {
       for (const [plat, d] of devicesByPlatform.entries()) {
         if (
-          Number.isFinite(d.windowStartMs) &&
-          Number.isFinite(d.windowEndMs) &&
-          (observedAtMs < d.windowStartMs || observedAtMs > d.windowEndMs)
+          d.windowStartUs !== null &&
+          d.windowEndUs !== null &&
+          (observedAtUs < d.windowStartUs || observedAtUs > d.windowEndUs)
         ) {
           pushError(
             "OBSERVED_AT_OUTSIDE_AUTH_WINDOW",
@@ -3542,7 +4140,7 @@ export function evaluateLiveDriverEvidence(
   const allRefsByPlatform = new Map<NativePlatform, Set<string>>();
   const scenarioWindowsByPlatform = new Map<
     NativePlatform,
-    Map<LifecycleScenarioName, { startMs: number; endMs: number; path: string }>
+    Map<LifecycleScenarioName, { startUs: bigint; endUs: bigint; path: string }>
   >();
   const pushEventIds = new Set<string>();
   const sosEventIds = new Set<string>();
@@ -3560,18 +4158,21 @@ export function evaluateLiveDriverEvidence(
     outcome: string;
     utcStart: string;
     utcEnd: string;
-    utcStartMs: number | null;
-    utcEndMs: number | null;
-    deviceWindowStartMs: number;
-    deviceWindowEndMs: number;
+    utcStartUs: bigint | null;
+    utcEndUs: bigint | null;
+    deviceWindowStartUs: bigint | null;
+    deviceWindowEndUs: bigint | null;
+    observedClient: string;
     observedServerOrRecipient: string;
+    cleanup: string;
     detailKey: string;
     detailValue: unknown;
     syntheticTaskEventRef: string;
     pushEventId: string | null;
     sosEventId: string | null;
     isolatedSosRecipientRef: string | null;
-    sosSettledAtMs: number | null;
+    sosSettledAtUs: bigint | null;
+    navAcceptedAtUs: bigint | null;
   }> = [];
 
   if (!scenariosRaw) {
@@ -3687,8 +4288,8 @@ export function evaluateLiveDriverEvidence(
         );
       }
 
-      const utcStart = parseUtcTimestampMs(rec.UTC_start);
-      const utcEnd = parseUtcTimestampMs(rec.UTC_end);
+      const utcStart = parseUtcTimestampUs(rec.UTC_start);
+      const utcEnd = parseUtcTimestampUs(rec.UTC_end);
       if (utcStart === null || utcEnd === null || utcStart > utcEnd) {
         pushError(
           "INVALID_SCENARIO_TIMESTAMPS",
@@ -3703,15 +4304,15 @@ export function evaluateLiveDriverEvidence(
           scenarioWindowsByPlatform.set(plat, platWindows);
         }
         platWindows.set(scenarioName as LifecycleScenarioName, {
-          startMs: utcStart,
-          endMs: utcEnd,
+          startUs: utcStart,
+          endUs: utcEnd,
           path: sPath,
         });
         if (
           devInfo &&
-          Number.isFinite(devInfo.windowStartMs) &&
-          Number.isFinite(devInfo.windowEndMs) &&
-          (utcStart < devInfo.windowStartMs || utcEnd > devInfo.windowEndMs)
+          devInfo.windowStartUs !== null &&
+          devInfo.windowEndUs !== null &&
+          (utcStart < devInfo.windowStartUs || utcEnd > devInfo.windowEndUs)
         ) {
           pushError(
             "OUTSIDE_AUTHORIZATION_WINDOW",
@@ -3722,7 +4323,11 @@ export function evaluateLiveDriverEvidence(
         }
       }
 
-      if (!isValidReferenceId(rec.synthetic_task_event_ref)) {
+      if (
+        !isValidReferenceId(rec.synthetic_task_event_ref, {
+          allowSyntheticTaskPrefix: true,
+        })
+      ) {
         pushError(
           "PLACEHOLDER_SCENARIO_FIELD",
           "background_offline_sos_evidence",
@@ -3730,6 +4335,9 @@ export function evaluateLiveDriverEvidence(
           `Scenario ${compositeKey} field synthetic_task_event_ref must be a concrete non-placeholder reference.`,
         );
       }
+      const taskRef = isNonEmptyString(rec.synthetic_task_event_ref)
+        ? rec.synthetic_task_event_ref.trim()
+        : "";
       for (const textField of [
         "expected",
         "observed_client",
@@ -3743,19 +4351,41 @@ export function evaluateLiveDriverEvidence(
             `${sPath}.${textField}`,
             `Scenario ${compositeKey} field ${textField} must be substantive and non-placeholder.`,
           );
-        } else if (
-          textField !== "expected" &&
-          isNegativeOrMissingReadbackText(rec[textField], {
-            scenario: scenarioName as LifecycleScenarioName,
-            field: textField,
-          })
-        ) {
-          pushError(
-            "MISSING_OR_NEGATIVE_READBACK_TEXT",
-            "background_offline_sos_evidence",
-            `${sPath}.${textField}`,
-            `Scenario ${compositeKey} field ${textField} reports missing or negative readback/verification.`,
-          );
+        } else if (textField !== "expected") {
+          if (
+            isNegativeOrMissingReadbackText(rec[textField], {
+              scenario: scenarioName as LifecycleScenarioName,
+              field: textField,
+            })
+          ) {
+            pushError(
+              "MISSING_OR_NEGATIVE_READBACK_TEXT",
+              "background_offline_sos_evidence",
+              `${sPath}.${textField}`,
+              `Scenario ${compositeKey} field ${textField} reports missing or negative readback/verification.`,
+            );
+          } else if (
+            textField === "observed_client" ||
+            textField === "observed_server_or_recipient"
+          ) {
+            const structuredIssue = inspectStructuredObservation(
+              String(rec[textField]),
+              scenarioName as LifecycleScenarioName,
+              taskRef,
+              utcStart,
+              utcEnd,
+            );
+            if (structuredIssue !== null) {
+              pushError(
+                scenarioName === "order_accept_trip_navigation"
+                  ? "ORDER_ACCEPTANCE_NOT_PROVEN"
+                  : "MISSING_OR_NEGATIVE_READBACK_TEXT",
+                "background_offline_sos_evidence",
+                `${sPath}.${textField}`,
+                `Scenario ${compositeKey} field ${textField} indicates failed/incomplete state (${structuredIssue}).`,
+              );
+            }
+          }
         }
       }
       if (isNonEmptyString(rec.observed_server_or_recipient)) {
@@ -3824,9 +4454,6 @@ export function evaluateLiveDriverEvidence(
         }
       }
 
-      const taskRef = isNonEmptyString(rec.synthetic_task_event_ref)
-        ? rec.synthetic_task_event_ref.trim()
-        : "";
       if (taskRef) {
         let platMap = scenarioRefsByPlatform.get(plat);
         if (!platMap) {
@@ -3847,6 +4474,9 @@ export function evaluateLiveDriverEvidence(
         SCENARIO_DETAIL_KEY_MAP[scenarioName as LifecycleScenarioName];
       const pushDetailRec = isRecord(rec.push_detail) ? rec.push_detail : null;
       const sosDetailRec = isRecord(rec.sos_detail) ? rec.sos_detail : null;
+      const navDetailRec = isRecord(rec.navigation_detail)
+        ? rec.navigation_detail
+        : null;
 
       if (evPath && evSha) {
         referencedFilesToCheck.push({
@@ -3869,15 +4499,19 @@ export function evaluateLiveDriverEvidence(
           outcome: typeof rec.outcome === "string" ? rec.outcome : "",
           utcStart: isNonEmptyString(rec.UTC_start) ? rec.UTC_start.trim() : "",
           utcEnd: isNonEmptyString(rec.UTC_end) ? rec.UTC_end.trim() : "",
-          utcStartMs: utcStart,
-          utcEndMs: utcEnd,
-          deviceWindowStartMs: devInfo ? devInfo.windowStartMs : Number.NaN,
-          deviceWindowEndMs: devInfo ? devInfo.windowEndMs : Number.NaN,
+          utcStartUs: utcStart,
+          utcEndUs: utcEnd,
+          deviceWindowStartUs: devInfo ? devInfo.windowStartUs : null,
+          deviceWindowEndUs: devInfo ? devInfo.windowEndUs : null,
+          observedClient: isNonEmptyString(rec.observed_client)
+            ? rec.observed_client.trim()
+            : "",
           observedServerOrRecipient: isNonEmptyString(
             rec.observed_server_or_recipient,
           )
             ? rec.observed_server_or_recipient.trim()
             : "",
+          cleanup: isNonEmptyString(rec.cleanup) ? rec.cleanup.trim() : "",
           detailKey,
           detailValue: rec[detailKey] ?? null,
           syntheticTaskEventRef: taskRef,
@@ -3894,8 +4528,11 @@ export function evaluateLiveDriverEvidence(
             isNonEmptyString(sosDetailRec.isolated_recipient_ref)
               ? sosDetailRec.isolated_recipient_ref.trim()
               : null,
-          sosSettledAtMs: sosDetailRec
-            ? parseUtcTimestampMs(sosDetailRec.recipient_settled_at_utc)
+          sosSettledAtUs: sosDetailRec
+            ? parseUtcTimestampUs(sosDetailRec.recipient_settled_at_utc)
+            : null,
+          navAcceptedAtUs: navDetailRec
+            ? parseUtcTimestampUs(navDetailRec.accepted_at_utc)
             : null,
         });
       }
@@ -3944,10 +4581,10 @@ export function evaluateLiveDriverEvidence(
           compositeKey,
           scenarioPath: sPath,
           taskRef,
-          utcStartMs: utcStart,
-          utcEndMs: utcEnd,
-          devWindowStartMs: devInfo ? devInfo.windowStartMs : Number.NaN,
-          devWindowEndMs: devInfo ? devInfo.windowEndMs : Number.NaN,
+          utcStartUs: utcStart,
+          utcEndUs: utcEnd,
+          devWindowStartUs: devInfo ? devInfo.windowStartUs : null,
+          devWindowEndUs: devInfo ? devInfo.windowEndUs : null,
           isolatedSosRecipientRef,
           pushError,
         },
@@ -4055,7 +4692,7 @@ export function evaluateLiveDriverEvidence(
           for (const [otherScenario, otherWin] of platWindows.entries()) {
             if (
               otherScenario !== "post_test_cleanup" &&
-              cleanupWin.startMs < otherWin.endMs
+              cleanupWin.startUs < otherWin.endUs
             ) {
               pushError(
                 "INVALID_SCENARIO_CHRONOLOGY",
@@ -4069,7 +4706,7 @@ export function evaluateLiveDriverEvidence(
         }
         const authWin = platWindows.get("auth_and_keyboard_input");
         const orderWin = platWindows.get("order_accept_trip_navigation");
-        if (authWin && orderWin && orderWin.startMs < authWin.startMs) {
+        if (authWin && orderWin && orderWin.startUs < authWin.startUs) {
           pushError(
             "INVALID_SCENARIO_CHRONOLOGY",
             "background_offline_sos_evidence",
@@ -4080,7 +4717,7 @@ export function evaluateLiveDriverEvidence(
         if (orderWin) {
           for (const depScenario of orderDependentScenarios) {
             const depWin = platWindows.get(depScenario);
-            if (depWin && depWin.startMs < orderWin.startMs) {
+            if (depWin && depWin.startUs < orderWin.startUs) {
               pushError(
                 "INVALID_SCENARIO_CHRONOLOGY",
                 "background_offline_sos_evidence",
@@ -4394,6 +5031,13 @@ export function evaluateLiveDriverEvidence(
                   field: "observed_server_or_recipient",
                 },
               ) ||
+              inspectStructuredObservation(
+                String(parsedArtifact.observed_server_or_recipient),
+                ref.scenario,
+                ref.syntheticTaskEventRef,
+                ref.utcStartUs,
+                ref.utcEndUs,
+              ) !== null ||
               (ref.observedServerOrRecipient &&
                 String(parsedArtifact.observed_server_or_recipient).trim() !==
                   ref.observedServerOrRecipient)
@@ -4417,6 +5061,58 @@ export function evaluateLiveDriverEvidence(
                   );
                 }
               }
+            }
+            if (parsedArtifact.observed_client !== undefined) {
+              if (
+                !isSubstantiveText(parsedArtifact.observed_client) ||
+                isNegativeOrMissingReadbackText(
+                  parsedArtifact.observed_client,
+                  {
+                    scenario: ref.scenario,
+                    field: "observed_client",
+                  },
+                ) ||
+                inspectStructuredObservation(
+                  String(parsedArtifact.observed_client),
+                  ref.scenario,
+                  ref.syntheticTaskEventRef,
+                  ref.utcStartUs,
+                  ref.utcEndUs,
+                ) !== null ||
+                (ref.observedClient &&
+                  String(parsedArtifact.observed_client).trim() !==
+                    ref.observedClient)
+              ) {
+                mismatches.push("observed_client");
+              } else if (isNonEmptyString(parsedArtifact.observed_client)) {
+                const lowerAttClient = parsedArtifact.observed_client
+                  .trim()
+                  .toLowerCase();
+                for (const [
+                  otherPlat,
+                  otherDev,
+                ] of devicesByPlatform.entries()) {
+                  if (
+                    otherPlat !== ref.platform &&
+                    otherDev.alias.length >= 4 &&
+                    lowerAttClient.includes(otherDev.alias.toLowerCase())
+                  ) {
+                    mismatches.push("observed_client_cross_platform");
+                  }
+                }
+              }
+            }
+            if (
+              parsedArtifact.cleanup !== undefined &&
+              (!isSubstantiveText(parsedArtifact.cleanup) ||
+                isNegativeOrMissingReadbackText(parsedArtifact.cleanup, {
+                  scenario: ref.scenario,
+                  field: "cleanup",
+                }) ||
+                (ref.cleanup &&
+                  String(parsedArtifact.cleanup).trim() !== ref.cleanup))
+            ) {
+              mismatches.push("cleanup");
             }
             if (parsedArtifact.OS !== ref.os) {
               mismatches.push("OS");
@@ -4464,10 +5160,10 @@ export function evaluateLiveDriverEvidence(
                 compositeKey: `${ref.platform}:${ref.scenario}`,
                 scenarioPath: ref.fieldPath,
                 taskRef: ref.syntheticTaskEventRef,
-                utcStartMs: ref.utcStartMs,
-                utcEndMs: ref.utcEndMs,
-                devWindowStartMs: ref.deviceWindowStartMs,
-                devWindowEndMs: ref.deviceWindowEndMs,
+                utcStartUs: ref.utcStartUs,
+                utcEndUs: ref.utcEndUs,
+                devWindowStartUs: ref.deviceWindowStartUs,
+                devWindowEndUs: ref.deviceWindowEndUs,
                 isolatedSosRecipientRef,
                 pushError: (code, gate, fieldPath, message) => {
                   detailErrors.push({ code, gate, path: fieldPath, message });
@@ -4498,7 +5194,7 @@ export function evaluateLiveDriverEvidence(
               mismatches.push("server_readback");
             } else {
               const sr = parsedArtifact.server_readback;
-              const srAtMs = parseUtcTimestampMs(sr.observed_at_utc);
+              const srAtUs = parseUtcTimestampUs(sr.observed_at_utc);
               const receiptId = isNonEmptyString(sr.receipt_id)
                 ? sr.receipt_id.trim()
                 : "";
@@ -4519,20 +5215,42 @@ export function evaluateLiveDriverEvidence(
                   blocksLiveAcceptance: true,
                 });
               }
-              const artifactSosSettledMs =
+              const artifactSosSettledUs =
                 ref.scenario === "offline_sos_recovery_and_settlement" &&
                 isRecord(parsedArtifact.sos_detail)
-                  ? parseUtcTimestampMs(
+                  ? parseUtcTimestampUs(
                       parsedArtifact.sos_detail.recipient_settled_at_utc,
                     )
                   : null;
               const sosReadbackAfterSettlement =
                 ref.scenario !== "offline_sos_recovery_and_settlement" ||
-                (srAtMs !== null &&
-                  ref.sosSettledAtMs !== null &&
-                  srAtMs >= ref.sosSettledAtMs &&
-                  (artifactSosSettledMs === null ||
-                    srAtMs >= artifactSosSettledMs));
+                (srAtUs !== null &&
+                  ref.sosSettledAtUs !== null &&
+                  srAtUs >= ref.sosSettledAtUs &&
+                  (artifactSosSettledUs === null ||
+                    srAtUs >= artifactSosSettledUs));
+              const artifactNavAcceptedUs =
+                ref.scenario === "order_accept_trip_navigation" &&
+                isRecord(parsedArtifact.navigation_detail)
+                  ? parseUtcTimestampUs(
+                      parsedArtifact.navigation_detail.accepted_at_utc,
+                    )
+                  : null;
+              const srAcceptedAtUs =
+                sr.accepted_at_utc !== undefined
+                  ? parseUtcTimestampUs(sr.accepted_at_utc)
+                  : null;
+              const orderReadbackAfterAcceptance =
+                ref.scenario !== "order_accept_trip_navigation" ||
+                (typeof sr.status === "string" &&
+                  ACCEPTED_DRIVER_TASK_STATUS_SET.has(sr.status) &&
+                  srAtUs !== null &&
+                  ref.navAcceptedAtUs !== null &&
+                  srAtUs >= ref.navAcceptedAtUs &&
+                  (artifactNavAcceptedUs === null ||
+                    srAtUs >= artifactNavAcceptedUs) &&
+                  (sr.accepted_at_utc === undefined ||
+                    srAcceptedAtUs === ref.navAcceptedAtUs));
               const srValid =
                 (srSourceStatus === "valid" ||
                   srSourceStatus === "unverifiable") &&
@@ -4546,14 +5264,15 @@ export function evaluateLiveDriverEvidence(
                   (sr.status === "acked_and_settled" &&
                     sr.recipient_ref === ref.isolatedSosRecipientRef)) &&
                 sosReadbackAfterSettlement &&
-                srAtMs !== null &&
-                (ref.utcStartMs === null ||
-                  ref.utcEndMs === null ||
-                  (srAtMs >= ref.utcStartMs && srAtMs <= ref.utcEndMs)) &&
-                (!Number.isFinite(ref.deviceWindowStartMs) ||
-                  !Number.isFinite(ref.deviceWindowEndMs) ||
-                  (srAtMs >= ref.deviceWindowStartMs &&
-                    srAtMs <= ref.deviceWindowEndMs));
+                orderReadbackAfterAcceptance &&
+                srAtUs !== null &&
+                (ref.utcStartUs === null ||
+                  ref.utcEndUs === null ||
+                  (srAtUs >= ref.utcStartUs && srAtUs <= ref.utcEndUs)) &&
+                (ref.deviceWindowStartUs === null ||
+                  ref.deviceWindowEndUs === null ||
+                  (srAtUs >= ref.deviceWindowStartUs &&
+                    srAtUs <= ref.deviceWindowEndUs));
               if (!srValid) {
                 mismatches.push("server_readback");
               } else {

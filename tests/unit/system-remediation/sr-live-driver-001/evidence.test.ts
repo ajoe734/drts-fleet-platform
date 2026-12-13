@@ -231,6 +231,9 @@ function makeScenarioRecord(
       break;
     case "order_accept_trip_navigation":
       record.navigation_detail = {
+        order_accepted_observed: true,
+        accepted_task_status: "accepted",
+        accepted_at_utc: `2026-12-13T10:${minute}:10Z`,
         map_ui_observed: true,
         external_navigation_return_observed: true,
         server_order_readback_observed: true,
@@ -341,7 +344,9 @@ function makeAttachmentPayload(
     UTC_start: scenario.UTC_start,
     UTC_end: scenario.UTC_end,
     synthetic_task_event_ref: scenario.synthetic_task_event_ref,
+    observed_client: scenario.observed_client,
     observed_server_or_recipient: scenario.observed_server_or_recipient,
+    cleanup: scenario.cleanup,
     server_readback: {
       source: "cloud_run_api_readback",
       receipt_id: `SR-${scenario.platform}-${scenario.scenario.toUpperCase()}-001`,
@@ -349,9 +354,14 @@ function makeAttachmentPayload(
       status:
         scenario.scenario === "offline_sos_recovery_and_settlement"
           ? "acked_and_settled"
-          : "confirmed",
+          : scenario.scenario === "order_accept_trip_navigation"
+            ? "accepted"
+            : "confirmed",
       readback_observed: true,
       observed_at_utc: scenario.UTC_end,
+      ...(scenario.navigation_detail
+        ? { accepted_at_utc: scenario.navigation_detail.accepted_at_utc }
+        : {}),
       ...(scenario.sos_detail
         ? { recipient_ref: scenario.sos_detail.isolated_recipient_ref }
         : {}),
@@ -2502,6 +2512,556 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
       expect(xNetRes.errors.map((e) => e.code)).toContain(
         "INCOMPLETE_PROCESS_KILL_EVIDENCE",
       );
+    });
+  });
+
+  describe("round-4 hardening (Codex findings on 174b01c8c)", () => {
+    const runRound4Case = (
+      mutatePre?: (bundle: DriverLiveEvidenceBundleInput) => void,
+      mutateAttachment?: (
+        index: number,
+        payload: Record<string, unknown>,
+      ) => boolean,
+    ) => {
+      const tmpDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "sr-live-driver-r4-"),
+      );
+      try {
+        const bundle = makeValidBundle();
+        mutatePre?.(bundle);
+        const { evidenceRoot, bundlePath, env } = materializeEvidenceBundle(
+          bundle,
+          tmpDir,
+        );
+        if (mutateAttachment) {
+          let changed = false;
+          for (let i = 0; i < bundle.scenarios.length; i += 1) {
+            const scenario = bundle.scenarios[i]!;
+            const fullPath = path.join(
+              evidenceRoot,
+              scenario.redacted_evidence_path,
+            );
+            const payload = JSON.parse(
+              fs.readFileSync(fullPath, "utf8"),
+            ) as Record<string, unknown>;
+            if (mutateAttachment(i, payload)) {
+              const raw = JSON.stringify(payload);
+              fs.writeFileSync(fullPath, raw, "utf8");
+              scenario.redacted_evidence_sha256 = sha256Hex(raw);
+              changed = true;
+            }
+          }
+          if (changed) {
+            fs.writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+          }
+        }
+        return loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    it("detects and redacts coordinates delimited by CJK and ASCII punctuation without echoing raw values", () => {
+      const cjkCoord = "lat=25.0330，lng=121.5654。";
+
+      // 1a. Main bundle scenarios[18].observed_client with CJK punctuation
+      const mainRes = runRound4Case((b) => {
+        b.scenarios[18]!.observed_client += ` ${cjkCoord}`;
+      });
+      expect(mainRes.passed).toBe(false);
+      expect(mainRes.liveAcceptanceEligible).toBe(false);
+      expect(mainRes.canAutoRecordAcceptance).toBe(false);
+      expect(mainRes.errors.map((e) => e.code)).toContain(
+        "SENSITIVE_DATA_LEAK",
+      );
+      expect(mainRes.sensitiveLeaks.map((l) => l.category)).toContain(
+        "raw_gps_coordinates",
+      );
+      const mainSummary = formatEvaluationFailureSummary(mainRes);
+      expect(mainSummary).not.toContain("25.0330");
+      expect(mainSummary).not.toContain("121.5654");
+
+      // 1b. Attachment [18].note with CJK punctuation
+      const attRes = runRound4Case(undefined, (idx, p) => {
+        if (idx === 18) {
+          p.note = cjkCoord;
+          return true;
+        }
+        return false;
+      });
+      expect(attRes.passed).toBe(false);
+      expect(attRes.liveAcceptanceEligible).toBe(false);
+      expect(attRes.canAutoRecordAcceptance).toBe(false);
+      expect(attRes.errors.map((e) => e.code)).toContain("SENSITIVE_DATA_LEAK");
+      expect(attRes.sensitiveLeaks.map((l) => l.category)).toContain(
+        "raw_gps_coordinates",
+      );
+
+      // 1c. Blocking unverifiedDeclarations[0].message must not echo raw coords anywhere
+      expect(redactDriverEvidenceText(cjkCoord)).not.toContain("25.0330");
+      expect(redactDriverEvidenceText(cjkCoord)).not.toContain("121.5654");
+
+      const declBundle = makeValidBundle();
+      declBundle.unverifiedDeclarations = [
+        {
+          code: "NO_PROOF",
+          gate: "bundle",
+          path: "$",
+          message: cjkCoord,
+          blocksLiveAcceptance: true,
+        },
+      ];
+      const declRes = evaluateLiveDriverEvidence(declBundle);
+      expect(declRes.passed).toBe(false);
+      expect(declRes.canAutoRecordAcceptance).toBe(false);
+      for (const err of declRes.errors) {
+        expect(err.message).not.toContain("25.0330");
+        expect(err.message).not.toContain("121.5654");
+      }
+      for (const item of declRes.unverifiedItems) {
+        expect(item.message).not.toContain("25.0330");
+        expect(item.message).not.toContain("121.5654");
+      }
+      const declSummary = formatEvaluationFailureSummary(declRes);
+      expect(declSummary).not.toContain("25.0330");
+      expect(declSummary).not.toContain("121.5654");
+
+      // 1d. ASCII sentence period and bare CJK coordinate pair
+      const asciiPeriod = "lat=25.0330. lng=121.5654.";
+      expect(redactDriverEvidenceText(asciiPeriod)).not.toContain("25.0330");
+      expect(redactDriverEvidenceText(asciiPeriod)).not.toContain("121.5654");
+      expect(
+        detectSensitiveDataLeaks({ note: asciiPeriod }).length,
+      ).toBeGreaterThan(0);
+
+      const bareCjkPair = "座標（25.0330，121.5654）。";
+      expect(redactDriverEvidenceText(bareCjkPair)).not.toContain("25.0330");
+      expect(redactDriverEvidenceText(bareCjkPair)).not.toContain("121.5654");
+      expect(
+        detectSensitiveDataLeaks({ note: bareCjkPair }).length,
+      ).toBeGreaterThan(0);
+
+      // 1e. Positive control: already-masked CJK-delimited coordinates remain clean
+      const maskedCjk =
+        "lat=[REDACTED_COORDINATES]，lng=[REDACTED_COORDINATES]。";
+      expect(detectSensitiveDataLeaks({ note: maskedCjk })).toEqual([]);
+      expect(redactDriverEvidenceText(maskedCjk)).toBe(maskedCjk);
+    });
+
+    it("rejects negative readback sources, synthetic ref IDs, NOT_GRANTED consent, and uncontracted bare readback sources while preserving valid test trip refs", () => {
+      // 2a. versionBinding.backendVersionReadback.source = "No readback available"
+      const noBackSrc = runRound4Case((b) => {
+        b.versionBinding.backendVersionReadback!.source =
+          "No readback available";
+      });
+      expect(noBackSrc.passed).toBe(false);
+      expect(noBackSrc.liveAcceptanceEligible).toBe(false);
+      expect(noBackSrc.canAutoRecordAcceptance).toBe(false);
+      expect(noBackSrc.errors.map((e) => e.code)).toContain(
+        "INVALID_BACKEND_VERSION_READBACK",
+      );
+
+      // 2b. Attachment [18].server_readback.source = "No readback available"
+      const noAttSrc = runRound4Case(undefined, (idx, p) => {
+        if (idx === 18) {
+          (p.server_readback as Record<string, unknown>).source =
+            "No readback available";
+          return true;
+        }
+        return false;
+      });
+      expect(noAttSrc.passed).toBe(false);
+      expect(noAttSrc.liveAcceptanceEligible).toBe(false);
+      expect(noAttSrc.canAutoRecordAcceptance).toBe(false);
+      expect(noAttSrc.errors.map((e) => e.code)).toContain(
+        "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+      );
+
+      // 2c. Both backendVersionReadback and all 22 attachment server_readback sources = "No readback available"
+      const noAllSrc = runRound4Case(
+        (b) => {
+          b.versionBinding.backendVersionReadback!.source =
+            "No readback available";
+        },
+        (_idx, p) => {
+          (p.server_readback as Record<string, unknown>).source =
+            "No readback available";
+          return true;
+        },
+      );
+      expect(noAllSrc.passed).toBe(false);
+      expect(noAllSrc.liveAcceptanceEligible).toBe(false);
+      expect(noAllSrc.canAutoRecordAcceptance).toBe(false);
+      expect(noAllSrc.errors.map((e) => e.code)).toContain(
+        "INVALID_BACKEND_VERSION_READBACK",
+      );
+      expect(noAllSrc.errors.map((e) => e.code)).toContain(
+        "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+      );
+
+      // 2d. Synthetic fixture refs in authorization_window_ref and receipt_id
+      const synWin = runRound4Case((b) => {
+        b.devices[0]!.authorization_window_ref = "synthetic_unit_fixture";
+      });
+      expect(synWin.passed).toBe(false);
+      expect(synWin.liveAcceptanceEligible).toBe(false);
+      expect(synWin.errors.map((e) => e.code)).toContain(
+        "INVALID_DEVICE_METADATA",
+      );
+
+      const synReceipt = runRound4Case(undefined, (idx, p) => {
+        if (idx === 18) {
+          (p.server_readback as Record<string, unknown>).receipt_id =
+            "synthetic_unit_fixture";
+          return true;
+        }
+        return false;
+      });
+      expect(synReceipt.passed).toBe(false);
+      expect(synReceipt.liveAcceptanceEligible).toBe(false);
+      expect(synReceipt.errors.map((e) => e.code)).toContain(
+        "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+      );
+
+      // 2e. isolatedSosRecipientConsentRef = "NOT_GRANTED"
+      const notGranted = runRound4Case((b) => {
+        b.testEnvironment.isolatedSosRecipientConsentRef = "NOT_GRANTED";
+      });
+      expect(notGranted.passed).toBe(false);
+      expect(notGranted.liveAcceptanceEligible).toBe(false);
+      expect(notGranted.errors.map((e) => e.code)).toContain(
+        "INVALID_TEST_ENVIRONMENT_REF",
+      );
+
+      // 2f. Uncontracted source containing only bare "readback" blocks as unverified
+      const bareReadbackBack = runRound4Case((b) => {
+        b.versionBinding.backendVersionReadback!.source =
+          "custom_readback_note";
+      });
+      expect(bareReadbackBack.passed).toBe(false);
+      expect(bareReadbackBack.liveAcceptanceEligible).toBe(false);
+      expect(
+        bareReadbackBack.unverifiedItems
+          .filter((u) => u.blocksLiveAcceptance)
+          .map((u) => u.code),
+      ).toContain("BACKEND_VERSION_READBACK_SOURCE_UNVERIFIABLE");
+
+      const bareReadbackAtt = runRound4Case(undefined, (idx, p) => {
+        if (idx === 18) {
+          (p.server_readback as Record<string, unknown>).source =
+            "custom_readback_note";
+          return true;
+        }
+        return false;
+      });
+      expect(bareReadbackAtt.passed).toBe(false);
+      expect(bareReadbackAtt.liveAcceptanceEligible).toBe(false);
+      expect(
+        bareReadbackAtt.unverifiedItems
+          .filter((u) => u.blocksLiveAcceptance)
+          .map((u) => u.code),
+      ).toContain("SERVER_READBACK_SOURCE_UNVERIFIABLE");
+
+      // 2g. Positive control: valid synthetic test trip refs remain accepted
+      const validOrderRef = runRound4Case();
+      expect(validOrderRef.passed).toBe(true);
+      expect(validOrderRef.liveAcceptanceEligible).toBe(true);
+      expect(validOrderRef.canAutoRecordAcceptance).toBe(false);
+
+      const validSynOrderRef = runRound4Case((b) => {
+        const sameOrder = new Set<LifecycleScenarioName>([
+          "order_accept_trip_navigation",
+          "proof_photo_capture_and_readback",
+          "foreground_background_lockscreen",
+          "weak_network_offline_recovery",
+          "process_kill_and_reopen",
+          "device_reboot_recovery",
+        ]);
+        for (const s of b.scenarios) {
+          if (s.platform === "ANDROID" && sameOrder.has(s.scenario)) {
+            s.synthetic_task_event_ref = "SYNTHETIC-ORDER-AND-001";
+          }
+        }
+      });
+      expect(validSynOrderRef.passed).toBe(true);
+      expect(validSynOrderRef.liveAcceptanceEligible).toBe(true);
+      expect(validSynOrderRef.canAutoRecordAcceptance).toBe(false);
+    });
+
+    it("rejects rejected/pending_acceptance order readbacks and contradicting attachment observed_client while keeping accepted order positives", () => {
+      // 3a. JSON rejected order in scenarios[4].observed_server_or_recipient
+      const rejectedOrder = runRound4Case((b) => {
+        b.scenarios[4]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-AND-001",
+          status: "rejected",
+          acceptedAt: null,
+        });
+      });
+      expect(rejectedOrder.passed).toBe(false);
+      expect(rejectedOrder.liveAcceptanceEligible).toBe(false);
+      expect(rejectedOrder.canAutoRecordAcceptance).toBe(false);
+
+      // 3b. JSON pending_acceptance order in scenarios[4].observed_server_or_recipient
+      const pendingOrder = runRound4Case((b) => {
+        b.scenarios[4]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-AND-001",
+          status: "pending_acceptance",
+          acceptedAt: null,
+        });
+      });
+      expect(pendingOrder.passed).toBe(false);
+      expect(pendingOrder.liveAcceptanceEligible).toBe(false);
+      expect(pendingOrder.canAutoRecordAcceptance).toBe(false);
+
+      // 3c. Attachment [16].observed_client = "Push not received"
+      const pushNegAtt = runRound4Case(undefined, (idx, p) => {
+        if (idx === 16) {
+          p.observed_client = "Push not received";
+          return true;
+        }
+        return false;
+      });
+      expect(pushNegAtt.passed).toBe(false);
+      expect(pushNegAtt.liveAcceptanceEligible).toBe(false);
+      expect(pushNegAtt.canAutoRecordAcceptance).toBe(false);
+      expect(pushNegAtt.errors.map((e) => e.code)).toContain(
+        "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+      );
+
+      // 3d. Structured navigation_detail acceptance gate & order_accept attachment status
+      const navFlagFalse = runRound4Case((b) => {
+        b.scenarios[4]!.navigation_detail!.order_accepted_observed = false;
+      });
+      expect(navFlagFalse.passed).toBe(false);
+      expect(navFlagFalse.errors.map((e) => e.code)).toContain(
+        "ORDER_ACCEPTANCE_NOT_PROVEN",
+      );
+
+      for (const nonAcceptedStatus of ["rejected", "pending_acceptance"]) {
+        const res = runRound4Case((b) => {
+          b.scenarios[4]!.navigation_detail!.accepted_task_status =
+            nonAcceptedStatus;
+        });
+        expect(res.passed).toBe(false);
+        expect(res.errors.map((e) => e.code)).toContain(
+          "ORDER_ACCEPTANCE_NOT_PROVEN",
+        );
+      }
+
+      const genericConfirmedAtt = runRound4Case(undefined, (idx, p) => {
+        if (idx === 4) {
+          (p.server_readback as Record<string, unknown>).status = "confirmed";
+          return true;
+        }
+        return false;
+      });
+      expect(genericConfirmedAtt.passed).toBe(false);
+      expect(genericConfirmedAtt.errors.map((e) => e.code)).toContain(
+        "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+      );
+
+      // 3e. Positive control: JSON accepted order with valid acceptedAt passes
+      const acceptedOrder = runRound4Case((b) => {
+        b.scenarios[4]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-AND-001",
+          status: "accepted",
+          acceptedAt: "2026-12-13T10:12:10Z",
+        });
+      });
+      expect(acceptedOrder.passed).toBe(true);
+      expect(acceptedOrder.liveAcceptanceEligible).toBe(true);
+      expect(acceptedOrder.canAutoRecordAcceptance).toBe(false);
+      expect(acceptedOrder.errors).toEqual([]);
+    });
+
+    it("rejects SOS post-recovery settlement failure, sub-ms early readback, and incomplete weak-network recovery while keeping valid positives", () => {
+      // 4a. SOS Chinese settlement failure & English unreceived
+      const zhSettleFail = runRound4Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient =
+          "離線時接收端未收到，恢復網路後接收端已簽收，結清失敗";
+      });
+      expect(zhSettleFail.passed).toBe(false);
+      expect(zhSettleFail.liveAcceptanceEligible).toBe(false);
+      expect(zhSettleFail.errors.map((e) => e.code)).toContain(
+        "MISSING_OR_NEGATIVE_READBACK_TEXT",
+      );
+
+      const enUnreceived = runRound4Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient =
+          "Not received while offline, after recovery still unreceived";
+      });
+      expect(enUnreceived.passed).toBe(false);
+      expect(enUnreceived.liveAcceptanceEligible).toBe(false);
+      expect(enUnreceived.errors.map((e) => e.code)).toContain(
+        "MISSING_OR_NEGATIVE_READBACK_TEXT",
+      );
+
+      // 4b. Sub-ms early SOS readback (.000100Z < settled .000900Z) fails
+      const subMsEarly = runRound4Case(
+        (b) => {
+          b.scenarios[18]!.sos_detail!.recipient_settled_at_utc =
+            "2026-12-13T10:19:40.000900Z";
+        },
+        (idx, p) => {
+          if (idx === 18) {
+            (p.server_readback as Record<string, unknown>).observed_at_utc =
+              "2026-12-13T10:19:40.000100Z";
+            return true;
+          }
+          return false;
+        },
+      );
+      expect(subMsEarly.passed).toBe(false);
+      expect(subMsEarly.liveAcceptanceEligible).toBe(false);
+      expect(subMsEarly.errors.map((e) => e.code)).toContain(
+        "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+      );
+
+      // 4c. Equal-microsecond SOS readback (.000900Z == settled .000900Z) passes
+      const subMsEqual = runRound4Case(
+        (b) => {
+          b.scenarios[18]!.sos_detail!.recipient_settled_at_utc =
+            "2026-12-13T10:19:40.000900Z";
+        },
+        (idx, p) => {
+          if (idx === 18) {
+            (p.server_readback as Record<string, unknown>).observed_at_utc =
+              "2026-12-13T10:19:40.000900Z";
+            return true;
+          }
+          return false;
+        },
+      );
+      expect(subMsEqual.passed).toBe(true);
+      expect(subMsEqual.liveAcceptanceEligible).toBe(true);
+      expect(subMsEqual.canAutoRecordAcceptance).toBe(false);
+
+      // 4d. Incomplete weak-network states rejected
+      for (const badState of [
+        "offline_recovering",
+        "weak_network_recovery_not_started",
+      ]) {
+        const res = runRound4Case((b) => {
+          b.scenarios[10]!.lifecycle_detail!.network_state = badState;
+        });
+        expect(res.passed).toBe(false);
+        expect(res.liveAcceptanceEligible).toBe(false);
+        expect(res.errors.map((e) => e.code)).toContain(
+          "INVALID_OFFLINE_NETWORK_STATE",
+        );
+      }
+
+      // 4e. Positive controls: staged English SOS & completed recovery states pass
+      const enPositive = runRound4Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient =
+          "Not received while offline, after recovery received, acked, and settled";
+      });
+      expect(enPositive.passed).toBe(true);
+      expect(enPositive.liveAcceptanceEligible).toBe(true);
+      expect(enPositive.canAutoRecordAcceptance).toBe(false);
+
+      const completedRecovery = runRound4Case((b) => {
+        b.scenarios[10]!.lifecycle_detail!.network_state =
+          "weak_network_recovery_completed";
+      });
+      expect(completedRecovery.passed).toBe(true);
+      expect(completedRecovery.liveAcceptanceEligible).toBe(true);
+      expect(completedRecovery.canAutoRecordAcceptance).toBe(false);
+    });
+
+    it("rejects internal build receipt inspection contradictions across Android manifest/signature_schemes and iOS info_plist/profile_consistency while keeping consistent receipts valid", () => {
+      // 5a. Android manifest.version_code mismatch
+      const badManifest = runRound4Case((b) => {
+        b.buildReceipt!.builds![0]!.artifactReadback!.inspection!.manifest = {
+          package: EXPECTED_DRIVER_APP.appIdentifier,
+          version_name: "0.1.0",
+          version_code: "2",
+        };
+      });
+      expect(badManifest.passed).toBe(false);
+      expect(badManifest.liveAcceptanceEligible).toBe(false);
+      expect(badManifest.errors.map((e) => e.code)).toContain(
+        "ARTIFACT_INSPECTION_METADATA_MISMATCH",
+      );
+
+      // 5b. Android signature_schemes verified=false
+      const badSigSchemes = runRound4Case((b) => {
+        b.buildReceipt!.builds![0]!.artifactReadback!.inspection!.signature_schemes =
+          [{ version: 2, verified: false }];
+      });
+      expect(badSigSchemes.passed).toBe(false);
+      expect(badSigSchemes.liveAcceptanceEligible).toBe(false);
+      expect(badSigSchemes.errors.map((e) => e.code)).toContain(
+        "ARTIFACT_SIGNATURE_NOT_VERIFIED",
+      );
+
+      // 5c. iOS info_plist.CFBundleShortVersionString mismatch
+      const badInfoPlist = runRound4Case((b) => {
+        b.buildReceipt!.builds![1]!.artifactReadback!.inspection!.info_plist = {
+          CFBundleShortVersionString: "9.9.9",
+        };
+      });
+      expect(badInfoPlist.passed).toBe(false);
+      expect(badInfoPlist.liveAcceptanceEligible).toBe(false);
+      expect(badInfoPlist.errors.map((e) => e.code)).toContain(
+        "ARTIFACT_INSPECTION_METADATA_MISMATCH",
+      );
+
+      // 5d. iOS profile_consistency.verified_signer_matches_profile=false
+      const badProfileCons = runRound4Case((b) => {
+        b.buildReceipt!.builds![1]!.artifactReadback!.inspection!.profile_consistency =
+          {
+            verified_signer_matches_profile: false,
+          };
+      });
+      expect(badProfileCons.passed).toBe(false);
+      expect(badProfileCons.liveAcceptanceEligible).toBe(false);
+      expect(badProfileCons.errors.map((e) => e.code)).toContain(
+        "ARTIFACT_SIGNATURE_NOT_VERIFIED",
+      );
+
+      // 5e. Positive control: consistent raw inspection fields pass
+      const validInspection = runRound4Case((b) => {
+        const andInsp =
+          b.buildReceipt!.builds![0]!.artifactReadback!.inspection!;
+        andInsp.manifest = {
+          package: EXPECTED_DRIVER_APP.appIdentifier,
+          version_name: EXPECTED_DRIVER_APP.appVersion,
+          version_code: EXPECTED_DRIVER_APP.androidVersionCode,
+        };
+        andInsp.signature_schemes = [
+          {
+            version: 2,
+            verified: true,
+            signers: [
+              {
+                content_digest_verified: true,
+                public_key_matches_certificate: true,
+              },
+            ],
+          },
+        ];
+
+        const iosInsp =
+          b.buildReceipt!.builds![1]!.artifactReadback!.inspection!;
+        iosInsp.info_plist = {
+          CFBundleIdentifier: EXPECTED_DRIVER_APP.appIdentifier,
+          CFBundleShortVersionString: EXPECTED_DRIVER_APP.appVersion,
+          CFBundleVersion: EXPECTED_DRIVER_APP.iosBuildNumber,
+        };
+        iosInsp.profile_consistency = {
+          verified_signer_matches_profile: true,
+          verified_cms_signers_matching_profile_sha256: ["a".repeat(64)],
+          signed_entitlement_values_match_profile: {
+            "aps-environment": true,
+          },
+          aps_entitlement_present_in_executable: true,
+        };
+      });
+      expect(validInspection.passed).toBe(true);
+      expect(validInspection.liveAcceptanceEligible).toBe(true);
+      expect(validInspection.canAutoRecordAcceptance).toBe(false);
+      expect(validInspection.errors).toEqual([]);
     });
   });
 });
