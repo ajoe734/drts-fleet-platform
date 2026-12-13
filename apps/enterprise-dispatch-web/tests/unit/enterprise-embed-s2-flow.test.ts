@@ -70,7 +70,7 @@ function routes(simulateAuthority = false) {
   });
   return {
     load,
-    page: async (path: string, bookingId = "unknown", orderId?: string) => {
+    page: async (path: string, bookingId?: string, orderId?: string) => {
       const route = load<{
         default: (props: unknown) => Promise<React.ReactElement>;
       }>(resolve(root, "app/embed", path, "page.tsx"));
@@ -221,9 +221,48 @@ function bookingApi() {
     } as contracts.BookingRecord,
     status: 200,
     posts: [] as RequestInit[],
+    previews: [] as contracts.CreateTenantBookingCommand[],
+    failures: new Map<string, number>(),
+    passengers: [
+      {
+        passengerId: "p1",
+        fullName: "Jordan",
+        employeeNo: "A01",
+        activeFlag: true,
+        tenantId: booking.tenantId,
+      },
+      {
+        passengerId: "p2",
+        fullName: "Jordan",
+        employeeNo: "B02",
+        activeFlag: true,
+        tenantId: booking.tenantId,
+      },
+    ],
+    addresses: [
+      {
+        addressId: "a1",
+        addressName: "HQ",
+        addressText: "West gate",
+        activeFlag: true,
+        tenantId: booking.tenantId,
+      },
+      {
+        addressId: "a2",
+        addressName: "Hotel",
+        addressText: "East gate",
+        activeFlag: true,
+        tenantId: booking.tenantId,
+      },
+    ],
+    bookings: [] as contracts.BookingRecord[][],
+    upcoming: true,
+    loseResponse: false,
   };
   fetchBoundary.mockImplementation(async (input, init) => {
     const path = new URL(input).pathname;
+    const status = state.failures.get(path);
+    if (status) return new Response(null, { status });
     switch (path) {
       case "/api/auth/session":
         return respond({ active: true, identity: state.identity });
@@ -245,17 +284,9 @@ function bookingApi() {
           ],
         });
       case "/api/tenant/passengers":
-        return respond([
-          { activeFlag: true, tenantId: booking.tenantId, fullName: "Jordan" },
-        ]);
+        return respond(state.passengers);
       case "/api/tenant/addresses":
-        return respond([
-          {
-            activeFlag: true,
-            tenantId: booking.tenantId,
-            addressText: "West gate",
-          },
-        ]);
+        return respond(state.addresses);
       case "/api/tenant/cost-centers/OPS/quota":
         return respond({
           periodKey: "2099-02",
@@ -263,6 +294,7 @@ function bookingApi() {
           usage: { amountMinorRemaining: 500000 },
         });
       case "/api/tenant/bookings/fare-preview":
+        state.previews.push(JSON.parse(String(init?.body)));
         return respond({
           quotedFare: { currency: "TWD", amountMinor: 122500 },
           inputSnapshot: {
@@ -279,21 +311,35 @@ function bookingApi() {
       case "/api/tenant/approval-rules/evaluate":
         return respond({ outcome: { decision: state.decision } });
       case "/api/tenant/bookings":
+        if (init?.method === "GET") {
+          const page = Number(new URL(input).searchParams.get("page") ?? 1);
+          return respond({
+            items: state.bookings[page - 1] ?? [],
+            pagination: { page, totalPages: state.bookings.length },
+          });
+        }
         state.posts.push(init!);
+        if (state.loseResponse) {
+          state.loseResponse = false;
+          state.quota = "block";
+          throw new TypeError("Lost booking response");
+        }
         return respond(state.result);
       case "/api/tenant/dashboard":
         return respond({
           tenantId: booking.tenantId,
-          upcomingBookings: [
-            {
-              bookingId: booking.bookingId,
-              orderId: booking.orderId,
-              serviceProduct: "enterprise_dispatch",
-              status: "assigned",
-              pickupAddress: "Start",
-              dropoffAddress: "End",
-            },
-          ],
+          upcomingBookings: !state.upcoming
+            ? []
+            : [
+                {
+                  bookingId: booking.bookingId,
+                  orderId: booking.orderId,
+                  serviceProduct: "enterprise_dispatch",
+                  status: "assigned",
+                  pickupAddress: "Start",
+                  dropoffAddress: "End",
+                },
+              ],
         });
       case "/api/tenant/bookings/booking-001":
         return state.status === 200
@@ -311,7 +357,7 @@ const { default: Layout } = app.load<typeof import("@/app/embed/layout")>(
 );
 const wrapped = (children: React.ReactElement) =>
   React.createElement(Layout, { children });
-async function toReview() {
+async function toReview(fromDirectory = false) {
   const view = render(wrapped(await app.page("new")));
   const change = (name: string, value: string) =>
     fireEvent.change(view.container.querySelector(`[name="${name}"]`)!, {
@@ -321,9 +367,24 @@ async function toReview() {
     /Foreign center|tenant-session|session-01|EB-7K2E1D/,
   );
   change("passengerMode", "other");
-  change("passenger", "Jordan");
-  change("pickup", "West gate");
-  change("dropoff", "East gate");
+  if (fromDirectory) {
+    const options = view.container.querySelectorAll(
+      'select[name="passengerId"] option',
+    );
+    expect([...options].map((row) => row.textContent)).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/Jordan.*A01/),
+        expect.stringMatching(/Jordan.*B02/),
+      ]),
+    );
+    change("passengerId", "p1");
+    change("pickupAddressId", "a1");
+    change("dropoffAddressId", "a2");
+  } else {
+    change("passenger", "Jordan");
+    change("pickup", "West gate");
+    change("dropoff", "East gate");
+  }
   change("onsiteContactPhone", "0900000000");
   change("reservationDate", "2099-02-01");
   change("reservationTime", "10:00");
@@ -625,3 +686,276 @@ it.each([
   expect(view.container.querySelector("form")).toBeNull();
   expect(fetchBoundary).toHaveBeenCalledTimes(1);
 });
+
+async function actionDraft() {
+  const { getEmbedAccess } = app.load<
+    typeof import("@/app/embed/access.server")
+  >(resolve(root, "app/embed/access.server.ts"));
+  const actions = app.load<typeof import("@/app/embed/actions")>(
+    resolve(root, "app/embed/actions.ts"),
+  );
+  const access = await getEmbedAccess();
+  if (access.kind !== "handoff-ok") throw Error("Expected App access");
+  const fields = new FormData();
+  Object.entries({
+    pickup: "West gate",
+    dropoff: "East gate",
+    passenger: "Jordan",
+    passengerMode: "other",
+    reservationDate: "2099-02-01",
+    reservationTime: "10:00",
+    vehicle: "van",
+    onsiteContactPhone: "0900000000",
+    costCenterCode: "OPS",
+    passengerId: "p1",
+    pickupAddressId: "a1",
+    dropoffAddressId: "a2",
+  }).forEach(([name, value]) => fields.set(name, value));
+  return {
+    fields,
+    review: () => actions.reviewEmbedBooking(access.binding, fields),
+    confirm: (review: import("@/app/embed/actions").EmbedReviewData) =>
+      actions.submitEmbedBooking(
+        access.binding,
+        fields,
+        review.version,
+        review.idempotencyKey,
+      ),
+  };
+}
+
+it("keeps distinct directory IDs from the actual controls through both previews and creation", async () => {
+  const state = bookingApi();
+  await toReview(true);
+  submit();
+  await waitFor(() => expect(state.posts).toHaveLength(1));
+  expect(state.previews).toHaveLength(2);
+  for (const command of [
+    ...state.previews,
+    JSON.parse(String(state.posts[0]?.body)),
+  ]) {
+    expect(command).toMatchObject({
+      passengerId: "p1",
+      pickupAddressId: "a1",
+      dropoffAddressId: "a2",
+      passenger: { name: "Jordan" },
+      pickup: { address: "West gate" },
+      dropoff: { address: "East gate" },
+    });
+  }
+});
+
+it("restores directory choices on edit and clears only the IDs edited manually", async () => {
+  const state = bookingApi();
+  const view = await toReview(true);
+  view.rerender(wrapped(await app.page("new")));
+  const form = view.container.querySelector("form")!;
+  const data = () => Object.fromEntries(new FormData(form));
+  expect(data()).toMatchObject({
+    passengerId: "p1",
+    pickupAddressId: "a1",
+    dropoffAddressId: "a2",
+  });
+  fireEvent.change(form.elements.namedItem("passenger")!, {
+    target: { value: "Guest" },
+  });
+  fireEvent.change(form.elements.namedItem("pickup")!, {
+    target: { value: "New pickup" },
+  });
+  expect(data()).toMatchObject({
+    passengerId: "",
+    pickupAddressId: "",
+    dropoffAddressId: "a2",
+  });
+  fireEvent.change(form.elements.namedItem("dropoff")!, {
+    target: { value: "New dropoff" },
+  });
+  push.mockClear();
+  fireEvent.click(screen.getByRole("button", { name: "前往確認頁" }));
+  await waitFor(() => expect(push).toHaveBeenCalledWith("/embed/review"));
+  view.rerender(wrapped(await app.page("review")));
+  submit();
+  await waitFor(() => expect(state.posts).toHaveLength(1));
+  const command = JSON.parse(String(state.posts[0]?.body));
+  expect(command.passenger.name).toBe("Guest");
+  for (const id of ["passengerId", "pickupAddressId", "dropoffAddressId"]) {
+    expect(state.previews.at(-1)).not.toHaveProperty(id);
+    expect(command).not.toHaveProperty(id);
+  }
+});
+
+it.each([
+  "disabled passenger",
+  "disabled pickup",
+  "foreign dropoff",
+  "foreign passenger",
+  "renamed",
+  "self",
+  "unknown",
+])(
+  "rejects inconsistent directory data before review and confirmation (%s)",
+  async (reason) => {
+    const state = bookingApi();
+    const form = await actionDraft();
+    const reviewed = await form.review();
+    if (reviewed.kind !== "review") throw Error("Expected directory review");
+    if (reason === "disabled passenger")
+      state.passengers[0]!.activeFlag = false;
+    if (reason === "disabled pickup") state.addresses[0]!.activeFlag = false;
+    if (reason === "foreign dropoff")
+      state.addresses[1]!.tenantId = "other-tenant";
+    if (reason === "foreign passenger")
+      state.passengers[0]!.tenantId = "other-tenant";
+    if (reason === "renamed") state.addresses[0]!.addressText = "Replacement";
+    if (reason === "self") form.fields.set("passengerMode", "self");
+    if (reason === "unknown") form.fields.set("passengerId", "missing");
+    expect(await form.confirm(reviewed)).toMatchObject({ kind: "invalid" });
+    expect(await form.review()).toMatchObject({ kind: "invalid" });
+    expect(state.previews).toHaveLength(1);
+    expect(state.posts).toHaveLength(0);
+  },
+);
+
+it("replays the original POST after losing the response to the last available ride", async () => {
+  const state = bookingApi();
+  await toReview();
+  state.loseResponse = true;
+  submit();
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "無法確認送單結果",
+  );
+  submit();
+  await waitFor(() => expect(state.posts).toHaveLength(2));
+  expect(state.posts[1]?.body).toBe(state.posts[0]?.body);
+  expect(new Headers(state.posts[1]?.headers).get("idempotency-key")).toBe(
+    new Headers(state.posts[0]?.headers).get("idempotency-key"),
+  );
+  expect(replace).toHaveBeenCalledWith(
+    "/embed/submitted?bookingId=booking-001&orderId=order-001",
+  );
+});
+
+it("finds an already started trip outside the upcoming dashboard on home and parameterless trip", async () => {
+  const state = bookingApi();
+  state.upcoming = false;
+  state.record.orderStatus = "on_trip";
+  state.record.approvalState = "approved";
+  state.record.reservationWindowStart = new Date(
+    Date.now() - 600000,
+  ).toISOString();
+  state.bookings = [
+    [
+      { ...state.record, tenantId: "other", bookingId: "foreign" },
+      { ...state.record, partnerId: "partner", bookingId: "partner" },
+      {
+        ...state.record,
+        businessDispatchSubtype: "credit_card_airport_transfer",
+        bookingId: "card",
+      },
+      {
+        ...state.record,
+        orderStatus: "assigned",
+        bookingId: "future",
+        reservationWindowStart: "2099-09-01T12:00:00Z",
+      },
+    ],
+    [state.record],
+  ];
+  const view = render(await app.page("home"));
+  expect
+    .soft(
+      view.container.querySelector(
+        'a[href="/embed/trip?bookingId=booking-001"]',
+      ),
+    )
+    .not.toBeNull();
+  view.rerender(await app.page("trip"));
+  expect(
+    view.container.querySelector('[data-booking-status="on_trip"]'),
+  ).not.toBeNull();
+  expect(view.container.textContent).toContain(booking.bookingId);
+});
+it.each(["empty", "terminal", "partner", "other tenant", "other product"])(
+  "keeps an %s list out of the active trip",
+  async (reason) => {
+    const state = bookingApi();
+    state.upcoming = false;
+    state.record.orderStatus = "on_trip";
+    if (reason === "terminal") state.record.orderStatus = "completed";
+    if (reason === "partner") state.record.partnerEntrySlug = "p";
+    if (reason === "other tenant") state.record.tenantId = "foreign";
+    if (reason === "other product")
+      state.record.businessDispatchSubtype = "credit_card_airport_transfer";
+    if (reason !== "empty") state.bookings = [[state.record]];
+    const view = render(await app.page("home"));
+    expect(view.container.querySelector('a[href^="/embed/trip"]')).toBeNull();
+    view.rerender(await app.page("trip"));
+    expect(view.container.textContent).toContain("目前沒有進行中的行程");
+    expect(view.container.textContent).not.toContain(booking.passenger.name);
+  },
+);
+
+const failures = [
+  [401, "reauth-required"],
+  [403, "unsupported-host"],
+  [503, "degraded"],
+] as const;
+it.each(failures)(
+  "handles upstream %i on the dashboard, booking list and directory",
+  async (status, reason) => {
+    const state = bookingApi();
+    for (const [page, endpoint] of [
+      ["home", "dashboard"],
+      ["home", "bookings"],
+      ["new", "passengers"],
+      ["new", "addresses"],
+      ["new", "cost-centers"],
+    ] as const) {
+      state.failures.set("/api/tenant/" + endpoint, status);
+      const view = render(wrapped(await app.page(page)));
+      expect
+        .soft(
+          view.container
+            .querySelector("[data-embed-state]")
+            ?.getAttribute("data-embed-state"),
+          endpoint,
+        )
+        .toBe(reason);
+      expect
+        .soft(
+          view.container.querySelector('a[href="/embed/new"],form'),
+          endpoint,
+        )
+        .toBeNull();
+      state.failures.clear();
+      view.unmount();
+    }
+  },
+);
+it.each(failures)(
+  "prevents creation on %i from every preview endpoint",
+  async (status, reason) => {
+    const state = bookingApi();
+    const form = await actionDraft();
+    const confirmed = await form.review();
+    if (confirmed.kind !== "review") throw Error("Expected review");
+    for (const endpoint of [
+      "cost-centers/OPS/quota",
+      "bookings/fare-preview",
+      "quotas/preview",
+      "approval-rules/evaluate",
+    ]) {
+      state.failures.set("/api/tenant/" + endpoint, status);
+      const result = await form.review();
+      expect.soft(result, endpoint).toMatchObject({ kind: "denied", reason });
+      expect
+        .soft(
+          await form.confirm(result.kind === "review" ? result : confirmed),
+          endpoint,
+        )
+        .toMatchObject({ kind: "denied", reason });
+      state.failures.clear();
+    }
+    expect(state.posts).toHaveLength(0);
+  },
+);
