@@ -6,12 +6,13 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from time import sleep
 
 from common import hold_jsonl_lock
-from control_plane.domain.chair_policy import open_task_blockers
+from control_plane.domain.chair_policy import open_task_blockers, validate_string_list
 from control_plane.domain.dispatch_policy import acceptance_review_snapshot
 from control_plane.domain.worker_lifecycle import is_active_worker
 from control_plane.infra.approval_repo import ApprovalRepository
@@ -22,29 +23,34 @@ UNIT = "drts-supervisor.service"
 
 
 def reviewed_release(task: dict) -> str | None:
+    previous_owners = task.get("previous_owners", [])
     if (task.get("phase") != "Tooling" or not str(task.get("id")).startswith("ORCH-")
             or task.get("external_gate") or task.get("acceptance_review_request")
             or task.get("task_class") != "implementation"
-            or task.get("owner") in (None, task.get("reviewer"))
-            or task.get("reviewer") in (task.get("previous_owners") or [])
+            or not validate_string_list(previous_owners) or task.get("reviewer") in previous_owners
             or not acceptance_review_snapshot(task)):
         return None
-    evidence = task.get("acceptance_evidence") or {}
-    if not isinstance(evidence, dict) or set(task.get("required_acceptance") or []) - set(evidence) != {
-        "active_release_dispatch_verified"
-    }:
+    evidence = task.get("acceptance_evidence")
+    gates = task.get("required_acceptance")
+    if (not isinstance(evidence, dict) or not validate_string_list(gates)
+            or set(gates) - set(evidence) != {"active_release_dispatch_verified"}):
         return None
-    proof = evidence.get("review_ci_merge") or {}
-    if (not isinstance(proof, dict) or proof.get("base") != "dev" or not proof.get("review_run")
-            or not proof.get("tree") or not str(task.get("pr_url")).startswith(
+    proof = evidence.get("review_ci_merge")
+    if (not isinstance(proof, dict) or proof.get("base") != "dev"
+            or not isinstance(proof.get("tree"), str) or not re.fullmatch(r"[0-9a-f]{40}", proof["tree"])
+            or not str(task.get("pr_url")).startswith(
                 "https://github.com/ajoe734/drts-fleet-platform/pull/")):
         return None
     for k in ("candidate_sha", "candidate_generation", "reviewed_sha", "reviewer", "ci_sha",
               "ci_status", "merge_sha", "pr_url"):
         if not task.get(k) or task[k] != proof.get(k):
             return None
-    receipt = task.get("worker_outcomes", {}).get(proof["review_run"], {})
-    if (receipt.get("command") != "approve" or receipt.get("outcome") != "advanced"
+    run_id = proof.get("review_run")
+    outcomes = task.get("worker_outcomes")
+    if not isinstance(run_id, str) or not run_id.strip() or not isinstance(outcomes, dict):
+        return None
+    receipt = outcomes.get(run_id)
+    if (not isinstance(receipt, dict) or receipt.get("command") != "approve" or receipt.get("outcome") != "advanced"
             or receipt.get("role") != "reviewer" or receipt.get("agent") != task["reviewer"]
             or any(receipt.get(k) != task[k] for k in ("candidate_sha", "candidate_generation"))):
         return None

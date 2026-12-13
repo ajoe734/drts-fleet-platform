@@ -151,6 +151,19 @@ class Idle(unittest.TestCase):
                      ("merge_sha", "d"*40), ("ci_sha", "e"*40), ("phase", "Product"), ("status", "blocked")):
             self.assertIsNone(rel.reviewed_release(dict(t, **{k: v})), k)
 
+    def test_release_rejects_malformed_proof_and_gate_fields(self):
+        t = self.release()
+        for field, value in (("previous_owners", 1), ("required_acceptance", [["active_release_dispatch_verified"]]),
+                             ("worker_outcomes", None), ("worker_outcomes", {"rev": None})):
+            with self.subTest(field=field, value=value):
+                self.assertIsNone(rel.reviewed_release(dict(t, **{field: value})))
+        proof = t["acceptance_evidence"]["review_ci_merge"]
+        for value in (["c" * 40], "short", "z" * 40):
+            with self.subTest(tree=value), patch.dict(proof, tree=value):
+                self.assertIsNone(rel.reviewed_release(t))
+        with patch.dict(proof, review_run=" "), patch.dict(t["worker_outcomes"], {" ": t["worker_outcomes"]["rev"]}):
+            self.assertIsNone(rel.reviewed_release(t))
+
     @patch.object(rt.subprocess, "run")
     def test_opt_in_single_offer(self, run):
         t = self.release()
@@ -262,6 +275,38 @@ class IdleCI(unittest.TestCase):
 
     def test_launch_failures_do_not_alternate_or_starve_ci(self):
         self.check_offers(subprocess.CalledProcessError(1, "systemd-run"))
+
+    def test_invalid_review_receipt_skips_only_that_release(self):
+        initial = self.board
+        for run_id, outcomes in (({"id": "rev"}, None), (["rev"], None), ("missing", None),
+                                 ("rev", []), ("rev", {"rev": ["approve"]}), ("rev", None)):
+            with self.subTest(run_id=run_id, outcomes=outcomes):
+                first, second = Idle.release(), Idle.release()
+                evidence = first.pop("acceptance_evidence")
+                evidence["review_ci_merge"]["review_run"] = run_id
+                second.update(id="ORCH-NEXT", merge_sha="d" * 40)
+                second["acceptance_evidence"]["review_ci_merge"]["merge_sha"] = second["merge_sha"]
+                board = dict(initial, tasks=[*initial["tasks"], first, second])
+                self.fixture.path.write_text(json.dumps(board))
+                result = rt.run_task_board_command(
+                    self.config, "record-acceptance", [first["id"], "merge evidence"],
+                    environ={"AI_NAME": "Supervisor", "ACCEPTANCE_EVIDENCE_JSON": json.dumps(evidence)})
+                self.assertTrue(result.ok, result.error)
+                self.board = rt.load_status(self.config)
+                recorded = self.board["tasks"][-2]
+                self.assertEqual(recorded["acceptance_evidence"], evidence)
+                if outcomes is not None:
+                    recorded["worker_outcomes"] = outcomes
+                self.state["deadlock_recovery"] = {"idle": {"since": past(301)}}
+                with patch.object(rt.subprocess, "run") as launch, patch.object(
+                        github_bus, "gh_json", side_effect=self.fixture.observe) as reads:
+                    self.check()
+                expected = first if run_id == "rev" and outcomes is None else second
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[0][-3], expected["id"])
+                self.assertEqual(self.state["deadlock_recovery"]["release_attempts"],
+                                 {expected["merge_sha"]: expected["id"]})
+                self.assertEqual(reads.call_count, 2)
 
     def test_green_observation_waits_for_explicit_chair_decision(self):
         before = self.fixture.path.read_bytes()
