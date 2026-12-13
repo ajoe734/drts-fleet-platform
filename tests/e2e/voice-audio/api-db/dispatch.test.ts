@@ -1,8 +1,14 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import type {
+  BookingQualification,
+  VoiceResolvedLocation,
+} from "@drts/contracts";
 import type { Pool } from "pg";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { DatabaseService } from "../../../../apps/api/src/common/db";
 import { computePayloadHash } from "../../../../apps/api/src/common/idempotency";
+import { assertAutonomousServiceArea } from "../../../../apps/api/src/modules/service-area/autonomous-service-area";
+import { ServiceAreaService } from "../../../../apps/api/src/modules/service-area/service-area.service";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
 import {
   assertDispatchRun,
@@ -24,7 +30,7 @@ const fixture: VoiceAudioFixture = {
   routeProfileVersion: 1,
   queueId: "queue",
   serviceAreaId: "area",
-  areaCode: "area",
+  areaCode: "AUDIO_RUN",
   driverId: "driver",
   vehicleId: "vehicle",
   agentId: "agent",
@@ -33,6 +39,76 @@ const fixture: VoiceAudioFixture = {
   pickup: { lat: 24.92, lng: 121.23 },
   dropoff: { lat: 24.921, lng: 121.231 },
 };
+
+const qualifiedAt = new Date().toISOString();
+const validUntil = new Date(Date.now() + 120_000).toISOString();
+function location(
+  label: string,
+  point: typeof fixture.pickup,
+): VoiceResolvedLocation {
+  return {
+    rawText: label,
+    selectedCandidateId: randomUUID(),
+    entranceId: null,
+    resolutionVersion: "v1",
+    validUntil,
+    address: {
+      ...point,
+      address: label,
+      normalizedAddress: label,
+      geocodeConfidence: "exact",
+      resolvedAt: qualifiedAt,
+      coordinateSource: "provider_candidate",
+    },
+  };
+}
+const payload = {
+  pickupLocation: location("Synthetic pickup", fixture.pickup),
+  dropoffLocation: location("Synthetic dropoff", fixture.dropoff),
+  timing: { mode: "on_demand" },
+  passengerCount: 1,
+  luggageCount: 0,
+};
+const areas = new ServiceAreaService();
+beforeAll(async () => {
+  const actor = { actorId: fixture.brandId, actorType: "system" as const };
+  const { record } = await areas.createServiceArea(
+    {
+      areaCode: fixture.areaCode,
+      displayName: "Synthetic",
+      geometry: { type: "circle", center: fixture.pickup, radiusMeters: 1_000 },
+      serviceProductTypes: ["taxi_realtime"],
+      effectiveFrom: qualifiedAt,
+    },
+    actor,
+  );
+  await areas.publishServiceArea(record.serviceAreaId, {}, actor);
+});
+
+function qualify(
+  pickup = payload.pickupLocation,
+  dropoff = payload.dropoffLocation,
+): BookingQualification {
+  return {
+    resourceScopeId: fixture.scopeId,
+    scopeVersion: 1,
+    runtimeProfileCode: "ordinary_taxi",
+    serviceProductCode: "taxi_realtime",
+    requestedAt: qualifiedAt,
+    timeZone: "Asia/Taipei",
+    timingMode: "on_demand",
+    pickup: structuredClone(pickup),
+    dropoff: structuredClone(dropoff),
+    serviceArea: areas.evaluate({
+      serviceProductType: "taxi_realtime",
+      pickup: pickup.address,
+      dropoff: dropoff.address,
+      requestedAt: qualifiedAt,
+    }),
+    validatedAt: qualifiedAt,
+    validUntil,
+  };
+}
 
 const input = {
   sessionId: "session",
@@ -53,10 +129,11 @@ const input = {
       proposalId: "proposal-id",
       taskRef: "task-ref",
       proposalVersion: 1,
-      payload: { passengerCount: 1 },
+      payload,
       policyVersion: "voice-audio-d1",
-      payloadHash:
-        "1d7bf322c0db2ee75ee7b50397a2ea9da14cf38a72b612edb434f9890eff6030",
+      payloadHash: createHash("sha256")
+        .update(JSON.stringify(payload))
+        .digest("hex"),
       readbackVersion: "v1",
       authoritativeReadback: "Synthetic booking",
     },
@@ -160,6 +237,7 @@ function booking({ missingCommand = false } = {}) {
       payload: { reason: "caller_hangup" },
     },
   } as const;
+  const qualification = qualify();
   const order = {
     orderId: input.orderId,
     callId: row.call_id,
@@ -179,10 +257,13 @@ function booking({ missingCommand = false } = {}) {
       validationReference: input.proposalRef,
       policyVersion: prepared.policyVersion,
     },
-    bookingQualification: {
-      resourceScopeId: fixture.scopeId,
-      serviceArea: { serviceAreaCodes: [fixture.areaCode] },
-    },
+    dispatchSemantics: "realtime",
+    timingMode: qualification.timingMode,
+    runtimeProfileCode: qualification.runtimeProfileCode,
+    serviceProductCode: qualification.serviceProductCode,
+    pickup: structuredClone(qualification.pickup.address),
+    dropoff: structuredClone(qualification.dropoff.address),
+    bookingQualification: qualification,
   };
   const job = {
     orderId: input.orderId,
@@ -196,13 +277,16 @@ function booking({ missingCommand = false } = {}) {
     taskId: "task",
     driverId: fixture.driverId,
     vehicleId: fixture.vehicleId,
+    serviceProductCode: order.serviceProductCode,
+    bookingQualification: qualification,
+    bookingRequirements: order.bookingRequirements,
   };
   const assignment = {
-    ...link,
+    ...structuredClone(link),
     status: "assigned",
     acceptanceDeadline: expires.toISOString(),
   };
-  const task = { ...link, status: "pending_acceptance" };
+  const task = { ...structuredClone(link), status: "pending_acceptance" };
   const graph = {
     orders: [order],
     dispatchJobs: [job],
@@ -489,6 +573,175 @@ describe("confirmed booking ownership (offline PG row boundary)", () => {
   });
 });
 
+describe("confirmed locations and service area (offline PG row boundary)", () => {
+  const outside = location("Synthetic outside", { lat: 24.93, lng: 121.18 });
+
+  it.each(["order", "order and qualification", "assignment", "task"] as const)(
+    "rejects a replacement outside dropoff on the %s after closure",
+    async (node) => {
+      const b = booking();
+      const before = await b.readInitial();
+      b.hangup();
+      const closed = await b.readInitial();
+      assertHangupReplay(before, closed, await b.readInitial());
+      const changed = qualify(payload.pickupLocation, outside);
+      expect(changed.serviceArea).toMatchObject({
+        decision: "not_serviceable",
+        serviceAreaCodes: [fixture.areaCode],
+        stops: [{ decision: "serviceable" }, { decision: "not_serviceable" }],
+      });
+      expect(() => assertAutonomousServiceArea(changed.serviceArea)).toThrow();
+      if (node === "order" || node === "order and qualification") {
+        b.order.dropoff = outside.address;
+        if (node === "order and qualification")
+          b.order.bookingQualification = changed;
+      } else {
+        b[node].bookingQualification = changed;
+      }
+      await expect(b.readInitial()).rejects.toThrow(
+        /qualification|service area/,
+      );
+    },
+  );
+
+  it.each(["pickup", "dropoff"] as const)(
+    "rejects a different in-area %s even when the whole dispatch agrees",
+    async (kind) => {
+      const b = booking();
+      const point = location("Replacement", { lat: 24.922, lng: 121.232 });
+      const changed =
+        kind === "pickup"
+          ? qualify(point)
+          : qualify(payload.pickupLocation, point);
+      assertAutonomousServiceArea(changed.serviceArea);
+      b.order[kind] = point.address;
+      for (const target of [b.order, b.task, b.assignment]) {
+        target.bookingQualification = structuredClone(changed);
+      }
+      await expect(b.readInitial()).rejects.toThrow(
+        /qualification|service area/,
+      );
+      b.pending();
+      await expect(b.read(false)).rejects.toThrow(/qualification|service area/);
+    },
+  );
+
+  it.each([
+    [
+      "overall decision",
+      (q) => {
+        q.serviceArea.decision = "manual_review";
+      },
+    ],
+    [
+      "overall area",
+      (q) => {
+        q.serviceArea.serviceAreaCodes = ["other"];
+      },
+    ],
+    [
+      "service product",
+      (q) => {
+        q.serviceArea.serviceProductType = "taxi_reservation";
+      },
+    ],
+    [
+      "pickup decision",
+      (q) => {
+        q.serviceArea.stops[0]!.decision = "manual_review";
+      },
+    ],
+    [
+      "dropoff decision",
+      (q) => {
+        q.serviceArea.stops[1]!.decision = "not_serviceable";
+      },
+    ],
+    [
+      "pickup area",
+      (q) => {
+        q.serviceArea.stops[0]!.serviceAreaCodes = ["other"];
+      },
+    ],
+    [
+      "dropoff area",
+      (q) => {
+        q.serviceArea.stops[1]!.serviceAreaCodes = [];
+      },
+    ],
+    [
+      "dropoff coordinates",
+      (q) => {
+        q.serviceArea.stops[1]!.location = fixture.pickup;
+      },
+    ],
+    [
+      "duplicate pickup",
+      (q) => {
+        q.serviceArea.stops[1]!.kind = "pickup";
+      },
+    ],
+    [
+      "missing dropoff",
+      (q) => {
+        q.serviceArea.stops.pop();
+      },
+    ],
+    [
+      "pickup candidate",
+      (q) => {
+        q.pickup.selectedCandidateId = "other";
+      },
+    ],
+    [
+      "dropoff entrance",
+      (q) => {
+        q.dropoff.entranceId = "other";
+      },
+    ],
+  ] satisfies [string, (qualification: BookingQualification) => void][])(
+    "rejects changed %s before dispatch",
+    async (_, change) => {
+      const b = booking();
+      b.pending();
+      change(b.order.bookingQualification);
+      await expect(b.read(false)).rejects.toThrow(
+        /qualification|service.area/i,
+      );
+    },
+  );
+
+  it.each(["assignment", "task"] as const)(
+    "rejects a different or missing qualification on the current %s, including recovery",
+    async (node) => {
+      const b = booking();
+      b[node].bookingQualification.resourceScopeId = "other";
+      await expect(b.read(false)).rejects.toThrow("qualification");
+      Reflect.deleteProperty(b[node], "bookingQualification");
+      await expect(b.readInitial()).rejects.toThrow("qualification");
+    },
+  );
+
+  it("detects a coordinated qualification replacement without exposing locations", async () => {
+    const b = booking();
+    const before = await b.readInitial();
+    expect(JSON.stringify(before)).not.toContain(
+      payload.pickupLocation.selectedCandidateId,
+    );
+    b.hangup();
+    const closed = await b.readInitial();
+    for (const target of [b.order, b.assignment, b.task]) {
+      target.bookingQualification.serviceArea.evaluatedAt = new Date(
+        0,
+      ).toISOString();
+    }
+    const after = await b.readInitial();
+    expect(() => assertHangupReplay(before, closed, after)).toThrow(
+      "changed the committed booking",
+    );
+  });
+});
+
 describe("booking dispatch readback (offline PG row boundary)", () => {
   it("allows the authorized booking before dispatch with no offer yet", async () => {
     const { pending, read } = booking();
@@ -516,6 +769,10 @@ describe("booking dispatch readback (offline PG row boundary)", () => {
       ...assignment,
       ...history,
       status: "cancelled",
+      bookingQualification: {
+        ...assignment.bookingQualification,
+        scopeVersion: 0,
+      },
       acceptanceDeadline: new Date(0).toISOString(),
     });
     graph.driverTasks.unshift({ ...task, ...history, status: "cancelled" });

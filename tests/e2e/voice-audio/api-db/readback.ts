@@ -14,6 +14,7 @@ import {
   OwnedMobilityRepository,
   type OwnedOrderActionContext,
 } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import { assertAutonomousServiceArea } from "../../../../apps/api/src/modules/service-area/autonomous-service-area";
 import { VoiceBookingAuthorizationService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import {
   VoiceBookingRepository,
@@ -188,12 +189,62 @@ function matchesVoiceOrder(
     (!input.presentation ||
       (input.presentation.callId === callId &&
         order.bookingActor.principalId === input.presentation.principalId)) &&
-    (order.tenantId === null || order.tenantId === fixture.tenantId) &&
-    order.bookingQualification?.resourceScopeId === fixture.scopeId &&
-    order.bookingQualification.serviceArea.serviceAreaCodes.includes(
-      fixture.areaCode,
-    )
+    (order.tenantId === null || order.tenantId === fixture.tenantId)
   );
+}
+
+function verifyQualification(
+  order: OwnedOrderRecord,
+  fixture: VoiceAudioFixture,
+  { payload }: VoiceProposalRecord,
+) {
+  const qualification = order.bookingQualification;
+  const timing = payload.timing;
+  requireState(
+    qualification?.resourceScopeId === fixture.scopeId &&
+      qualification.runtimeProfileCode === "ordinary_taxi" &&
+      order.runtimeProfileCode === qualification.runtimeProfileCode &&
+      order.serviceProductCode === qualification.serviceProductCode &&
+      timing && typeof timing === "object" && "mode" in timing &&
+      timing.mode === qualification.timingMode &&
+      order.timingMode === timing.mode &&
+      ((timing.mode === "on_demand" &&
+        order.dispatchSemantics === "realtime" &&
+        order.serviceProductCode === "taxi_realtime") ||
+        (timing.mode === "scheduled" &&
+          order.dispatchSemantics === "reservation" &&
+          order.serviceProductCode === "taxi_reservation")),
+    "Booking qualification is outside the run scope or confirmed product",
+  );
+
+  // evaluate() unions the codes of both stops. A single in-area stop can
+  // therefore leave the expected code on an unserviceable journey.
+  const area = qualification.serviceArea;
+  const codes = [fixture.areaCode];
+  requireState(
+    area?.serviceProductType === order.serviceProductCode &&
+      isDeepStrictEqual(area.serviceAreaCodes, codes) &&
+      Array.isArray(area.stops) && area.stops.length === 2,
+    "Booking qualification is outside the run scope or service area",
+  );
+  for (const [index, kind] of (["pickup", "dropoff"] as const).entries()) {
+    const resolved = qualification[kind];
+    const address = resolved?.address;
+    const stop = area.stops[index];
+    requireState(
+      address && Number.isFinite(address.lat) && Number.isFinite(address.lng) &&
+        isDeepStrictEqual(resolved, payload[`${kind}Location`]) &&
+        isDeepStrictEqual(order[kind], address) &&
+        stop?.kind === kind &&
+        isDeepStrictEqual(stop.location, { lat: address.lat, lng: address.lng }) &&
+        isDeepStrictEqual(stop.serviceAreaCodes, codes),
+      "Confirmed location, order and service area qualification disagree",
+    );
+  }
+  assertAutonomousServiceArea(area);
+  // Bind all three copies even if a replay changes them together. Keep the
+  // addresses and candidate references out of the snapshot and error text.
+  return computePayloadHash(qualification);
 }
 
 function hasLiveDeadline(value: string | null | undefined, now: number) {
@@ -233,6 +284,7 @@ function verifyDispatch(
     dispatch.driverTasks.map((task) => [task.taskId, task]),
   );
   const assignments = dispatch.dispatchAssignments;
+  const order = dispatch.orders[0];
   const ids = new Set(assignments.map((assignment) => assignment.assignmentId));
   requireState(
     jobs.size === dispatch.dispatchJobs.length &&
@@ -256,6 +308,20 @@ function verifyDispatch(
       }),
     "Dispatch assignment or task is outside the run supply pair or has broken links",
   );
+  // buildDispatchAssignmentBundle copies both snapshots. A terminal offer
+  // can retain an older qualification after a change or redispatch.
+  for (const assignment of assignments) {
+    if (assignment.status !== "assigned") continue;
+    const task = tasks.get(assignment.taskId);
+    requireState(
+      order && task && [assignment, task].every((record) =>
+        record.serviceProductCode === order.serviceProductCode &&
+        isDeepStrictEqual(record.bookingQualification, order.bookingQualification) &&
+        isDeepStrictEqual(record.bookingRequirements, order.bookingRequirements),
+      ),
+      "Offer or driver task differs from the order qualification",
+    );
+  }
   if (!expectOffer && initialDispatchJobId === undefined) return;
   requireState(
     workStatus === "completed",
@@ -265,7 +331,7 @@ function verifyDispatch(
   // Only a live offer needs an assigned job. A previous round can be terminal.
   const now = Date.now();
   requireState(
-    dispatch.orders[0]?.status === "assigned" &&
+    order?.status === "assigned" &&
       assignments.some(
         ({ status, dispatchJobId, taskId, acceptanceDeadline }) =>
           status === "assigned" &&
@@ -582,6 +648,7 @@ export function bindVoiceAudioReadback(
             order.aggregateVersion >= receipt.resultVersion,
           "Owned order is missing or outside the run scope or service area",
         );
+        const qualificationSha256 = verifyQualification(order, fixture, proposal);
 
         // Keep the predicate command-wide. Filtering on the expected session
         // or dedupe key would hide a second, misbound request for this command.
@@ -625,6 +692,7 @@ export function bindVoiceAudioReadback(
           orderId: order.orderId,
           orderVersion: order.aggregateVersion,
           orderStatus: order.status,
+          qualificationSha256,
           callState: session.dialogState,
           hangup: await readHangup(tx, session, fixture.brandId, input),
           dispatchWorkId: work.work_id,
