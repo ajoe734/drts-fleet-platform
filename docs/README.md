@@ -9,6 +9,15 @@ points so the team can answer three different questions quickly:
 
 ## Start Here
 
+- [ChatGPT whole-project progress review — 2026-12-13](04-uat/project-progress-review-20261213.md)
+  Current source/PR/Actions review across the platform, with evidence boundaries,
+  thirteen findings, and a written developer-feedback format.
+- [Project convergence and parallel execution plan — 2026-12-13](03-runbooks/project-convergence-plan-20261213.md)
+  Reuses existing tasks and product paths; prioritizes formal-caller fixes,
+  a complete SIP/WAV booking journey, and version-aligned delivery evidence.
+- [SIP/WAV simulation design, corrected 2026-12-13](02-architecture/voice-e2e-audio-simulation-harness-20261212.md)
+  Extends canonical D0–D4 with an explicit audio/SIP profile; PSTN is not a
+  prerequisite for the controlled technical booking loop.
 - `docs/00-context/current-system-blueprint-alignment-audit-20260421.md`
   Code-first audit of current implementation vs. the full Phase 1 blueprint.
 - `docs/03-runbooks/local-development.md`
