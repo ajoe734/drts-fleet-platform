@@ -4,7 +4,7 @@
 
 **離線結果為 5 檔 140 項通過，0 略過。正式驗收仍待授權。** 銀行下載路由在既有檢查通過後簽署原始 PDF。正式驗收端只交付原始位元組和公開欄位，由獨立 Python 程序使用外部指定公鑰核對。未變更原卡 [SR-LIVE-DOC-001](../../03-runbooks/system-remediation-20260906/SR-LIVE-DOC-001.md) 的狀態、候選或驗收門檻。
 
-分支 `codex2/sr-live-doc-001-dev-2` 起點 `8594f3ffb7de4a255b6782b879d2346a460ae7db` 含 #3874 和 #3891。與指定基準 `2756d655f8410f52b7412b80acb1d4a299cd4966` 相比只多 #3890 的 `SR-ACCEPT-001.md`，本卡十個檔案相同。下列回歸使用 `bacada2f3197961bff714b065e6ad48b2e29866a`，交審版本只再補本文件。完整候選 SHA 以本卡交接記錄為準，須與遠端分支、PR head、Codex 獨審與 CI 一致。合併由 GitHub bus 另記。
+分支 `codex2/sr-live-doc-001-dev-2` 起點 `8594f3ffb7de4a255b6782b879d2346a460ae7db` 含 #3874 和 #3891。與指定基準 `2756d655f8410f52b7412b80acb1d4a299cd4966` 相比只多 #3890 的 `SR-ACCEPT-001.md`，本卡十個檔案相同。首輪回歸使用 `bacada2f3197961bff714b065e6ad48b2e29866a`，首輪交審只再補本文件。完整候選 SHA 以本卡交接記錄為準，須與遠端分支、PR head、Codex 獨審與 CI 一致。合併由 GitHub bus 另記。
 
 ### 下載與驗簽契約
 
@@ -44,6 +44,27 @@ timeout 210s pnpm exec vitest run tests/unit/system-remediation/sr-bank-003/ tes
 timeout 100s pnpm --filter @drts/bank-console-web exec tsc --noEmit --incremental false
 timeout 30s git diff --check 8594f3ffb7de4a255b6782b879d2346a460ae7db...HEAD
 ```
+
+### P1 退修與重驗（文字對帳單的測試金鑰）
+
+Codex 獨審 [PR #3903](https://github.com/ajoe734/drts-fleet-platform/pull/3903) 的首輪候選 `5f3a3b974aea5570e05f83a5bef4b505b6d5bcc4`（generation `3e6f906827f94f41ac5a0bd8c917aed1`）時發現，`live-document-acceptance.test.ts` 的 `generateTestEcdsaKeyPair` 提供 P-256 私鑰。`buildArtifactText` 經 `signPayloadBytes` 拒絕非 RSA 金鑰後產生 `UNSIGNED`，Python 只核對文字摘要。首輪 5 檔單測未執行這些 HTTP 案例。
+
+修正提交 `1ff82064263efe64736f012ab011667d685429d8` 只改文字替身的 `generateTestRsaKeyPair` 與呼叫端。每次產生臨時 RSA-2048 金鑰對，錯誤公鑰取自另一對。保留非 RSA 拒絕、正式 PDF 下載、獨立驗證器及 `liveSigningGatePassed`。新候選為此提交後緊接的本文件更新，完整 SHA 見同一 PR 的本輪交接與主工作區 `.local/sr-live-doc-001-dev-2/40-final-text.log` 首行。
+
+| 文字驗收情境 | 首輪重現（31，探針退出 1）                      | 修正結果（33，探針退出 0）                                                                                               |
+| ------------ | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| 正確公鑰     | 摘要相符，`UNSIGNED`，驗簽值為 `null`，門檻拒絕 | Python 退出 0，摘要相符，`SIGNED`，驗簽成功，門檻通過                                                                    |
+| 另一對公鑰   | 同樣回傳 `UNSIGNED`，未嘗試驗簽                 | Python 退出 1，摘要仍相符，驗簽失敗，`TAMPERED`，門檻拒絕                                                                |
+| 下載後異動   | 原件為 `UNSIGNED`，異動後僅憑摘要不符即被拒絕   | 先用正確公鑰確認原件通過，再將帳單 ID 的月份從 08 改為 09，僅改一個位元組。Python 退出 1，摘要不符，`TAMPERED`，門檻拒絕 |
+| 未配置私鑰   | 無金鑰時 Python 退出 0，`UNSIGNED`，門檻拒絕    | 呼叫端明確指定 `privateKeyPem: null`，相同結果，不受環境簽署設定影響                                                     |
+
+探針 30 取用驗收檔的金鑰函式、合成帳單與異動片段，以記憶體 `Response` 代替 HTTP，未測連線與工作階段。實際執行 `downloadArtifact`、`runIndependentBankVerifier`、Python、OpenSSL 與原門檻。於各版本工作樹根目錄執行下列命令，`D` 指向上述主工作區證據目錄。
+
+```bash
+env -i HOME="$HOME" PATH="$PATH" LANG=C.UTF-8 CI=1 timeout 25s node --input-type=module < "$D/30-text-probe.mjs"
+```
+
+沿用上列版本與回歸命令。34、35 分別通過 63 與 77 項，0 失敗、0 略過。36 至 39 的八檔 ESLint、根目錄四個入口與依賴的 TypeScript 檢查、銀行端 tsc、分支差異檢查均退出 0。新候選的探針、兩組回歸與差異檢查分別記於 40 至 43。完整 HTTP 案例留待同候選 hosted CI，另需 Codex 獨審。舊版 runs `49119979332`、`49119979610` 不作為新候選證據。
 
 ### 原卡仍需四項正式證據
 
