@@ -3012,6 +3012,17 @@ def provider_pause_registry(state: dict[str, Any]) -> dict[str, Any]:
     return state.setdefault("provider_pauses", {})
 
 
+def _lane_pause_items(state: dict[str, Any]) -> Iterable[tuple[str, dict[str, Any]]]:
+    """Lane health and lane-wide actions exclude unused model pools.
+
+    Dispatch and expiry always consult the full registry. A request can select
+    a previously unused pool between reconciliation and delivery.
+    """
+    for key, entry in (state.get("provider_pauses") or {}).items():
+        if isinstance(entry, dict) and not entry.get("inactive_pool"):
+            yield key, entry
+
+
 def _hydrate_reason_hint_resume_at(state: dict[str, Any], agent_id: str, entry: dict[str, Any]) -> float | None:
     kind = str(entry.get("kind") or "")
     if kind not in {"quota", "capacity"}:
@@ -3265,8 +3276,8 @@ def clear_provider_pause(
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
     registry = provider_pause_registry(state)
     keys = pause_keys if pause_keys is not None else [
-        key for key, entry in registry.items()
-        if key == normalized or (isinstance(entry, dict) and entry.get("lane_id") == normalized)
+        key for key, entry in _lane_pause_items(state)
+        if key == normalized or entry.get("lane_id") == normalized
     ]
     cleared = {key: registry.pop(key) for key in keys if key in registry}
     lanes = affected_lanes or {normalized}
@@ -3288,8 +3299,8 @@ def lane_has_recorded_pause(state: dict[str, Any], agent_id: str) -> bool:
     """
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
     return any(
-        key == normalized or (isinstance(entry, dict) and entry.get("lane_id") == normalized)
-        for key, entry in provider_pause_registry(state).items()
+        key == normalized or entry.get("lane_id") == normalized
+        for key, entry in _lane_pause_items(state)
     )
 
 
@@ -3791,9 +3802,7 @@ def repeated_failure_records(
 def active_provider_pause_records(state: dict[str, Any]) -> list[dict[str, Any]]:
     now_ts = datetime.now(timezone.utc).timestamp()
     records: list[dict[str, Any]] = []
-    for pause_key, entry in provider_pause_registry(state).items():
-        if not isinstance(entry, dict):
-            continue
+    for pause_key, entry in _lane_pause_items(state):
         resume_at = entry.get("resume_at")
         if resume_at is not None and float(resume_at or 0) <= now_ts:
             continue
@@ -4131,18 +4140,26 @@ def prune_unmatched_provider_pauses(
     invisible at once, and dropping a real pause because we momentarily could
     not see the account is far worse than carrying a stale one for a cycle.
     Lane-scoped records need no identity, so they are judged on the lane alone.
+
+    A Codex model change can leave a live account with no current request for
+    one of its pools. Keep its deadline for later requests and model rollbacks.
     """
     registry = provider_pause_registry(state)
     if not registry:
         return False
     agent_ids = list((config.get("agents", {}) or {}))
-    identities_resolved = any(
-        isinstance(provider_info_for_agent(config, provider_report, agent_id).get("identity"), dict)
-        for agent_id in agent_ids
-    )
+    identities = {lane: provider_info_for_agent(config, provider_report, lane).get("identity")
+                  for lane in agent_ids}
+    identities_resolved = any(isinstance(identity, dict) for identity in identities.values())
+    codex_accounts = {
+        identity["fingerprint"] for lane, identity in identities.items()
+        if isinstance(identity, dict) and identity.get("fingerprint")
+        and agent_config_for(config, lane).get("adapter") == "codex"
+    }
     kept: dict[str, Any] = {}
     retired: list[str] = []
     override_pools = None
+    changed = False
     for key, entry in registry.items():
         if not isinstance(entry, dict):
             retired.append(key)
@@ -4150,19 +4167,26 @@ def prune_unmatched_provider_pauses(
         if str(entry.get("scope") or "lane") != "lane" and not identities_resolved:
             kept[key] = entry
             continue
-        if any(pause_covers_lane(config, provider_report, entry, agent_id) for agent_id in agent_ids):
-            kept[key] = entry
-            continue
+        covered = any(pause_covers_lane(config, provider_report, entry, agent_id) for agent_id in agent_ids)
         # An event can still request a pool no lane selects by default.
-        if entry.get("scope") == "quota_pool":
+        if not covered and entry.get("scope") == "quota_pool":
             if override_pools is None:
                 override_pools = _codex_override_pools(config, state, provider_report, include_queued=True)
-            if entry.get("quota_pool") in override_pools:
-                kept[key] = entry
-                continue
-        retired.append(key)
+            covered = entry.get("quota_pool") in override_pools
+        if covered:
+            if entry.pop("inactive_pool", False):
+                changed = True
+        elif (entry.get("scope") == "quota_pool" and entry.get("kind") == "quota"
+              and entry.get("resume_at") is not None and entry.get("identity_fingerprint") in codex_accounts):
+            if not entry.get("inactive_pool"):
+                entry["inactive_pool"] = True
+                changed = True
+        else:
+            retired.append(key)
+            continue
+        kept[key] = entry
     if not retired:
-        return False
+        return changed
     state["provider_pauses"] = kept
     write_activity_log(
         config_paths or config,
@@ -7370,7 +7394,7 @@ def operational_review_fingerprint(
                 str(item.get("id") or item.get("task_id") or "")
                 for item in pending_approval_items(approval_state)
             ),
-            "provider_pauses": sorted(str(key) for key in (state.get("provider_pauses") or {})),
+            "provider_pauses": sorted(str(key) for key, _ in _lane_pause_items(state)),
             "dispatch_pauses": sorted(
                 str(entry.get("task_id") or entry.get("agent") or entry)
                 if isinstance(entry, dict)
@@ -9070,8 +9094,8 @@ def apply_chair_provider_action(
         existing = next(
             (
                 entry
-                for entry in provider_pause_registry(state).values()
-                if isinstance(entry, dict) and entry.get("lane_id") == agent_id
+                for _, entry in _lane_pause_items(state)
+                if entry.get("lane_id") == agent_id
             ),
             None,
         )
@@ -9121,8 +9145,8 @@ def apply_chair_provider_action(
     existing = next(
         (
             entry
-            for entry in provider_pause_registry(state).values()
-            if isinstance(entry, dict) and entry.get("lane_id") == agent_id
+            for _, entry in _lane_pause_items(state)
+            if entry.get("lane_id") == agent_id
         ),
         None,
     )
@@ -9836,8 +9860,7 @@ def break_full_deadlock(
     paused = sorted(
         {
             str(entry.get("lane_id") or key)
-            for key, entry in provider_pause_registry(state).items()
-            if isinstance(entry, dict)
+            for key, entry in _lane_pause_items(state)
         }
     )
     recovered = [
