@@ -43,6 +43,7 @@ export class ConfirmationEchoReference {
   #length = 0;
   #audible = false;
   #disposed = false;
+  #lastResponseId?: string;
 
   recordSent(frame: Uint8Array): void {
     if (this.#disposed) return;
@@ -75,6 +76,29 @@ export class ConfirmationEchoReference {
     // A reference needs sustained variation. A click, constant level or
     // silence cannot establish that an incoming waveform is independent.
     this.#audible ||= variance >= Math.max(FRAME * MIN_VARIANCE, 4 * peak ** 2);
+  }
+
+  /** Provider deltas can have arbitrary packet boundaries. Keep contiguous
+   * samples within a response, and preserve the silence-padded edges of
+   * earlier playback. Follow-up audio can never qualify a missing prompt. */
+  recordFollowUp(responseId: string, chunk: Uint8Array): boolean {
+    const gap = responseId === this.#lastResponseId ? 0 : FRAME;
+    if (
+      this.#disposed ||
+      !this.#audible ||
+      !(chunk instanceof Uint8Array) ||
+      !chunk.length ||
+      this.#length + gap + chunk.length > MAX_SAMPLES
+    ) {
+      this.dispose();
+      return false;
+    }
+    const pcm = muLawToPcm16(chunk);
+    this.#samples.set(pcm, FRAME + this.#length + gap);
+    pcm.fill(0);
+    this.#length += gap + chunk.length;
+    this.#lastResponseId = responseId;
+    return true;
   }
 
   /** True for echo, false for a distinct waveform, undefined if inconclusive. */

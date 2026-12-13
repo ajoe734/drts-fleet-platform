@@ -1348,12 +1348,15 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         if (delivery !== "immediate") expect(bridge.sentFrames).toHaveLength(0);
         if (delivery === "old playback") await present(2);
         settle.forEach((finish) => finish());
-        if (delivery === "discard" || delivery === "old playback") {
-          // Neither discarded audio nor a late callback from the retired
-          // readback may contaminate the current reference.
+        if (delivery === "discard") {
+          // Discarded audio must not contaminate the current reference.
           bridge.inbound(audio.slice(0, 160));
         } else {
-          if (delivery === "immediate" || delivery === "drain") {
+          if (
+            delivery === "immediate" ||
+            delivery === "drain" ||
+            delivery === "old playback"
+          ) {
             const wire = Buffer.concat(bridge.sentFrames);
             expect(wire).toEqual(Buffer.from(audio));
             for (let i = 0; i < wire.length; i += 160)
@@ -1372,6 +1375,9 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
           expect(stack.getSessionState().confirmationState).toBe(
             "awaiting_answer",
           );
+          // A queued transmission that crossed a playback generation
+          // cannot be assigned to either reference. Require a clean replay.
+          if (delivery === "old playback") await present(3);
           if (delivery === "throw" || delivery === "unknown") await present(2);
           bridge.speech();
         }

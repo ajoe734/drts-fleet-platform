@@ -302,16 +302,60 @@ export class NativeVoiceCallRoute {
    * does (rejects, or this route is closed first). */
   private readonly pendingInboundAudio: PendingInboundAudioFrame[] = [];
 
+  // The readback players report their own transmissions. Ordinary responses
+  // go through this sink, including queued frames drained after response.done.
+  // Capture their identity on admission and audio only at wire settlement.
+  private readonly writePbxAudio: VoiceMediaOutputSink["write"] = (
+    chunk,
+    access,
+    onTransmitted,
+    onDiscarded,
+  ) => {
+    const readback = this.completedReadback;
+    const responseId = this.activeResponseId;
+    let settled = false;
+    const transmitted = () => {
+      if (settled) return;
+      settled = true;
+      if (
+        this.echoReference &&
+        (!readback ||
+          readback !== this.completedReadback ||
+          access.generation !== this.fence.getGeneration() ||
+          access.generation !== readback.currentGeneration ||
+          !responseId ||
+          !this.echoReference.recordFollowUp(responseId, chunk))
+      ) {
+        this.clearConfirmationReadback();
+      }
+      onTransmitted?.();
+    };
+    const discarded = () => {
+      if (settled) return;
+      settled = true;
+      onDiscarded?.();
+    };
+    try {
+      const result = this.options.pbx.sendAudio(
+        this.options.sessionId,
+        chunk,
+        transmitted,
+        discarded,
+      );
+      // ExternalMediaSocket confirms even immediate sends. A bare handoff
+      // leaves the actual output unknown, so require a fresh readback.
+      if (!settled && result !== "queued") this.clearConfirmationReadback();
+      return result;
+    } catch (error) {
+      this.clearConfirmationReadback();
+      throw error;
+    }
+  };
+
   constructor(private readonly options: NativeVoiceCallRouteOptions) {
     const sink: VoiceMediaOutputSink = {
       clear: () => options.pbx.flush(options.sessionId),
-      write: (chunk, _access, onTransmitted, onDiscarded) =>
-        options.pbx.sendAudio(
-          options.sessionId,
-          chunk,
-          onTransmitted,
-          onDiscarded,
-        ),
+      write: this.writePbxAudio,
     };
     this.fence = new VoiceMediaOutputFence({
       sessionId: options.sessionId,
