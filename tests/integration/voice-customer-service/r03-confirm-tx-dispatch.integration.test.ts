@@ -41,6 +41,11 @@ import { createRequire } from "node:module";
 import type { PoolClient } from "pg";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
+import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
+import { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
+import { MockGeoProvider } from "../../../apps/api/src/modules/geo/mock-geo.provider";
+import { VoiceLocationService } from "../../../apps/api/src/modules/geo/voice-location.service";
+import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
@@ -253,10 +258,33 @@ describe.skipIf(!connectionString)(
         },
       },
     );
+    const runtimeMapping = {
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_realtime",
+    } as const;
+    const products = new ServiceProductService(auditService);
+    products.createServiceProduct({
+      serviceProductType: runtimeMapping.serviceProductCode,
+      displayName: "即時叫車",
+      timing: "realtime",
+      active: true,
+      defaultBillingMode: "meter",
+    });
+    products.upsertRuntimeProfilePolicy({
+      ...runtimeMapping,
+      active: true,
+      effectiveFrom: "2026-01-01T00:00:00.000Z",
+    });
+    const drafts = new VoiceBookingDraftService(
+      repository,
+      new VoiceLocationService(new GeoService(new MockGeoProvider())),
+      new ServiceAreaService(),
+      products,
+    );
     const confirmation = new VoiceConfirmationService(
       repository,
       {} as never,
-      {} as never,
+      drafts,
     );
     const ports = new VoiceDomainToolPorts(
       new VoiceHandoffToolPorts(repository, {} as never),
@@ -267,7 +295,7 @@ describe.skipIf(!connectionString)(
         sessionRepository,
         contacts: {} as never,
         repository,
-        drafts: { areas: new ServiceAreaService() } as never,
+        drafts,
         confirmation,
         credential: "test-cred",
         commands,
@@ -353,9 +381,9 @@ describe.skipIf(!connectionString)(
       );
       if (!existing) {
         await pool.query(
-          `INSERT INTO voice.resource_scope (scope_id,brand_id,granted_by,runtime_mapping)
-         VALUES ($1,$2,'test','{}'::jsonb)`,
-          [scopeId, brandId],
+          `INSERT INTO voice.resource_scope (scope_id,brand_id,granted_by,version,runtime_mapping)
+         VALUES ($1,$2,'test',7,$3::jsonb)`,
+          [scopeId, brandId, JSON.stringify(runtimeMapping)],
         );
         await pool.query(
           `INSERT INTO voice.line_binding (line_binding_id,provider_account_id,dnis,brand_id,operating_profile_id)
@@ -379,7 +407,7 @@ describe.skipIf(!connectionString)(
     }
 
     async function seedProposal(
-      session: { sid: string; callId: string },
+      session: { sid: string; callId: string; scopeId: string },
       effect: "create_booking" | "change_booking" | "cancel_booking",
       payload: Record<string, unknown>,
       options?: { confirmationPurpose?: string },
@@ -392,6 +420,41 @@ describe.skipIf(!connectionString)(
       const confirmationId = randomUUID();
       const confirmationPurpose = options?.confirmationPurpose ?? effect;
       const expiresAt = new Date(Date.now() + 600_000).toISOString();
+      const scope = await repository.findResourceScopeById(session.scopeId);
+      if (!scope) throw new Error("Missing transaction test resource scope");
+      const proposalPayload =
+        effect === "cancel_booking"
+          ? payload
+          : {
+              ...payload,
+              qualificationScope: {
+                resourceScopeId: scope.scopeId,
+                scopeVersion: scope.version,
+              },
+            };
+      const locationEvidenceRefs: string[] = [];
+      if (effect === "create_booking") {
+        // Confirmation re-reads these stops in proposal order on the locked session.
+        for (const field of ["pickup", "dropoff"] as const) {
+          const locationRef = `locref_${field}_${randomUUID()}`;
+          await pool.query(
+            `INSERT INTO voice.location_task (
+              location_task_ref,voice_session_id,task_ref,field,resolution_state,
+              location_ref,location_kind,resolved_location,operational_status,expires_at
+             ) VALUES ($1,$2,$3,$4,'operationally_validated',$5,'street_address',$6::jsonb,'eligible',$7)`,
+            [
+              `loctask_${randomUUID()}`,
+              session.sid,
+              taskRef,
+              field,
+              locationRef,
+              JSON.stringify(payload[`${field}Location`]),
+              expiresAt,
+            ],
+          );
+          locationEvidenceRefs.push(locationRef);
+        }
+      }
       await pool.query(
         `INSERT INTO voice.intent (
           intent_id,voice_session_id,current_draft_version,action,task_ref,operation_ref,effect
@@ -407,9 +470,9 @@ describe.skipIf(!connectionString)(
         `INSERT INTO voice.proposal (
           proposal_id,proposal_ref,voice_session_id,intent_id,task_ref,operation_ref,
           proposal_version,effect,payload,payload_hash,policy_version,
-          authoritative_readback,readback_version,confirmation_purpose,status,expires_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8::jsonb,'hash-r03','policy-v1',
-          'readback','v1',$9,'awaiting_confirmation',$10)`,
+          authoritative_readback,readback_version,confirmation_purpose,status,expires_at,location_evidence_refs
+         ) VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8::jsonb,'hash-r03',$9,
+          'readback','v1',$10,'awaiting_confirmation',$11,$12::jsonb)`,
         [
           proposalId,
           proposalRef,
@@ -418,9 +481,11 @@ describe.skipIf(!connectionString)(
           taskRef,
           operationRef,
           effect,
-          JSON.stringify(payload),
+          JSON.stringify(proposalPayload),
+          effect === "create_booking" ? `scope-v${scope.version}` : "policy-v1",
           confirmationPurpose,
           expiresAt,
+          JSON.stringify(locationEvidenceRefs),
         ],
       );
       await pool.query(
