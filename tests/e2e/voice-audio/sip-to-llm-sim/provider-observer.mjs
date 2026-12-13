@@ -29,7 +29,10 @@ if (process.env.SIM_OBSERVE_PROVIDER === "1") {
       process.env.SIM_WORKER_ENTRYPOINT || "/app/worker/dist/server.js",
     );
     const hostedWsMod = require(
-      path.join(workerDistDir, "providers/native-voice/hosted-native-websocket.js"),
+      path.join(
+        workerDistDir,
+        "providers/native-voice/hosted-native-websocket.js",
+      ),
     );
     const geminiMod = require(
       path.join(
@@ -93,6 +96,17 @@ if (process.env.SIM_OBSERVE_PROVIDER === "1") {
               }
               if (msg.goAway) {
                 sendObs({ source: "wire", kind: "goAway" });
+              }
+              const functionCalls = msg.toolCall?.functionCalls;
+              if (Array.isArray(functionCalls)) {
+                for (const fc of functionCalls) {
+                  if (typeof fc?.name === "string" && fc.name) {
+                    sendObs({
+                      source: "wire",
+                      kind: `toolCall:${fc.name.slice(0, 60)}`,
+                    });
+                  }
+                }
               }
               const sc = msg.serverContent;
               if (sc && typeof sc === "object") {
