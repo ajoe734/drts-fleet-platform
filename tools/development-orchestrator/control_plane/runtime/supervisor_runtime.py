@@ -9068,8 +9068,9 @@ def apply_chair_candidate_ci_resume_action(
     action: dict[str, Any],
     chair_reason: str,
     dependency_done_statuses: set[str],
+    *, automatic: bool = False,
 ) -> bool:
-    """Explicit Chair decision: restore the original review route after CI recovered.
+    """Restore the original review route after a verified CI recovery.
 
     All checks finish before any board write or activity-log entry, so a
     rejected decision leaves no partial-resume residue.
@@ -9106,7 +9107,8 @@ def apply_chair_candidate_ci_resume_action(
         return False
     if not succeeded:
         return False
-    message = brief_reason_text(f"Chairman restored review after candidate CI recovered: {chair_reason}", max_length=280)
+    actor = "Supervisor" if automatic else "Chairman"
+    message = brief_reason_text(f"{actor} restored review after candidate CI recovered: {chair_reason}", max_length=280)
     # The board transaction re-checks identity, handoff and blocker set under its lock.
     result = run_task_board_command(
         config,
@@ -9134,7 +9136,7 @@ def apply_chair_candidate_ci_resume_action(
     write_activity_log(
         config,
         {
-            "type": "chair_parent_resume_applied",
+            "type": "idle_ci_resumed" if automatic else "chair_parent_resume_applied",
             "task_id": task_id,
             "resume_basis": CANDIDATE_CI_RECOVERED,
             "candidate_sha": identity["candidate_sha"],
@@ -9875,6 +9877,110 @@ def resume_approved_scopes(config: dict[str, Any], board: dict[str, Any], busy: 
     return False
 
 
+def offer_tooling_release(config, state, status, approvals):
+    """Use the existing release selector and systemd unit, once per reviewed SHA."""
+    from control_plane.infra.reviewed_release import idle, reviewed_release
+    if (config.get("supervisor", {}).get("auto_activate_reviewed_tooling") is not True
+            or not idle(state, approvals)):
+        return False
+    root = config_path(config, "status_file").parent.resolve()
+    if (root / ".artifacts/releases/active").resolve() != REPO_ROOT:
+        return False
+    for task in status.get("tasks", []):
+        sha = reviewed_release(task)
+        if not sha or REPO_ROOT.name == "orchestrator-" + sha[:12]:
+            continue
+        rec = state.setdefault("deadlock_recovery", {})
+        if rec.get("release_attempt") == sha:
+            continue
+        rec["release_attempt"] = sha
+        try:
+            subprocess.run([
+                "systemd-run", "--user", "--collect", "--quiet", "--unit=drts-tooling-activation",
+                "--property=RuntimeMaxSec=900", "--working-directory=" + str(root),
+                "--setenv=PATH=" + os.environ["PATH"], sys.executable, "-B",
+                str(THIS_DIR / "bin/release-lifecycle.py"), "--repo-root", str(root),
+                "reviewed", task["id"], "--pid", str(os.getpid()),
+            ], check=True, capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as exc:
+            write_activity_log(config, {"type": "tooling_release_deferred", "task_id": task["id"],
+                                        "message": type(exc).__name__})
+            return True
+        write_activity_log(config, {"type": "tooling_release_requested", "task_id": task["id"], "sha": sha})
+        return True
+    return False
+
+
+def idle_recovery(config: dict, state: dict, status: dict, report: dict, *, busy: bool) -> bool:
+    """One bounded check on the existing dispatch path, after normal work got first pick."""
+    recovery = state.setdefault("deadlock_recovery", {})
+    clock = recovery.get("idle")
+    settings = config.get("supervisor", {})
+    if (busy or state.get("chair_review", {}).get("active_review")
+            or not settings.get("deadlock_breaker_enabled", True)
+            or any(v.get("kind") == "maintenance" for v in state.get("provider_pauses", {}).values())
+            or not any(t.get("status") in {"blocked", "backlog", "todo", "acceptance", "in_progress", "review"}
+                       for t in status.get("tasks", []))):
+        recovery.pop("idle", None)
+        return False
+    now = datetime.now(timezone.utc)
+    last = parse_runtime_timestamp(clock.get("checked_at") or clock.get("since")) if clock else None
+    if last is None or last > now:
+        recovery["idle"] = {"since": utc_now()}
+        # Runtime state is saved on every tick. Clock bookkeeping is not a dispatch.
+        return False
+    if (now - last).total_seconds() < 300:
+        return False
+    clock["checked_at"] = utc_now()
+    approvals = load_approval_state(config)
+    if pending_approval_items(approvals):
+        return False
+    if offer_tooling_release(config, state, status, approvals):
+        return True
+    records = dependency_ready_blocked_task_records(config, status, limit=None)
+    done = set(ReadyDispatchPolicy.from_config(config).dependency_done_statuses)
+    eligible = []
+    for rec in records:
+        context = rec.get("candidate_ci_recovery")
+        if context and not rec["task"].get("helper_parent") and all(
+            row.get("kind") == "candidate_ci" for row in status.get("blockers", [])
+            if row.get("task_id") == rec["task_id"] and row.get("status") == "open"
+        ):
+            eligible.append(rec)
+    # Apply only a typed CI blocker. The same PR is read live and the entire
+    # candidate, dependency and blocker snapshot checked again under board lock.
+    if eligible:
+        index = clock.get("ci_cursor", 0) % len(eligible)
+        clock["ci_cursor"] = index + 1
+        rec = eligible[index]
+        action = dict(rec["candidate_ci_recovery"], resume_basis=CANDIDATE_CI_RECOVERED)
+        if apply_chair_candidate_ci_resume_action(
+                config, status, rec["task"], action, "idle CI recheck", done, automatic=True):
+            recovery.pop("idle", None)
+            return True
+
+    signature = operational_review_fingerprint(status, approvals, state)
+    if signature != clock.get("signature"):
+        clock["signature"] = signature
+        write_activity_log(config, {
+            "type": "idle_recovery_checked", "since": clock["since"],
+            "dependency_ready_blocked": len(records), "ci_candidates": len(eligible),
+            "task_ids": [r["task_id"] for r in records[:8]],
+            "message": "No ready dispatch for five minutes. Rechecked dependencies, scope grants and CI.",
+        })
+        # Only retry a chair attempt that never found a lane. Do not erase a
+        # completed review's cooldown, manufacture helper work or waive quotas.
+        chair = state.get("chair_review") or {}
+        blocked = chair.get("blocked") or {}
+        if (records and blocked.get("reason") == "blocked_task_triage"
+                and blocked.get("blocked_at", "") >= str(chair.get("last_attempt_at") or "")
+                and choose_chair_reviewer(config, state, status, report, allow_primary_work_fallback=True)):
+            chair.pop("cooldown_until", None)
+            chair.pop("blocked", None)
+            return True
+    return False
+
+
 def dispatch_ready_tasks(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -10092,7 +10198,9 @@ def dispatch_ready_tasks(
         else:
             dispatcher_state["next_agent_cursor"] = start_cursor
 
-    return changed
+    busy = bool(dispatches or occupied or state.get("queue", {}).get("events")
+                or any(w.get("status") in ACTIVE_RUNTIME_STATUSES for w in state.get("workers", {}).values()))
+    return idle_recovery(config, state, status, provider_report, busy=busy) or changed
 
 
 def _has_any_dispatchable_lane(
@@ -10434,7 +10542,15 @@ def main() -> int:
     def guarded_tick(**kwargs: Any) -> None:
         nonlocal consecutive_failures
         try:
-            run_once(config, **kwargs)
+            if manage_pid_file and config.get("supervisor", {}).get("auto_activate_reviewed_tooling", False):
+                import fcntl
+                # Serialize the last idle observation and stop with the tick
+                # that can enqueue and launch work. SIGTERM interrupts flock.
+                with (config_path(config, "state_file").parent / "rollover.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    run_once(config, **kwargs)
+            else:
+                run_once(config, **kwargs)
         except (SupervisorShutdown, KeyboardInterrupt):
             raise
         except Exception as exc:  # noqa: BLE001 - one bad tick must not stop the fleet

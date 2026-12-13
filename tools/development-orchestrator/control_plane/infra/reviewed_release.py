@@ -1,0 +1,246 @@
+"""Policy and safe handover for reviewed tooling. Called by release-lifecycle only."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from time import sleep
+
+from control_plane.domain.dispatch_policy import acceptance_review_snapshot
+from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
+
+PACKAGE = "tools/development-orchestrator"
+UNIT = "drts-supervisor.service"
+
+
+def reviewed_release(task: dict) -> str | None:
+    if (task.get("phase") != "Tooling" or not str(task.get("id")).startswith("ORCH-")
+            or task.get("external_gate") or task.get("acceptance_review_request")
+            or task.get("task_class") != "implementation"
+            or task.get("owner") in (None, task.get("reviewer"))
+            or task.get("reviewer") in (task.get("previous_owners") or [])
+            or not acceptance_review_snapshot(task)):
+        return None
+    evidence = task.get("acceptance_evidence") or {}
+    if not isinstance(evidence, dict) or set(task.get("required_acceptance") or []) - set(evidence) != {
+        "active_release_dispatch_verified"
+    }:
+        return None
+    proof = evidence.get("review_ci_merge") or {}
+    if (not isinstance(proof, dict) or proof.get("base") != "dev" or not proof.get("review_run")
+            or not proof.get("tree") or not str(task.get("pr_url")).startswith(
+                "https://github.com/ajoe734/drts-fleet-platform/pull/")):
+        return None
+    for k in ("candidate_sha", "candidate_generation", "reviewed_sha", "reviewer", "ci_sha",
+              "ci_status", "merge_sha", "pr_url"):
+        if not task.get(k) or task[k] != proof.get(k):
+            return None
+    receipt = task.get("worker_outcomes", {}).get(proof["review_run"], {})
+    if (receipt.get("command") != "approve" or receipt.get("outcome") != "advanced"
+            or receipt.get("role") != "reviewer" or receipt.get("agent") != task["reviewer"]
+            or any(receipt.get(k) != task[k] for k in ("candidate_sha", "candidate_generation"))):
+        return None
+    return task["merge_sha"]
+
+
+def idle(state, approvals):
+    return (not any(w.get("status") in ACTIVE_WORKER_STATUSES for w in state["workers"].values())
+            and not state["queue"]["events"] and not approvals["pending"]
+            and not state.get("chair_review", {}).get("active_review")
+            and not any(x.get("kind") == "maintenance" for x in state["provider_pauses"].values())
+            and not state.get("disk_guard", {}).get("dispatch_blocked")
+            and state["supervisor"]["focus_mode"] == "execution")
+
+
+def run(*args, cwd=None, timeout=35, env=None):
+    return subprocess.check_output(args, cwd=cwd, env=env, timeout=timeout, text=True).strip()
+
+
+def require(ok, label):
+    if not ok:
+        raise RuntimeError(label)
+
+
+def check_git(root, source, task):
+    def git(*args):
+        return run("git", *args, cwd=root)
+    head = reviewed_release(task)
+    require(head, "review no longer current")
+    candidate = task["candidate_sha"]
+    tree = task["acceptance_evidence"]["review_ci_merge"]["tree"]
+    # dev uses squash merges. Bind the GitHub PR to both full SHAs and
+    # verify tree identity below, independent of merge topology.
+    pr = json.loads(run("gh", "pr", "view", task["pr_url"], "--json",
+                       "url,baseRefName,state,headRefOid,mergeCommit", cwd=root))
+    require(pr["url"] == task["pr_url"] and pr["state"] == "MERGED" and pr["baseRefName"] == "dev"
+            and pr["headRefOid"] == candidate and pr["mergeCommit"]["oid"] == head, "PR identity")
+    checks = json.loads(run("gh", "pr", "checks", task["pr_url"], "--json", "bucket,name", cwd=root))
+    require(checks and all(j["bucket"] in ("pass", "skipping") for j in checks)
+            and any(j["name"] == "orchestrator-tests" and j["bucket"] == "pass" for j in checks),
+            "required checks")
+    require(git("rev-parse", head + "^{tree}") == git("rev-parse", candidate + "^{tree}") == tree,
+            "merged tree does not match reviewed tree")
+    git("merge-base", "--is-ancestor", head, "origin/dev")
+    current = run("git", "rev-parse", "HEAD", cwd=source)
+    git("merge-base", "--is-ancestor", current, head)
+    require(git("rev-parse", head + ":" + PACKAGE) == git("rev-parse", "origin/dev:" + PACKAGE),
+            "newer tooling already merged")
+    require(git("rev-parse", current + ":" + PACKAGE) == git("rev-parse", head + "^1:" + PACKAGE),
+            "intervening tooling requires coordinated release")
+    paths = git("diff", "--name-only", head + "^1", head).splitlines()
+    require(paths and all(p.startswith(PACKAGE + "/") for p in paths), "not tooling only")
+    return head
+
+
+def control(*args):
+    return run("systemctl", "--user", *args, timeout=55)
+
+
+def pid():
+    return int(control("show", UNIT, "-p", "MainPID", "--value"))
+
+
+def load(file):
+    return json.loads(file.read_text())
+
+
+def check_idle(root, expected_pid, task):
+    d = root / ".orchestrator"
+    state = load(d / "state.json")
+    live = state["supervisor"]
+    require(live["pid"] == expected_pid == pid(), "different supervisor")
+    require(idle(state, load(d / "approval-queue.json")), "busy")
+    require(not (d / "event-queue.jsonl").read_text().strip(), "pending delivery")
+    require(not control("list-units", "--no-legend", "--plain", "--state=active,activating,deactivating",
+                        "drts-worker-*"), "live worker unit")
+    board = load(root / "ai-status.json")
+    rows = {row["id"]: row for row in board["tasks"]}
+    require(rows.get(task["id"]) == task and all(rows.get(k, {}).get("status") == "done"
+            for k in task.get("depends_on", [])), "task changed")
+    require(not any(b.get("task_id") == task["id"] and b.get("status") == "open"
+                    for b in board["blockers"]), "blocked")
+
+
+def check_health(root, old_pid, target):
+    path = root / ".orchestrator"
+    first = None
+    for _ in range(45):
+        sleep(1)
+        live = load(path / "state.json")["supervisor"]
+        current = pid()
+        if current and current != old_pid and current == live.get("pid") == int((path / "supervisor.pid").read_text()):
+            stamp = live["last_heartbeat_at"]
+            if first and first[0] == current and stamp > first[1]:
+                require((root / ".artifacts/releases/active").resolve() == target, "selector changed")
+                return current, stamp
+            first = first or (current, stamp)
+    raise RuntimeError("no fresh supervisor heartbeat")
+
+
+def isolated_environment(root, target, sandbox):
+    # The status checkout can be dirty and its local branch stale. No test
+    # reads live state or writes a worker's checkout.
+    run("git", "clone", "--quiet", "--shared", "--no-checkout", root, sandbox, timeout=90)
+    head = run("git", "rev-parse", "HEAD", cwd=target)
+    run("git", "checkout", "--quiet", "--detach", head, cwd=sandbox, timeout=90)
+    default = run("git", "symbolic-ref", "refs/remotes/origin/HEAD", cwd=root)
+    run("git", "update-ref", default, run("git", "rev-parse", default, cwd=root), cwd=sandbox)
+    run("git", "symbolic-ref", "refs/remotes/origin/HEAD", default, cwd=sandbox)
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(target / PACKAGE)}
+    for key in ("ORCH_STATUS_ROOT", "AI_STATUS_ROOT", "ORCH_CANONICAL_ROOT", "ORCH_WORKSPACE_ROOT"):
+        env[key] = str(sandbox)
+    return env
+
+
+def bridge(target, root):
+    requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                 "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                            "clientInfo": {"name": "release-check", "version": "1"}}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}]
+    proc = subprocess.run([sys.executable, "-B", target / PACKAGE / "claude_permission_prompt_mcp.py",
+                           "--config", root / ".orchestrator/config.json"], timeout=12, check=True,
+                          text=True, cwd=root, input="".join(json.dumps(m) + "\n" for m in requests),
+                          capture_output=True, env={**os.environ, "ORCH_STATUS_ROOT": str(root),
+                          "AI_STATUS_ROOT": str(root), "PYTHONPATH": str(target / PACKAGE)})
+    replies = {m.get("id"): m for m in map(json.loads, proc.stdout.splitlines())}
+    require(replies[1]["result"]["serverInfo"]["name"] == "orchestrator_approval_broker"
+            and "approval_prompt" in {t["name"] for t in replies[2]["result"]["tools"]}, "bridge unavailable")
+
+
+def activate_reviewed(args, lifecycle):
+    """One transient operation. Only the fixed service on this host is eligible."""
+    import fcntl
+    import tempfile
+    root = args.repo_root
+    active = args.releases_dir / "active"
+    source = Path(__file__).resolve().parents[4]
+    require(active.resolve() == source and root / ".artifacts" == args.artifact_root, "wrong checkout")
+    require(load(root / ".orchestrator/config.local.json").get("supervisor", {}).get(
+        "auto_activate_reviewed_tooling") is True, "activation disabled")
+    task = next(t for t in load(root / "ai-status.json")["tasks"] if t["id"] == args.task)
+    old_pid = args.pid
+    check_idle(root, old_pid, task)
+    head = check_git(root, source, task)
+    target = args.releases_dir / ("orchestrator-" + head[:12])
+    require(target != source and target.resolve() == target, "stale release")
+    if not target.exists():
+        run("git", "worktree", "add", "--detach", "--lock", "--reason", "Reviewed tooling release",
+            target, head, cwd=root, timeout=90)
+
+    def verify_tree():
+        require(run("git", "rev-parse", "HEAD", cwd=target) == head and
+                run("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=target) == "HEAD"
+                and not run("git", "status", "--porcelain", "--ignored", "--", PACKAGE, cwd=target),
+                "release drift")
+    verify_tree()
+    with tempfile.TemporaryDirectory(dir=root / ".local", prefix="release-test-") as tmp:
+        env = isolated_environment(root, target, Path(tmp) / "status")
+        ok, detail = lifecycle.verify_release(target, root, "origin/dev", env=env)
+        require(ok, detail)
+    verify_tree()
+    bridge(target, root)
+    require(head == check_git(root, source, task), "review changed")
+    # Same lock as the supervisor tick. A new delivery during validation
+    # cancels the switch. Never wait for a worker or stop an occupied unit.
+    with (root / ".orchestrator/rollover.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        require(active.resolve() == source and head == reviewed_release(task), "stale target")
+        require(run("git", "rev-parse", "origin/dev:" + PACKAGE, cwd=root)
+                == run("git", "rev-parse", head + ":" + PACKAGE, cwd=root), "newer tooling merged")
+        require(load(root / ".orchestrator/config.local.json").get("supervisor", {}).get(
+            "auto_activate_reviewed_tooling") is True, "activation disabled")
+        check_idle(root, old_pid, task)
+        switch_and_check(args, lifecycle, source, target, lock, detail)
+
+
+def switch_and_check(args, lifecycle, source, target, lock, detail):
+    import fcntl
+    root = args.repo_root
+    try:
+        control("stop", UNIT)
+        require(pid() == 0, "old process still running")
+        lifecycle.select_release(args, target, verified=True, expected=source.name)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        control("start", UNIT)
+        new_pid, heartbeat = check_health(root, args.pid, target)
+        lifecycle._audit(args, {"mode": "healthy", "task": args.task, "ts": lifecycle.now(),
+                                "release": target.name, "pid": new_pid, "heartbeat": heartbeat, "tests": detail})
+    except Exception:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        active = (args.releases_dir / "active").resolve()
+        if active == target:
+            current = pid()
+            if current:
+                check_idle(root, current, next(t for t in load(root / "ai-status.json")["tasks"]
+                                              if t["id"] == args.task))
+                control("stop", UNIT)
+                require(pid() == 0, "new supervisor still running")
+            lifecycle.select_release(args, source, verified=False, expected=target.name)
+        if (args.releases_dir / "active").resolve() == source and not pid():
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            control("start", UNIT)
+            check_health(root, args.pid, source)
+        raise

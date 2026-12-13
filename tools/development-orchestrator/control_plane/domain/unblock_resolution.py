@@ -1,6 +1,7 @@
 """Decide whether a completed helper still covers a parent's open blocker."""
 from __future__ import annotations
 
+import subprocess
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -49,8 +50,28 @@ def approved_scope_path(board: dict[str, Any], task: dict[str, Any], root: Path)
                 return None
     candidate = root / path
     try:
-        return path if candidate.resolve(strict=True) == candidate and candidate.is_file() else None
-    except (OSError, RuntimeError, ValueError):
+        # The status checkout can predate a merged test. Never follow a local
+        # symlink, a dangling link or a non-directory that masks the Git path.
+        entry = root
+        for part in candidate.relative_to(root).parts:
+            entry = entry / part
+            if entry.is_symlink() or (entry != candidate and entry.exists() and not entry.is_dir()):
+                return None
+        if candidate.exists():
+            return path if candidate.resolve(strict=True) == candidate and candidate.is_file() else None
+        if not path.startswith("tests/"):
+            return None
+        if not (root / ".git").exists():
+            return None
+        blob = subprocess.run(
+            ["git", "--literal-pathspecs", "ls-tree", "-z", "refs/remotes/origin/dev", "--", path],
+            cwd=root, capture_output=True, timeout=3, check=True,
+        ).stdout
+        meta, _, name = blob.partition(b"\t")
+        if meta.startswith((b"100644 blob ", b"100755 blob ")) and name == path.encode() + b"\0":
+            return path
+        return None
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return None
 
 

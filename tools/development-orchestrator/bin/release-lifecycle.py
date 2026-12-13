@@ -120,7 +120,7 @@ def release_is_on_integration_branch(target: Path, repo_root: Path, integration_
     return True, f"{sha[:12]} is on {integration_ref}"
 
 
-def verify_release(target: Path, repo_root: Path, integration_ref: str) -> tuple[bool, str]:
+def verify_release(target: Path, repo_root: Path, integration_ref: str, *, env=None) -> tuple[bool, str]:
     """Check a candidate release is fit to activate, before it goes live.
 
     Activation used to be a pure symlink flip, so a release was only ever as
@@ -136,7 +136,7 @@ def verify_release(target: Path, repo_root: Path, integration_ref: str) -> tuple
         return False, f"release has no orchestrator tree at {tests_dir}"
     proc = subprocess.run(
         [sys.executable, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"],
-        cwd=tests_dir, capture_output=True, text=True,
+        cwd=tests_dir, capture_output=True, text=True, timeout=300, env=env,
     )
     if proc.returncode != 0:
         tail = "\n".join((proc.stderr or proc.stdout or "").strip().splitlines()[-15:])
@@ -163,10 +163,16 @@ def activate(args: argparse.Namespace) -> int:
             print(f"ERROR: refusing to activate {target.name}: {detail}", file=sys.stderr)
             return 3
         print(f"verified {target.name}: {detail}")
+    return select_release(args, target, verified=not args.skip_verify)
+
+
+def select_release(args, target, *, verified, expected=None):
     with activation_lock(args.releases_dir) as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         manifest = load_manifest(args.manifest)
         old_active = manifest.get("active")
+        if expected and (old_active != expected or (args.releases_dir / POINTER_NAME).resolve().name != expected):
+            raise RuntimeError("release selector changed")
         previous = [name for name in [old_active, *manifest.get("previous", [])] if name and name != target.name]
         manifest.update({"schema_version": 1, "active": target.name, "previous": previous[:2], "activated_at": now()})
         pointer = args.releases_dir / POINTER_NAME
@@ -175,7 +181,15 @@ def activate(args: argparse.Namespace) -> int:
             temporary.unlink()
         temporary.symlink_to(target.name)
         temporary.replace(pointer)
-        write_manifest(args.manifest, manifest)
+        try:
+            write_manifest(args.manifest, manifest)
+        except OSError:
+            if old_active:
+                temporary.symlink_to(old_active)
+                temporary.replace(pointer)
+            else:
+                pointer.unlink()
+            raise
     # `prune` has always written an audit record; `activate` never did. So the
     # one operation that decides which code runs left no trace of who ran it or
     # what moved, and a 134 KB audit log contained nothing but prunes. Pointer
@@ -186,7 +200,7 @@ def activate(args: argparse.Namespace) -> int:
         "release": target.name,
         "pointer": POINTER_NAME,
         "previous_active": old_active,
-        "verified": not args.skip_verify,
+        "verified": verified,
     })
     print(json.dumps(manifest, indent=2, sort_keys=True))
     return 0
@@ -273,6 +287,9 @@ def main() -> int:
     )
     activate_parser.add_argument("release")
     subparsers.add_parser("prune", help="list or remove releases no longer protected")
+    reviewed = subparsers.add_parser("reviewed", help="activate an eligible reviewed tooling-only task")
+    reviewed.add_argument("task")
+    reviewed.add_argument("--pid", type=int, required=True)
     args = parser.parse_args()
     args.repo_root = args.repo_root.resolve()
     args.artifact_root = (args.artifact_root or Path(os.environ.get("ORCH_ARTIFACT_ROOT", args.repo_root / ".artifacts"))).resolve()
@@ -283,6 +300,16 @@ def main() -> int:
         parser.error("--keep must be at least 1")
     if args.min_age_hours < 0:
         parser.error("--min-age-hours cannot be negative")
+    if args.command == "reviewed":
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from control_plane.infra.reviewed_release import activate_reviewed
+        try:
+            activate_reviewed(args, sys.modules[__name__])
+        except Exception as exc:
+            _audit(args, {"ts": now(), "mode": "reviewed_deferred", "task": args.task,
+                          "reason": type(exc).__name__, "detail": str(exc)[:350]})
+            raise
+        return 0
     return activate(args) if args.command == "activate" else prune(args)
 
 

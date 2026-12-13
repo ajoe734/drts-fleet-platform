@@ -78,6 +78,40 @@ in place. A bounded codec repair does not authorize activation, supervisor
 restart, worker termination, config changes or product deployment; record the
 old release identity and outstanding maintainer continuation when it stays live.
 
+### Idle recovery and unattended tooling updates
+
+When the ready dispatcher has no active worker, delivery, maintenance hold or
+chair review, it starts a five-minute idle clock. The existing dispatch loop
+still handles dependencies, authorized single-file scopes and eligible quota
+fallbacks on every pass. A missing test file in the status checkout can be
+matched to a regular blob at the exact pre-authorized path in origin/dev.
+The board lock rechecks conflicts. No path is inferred from task prose.
+
+Every five idle minutes one explicitly typed candidate CI wait can be checked
+against the live PR again. Only a matching candidate, generation, handoff and
+blocker set may return to review. A failed chair launch can be reconsidered
+when a lane returns. Unchanged observations do not repeatedly enqueue reviews.
+See idle_recovery_checked in the activity log and deadlock_recovery.idle in
+runtime state.
+
+Unattended activation is off by default. Set the local supervisor option
+`auto_activate_reviewed_tooling` to true and restart via the reviewed release
+procedure. An eligible ORCH- tooling task must still be in acceptance with
+only active_release_dispatch_verified outstanding. Its review_ci_merge proof
+must identify an independent approval receipt and the exact merged tree.
+The transient drts-tooling-activation unit invokes the reviewed subcommand of
+release-lifecycle. It checks PR head, dev merge, CI, tool-only changes, release
+lineage, detached tree, isolated suite and approval broker before taking the
+tick lock. A busy queue or changed task defers activation without stopping
+workers. A fresh PID and advancing heartbeat are required. Failed startup
+restores the previous selector when no work has begun. An occupied service
+requires operator review. No automatic acceptance evidence is written.
+
+Check the release-lifecycle audit, the unit journal and the board to follow a
+deferred attempt. An unchanged SHA is not retried on every tick. Keep the
+manual activation path for a coordinated retry, a multi-component merge or
+an installation whose approval receipt has already expired.
+
 ## CI boundary
 
 Pull requests to `dev` that change only development-orchestrator paths or
