@@ -131,7 +131,11 @@ export class ConfirmationEchoReference {
     // A fit over a subset cannot have more residual energy than a fit
     // over the full frame. Use the middle 60% to rule out offsets cheaply,
     // then verify possible matches against every sample, including edges.
-    let trim = Math.floor(n / 5);
+    // For short prompts the entire scan fits. This also avoids repeating
+    // edge work for many equivalent matches in a periodic response.
+    const fullScanProducts =
+      (this.#length + n - 1) * (n + 2 * MAX_REFLECTION_DELAY);
+    let trim = fullScanProducts <= MAX_SAMPLE_PRODUCTS ? 0 : Math.floor(n / 5);
     let middle = n - 2 * trim;
     let sum = 0,
       power = 0,
