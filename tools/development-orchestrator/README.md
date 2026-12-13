@@ -94,7 +94,8 @@ The read-only check logs new successful observations as `idle_ci_observed`.
 The GitHub bus records CI evidence. Only an explicit Chair decision can
 restore the original review handoff. That path rechecks GitHub and compares
 the task snapshot, dependencies and open blockers under the board lock.
-An independent system hold keeps the task blocked even after CI recovers.
+An independent system hold keeps the task blocked even after CI recovers,
+including when the owner reports the first CI wait after the hold.
 A failed Chair launch can be reconsidered when a lane returns. See
 `idle_recovery_checked` and `deadlock_recovery.idle` for the last check.
 
@@ -103,17 +104,23 @@ Unattended activation is off by default. Set the local supervisor option
 procedure. An eligible ORCH- tooling task must still be in acceptance with
 only active_release_dispatch_verified outstanding. Its review_ci_merge proof
 must identify an independent approval receipt and the exact merged tree.
+The dispatcher skips malformed receipts and continues checking other tasks.
 The transient drts-tooling-activation unit invokes the reviewed subcommand of
 release-lifecycle. It checks PR head, dev merge, CI, tool-only changes, release
 lineage, detached tree, isolated suite and approval broker before taking the
-tick lock. After stopping the idle supervisor it checks the original task,
-opt-in, workers and queues again, holding the board, approval and event
-queue locks through selection. A change during shutdown cancels the switch
-and restarts the previous service. Activation requires the new systemd PID
-and an advancing heartbeat. Before rollback, the controller checks the
-startup PID, runtime state, independent worker units and queues even if
-the supervisor exited. In-flight work or an uncertain identity requires
-operator review. No automatic acceptance evidence is written.
+tick lock. Both paths of a rename must stay inside the tooling directory.
+After stopping the idle supervisor, the controller confirms the stopped PID
+and rechecks the task, opt-in, workers, queues and current tooling version.
+It verifies the target path, detached SHA and clean tooling tree again
+before selection, holding the board, approval and event queue locks.
+If the target has changed, it keeps the previous selector and starts the
+previous service. Activation requires the launched PID and an advancing
+heartbeat. Before rollback, the controller checks the startup PID, runtime
+state, independent worker units and queues even if the supervisor exited.
+In-flight work or an uncertain identity requires operator review. Once the
+controller sees a replacement PID it leaves the service and selector alone,
+even if that process subsequently exits. No automatic acceptance evidence
+is written.
 
 Check the release-lifecycle audit, the unit journal and the board to follow a
 deferred attempt. Each merge SHA gets one automatic attempt, recorded in

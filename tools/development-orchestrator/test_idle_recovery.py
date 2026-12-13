@@ -351,6 +351,8 @@ class IdleCI(unittest.TestCase):
                     self.assertFalse(resumed)
                     self.assertEqual(after, before)
                     self.assertEqual((current["status"], current["next"]), ("blocked", hold[1][1]))
+                    if first == hold:
+                        self.assertNotIn("waiting_for", current)
                     self.assertCountEqual([b["kind"] for b in after["blockers"] if b["status"] == "open"],
                                           ["general", "candidate_ci"])
                 else:
@@ -660,6 +662,18 @@ class Activation(unittest.TestCase):
     def test_replacement_exits_between_health_samples(self):
         self.on_tick = lambda: self.exit_cleanly(4)
         self.assert_operator_required()
+
+    def test_replacement_stopped_during_initial_shutdown_requires_operator(self):
+        def stopped():
+            self.exit_cleanly(4)
+            self.save()
+        self.after_stop = stopped
+        self.on_tick = self.heartbeat
+        with self.assertRaisesRegex(RuntimeError, "different supervisor"):
+            self.activate()
+        self.lifecycle.select_release.assert_not_called()
+        self.assertEqual((self.stops, self.starts), ([1], []))
+        self.assertEqual(self.link.resolve(), self.old)
 
     def test_transient_state_pid_disagreement_requires_operator(self):
         def tick():

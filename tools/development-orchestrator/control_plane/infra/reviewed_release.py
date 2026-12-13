@@ -142,9 +142,17 @@ def check_work(root):
     return state["supervisor"]
 
 
-def check_idle(root, expected_pid, task):
+class SupervisorChanged(RuntimeError):
+    """A different service instance was observed. Only an operator may intervene."""
+
+
+def check_idle(root, expected_pid, task, *, stopped=False):
     live = check_work(root)
-    require(live["pid"] == (expected_pid or None) and pid() == expected_pid, "different supervisor")
+    if stopped:
+        if live["pid"] is not None or pid() != 0 or live.get("last_pid") != expected_pid:
+            raise SupervisorChanged("different supervisor during shutdown")
+    elif live["pid"] != expected_pid or pid() != expected_pid:
+        raise SupervisorChanged("different supervisor")
     board = load(root / "ai-status.json")
     rows = {row["id"]: row for row in board["tasks"]}
     require(rows.get(task["id"]) == task and all(rows.get(k, {}).get("status") == "done"
@@ -153,10 +161,6 @@ def check_idle(root, expected_pid, task):
     require(reviewed_release(task), "review changed")
     require(load(root / ".orchestrator/config.local.json").get("supervisor", {}).get(
         "auto_activate_reviewed_tooling") is True, "activation disabled")
-
-
-class SupervisorChanged(RuntimeError):
-    """A different service instance was observed. Only an operator may intervene."""
 
 
 def check_startup_identity(root, live, old_pid, launched):
@@ -280,7 +284,7 @@ def switch_and_check(args, lifecycle, source, target, lock, detail, task):
         control("stop", UNIT)
         with selection_transaction(root):
             require(active.resolve() == source, "selector changed")
-            check_idle(root, 0, task)
+            check_idle(root, args.pid, task, stopped=True)
             check_current_tooling(root, task["merge_sha"])
             verify_tree(target, task["merge_sha"])
             lifecycle.select_release(args, target, verified=True, expected=source.name)
