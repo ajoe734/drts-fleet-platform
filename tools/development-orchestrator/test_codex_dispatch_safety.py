@@ -1222,6 +1222,142 @@ class DispatchSafetyTests(unittest.TestCase):
     def test_task_contract_probe_unchanged(self):
         self._check_task_model_probe(self._writing_task())
 
+    def test_task_contract_mode_only(self):
+        self._check_task_model_probe(self._writing_task(), change={"mutates_canonical": False})
+
+    def test_task_contract_failed_preflight_drops_revoked_scope(self):
+        self._check_task_model_probe(self._writing_task(), change={"write_scopes": []}, compatible=False)
+
+    def test_task_contract_waiting_event_replaced_before_retry_due(self):
+        task = self._writing_task()
+        self._task_tick_setup(task, models=("new",))
+        state = self._chair_tick(0)
+        original, = state["queue"]["events"]
+        task["write_scopes"] = ["a.py"]
+        state = self._chair_tick(2)
+        current, = state["queue"]["events"]
+        self.assertNotEqual(original, current)
+        self.assertEqual(state["queue"]["events"][current]["status"], "waiting_capacity")
+        self.spawn.assert_not_called()
+
+    def test_task_contract_live_owner_keeps_workspace(self):
+        task = self._writing_task()
+        self._task_tick_setup(task)
+        original, = self._chair_tick(0)["workers"].values()
+        task.update(write_scopes=["a.py"], execution_branch="codex/successor")
+        worker, = self._chair_tick(65)["workers"].values()
+        self.assertEqual((worker["status"], worker["run_id"]), ("running", original["run_id"]))
+        self.spawn.assert_called_once()
+        self.terminate.assert_not_called()
+
+    def test_task_contract_reviewer_ignores_owner_branch(self):
+        task = dict(self._review_task(), execution_branch="codex2/original")
+        event_id = self._task_retry_after_disk_wait(task)
+        task["execution_branch"] = "codex2/successor"
+        state = self._chair_tick(65)
+        worker, = (w for w in state["workers"].values() if w["status"] == "running")
+        self.assertEqual((worker["queue_event_id"], worker["attempt_count"], worker["retry_count"]), (event_id, 2, 1))
+
+    def _check_task_workspace(self, stage, change):
+        task = dict(self._writing_task(), last_update="2026-12-13T00:00:00Z")
+        render = watch_events.render_wakeup_message
+        workspace = runtime.ensure_execution_workspace
+        run = codex.subprocess.run
+        retry = stage == "retry"
+        first = stage == "first_probe"
+        self._task_tick_setup(task, models=("old", "new") if first or retry else ("new",))
+        self.base.write_text(json.dumps(self.config))
+        self.reload = runtime.ModelReload(str(self.base))
+        watch_events.render_wakeup_message.side_effect = render
+        runtime.ensure_execution_workspace.side_effect = workspace
+        self.enterContext(mock.patch.object(
+            runtime, "_worktree_for_branch", side_effect=lambda root, branch, **kw: self.root / "existing" / branch))
+        cli = self.probe.side_effect
+        original = []
+        probe_time = {"first_probe": 0, "recovery_probe": 65}.get(stage)
+
+        def update():
+            if change:
+                task.update(change)
+                if stage != "same_second":
+                    task["last_update"] = "2026-12-13T00:00:01Z"
+
+        def probe(command, **kwargs):
+            if command[:2] == ["git", "check-ref-format"]:
+                return run(command, **kwargs)
+            result = cli(command, **kwargs)
+            if command[-1] == "models" and self.seconds == probe_time:
+                event, = runtime.load_event_queue(self.config)
+                original.append(event["event_id"])
+                update()
+            return result
+
+        # Only the Git ref check uses a real subprocess. Change the board
+        # during the selected probe, never the reload's validation probe.
+        self.probe.side_effect = probe
+        state = self._chair_tick(0)
+        if not first:
+            event_id, = state["queue"]["events"]
+            if retry:
+                state = self._chair_exit(state, TIMEOUT_LOG, seconds=1)
+                parent, = state["workers"].values()
+                self.assertEqual(parent["status"], "retry_backoff")
+            else:
+                self.assertEqual(state["queue"]["events"][event_id]["status"], "waiting_capacity")
+            if stage != "recovery_probe":
+                original.append(event_id)
+                update()
+            self.config = self._reload_primary()
+            state = self._chair_tick(65)
+            self.assertEqual(original, [event_id])
+
+        old_id, = original
+        replaced = bool(change and change.keys() - {"next"})
+        if replaced and stage in {"first_probe", "recovery_probe"}:
+            self.assertFalse(state["queue"]["events"])
+            self.spawn.assert_not_called()
+        for seconds in ((2, 4) if first else (67, 69)):
+            state = self._chair_tick(seconds)
+            worker, = (w for w in state["workers"].values() if runtime.is_active_worker(w))
+            self.assertEqual(worker["status"], "running")
+            self.assertEqual(self.spawn.call_count, 1 + int(retry))
+            self.assertEqual(list(state["queue"]["events"]), [worker["queue_event_id"]])
+            self.assertEqual(worker["queue_event_id"] != old_id, replaced)
+            self.assertEqual((worker["attempt_count"], worker["retry_count"]),
+                             (2, 1) if retry and not replaced else (1, 0))
+
+        launch = self.spawn.call_args
+        argv = launch.args[0]
+        branch = task["execution_branch"]
+        self.assertEqual(launch.kwargs["cwd"], self.root / "existing" / branch)
+        self.assertEqual(launch.kwargs["env"]["ORCH_TASK_BRANCH"], branch)
+        self.assertEqual(argv[argv.index("--model") + 1], "old" if first else "new")
+        prompt = argv[-1]
+        self.assertIn(f"Task branch: `{branch}`", prompt)
+        if branch != "codex/original":
+            self.assertNotIn("codex/original", prompt)
+        self.assertIn(f"write_scopes: `{json.dumps(task['write_scopes'])}`", prompt)
+        self.assertEqual("本任務不修改 canonical source" in prompt, not task["mutates_canonical"])
+        self.assertEqual("完成實作及檢查後 commit" in prompt, task["mutates_canonical"])
+
+    def test_task_workspace_first_probe_rebuilds_scope(self):
+        self._check_task_workspace("first_probe", {"write_scopes": ["a.py"]})
+
+    def test_task_workspace_retry_uses_successor(self):
+        self._check_task_workspace("retry", {"execution_branch": "codex/successor"})
+
+    def test_task_workspace_retry_keeps_progress_and_budget(self):
+        self._check_task_workspace("retry", {"next": "progress"})
+
+    def test_task_workspace_recovery_probe_rebuilds_report_instructions(self):
+        self._check_task_workspace("recovery_probe", {"mutates_canonical": False, "write_scopes": []})
+
+    def test_task_workspace_waiting_scope_changed_in_same_second(self):
+        self._check_task_workspace("same_second", {"write_scopes": ["a.py"]})
+
+    def test_task_workspace_recovery_unchanged(self):
+        self._check_task_workspace("recovery_probe", None)
+
     def test_task_model_probe_reviewer_no_longer_eligible(self):
         self._check_task_model_probe(self._review_task(), change={"eligible_agents": {"owner": ["Codex2"], "reviewer": []}})
 
