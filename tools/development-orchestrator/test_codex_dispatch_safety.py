@@ -181,9 +181,9 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertEqual(list(state["queue"]["events"]), [active["queue_event_id"]])
         self.assertEqual(self.spawn.call_count, starts)
 
-    def _chair_exit(self, state):
+    def _chair_exit(self, state, diagnostic="Error: unknown configuration field `ask_for_approval` for -c/--config."):
         worker, = state["workers"].values()
-        Path(worker["log_path"]).write_text("Error: unknown configuration field `ask_for_approval` for -c/--config.\n")
+        Path(worker["log_path"]).write_text(diagnostic + "\n")
         self.alive.return_value = False
         state = self._chair_tick(2)
         self.alive.return_value = True
@@ -217,6 +217,44 @@ class DispatchSafetyTests(unittest.TestCase):
 
     def test_chair_preempts_running_worker(self):
         self._check_chair_preemption("running")
+
+    def test_chair_short_native_diagnostic_defers_until_repair(self):
+        self._chair_setup(models=("old", "new"), secondary="old")
+        state = self._chair_tick(0, approval=True)
+        original = state["chair_review"]["active_review"]
+        state = self._chair_exit(state, "Error: unknown configuration field")
+        self.assertEqual(state["chair_review"]["active_review"], original)
+        record = state["queue"]["events"][original["queue_event_id"]]
+        self.assertEqual((record["status"], record["attempt_count"]), ("waiting_capacity", 1))
+        self._chair_tick(65)
+        self.spawn.assert_called_once()
+        self.config = self._reload_primary()
+        for seconds in (130, 132):
+            state = self._chair_tick(seconds)
+            self.assertEqual(state["chair_review"]["active_review"], original)
+            self._assert_approval_worker(state, "codex", 2)
+
+    def test_chair_orphaned_wait_cannot_restart(self):
+        self._chair_setup()
+        state = self._chair_tick(0)
+        state["chair_review"]["active_review"] = None
+        runtime.save_runtime_state(self.config, state)
+        self.config = self._reload_primary()
+        state = self._chair_tick(65)
+        self.spawn.assert_not_called()
+        self.assertFalse(state["queue"]["events"])
+
+    def test_chair_orphaned_retry_cannot_restart(self):
+        self._chair_setup(models=("old", "new"))
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 3}
+        state = self._chair_tick(0)
+        worker, = state["workers"].values()
+        runtime.schedule_worker_retry(self.config, worker, "retry later")
+        state["chair_review"]["active_review"] = None
+        runtime.save_runtime_state(self.config, state)
+        state = self._chair_tick(600)
+        self.spawn.assert_called_once()
+        self.assertFalse(state["queue"]["events"])
 
     def test_chair_approval_rotates_from_incompatible_lane(self):
         self._chair_setup()
@@ -954,7 +992,7 @@ class DispatchSafetyTests(unittest.TestCase):
         with self.subTest(native="sandbox"):
             self.assertIsNotNone(runtime.detect_worker_failure_signal(worker))
             self.assertEqual(runtime.detect_worker_failure_signal(worker).source, "codex_startup")
-        for output in (rejection, invalid, sandbox):
+        for output in (rejection, invalid, sandbox, "Error: unknown configuration field"):
             tool = json.dumps({"type": "item.completed", "item": {"type": "command_execution",
                                                                  "aggregated_output": output}})
             for text in ('exec\n/bin/bash -lc "cat old.log" in /repo\n succeeded in 0ms:\n' + output,
