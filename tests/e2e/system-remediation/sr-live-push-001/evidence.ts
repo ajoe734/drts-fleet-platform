@@ -14,6 +14,7 @@ import {
   PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME,
   PARTNER_PASSENGER_NOTIFICATION_EXTERNAL_EVENTS,
   type PartnerPassengerEventType,
+  type WebhookRetryPolicyRecord,
 } from "@drts/contracts";
 
 /**
@@ -182,14 +183,10 @@ export interface LayerBAuthorization {
   operatorOwnedEndpoint: boolean;
 }
 
-export interface LayerBRetryPolicySnapshot {
-  maxAttempts: number;
-  initialBackoffSeconds: number;
-  backoffMultiplier: number;
-  maxBackoffSeconds: number;
-  attemptTimeoutMs: number;
-  maxAckBodyBytes: number;
-  retryableStatusCodes?: number[];
+// The transport limits are platform settings, not part of V0105.
+export interface LayerBRetryPolicySnapshot extends WebhookRetryPolicyRecord {
+  attemptTimeoutMs?: number;
+  maxAckBodyBytes?: number;
 }
 
 export interface LayerBBindingActivationTransition {
@@ -293,7 +290,11 @@ export interface LayerBDeliveryAttemptRecord {
   ackStatus: "accepted" | "duplicate" | null;
   receiptId: string | null;
   secretVersion?: number;
+  /** MultiTaxiService failure time and persisted automatic retry schedule. */
+  failedAtUtc?: string | null;
   nextAttemptAtUtc?: string | null;
+  /** Required on both sides of an unknown DB outcome and lease recovery. */
+  claimedAtUtc?: string | null;
   leaseExpiresAtUtc?: string | null;
 }
 
@@ -372,7 +373,7 @@ export interface LayerBDeliveryRecord {
     downstreamStatus: string;
     receiptId: string | null;
     deliveredAtUtc: string;
-    retryPolicySnapshot?: LayerBRetryPolicySnapshot;
+    retryPolicySnapshot: WebhookRetryPolicyRecord;
   };
   pushDeliveryReceipt: {
     outboxId: string;
@@ -471,6 +472,8 @@ export interface LayerCDedupeVerificationRecord {
   deviceCode: string;
   resendAttemptCount: number;
   renderedCountOnDevice: number;
+  /** End of the device's observation window, if later than receipt. */
+  observedAtUtc?: string;
   resendSource?: "layer_b_retry" | "partner_resend";
   partnerResendDispatches?: LayerCPartnerResendDispatchRecord[];
 }
@@ -585,9 +588,8 @@ const PLACEHOLDER_APPROVAL_VALUES = new Set([
   "placeholder",
 ]);
 const ELIGIBLE_ACK_HTTP_STATUSES = new Set([200, 201, 202]);
-const DEFAULT_RETRYABLE_HTTP_STATUS_CODES = new Set([
-  408, 429, 500, 502, 503, 504,
-]);
+// MultiTaxiService.PUSH_DELIVERY_LEASE_SECONDS, used by claimPartnerNotification.
+const PARTNER_CLAIM_LEASE_MS = 120_000;
 const EXPECTED_RESOLVE_HTTP_STATUS = 201;
 const EXPECTED_HANDOFF_TTL_SECONDS = 120;
 const RECEIPT_AND_OUTBOX_EVIDENCE_FIELDS = [
@@ -790,9 +792,13 @@ function evidenceKey(...parts: (string | number)[]): string {
 }
 
 function parseUtcMs(value: unknown): number | null {
-  if (!isNonEmptyString(value)) return null;
+  if (typeof value !== "string" ||
+      !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(value)) return null;
   const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
+  // Date.parse normalizes some impossible dates (e.g. February 30).
+  return Number.isFinite(parsed) &&
+    new Date(parsed).toISOString().slice(0, 19) === value.slice(0, 19)
+    ? parsed : null;
 }
 
 function isAllowedRetryableHttpStatus(status: unknown): status is number {
@@ -802,57 +808,112 @@ function isAllowedRetryableHttpStatus(status: unknown): status is number {
   );
 }
 
-interface ParsedRetryPolicySnapshot {
-  maxAttempts: number;
-  initialBackoffSeconds: number;
-  backoffMultiplier: number;
-  maxBackoffSeconds: number;
-  retryableStatusCodes: Set<number>;
+function isRetryPolicy(raw: unknown): raw is WebhookRetryPolicyRecord {
+  return (
+    isPlainObject(raw) &&
+    isPositiveSafeInteger(raw.maxAttempts) &&
+    isFiniteNumber(raw.initialBackoffSeconds) &&
+    raw.initialBackoffSeconds > 0 &&
+    isFiniteNumber(raw.backoffMultiplier) &&
+    raw.backoffMultiplier >= 1 &&
+    isFiniteNumber(raw.maxBackoffSeconds) &&
+    raw.maxBackoffSeconds >= raw.initialBackoffSeconds &&
+    Array.isArray(raw.retryableStatusCodes) &&
+    raw.retryableStatusCodes.every(isAllowedRetryableHttpStatus) &&
+    (raw.attemptTimeoutMs === undefined ||
+      (isPositiveSafeInteger(raw.attemptTimeoutMs) &&
+        raw.attemptTimeoutMs <= PARTNER_NOTIFICATION_ATTEMPT_TIMEOUT_MS)) &&
+    (raw.maxAckBodyBytes === undefined ||
+      (isPositiveSafeInteger(raw.maxAckBodyBytes) &&
+        raw.maxAckBodyBytes <= PARTNER_NOTIFICATION_MAX_ACK_BODY_BYTES))
+  );
 }
 
-function parseAndValidateRetryPolicySnapshot(
-  raw: unknown,
-): ParsedRetryPolicySnapshot | null {
-  if (
-    !isPlainObject(raw) ||
-    !isPositiveSafeInteger(raw.maxAttempts) ||
-    !isFiniteNumber(raw.initialBackoffSeconds) ||
-    raw.initialBackoffSeconds <= 0 ||
-    !isFiniteNumber(raw.backoffMultiplier) ||
-    raw.backoffMultiplier < 1 ||
-    !isFiniteNumber(raw.maxBackoffSeconds) ||
-    raw.maxBackoffSeconds < raw.initialBackoffSeconds ||
-    !isPositiveSafeInteger(raw.attemptTimeoutMs) ||
-    raw.attemptTimeoutMs > PARTNER_NOTIFICATION_ATTEMPT_TIMEOUT_MS ||
-    !isPositiveSafeInteger(raw.maxAckBodyBytes) ||
-    raw.maxAckBodyBytes > PARTNER_NOTIFICATION_MAX_ACK_BODY_BYTES
-  ) {
-    return null;
-  }
+// The repository reserves attempt_count before IO. An unknown pre-IO DB
+// outcome consumes budget but cannot prove a previous dispatch.
+function dispatchCount(attempts: unknown): number {
+  if (!Array.isArray(attempts)) return 1;
+  return attempts.filter((entry) =>
+    isPlainObject(entry) && !(entry.outcome === "unknown_db_failure" && entry.httpStatus === null)
+  ).length;
+}
 
-  let retryableStatusCodes = DEFAULT_RETRYABLE_HTTP_STATUS_CODES;
-  if (raw.retryableStatusCodes !== undefined) {
+// MultiTaxiService.deliverPartnerNotification schedules from the caught
+// failure, not WebhookDispatchService's attempt-start-based suggestion.
+function checkRetryTiming(
+  attempt: Record<string, unknown>,
+  next: Record<string, unknown>,
+  index: number,
+  policy: WebhookRetryPolicyRecord,
+  deadlineMs: number,
+  queuedMs: number,
+  expiresMs: number,
+  path: string,
+  rejections: EvidenceRejection[],
+): void {
+  const started = parseUtcMs(attempt.attemptedAtUtc);
+  const retried = parseUtcMs(next.attemptedAtUtc);
+  const reclaimed = parseUtcMs(next.claimedAtUtc);
+  if (attempt.outcome === "unknown_db_failure") {
+    const claimed = parseUtcMs(attempt.claimedAtUtc);
+    const leaseEnd = parseUtcMs(attempt.leaseExpiresAtUtc);
+    // The transaction reserves a slot and a 120 s lease before any IO.
+    // An unknown outcome retains that lease, unlike a persisted failure.
     if (
-      !Array.isArray(raw.retryableStatusCodes) ||
-      raw.retryableStatusCodes.length === 0 ||
-      raw.retryableStatusCodes.some(
-        (code) => !isAllowedRetryableHttpStatus(code),
-      )
+      claimed === null || started === null || leaseEnd === null ||
+      reclaimed === null || retried === null ||
+      claimed < queuedMs || claimed > started ||
+      leaseEnd !== claimed + PARTNER_CLAIM_LEASE_MS ||
+      started >= leaseEnd || reclaimed < leaseEnd ||
+      retried < reclaimed || retried >= expiresMs ||
+      (attempt.nextAttemptAtUtc != null && parseUtcMs(attempt.nextAttemptAtUtc) !== leaseEnd)
     ) {
-      return null;
+      rejections.push({
+        code: "retry_lease_recovery_timestamp_invalid",
+        layer: "B",
+        path,
+        message: "Unknown DB outcome requires a 120s claim lease and a fresh claim after expiry, before the next send",
+      });
     }
-    retryableStatusCodes = new Set<number>(
-      raw.retryableStatusCodes as number[],
-    );
+    return;
   }
 
-  return {
-    maxAttempts: raw.maxAttempts,
-    initialBackoffSeconds: raw.initialBackoffSeconds,
-    backoffMultiplier: raw.backoffMultiplier,
-    maxBackoffSeconds: raw.maxBackoffSeconds,
-    retryableStatusCodes,
-  };
+  const failed = parseUtcMs(attempt.failedAtUtc);
+  const scheduled = parseUtcMs(attempt.nextAttemptAtUtc);
+  const delayMs = Math.min(
+    policy.initialBackoffSeconds * policy.backoffMultiplier ** index,
+    policy.maxBackoffSeconds,
+  ) * 1000;
+  const due = failed === null ? null : Math.trunc(failed + delayMs);
+  const minElapsed = attempt.reason === "partner_notification_deadline" ? deadlineMs : 0;
+  if (
+    started === null || failed === null || failed < started + minElapsed ||
+    scheduled === null || scheduled !== due ||
+    (next.claimedAtUtc != null && (reclaimed === null || retried === null || reclaimed > retried))
+  ) {
+    rejections.push({
+      code: "retry_attempt_timestamp_invalid",
+      layer: "B",
+      path,
+      message: "Automatic retry requires the actual failure time and matching persisted backoff schedule",
+    });
+  }
+  if (due !== null && due >= expiresMs) {
+    rejections.push({
+      code: "retry_backoff_exceeds_expiry",
+      layer: "B",
+      path,
+      message: "A retry due at or after expiry must be terminal",
+    });
+  }
+  if (due !== null && ((retried !== null && retried < due) || (reclaimed !== null && reclaimed < due))) {
+    rejections.push({
+      code: "retry_backoff_not_elapsed",
+      layer: "B",
+      path,
+      message: "The next attempt cannot start before the frozen backoff elapses",
+    });
+  }
 }
 
 function isDeliveryStubWithoutReceiptOrOutbox(recordRaw: unknown): boolean {
@@ -2116,6 +2177,15 @@ function evaluateLayerBInternal(
 
   const resolvedAuth = auth!;
   const resolvedDeliveries = deliveries!;
+  const generatedMs = parseUtcMs(bundleRaw.generatedAtUtc);
+  if (generatedMs === null) {
+    rejections.push({
+      code: "invalid_generation_timestamp",
+      layer: "common",
+      path: "generatedAtUtc",
+      message: "A UTC generation timestamp is required to bound observations",
+    });
+  }
 
   const urlCheck = validatePublicHttpsEndpointUrl(
     resolvedAuth.endpointUrl,
@@ -2132,9 +2202,8 @@ function evaluateLayerBInternal(
 
   const bindingRaw = layerB!.bindingSnapshot;
   const binding = isPlainObject(bindingRaw) ? bindingRaw : null;
-  let bindingMaxAttempts = Number.MAX_SAFE_INTEGER;
-  let bindingRetryPolicy: ParsedRetryPolicySnapshot | null = null;
   let bindingActivatedAtMs: number | null = null;
+  let deadlineMs: number = PARTNER_NOTIFICATION_ATTEMPT_TIMEOUT_MS;
 
   if (!binding) {
     rejections.push({
@@ -2435,10 +2504,7 @@ function evaluateLayerBInternal(
       }
     }
 
-    bindingRetryPolicy = parseAndValidateRetryPolicySnapshot(
-      binding.retryPolicySnapshot,
-    );
-    if (!bindingRetryPolicy) {
+    if (!isRetryPolicy(binding.retryPolicySnapshot)) {
       rejections.push({
         code: "retry_policy_snapshot_invalid",
         layer: "B",
@@ -2446,8 +2512,9 @@ function evaluateLayerBInternal(
         message:
           "retryPolicySnapshot violates required numeric types, retryableStatusCodes, or platform timeout (10s) / ack body (4 KiB) bounds",
       });
-    } else {
-      bindingMaxAttempts = bindingRetryPolicy.maxAttempts;
+    } else if ("attemptTimeoutMs" in binding.retryPolicySnapshot &&
+      isPositiveSafeInteger(binding.retryPolicySnapshot.attemptTimeoutMs)) {
+      deadlineMs = binding.retryPolicySnapshot.attemptTimeoutMs;
     }
   }
 
@@ -2489,7 +2556,7 @@ function evaluateLayerBInternal(
   const deliveryOrderIds = new Set<string>();
   const verifiedReceiptIds = new Set<string>();
   const deliveriesByKey = new Map<string, LayerBDeliveryRecord>();
-  let latestAcceptedMs = 0;
+  let latestAcceptedMs = -Infinity;
 
   resolvedDeliveries.forEach((recordRaw, index) => {
     const pathPrefix = `layerB.deliveries[${index}]`;
@@ -3210,14 +3277,15 @@ function evaluateLayerBInternal(
         outboxDeliveredAtUtc = String(outboxRaw.deliveredAtUtc);
         if (
           (tAtt !== null && tOutDel < tAtt) ||
-          (tAcc !== null && tOutDel < tAcc)
+          (tAcc !== null && tOutDel < tAcc) ||
+          (generatedMs !== null && tOutDel > generatedMs)
         ) {
           rejections.push({
             code: "segmented_latency_timestamps_invalid",
             layer: "B",
             path: `${pathPrefix}.outbox.deliveredAtUtc`,
             message:
-              "Outbox deliveredAtUtc must be >= firstAttemptAtUtc and >= partnerAcceptedAtUtc",
+              "Outbox writeback must follow the send and ACK and cannot postdate evidence generation",
           });
         }
       }
@@ -3227,7 +3295,6 @@ function evaluateLayerBInternal(
         outboxRaw.outboxId !== outboxId ||
         outboxRaw.status !== "delivered" ||
         !isPositiveSafeInteger(outboxRaw.attemptCount) ||
-        outboxRaw.attemptCount > bindingMaxAttempts ||
         !isPlainObject(pnRaw) ||
         pnRaw.deliveryTarget !== PARTNER_NOTIFICATION_DELIVERY_TARGETS[0] ||
         pnRaw.deliveryStage !== "partner_accepted" ||
@@ -3254,12 +3321,12 @@ function evaluateLayerBInternal(
       }
     }
 
-    if (ackStatus === "duplicate" && outboxAttemptCount < 2) {
+    if (ackStatus === "duplicate" && dispatchCount(recordRaw.attempts) < 2) {
       rejections.push({
         code: "unexpected_duplicate_on_first_attempt",
         layer: "B",
         path: `${pathPrefix}.ack.status`,
-        message: "ACK status 'duplicate' requires outbox.attemptCount >= 2",
+        message: "ACK status 'duplicate' requires a prior dispatch, not just a reserved claim",
       });
     }
 
@@ -3289,7 +3356,9 @@ function evaluateLayerBInternal(
 
     // V0105 deliveryContext validation
     const ctxRaw = recordRaw.deliveryContext;
-    let ctxRetryPolicy: ParsedRetryPolicySnapshot | null = null;
+    // V0105 stores the immutable first-attempt policy. The endpoint's current
+    // budget, status codes and backoff cannot replace that snapshot.
+    let effectiveRetryPolicy: WebhookRetryPolicyRecord | null = null;
     if (!isPlainObject(ctxRaw)) {
       rejections.push({
         code: "delivery_context_readback_mismatch",
@@ -3298,19 +3367,15 @@ function evaluateLayerBInternal(
         message: "delivery_contexts row object is required",
       });
     } else {
-      if (ctxRaw.retryPolicySnapshot !== undefined) {
-        ctxRetryPolicy = parseAndValidateRetryPolicySnapshot(
-          ctxRaw.retryPolicySnapshot,
-        );
-        if (!ctxRetryPolicy) {
-          rejections.push({
-            code: "retry_policy_snapshot_invalid",
-            layer: "B",
-            path: `${pathPrefix}.deliveryContext.retryPolicySnapshot`,
-            message:
-              "deliveryContext.retryPolicySnapshot violates required numeric types, retryableStatusCodes, or platform timeout / ack body bounds",
-          });
-        }
+      if (isRetryPolicy(ctxRaw.retryPolicySnapshot)) {
+        effectiveRetryPolicy = ctxRaw.retryPolicySnapshot;
+      } else {
+        rejections.push({
+          code: "retry_policy_snapshot_invalid",
+          layer: "B",
+          path: `${pathPrefix}.deliveryContext.retryPolicySnapshot`,
+          message: "V0105 requires a frozen WebhookRetryPolicyRecord including retryableStatusCodes",
+        });
       }
       const ctxExpMs = parseUtcMs(ctxRaw.expiresAtUtc);
       if (
@@ -3357,7 +3422,6 @@ function evaluateLayerBInternal(
         });
       }
     }
-    const effectiveRetryPolicy = ctxRetryPolicy ?? bindingRetryPolicy;
     if (
       effectiveRetryPolicy &&
       outboxAttemptCount > effectiveRetryPolicy.maxAttempts
@@ -3501,6 +3565,8 @@ function evaluateLayerBInternal(
         });
       } else {
         let prevFenceToken = 0;
+        let priorAck = false;
+        let priorDispatch = false;
         let prevAttemptMs: number | null = null;
         attemptsRaw.forEach((attRaw, attIdx) => {
           const attPath = `${pathPrefix}.attempts[${attIdx}]`;
@@ -3629,13 +3695,29 @@ function evaluateLayerBInternal(
           const nextAttRaw = !isFinalAttempt
             ? attemptsRaw[attIdx + 1]
             : undefined;
-          const nextAttMs = isPlainObject(nextAttRaw)
-            ? parseUtcMs(nextAttRaw.attemptedAtUtc)
-            : null;
-          const effectiveRetryableCodes =
-            effectiveRetryPolicy?.retryableStatusCodes ??
-            DEFAULT_RETRYABLE_HTTP_STATUS_CODES;
+          if (
+            isPlainObject(nextAttRaw) && effectiveRetryPolicy && tQue !== null && wireEnvelope?.valid &&
+            (attRaw.outcome === "timeout" || attRaw.outcome === "transient_error" || attRaw.outcome === "unknown_db_failure")
+          ) {
+            checkRetryTiming(attRaw, nextAttRaw, attIdx, effectiveRetryPolicy,
+              deadlineMs, tQue, wireEnvelope.expiresAtMs, attPath, rejections);
+          }
+          const effectiveRetryableCodes = effectiveRetryPolicy?.retryableStatusCodes ?? [];
 
+          const preIo = attRaw.outcome === "unknown_db_failure" && attRaw.httpStatus === null;
+          if (!preIo) {
+            if ((attRaw.ackStatus === "duplicate" && !priorDispatch) ||
+                (attRaw.ackStatus === "accepted" && priorAck)) {
+              rejections.push({
+                code: "retry_attempt_evidence_invalid",
+                layer: "B",
+                path: attPath,
+                message: "A duplicate needs a previous dispatch and a previously acknowledged notification cannot be accepted as new",
+              });
+            }
+            priorDispatch = true;
+            if (attRaw.ackStatus === "accepted" || attRaw.ackStatus === "duplicate") priorAck = true;
+          }
           if (!isFinalAttempt) {
             if (attRaw.outcome === "partner_accepted") {
               rejections.push({
@@ -3671,8 +3753,9 @@ function evaluateLayerBInternal(
                     attRaw.reason === "read_aborted") ||
                   (attRaw.httpStatus !== null &&
                     isPositiveSafeInteger(attRaw.httpStatus) &&
-                    effectiveRetryableCodes.has(attRaw.httpStatus) &&
-                    (attRaw.reason === undefined || attRaw.reason === null)));
+                    effectiveRetryableCodes.includes(attRaw.httpStatus) &&
+                    (attRaw.reason === undefined || attRaw.reason === null ||
+                      attRaw.reason === "http_status_not_eligible")));
 
               if (
                 !(validTimeoutShape || validTransientShape) ||
@@ -3690,68 +3773,6 @@ function evaluateLayerBInternal(
                 });
               }
 
-              if (effectiveRetryPolicy && attMs !== null) {
-                if (attIdx + 1 >= effectiveRetryPolicy.maxAttempts) {
-                  rejections.push({
-                    code: "retry_attempt_evidence_invalid",
-                    layer: "B",
-                    path: `${attPath}.attemptNumber`,
-                    message:
-                      "Automatic retry scheduled after reaching frozen maxAttempts",
-                  });
-                }
-                const backoffSeconds = Math.min(
-                  effectiveRetryPolicy.initialBackoffSeconds *
-                    effectiveRetryPolicy.backoffMultiplier ** attIdx,
-                  effectiveRetryPolicy.maxBackoffSeconds,
-                );
-                const earliestNextAttemptMs =
-                  attMs + Math.round(backoffSeconds * 1000);
-                if (
-                  wireEnvelope &&
-                  wireEnvelope.valid &&
-                  earliestNextAttemptMs >= wireEnvelope.expiresAtMs
-                ) {
-                  rejections.push({
-                    code: "retry_backoff_exceeds_expiry",
-                    layer: "B",
-                    path: `${attPath}.attemptedAtUtc`,
-                    message:
-                      "Earliest scheduled retry nextAttemptAt under frozen retryPolicySnapshot meets or exceeds notification expires_at (must be terminal)",
-                  });
-                }
-                if (nextAttMs !== null && nextAttMs < earliestNextAttemptMs) {
-                  rejections.push({
-                    code: "retry_backoff_not_elapsed",
-                    layer: "B",
-                    path: `${pathPrefix}.attempts[${attIdx + 1}].attemptedAtUtc`,
-                    message:
-                      "Retry attempt started before frozen retryPolicySnapshot backoff elapsed",
-                  });
-                }
-                if (
-                  attRaw.nextAttemptAtUtc !== undefined &&
-                  attRaw.nextAttemptAtUtc !== null
-                ) {
-                  const schedMs = parseUtcMs(attRaw.nextAttemptAtUtc);
-                  if (
-                    schedMs === null ||
-                    schedMs < earliestNextAttemptMs ||
-                    (wireEnvelope &&
-                      wireEnvelope.valid &&
-                      schedMs >= wireEnvelope.expiresAtMs) ||
-                    (nextAttMs !== null && nextAttMs < schedMs)
-                  ) {
-                    rejections.push({
-                      code: "retry_attempt_timestamp_invalid",
-                      layer: "B",
-                      path: `${attPath}.nextAttemptAtUtc`,
-                      message:
-                        "Scheduled nextAttemptAtUtc violates frozen backoff, expiry, or next attempt timestamp",
-                    });
-                  }
-                }
-              }
             } else if (attRaw.outcome === "unknown_db_failure") {
               const postAckUnknownDb =
                 attRaw.httpStatus !== null &&
@@ -3767,10 +3788,8 @@ function evaluateLayerBInternal(
 
               if (
                 !(postAckUnknownDb || preIoUnknownDb) ||
-                (attRaw.retryDisposition !== "automatic" &&
-                  attRaw.retryDisposition !== null) ||
-                (attRaw.failureReason !== null &&
-                  attRaw.failureReason !== "provider_transient_error") ||
+                attRaw.retryDisposition !== null ||
+                attRaw.failureReason !== null ||
                 (attRaw.reason !== undefined && attRaw.reason !== null)
               ) {
                 rejections.push({
@@ -3782,37 +3801,6 @@ function evaluateLayerBInternal(
                 });
               }
 
-              if (attMs !== null && nextAttMs !== null && nextAttMs <= attMs) {
-                rejections.push({
-                  code: "retry_attempt_timestamp_invalid",
-                  layer: "B",
-                  path: `${pathPrefix}.attempts[${attIdx + 1}].attemptedAtUtc`,
-                  message:
-                    "Lease recovery attempt timestamp must be strictly after unknown_db_failure attempt timestamp",
-                });
-              }
-              if (
-                attRaw.leaseExpiresAtUtc !== undefined &&
-                attRaw.leaseExpiresAtUtc !== null
-              ) {
-                const leaseExpMs = parseUtcMs(attRaw.leaseExpiresAtUtc);
-                if (
-                  leaseExpMs === null ||
-                  (attMs !== null && leaseExpMs <= attMs) ||
-                  (nextAttMs !== null && nextAttMs < leaseExpMs) ||
-                  (wireEnvelope &&
-                    wireEnvelope.valid &&
-                    leaseExpMs >= wireEnvelope.expiresAtMs)
-                ) {
-                  rejections.push({
-                    code: "retry_lease_recovery_timestamp_invalid",
-                    layer: "B",
-                    path: `${attPath}.leaseExpiresAtUtc`,
-                    message:
-                      "Lease recovery timestamp must satisfy attempt < leaseExpiresAtUtc <= nextAttempt < expires_at",
-                  });
-                }
-              }
             } else {
               rejections.push({
                 code: "retry_attempt_evidence_invalid",
@@ -3946,7 +3934,7 @@ function evaluateLayerBInternal(
       receiptIds: Array.from(verifiedReceiptIds),
       acceptedDeliveryCount: uniqueAcceptedDeliveryIds.size,
       expectedNonDeliveryCount,
-      verifiedAtUtc: new Date(latestAcceptedMs || Date.now()).toISOString(),
+      verifiedAtUtc: new Date(latestAcceptedMs).toISOString(),
     },
     missingRequirements: [],
     reasons: [],
@@ -4157,6 +4145,8 @@ function evaluateLayerCInternal(
 
   const resolvedAuth = auth!;
   const bProof = layerBResult.proof!;
+  // The independent B check above validated the common UTC boundary.
+  const generatedMs = parseUtcMs(bundleRaw.generatedAtUtc)!;
   const deliveries = deviceDeliveriesRaw as unknown[];
   const handoffs = clickHandoffsRaw as unknown[];
 
@@ -4311,7 +4301,7 @@ function evaluateLayerCInternal(
       device: LayerCDevice;
     }
   >();
-  let latestDeviceEventMs = 0;
+  let latestDeviceEventMs = -Infinity;
 
   deliveries.forEach((recRaw, index) => {
     const pathPrefix = `layerC.deviceDeliveries[${index}]`;
@@ -4465,13 +4455,13 @@ function evaluateLayerCInternal(
 
     const tPartnerAcc = parseUtcMs(recRaw.partnerAcceptedAtUtc);
     const tDevRec = parseUtcMs(recRaw.deviceReceivedAtUtc);
-    if (tPartnerAcc === null || tDevRec === null || tDevRec < tPartnerAcc) {
+    if (tPartnerAcc === null || tDevRec === null || tDevRec < tPartnerAcc || tDevRec > generatedMs) {
       rejections.push({
         code: "device_timestamp_invalid",
         layer: "C",
         path: `${pathPrefix}.deviceReceivedAtUtc`,
         message:
-          "deviceReceivedAtUtc must be valid UTC ISO and >= partnerAcceptedAtUtc",
+          "Device receipt must be UTC between partner acceptance and evidence generation",
       });
     } else if (tDevRec > latestDeviceEventMs) {
       latestDeviceEventMs = tDevRec;
@@ -4697,6 +4687,20 @@ function evaluateLayerCInternal(
         return;
       }
 
+      const receivedMs = parseUtcMs(matched.record.deviceReceivedAtUtc);
+      const observedMs = dedupeRaw.observedAtUtc === undefined
+        ? receivedMs : parseUtcMs(dedupeRaw.observedAtUtc);
+      if (observedMs === null || receivedMs === null ||
+        observedMs < receivedMs || observedMs > generatedMs) {
+        rejections.push({
+          code: "dedupe_resend_evidence_invalid",
+          layer: "C",
+          path: pathPrefix,
+          message: "Dedupe observation must cover device receipt and precede evidence generation",
+        });
+        return;
+      }
+      latestDeviceEventMs = Math.max(latestDeviceEventMs, observedMs);
       const resendSource = dedupeRaw.resendSource;
       if (
         resendSource !== undefined &&
@@ -4780,6 +4784,7 @@ function evaluateLayerCInternal(
           const dispMs = parseUtcMs(dispRaw.dispatchedAtUtc);
           if (
             dispMs === null ||
+            dispMs > observedMs ||
             (partnerAcceptedMs !== null && dispMs < partnerAcceptedMs) ||
             (prevDispatchMs !== null && dispMs < prevDispatchMs)
           ) {
@@ -4788,7 +4793,7 @@ function evaluateLayerCInternal(
               layer: "C",
               path: `${dispPath}.dispatchedAtUtc`,
               message:
-                "Partner resend dispatchedAtUtc must be valid UTC ISO, >= partnerAcceptedAtUtc, and monotonic",
+                "Partner dispatches must be ordered between partner acceptance and the device dedupe observation",
             });
           } else {
             prevDispatchMs = dispMs;
@@ -4814,14 +4819,14 @@ function evaluateLayerCInternal(
           }
         });
       } else {
-        const layerBAttempts = matched.correlatedB.outbox.attemptCount;
+        const layerBAttempts = dispatchCount(matched.correlatedB.attempts);
         if (layerBAttempts < 2) {
           rejections.push({
             code: "dedupe_resend_evidence_missing",
             layer: "C",
             path: pathPrefix,
             message:
-              "Notification had only 1 Layer B attempt and no partnerResendDispatches evidence",
+              "Notification has only one evidenced dispatch and no partnerResendDispatches",
           });
         } else if (
           isPositiveSafeInteger(dedupeRaw.resendAttemptCount) &&
@@ -4843,7 +4848,7 @@ function evaluateLayerCInternal(
 
   for (const [key, entry] of verifiedDeviceDeliveryByNotifDevice.entries()) {
     if (
-      entry.correlatedB.outbox.attemptCount >= 2 &&
+      dispatchCount(entry.correlatedB.attempts) >= 2 &&
       !verifiedDedupeNotifDeviceKeys.has(key)
     ) {
       rejections.push({
@@ -4851,7 +4856,7 @@ function evaluateLayerCInternal(
         layer: "C",
         path: "layerC.dedupeVerifications",
         message:
-          "Every retried Layer B delivery (attemptCount >= 2) delivered to a device requires C-1 dedupe verification",
+          "Every repeated Layer B dispatch delivered to a device requires C-1 dedupe verification",
       });
     }
   }
@@ -5042,14 +5047,14 @@ function evaluateLayerCInternal(
         tDevRec === null ||
         tClick === null ||
         tOpen === null ||
-        !(tDevRec <= tClick && tClick <= tOpen)
+        !(tDevRec <= tClick && tClick <= tOpen && tOpen <= generatedMs)
       ) {
         rejections.push({
           code: "click_handoff_timestamp_invalid",
           layer: "C",
           path: pathPrefix,
           message:
-            "Timestamps must satisfy deviceReceivedAtUtc <= clickedAtUtc <= openedAtUtc",
+            "Timestamps must satisfy deviceReceivedAtUtc <= clickedAtUtc <= openedAtUtc <= generatedAtUtc",
         });
       } else {
         const clickTimeKey = evidenceKey(deviceCode, tClick);
@@ -5299,7 +5304,7 @@ function evaluateLayerCInternal(
       verifiedPlatforms,
       deviceCodes: Array.from(observedDeviceCodes),
       correlatedReceiptIds: Array.from(correlatedReceipts),
-      verifiedAtUtc: new Date(latestDeviceEventMs || Date.now()).toISOString(),
+      verifiedAtUtc: new Date(latestDeviceEventMs).toISOString(),
     },
     missingRequirements: [],
     reasons: [],

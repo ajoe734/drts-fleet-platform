@@ -170,6 +170,7 @@ function buildDeliveryRecord(
       },
     },
     deliveryContext: overrides.deliveryContext ?? {
+      retryPolicySnapshot: frozenPolicy(),
       outboxId,
       deliveryId,
       orderId,
@@ -296,6 +297,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
       },
     },
     deliveryContext: {
+      retryPolicySnapshot: frozenPolicy(),
       outboxId: "outbox-synth-002",
       deliveryId: "deliv-synth-002",
       orderId: "order-synth-002",
@@ -436,6 +438,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
       },
     },
     deliveryContext: {
+      retryPolicySnapshot: frozenPolicy(),
       outboxId: "outbox-synth-003",
       deliveryId: "deliv-synth-003",
       orderId: "order-synth-003",
@@ -545,6 +548,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
       },
     },
     deliveryContext: {
+      retryPolicySnapshot: frozenPolicy(),
       outboxId: "outbox-synth-004",
       deliveryId: "deliv-synth-004",
       orderId: "order-synth-004",
@@ -646,10 +650,7 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
         endpointEvents: [...ENDPOINT_EVENTS_SYNTH],
         hmacSecretVersion: "v2",
         retryPolicySnapshot: {
-          maxAttempts: 5,
-          initialBackoffSeconds: 10,
-          backoffMultiplier: 2,
-          maxBackoffSeconds: 300,
+          ...frozenPolicy(),
           attemptTimeoutMs: 10_000,
           maxAckBodyBytes: 4096,
         },
@@ -2623,6 +2624,10 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
         },
       });
       expect(out503.status).toBe("queued");
+      expect(out503.partnerAckV1).toEqual({
+        kind: "invalid",
+        reason: "http_status_not_eligible",
+      });
 
       // Non-retryable HTTP statuses (204, 401, 404) marked transient_error + automatic -> rejected
       for (const badStatus of [204, 401, 404]) {
@@ -2688,6 +2693,9 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
       b503.layerB!.bindingSnapshot!.retryPolicySnapshot.initialBackoffSeconds = 1;
       b503.layerB!.deliveries![1]!.attempts![0]!.outcome = "transient_error";
       b503.layerB!.deliveries![1]!.attempts![0]!.httpStatus = 503;
+      if (out503.partnerAckV1?.kind === "invalid") {
+        b503.layerB!.deliveries![1]!.attempts![0]!.reason = out503.partnerAckV1.reason;
+      }
       expect(
         evaluateSyntheticLivePushBundle(b503, {
           expectedCandidateSha: CANDIDATE_SHA,
@@ -2711,7 +2719,7 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
         ),
       ).toBe(true);
 
-      // Earliest nextAttemptAt (10:05:02Z + 10s = 10:05:12Z) >= expires_at (10:05:12Z) -> rejected (must be terminal)
+      // Earliest nextAttemptAt (failure 10:05:03Z + 10s = 10:05:13Z) >= expires_at (10:05:12Z) -> rejected (must be terminal)
       const backoffMeetsExpiry = createSyntheticBundle();
       const qExp = backoffMeetsExpiry.layerB!.deliveries![1]!;
       qExp.wirePayload.data.expires_at = "2026-12-13T10:05:12.000Z";
@@ -2751,21 +2759,9 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
         ),
       ).toBe(true);
 
-      // Lease recovery after unknown_db_failure (200 + accepted, lease expires in 5s < 10s backoff) -> synthetic_valid
-      const leaseRecovery = createSyntheticBundle();
-      const qLease = leaseRecovery.layerB!.deliveries![1]!;
-      qLease.attempts![0]!.outcome = "unknown_db_failure";
-      qLease.attempts![0]!.failureReason = null;
-      qLease.attempts![0]!.httpStatus = 200;
-      qLease.attempts![0]!.ackStatus = "accepted";
-      qLease.attempts![0]!.receiptId = qLease.ack.receipt_id;
-      qLease.attempts![0]!.leaseExpiresAtUtc = "2026-12-13T10:05:07.000Z";
-      qLease.attempts![1]!.attemptedAtUtc = "2026-12-13T10:05:08.000Z";
-      expect(
-        evaluateSyntheticLivePushBundle(leaseRecovery, {
-          expectedCandidateSha: CANDIDATE_SHA,
-        }).overallState,
-      ).toBe("synthetic_valid");
+      // A post-ACK persistence failure retains the original claim for 120s.
+      const {bundle: leaseRecovery} = recoveryCase(true);
+      expect(evaluateSyntheticLivePushBundle(leaseRecovery).overallState).toBe("synthetic_valid");
     });
 
     it("R3-F3: enforces route freeze <= enqueue, binding activation <= dispatch, and notification expires_at <= occurredAt + event TTL (allowing shorter TTL)", () => {
