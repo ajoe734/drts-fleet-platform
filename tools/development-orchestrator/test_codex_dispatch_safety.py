@@ -1206,6 +1206,22 @@ class DispatchSafetyTests(unittest.TestCase):
     def test_task_model_probe_owner_unchanged(self):
         self._check_task_model_probe({"id": "T", "owner": "Codex", "status": "in_progress"})
 
+    def _writing_task(self):
+        return {"id": "T", "status": "in_progress", "owner": "Codex", "reviewer": "Codex2",
+                "mutates_canonical": True, "write_scopes": ["a.py", "b.py"], "execution_branch": "codex/original"}
+
+    def test_task_contract_probe_scope_reduced(self):
+        self._check_task_model_probe(self._writing_task(), change={"write_scopes": ["a.py"]})
+
+    def test_task_contract_probe_report_only(self):
+        self._check_task_model_probe(self._writing_task(), change={"mutates_canonical": False, "write_scopes": []})
+
+    def test_task_contract_probe_successor_branch(self):
+        self._check_task_model_probe(self._writing_task(), change={"execution_branch": "codex/successor"})
+
+    def test_task_contract_probe_unchanged(self):
+        self._check_task_model_probe(self._writing_task())
+
     def test_task_model_probe_reviewer_no_longer_eligible(self):
         self._check_task_model_probe(self._review_task(), change={"eligible_agents": {"owner": ["Codex2"], "reviewer": []}})
 
