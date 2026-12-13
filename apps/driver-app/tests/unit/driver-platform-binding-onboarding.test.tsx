@@ -540,7 +540,8 @@ describe("OnboardingScreen platform readiness, 7 binding states, and bindable em
     expect(joined).not.toContain("Forwarder Sandbox");
     expect(joined).not.toContain("1/1 可接平台單");
     expect(joined).not.toContain("車隊派單與平台都能接單");
-    expect(joined).toContain("上班中 · 可接車隊派單");
+    expect(joined).not.toContain("可接車隊派單");
+    expect(joined).toContain("上班中 · 外部平台載客中");
 
     // 2. bound_offline
     ports.getPlatformPresence.mockResolvedValueOnce(
@@ -623,7 +624,8 @@ describe("OnboardingScreen platform readiness, 7 binding states, and bindable em
     joined = nodes.join("\n");
     expect(joined).toContain("暫停派單中");
     expect(joined).toContain("0/1 可接平台單");
-    expect(joined).toContain("上班中 · 可接車隊派單");
+    expect(joined).not.toContain("可接車隊派單");
+    expect(joined).toContain("上班中 · 派單狀態以後端為準");
     expect(joined).not.toContain("1/1 可接平台單");
     expect(nodes).not.toContain("可接平台單");
 
@@ -645,7 +647,8 @@ describe("OnboardingScreen platform readiness, 7 binding states, and bindable em
     joined = nodes.join("\n");
     expect(joined).toContain("事故暫停中");
     expect(joined).toContain("0/1 可接平台單");
-    expect(joined).toContain("上班中 · 可接車隊派單");
+    expect(joined).not.toContain("可接車隊派單");
+    expect(joined).toContain("上班中 · 事故暫停中");
     expect(joined).not.toContain("1/1 可接平台單");
     expect(nodes).not.toContain("可接平台單");
 
@@ -846,12 +849,16 @@ describe("OnboardingScreen platform readiness, 7 binding states, and bindable em
     joined = collectTextNodes(screen).join("\n");
     expect(joined).toContain("0/1 can accept platform orders");
     expect(joined).toContain("Incident hold");
+    expect(joined).toContain("On shift · Incident hold");
+    expect(joined).not.toContain("Ready for fleet dispatches");
 
     // suspended
     await pressRefreshButton(screen);
     joined = collectTextNodes(screen).join("\n");
     expect(joined).toContain("0/1 can accept platform orders");
     expect(joined).toContain("Dispatch paused");
+    expect(joined).toContain("On shift · Dispatch status determined by backend");
+    expect(joined).not.toContain("Ready for fleet dispatches");
 
     // canReceiveOrders=false override
     await pressRefreshButton(screen);
@@ -892,5 +899,176 @@ describe("OnboardingScreen platform readiness, 7 binding states, and bindable em
         "External platforms cannot be bound in the app yet",
       ),
     ).toBe(2);
+  });
+
+  it("Round 9 Finding 3: respects backend owned-fleet dispatch blocks (incident_hold & real-platform busy), recovers on clear, and isolates sandbox offline/degraded/busy", async () => {
+    // 1) incident_hold -> blocks fleet dispatch; lifting hold restores fleet + platform readiness.
+    ports.getPlatformPresence
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [
+            makePresence({
+              platformCode: "forwarder_sandbox",
+              status: "online",
+              eligibility: "ineligible",
+              bindingState: "incident_hold",
+              canReceiveOrders: false,
+            }),
+          ],
+          adapterStatuses: [
+            { platformCode: "forwarder_sandbox", status: "healthy" },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [
+            makePresence({
+              platformCode: "forwarder_sandbox",
+              status: "online",
+              eligibility: "eligible",
+              bindingState: "bound_online",
+              canReceiveOrders: true,
+            }),
+          ],
+          adapterStatuses: [
+            { platformCode: "forwarder_sandbox", status: "healthy" },
+          ],
+        }),
+      );
+
+    const holdScreen = await mountOnboarding();
+    let joined = collectTextNodes(holdScreen).join("\n");
+    expect(joined).toContain("事故暫停中");
+    expect(joined).toContain("上班中 · 事故暫停中");
+    expect(joined).not.toContain("可接車隊派單");
+    expect(joined).not.toContain("上班中 · 可接車隊派單");
+    expect(joined).not.toContain("上班中 · 車隊派單與平台都能接單");
+
+    await pressRefreshButton(holdScreen);
+    joined = collectTextNodes(holdScreen).join("\n");
+    expect(joined).toContain("可接車隊派單");
+    expect(joined).toContain("上班中 · 車隊派單與平台都能接單");
+
+    // 2) Real platform uber busy (even unbound) -> blocks fleet dispatch; clearing restores fleet readiness.
+    ports.getPlatformPresence
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [
+            makePresence({
+              platformCode: "uber",
+              accountId: null,
+              status: "busy",
+              eligibility: "eligible",
+              bindingState: "not_bound",
+              canReceiveOrders: false,
+            }),
+          ],
+          bindablePlatforms: [
+            makePresence({
+              platformCode: "forwarder_sandbox",
+              accountId: null,
+              status: "offline",
+              eligibility: "pending",
+              bindingState: "not_bound",
+              canReceiveOrders: false,
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeSummary({
+          presences: [],
+          bindablePlatforms: [
+            makePresence({
+              platformCode: "forwarder_sandbox",
+              accountId: null,
+              status: "offline",
+              eligibility: "pending",
+              bindingState: "not_bound",
+              canReceiveOrders: false,
+            }),
+          ],
+        }),
+      );
+
+    const uberBusyScreen = await mountOnboarding();
+    joined = collectTextNodes(uberBusyScreen).join("\n");
+    expect(joined).toContain("載客中");
+    expect(joined).toContain("上班中 · 外部平台載客中");
+    expect(joined).not.toContain("可接車隊派單");
+    expect(joined).not.toContain("上班中 · 可接車隊派單");
+
+    await pressRefreshButton(uberBusyScreen);
+    joined = collectTextNodes(uberBusyScreen).join("\n");
+    expect(joined).toContain("可接車隊派單");
+    expect(joined).toContain("上班中 · 可接車隊派單");
+
+    // 3) forwarder_sandbox bound_offline, degraded/down, and busy do NOT affect owned-fleet dispatch.
+    for (const sandboxCase of [
+      {
+        presence: makePresence({
+          platformCode: "forwarder_sandbox",
+          status: "offline",
+          bindingState: "bound_offline",
+          canReceiveOrders: false,
+        }),
+        adapterStatus: "healthy" as const,
+      },
+      {
+        presence: makePresence({
+          platformCode: "forwarder_sandbox",
+          status: "online",
+          bindingState: "degraded",
+          canReceiveOrders: false,
+        }),
+        adapterStatus: "down" as const,
+      },
+      {
+        presence: makePresence({
+          platformCode: "forwarder_sandbox",
+          status: "busy",
+          bindingState: "bound_online",
+          canReceiveOrders: false,
+        }),
+        adapterStatus: "healthy" as const,
+      },
+    ]) {
+      ports.getPlatformPresence.mockResolvedValueOnce(
+        makeSummary({
+          presences: [sandboxCase.presence],
+          adapterStatuses: [
+            { platformCode: "forwarder_sandbox", status: sandboxCase.adapterStatus },
+          ],
+        }),
+      );
+      const sandboxScreen = await mountOnboarding();
+      const sandboxText = collectTextNodes(sandboxScreen).join("\n");
+      expect(sandboxText).toContain("可接車隊派單");
+      expect(sandboxText).toContain("上班中 · 可接車隊派單");
+    }
+
+    // 4) English locale check for uber busy and recovery.
+    ports.language = "en";
+    commitDriverLocale("en", ports.driverId);
+    ports.getPlatformPresence.mockResolvedValueOnce(
+      makeSummary({
+        presences: [
+          makePresence({
+            platformCode: "uber",
+            accountId: null,
+            status: "busy",
+            eligibility: "eligible",
+            bindingState: "not_bound",
+            canReceiveOrders: false,
+          }),
+        ],
+      }),
+    );
+    const enBusyScreen = await mountOnboarding();
+    const enText = collectTextNodes(enBusyScreen).join("\n");
+    expect(enText).toContain("On shift · Busy on external platform");
+    expect(enText).not.toContain("Ready for fleet dispatches");
+    expect(enText).not.toMatch(/[\u3400-\u9fff]/u);
   });
 });

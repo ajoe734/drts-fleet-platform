@@ -1777,4 +1777,243 @@ describe("PR #3875 review findings regression suite", () => {
       vi.useRealTimers();
     }
   });
+
+  it("Round 9 Finding 1 (SQL boundary): delayed same-account bindAccount retry across unbind rejects 409 and never resurrects the unbound custom account, while fresh rebind and active retry still work", async () => {
+    type StoredRow = {
+      driver_id: string;
+      platform_code: string;
+      account_id: string | null;
+      online_status: string;
+      eligibility: string;
+      token_expires_at: Date | null;
+      reauth_required: boolean;
+      last_online_at: Date | null;
+      last_offline_at: Date | null;
+      last_heartbeat_at: Date | null;
+      updated_at: Date;
+      record: Record<string, unknown>;
+    };
+
+    const rows = new Map<string, StoredRow>();
+    const writeCalls: Array<{ op: "insert" | "update"; sql: string; values: readonly unknown[] }> = [];
+
+    function parseJsonRecord(val: unknown): Record<string, unknown> {
+      if (typeof val === "string") {
+        return JSON.parse(val) as Record<string, unknown>;
+      }
+      return (val as Record<string, unknown>) ?? {};
+    }
+
+    const db = {
+      isEnabled: () => true,
+      query: async (sql: string, values: readonly unknown[] = []) => {
+        const normalized = sql.replace(/\s+/g, " ").trim();
+        if (normalized.startsWith("SELECT") && normalized.includes("FROM ops.phase1_platform_presence")) {
+          const driverId = String(values[0]);
+          const matched = [...rows.values()].filter((r) => r.driver_id === driverId);
+          return { rows: matched, rowCount: matched.length };
+        }
+        if (normalized.includes("FROM ops.phase1_driver_matching_suppressions")) {
+          return { rows: [{ held: false }], rowCount: 1 };
+        }
+        if (normalized.startsWith("INSERT INTO ops.phase1_platform_presence")) {
+          writeCalls.push({ op: "insert", sql: normalized, values });
+          const key = `${values[0]}:${values[1]}`;
+          const existing = rows.get(key);
+          const requiresUnbound = normalized.includes("WHERE ops.phase1_platform_presence.account_id IS NULL");
+          if (existing && requiresUnbound && existing.account_id?.trim()) {
+            return { rows: [], rowCount: 0 };
+          }
+          const next: StoredRow = {
+            driver_id: String(values[0]),
+            platform_code: String(values[1]),
+            account_id: (values[2] as string | null) ?? null,
+            online_status: String(values[3]),
+            eligibility: String(values[4]),
+            token_expires_at: (values[5] as Date | null) ?? null,
+            reauth_required: Boolean(values[6]),
+            last_online_at: (values[7] as Date | null) ?? null,
+            last_offline_at: (values[8] as Date | null) ?? null,
+            last_heartbeat_at: (values[9] as Date | null) ?? null,
+            updated_at: new Date(),
+            record: parseJsonRecord(values[10]),
+          };
+          rows.set(key, next);
+          return { rows: [next], rowCount: 1 };
+        }
+        if (normalized.startsWith("UPDATE ops.phase1_platform_presence")) {
+          writeCalls.push({ op: "update", sql: normalized, values });
+          const key = `${values[0]}:${values[1]}`;
+          const existing = rows.get(key);
+          const expectedAccountId = String(values[2]);
+          const isUnbind = normalized.includes("account_id = NULL");
+          if (!existing || !existing.account_id?.trim() || existing.account_id !== expectedAccountId) {
+            return { rows: [], rowCount: 0 };
+          }
+          if (isUnbind) {
+            const existingEpoch = (existing.record._bindingEpoch as string | null | undefined) ?? null;
+            const expectedEpoch = (values[8] as string | null) ?? null;
+            if (existingEpoch !== expectedEpoch) {
+              return { rows: [], rowCount: 0 };
+            }
+            const next: StoredRow = {
+              ...existing,
+              account_id: null,
+              online_status: String(values[3]),
+              eligibility: String(values[4]),
+              token_expires_at: null,
+              reauth_required: false,
+              last_offline_at: (values[5] as Date | null) ?? null,
+              last_heartbeat_at: null,
+              updated_at: new Date(),
+              record: {
+                ...existing.record,
+                accountId: null,
+                status: String(values[3]),
+                eligibility: String(values[4]),
+                tokenExpiresAt: null,
+                reauthRequired: false,
+                lastOfflineAt: values[6] ?? null,
+                lastHeartbeatAt: null,
+                updatedAt: values[7] ?? null,
+                _bindingEpoch: null,
+                _rowVersion: 0,
+              },
+            };
+            rows.set(key, next);
+            return { rows: [next], rowCount: 1 };
+          }
+          return { rows: [existing], rowCount: 1 };
+        }
+        throw new Error(`Unexpected SQL: ${normalized}`);
+      },
+    } as unknown as DatabaseService;
+
+    const baseAdapter = new SandboxAdapter();
+    function makePausingBindController() {
+      let pause = true;
+      let arrived!: () => void;
+      const arrivedPromise = new Promise<void>((r) => { arrived = r; });
+      let release!: () => void;
+      const releasePromise = new Promise<void>((r) => { release = r; });
+      const pausingAdapter = {
+        platformCode: baseAdapter.platformCode,
+        bindAccount: async (input: { driverId: string; accountId?: string | null }) => {
+          const res = await baseAdapter.bindAccount(input);
+          if (pause) {
+            pause = false;
+            arrived();
+            await releasePromise;
+          }
+          return res;
+        },
+        unbindAccount: baseAdapter.unbindAccount.bind(baseAdapter),
+      } as unknown as SandboxAdapter;
+      const service = new PlatformPresenceService(
+        new PlatformPresenceRepository(db),
+        undefined,
+        undefined,
+        pausingAdapter,
+      );
+      return {
+        controller: new PlatformPresenceController(service),
+        arrivedPromise,
+        release,
+      };
+    }
+
+    const controller1 = new PlatformPresenceController(
+      new PlatformPresenceService(
+        new PlatformPresenceRepository(db),
+        undefined,
+        undefined,
+        baseAdapter,
+      ),
+    );
+    const raceDriver: BootstrapRequestIdentity = {
+      ...driver,
+      actorId: "driver-r9-f1-sql",
+    };
+
+    // 1) Bind custom account, then start omitted-accountId bind retry on instance 2 and pause after adapter confirms.
+    const initialBound = await controller1.bindAccount(raceDriver, {
+      platformCode: "forwarder_sandbox",
+      accountId: "custom-sandbox-binding",
+    });
+    expect(initialBound.data.accountId).toBe("custom-sandbox-binding");
+
+    const pauseOmitted = makePausingBindController();
+    const delayedOmitted = pauseOmitted.controller.bindAccount(raceDriver, {
+      platformCode: "forwarder_sandbox",
+    });
+    await pauseOmitted.arrivedPromise;
+
+    // Instance 1 unbinds before instance 2 finishes.
+    await controller1.unbindAccount(raceDriver, {
+      platformCode: "forwarder_sandbox",
+    });
+    const writesAtUnbind = writeCalls.length;
+
+    pauseOmitted.release();
+    await expect(delayedOmitted).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_ACCOUNT_NOT_BOUND",
+    });
+
+    // Zero writes emitted after unbind; account stays unbound.
+    expect(writeCalls).toHaveLength(writesAtUnbind);
+    let summary = await controller1.getSummary(raceDriver);
+    expect(summary.data.presences).toEqual([]);
+    expect(summary.data.bindablePlatforms).toContainEqual(
+      expect.objectContaining({
+        platformCode: "forwarder_sandbox",
+        accountId: null,
+        bindingState: "not_bound",
+      }),
+    );
+
+    // 2) Same race with explicit accountId="custom-sandbox-binding": bind -> pause -> unbind -> release -> 409 and stays unbound.
+    await controller1.bindAccount(raceDriver, {
+      platformCode: "forwarder_sandbox",
+      accountId: "custom-sandbox-binding",
+    });
+    const pauseExplicit = makePausingBindController();
+    const delayedExplicit = pauseExplicit.controller.bindAccount(raceDriver, {
+      platformCode: "forwarder_sandbox",
+      accountId: "custom-sandbox-binding",
+    });
+    await pauseExplicit.arrivedPromise;
+    await controller1.unbindAccount(raceDriver, {
+      platformCode: "forwarder_sandbox",
+    });
+    const writesAtExplicitUnbind = writeCalls.length;
+    pauseExplicit.release();
+    await expect(delayedExplicit).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_ACCOUNT_NOT_BOUND",
+    });
+    expect(writeCalls).toHaveLength(writesAtExplicitUnbind);
+    summary = await controller1.getSummary(raceDriver);
+    expect(summary.data.presences).toEqual([]);
+
+    // 3) Genuine fresh re-bind after unbind (omitted accountId) assigns sandbox-<driverId>, NOT old custom-sandbox-binding.
+    const rebound = await controller1.bindAccount(raceDriver, {
+      platformCode: "forwarder_sandbox",
+    });
+    expect(rebound.data).toMatchObject({
+      accountId: "sandbox-driver-r9-f1-sql",
+      bindingState: "bound_offline",
+    });
+
+    // 4) Genuine idempotent same-account retry while still bound succeeds with 0 writes.
+    const writesBeforeIdempotent = writeCalls.length;
+    const idempotent = await controller1.bindAccount(raceDriver, {
+      platformCode: "forwarder_sandbox",
+    });
+    expect(idempotent.data).toMatchObject({
+      accountId: "sandbox-driver-r9-f1-sql",
+      bindingState: "bound_offline",
+    });
+    expect(writeCalls).toHaveLength(writesBeforeIdempotent);
+  });
 });

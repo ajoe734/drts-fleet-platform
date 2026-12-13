@@ -260,13 +260,16 @@ export function PlatformBinding({
   >(null);
   const mountedRef = useRef(true);
   const requestEpochRef = useRef(0);
+  const sessionEpochRef = useRef(0);
+  const mutationSeqRef = useRef(0);
+  const inFlightGetRef = useRef(false);
+  const mountTickRef = useRef(false);
   const instanceIdRef = useRef<number | null>(null);
   if (instanceIdRef.current === null) {
     instanceIdRef.current = allocateSyncInstanceId();
   }
   const currentDriverIdRef = useRef<string | null>(null);
   const lastAppliedSyncSeqRef = useRef(0);
-  const hasLoadedRef = useRef(false);
   const mutatingRef = useRef(false);
 
   const reconcilePresenceRecord = (
@@ -275,6 +278,13 @@ export function PlatformBinding({
   ) => {
     if (!updated || typeof updated !== "object" || !updated.platformCode) {
       setStalePlatformCode(platformCode);
+      return;
+    }
+    if (
+      updated.driverId &&
+      currentDriverIdRef.current &&
+      updated.driverId !== currentDriverIdRef.current
+    ) {
       return;
     }
     if (updated.driverId) {
@@ -295,10 +305,16 @@ export function PlatformBinding({
   };
 
   const refreshSummary = async () => {
+    const requestSessionEpoch = sessionEpochRef.current;
     const requestId = ++requestEpochRef.current;
+    inFlightGetRef.current = true;
     try {
       const summary = await getDriverClient().getPlatformPresence();
-      if (!mountedRef.current || requestId !== requestEpochRef.current) {
+      if (
+        !mountedRef.current ||
+        requestId !== requestEpochRef.current ||
+        requestSessionEpoch !== sessionEpochRef.current
+      ) {
         return;
       }
       currentDriverIdRef.current =
@@ -311,7 +327,11 @@ export function PlatformBinding({
       setStalePlatformCode(null);
       setLoadError(null);
     } catch (error) {
-      if (!mountedRef.current || requestId !== requestEpochRef.current) {
+      if (
+        !mountedRef.current ||
+        requestId !== requestEpochRef.current ||
+        requestSessionEpoch !== sessionEpochRef.current
+      ) {
         return;
       }
       setLoadError(() => () =>
@@ -320,11 +340,13 @@ export function PlatformBinding({
         ]),
       );
     } finally {
-      if (mountedRef.current) {
-        hasLoadedRef.current = true;
-        if (requestId === requestEpochRef.current) {
-          setLoading(false);
-        }
+      if (
+        mountedRef.current &&
+        requestSessionEpoch === sessionEpochRef.current &&
+        requestId === requestEpochRef.current
+      ) {
+        inFlightGetRef.current = false;
+        setLoading(false);
       }
     }
   };
@@ -337,12 +359,21 @@ export function PlatformBinding({
   useEffect(() => {
     mountedRef.current = true;
     const unregisterCacheClear = registerOptionalCacheClearHandler(() => {
+      ++sessionEpochRef.current;
       ++requestEpochRef.current;
+      ++mutationSeqRef.current;
+      mutatingRef.current = false;
+      inFlightGetRef.current = false;
+      mountTickRef.current = false;
       currentDriverIdRef.current = null;
-      hasLoadedRef.current = false;
+      lastAppliedSyncSeqRef.current = getPlatformPresenceSyncBus().nextSeq;
       setPresences([]);
       setAdapterStatuses([]);
+      setPendingPlatformCode(null);
+      setStalePlatformCode(null);
       setActionError(null);
+      setLoadError(null);
+      setLoading(false);
     });
     const unsubscribeSync = subscribePlatformPresenceSync((event) => {
       if (!mountedRef.current || event.sourceId === instanceIdRef.current) {
@@ -351,8 +382,22 @@ export function PlatformBinding({
       if (event.seq <= lastAppliedSyncSeqRef.current) {
         return;
       }
+      if (!event.driverId) {
+        return;
+      }
       const activeDriverId = currentDriverIdRef.current;
-      if (!event.driverId || !activeDriverId || event.driverId !== activeDriverId) {
+      if (!activeDriverId) {
+        // Initial GET is still in flight (or post-logout before first load):
+        // do not apply event.updated because driver identity is not confirmed
+        // yet, but invalidate any in-flight GET and re-fetch live truth.
+        lastAppliedSyncSeqRef.current = event.seq;
+        if (!mutatingRef.current && inFlightGetRef.current) {
+          ++requestEpochRef.current;
+          void refreshSummaryRef.current();
+        }
+        return;
+      }
+      if (event.driverId !== activeDriverId) {
         return;
       }
       lastAppliedSyncSeqRef.current = event.seq;
@@ -363,10 +408,17 @@ export function PlatformBinding({
       }
       void refreshSummaryRef.current();
     });
+    mountTickRef.current = true;
+    void Promise.resolve().then(() => {
+      mountTickRef.current = false;
+    });
     void refreshSummaryRef.current();
     return () => {
       mountedRef.current = false;
+      ++sessionEpochRef.current;
       ++requestEpochRef.current;
+      ++mutationSeqRef.current;
+      inFlightGetRef.current = false;
       unsubscribeSync();
       unregisterCacheClear();
     };
@@ -374,7 +426,7 @@ export function PlatformBinding({
 
   useOptionalFocusEffect(
     useCallback(() => {
-      if (hasLoadedRef.current && !mutatingRef.current && mountedRef.current) {
+      if (mountedRef.current && !mutatingRef.current && !mountTickRef.current) {
         void refreshSummaryRef.current();
       }
     }, []),
@@ -385,6 +437,8 @@ export function PlatformBinding({
     endpoint: "/api/platform-presence/bind" | "/api/platform-presence/unbind",
     failureMessageKey: "m2026" | "m2027",
   ) => {
+    const mutationSessionEpoch = sessionEpochRef.current;
+    const mutationId = ++mutationSeqRef.current;
     ++requestEpochRef.current;
     mutatingRef.current = true;
     setPendingPlatformCode(platformCode);
@@ -396,22 +450,31 @@ export function PlatformBinding({
         { body: { platformCode } },
       );
     } catch (error) {
-      mutatingRef.current = false;
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || mutationSessionEpoch !== sessionEpochRef.current) {
+        return;
+      }
+      if (mutationId === mutationSeqRef.current) {
+        mutatingRef.current = false;
+        setPendingPlatformCode(null);
+      }
       setActionError(() => () =>
         driverMessage(failureMessageKey, [
           formatDriverError(error, driverMessage("m1010")),
         ]),
       );
-      setPendingPlatformCode(null);
       if (isBindingConflictError(error)) {
         await refreshSummary();
       }
       return;
     }
 
-    mutatingRef.current = false;
-    if (!mountedRef.current) return;
+    if (!mountedRef.current || mutationSessionEpoch !== sessionEpochRef.current) {
+      return;
+    }
+    if (mutationId === mutationSeqRef.current) {
+      mutatingRef.current = false;
+      setPendingPlatformCode(null);
+    }
     ++requestEpochRef.current;
     reconcilePresenceRecord(updated, platformCode);
     lastAppliedSyncSeqRef.current = publishPlatformPresenceSync({
@@ -419,7 +482,6 @@ export function PlatformBinding({
       updated,
       sourceId: instanceIdRef.current!,
     });
-    setPendingPlatformCode(null);
     await refreshSummary();
   };
 

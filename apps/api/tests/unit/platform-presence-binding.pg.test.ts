@@ -480,6 +480,68 @@ describe.skipIf(!process.env.DATABASE_URL)(
           canReceiveOrders: false,
         }),
       );
+
+      // 4) Delayed same-account bindAccount retry across unbind must reject 409 and never
+      // resurrect an unbound custom account on real PG, while fresh re-bind & active retry work.
+      const customDriverId = trackDriver(freshId("drv_pg_unbind_retry"));
+      await service1.bindAccount(
+        customDriverId,
+        "forwarder_sandbox",
+        "custom-sandbox-binding",
+      );
+      const bindPauseUnbind = makePausingBindService(database);
+      const delayedRetryAcrossUnbind = bindPauseUnbind.service.bindAccount(
+        customDriverId,
+        "forwarder_sandbox",
+        null,
+      );
+      await bindPauseUnbind.arrivedPromise;
+      await service1.unbindAccount(customDriverId, "forwarder_sandbox");
+      bindPauseUnbind.release();
+      await expect(delayedRetryAcrossUnbind).rejects.toMatchObject({
+        status: 409,
+        code: "PLATFORM_ACCOUNT_NOT_BOUND",
+      });
+
+      const rereadAfterUnbind = await makeService(database).summary(customDriverId);
+      const unboundRow = rereadAfterUnbind.presences.find(
+        (p) => p.platformCode === "forwarder_sandbox",
+      );
+      expect(unboundRow).toMatchObject({
+        accountId: null,
+        bindingState: "not_bound",
+      });
+      const driverCatalogAfterUnbind = await makeService(database).summaryWithBindableCatalog(
+        customDriverId,
+      );
+      expect(driverCatalogAfterUnbind.presences).toEqual([]);
+      expect(driverCatalogAfterUnbind.bindablePlatforms).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          accountId: null,
+          bindingState: "not_bound",
+        }),
+      );
+
+      // Fresh re-bind after unbind assigns sandbox-<driverId>, and active retry remains idempotent.
+      const freshRebind = await service1.bindAccount(
+        customDriverId,
+        "forwarder_sandbox",
+        null,
+      );
+      expect(freshRebind).toMatchObject({
+        accountId: `sandbox-${customDriverId}`,
+        bindingState: "bound_offline",
+      });
+      const activeRetry = await service1.bindAccount(
+        customDriverId,
+        "forwarder_sandbox",
+        null,
+      );
+      expect(activeRetry).toMatchObject({
+        accountId: `sandbox-${customDriverId}`,
+        bindingState: "bound_offline",
+      });
     });
 
     it("fails the bind instead of reporting success when the persistence write fails", async () => {

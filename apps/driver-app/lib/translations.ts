@@ -8143,6 +8143,30 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "其他外部平台目前無法在 App 內綁定，僅提供狀態檢視。車隊派單不用綁定，上班打卡後就能接單。",
     en: "Other external platforms cannot be bound in the app yet and are view-only here. Fleet dispatch needs no binding—clock in to accept tasks.",
   },
+  m2037: {
+    zhTW: "目前因事故暫停配對與車隊派單，待解除後恢復。",
+    en: "Matching and fleet dispatch are paused due to an active incident hold until it is lifted.",
+  },
+  m2038: {
+    zhTW: "上班中 · 事故暫停中",
+    en: "On shift · Incident hold",
+  },
+  m2039: {
+    zhTW: "您目前在其他外部平台載客中，車隊派單暫停指派。",
+    en: "You are on a trip on another platform; fleet dispatch is paused.",
+  },
+  m2040: {
+    zhTW: "上班中 · 外部平台載客中",
+    en: "On shift · Busy on external platform",
+  },
+  m2041: {
+    zhTW: "您已上班，車隊派單資格以後端即時判定為準。",
+    en: "You are on shift; fleet dispatch eligibility is determined live by the backend.",
+  },
+  m2042: {
+    zhTW: "上班中 · 派單狀態以後端為準",
+    en: "On shift · Dispatch status determined by backend",
+  },
 } as const;
 
 export type DriverMessageKey = keyof typeof DRIVER_UI_MESSAGES;

@@ -952,6 +952,46 @@ export default function OnboardingScreen() {
     [platformRows],
   );
 
+  // Respect backend-owned fleet dispatch authority (contract §1):
+  // active incident_hold (RegulatoryRegistryService) or real-platform busy
+  // (PlatformPresenceService.findDispatchBlockingPresence) blocks owned-fleet
+  // dispatch; non-online bound real platforms, suspended state, or failed
+  // presence fetch cannot be guaranteed ready by the app. Non-production
+  // forwarder_sandbox never blocks owned-fleet dispatch.
+  const ownedDispatchBlock = useMemo<
+    "incident_hold" | "busy_real_platform" | "uncertain" | null
+  >(() => {
+    const allKnownPresences = [
+      ...(platformSummary?.presences ?? []),
+      ...(platformSummary?.bindablePlatforms ?? []),
+    ];
+    if (
+      allKnownPresences.some(
+        (record) => record.bindingState === "incident_hold",
+      )
+    ) {
+      return "incident_hold";
+    }
+    const realExternalPresences = externalPresences.filter(
+      (record) => record.platformCode !== PLATFORM_CODE_FORWARDER_SANDBOX,
+    );
+    if (realExternalPresences.some((record) => record.status === "busy")) {
+      return "busy_real_platform";
+    }
+    const boundRealPresences = realExternalPresences.filter((record) =>
+      Boolean(record.accountId?.trim()),
+    );
+    if (
+      (boundRealPresences.length > 0 &&
+        boundRealPresences.every((record) => record.status !== "online")) ||
+      allKnownPresences.some((record) => record.bindingState === "suspended") ||
+      Boolean(platformLoadError)
+    ) {
+      return "uncertain";
+    }
+    return null;
+  }, [externalPresences, platformLoadError, platformSummary]);
+
   const ownedReadiness = useMemo(() => {
     if (shiftFeatureEnabled === null || loadingShiftData) {
       return {
@@ -978,6 +1018,27 @@ export default function OnboardingScreen() {
     }
 
     if (isDriverOnShift) {
+      if (ownedDispatchBlock === "incident_hold") {
+        return {
+          tone: "danger" as StatusTone,
+          label: driverMessage("m2032"),
+          description: driverMessage("m2037"),
+        };
+      }
+      if (ownedDispatchBlock === "busy_real_platform") {
+        return {
+          tone: "warning" as StatusTone,
+          label: driverMessage("m2031"),
+          description: driverMessage("m2039"),
+        };
+      }
+      if (ownedDispatchBlock === "uncertain") {
+        return {
+          tone: "warning" as StatusTone,
+          label: driverMessage("m0083"),
+          description: driverMessage("m2041"),
+        };
+      }
       return {
         tone: "success" as StatusTone,
         label: driverMessage("m1838"),
@@ -999,6 +1060,7 @@ export default function OnboardingScreen() {
     isDriverOnShift,
     loadingShiftData,
     locale,
+    ownedDispatchBlock,
     shiftFeatureEnabled,
     shiftLoadError,
   ]);
@@ -1106,6 +1168,13 @@ export default function OnboardingScreen() {
       };
     }
 
+    if (isDriverOnShift && ownedDispatchBlock === "incident_hold") {
+      return {
+        dotColor: tokens.colors.danger,
+        text: driverMessage("m2038"),
+      };
+    }
+
     if (taskSummary.syncIssueCount > 0 || reauthPlatforms.length > 0) {
       return {
         dotColor: tokens.colors.warning,
@@ -1128,6 +1197,18 @@ export default function OnboardingScreen() {
     }
 
     if (isDriverOnShift) {
+      if (ownedDispatchBlock === "busy_real_platform") {
+        return {
+          dotColor: tokens.colors.warning,
+          text: driverMessage("m2040"),
+        };
+      }
+      if (ownedDispatchBlock === "uncertain") {
+        return {
+          dotColor: tokens.colors.warning,
+          text: driverMessage("m2042"),
+        };
+      }
       return {
         dotColor: tokens.colors.success,
         text:
@@ -1153,6 +1234,7 @@ export default function OnboardingScreen() {
     loadingShiftData,
     locale,
     mismatchedPlatforms.length,
+    ownedDispatchBlock,
     readyExternalCount,
     reauthPlatforms.length,
     shiftFeatureEnabled,
@@ -1618,7 +1700,13 @@ export default function OnboardingScreen() {
           description={ownedReadiness.description}
           icon="shield-checkmark-outline"
           title={driverMessage("m1740")}
-          tone={ownedReadiness.tone === "success" ? "owned" : "warning"}
+          tone={
+            ownedReadiness.tone === "danger"
+              ? "danger"
+              : ownedReadiness.tone === "success"
+                ? "owned"
+                : "warning"
+          }
         />
         <AuthorityBanner
           authorityLabel={externalReadiness.label}

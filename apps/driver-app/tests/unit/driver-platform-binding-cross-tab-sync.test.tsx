@@ -420,3 +420,344 @@ describe("Round 7 Finding 3: cross-tab platform binding synchronization & confli
     }
   });
 });
+
+describe("Round 9 Findings 2 & 4: session generation isolation on cache-clear and initial in-flight GET sync", () => {
+  it("Finding 2 (both directions): invalidates in-flight prior-driver POST success/failure across logout cache-clear and lets the new driver poll, focus-refresh, and bind cleanly", async () => {
+    // Direction 1: Driver A initiates bind on BOTH mounted screens (one at a time, holding POST promises),
+    // logs out via cacheClearHandlers, switches to unbound Driver B, polls / focuses, then Driver A's POSTs resolve + next GET fails.
+    mockState.currentDriverId = "driver-A";
+    mockState.accountsByDriver.set("driver-A", null);
+    mockState.accountsByDriver.set("driver-B", null);
+
+    let settingsBinding!: Renderer;
+    let presenceScreen!: Renderer;
+    await act(async () => {
+      settingsBinding = create(<PlatformBinding />) as Renderer;
+      presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+    });
+    await flush();
+
+    try {
+      let resolveBindSettingsA!: (val: unknown) => void;
+      let resolveBindPresenceA!: (val: unknown) => void;
+      post
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveBindSettingsA = resolve;
+            }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveBindPresenceA = resolve;
+            }),
+        );
+
+      await act(async () => {
+        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
+        (findButtonByText(presenceScreen, "綁定帳號").props.onPress as () => void)();
+      });
+
+      // Logout / clear protected cache while Driver A's POSTs are still in flight, then switch to unbound Driver B.
+      mockState.currentDriverId = "driver-B";
+      await act(async () => {
+        for (const handler of cacheClearHandlers) {
+          handler();
+        }
+      });
+
+      // Advance 15s polling on PlatformPresenceScreen and trigger focus return on PlatformBinding.
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+        for (const cb of focusCallbacks) cb();
+      });
+      await flush();
+
+      expect(visibleTexts(settingsBinding)).toContain("尚未綁定");
+      expect(visibleTexts(settingsBinding)).toContain("綁定帳號");
+      expect(visibleTexts(settingsBinding)).not.toContain("處理中…");
+      expect(visibleTexts(presenceScreen)).toContain("尚未綁定");
+      expect(visibleTexts(presenceScreen)).toContain("綁定帳號");
+      expect(visibleTexts(presenceScreen)).not.toContain("處理中…");
+
+      // Now deliver Driver A's held POST successes AND ensure the next GETs fail if triggered.
+      const getsBeforeStalePost = getPlatformPresence.mock.calls.length;
+      getPlatformPresence
+        .mockRejectedValueOnce(new Error("transient network blip"))
+        .mockRejectedValueOnce(new Error("transient network blip"));
+
+      await act(async () => {
+        resolveBindSettingsA(makeRecord("driver-A", "sandbox-driver-A"));
+        resolveBindPresenceA(makeRecord("driver-A", "sandbox-driver-A"));
+      });
+      await flush();
+
+      // Ignored stale POSTs must neither reconcile Driver A's record nor trigger follow-up GETs.
+      expect(getPlatformPresence).toHaveBeenCalledTimes(getsBeforeStalePost);
+      expect(visibleTexts(settingsBinding)).toContain("綁定帳號");
+      expect(visibleTexts(settingsBinding)).not.toContain("解除綁定");
+      expect(visibleTexts(settingsBinding)).not.toContain("已綁定．離線");
+      expect(visibleTexts(presenceScreen)).toContain("綁定帳號");
+      expect(visibleTexts(presenceScreen)).not.toContain("解除綁定");
+
+      // Even if Driver B's next GET fails right after, Driver B stays on unbound state (never A's state).
+      await act(async () => {
+        for (const cb of focusCallbacks) cb();
+      });
+      await flush();
+      expect(visibleTexts(settingsBinding)).toContain("綁定帳號");
+      expect(visibleTexts(settingsBinding)).not.toContain("解除綁定");
+      expect(visibleTexts(presenceScreen)).toContain("綁定帳號");
+      expect(visibleTexts(presenceScreen)).not.toContain("解除綁定");
+
+      // Repeat for Driver A POST failure (generic error & 409) while mounted as Driver B,
+      // AND verify Driver A's late failure does not clear Driver B's active pending POST.
+      let rejectUnbindSettingsA!: (err: unknown) => void;
+      let rejectUnbindPresenceA!: (err: unknown) => void;
+      let resolveBindDriverB!: (val: unknown) => void;
+      mockState.currentDriverId = "driver-A";
+      mockState.accountsByDriver.set("driver-A", "sandbox-driver-A");
+      await act(async () => {
+        for (const cb of focusCallbacks) cb();
+      });
+      await flush();
+      expect(visibleTexts(settingsBinding)).toContain("解除綁定");
+      expect(visibleTexts(presenceScreen)).toContain("解除綁定");
+
+      post
+        .mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectUnbindSettingsA = reject;
+            }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectUnbindPresenceA = reject;
+            }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveBindDriverB = resolve;
+            }),
+        );
+
+      await act(async () => {
+        (findButtonByText(settingsBinding, "解除綁定").props.onPress as () => void)();
+        (findButtonByText(presenceScreen, "解除綁定").props.onPress as () => void)();
+      });
+
+      mockState.currentDriverId = "driver-B";
+      await act(async () => {
+        for (const handler of cacheClearHandlers) {
+          handler();
+        }
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+        for (const cb of focusCallbacks) cb();
+      });
+      await flush();
+      expect(visibleTexts(settingsBinding)).toContain("綁定帳號");
+      expect(visibleTexts(presenceScreen)).toContain("綁定帳號");
+
+      // Driver B starts a bind (in flight), then Driver A's held POSTs reject.
+      await act(async () => {
+        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
+      });
+      await act(async () => {
+        rejectUnbindSettingsA(new Error("old driver A failure"));
+        rejectUnbindPresenceA(makeConflictError(409, "PLATFORM_ACCOUNT_NOT_BOUND", "old 409"));
+      });
+      await flush();
+
+      // Driver B must see NO old action error and Driver B's bind must still complete cleanly.
+      expect(visibleTexts(settingsBinding).join("\n")).not.toContain("解除綁定失敗");
+      expect(visibleTexts(presenceScreen).join("\n")).not.toContain("解除綁定失敗");
+      mockState.accountsByDriver.set("driver-B", "sandbox-driver-B");
+      await act(async () => {
+        resolveBindDriverB(makeRecord("driver-B", "sandbox-driver-B"));
+      });
+      await flush();
+      expect(visibleTexts(settingsBinding)).toContain("解除綁定");
+      expect(visibleTexts(presenceScreen)).toContain("解除綁定");
+    } finally {
+      await act(async () => {
+        settingsBinding.unmount();
+        presenceScreen.unmount();
+      });
+    }
+  });
+
+  it("Finding 4 (bidirectional + cross-driver isolation): catches cross-tab unbind during initial in-flight GET without leaking another driver's state", async () => {
+    // Direction A: PlatformPresenceScreen is already loaded & bound; PlatformBinding mounts with initial GET #1 held.
+    mockState.currentDriverId = "driver-r9-f4";
+    mockState.accountsByDriver.set("driver-r9-f4", "sandbox-driver-r9-f4");
+
+    let presenceScreen!: Renderer;
+    await act(async () => {
+      presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+    });
+    await flush();
+    expect(visibleTexts(presenceScreen)).toContain("解除綁定");
+
+    let resolveInitialSettingsGet!: (val: unknown) => void;
+    getPlatformPresence.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveInitialSettingsGet = resolve;
+        }),
+    );
+
+    let settingsBinding!: Renderer;
+    await act(async () => {
+      settingsBinding = create(<PlatformBinding />) as Renderer;
+    });
+
+    try {
+      // Unbind on PlatformPresenceScreen while PlatformBinding's initial GET #1 is still in flight.
+      await act(async () => {
+        (findButtonByText(presenceScreen, "解除綁定").props.onPress as () => void)();
+      });
+      await flush();
+      expect(visibleTexts(presenceScreen)).toContain("綁定帳號");
+
+      // Focus returns to PlatformBinding, then stale bound GET #1 arrives, then 30s passes.
+      await act(async () => {
+        for (const cb of focusCallbacks) cb();
+      });
+      await flush();
+
+      await act(async () => {
+        resolveInitialSettingsGet(makeSummary("driver-r9-f4", "sandbox-driver-r9-f4"));
+        vi.advanceTimersByTime(30_000);
+      });
+      await flush();
+
+      expect(visibleTexts(settingsBinding)).toContain("尚未綁定");
+      expect(visibleTexts(settingsBinding)).toContain("綁定帳號");
+      expect(visibleTexts(settingsBinding)).not.toContain("解除綁定");
+
+      // Tapping 綁定帳號 succeeds cleanly without 409.
+      await act(async () => {
+        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
+      });
+      await flush();
+      expect(visibleTexts(settingsBinding)).toContain("解除綁定");
+      expect(visibleTexts(presenceScreen)).toContain("解除綁定");
+    } finally {
+      await act(async () => {
+        settingsBinding.unmount();
+        presenceScreen.unmount();
+      });
+    }
+
+    // Direction B (reverse): PlatformBinding is loaded & bound; PlatformPresenceScreen mounts with initial GET #1 held.
+    mockState.accountsByDriver.set("driver-r9-f4-rev", "sandbox-driver-r9-f4-rev");
+    mockState.currentDriverId = "driver-r9-f4-rev";
+    await act(async () => {
+      settingsBinding = create(<PlatformBinding />) as Renderer;
+    });
+    await flush();
+    expect(visibleTexts(settingsBinding)).toContain("解除綁定");
+
+    let resolveInitialPresenceGet!: (val: unknown) => void;
+    getPlatformPresence.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveInitialPresenceGet = resolve;
+        }),
+    );
+
+    await act(async () => {
+      presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
+    });
+    try {
+      await act(async () => {
+        (findButtonByText(settingsBinding, "解除綁定").props.onPress as () => void)();
+      });
+      await flush();
+      expect(visibleTexts(settingsBinding)).toContain("綁定帳號");
+
+      await act(async () => {
+        for (const cb of focusCallbacks) cb();
+      });
+      await flush();
+
+      await act(async () => {
+        resolveInitialPresenceGet(makeSummary("driver-r9-f4-rev", "sandbox-driver-r9-f4-rev"));
+        vi.advanceTimersByTime(30_000);
+      });
+      await flush();
+
+      expect(visibleTexts(presenceScreen)).toContain("尚未綁定");
+      expect(visibleTexts(presenceScreen)).toContain("綁定帳號");
+      expect(visibleTexts(presenceScreen)).not.toContain("解除綁定");
+    } finally {
+      await act(async () => {
+        settingsBinding.unmount();
+        presenceScreen.unmount();
+      });
+    }
+
+    // Cross-driver isolation during in-flight initial GET:
+    // Driver A's PlatformBinding mounts with initial GET #1 held; Driver B binds in another view;
+    // Driver A's component must NEVER display Driver B's bound state.
+    mockState.currentDriverId = "driver-iso-A";
+    mockState.accountsByDriver.set("driver-iso-A", null);
+    let resolveIsoAGet!: (val: unknown) => void;
+    getPlatformPresence.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveIsoAGet = resolve;
+        }),
+    );
+    let screenIsoA!: Renderer;
+    await act(async () => {
+      screenIsoA = create(<PlatformBinding />) as Renderer;
+    });
+
+    mockState.currentDriverId = "driver-iso-B";
+    mockState.accountsByDriver.set("driver-iso-B", null);
+    let screenIsoB!: Renderer;
+    await act(async () => {
+      screenIsoB = create(<PlatformBinding />) as Renderer;
+    });
+    await flush();
+
+    try {
+      // Switch mock GET identity back to driver-iso-A before driver-iso-B binds,
+      // while post still runs for driver-iso-B (capturing driver-iso-B on screenIsoB).
+      mockState.currentDriverId = "driver-iso-B";
+      await act(async () => {
+        const bindB = findButtonByText(screenIsoB, "綁定帳號").props.onPress as () => void;
+        mockState.currentDriverId = "driver-iso-A";
+        // Ensure post uses driver-iso-B for screenIsoB's bind, then GET uses driver-iso-A.
+        post.mockImplementationOnce(async () => {
+          mockState.accountsByDriver.set("driver-iso-B", "sandbox-driver-iso-B");
+          return makeRecord("driver-iso-B", "sandbox-driver-iso-B");
+        });
+        bindB();
+      });
+      await flush();
+
+      await act(async () => {
+        resolveIsoAGet(makeSummary("driver-iso-A", null));
+      });
+      await flush();
+
+      expect(visibleTexts(screenIsoA)).toContain("尚未綁定");
+      expect(visibleTexts(screenIsoA)).toContain("綁定帳號");
+      expect(visibleTexts(screenIsoA)).not.toContain("解除綁定");
+      expect(visibleTexts(screenIsoA)).not.toContain("已綁定．離線");
+    } finally {
+      await act(async () => {
+        screenIsoA.unmount();
+        screenIsoB.unmount();
+      });
+    }
+  });
+});

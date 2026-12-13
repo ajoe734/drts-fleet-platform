@@ -647,4 +647,83 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
       await act(async () => screen.unmount());
     }
   });
+
+  it("Round 9 card copy: uses '符合資格' instead of '可接單' for eligible platforms with canReceiveOrders=false (bound_offline, reauth_required, degraded, busy)", async () => {
+    const cases = [
+      {
+        label: "bound_offline",
+        presence: {
+          ...notBoundSandbox,
+          accountId: "sandbox-driver-screen-001",
+          status: "offline" as const,
+          eligibility: "eligible" as const,
+          bindingState: "bound_offline" as const,
+          canReceiveOrders: false,
+        },
+        adapterStatus: "healthy" as const,
+      },
+      {
+        label: "reauth_required",
+        presence: {
+          ...notBoundSandbox,
+          accountId: "sandbox-driver-screen-001",
+          status: "online" as const,
+          eligibility: "eligible" as const,
+          reauthRequired: true,
+          bindingState: "reauth_required" as const,
+          canReceiveOrders: false,
+        },
+        adapterStatus: "healthy" as const,
+      },
+      {
+        label: "degraded",
+        presence: {
+          ...notBoundSandbox,
+          accountId: "sandbox-driver-screen-001",
+          status: "online" as const,
+          eligibility: "eligible" as const,
+          bindingState: "degraded" as const,
+          canReceiveOrders: false,
+        },
+        adapterStatus: "degraded" as const,
+      },
+      {
+        label: "busy",
+        presence: {
+          ...notBoundSandbox,
+          platformCode: "uber",
+          accountId: null,
+          status: "busy" as const,
+          eligibility: "eligible" as const,
+          bindingState: "not_bound" as const,
+          canReceiveOrders: false,
+        },
+        adapterStatus: "healthy" as const,
+      },
+    ];
+
+    for (const testCase of cases) {
+      getPlatformPresence.mockResolvedValueOnce({
+        driverId: "driver-screen-001",
+        presences: [testCase.presence],
+        adapterStatuses: [
+          {
+            platformCode: testCase.presence.platformCode,
+            status: testCase.adapterStatus,
+            blockingReason: null,
+            lastSyncAt: null,
+          },
+        ],
+      });
+      const screen = await mount();
+      try {
+        const texts = visibleText(screen);
+        expect(texts, testCase.label).toContain("暫停接單");
+        expect(texts, testCase.label).toContain("符合資格");
+        expect(texts, testCase.label).not.toContain("可接單");
+      } finally {
+        await act(async () => screen.unmount());
+      }
+    }
+  });
 });

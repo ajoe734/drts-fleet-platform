@@ -629,8 +629,13 @@ export class PlatformPresenceService {
             },
           );
         }
-        // Concurrent unbind cleared the binding between read and re-read;
-        // fall through to clean first-bind below.
+        // Concurrent unbind cleared the binding while this same-account retry
+        // was in flight; never resurrect the unbound account via first-bind.
+        this.throwNotBound(
+          driverId,
+          platformCode,
+          `The ${platformCode} account was unbound before the bind retry completed.`,
+        );
       }
 
       // Case 1: first bind (or re-bind after unbind / legacy unbound row)
