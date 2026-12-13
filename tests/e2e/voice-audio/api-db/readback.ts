@@ -806,10 +806,16 @@ export function bindVoiceAudioReadback(
         requireState(
           dispatch &&
             order &&
-            matchesVoiceOrder(order, fixture, input, session.callId) &&
-            order.aggregateVersion &&
-            order.aggregateVersion >= receipt.resultVersion,
+            matchesVoiceOrder(order, fixture, input, session.callId),
           "Owned order is missing or outside the run scope or service area",
+        );
+        requireState(
+          Number.isSafeInteger(receipt.resultVersion) &&
+            receipt.resultVersion > 0 &&
+            order.aggregateVersion !== undefined &&
+            Number.isSafeInteger(order.aggregateVersion) &&
+            order.aggregateVersion >= receipt.resultVersion,
+          "Invalid order version or order older than the creation receipt",
         );
         const requirementsSha256 = verifyRequirements(
           order,
@@ -1054,6 +1060,11 @@ export function assertDispatchRun(
       offered.qualificationSha256 === pending.qualificationSha256 &&
       offered.requirementsSha256 === pending.requirementsSha256,
     "Runner did not complete the pending dispatch work for this booking",
+  );
+  // The receipt can predate both reads. Recovery may keep the same version.
+  requireState(
+    offered.orderVersion >= pending.orderVersion,
+    "Order version regressed during dispatch",
   );
 
   // Only initialDispatchJobId reads carry this command proof. Ordinary

@@ -1510,6 +1510,59 @@ describe("request_dispatch work (offline PG row boundary)", () => {
     assertHangupReplay(offered, await b.readInitial(), await b.readInitial());
   });
 
+  it.each([1, 2, 3])(
+    "checks the order version from pending v2 to first offer v%i with receipt v1",
+    async (version) => {
+      const queued = booking();
+      queued.pending();
+      queued.order.aggregateVersion = 2;
+      const pending = await queued.read(false);
+      assertAwaitingFirstDispatch(pending);
+      const replay = await queued.read(false);
+      expect(replay).toEqual(pending);
+      const b = booking();
+      b.order.aggregateVersion = version;
+      const offered = await b.readInitial();
+      expect(offered.receiptVersion).toBe(1);
+      const check = () => assertDispatchRun(replay, runnerResult(b), offered);
+      if (version === 1) {
+        expect(check).toThrow("version");
+        return;
+      }
+      check();
+      b.hangup();
+      assertHangupReplay(offered, await b.readInitial(), await b.readInitial());
+    },
+  );
+
+  it("rejects an order version rollback during recovery of the same offer", async () => {
+    const b = booking();
+    b.work.status = "pending";
+    const pending = await b.read(false);
+    b.work.status = "completed";
+    b.order.aggregateVersion = 1;
+    const recovered = await b.read();
+    expect(() =>
+      assertDispatchRun(pending, runnerResult(b), recovered),
+    ).toThrow("version");
+  });
+
+  it.each(["2", 1.5, 0])(
+    "rejects an invalid stored order version %j",
+    async (aggregateVersion) => {
+      const b = booking();
+      Object.assign(b.order, { aggregateVersion });
+      await expect(b.readInitial()).rejects.toThrow("version");
+    },
+  );
+
+  it("rejects a version below a newer receipt before dispatch", async () => {
+    const b = booking();
+    b.pending();
+    b.receipt.result_version = b.operation.result_version = 2;
+    await expect(b.read(false)).rejects.toThrow("version");
+  });
+
   it.each(["leased", "completed"])(
     "checks for pending work again after confirmation replay (%s)",
     async (status) => {
