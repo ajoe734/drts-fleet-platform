@@ -1,4 +1,6 @@
 """Regression checks for idle recovery and reviewed tooling activation."""
+import fcntl
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,6 +12,8 @@ from unittest.mock import patch, Mock
 from control_plane.runtime import supervisor_runtime as rt
 from control_plane.infra import reviewed_release as rel
 from control_plane.domain.unblock_resolution import approved_scope_path
+from control_plane.infra.queue_repo import QueueRepository
+from control_plane.infra.task_board_repo import task_board_lock_path, task_board_transaction
 from test_dispatch_balance import merged, task
 
 
@@ -129,7 +133,8 @@ class Idle(unittest.TestCase):
             (root / name).symlink_to("missing")
             self.assertIsNone(approved_scope_path(board, t, root))
 
-    def release(self):
+    @staticmethod
+    def release():
         t = merged(id="ORCH-REPAIR", phase="Tooling", task_class="implementation",
                    pr_url="https://github.com/ajoe734/drts-fleet-platform/pull/5",
                    required_acceptance=["review_ci_merge", "active_release_dispatch_verified"])
@@ -165,26 +170,198 @@ class Idle(unittest.TestCase):
                 self.assertFalse(offer())
                 run.assert_called_once()
 
-    def test_unhealthy_activation_restores_previous_release(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            old, new = root / "old", root / "new"
-            old.mkdir()
-            new.mkdir()
-            link = root / "active"
-            link.symlink_to(old)
-            args = SimpleNamespace(releases_dir=root, repo_root=root, pid=1)
-            ctl = Mock()
-            def select(args, target, **kw):
-                self.assertEqual(link.resolve().name, kw["expected"])
-                link.unlink()
-                link.symlink_to(target)
-            ctl.select_release.side_effect = select
-            with (root / "lock").open("a") as lock, patch.object(rel, "control"), patch.object(
-                    rel, "pid", return_value=0), patch.object(rel, "check_health",
-                    side_effect=[RuntimeError("unhealthy"), (3, "fresh")]) as health:
-                with self.assertRaisesRegex(RuntimeError, "unhealthy"):
-                    rel.switch_and_check(args, ctl, old, new, lock, "tests")
-                self.assertEqual(link.resolve(), old)
-                self.assertEqual(health.call_count, 2)
-                self.assertFalse(ctl.select_release.call_args.kwargs["verified"])
+
+class Activation(unittest.TestCase):
+    """Real file state, tick lock, health loop and handover. No real service."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.runtime = self.root / ".orchestrator"
+        self.runtime.mkdir()
+        (self.root / ".local").mkdir()
+        self.board = self.root / "ai-status.json"
+        self.task = Idle.release()
+        self.board.write_text(json.dumps({"tasks": [self.task], "blockers": []}))
+        self.config = self.runtime / "config.local.json"
+        self.config.write_text(json.dumps({"supervisor": {"auto_activate_reviewed_tooling": True}}))
+        self.events = self.runtime / "event-queue.jsonl"
+        self.events.touch()
+        self.approvals = self.runtime / "approval-queue.json"
+        self.approvals.write_text('{"pending":[]}')
+        self.state = {"workers": {}, "queue": {"events": {}}, "provider_pauses": {},
+                      "supervisor": {"focus_mode": "execution", "pid": 1, "last_heartbeat_at": "0"}}
+        self.save()
+        self.main = 1
+        self.units = ""
+        self.starts = []
+        self.stops = []
+        self.after_stop = lambda: None
+        self.on_tick = lambda: None
+        artifacts = self.root / ".artifacts"
+        releases = artifacts / "releases"
+        self.old = releases / "old"
+        self.new = releases / ("orchestrator-" + self.task["merge_sha"][:12])
+        self.old.mkdir(parents=True)
+        self.new.mkdir()
+        self.link = releases / "active"
+        self.link.symlink_to(self.old)
+        self.args = SimpleNamespace(releases_dir=releases, repo_root=self.root, pid=1,
+                                    artifact_root=artifacts, task=self.task["id"])
+        self.lifecycle = Mock()
+        self.lifecycle.verify_release.return_value = (True, "tests")
+        self.lifecycle.select_release.side_effect = self.select
+        for ctx in (
+            patch.object(rel, "__file__", str(self.old / rel.PACKAGE / "control_plane/infra/reviewed_release.py")),
+            patch.object(rel, "check_git", return_value=self.task["merge_sha"]),
+            patch.object(rel, "isolated_environment"), patch.object(rel, "bridge"),
+            patch.object(rel, "run", side_effect=self.git),
+            patch.object(rel, "control", side_effect=self.control), patch.object(rel, "sleep", side_effect=self.tick),
+        ):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+
+    def save(self):
+        (self.runtime / "state.json").write_text(json.dumps(self.state))
+
+    def git(self, *args, **kwargs):
+        if "status" in args:
+            return ""
+        return "HEAD" if "--abbrev-ref" in args else self.task["merge_sha"]
+
+    def select(self, args, target, **kw):
+        self.assertEqual(self.link.resolve().name, kw["expected"])
+        self.link.unlink()
+        self.link.symlink_to(target)
+
+    def control(self, command, *args):
+        live = self.state["supervisor"]
+        if command == "show":
+            return str(self.main)
+        if command == "list-units":
+            return self.units
+        if command == "stop":
+            self.stops.append(self.main)
+            self.main = 0
+            live.update(last_pid=live["pid"], pid=None)
+            (self.runtime / "supervisor.pid").unlink(missing_ok=True)
+            self.save()
+            if len(self.stops) == 1:
+                self.after_stop()
+        elif command == "start":
+            self.starts.append(self.link.resolve())
+            self.main = 2 if self.starts[-1] == self.new else 3
+            (self.runtime / "supervisor.pid").write_text(str(self.main))
+        else:
+            self.fail(command)
+
+    def tick(self, seconds):
+        live = self.state["supervisor"]
+        if self.starts[-1] == self.old:
+            live.update(pid=3, last_heartbeat_at=str(int(live["last_heartbeat_at"]) + 1))
+        else:
+            self.on_tick()
+        self.save()
+
+    def activate(self):
+        rel.activate_reviewed(self.args, self.lifecycle)
+
+    def assert_rollback(self):
+        with self.assertRaisesRegex(RuntimeError, "no fresh supervisor heartbeat"):
+            self.activate()
+        self.assertEqual(self.starts, [self.new, self.old])
+        self.assertEqual(self.link.resolve(), self.old)
+        self.assertFalse(self.lifecycle.select_release.call_args.kwargs["verified"])
+
+    def test_empty_failed_first_tick_rolls_back(self):
+        self.assert_rollback()
+        self.assertEqual(self.stops, [1, 2])
+
+    def test_stalled_heartbeat_without_work_rolls_back(self):
+        self.on_tick = lambda: self.state["supervisor"].update(pid=2)
+        self.assert_rollback()
+
+    def test_dead_idle_process_rolls_back(self):
+        self.on_tick = lambda: setattr(self, "main", 0)
+        self.assert_rollback()
+
+    def assert_operator_required(self):
+        with self.assertRaises(RuntimeError):
+            self.activate()
+        self.assertEqual(self.starts, [self.new])
+        self.assertEqual(self.stops, [1])
+        self.assertEqual(self.link.resolve(), self.new)
+
+    def test_dead_process_with_independent_unit_is_held(self):
+        def crash():
+            self.main = 0
+            self.units = "drts-worker-other.service"
+        self.on_tick = crash
+        self.assert_operator_required()
+
+    def test_dead_process_with_running_worker_is_held(self):
+        def crash():
+            self.main = 0
+            self.state["workers"]["job"] = {"status": "running"}
+        self.on_tick = crash
+        self.assert_operator_required()
+
+    def test_dead_process_with_delivery_is_held(self):
+        def crash():
+            self.main = 0
+            QueueRepository(self.events).enqueue({"event_id": "queued"})
+        self.on_tick = crash
+        self.assert_operator_required()
+
+    def test_replaced_supervisor_is_held_even_if_state_matches(self):
+        def replace():
+            self.main = 4
+            self.state["supervisor"]["pid"] = 4
+            (self.runtime / "supervisor.pid").write_text("4")
+        self.on_tick = replace
+        self.assert_operator_required()
+
+    def assert_cancelled_before_selection(self):
+        with self.assertRaises(RuntimeError):
+            self.activate()
+        self.lifecycle.select_release.assert_not_called()
+        self.assertEqual(self.starts, [self.old])
+        self.assertEqual(self.link.resolve(), self.old)
+
+    def test_reopen_during_stop_cancels(self):
+        def reopen():
+            with task_board_transaction(self.board):
+                board = rel.load(self.board)
+                board["tasks"][0]["status"] = "in_progress"
+                self.board.write_text(json.dumps(board))
+        self.after_stop = reopen
+        self.assert_cancelled_before_selection()
+
+    def test_enqueue_during_stop_cancels(self):
+        self.after_stop = lambda: QueueRepository(self.events).enqueue({"event_id": "new"})
+        self.assert_cancelled_before_selection()
+        self.assertEqual(QueueRepository(self.events).load(), [{"event_id": "new"}])
+
+    def test_opt_out_during_stop_cancels(self):
+        self.after_stop = lambda: self.config.write_text("{}")
+        self.assert_cancelled_before_selection()
+
+    def test_pending_approval_during_stop_cancels(self):
+        self.after_stop = lambda: self.approvals.write_text('{"pending":[{"id":"new"}]}')
+        self.assert_cancelled_before_selection()
+
+    def test_healthy_switch_serializes_board_and_delivery_writers(self):
+        def select(*args, **kwargs):
+            for path in (task_board_lock_path(self.board), self.runtime / ".event-queue.jsonl.lock",
+                         self.approvals.with_suffix(".lock")):
+                with path.open("a") as competing_writer, self.assertRaises(BlockingIOError, msg=str(path)):
+                    fcntl.flock(competing_writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.select(*args, **kwargs)
+        def heartbeat():
+            live = self.state["supervisor"]
+            live.update(pid=2, last_heartbeat_at=str(int(live["last_heartbeat_at"]) + 1))
+        self.lifecycle.select_release.side_effect = select
+        self.on_tick = heartbeat
+        self.activate()
+        self.assertEqual(self.starts, [self.new])
+        self.lifecycle._audit.assert_called_once()

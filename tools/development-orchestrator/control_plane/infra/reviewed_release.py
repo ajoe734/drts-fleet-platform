@@ -1,6 +1,8 @@
 """Policy and safe handover for reviewed tooling. Called by release-lifecycle only."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -8,8 +10,12 @@ import subprocess
 import sys
 from time import sleep
 
+from common import hold_jsonl_lock
+from control_plane.domain.chair_policy import open_task_blockers
 from control_plane.domain.dispatch_policy import acceptance_review_snapshot
-from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
+from control_plane.domain.worker_lifecycle import is_active_worker
+from control_plane.infra.approval_repo import ApprovalRepository
+from control_plane.infra.task_board_repo import task_board_transaction
 
 PACKAGE = "tools/development-orchestrator"
 UNIT = "drts-supervisor.service"
@@ -46,7 +52,7 @@ def reviewed_release(task: dict) -> str | None:
 
 
 def idle(state, approvals):
-    return (not any(w.get("status") in ACTIVE_WORKER_STATUSES for w in state["workers"].values())
+    return (not any(is_active_worker(w) for w in state["workers"].values())
             and not state["queue"]["events"] and not approvals["pending"]
             and not state.get("chair_review", {}).get("active_review")
             and not any(x.get("kind") == "maintenance" for x in state["provider_pauses"].values())
@@ -106,21 +112,39 @@ def load(file):
     return json.loads(file.read_text())
 
 
-def check_idle(root, expected_pid, task):
+@contextmanager
+def selection_transaction(root):
+    # The tick lock does not cover CLI and broker writers. Shutdown itself
+    # reads the event queue, so acquire these locks only after stop returns.
+    d = root / ".orchestrator"
+    with (task_board_transaction(root / "ai-status.json"),
+          hold_jsonl_lock(d / "event-queue.jsonl"),
+          ApprovalRepository(d / "approval-queue.json").lock()):
+        yield
+
+
+def check_work(root):
+    """Independent workers and pending deliveries can outlive MainPID."""
     d = root / ".orchestrator"
     state = load(d / "state.json")
-    live = state["supervisor"]
-    require(live["pid"] == expected_pid == pid(), "different supervisor")
-    require(idle(state, load(d / "approval-queue.json")), "busy")
-    require(not (d / "event-queue.jsonl").read_text().strip(), "pending delivery")
     require(not control("list-units", "--no-legend", "--plain", "--state=active,activating,deactivating",
                         "drts-worker-*"), "live worker unit")
+    require(idle(state, load(d / "approval-queue.json")), "busy")
+    require(not (d / "event-queue.jsonl").read_text().strip(), "pending delivery")
+    return state["supervisor"]
+
+
+def check_idle(root, expected_pid, task):
+    live = check_work(root)
+    require(live["pid"] == (expected_pid or None) and pid() == expected_pid, "different supervisor")
     board = load(root / "ai-status.json")
     rows = {row["id"]: row for row in board["tasks"]}
     require(rows.get(task["id"]) == task and all(rows.get(k, {}).get("status") == "done"
             for k in task.get("depends_on", [])), "task changed")
-    require(not any(b.get("task_id") == task["id"] and b.get("status") == "open"
-                    for b in board["blockers"]), "blocked")
+    require(not open_task_blockers(board["blockers"], task["id"]), "blocked")
+    require(reviewed_release(task), "review changed")
+    require(load(root / ".orchestrator/config.local.json").get("supervisor", {}).get(
+        "auto_activate_reviewed_tooling") is True, "activation disabled")
 
 
 def check_health(root, old_pid, target):
@@ -172,14 +196,12 @@ def bridge(target, root):
 
 def activate_reviewed(args, lifecycle):
     """One transient operation. Only the fixed service on this host is eligible."""
-    import fcntl
     import tempfile
     root = args.repo_root
     active = args.releases_dir / "active"
     source = Path(__file__).resolve().parents[4]
     require(active.resolve() == source and root / ".artifacts" == args.artifact_root, "wrong checkout")
-    require(load(root / ".orchestrator/config.local.json").get("supervisor", {}).get(
-        "auto_activate_reviewed_tooling") is True, "activation disabled")
+    require(args.pid > 0, "missing supervisor PID")
     task = next(t for t in load(root / "ai-status.json")["tasks"] if t["id"] == args.task)
     old_pid = args.pid
     check_idle(root, old_pid, task)
@@ -210,36 +232,48 @@ def activate_reviewed(args, lifecycle):
         require(active.resolve() == source and head == reviewed_release(task), "stale target")
         require(run("git", "rev-parse", "origin/dev:" + PACKAGE, cwd=root)
                 == run("git", "rev-parse", head + ":" + PACKAGE, cwd=root), "newer tooling merged")
-        require(load(root / ".orchestrator/config.local.json").get("supervisor", {}).get(
-            "auto_activate_reviewed_tooling") is True, "activation disabled")
         check_idle(root, old_pid, task)
-        switch_and_check(args, lifecycle, source, target, lock, detail)
+        switch_and_check(args, lifecycle, source, target, lock, detail, task)
 
 
-def switch_and_check(args, lifecycle, source, target, lock, detail):
-    import fcntl
+def switch_and_check(args, lifecycle, source, target, lock, detail, task):
     root = args.repo_root
+    active = args.releases_dir / "active"
+    selected = False
+    launched = None
     try:
         control("stop", UNIT)
-        require(pid() == 0, "old process still running")
-        lifecycle.select_release(args, target, verified=True, expected=source.name)
-        fcntl.flock(lock, fcntl.LOCK_UN)
+        with selection_transaction(root):
+            require(active.resolve() == source, "selector changed")
+            check_idle(root, 0, task)
+            lifecycle.select_release(args, target, verified=True, expected=source.name)
+            selected = True
+        # Type=simple publishes MainPID before the first tick writes state.
         control("start", UNIT)
+        launched = pid()
+        fcntl.flock(lock, fcntl.LOCK_UN)
         new_pid, heartbeat = check_health(root, args.pid, target)
+        require(new_pid == launched, "different supervisor")
         lifecycle._audit(args, {"mode": "healthy", "task": args.task, "ts": lifecycle.now(),
                                 "release": target.name, "pid": new_pid, "heartbeat": heartbeat, "tests": detail})
     except Exception:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        active = (args.releases_dir / "active").resolve()
-        if active == target:
+        if selected:
+            require(active.resolve() == target, "selector changed")
+            live = check_work(root)
             current = pid()
-            if current:
-                check_idle(root, current, next(t for t in load(root / "ai-status.json")["tasks"]
-                                              if t["id"] == args.task))
-                control("stop", UNIT)
-                require(pid() == 0, "new supervisor still running")
-            lifecycle.select_release(args, source, verified=False, expected=target.name)
-        if (args.releases_dir / "active").resolve() == source and not pid():
+            require(launched != args.pid and (not current or current == launched)
+                    and live["pid"] in (None, launched), "different supervisor")
+            pid_file = root / ".orchestrator/supervisor.pid"
+            if pid_file.exists():
+                require(int(pid_file.read_text()) == launched, "different supervisor")
+            # Cancel a pending systemd restart even if the process has exited.
+            control("stop", UNIT)
+            with selection_transaction(root):
+                check_work(root)
+                require(pid() == 0 and active.resolve() == target, "supervisor or selector changed")
+                lifecycle.select_release(args, source, verified=False, expected=target.name)
+        if active.resolve() == source and not pid():
             fcntl.flock(lock, fcntl.LOCK_UN)
             control("start", UNIT)
             check_health(root, args.pid, source)
