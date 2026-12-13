@@ -214,4 +214,205 @@ describe("controlled PD-01 receipt binding", () => {
       reason: "identity_mismatch",
     });
   });
+
+  it.each([READBACK, LIVE])(
+    "requires the exact ordered targets and key for %s",
+    async (card) => {
+      const receipt = await fixture();
+      const bindings = receipt.downstreamCardBindings;
+      const original = bindings[card];
+      for (const targetBuildIds of [
+        [IOS, ANDROID],
+        [ANDROID, ANDROID],
+        [ANDROID],
+        [ANDROID, IOS, PRIVATE],
+        undefined,
+      ]) {
+        bindings[card] = { ...original, targetBuildIds };
+        expect(check(receipt)).toMatchObject({
+          status: "blocked",
+          reason: "downstream_mismatch",
+        });
+      }
+      bindings[card] = { ...original, requiredAcceptanceKey: PRIVATE };
+      expect(check(receipt)).toMatchObject({
+        status: "blocked",
+        reason: "downstream_mismatch",
+      });
+      delete bindings[card];
+      expect(check(receipt)).toMatchObject({
+        status: "blocked",
+        reason: "downstream_mismatch",
+      });
+    },
+  );
+
+  it.each([
+    [READBACK, { terminalStateReadBack: false }],
+    [READBACK, { signedArtifactsVerified: false }],
+    [READBACK, { status: "terminal_build_error_observed" }],
+    [LIVE, { nativeBuildCandidateVerified: false }],
+    [LIVE, { physicalDeviceLifecycleGatesIncluded: true }],
+    [LIVE, { remainingOriginalCardGates: [] }],
+  ] as const)(
+    "rejects contradictory flags or gates on %s for %j",
+    async (card, patch) => {
+      const receipt = await fixture();
+      Object.assign(receipt.downstreamCardBindings[card], patch);
+      expect(check(receipt)).toMatchObject({
+        status: "blocked",
+        reason: "downstream_mismatch",
+      });
+    },
+  );
+
+  it.each([
+    [
+      "ERRORED",
+      "FINISHED",
+      "build_errored",
+      "artifact_indexed",
+      "build_errored",
+    ],
+    [
+      "FINISHED",
+      "ERRORED",
+      "artifact_indexed",
+      "build_errored",
+      "build_errored",
+    ],
+    [
+      "CANCELED",
+      "IN_QUEUE",
+      "build_canceled",
+      "not_finished",
+      "incomplete_or_failed",
+    ],
+    [
+      "DENIED",
+      "FINISHED",
+      "blocked_cli_view_failed",
+      "skipped_after_authorization_denial",
+      "authorization_denied",
+    ],
+    [
+      "MISSING",
+      "FINISHED",
+      "blocked_cli_view_failed",
+      "artifact_indexed",
+      "incomplete_or_failed",
+    ],
+  ])(
+    "retains %s / %s without disclosing private fields or granting acceptance",
+    async (android, ios, first, second, reason) => {
+      const receipt = await fixture(android, ios);
+      for (const row of receipt.builds) {
+        if (row.cliFailure) row.cliFailure.classification = PRIVATE;
+        row.artifactReadback.reason = PRIVATE;
+      }
+      expect(check(receipt)).toStrictEqual({
+        status: "blocked",
+        reason,
+        controlledReceiptSha256: createHash("sha256")
+          .update(encode(receipt))
+          .digest("hex"),
+        builds: [
+          { platform: "ANDROID", status: first },
+          { platform: "IOS", status: second },
+        ],
+      });
+      receipt.downstreamCardBindings[LIVE].nativeBuildCandidateVerified = true;
+      expect(check(receipt)).toMatchObject({
+        status: "blocked",
+        reason: "downstream_mismatch",
+      });
+    },
+  );
+
+  it("refuses inconsistent summaries even with valid artifacts or positive bindings", async () => {
+    const receipt = await fixture();
+    for (const patch of [
+      { status: "incomplete_or_failed" },
+      { awaitingOperatorAction: true },
+    ])
+      expect(check({ ...receipt, ...patch })).toMatchObject({
+        status: "blocked",
+        reason: "inconsistent_readback",
+      });
+    const denied = await fixture("DENIED");
+    denied.builds[1].id = ANDROID;
+    expect(check(denied)).toMatchObject({
+      status: "blocked",
+      reason: "identity_mismatch",
+    });
+    const failed = await fixture("ERRORED");
+    failed.status = receipt.status;
+    failed.downstreamCardBindings = receipt.downstreamCardBindings;
+    expect(check(failed)).toMatchObject({
+      status: "blocked",
+      reason: "inconsistent_readback",
+      builds: [{ status: "build_errored" }, { status: "artifact_indexed" }],
+    });
+  });
+
+  it.each([0, 1])(
+    "never upgrades missing, duplicate or mismatched evidence in slot %i",
+    async (slot) => {
+      const receipt = await fixture();
+      const row = receipt.builds[slot];
+      row.metadataComparison.sourceRevision.gitCommitHash = HEAD;
+      rejects(() => check(receipt), "UNEXPECTED_SOURCE");
+      row.metadataComparison.sourceRevision.gitCommitHash = SOURCE;
+      row.artifactReadback.sha256 = row.artifactReadback.inspection.sha256 =
+        "0".repeat(64);
+      rejects(() => check(receipt), "INVALID_ARTIFACT");
+      delete row.artifactReadback;
+      expect(check(receipt).builds[slot].status).toBe("missing_artifact");
+      receipt.builds.splice(slot, 1);
+      const missing = check(receipt);
+      expect(missing).toMatchObject({
+        status: "blocked",
+        reason: "missing_evidence",
+      });
+      expect(missing.builds[slot].status).toBe("missing_build");
+      receipt.builds.push(receipt.builds[0]);
+      rejects(() => check(receipt), "INVALID_PLATFORM");
+    },
+  );
+
+  it("binds the entire retained index to exact bytes, even for a failure or a private-only change", async () => {
+    for (const receipt of [await fixture(), await fixture("ERRORED")]) {
+      const bytes = encode(receipt);
+      const index = createPublicReceiptIndex(bytes);
+      for (const replaced of [
+        bytes.subarray(0, -1),
+        encode({ ...receipt, diagnostic: "changed" }),
+      ]) {
+        rejects(
+          () => verifyControlledReceiptBinding(replaced, index, EXPECTED),
+          "PUBLIC_INDEX_MISMATCH",
+        );
+      }
+      for (const invalid of [
+        undefined,
+        { ...index, controlledReceiptSha256: PRIVATE },
+        { ...index, builds: [] },
+      ])
+        rejects(
+          () => verifyControlledReceiptBinding(bytes, invalid, EXPECTED),
+          "PUBLIC_INDEX_MISMATCH",
+        );
+    }
+  });
+
+  it("emits fixed errors for invalid input, including malformed UTF-8 and private JSON fragments", async () => {
+    for (const bytes of [PRIVATE, Buffer.from(PRIVATE), Buffer.from([0xff])])
+      rejects(
+        () => verifyControlledReceiptBinding(bytes, {}, EXPECTED),
+        "INVALID_LOOKUP_RECEIPT",
+      );
+    const receipt = await fixture();
+    receipt.expectedSourceSha = HEAD;
+    rejects(() => check(receipt), "UNEXPECTED_SOURCE");
+  });
 });
