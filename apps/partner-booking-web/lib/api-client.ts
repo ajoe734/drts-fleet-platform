@@ -735,6 +735,16 @@ export async function verifyPartnerEligibility(
   );
 }
 
+export async function getPartnerEligibility(
+  session: PartnerSessionRecord,
+  verificationId: string,
+): Promise<PartnerEligibilityVerificationRecord> {
+  return requestAuthority<PartnerEligibilityVerificationRecord>(
+    "/api/partner/eligibility/" + encodeURIComponent(verificationId),
+    { method: "GET", headers: buildPartnerHeaders(session) },
+  );
+}
+
 export async function createPartnerBooking(
   session: PartnerSessionRecord,
   command: CreateTenantBookingCommand,
@@ -973,8 +983,26 @@ export type PartnerPrincipalReadback =
       reason: string;
     };
 
-export async function getPartnerPrincipalReadback(
+export function getPartnerPrincipalReadback(session: PartnerSessionRecord) {
+  return readPartnerPrincipal(session, session.identity.actorId);
+}
+
+// A cookie holds only the opaque bearer. Resolve its actor from the API before
+// using it for booking or map requests, preserving the entry scope checks.
+export async function resolvePartnerSiteSession(
+  accessToken: string,
+  entry: PartnerChannelEntryRecord,
+): Promise<PartnerSessionRecord | null> {
+  const session = createPartnerSessionFromAccessToken(accessToken, entry);
+  const principal = await readPartnerPrincipal(session, undefined);
+  if (principal.availability !== "available") return null;
+  session.identity.actorId = principal.actorId;
+  return session;
+}
+
+async function readPartnerPrincipal(
   session: PartnerSessionRecord,
+  expectedActorId: string | null | undefined,
 ): Promise<PartnerPrincipalReadback> {
   const unavailable = (reason: string): PartnerPrincipalReadback => ({
     availability: "unavailable",
@@ -999,7 +1027,7 @@ export async function getPartnerPrincipalReadback(
       identity.realm !== "partner" ||
       typeof identity.actorId !== "string" ||
       identity.actorId.length === 0 ||
-      identity.actorId !== session.identity.actorId ||
+      (expectedActorId !== undefined && identity.actorId !== expectedActorId) ||
       identity.tenantId !== session.identity.tenantId ||
       (identity.partnerId ?? null) !== (session.identity.partnerId ?? null) ||
       (identity.partnerProgramId ?? null) !==
