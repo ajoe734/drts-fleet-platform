@@ -1145,7 +1145,15 @@ test(journeyName, async ({ browser, request }) => {
               request as APIRequestContext,
               origins.fleet,
               `${path}/documents/upload-url`,
-              { expectedRevisionNo: revision, documentType },
+              {
+                expectedRevisionNo: revision,
+                documentType,
+                ...(supply === firstSupply
+                  ? {
+                      originalFileName: `r14-demo-firstSupply-${documentType}.pdf`,
+                    }
+                  : {}),
+              },
               `${path}/documents/confirm`,
               {
                 expectedRevisionNo: revision,
