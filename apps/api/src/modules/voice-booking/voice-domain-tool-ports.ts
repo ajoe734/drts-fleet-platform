@@ -762,7 +762,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       destination,
       maskedDestination,
       expiresAt,
-      resourceRefs: [...context.authorizedOrderIds],
+      resourceRefs: [],
     };
 
     const repoAny = repo as unknown as {
@@ -885,14 +885,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     await this.consumePendingChallenge(repo, sid, args.challenge_ref, corr);
 
     const isCallbackOnly = challenge.purpose === "callback_contact";
-    let allowedResourceRefs: string[] = [];
-    let actorRole:
-      | "passenger"
-      | "booker"
-      | "delegate"
-      | "callback_recipient" = isCallbackOnly
-      ? "callback_recipient"
-      : "passenger";
+    let grantPlans: Array<{
+      actorRole: "passenger" | "booker" | "callback_recipient";
+      allowedResourceRefs: string[];
+    }> = [
+      {
+        actorRole: isCallbackOnly ? "callback_recipient" : "passenger",
+        allowedResourceRefs: [],
+      },
+    ];
     if (!isCallbackOnly) {
       const authService = new VoiceBookingAuthorizationService(
         repo,
@@ -930,37 +931,66 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             : {}),
           ...(fallbackOrders ? { fallbackOrders } : {}),
         });
-      allowedResourceRefs = Array.from(
-        new Set([
-          ...challenge.resourceRefs,
-          ...context.authorizedOrderIds,
-          ...resolved.orderIds,
-        ]),
-      );
-      actorRole = resolved.actorRole;
+      const rolePlans: typeof grantPlans = [];
+      if (resolved.orderIdsByRole.passenger.length > 0) {
+        rolePlans.push({
+          actorRole: "passenger",
+          allowedResourceRefs: resolved.orderIdsByRole.passenger,
+        });
+      }
+      if (resolved.orderIdsByRole.booker.length > 0) {
+        rolePlans.push({
+          actorRole: "booker",
+          allowedResourceRefs: resolved.orderIdsByRole.booker,
+        });
+      }
+      if (rolePlans.length > 0) {
+        grantPlans = rolePlans;
+      }
     }
 
     const normalizedSubjectPhone =
       normalizePhoneForOwnershipMatch(challenge.destination) ||
       challenge.destination;
-    const grantRef = `grant_${randomUUID().slice(0, 12)}`;
+    const subjectRef = isCallbackOnly
+      ? null
+      : `pax_${hashPayload(normalizedSubjectPhone).slice(0, 12)}`;
     const contactRef = `cref_${randomUUID().slice(0, 12)}`;
     const expiresAt = new Date(Date.now() + 1_800_000).toISOString();
-    const grant = await repo.createIdentityGrant({
-      grantRef,
-      voiceSessionId: sid,
-      purpose: challenge.purpose,
-      subjectRef: isCallbackOnly
-        ? null
-        : `pax_${hashPayload(normalizedSubjectPhone).slice(0, 12)}`,
-      actorRole,
-      contactRef,
-      maskedDestination: challenge.maskedDestination,
-      verifiedMethod: challenge.method,
-      accountVerified: !isCallbackOnly,
-      allowedResourceRefs,
-      expiresAt,
-    });
+    const createPlannedGrants = async (tx?: VoiceQueryExecutor) => {
+      const created = [];
+      for (const plan of grantPlans) {
+        const grantRef = `grant_${randomUUID().slice(0, 12)}`;
+        const grantInput = {
+          grantRef,
+          voiceSessionId: sid,
+          purpose: challenge.purpose,
+          subjectRef,
+          actorRole: plan.actorRole,
+          contactRef,
+          maskedDestination: challenge.maskedDestination,
+          verifiedMethod: challenge.method,
+          accountVerified: !isCallbackOnly,
+          allowedResourceRefs: plan.allowedResourceRefs,
+          expiresAt,
+        };
+        const stored = tx
+          ? await repo.createIdentityGrant(grantInput, tx)
+          : await repo.createIdentityGrant(grantInput);
+        created.push(stored);
+      }
+      return created;
+    };
+    const dbBackedForGrantTx =
+      typeof repo.isEnabled === "function" &&
+      repo.isEnabled() &&
+      typeof (repo as unknown as { withTransaction?: unknown })
+        .withTransaction === "function";
+    const createdGrants =
+      grantPlans.length > 1 && dbBackedForGrantTx
+        ? await repo.withTransaction((tx) => createPlannedGrants(tx))
+        : await createPlannedGrants();
+    const primaryGrant = createdGrants[0]!;
     await this.storeVerifiedContactDestination(
       repo,
       sid,
@@ -972,12 +1002,22 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     return this.ok(
       "complete_identity_verification",
       {
-        grant_ref: grant.grantRef,
-        purpose: grant.purpose,
-        contact_ref: grant.contactRef,
-        masked_destination: grant.maskedDestination,
-        account_verified: grant.accountVerified,
-        expires_at: grant.expiresAt,
+        grant_ref: primaryGrant.grantRef,
+        ...(createdGrants.length > 1
+          ? {
+              grant_refs: createdGrants.map((g) => g.grantRef),
+              grants: createdGrants.map((g) => ({
+                grant_ref: g.grantRef,
+                actor_role: g.actorRole,
+              })),
+            }
+          : {}),
+        purpose: primaryGrant.purpose,
+        actor_role: primaryGrant.actorRole,
+        contact_ref: primaryGrant.contactRef,
+        masked_destination: primaryGrant.maskedDestination,
+        account_verified: primaryGrant.accountVerified,
+        expires_at: primaryGrant.expiresAt,
       },
       corr,
     );

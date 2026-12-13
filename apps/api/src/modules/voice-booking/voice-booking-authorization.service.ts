@@ -25,6 +25,21 @@ export interface VoiceHistoricalOrderScope {
   tenantId?: string | null;
 }
 
+export interface AuthorizedHistoricalOrderEntry {
+  orderId: string;
+  actorRole: "passenger" | "booker";
+}
+
+export interface ResolvedHistoricalOrdersResult {
+  orderIds: string[];
+  entries: AuthorizedHistoricalOrderEntry[];
+  orderIdsByRole: {
+    passenger: string[];
+    booker: string[];
+  };
+  actorRole: "passenger" | "booker" | null;
+}
+
 function nonEmptyString(value: unknown): string | null {
   if (typeof value !== "string") {
     return null;
@@ -90,6 +105,7 @@ export function isOrderWithinVoiceScope(
   order: OwnedOrderRecord,
   scope: VoiceHistoricalOrderScope,
   resolvedScopeMeta?: {
+    scopeId?: string | null;
     brandId?: string | null;
     operatingUnitId?: string | null;
   } | null,
@@ -108,12 +124,17 @@ export function isOrderWithinVoiceScope(
 
   const rawRecord = order as unknown as Record<string, unknown>;
   const explicitBrandId = nonEmptyString(rawRecord.brandId);
+  const explicitOperatingUnitId = nonEmptyString(rawRecord.operatingUnitId);
   const orderScopeId =
     nonEmptyString(rawRecord.resourceScopeId) ??
     nonEmptyString(order.bookingQualification?.resourceScopeId);
+  const resolvedScopeId = nonEmptyString(resolvedScopeMeta?.scopeId);
   const resolvedBrandId = nonEmptyString(resolvedScopeMeta?.brandId);
   const resolvedOperatingUnitId = nonEmptyString(
     resolvedScopeMeta?.operatingUnitId,
+  );
+  const hasResolvedScopeMeta = Boolean(
+    resolvedScopeId || resolvedBrandId || resolvedOperatingUnitId,
   );
   const sessionOperatingUnitId = nonEmptyString(scope.operatingUnitId);
 
@@ -123,21 +144,29 @@ export function isOrderWithinVoiceScope(
   if (resolvedBrandId && resolvedBrandId !== sessionBrandId) {
     return false;
   }
+  if (resolvedScopeId && resolvedScopeId !== sessionScopeId) {
+    return false;
+  }
   if (
-    sessionOperatingUnitId &&
-    resolvedOperatingUnitId &&
+    explicitOperatingUnitId !== null &&
+    explicitOperatingUnitId !== sessionOperatingUnitId
+  ) {
+    return false;
+  }
+  if (
+    hasResolvedScopeMeta &&
     resolvedOperatingUnitId !== sessionOperatingUnitId
   ) {
     return false;
   }
 
+  if (orderScopeId !== null) {
+    return orderScopeId === sessionScopeId;
+  }
+
   return (
-    explicitBrandId === sessionBrandId ||
-    resolvedBrandId === sessionBrandId ||
-    (!explicitBrandId &&
-      !resolvedBrandId &&
-      orderScopeId !== null &&
-      orderScopeId === sessionScopeId)
+    explicitBrandId === sessionBrandId &&
+    explicitOperatingUnitId === sessionOperatingUnitId
   );
 }
 
@@ -234,12 +263,11 @@ export class VoiceBookingAuthorizationService {
   }
 
   /**
-   * Lists all order IDs legitimately accessible in this voice session:
-   * (1) orders bound via succeeded call receipts, plus
-   * (2) order refs explicitly covered by an active `booking_access` identity grant.
-   * Never trusts `crm.phase1_call_sessions.linked_order_id` or ANI alone.
+   * Lists order IDs directly bound to this voice session via succeeded call
+   * receipts and `voice.call_resource_link`. Never reads `voice.identity_grant`
+   * and never trusts `crm.phase1_call_sessions.linked_order_id` or ANI alone.
    */
-  async listAuthorizedOrderIds(
+  async listSessionBoundOrderIds(
     voiceSessionId: string,
     resourceScopeId: string,
   ): Promise<string[]> {
@@ -304,6 +332,23 @@ export class VoiceBookingAuthorizationService {
       }
     }
 
+    return [...orderIds];
+  }
+
+  /**
+   * Lists all order IDs legitimately accessible in this voice session:
+   * (1) orders bound via succeeded call receipts / call links, plus
+   * (2) order refs explicitly covered by an active `booking_access` identity grant.
+   * Never trusts `crm.phase1_call_sessions.linked_order_id` or ANI alone.
+   */
+  async listAuthorizedOrderIds(
+    voiceSessionId: string,
+    resourceScopeId: string,
+  ): Promise<string[]> {
+    const orderIds = new Set<string>(
+      await this.listSessionBoundOrderIds(voiceSessionId, resourceScopeId),
+    );
+
     if (typeof this.repository.listActiveIdentityGrants === "function") {
       const grants = await this.repository.listActiveIdentityGrants(
         voiceSessionId,
@@ -364,12 +409,18 @@ export class VoiceBookingAuthorizationService {
     nowMs?: number;
     lookbackDays?: number;
     limit?: number;
-  }): Promise<{ orderIds: string[]; actorRole: "passenger" | "booker" }> {
+  }): Promise<ResolvedHistoricalOrdersResult> {
+    const emptyResult = (): ResolvedHistoricalOrdersResult => ({
+      orderIds: [],
+      entries: [],
+      orderIdsByRole: { passenger: [], booker: [] },
+      actorRole: "passenger",
+    });
     if (input.purpose === "callback_contact") {
-      return { orderIds: [], actorRole: "passenger" };
+      return emptyResult();
     }
     if (!normalizePhoneForOwnershipMatch(input.verifiedPhone)) {
-      return { orderIds: [], actorRole: "passenger" };
+      return emptyResult();
     }
 
     if (typeof this.repository.findSessionById === "function") {
@@ -381,7 +432,7 @@ export class VoiceBookingAuthorizationService {
         session.resourceScopeId &&
         session.resourceScopeId !== input.resourceScopeId
       ) {
-        return { orderIds: [], actorRole: "passenger" };
+        return emptyResult();
       }
     }
 
@@ -390,7 +441,7 @@ export class VoiceBookingAuthorizationService {
         ? await this.repository.findResourceScopeById(input.resourceScopeId)
         : null;
     if (resourceScope && resourceScope.status && resourceScope.status !== "active") {
-      return { orderIds: [], actorRole: "passenger" };
+      return emptyResult();
     }
 
     const brandId =
@@ -398,13 +449,15 @@ export class VoiceBookingAuthorizationService {
       nonEmptyString(input.verifiedScopeFallback?.brandId) ??
       "";
     if (!brandId) {
-      return { orderIds: [], actorRole: "passenger" };
+      return emptyResult();
     }
-    const operatingUnitId =
-      nonEmptyString(resourceScope?.operatingUnitId) ??
-      nonEmptyString(input.verifiedScopeFallback?.operatingUnitId);
+    const operatingUnitId = resourceScope
+      ? nonEmptyString(resourceScope.operatingUnitId)
+      : nonEmptyString(input.verifiedScopeFallback?.operatingUnitId);
     const tenantId = extractTenantIdFromRuntimeMapping(
-      resourceScope?.runtimeMapping ?? input.verifiedScopeFallback?.runtimeMapping,
+      resourceScope
+        ? resourceScope.runtimeMapping
+        : input.verifiedScopeFallback?.runtimeMapping,
     );
 
     const nowMs = input.nowMs ?? Date.now();
@@ -474,6 +527,7 @@ export class VoiceBookingAuthorizationService {
         })
         .map((order) => ({
           order,
+          resolvedScopeId: null,
           resolvedScopeBrandId: null,
           resolvedScopeOperatingUnitId: null,
         }));
@@ -487,9 +541,12 @@ export class VoiceBookingAuthorizationService {
     };
     const createdSinceMs = createdSince.getTime();
     const orderIds: string[] = [];
+    const entries: AuthorizedHistoricalOrderEntry[] = [];
+    const orderIdsByRole: { passenger: string[]; booker: string[] } = {
+      passenger: [],
+      booker: [],
+    };
     const seen = new Set<string>();
-    let hasPassengerMatch = false;
-    let hasBookerMatch = false;
 
     for (const candidate of candidates) {
       const { order } = candidate;
@@ -499,6 +556,7 @@ export class VoiceBookingAuthorizationService {
       }
       if (
         !isOrderWithinVoiceScope(order, scope, {
+          scopeId: candidate.resolvedScopeId ?? null,
           brandId: candidate.resolvedScopeBrandId,
           operatingUnitId: candidate.resolvedScopeOperatingUnitId,
         })
@@ -512,24 +570,22 @@ export class VoiceBookingAuthorizationService {
       if (!seen.has(order.orderId)) {
         seen.add(order.orderId);
         orderIds.push(order.orderId);
-        if (role === "passenger") {
-          hasPassengerMatch = true;
-        } else {
-          hasBookerMatch = true;
-        }
+        entries.push({ orderId: order.orderId, actorRole: role });
+        orderIdsByRole[role].push(order.orderId);
         if (orderIds.length >= limit) {
           break;
         }
       }
     }
 
-    const actorRole: "passenger" | "booker" = hasPassengerMatch
-      ? "passenger"
-      : hasBookerMatch
-        ? "booker"
-        : "passenger";
+    const actorRole: "passenger" | "booker" | null =
+      orderIdsByRole.passenger.length > 0 && orderIdsByRole.booker.length > 0
+        ? null
+        : orderIdsByRole.booker.length > 0
+          ? "booker"
+          : "passenger";
 
-    return { orderIds, actorRole };
+    return { orderIds, entries, orderIdsByRole, actorRole };
   }
 
   /**

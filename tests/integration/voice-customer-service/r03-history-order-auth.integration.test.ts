@@ -548,10 +548,67 @@ describe.skipIf(!connectionString)(
       });
     }
 
+    async function seedSameCallBoundOrder(input: {
+      session: { voiceSessionId: string; callId: string; scopeId: string };
+      brandId: string;
+      orderId: string;
+      passengerPhone: string;
+    }): Promise<OwnedOrderRecord> {
+      const order = await seedHistoricalOrder({
+        orderId: input.orderId,
+        scopeId: input.session.scopeId,
+        brandId: input.brandId,
+        passengerPhone: input.passengerPhone,
+      });
+      const intentId = randomUUID();
+      await pool.query(
+        `INSERT INTO voice.intent (
+          intent_id, voice_session_id, action, current_draft_version,
+          bound_order_id, status, task_ref, operation_ref, effect,
+          target_resource_type, target_resource_ref
+        ) VALUES ($1, $2, 'create_owned_order', 1, $3, 'committed', $4, $5, 'create_booking', 'order', $3)`,
+        [
+          intentId,
+          input.session.voiceSessionId,
+          order.orderId,
+          `task_${intentId.slice(0, 8)}`,
+          `op_${intentId.slice(0, 8)}`,
+        ],
+      );
+      await pool.query(
+        `INSERT INTO voice.command_receipt (
+          intent_id, brand_id, call_id, action, payload_hash, status, order_id
+        ) VALUES ($1, $2, $3, 'create_owned_order', $4, 'succeeded', $5)`,
+        [
+          intentId,
+          input.brandId,
+          input.session.callId,
+          `hash_${intentId.slice(0, 8)}`,
+          order.orderId,
+        ],
+      );
+      await pool.query(
+        `INSERT INTO voice.call_resource_link (
+          voice_session_id, call_id, intent_id, resource_type, resource_ref, ownership_source
+        ) VALUES ($1, $2, $3, 'order', $4, 'receipt_bound')`,
+        [
+          input.session.voiceSessionId,
+          input.session.callId,
+          intentId,
+          order.orderId,
+        ],
+      );
+      return order;
+    }
+
     async function completeOtpViaGateway(
       session: { voiceSessionId: string; scopeId: string },
       phone: string,
-      purpose: "booking_access" | "callback_contact" = "booking_access",
+      purpose:
+        | "booking_access"
+        | "case_access"
+        | "refund_access"
+        | "callback_contact" = "booking_access",
       tag = randomUUID().slice(0, 6),
     ) {
       const begin = await runGatewayTool(
@@ -690,11 +747,12 @@ describe.skipIf(!connectionString)(
       ]);
     });
 
-    it("enforces booker vs passenger ownership in PostgreSQL", async () => {
+    it("enforces booker vs passenger ownership and per-role grants in PostgreSQL", async () => {
       const brand = `brand_own_${randomUUID().slice(0, 8)}`;
       const scope = await createScope({ brandId: brand });
       const bookerPhone = "0922000111";
       const passengerPhone = "0922000222";
+      const bookerOnlyPhone = "0922000333";
 
       const bookerOwn = await seedHistoricalOrder({
         orderId: `ord_booker_own_${randomUUID().slice(0, 8)}`,
@@ -717,6 +775,13 @@ describe.skipIf(!connectionString)(
         passengerPhone,
         bookerPhone: passengerPhone,
       });
+      const proxyForBookerOnly = await seedHistoricalOrder({
+        orderId: `ord_proxy_only_${randomUUID().slice(0, 8)}`,
+        scopeId: scope,
+        brandId: brand,
+        passengerPhone,
+        bookerPhone: bookerOnlyPhone,
+      });
 
       const sessionBooker = await createVoiceSession({ scopeId: scope, brandId: brand });
       await completeOtpViaGateway(
@@ -725,6 +790,34 @@ describe.skipIf(!connectionString)(
         "booking_access",
         "booker",
       );
+      const bookerGrantRows = await pool.query<{
+        purpose: string;
+        actor_role: string;
+        subject_ref: string | null;
+        account_verified: boolean;
+        allowed_resource_refs: string[];
+      }>(
+        `SELECT purpose, actor_role, subject_ref, account_verified, allowed_resource_refs
+         FROM voice.identity_grant
+         WHERE voice_session_id = $1`,
+        [sessionBooker.voiceSessionId],
+      );
+      expect(bookerGrantRows.rows).toHaveLength(2);
+      const bookerPaxGrant = bookerGrantRows.rows.find(
+        (r) => r.actor_role === "passenger",
+      );
+      const bookerRoleGrant = bookerGrantRows.rows.find(
+        (r) => r.actor_role === "booker",
+      );
+      expect(bookerPaxGrant?.purpose).toBe("booking_access");
+      expect(bookerPaxGrant?.account_verified).toBe(true);
+      expect(bookerPaxGrant?.subject_ref).toBeTruthy();
+      expect(bookerPaxGrant?.allowed_resource_refs).toEqual([bookerOwn.orderId]);
+      expect(bookerRoleGrant?.purpose).toBe("booking_access");
+      expect(bookerRoleGrant?.account_verified).toBe(true);
+      expect(bookerRoleGrant?.subject_ref).toBe(bookerPaxGrant?.subject_ref);
+      expect(bookerRoleGrant?.allowed_resource_refs).toEqual([proxyOrder.orderId]);
+
       const listBooker = await runGatewayTool(
         sessionBooker,
         "list_bookings",
@@ -739,6 +832,21 @@ describe.skipIf(!connectionString)(
         expect.arrayContaining([bookerOwn.orderId, proxyOrder.orderId]),
       );
       expect(bookerRefs).not.toContain(passengerOwn.orderId);
+      expect(bookerRefs).not.toContain(proxyForBookerOnly.orderId);
+      const cancelOwn = await runGatewayTool(
+        sessionBooker,
+        "prepare_booking_cancellation",
+        { booking_ref: bookerOwn.orderId, reason: "行程變更" },
+        "cancel_booker_own",
+      );
+      expect(cancelOwn.outcome).toBe("ok");
+      const cancelProxy = await runGatewayTool(
+        sessionBooker,
+        "prepare_booking_cancellation",
+        { booking_ref: proxyOrder.orderId, reason: "代訂取消" },
+        "cancel_booker_proxy",
+      );
+      expect(cancelProxy.outcome).toBe("ok");
       const deniedPaxOwn = await runGatewayTool(
         sessionBooker,
         "get_booking",
@@ -748,12 +856,52 @@ describe.skipIf(!connectionString)(
       expect(deniedPaxOwn.outcome).toBe("rejected");
       expect(deniedPaxOwn.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
 
+      const sessionBookerOnly = await createVoiceSession({ scopeId: scope, brandId: brand });
+      await completeOtpViaGateway(
+        sessionBookerOnly,
+        bookerOnlyPhone,
+        "booking_access",
+        "booker_only",
+      );
+      const bookerOnlyGrantRows = await pool.query<{
+        actor_role: string;
+        allowed_resource_refs: string[];
+      }>(
+        `SELECT actor_role, allowed_resource_refs
+         FROM voice.identity_grant
+         WHERE voice_session_id = $1`,
+        [sessionBookerOnly.voiceSessionId],
+      );
+      expect(bookerOnlyGrantRows.rows).toHaveLength(1);
+      expect(bookerOnlyGrantRows.rows[0]?.actor_role).toBe("booker");
+      expect(bookerOnlyGrantRows.rows[0]?.allowed_resource_refs).toEqual([
+        proxyForBookerOnly.orderId,
+      ]);
+
       const sessionPax = await createVoiceSession({ scopeId: scope, brandId: brand });
       await completeOtpViaGateway(
         sessionPax,
         passengerPhone,
         "booking_access",
         "pax",
+      );
+      const paxGrantRows = await pool.query<{
+        actor_role: string;
+        allowed_resource_refs: string[];
+      }>(
+        `SELECT actor_role, allowed_resource_refs
+         FROM voice.identity_grant
+         WHERE voice_session_id = $1`,
+        [sessionPax.voiceSessionId],
+      );
+      expect(paxGrantRows.rows).toHaveLength(1);
+      expect(paxGrantRows.rows[0]?.actor_role).toBe("passenger");
+      expect(paxGrantRows.rows[0]?.allowed_resource_refs).toEqual(
+        expect.arrayContaining([
+          passengerOwn.orderId,
+          proxyOrder.orderId,
+          proxyForBookerOnly.orderId,
+        ]),
       );
       const listPax = await runGatewayTool(
         sessionPax,
@@ -1025,6 +1173,477 @@ describe.skipIf(!connectionString)(
       expect(refs).not.toContain(recentOrderIds[1]);
       expect(refs).toContain(recentOrderIds[21]);
       expect(refs).toContain(recentOrderIds[2]);
+    });
+
+    it("isolates same-brand default vs named operating units before SQL LIMIT in PostgreSQL (Finding 1)", async () => {
+      const brand = `brand_unit_${randomUUID().slice(0, 8)}`;
+      const scopeDefault = await createScope({
+        brandId: brand,
+        operatingUnitId: null,
+        tenantId: null,
+      });
+      const scopeUnit2 = await createScope({
+        brandId: brand,
+        operatingUnitId: "unit-2",
+        tenantId: null,
+      });
+      const scopeUnit3 = await createScope({
+        brandId: brand,
+        operatingUnitId: "unit-3",
+        tenantId: null,
+      });
+      const phone = "0966111222";
+      const baseMs = Date.now() - 3_600_000;
+
+      const ordDefaultExp = await seedHistoricalOrder({
+        orderId: `ord_def_exp_${randomUUID().slice(0, 8)}`,
+        scopeId: scopeDefault,
+        brandId: brand,
+        passengerPhone: phone,
+        createdAt: new Date(baseMs).toISOString(),
+        updatedAt: new Date(baseMs).toISOString(),
+      });
+      const ordDefaultPrep = await seedHistoricalOrder({
+        orderId: `ord_def_prep_${randomUUID().slice(0, 8)}`,
+        scopeId: scopeDefault,
+        passengerPhone: phone,
+        usePrepareVoiceOrderShape: true,
+        createdAt: new Date(baseMs + 1_000).toISOString(),
+        updatedAt: new Date(baseMs + 1_000).toISOString(),
+      });
+
+      // Seed 22 newer orders in unit-2 so SQL must filter BEFORE LIMIT 20
+      const unit2OrderIds: string[] = [];
+      for (let i = 1; i <= 22; i += 1) {
+        const ts = new Date(baseMs + (i + 10) * 1_000).toISOString();
+        const ord = await seedHistoricalOrder({
+          orderId: `ord_u2_${String(i).padStart(2, "0")}_${randomUUID().slice(0, 6)}`,
+          scopeId: scopeUnit2,
+          ...(i % 2 === 0
+            ? { usePrepareVoiceOrderShape: true }
+            : { brandId: brand }),
+          passengerPhone: phone,
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        unit2OrderIds.push(ord.orderId);
+      }
+
+      const ordUnit3 = await seedHistoricalOrder({
+        orderId: `ord_u3_${randomUUID().slice(0, 8)}`,
+        scopeId: scopeUnit3,
+        brandId: brand,
+        passengerPhone: phone,
+        createdAt: new Date(baseMs + 60_000).toISOString(),
+        updatedAt: new Date(baseMs + 60_000).toISOString(),
+      });
+
+      // 1. Default scope session (operating_unit_id = NULL)
+      const sessionDefault = await createVoiceSession({
+        scopeId: scopeDefault,
+        brandId: brand,
+      });
+      await completeOtpViaGateway(
+        sessionDefault,
+        phone,
+        "booking_access",
+        "f1_def",
+      );
+      const defGrant = await pool.query<{ allowed_resource_refs: string[] }>(
+        `SELECT allowed_resource_refs FROM voice.identity_grant WHERE voice_session_id = $1`,
+        [sessionDefault.voiceSessionId],
+      );
+      expect(defGrant.rows[0]?.allowed_resource_refs).toHaveLength(2);
+      expect(defGrant.rows[0]?.allowed_resource_refs).toEqual(
+        expect.arrayContaining([ordDefaultExp.orderId, ordDefaultPrep.orderId]),
+      );
+
+      const defList = await runGatewayTool(
+        sessionDefault,
+        "list_bookings",
+        {},
+        "f1_def_list",
+      );
+      expect(defList.outcome).toBe("ok");
+      const defListed = (
+        defList.data.bookings as Array<{ booking_ref: string }>
+      ).map((b) => b.booking_ref);
+      expect(defListed).toHaveLength(2);
+      expect(defListed).toEqual(
+        expect.arrayContaining([ordDefaultExp.orderId, ordDefaultPrep.orderId]),
+      );
+
+      const defGetOwn = await runGatewayTool(
+        sessionDefault,
+        "get_booking",
+        { booking_ref: ordDefaultExp.orderId },
+        "f1_def_get_own",
+      );
+      expect(defGetOwn.outcome).toBe("ok");
+      const defCancelOwn = await runGatewayTool(
+        sessionDefault,
+        "prepare_booking_cancellation",
+        { booking_ref: ordDefaultPrep.orderId },
+        "f1_def_cancel_own",
+      );
+      expect(defCancelOwn.outcome).toBe("ok");
+
+      const defGetUnit2 = await runGatewayTool(
+        sessionDefault,
+        "get_booking",
+        { booking_ref: unit2OrderIds[21] },
+        "f1_def_get_u2",
+      );
+      expect(defGetUnit2.outcome).toBe("rejected");
+      expect(defGetUnit2.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+      const defCancelUnit2 = await runGatewayTool(
+        sessionDefault,
+        "prepare_booking_cancellation",
+        { booking_ref: unit2OrderIds[21] },
+        "f1_def_cancel_u2",
+      );
+      expect(defCancelUnit2.outcome).toBe("rejected");
+      expect(defCancelUnit2.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      // 2. Named unit-2 session
+      const sessionUnit2 = await createVoiceSession({
+        scopeId: scopeUnit2,
+        brandId: brand,
+      });
+      await completeOtpViaGateway(
+        sessionUnit2,
+        phone,
+        "booking_access",
+        "f1_u2",
+      );
+      const u2Grant = await pool.query<{ allowed_resource_refs: string[] }>(
+        `SELECT allowed_resource_refs FROM voice.identity_grant WHERE voice_session_id = $1`,
+        [sessionUnit2.voiceSessionId],
+      );
+      const u2Refs = u2Grant.rows[0]?.allowed_resource_refs ?? [];
+      expect(u2Refs).toHaveLength(20);
+      expect(u2Refs).toContain(unit2OrderIds[21]);
+      expect(u2Refs).not.toContain(ordDefaultExp.orderId);
+      expect(u2Refs).not.toContain(ordDefaultPrep.orderId);
+      expect(u2Refs).not.toContain(ordUnit3.orderId);
+
+      const u2GetDefault = await runGatewayTool(
+        sessionUnit2,
+        "get_booking",
+        { booking_ref: ordDefaultExp.orderId },
+        "f1_u2_get_def",
+      );
+      expect(u2GetDefault.outcome).toBe("rejected");
+      expect(u2GetDefault.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+      const u2CancelDefault = await runGatewayTool(
+        sessionUnit2,
+        "prepare_booking_cancellation",
+        { booking_ref: ordDefaultPrep.orderId },
+        "f1_u2_cancel_def",
+      );
+      expect(u2CancelDefault.outcome).toBe("rejected");
+      expect(u2CancelDefault.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+      const u2GetOwn = await runGatewayTool(
+        sessionUnit2,
+        "get_booking",
+        { booking_ref: unit2OrderIds[21] },
+        "f1_u2_get_own",
+      );
+      expect(u2GetOwn.outcome).toBe("ok");
+      const u2CancelOwn = await runGatewayTool(
+        sessionUnit2,
+        "prepare_booking_cancellation",
+        { booking_ref: unit2OrderIds[21] },
+        "f1_u2_cancel_own",
+      );
+      expect(u2CancelOwn.outcome).toBe("ok");
+
+      // 3. Named unit-3 session
+      const sessionUnit3 = await createVoiceSession({
+        scopeId: scopeUnit3,
+        brandId: brand,
+      });
+      await completeOtpViaGateway(
+        sessionUnit3,
+        phone,
+        "booking_access",
+        "f1_u3",
+      );
+      const u3Grant = await pool.query<{ allowed_resource_refs: string[] }>(
+        `SELECT allowed_resource_refs FROM voice.identity_grant WHERE voice_session_id = $1`,
+        [sessionUnit3.voiceSessionId],
+      );
+      expect(u3Grant.rows[0]?.allowed_resource_refs).toEqual([ordUnit3.orderId]);
+      const u3GetOwn = await runGatewayTool(
+        sessionUnit3,
+        "get_booking",
+        { booking_ref: ordUnit3.orderId },
+        "f1_u3_get_own",
+      );
+      expect(u3GetOwn.outcome).toBe("ok");
+      const u3GetUnit2 = await runGatewayTool(
+        sessionUnit3,
+        "get_booking",
+        { booking_ref: unit2OrderIds[21] },
+        "f1_u3_get_u2",
+      );
+      expect(u3GetUnit2.outcome).toBe("rejected");
+      expect(u3GetUnit2.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+    });
+
+    it("isolates grants per subject and purpose, preserves same-call links, and rejects access after grant revocation or expiry in PostgreSQL (Finding 2)", async () => {
+      const brand = `brand_iso_${randomUUID().slice(0, 8)}`;
+      const scope = await createScope({ brandId: brand });
+      const phoneA = "0977000111";
+      const phoneB = "0977000222";
+      const phoneSameCall = "0977000333";
+
+      const ordA = await seedHistoricalOrder({
+        orderId: `ord_iso_a_${randomUUID().slice(0, 8)}`,
+        scopeId: scope,
+        brandId: brand,
+        passengerPhone: phoneA,
+      });
+      const ordB = await seedHistoricalOrder({
+        orderId: `ord_iso_b_${randomUUID().slice(0, 8)}`,
+        scopeId: scope,
+        brandId: brand,
+        passengerPhone: phoneB,
+      });
+
+      const session = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const ordSameCall = await seedSameCallBoundOrder({
+        session,
+        brandId: brand,
+        orderId: `ord_iso_sc_${randomUUID().slice(0, 8)}`,
+        passengerPhone: phoneSameCall,
+      });
+
+      // 1. Verify Phone A -> booking_access
+      const completeA = await completeOtpViaGateway(
+        session,
+        phoneA,
+        "booking_access",
+        "f2_a",
+      );
+      const grantARef = String(completeA.data.grant_ref);
+
+      // 2. Start Phone B OTP while Phone A grant is active, then complete Phone B OTP
+      const beginB = await runGatewayTool(
+        session,
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: phoneB },
+        },
+        "f2_b_begin",
+      );
+      expect(beginB.outcome).toBe("ok");
+      const codeB = sentOtpByPhone.get(normalizePhoneForOwnershipMatch(phoneB));
+      const completeB = await runGatewayTool(
+        session,
+        "complete_identity_verification",
+        { challenge_ref: String(beginB.data.challenge_ref), code: codeB! },
+        "f2_b_comp",
+      );
+      expect(completeB.outcome).toBe("ok");
+      const grantBRef = String(completeB.data.grant_ref);
+
+      // Verify Phone B for refund_access, case_access, and callback_contact while A is active
+      const completeBRefund = await completeOtpViaGateway(
+        session,
+        phoneB,
+        "refund_access",
+        "f2_b_ref",
+      );
+      const completeBCase = await completeOtpViaGateway(
+        session,
+        phoneB,
+        "case_access",
+        "f2_b_case",
+      );
+      const completeBCB = await completeOtpViaGateway(
+        session,
+        phoneB,
+        "callback_contact",
+        "f2_b_cb",
+      );
+
+      const grantRows = await pool.query<{
+        grant_ref: string;
+        purpose: string;
+        subject_ref: string | null;
+        actor_role: string;
+        account_verified: boolean;
+        allowed_resource_refs: string[];
+      }>(
+        `SELECT grant_ref, purpose, subject_ref, actor_role, account_verified, allowed_resource_refs
+         FROM voice.identity_grant
+         WHERE voice_session_id = $1`,
+        [session.voiceSessionId],
+      );
+      const rowA = grantRows.rows.find((r) => r.grant_ref === grantARef);
+      const rowB = grantRows.rows.find((r) => r.grant_ref === grantBRef);
+      const rowBRef = grantRows.rows.find(
+        (r) => r.grant_ref === String(completeBRefund.data.grant_ref),
+      );
+      const rowBCase = grantRows.rows.find(
+        (r) => r.grant_ref === String(completeBCase.data.grant_ref),
+      );
+      const rowBCB = grantRows.rows.find(
+        (r) => r.grant_ref === String(completeBCB.data.grant_ref),
+      );
+
+      expect(rowA?.allowed_resource_refs).toEqual([ordA.orderId]);
+      expect(rowB?.allowed_resource_refs).toEqual([ordB.orderId]);
+      expect(rowB?.subject_ref).not.toBe(rowA?.subject_ref);
+      expect(rowBRef?.purpose).toBe("refund_access");
+      expect(rowBRef?.subject_ref).toBe(rowB?.subject_ref);
+      expect(rowBRef?.allowed_resource_refs).toEqual([ordB.orderId]);
+      expect(rowBCase?.purpose).toBe("case_access");
+      expect(rowBCase?.subject_ref).toBe(rowB?.subject_ref);
+      expect(rowBCase?.allowed_resource_refs).toEqual([ordB.orderId]);
+      expect(rowBCB?.purpose).toBe("callback_contact");
+      expect(rowBCB?.subject_ref).toBeNull();
+      expect(rowBCB?.actor_role).toBe("callback_recipient");
+      expect(rowBCB?.account_verified).toBe(false);
+      expect(rowBCB?.allowed_resource_refs).toEqual([]);
+
+      // 3. Revoke Phone A grant in PG -> ordA must become inaccessible while same-call & ordB remain accessible
+      await pool.query(
+        `UPDATE voice.identity_grant SET revoked_at = now() WHERE grant_ref = $1`,
+        [grantARef],
+      );
+      const listAfterRevoke = await runGatewayTool(
+        session,
+        "list_bookings",
+        {},
+        "f2_list_after_revoke",
+      );
+      expect(listAfterRevoke.outcome).toBe("ok");
+      const listedRefs = (
+        listAfterRevoke.data.bookings as Array<{ booking_ref: string }>
+      ).map((b) => b.booking_ref);
+      expect(listedRefs).toEqual(
+        expect.arrayContaining([ordSameCall.orderId, ordB.orderId]),
+      );
+      expect(listedRefs).not.toContain(ordA.orderId);
+
+      const getARevoked = await runGatewayTool(
+        session,
+        "get_booking",
+        { booking_ref: ordA.orderId },
+        "f2_get_a_revoked",
+      );
+      expect(getARevoked.outcome).toBe("rejected");
+      expect(getARevoked.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+      const cancelARevoked = await runGatewayTool(
+        session,
+        "prepare_booking_cancellation",
+        { booking_ref: ordA.orderId },
+        "f2_cancel_a_revoked",
+      );
+      expect(cancelARevoked.outcome).toBe("rejected");
+      expect(cancelARevoked.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      const getSameCall = await runGatewayTool(
+        session,
+        "get_booking",
+        { booking_ref: ordSameCall.orderId },
+        "f2_get_sc",
+      );
+      expect(getSameCall.outcome).toBe("ok");
+      const cancelB = await runGatewayTool(
+        session,
+        "prepare_booking_cancellation",
+        { booking_ref: ordB.orderId },
+        "f2_cancel_b",
+      );
+      expect(cancelB.outcome).toBe("ok");
+
+      // 4. Expiry path: start B OTP while A is active, expire A in PG, then complete B OTP
+      const sessionExp = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const compAExp = await completeOtpViaGateway(
+        sessionExp,
+        phoneA,
+        "booking_access",
+        "f2_exp_a",
+      );
+      const beginBExp = await runGatewayTool(
+        sessionExp,
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: phoneB },
+        },
+        "f2_exp_b_begin",
+      );
+      expect(beginBExp.outcome).toBe("ok");
+      await pool.query(
+        `UPDATE voice.identity_grant SET expires_at = now() - interval '1 minute' WHERE grant_ref = $1`,
+        [String(compAExp.data.grant_ref)],
+      );
+      const codeBExp = sentOtpByPhone.get(normalizePhoneForOwnershipMatch(phoneB));
+      const compBExp = await runGatewayTool(
+        sessionExp,
+        "complete_identity_verification",
+        { challenge_ref: String(beginBExp.data.challenge_ref), code: codeBExp! },
+        "f2_exp_b_comp",
+      );
+      expect(compBExp.outcome).toBe("ok");
+      const listExp = await runGatewayTool(
+        sessionExp,
+        "list_bookings",
+        {},
+        "f2_exp_list",
+      );
+      expect(listExp.outcome).toBe("ok");
+      expect(
+        (listExp.data.bookings as Array<{ booking_ref: string }>).map(
+          (b) => b.booking_ref,
+        ),
+      ).toEqual([ordB.orderId]);
+      const getAExp = await runGatewayTool(
+        sessionExp,
+        "get_booking",
+        { booking_ref: ordA.orderId },
+        "f2_exp_get_a",
+      );
+      expect(getAExp.outcome).toBe("rejected");
+      expect(getAExp.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      // 5. Non-booking purpose (refund_access / case_access only) must NOT authorize booking reads/cancellations
+      const sessionNonBook = await createVoiceSession({ scopeId: scope, brandId: brand });
+      await completeOtpViaGateway(
+        sessionNonBook,
+        phoneA,
+        "refund_access",
+        "f2_nb_ref",
+      );
+      await completeOtpViaGateway(
+        sessionNonBook,
+        phoneA,
+        "case_access",
+        "f2_nb_case",
+      );
+      const listNonBook = await runGatewayTool(
+        sessionNonBook,
+        "list_bookings",
+        {},
+        "f2_nb_list",
+      );
+      expect(listNonBook.outcome).toBe("needs_identity");
+      expect(listNonBook.error_code).toBe("IDENTITY_REQUIRED");
+      const cancelNonBook = await runGatewayTool(
+        sessionNonBook,
+        "prepare_booking_cancellation",
+        { booking_ref: ordA.orderId },
+        "f2_nb_cancel",
+      );
+      expect(cancelNonBook.outcome).toBe("rejected");
+      expect(cancelNonBook.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
     });
   },
 );

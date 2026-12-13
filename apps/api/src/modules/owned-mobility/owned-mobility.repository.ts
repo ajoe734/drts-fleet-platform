@@ -125,6 +125,7 @@ export interface HistoricalOrdersByContactPhoneQuery {
 
 export interface HistoricalOrderWithScopeMeta {
   order: OwnedOrderRecord;
+  resolvedScopeId: string | null;
   resolvedScopeBrandId: string | null;
   resolvedScopeOperatingUnitId: string | null;
 }
@@ -1120,6 +1121,7 @@ export class OwnedMobilityRepository {
 
     const result = await db.query<
       JsonRecordRow & {
+        resolved_scope_id: string | null;
         resolved_scope_brand_id: string | null;
         resolved_scope_operating_unit_id: string | null;
       }
@@ -1127,6 +1129,7 @@ export class OwnedMobilityRepository {
       `
         SELECT
           o.record,
+          rs.scope_id::text AS resolved_scope_id,
           rs.brand_id AS resolved_scope_brand_id,
           rs.operating_unit_id AS resolved_scope_operating_unit_id
         FROM ops.phase1_owned_orders o
@@ -1152,21 +1155,32 @@ export class OwnedMobilityRepository {
             OR rs.brand_id = $4::text
           )
           AND (
-            $5::text IS NULL
-            OR rs.operating_unit_id IS NULL
-            OR rs.operating_unit_id = $5::text
+            NULLIF(btrim(o.record->>'operatingUnitId'), '') IS NULL
+            OR NULLIF(btrim(o.record->>'operatingUnitId'), '') IS NOT DISTINCT FROM $5::text
           )
           AND (
-            NULLIF(btrim(o.record->>'brandId'), '') = $4::text
-            OR rs.brand_id = $4::text
-            OR (
-              NULLIF(btrim(o.record->>'brandId'), '') IS NULL
-              AND rs.brand_id IS NULL
+            (
+              COALESCE(
+                NULLIF(btrim(o.record->>'resourceScopeId'), ''),
+                NULLIF(btrim(o.record->'bookingQualification'->>'resourceScopeId'), '')
+              ) IS NOT NULL
               AND $6::text IS NOT NULL
               AND COALESCE(
                 NULLIF(btrim(o.record->>'resourceScopeId'), ''),
                 NULLIF(btrim(o.record->'bookingQualification'->>'resourceScopeId'), '')
               ) = $6::text
+              AND rs.scope_id IS NOT NULL
+              AND rs.status = 'active'
+              AND rs.brand_id = $4::text
+              AND rs.operating_unit_id IS NOT DISTINCT FROM $5::text
+            )
+            OR (
+              COALESCE(
+                NULLIF(btrim(o.record->>'resourceScopeId'), ''),
+                NULLIF(btrim(o.record->'bookingQualification'->>'resourceScopeId'), '')
+              ) IS NULL
+              AND NULLIF(btrim(o.record->>'brandId'), '') = $4::text
+              AND NULLIF(btrim(o.record->>'operatingUnitId'), '') IS NOT DISTINCT FROM $5::text
             )
           )
           ${statusesClause}
@@ -1181,6 +1195,7 @@ export class OwnedMobilityRepository {
         row.record,
         "ops.phase1_owned_orders",
       ),
+      resolvedScopeId: row.resolved_scope_id ?? null,
       resolvedScopeBrandId: row.resolved_scope_brand_id ?? null,
       resolvedScopeOperatingUnitId:
         row.resolved_scope_operating_unit_id ?? null,
