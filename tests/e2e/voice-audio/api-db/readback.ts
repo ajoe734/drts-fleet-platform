@@ -1,5 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
+import {
+  computePayloadHash,
+  IdempotencyRepository,
+} from "../../../../apps/api/src/common/idempotency";
 import { VoiceHandoffQueueRepository } from "../../../../apps/api/src/modules/callcenter/voice-handoff-queue.repository";
 import {
   OwnedMobilityRepository,
@@ -28,6 +32,8 @@ interface CreatedBooking {
   operationRef: string;
   orderId: string;
   expectOffer: boolean;
+  /** Job returned by the initial on-demand request_dispatch runner, when observed. */
+  initialDispatchJobId?: string;
   /** Exact completed recorder prerequisite, if the fixture used one. */
   recordingWorkId?: string;
   close?: {
@@ -48,7 +54,7 @@ interface CreatedBooking {
 function verifyDispatch(
   dispatch: OwnedOrderActionContext,
   fixture: VoiceAudioFixture,
-  { orderId, expectOffer }: CreatedBooking,
+  { orderId, expectOffer, initialDispatchJobId }: CreatedBooking,
 ) {
   // The repository filters by relational order_id but returns JSON records.
   // Check even historical records before projecting away their order IDs.
@@ -96,7 +102,7 @@ function verifyDispatch(
       }),
     "Dispatch assignment or task is outside the run supply pair or has broken links",
   );
-  if (!expectOffer) return;
+  if (!expectOffer && initialDispatchJobId === undefined) return;
 
   // Only a live offer needs an assigned job. A previous round can be terminal.
   const now = Date.now();
@@ -105,6 +111,8 @@ function verifyDispatch(
       assignments.some(
         ({ status, dispatchJobId, taskId, acceptanceDeadline }) =>
           status === "assigned" &&
+          (initialDispatchJobId === undefined ||
+            dispatchJobId === initialDispatchJobId) &&
           jobs.get(dispatchJobId)?.status === "assigned" &&
           tasks.get(taskId)?.status === "pending_acceptance" &&
           typeof acceptanceDeadline === "string" &&
@@ -112,6 +120,40 @@ function verifyDispatch(
       ),
     "No active offer with an assigned order, matching job and pending driver task",
   );
+}
+
+async function readInitialDispatchId(
+  database: VoiceAudioDatabaseRun["database"],
+  {
+    orderId,
+    tenantId,
+  }: Pick<OwnedOrderActionContext["orders"][number], "orderId" | "tenantId">,
+  dispatchJobId: string,
+) {
+  const scope = `dispatch:order:${orderId}:assign`;
+  const key = `order:${orderId}:request_dispatch`;
+  // A fresh repository cannot see the command service's in-memory fallback.
+  // The on-demand command returns "matching" before the offer assigns the job.
+  const record = await new IdempotencyRepository(database).findByKey(
+    scope,
+    key,
+  );
+  requireState(
+    record?.recordId &&
+      record.scope === scope &&
+      record.idempotencyKey === key &&
+      record.tenantId === tenantId &&
+      record.requestPath === `/owned-mobility/orders/${orderId}/dispatch` &&
+      record.payloadHash === computePayloadHash({ mode: "auto" }) &&
+      record.status === "completed" &&
+      record.statusCode === 200 &&
+      isDeepStrictEqual(record.responseBody, {
+        dispatchJobId,
+        status: "matching",
+      }),
+    "Expected a completed dispatch command for the observed job",
+  );
+  return record.recordId;
 }
 
 export async function readHangup(
@@ -378,7 +420,7 @@ export function bindVoiceAudioReadback(
           dispatchWork.length === 1,
           "Expected one durable voice dispatch work item",
         );
-        if (input.expectOffer) {
+        if (input.expectOffer || input.initialDispatchJobId !== undefined) {
           requireState(
             dispatchWork[0]?.status === "completed",
             "Voice dispatch work has not completed",
@@ -401,6 +443,14 @@ export function bindVoiceAudioReadback(
           callState: session.dialogState,
           hangup: await readHangup(tx, session, fixture.brandId, input),
           dispatchWorkStatus: dispatchWork[0]!.status,
+          dispatchCommandId:
+            input.initialDispatchJobId === undefined
+              ? null
+              : await readInitialDispatchId(
+                  database,
+                  order,
+                  input.initialDispatchJobId,
+                ),
           dispatchJobs: dispatch.dispatchJobs
             .map((job) => ({
               id: job.dispatchJobId,

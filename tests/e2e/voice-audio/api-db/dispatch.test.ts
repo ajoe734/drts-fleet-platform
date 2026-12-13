@@ -1,6 +1,7 @@
 import type { Pool } from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseService } from "../../../../apps/api/src/common/db";
+import { computePayloadHash } from "../../../../apps/api/src/common/idempotency";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
 import { assertHangupReplay, bindVoiceAudioReadback } from "./readback";
 import type { VoiceAudioFixture } from "./run-fixture";
@@ -126,6 +127,20 @@ function booking() {
     dispatchTraceLogs: [{ orderId: input.orderId }],
     passengerDisclosureSnapshots: [] as { orderId: string }[],
   };
+  const command = {
+    record_id: "dispatch-command",
+    scope: "dispatch:order:order:assign",
+    idempotency_key: "order:order:request_dispatch",
+    tenant_id: null,
+    actor_id: null,
+    request_path: "/owned-mobility/orders/order/dispatch",
+    payload_hash: computePayloadHash({ mode: "auto" }),
+    status: "completed",
+    status_code: 200,
+    response_body: { dispatchJobId: job.dispatchJobId, status: "matching" },
+    created_at: now,
+    updated_at: now,
+  };
   let closed = false;
   let workStatus = "completed";
   const result = (value?: unknown) => ({
@@ -133,6 +148,13 @@ function booking() {
   });
   async function query(sql: string, args: unknown[]) {
     if (/^(BEGIN|SET TRANSACTION|ROLLBACK|COMMIT)/.test(sql)) return result();
+    if (sql.includes("FROM ops.idempotency_records")) {
+      expect(args).toEqual([
+        "dispatch:order:order:assign",
+        "order:order:request_dispatch",
+      ]);
+      return result(command);
+    }
     if (sql.includes("FROM ops.phase1_owned_orders")) {
       expect(args).toEqual([input.orderId]);
       return result({ record: graph });
@@ -220,6 +242,13 @@ function booking() {
   } as VoiceAudioDatabaseRun;
   const { createdBooking } = bindVoiceAudioReadback(run, fixture);
   return {
+    command,
+    readInitial: (initialDispatchJobId = "job") =>
+      createdBooking({
+        ...input,
+        initialDispatchJobId,
+        ...(closed ? { close } : {}),
+      }),
     graph,
     order,
     job,
@@ -328,5 +357,58 @@ describe("booking dispatch readback (offline PG row boundary)", () => {
     } finally {
       clock.mockRestore();
     }
+  });
+});
+
+describe("initial on-demand dispatch command (offline PG row boundary)", () => {
+  it("reads the initial matching response even after the job was assigned", async () => {
+    const { readInitial, hangup } = booking();
+    const before = await readInitial();
+    expect(before).toMatchObject({
+      dispatchCommandId: "dispatch-command",
+      dispatchJobs: [{ id: "job", status: "assigned" }],
+    });
+    hangup();
+    assertHangupReplay(before, await readInitial(), await readInitial());
+  });
+
+  it.each([
+    { status: "processing" },
+    { status: "failed" },
+    { status_code: 409 },
+    { record_id: "" },
+    { scope: "another-scope" },
+    { idempotency_key: "another-key" },
+    { tenant_id: "another-tenant" },
+    { request_path: "another-path" },
+    { payload_hash: "another-payload" },
+    { response_body: null },
+    { response_body: { dispatchJobId: "another-job", status: "matching" } },
+    { response_body: { dispatchJobId: "job", status: "failed" } },
+  ])(
+    "rejects a missing or inconsistent completion field %j",
+    async (change) => {
+      const { command, readInitial } = booking();
+      Object.assign(command, change);
+      await expect(readInitial()).rejects.toThrow("dispatch command");
+    },
+  );
+
+  it("rejects a runner job that does not own the live offer", async () => {
+    const { command, readInitial } = booking();
+    command.response_body.dispatchJobId = "another-job";
+    await expect(readInitial("another-job")).rejects.toThrow("offer");
+  });
+
+  it("detects replacement of a completed record between closed snapshots", async () => {
+    const { command, readInitial, hangup } = booking();
+    const before = await readInitial();
+    hangup();
+    const closed = await readInitial();
+    command.record_id = "replacement";
+    const replayed = await readInitial();
+    expect(() => assertHangupReplay(before, closed, replayed)).toThrow(
+      "changed the committed booking or dispatch",
+    );
   });
 });

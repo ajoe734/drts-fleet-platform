@@ -1,11 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import type { VoiceAgentToolCall } from "@drts/contracts";
+import type {
+  AutonomousDispatchOfferResult,
+  VoiceAgentToolCall,
+} from "@drts/contracts";
 import { expect } from "vitest";
 import {
   VoiceCapabilityGuard,
   VoiceCapabilityService,
 } from "../../../../apps/api/src/common/auth";
+import {
+  IdempotencyRepository,
+  IdempotencyService,
+} from "../../../../apps/api/src/common/idempotency";
 import { OpsDispatchEventsService } from "../../../../apps/api/src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { CallcenterService } from "../../../../apps/api/src/modules/callcenter/callcenter.service";
@@ -134,6 +141,9 @@ export async function verifyBooking(
     academy,
     new DriverLeaveService(new DriverLeaveRepository(database)),
   );
+  const idempotency = new IdempotencyService(
+    new IdempotencyRepository(database),
+  );
   const mobility = new OwnedMobilityService(
     registry,
     audit,
@@ -149,6 +159,8 @@ export async function verifyBooking(
     undefined,
     undefined,
     area,
+    undefined,
+    idempotency,
   );
   const drafts = new VoiceBookingDraftService(
     voice,
@@ -166,6 +178,7 @@ export async function verifyBooking(
     orders,
     tasks,
     events,
+    idempotency,
   );
   const commands = new VoiceBookingCommandService(
     voice,
@@ -410,10 +423,29 @@ export async function verifyBooking(
   });
   expect(dispatched?.success).toBe(true);
   expect(dispatched?.commandId).toBe(bookedSnapshot.receiptId);
-  const before = await readback.createdBooking({ ...input, expectOffer: true });
+  const offer = dispatched?.result as AutonomousDispatchOfferResult | undefined;
+  if (
+    offer?.status !== "offered" ||
+    offer.orderId !== orderId ||
+    !offer.dispatchJobId
+  ) {
+    throw new Error("Expected a new offer for the committed order");
+  }
+  const offeredInput = {
+    ...input,
+    expectOffer: true,
+    initialDispatchJobId: offer.dispatchJobId,
+  };
+  const before = await readback.createdBooking(offeredInput);
   expect(before.dispatchJobs).toHaveLength(1);
   expect(before.offers).toHaveLength(1);
   expect(before.driverTasks).toHaveLength(1);
+  expect(before.offers[0]).toMatchObject({
+    id: offer.assignmentId,
+    jobId: offer.dispatchJobId,
+    taskId: offer.taskId,
+    acceptanceDeadline: offer.acceptanceDeadline,
+  });
   const current = await sessionService.getSession(sessionId);
   const close = {
     voiceSessionId: sessionId,
@@ -436,7 +468,7 @@ export async function verifyBooking(
     deduped: false,
     workItemEnqueued: true,
   });
-  const closedInput = { ...input, expectOffer: true, close };
+  const closedInput = { ...offeredInput, close };
   const closed = await readback.createdBooking(closedInput);
   expect(
     await sessionService.closeSessionWithFinalizeRecording(close),
