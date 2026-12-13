@@ -58,7 +58,6 @@ export class DriverSettingsController {
   ) {
     if (
       identity?.realm === "driver" &&
-      identity.actorId &&
       !isDriverIdentityMatching(identity.actorId, driverId)
     ) {
       throw new ApiRequestError(
@@ -85,7 +84,6 @@ export class DriverSettingsController {
   ) {
     if (
       identity?.realm === "driver" &&
-      identity.actorId &&
       !isDriverIdentityMatching(identity.actorId, driverId)
     ) {
       throw new ApiRequestError(
@@ -93,6 +91,16 @@ export class DriverSettingsController {
         "DRIVER_SETTINGS_NOT_FOUND",
         "Driver settings not found.",
         { driverId },
+      );
+    }
+    if (
+      command.autoAcceptByPlatform?.owned === true &&
+      identity?.realm !== "driver"
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "DRIVER_CONSENT_REQUIRED",
+        "Only the driver can opt in.",
       );
     }
     return this.driverSettingsService

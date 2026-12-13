@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { Injectable, OnModuleInit, Optional } from "@nestjs/common";
+import { HttpStatus, Injectable, OnModuleInit, Optional } from "@nestjs/common";
 
 import type {
   AuditLogRecord,
@@ -7,6 +7,8 @@ import type {
   UpdateDriverSettingsCommand,
 } from "@drts/contracts";
 
+import { ApiRequestError } from "../../common/api-envelope";
+import type { DatabaseService } from "../../common/db";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
 import { DriverSettingsRepository } from "./driver-settings.repository";
 
@@ -41,6 +43,24 @@ export class DriverSettingsService implements OnModuleInit {
     }
   }
 
+  private ownedAutoAcceptAllowed() {
+    return process.env.DRTS_OWNED_AUTO_ACCEPT_ALLOWED === "true";
+  }
+
+  // Dispatch decisions must observe writes made by any instance. Do not
+  // substitute a stale local opt-in when the authoritative read fails.
+  async readForDispatch(
+    driverIds: string[],
+    tx?: Pick<DatabaseService, "query">,
+  ) {
+    const records = this.repository?.isEnabled()
+      ? await this.repository.readForDispatch(driverIds, tx)
+      : driverIds.map((id) => this.getSettings(id));
+    return new Map(
+      records.map((record) => [record.driverId, this.clone(record)]),
+    );
+  }
+
   getSettings(driverId: string) {
     const existing = this.settings.find((s) => s.driverId === driverId);
     if (existing) return this.clone(existing);
@@ -55,7 +75,7 @@ export class DriverSettingsService implements OnModuleInit {
       preferredAreas: [],
       updatedAt: new Date().toISOString(),
     };
-    return defaults;
+    return this.clone(defaults);
   }
 
   updateSettings(
@@ -64,7 +84,43 @@ export class DriverSettingsService implements OnModuleInit {
     requestId?: string,
   ): Promise<DriverSettings> {
     return this.enqueueSettingsWrite(driverId, async () => {
+      const preferences = command.autoAcceptByPlatform;
+      if (preferences !== undefined) {
+        if (
+          !preferences ||
+          typeof preferences !== "object" ||
+          Array.isArray(preferences) ||
+          Object.keys(preferences).some((key) => key !== "owned") ||
+          typeof preferences.owned !== "boolean"
+        ) {
+          throw new ApiRequestError(
+            HttpStatus.BAD_REQUEST,
+            "INVALID_AUTO_ACCEPT_PLATFORM",
+            "Expected a boolean preference for owned dispatch.",
+          );
+        }
+        if (preferences.owned && !this.ownedAutoAcceptAllowed()) {
+          throw new ApiRequestError(
+            HttpStatus.FORBIDDEN,
+            "AUTO_ACCEPT_NOT_ALLOWED",
+            "Automatic acceptance is disabled for owned dispatch.",
+          );
+        }
+      }
+      if (
+        command.maxAcceptRadius != null &&
+        (!Number.isInteger(command.maxAcceptRadius) ||
+          command.maxAcceptRadius < 1 ||
+          command.maxAcceptRadius > 200)
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.BAD_REQUEST,
+          "INVALID_ACCEPT_RADIUS",
+          "Radius must be between 1 and 200 kilometres.",
+        );
+      }
       const existing = this.getSettings(driverId);
+      delete existing.autoAcceptAllowed;
       const now = new Date().toISOString();
 
       const updated: DriverSettings = {
@@ -76,6 +132,9 @@ export class DriverSettingsService implements OnModuleInit {
         ...(command.autoAcceptEnabled !== undefined && {
           autoAcceptEnabled: command.autoAcceptEnabled,
         }),
+        ...(preferences && {
+          autoAcceptByPlatform: { owned: preferences.owned },
+        }),
         ...(command.maxAcceptRadius !== undefined && {
           maxAcceptRadius: command.maxAcceptRadius,
         }),
@@ -85,12 +144,12 @@ export class DriverSettingsService implements OnModuleInit {
         updatedAt: now,
       };
 
-      if (this.repository?.isEnabled()) {
-        await this.persist(updated);
-      }
+      const committed = this.repository?.isEnabled()
+        ? await this.persist(updated, command)
+        : undefined;
 
       // Replace or add only after authoritative persistence ACK (or immediately in no-DB mode)
-      const stored = this.clone(updated);
+      const stored = this.clone(committed ?? updated);
       const idx = this.settings.findIndex((s) => s.driverId === driverId);
       if (idx >= 0) {
         this.settings[idx] = stored;
@@ -206,6 +265,12 @@ export class DriverSettingsService implements OnModuleInit {
   private clone(settings: DriverSettings): DriverSettings {
     return {
       ...settings,
+      autoAcceptAllowed: { owned: this.ownedAutoAcceptAllowed() },
+      ...(settings.autoAcceptByPlatform && {
+        autoAcceptByPlatform: {
+          owned: settings.autoAcceptByPlatform.owned === true,
+        },
+      }),
       preferredAreas: Array.isArray(settings.preferredAreas)
         ? [...settings.preferredAreas]
         : [],
@@ -234,10 +299,13 @@ export class DriverSettingsService implements OnModuleInit {
     return result;
   }
 
-  private async persist(settings: DriverSettings) {
+  private async persist(
+    settings: DriverSettings,
+    command: UpdateDriverSettingsCommand,
+  ) {
     if (!this.repository?.isEnabled()) return;
     try {
-      await this.repository.upsert(settings);
+      return await this.repository.upsert(settings, command);
     } catch (error: unknown) {
       this.repository.reportPersistenceFailure(error, "update_settings");
       throw error;
