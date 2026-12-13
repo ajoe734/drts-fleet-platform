@@ -2246,6 +2246,9 @@ def request_from_snapshot(snapshot: dict[str, Any]) -> DeliveryRequest:
     )
 
 
+CODEX_DISPATCH_PAUSED = "codex_provider_paused"
+
+
 def start_worker_for_request(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -2299,6 +2302,13 @@ def start_worker_for_request(
                                      "dispatch_agent": target,
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
                                      "dispatch_candidate_generation": task.get("candidate_generation") or ""})
+    # Queued work and retry snapshots may predate a pause or model reload.
+    # Recheck after the assignment guards, before provisioning a worktree.
+    adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
+    if adapter_name == "codex" and is_agent_dispatch_paused(
+        config, state, agent["id"], provider_report=provider_report or {"providers": {}},
+    ):
+        return False, CODEX_DISPATCH_PAUSED, None
     admission = resource_admission_decision(config, state, request_metadata, agent_id=agent["id"])
     if not admission.allowed:
         reason = f"resource_admission:{admission.reason}"
@@ -2440,7 +2450,6 @@ def start_worker_for_request(
         )
         return False, reason, None
 
-    adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
     result = adapter.deliver(request)
     if not result.ok:
@@ -2632,7 +2641,9 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
                 defer_codex_dispatch(record, outcome)
                 changed = True
                 continue
-            deferred = str(outcome or "").startswith(("resource_admission:", "reviewer_workspace_unavailable:"))
+            deferred = outcome == CODEX_DISPATCH_PAUSED or str(outcome or "").startswith(
+                ("resource_admission:", "reviewer_workspace_unavailable:")
+            )
             record["status"] = "waiting_capacity" if deferred else "failed"
             record["error"] = outcome
             if deferred:
@@ -5082,7 +5093,7 @@ def retry_due_workers(
             worker["superseded_by_run_id"] = outcome
             worker["last_event_at"] = utc_now()
         else:
-            if str(outcome or "").startswith(("resource_admission:", PREFLIGHT_PREFIX)):
+            if outcome == CODEX_DISPATCH_PAUSED or str(outcome or "").startswith(("resource_admission:", PREFLIGHT_PREFIX)):
                 delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
                 worker["status"] = "retry_backoff"
                 worker["next_retry_at"] = (
