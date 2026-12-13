@@ -21,6 +21,7 @@ import {
   reviewEmbedBooking,
   submitEmbedBooking,
   type EmbedReviewData,
+  type RetryBooking,
 } from "./actions";
 import type { DirectoryOption } from "./directory";
 import type { EmbedDenial } from "./access.server";
@@ -29,6 +30,7 @@ type PendingBooking = {
   binding: string;
   fields: FormData;
   review: EmbedReviewData;
+  retry?: RetryBooking;
 };
 const DraftContext = createContext<{
   pending: PendingBooking | null;
@@ -65,14 +67,18 @@ function useBooking(binding: string, locale: Locale) {
     setBusy(true);
     setError("");
     try {
-      const result = confirmed
-        ? await submitEmbedBooking(
-            binding,
-            fields,
-            confirmed.version,
-            confirmed.idempotencyKey,
-          )
-        : await reviewEmbedBooking(binding, fields);
+      const retry =
+        confirmed && pending?.binding === binding ? pending.retry : undefined;
+      const result = retry
+        ? await retry()
+        : confirmed
+          ? await submitEmbedBooking(
+              binding,
+              fields,
+              confirmed.version,
+              confirmed.idempotencyKey,
+            )
+          : await reviewEmbedBooking(binding, fields);
       if (result.kind === "denied") {
         if (result.reason !== "degraded") return deny(result.reason);
         setError(tr("gate.degraded.title"));
@@ -90,12 +96,15 @@ function useBooking(binding: string, locale: Locale) {
         setError(
           tr(result.blocked ? "review.submit.policyBlocked" : "embed.changed"),
         );
-      } else
-        setError(
-          tr(result.kind === "retry" ? "embed.retry" : "embed.invalidDraft"),
-        );
+      } else if (result.kind === "retry" && confirmed) {
+        save({ binding, fields, review: confirmed, retry: result.retry });
+        setError(tr("embed.retry"));
+      } else {
+        if (confirmed) save({ binding, fields, review: confirmed });
+        setError(tr("embed.invalidDraft"));
+      }
     } catch {
-      setError(tr(confirmed ? "embed.retry" : "gate.degraded.title"));
+      setError(tr("gate.degraded.title"));
     }
     lock.current = false;
     setBusy(false);
@@ -210,6 +219,7 @@ export function EmbedNew({
   );
   const draft = pending?.review.draft;
   const [other, setOther] = useState(draft?.passengerMode === "other");
+  if (pending?.retry) return <EmbedReview binding={binding} locale={locale} />;
   function review(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
@@ -567,10 +577,12 @@ export function EmbedReview({
             ? "review.submit.policyBlocked"
             : busy
               ? "review.submit.submitting"
-              : "review.submit",
+              : pending.retry
+                ? "embed.retryAction"
+                : "review.submit",
         )}
       </button>
-      {!busy && edit}
+      {!busy && !pending.retry && edit}
     </>
   );
 }

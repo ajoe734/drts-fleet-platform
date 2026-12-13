@@ -258,6 +258,7 @@ function bookingApi() {
     bookings: [] as contracts.BookingRecord[][],
     upcoming: true,
     loseResponse: false,
+    processing: false,
   };
   fetchBoundary.mockImplementation(async (input, init) => {
     const path = new URL(input).pathname;
@@ -319,6 +320,18 @@ function bookingApi() {
           });
         }
         state.posts.push(init!);
+        if (state.processing)
+          return Response.json(
+            {
+              error: {
+                code: "IDEMPOTENCY_IN_PROGRESS",
+                message: "processing",
+                retryable: true,
+                trace_id: "trace1",
+              },
+            },
+            { status: 409 },
+          );
         if (state.loseResponse) {
           state.loseResponse = false;
           state.quota = "block";
@@ -395,6 +408,8 @@ async function toReview(fromDirectory = false) {
   view.rerender(wrapped(await app.page("review")));
   return view;
 }
+const clickRetry = () =>
+  fireEvent.click(screen.getByRole("button", { name: "重試原預約" }));
 const submit = () =>
   fireEvent.click(screen.getByRole("button", { name: "送出預約" }));
 
@@ -409,7 +424,7 @@ it("reviews real inputs, retries with the same key and navigates using only issu
   await screen.findByRole("alert");
   expect(replace).not.toHaveBeenCalled();
   state.result.orderId = booking.orderId;
-  submit();
+  clickRetry();
   await waitFor(() =>
     expect(replace).toHaveBeenCalledWith(
       "/embed/submitted?bookingId=booking-001&orderId=order-001",
@@ -756,10 +771,10 @@ it("restores directory choices on edit and clears only the IDs edited manually",
     pickupAddressId: "a1",
     dropoffAddressId: "a2",
   });
-  fireEvent.change(form.elements.namedItem("passenger")!, {
+  fireEvent.change(form.querySelector("[name=passenger]")!, {
     target: { value: "Guest" },
   });
-  fireEvent.change(form.elements.namedItem("pickup")!, {
+  fireEvent.change(form.querySelector("[name=pickup]")!, {
     target: { value: "New pickup" },
   });
   expect(data()).toMatchObject({
@@ -767,7 +782,7 @@ it("restores directory choices on edit and clears only the IDs edited manually",
     pickupAddressId: "",
     dropoffAddressId: "a2",
   });
-  fireEvent.change(form.elements.namedItem("dropoff")!, {
+  fireEvent.change(form.querySelector("[name=dropoff]")!, {
     target: { value: "New dropoff" },
   });
   push.mockClear();
@@ -824,7 +839,7 @@ it("replays the original POST after losing the response to the last available ri
   expect((await screen.findByRole("alert")).textContent).toContain(
     "無法確認送單結果",
   );
-  submit();
+  clickRetry();
   await waitFor(() => expect(state.posts).toHaveLength(2));
   expect(state.posts[1]?.body).toBe(state.posts[0]?.body);
   expect(new Headers(state.posts[1]?.headers).get("idempotency-key")).toBe(
@@ -986,4 +1001,61 @@ it("distinguishes duplicate directory labels and excludes inactive and foreign o
     "Jordan · A01 · p2",
   ]);
   expect(view.container.querySelector('option[value="foreign"]')).toBeNull();
+});
+
+it.each([
+  "consent",
+  "logout",
+  "host",
+  "subject",
+  "tenant",
+  "scope",
+  "lost handoff",
+])("rechecks %s before replaying a lost submission", async (reason) => {
+  const state = bookingApi();
+  const form = await actionDraft();
+  const reviewed = await form.review();
+  if (reviewed.kind !== "review") throw Error("Expected review");
+  state.loseResponse = true;
+  const attempt = await form.confirm(reviewed);
+  if (attempt.kind !== "retry") throw Error("Expected uncertain submission");
+  if (reason === "consent") handoff = { ...grant, consent: "required" };
+  if (reason === "logout") cookie = undefined;
+  if (reason === "host") handoff = { ...grant, host: "other-app" };
+  if (reason === "subject") {
+    state.identity.subject = state.identity.actorId = "other";
+    handoff = { ...grant, subject: "other" };
+  }
+  if (reason === "tenant") {
+    state.identity.tenantId = "other";
+    handoff = { ...grant, tenantId: "other" };
+  }
+  if (reason === "scope") state.identity.scopes = ["tenant:read"];
+  if (reason === "lost handoff") handoff = null;
+  expect(await attempt.retry()).toMatchObject({ kind: "denied" });
+  expect(state.posts).toHaveLength(1);
+});
+it("binds retries to the confirmed command, even when the original fields change", async () => {
+  const state = bookingApi();
+  const form = await actionDraft();
+  const reviewed = await form.review();
+  if (reviewed.kind !== "review") throw Error("Expected review");
+  state.loseResponse = true;
+  const attempt = await form.confirm(reviewed);
+  if (attempt.kind !== "retry") throw Error("Expected uncertain submission");
+  form.fields.set("passengerId", "p2");
+  form.fields.set("notes", "other draft");
+  expect(await form.confirm(reviewed)).toMatchObject({
+    kind: "review",
+    blocked: true,
+  });
+  expect(state.posts).toHaveLength(1);
+  state.processing = true;
+  const pending = await attempt.retry();
+  if (pending.kind !== "retry") throw Error("Expected retryable 409");
+  state.processing = false;
+  expect(await pending.retry()).toMatchObject({ kind: "created" });
+  expect(state.posts[2]?.body).toBe(state.posts[0]?.body);
+  expect(state.posts[1]?.body).toBe(state.posts[0]?.body);
+  expect(JSON.parse(String(state.posts[1]?.body)).passengerId).toBe("p1");
 });
