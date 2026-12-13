@@ -2107,6 +2107,8 @@ describe("post-bridge drop with recording closure (offline PG rows)", () => {
       for (const change of [
         { recordingId: "other" },
         { recordingId: undefined },
+        { linkedOrderId: "other" },
+        { closedAt: "other" },
         { callId: "other" },
         { voiceSessionId: "other" },
       ]) {
@@ -2138,4 +2140,108 @@ describe("post-bridge drop with recording closure (offline PG rows)", () => {
       await expect(read()).rejects.toThrow("bound recording");
     },
   );
+});
+
+describe("recording compliance and carrier closure (offline PG rows)", () => {
+  it.each([
+    { complianceFlags: [] },
+    { complianceFlags: ["recording_bound"] },
+    { complianceFlags: ["recording_pending", "recording_bound"] },
+    { recordingEvidenceRef: "stale/manifest" },
+    { recordingId: "old" },
+  ])(
+    "requires an unbound order with pending evidence before first binding (%j)",
+    async (change) => {
+      const b = booking();
+      b.pending();
+      Object.assign(b.order, change);
+      await expect(b.read(false)).rejects.toThrow("recording");
+    },
+  );
+
+  it.each(["created", "recording_pending"])(
+    "preserves unrelated flags while the runner clears stale markers on %s",
+    async (status) => {
+      const b = booking();
+      b.pending();
+      b.order.status = status;
+      b.order.complianceFlags = [
+        "recording_pending",
+        "quiet_ride",
+        "recording_pending_callback",
+        "recording_missing",
+      ];
+      const f = recordingFixture(fixture, b.storage);
+      const { close } = b.storage;
+      const read = () =>
+        f.reader.createdBooking({
+          ...input,
+          expectOffer: false,
+          ...(f.events.length && { close }),
+        });
+      const before = await read();
+      const hangup = () =>
+        f.service.closeSessionWithFinalizeRecording({
+          ...close,
+          expectedSessionVersion: 4,
+          expectedLeaseEpoch: 1,
+        });
+      await hangup();
+      await f.appendClosure();
+      const closed = await read();
+      await f.complete();
+      expect(await hangup()).toMatchObject({ deduped: true });
+      const after = await read();
+      expect(b.order.complianceFlags).toEqual([
+        "quiet_ride",
+        "recording_bound",
+      ]);
+      expect(after.orderStatus).toBe(
+        status === "created" ? "created" : "ready_for_dispatch",
+      );
+      assertHangupReplay(before, closed, after);
+      expect(() =>
+        assertHangupReplay(before, closed, {
+          ...after,
+          orderStatus: "assigned",
+        }),
+      ).toThrow("committed booking");
+      for (const flag of before.recordingExceptions) {
+        b.order.complianceFlags = ["quiet_ride", "recording_bound", flag];
+        await expect(read()).rejects.toThrow("recording");
+      }
+      b.order.complianceFlags = ["recording_bound"];
+      const lostFlag = await read();
+      expect(() => assertHangupReplay(before, closed, lostFlag)).toThrow(
+        "committed booking",
+      );
+    },
+  );
+
+  it("uses the original leg for a carrier drop while bridging", async () => {
+    const b = booking();
+    b.pending();
+    const f = recordingFixture(fixture, b.storage);
+    const { carrier, drop } = f.pendingBridge();
+    const bookingInput = { ...input, expectOffer: false };
+    const before = await f.reader.createdBooking(bookingInput);
+    expect(await drop()).toEqual({ sessionClosed: true });
+    await f.appendClosure();
+    const close = {
+      ...b.storage.close,
+      closeEvent: {
+        ...b.storage.close.closeEvent,
+        source: "pbx_handoff",
+        sourceEventId: `session-close:${input.sessionId}`,
+        payload: carrier,
+      },
+    };
+    const read = () => f.reader.createdBooking({ ...bookingInput, close });
+    const closed = await read();
+    await f.complete();
+    expect(await drop()).toEqual({ sessionClosed: false });
+    assertHangupReplay(before, closed, await read());
+    expect(f.events).toHaveLength(1);
+    expect(f.jobs).toHaveLength(1);
+  });
 });

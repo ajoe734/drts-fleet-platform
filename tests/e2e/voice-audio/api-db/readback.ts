@@ -546,26 +546,39 @@ function readOrderRecording(order: OwnedOrderRecord) {
   const pending = recordingId === null;
   requireState(
     Array.isArray(complianceFlags) &&
-      complianceFlags.every((flag) => typeof flag === "string") &&
-      isDeepStrictEqual(
-        complianceFlags.filter((flag) => flag.startsWith("recording_")),
-        [pending ? "recording_pending" : "recording_bound"],
-      ) &&
-      (pending
-        ? manifest === undefined
-        : typeof recordingId === "string" &&
+      complianceFlags.every((flag) => typeof flag === "string"),
+    "Missing order recording compliance flags",
+  );
+  // boundRecordingFlags clears these alongside recording_pending. Pin
+  // them until completion and preserve all unrelated flags throughout.
+  const recordingExceptions: string[] = [];
+  const bindingFlags: string[] = [];
+  const otherFlags: string[] = [];
+  for (const flag of complianceFlags) {
+    if (flag === "recording_missing" || flag === "recording_pending_callback")
+      recordingExceptions.push(flag);
+    else if (flag === "recording_pending" || flag === "recording_bound")
+      bindingFlags.push(flag);
+    else otherFlags.push(flag);
+  }
+  requireState(
+    pending
+      ? manifest === undefined &&
+          isDeepStrictEqual(bindingFlags, ["recording_pending"])
+      : typeof recordingId === "string" &&
           recordingId.trim() &&
           typeof manifest === "string" &&
-          manifest.trim()),
+          manifest.trim() &&
+          !recordingExceptions.length &&
+          isDeepStrictEqual(bindingFlags, ["recording_bound"]),
     "Order recording identity, manifest and compliance flags disagree",
   );
   return {
+    recordingExceptions,
     orderRecordingSha256: pending
       ? pendingRecordingSha256
       : computePayloadHash({ recordingId, recordingEvidenceRef: manifest }),
-    otherComplianceSha256: computePayloadHash(
-      complianceFlags.filter((flag) => !flag.startsWith("recording_")),
-    ),
+    otherComplianceSha256: computePayloadHash(otherFlags),
   };
 }
 
@@ -625,6 +638,7 @@ export async function readHangup(
     | "voiceSessionId"
     | "callId"
     | "providerAccountId"
+    | "providerCallId"
     | "dialogState"
     | "mediaState"
     | "recordingState"
@@ -763,16 +777,22 @@ export async function readHangup(
     recordingId: close.recordingId,
     closedAt: expected.occurredAt,
   };
-  // handlePostBridgeDrop uses the session service's default close event
-  // and supplies no recording ID. Only a matching persisted closure can
-  // resolve its explicit null. Keep hashing the original work payload.
+  // Both PBX handoff close paths omit the recorder ID. Only a matching
+  // journal closure can resolve the explicit null in the original work.
+  const handoffClose =
+    expected.sourceEventId === `session-close:${voiceSessionId}` &&
+    expected.eventType === "call.ended" &&
+    ((expected.source === "media_worker" && expected.payload === null) ||
+      (expected.source === "pbx_handoff" &&
+        session.providerCallId &&
+        isDeepStrictEqual(expected.payload, {
+          carrierChannelId: session.providerCallId,
+          carrierLegId: close.pbxCarrierLegId,
+        })));
   const sessionFirst =
     isDeepStrictEqual(payload, sessionPayload) ||
     (closure &&
-      expected.source === "media_worker" &&
-      expected.sourceEventId === `session-close:${voiceSessionId}` &&
-      expected.eventType === "call.ended" &&
-      expected.payload === null &&
+      handoffClose &&
       isDeepStrictEqual(payload, { ...sessionPayload, recordingId: null }));
   const recorderFirst =
     closure && isDeepStrictEqual(payload, { ...scope, voiceSessionId });
@@ -1317,6 +1337,11 @@ export function assertHangupReplay(
       hangup,
       ...(firstBinding && {
         orderRecordingSha256: firstBinding.recordingSha256,
+        recordingExceptions: [],
+        orderStatus:
+          before.orderStatus === "recording_pending"
+            ? "ready_for_dispatch"
+            : before.orderStatus,
         orderVersion: before.orderVersion + 1,
       }),
     };

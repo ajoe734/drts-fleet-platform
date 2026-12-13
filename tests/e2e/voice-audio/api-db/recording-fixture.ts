@@ -80,6 +80,7 @@ export function recordingFixture(
     target_kind: "human_queue",
     target: fixture.handoffQueueTarget,
     agent_id: fixture.agentId,
+    state: "active",
     queue_status: "connected",
     handoff_status: "connected",
     media_ack_at: new Date(close.closeEvent.occurredAt),
@@ -129,6 +130,10 @@ export function recordingFixture(
       });
     }
     if (sql.startsWith("SELECT * FROM voice.handoff")) {
+      if (sql.includes("WHERE voice_session_id")) {
+        expect(p).toEqual([sid]);
+        return handoff.state === "active" ? rows(handoff) : rows();
+      }
       expect(p[0]).toBe(handoff.handoff_id);
       return rows(handoff);
     }
@@ -338,6 +343,12 @@ export function recordingFixture(
     fixture,
   );
   const service = new VoiceSessionService(sessions);
+  const transfer = new VoiceHandoffService(
+    sessions,
+    service,
+    voice,
+    new VoiceHandoffQueueService(new VoiceHandoffQueueRepository(db)),
+  );
   return {
     reader,
     service,
@@ -347,6 +358,37 @@ export function recordingFixture(
     journal,
     patches,
     call,
+    pendingBridge() {
+      Object.assign(session, {
+        control_owner: "coordinator",
+        dialog_state: "handoff_pending",
+        conversation_mode: "connecting",
+        lease_epoch: 2,
+      });
+      Object.assign(handoff, {
+        queue_status: "bridging",
+        handoff_status: "connecting",
+        media_ack_version: null,
+        media_ack_at: null,
+        summary: {},
+      });
+      const carrier = {
+        carrierChannelId: proof.carrierChannelId,
+        carrierLegId: scope.legId,
+      };
+      return {
+        carrier,
+        drop: () =>
+          transfer.closePbxHandoffCarrier({
+            ...carrier,
+            voiceSessionId: sid,
+            resourceScopeId: fixture.scopeId,
+            routeProfileVersion: fixture.routeProfileVersion,
+            leaseEpoch: session.lease_epoch,
+            occurredAt: close.closeEvent.occurredAt,
+          }),
+      };
+    },
     async acknowledgedBridge() {
       Object.assign(session, {
         control_owner: "human",
@@ -354,12 +396,6 @@ export function recordingFixture(
         conversation_mode: "human",
         lease_epoch: 3,
       });
-      const transfer = new VoiceHandoffService(
-        sessions,
-        service,
-        voice,
-        new VoiceHandoffQueueService(new VoiceHandoffQueueRepository(db)),
-      );
       const handoffId = handoff.handoff_id;
       const ack = await reader.handoff({
         sessionId: sid,
