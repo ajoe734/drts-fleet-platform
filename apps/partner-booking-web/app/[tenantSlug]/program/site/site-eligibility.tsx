@@ -23,6 +23,7 @@ export function SiteEligibility({
   if (result?.status === "ready") return result.form;
   return (
     <form
+      method="post"
       className="grid gap-4 justify-items-start"
       onSubmit={(event) => {
         event.preventDefault();

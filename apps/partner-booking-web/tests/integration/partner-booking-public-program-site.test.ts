@@ -26,7 +26,7 @@ it.each([
   async (tenantSlug, subtype) => {
     const mode =
       tenantSlug === "acme" ? "bank_card_inline" : "reference_required";
-    const fetch = vi.fn(async (_url: string) =>
+    const fetch = vi.fn<(url: string) => Promise<Response>>(async () =>
       Response.json({
         data: {
           entrySlug: tenantSlug,

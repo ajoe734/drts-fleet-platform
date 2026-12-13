@@ -25,12 +25,9 @@ credit-card airport transfer release extension:
   insurance replacement vehicle, and travel agency entries subject to their
   configured eligibility, authentication, and product gates. `confirmed`,
   `trips`, and `receipt` use persisted records.
-- The standalone cardholder layout and insurance/travel reference states are
-  under `/<entrySlug>/program/site`. The standalone cardholder layout currently
-  lacks a booking submit action and the insurance/travel reference states do
-  not create bookings. Banking-app embed identity states are under
-  `/<entrySlug>/program/embed`. Strict environments require an issuer-signed
-  session for BFF ingress. Pilot and production cutover are tracked separately.
+- `/<entrySlug>/program/site` uses the active registry entry, a verified
+  passenger session and the shared booking form. The banking-app embed
+  at `/<entrySlug>/program/embed` retains its separate entry flow.
 - Authority-safe negative paths are implemented as direct gate routes in
   **PBK-UI-004**.
 - The cutover policy between this app and the legacy
@@ -58,6 +55,43 @@ credit-card airport transfer release extension:
   entries to the inactive gate. They show a temporary unavailability notice
   if the registry is unreachable, the slug differs or both names are blank.
   Help shows an explicit message when neither contact is published.
+
+## Standalone booking
+
+Open the website through the partner's signed link. A sign-in action exchanges
+`issuerSession` once at `POST /api/partner/ingress/handoff` and redirects to a
+clean URL. The access token stays in the existing Secure, HttpOnly cookie scoped
+to that entry. Subsequent actions resolve the actor with `GET /api/auth/session`
+and check the current tenant, partner, entry and program. An unsigned visitor
+needs to return to the partner to sign in. A failed new sign-in cannot continue
+as the previous passenger. The site accepts no identity or eligibility decision
+from query parameters or booking fields.
+
+| Active program                  | Website eligibility                                                                                                            |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `credit_card_airport_transfer`  | A configured inline last-four or reference lookup must return an eligible decision, program, benefit and issuer authorization. |
+| `insurance_replacement_vehicle` | A configured reference lookup or an explicit `none` mode precedes the claim and replacement period form.                       |
+| `travel_agency_transfer`        | The same reference or explicit `none` rules precede the group, roster and guide form.                                          |
+
+The site requires the partner ingress configuration. Unsupported subtypes,
+missing contracts for required checks, and inactive entries cannot book.
+`POST /api/partner/eligibility/verify` supplies the decision. The server binds
+the approved ID to the form. Expired, pending, rejected or mismatched results
+cannot create a booking. The current issuer contract supplies no authoritative
+holder, phone number or remaining balance. Passenger contact and flight fields
+start empty. The site's booking flow never uses request metadata as issuer data.
+
+`POST /api/partner/bookings` rechecks eligibility. The form shows confirmation
+only after reading the matching booking and order. Retrying an unchanged
+submission reuses the same idempotency key. Legacy site step URLs reopen the
+gated flow or show general guidance. A direct success URL cannot establish a
+booking.
+
+Strict environments still return manual review when an issuer integration is
+missing. Unit tests use synthetic HTTP responses. Live issuer sandbox, hosted
+browser and external program validation remain separate. The existing non-card
+form uses its configured map provider and exposes an optional simulated tour
+plan. These inputs do not verify real locations, traveller rosters or benefits.
 
 ## Dev / Build / Lint / Typecheck
 

@@ -1226,8 +1226,22 @@ describe("standalone program site", () => {
     },
   );
 
+  it("honors explicit none on a signed-in non-card entry without inventing a verification", async () => {
+    const f = transport("insurance_replacement_vehicle");
+    f.entry.eligibilityMode = "none";
+    f.entry.eligibilityContract = null;
+    await open(f);
+    fireEvent.click(screen.getByRole("button", { name: "繼續建立預約" }));
+    await screen.findByRole("button", { name: "建立預約" });
+    expect(f.calls.some((c) => c.path.includes("/eligibility/"))).toBe(false);
+    expect(f.commands).toHaveLength(0);
+  });
+
   it.each([
     { eligibilityContract: null },
+    { businessDispatchSubtype: "insurance_claim_replacement_transport" },
+    { businessDispatchSubtype: "travel_group_transfer" },
+    { authMode: "partner_session" },
     { status: "inactive" },
     { activeFlag: false },
     { programId: "" },

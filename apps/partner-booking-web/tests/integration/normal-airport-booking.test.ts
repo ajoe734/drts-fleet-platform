@@ -35,7 +35,7 @@ import { submitPartnerProgramBooking } from "@/lib/submit-partner-booking";
 
 vi.mock("@/lib/server-locale", () => ({ getServerLocale: async () => "zh" }));
 const jar = new Map<string, string>();
-const setCookie = vi.fn((name: string, value: string, _options: unknown) => {
+const setCookie = vi.fn((name: string, value: string) => {
   jar.set(name, value);
 });
 vi.mock("next/headers", () => ({
@@ -1397,6 +1397,19 @@ describe("standalone airport site", () => {
     );
     expect(screen.queryByRole("button", { name: "建立預約" })).toBeNull();
     expect(f.commands).toHaveLength(0);
+  });
+
+  it("closes a session that resolves to a different partner", async () => {
+    const f = fixture();
+    f.principal.partnerId = "another";
+    jar.set(siteCookie, "session");
+    render(await ProgramSite(args()));
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(document.body.textContent).toContain("請回到合作夥伴登入");
+    expect(f.calls.map((call) => call.path)).toEqual([
+      "/api/partner/entries/" + f.entry.entrySlug,
+      "/api/auth/session",
+    ]);
   });
 
   it("rejects client replacement, changed card program, account switch, logout and program changes before booking", async () => {
