@@ -290,6 +290,7 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertEqual(self._paused_lanes(config, state, report), [False, False])
         self.assertEqual(runtime.active_provider_pause_records(state), [])
         self.assertFalse(runtime.lane_has_recorded_pause(state, "codex"))
+        self.assertEqual(runtime.chair_review_reason(state, {}, self.board, config), "operational_review")
         return config, state, old, datetime.fromtimestamp(resume_at, timezone.utc)
 
     def test_quota_survives_model_round_trip_until_reset(self):
@@ -331,7 +332,9 @@ class DispatchSafetyTests(unittest.TestCase):
             record = runtime.queue_status(state, "late")
             self.assertEqual((self.spawn.call_count, record["status"], record["attempt_count"]),
                              (1, "waiting_capacity", 0))
+            state, report = self._quota_tick(config, state)
             self.assertEqual(self._paused_lanes(config, state, report), [False, False])
+            self.assertEqual(runtime.chair_review_reason(state, {}, self.board, config), "operational_review")
             clock.now.return_value = reset + timedelta(seconds=1)
             state, report = self._quota_tick(config, state)
             self._dispatch_twice(config, state, report)
@@ -340,11 +343,23 @@ class DispatchSafetyTests(unittest.TestCase):
 
     def test_quota_is_retired_after_actual_account_change(self):
         config, state, old, _ = self._leave_paused_pool()
+        self.assertIn("pool:" + old["quota_pool"], state["provider_pauses"])
         (self.root / "auth.json").write_text('{"tokens":{"account_id":"other-login"}}')
         runtime.write_provider_capabilities(config)
         state, report = self._quota_tick(config, state)
         self.assertNotEqual(report["providers"]["codex"]["identity"]["fingerprint"], old["fingerprint"])
         self.assertEqual(state["provider_pauses"], {})
+
+    def test_quota_survives_auth_recovery_on_the_new_model(self):
+        config, state, old, _ = self._leave_paused_pool()
+        report = runtime.load_provider_report(config)
+        runtime.pause_provider(state, "codex", "login expired", kind="auth",
+                               identity=report["providers"]["codex"]["identity"])
+        self.assertEqual(self._paused_lanes(config, state, report), [True, True])
+        self.assertTrue(runtime.apply_chair_provider_action(
+            config, state, {"agent": "Codex", "action": "clear_pause", "reason": "login restored"}))
+        self.assertEqual(self._paused_lanes(config, state, report), [False, False])
+        self.assertEqual(set(state["provider_pauses"]), {"pool:" + old["quota_pool"]})
 
     def _failed_quota_job(self, secondary_model="old"):
         state, report = self._quota_job(secondary_model)
