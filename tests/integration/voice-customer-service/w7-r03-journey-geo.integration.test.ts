@@ -33,6 +33,7 @@ import {
   type ResolveLocationToolInput,
 } from "../../../apps/api/src/modules/geo/voice-location.service";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import { createJourneyHarness } from "./w7-journey-geo/postgres-harness";
 import { PassengerKnowledgeRepository } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository";
 import { PaymentPostgresHarness } from "../../unit/pax-qa-20261009/payment-postgres-harness";
@@ -247,24 +248,44 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       });
     }
 
-    async function present(s: Session, ref: string, arm = true) {
-      const result = await h.confirmation.presentProposalConfirmation({
+    async function beginReadback(s: Session, ref: string, journey = h) {
+      const result = await journey.confirmation.presentProposalConfirmation({
         voiceSessionId: s.sid,
         proposalRef: ref,
-        trustedContext: h.makeCtx(s, randomUUID()).trustedContext,
+        trustedContext: journey.makeCtx(s, randomUUID()).trustedContext,
       });
       expect(result.ok).toBe(true);
       if (!result.ok) throw new Error(result.errorCode);
-      if (arm)
-        expect(
-          await h.confirmation.markProposalReadbackCompleted({
-            voiceSessionId: s.sid,
-            confirmationId: result.confirmationId,
-            playbackSequence: 42,
-            playbackGeneration: 1,
-          }),
-        ).toBe(true);
       return result;
+    }
+
+    async function present(s: Session, ref: string, journey = h) {
+      const { confirmationId } = await beginReadback(s, ref, journey);
+      const answer = await captureR03CallerEvidence(
+        s.sid,
+        confirmationId,
+        async (playback) => {
+          const armed =
+            await journey.confirmation.markProposalReadbackCompleted({
+              voiceSessionId: s.sid,
+              confirmationId,
+              ...playback,
+            });
+          expect(armed).toBe(true);
+          return armed;
+        },
+      );
+      return {
+        confirmationId,
+        utterance: answer.confirmationUtterance!,
+        // Retry the same answer with the current execution, grants and policy.
+        withAnswer(ctx: Parameters<typeof journey.ports.executeToolCall>[1]) {
+          return {
+            ...ctx,
+            trustedContext: { ...ctx.trustedContext, ...answer },
+          };
+        },
+      };
     }
 
     function respond(
@@ -566,7 +587,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
     it("VA-C03 / VA-C04: correction invalidates old proposal; unfinished playback rejects with zero business writes", async () => {
       const s = await h.seedSession();
       const p = await proposal(s);
-      await present(s, p.proposalRef, false);
+      await beginReadback(s, p.proposalRef);
       expect(await respond(s, p.proposalRef)).toMatchObject({
         ok: false,
         errorCode: "CONFIRMATION_NOT_ARMED",
@@ -779,13 +800,13 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
     }
 
     async function commit(s: Session, ref: string) {
-      await present(s, ref);
+      const slot = await present(s, ref);
       const result = await h.ports.executeToolCall(
         {
           name: "respond_to_confirmation",
           args: { proposal_ref: ref, decision: "confirm" },
         },
-        h.makeCtx(s, randomUUID()),
+        slot.withAnswer(h.makeCtx(s, randomUUID())),
       );
       expect(result.outcome, result.error_message).toBe("ok");
       return result;
@@ -910,30 +931,16 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         return prepared;
       }
       async function arm(ref: string) {
-        const presented = await j.confirmation.presentProposalConfirmation({
-          voiceSessionId: s.sid,
-          proposalRef: ref,
-          trustedContext: ctx().trustedContext,
-        });
-        expect(presented.ok).toBe(true);
-        if (!presented.ok) throw new Error(presented.errorCode);
-        expect(
-          await j.confirmation.markProposalReadbackCompleted({
-            voiceSessionId: s.sid,
-            confirmationId: presented.confirmationId,
-            playbackSequence: 42,
-            playbackGeneration: 1,
-          }),
-        ).toBe(true);
+        const slot = await present(s, ref, j);
+        return () =>
+          j.ports.executeToolCall(
+            {
+              name: "respond_to_confirmation",
+              args: { proposal_ref: ref, decision: "confirm" },
+            },
+            slot.withAnswer(ctx()),
+          );
       }
-      const confirm = (ref: string) =>
-        j.ports.executeToolCall(
-          {
-            name: "respond_to_confirmation",
-            args: { proposal_ref: ref, decision: "confirm" },
-          },
-          ctx(),
-        );
       return {
         j,
         s,
@@ -944,7 +951,6 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         state,
         prepareRefund,
         arm,
-        confirm,
         tightenPolicy: () => {
           policyMax = 100;
         },
@@ -959,8 +965,8 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         effect: "submit_refund_review",
       });
       const ref = String(prepared.data.proposal_ref);
-      await f.arm(ref);
-      const result = await f.confirm(ref);
+      const confirm = await f.arm(ref);
+      const result = await confirm();
       expect(result.outcome).toBe("ok");
       expect(result.data).toMatchObject({
         effect: "submit_refund_review",
@@ -1012,8 +1018,8 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         effect: "execute_policy_refund",
       });
       const ref = String(prepared.data.proposal_ref);
-      await f.arm(ref);
-      const result = await f.confirm(ref);
+      const confirm = await f.arm(ref);
+      const result = await confirm();
       expect(result.outcome).toBe("ok");
       const key = `pax:refund:${f.event.orderId}`;
       expect(result.data).toMatchObject({
@@ -1049,7 +1055,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         }),
       ).toMatchObject({ success: true, refundId: key });
       expect(await f.state()).toEqual(after);
-      expect((await f.confirm(ref)).data).toMatchObject({
+      expect((await confirm()).data).toMatchObject({
         effect: "execute_policy_refund",
         refund_ref: key,
         receipt_status: "succeeded",
@@ -1088,7 +1094,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         const f = await refundFixture();
         const prepared = await f.prepareRefund();
         const ref = String(prepared.data.proposal_ref);
-        await f.arm(ref);
+        const confirm = await f.arm(ref);
         if (boundary === "revoked-grant")
           await payment.pool!.query(
             "UPDATE voice.identity_grant SET revoked_at=now() WHERE grant_id=$1",
@@ -1101,7 +1107,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             [f.s.scopeId, JSON.stringify({ voiceAutoRefundMaxMinor: 100 })],
           );
         }
-        const result = await f.confirm(ref);
+        const result = await confirm();
         expect(result.outcome).toBe("rejected");
         expect(result.error_code).toBe(
           boundary === "revoked-grant"
@@ -1355,7 +1361,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       expect(updated?.reservationWindowStart).toBe(pickupAt);
       expect(updated?.bookingRequirements?.passengerCount).toBe(2);
       expect(updated?.bookingRequirements?.requiredCapabilities).toEqual([]);
-      await present(s, String(stale.data.proposal_ref));
+      const slot = await present(s, String(stale.data.proposal_ref));
       const denied = await h.ports.executeToolCall(
         {
           name: "respond_to_confirmation",
@@ -1364,7 +1370,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             decision: "confirm",
           },
         },
-        await authorizedCtx(s),
+        slot.withAnswer(await authorizedCtx(s)),
       );
       expect(denied).toMatchObject({
         outcome: "rejected",
@@ -1788,8 +1794,10 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       expect(armed).toEqual([
         {
           state: "awaiting_answer",
-          armed_after_playback_seq: "42",
-          playback_generation: 1,
+          armed_after_playback_seq: String(
+            slot.utterance.startedAfterPlaybackSeq,
+          ),
+          playback_generation: slot.utterance.playbackGeneration,
         },
       ]);
       const completedEventQuery =
@@ -1804,7 +1812,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
               decision: "confirm",
             },
           },
-          h.makeCtx(f.s, randomUUID()),
+          slot.withAnswer(h.makeCtx(f.s, randomUUID())),
         );
       // Fail after the real order/link writes but before the real receipt.
       // This tests rollback of the second transaction, not automatic
