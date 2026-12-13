@@ -4,7 +4,11 @@ import { describe, expect, it, vi } from "vitest";
 import { DatabaseService } from "../../../../apps/api/src/common/db";
 import { computePayloadHash } from "../../../../apps/api/src/common/idempotency";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
-import { assertHangupReplay, bindVoiceAudioReadback } from "./readback";
+import {
+  assertDispatchRun,
+  assertHangupReplay,
+  bindVoiceAudioReadback,
+} from "./readback";
 import type { VoiceAudioFixture } from "./run-fixture";
 
 const tenantId = randomUUID();
@@ -214,8 +218,16 @@ function booking({ missingCommand = false } = {}) {
     created_at: now,
     updated_at: now,
   };
+  const work = {
+    work_id: "dispatch-work",
+    command_id: receipt.command_id,
+    voice_session_id: input.sessionId,
+    dedupe_key: `${receipt.command_id}:request_dispatch`,
+    payload_ref: receipt.command_id,
+    status: "completed",
+  };
+  const workRows = [work];
   let closed = false;
-  let workStatus = "completed";
   const result = (value?: unknown) => ({
     rows: value ? [structuredClone(value)] : [],
   });
@@ -238,7 +250,7 @@ function booking({ missingCommand = false } = {}) {
     }
     if (sql.includes("work_type = 'request_dispatch'")) {
       expect(args).toEqual([row.command_id]);
-      return result({ status: workStatus });
+      return { rows: structuredClone(workRows) };
     }
     if (sql.includes("work_type = 'finalize_recording'"))
       return result(
@@ -320,6 +332,8 @@ function booking({ missingCommand = false } = {}) {
     receipt,
     operation,
     actor: order.bookingActor,
+    work,
+    workRows,
     command,
     readInitial: (initialDispatchJobId = "job") =>
       createdBooking({
@@ -338,7 +352,14 @@ function booking({ missingCommand = false } = {}) {
       closed = true;
     },
     pending: () => {
-      workStatus = "pending";
+      work.status = "pending";
+      order.status = "created";
+      order.aggregateVersion = 1;
+      graph.dispatchJobs = [];
+      graph.dispatchAssignments = [];
+      graph.driverTasks = [];
+      graph.dispatchAttempts = [];
+      graph.dispatchTraceLogs = [];
     },
   };
 }
@@ -432,13 +453,8 @@ describe("confirmed booking ownership (offline PG row boundary)", () => {
 
 describe("booking dispatch readback (offline PG row boundary)", () => {
   it("allows the authorized booking before dispatch with no offer yet", async () => {
-    const { graph, order, pending, read } = booking();
+    const { pending, read } = booking();
     pending();
-    order.status = "ready_for_dispatch";
-    graph.dispatchJobs = [];
-    graph.dispatchAssignments = [];
-    graph.driverTasks = [];
-    graph.dispatchAttempts = [];
     await expect(read(false)).resolves.toMatchObject({
       dispatchWorkStatus: "pending",
       offers: [],
@@ -564,6 +580,121 @@ describe("booking dispatch readback (offline PG row boundary)", () => {
       clock.mockRestore();
     }
   });
+});
+
+describe("request_dispatch work (offline PG row boundary)", () => {
+  async function dispatch() {
+    const queued = booking();
+    queued.pending();
+    const pending = await queued.read(false);
+    const runner = {
+      workId: queued.work.work_id,
+      workType: "request_dispatch",
+      commandId: queued.receipt.command_id,
+      success: true,
+    };
+    const b = booking();
+    const offered = await b.readInitial();
+    return { pending, runner, offered, b };
+  }
+
+  it("tracks one work ID from pending through the runner, offer and both closes", async () => {
+    const { pending, runner, offered, b } = await dispatch();
+    expect(pending.dispatchWorkId).toBe(runner.workId);
+    expect(offered.dispatchWorkId).toBe(runner.workId);
+    expect(offered.dispatchCommandId).toBe(b.command.record_id);
+    assertDispatchRun(pending, runner, offered);
+    b.hangup();
+    assertHangupReplay(offered, await b.readInitial(), await b.readInitial());
+  });
+
+  it.each([
+    { success: false },
+    { workId: "replacement" },
+    { commandId: "other" },
+    { workType: "finalize_recording" },
+  ])("rejects the wrong runner result %j", async (change) => {
+    const { pending, runner, offered } = await dispatch();
+    expect(() =>
+      assertDispatchRun(pending, { ...runner, ...change }, offered),
+    ).toThrow("pending dispatch work");
+  });
+
+  it("rejects a replacement after enqueue or after the runner returns", async () => {
+    const { pending, runner, b } = await dispatch();
+    b.work.work_id = "replacement";
+    const replaced = await b.readInitial();
+    expect(() => assertDispatchRun(pending, runner, replaced)).toThrow(
+      "pending dispatch work",
+    );
+    runner.workId = b.work.work_id;
+    expect(() => assertDispatchRun(pending, runner, replaced)).toThrow(
+      "pending dispatch work",
+    );
+  });
+
+  it.each([
+    { voice_session_id: "other" },
+    { voice_session_id: null },
+    { command_id: "other" },
+    { dedupe_key: "other:request_dispatch" },
+    { dedupe_key: "receipt:notify_booking_result" },
+    { payload_ref: "other" },
+    { payload_ref: null },
+    { work_id: "" },
+  ])(
+    "rejects a misbound work item %j when pending and on replay",
+    async (change) => {
+      const b = booking();
+      await b.readInitial();
+      b.hangup();
+      await b.readInitial();
+      Object.assign(b.work, change);
+      await expect(b.readInitial()).rejects.toThrow("dispatch work");
+      const early = booking();
+      early.pending();
+      Object.assign(early.work, change);
+      await expect(early.read(false)).rejects.toThrow("dispatch work");
+    },
+  );
+
+  it("counts all dispatch work for the command, including a duplicate from another session", async () => {
+    const { work, workRows, readInitial } = booking();
+    workRows.push({
+      ...work,
+      work_id: "another-work",
+      voice_session_id: "other",
+      dedupe_key: "different",
+    });
+    await expect(readInitial()).rejects.toThrow("dispatch work");
+    workRows.length = 0;
+    await expect(readInitial()).rejects.toThrow("dispatch work");
+  });
+
+  it.each(["failed", "dead_letter"])(
+    "rejects %s even before an offer is required",
+    async (status) => {
+      const b = booking();
+      b.work.status = status;
+      await expect(b.read(false)).rejects.toThrow("dispatch work");
+    },
+  );
+
+  it.each(["first close", "replay"])(
+    "detects a replacement with unchanged command and status at %s",
+    async (phase) => {
+      const b = booking();
+      const before = await b.readInitial();
+      b.hangup();
+      if (phase === "first close") b.work.work_id = "replacement";
+      const closed = await b.readInitial();
+      if (phase === "replay") b.work.work_id = "replacement";
+      const replayed = await b.readInitial();
+      expect(() => assertHangupReplay(before, closed, replayed)).toThrow(
+        "changed the committed booking or dispatch",
+      );
+    },
+  );
 });
 
 describe("initial on-demand dispatch command (offline PG row boundary)", () => {

@@ -23,6 +23,7 @@ import {
   type VoiceQueryExecutor,
   type VoiceSessionRecord,
 } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import type { VoiceWorkExecutionResult } from "../../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
 import { resolvePublicHandoffStatus } from "../../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceLineScopeService } from "../../../../apps/api/src/modules/voice-booking/voice-line-scope.service";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
@@ -552,14 +553,33 @@ export function bindVoiceAudioReadback(
           "Owned order is missing or outside the run scope or service area",
         );
 
-        const { rows: dispatchWork } = await tx.query<{ status: string }>(
-          "SELECT status FROM voice.work_item WHERE command_id = $1 AND work_type = 'request_dispatch'",
+        // Keep the predicate command-wide. Filtering on the expected session
+        // or dedupe key would hide a second, misbound request for this command.
+        const { rows: dispatchWork } = await tx.query<{
+          work_id: string;
+          command_id: string;
+          voice_session_id: string | null;
+          dedupe_key: string;
+          payload_ref: string | null;
+          status: string;
+        }>(
+          `SELECT work_id, command_id, voice_session_id, dedupe_key, payload_ref, status
+             FROM voice.work_item
+            WHERE command_id = $1 AND work_type = 'request_dispatch'`,
           [receipt.commandId],
         );
         const work = dispatchWork[0];
         requireState(
-          work && dispatchWork.length === 1,
-          "Expected one durable voice dispatch work item",
+          dispatchWork.length === 1 &&
+            work?.work_id &&
+            work.command_id === receipt.commandId &&
+            work.voice_session_id === input.sessionId &&
+            work.dedupe_key === `${receipt.commandId}:request_dispatch` &&
+            work.payload_ref === receipt.commandId &&
+            (work.status === "pending" ||
+              work.status === "leased" ||
+              work.status === "completed"),
+          "Expected one durable voice dispatch work item for the session and command",
         );
         verifyDispatch(dispatch, fixture, input, work.status);
 
@@ -577,6 +597,7 @@ export function bindVoiceAudioReadback(
           orderStatus: order.status,
           callState: session.dialogState,
           hangup: await readHangup(tx, session, fixture.brandId, input),
+          dispatchWorkId: work.work_id,
           dispatchWorkStatus: work.status,
           dispatchCommandId:
             input.initialDispatchJobId === undefined
@@ -724,6 +745,31 @@ export function bindVoiceAudioReadback(
 type BookingReadback = Awaited<
   ReturnType<ReturnType<typeof bindVoiceAudioReadback>["createdBooking"]>
 >;
+
+export function assertDispatchRun(
+  pending: BookingReadback,
+  runner: VoiceWorkExecutionResult | null,
+  offered: BookingReadback,
+) {
+  requireState(
+    pending.dispatchWorkStatus === "pending" &&
+      runner?.success &&
+      runner.workType === "request_dispatch" &&
+      runner.commandId === pending.receiptId &&
+      runner.workId === pending.dispatchWorkId &&
+      offered.dispatchWorkId === runner.workId &&
+      offered.dispatchWorkStatus === "completed" &&
+      offered.receiptId === pending.receiptId &&
+      offered.receiptVersion === pending.receiptVersion &&
+      offered.intentId === pending.intentId &&
+      offered.operationRef === pending.operationRef &&
+      offered.proposalVersion === pending.proposalVersion &&
+      offered.confirmationId === pending.confirmationId &&
+      offered.draftVersion === pending.draftVersion &&
+      offered.orderId === pending.orderId,
+    "Runner did not complete the pending dispatch work for this booking",
+  );
+}
 
 export function assertHangupReplay(
   before: BookingReadback,

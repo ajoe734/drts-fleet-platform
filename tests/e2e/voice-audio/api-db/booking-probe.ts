@@ -61,7 +61,11 @@ import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-b
 import { VoiceSessionService } from "../../../../apps/api/src/modules/voice-booking/voice-session.service";
 import { VoiceToolGatewayService } from "../../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
-import { assertHangupReplay, bindVoiceAudioReadback } from "./readback";
+import {
+  assertDispatchRun,
+  assertHangupReplay,
+  bindVoiceAudioReadback,
+} from "./readback";
 import type { VoiceAudioFixture } from "./run-fixture";
 
 const { EventEmitter2 } = createRequire(
@@ -437,8 +441,6 @@ export async function verifyBooking(
   const dispatched = await runner.runOnce({
     supportedTypes: ["request_dispatch"],
   });
-  expect(dispatched?.success).toBe(true);
-  expect(dispatched?.commandId).toBe(bookedSnapshot.receiptId);
   const offer = dispatched?.result as AutonomousDispatchOfferResult | undefined;
   if (
     offer?.status !== "offered" ||
@@ -453,8 +455,7 @@ export async function verifyBooking(
     initialDispatchJobId: offer.dispatchJobId,
   };
   const before = await readback.createdBooking(offeredInput);
-  expect(before.receiptId).toBe(bookedSnapshot.receiptId);
-  expect(before.receiptVersion).toBe(bookedSnapshot.receiptVersion);
+  assertDispatchRun(bookedSnapshot, dispatched, before);
   expect(before.dispatchJobs).toHaveLength(1);
   expect(before.offers).toHaveLength(1);
   expect(before.driverTasks).toHaveLength(1);

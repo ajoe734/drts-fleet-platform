@@ -16,6 +16,7 @@ const replayFixture: Parameters<typeof assertHangupReplay>[0] = {
   orderStatus: "assigned",
   callState: "awaiting_dispatch",
   hangup: null,
+  dispatchWorkId: "dispatch-work",
   dispatchWorkStatus: "completed",
   dispatchCommandId: null,
   dispatchJobs: [{ id: "job", status: "assigned" }],
