@@ -1,6 +1,8 @@
 # Live SIP provider 離線預檢
 
-`VOICE-E2E-LIVE-PROVIDER-001-DEV` 從 `origin/dev` 的 `7edcd587e2b824aec37a3ca291ae3bf6be37bf2c` 開始。依據 [#3847 固定版本](https://github.com/ajoe734/drts-fleet-platform/tree/35e4cfa5c33ca24f6a63f38693d06f28a9c3a7ad/docs) 的架構 §6–9、執行計畫 §3–5 及驗收矩陣 §2、§6–8。原卡 `VOICE-E2E-LIVE-PROVIDER-001` 負責正式 provider 接線及 hosted/live 驗收，COMPOSE 負責共用入口。
+`VOICE-E2E-LIVE-PROVIDER-001-DEV` 從 `origin/dev` 的 `7edcd587e2b824aec37a3ca291ae3bf6be37bf2c` 開始。規格依據為 #3885 合併版的[架構](https://github.com/ajoe734/drts-fleet-platform/blob/5a490d70af7a6a806a659bff38db4214f9cb4505/docs/02-architecture/voice-e2e-audio-simulation-harness-20261212.md)、[執行計畫](https://github.com/ajoe734/drts-fleet-platform/blob/5a490d70af7a6a806a659bff38db4214f9cb4505/docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)、[驗收矩陣](https://github.com/ajoe734/drts-fleet-platform/blob/5a490d70af7a6a806a659bff38db4214f9cb4505/docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md)。原卡 `VOICE-E2E-LIVE-PROVIDER-001` 負責正式 provider 接線及 hosted/live 驗收，COMPOSE 負責共用入口。
+
+預檢只接受 `D2_sip_audio_live_provider`。新版診斷名稱 `media_only_deterministic`、既有類別 `D2_sip_audio_deterministic_provider` 與輸出標籤 `D2_deterministic_media_only` 均不得作為 live 請求的 `scope.evidenceClass`。
 
 ## 原卡接回位置
 
@@ -64,7 +66,7 @@ timeout 30s node_modules/.bin/eslint tests/e2e/voice-audio/provider/*.mjs --max-
 timeout 30s node_modules/.bin/prettier --check tests/e2e/voice-audio/provider
 ```
 
-實作與測試版本 `253a142e5268b73b9229624d574ea0586d45e60b`，Node v22.23.2。上述命令皆退出 0，預檢 13/13、共用工具 5/5，無跳過。離線紀錄 SHA-256 為 `3cfd20b8e1a8c0b08cb5ba3a0fcf15d7e77f514abe379a9916f2884e66bd03fe`。最終候選及複驗結果由本卡交接紀錄綁定。
+實作版本 `253a142e5268b73b9229624d574ea0586d45e60b`（`preflight.mjs` 未變更）、測試版本 `d9ff966faef1322110ec188bc9dfefe07a095b18`，Node v22.23.2。上述命令皆退出 0，預檢 13/13、共用工具 5/5，無跳過。離線紀錄 SHA-256 為 `269dea88a82a69f659e3324998f730403f2a3193d383469dc30274dcfa93f998`。最終候選及複驗結果由本卡交接紀錄綁定。
 
 | 驗收項               | 程式依據與結果                                                                                                                                                                         | 尚待驗證                                                  |
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
