@@ -467,9 +467,9 @@ class DispatchSafetyTests(unittest.TestCase):
     def test_chair_approval_resolved_during_quota_wait(self):
         self._check_resolved_after_deferral("quota")
 
-    def _chair_scheduled_retry(self):
-        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 2}
-        self._chair_setup(secondary="old")
+    def _chair_scheduled_retry(self, *, slots=2):
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": slots}
+        self._chair_setup(secondary="old", models=("new", "other"))
         original = self._chair_tick(0, approval=True)["chair_review"]["active_review"]
         self.config = self._reload_primary()
         state = self._chair_tick(65)
@@ -495,6 +495,33 @@ class DispatchSafetyTests(unittest.TestCase):
             self.assertEqual(state["chair_review"]["active_review"], original)
             self._assert_approval_worker(state, "codex", 2)
 
+    def test_chair_approval_retry_reuses_exited_attempt_slot(self):
+        original = self._chair_scheduled_retry(slots=1)
+        state = runtime.load_runtime_state(self.config)
+        state["resource_guard"]["memory_pressure_some_avg10"] = 90
+        runtime.save_runtime_state(self.config, state)
+        state = self._chair_tick(130)
+        self.spawn.assert_called_once()
+        self.assertEqual(state["chair_review"]["active_review"], original)
+        state["resource_guard"]["memory_pressure_some_avg10"] = 0
+        runtime.save_runtime_state(self.config, state)
+        for seconds in (150, 152):
+            state = self._chair_tick(seconds)
+            self.assertEqual(state["chair_review"]["active_review"], original)
+            self._assert_approval_worker(state, "codex", 2)
+
+    def test_chair_approval_retry_rotates_away_from_paused_pool(self):
+        original = self._chair_scheduled_retry()
+        self._pause_new_pool(runtime.load_runtime_state(self.config), 3600)
+        state = self._chair_tick(130, paused=True)
+        self.assertEqual(state["chair_review"]["active_review"], original)
+        self.spawn.assert_called_once()
+        self.config = self._reload_primary(secondary="other")
+        for seconds in (132, 195):
+            state = self._chair_tick(seconds, paused=True)
+            self.assertNotIn(original["queue_event_id"], state["queue"]["events"])
+            self._assert_approval_worker(state, "codex2", 2)
+
     def test_chair_approval_pending_through_backoff_tick(self):
         original = self._chair_scheduled_retry()
         state = self._chair_tick(66)
@@ -514,12 +541,20 @@ class DispatchSafetyTests(unittest.TestCase):
         original = self._chair_scheduled_retry()
         runtime.resolve_approval(self.config, "A", decision="deny")
         self._add_approval("B")
-        for seconds in (130, 132):
+        for seconds in (130, 132, 134):
             state = self._chair_tick(seconds)
             active = state["chair_review"]["active_review"]
             self.assertIsNotNone(active)
             self.assertEqual(active["briefed_approval_ids"], ["B"])
             self.assertNotIn(original["queue_event_id"], state["queue"]["events"])
+            if seconds == 130:
+                # B gets the next rotation slot. Codex2 still uses old.
+                self.assertEqual(active["agent_id"], "codex2")
+                record = state["queue"]["events"][active["queue_event_id"]]
+                self.assertTrue(record["blocked_reason"].startswith(codex.PREFLIGHT_PREFIX))
+                self.spawn.assert_called_once()
+                continue
+            self.assertEqual(active["agent_id"], "codex")
             self.assertEqual([w["queue_event_id"] for w in state["workers"].values() if w["status"] == "running"],
                              [active["queue_event_id"]])
             self.assertEqual(self.spawn.call_count, 2)
