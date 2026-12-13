@@ -2082,6 +2082,19 @@ def ensure_planning_baton_dispatch(
     return True
 
 
+def _codex_models_changed(config: dict[str, Any], report: dict[str, Any]) -> bool:
+    cached = report.get("providers") or {}
+    for name, provider in (config.get("providers") or {}).items():
+        if not isinstance(provider, dict) or provider.get("delivery_mode") != "codex":
+            continue
+        settings = provider.get("codex") or {}
+        model = str(settings.get("model") or "").strip() or None
+        info = cached.get(name)
+        if not isinstance(info, dict) or info.get("selected_model") != model:
+            return True
+    return False
+
+
 def load_provider_report(config: dict[str, Any]) -> dict[str, Any]:
     try:
         supervisor_cfg = config.get("supervisor", {})
@@ -2099,7 +2112,11 @@ def load_provider_report(config: dict[str, Any]) -> dict[str, Any]:
         interval = float(
             supervisor_cfg.get("provider_capabilities_refresh_interval_seconds", 900.0)
         )
-        if interval > 0 and provider_report_age_seconds(path, report) >= interval:
+        # A model-only reload can change the quota pool even though the login
+        # is unchanged. Rebuild once, before pause checks and worker delivery,
+        # using the same identity rules as a normal capability refresh.
+        expired = interval > 0 and provider_report_age_seconds(path, report) >= interval
+        if expired or _codex_models_changed(config, report):
             report = build_provider_capabilities(config)
             write_provider_capabilities(config, report=report)
         return report

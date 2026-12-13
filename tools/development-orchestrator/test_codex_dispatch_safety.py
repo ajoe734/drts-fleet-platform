@@ -135,6 +135,13 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertTrue(old_identity["quota_pool"])
         updated = self._reload_primary()
         report = runtime.load_provider_report(updated)
+        old_pause = {}
+        runtime.pause_provider(old_pause, "codex", "previous quota", kind="quota", identity=old_identity)
+        with self.subTest(source="existing pause"):
+            self.assertEqual(runtime.is_agent_dispatch_paused(updated, old_pause, "codex",
+                                                             provider_report=report), shared_scope)
+            self.assertTrue(runtime.is_agent_dispatch_paused(updated, old_pause, "codex2",
+                                                            provider_report=report))
         new_worker = launch(updated, report, "second")
         self.assertEqual(new_worker["metadata"]["codex_model"], "new")
         runtime.pause_provider(state, "codex", "quota exceeded", kind="quota", identity=new_worker["identity"])
@@ -150,6 +157,20 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertEqual(old_worker["identity"], old_identity)
         self.assertEqual(old_worker["metadata"]["codex_model"], "old")
         self.assertEqual(fresh["providers"]["codex2"]["identity"], old_identity)
+
+    def test_reloaded_model_invalidates_cache_only_once(self):
+        self._mock_launch_io()
+        self.enterContext(mock.patch.object(provider_permissions, "command_exists", return_value="/opt/codex"))
+        self.enterContext(mock.patch.object(provider_permissions, "_codex_auth_ready", return_value=True))
+        runtime.write_provider_capabilities(self.config)
+        updated = self._reload_primary()
+        with mock.patch.object(runtime, "build_provider_capabilities", wraps=runtime.build_provider_capabilities) as build:
+            runtime.load_provider_report(self.config)
+            build.assert_not_called()
+            first = runtime.load_provider_report(updated)
+            second = runtime.load_provider_report(updated)
+            self.assertEqual(first, second)
+            build.assert_called_once_with(updated)
 
     def test_model_reload_corrects_unexpired_quota_pool_before_dispatch(self):
         self._check_quota_after_reload(shared_scope=False)
