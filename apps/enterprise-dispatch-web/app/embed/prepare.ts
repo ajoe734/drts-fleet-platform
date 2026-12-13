@@ -14,7 +14,11 @@ import {
 } from "@/lib/enterprise-booking-draft";
 import { getServerLocale } from "@/lib/server-locale";
 import { embedDirectory } from "./directory";
-import { getEmbedAccess, type EmbedDenial } from "./access.server";
+import {
+  embedFailure,
+  getEmbedAccess,
+  type EmbedDenial,
+} from "./access.server";
 
 type Failure = { kind: "denied"; reason: EmbedDenial } | { kind: "invalid" };
 export type EmbedReviewData = {
@@ -143,14 +147,24 @@ async function processBooking(
       )
     )
       return { kind: "invalid" };
-    const policy = await client.getBookingPolicyPreview({
-      command: buildEnterpriseBookingPreviewCommand(draft),
-      costCenterCode: center?.code ?? null,
-    });
+    const policy = await client.getBookingPolicyPreview(
+      {
+        command: buildEnterpriseBookingPreviewCommand(draft),
+        costCenterCode: center?.code ?? null,
+      },
+      { throwOnError: true },
+    );
+    if (
+      !policy.fare ||
+      !policy.impact ||
+      !policy.decision ||
+      (center && !policy.quota)
+    )
+      return { kind: "denied", reason: "degraded" };
     const preview = formatEnterpriseBookingPolicyPreview(policy, locale);
     const blocked =
       policy.decision === "block" ||
-      policy.impact?.combinedTriggered === "block";
+      policy.impact.combinedTriggered === "block";
     // A first submission always rechecks the directory and policy. A
     // change, including a different key, requires fresh confirmation.
     const idempotencyKey =
@@ -212,38 +226,19 @@ async function processBooking(
           orderId: result.orderId,
         };
       } catch (error) {
-        const status =
-          error instanceof ApiClientError ? error.statusCode : undefined;
-        if (status === 401 || status === 403)
-          return {
-            kind: "denied",
-            reason: status === 401 ? "reauth-required" : "unsupported-host",
-          };
-        if (
-          error instanceof ApiClientError &&
-          !error.retryable &&
-          status &&
-          status >= 400 &&
-          status < 500 &&
-          status !== 408 &&
-          status !== 429
-        )
-          return { kind: "invalid" };
+        const reason = embedFailure(error);
+        if (reason !== "degraded") return { kind: "denied", reason };
+        if (error instanceof ApiClientError && !error.retryable) {
+          const status = error.statusCode;
+          if (status >= 400 && status < 500 && status !== 408 && status !== 429)
+            return { kind: "invalid" };
+        }
         return { kind: "retry" };
       }
     }
     return { kind: "ready", post };
   } catch (error) {
-    const status = (error as { statusCode?: number } | null)?.statusCode;
-    return {
-      kind: "denied",
-      reason:
-        status === 401
-          ? "reauth-required"
-          : status === 403
-            ? "unsupported-host"
-            : "degraded",
-    };
+    return { kind: "denied", reason: embedFailure(error) };
   }
 }
 

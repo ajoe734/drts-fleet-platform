@@ -1,7 +1,7 @@
 import { EmbedFrame, EmbedGate } from "@/components/ent-embed-screens";
 import { createEnterpriseDispatchSessionClient } from "@/lib/api-client";
 import { getServerLocale } from "@/lib/server-locale";
-import { getEmbedAccess } from "../access.server";
+import { embedFailure, getEmbedAccess } from "../access.server";
 import { embedDirectory } from "../directory";
 import { EmbedNew } from "../booking-flow";
 
@@ -13,10 +13,17 @@ export default async function EmbedNewPage() {
   if (!access.canBook)
     return <EmbedGate locale={locale} kind="unsupported-host" />;
   const { session, binding, host } = access;
-  const directory = await createEnterpriseDispatchSessionClient(session)
-    .getBookingDirectory()
-    .catch(() => null);
-  if (!directory) return <EmbedGate locale={locale} kind="degraded" />;
+  let directory;
+  try {
+    directory = embedDirectory(
+      await createEnterpriseDispatchSessionClient(
+        session,
+      ).getBookingDirectory(),
+      session.tenantId,
+    );
+  } catch (error) {
+    return <EmbedGate locale={locale} kind={embedFailure(error)} />;
+  }
   return (
     <EmbedFrame
       locale={locale}
@@ -28,7 +35,7 @@ export default async function EmbedNewPage() {
         locale={locale}
         binding={binding}
         bookedBy={session.displayName ?? ""}
-        {...embedDirectory(directory, session.tenantId)}
+        {...directory}
       />
     </EmbedFrame>
   );

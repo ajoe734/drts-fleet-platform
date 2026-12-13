@@ -1085,3 +1085,64 @@ it("rechecks list identity and active status against the latest detail", async (
   expect(view.container.textContent).toContain("找不到這筆預約");
   expect(view.container.textContent).not.toContain(booking.passenger.name);
 });
+
+it.each(failures)(
+  "keeps S1 partial preview behavior on HTTP %i",
+  async (status) => {
+    const state = bookingApi();
+    state.failures.set("/api/tenant/bookings/fare-preview", status);
+    const { POST } = app.load<typeof import("@/app/bookings/preview/route")>(
+      resolve(root, "app/bookings/preview/route.ts"),
+    );
+    const response = await POST(
+      new Request("https://enterprise.invalid/bookings/preview", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          costCenterCode: "OPS",
+          command: { businessDispatchSubtype: "enterprise_dispatch" },
+        }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      fare: null,
+      impact: null,
+      decision: null,
+      quota: { periodKey: "2099-02" },
+    });
+  },
+);
+
+it.each(failures)(
+  "stops a reviewed order when the directory returns %i",
+  async (status, reason) => {
+    const state = bookingApi();
+    const form = await actionDraft();
+    const reviewed = await form.review();
+    if (reviewed.kind !== "review") throw Error("Expected review");
+    for (const endpoint of ["passengers", "addresses", "cost-centers"]) {
+      state.failures.set("/api/tenant/" + endpoint, status);
+      expect(await form.confirm(reviewed)).toEqual({ kind: "denied", reason });
+      state.failures.clear();
+    }
+    expect(state.posts).toHaveLength(0);
+    expect(state.previews).toHaveLength(1);
+  },
+);
+
+it.each([401, 403])(
+  "leaves review on upstream %i at confirmation",
+  async (status) => {
+    const state = bookingApi();
+    await toReview();
+    state.failures.set("/api/tenant/approval-rules/evaluate", status);
+    submit();
+    await waitFor(() =>
+      expect(replace).toHaveBeenCalledWith(
+        status === 401 ? "/embed/reauth-required" : "/embed/unsupported-host",
+      ),
+    );
+    expect(state.posts).toHaveLength(0);
+  },
+);
