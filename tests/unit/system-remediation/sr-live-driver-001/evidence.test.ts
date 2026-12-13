@@ -4394,4 +4394,790 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
       });
     });
   });
+
+  describe("round-7 hardening (Codex findings on 448749980)", () => {
+    const camelToSnake = (key: string): string =>
+      key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
+
+    const deepToSnake = (value: unknown): unknown => {
+      if (Array.isArray(value)) {
+        return value.map(deepToSnake);
+      }
+      if (value !== null && typeof value === "object") {
+        return Object.fromEntries(
+          Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+            camelToSnake(k),
+            deepToSnake(v),
+          ]),
+        );
+      }
+      return value;
+    };
+
+    const toSnakeCaseApiEnvelope = (
+      data: unknown,
+      requestId: string,
+      timestamp: string,
+    ): Record<string, unknown> => ({
+      data: deepToSnake(data),
+      meta: {
+        request_id: requestId,
+        timestamp,
+      },
+    });
+
+    const runRound7Case = (
+      mutatePre?: (bundle: DriverLiveEvidenceBundleInput) => void,
+      mutateAttachment?: (
+        index: number,
+        payload: Record<string, unknown>,
+      ) => boolean,
+    ) => {
+      const tmpDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "sr-live-driver-r7-"),
+      );
+      try {
+        const bundle = makeValidBundle();
+        mutatePre?.(bundle);
+        const { evidenceRoot, bundlePath, env } = materializeEvidenceBundle(
+          bundle,
+          tmpDir,
+        );
+        if (mutateAttachment) {
+          let changed = false;
+          for (let i = 0; i < bundle.scenarios.length; i += 1) {
+            const scenario = bundle.scenarios[i]!;
+            const fullPath = path.join(
+              evidenceRoot,
+              scenario.redacted_evidence_path,
+            );
+            const payload = JSON.parse(
+              fs.readFileSync(fullPath, "utf8"),
+            ) as Record<string, unknown>;
+            if (mutateAttachment(i, payload)) {
+              const raw = JSON.stringify(payload);
+              fs.writeFileSync(fullPath, raw, "utf8");
+              scenario.redacted_evidence_sha256 = sha256Hex(raw);
+              changed = true;
+            }
+          }
+          if (changed) {
+            fs.writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+          }
+        }
+        return loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    it("rejects conflicting camelCase/snake_case synthetic and origin flags across main bundle, attachments, and observations", () => {
+      // 1a. Attachment [18] keeps isSynthetic=false and adds is_synthetic=true -> must fail
+      const attSnakeSynthetic = runRound7Case(undefined, (idx, p) => {
+        if (idx === 18) {
+          p.is_synthetic = true;
+          return true;
+        }
+        return false;
+      });
+      expect(attSnakeSynthetic.passed).toBe(false);
+      expect(attSnakeSynthetic.liveAcceptanceEligible).toBe(false);
+      expect(attSnakeSynthetic.canAutoRecordAcceptance).toBe(false);
+      expect(attSnakeSynthetic.errors.map((e) => e.code)).toContain(
+        "SYNTHETIC_EVIDENCE_REJECTED",
+      );
+
+      // 1b. All 22 attachments keep offlineSimulation=false and add offline_simulation=true -> must fail
+      const attAllOfflineSim = runRound7Case(undefined, (_idx, p) => {
+        p.offline_simulation = true;
+        return true;
+      });
+      expect(attAllOfflineSim.passed).toBe(false);
+      expect(attAllOfflineSim.liveAcceptanceEligible).toBe(false);
+      expect(attAllOfflineSim.canAutoRecordAcceptance).toBe(false);
+      expect(attAllOfflineSim.errors.map((e) => e.code)).toContain(
+        "SYNTHETIC_EVIDENCE_REJECTED",
+      );
+
+      // 1c. All 22 attachments keep evidenceOrigin="physical_device_live" and add evidence_origin="synthetic_unit_fixture" -> must fail
+      const attAllSnakeOrigin = runRound7Case(undefined, (_idx, p) => {
+        p.evidence_origin = "synthetic_unit_fixture";
+        return true;
+      });
+      expect(attAllSnakeOrigin.passed).toBe(false);
+      expect(attAllSnakeOrigin.liveAcceptanceEligible).toBe(false);
+      expect(attAllSnakeOrigin.canAutoRecordAcceptance).toBe(false);
+      expect(attAllSnakeOrigin.errors.map((e) => e.code)).toContain(
+        "NON_LIVE_EVIDENCE_REJECTED",
+      );
+
+      // 1d. Main bundle keeps evidenceOrigin="physical_device_live" and adds evidence_origin="synthetic_unit_fixture" -> must fail
+      const mainSnakeOrigin = runRound7Case((b) => {
+        (b as unknown as Record<string, unknown>).evidence_origin =
+          "synthetic_unit_fixture";
+      });
+      expect(mainSnakeOrigin.passed).toBe(false);
+      expect(mainSnakeOrigin.liveAcceptanceEligible).toBe(false);
+      expect(mainSnakeOrigin.canAutoRecordAcceptance).toBe(false);
+      expect(mainSnakeOrigin.errors.map((e) => e.code)).toContain(
+        "NON_LIVE_EVIDENCE_REJECTED",
+      );
+
+      // 1e. Observation JSON string on [18] with camelCase live/false + snake_case synthetic -> must fail
+      const obsDualConflict = runRound7Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify({
+          isSynthetic: false,
+          is_synthetic: true,
+          evidenceOrigin: "physical_device_live",
+          evidence_origin: "synthetic_unit_fixture",
+          event: {
+            sosEventId: "SOS-ANDROID-001",
+            status: "closed",
+            dutyAcknowledgement: {
+              acknowledgedAt: "2026-12-13T10:19:30Z",
+              acknowledgedByActorId: "DUTY-TEST-01",
+            },
+          },
+        });
+      });
+      expect(obsDualConflict.passed).toBe(false);
+      expect(obsDualConflict.liveAcceptanceEligible).toBe(false);
+      expect(obsDualConflict.canAutoRecordAcceptance).toBe(false);
+
+      // 1f. Positive control: consistent dual camelCase + snake_case flags across main, attachment, and observation JSON pass
+      const consistentDual = runRound7Case(
+        (b) => {
+          (b as unknown as Record<string, unknown>).is_synthetic = false;
+          (b as unknown as Record<string, unknown>).offline_simulation = false;
+          (b as unknown as Record<string, unknown>).evidence_origin =
+            "physical_device_live";
+          b.scenarios[18]!.observed_server_or_recipient = JSON.stringify({
+            isSynthetic: false,
+            is_synthetic: false,
+            offlineSimulation: false,
+            offline_simulation: false,
+            evidenceOrigin: "physical_device_live",
+            evidence_origin: "physical_device_live",
+            event: {
+              sosEventId: "SOS-ANDROID-001",
+              status: "closed",
+              dutyAcknowledgement: {
+                acknowledgedAt: "2026-12-13T10:19:30Z",
+                acknowledgedByActorId: "DUTY-TEST-01",
+              },
+            },
+          });
+        },
+        (idx, p) => {
+          if (idx === 18) {
+            p.is_synthetic = false;
+            p.offline_simulation = false;
+            p.evidence_origin = "physical_device_live";
+            return true;
+          }
+          return false;
+        },
+      );
+      expect(consistentDual.passed).toBe(true);
+      expect(consistentDual.liveAcceptanceEligible).toBe(true);
+      expect(consistentDual.canAutoRecordAcceptance).toBe(false);
+      expect(consistentDual.errors).toEqual([]);
+    });
+
+    it("merges attachment and observation task status transitions, completedAt bounds, and recovery proof consistency", () => {
+      const androidSha = sha256Hex("android-proof-photo-r7");
+      const iosSha = sha256Hex("ios-proof-photo-r7");
+
+      // 2a. Attachment [6].server_readback.status="completed" (10:13:45Z) -> attachment [10].server_readback.status="on_trip" (10:15:45Z) must fail
+      const attachmentStatusRegression = runRound7Case(undefined, (idx, p) => {
+        if (idx === 6) {
+          (p.server_readback as Record<string, unknown>).status = "completed";
+          return true;
+        }
+        if (idx === 10) {
+          (p.server_readback as Record<string, unknown>).status = "on_trip";
+          return true;
+        }
+        return false;
+      });
+      expect(attachmentStatusRegression.passed).toBe(false);
+      expect(attachmentStatusRegression.liveAcceptanceEligible).toBe(false);
+      expect(attachmentStatusRegression.canAutoRecordAcceptance).toBe(false);
+      expect(attachmentStatusRegression.errors.map((e) => e.code)).toContain(
+        "INVALID_TASK_STATUS_TRANSITION",
+      );
+
+      // 2b. [6] completedAt="2026-12-13T10:50:00Z" later than readback (10:13:45Z) and cleanup (10:20:00Z) must fail
+      const futureCompletedAt = runRound7Case((b) => {
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          completedAt: "2026-12-13T10:50:00Z",
+          proof: { photos: ["TEST-PHOTO-AND-01"], photoSha256: androidSha },
+        });
+      });
+      expect(futureCompletedAt.passed).toBe(false);
+      expect(futureCompletedAt.liveAcceptanceEligible).toBe(false);
+      expect(futureCompletedAt.canAutoRecordAcceptance).toBe(false);
+
+      // 2c. [6] completed with proof -> [10] same order/task completed with explicit proof: null must fail
+      const recoveryNullProof = runRound7Case((b) => {
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          completedAt: "2026-12-13T10:13:30Z",
+          proof: { photos: ["TEST-PHOTO-AND-01"], photoSha256: androidSha },
+        });
+        b.scenarios[10]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          completedAt: "2026-12-13T10:13:30Z",
+          proof: null,
+        });
+      });
+      expect(recoveryNullProof.passed).toBe(false);
+      expect(recoveryNullProof.liveAcceptanceEligible).toBe(false);
+      expect(recoveryNullProof.canAutoRecordAcceptance).toBe(false);
+
+      // 2d. [6] completed with Android photo, [7] completed with iOS photo -> [10] Android completed with [7]'s iOS photo must fail
+      const recoveryWrongPhoto = runRound7Case((b) => {
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          completedAt: "2026-12-13T10:13:30Z",
+          proof: { photos: ["TEST-PHOTO-AND-01"], photoSha256: androidSha },
+        });
+        b.scenarios[7]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-IOS-001",
+          orderId: "TEST-ORDER-IOS-001",
+          status: "completed",
+          completedAt: "2026-12-13T10:28:30Z",
+          proof: { photos: ["TEST-PHOTO-IOS-01"], photoSha256: iosSha },
+        });
+        b.scenarios[10]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          completedAt: "2026-12-13T10:13:30Z",
+          proof: { photos: ["TEST-PHOTO-IOS-01"], photoSha256: iosSha },
+        });
+      });
+      expect(recoveryWrongPhoto.passed).toBe(false);
+      expect(recoveryWrongPhoto.liveAcceptanceEligible).toBe(false);
+      expect(recoveryWrongPhoto.canAutoRecordAcceptance).toBe(false);
+
+      // 2e. Positive control: valid completedAt (10:13:30Z), matching proof photos across [6] & [10], and completed attachments pass
+      const validCompletedRecovery = runRound7Case(
+        (b) => {
+          b.scenarios[6]!.observed_client = JSON.stringify({
+            taskId: "TASK-AND-001",
+            orderId: "TEST-ORDER-AND-001",
+            status: "completed",
+            completedAt: "2026-12-13T10:13:30Z",
+            proof: { photos: ["TEST-PHOTO-AND-01"], photoSha256: androidSha },
+          });
+          b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+            taskId: "TASK-AND-001",
+            orderId: "TEST-ORDER-AND-001",
+            status: "completed",
+            completedAt: "2026-12-13T10:13:30Z",
+            proof: { photos: ["TEST-PHOTO-AND-01"], photoSha256: androidSha },
+          });
+          b.scenarios[7]!.observed_server_or_recipient = JSON.stringify({
+            taskId: "TASK-IOS-001",
+            orderId: "TEST-ORDER-IOS-001",
+            status: "completed",
+            completedAt: "2026-12-13T10:28:30Z",
+            proof: { photos: ["TEST-PHOTO-IOS-01"], photoSha256: iosSha },
+          });
+          b.scenarios[10]!.observed_server_or_recipient = JSON.stringify({
+            taskId: "TASK-AND-001",
+            orderId: "TEST-ORDER-AND-001",
+            status: "completed",
+            completedAt: "2026-12-13T10:13:30Z",
+            proof: { photos: ["TEST-PHOTO-AND-01"], photoSha256: androidSha },
+          });
+        },
+        (idx, p) => {
+          if (idx === 6 || idx === 10) {
+            (p.server_readback as Record<string, unknown>).status = "completed";
+            return true;
+          }
+          return false;
+        },
+      );
+      expect(validCompletedRecovery.passed).toBe(true);
+      expect(validCompletedRecovery.liveAcceptanceEligible).toBe(true);
+      expect(validCompletedRecovery.canAutoRecordAcceptance).toBe(false);
+      expect(validCompletedRecovery.errors).toEqual([]);
+    });
+
+    it("accepts official driver device revoke response without status and correlates login/cleanup binding identifiers", () => {
+      const loginPayload = {
+        bindingId: "TEST-BIND-AND-01",
+        deviceId: "driver-android-01",
+        driverId: "TEST-DRIVER-01",
+        issuedAt: "2026-12-13T10:11:25Z",
+      };
+
+      // 3a. Positive control: official POST /auth/driver/device/revoke response (no status) matching [2] login binding passes
+      const officialRevoke = runRound7Case((b) => {
+        b.scenarios[2]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            loginPayload,
+            "REQ-AUTH-01",
+            "2026-12-13T10:11:25Z",
+          ),
+        );
+        b.scenarios[20]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            {
+              bindingId: "TEST-BIND-AND-01",
+              deviceId: "driver-android-01",
+              driverId: "TEST-DRIVER-01",
+              revokedAt: "2026-12-13T10:20:30Z",
+            },
+            "REQ-REVOKE-01",
+            "2026-12-13T10:20:30Z",
+          ),
+        );
+      });
+      expect(officialRevoke.passed).toBe(true);
+      expect(officialRevoke.liveAcceptanceEligible).toBe(true);
+      expect(officialRevoke.canAutoRecordAcceptance).toBe(false);
+      expect(officialRevoke.errors).toEqual([]);
+
+      // 3b. [20] mismatched bindingId (TEST-BIND-AND-02) with or without status="revoked" must fail
+      for (const extraStatus of [undefined, "revoked"] as const) {
+        const mismatchBind = runRound7Case((b) => {
+          b.scenarios[2]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              loginPayload,
+              "REQ-AUTH-01",
+              "2026-12-13T10:11:25Z",
+            ),
+          );
+          b.scenarios[20]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              {
+                bindingId: "TEST-BIND-AND-02",
+                deviceId: "driver-android-01",
+                driverId: "TEST-DRIVER-01",
+                ...(extraStatus ? { status: extraStatus } : {}),
+                revokedAt: "2026-12-13T10:20:30Z",
+              },
+              "REQ-REVOKE-02",
+              "2026-12-13T10:20:30Z",
+            ),
+          );
+        });
+        expect(mismatchBind.passed).toBe(false);
+        expect(mismatchBind.liveAcceptanceEligible).toBe(false);
+        expect(mismatchBind.canAutoRecordAcceptance).toBe(false);
+        expect(mismatchBind.errors.map((e) => e.code)).toContain(
+          "CLEANUP_BINDING_MISMATCH",
+        );
+      }
+
+      // 3c. Negative revoke/summary controls: revokedAt=null, out-of-window revokedAt, active summary, summary missing status/revokedAt
+      for (const badCleanup of [
+        {
+          bindingId: "TEST-BIND-AND-01",
+          deviceId: "driver-android-01",
+          driverId: "TEST-DRIVER-01",
+          revokedAt: null,
+        },
+        {
+          bindingId: "TEST-BIND-AND-01",
+          deviceId: "driver-android-01",
+          driverId: "TEST-DRIVER-01",
+          revokedAt: "2026-12-12T10:20:30Z",
+        },
+        {
+          bindingId: "TEST-BIND-AND-01",
+          deviceId: "driver-android-01",
+          driverId: "TEST-DRIVER-01",
+          status: "active",
+          issuedAt: "2026-12-13T10:11:25Z",
+          revokedAt: null,
+        },
+        {
+          bindingId: "TEST-BIND-AND-01",
+          issuedAt: "2026-12-13T10:11:25Z",
+        },
+      ]) {
+        const res = runRound7Case((b) => {
+          b.scenarios[2]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              loginPayload,
+              "REQ-AUTH-01",
+              "2026-12-13T10:11:25Z",
+            ),
+          );
+          b.scenarios[20]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              badCleanup,
+              "REQ-REVOKE-BAD",
+              "2026-12-13T10:20:30Z",
+            ),
+          );
+        });
+        expect(res.passed).toBe(false);
+        expect(res.liveAcceptanceEligible).toBe(false);
+        expect(res.canAutoRecordAcceptance).toBe(false);
+      }
+
+      // 3d. [20] mismatched deviceId or driverId vs [2] must fail
+      for (const overrideIds of [
+        { deviceId: "driver-android-99" },
+        { driverId: "TEST-DRIVER-99" },
+      ]) {
+        const res = runRound7Case((b) => {
+          b.scenarios[2]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              loginPayload,
+              "REQ-AUTH-01",
+              "2026-12-13T10:11:25Z",
+            ),
+          );
+          b.scenarios[20]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              {
+                bindingId: "TEST-BIND-AND-01",
+                deviceId: "driver-android-01",
+                driverId: "TEST-DRIVER-01",
+                revokedAt: "2026-12-13T10:20:30Z",
+                ...overrideIds,
+              },
+              "REQ-REVOKE-MISMATCH",
+              "2026-12-13T10:20:30Z",
+            ),
+          );
+        });
+        expect(res.passed).toBe(false);
+        expect(res.liveAcceptanceEligible).toBe(false);
+        expect(res.errors.map((e) => e.code)).toContain(
+          "CLEANUP_BINDING_MISMATCH",
+        );
+      }
+    });
+
+    it("validates SOS timeline entries, API meta.timestamp chronology, and scenario/platform readback source contracts", () => {
+      const makeValidSosReadback = () => ({
+        event: {
+          sosEventId: "SOS-ANDROID-001",
+          status: "closed",
+          offlineAtTrigger: true,
+          originalTriggeredAt: "2026-12-13T10:19:05Z",
+          serverReceivedAt: "2026-12-13T10:19:20Z",
+          dutyAcknowledgement: {
+            acknowledgedAt: "2026-12-13T10:19:30Z",
+            acknowledgedByActorId: "DUTY-TEST-01",
+          },
+          updatedAt: "2026-12-13T10:19:40Z",
+        },
+        timeline: [
+          {
+            timelineId: "TL-AND-001",
+            sosEventId: "SOS-ANDROID-001",
+            eventType: "duty_acknowledged",
+            actorType: "ops",
+            actorId: "DUTY-TEST-01",
+            occurredAt: "2026-12-13T10:19:30Z",
+            recordedAt: "2026-12-13T10:19:30Z",
+            payload: {},
+          },
+        ],
+      });
+
+      // 4a. Positive control: valid SOS event + timeline + meta.timestamp + matching scenario/platform readback sources pass
+      const validSosTimelineAndSources = runRound7Case(
+        (b) => {
+          b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+            toSnakeCaseApiEnvelope(
+              makeValidSosReadback(),
+              "REQ-SOS-01",
+              "2026-12-13T10:19:45Z",
+            ),
+          );
+        },
+        (idx, p) => {
+          const sr = p.server_readback as Record<string, unknown>;
+          if (idx === 16) {
+            sr.source = "fcm_delivery_receipt";
+            return true;
+          }
+          if (idx === 17) {
+            sr.source = "apns_delivery_receipt";
+            return true;
+          }
+          if (idx === 18) {
+            sr.source = "driver_sos_api_readback";
+            return true;
+          }
+          return false;
+        },
+      );
+      expect(validSosTimelineAndSources.passed).toBe(true);
+      expect(validSosTimelineAndSources.liveAcceptanceEligible).toBe(true);
+      expect(validSosTimelineAndSources.canAutoRecordAcceptance).toBe(false);
+      expect(validSosTimelineAndSources.errors).toEqual([]);
+
+      // 4b. timeline[0].sosEventId="SOS-IOS-001" must fail
+      const timelineIdMismatch = runRound7Case((b) => {
+        const data = makeValidSosReadback();
+        data.timeline[0]!.sosEventId = "SOS-IOS-001";
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(data, "REQ-SOS-02", "2026-12-13T10:19:45Z"),
+        );
+      });
+      expect(timelineIdMismatch.passed).toBe(false);
+      expect(timelineIdMismatch.liveAcceptanceEligible).toBe(false);
+      expect(timelineIdMismatch.canAutoRecordAcceptance).toBe(false);
+
+      // 4c. timeline[0].occurredAt & recordedAt on previous day (2026-12-12) must fail
+      const timelinePrevDay = runRound7Case((b) => {
+        const data = makeValidSosReadback();
+        data.timeline[0]!.occurredAt = "2026-12-12T10:19:30Z";
+        data.timeline[0]!.recordedAt = "2026-12-12T10:19:30Z";
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(data, "REQ-SOS-03", "2026-12-13T10:19:45Z"),
+        );
+      });
+      expect(timelinePrevDay.passed).toBe(false);
+      expect(timelinePrevDay.liveAcceptanceEligible).toBe(false);
+      expect(timelinePrevDay.canAutoRecordAcceptance).toBe(false);
+
+      // 4d. API meta.timestamp earlier than originalTriggeredAt (10:19:00Z < 10:19:05Z) must fail
+      const earlyMetaTs = runRound7Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            makeValidSosReadback(),
+            "REQ-SOS-04",
+            "2026-12-13T10:19:00Z",
+          ),
+        );
+      });
+      expect(earlyMetaTs.passed).toBe(false);
+      expect(earlyMetaTs.liveAcceptanceEligible).toBe(false);
+      expect(earlyMetaTs.canAutoRecordAcceptance).toBe(false);
+
+      // 4e. Android SOS attachment [18].server_readback.source="apns_delivery_receipt" must fail
+      const sosPushReceipt = runRound7Case(undefined, (idx, p) => {
+        if (idx === 18) {
+          (p.server_readback as Record<string, unknown>).source =
+            "apns_delivery_receipt";
+          return true;
+        }
+        return false;
+      });
+      expect(sosPushReceipt.passed).toBe(false);
+      expect(sosPushReceipt.liveAcceptanceEligible).toBe(false);
+      expect(sosPushReceipt.canAutoRecordAcceptance).toBe(false);
+      expect(sosPushReceipt.errors.map((e) => e.code)).toContain(
+        "INCOMPATIBLE_SERVER_READBACK_SOURCE",
+      );
+
+      // 4f. All 22 attachments using "apns_delivery_receipt" must fail
+      const allPushReceipt = runRound7Case(undefined, (_idx, p) => {
+        (p.server_readback as Record<string, unknown>).source =
+          "apns_delivery_receipt";
+        return true;
+      });
+      expect(allPushReceipt.passed).toBe(false);
+      expect(allPushReceipt.liveAcceptanceEligible).toBe(false);
+      expect(allPushReceipt.errors.map((e) => e.code)).toContain(
+        "INCOMPATIBLE_SERVER_READBACK_SOURCE",
+      );
+
+      // 4g. Android push attachment [16] using iOS "apns_delivery_receipt" must fail
+      const androidApnsPush = runRound7Case(undefined, (idx, p) => {
+        if (idx === 16) {
+          (p.server_readback as Record<string, unknown>).source =
+            "apns_delivery_receipt";
+          return true;
+        }
+        return false;
+      });
+      expect(androidApnsPush.passed).toBe(false);
+      expect(androidApnsPush.liveAcceptanceEligible).toBe(false);
+      expect(androidApnsPush.errors.map((e) => e.code)).toContain(
+        "INCOMPATIBLE_SERVER_READBACK_SOURCE",
+      );
+    });
+
+    it("detects and redacts onboarding registration code labels and GeoJSON Point coordinates across diagnostics without echoing", () => {
+      const enDeviceReg = "Device registration code: 998877";
+      const zhReg = "註冊代碼：998877";
+      const enSixDigitReg = "Six-digit registration code: 998877";
+      const geoPointObj = {
+        type: "Point",
+        coordinates: [121.5654, 25.033],
+      };
+      const geoPointStr = JSON.stringify(geoPointObj);
+
+      // 5a & 5b. Main or attachment [2].note with onboarding registration code labels must fail
+      for (const secretText of [enDeviceReg, zhReg]) {
+        const mainRes = runRound7Case((b) => {
+          (b.scenarios[2] as unknown as Record<string, unknown>).note =
+            secretText;
+        });
+        expect(mainRes.passed).toBe(false);
+        expect(mainRes.liveAcceptanceEligible).toBe(false);
+        expect(mainRes.canAutoRecordAcceptance).toBe(false);
+        expect(mainRes.errors.map((e) => e.code)).toContain(
+          "SENSITIVE_DATA_LEAK",
+        );
+
+        const attRes = runRound7Case(undefined, (idx, p) => {
+          if (idx === 2) {
+            p.note = secretText;
+            return true;
+          }
+          return false;
+        });
+        expect(attRes.passed).toBe(false);
+        expect(attRes.liveAcceptanceEligible).toBe(false);
+        expect(attRes.errors.map((e) => e.code)).toContain(
+          "SENSITIVE_DATA_LEAK",
+        );
+      }
+
+      // 5c. Main [2].observed_client appending "Six-digit registration code: 998877" must fail
+      const sixDigitRes = runRound7Case((b) => {
+        b.scenarios[2]!.observed_client = `${b.scenarios[2]!.observed_client}; ${enSixDigitReg}`;
+      });
+      expect(sixDigitRes.passed).toBe(false);
+      expect(sixDigitRes.liveAcceptanceEligible).toBe(false);
+      expect(sixDigitRes.errors.map((e) => e.code)).toContain(
+        "SENSITIVE_DATA_LEAK",
+      );
+
+      // 5d. Structural [4].navigation_detail.point = GeoJSON Point must fail & redactDriverEvidenceObject masks coordinates
+      const structuralGeo = runRound7Case((b) => {
+        (
+          b.scenarios[4]!.navigation_detail as unknown as Record<
+            string,
+            unknown
+          >
+        ).point = geoPointObj;
+      });
+      expect(structuralGeo.passed).toBe(false);
+      expect(structuralGeo.liveAcceptanceEligible).toBe(false);
+      expect(structuralGeo.errors.map((e) => e.code)).toContain(
+        "SENSITIVE_DATA_LEAK",
+      );
+      expect(structuralGeo.sensitiveLeaks.map((l) => l.category)).toContain(
+        "forbidden_key:coordinates",
+      );
+      expect(redactDriverEvidenceObject(geoPointObj)).toEqual({
+        type: "Point",
+        coordinates: "[REDACTED]",
+      });
+
+      // 5e. Stringified GeoJSON Point in [4].observed_client must fail
+      const stringifiedGeo = runRound7Case((b) => {
+        b.scenarios[4]!.observed_client = `${b.scenarios[4]!.observed_client} ${geoPointStr}`;
+      });
+      expect(stringifiedGeo.passed).toBe(false);
+      expect(stringifiedGeo.liveAcceptanceEligible).toBe(false);
+      expect(stringifiedGeo.errors.map((e) => e.code)).toContain(
+        "SENSITIVE_DATA_LEAK",
+      );
+      expect(stringifiedGeo.sensitiveLeaks.map((l) => l.category)).toContain(
+        "raw_gps_coordinates",
+      );
+
+      // 5f. Blocking unverifiedDeclaration message must never echo raw 998877, 121.5654, or 25.033
+      for (const [msg, rawTokens] of [
+        [enDeviceReg, ["998877"]],
+        [zhReg, ["998877"]],
+        [geoPointStr, ["121.5654", "25.033"]],
+      ] as const) {
+        const redactedText = redactDriverEvidenceText(msg);
+        for (const tok of rawTokens) {
+          expect(redactedText).not.toContain(tok);
+        }
+        const declRes = runRound7Case((b) => {
+          b.unverifiedDeclarations = [
+            {
+              gate: "bundle",
+              path: "$",
+              code: "NO_PROOF",
+              blocksLiveAcceptance: true,
+              message: msg,
+            },
+          ];
+        });
+        expect(declRes.passed).toBe(false);
+        expect(declRes.canAutoRecordAcceptance).toBe(false);
+        const summary = formatEvaluationFailureSummary(declRes);
+        for (const tok of rawTokens) {
+          expect(summary).not.toContain(tok);
+          for (const err of declRes.errors) {
+            expect(err.message).not.toContain(tok);
+          }
+          for (const item of declRes.unverifiedItems) {
+            expect(item.message).not.toContain(tok);
+          }
+        }
+      }
+
+      // 5g. Positive control: [REDACTED] placeholders pass cleanly
+      const redactedControl = runRound7Case(
+        (b) => {
+          (b.scenarios[2] as unknown as Record<string, unknown>).note =
+            "Device registration code: [REDACTED]；註冊代碼：[REDACTED]";
+          b.scenarios[2]!.observed_client = `${b.scenarios[2]!.observed_client}; Six-digit registration code: [REDACTED]`;
+          (
+            b.scenarios[4]!.navigation_detail as unknown as Record<
+              string,
+              unknown
+            >
+          ).point = {
+            type: "Point",
+            coordinates: "[REDACTED]",
+          };
+          b.scenarios[4]!.observed_client = `${b.scenarios[4]!.observed_client} {"type":"Point","coordinates":"[REDACTED_COORDINATES]"}`;
+        },
+        (idx, p) => {
+          if (idx === 2) {
+            p.note =
+              "Device registration code: [REDACTED]；註冊代碼：[REDACTED]";
+            return true;
+          }
+          if (idx === 4 && isRecordLike(p.navigation_detail)) {
+            p.navigation_detail.point = {
+              type: "Point",
+              coordinates: "[REDACTED]",
+            };
+            return true;
+          }
+          return false;
+        },
+      );
+      expect(redactedControl.passed).toBe(true);
+      expect(redactedControl.liveAcceptanceEligible).toBe(true);
+      expect(redactedControl.canAutoRecordAcceptance).toBe(false);
+      expect(redactedControl.sensitiveLeaks).toEqual([]);
+      expect(redactedControl.errors).toEqual([]);
+      expect(
+        redactDriverEvidenceObject({
+          type: "Point",
+          coordinates: "[REDACTED]",
+        }),
+      ).toEqual({
+        type: "Point",
+        coordinates: "[REDACTED]",
+      });
+    });
+  });
 });
+
+function isRecordLike(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
