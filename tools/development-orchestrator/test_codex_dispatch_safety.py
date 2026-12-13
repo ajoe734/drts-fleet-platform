@@ -1315,6 +1315,23 @@ class DispatchSafetyTests(unittest.TestCase):
     def test_startup_exit_precedes_retry_reloaded_to_same_model(self):
         self._check_startup_before_retry("new")
 
+    def test_startup_exit_cools_original_model_after_failed_lane_reloads(self):
+        state, parent, sibling = self._startup_retry_pair()
+        self.local.write_text(json.dumps({"providers": {"codex2": {"codex": {"model": "new"}}}}))
+        self.assertIs(self.reload.poll(self.config), self.config)
+        self.config = self.reload.poll(self.config)
+        self.assertEqual(self.config["providers"]["codex2"]["codex"]["model"], "new")
+        state = self._chair_exit(state, self._model_rejection(sibling), seconds=6)
+        self.assertEqual(self.spawn.call_count, 2)
+        state = self._chair_tick(66)
+        self.assertEqual(state["workers"][parent["run_id"]]["status"], "retry_backoff")
+        resumed, = (w for w in state["workers"].values() if w["status"] == "running")
+        self.assertEqual((resumed["queue_event_id"], resumed["metadata"]["codex_model"]),
+                         (sibling["queue_event_id"], "new"))
+        self.assertEqual(self.spawn.call_count, 3)
+        self._assert_task_retried(self._chair_tick(306), parent)
+        self.assertEqual(self.spawn.call_count, 4)
+
     def test_startup_exit_allows_retry_on_different_model(self):
         state, parent, sibling = self._startup_retry_pair("new")
         state = self._chair_exit(state, self._model_rejection(sibling), seconds=6)
