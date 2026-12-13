@@ -381,15 +381,17 @@ function dispatchVoiceApiSimRequest({ normalizedMethod, pathname, body, state })
     return {
       status: 200,
       body: {
-        sessionId,
-        callAuthorityToken,
-        epoch: 1,
-        expiresIn: 3600,
-        lineBindingId: `line_${randomUUID().slice(0, 8)}`,
-        brandId: "brand_sim_tw",
-        carrierLegId,
-        lineCapability: buildCapabilityEnvelope({ sessionId, resourceScopeId }),
-        recordingEligible: false,
+        data: {
+          sessionId,
+          callAuthorityToken,
+          epoch: 1,
+          expiresIn: 3600,
+          lineBindingId: `line_${randomUUID().slice(0, 8)}`,
+          brandId: "brand_sim_tw",
+          carrierLegId,
+          lineCapability: buildCapabilityEnvelope({ sessionId, resourceScopeId }),
+          recordingEligible: false,
+        },
       },
     };
   }
@@ -404,11 +406,13 @@ function dispatchVoiceApiSimRequest({ normalizedMethod, pathname, body, state })
     return {
       status: 200,
       body: {
-        claims: {
-          principalId: "voice-media-worker",
-          sessionId: session?.sessionId || randomUUID(),
-          epoch: 1,
-          scope: undefined,
+        data: {
+          claims: {
+            principalId: "voice-media-worker",
+            sessionId: session?.sessionId || randomUUID(),
+            epoch: 1,
+            scope: undefined,
+          },
         },
       },
     };
@@ -422,7 +426,24 @@ function dispatchVoiceApiSimRequest({ normalizedMethod, pathname, body, state })
     const resourceScopeId = payload.resourceScopeId || randomUUID();
     return {
       status: 200,
-      body: buildCapabilityEnvelope({ sessionId, resourceScopeId }),
+      body: {
+        data: buildCapabilityEnvelope({ sessionId, resourceScopeId }),
+      },
+    };
+  }
+
+  if (
+    normalizedMethod === "POST" &&
+    pathname === "/callcenter/voice/pbx-carrier-recovery"
+  ) {
+    return {
+      status: 200,
+      body: {
+        data: {
+          candidates: [],
+          nextHandoffId: null,
+        },
+      },
     };
   }
 
@@ -442,7 +463,7 @@ function dispatchVoiceApiSimRequest({ normalizedMethod, pathname, body, state })
       providerResponseId: payload.trustedContext?.providerResponseId || null,
       at: new Date().toISOString(),
     });
-    return { status: 200, body: result };
+    return { status: 200, body: { data: result } };
   }
 
   const readbackMatch =
@@ -457,12 +478,46 @@ function dispatchVoiceApiSimRequest({ normalizedMethod, pathname, body, state })
     return {
       status: 200,
       body: {
-        armed: true,
-        confirmationId,
-        playbackSequence: payload.playbackSequence || seq,
-        playbackGeneration: payload.playbackGeneration || 1,
+        data: {
+          armed: true,
+          confirmationId,
+          playbackSequence: payload.playbackSequence || seq,
+          playbackGeneration: payload.playbackGeneration || 1,
+        },
       },
     };
+  }
+
+  const carrierRecoverySessionMatch =
+    /^\/callcenter\/voice\/sessions\/([^/]+)\/pbx-carrier-recovery$/.exec(
+      pathname,
+    );
+  if (normalizedMethod === "POST" && carrierRecoverySessionMatch) {
+    return { status: 200, body: { data: { bound: true } } };
+  }
+
+  const handoffRecoveryMatch =
+    /^\/callcenter\/voice\/sessions\/([^/]+)\/pbx-handoff-recovery$/.exec(
+      pathname,
+    );
+  if (normalizedMethod === "POST" && handoffRecoveryMatch) {
+    return { status: 200, body: { data: { binding: null } } };
+  }
+
+  const handoffReservationMatch =
+    /^\/callcenter\/voice\/sessions\/([^/]+)\/pbx-handoff-reservation$/.exec(
+      pathname,
+    );
+  if (normalizedMethod === "POST" && handoffReservationMatch) {
+    return { status: 200, body: { data: { reservation: null } } };
+  }
+
+  const handoffCloseMatch =
+    /^\/callcenter\/voice\/sessions\/([^/]+)\/pbx-handoff-carrier-close$/.exec(
+      pathname,
+    );
+  if (normalizedMethod === "POST" && handoffCloseMatch) {
+    return { status: 200, body: { data: { sessionClosed: true } } };
   }
 
   const sessionReadMatch = /^\/callcenter\/voice\/sessions\/([^/]+)$/.exec(
@@ -474,26 +529,28 @@ function dispatchVoiceApiSimRequest({ normalizedMethod, pathname, body, state })
     return {
       status: 200,
       body: {
-        session: {
-          voiceSessionId: sessionId,
-          resourceScopeId: s?.resourceScopeId || randomUUID(),
-          providerAccountId: s?.providerAccountId || "carrier-trunk",
-          routeProfileVersion: 1,
-          leaseEpoch: 1,
-          sessionVersion: 1,
-          inputEpoch: 1,
-          controlOwner: "ai",
-          dialogState: "active",
-          mediaState: "connected",
-          pendingInput: false,
-          lastAppliedControlSequence: 0,
+        data: {
+          session: {
+            voiceSessionId: sessionId,
+            resourceScopeId: s?.resourceScopeId || randomUUID(),
+            providerAccountId: s?.providerAccountId || "carrier-trunk",
+            routeProfileVersion: 1,
+            leaseEpoch: 1,
+            sessionVersion: 1,
+            inputEpoch: 1,
+            controlOwner: "ai",
+            dialogState: "active",
+            mediaState: "connected",
+            pendingInput: false,
+            lastAppliedControlSequence: 0,
+          },
         },
       },
     };
   }
 
   if (pathname.startsWith("/callcenter/voice/")) {
-    return { status: 200, body: { ok: true } };
+    return { status: 200, body: { data: { ok: true } } };
   }
 
   return { status: 404, body: { message: "sim_api_not_found" } };

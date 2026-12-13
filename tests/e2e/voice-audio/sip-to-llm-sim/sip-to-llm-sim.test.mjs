@@ -169,8 +169,8 @@ test("Voice API sim gateway satisfies PBX admission, capability claims, tool exe
     state,
   });
   assert.equal(admit.status, 200);
-  const sid = admit.body.sessionId;
-  assert.ok(admit.body.lineCapability.claims.scopes.includes("knowledge_search"));
+  const sid = admit.body.data.sessionId;
+  assert.ok(admit.body.data.lineCapability.claims.scopes.includes("knowledge_search"));
 
   const getSess = handleVoiceApiSimRequest({
     method: "GET",
@@ -178,20 +178,29 @@ test("Voice API sim gateway satisfies PBX admission, capability claims, tool exe
     state,
   });
   assert.equal(getSess.status, 200);
-  assert.equal(getSess.body.session.voiceSessionId, sid);
-  assert.equal(getSess.body.session.controlOwner, "ai");
-  assert.equal(getSess.body.session.dialogState, "active");
-  assert.equal(getSess.body.session.mediaState, "connected");
+  assert.equal(getSess.body.data.session.voiceSessionId, sid);
+  assert.equal(getSess.body.data.session.controlOwner, "ai");
+  assert.equal(getSess.body.data.session.dialogState, "active");
+  assert.equal(getSess.body.data.session.mediaState, "connected");
   assert.ok(state.requestCounts["GET /callcenter/voice/sessions/:id 200"] >= 1);
+
+  const recovery = handleVoiceApiSimRequest({
+    method: "POST",
+    pathname: "/callcenter/voice/pbx-carrier-recovery",
+    body: { instance: "sim", afterHandoffId: null },
+    state,
+  });
+  assert.equal(recovery.status, 200);
+  assert.ok(Array.isArray(recovery.body.data.candidates));
 
   const verify = handleVoiceApiSimRequest({
     method: "POST",
     pathname: "/callcenter/voice/pbx/call-authority/verify",
-    body: { token: admit.body.callAuthorityToken, operation: "admit" },
+    body: { token: admit.body.data.callAuthorityToken, operation: "admit" },
     state,
   });
   assert.equal(verify.status, 200);
-  assert.equal(verify.body.claims.sessionId, sid);
+  assert.equal(verify.body.data.claims.sessionId, sid);
 
   const kb = handleVoiceApiSimRequest({
     method: "POST",
@@ -200,7 +209,7 @@ test("Voice API sim gateway satisfies PBX admission, capability claims, tool exe
     state,
   });
   assert.equal(kb.status, 200);
-  assert.equal(kb.body.outcome, "ok");
+  assert.equal(kb.body.data.outcome, "ok");
 
   const prep = handleVoiceApiSimRequest({
     method: "POST",
@@ -208,8 +217,8 @@ test("Voice API sim gateway satisfies PBX admission, capability claims, tool exe
     body: { toolCall: { name: "prepare_booking", args: {} } },
     state,
   });
-  assert.equal(prep.body.outcome, "ok");
-  assert.ok(prep.body.data.proposal_ref);
+  assert.equal(prep.body.data.outcome, "ok");
+  assert.ok(prep.body.data.data.proposal_ref);
 
   const arm = handleVoiceApiSimRequest({
     method: "POST",
@@ -218,5 +227,5 @@ test("Voice API sim gateway satisfies PBX admission, capability claims, tool exe
     state,
   });
   assert.equal(arm.status, 200);
-  assert.equal(arm.body.armed, true);
+  assert.equal(arm.body.data.armed, true);
 });
