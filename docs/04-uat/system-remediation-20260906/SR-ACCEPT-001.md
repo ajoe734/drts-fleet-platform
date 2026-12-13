@@ -2,6 +2,8 @@
 
 核對基準 `a9fe501a14bc84e17fd06f0c7728892095e9c16d`。看板時間 2026-12-13T10:26:39Z。
 
+> **SR-ACCEPT-001-DEV 前置版（非正式總驗收）**：原卡 `SR-ACCEPT-001` 仍為 `todo`，其 `full_system_candidate_sha`、`full_system_role_journey_evidence` 未取得。本檔由 Pi 從 `/home/lupin/.local/state/development-supervisor/work/docs/04-uat/system-remediation-20260906/SR-ACCEPT-001.md` 取回；原始草稿 SHA256 `081d6ca08401535eb1abba2ac5254d7882e5dd9cb644c4a89dcedfe0d47c463e`，未刪除原草稿的前置索引、R5 型別查證順序或 PostgreSQL 收據定位。接回位置是本檔的前置表、問題映射與下方的待驗清單，合併後供原卡 owner 參照；本卡不代行原卡的遠端操作或 acceptance 簽收。
+
 ## 尚待核實的前置
 
 共 107 項，15 項仍在活動看板，92 項已核對歸檔欄位，詳見下節。下表的版本僅證明已進入基準。
@@ -37,6 +39,10 @@
 | SR-LIVE-GLOBAL-UX-20261007 | 555a7f697f1a8aad07c56ceab2b1d836f7903313 | [37591870255 / 112695660950](https://github.com/ajoe734/drts-fleet-platform/actions/runs/37591870255/job/112695660950) |
 | PAX-SMS-PROVIDER-20261009 | fe549b07fd8d18e25f074c5d84c7d551fa152a28 | [40160975243 / 121072276816](https://github.com/ajoe734/drts-fleet-platform/actions/runs/40160975243/job/121072276816) |
 | DOC-LIVE-RUNNER-UPGRADE-20261005 | 992975969b8e32c402d9a776ee7b090c20724a82 | [37558971498 / 112592020246](https://github.com/ajoe734/drts-fleet-platform/actions/runs/37558971498/job/112592020246) |
+
+### 開發任務的唯讀重核（2026-12-13T12:01Z）
+
+對原卡 `ai-status.sh show SR-ACCEPT-001` 取得的 **107 個相依 ID** 逐項與本檔表格比對，無遺漏或重複：從 canonical `/home/lupin/workspace/drts-fleet-platform/ai-task-archive.jsonl` 以 ID 查得 92 筆 `done`；其餘 15 筆用同一 release 的 `ai-status.sh show <ID>` 唯讀核對，**11 blocked、4 acceptance、0 done**。上表的 15 個狀態與 merge SHA 均符合活動看板，7 個有候選的活動項 `candidate_sha = reviewed_sha = ci_sha`、`ci_status = success`，run/job URL 與表格相符。`git rev-list a9fe501a14bc84e17fd06f0c7728892095e9c16d` 含 92 筆歸檔來源項及 7 筆活動項記載的 merge SHA；沒有 merge SHA 的 8 筆不可捏造版本。此為 **本機 Git 物件／看板欄位核對**，不是對遠端 CI、部署、provider 或角色操作的重跑；基準為已在本工作分支歷史中的祖先，不等同最新正式環境版本。
 
 ## 歸檔前置的版本核對
 
@@ -239,6 +245,19 @@
 | N12 | C105 |
 | N13 | C134 |
 | N14 | C134 |
+
+### 來源／覆蓋重核與尚缺證據（2026-12-13T12:01Z）
+
+原始 30 筆 `source/findings.json` 的 `編號`（R01–R30）、新增 14 筆 `source/new-gaps.json` 的 `ID`（N01–N14）構成 44 個不同來源 ID；`source/capabilities.json` 的 `ID` 與 `coverage.json` 的 134 個鍵完全一致。逐筆反查 `coverage.json[*].source_refs`，上表 44 行與反向映射完全相等，沒有未知、重複或未連結的問題 ID。**52/134** 能力有至少一筆上述問題來源，另 **82/134** 的 `source_refs` 為空：它們仍列在 134 項總驗收內，不能以「不在 44 問題中」作為 pass／exclusion。`coverage.json` 的 `implementation_tasks` 和 `verification_tasks` 是工作規劃索引，不是該能力的同版通過收據；`source/*` 記錄當時的故障、需求與限制，不能當作修復後的操作結果。
+
+本輪未取得 44 問題逐例修復的遠端執行結果、134 能力逐項 `pass` 或具理由的 `deferred-excluded`、R5 同版 PostgreSQL 逐例通過／略過及擴大匯入 TypeScript 診斷處置、全系統候選版本、正式環境角色旅程和真機／provider 收據。上方既有歸檔與七項活動表只提供**版本與收據索引**；原卡仍須用原 run/job/artifact 查證實際案例結果並以同一完整候選版本關聯環境證據。
+
+| SR-ACCEPT-001-DEV 驗收項 | 依據／本檔位置 | 本輪唯讀舊草稿 → 前置版查證 | 檢查與結果 | 仍待原卡／候選流程 |
+| --- | --- | --- | --- | --- |
+| 107 前置版本與狀態 | `ai-status.sh show SR-ACCEPT-001`、`ai-task-archive.jsonl`；前置兩表及歸檔 88+4 表 | 草稿 107（92+15）；本輪逐 ID 對表、merge 祖先、候選／獨審／CI 欄位一致 | 限時離線唯讀核對；92 done、11 blocked、4 acceptance；未作動態產品測試 | 原卡 15 個活動任務及正式環境驗收 |
+| 44 問題／134 能力 | `source/findings.json`、`source/new-gaps.json`、`source/capabilities.json`、`coverage.json`；上表 | 草稿 44 行保留；本輪 44/44 映射、134/134 ID 一致，52 有問題來源、82 無問題來源 | 限時離線 JSON／映射斷言；不是能力測試 | 逐能力通過或具來源理由的排除證據；逐問題執行收據 |
+| R5 型別與 PostgreSQL | R5 候選 `fee0b9edbb7cfad8856b08ce245e609708228224` 的工作流程及上方「R5」兩節 | 草稿所記 330 pass／15 PG 未執行／tsc exit 2 原文保留；本輪僅靜態比對候選工作流程與腳本，沒有重新取得結果 | 靜態定位 `ci.yml`／`ci-integ.yml`、`package.json`；PG／型別同範圍重驗 **未執行** | 原 run 39358325600 的 job、逐例結果、210 診斷處置及同候選結果 |
+| 文件差異、同候選 CI／獨審 | 本檔及下方交接說明 | 原草稿 hash 相符，先以獨立 WIP 提交保存，新增前置版界線與查證 | `git diff --check`（含新檔：先 `git add` 後 `git diff --cached --check`）及限時斷言；CI／Codex2 審查在交接後核對 | 同 SHA CI、獨立審查與 merge 由 candidate lifecycle 記錄，不在本文預先宣稱通過 |
 
 ## 結案核對
 
