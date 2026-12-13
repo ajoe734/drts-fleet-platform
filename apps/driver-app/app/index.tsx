@@ -1656,7 +1656,13 @@ export default function WorkspaceIndex() {
     () => summarizeWorkspaceTasks(workspace.taskViews),
     [workspace.taskViews],
   );
-  const externalPresences = workspace.platformSummary?.presences ?? [];
+  const externalPresences = useMemo(
+    () =>
+      (workspace.platformSummary?.presences ?? []).filter(
+        (record) => record.bindingState !== "not_bound",
+      ),
+    [workspace.platformSummary?.presences],
+  );
   const adapterStatuses = workspace.platformSummary?.adapterStatuses ?? [];
   const adapterStatusByCode = useMemo(
     () =>
