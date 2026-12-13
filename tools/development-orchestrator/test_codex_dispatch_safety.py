@@ -358,7 +358,7 @@ class DispatchSafetyTests(unittest.TestCase):
 
     def test_chair_approval_rotates_from_queued_incompatible_model(self):
         self._chair_setup(secondary="old")
-        state = self._chair_tick(0, approval=True)
+        self._chair_tick(0, approval=True)
         queue = runtime.queue_repository(self.config)
         event, = queue.load()
         event["metadata"]["model_preference"] = "old"
@@ -449,14 +449,15 @@ class DispatchSafetyTests(unittest.TestCase):
         runtime.resolve_approval(self.config, "A", decision="deny")
         if guard != "quota":
             self.config = self._reload_primary()
-        for seconds in (67, 130):
-            state = self._chair_tick(seconds, paused=guard == "quota")
+        after_resolution = self._chair_tick(67, paused=guard == "quota")
+        state = self._chair_tick(130, paused=guard == "quota")
         state["resource_guard"]["memory_pressure_some_avg10"] = 0
         state["disk_guard"]["dispatch_blocked"] = False
         runtime.save_runtime_state(self.config, state)
         for seconds in (185, 245):
             state = self._chair_tick(seconds)
         self._assert_retired_approval(state, event_id, 0)
+        self._assert_retired_approval(after_resolution, event_id, 0)
 
     def test_chair_approval_resolved_during_resource_wait(self):
         self._check_resolved_after_deferral("memory")
@@ -467,9 +468,9 @@ class DispatchSafetyTests(unittest.TestCase):
     def test_chair_approval_resolved_during_quota_wait(self):
         self._check_resolved_after_deferral("quota")
 
-    def _chair_scheduled_retry(self, *, slots=2):
+    def _chair_scheduled_retry(self, *, slots=2, models=("new",)):
         self.config["ready_dispatcher"] = {"max_tasks_per_agent": slots}
-        self._chair_setup(secondary="old", models=("new", "other"))
+        self._chair_setup(secondary="old", models=models)
         original = self._chair_tick(0, approval=True)["chair_review"]["active_review"]
         self.config = self._reload_primary()
         state = self._chair_tick(65)
@@ -511,7 +512,7 @@ class DispatchSafetyTests(unittest.TestCase):
             self._assert_approval_worker(state, "codex", 2)
 
     def test_chair_approval_retry_rotates_away_from_paused_pool(self):
-        original = self._chair_scheduled_retry()
+        original = self._chair_scheduled_retry(models=("new", "other"))
         self._pause_new_pool(runtime.load_runtime_state(self.config), 3600)
         state = self._chair_tick(130, paused=True)
         self.assertEqual(state["chair_review"]["active_review"], original)
@@ -521,6 +522,20 @@ class DispatchSafetyTests(unittest.TestCase):
             state = self._chair_tick(seconds, paused=True)
             self.assertNotIn(original["queue_event_id"], state["queue"]["events"])
             self._assert_approval_worker(state, "codex2", 2)
+
+    def test_chair_approval_retry_keeps_quota_delay_without_alternative(self):
+        original = self._chair_scheduled_retry()
+        self._pause_new_pool(runtime.load_runtime_state(self.config), 80)
+        # The pool resets at 145. A quota deferral at 130 uses the configured
+        # dispatch delay (15s), even when a retry transfers back to the queue.
+        for seconds in (130, 140):
+            state = self._chair_tick(seconds, paused=True)
+            self.assertEqual(state["chair_review"]["active_review"], original)
+            self.spawn.assert_called_once()
+        for seconds in (146, 148):
+            state = self._chair_tick(seconds)
+            self.assertEqual(state["chair_review"]["active_review"], original)
+            self._assert_approval_worker(state, "codex", 2)
 
     def test_chair_approval_pending_through_backoff_tick(self):
         original = self._chair_scheduled_retry()
