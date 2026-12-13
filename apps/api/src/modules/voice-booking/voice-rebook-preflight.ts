@@ -63,9 +63,7 @@ function normalizedTiming(timing: Booking["timing"]) {
 
 // Enterprise reservations can predate the qualification snapshot. Never
 // substitute order creation time for a missing or conflicting pickup time.
-export function originalTiming(
-  order: OwnedOrderRecord,
-): Booking["timing"] | null {
+function originalTiming(order: OwnedOrderRecord): Booking["timing"] | null {
   const q = order.bookingQualification;
   const start = order.reservationWindowStart;
   const mode = q?.timingMode ?? order.timingMode;
@@ -94,6 +92,21 @@ export function originalTiming(
     : null;
 }
 
+export function originalPickupTime(order: OwnedOrderRecord | null) {
+  const timing = order && originalTiming(order);
+  return {
+    timing_mode: timing?.mode ?? null,
+    requested_at:
+      timing?.mode === "scheduled"
+        ? timing.pickup_at
+        : timing?.mode === "on_demand"
+          ? (order?.bookingQualification?.requestedAt ??
+            order?.createdAt ??
+            null)
+          : null,
+  };
+}
+
 export function originalLuggageCount(order: OwnedOrderRecord) {
   const count = order.bookingRequirements?.luggageCount;
   if (
@@ -120,7 +133,7 @@ export function matchesOriginalRoute(
       return true;
     const from = order[key];
     const to = qualification[key].address;
-    const entrance = order.bookingQualification?.[key].entranceId;
+    const entrance = order.bookingQualification?.[key]?.entranceId;
     return (
       !!from?.address &&
       from.lat === to.lat &&
@@ -365,6 +378,7 @@ export interface RebookBinding {
   attemptRef: string;
   bookingRef: string;
   originalVersion: number;
+  originalStatus: OwnedOrderRecord["status"];
   originalHash: string;
   qualificationHash: string;
   product: BookingQualification["serviceProductCode"];

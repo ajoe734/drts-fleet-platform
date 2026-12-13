@@ -22,7 +22,7 @@ import {
   matchesRequest,
   matchesOriginalRoute,
   originalLuggageCount,
-  originalTiming,
+  originalPickupTime,
   isReplacementTask,
   replacementTaskRef,
   originalConditions,
@@ -1139,14 +1139,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         dispatch_announcement: proj?.announcement ?? null,
         pickup_address: order?.pickup?.address ?? null,
         dropoff_address: order?.dropoff?.address ?? null,
-        requested_at:
-          timing?.mode === "scheduled"
-            ? timing.pickup_at
-            : timing?.mode === "on_demand"
-              ? (order?.bookingQualification?.requestedAt ??
-                order?.createdAt ??
-                null)
-              : null,
+        ...originalPickupTime(order),
       });
     }
     return this.ok("list_bookings", { bookings: items }, corr);
@@ -1183,7 +1176,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
-    const timing = order && originalTiming(order);
     return this.ok(
       "get_booking",
       {
@@ -1202,20 +1194,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         passenger_count: order?.bookingRequirements?.passengerCount ?? null,
         luggage_count: order ? originalLuggageCount(order) : null,
         luggage_size: order?.bookingRequirements?.luggageSize ?? null,
-        timing_mode: timing?.mode ?? null,
         required_capabilities:
           order?.bookingRequirements?.requiredCapabilities ?? null,
         dispatch_announcement: proj?.announcement ?? null,
         pickup_address: order?.pickup?.address ?? null,
         dropoff_address: order?.dropoff?.address ?? null,
-        requested_at:
-          timing?.mode === "scheduled"
-            ? timing.pickup_at
-            : timing?.mode === "on_demand"
-              ? (order?.bookingQualification?.requestedAt ??
-                order?.createdAt ??
-                null)
-              : null,
+        ...originalPickupTime(order),
         data_as_of: new Date().toISOString(),
       },
       corr,
@@ -1551,6 +1535,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       attemptRef: request.attemptRef,
       bookingRef,
       originalVersion: order.aggregateVersion,
+      originalStatus: order.status,
       originalHash: originalConditions(order),
       qualificationHash: qualificationHash(result),
       product: q.serviceProductCode,
@@ -2907,7 +2892,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           !original ||
           original.orderId !== rebook.bookingRef ||
           original.status !== "cancelled" ||
-          original.aggregateVersion !== rebook.originalVersion + 1
+          original.aggregateVersion !== rebook.originalVersion + 1 ||
+          // Cancellation changes status and version. The trip that was
+          // authorized must still match the preview on the second step.
+          originalConditions({
+            ...original,
+            status: rebook.originalStatus,
+            aggregateVersion: rebook.originalVersion,
+          }) !== rebook.originalHash
         ) {
           return {
             ok: false,

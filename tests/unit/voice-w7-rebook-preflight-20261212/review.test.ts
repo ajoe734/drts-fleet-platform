@@ -228,6 +228,31 @@ describe("Codex review of 8ddf5b137", () => {
     },
   );
 
+  it("uses the same pickup time for the list and the booking", async () => {
+    const h = fixture();
+    const list = await h.run("list_bookings", {});
+    expect(list.data.bookings).toContainEqual(
+      expect.objectContaining({
+        booking_ref: "original",
+        timing_mode: "scheduled",
+        requested_at: h.order.reservationWindowStart,
+      }),
+    );
+    const get = await h.run("get_booking", { booking_ref: "original" });
+    expect(get.data.requested_at).toBe(h.order.reservationWindowStart);
+  });
+
+  it("does not recreate a trip whose conditions drifted after cancellation", async () => {
+    const h = fixture();
+    const { oldRef, newRef } = await h.pair();
+    await h.arm(oldRef);
+    expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
+    await h.arm(newRef);
+    h.order.luggageCount++;
+    expect((await h.confirm(newRef, "yes-create")).outcome).toBe("rejected");
+    expect(h.create).not.toHaveBeenCalled();
+  });
+
   it("does not turn a reserved trip with luggage into an immediate empty taxi", async () => {
     const h = fixture();
     h.order.luggageCount = 3;
