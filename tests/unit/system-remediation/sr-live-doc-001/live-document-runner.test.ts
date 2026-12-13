@@ -8,7 +8,10 @@ import { verifyControlledDownloadSignature } from "../../../../apps/api/src/comm
 import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { BillingSettlementController } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.controller";
 import { BillingSettlementService } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.service";
-import { buildArtifactText } from "../../../../apps/bank-console-web/app/artifacts/artifact-crypto";
+import {
+  buildArtifactText,
+  createPdfSignatureHeaders,
+} from "../../../../apps/bank-console-web/app/artifacts/artifact-crypto";
 import {
   downloadArtifact,
   liveSigningGatePassed,
@@ -94,7 +97,7 @@ describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
     return { bytes, headers };
   }
 
-  it("verifies the PDF download HMAC but rejects the same bytes for independent signing", async () => {
+  it("verifies the PDF download HMAC but rejects the same bytes without a detached signature", async () => {
     const tenantId = "tenant-offline";
     const signingSecret = randomBytes(32).toString("hex");
     vi.stubEnv("CONTROLLED_DOWNLOAD_SIGNING_SECRET", signingSecret);
@@ -140,19 +143,127 @@ describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
     const outcome = runIndependentBankVerifier({
       verifierScriptPath: VERIFIER_SCRIPT_PATH,
       artifactBytes: download.bytes!,
+      pdfManifest: download.pdfManifest,
       publicKeyPem: publicKey
         .export({ type: "spki", format: "pem" })
         .toString(),
     });
     expect(outcome.exitCode).toBe(1);
     expect(outcome.ok).toBe(false);
-    expect(outcome.stderr).toContain("UnicodeDecodeError");
+    expect(outcome.stderr).toContain("INVALID_PDF_MANIFEST");
     expect(outcome.stdout).toBe("");
     expect(outcome.signatureStatus).toBe("UNKNOWN");
     expect(outcome.signatureVerified).toBeNull();
     expect(liveSigningGatePassed(outcome)).toBe(false);
-    expect(outcome.diagnostic).toBe("PDF_UNSUPPORTED_BY_TEXT_VERIFIER");
+    expect(outcome.diagnostic).toBe("INVALID_PDF_MANIFEST");
     expect(outcome.hashMatch).toBeNull();
+  });
+
+  it("verifies detached signatures on the rendered statement only with the independently supplied key", async () => {
+    vi.stubEnv(
+      "CONTROLLED_DOWNLOAD_SIGNING_SECRET",
+      randomBytes(32).toString("hex"),
+    );
+    const { bytes, headers } = await renderStatement("tenant-offline");
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      publicKeyEncoding: { type: "spki", format: "pem" },
+    });
+    // Build a source response with the bank route's production signer.
+    vi.stubEnv("BANK_ARTIFACT_SIGNING_PRIVATE_KEY", privateKey);
+    vi.stubEnv("BANK_ARTIFACT_SIGNING_KEY_ID", "offline-pdf");
+    for (const [name, value] of Object.entries(
+      createPdfSignatureHeaders(bytes),
+    )) {
+      headers.set(name, value);
+    }
+    vi.stubEnv("BANK_ARTIFACT_SIGNING_PRIVATE_KEY", undefined);
+    headers.set("x-drts-pdf-public-key", publicKey.replaceAll("\n", "\\n"));
+    const download = await downloadArtifact(
+      statementUrl,
+      {},
+      fakeFetch(new Response(new Uint8Array(bytes), { headers })),
+    );
+    const options = {
+      verifierScriptPath: VERIFIER_SCRIPT_PATH,
+      artifactBytes: download.bytes!,
+      pdfManifest: download.pdfManifest,
+      publicKeyPem: publicKey,
+    };
+    const valid = runIndependentBankVerifier(options);
+    expect(valid, valid.stderr).toMatchObject({
+      exitCode: 0,
+      hashMatch: true,
+      signatureStatus: "SIGNED",
+      signatureVerified: true,
+    });
+    expect(liveSigningGatePassed(valid)).toBe(true);
+    const manifest = download.pdfManifest!;
+    expect(manifest).toEqual({
+      version: "1",
+      status: "SIGNED",
+      algorithm: "RSASSA-PKCS1-v1_5-SHA256",
+      keyId: "offline-pdf",
+      sha256: sha256Hex(bytes),
+      signature: headers.get("x-drts-pdf-signature"),
+    });
+
+    const wrongKey = generateKeyPairSync("rsa", { modulusLength: 2048 })
+      .publicKey.export({ type: "spki", format: "pem" })
+      .toString();
+    for (const publicKeyPem of [null, wrongKey]) {
+      const rejected = runIndependentBankVerifier({ ...options, publicKeyPem });
+      expect(rejected.hashMatch).toBe(true);
+      expect(rejected.signatureVerified).toBe(false);
+      expect(liveSigningGatePassed(rejected)).toBe(false);
+    }
+    const altered = Buffer.from(bytes);
+    altered[altered.length - 1] = altered[altered.length - 1]! ^ 1;
+    for (const sha256 of [manifest.sha256, sha256Hex(altered)]) {
+      const rejected = runIndependentBankVerifier({
+        ...options,
+        artifactBytes: altered,
+        pdfManifest: { ...manifest, sha256 },
+      });
+      expect(rejected.hashMatch).toBe(sha256 !== manifest.sha256);
+      expect(rejected.signatureStatus).toBe("TAMPERED");
+      expect(liveSigningGatePassed(rejected)).toBe(false);
+    }
+
+    for (const pdfManifest of [
+      null,
+      { ...manifest, signature: null },
+      { ...manifest, signature: headers.get("x-drts-signature") },
+      { ...manifest, sha256: null },
+      { ...manifest, sha256: headers.get("x-drts-statement-manifest-hash") },
+      { ...manifest, version: "2" },
+      { ...manifest, algorithm: "HMAC-SHA256" },
+      { ...manifest, keyId: null },
+      { ...manifest, status: null },
+    ]) {
+      const rejected = runIndependentBankVerifier({ ...options, pdfManifest });
+      expect(rejected.exitCode).toBe(1);
+      expect(liveSigningGatePassed(rejected)).toBe(false);
+    }
+
+    const unsigned = runIndependentBankVerifier({
+      ...options,
+      pdfManifest: {
+        ...manifest,
+        status: "UNSIGNED",
+        signature: null,
+        algorithm: "NONE",
+        keyId: "NONE",
+      },
+    });
+    expect(unsigned).toMatchObject({
+      exitCode: 1,
+      signatureStatus: "UNSIGNED",
+      hashMatch: true,
+      signatureVerified: null,
+    });
+    expect(liveSigningGatePassed(unsigned)).toBe(false);
   });
 
   it.each([

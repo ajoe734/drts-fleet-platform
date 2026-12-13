@@ -86,9 +86,8 @@ interface StatementServerOptions {
  * blocked -- see the routing evidence this task was dispatched from). Every
  * request crosses a real TCP/HTTP boundary via `fetch()`; nothing here is an
  * in-process function call. Session verification is the actual
- * `resolveServerSessionRole` from `lib/session.ts`; artifact bytes are built
- * with the actual `buildArtifactText` from `artifact-crypto.ts` -- the same
- * two functions the real Next.js routes call.
+ * `resolveServerSessionRole` from `lib/session.ts`. This local harness covers
+ * the legacy text manifest. Live statements require the downloaded PDF.
  */
 function startBankStatementServer(
   options: StatementServerOptions = {},
@@ -267,9 +266,9 @@ function startControlledDownloadServer(
   });
 }
 
-function generateTestEcdsaKeyPair() {
-  return generateKeyPairSync("ec", {
-    namedCurve: "P-256",
+function generateTestRsaKeyPair() {
+  return generateKeyPairSync("rsa", {
+    modulusLength: 2048,
     publicKeyEncoding: { type: "spki", format: "pem" },
     privateKeyEncoding: { type: "pkcs8", format: "pem" },
   });
@@ -303,7 +302,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
   describe("Runner validation (test doubles only -- no external network, matches SR-LIVE-DOC-001's VM scope)", () => {
     describe("Bank artifact track: authenticated remote download -> independent SR-BANK-003 verifier", () => {
       it("SIGNED + correct authorized public key clears the live signing gate", async () => {
-        const keyPair = generateTestEcdsaKeyPair();
+        const keyPair = generateTestRsaKeyPair();
         const { baseUrl } = await withBankServer({
           signingConfig: {
             privateKeyPem: keyPair.privateKey,
@@ -333,7 +332,9 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
       });
 
       it("UNSIGNED (no signing key deployed) downloads successfully but never satisfies the live signing gate", async () => {
-        const { baseUrl } = await withBankServer();
+        const { baseUrl } = await withBankServer({
+          signingConfig: { privateKeyPem: null },
+        });
         const cookie = signSessionRole("bank_finance", "acme");
 
         const outcome = await downloadArtifact(
@@ -355,8 +356,8 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
       });
 
       it("rejects verification against the wrong authorized public key", async () => {
-        const keyPair = generateTestEcdsaKeyPair();
-        const wrongKeyPair = generateTestEcdsaKeyPair();
+        const keyPair = generateTestRsaKeyPair();
+        const wrongKeyPair = generateTestRsaKeyPair();
         const { baseUrl } = await withBankServer({
           signingConfig: {
             privateKeyPem: keyPair.privateKey,
@@ -378,13 +379,14 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
           publicKeyPem: wrongKeyPair.publicKey,
         });
 
+        expect(verifierOutcome.hashMatch).toBe(true);
         expect(verifierOutcome.signatureVerified).toBe(false);
         expect(verifierOutcome.signatureStatus).toBe("TAMPERED");
         expect(liveSigningGatePassed(verifierOutcome)).toBe(false);
       });
 
       it("rejects a downloaded artifact whose bytes were altered after download (1-byte tamper)", async () => {
-        const keyPair = generateTestEcdsaKeyPair();
+        const keyPair = generateTestRsaKeyPair();
         const { baseUrl } = await withBankServer({
           signingConfig: {
             privateKeyPem: keyPair.privateKey,
@@ -400,13 +402,20 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
           },
         );
 
+        const original = runIndependentBankVerifier({
+          verifierScriptPath: VERIFIER_SCRIPT_PATH,
+          artifactBytes: outcome.bytes!,
+          publicKeyPem: keyPair.publicKey,
+        });
+        expect(liveSigningGatePassed(original)).toBe(true);
+
         const originalHex = sha256Hex(outcome.bytes!);
         // Substitute one ASCII character for another (rather than XOR-flipping
         // a raw byte) so the tampered text stays valid UTF-8 -- the verifier
         // must reject this as a hash mismatch, not crash on malformed input.
         const tamperedText = outcome
           .bytes!.toString("utf-8")
-          .replace("DUE", "PAID");
+          .replace("2026-08", "2026-09");
         const tampered = Buffer.from(tamperedText, "utf-8");
         expect(sha256Hex(tampered)).not.toBe(originalHex);
 
@@ -726,6 +735,10 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
 
         expect(bank, "SR_LIVE_DOC_LIVE_BANK_CODE is required").toBeTruthy();
         expect(
+          publicKeyPath?.trim(),
+          "SR_LIVE_DOC_LIVE_PUBLIC_KEY_PATH is required",
+        ).toBeTruthy();
+        expect(
           statementPath,
           "SR_LIVE_DOC_LIVE_STATEMENT_PATH is required",
         ).toBeTruthy();
@@ -744,6 +757,10 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         expect(outcome.status).toBe(200);
         expect(outcome.bytes).not.toBeNull();
         expect(
+          outcome.pdfManifest,
+          "Expected an application/pdf statement",
+        ).not.toBeNull();
+        expect(
           outcome.candidateSha,
           "x-drts-candidate-sha header should match deployed SHA",
         ).toBe(process.env.CANDIDATE_SHA);
@@ -752,6 +769,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         const verifierOutcome = runIndependentBankVerifier({
           verifierScriptPath: VERIFIER_SCRIPT_PATH,
           artifactBytes: outcome.bytes!,
+          pdfManifest: outcome.pdfManifest,
           publicKeyPem: readFileSync(publicKeyPath!, "utf-8"),
         });
 

@@ -1,6 +1,83 @@
 # SR-LIVE-DOC-001 銀行對帳單下載與獨立驗簽
 
-## SR-LIVE-DOC-001-DEV 離線回歸（2026-12-13）
+## SR-LIVE-DOC-001-DEV-2 分離式 PDF 簽章（2026-12-13）
+
+**離線結果為 5 檔 140 項通過，0 略過。正式驗收仍待授權。** 銀行下載路由在既有檢查通過後簽署原始 PDF。正式驗收端只交付原始位元組和公開欄位，由獨立 Python 程序使用外部指定公鑰核對。未變更原卡 [SR-LIVE-DOC-001](../../03-runbooks/system-remediation-20260906/SR-LIVE-DOC-001.md) 的狀態、候選或驗收門檻。
+
+分支 `codex2/sr-live-doc-001-dev-2` 起點 `8594f3ffb7de4a255b6782b879d2346a460ae7db` 含 #3874 和 #3891。與指定基準 `2756d655f8410f52b7412b80acb1d4a299cd4966` 相比只多 #3890 的 `SR-ACCEPT-001.md`，本卡十個檔案相同。首輪回歸使用 `bacada2f3197961bff714b065e6ad48b2e29866a`，首輪交審只再補本文件。完整候選 SHA 以本卡交接記錄為準，須與遠端分支、PR head、Codex 獨審與 CI 一致。合併由 GitHub bus 另記。
+
+### 下載與驗簽契約
+
+`apps/bank-console-web/app/artifacts/statements/[id]/route.ts` 的 `GET` 沿用工作階段、角色及租戶檢查，核對帳單、上游回應、PDF 檔頭與 MIME，再由 `validateSignedArtifactHeaders` 核對八個下載標頭、時效與實際檔案摘要。只有成功回應才呼叫 `artifact-crypto.ts` 的 `createPdfSignatureHeaders` 與 `signPayloadBytes`。簽署範圍為整份 PDF，含檔尾、換行和非 UTF-8 位元組。檔案內容、檔名與既有下載標頭均保留。
+
+| 欄位                                                                       | 用途與驗證方式                                                                                                                                                                                            |
+| -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `X-DRTS-Signature` 及原下載金鑰 ID、版本與時間                             | API 對受控下載宣告計算的 HMAC-SHA256。銀行路由沿用原格式與時效檢查，未取得共用密鑰重算。                                                                                                                  |
+| `X-DRTS-Statement-Manifest-Hash`                                           | 帳單資料摘要，與可用的帳單中繼資料核對。                                                                                                                                                                  |
+| `X-DRTS-Artifact-Sha256`                                                   | PDF 原始位元組的 SHA-256（64 個十六進位字元），同時為下載 HMAC 的輸入。Python 重新計算並核對。                                                                                                            |
+| `X-DRTS-PDF-Signature` 與其 `-Version`、`-Status`、`-Algorithm`、`-Key-Id` | 版本 `1`，狀態 `SIGNED`，演算法 `RSASSA-PKCS1-v1_5-SHA256`，簽章為標準 Base64。金鑰 ID 僅供識別。無金鑰、簽署失敗或識別值不可用時回傳 `UNSIGNED`、演算法與金鑰 ID 均為 `NONE`，不附簽章、金鑰或內部錯誤。 |
+
+正式接回點為 `tests/e2e/system-remediation/sr-live-doc-001/live-document-acceptance.test.ts` 的銀行下載案例。`live-document-runner.ts` 的 `downloadArtifact` 保留 `requireLiveStatementCandidate` 核對，從 PDF 回應只取 `version`、`status`、`algorithm`、`keyId`、`sha256`、`signature` 六欄組成 JSON。版本為字串，未簽署時簽章為 `null`。`runIndependentBankVerifier` 將 PDF、JSON 與來自 `SR_LIVE_DOC_LIVE_PUBLIC_KEY_PATH` 的公鑰分開傳入驗證器，忽略回應自帶的公鑰。正式案例要求 PDF，保留部署 SHA 及 `liveSigningGatePassed` 的程序成功、摘要相同、已簽署、公鑰驗簽通過四個條件。
+
+```bash
+python3 tests/unit/system-remediation/sr-bank-003/verify_artifact.py statement.pdf --pdf-manifest pdf-manifest.json --public-key trusted.pem
+```
+
+`verify_artifact.py` 要求 `%PDF-` 與分離清單同時存在。PDF 缺清單、格式錯誤或未簽署均非零退出。原文字清單仍使用不帶 `--pdf-manifest` 的介面，明示未簽署的合法文字即使摘要正確，也不能通過正式門檻。
+
+### 缺陷重現與修正證據
+
+紀錄位於主工作區 `.local/sr-live-doc-001-dev-2/`。下表的數字為檔名開頭，完整指令、版本與退出碼見各檔。窄範圍測試未選案例不計為通過。
+
+| 觸發情境與驗收項                                 | 程式依據與測試                                                                                                                                  | 舊版重現與修正結果                                                                                                                                                                          | 限制                                                                                   |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| 合法 PDF 未提供簽署狀態，或未通過原下載檢查      | 銀行 `GET`、`statements-artifacts.test.ts` 及 `bank-statement-dispute-and-signed-artifact.test.ts` 的 F6                                        | `cef424f2d` 的 04 退出 1，3 項缺標頭。05 退出 0，3 項通過。14 退出 0，63 項通過，含角色、租戶、失效及錯誤摘要拒絕，實際成功回應逐位元組相同，Node 與 Python 均可驗簽                        | 模擬上游與 HTTP 傳輸。下載 HMAC 另由 15 的正式 API 程式驗證                            |
+| 獨立工具只接受文字                               | `sr-bank-003.test.ts` 呼叫 Python CLI 及 OpenSSL                                                                                                | `1a78cc5f3` 加新案例後，07 退出 1，舊 CLI 不認得 PDF 參數。08 退出 0，3 項通過。15 亦涵蓋缺清單、文字與 PDF 混用、非 RSA、錯版、異常編碼與夾帶公鑰                                          | 臨時 RSA-2048 金鑰，未接正式簽署來源                                                   |
+| 正式 runner 未傳獨立簽章，或僅憑 HMAC 就嘗試通過 | `live-document-runner.test.ts` 使用 `BillingSettlementController.downloadTenantSettlementStatementArtifact`、正式 PDF 產生器、簽署函式與 Python | `56b78464e` 加新案例後，09 退出 1，2 項失敗。10 退出 0，14 項通過。15 退出 0，兩目錄共 77 項通過。錯誤或缺公鑰、缺簽章、未簽署、換用帳單摘要、變更一個位元組後重算摘要、錯誤部署 SHA 均拒絕 | 合成租戶 `tenant-offline`、帳期 `2026-08`、金鑰 ID `offline-pdf`，記憶體儲存及模擬傳輸 |
+| 同候選交付與回歸                                 | 14、15 全部指定單測，16 八檔 ESLint，17 根 tsconfig 下四個相關測試與 runner 入口及其依賴，18 銀行端 tsc，19 分支差異                            | 均退出 0。初次 01 因共用依賴連結失效找不到 zod，未執行任何測試。02 以工作樹內隔離依賴、鎖檔及離線快取恢復後才重現                                                                           | 僅本機結果。CI、獨審及合併依本卡候選流程追蹤                                           |
+
+Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4、TypeScript 5.9.3、Python 3.12.3、OpenSSL 3.0.13。在任務工作樹根目錄以 `env -i HOME="$HOME" PATH="$PATH" LANG=C.UTF-8 CI=1` 隔離測試環境，使用以下指令。
+
+```bash
+timeout 150s pnpm --filter @drts/bank-console-web exec vitest run tests/unit/statements-artifacts.test.ts tests/unit/bank-statement-dispute-and-signed-artifact.test.ts --maxWorkers=1 --testTimeout=20000
+timeout 210s pnpm exec vitest run tests/unit/system-remediation/sr-bank-003/ tests/unit/system-remediation/sr-live-doc-001/ --maxWorkers=1 --testTimeout=20000
+timeout 100s pnpm --filter @drts/bank-console-web exec tsc --noEmit --incremental false
+timeout 30s git diff --check 8594f3ffb7de4a255b6782b879d2346a460ae7db...HEAD
+```
+
+### P1 退修與重驗（文字對帳單的測試金鑰）
+
+Codex 獨審 [PR #3903](https://github.com/ajoe734/drts-fleet-platform/pull/3903) 的首輪候選 `5f3a3b974aea5570e05f83a5bef4b505b6d5bcc4`（generation `3e6f906827f94f41ac5a0bd8c917aed1`）時發現，`live-document-acceptance.test.ts` 的 `generateTestEcdsaKeyPair` 提供 P-256 私鑰。`buildArtifactText` 經 `signPayloadBytes` 拒絕非 RSA 金鑰後產生 `UNSIGNED`，Python 只核對文字摘要。首輪 5 檔單測未執行這些 HTTP 案例。
+
+修正提交 `1ff82064263efe64736f012ab011667d685429d8` 只改文字替身的 `generateTestRsaKeyPair` 與呼叫端。每次產生臨時 RSA-2048 金鑰對，錯誤公鑰取自另一對。保留非 RSA 拒絕、正式 PDF 下載、獨立驗證器及 `liveSigningGatePassed`。新候選為此提交後緊接的本文件更新，完整 SHA 見同一 PR 的本輪交接與主工作區 `.local/sr-live-doc-001-dev-2/40-final-text.log` 首行。
+
+| 文字驗收情境 | 首輪重現（31，探針退出 1）                      | 修正結果（33，探針退出 0）                                                                                               |
+| ------------ | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| 正確公鑰     | 摘要相符，`UNSIGNED`，驗簽值為 `null`，門檻拒絕 | Python 退出 0，摘要相符，`SIGNED`，驗簽成功，門檻通過                                                                    |
+| 另一對公鑰   | 同樣回傳 `UNSIGNED`，未嘗試驗簽                 | Python 退出 1，摘要仍相符，驗簽失敗，`TAMPERED`，門檻拒絕                                                                |
+| 下載後異動   | 原件為 `UNSIGNED`，異動後僅憑摘要不符即被拒絕   | 先用正確公鑰確認原件通過，再將帳單 ID 的月份從 08 改為 09，僅改一個位元組。Python 退出 1，摘要不符，`TAMPERED`，門檻拒絕 |
+| 未配置私鑰   | 無金鑰時 Python 退出 0，`UNSIGNED`，門檻拒絕    | 呼叫端明確指定 `privateKeyPem: null`，相同結果，不受環境簽署設定影響                                                     |
+
+探針 30 取用驗收檔的金鑰函式、合成帳單與異動片段，以記憶體 `Response` 代替 HTTP，未測連線與工作階段。實際執行 `downloadArtifact`、`runIndependentBankVerifier`、Python、OpenSSL 與原門檻。於各版本工作樹根目錄執行下列命令，`D` 指向上述主工作區證據目錄。
+
+```bash
+env -i HOME="$HOME" PATH="$PATH" LANG=C.UTF-8 CI=1 timeout 25s node --input-type=module < "$D/30-text-probe.mjs"
+```
+
+沿用上列版本與回歸命令。34、35 分別通過 63 與 77 項，0 失敗、0 略過。36 至 39 的八檔 ESLint、根目錄四個入口與依賴的 TypeScript 檢查、銀行端 tsc、分支差異檢查均退出 0。新候選的探針、兩組回歸與差異檢查分別記於 40 至 43。完整 HTTP 案例留待同候選 hosted CI，另需 Codex 獨審。舊版 runs `49119979332`、`49119979610` 不作為新候選證據。
+
+### 原卡仍需四項正式證據
+
+| 原卡驗收鍵                           | 授權流程待取得                                                                              |
+| ------------------------------------ | ------------------------------------------------------------------------------------------- |
+| `authorized_storage_and_signer`      | 同版授權儲存物件、實際簽署來源及金鑰對應紀錄。                                              |
+| `role_scoped_artifact_download`      | 正式 WIF 與四種工作階段的去識別紀錄，涵蓋銀行財務、銀行受限檢視、租戶及跨租戶的下載與拒絕。 |
+| `independent_signature_verification` | 正式下載的原始 PDF、分離式簽章及摘要、外部授權公鑰來源和獨立驗簽結果。                      |
+| `live_candidate_sha`                 | 正式候選、實際部署、回應標頭與執行紀錄的同版對照，另記 workflow SHA。                       |
+
+本輪未啟動服務，未執行瀏覽器、正式驗收或部署，未讀取實際金鑰或調整權限。以下保留 #3891 當時的結果，供比較。
+
+## SR-LIVE-DOC-001-DEV 離線回歸（2026-12-13，歷史基準）
 
 **目前下載的 PDF 可通過受控下載 HMAC 驗證，交給原獨立驗證器仍失敗。** 原因是驗證器先以 UTF-8 讀取文字清單。實際 PDF 觸發 `UnicodeDecodeError`，程序退出 1，尚未計算清單摘要，也沒有執行 OpenSSL。這個結果不能判定 PDF 遭竄改，也不能證明簽署人身分。
 
