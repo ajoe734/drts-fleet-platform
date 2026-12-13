@@ -200,6 +200,18 @@ describe("automatic matching and manual assignment", () => {
     ).toEqual([]);
   });
 
+  it("can issue a pending offer with a fresh position but no online heartbeat", async () => {
+    const { settings, mobility, orderId } = await fixture();
+    await settings.updateSettings(driverId, {
+      autoAcceptByPlatform: { owned: true },
+    });
+    const offer = await mobility.executeAutoDispatch(orderId);
+    expect(offer.status).toBe("offered");
+    expect(mobility.getDriverTask(offer.taskId!).status).toBe(
+      "pending_acceptance",
+    );
+  });
+
   it.each(["radius", "movement", "expiry"])(
     "does not issue an automatic offer after a change in %s since selection",
     async (change) => {

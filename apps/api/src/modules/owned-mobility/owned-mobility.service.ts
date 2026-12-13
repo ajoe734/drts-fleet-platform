@@ -17005,8 +17005,9 @@ export class OwnedMobilityService
     return settings.readForDispatch([driverId], tx).then(async (rows) => {
       const currentLocation = tx
         ? await lockDispatchLocation(tx, driverId)
-        : (await this.regulatoryRegistryService.getDriverTrackingStatus(driverId))
-            .currentLocation;
+        : this.regulatoryRegistryService
+            .listLatestDriverLocations()
+            .find((location) => location.driverId === driverId) ?? null;
       const preference = tx ? rows.get(driverId) : settings.getSettings(driverId);
       if (
         !withinOwnedDispatchRadius(
