@@ -26,6 +26,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { OwnedOrderRecord } from "@drts/contracts";
+import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import {
   buildW7BookingSnapshot,
   createW7PgHarness,
@@ -60,6 +61,24 @@ describe.skipIf(!connectionString)(
     ) => {
       caseRecords.push({ caseId, status: "passed", observedDbArtifacts });
     };
+
+    // Arm the actual W7 slot at the bridge's playback boundary. The gateway
+    // receives only the answer captured after the service acknowledges it.
+    const captureAnswer = (voiceSessionId: string, confirmationId: string) =>
+      captureR03CallerEvidence(
+        voiceSessionId,
+        confirmationId,
+        async (playback) => {
+          const armed =
+            await h.confirmationService.markProposalReadbackCompleted({
+              voiceSessionId,
+              confirmationId,
+              ...playback,
+            });
+          expect(armed).toBe(true);
+          return armed;
+        },
+      );
 
     beforeAll(async () => {
       h = await createW7PgHarness(connectionString!);
@@ -617,22 +636,17 @@ describe.skipIf(!connectionString)(
       expect(presented.outcome).toBe("ok");
       const confirmationId = String(presented.data.confirmation_id);
 
-      const armed = await h.confirmationService.markProposalReadbackCompleted({
-        voiceSessionId: session.voiceSessionId,
+      const answer = await captureAnswer(
+        session.voiceSessionId,
         confirmationId,
-        playbackSequence: 5,
-        playbackGeneration: 1,
-      });
-      expect(armed).toBe(true);
+      );
 
       const confirmed = await gw.executeToolCall({
         toolCall: {
           name: "respond_to_confirmation",
           args: { proposal_ref: proposalRef, decision: "confirm" },
         },
-        trustedContext: h.makeTrustedContext(session, {
-          sourceUtteranceRefs: ["utt_h05_confirm"],
-        }),
+        trustedContext: h.makeTrustedContext(session, answer),
       });
       expect(confirmed).toMatchObject({
         outcome: "ok",
@@ -1407,21 +1421,17 @@ describe.skipIf(!connectionString)(
         trustedContext: h.makeTrustedContext(sessionB),
       });
       expect(presentCb.outcome).toBe("ok");
-      await h.confirmationService.markProposalReadbackCompleted({
-        voiceSessionId: sessionB.voiceSessionId,
-        confirmationId: String(presentCb.data.confirmation_id),
-        playbackSequence: 3,
-        playbackGeneration: 1,
-      });
+      const alternateAnswer = await captureAnswer(
+        sessionB.voiceSessionId,
+        String(presentCb.data.confirmation_id),
+      );
 
       const confirmCb = await gwB.executeToolCall({
         toolCall: {
           name: "respond_to_confirmation",
           args: { proposal_ref: cbProposalRef, decision: "confirm" },
         },
-        trustedContext: h.makeTrustedContext(sessionB, {
-          sourceUtteranceRefs: ["utt_h10_confirm_alt"],
-        }),
+        trustedContext: h.makeTrustedContext(sessionB, alternateAnswer),
       });
       expect(confirmCb.outcome).toBe("ok");
       expect(confirmCb.data.effect).toBe("schedule_callback");
@@ -1602,12 +1612,10 @@ describe.skipIf(!connectionString)(
         },
         trustedContext: h.makeTrustedContext(sessionA),
       });
-      await h.confirmationService.markProposalReadbackCompleted({
-        voiceSessionId: sessionA.voiceSessionId,
-        confirmationId: String(presentAni.data.confirmation_id),
-        playbackSequence: 3,
-        playbackGeneration: 1,
-      });
+      const aniAnswer = await captureAnswer(
+        sessionA.voiceSessionId,
+        String(presentAni.data.confirmation_id),
+      );
       const confirmAni = await gwA.executeToolCall({
         toolCall: {
           name: "respond_to_confirmation",
@@ -1616,9 +1624,7 @@ describe.skipIf(!connectionString)(
             decision: "confirm",
           },
         },
-        trustedContext: h.makeTrustedContext(sessionA, {
-          sourceUtteranceRefs: ["utt_h10_confirm_ani"],
-        }),
+        trustedContext: h.makeTrustedContext(sessionA, aniAnswer),
       });
       expect(confirmAni.outcome).toBe("ok");
       const callbackIdA = String(confirmAni.data.callback_ref);
@@ -1724,13 +1730,12 @@ describe.skipIf(!connectionString)(
           },
           trustedContext: h.makeTrustedContext(session),
         });
-        await h.confirmationService.markProposalReadbackCompleted({
-          voiceSessionId: session.voiceSessionId,
-          confirmationId: String(pres.data.confirmation_id),
-          playbackSequence: 4,
-          playbackGeneration: 1,
-        });
-        return { session, gw, handoffRef, proposalRef };
+        // Finish capturing before either contender can acquire the session lock.
+        const answer = await captureAnswer(
+          session.voiceSessionId,
+          String(pres.data.confirmation_id),
+        );
+        return { session, gw, handoffRef, proposalRef, answer };
       };
 
       // Subcase A: takeover commits first -> replacement callback MUST be rejected with ZERO voice.callback_task persisted.
@@ -1747,9 +1752,7 @@ describe.skipIf(!connectionString)(
             name: "respond_to_confirmation",
             args: { proposal_ref: subA.proposalRef, decision: "confirm" },
           },
-          trustedContext: h.makeTrustedContext(subA.session, {
-            sourceUtteranceRefs: ["utt_h11_a"],
-          }),
+          trustedContext: h.makeTrustedContext(subA.session, subA.answer),
         }),
       ).rejects.toMatchObject({ code: "VOICE_SESSION_NOT_OWNER" });
 
@@ -1761,8 +1764,8 @@ describe.skipIf(!connectionString)(
           proposalRef: subA.proposalRef,
           decision: "confirm",
           trustedContext: h.makeTrustedContext(subA.session, {
+            ...subA.answer,
             leaseEpoch: 2,
-            sourceUtteranceRefs: ["utt_h11_a_direct"],
           }),
         });
       expect(subADirect).toMatchObject({
@@ -1783,9 +1786,7 @@ describe.skipIf(!connectionString)(
           name: "respond_to_confirmation",
           args: { proposal_ref: subB.proposalRef, decision: "confirm" },
         },
-        trustedContext: h.makeTrustedContext(subB.session, {
-          sourceUtteranceRefs: ["utt_h11_b"],
-        }),
+        trustedContext: h.makeTrustedContext(subB.session, subB.answer),
       });
       expect(confirmB.outcome).toBe("ok");
       expect(confirmB.data.callback_ref).toBeTruthy();
@@ -1821,9 +1822,7 @@ describe.skipIf(!connectionString)(
             name: "respond_to_confirmation",
             args: { proposal_ref: subC.proposalRef, decision: "confirm" },
           },
-          trustedContext: h.makeTrustedContext(subC.session, {
-            sourceUtteranceRefs: ["utt_h11_c"],
-          }),
+          trustedContext: h.makeTrustedContext(subC.session, subC.answer),
         }),
         h.handoffService.beginTakeover({
           voiceSessionId: subC.session.voiceSessionId,
@@ -2187,14 +2186,11 @@ describe.skipIf(!connectionString)(
         });
       expect(presentedV2.ok).toBe(true);
       if (!presentedV2.ok) throw new Error("expected present V2 ok");
-      expect(
-        await h.confirmationService.markProposalReadbackCompleted({
-          voiceSessionId: session.voiceSessionId,
-          confirmationId: presentedV2.confirmationId,
-          playbackSequence: 20,
-          playbackGeneration: 2,
-        }),
-      ).toBe(true);
+      const answerV2 = await captureAnswer(
+        session.voiceSessionId,
+        presentedV2.confirmationId,
+      );
+      expect(answerV2.confirmationUtterance?.playbackGeneration).toBe(2);
       // Confirming through the gateway must execute this exact proposal,
       // not a separate legacy command that would compete for the CRM link.
       const confirmTask2 = () =>
@@ -2205,7 +2201,7 @@ describe.skipIf(!connectionString)(
           },
           trustedContext: h.makeTrustedContext(session, {
             providerConnectionGeneration: 2,
-            sourceUtteranceRefs: ["utt_r06_gen2_confirm"],
+            ...answerV2,
           }),
         });
       const confirmedV2 = await confirmTask2();
