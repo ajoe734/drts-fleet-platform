@@ -38,7 +38,8 @@ export interface NativePassengerExpoModules {
     "getItemAsync" | "setItemAsync" | "deleteItemAsync"
   >;
   browser: Pick<typeof WebBrowser, "openAuthSessionAsync">;
-  linking: Pick<typeof Linking, "openURL">;
+  linking: Pick<typeof Linking, "openURL"> &
+    Partial<Pick<typeof Linking, "getInitialURL">>;
   appState: Pick<typeof AppState, "currentState" | "addEventListener">;
   uuid: Pick<typeof uuid, "v4">;
   fetch: typeof globalThis.fetch;
@@ -102,6 +103,111 @@ export function createNativePassengerOAuthBrowser(
 export const NATIVE_PASSENGER_PAYMENT_RETURN_URI =
   "drtspassenger://payment-methods/return";
 
+export function isNativePassengerPaymentReturnUri(
+  url: string | null | undefined,
+): boolean {
+  return (
+    typeof url === "string" &&
+    url.split(/[?#]/, 1)[0] === NATIVE_PASSENGER_PAYMENT_RETURN_URI
+  );
+}
+
+/** One-shot initial deep-link intent for cold-start payment return. */
+export function createNativePassengerInitialRouteIntent(
+  linking: NativePassengerExpoModules["linking"],
+): () => Promise<"payment" | null> {
+  let consumed = false;
+  return async () => {
+    if (consumed) return null;
+    consumed = true;
+    if (typeof linking.getInitialURL !== "function") return null;
+    try {
+      const initialUrl = await linking.getInitialURL();
+      return isNativePassengerPaymentReturnUri(initialUrl) ? "payment" : null;
+    } catch {
+      return null;
+    }
+  };
+}
+
+export interface NativePassengerPendingPaymentBind {
+  passengerId: string;
+  beforeIds: string[];
+  expectedId?: string;
+}
+
+export interface NativePassengerPendingPaymentBindStore {
+  read(): Promise<NativePassengerPendingPaymentBind | null>;
+  write(record: NativePassengerPendingPaymentBind): Promise<void>;
+  clear(): Promise<void>;
+}
+
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/** Minimal owner-scoped pending-bind store; never stores card data, credentials, or URLs. */
+export function createNativePassengerPendingPaymentBindStore(
+  store: NativePassengerExpoModules["secureStore"],
+  key = "drts.passenger.payment.pending.v1",
+): NativePassengerPendingPaymentBindStore {
+  return {
+    async read() {
+      const value = await store.getItemAsync(key);
+      if (value === null) return null;
+      try {
+        const data: unknown = JSON.parse(value);
+        if (!data || typeof data !== "object" || Array.isArray(data))
+          return null;
+        const record = data as {
+          kind?: unknown;
+          passengerId?: unknown;
+          beforeIds?: unknown;
+          expectedId?: unknown;
+        };
+        if (
+          record.kind !== "payment_bind_pending" ||
+          !nonEmptyString(record.passengerId) ||
+          !Array.isArray(record.beforeIds) ||
+          !record.beforeIds.every((id) => nonEmptyString(id))
+        )
+          return null;
+        if (
+          record.expectedId !== undefined &&
+          !nonEmptyString(record.expectedId)
+        )
+          return null;
+        return {
+          passengerId: record.passengerId,
+          beforeIds: [...record.beforeIds],
+          ...(record.expectedId !== undefined
+            ? { expectedId: record.expectedId }
+            : {}),
+        };
+      } catch {
+        return null;
+      }
+    },
+    async write(record) {
+      if (!nonEmptyString(record.passengerId))
+        throw new Error("invalid_pending_payment_bind_owner");
+      const beforeIds = record.beforeIds.filter((id) => nonEmptyString(id));
+      const payload = {
+        kind: "payment_bind_pending" as const,
+        passengerId: record.passengerId,
+        beforeIds,
+        ...(nonEmptyString(record.expectedId)
+          ? { expectedId: record.expectedId }
+          : {}),
+      };
+      await store.setItemAsync(key, JSON.stringify(payload));
+    },
+    async clear() {
+      await store.deleteItemAsync(key);
+    },
+  };
+}
+
 /** Native browser return is only a prompt for the SDK's server readback. */
 export function createNativePassengerPaymentBrowser(
   browser: NativePassengerExpoModules["browser"],
@@ -111,12 +217,14 @@ export function createNativePassengerPaymentBrowser(
     kind: "hosted",
     port: {
       async openAction(url) {
-        const returnUri = "drtspassenger://payment-methods/return";
-        const result = await browser.openAuthSessionAsync(url, returnUri);
+        const result = await browser.openAuthSessionAsync(
+          url,
+          NATIVE_PASSENGER_PAYMENT_RETURN_URI,
+        );
         if (result.type === "success") {
           if (
             typeof result.url === "string" &&
-            result.url.split(/[?#]/, 1)[0] !== returnUri
+            !isNativePassengerPaymentReturnUri(result.url)
           )
             throw new Error("payment_browser_result_unconfirmed");
           return { type: "returned" };
@@ -306,6 +414,7 @@ export function createNativePassengerPlatformPorts(input: {
   callbackUri: string;
   modules?: NativePassengerExpoModules;
   sessionKey?: string;
+  pendingPaymentBindKey?: string;
   shareWebOrigin?: string;
   fileSystem?: NativePassengerExpoFileSystem;
   openSavedFile?: (uri: string, contentType: string) => Promise<void>;
@@ -373,6 +482,13 @@ export function createNativePassengerPlatformPorts(input: {
     },
     paymentFields: { status: "unavailable" },
     paymentBrowser: createNativePassengerPaymentBrowser(modules.browser),
+    consumeInitialRouteIntent: createNativePassengerInitialRouteIntent(
+      modules.linking,
+    ),
+    pendingPaymentBindStore: createNativePassengerPendingPaymentBindStore(
+      modules.secureStore,
+      input.pendingPaymentBindKey,
+    ),
     bookingMap: { status: "unavailable" },
     notifications: input.notifications ?? { status: "disabled" },
   };

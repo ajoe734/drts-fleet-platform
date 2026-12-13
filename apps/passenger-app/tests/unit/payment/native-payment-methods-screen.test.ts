@@ -734,4 +734,68 @@ describe("Native payment methods actual SDK and rendered actions with external b
     expect(f.onSupport).toHaveBeenCalledTimes(1);
     expect(text(r, "payment-error")).toContain("02-2944-0985");
   });
+  it("recovers a persisted pending bind on mount, clears it only on authoritative GET confirmation, and allows manual dismissal", async () => {
+    const pendingBind = {
+      read: vi.fn(async () => ({ beforeIds: ["CARD-OLD"] })),
+      write: vi.fn(async () => {}),
+      clear: vi.fn(async () => {}),
+    };
+    const f = fixture([method("CARD-OLD", true)]);
+    const { r } = await mount(f, { pendingBind });
+    expect(pendingBind.read).toHaveBeenCalledTimes(1);
+    expect(exists(r, "payment-pending")).toBe(true);
+    expect(exists(r, "payment-dismiss-pending")).toBe(true);
+    expect(exists(r, "payment-success")).toBe(false);
+    expect(button(r, "payment-add").disabled).toBe(true);
+    expect(pendingBind.clear).not.toHaveBeenCalled();
+
+    // Server materializes new card -> refresh reconciles and clears pending store.
+    f.state.methods = [method("CARD-OLD", false), method("CARD-NEW", true)];
+    await press(r, "payment-refresh");
+    expect(exists(r, "payment-pending")).toBe(false);
+    expect(exists(r, "payment-success")).toBe(true);
+    expect(pendingBind.clear).toHaveBeenCalledTimes(1);
+
+    // Recovered pending bind can also be dismissed manually without fake success.
+    const pendingBind2 = {
+      read: vi.fn(async () => ({ beforeIds: [] })),
+      write: vi.fn(async () => {}),
+      clear: vi.fn(async () => {}),
+    };
+    const f2 = fixture([]);
+    const { r: r2 } = await mount(f2, { pendingBind: pendingBind2 });
+    expect(exists(r2, "payment-pending")).toBe(true);
+    expect(button(r2, "payment-add").disabled).toBe(true);
+    await press(r2, "payment-dismiss-pending");
+    expect(pendingBind2.clear).toHaveBeenCalledTimes(1);
+    expect(exists(r2, "payment-pending")).toBe(false);
+    expect(exists(r2, "payment-success")).toBe(false);
+    expect(button(r2, "payment-add").disabled).toBe(false);
+  });
+  it("persists only minimal bind intent without actionUrl and skips persistence on card_declined or empty credential", async () => {
+    const pendingBind = {
+      read: vi.fn(async () => null),
+      write: vi.fn(async () => {}),
+      clear: vi.fn(async () => {}),
+    };
+    let attempt = 0;
+    const f = fixture([], async (_url, options) => {
+      if (options.method !== "POST") return;
+      if (++attempt === 1) return fault("card_declined", 422);
+      return ok({
+        status: "action_required",
+        next_action_url: "https://provider.example.invalid/sensitive-3ds-url",
+      });
+    });
+    f.collectCredential.mockResolvedValueOnce({ providerToken: "" });
+    const { r } = await mount(f, { pendingBind });
+    await press(r, "payment-add");
+    await press(r, "payment-bind");
+    expect(pendingBind.write).not.toHaveBeenCalled();
+    await press(r, "payment-bind");
+    expect(pendingBind.write).not.toHaveBeenCalled();
+    await press(r, "payment-bind");
+    expect(pendingBind.write).toHaveBeenCalledTimes(1);
+    expect(pendingBind.write).toHaveBeenCalledWith({ beforeIds: [] });
+  });
 });

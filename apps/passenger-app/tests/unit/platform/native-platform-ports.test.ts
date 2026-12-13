@@ -16,6 +16,10 @@ vi.mock("react-native", () => ({
   },
 }));
 import {
+  NATIVE_PASSENGER_PAYMENT_RETURN_URI,
+  isNativePassengerPaymentReturnUri,
+  createNativePassengerInitialRouteIntent,
+  createNativePassengerPendingPaymentBindStore,
   createNativePassengerSecureStore,
   createNativePassengerOAuthBrowser,
   createNativePassengerExpoAppState,
@@ -591,6 +595,92 @@ describe("configured runtime platform composition", () => {
       ports.receiptFiles.status === "ready"
         ? ports.receiptFiles.port
         : undefined,
+    );
+  });
+});
+describe("cold payment return intent and minimal pending bind store", () => {
+  it("matches only the exact payment return URI and consumes initial intent at most once", async () => {
+    expect(
+      isNativePassengerPaymentReturnUri(
+        `${NATIVE_PASSENGER_PAYMENT_RETURN_URI}?ecpay_3ds=completed`,
+      ),
+    ).toBe(true);
+    expect(
+      isNativePassengerPaymentReturnUri("drtspassenger://auth/callback?code=1"),
+    ).toBe(false);
+    expect(isNativePassengerPaymentReturnUri(null)).toBe(false);
+
+    const getInitialURL = vi
+      .fn<() => Promise<string | null>>()
+      .mockResolvedValue(
+        `${NATIVE_PASSENGER_PAYMENT_RETURN_URI}?ecpay_3ds=failed`,
+      );
+    const consume = createNativePassengerInitialRouteIntent({
+      openURL: vi.fn(),
+      getInitialURL,
+    });
+    expect(await consume()).toBe("payment");
+    expect(await consume()).toBeNull();
+    expect(getInitialURL).toHaveBeenCalledTimes(1);
+
+    const oauthConsume = createNativePassengerInitialRouteIntent({
+      openURL: vi.fn(),
+      getInitialURL: vi.fn(async () => "drtspassenger://auth/callback?code=1"),
+    });
+    expect(await oauthConsume()).toBeNull();
+
+    const failingConsume = createNativePassengerInitialRouteIntent({
+      openURL: vi.fn(),
+      getInitialURL: vi.fn(async () => {
+        throw new Error("linking unavailable");
+      }),
+    });
+    expect(await failingConsume()).toBeNull();
+  });
+  it("stores only minimal owner-scoped pending bind fields and ignores unrelated JSON payloads", async () => {
+    const s = storage();
+    const store = createNativePassengerPendingPaymentBindStore(s);
+    await store.write({
+      passengerId: "pax-1",
+      beforeIds: ["pm-1", ""],
+      expectedId: "pm-2",
+      actionUrl: "https://cc-stage.ecpay.com.tw/secret",
+      providerToken: "secret-token",
+    } as never);
+    expect(s.setItemAsync).toHaveBeenCalledExactlyOnceWith(
+      "drts.passenger.payment.pending.v1",
+      JSON.stringify({
+        kind: "payment_bind_pending",
+        passengerId: "pax-1",
+        beforeIds: ["pm-1"],
+        expectedId: "pm-2",
+      }),
+    );
+
+    s.getItemAsync.mockResolvedValueOnce(JSON.stringify(pair));
+    expect(await store.read()).toBeNull();
+
+    s.getItemAsync.mockResolvedValueOnce(
+      JSON.stringify({
+        kind: "payment_bind_pending",
+        passengerId: "pax-1",
+        beforeIds: ["pm-1"],
+        expectedId: "pm-2",
+      }),
+    );
+    expect(await store.read()).toEqual({
+      passengerId: "pax-1",
+      beforeIds: ["pm-1"],
+      expectedId: "pm-2",
+    });
+
+    await expect(
+      store.write({ passengerId: "", beforeIds: [] }),
+    ).rejects.toThrow("invalid_pending_payment_bind_owner");
+
+    await store.clear();
+    expect(s.deleteItemAsync).toHaveBeenCalledExactlyOnceWith(
+      "drts.passenger.payment.pending.v1",
     );
   });
 });

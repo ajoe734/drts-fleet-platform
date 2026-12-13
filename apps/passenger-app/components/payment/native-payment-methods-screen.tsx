@@ -30,11 +30,17 @@ export type NativePaymentBrowserAvailability =
         openAction(url: string): Promise<{ type: "returned" | "cancelled" }>;
       };
     };
+export interface NativePaymentPendingBindPort {
+  read(): Promise<{ beforeIds: string[]; expectedId?: string } | null>;
+  write(intent: { beforeIds: string[]; expectedId?: string }): Promise<void>;
+  clear(): Promise<void>;
+}
 export interface NativePaymentMethodsScreenProps {
   client: PassengerPaymentClient;
   fields: PassengerPaymentFieldsAvailability;
   hostedFieldsView?: React.ReactNode;
   browser: NativePaymentBrowserAvailability;
+  pendingBind?: NativePaymentPendingBindPort;
   onSupport(): void | Promise<void>;
 }
 type Intent =
@@ -44,6 +50,7 @@ interface Outstanding {
   intent: Intent;
   phase: "pending" | "action_required";
   actionUrl?: string;
+  restored?: boolean;
 }
 
 function Button({
@@ -110,6 +117,7 @@ export function NativePaymentMethodsScreen({
   fields,
   hostedFieldsView,
   browser,
+  pendingBind,
   onSupport,
 }: NativePaymentMethodsScreenProps) {
   const [methods, setMethods] = useState<
@@ -141,10 +149,29 @@ export function NativePaymentMethodsScreen({
     (fields.port.kind === "synthetic" || hostedFieldsView !== undefined);
   const fieldsReadyRef = useRef(fieldsReady);
   fieldsReadyRef.current = fieldsReady;
+  const pendingBindRef = useRef(pendingBind);
+  pendingBindRef.current = pendingBind;
   const synthetic =
     (fields.status === "ready" && fields.port.kind === "synthetic") ||
     (browser.status === "ready" && browser.kind === "synthetic");
 
+  async function persistPendingBind(intent: Extract<Intent, { kind: "bind" }>) {
+    try {
+      await pendingBindRef.current?.write({
+        beforeIds: intent.beforeIds,
+        ...(intent.expectedId ? { expectedId: intent.expectedId } : {}),
+      });
+    } catch {
+      // Best-effort persistence must not break live authority reconciliation.
+    }
+  }
+  async function clearPendingBind() {
+    try {
+      await pendingBindRef.current?.clear();
+    } catch {
+      // Best-effort cleanup must not block UI state updates.
+    }
+  }
   function publishOutstanding(value: Outstanding | null) {
     outstandingRef.current = value;
     setOutstanding(value);
@@ -177,12 +204,44 @@ export function NativePaymentMethodsScreen({
       setTarget(null);
       setView("list");
       setNotice("付款方式已依伺服器結果更新。");
+      if (current.intent.kind === "bind") await clearPendingBind();
     }
   }
   async function refresh() {
     const ticket = begin();
     if (ticket === null) return;
     try {
+      await readBack(ticket);
+    } catch (reason) {
+      if (live(ticket)) setError(failureMessage(reason));
+    } finally {
+      finish(ticket);
+    }
+  }
+  async function initialize() {
+    const ticket = begin();
+    if (ticket === null) return;
+    try {
+      let recovered: { beforeIds: string[]; expectedId?: string } | null = null;
+      try {
+        recovered = (await pendingBindRef.current?.read()) ?? null;
+      } catch {
+        recovered = null;
+      }
+      if (!live(ticket)) return;
+      if (recovered && !outstandingRef.current) {
+        publishOutstanding({
+          intent: {
+            kind: "bind",
+            beforeIds: recovered.beforeIds,
+            ...(recovered.expectedId
+              ? { expectedId: recovered.expectedId }
+              : {}),
+          },
+          phase: "pending",
+          restored: true,
+        });
+      }
       await readBack(ticket);
     } catch (reason) {
       if (live(ticket)) setError(failureMessage(reason));
@@ -197,7 +256,7 @@ export function NativePaymentMethodsScreen({
     setView("list");
     setTarget(null);
     publishOutstanding(null);
-    void refresh();
+    void initialize();
     return () => {
       alive.current = false;
       generation.current += 1;
@@ -218,6 +277,7 @@ export function NativePaymentMethodsScreen({
           ? { actionUrl: result.nextActionUrl }
           : {}),
       });
+      if (intent.kind === "bind") await persistPendingBind(intent);
       return;
     }
     const confirmedIntent: Intent =
@@ -225,6 +285,8 @@ export function NativePaymentMethodsScreen({
         ? { ...intent, expectedId: result.method.paymentMethodId }
         : intent;
     publishOutstanding({ intent: confirmedIntent, phase: "pending" });
+    if (confirmedIntent.kind === "bind")
+      await persistPendingBind(confirmedIntent);
     await readBack(ticket);
     if (live(ticket) && outstandingRef.current)
       setError("結果尚未確認，請重新查詢；請勿重複送出。");
@@ -236,7 +298,7 @@ export function NativePaymentMethodsScreen({
     if (ticket === null) return;
     const port = fields.port;
     const revision = fieldsRevision.current;
-    const intent: Intent = {
+    const intent: Extract<Intent, { kind: "bind" }> = {
       kind: "bind",
       beforeIds: (methods ?? []).map((m) => m.paymentMethodId),
     };
@@ -269,8 +331,10 @@ export function NativePaymentMethodsScreen({
         reason.code === "invalid_payment_credential";
       // A completed response may already have captured its exact method ID
       // before the follow-up GET fails. Retain that reconciliation target.
-      if (sent && !declined && !noCredential && !outstandingRef.current)
+      if (sent && !declined && !noCredential && !outstandingRef.current) {
         publishOutstanding({ intent, phase: "pending" });
+        await persistPendingBind(intent);
+      }
       setError(failureMessage(reason));
     } finally {
       finish(ticket);
@@ -330,6 +394,18 @@ export function NativePaymentMethodsScreen({
       finish(ticket);
     }
   }
+  async function dismissPending() {
+    if (!outstandingRef.current?.restored) return;
+    const ticket = begin();
+    if (ticket === null) return;
+    try {
+      await clearPendingBind();
+      if (!live(ticket)) return;
+      publishOutstanding(null);
+    } finally {
+      finish(ticket);
+    }
+  }
   async function support() {
     try {
       await onSupport();
@@ -375,6 +451,14 @@ export function NativePaymentMethodsScreen({
               ? "尚需完成外部驗證，付款結果待確認。"
               : "付款結果待確認，請勿重複送出。"}
           </Text>
+          {outstanding.restored && (
+            <Button
+              id="payment-dismiss-pending"
+              label="關閉待確認狀態"
+              disabled={busy}
+              onPress={dismissPending}
+            />
+          )}
           {outstanding.actionUrl &&
             (browser.status === "ready" ? (
               <>

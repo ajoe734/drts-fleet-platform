@@ -16,7 +16,7 @@ const external = vi.hoisted(() => ({
   urls: new Set<(event: { url: string }) => unknown>(),
   appStates: new Set<(state: string) => void>(),
   initialURL: null as string | null,
-  stored: "",
+  stored: new Map<string, string>(),
   writes: [] as Array<{ accessToken: string; refreshToken: string }>,
   events: [] as string[],
   injections: [] as string[],
@@ -76,19 +76,29 @@ vi.mock("react-native-webview", async () => {
   };
 });
 vi.mock("expo-secure-store", () => ({
-  getItemAsync: async () => external.stored || null,
+  getItemAsync: async (key: string) => external.stored.get(key) ?? null,
   setItemAsync: async (key: string, value: string) => {
-    const pair = JSON.parse(value) as {
-      accessToken: string;
-      refreshToken: string;
+    const parsed = JSON.parse(value) as {
+      accessToken?: string;
+      refreshToken?: string;
     };
-    external.writes.push(pair);
-    external.events.push(`persist:${key}:${pair.accessToken}`);
-    external.stored = value;
+    if (
+      typeof parsed.accessToken === "string" &&
+      typeof parsed.refreshToken === "string"
+    ) {
+      external.writes.push({
+        accessToken: parsed.accessToken,
+        refreshToken: parsed.refreshToken,
+      });
+      external.events.push(`persist:${key}:${parsed.accessToken}`);
+    } else {
+      external.events.push(`persist:${key}`);
+    }
+    external.stored.set(key, value);
   },
-  deleteItemAsync: async () => {
-    external.events.push("clear_store");
-    external.stored = "";
+  deleteItemAsync: async (key: string) => {
+    external.events.push(`clear:${key}`);
+    external.stored.delete(key);
   },
 }));
 vi.mock("expo-web-browser", () => ({
@@ -99,7 +109,10 @@ vi.mock("expo-web-browser", () => ({
     return result;
   },
 }));
-vi.mock("expo-linking", () => ({ openURL: vi.fn(async () => {}) }));
+vi.mock("expo-linking", () => ({
+  openURL: vi.fn(async () => {}),
+  getInitialURL: async () => external.initialURL,
+}));
 vi.mock("expo-modules-core", () => ({
   uuid: { v4: () => `cold-payment-req-${++external.sequence}` },
 }));
@@ -131,6 +144,8 @@ const APP = path.resolve(
 const BASE = "https://native-payment-cold-return.example.invalid";
 const CALLBACK = "drtspassenger://auth/callback";
 const PAYMENT_RETURN = NATIVE_PASSENGER_PAYMENT_RETURN_URI;
+const SESSION_KEY = "drts.passenger.session.v1";
+const PENDING_BIND_KEY = "drts.passenger.payment.pending.v1";
 const PAYMENT_3DS_URL = "https://cc-stage.ecpay.com.tw/ThreeD/ColdReturnVerify";
 const METHODS = "/api/passenger-app/payment-methods";
 const SESSION = `${METHODS}?binding_session=1`;
@@ -759,7 +774,7 @@ async function coldStartWithInitialUrl(
     serializedState,
     isNotFound,
     actions,
-    tree,
+    tree: tree as Renderer | null,
   };
 }
 
@@ -767,7 +782,7 @@ beforeEach(() => {
   external.urls.clear();
   external.appStates.clear();
   external.initialURL = null;
-  external.stored = "";
+  external.stored.clear();
   external.writes.length = 0;
   external.events.length = 0;
   external.injections.length = 0;
@@ -794,11 +809,11 @@ afterEach(async () => {
 
 describe("Cold-start payment 3DS return via real +native-intent, NativePassengerBootstrap, and authenticated owner readback", () => {
   it(
-    "cold-starts via redirectSystemPath -> NativePassengerBootstrap, restores the same account, and reads back the materialized card after navigating to Payment Methods (retaining the direct-landing gap)",
+    "cold-starts via redirectSystemPath -> NativePassengerBootstrap, restores the same account, lands directly on Payment Methods, and reads back the materialized card",
     { timeout: 15_000 },
     async () => {
       const f = httpBoundary();
-      external.stored = JSON.stringify(PAIR_A);
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
       const startSpy = vi.spyOn(NativePassengerRuntime.prototype, "start");
       const disposeSpy = vi.spyOn(NativePassengerRuntime.prototype, "dispose");
 
@@ -820,6 +835,16 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
         },
       );
       expect(f.binds()).toHaveLength(1);
+      const rawPending = external.stored.get(PENDING_BIND_KEY);
+      expect(rawPending).toBeDefined();
+      expect(JSON.parse(rawPending!)).toEqual({
+        kind: "payment_bind_pending",
+        passengerId: ACCOUNT_A.drtsPassengerId,
+        beforeIds: [],
+      });
+      expect(rawPending).not.toContain(PAYMENT_3DS_URL);
+      expect(rawPending).not.toContain("sim-cold-opaque-token-A");
+      expect(rawPending).not.toContain("sim-cold-merchant-");
       await killProcess(proc1.tree!);
       expect(proc1VerifySettled).toBe(false);
       expect(disposeSpy).toHaveBeenCalledTimes(1);
@@ -850,24 +875,25 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
         `Bearer ${PAIR_A.accessToken}`,
       );
 
-      // Product gap check: cold return opens Home ("/") rather than landing
-      // directly on Payment Methods; no payment-success is shown on Home.
-      expect(present(proc2.tree!, "app-nav-account")).toBe(true);
-      expect(present(proc2.tree!, "payment-refresh")).toBe(false);
-      expect(present(proc2.tree!, "payment-method-pm_cold_card_A")).toBe(false);
-      expect(present(proc2.tree!, "payment-success")).toBe(false);
-
-      // Passenger navigates Account -> Payment Methods in the restored session
-      // and sees the same-account card read back from authenticated GET.
-      const getsBeforePaymentNav = f.methodGets().length;
-      await press(proc2.tree!, "app-nav-account");
-      await press(proc2.tree!, "app-nav-payment");
-      expect(f.methodGets().length).toBe(getsBeforePaymentNav + 1);
+      // Direct landing on Payment Methods with authoritative same-account readback.
+      expect(present(proc2.tree!, "payment-refresh")).toBe(true);
+      expect(present(proc2.tree!, "payment-method-pm_cold_card_A")).toBe(true);
+      expect(present(proc2.tree!, "payment-default-pm_cold_card_A")).toBe(true);
+      expect(present(proc2.tree!, "payment-success")).toBe(true);
+      expect(present(proc2.tree!, "payment-pending")).toBe(false);
+      expect(present(proc2.tree!, "payment-dismiss-pending")).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      expect(f.methodGets().length).toBeGreaterThanOrEqual(1);
       expect(f.methodGets().at(-1)?.authorization).toBe(
         `Bearer ${PAIR_A.accessToken}`,
       );
+      expect(f.binds()).toHaveLength(1);
+
+      // Navigating back to Account and re-entering Payment Methods does not replay success.
+      await press(proc2.tree!, "app-nav-account");
+      expect(present(proc2.tree!, "app-nav-payment")).toBe(true);
+      await press(proc2.tree!, "app-nav-payment");
       expect(present(proc2.tree!, "payment-method-pm_cold_card_A")).toBe(true);
-      expect(present(proc2.tree!, "payment-default-pm_cold_card_A")).toBe(true);
       expect(present(proc2.tree!, "payment-success")).toBe(false);
       expect(f.binds()).toHaveLength(1);
       expect(f.state.unexpected).toEqual([]);
@@ -875,11 +901,11 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
   );
 
   it(
-    "reproduces the lost-pending gap when OS kills an active 3DS bind before server materialization, then reads back via manual refresh without duplicate POST",
+    "recovers same-account pending state after OS kill, allows manual refresh without duplicate POST, and supports manual dismissal after failed cold return",
     { timeout: 15_000 },
     async () => {
       const f = httpBoundary();
-      external.stored = JSON.stringify(PAIR_A);
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
       f.state.methodsA = [];
       const startSpy = vi.spyOn(NativePassengerRuntime.prototype, "start");
       const disposeSpy = vi.spyOn(NativePassengerRuntime.prototype, "dispose");
@@ -910,14 +936,20 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       expect(external.browserResults).toHaveLength(0);
       expect(proc1VerifySettled).toBe(false);
 
-      // OS terminates the app process while retaining same-account SecureStore.
+      // OS terminates the app process while retaining same-account SecureStore & minimal pending bind.
       await killProcess(proc1.tree!);
       expect(proc1VerifySettled).toBe(false);
       expect(external.browserResults).toHaveLength(0);
       expect(disposeSpy).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(external.stored)).toEqual(PAIR_A);
+      expect(JSON.parse(external.stored.get(SESSION_KEY)!)).toEqual(PAIR_A);
+      expect(JSON.parse(external.stored.get(PENDING_BIND_KEY)!)).toEqual({
+        kind: "payment_bind_pending",
+        passengerId: ACCOUNT_A.drtsPassengerId,
+        beforeIds: [],
+      });
 
-      // Server still has no materialized card across cold return and opening Payment Methods.
+      // Server still has no materialized card on cold return: lands directly on Payment Methods
+      // with same-account pending recovery and duplicate-bind protection.
       expect(f.state.methodsA).toEqual([]);
       const proc2 = await coldStartWithInitialUrl(
         `${PAYMENT_RETURN}?ecpay_3ds=completed`,
@@ -933,26 +965,19 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       expect(f.meGets().at(-1)?.authorization).toBe(
         `Bearer ${PAIR_A.accessToken}`,
       );
-      expect(present(proc2.tree!, "app-nav-account")).toBe(true);
-      expect(present(proc2.tree!, "payment-refresh")).toBe(false);
-      expect(present(proc2.tree!, "payment-pending")).toBe(false);
-      expect(present(proc2.tree!, "payment-empty")).toBe(false);
-      expect(present(proc2.tree!, "payment-success")).toBe(false);
-
-      // Navigating Account -> Payment Methods reads same-account GET with empty methodsA.
-      // Product gap 2: in-memory outstanding pending state was lost on OS kill, so UI
-      // falls back to payment-empty (without payment-pending) and never shows false payment-success.
-      const getsBeforePaymentNav = f.methodGets().length;
-      await press(proc2.tree!, "app-nav-account");
-      await press(proc2.tree!, "app-nav-payment");
-      expect(f.methodGets().length).toBe(getsBeforePaymentNav + 1);
       expect(f.methodGets().at(-1)?.authorization).toBe(
         `Bearer ${PAIR_A.accessToken}`,
       );
+      expect(present(proc2.tree!, "payment-refresh")).toBe(true);
+      expect(present(proc2.tree!, "payment-outstanding")).toBe(true);
+      expect(present(proc2.tree!, "payment-pending")).toBe(true);
+      expect(present(proc2.tree!, "payment-dismiss-pending")).toBe(true);
+      expect(present(proc2.tree!, "payment-verify")).toBe(false);
       expect(present(proc2.tree!, "payment-empty")).toBe(true);
-      expect(present(proc2.tree!, "payment-pending")).toBe(false);
-      expect(present(proc2.tree!, "payment-outstanding")).toBe(false);
       expect(present(proc2.tree!, "payment-success")).toBe(false);
+      expect(
+        proc2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
       expect(f.binds()).toHaveLength(1);
 
       // Once backend materializes the card, manual refresh reads it back without duplicate POST.
@@ -970,8 +995,39 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
         present(proc2.tree!, "payment-default-pm_cold_pending_settled_A"),
       ).toBe(true);
       expect(present(proc2.tree!, "payment-empty")).toBe(false);
-      expect(present(proc2.tree!, "payment-success")).toBe(false);
+      expect(present(proc2.tree!, "payment-pending")).toBe(false);
+      expect(present(proc2.tree!, "payment-outstanding")).toBe(false);
+      expect(present(proc2.tree!, "payment-success")).toBe(true);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
       expect(f.binds()).toHaveLength(1);
+
+      // Failed/cancelled cold return: if passenger starts another bind, OS kills, and backend
+      // remains unchanged on failed return, passenger can manually dismiss pending state.
+      await collectAndStartVerify(
+        proc2.tree!,
+        "sim-cold-opaque-token-failed-A",
+      );
+      expect(f.binds()).toHaveLength(2);
+      await killProcess(proc2.tree!);
+      const proc3 = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=failed`,
+        f,
+      );
+      expect(present(proc3.tree!, "payment-pending")).toBe(true);
+      expect(present(proc3.tree!, "payment-dismiss-pending")).toBe(true);
+      expect(present(proc3.tree!, "payment-success")).toBe(false);
+      expect(
+        proc3.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+      await press(proc3.tree!, "payment-dismiss-pending");
+      expect(present(proc3.tree!, "payment-pending")).toBe(false);
+      expect(present(proc3.tree!, "payment-outstanding")).toBe(false);
+      expect(present(proc3.tree!, "payment-success")).toBe(false);
+      expect(
+        proc3.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      expect(f.binds()).toHaveLength(2);
       expect(f.state.unexpected).toEqual([]);
     },
   );
@@ -981,7 +1037,7 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
     { timeout: 15_000 },
     async () => {
       const f = httpBoundary();
-      external.stored = JSON.stringify(PAIR_A);
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
       f.state.rejectAccessAOnce = true;
       f.state.methodsA = [];
 
@@ -993,13 +1049,13 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       expect(proc.isNotFound).toBe(false);
       expect(proc.tree).not.toBeNull();
 
-      // Refresh persisted PAIR_A2 before retrying /me and loading methods.
+      // Refresh persisted PAIR_A2 before retrying /me and loading Payment Methods directly.
       expect(f.refreshes()).toHaveLength(1);
       expect(JSON.parse(f.refreshes()[0]!.body ?? "{}")).toEqual({
         refreshToken: PAIR_A.refreshToken,
       });
       expect(f.refreshes()[0]?.authorization).toBeNull();
-      expect(JSON.parse(external.stored)).toEqual(PAIR_A2);
+      expect(JSON.parse(external.stored.get(SESSION_KEY)!)).toEqual(PAIR_A2);
       expect(external.writes).toContainEqual(PAIR_A2);
       const initialExpiredMeIndex = external.events.indexOf(
         `http:GET:/api/passenger-app/me:Bearer ${PAIR_A.accessToken}`,
@@ -1008,7 +1064,7 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
         "http:POST:/api/passenger-app/auth/refresh:none",
       );
       const persistA2Index = external.events.indexOf(
-        `persist:drts.passenger.session.v1:${PAIR_A2.accessToken}`,
+        `persist:${SESSION_KEY}:${PAIR_A2.accessToken}`,
       );
       const firstA2MeIndex = external.events.indexOf(
         `http:GET:/api/passenger-app/me:Bearer ${PAIR_A2.accessToken}`,
@@ -1027,20 +1083,12 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       expect(persistA2Index).toBeLessThan(firstA2MethodsIndex);
       expect(firstA2MeIndex).toBeLessThan(firstA2MethodsIndex);
 
-      // Navigate to Payment Methods while server still has no card (no-bind query-param baseline):
+      // Direct landing on Payment Methods while server still has no card (no-bind query-param baseline):
       // ?ecpay_3ds=completed alone must NOT show payment-success or payment-pending.
-      const getsBeforePaymentNav = f.methodGets().length;
-      await press(proc.tree!, "app-nav-account");
-      await press(proc.tree!, "app-nav-payment");
-      expect(f.methodGets().length).toBe(getsBeforePaymentNav + 1);
+      expect(f.methodGets().length).toBeGreaterThanOrEqual(1);
       expect(f.methodGets().at(-1)?.authorization).toBe(
         `Bearer ${PAIR_A2.accessToken}`,
       );
-      const paymentNavMethodGetIndex = external.events.lastIndexOf(
-        `http:GET:${METHODS}:Bearer ${PAIR_A2.accessToken}`,
-      );
-      expect(paymentNavMethodGetIndex).toBeGreaterThan(firstA2MethodsIndex);
-      expect(persistA2Index).toBeLessThan(paymentNavMethodGetIndex);
       expect(
         f
           .methodGets()
@@ -1048,6 +1096,7 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
             (call) => call.authorization === `Bearer ${PAIR_A2.accessToken}`,
           ),
       ).toBe(true);
+      expect(present(proc.tree!, "payment-refresh")).toBe(true);
       expect(present(proc.tree!, "payment-empty")).toBe(true);
       expect(present(proc.tree!, "payment-success")).toBe(false);
       expect(present(proc.tree!, "payment-pending")).toBe(false);
@@ -1063,7 +1112,7 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       );
       expect(f.binds()).toHaveLength(0);
 
-      // Failed and unknown query params also rewrite cold-start to "/" without
+      // Failed and unknown query params also land directly on Payment Methods without
       // treating URL params as payment success when server list is empty.
       await killProcess(proc.tree!);
       f.state.methodsA = [];
@@ -1074,10 +1123,10 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
         );
         expect(nextProc.resolvedUrl).toBe("/");
         expect(nextProc.isNotFound).toBe(false);
-        await press(nextProc.tree!, "app-nav-account");
-        await press(nextProc.tree!, "app-nav-payment");
+        expect(present(nextProc.tree!, "payment-refresh")).toBe(true);
         expect(present(nextProc.tree!, "payment-empty")).toBe(true);
         expect(present(nextProc.tree!, "payment-success")).toBe(false);
+        expect(present(nextProc.tree!, "payment-pending")).toBe(false);
         await killProcess(nextProc.tree!);
       }
 
@@ -1116,7 +1165,7 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
   );
 
   it(
-    "lands on login without reading payment methods or showing binding success when cold-started unauthenticated or with a revoked session",
+    "lands on login without reading payment methods or retaining pending state when cold-started unauthenticated or with a revoked session",
     { timeout: 15_000 },
     async () => {
       const f = httpBoundary();
@@ -1135,6 +1184,7 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
         false,
       );
       expect(present(unauthProc.tree!, "payment-success")).toBe(false);
+      expect(present(unauthProc.tree!, "payment-pending")).toBe(false);
       expect(
         present(unauthProc.tree!, "payment-method-pm_must_not_leak_unauth"),
       ).toBe(false);
@@ -1143,7 +1193,16 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       await killProcess(unauthProc.tree!);
 
       // Case B: Revoked/invalid tokens in SecureStore (401 on /me and /auth/refresh).
-      external.stored = JSON.stringify(PAIR_A);
+      // Any leftover pending bind for that revoked session is also cleared.
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      external.stored.set(
+        PENDING_BIND_KEY,
+        JSON.stringify({
+          kind: "payment_bind_pending",
+          passengerId: ACCOUNT_A.drtsPassengerId,
+          beforeIds: [],
+        }),
+      );
       f.state.revokeA = true;
       const revokedProc = await coldStartWithInitialUrl(
         `${PAYMENT_RETURN}?ecpay_3ds=completed`,
@@ -1156,32 +1215,43 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
         false,
       );
       expect(present(revokedProc.tree!, "payment-success")).toBe(false);
-      expect(external.stored).toBe("");
+      expect(present(revokedProc.tree!, "payment-pending")).toBe(false);
+      expect(external.stored.has(SESSION_KEY)).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
       expect(f.methodGets()).toHaveLength(0);
       expect(f.state.unexpected).toEqual([]);
     },
   );
 
   it(
-    "isolates payment methods to the restored account on cold start after account switch and after logout",
+    "isolates payment methods and pending bind state to the restored account on cold start after account switch and after logout",
     { timeout: 15_000 },
     async () => {
       const f = httpBoundary();
       f.state.methodsA = [method("pm_account_A_card", "4242")];
       f.state.methodsB = [method("pm_account_B_card", "9999")];
 
-      // Process 1: Account A views its card, then OS terminates the process.
-      external.stored = JSON.stringify(PAIR_A);
+      // Process 1: Account A views its card and starts a bind (persisting Account A pending bind), then OS terminates.
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
       const procA = await coldStartWithInitialUrl(null, f);
       await press(procA.tree!, "app-nav-account");
       await press(procA.tree!, "app-nav-payment");
       expect(present(procA.tree!, "payment-method-pm_account_A_card")).toBe(
         true,
       );
+      await collectAndStartVerify(
+        procA.tree!,
+        "sim-cold-opaque-token-switch-A",
+      );
+      expect(JSON.parse(external.stored.get(PENDING_BIND_KEY)!)).toEqual({
+        kind: "payment_bind_pending",
+        passengerId: ACCOUNT_A.drtsPassengerId,
+        beforeIds: ["pm_account_A_card"],
+      });
       await killProcess(procA.tree!);
 
       // Account switches to B before the cold payment return arrives.
-      external.stored = JSON.stringify(PAIR_B);
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_B));
       const methodGetsBeforeSwitch = f.methodGets().length;
       const procB = await coldStartWithInitialUrl(
         `${PAYMENT_RETURN}?ecpay_3ds=completed`,
@@ -1192,6 +1262,10 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       expect(f.meGets().at(-1)?.authorization).toBe(
         `Bearer ${PAIR_B.accessToken}`,
       );
+      // Foreign pending bind must be cleared and must not auto-open Payment Methods for B.
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      expect(present(procB.tree!, "payment-refresh")).toBe(false);
+      expect(present(procB.tree!, "payment-pending")).toBe(false);
 
       await press(procB.tree!, "app-nav-account");
       await press(procB.tree!, "app-nav-payment");
@@ -1208,12 +1282,20 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       expect(present(procB.tree!, "payment-method-pm_account_A_card")).toBe(
         false,
       );
+      expect(present(procB.tree!, "payment-pending")).toBe(false);
       expect(present(procB.tree!, "payment-success")).toBe(false);
 
-      // Logout clears SecureStore; a subsequent cold payment return stays on login.
+      // Logout clears SecureStore (including any Account B pending bind);
+      // a subsequent cold payment return stays on login.
+      await collectAndStartVerify(
+        procB.tree!,
+        "sim-cold-opaque-token-logout-B",
+      );
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(true);
       await press(procB.tree!, "app-nav-account");
       await press(procB.tree!, "account-logout");
-      expect(external.stored).toBe("");
+      expect(external.stored.has(SESSION_KEY)).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
       expect(present(procB.tree!, "app-login")).toBe(true);
       await killProcess(procB.tree!);
 
@@ -1227,6 +1309,7 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       expect(
         present(procAfterLogout.tree!, "payment-method-pm_account_B_card"),
       ).toBe(false);
+      expect(present(procAfterLogout.tree!, "payment-pending")).toBe(false);
       expect(present(procAfterLogout.tree!, "payment-success")).toBe(false);
       expect(f.methodGets()).toHaveLength(methodGetsBeforeLogoutCold);
       expect(f.state.unexpected).toEqual([]);

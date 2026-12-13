@@ -37,8 +37,12 @@ import type {
   RatePassengerRideCommand,
 } from "@drts/contracts";
 import type { PassengerOAuthBrowserPort } from "../components/auth/passenger-login-screen";
-import type { NativePaymentBrowserAvailability } from "../components/payment/native-payment-methods-screen";
+import type {
+  NativePaymentBrowserAvailability,
+  NativePaymentPendingBindPort,
+} from "../components/payment/native-payment-methods-screen";
 import type { NativeBookingMapAvailability } from "../components/booking/native-booking-screen";
+import type { NativePassengerPendingPaymentBindStore } from "./platform/native-passenger-platform-ports";
 import type {
   NativeP5ScreenActions,
   NativeP5ScreenProps,
@@ -94,6 +98,8 @@ export interface NativePassengerRuntimeOptions {
     onReady(fields: PassengerPaymentFieldsAvailability): void;
   }): React.ReactNode;
   paymentBrowser: NativePaymentBrowserAvailability;
+  consumeInitialRouteIntent?(): Promise<"payment" | null>;
+  pendingPaymentBindStore?: NativePassengerPendingPaymentBindStore;
   bookingMap: NativeBookingMapAvailability;
   newRequestId(): string;
   now?: () => number;
@@ -139,6 +145,7 @@ export class NativePassengerRuntime {
   private rideRevision = 0;
   private manualRideRequestGeneration = 0;
   private navigationEpoch = 0;
+  private initialRouteIntentConsumed = false;
   private state: NativePassengerApplicationState = {
     phase: "restoring",
     route: { kind: "login" },
@@ -204,6 +211,86 @@ export class NativePassengerRuntime {
     this.booking = new PassengerBookingClient(options);
     this.payment = new PassengerPaymentClient(options);
   }
+  private discardInitialRouteIntent() {
+    this.initialRouteIntentConsumed = true;
+  }
+  private async consumeInitialRouteIntent(): Promise<"payment" | null> {
+    if (this.initialRouteIntentConsumed) return null;
+    this.initialRouteIntentConsumed = true;
+    if (!this.options.consumeInitialRouteIntent) return null;
+    try {
+      return (await this.options.consumeInitialRouteIntent()) === "payment"
+        ? "payment"
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  private async reconcilePendingPaymentBindOwner(
+    passengerId: string,
+  ): Promise<"none" | "same" | "foreign_cleared"> {
+    const store = this.options.pendingPaymentBindStore;
+    if (!store) return "none";
+    try {
+      const existing = await store.read();
+      if (!existing) return "none";
+      if (existing.passengerId === passengerId) return "same";
+      await store.clear();
+      return "foreign_cleared";
+    } catch {
+      return "none";
+    }
+  }
+  private async clearPendingPaymentBind() {
+    const store = this.options.pendingPaymentBindStore;
+    if (!store) return;
+    try {
+      const existing = await store.read();
+      if (existing) await store.clear();
+    } catch {
+      // Best-effort cleanup must not block logout or session invalidation.
+    }
+  }
+  pendingPaymentBindPort(
+    passengerId: string,
+    expectedVersion: number,
+  ): NativePaymentPendingBindPort | undefined {
+    const store = this.options.pendingPaymentBindStore;
+    if (!store) return undefined;
+    const isOwner = () =>
+      !this.disposed &&
+      this.state.phase === "active" &&
+      this.state.identityVersion === expectedVersion &&
+      this.state.account?.drtsPassengerId === passengerId;
+    return {
+      read: async () => {
+        if (!isOwner()) return null;
+        const stored = await store.read();
+        if (!isOwner() || !stored) return null;
+        if (stored.passengerId !== passengerId) {
+          await store.clear().catch(() => {});
+          return null;
+        }
+        return {
+          beforeIds: stored.beforeIds,
+          ...(stored.expectedId ? { expectedId: stored.expectedId } : {}),
+        };
+      },
+      write: async (intent) => {
+        if (!isOwner()) return;
+        await store.write({
+          passengerId,
+          beforeIds: intent.beforeIds,
+          ...(intent.expectedId ? { expectedId: intent.expectedId } : {}),
+        });
+      },
+      clear: async () => {
+        if (!isOwner()) return;
+        const stored = await store.read();
+        if (stored && stored.passengerId === passengerId) await store.clear();
+      },
+    };
+  }
   start(): Promise<void> {
     this.startFlight ??= this.restore();
     return this.startFlight;
@@ -212,12 +299,26 @@ export class NativePassengerRuntime {
     const epoch = this.epoch;
     try {
       if (!(await this.session.snapshot())) {
+        this.discardInitialRouteIntent();
         this.publish({ phase: "signed_out" });
         return;
       }
       const account = await this.passenger.getAccount();
+      if (epoch !== this.epoch || this.disposed) return;
+      let initialRoute: "home" | "payment" =
+        (await this.consumeInitialRouteIntent()) ?? "home";
+      if (initialRoute === "payment") {
+        const ownership = await this.reconcilePendingPaymentBindOwner(
+          account.drtsPassengerId,
+        );
+        if (ownership === "foreign_cleared") initialRoute = "home";
+      }
       if (epoch === this.epoch && !this.disposed)
-        await this.authenticate(account, this.state.identityVersion);
+        await this.activateSession(
+          account,
+          this.state.identityVersion,
+          initialRoute,
+        );
     } catch {
       if (epoch === this.epoch && !this.disposed)
         this.publish({
@@ -234,11 +335,21 @@ export class NativePassengerRuntime {
     account: PassengerAccount,
     expectedVersion = this.state.identityVersion,
   ) {
+    this.discardInitialRouteIntent();
+    await this.activateSession(account, expectedVersion, "home");
+  }
+  private async activateSession(
+    account: PassengerAccount,
+    expectedVersion: number,
+    initialRoute: "home" | "payment",
+  ) {
     if (this.disposed || expectedVersion !== this.state.identityVersion) return;
     if (!(await this.session.snapshot()))
       throw new PassengerApiError(401, "unauthorized", "登入狀態尚未保存。");
     if (this.disposed || expectedVersion !== this.state.identityVersion) return;
     const pushMessage = await this.beforeSessionEnd();
+    if (this.disposed || expectedVersion !== this.state.identityVersion) return;
+    await this.reconcilePendingPaymentBindOwner(account.drtsPassengerId);
     if (this.disposed || expectedVersion !== this.state.identityVersion) return;
     this.push = null;
     this.closeRide();
@@ -248,7 +359,7 @@ export class NativePassengerRuntime {
       phase: "active",
       account,
       identityVersion: this.state.identityVersion + 1,
-      route: { kind: "home" },
+      route: { kind: initialRoute },
       message: "",
       pushMessage,
       pushRideNotice: "",
@@ -370,6 +481,7 @@ export class NativePassengerRuntime {
       this.state.phase === "signed_out"
     )
       return;
+    this.discardInitialRouteIntent();
     const pushMessage = await this.beforeSessionEnd();
     if (this.disposed || expectedEpoch !== this.epoch) return;
     this.push = null;
@@ -381,6 +493,7 @@ export class NativePassengerRuntime {
     } catch {
       message = "登入已失效；本機登入資料尚未清除，請重新登入或重試清除。";
     }
+    await this.clearPendingPaymentBind();
     this.replaceClients();
     this.publish({
       phase: "signed_out",
@@ -392,10 +505,12 @@ export class NativePassengerRuntime {
   }
   signedOut(result: SignedOut, expectedVersion: number) {
     if (expectedVersion !== this.state.identityVersion || this.disposed) return;
+    this.discardInitialRouteIntent();
     this.push?.stop();
     this.push = null;
     this.closeRide();
     ++this.epoch;
+    void this.clearPendingPaymentBind();
     this.replaceClients();
     this.publish({
       phase: "signed_out",

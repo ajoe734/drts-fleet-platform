@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // SIM boundaries only: real bootstrap, Runtime, Application and SDK clients run.
 // No device, provider delivery, or browser process is exercised by this file.
 const external = vi.hoisted(() => ({
-  stored: "",
+  stored: new Map<string, string>(),
   writes: [] as Array<{ accessToken: string; refreshToken: string }>,
   events: [] as string[],
   injections: [] as string[],
@@ -29,18 +29,26 @@ vi.mock("react-native", () => ({
   },
 }));
 vi.mock("expo-secure-store", () => ({
-  getItemAsync: async () => external.stored || null,
-  setItemAsync: async (_key: string, value: string) => {
+  getItemAsync: async (key: string) => external.stored.get(key) ?? null,
+  setItemAsync: async (key: string, value: string) => {
     const pair = JSON.parse(value) as {
-      accessToken: string;
-      refreshToken: string;
+      accessToken?: string;
+      refreshToken?: string;
     };
-    external.writes.push(pair);
-    external.events.push(`persist:${pair.accessToken}`);
-    external.stored = value;
+    if (
+      typeof pair.accessToken === "string" &&
+      typeof pair.refreshToken === "string"
+    ) {
+      external.writes.push({
+        accessToken: pair.accessToken,
+        refreshToken: pair.refreshToken,
+      });
+      external.events.push(`persist:${pair.accessToken}`);
+    }
+    external.stored.set(key, value);
   },
-  deleteItemAsync: async () => {
-    external.stored = "";
+  deleteItemAsync: async (key: string) => {
+    external.stored.delete(key);
   },
 }));
 vi.mock("expo-web-browser", () => ({
@@ -394,7 +402,8 @@ async function collect(tree: Renderer, token: string) {
   });
 }
 beforeEach(() => {
-  external.stored = JSON.stringify(PAIR_A);
+  external.stored.clear();
+  external.stored.set("drts.passenger.session.v1", JSON.stringify(PAIR_A));
   external.writes.length = 0;
   external.events.length = 0;
   external.injections.length = 0;
@@ -530,7 +539,9 @@ describe("configured Native payment bootstrap with actual SDK and external SIM b
     });
     expect(refresh[0]?.authorization).toBeNull();
     expect(external.writes).toEqual([PAIR_B]);
-    expect(JSON.parse(external.stored)).toEqual(PAIR_B);
+    expect(
+      JSON.parse(external.stored.get("drts.passenger.session.v1") ?? "null"),
+    ).toEqual(PAIR_B);
     expect(
       external.events.indexOf(`persist:${PAIR_B.accessToken}`),
     ).toBeLessThan(
