@@ -121,8 +121,11 @@ class DispatchSafetyTests(unittest.TestCase):
 
     def _chair_setup(self, *, models=("new",), rotation=0, secondary="new"):
         self._mock_shared_login(models)
+        self.spawn.side_effect = lambda *args, **kwargs: (mock.Mock(pid=40 + self.spawn.call_count), None)
+        codex.runtime_log_path.side_effect = lambda provider, lane: self.root / f"{lane}.log"
         self.config["providers"]["codex2"]["codex"]["model"] = secondary
         self.config["paths"]["approval_queue"] = str(self.root / "approvals.json")
+        self.config["paths"]["activity_log"] = str(self.root / "activity.jsonl")
         self.config["schema"] = {"tasks_path": "tasks", "task_id_field": "id", "handoffs_path": "handoffs"}
         self.config["chair_review"] = {"enabled": True}
         self.config["supervisor"]["stall_after_seconds"] = 3600
@@ -184,9 +187,8 @@ class DispatchSafetyTests(unittest.TestCase):
     def _chair_exit(self, state, diagnostic="Error: unknown configuration field `ask_for_approval` for -c/--config."):
         worker, = state["workers"].values()
         Path(worker["log_path"]).write_text(diagnostic + "\n")
-        self.alive.return_value = False
+        self.alive.side_effect = lambda pid: pid != worker["pid"]
         state = self._chair_tick(2)
-        self.alive.return_value = True
         Path(worker["log_path"]).unlink()
         return state
 
@@ -266,6 +268,72 @@ class DispatchSafetyTests(unittest.TestCase):
         for seconds in (65, 130, 960, 1800):
             state = self._chair_tick(seconds)
         self._assert_approval_worker(state, "codex2", 1)
+        self.assertEqual(self.probe.call_count, 4)
+
+    def test_chair_approval_rotates_after_native_exit_and_resolves_once(self):
+        self._chair_setup(models=("old", "new"))
+        state = self._chair_tick(0, approval=True)
+        old = state["chair_review"]["active_review"]
+        self._chair_exit(state)
+        state = self._chair_tick(4)
+        self._assert_approval_worker(state, "codex2", 2)
+        active = state["chair_review"]["active_review"]
+        self.assertNotEqual(active["queue_event_id"], old["queue_event_id"])
+        self.assertNotEqual(active["json_path"], old["json_path"])
+        Path(active["markdown_path"]).write_text("# Approval review")
+        Path(active["json_path"]).write_text(json.dumps({
+            "version": 1, "decision": "approval_triage", "reason": "reviewed",
+            "approval_actions": [{"approval_id": "A", "decision": "deny", "reason": "not routine"}],
+        }))
+        self.alive.side_effect = None
+        self.alive.return_value = False
+        for seconds in (6, 310):
+            self._chair_tick(seconds)
+        approvals = approval_repo.load_approval_state(self.config)
+        self.assertFalse(approvals["pending"])
+        self.assertEqual([(item["approval_id"], item["decision"]) for item in approvals["history"]], [("A", "deny")])
+        self.assertEqual(sum(c.args[1].get("type") == "chair_review_queued"
+                             and "approval_triage" in c.args[1]["message"] for c in self.activity.call_args_list), 2)
+
+    def test_chair_approval_respects_lane_ban_and_existing_cooldown(self):
+        self._chair_setup()
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent_by_lane": {"codex2": 0}}
+        state = self._chair_tick(0, approval=True)
+        original = state["chair_review"]["active_review"]
+        until = (runtime.datetime.now(timezone.utc) + timedelta(seconds=900)).isoformat()
+        state["chair_review"]["cooldown_until"] = until
+        runtime.save_runtime_state(self.config, state)
+        self.assertEqual(self._chair_tick(2)["chair_review"]["active_review"], original)
+        self.spawn.assert_not_called()
+        self.assertEqual(self.probe.call_count, 2)
+        self.config["ready_dispatcher"]["max_tasks_per_agent_by_lane"]["codex2"] = 1
+        state = self._chair_tick(4)
+        self._assert_approval_worker(state, "codex2", 1)
+        self.assertEqual(state["chair_review"]["cooldown_until"], until)
+
+    def test_chair_approval_skips_incompatible_override_without_rotation_churn(self):
+        self._chair_setup()
+        self.config["agents"]["codex2"]["model_preference"] = "missing"
+        state = self._chair_tick(0, approval=True)
+        original = state["chair_review"]
+        for seconds in (2, 4, 6):
+            self.assertEqual(self._chair_tick(seconds)["chair_review"], original)
+        self.spawn.assert_not_called()
+        self.assertLessEqual(self.probe.call_count, 4)
+        del self.config["agents"]["codex2"]["model_preference"]
+        self._assert_approval_worker(self._chair_tick(8), "codex2", 1)
+
+    def test_chair_approval_resource_delay_keeps_original(self):
+        self._chair_setup(models=("old", "new"))
+        self.config["supervisor"]["resource_guard"] = {"max_total_workers": 0}
+        state = self._chair_tick(0, approval=True)
+        original = state["chair_review"]["active_review"]
+        self.assertEqual(self._chair_tick(2)["chair_review"]["active_review"], original)
+        self.spawn.assert_not_called()
+        del self.config["supervisor"]["resource_guard"]
+        state = self._chair_tick(20)
+        self.assertEqual(state["chair_review"]["active_review"], original)
+        self._assert_approval_worker(state, "codex", 1)
 
     def test_chair_approval_healthy_lane_starts_first(self):
         self._chair_setup(rotation=1)
