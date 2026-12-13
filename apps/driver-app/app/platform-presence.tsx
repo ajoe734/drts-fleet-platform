@@ -62,6 +62,8 @@ import { getDriverStringResources } from "@/lib/strings";
 
 const THEME = driverCanvasTheme;
 const REFRESH_INTERVAL_MS = 15_000;
+const UNCERTAIN_OUTCOME_MAX_CHECKS = 4;
+const UNCERTAIN_OUTCOME_WINDOW_MS = 45_000;
 // Filters only help once there are more platforms than fit on one screen.
 const FILTER_MIN_PLATFORMS = 4;
 
@@ -70,6 +72,8 @@ type PlatformPresenceSyncEvent = {
   driverId: string | null;
   platformCode?: PlatformCode;
   updated?: PlatformPresenceRecord;
+  expectedBound?: boolean;
+  remainingChecks?: number;
   sourceId: number;
   mutationToken?: number;
   seq: number;
@@ -903,7 +907,13 @@ export default function PlatformPresenceScreen() {
   const requestEpochRef = useRef(0);
   const sessionEpochRef = useRef(0);
   const mutationSeqRef = useRef(0);
-  const inFlightGetRef = useRef(false);
+  const getSeqRef = useRef(0);
+  const activeGetRef = useRef<{ getToken: number; requestId: number } | null>(
+    null,
+  );
+  const hasActiveValidGet = () =>
+    activeGetRef.current !== null &&
+    activeGetRef.current.requestId === requestEpochRef.current;
   const mountTickRef = useRef(false);
   const manualRefreshRef = useRef(0);
   const instanceIdRef = useRef<number | null>(null);
@@ -918,6 +928,9 @@ export default function PlatformPresenceScreen() {
   const pendingOutcomeCheckRef = useRef<{
     platformCode: PlatformCode;
     expectedBound: boolean;
+    remainingChecks: number;
+    expiresAt: number;
+    mutationToken?: number;
   } | null>(null);
 
   const isProvisioned = isDriverIdentityProvisioned();
@@ -927,8 +940,16 @@ export default function PlatformPresenceScreen() {
   }: { silent?: boolean } = {}) => {
     const requestSessionEpoch = sessionEpochRef.current;
     const requestId = ++requestEpochRef.current;
-    inFlightGetRef.current = true;
+    const getToken = ++getSeqRef.current;
+    activeGetRef.current = { getToken, requestId };
     if (!isDriverIdentityProvisioned()) {
+      if (
+        mountedRef.current &&
+        requestSessionEpoch === sessionEpochRef.current &&
+        activeGetRef.current?.getToken === getToken
+      ) {
+        activeGetRef.current = null;
+      }
       if (
         !mountedRef.current ||
         requestId !== requestEpochRef.current ||
@@ -936,7 +957,6 @@ export default function PlatformPresenceScreen() {
       ) {
         return;
       }
-      inFlightGetRef.current = false;
       currentDriverIdRef.current = null;
       setSummary(null);
       setLoading(false);
@@ -970,18 +990,32 @@ export default function PlatformPresenceScreen() {
         refreshTier: nextSummary.refreshTier ?? "medium",
       });
       setError(null);
-      setStalePlatformCode(null);
       setLastLoadedAt(new Date().toISOString());
+      let keepStale = false;
       if (pendingOutcomeCheckRef.current) {
         const check = pendingOutcomeCheckRef.current;
-        pendingOutcomeCheckRef.current = null;
         const matched = mergedRecords.find(
           (entry) => entry.platformCode === check.platformCode,
         );
         const isNowBound = Boolean(matched?.accountId?.trim());
         if (isNowBound === check.expectedBound) {
+          pendingOutcomeCheckRef.current = null;
           setActionError(null);
+        } else {
+          const nextRemaining = check.remainingChecks - 1;
+          if (nextRemaining > 0 && Date.now() < check.expiresAt) {
+            pendingOutcomeCheckRef.current = {
+              ...check,
+              remainingChecks: nextRemaining,
+            };
+            keepStale = true;
+          } else {
+            pendingOutcomeCheckRef.current = null;
+          }
         }
+      }
+      if (!keepStale) {
+        setStalePlatformCode(null);
       }
     } catch (loadError) {
       if (
@@ -1001,9 +1035,9 @@ export default function PlatformPresenceScreen() {
       if (
         mountedRef.current &&
         requestSessionEpoch === sessionEpochRef.current &&
-        requestId === requestEpochRef.current
+        activeGetRef.current?.getToken === getToken
       ) {
-        inFlightGetRef.current = false;
+        activeGetRef.current = null;
         setLoading(false);
       }
     }
@@ -1028,7 +1062,7 @@ export default function PlatformPresenceScreen() {
       for (const cleanup of [...pendingMutationCleanupsRef.current]) {
         cleanup();
       }
-      inFlightGetRef.current = false;
+      activeGetRef.current = null;
       mountTickRef.current = false;
       currentDriverIdRef.current = null;
       lastAppliedSyncSeqRef.current = getPlatformPresenceSyncBus().nextSeq;
@@ -1068,7 +1102,7 @@ export default function PlatformPresenceScreen() {
         lastAppliedSyncSeqRef.current = event.seq;
         if (
           !mutatingRef.current &&
-          inFlightGetRef.current &&
+          activeGetRef.current !== null &&
           isDriverIdentityProvisioned()
         ) {
           ++requestEpochRef.current;
@@ -1103,10 +1137,29 @@ export default function PlatformPresenceScreen() {
       if (event.type === "sync_uncertain") {
         if (event.platformCode) {
           setStalePlatformCode(event.platformCode);
+          if (typeof event.expectedBound === "boolean") {
+            const existing = pendingOutcomeCheckRef.current;
+            if (
+              !existing ||
+              existing.mutationToken === undefined ||
+              event.mutationToken === undefined ||
+              event.mutationToken >= existing.mutationToken
+            ) {
+              pendingOutcomeCheckRef.current = {
+                platformCode: event.platformCode,
+                expectedBound: event.expectedBound,
+                remainingChecks:
+                  event.remainingChecks ?? UNCERTAIN_OUTCOME_MAX_CHECKS,
+                expiresAt: Date.now() + UNCERTAIN_OUTCOME_WINDOW_MS,
+                mutationToken: event.mutationToken,
+              };
+            }
+          }
         }
         void loadPresenceRef.current({ silent: true });
         return;
       }
+      pendingOutcomeCheckRef.current = null;
       if (event.updated) {
         reconcileRef.current(event.updated, event.updated.platformCode);
       }
@@ -1122,7 +1175,7 @@ export default function PlatformPresenceScreen() {
       for (const cleanup of [...pendingMutationCleanupsRef.current]) {
         cleanup();
       }
-      inFlightGetRef.current = false;
+      activeGetRef.current = null;
       unsubscribeSync();
       unregister();
     };
@@ -1139,7 +1192,7 @@ export default function PlatformPresenceScreen() {
         if (
           mountedRef.current &&
           !mutatingRef.current &&
-          !inFlightGetRef.current
+          !hasActiveValidGet()
         ) {
           void loadPresenceRef.current({ silent: true });
         }
@@ -1147,7 +1200,7 @@ export default function PlatformPresenceScreen() {
       return () => clearInterval(timer);
     } else {
       currentDriverIdRef.current = null;
-      inFlightGetRef.current = false;
+      activeGetRef.current = null;
       setLoading(false);
     }
   }, [isProvisioned]);
@@ -1477,9 +1530,17 @@ export default function PlatformPresenceScreen() {
         driverMessage(failureMessageKey, [toErrorMessage(mutationError)]),
       );
       if (!isDefinitePreWriteRejection(mutationError) || hadOverlap) {
+        const expectedBound = endpoint === "/api/platform-presence/bind";
+        const remainingChecks =
+          isBindingConflictError(mutationError) && !hadOverlap
+            ? 1
+            : UNCERTAIN_OUTCOME_MAX_CHECKS;
         pendingOutcomeCheckRef.current = {
           platformCode,
-          expectedBound: endpoint === "/api/platform-presence/bind",
+          expectedBound,
+          remainingChecks,
+          expiresAt: Date.now() + UNCERTAIN_OUTCOME_WINDOW_MS,
+          mutationToken,
         };
         setStalePlatformCode(platformCode);
         ++requestEpochRef.current;
@@ -1487,6 +1548,8 @@ export default function PlatformPresenceScreen() {
           type: "sync_uncertain",
           driverId: targetDriverId,
           platformCode,
+          expectedBound,
+          remainingChecks,
           sourceId: instanceIdRef.current!,
           mutationToken,
         });

@@ -1072,6 +1072,41 @@ export default function OnboardingScreen() {
       };
     }
 
+    if (ownedDispatchBlock === "incident_hold") {
+      return {
+        tone: "danger" as StatusTone,
+        label: driverMessage("m2032"),
+        description: driverMessage("m2037"),
+      };
+    }
+
+    if (platformSummary?.driverSuppression?.onLeave === true) {
+      return {
+        tone: "warning" as StatusTone,
+        label: driverMessage("m2031"),
+        description: driverMessage("m2045"),
+      };
+    }
+
+    if (ownedDispatchBlock === "busy_real_platform") {
+      return {
+        tone: "warning" as StatusTone,
+        label: driverMessage("m2031"),
+        description: driverMessage("m2039"),
+      };
+    }
+
+    if (
+      ownedDispatchBlock === "presence_blocked" ||
+      ownedDispatchBlock === "uncertain"
+    ) {
+      return {
+        tone: "warning" as StatusTone,
+        label: driverMessage("m0850"),
+        description: driverMessage("m2046"),
+      };
+    }
+
     return {
       tone: "warning" as StatusTone,
       label: driverMessage("m0850"),
@@ -1083,6 +1118,7 @@ export default function OnboardingScreen() {
     loadingShiftData,
     locale,
     ownedDispatchBlock,
+    platformSummary?.driverSuppression?.onLeave,
     shiftFeatureEnabled,
     shiftLoadError,
   ]);
@@ -1422,7 +1458,8 @@ export default function OnboardingScreen() {
               ? driverMessage("m2045")
               : ownedDispatchBlock === "busy_real_platform"
                 ? driverMessage("m2039")
-                : ownedDispatchBlock === "presence_blocked"
+                : ownedDispatchBlock === "presence_blocked" ||
+                    ownedDispatchBlock === "uncertain"
                   ? driverMessage("m2046")
                   : driverMessage("m1848"),
         primaryLabel: driverMessage("m0939"),

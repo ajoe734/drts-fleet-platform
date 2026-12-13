@@ -1388,4 +1388,214 @@ describe("OnboardingScreen platform readiness, 7 binding states, and bindable em
     await pressRefreshButton(screen);
     expect(collectTextNodes(screen).join("\n")).toContain("上班打卡後就能接車隊派單。");
   });
+
+  it("Round 10c Finding 3: off-shift OnboardingScreen copy is consistent across HeroCard and AuthorityBanner in both en and zh-TW under leave, incident, busy, and GET failure, and restores on recovery", async () => {
+    const unboundBindable = makePresence({
+      platformCode: "forwarder_sandbox",
+      accountId: null,
+      status: "offline",
+      eligibility: "pending",
+      bindingState: "not_bound",
+      canReceiveOrders: false,
+    });
+    const busySandbox = makePresence({
+      platformCode: "forwarder_sandbox",
+      accountId: "sandbox-driver-onboarding-001",
+      status: "busy",
+      eligibility: "eligible",
+      bindingState: "bound_online",
+      canReceiveOrders: false,
+    });
+
+    for (const locale of ["en", "zh-TW"] as const) {
+      ports.language = locale;
+      commitDriverLocale(locale, ports.driverId);
+      ports.listShifts.mockResolvedValue([]);
+
+      ports.getPlatformPresence
+        .mockResolvedValueOnce(
+          makeSummary({
+            presences: [],
+            bindablePlatforms: [unboundBindable],
+            driverSuppression: { incidentHeld: false, onLeave: true },
+            ownedDispatchBlock: null,
+          }),
+        )
+        .mockResolvedValueOnce(
+          makeSummary({
+            presences: [],
+            bindablePlatforms: [unboundBindable],
+            driverSuppression: { incidentHeld: true, onLeave: false },
+            ownedDispatchBlock: null,
+          }),
+        )
+        .mockResolvedValueOnce(
+          makeSummary({
+            presences: [
+              makePresence({
+                platformCode: "uber",
+                accountId: null,
+                status: "busy",
+                eligibility: "eligible",
+                bindingState: "not_bound",
+                canReceiveOrders: false,
+              }),
+            ],
+            bindablePlatforms: [unboundBindable],
+            driverSuppression: { incidentHeld: false, onLeave: false },
+            ownedDispatchBlock: { platformCode: "uber", reason: "busy" },
+          }),
+        )
+        .mockRejectedValueOnce(new Error("presence unavailable"))
+        .mockResolvedValueOnce(
+          makeSummary({
+            presences: [],
+            bindablePlatforms: [unboundBindable],
+            driverSuppression: { incidentHeld: false, onLeave: false },
+            ownedDispatchBlock: null,
+          }),
+        )
+        .mockResolvedValueOnce(
+          makeSummary({
+            presences: [busySandbox],
+            bindablePlatforms: [busySandbox],
+            adapterStatuses: [
+              { platformCode: "forwarder_sandbox", status: "healthy" },
+            ],
+            driverSuppression: { incidentHeld: false, onLeave: false },
+            ownedDispatchBlock: null,
+          }),
+        );
+
+      const screen = await mountOnboarding();
+
+      // 1) On leave
+      let nodes = collectTextNodes(screen);
+      let joined = nodes.join("\n");
+      if (locale === "en") {
+        expect(joined).toContain(
+          "You are currently on leave; clocking in and fleet dispatch are paused until leave ends.",
+        );
+        expect(joined).toContain("Dispatch paused");
+        expect(joined).toContain("New dispatches will not arrive right now");
+        expect(joined).not.toContain(
+          "Clock in to start receiving fleet dispatches.",
+        );
+        expect(joined).not.toContain("Clock in to accept fleet dispatches.");
+        expect(joined).not.toContain("clock in to accept tasks");
+        expect(joined).not.toMatch(/[\u3400-\u9fff]/u);
+      } else {
+        expect(joined).toContain(
+          "目前請假中，暫停上班打卡與車隊派單，待休假結束後恢復。",
+        );
+        expect(joined).toContain("暫停派單中");
+        expect(joined).toContain("新的派單暫時不會送達");
+        expect(joined).not.toContain("上班打卡後才會收到車隊派單。");
+        expect(joined).not.toContain("上班打卡後就能接車隊派單。");
+        expect(joined).not.toContain("上班打卡後就能接單");
+      }
+
+      // 2) Incident hold
+      await pressRefreshButton(screen);
+      nodes = collectTextNodes(screen);
+      joined = nodes.join("\n");
+      if (locale === "en") {
+        expect(joined).toContain("Incident hold");
+        expect(joined).toContain(
+          "Matching and fleet dispatch are paused due to an active incident hold until it is lifted.",
+        );
+        expect(joined).not.toContain(
+          "Clock in to start receiving fleet dispatches.",
+        );
+        expect(joined).not.toContain("Clock in to accept fleet dispatches.");
+        expect(joined).not.toContain("clock in to accept tasks");
+        expect(joined).not.toMatch(/[\u3400-\u9fff]/u);
+      } else {
+        expect(joined).toContain("事故暫停中");
+        expect(joined).toContain("目前因事故暫停配對與車隊派單，待解除後恢復。");
+        expect(joined).not.toContain("上班打卡後才會收到");
+        expect(joined).not.toMatch(/上班打卡後就能接/);
+      }
+
+      // 3) Real platform uber busy
+      await pressRefreshButton(screen);
+      nodes = collectTextNodes(screen);
+      joined = nodes.join("\n");
+      if (locale === "en") {
+        expect(joined).toContain("Dispatch paused");
+        expect(joined).toContain(
+          "You are on a trip on another platform; fleet dispatch is paused.",
+        );
+        expect(joined).not.toContain(
+          "Clock in to start receiving fleet dispatches.",
+        );
+        expect(joined).not.toContain("Clock in to accept fleet dispatches.");
+        expect(joined).not.toMatch(/[\u3400-\u9fff]/u);
+      } else {
+        expect(joined).toContain("暫停派單中");
+        expect(joined).toContain("您目前在其他外部平台載客中，車隊派單暫停指派。");
+        expect(joined).not.toContain("上班打卡後才會收到");
+        expect(joined).not.toMatch(/上班打卡後就能接/);
+      }
+
+      // 4) Platform GET fails -> neutral backend-determined copy on both HeroCard and AuthorityBanner
+      await pressRefreshButton(screen);
+      nodes = collectTextNodes(screen);
+      joined = nodes.join("\n");
+      if (locale === "en") {
+        expect(joined).toContain("Not on duty yet");
+        expect(
+          countOccurrences(
+            nodes,
+            "Fleet dispatch eligibility is determined live by the backend.",
+          ),
+        ).toBeGreaterThanOrEqual(2);
+        expect(joined).not.toContain("Clock in to accept fleet dispatches.");
+        expect(joined).not.toContain(
+          "Clock in to start receiving fleet dispatches.",
+        );
+        expect(joined).not.toContain("clock in to accept tasks");
+        expect(joined).not.toMatch(/[\u3400-\u9fff]/u);
+      } else {
+        expect(joined).toContain("尚未上班");
+        expect(
+          countOccurrences(nodes, "車隊派單資格以後端即時判定為準。"),
+        ).toBeGreaterThanOrEqual(2);
+        expect(joined).not.toMatch(/上班打卡後就能接/);
+        expect(joined).not.toContain("上班打卡後才會收到");
+      }
+
+      // 5) Cleared (not_bound catalog) -> restores normal clock-in dispatch copy
+      await pressRefreshButton(screen);
+      nodes = collectTextNodes(screen);
+      joined = nodes.join("\n");
+      if (locale === "en") {
+        expect(joined).toContain("Clock in to accept fleet dispatches.");
+        expect(joined).toContain(
+          "Clock in to start receiving fleet dispatches.",
+        );
+        expect(joined).toContain("clock in to accept tasks");
+        expect(joined).not.toMatch(/[\u3400-\u9fff]/u);
+      } else {
+        expect(joined).toContain("上班打卡後就能接車隊派單。");
+        expect(joined).toContain("上班打卡後才會收到車隊派單。");
+        expect(joined).toContain("上班打卡後就能接單");
+      }
+
+      // 6) Sandbox busy isolation -> does NOT block fleet dispatch
+      await pressRefreshButton(screen);
+      nodes = collectTextNodes(screen);
+      joined = nodes.join("\n");
+      if (locale === "en") {
+        expect(joined).toContain("Clock in to accept fleet dispatches.");
+        expect(joined).toContain(
+          "Clock in to start receiving fleet dispatches.",
+        );
+        expect(joined).not.toMatch(/[\u3400-\u9fff]/u);
+      } else {
+        expect(joined).toContain("上班打卡後就能接車隊派單。");
+        expect(joined).toContain("上班打卡後才會收到車隊派單。");
+      }
+    }
+  });
 });

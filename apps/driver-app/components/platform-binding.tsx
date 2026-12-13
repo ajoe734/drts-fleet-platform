@@ -110,11 +110,16 @@ function canAcceptOrders(
   );
 }
 
+const UNCERTAIN_OUTCOME_MAX_CHECKS = 4;
+const UNCERTAIN_OUTCOME_WINDOW_MS = 45_000;
+
 type PlatformPresenceSyncEvent = {
   type?: "mutation_started" | "mutation_settled" | "sync_uncertain";
   driverId: string | null;
   platformCode?: PlatformCode;
   updated?: PlatformPresenceRecord;
+  expectedBound?: boolean;
+  remainingChecks?: number;
   sourceId: number;
   mutationToken?: number;
   seq: number;
@@ -387,7 +392,13 @@ export function PlatformBinding({
   const requestEpochRef = useRef(0);
   const sessionEpochRef = useRef(0);
   const mutationSeqRef = useRef(0);
-  const inFlightGetRef = useRef(false);
+  const getSeqRef = useRef(0);
+  const activeGetRef = useRef<{ getToken: number; requestId: number } | null>(
+    null,
+  );
+  const hasActiveValidGet = () =>
+    activeGetRef.current !== null &&
+    activeGetRef.current.requestId === requestEpochRef.current;
   const mountTickRef = useRef(false);
   const instanceIdRef = useRef<number | null>(null);
   if (instanceIdRef.current === null) {
@@ -401,6 +412,9 @@ export function PlatformBinding({
   const pendingOutcomeCheckRef = useRef<{
     platformCode: PlatformCode;
     expectedBound: boolean;
+    remainingChecks: number;
+    expiresAt: number;
+    mutationToken?: number;
   } | null>(null);
 
   const reconcilePresenceRecord = (
@@ -439,7 +453,8 @@ export function PlatformBinding({
   const refreshSummary = async () => {
     const requestSessionEpoch = sessionEpochRef.current;
     const requestId = ++requestEpochRef.current;
-    inFlightGetRef.current = true;
+    const getToken = ++getSeqRef.current;
+    activeGetRef.current = { getToken, requestId };
     try {
       const summary = await getDriverClient().getPlatformPresence();
       if (
@@ -459,18 +474,32 @@ export function PlatformBinding({
       setAdapterStatuses(summary.adapterStatuses ?? []);
       setDriverSuppression(summary.driverSuppression ?? null);
       setOwnedDispatchBlock(summary.ownedDispatchBlock ?? null);
-      setStalePlatformCode(null);
       setLoadError(null);
+      let keepStale = false;
       if (pendingOutcomeCheckRef.current) {
         const check = pendingOutcomeCheckRef.current;
-        pendingOutcomeCheckRef.current = null;
         const matched = mergedRecords.find(
           (entry) => entry.platformCode === check.platformCode,
         );
         const isNowBound = Boolean(matched?.accountId?.trim());
         if (isNowBound === check.expectedBound) {
+          pendingOutcomeCheckRef.current = null;
           setActionError(null);
+        } else {
+          const nextRemaining = check.remainingChecks - 1;
+          if (nextRemaining > 0 && Date.now() < check.expiresAt) {
+            pendingOutcomeCheckRef.current = {
+              ...check,
+              remainingChecks: nextRemaining,
+            };
+            keepStale = true;
+          } else {
+            pendingOutcomeCheckRef.current = null;
+          }
         }
+      }
+      if (!keepStale) {
+        setStalePlatformCode(null);
       }
     } catch (error) {
       if (
@@ -489,9 +518,9 @@ export function PlatformBinding({
       if (
         mountedRef.current &&
         requestSessionEpoch === sessionEpochRef.current &&
-        requestId === requestEpochRef.current
+        activeGetRef.current?.getToken === getToken
       ) {
-        inFlightGetRef.current = false;
+        activeGetRef.current = null;
         setLoading(false);
       }
     }
@@ -514,7 +543,7 @@ export function PlatformBinding({
       for (const cleanup of [...pendingMutationCleanupsRef.current]) {
         cleanup();
       }
-      inFlightGetRef.current = false;
+      activeGetRef.current = null;
       mountTickRef.current = false;
       currentDriverIdRef.current = null;
       lastAppliedSyncSeqRef.current = getPlatformPresenceSyncBus().nextSeq;
@@ -553,7 +582,7 @@ export function PlatformBinding({
         // do not apply event.updated because driver identity is not confirmed
         // yet, but invalidate any in-flight GET and re-fetch live truth.
         lastAppliedSyncSeqRef.current = event.seq;
-        if (!mutatingRef.current && inFlightGetRef.current) {
+        if (!mutatingRef.current && activeGetRef.current !== null) {
           ++requestEpochRef.current;
           void refreshSummaryRef.current();
         }
@@ -586,10 +615,29 @@ export function PlatformBinding({
       if (event.type === "sync_uncertain") {
         if (event.platformCode) {
           setStalePlatformCode(event.platformCode);
+          if (typeof event.expectedBound === "boolean") {
+            const existing = pendingOutcomeCheckRef.current;
+            if (
+              !existing ||
+              existing.mutationToken === undefined ||
+              event.mutationToken === undefined ||
+              event.mutationToken >= existing.mutationToken
+            ) {
+              pendingOutcomeCheckRef.current = {
+                platformCode: event.platformCode,
+                expectedBound: event.expectedBound,
+                remainingChecks:
+                  event.remainingChecks ?? UNCERTAIN_OUTCOME_MAX_CHECKS,
+                expiresAt: Date.now() + UNCERTAIN_OUTCOME_WINDOW_MS,
+                mutationToken: event.mutationToken,
+              };
+            }
+          }
         }
         void refreshSummaryRef.current();
         return;
       }
+      pendingOutcomeCheckRef.current = null;
       if (event.updated) {
         reconcileRef.current(event.updated, event.updated.platformCode);
       }
@@ -610,7 +658,7 @@ export function PlatformBinding({
       for (const cleanup of [...pendingMutationCleanupsRef.current]) {
         cleanup();
       }
-      inFlightGetRef.current = false;
+      activeGetRef.current = null;
       unsubscribeSync();
       unregisterCacheClear();
     };
@@ -621,7 +669,7 @@ export function PlatformBinding({
       return;
     }
     const timer = setInterval(() => {
-      if (mountedRef.current && !mutatingRef.current && !inFlightGetRef.current) {
+      if (mountedRef.current && !mutatingRef.current && !hasActiveValidGet()) {
         void refreshSummaryRef.current();
       }
     }, 15_000);
@@ -711,9 +759,17 @@ export function PlatformBinding({
         ]),
       );
       if (!isDefinitePreWriteRejection(error) || hadOverlap) {
+        const expectedBound = endpoint === "/api/platform-presence/bind";
+        const remainingChecks =
+          isBindingConflictError(error) && !hadOverlap
+            ? 1
+            : UNCERTAIN_OUTCOME_MAX_CHECKS;
         pendingOutcomeCheckRef.current = {
           platformCode,
-          expectedBound: endpoint === "/api/platform-presence/bind",
+          expectedBound,
+          remainingChecks,
+          expiresAt: Date.now() + UNCERTAIN_OUTCOME_WINDOW_MS,
+          mutationToken,
         };
         setStalePlatformCode(platformCode);
         ++requestEpochRef.current;
@@ -721,6 +777,8 @@ export function PlatformBinding({
           type: "sync_uncertain",
           driverId: targetDriverId,
           platformCode,
+          expectedBound,
+          remainingChecks,
           sourceId: instanceIdRef.current!,
           mutationToken,
         });

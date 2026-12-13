@@ -180,18 +180,23 @@ describe("PlatformBinding", () => {
   });
 
   it("surfaces a bind failure without crashing and clears the pending state", async () => {
+    vi.useFakeTimers();
     getPlatformPresence.mockResolvedValue({
       driverId: "driver-binding-001",
       presences: [notBoundSandbox],
       adapterStatuses: [],
     });
-    post.mockRejectedValue(new Error("sandbox unavailable"));
+    post.mockRejectedValueOnce(new Error("sandbox unavailable"));
 
     const screen = await mount();
     try {
       const [bindButton] = findBindButton(screen);
       await act(async () => {
         (bindButton.props.onPress as () => void)();
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
       });
 
       const textNodes = screen.root.findAll((node) => node.type === "Text");
@@ -200,11 +205,44 @@ describe("PlatformBinding", () => {
           String(node.props.children ?? "").includes("sandbox unavailable"),
         ),
       ).toBe(true);
+      // Pending spinner clears immediately, while uncertain transport error holds the button disabled until bounded re-check confirms not_bound.
+      expect(screen.root.findAll((node) => node.type === "ActivityIndicator")).toHaveLength(0);
+      expect(findBindButton(screen).every((node) => Boolean(node.props.disabled))).toBe(
+        true,
+      );
+
+      for (let i = 0; i < 4; i += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(15_000);
+        });
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+      expect(findBindButton(screen).every((node) => !node.props.disabled)).toBe(
+        true,
+      );
+
+      // Explicit pre-write 400 rejection clears pending and keeps button enabled immediately.
+      const definite400 = Object.assign(
+        new Error("API error 400: unsupported"),
+        { status: 400, code: "PLATFORM_BINDING_UNSUPPORTED" },
+      );
+      post.mockRejectedValueOnce(definite400);
+      await act(async () => {
+        (findBindButton(screen)[0]!.props.onPress as () => void)();
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
       expect(findBindButton(screen).every((node) => !node.props.disabled)).toBe(
         true,
       );
     } finally {
       await act(async () => screen.unmount());
+      vi.useRealTimers();
     }
   });
 
