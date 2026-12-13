@@ -60,6 +60,7 @@ interface CreatedBooking {
     playbackId: string;
     playbackGeneration: number;
     playbackSequence: number;
+    armedAtInputEpoch?: number;
     sourceUtteranceRefs: string[];
     proposal: Pick<
       VoiceProposalRecord,
@@ -100,6 +101,17 @@ function verifyConfirmation(
   confirmation: VoiceConfirmationRecord,
 ) {
   const { presentation } = input;
+  // Older offline snapshots have just the original five evidence fields.
+  // D1 pins a sixth from the session at arming, including a valid zero.
+  const armedAtInputEpoch = presentation?.armedAtInputEpoch;
+  if (presentation && "armedAtInputEpoch" in presentation) {
+    requireState(
+      typeof armedAtInputEpoch === "number" &&
+        Number.isSafeInteger(armedAtInputEpoch) &&
+        armedAtInputEpoch >= 0,
+      "Invalid confirmation arming epoch",
+    );
+  }
   if (presentation) {
     const prepared = presentation.proposal;
     // JSONB can reorder object keys. Compare the original value and the
@@ -165,6 +177,7 @@ function verifyConfirmation(
         effect: proposal.effect,
         readbackVersion: proposal.readbackVersion,
         authoritativeReadback: proposal.authoritativeReadback,
+        ...(armedAtInputEpoch === undefined ? {} : { armedAtInputEpoch }),
       }),
     "Create booking is missing matching durable confirmation evidence",
   );

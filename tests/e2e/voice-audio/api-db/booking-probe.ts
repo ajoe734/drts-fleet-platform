@@ -60,6 +60,7 @@ import type { VoicePbxCallAdmissionResult } from "../../../../apps/api/src/modul
 import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceSessionService } from "../../../../apps/api/src/modules/voice-booking/voice-session.service";
 import { VoiceToolGatewayService } from "../../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
+import { captureR03CallerEvidence } from "../../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
 import {
   assertAwaitingFirstDispatch,
@@ -287,7 +288,7 @@ export async function verifyBooking(
   );
   const callTool = async (
     toolCall: VoiceAgentToolCall,
-    sourceUtteranceRefs = [randomUUID()],
+    answer?: Awaited<ReturnType<typeof captureR03CallerEvidence>>,
   ) => {
     const current = await sessionService.getSession(sessionId);
     const gateway = new VoiceToolGatewayService(guard, voice, auth, ports, {
@@ -304,11 +305,14 @@ export async function verifyBooking(
         controlOwner: current.controlOwner,
         leaseEpoch: current.leaseEpoch,
         sessionVersion: current.sessionVersion,
-        providerConnectionGeneration: 1,
-        providerResponseId: randomUUID(),
-        providerCallId: session.providerCallId,
+        providerConnectionGeneration:
+          answer?.confirmationUtterance?.playbackGeneration ?? 1,
+        ...(answer ?? {
+          providerResponseId: randomUUID(),
+          providerCallId: session.providerCallId,
+          sourceUtteranceRefs: [randomUUID()],
+        }),
         executionRef: randomUUID(),
-        sourceUtteranceRefs,
         inputEpoch: current.inputEpoch,
         lastProcessedInputSequence: current.lastAppliedControlSequence,
       },
@@ -397,17 +401,32 @@ export async function verifyBooking(
   expect(
     await commands.query(headers.authorization, sessionId, intent.intentId),
   ).toBeNull();
-  const playback = { playbackSequence: 1, playbackGeneration: 1 };
-  expect(
-    await confirmation.markProposalReadbackCompleted({
-      voiceSessionId: sessionId,
-      confirmationId,
-      ...playback,
-    }),
-  ).toBe(true);
-
-  const sourceUtteranceRefs = [randomUUID()];
-  const booked = await callTool(confirm, sourceUtteranceRefs);
+  let playback:
+    | {
+        playbackSequence: number;
+        playbackGeneration: number;
+        armedAtInputEpoch: number;
+      }
+    | undefined;
+  const answer = await captureR03CallerEvidence(
+    sessionId,
+    confirmationId,
+    async (meta) => {
+      // Pin the session epoch at playback completion independently of the
+      // confirmation JSON that the readback checks after each operation.
+      const { inputEpoch } = await sessionService.getSession(sessionId);
+      const armed = await confirmation.markProposalReadbackCompleted({
+        voiceSessionId: sessionId,
+        confirmationId,
+        ...meta,
+      });
+      expect(armed).toBe(true);
+      playback = { ...meta, armedAtInputEpoch: inputEpoch };
+      return armed;
+    },
+  );
+  if (!playback) throw new Error("Missing confirmation playback observation");
+  const booked = await callTool(confirm, answer);
   const orderId = booked.data.booking_ref;
   if (booked.outcome !== "ok" || typeof orderId !== "string") {
     throw new Error(
@@ -431,7 +450,7 @@ export async function verifyBooking(
       principalId: admission.lineCapability.claims.servicePrincipalId,
       playbackId,
       ...playback,
-      sourceUtteranceRefs,
+      sourceUtteranceRefs: answer.sourceUtteranceRefs,
       proposal,
     },
     intentId: intent.intentId,
