@@ -310,23 +310,23 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
     return {"removed": removed, "freed_bytes": freed}
 
 
-def _worktree_changed_paths_for_archive(worktree: Path) -> list[str]:
+def _worktree_changed_paths_for_archive(worktree: Path) -> dict[str, bool]:
+    # Spend the copy budget on untracked files first. Git patches cannot
+    # restore them, even when a staged deletion also lists the same path.
     commands = (
-        ["diff", "--name-only"],
-        ["diff", "--cached", "--name-only"],
-        ["ls-files", "--others", "--exclude-standard"],
+        (["ls-files", "--others", "--exclude-standard"], True),
+        (["diff", "--name-only"], False),
+        (["diff", "--cached", "--name-only"], False),
     )
-    seen: set[str] = set()
-    paths: list[str] = []
-    for args in commands:
-        result = _git_capture(worktree, args, timeout=30.0)
-        result.check_returncode()
-        for line in (result.stdout or "").splitlines():
-            candidate = line.strip()
-            if not candidate or candidate in seen:
-                continue
-            seen.add(candidate)
-            paths.append(candidate)
+    paths: dict[str, bool] = {}
+    for args, untracked in commands:
+        result = subprocess.run(
+            ["git", *args, "-z"], cwd=worktree, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=30.0, check=True,
+        )
+        for name in result.stdout.split(b"\0"):
+            if name:
+                paths.setdefault(os.fsdecode(name), untracked)
     return paths
 
 
@@ -394,7 +394,8 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
     }
     files_root = archive_dir / "files"
 
-    for rel_path in _worktree_changed_paths_for_archive(worktree):
+    paths = _worktree_changed_paths_for_archive(worktree)
+    for rel_path in paths:
         source = worktree / rel_path
         if not _path_is_within(source.parent, worktree):
             manifest["skipped_files"].append({"path": rel_path, "reason": "outside_worktree"})
@@ -410,8 +411,8 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
         if not source.exists():
             manifest["skipped_files"].append({"path": rel_path, "reason": "missing"})
             continue
-        if source.is_dir():
-            manifest["skipped_files"].append({"path": rel_path, "reason": "directory"})
+        if not source.is_file():
+            manifest["skipped_files"].append({"path": rel_path, "reason": "not_regular_file"})
             continue
         resolved = source.resolve()
         if not _path_is_within(resolved, worktree):
@@ -440,10 +441,14 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
         copied_entries += 1
         copied_bytes += size
 
+    missed = [entry for entry in manifest["skipped_files"] if paths[entry["path"]]]
+    if missed:
+        return [f"{len(missed)} untracked paths not archived ({missed[0]['reason']})"]
+
     manifest["copied_bytes"] = copied_bytes
     try:
         (archive_dir / "manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            json.dumps(manifest, ensure_ascii=True, indent=2) + "\n",
             encoding="utf-8",
         )
     except OSError as exc:
@@ -457,7 +462,10 @@ def _cleanup_registered_worktree(
     settings: dict[str, Any],
 ) -> dict[str, Any]:
     try:
-        status = _git_capture(worktree, ["status", "--porcelain", "--untracked-files=all"], timeout=30.0)
+        status = _git_capture(
+            worktree, ["-c", "core.quotePath=true", "status", "--porcelain", "--untracked-files=all"],
+            timeout=30.0,
+        )
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         return {"removed": False, "archived": None, "warning": None, "error": str(exc)[:240]}
     if status.returncode != 0:
