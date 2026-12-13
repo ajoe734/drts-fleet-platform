@@ -10,6 +10,34 @@ Run its complete test suite from the repository root:
 python3 -m unittest discover -s tools/development-orchestrator -p 'test_*.py'
 ```
 
+## Ready dispatch and helper claims
+
+The ready dispatcher uses one queue for assigned work and helper claims.
+Within a dispatch class and priority, finishing the last dependency of
+more ready children ranks first. Existing independent verification tasks
+can fill spare helper slots. A running, deferred-retry or pending delivery
+reserves its task across roles until the attempt is released.
+
+`ready_dispatcher.helper_claim.task_statuses` opts lanes into claims.
+Include `review` for unstarted reviews. Include `acceptance` and set
+`acceptance_fallbacks` by display name (for example
+`{"Gemini2": ["Gemini"]}`) to move outstanding evidence collection during
+a quota pause. This requires a reviewed, green and merged candidate.
+Preserve the original reviewer, evidence and instructions. Set
+`external_gate` for work awaiting an external event and clear it only
+after verifying readiness. Reassignment rechecks the observed task under
+the board lock. An optional `target_load_by_lane` map uses lowercase lane
+IDs and positive integers to order idle helpers by load divided by target.
+The configured hard limits and eligibility rules still apply.
+
+Supervisor may preauthorize a list of exact existing repository paths in
+`auto_scope_extensions` when assigning a task. For a single missing path,
+the implementation owner saves progress, then uses
+`blocker <task-id> "<reason with evidence>" <waiting-for> --scope <path>`.
+The dispatcher resumes the original owner only after rechecking the one
+open request, unchanged task, dependencies, file and other live write
+scopes under the board lock. General blockers remain manual.
+
 ## Claude permission MCP stdio
 
 `claude_permission_prompt_mcp.py` reads and flushes UTF-8 JSON-RPC messages
