@@ -2564,6 +2564,22 @@ def defer_codex_dispatch(record: dict[str, Any], reason: str) -> None:
                   next_retry_at=retry_at.replace(microsecond=0).isoformat().replace("+00:00", "Z"))
 
 
+def _return_codex_event_to_queue(state: dict[str, Any], event_id: str | None, reason: str) -> None:
+    if not event_id:
+        return
+    record = queue_status(state, event_id)
+    attempts = [item for item in state.get("workers", {}).values() if item.get("queue_event_id") == event_id]
+    if record.get("status") in {"completed", "failed"} or not all(is_terminal_worker(w) for w in attempts):
+        return
+    # Both reconciliation and state reload settle events from their linked
+    # attempts. Detach terminal parents too. The activity log retains the link.
+    for attempt in attempts:
+        attempt["queue_event_id"] = None
+    record.pop("run_id", None)
+    record.pop("processed_at", None)
+    defer_codex_dispatch(record, reason)
+
+
 def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report: dict[str, Any]) -> bool:
     changed = False
     task_map = task_index_from_status(config, load_status(config))
@@ -5236,6 +5252,12 @@ def retry_due_workers(
             worker["status"] = "retried"
             worker["superseded_by_run_id"] = outcome
             worker["last_event_at"] = utc_now()
+        elif request.reason == "chair_review:approval_triage" and outcome and outcome.startswith(PREFLIGHT_PREFIX):
+            # This retry never launched. Leave approval triage with the queue
+            # before poll_workers reaps the exited, taskless attempt.
+            worker.update(status="interrupted", last_error_kind="codex_preflight",
+                          last_error=outcome, last_event_at=utc_now())
+            _return_codex_event_to_queue(state, queue_event_id, outcome)
         else:
             if outcome == CODEX_DISPATCH_PAUSED or str(outcome or "").startswith(("resource_admission:", PREFLIGHT_PREFIX)):
                 delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
@@ -5388,20 +5410,7 @@ def handle_worker_failure_signal(
         worker.update(status="interrupted", last_error_kind="codex_startup", last_error=reason,
                       last_event_at=utc_now(), last_evidence_ref=record_worker_evidence(config, worker, reason))
         event_id = worker.get("queue_event_id")
-        if event_id:
-            record = queue_status(state, event_id)
-            attempts = [item for item in state.get("workers", {}).values()
-                        if item.get("queue_event_id") == event_id]
-            if record.get("status") not in {"completed", "failed"} and all(is_terminal_worker(w) for w in attempts):
-                # Both reconciliation and state reload settle events from their
-                # linked attempts. Return ownership to the queue, including when
-                # an earlier retry left a terminal parent behind. The activity
-                # log retains the run/event link for diagnostics.
-                for attempt in attempts:
-                    attempt["queue_event_id"] = None
-                record.pop("run_id", None)
-                record.pop("processed_at", None)
-                defer_codex_dispatch(record, reason)
+        _return_codex_event_to_queue(state, event_id, reason)
         write_activity_log(config, {"type": "worker_dispatch_deferred", "provider": worker.get("provider"),
                                     "task_id": worker.get("task_id"), "worker_run_id": worker.get("run_id"),
                                     "queue_event_id": event_id, "message": reason})
