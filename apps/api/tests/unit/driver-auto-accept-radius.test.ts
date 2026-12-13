@@ -15,6 +15,7 @@ import { CallcenterService } from "../../src/modules/callcenter/callcenter.servi
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
 import { DriverSettingsService } from "../../src/modules/driver-settings/driver-settings.service";
 import { OwnedAutonomousDispatchExecutorService } from "../../src/modules/owned-mobility/owned-autonomous-dispatch-executor.service";
+import { OwnedMobilityController } from "../../src/modules/owned-mobility/owned-mobility.controller";
 import { OwnedMobilityTaskEventsService } from "../../src/modules/owned-mobility/owned-mobility-task-events.service";
 import { OwnedMobilityService } from "../../src/modules/owned-mobility/owned-mobility.service";
 import { RegulatoryRegistryService } from "../../src/modules/regulatory-registry/regulatory-registry.service";
@@ -200,6 +201,67 @@ describe("automatic matching and manual assignment", () => {
       await mobility.listEligibleDispatchCandidatesForOrder(orderId),
     ).toEqual([]);
   });
+
+  it.each(["pickup", "dropoff"] as const)(
+    "keeps Ops manual assignment available for airport %s outside the radius inside the confirmation window",
+    async (direction) => {
+      vi.stubEnv("SCHEDULED_BOOKING_MIN_LEAD_TIME_MINUTES", "1");
+      const { mobility, registry } = await fixture(null);
+      const ops = new OwnedMobilityController(
+        mobility,
+        mobility.getIdempotencyService(),
+      );
+      await registry.recordDriverLocation({
+        driverId,
+        lat: 25.0142,
+        lng: 121.4636,
+        accuracyM: 5,
+      });
+      const terminal = { address: "Terminal 1", lat: 25.0797, lng: 121.2342 };
+      const city = { address: "City Hall", lat: 25.0375, lng: 121.5637 };
+      const { orderId } = await mobility.createTenantBooking(
+        {
+          businessDispatchSubtype: "credit_card_airport_transfer",
+          direction,
+          flightNo: "SIM-101",
+          reservationWindowStart: new Date(Date.now() + 120_000).toISOString(),
+          reservationWindowEnd: new Date(Date.now() + 1_920_000).toISOString(),
+          pickup: direction === "pickup" ? terminal : city,
+          dropoff: direction === "pickup" ? city : terminal,
+          passenger: { name: "Probe rider", phone: "0900000000" },
+        },
+        "tenant-demo-001",
+      );
+      expect(
+        await mobility.listEligibleDispatchCandidatesForOrder(orderId),
+      ).toEqual([]);
+      const { data: job } = await ops.dispatchOrder(
+        orderId,
+        { mode: "auto" },
+        undefined,
+        "open-job",
+      );
+      const { data } = await ops.listDispatchCandidates(job.dispatchJobId);
+      const pair = data.items.find(
+        (candidate) => candidate.driverId === driverId,
+      );
+      expect(pair).toBeDefined();
+      expect(mobility.getOrder(orderId).exceptionHold).toBeNull();
+      expect(mobility.getDriverTasksForOrder(orderId)).toHaveLength(0);
+      const { data: task } = await ops.assignDispatch(
+        {
+          dispatchJobId: job.dispatchJobId,
+          driverId,
+          vehicleId: pair!.vehicleId,
+        },
+        undefined,
+        "assign",
+      );
+      expect(mobility.getDriverTask(task.taskId).status).toBe(
+        "pending_acceptance",
+      );
+    },
+  );
 
   it("can issue a pending offer with a fresh position but no online heartbeat", async () => {
     const { settings, mobility, orderId } = await fixture();
