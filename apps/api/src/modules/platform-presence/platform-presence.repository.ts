@@ -1,4 +1,4 @@
-import { Injectable, Logger, Optional } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
 import { DatabaseService } from "../../common/db";
 import type {
   PlatformEligibility,
@@ -24,8 +24,6 @@ interface PresenceRow {
 
 @Injectable()
 export class PlatformPresenceRepository {
-  private readonly logger = new Logger(PlatformPresenceRepository.name);
-
   constructor(@Optional() private readonly db?: DatabaseService) {}
 
   isEnabled() {
@@ -35,24 +33,20 @@ export class PlatformPresenceRepository {
   async listByDriver(driverId: string): Promise<PlatformPresenceRecord[]> {
     if (!this.isEnabled()) return [];
 
-    try {
-      const result = await this.db!.query<PresenceRow>(
-        `SELECT driver_id, platform_code, account_id, online_status, eligibility,
-                token_expires_at, reauth_required, last_online_at, last_offline_at,
-                last_heartbeat_at, updated_at, record
-         FROM ops.phase1_platform_presence
-         WHERE driver_id = $1
-         ORDER BY platform_code`,
-        [driverId],
-      );
+    // A read failure must surface as an error, not as "no presence data":
+    // a caller (bind/unbind/online/etc.) that silently treated it as an
+    // empty result would misreport a bound driver as not_bound.
+    const result = await this.db!.query<PresenceRow>(
+      `SELECT driver_id, platform_code, account_id, online_status, eligibility,
+              token_expires_at, reauth_required, last_online_at, last_offline_at,
+              last_heartbeat_at, updated_at, record
+       FROM ops.phase1_platform_presence
+       WHERE driver_id = $1
+       ORDER BY platform_code`,
+      [driverId],
+    );
 
-      return result.rows.map((row) => this.mapRow(row));
-    } catch (err) {
-      this.logger.warn(
-        `Failed to list platform presence for ${driverId}: ${err}`,
-      );
-      return [];
-    }
+    return result.rows.map((row) => this.mapRow(row));
   }
 
   async upsert(
@@ -60,56 +54,75 @@ export class PlatformPresenceRepository {
   ): Promise<PlatformPresenceRecord> {
     if (!this.isEnabled()) return record;
 
-    try {
-      const jsonRecord = {
-        ...record,
-      };
-      const result = await this.db!.query<PresenceRow>(
-        `INSERT INTO ops.phase1_platform_presence (
-           driver_id, platform_code, account_id, online_status, eligibility,
-           token_expires_at, reauth_required, last_online_at, last_offline_at,
-           last_heartbeat_at, updated_at, record
-         ) VALUES (
-           $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), $11
-         )
-         ON CONFLICT (driver_id, platform_code)
-         DO UPDATE SET
-           account_id = EXCLUDED.account_id,
-           online_status = EXCLUDED.online_status,
-           eligibility = EXCLUDED.eligibility,
-           token_expires_at = EXCLUDED.token_expires_at,
-           reauth_required = EXCLUDED.reauth_required,
-           last_online_at = EXCLUDED.last_online_at,
-           last_offline_at = EXCLUDED.last_offline_at,
-           last_heartbeat_at = EXCLUDED.last_heartbeat_at,
-           updated_at = NOW(),
-           record = EXCLUDED.record
-         RETURNING driver_id, platform_code, account_id, online_status, eligibility,
-                   token_expires_at, reauth_required, last_online_at, last_offline_at,
-                   last_heartbeat_at, updated_at, record`,
-        [
-          record.driverId,
-          record.platformCode,
-          record.accountId,
-          record.status,
-          record.eligibility,
-          record.tokenExpiresAt ? new Date(record.tokenExpiresAt) : null,
-          record.reauthRequired,
-          record.lastOnlineAt ? new Date(record.lastOnlineAt) : null,
-          record.lastOfflineAt ? new Date(record.lastOfflineAt) : null,
-          record.lastHeartbeatAt ? new Date(record.lastHeartbeatAt) : null,
-          jsonRecord,
-        ],
-      );
+    // A write failure must surface as an error, not as a quietly-accepted
+    // success: a caller that swallowed this would report bind/unbind as
+    // having worked when the transition never reached the database.
+    const jsonRecord = {
+      ...record,
+    };
+    const result = await this.db!.query<PresenceRow>(
+      `INSERT INTO ops.phase1_platform_presence (
+         driver_id, platform_code, account_id, online_status, eligibility,
+         token_expires_at, reauth_required, last_online_at, last_offline_at,
+         last_heartbeat_at, updated_at, record
+       ) VALUES (
+         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), $11
+       )
+       ON CONFLICT (driver_id, platform_code)
+       DO UPDATE SET
+         account_id = EXCLUDED.account_id,
+         online_status = EXCLUDED.online_status,
+         eligibility = EXCLUDED.eligibility,
+         token_expires_at = EXCLUDED.token_expires_at,
+         reauth_required = EXCLUDED.reauth_required,
+         last_online_at = EXCLUDED.last_online_at,
+         last_offline_at = EXCLUDED.last_offline_at,
+         last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+         updated_at = NOW(),
+         record = EXCLUDED.record
+       RETURNING driver_id, platform_code, account_id, online_status, eligibility,
+                 token_expires_at, reauth_required, last_online_at, last_offline_at,
+                 last_heartbeat_at, updated_at, record`,
+      [
+        record.driverId,
+        record.platformCode,
+        record.accountId,
+        record.status,
+        record.eligibility,
+        record.tokenExpiresAt ? new Date(record.tokenExpiresAt) : null,
+        record.reauthRequired,
+        record.lastOnlineAt ? new Date(record.lastOnlineAt) : null,
+        record.lastOfflineAt ? new Date(record.lastOfflineAt) : null,
+        record.lastHeartbeatAt ? new Date(record.lastHeartbeatAt) : null,
+        jsonRecord,
+      ],
+    );
 
-      const row = result.rows[0]!;
-      return this.mapRow(row);
-    } catch (err) {
-      this.logger.warn(
-        `Failed to upsert platform presence ${record.platformCode}/${record.driverId}: ${err}`,
-      );
-      return record;
-    }
+    const row = result.rows[0]!;
+    return this.mapRow(row);
+  }
+
+  // Active, unlifted, unexpired matching suppression for this driver that
+  // is NOT the driver-leave authority's own signal (reason_code
+  // 'DRIVER_ON_LEAVE', written by DriverLeaveRepository.upsertMatchingSuppression
+  // and surfaced as "suspended" via DriverLeaveService instead). Anything
+  // else in this table -- ops/incident/SOS-triggered holds -- maps to the
+  // distinct "incident_hold" binding state.
+  async hasActiveIncidentHold(driverId: string): Promise<boolean> {
+    if (!this.isEnabled()) return false;
+
+    const result = await this.db!.query<{ held: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM ops.phase1_driver_matching_suppressions
+         WHERE driver_id = $1
+           AND active = true
+           AND lifted_at IS NULL
+           AND expires_at > NOW()
+           AND reason_code <> 'DRIVER_ON_LEAVE'
+       ) AS held`,
+      [driverId],
+    );
+    return Boolean(result.rows[0]?.held);
   }
 
   private mapRow(row: PresenceRow): PlatformPresenceRecord {

@@ -600,7 +600,8 @@ export default function PlatformPresenceScreen() {
         presences: (nextSummary.presences ?? []).filter(
           (record) =>
             isRealPlatformPresence(record) ||
-            record.bindingState === "not_bound",
+            (record.bindingState === "not_bound" &&
+              isBindablePlatform(record.platformCode)),
         ),
         refreshTier: nextSummary.refreshTier ?? "medium",
       });
@@ -722,13 +723,28 @@ export default function PlatformPresenceScreen() {
   );
 
   const resolvedError = localizeDriverText(error);
-  const emptyReason = resolveEmptyReason({
+  const rawEmptyReason = resolveEmptyReason({
     isProvisioned,
     summary,
     filteredCount: filteredPresences.length,
     permissionDenied: isPermissionDeniedError(resolvedError),
     fetchFailed: Boolean(error),
   });
+  // A driver who has never bound anything only has the synthesized
+  // `not_bound` catalog row(s) kept by the filter above; resolveEmptyReason
+  // does not know those rows are synthetic and reads "every row
+  // ineligible" as "not eligible for dispatch" -- showing that banner
+  // alongside the bind card is wrong: the driver simply has not bound a
+  // platform yet, which is not an eligibility problem.
+  const hasRealPresence = (summary?.presences ?? []).some((record) =>
+    isRealPlatformPresence(record),
+  );
+  const emptyReason =
+    !hasRealPresence &&
+    (rawEmptyReason === "driver_not_eligible" ||
+      rawEmptyReason === "external_unavailable")
+      ? null
+      : rawEmptyReason;
 
   const availableCount = enrichedPresences.filter(
     (item) => item.canReceive,

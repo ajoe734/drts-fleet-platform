@@ -1,0 +1,320 @@
+import { randomUUID } from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { DatabaseService } from "../../src/common/db";
+import { SandboxAdapter } from "../../src/modules/forwarder/sandbox.adapter";
+import { PlatformPresenceRepository } from "../../src/modules/platform-presence/platform-presence.repository";
+import { PlatformPresenceService } from "../../src/modules/platform-presence/platform-presence.service";
+
+// DRIVER-PLATFORM-BINDING-STATES-20261209 retry 2, findings #2/#3/#4: the
+// first retry's review asked for real-PG coverage (persistence, re-read,
+// the unbind-vs-online race, and write/read failure propagation) against
+// the production migrations (V0017/V0097 for ops.phase1_platform_presence,
+// V0015 for ops.phase1_driver_matching_suppressions) and the production
+// PlatformPresenceRepository -- not the in-memory fallback the rest of
+// this task's unit tests exercise. This VM has no local Postgres/Docker
+// (AGENTS.md VM restriction) and cannot run this file; it runs in the
+// existing hosted CI job `product_api_unit` (.github/workflows/ci.yml),
+// which already migrates the schema and sets DATABASE_URL before
+// `pnpm --filter @drts/api exec vitest run`, the same job that already
+// runs the repo's other `*.pg.test.ts` files.
+describe.skipIf(!process.env.DATABASE_URL)(
+  "PlatformPresenceService against the real schema (DRIVER-PLATFORM-BINDING-STATES-20261209)",
+  () => {
+    const databases: DatabaseService[] = [];
+    const driverIds: string[] = [];
+    const incidentIds: string[] = [];
+
+    function makeService(database: DatabaseService) {
+      const repo = new PlatformPresenceRepository(database);
+      return new PlatformPresenceService(
+        repo,
+        undefined,
+        undefined,
+        new SandboxAdapter(),
+      );
+    }
+
+    function trackDriver(id: string) {
+      driverIds.push(id);
+      return id;
+    }
+
+    function freshId(prefix: string) {
+      return `${prefix}_${randomUUID().replace(/-/g, "")}`;
+    }
+
+    // Replaces `database.query` with a one-shot interceptor that throws the
+    // next time a query's SQL text matches `match`, then restores the real
+    // query function -- so exactly one targeted call fails and every other
+    // read/write (including on an unrelated table) behaves normally. This
+    // mocks only the DB transport boundary, never the service/repository
+    // logic under test.
+    function failNextQueryMatching(database: DatabaseService, match: string) {
+      const original = database.query.bind(database);
+      (database as unknown as { query: typeof database.query }).query = (async (
+        text: string,
+        values?: readonly unknown[],
+      ) => {
+        if (typeof text === "string" && text.includes(match)) {
+          (database as unknown as { query: typeof database.query }).query =
+            original;
+          throw new Error(`injected failure for query matching "${match}"`);
+        }
+        return original(text, values);
+      }) as typeof database.query;
+    }
+
+    afterEach(async () => {
+      const database = databases[0];
+      try {
+        if (database) {
+          if (driverIds.length) {
+            await database.query(
+              "DELETE FROM ops.phase1_platform_presence WHERE driver_id = ANY($1::text[])",
+              [driverIds],
+            );
+          }
+          if (incidentIds.length) {
+            await database.query(
+              "DELETE FROM ops.phase1_driver_matching_suppressions WHERE source_incident_id = ANY($1::text[])",
+              [incidentIds],
+            );
+          }
+        }
+      } finally {
+        driverIds.length = 0;
+        incidentIds.length = 0;
+        await Promise.all(
+          databases.splice(0).map((db) => db.onModuleDestroy()),
+        );
+      }
+    });
+
+    it("persists a bind through the real repository and rereads it with a fresh instance", async () => {
+      const database = new DatabaseService();
+      databases.push(database);
+      const service = makeService(database);
+      const driverId = trackDriver(freshId("drv_pg_bind"));
+
+      const bound = await service.bindAccount(
+        driverId,
+        "forwarder_sandbox",
+        null,
+      );
+      expect(bound.bindingState).toBe("bound_offline");
+
+      // Fresh repository/service instance against the same DB: proves the
+      // write really landed on the production schema, not an in-process
+      // cache.
+      const reread = await makeService(database).summary(driverId);
+      expect(reread.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          accountId: bound.accountId,
+          bindingState: "bound_offline",
+        }),
+      );
+    });
+
+    it("does not let a concurrent online resurrect an unbound account on the real schema", async () => {
+      const database = new DatabaseService();
+      databases.push(database);
+      const service = makeService(database);
+      const driverId = trackDriver(freshId("drv_pg_race"));
+
+      await service.bindAccount(driverId, "forwarder_sandbox", null);
+      const [unbindResult, onlineResult] = await Promise.allSettled([
+        service.unbindAccount(driverId, "forwarder_sandbox"),
+        service.setOnline(driverId, "forwarder_sandbox"),
+      ]);
+      expect(unbindResult.status).toBe("fulfilled");
+      expect(onlineResult.status).toBe("rejected");
+
+      const reread = await makeService(database).summary(driverId);
+      expect(reread.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          accountId: null,
+          status: "offline",
+          bindingState: "not_bound",
+        }),
+      );
+    });
+
+    it("fails the bind instead of reporting success when the persistence write fails", async () => {
+      const database = new DatabaseService();
+      databases.push(database);
+      const service = makeService(database);
+      const driverId = trackDriver(freshId("drv_pg_writefail"));
+
+      failNextQueryMatching(database, "INSERT INTO ops.phase1_platform_presence");
+
+      await expect(
+        service.bindAccount(driverId, "forwarder_sandbox", null),
+      ).rejects.toThrow(/injected failure/);
+
+      // The write failure must not be reported as a quiet "not bound"; the
+      // driver stays with no record at all, not a corrupted partial write.
+      const reread = await makeService(database).summary(driverId);
+      expect(
+        reread.presences.find((p) => p.platformCode === "forwarder_sandbox"),
+      ).toBeUndefined();
+    });
+
+    it("fails unbind instead of reporting success, and leaves the bound account untouched, when the persistence write fails", async () => {
+      const database = new DatabaseService();
+      databases.push(database);
+      const service = makeService(database);
+      const driverId = trackDriver(freshId("drv_pg_unbindfail"));
+      const bound = await service.bindAccount(
+        driverId,
+        "forwarder_sandbox",
+        null,
+      );
+
+      failNextQueryMatching(database, "INSERT INTO ops.phase1_platform_presence");
+
+      await expect(
+        service.unbindAccount(driverId, "forwarder_sandbox"),
+      ).rejects.toThrow(/injected failure/);
+
+      const reread = await makeService(database).summary(driverId);
+      expect(reread.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          accountId: bound.accountId,
+          bindingState: "bound_offline",
+        }),
+      );
+    });
+
+    it("fails the read instead of reporting not_bound when the presence read fails", async () => {
+      const database = new DatabaseService();
+      databases.push(database);
+      const service = makeService(database);
+      const driverId = trackDriver(freshId("drv_pg_readfail"));
+      await service.bindAccount(driverId, "forwarder_sandbox", null);
+
+      failNextQueryMatching(database, "FROM ops.phase1_platform_presence");
+
+      await expect(service.summary(driverId)).rejects.toThrow(
+        /injected failure/,
+      );
+    });
+
+    it("derives incident_hold from an active, unlifted, unexpired suppression distinct from DRIVER_ON_LEAVE, clears on lift/expiry, and leaves other drivers unaffected", async () => {
+      const database = new DatabaseService();
+      databases.push(database);
+      const service = makeService(database);
+      const driverId = trackDriver(freshId("drv_pg_incident"));
+      const otherDriverId = trackDriver(freshId("drv_pg_incident_other"));
+      await service.bindAccount(driverId, "forwarder_sandbox", null);
+      await service.bindAccount(otherDriverId, "forwarder_sandbox", null);
+
+      // source_incident_id's FK to ops.phase1_incidents was dropped in
+      // V0094 (to allow leave-originated suppressions keyed by leaveId
+      // instead of a real incident), so no ops.phase1_incidents row is
+      // required here.
+      const incidentId = freshId("inc_pg");
+      incidentIds.push(incidentId);
+      const now = new Date();
+
+      async function setSuppression(
+        active: boolean,
+        liftedAt: string | null,
+        expiresAt: string,
+        reasonCode = "incident",
+      ) {
+        await database.query(
+          `INSERT INTO ops.phase1_driver_matching_suppressions (
+             source_incident_id, driver_id, active, reason_code, expires_at, lifted_at, updated_at, record
+           ) VALUES ($1, $2, $3, $4, $5::timestamptz, $6::timestamptz, now(), $7::jsonb)
+           ON CONFLICT (source_incident_id) DO UPDATE SET
+             driver_id = EXCLUDED.driver_id,
+             active = EXCLUDED.active,
+             reason_code = EXCLUDED.reason_code,
+             expires_at = EXCLUDED.expires_at,
+             lifted_at = EXCLUDED.lifted_at,
+             updated_at = EXCLUDED.updated_at,
+             record = EXCLUDED.record`,
+          [
+            incidentId,
+            driverId,
+            active,
+            reasonCode,
+            expiresAt,
+            liftedAt,
+            JSON.stringify({ active, reasonCode }),
+          ],
+        );
+      }
+
+      // Active, unlifted, unexpired: incident_hold.
+      await setSuppression(
+        true,
+        null,
+        new Date(now.getTime() + 60 * 60 * 1000).toISOString(),
+      );
+      let summary = await makeService(database).summary(driverId);
+      expect(summary.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          bindingState: "incident_hold",
+        }),
+      );
+      const otherSummary = await makeService(database).summary(otherDriverId);
+      expect(otherSummary.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          bindingState: "bound_offline",
+        }),
+      );
+
+      // Lifted: cleared.
+      await setSuppression(
+        true,
+        now.toISOString(),
+        new Date(now.getTime() + 60 * 60 * 1000).toISOString(),
+      );
+      summary = await makeService(database).summary(driverId);
+      expect(summary.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          bindingState: "bound_offline",
+        }),
+      );
+
+      // Re-activated, then expired: cleared.
+      await setSuppression(
+        true,
+        null,
+        new Date(now.getTime() - 60 * 1000).toISOString(),
+      );
+      summary = await makeService(database).summary(driverId);
+      expect(summary.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          bindingState: "bound_offline",
+        }),
+      );
+
+      // A DRIVER_ON_LEAVE suppression on the same table must never be read
+      // as incident_hold -- it is the driver-leave authority's own signal
+      // (surfaced as "suspended" via DriverLeaveService, not this query).
+      await setSuppression(
+        true,
+        null,
+        new Date(now.getTime() + 60 * 60 * 1000).toISOString(),
+        "DRIVER_ON_LEAVE",
+      );
+      summary = await makeService(database).summary(driverId);
+      expect(summary.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          bindingState: "bound_offline",
+        }),
+      );
+    });
+  },
+);

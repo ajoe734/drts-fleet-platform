@@ -1,5 +1,5 @@
 import { PATH_METADATA } from "@nestjs/common/constants";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
 import type { DriverLeaveService } from "../../src/modules/driver-leave/driver-leave.service";
@@ -211,5 +211,216 @@ describe("PlatformPresenceService account binding", () => {
     expect(
       await service.listForDriver("driver-no-block-001"),
     ).toEqual([]);
+  });
+
+  it("never lets a real, bound sandbox account block owned-fleet dispatch -- not offline, not a stale heartbeat, not busy", async () => {
+    // Retry finding #1: forwarder_sandbox is a non-production test harness
+    // (docs/02-architecture/forwarder-sandbox-provider.md) and must not
+    // gate owned-fleet dispatch the way a real bound platform does.
+    const { service } = makeController(new SandboxAdapter());
+    const driverId = "driver-sandbox-dispatch-001";
+    await service.bindAccount(driverId, "forwarder_sandbox", null);
+
+    // Freshly bound: offline, with a bound account -- a real platform in
+    // this state would block dispatch with reason "offline".
+    expect(await service.findDispatchBlockingPresence(driverId)).toBeNull();
+
+    await service.setOnline(driverId, "forwarder_sandbox");
+    expect(await service.findDispatchBlockingPresence(driverId)).toBeNull();
+
+    // Force the heartbeat stale without a new write -- a real platform in
+    // this state would block dispatch with reason "heartbeat_expired".
+    const record = (await service.listForDriver(driverId))[0]!;
+    record.lastHeartbeatAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    expect(await service.findDispatchBlockingPresence(driverId)).toBeNull();
+
+    // Busy on a real platform always blocks regardless of account; the
+    // sandbox must still be excluded entirely.
+    await service.setBusy(driverId, "forwarder_sandbox");
+    expect(await service.findDispatchBlockingPresence(driverId)).toBeNull();
+  });
+
+  it("does not let a concurrent online resurrect an account that unbind already cleared", async () => {
+    // Retry finding #2: bindAccount -> {unbind, online} concurrently on the
+    // same (driverId, platformCode) through the real controller/service
+    // instance used by the Driver App's two entry points. The two calls
+    // are registered on the per-key queue in call order (unbind first,
+    // then online), so online must see the post-unbind state and be
+    // rejected, not a stale pre-unbind snapshot that would resurrect the
+    // cleared account.
+    const { controller } = makeController(new SandboxAdapter());
+    const platformCode = "forwarder_sandbox" as const;
+    await controller.bindAccount(driver, { platformCode });
+
+    const [unbindResult, onlineResult] = await Promise.allSettled([
+      controller.unbindAccount(driver, { platformCode }),
+      controller.setOnline(driver, { platformCode }),
+    ]);
+
+    expect(unbindResult.status).toBe("fulfilled");
+    expect(onlineResult.status).toBe("rejected");
+    if (onlineResult.status === "rejected") {
+      expect(onlineResult.reason).toMatchObject({
+        status: 409,
+        code: "PLATFORM_ACCOUNT_NOT_BOUND",
+      });
+    }
+
+    const summary = await controller.getSummary(driver);
+    const record = summary.data.presences.find(
+      (p: { platformCode: string }) => p.platformCode === platformCode,
+    );
+    expect(record).toMatchObject({
+      accountId: null,
+      status: "offline",
+      bindingState: "not_bound",
+    });
+  });
+
+  it("derives reauth_required live from tokenExpiresAt on every read without a new write, and a rebind of the same account does not reset it", async () => {
+    // Retry finding #5: rebinding an already-bound account used to
+    // hardcode reauthRequired back to false while still preserving the
+    // old tokenExpiresAt, and the binding state was computed from that
+    // stored flag instead of the live expiry -- so neither a rebind nor
+    // the clock crossing into the reauth window (without any new write)
+    // changed what GET reported.
+    vi.useFakeTimers();
+    try {
+      const start = new Date("2026-12-01T00:00:00Z");
+      vi.setSystemTime(start);
+      const { service } = makeController(new SandboxAdapter());
+      const driverId = "driver-reauth-live-001";
+      const expiresAt = new Date(
+        start.getTime() + 73 * 60 * 60 * 1000,
+      ).toISOString();
+
+      await service.bindAccount(driverId, "forwarder_sandbox", "acct-reauth-001");
+      const online = await service.setOnline(
+        driverId,
+        "forwarder_sandbox",
+        expiresAt,
+      );
+      // 73h out: outside the 72h reauth window.
+      expect(online.bindingState).toBe("bound_online");
+
+      const rebound = await service.bindAccount(
+        driverId,
+        "forwarder_sandbox",
+        "acct-reauth-001",
+      );
+      expect(rebound.tokenExpiresAt).toBe(expiresAt);
+      expect(rebound.bindingState).toBe("bound_online");
+
+      // No further write at all; only the clock crosses into the 72h
+      // window. The very next read must flip to reauth_required.
+      vi.setSystemTime(new Date(start.getTime() + 2 * 60 * 60 * 1000));
+      const summary = await service.summary(driverId);
+      expect(summary.presences[0]).toMatchObject({
+        bindingState: "reauth_required",
+        reauthRequired: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects unbinding a platform with no confirmed adapter, consistent with bind, and leaves the existing record untouched", async () => {
+    // Retry finding #6: a pre-existing bound record for a platform with no
+    // confirmed adapter (e.g. a legacy row, reproduced here the same way
+    // platform-presence.service.test.ts's own fixture does: writing
+    // accountId directly on the in-memory record) must be rejected by
+    // unbind exactly like bindAccount already rejects binding it.
+    const { service, controller } = makeController(new SandboxAdapter());
+    await service.setOnline(driver.actorId!, "uber");
+    const before = (await service.listForDriver(driver.actorId!)).find(
+      (r) => r.platformCode === "uber",
+    )!;
+    before.accountId = "uber-account";
+
+    await expect(
+      controller.unbindAccount(driver, { platformCode: "uber" }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "PLATFORM_BINDING_UNSUPPORTED",
+    });
+
+    const after = (await service.listForDriver(driver.actorId!)).find(
+      (r) => r.platformCode === "uber",
+    )!;
+    expect(after.accountId).toBe("uber-account");
+  });
+
+  it("derives incident_hold from an active, unlifted, unexpired non-leave suppression, distinct from DRIVER_ON_LEAVE, clearing on lift/expiry without affecting another driver", async () => {
+    // Retry finding #4 (unit-level, with the real resolveSuspensionContext/
+    // computeBindingState code path exercised against a stubbed repository
+    // boundary; the hosted-PG integration against the real
+    // ops.phase1_driver_matching_suppressions table and real
+    // ops.phase1_incidents FK is platform-presence-binding.pg.test.ts).
+    let heldFor: string | null = "driver-incident-live-001";
+    const repo = {
+      isEnabled: () => false,
+      hasActiveIncidentHold: async (driverId: string) => driverId === heldFor,
+    };
+    const service = new PlatformPresenceService(
+      repo as never,
+      undefined,
+      undefined,
+      new SandboxAdapter(),
+    );
+
+    await service.bindAccount("driver-incident-live-001", "forwarder_sandbox", null);
+    await service.bindAccount("driver-incident-live-002", "forwarder_sandbox", null);
+
+    let summary = await service.summary("driver-incident-live-001");
+    expect(summary.presences[0]).toMatchObject({ bindingState: "incident_hold" });
+
+    // Another driver with no suppression is unaffected.
+    const other = await service.summary("driver-incident-live-002");
+    expect(other.presences[0]).toMatchObject({ bindingState: "bound_offline" });
+
+    // Lifted/expired (repo now reports no active hold): cleared.
+    heldFor = null;
+    summary = await service.summary("driver-incident-live-001");
+    expect(summary.presences[0]).toMatchObject({ bindingState: "bound_offline" });
+  });
+});
+
+describe("PlatformPresenceController.getSummary ops/driver differentiation", () => {
+  it("does not send the driver-only bindable-catalog not_bound row to an ops/system caller", async () => {
+    // Retry finding #7 (backend half): a synthesized not_bound row is a
+    // Driver App self-service affordance only. An ops/system caller must
+    // see exactly what is on file, so its own fallback logic (counting
+    // presences) is not fooled into thinking a never-bound driver has a
+    // binding.
+    const { controller } = makeController(new SandboxAdapter());
+    const opsIdentity: BootstrapRequestIdentity = {
+      authMode: "bootstrap_headers",
+      actorType: "ops_user",
+      actorId: "ops-001",
+      realm: "ops",
+      tenantId: null,
+      roleFamilies: [],
+      roles: [],
+      scopes: ["driver:read"],
+    };
+
+    const driverView = await controller.getSummary(
+      driver,
+      undefined,
+      undefined,
+    );
+    expect(driverView.data.presences).toContainEqual(
+      expect.objectContaining({
+        platformCode: "forwarder_sandbox",
+        bindingState: "not_bound",
+      }),
+    );
+
+    const opsView = await controller.getSummary(
+      opsIdentity,
+      driver.actorId!,
+      undefined,
+    );
+    expect(opsView.data.presences).toEqual([]);
   });
 });

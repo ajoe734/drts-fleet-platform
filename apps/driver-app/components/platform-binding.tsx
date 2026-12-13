@@ -185,7 +185,9 @@ export function PlatformBinding({
   const rows = [...presences]
     .filter(
       (record) =>
-        isRealPlatformPresence(record) || record.bindingState === "not_bound",
+        isRealPlatformPresence(record) ||
+        (record.bindingState === "not_bound" &&
+          isBindablePlatform(record.platformCode)),
     )
     .map((record) => {
       const adapterStatus = adapterStatusMap.get(record.platformCode);

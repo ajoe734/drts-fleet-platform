@@ -180,6 +180,54 @@ describe("PlatformBinding", () => {
     }
   });
 
+  it("does not show a stale unbound non-bindable platform row or the 'no in-app binding' note next to a bindable sandbox bind button", async () => {
+    // Retry finding #7 (settings-page half): the backend's not_bound
+    // derivation is "no accountId", regardless of platform -- so a legacy
+    // leftover Uber row from the old in-app bind form/toggles (no
+    // accountId) also comes back as not_bound. Only a bindable platform's
+    // not_bound row (the backend-synthesized sandbox catalog row) should
+    // be shown and offered a bind action; a non-bindable not_bound row
+    // must stay hidden, and the "目前無法在 App 內綁定" note must not fire
+    // just because of it.
+    getPlatformPresence.mockResolvedValue({
+      driverId: "driver-binding-001",
+      presences: [
+        notBoundSandbox,
+        {
+          driverId: "driver-binding-001",
+          platformCode: "uber",
+          status: "offline",
+          bindingState: "not_bound",
+          accountId: null,
+          eligibility: "pending",
+          reauthRequired: false,
+          tokenExpiresAt: null,
+          lastOnlineAt: null,
+          lastOfflineAt: null,
+          lastHeartbeatAt: null,
+          updatedAt: "2026-12-12T08:00:00Z",
+        },
+      ],
+      adapterStatuses: [],
+    });
+
+    const screen = await mount();
+    try {
+      const buttons = findBindButton(screen);
+      expect(buttons).toHaveLength(1);
+      const textNodes = screen.root.findAll((node) => node.type === "Text");
+      expect(
+        textNodes.some((node) =>
+          String(node.props.children ?? "").includes(
+            "目前無法在 App 內綁定外部平台",
+          ),
+        ),
+      ).toBe(false);
+    } finally {
+      await act(async () => screen.unmount());
+    }
+  });
+
   it("stays read-only for a bound platform with no confirmed bind adapter", async () => {
     getPlatformPresence.mockResolvedValue({
       driverId: "driver-binding-001",

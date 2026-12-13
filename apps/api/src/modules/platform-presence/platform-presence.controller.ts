@@ -76,6 +76,10 @@ export class PlatformPresenceController {
     );
   }
 
+  private isDriverCaller(identity: BootstrapRequestIdentity | null): boolean {
+    return identity?.realm === "driver" || identity?.actorType === "driver_user";
+  }
+
   @Get()
   @RequireRealms("system", "platform", "ops", "driver")
   @RequireScopes("driver:read")
@@ -87,7 +91,15 @@ export class PlatformPresenceController {
   ) {
     const driverId = this.resolveDriverId(identity, requestedDriverId);
 
-    const summary = await this.service.summaryWithBindableCatalog(driverId);
+    // The bindable-catalog overlay (a synthesized `not_bound` row for a
+    // platform the driver has never touched) is a Driver App self-service
+    // affordance only: ops/system/platform callers must see exactly what is
+    // on file, or a synthesized row reads as a real binding to fallback
+    // logic that only checks `presences.length` (e.g. the ops console's
+    // driver detail action descriptors).
+    const summary = this.isDriverCaller(identity)
+      ? await this.service.summaryWithBindableCatalog(driverId)
+      : await this.service.summary(driverId);
     return toApiSuccessEnvelope<PlatformPresenceSummary>(summary, requestId);
   }
 
