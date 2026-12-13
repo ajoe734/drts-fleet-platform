@@ -288,7 +288,7 @@ const stateScreenMeta: ReadonlyArray<StateScreenMeta> = [
       href: "/",
     },
     secondaryAction: {
-      label: "撥打合作夥伴專線",
+      label: "查看協助",
       href: "/help",
     },
     bullets: [
@@ -390,7 +390,7 @@ const stateScreenMetaCopy: Record<
       guidance:
         "The route stays visible as an explicit inactive state. It must never render live booking actions or an unbranded fallback.",
       primaryLabel: "Return to landing",
-      secondaryLabel: "Call partner hotline",
+      secondaryLabel: "View help",
       bullets: [
         "Inactive entry means platform admin action is required before service resumes.",
         "Rollback and coexistence flows may deep-link here during cutover windows.",
@@ -463,7 +463,7 @@ const stateScreenMetaCopy: Record<
       guidance:
         "此 route 保留明確的停用狀態，不可顯示即時叫車操作，也不可退回無品牌 fallback。",
       primaryLabel: "返回入口",
-      secondaryLabel: "撥打 partner 專線",
+      secondaryLabel: "查看協助",
       bullets: [
         "入口停用代表需要 platform admin 操作後才能恢復服務。",
         "rollback 與共存流程可在 cutover 期間 deep-link 到這裡。",
@@ -915,7 +915,9 @@ function programVariant(
         en
           ? `${p} · replacement vehicle during the claim period`
           : `${p} · 車禍理賠期間代步服務`,
-      remainingTrips: en ? "Replacement allowance remaining" : "理賠代步額度剩餘",
+      remainingTrips: en
+        ? "Replacement allowance remaining"
+        : "理賠代步額度剩餘",
       benefitTermsTitle: en ? "Claim mobility terms" : "理賠代步條款",
       benefitTermsBody: en
         ? "Replacement-vehicle rides are covered by the approved claim; fares are settled with the insurer, with no on-site payment."
@@ -948,7 +950,8 @@ function programVariant(
       rideNumber: en ? "Replacement ride" : "代步行程",
       tripsSubtitle: (used: number) =>
         en ? `Claim period · ${used} used` : `理賠期間 · 已使用 ${used} 次`,
-      helpSubtitle: (p: string) => (en ? `${p} claim hotline` : `${p} 理賠專線`),
+      helpSubtitle: (p: string) =>
+        en ? `${p} claim hotline` : `${p} 理賠專線`,
       cardSuffix: en ? "Claim number" : "理賠案號",
       benefit: en ? "Claim cover" : "理賠給付",
       programBenefit: (p: string) => (en ? `${p} cover` : `${p} 理賠給付`),
@@ -993,7 +996,8 @@ function programVariant(
       rideNumber: en ? "Transfer segment" : "接送段次",
       tripsSubtitle: (used: number) =>
         en ? `This tour · ${used} used` : `本團 · 已使用 ${used} 段`,
-      helpSubtitle: (p: string) => (en ? `${p} group hotline` : `${p} 團體專線`),
+      helpSubtitle: (p: string) =>
+        en ? `${p} group hotline` : `${p} 團體專線`,
       cardSuffix: en ? "Group number" : "團號",
       benefit: en ? "Group seat" : "團體席次",
       programBenefit: (p: string) => (en ? `${p} seat` : `${p} 席次`),
@@ -2593,17 +2597,6 @@ export function PartnerBookingStateGate({
         }}
       >
         <div style={{ display: "grid", gap: "10px" }}>
-          <div
-            style={{
-              fontSize: "12px",
-              letterSpacing: "0.16em",
-              textTransform: "uppercase",
-              color: brand.primary,
-              fontWeight: 800,
-            }}
-          >
-            {brand.displayName}
-          </div>
           <h1
             style={{
               margin: 0,
@@ -2632,7 +2625,6 @@ export function PartnerBookingStateGate({
         style={{
           display: "grid",
           gap: "20px",
-          gridTemplateColumns: "minmax(0, 1.2fr) minmax(390px, 420px)",
           alignItems: "start",
         }}
       >
@@ -2767,14 +2759,6 @@ export function PartnerBookingStateGate({
               </div>
             </div>
           </section>
-        </div>
-
-        <div style={{ position: "sticky", top: "16px" }}>
-          <PartnerBookingPhoneScreen
-            brand={brand}
-            screen={state === "eligible" ? "eligibility" : "landing"}
-            locale={locale}
-          />
         </div>
       </section>
     </div>
