@@ -834,86 +834,24 @@ export class OwnedMobilityService
     );
   }
 
-  async executeAutoDispatch(
+  executeAutoDispatch(
     orderId: string,
     options?: { requestId?: string; idempotencyKey?: string },
   ) {
-    const executor = this.getAutonomousDispatchExecutor();
-    const key = options?.idempotencyKey ?? `order:${orderId}:request_dispatch`;
-    const replay = executor.getReceipt(key);
-    const offer = await executor.requestDispatch(orderId, options);
-    if (!replay) await this.tryAutoAcceptOffer(offer, options?.requestId);
-    if (
-      offer.status === "offered" &&
-      offer.assignmentId &&
-      executor.getReceipt(`assignment:${offer.assignmentId}:accept`)?.status ===
-        "succeeded"
-    )
-      return { ...offer, status: "already_assigned" as const };
-    return offer;
+    return this.getAutonomousDispatchExecutor().requestDispatch(
+      orderId,
+      options,
+    );
   }
 
-  async tryAutoAcceptOffer(
-    offer: AutonomousDispatchOfferResult,
-    requestId?: string,
-  ) {
-    if (
-      !this.driverSettingsService ||
-      offer.status !== "offered" ||
-      !offer.taskId ||
-      !offer.assignmentId ||
-      !offer.driverId ||
-      !offer.outboxId
-    )
-      return;
-    const executor = this.getAutonomousDispatchExecutor();
-    const operationKey = `assignment:${offer.assignmentId}:auto_accept`;
-    if (
-      executor.getReceipt(operationKey) ||
-      executor.getReceipt(`assignment:${offer.assignmentId}:accept`)
-    )
-      return;
-    try {
-      const settings = (
-        await this.driverSettingsService.readForDispatch([offer.driverId])
-      ).get(offer.driverId);
-      if (
-        settings?.autoAcceptAllowed?.owned !== true ||
-        settings.autoAcceptByPlatform?.owned !== true
-      )
-        return;
-      await executor.handleDriverAccept(
-        offer.taskId,
-        new OwnedAutoAcceptCommand({ ...offer }),
-        requestId ? { requestId } : {},
-      );
-      executor.recordReceipt(
-        operationKey,
-        "succeeded",
-        { taskId: offer.taskId },
-        { status: "accepted" },
-      );
-    } catch (error) {
-      // Losing the race may never unwind the already committed offer,
-      // release its reservation, or cause the executor to try another driver.
-      if (
-        !(
-          error instanceof ApiRequestError &&
-          error.code === "AUTO_ACCEPT_INELIGIBLE"
-        )
-      )
-        this.logger.warn(
-          `Automatic acceptance skipped for ${offer.assignmentId}: ${error instanceof ApiRequestError ? error.code : "authority unavailable"}`,
-        );
-    } finally {
-      if (!executor.getReceipt(operationKey))
-        executor.recordReceipt(
-          operationKey,
-          "superseded",
-          { taskId: offer.taskId },
-          { status: "skipped" },
-        );
-    }
+  async hasOwnedAutoAcceptConsent(driverId: string) {
+    const settings = (
+      await this.driverSettingsService?.readForDispatch([driverId])
+    )?.get(driverId);
+    return (
+      settings?.autoAcceptAllowed?.owned === true &&
+      settings.autoAcceptByPlatform?.owned === true
+    );
   }
 
   private callRecordingListenersRegistered = false;

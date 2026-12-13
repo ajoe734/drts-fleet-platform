@@ -12,9 +12,12 @@ import type {
   AutonomousDispatchTimeoutCommand,
   AutonomousDispatchTimeoutResult,
   ConsumerNotificationOutboxRecord,
+  DispatchJobRecord,
   DriverAcceptTaskCommand,
   DriverRejectTaskCommand,
+  OwnedOrderRecord,
 } from "@drts/contracts";
+import { OwnedAutoAcceptCommand } from "../driver-settings/owned-auto-accept";
 import { ApiRequestError } from "../../common/api-envelope";
 import { OpsDispatchEventsService } from "../../common/ops-dispatch-events.service";
 import { IdempotencyService } from "../../common/idempotency";
@@ -72,6 +75,10 @@ export class OwnedAutonomousDispatchExecutorService {
     OwnedAutonomousDispatchExecutorService.name,
   );
   private readonly receipts = new Map<string, AutonomousDispatchReceipt>();
+  private readonly pendingOffers = new Map<
+    string,
+    Promise<AutonomousDispatchOfferResult>
+  >();
   private readonly inMemReservations: InMemDispatchReservation[] = [];
   private readonly outboxRecords: ConsumerNotificationOutboxRecord[] = [];
 
@@ -88,6 +95,26 @@ export class OwnedAutonomousDispatchExecutorService {
     private readonly idempotencyService?: IdempotencyService,
   ) {}
 
+  // Replays that arrive after assignment but before acceptance must wait for
+  // the final receipt, not return the intermediate pending task.
+  private async runOfferOnce(
+    key: string,
+    issue: () => Promise<AutonomousDispatchOfferResult>,
+  ): Promise<AutonomousDispatchOfferResult> {
+    const receipt = this.getReceipt(key);
+    if (receipt)
+      return receipt.result as unknown as AutonomousDispatchOfferResult;
+    const pending = this.pendingOffers.get(key);
+    if (pending) return pending;
+    const work = issue();
+    this.pendingOffers.set(key, work);
+    try {
+      return await work;
+    } finally {
+      this.pendingOffers.delete(key);
+    }
+  }
+
   /**
    * SD §7.6 Step 1: Durable order requests dispatch -> creates or retrieves matching job,
    * then immediately triggers the first offer attempt (Round 1).
@@ -98,11 +125,16 @@ export class OwnedAutonomousDispatchExecutorService {
   ): Promise<AutonomousDispatchOfferResult> {
     const opKey =
       options?.idempotencyKey ?? `order:${orderId}:request_dispatch`;
-    const existingReceipt = this.getReceipt(opKey);
-    if (existingReceipt) {
-      return existingReceipt.result as unknown as AutonomousDispatchOfferResult;
-    }
+    return this.runOfferOnce(opKey, () =>
+      this.startDispatch(orderId, opKey, options?.requestId),
+    );
+  }
 
+  private async startDispatch(
+    orderId: string,
+    opKey: string,
+    requestId?: string,
+  ) {
     await this.ownedMobilityService.prepareOrderAction({ orderId });
     let job = this.ownedMobilityService.getActiveDispatchJobForOrder(orderId);
 
@@ -110,7 +142,7 @@ export class OwnedAutonomousDispatchExecutorService {
       const dispatchRes = await this.ownedMobilityService.dispatchOrder(
         orderId,
         { mode: "auto" },
-        options?.requestId,
+        requestId,
         opKey,
         { required: true },
       );
@@ -122,7 +154,7 @@ export class OwnedAutonomousDispatchExecutorService {
 
     const offerResult = await this.executeOfferRound(orderId, {
       round: 1,
-      ...(options?.requestId ? { requestId: options.requestId } : {}),
+      ...(requestId ? { requestId } : {}),
     });
 
     this.recordReceipt(
@@ -165,11 +197,19 @@ export class OwnedAutonomousDispatchExecutorService {
     }
 
     const offerOpKey = `job:${job.dispatchJobId}:round:${round}:offer`;
-    const existingReceipt = this.getReceipt(offerOpKey);
-    if (existingReceipt) {
-      return existingReceipt.result as unknown as AutonomousDispatchOfferResult;
-    }
+    return this.runOfferOnce(offerOpKey, () =>
+      this.issueOffer(order, job, round, offerOpKey, options),
+    );
+  }
 
+  private async issueOffer(
+    order: OwnedOrderRecord,
+    job: DispatchJobRecord,
+    round: number,
+    offerOpKey: string,
+    options?: { excludedDriverIds?: string[]; requestId?: string },
+  ): Promise<AutonomousDispatchOfferResult> {
+    const { orderId } = order;
     // Check if there is already an active assignment
     const activeAssignment =
       this.ownedMobilityService.getActiveDispatchAssignmentForOrder(orderId);
@@ -290,11 +330,6 @@ export class OwnedAutonomousDispatchExecutorService {
           assignmentResult.taskId,
         );
 
-        // Track assignmentVersion as round
-        (
-          assignment as unknown as { assignmentVersion?: number }
-        ).assignmentVersion = round;
-
         // In-memory reservation ledger: bind provisional reservation to actual assignment
         if (
           !this.ownedMobilityRepository?.isEnabled() &&
@@ -355,6 +390,16 @@ export class OwnedAutonomousDispatchExecutorService {
           operationKey: offerOpKey,
           outboxId,
         };
+
+        // Only a new offer may trigger acceptance. Use this executor's
+        // reservation ledger and write the final status to both receipts.
+        await this.tryAutoAcceptOffer(offerResult, options?.requestId);
+        if (
+          this.getReceipt(`assignment:${assignment.assignmentId}:accept`)
+            ?.status === "succeeded"
+        ) {
+          offerResult.status = "already_assigned";
+        }
 
         this.recordReceipt(
           offerOpKey,
@@ -435,6 +480,52 @@ export class OwnedAutonomousDispatchExecutorService {
     );
 
     return noSupplyResult;
+  }
+
+  private async tryAutoAcceptOffer(
+    offer: AutonomousDispatchOfferResult,
+    requestId?: string,
+  ) {
+    const { assignmentId, taskId, driverId } = offer;
+    if (!assignmentId || !taskId || !driverId || !offer.outboxId) return;
+    const operationKey = `assignment:${assignmentId}:auto_accept`;
+    if (
+      this.getReceipt(operationKey) ||
+      this.getReceipt(`assignment:${assignmentId}:accept`)
+    )
+      return;
+    let accepted = false;
+    try {
+      if (
+        !(await this.ownedMobilityService.hasOwnedAutoAcceptConsent(driverId))
+      )
+        return;
+      await this.handleDriverAccept(
+        taskId,
+        new OwnedAutoAcceptCommand({ ...offer }),
+        requestId ? { requestId } : {},
+      );
+      accepted = true;
+    } catch (error) {
+      // A lost race or unavailable authority must not roll back a committed
+      // offer, release its capacity or issue another notification.
+      if (
+        !(
+          error instanceof ApiRequestError &&
+          error.code === "AUTO_ACCEPT_INELIGIBLE"
+        )
+      )
+        this.logger.warn(
+          `Automatic acceptance skipped for ${assignmentId}: ${error instanceof ApiRequestError ? error.code : "authority unavailable"}`,
+        );
+    } finally {
+      this.recordReceipt(
+        operationKey,
+        accepted ? "succeeded" : "superseded",
+        { taskId },
+        { status: accepted ? "accepted" : "skipped" },
+      );
+    }
   }
 
   /**
@@ -537,9 +628,7 @@ export class OwnedAutonomousDispatchExecutorService {
       this.releaseInMem(assignment.assignmentId);
     }
 
-    const currentRound =
-      (assignment as unknown as { assignmentVersion?: number })
-        ?.assignmentVersion ?? 1;
+    const currentRound = assignment.assignmentVersion ?? 1;
     const nextRound = currentRound + 1;
 
     // SD §7.6: Accumulate all rejected/cancelled drivers for this job across rounds

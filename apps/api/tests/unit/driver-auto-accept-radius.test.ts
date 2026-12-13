@@ -538,22 +538,57 @@ describe("autonomous offer rounds", () => {
   );
 });
 
-// Stop after the executor has published the offer to exercise competing
-// commands against the same assignment and reservation.
+// Hold the first post-outbox settings response, preserving the real read.
+// The executor resumes with that snapshot and must revalidate under the
+// normal acceptance path even if consent or the winning command changed.
 async function pendingOffer() {
   const f = await readyDriver();
   const executor = f.mobility.getAutonomousDispatchExecutor();
-  const offer = await executor.requestDispatch(f.orderId);
-  expect(offer).toMatchObject({ status: "offered", driverId });
-  const taskId = offer.taskId!;
-  return { ...f, executor, offer, taskId };
+  let signal!: () => void;
+  let release!: () => void;
+  const published = new Promise<void>((resolve) => {
+    signal = resolve;
+  });
+  const resume = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const read = f.settings.readForDispatch.bind(f.settings);
+  const barrier = vi
+    .spyOn(f.settings, "readForDispatch")
+    .mockImplementation(async (...args) => {
+      const records = await read(...args);
+      if (executor.getOutboxRecords().length) {
+        barrier.mockRestore();
+        signal();
+        await resume;
+      }
+      return records;
+    });
+  const dispatch = executor.requestDispatch(f.orderId);
+  const early = await Promise.race([published, dispatch]);
+  expect(early).toBeUndefined();
+  const offer = f.mobility.getActiveDispatchAssignmentForOrder(f.orderId)!;
+  expect(offer).toMatchObject({ status: "assigned", driverId });
+  expect(executor.getInMemReservations().map((r) => r.assignmentId)).toEqual([
+    offer.assignmentId,
+    offer.assignmentId,
+  ]);
+  expect(
+    executor.getReceipt(`job:${offer.dispatchJobId}:round:1:offer`),
+  ).toBeNull();
+  const finish = () => {
+    release();
+    return dispatch;
+  };
+  return { ...f, executor, offer, taskId: offer.taskId, finish };
 }
 
 describe("automatic acceptance revalidates the exact offer", () => {
   it.each(["reject", "cancel", "replace", "manual"] as const)(
     "does not undo a winning %s command",
     async (action) => {
-      const { mobility, orderId, offer, taskId, audit } = await pendingOffer();
+      const { mobility, orderId, offer, taskId, audit, finish } =
+        await pendingOffer();
       if (action === "reject")
         await mobility.rejectDriverTask(taskId, { reasonCode: "unavailable" });
       if (action === "cancel")
@@ -569,7 +604,7 @@ describe("automatic acceptance revalidates the exact offer", () => {
         });
       const before = mobility.getOrder(orderId);
       const tasks = mobility.getDriverTasksForOrder(orderId);
-      await mobility.tryAutoAcceptOffer(offer);
+      await finish();
       expect(mobility.getDriverTasksForOrder(orderId)).toEqual(tasks);
       expect(mobility.getOrder(orderId)).toEqual(before);
       expect(
@@ -601,6 +636,7 @@ describe("automatic acceptance revalidates the exact offer", () => {
         presence,
         orderId,
         taskId,
+        finish,
       } = await pendingOffer();
       if (change === "deadline")
         vi.setSystemTime(new Date(offer.acceptanceDeadline!));
@@ -617,20 +653,22 @@ describe("automatic acceptance revalidates the exact offer", () => {
       if (change === "config")
         vi.stubEnv("DRTS_OWNED_AUTO_ACCEPT_ALLOWED", "false");
       if (change === "clock-out") await shifts.clockOut({ driverId });
-      await mobility.tryAutoAcceptOffer(
-        change === "round" ? { ...offer, round: offer.round + 1 } : offer,
-      );
+      if (change === "round") offer.assignmentVersion = 2;
+      await finish();
       expect(mobility.getDriverTask(taskId).status).toBe("pending_acceptance");
       expect(mobility.getOrder(orderId).status).toBe("assigned");
     },
   );
 
   it("keeps the first result during concurrent duplicate acceptance and a late rejection", async () => {
-    const { mobility, taskId, audit, offer } = await pendingOffer();
-    await Promise.all([
-      mobility.tryAutoAcceptOffer(offer),
-      mobility.tryAutoAcceptOffer(offer),
-    ]);
+    const { mobility, taskId, audit, orderId, executor, finish } =
+      await pendingOffer();
+    const request = mobility.executeAutoDispatch(orderId);
+    const round = executor.executeOfferRound(orderId);
+    const first = await finish();
+    expect(await request).toEqual(first);
+    expect(await round).toEqual(first);
+    expect(executor.getOutboxRecords()).toHaveLength(1);
     expect(mobility.getDriverTask(taskId).status).toBe("accepted");
     await expect(
       mobility.rejectDriverTask(taskId, { reasonCode: "late" }),
@@ -712,15 +750,15 @@ describe("driver consent and revocation", () => {
   });
 
   it("rechecks the binding after an offer was created", async () => {
-    const { profiles, mobility, offer, taskId } = await pendingOffer();
+    const { profiles, mobility, finish, taskId } = await pendingOffer();
     profiles.recordDeviceBindingRevocation(driverId, "binding-1", now);
-    await mobility.tryAutoAcceptOffer(offer);
+    await finish();
     expect(mobility.getDriverTask(taskId).status).toBe("pending_acceptance");
   });
 
   it("preserves a rejection that commits while acceptance reads are in flight", async () => {
-    const { mobility, offer, taskId } = await pendingOffer();
-    const attempt = mobility.tryAutoAcceptOffer(offer);
+    const { mobility, finish, taskId } = await pendingOffer();
+    const attempt = finish();
     await mobility.rejectDriverTask(taskId, { reasonCode: "declined" });
     await attempt;
     expect(mobility.getDriverTask(taskId).status).toBe("rejected");
