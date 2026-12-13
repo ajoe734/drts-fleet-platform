@@ -1,6 +1,6 @@
 import { StyleSheet, Switch, Text, View } from "react-native";
 import type { DriverLocale } from "@/lib/driver-locale";
-import { Tokens } from "./ui/tokens";
+import { Tokens } from "@/components/ui/tokens";
 
 export function ownedRadiusHint(locale: DriverLocale) {
   return locale === "en"
