@@ -46,6 +46,7 @@ type ApiDisputeReceipt = {
 };
 
 const PERIOD_PATTERN = /^\d{4}-\d{2}$/;
+const ACTIVE_DISPUTE_STATUSES = new Set(["open", "assigned", "reopened"]);
 
 function readNonEmptyString(value: unknown): string | null {
   if (typeof value !== "string") {
@@ -294,22 +295,41 @@ export async function POST(
     const statementId = readNonEmptyString(
       rawReceipt.statementId ?? rawReceipt.statement_id,
     );
+    const receiptTenantId = readNonEmptyString(
+      rawReceipt.tenantId ?? rawReceipt.tenant_id,
+    );
+    const receiptPeriod = readNonEmptyString(rawReceipt.period);
     const receiptTripId = readNonEmptyString(
       rawReceipt.tripId ?? rawReceipt.trip_id,
     );
     const receiptStatus = readNonEmptyString(rawReceipt.status);
     const receiptSummary = readNonEmptyString(rawReceipt.summary);
+    const receiptIssueType = readNonEmptyString(
+      rawReceipt.issueType ?? rawReceipt.issue_type,
+    );
+    const receiptChannelKey = readNonEmptyString(
+      rawReceipt.channelKey ?? rawReceipt.channel_key,
+    );
     const createdAt = readNonEmptyString(
       rawReceipt.createdAt ?? rawReceipt.created_at,
     );
+    const expectedStatementId = `settlement-statement-${tenant.tenantId}-${normalizedPeriod}`;
 
     if (
       !issueId ||
       !statementId ||
+      statementId !== expectedStatementId ||
+      !receiptTenantId ||
+      receiptTenantId !== tenant.tenantId ||
+      !receiptPeriod ||
+      receiptPeriod !== normalizedPeriod ||
       !receiptTripId ||
       receiptTripId !== tripId ||
       !receiptStatus ||
-      receiptStatus === "resolved" ||
+      !ACTIVE_DISPUTE_STATUSES.has(receiptStatus) ||
+      (receiptIssueType !== null &&
+        receiptIssueType !== "partner_sponsor_mismatch") ||
+      (receiptChannelKey !== null && receiptChannelKey !== "partner_airport") ||
       !receiptSummary ||
       !createdAt
     ) {
@@ -329,17 +349,11 @@ export async function POST(
     const receipt = {
       issueId,
       statementId,
-      tenantId:
-        readNonEmptyString(rawReceipt.tenantId ?? rawReceipt.tenant_id) ??
-        tenant.tenantId,
-      period: readNonEmptyString(rawReceipt.period) ?? normalizedPeriod,
+      tenantId: receiptTenantId,
+      period: receiptPeriod,
       tripId: receiptTripId,
-      issueType:
-        readNonEmptyString(rawReceipt.issueType ?? rawReceipt.issue_type) ??
-        "partner_sponsor_mismatch",
-      channelKey:
-        readNonEmptyString(rawReceipt.channelKey ?? rawReceipt.channel_key) ??
-        "partner_airport",
+      issueType: receiptIssueType ?? "partner_sponsor_mismatch",
+      channelKey: receiptChannelKey ?? "partner_airport",
       status: receiptStatus,
       summary: receiptSummary,
       benefitReferenceMasked: maskDisputeReference(

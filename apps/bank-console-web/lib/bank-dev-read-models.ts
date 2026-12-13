@@ -131,6 +131,11 @@ type ApiSettlementStatementRecord = {
     content_type?: string | null;
     contentType?: string | null;
     filename?: string | null;
+    signed_at?: string | null;
+    signedAt?: string | null;
+    expires_at?: string | null;
+    expiresAt?: string | null;
+    expired?: boolean;
   };
   artifactRef?: {
     artifact_id?: string;
@@ -142,6 +147,11 @@ type ApiSettlementStatementRecord = {
     content_type?: string | null;
     contentType?: string | null;
     filename?: string | null;
+    signed_at?: string | null;
+    signedAt?: string | null;
+    expires_at?: string | null;
+    expiresAt?: string | null;
+    expired?: boolean;
   };
   generated_at?: string;
   generatedAt?: string;
@@ -173,6 +183,7 @@ export type BankStatement = {
   artifactContentType: string | null;
   artifactFilename: string | null;
   artifactManifestHash: string | null;
+  artifactExpiresAt: string | null;
   artifactExpired: boolean;
   trips: Array<{
     tripId: string;
@@ -712,6 +723,15 @@ export function mapStatementsFromApi(
       (artifactAvailable ? "application/pdf" : null);
     const artifactFilename =
       artifactRef?.filename ?? (artifactAvailable ? `${artifactId}.pdf` : null);
+    const artifactExpiresAt =
+      artifactRef?.expires_at ?? artifactRef?.expiresAt ?? null;
+    const parsedArtifactExpiresAt = artifactExpiresAt
+      ? Date.parse(artifactExpiresAt)
+      : Number.NaN;
+    const artifactExpired =
+      artifactRef?.expired === true ||
+      (!Number.isNaN(parsedArtifactExpiresAt) &&
+        parsedArtifactExpiresAt <= Date.now());
     const trips = lines.map((line) => {
       const tripId = line.trip_id ?? line.tripId ?? "trip";
       const tripDate = line.completed_at ?? line.completedAt ?? issuedAt;
@@ -769,7 +789,8 @@ export function mapStatementsFromApi(
       artifactContentType,
       artifactFilename,
       artifactManifestHash,
-      artifactExpired: statement.status === "due",
+      artifactExpiresAt,
+      artifactExpired,
       trips,
     };
   });

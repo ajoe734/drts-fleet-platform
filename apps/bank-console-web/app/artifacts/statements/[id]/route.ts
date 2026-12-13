@@ -63,13 +63,14 @@ function validateSignedArtifactHeaders(
     signedArtifactHref: string;
     artifactManifestHash: string | null;
   },
-): { ok: true } | { ok: false; code: string; message: string } {
+): { ok: true } | { ok: false; status: 410 | 502; code: string; message: string } {
   const missingHeaders = FORWARDED_SIGNATURE_HEADERS.filter(
     (name) => !headers.get(name)?.trim(),
   );
   if (missingHeaders.length > 0) {
     return {
       ok: false,
+      status: 502,
       code: "INVALID_ARTIFACT_SIGNATURE",
       message: `Upstream settlement statement artifact is missing required signature headers: ${missingHeaders.join(", ")}.`,
     };
@@ -80,6 +81,7 @@ function validateSignedArtifactHeaders(
   if (reportedArtifactId !== expectedArtifactId) {
     return {
       ok: false,
+      status: 502,
       code: "INVALID_ARTIFACT_SIGNATURE",
       message:
         "Upstream settlement statement artifact ID does not match the requested statement.",
@@ -90,6 +92,7 @@ function validateSignedArtifactHeaders(
   if (!HEX_SHA256_PATTERN.test(reportedSha256)) {
     return {
       ok: false,
+      status: 502,
       code: "INVALID_ARTIFACT_SIGNATURE",
       message:
         "Upstream settlement statement artifact SHA-256 header is malformed.",
@@ -99,6 +102,7 @@ function validateSignedArtifactHeaders(
   if (actualSha256 !== reportedSha256.toLowerCase()) {
     return {
       ok: false,
+      status: 502,
       code: "ARTIFACT_DIGEST_MISMATCH",
       message:
         "Upstream settlement statement PDF digest does not match signed X-DRTS-Artifact-Sha256 metadata.",
@@ -111,6 +115,7 @@ function validateSignedArtifactHeaders(
   if (!HEX_SHA256_PATTERN.test(reportedManifestHash)) {
     return {
       ok: false,
+      status: 502,
       code: "INVALID_ARTIFACT_SIGNATURE",
       message:
         "Upstream settlement statement manifest hash header is malformed.",
@@ -124,6 +129,7 @@ function validateSignedArtifactHeaders(
   ) {
     return {
       ok: false,
+      status: 502,
       code: "ARTIFACT_MANIFEST_MISMATCH",
       message:
         "Upstream settlement statement manifest hash does not match the statement metadata.",
@@ -134,6 +140,7 @@ function validateSignedArtifactHeaders(
   if (!SIGNATURE_VERSION_PATTERN.test(signatureVersion)) {
     return {
       ok: false,
+      status: 502,
       code: "INVALID_ARTIFACT_SIGNATURE",
       message:
         "Upstream settlement statement signature version header is invalid.",
@@ -144,6 +151,7 @@ function validateSignedArtifactHeaders(
   if (!HEX_SHA256_PATTERN.test(signatureHex)) {
     return {
       ok: false,
+      status: 502,
       code: "INVALID_ARTIFACT_SIGNATURE",
       message: "Upstream settlement statement HMAC signature header is invalid.",
     };
@@ -158,9 +166,19 @@ function validateSignedArtifactHeaders(
   ) {
     return {
       ok: false,
+      status: 502,
       code: "INVALID_ARTIFACT_SIGNATURE",
       message:
         "Upstream settlement statement signature timestamp headers are invalid.",
+    };
+  }
+  if (expiresAtMs <= Date.now()) {
+    return {
+      ok: false,
+      status: 410,
+      code: "ARTIFACT_EXPIRED",
+      message:
+        "Settlement statement artifact signature has expired and must be re-issued.",
     };
   }
 
@@ -207,9 +225,22 @@ export async function GET(
 ) {
   try {
     const { id } = await params;
-    const cleanId = decodeURIComponent(id)
+    let decodedId: string;
+    try {
+      decodedId = decodeURIComponent(id);
+    } catch {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: { code: "NOT_FOUND", message: "Statement not found." },
+        },
+        { status: 404 },
+      );
+    }
+    const cleanId = decodedId
       .replace(/\.pdf$/i, "")
-      .replace(/\.txt$/i, "");
+      .replace(/\.txt$/i, "")
+      .trim();
     const searchParams = request.nextUrl.searchParams;
     const bankCode = searchParams.get("bank");
     const roleParam = searchParams.get("role");
@@ -289,13 +320,15 @@ export async function GET(
 
     const statements = statementData.data.statements;
 
-    // Match statement strictly by statementNo, period, or artifact href
-    const statement = statements.find(
-      (s) =>
-        s.statementNo === cleanId ||
-        s.period === cleanId ||
-        s.signedArtifactHref.includes(cleanId),
-    );
+    // Match statement strictly by exact statementNo, period, or artifactId
+    const statement = cleanId
+      ? statements.find(
+          (s) =>
+            s.statementNo === cleanId ||
+            s.period === cleanId ||
+            extractExpectedArtifactId(s) === cleanId,
+        )
+      : undefined;
 
     if (!statement) {
       return NextResponse.json(
@@ -318,6 +351,20 @@ export async function GET(
           },
         },
         { status: 404 },
+      );
+    }
+
+    if (statement.artifactExpired) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: {
+            code: "ARTIFACT_EXPIRED",
+            message:
+              "Settlement statement artifact has expired and must be re-issued.",
+          },
+        },
+        { status: 410 },
       );
     }
 
@@ -431,7 +478,7 @@ export async function GET(
             message: signatureCheck.message,
           },
         },
-        { status: 502 },
+        { status: signatureCheck.status },
       );
     }
 

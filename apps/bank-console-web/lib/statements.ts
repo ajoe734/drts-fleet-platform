@@ -36,6 +36,7 @@ export interface SettlementStatement {
   artifactContentType?: string | null;
   artifactFilename?: string | null;
   artifactManifestHash?: string | null;
+  artifactExpiresAt?: string | null;
   artifactExpired: boolean;
   trips: StatementTripLine[];
 }
@@ -265,7 +266,7 @@ export const settlementStatements: SettlementStatement[] = RAW_STATEMENTS.map(
       totalIssuerPayableAmount: totalSubsidisedAmount,
       totalTrips: trips.length,
       signedArtifactHref: statement.signedArtifactHref,
-      artifactExpired: statement.status === "due",
+      artifactExpired: false,
       trips,
     };
   },

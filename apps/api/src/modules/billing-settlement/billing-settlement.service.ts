@@ -3389,54 +3389,76 @@ export class BillingSettlementService implements OnModuleInit {
     this.assertNonBlank(command.actorId, "actorId");
     this.assertNonBlank(command.reason, "reason");
 
-    return this.mutateReconciliationIssue(
-      issueId,
-      "reopen_reconciliation_issue",
-      (issue) => {
-        if (issue.status !== "resolved") {
-          throw new ApiRequestError(
-            HttpStatus.CONFLICT,
-            "RECONCILIATION_ISSUE_NOT_RESOLVED",
-            "Only resolved reconciliation issues can be reopened.",
-            { issueId },
+    const executeReopen = () =>
+      this.mutateReconciliationIssue(
+        issueId,
+        "reopen_reconciliation_issue",
+        (issue) => {
+          if (issue.status !== "resolved") {
+            throw new ApiRequestError(
+              HttpStatus.CONFLICT,
+              "RECONCILIATION_ISSUE_NOT_RESOLVED",
+              "Only resolved reconciliation issues can be reopened.",
+              { issueId },
+            );
+          }
+
+          const now = new Date().toISOString();
+          const draft = this.cloneReconciliationIssue(issue);
+          draft.status = "reopened";
+          draft.resolutionCode = null;
+          draft.resolutionSummary = null;
+          draft.resolvedAt = null;
+          draft.reopenCount += 1;
+          draft.updatedAt = now;
+          draft.comments.push(
+            this.createIssueComment(
+              command.actorId.trim(),
+              command.reason.trim(),
+              command.artifactIds,
+              now,
+            ),
           );
-        }
-
-        const now = new Date().toISOString();
-        const draft = this.cloneReconciliationIssue(issue);
-        draft.status = "reopened";
-        draft.resolutionCode = null;
-        draft.resolutionSummary = null;
-        draft.resolvedAt = null;
-        draft.reopenCount += 1;
-        draft.updatedAt = now;
-        draft.comments.push(
-          this.createIssueComment(
-            command.actorId.trim(),
-            command.reason.trim(),
+          draft.evidenceArtifactIds = this.mergeArtifactIds(
+            draft.evidenceArtifactIds,
             command.artifactIds,
-            now,
-          ),
-        );
-        draft.evidenceArtifactIds = this.mergeArtifactIds(
-          draft.evidenceArtifactIds,
-          command.artifactIds,
-        );
+          );
 
-        return {
-          draft,
-          audit: {
-            actorId: command.actorId.trim(),
-            actionName: "reopen_reconciliation_issue",
-            newValuesSummary: {
-              status: draft.status,
-              reopenCount: draft.reopenCount,
+          return {
+            draft,
+            audit: {
+              actorId: command.actorId.trim(),
+              actionName: "reopen_reconciliation_issue",
+              newValuesSummary: {
+                status: draft.status,
+                reopenCount: draft.reopenCount,
+              },
             },
-          },
-        };
-      },
-      requestId,
-    );
+          };
+        },
+        requestId,
+        { enforceSingleActiveSettlementDispute: true },
+      );
+
+    // Coordinate in-memory reopen with concurrent settlement-statement dispute
+    // creation on the same `(tenantId, channelKey, orderId)` key.
+    if (!this.billingSettlementRepository?.isEnabled()) {
+      const known =
+        this.reconciliationIssues.find(
+          (candidate) => candidate.issueId === issueId,
+        ) ?? this.findSeedReconciliationIssue(issueId);
+      if (
+        known &&
+        known.channelKey === SETTLEMENT_STATEMENT_CHANNEL_KEY &&
+        known.tenantId &&
+        known.orderId
+      ) {
+        const lockKey = `${known.tenantId}:${known.channelKey}:${known.orderId}`;
+        return this.withSettlementStatementDisputeLock(lockKey, executeReopen);
+      }
+    }
+
+    return executeReopen();
   }
 
   async approveReimbursementBatch(
@@ -5706,6 +5728,9 @@ export class BillingSettlementService implements OnModuleInit {
       };
     },
     requestId?: string,
+    options?: {
+      enforceSingleActiveSettlementDispute?: boolean;
+    },
   ): Promise<ReconciliationIssueRecord> {
     this.syncDerivedForwarderIssues();
     return this.serializeReconciliationIssueUpdate(issueId, async () => {
@@ -5731,6 +5756,25 @@ export class BillingSettlementService implements OnModuleInit {
                   { issueId },
                 );
               }
+              if (
+                options?.enforceSingleActiveSettlementDispute &&
+                target.conflictingActiveDispute
+              ) {
+                this.publishReconciliationIssue(
+                  target.conflictingActiveDispute,
+                );
+                throw new ApiRequestError(
+                  HttpStatus.CONFLICT,
+                  "SETTLEMENT_STATEMENT_DISPUTE_ALREADY_OPEN",
+                  "An active dispute is already open for this statement trip line.",
+                  {
+                    tenantId: current.tenantId,
+                    tripId: current.orderId,
+                    issueId: target.conflictingActiveDispute.issueId,
+                    targetIssueId: current.issueId,
+                  },
+                );
+              }
               const staged = mutate(this.cloneReconciliationIssue(current));
               audit = staged.audit;
               await target.persist({
@@ -5740,10 +5784,45 @@ export class BillingSettlementService implements OnModuleInit {
               });
               return staged.draft;
             },
+            options?.enforceSingleActiveSettlementDispute
+              ? {
+                  enforceSingleActiveSettlementDispute: true,
+                  fallbackIssue: this.findSeedReconciliationIssue(issueId),
+                }
+              : undefined,
           );
         published = this.publishReconciliationIssue(draft);
       } else {
         const current = this.requireReconciliationIssue(issueId);
+        if (
+          options?.enforceSingleActiveSettlementDispute &&
+          current.status === "resolved" &&
+          current.channelKey === SETTLEMENT_STATEMENT_CHANNEL_KEY &&
+          current.tenantId &&
+          current.orderId
+        ) {
+          const conflicting = this.reconciliationIssues.find(
+            (candidate) =>
+              candidate.issueId !== current.issueId &&
+              candidate.channelKey === SETTLEMENT_STATEMENT_CHANNEL_KEY &&
+              candidate.tenantId === current.tenantId &&
+              candidate.orderId === current.orderId &&
+              candidate.status !== "resolved",
+          );
+          if (conflicting) {
+            throw new ApiRequestError(
+              HttpStatus.CONFLICT,
+              "SETTLEMENT_STATEMENT_DISPUTE_ALREADY_OPEN",
+              "An active dispute is already open for this statement trip line.",
+              {
+                tenantId: current.tenantId,
+                tripId: current.orderId,
+                issueId: conflicting.issueId,
+                targetIssueId: current.issueId,
+              },
+            );
+          }
+        }
         const staged = mutate(this.cloneReconciliationIssue(current));
         audit = staged.audit;
         await this.persistChanges(

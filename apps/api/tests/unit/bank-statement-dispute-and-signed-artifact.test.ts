@@ -1263,4 +1263,323 @@ describe("Bank settlement statement dispute reporting and signed PDF artifact do
     expect(totalCrossInstanceAudits).toBe(1);
     expect(totalCrossInstanceNotices).toBe(1);
   });
+
+  it("R2.2: strips financial disputeSummary for tenant_viewer across list & detail APIs while preserving status, finance readback, and internal audit", async () => {
+    const { service, controller, audit } = createHarness();
+    await seedCardBenefitTrip(service, {
+      tenantId: TENANT_ACME,
+      orderId: "trip-acme-r22-001",
+      completedAt: "2026-08-10T05:30:00Z",
+      benefitReference: "BEN-ACME-R22-001",
+      issuerAuthorizationRef: "AUTH-ACME-R22-001",
+    });
+
+    const financeIdentity = buildTenantIdentity(
+      TENANT_ACME,
+      "tenant_finance_admin",
+    );
+    const adminIdentity = buildTenantIdentity(TENANT_ACME, "tenant_admin");
+    const viewerIdentity = buildTenantIdentity(TENANT_ACME, "tenant_viewer");
+    const sensitiveSummary =
+      "Expected subsidy TWD 1234.56 instead of TWD 1000.00";
+
+    const created = await controller.reportTenantSettlementStatementDispute(
+      "2026-08",
+      {
+        tripId: "trip-acme-r22-001",
+        reason: sensitiveSummary,
+        detail: "Internal invoice check TWD 234.56 variance",
+      },
+      TENANT_ACME,
+      "idem-r22-001",
+      "req-r22-001",
+      financeIdentity,
+    );
+
+    // 1. Read-only tenant_viewer sees dispute status/issueId on BOTH endpoints,
+    //    but NEVER the free-text financial disputeSummary.
+    const viewerList = await controller.listTenantSettlementStatements(
+      TENANT_ACME,
+      "req-r22-vlist",
+      viewerIdentity,
+    );
+    const viewerListLine = viewerList.data.items
+      .find((item) => item.period === "2026-08")
+      ?.lines.find((line) => line.tripId === "trip-acme-r22-001");
+    expect(viewerListLine).toMatchObject({
+      tripId: "trip-acme-r22-001",
+      disputed: true,
+      disputeIssueId: created.data.issueId,
+      disputeStatus: "open",
+      disputeSummary: null,
+    });
+
+    const viewerDetail = await controller.getTenantSettlementStatement(
+      "2026-08",
+      TENANT_ACME,
+      "req-r22-vget",
+      viewerIdentity,
+    );
+    const viewerDetailLine = viewerDetail.data.lines.find(
+      (line) => line.tripId === "trip-acme-r22-001",
+    );
+    expect(viewerDetailLine).toMatchObject({
+      tripId: "trip-acme-r22-001",
+      disputed: true,
+      disputeIssueId: created.data.issueId,
+      disputeStatus: "open",
+      disputeSummary: null,
+    });
+    expect(JSON.stringify(viewerList)).not.toContain("1234.56");
+    expect(JSON.stringify(viewerDetail)).not.toContain("1234.56");
+
+    // 2. Finance and program admin retain full disputeSummary on BOTH endpoints.
+    for (const authorized of [financeIdentity, adminIdentity]) {
+      const authList = await controller.listTenantSettlementStatements(
+        TENANT_ACME,
+        "req-r22-alist",
+        authorized,
+      );
+      const authListLine = authList.data.items
+        .find((item) => item.period === "2026-08")
+        ?.lines.find((line) => line.tripId === "trip-acme-r22-001");
+      expect(authListLine?.disputeSummary).toBe(sensitiveSummary);
+
+      const authDetail = await controller.getTenantSettlementStatement(
+        "2026-08",
+        TENANT_ACME,
+        "req-r22-aget",
+        authorized,
+      );
+      const authDetailLine = authDetail.data.lines.find(
+        (line) => line.tripId === "trip-acme-r22-001",
+      );
+      expect(authDetailLine?.disputeSummary).toBe(sensitiveSummary);
+    }
+
+    // 3. Internal reconciliation queue and audit trail keep full unredacted text.
+    const internalIssue = service
+      .listReconciliationIssues()
+      .find((issue) => issue.issueId === created.data.issueId);
+    expect(internalIssue?.summary).toBe(sensitiveSummary);
+    const auditEntry = audit
+      .listAuditLogs()
+      .find(
+        (entry) =>
+          entry.actionName === "report_tenant_settlement_statement_dispute" &&
+          entry.resourceId === created.data.issueId,
+      );
+    expect(auditEntry?.newValuesSummary?.summary).toBe(sensitiveSummary);
+  });
+
+  it("R2.3: coordinates reopenReconciliationIssue with dispute creation atomically (sequential conflict, concurrent race, and conflict-free reopen)", async () => {
+    const { service, controller, audit } = createHarness();
+    const financeIdentity = buildTenantIdentity(
+      TENANT_ACME,
+      "tenant_finance_admin",
+    );
+    const platformIdentity: BootstrapRequestIdentity = {
+      authMode: "jwt_bearer",
+      actorType: "platform_admin",
+      actorId: "ops-r23-operator",
+      realm: "platform",
+      tenantId: null,
+      partnerId: null,
+      roleFamilies: ["platform"],
+      roles: ["platform_admin"],
+      scopes: ["billing:read", "billing:write"],
+      requestId: "req-r23-ops",
+    };
+
+    // 1. Sequential: POST A -> resolve(A) -> POST B (201) -> reopen(A) must reject with 409.
+    await seedCardBenefitTrip(service, {
+      tenantId: TENANT_ACME,
+      orderId: "trip-acme-r23-seq",
+      completedAt: "2026-08-10T05:30:00Z",
+      benefitReference: "BEN-ACME-R23-SEQ",
+      issuerAuthorizationRef: "AUTH-ACME-R23-SEQ",
+    });
+    const issueA = (
+      await controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        { tripId: "trip-acme-r23-seq", reason: "Initial dispute A" },
+        TENANT_ACME,
+        "idem-r23-seq-a",
+        "req-r23-seq-a",
+        financeIdentity,
+      )
+    ).data;
+    await controller.resolveReconciliationIssue(
+      issueA.issueId,
+      {
+        actorId: "ops-r23-operator",
+        resolutionCode: "sponsor_corrected",
+        resolutionSummary: "Closed A",
+      },
+      platformIdentity,
+    );
+    const issueB = (
+      await controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        { tripId: "trip-acme-r23-seq", reason: "Second dispute B" },
+        TENANT_ACME,
+        "idem-r23-seq-b",
+        "req-r23-seq-b",
+        financeIdentity,
+      )
+    ).data;
+    expect(issueB.issueId).not.toBe(issueA.issueId);
+
+    await expect(
+      controller.reopenReconciliationIssue(
+        issueA.issueId,
+        { actorId: "ops-r23-operator", reason: "Attempt to reopen stale A" },
+        platformIdentity,
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: {
+        error: { code: "SETTLEMENT_STATEMENT_DISPUTE_ALREADY_OPEN" },
+      },
+    });
+
+    const seqActive = service
+      .listReconciliationIssues()
+      .filter(
+        (issue) =>
+          issue.orderId === "trip-acme-r23-seq" && issue.status !== "resolved",
+      );
+    expect(seqActive.map((issue) => ({ id: issue.issueId, status: issue.status }))).toEqual([
+      { id: issueB.issueId, status: "open" },
+    ]);
+    const readbackSeq = await controller.getTenantSettlementStatement(
+      "2026-08",
+      TENANT_ACME,
+      "req-r23-readback",
+      financeIdentity,
+    );
+    expect(
+      readbackSeq.data.lines.find((line) => line.tripId === "trip-acme-r23-seq"),
+    ).toMatchObject({
+      disputed: true,
+      disputeIssueId: issueB.issueId,
+      disputeStatus: "open",
+    });
+    expect(
+      audit
+        .listAuditLogs()
+        .filter(
+          (entry) =>
+            entry.actionName === "reopen_reconciliation_issue" &&
+            entry.resourceId === issueA.issueId,
+        ),
+    ).toHaveLength(0);
+
+    // 2. Legitimate conflict-free reopen still succeeds when no other dispute is active.
+    await seedCardBenefitTrip(service, {
+      tenantId: TENANT_ACME,
+      orderId: "trip-acme-r23-ok",
+      completedAt: "2026-08-11T05:30:00Z",
+      benefitReference: "BEN-ACME-R23-OK",
+      issuerAuthorizationRef: "AUTH-ACME-R23-OK",
+    });
+    const issueOk = (
+      await controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        { tripId: "trip-acme-r23-ok", reason: "Dispute to reopen cleanly" },
+        TENANT_ACME,
+        "idem-r23-ok-a",
+        "req-r23-ok-a",
+        financeIdentity,
+      )
+    ).data;
+    await controller.resolveReconciliationIssue(
+      issueOk.issueId,
+      {
+        actorId: "ops-r23-operator",
+        resolutionCode: "no_action_required",
+        resolutionSummary: "Closed temporarily",
+      },
+      platformIdentity,
+    );
+    const reopenedOk = (
+      await controller.reopenReconciliationIssue(
+        issueOk.issueId,
+        { actorId: "ops-r23-operator", reason: "Reopen with no conflict" },
+        platformIdentity,
+      )
+    ).data;
+    expect(reopenedOk).toMatchObject({
+      issueId: issueOk.issueId,
+      status: "reopened",
+      reopenCount: 1,
+    });
+
+    // 3. Concurrent race: reopen(A2) vs POST B2 on same trip -> exactly one active issue.
+    await seedCardBenefitTrip(service, {
+      tenantId: TENANT_ACME,
+      orderId: "trip-acme-r23-race",
+      completedAt: "2026-08-12T05:30:00Z",
+      benefitReference: "BEN-ACME-R23-RACE",
+      issuerAuthorizationRef: "AUTH-ACME-R23-RACE",
+    });
+    const issueRaceA = (
+      await controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        { tripId: "trip-acme-r23-race", reason: "Race initial dispute" },
+        TENANT_ACME,
+        "idem-r23-race-a",
+        "req-r23-race-a",
+        financeIdentity,
+      )
+    ).data;
+    await controller.resolveReconciliationIssue(
+      issueRaceA.issueId,
+      {
+        actorId: "ops-r23-operator",
+        resolutionCode: "sponsor_corrected",
+        resolutionSummary: "Closed before race",
+      },
+      platformIdentity,
+    );
+
+    const [reopenAttempt, postAttempt] = await Promise.allSettled([
+      controller.reopenReconciliationIssue(
+        issueRaceA.issueId,
+        { actorId: "ops-r23-operator", reason: "Concurrent reopen A2" },
+        platformIdentity,
+      ),
+      controller.reportTenantSettlementStatementDispute(
+        "2026-08",
+        { tripId: "trip-acme-r23-race", reason: "Concurrent new dispute B2" },
+        TENANT_ACME,
+        "idem-r23-race-b",
+        "req-r23-race-b",
+        financeIdentity,
+      ),
+    ]);
+
+    const raceFulfilled = [reopenAttempt, postAttempt].filter(
+      (r) => r.status === "fulfilled",
+    );
+    const raceRejected = [reopenAttempt, postAttempt].filter(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+    expect(raceFulfilled).toHaveLength(1);
+    expect(raceRejected).toHaveLength(1);
+    expect(raceRejected[0]!.reason).toMatchObject({
+      status: 409,
+      response: {
+        error: { code: "SETTLEMENT_STATEMENT_DISPUTE_ALREADY_OPEN" },
+      },
+    });
+    const raceActive = service
+      .listReconciliationIssues()
+      .filter(
+        (issue) =>
+          issue.orderId === "trip-acme-r23-race" &&
+          issue.status !== "resolved",
+      );
+    expect(raceActive).toHaveLength(1);
+  });
 });

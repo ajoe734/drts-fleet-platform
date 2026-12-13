@@ -5,6 +5,8 @@ import { CanvasPill } from "@drts/ui-web";
 import { t, type Locale } from "@/lib/translations";
 import type { BankConsoleRole } from "@/lib/session";
 
+const ACTIVE_DISPUTE_STATUSES = new Set(["open", "assigned", "reopened"]);
+
 function createDisputeIdempotencyKey(
   bankCode: string,
   period: string,
@@ -148,6 +150,7 @@ export function StatementDisputeAction({
         ok?: boolean;
         data?: {
           issueId?: unknown;
+          period?: unknown;
           tripId?: unknown;
           status?: unknown;
           summary?: unknown;
@@ -163,6 +166,8 @@ export function StatementDisputeAction({
           : null;
       const createdIssueId =
         typeof receipt?.issueId === "string" ? receipt.issueId.trim() : "";
+      const returnedPeriod =
+        typeof receipt?.period === "string" ? receipt.period.trim() : "";
       const returnedTripId =
         typeof receipt?.tripId === "string" ? receipt.tripId.trim() : "";
       const returnedStatus =
@@ -176,8 +181,9 @@ export function StatementDisputeAction({
         !response.ok ||
         !payload?.ok ||
         !createdIssueId ||
-        (returnedTripId && returnedTripId !== tripId) ||
-        returnedStatus === "resolved"
+        returnedPeriod !== period ||
+        returnedTripId !== tripId ||
+        !ACTIVE_DISPUTE_STATUSES.has(returnedStatus)
       ) {
         setErrorMessage(
           payload?.error?.message || t("statements.dispute.failed", locale),

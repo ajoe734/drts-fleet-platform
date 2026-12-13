@@ -562,12 +562,19 @@ export class BillingSettlementRepository {
     issueId: string,
     execute: (target: {
       issue: ReconciliationIssueRecord | null;
+      conflictingActiveDispute?: ReconciliationIssueRecord | null;
       persist: (changes: PersistBillingSettlementChanges) => Promise<void>;
     }) => Promise<T>,
+    options?: {
+      enforceSingleActiveSettlementDispute?: boolean;
+      fallbackIssue?: ReconciliationIssueRecord | null;
+    },
   ): Promise<T> {
     const client = await this.databaseService!.connect();
     const key = `reconciliation-issue:${issueId}`;
     let locked = false;
+    let inTransaction = false;
+    let rollbackError: Error | undefined;
     try {
       await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [
         key,
@@ -586,17 +593,93 @@ export class BillingSettlementRepository {
             ),
           )
           .find((candidate) => candidate.issueId === issueId) ?? null;
-      return await execute({
+
+      const candidateIssue = issue ?? options?.fallbackIssue ?? null;
+      const requiresSettlementDisputeDedup = Boolean(
+        options?.enforceSingleActiveSettlementDispute &&
+          candidateIssue &&
+          candidateIssue.status === "resolved" &&
+          candidateIssue.channelKey === "partner_airport" &&
+          candidateIssue.tenantId &&
+          candidateIssue.orderId,
+      );
+
+      if (!requiresSettlementDisputeDedup) {
+        return await execute({
+          issue,
+          conflictingActiveDispute: null,
+          persist: (changes) => this.persistChanges(changes, client),
+        });
+      }
+
+      const disputeTenantId = candidateIssue!.tenantId!;
+      const disputeChannelKey = candidateIssue!.channelKey!;
+      const disputeOrderId = candidateIssue!.orderId!;
+      const disputeLockKey = `settlement-statement-dispute:${disputeTenantId}:${disputeChannelKey}:${disputeOrderId}`;
+
+      await client.query("BEGIN");
+      inTransaction = true;
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [disputeLockKey],
+      );
+      const conflictResult = await client.query<JsonRecordRow>(
+        `SELECT record
+           FROM billing.phase1_reconciliation_issues
+          WHERE channel_key = $1
+            AND COALESCE(record->>'tenantId', '') = $2
+            AND COALESCE(record->>'orderId', '') = $3
+            AND issue_id <> $4
+            AND status <> 'resolved'
+          ORDER BY updated_at DESC, created_at DESC
+          LIMIT 1`,
+        [disputeChannelKey, disputeTenantId, disputeOrderId, issueId],
+      );
+      const conflictingActiveDispute =
+        conflictResult.rows
+          .map((row) =>
+            this.parseRecord<ReconciliationIssueRecord>(
+              row.record,
+              "billing.phase1_reconciliation_issues",
+            ),
+          )
+          .find(
+            (candidate) =>
+              candidate.issueId !== issueId &&
+              candidate.channelKey === disputeChannelKey &&
+              candidate.tenantId === disputeTenantId &&
+              candidate.orderId === disputeOrderId &&
+              candidate.status !== "resolved",
+          ) ?? null;
+
+      const output = await execute({
         issue,
+        conflictingActiveDispute,
         persist: (changes) => this.persistChanges(changes, client),
       });
+      await client.query("COMMIT");
+      inTransaction = false;
+      return output;
+    } catch (error) {
+      if (inTransaction) {
+        try {
+          await client.query("ROLLBACK");
+          inTransaction = false;
+        } catch (err) {
+          rollbackError = err instanceof Error ? err : new Error(String(err));
+        }
+      }
+      throw error;
     } finally {
       if (!locked) {
         client.release(
-          new Error(
-            "Reconciliation issue lock acquisition was not acknowledged.",
-          ),
+          rollbackError ??
+            new Error(
+              "Reconciliation issue lock acquisition was not acknowledged.",
+            ),
         );
+      } else if (rollbackError) {
+        client.release(rollbackError);
       } else {
         try {
           await client.query(

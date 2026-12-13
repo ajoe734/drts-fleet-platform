@@ -194,8 +194,12 @@ describe("S1F-BANK-002 Statement Artifacts and Role Authorization", () => {
                 "x-drts-signature": isContoso
                   ? "d".repeat(64)
                   : "c".repeat(64),
-                "x-drts-signed-at": "2026-08-06T00:00:00.000Z",
-                "x-drts-expires-at": "2026-08-06T00:15:00.000Z",
+                "x-drts-signed-at": new Date(
+                  Date.now() - 60_000,
+                ).toISOString(),
+                "x-drts-expires-at": new Date(
+                  Date.now() + 15 * 60_000,
+                ).toISOString(),
               },
             });
           }

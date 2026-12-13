@@ -466,6 +466,9 @@ const en = {
   "statements.unauthorized.title": "Role Access Restriction (Ops Viewer)",
   "statements.unauthorized.description":
     "The Ops Viewer role is restricted to read-only operational monitoring and cannot export statements or download financial artifacts.",
+  "statements.tenantMismatch.title": "Tenant Scope Mismatch",
+  "statements.tenantMismatch.description":
+    "Your authenticated bank session does not match the requested bank tenant. Cross-tenant statement access is denied.",
   "statements.empty": "No statements match the current filters.",
   "statements.detail.eyebrow": "Statement detail",
   "statements.detail.title": "Statement {period}",
@@ -1220,6 +1223,9 @@ const zh: Record<keyof typeof en, string> = {
   "statements.unauthorized.title": "角色權限限制 (營運檢視)",
   "statements.unauthorized.description":
     "營運檢視角色僅能進行營運查看，無權限匯出對帳單或下載金流簽名檔。",
+  "statements.tenantMismatch.title": "租戶權限不符",
+  "statements.tenantMismatch.description":
+    "目前已驗證的銀行登入工作階段與請求的銀行租戶不一致，系統已拒絕跨行對帳單讀取。",
   "statements.empty": "目前篩選沒有符合的對帳單。",
   "statements.detail.eyebrow": "對帳單明細",
   "statements.detail.title": "{period} 對帳單",

@@ -64,7 +64,32 @@ import {
   BillingSettlementService,
   normalizeReportSettlementStatementDisputeInput,
 } from "./billing-settlement.service";
-import type { ReportSettlementStatementDisputeCommand } from "./settlement-statement.types";
+import type {
+  ReportSettlementStatementDisputeCommand,
+  SettlementStatementRecord,
+} from "./settlement-statement.types";
+
+function canReadSettlementDisputeSummary(
+  identity: BootstrapRequestIdentity | null | undefined,
+): boolean {
+  return Boolean(identity?.scopes.includes("tenant:billing:write"));
+}
+
+function redactSettlementStatementForIdentity(
+  statement: SettlementStatementRecord,
+  identity: BootstrapRequestIdentity | null | undefined,
+): SettlementStatementRecord {
+  if (canReadSettlementDisputeSummary(identity)) {
+    return statement;
+  }
+  return {
+    ...statement,
+    lines: statement.lines.map((line) => ({
+      ...line,
+      disputeSummary: null,
+    })),
+  };
+}
 
 @Controller()
 export class BillingSettlementController {
@@ -237,10 +262,13 @@ export class BillingSettlementController {
       tenantId,
       "tenant:billing:read",
     );
-    const items =
+    const items = (
       await this.billingSettlementService.listTenantSettlementStatements(
         authorizedTenantId,
-      );
+      )
+    ).map((statement) =>
+      redactSettlementStatementForIdentity(statement, identity),
+    );
     return toApiSuccessEnvelope(toApiListData(items), requestId);
   }
 
@@ -357,11 +385,13 @@ export class BillingSettlementController {
       tenantId,
       "tenant:billing:read",
     );
-    return toApiSuccessEnvelope(
+    const statement =
       await this.billingSettlementService.getTenantSettlementStatement(
         authorizedTenantId,
         period,
-      ),
+      );
+    return toApiSuccessEnvelope(
+      redactSettlementStatementForIdentity(statement, identity),
       requestId,
     );
   }

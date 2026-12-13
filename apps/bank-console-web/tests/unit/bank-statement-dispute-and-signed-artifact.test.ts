@@ -4,8 +4,9 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import * as React from "react";
 import * as jsxRuntime from "react/jsx-runtime";
+import type { Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import TestRenderer, { act } from "react-test-renderer";
+import { JSDOM } from "jsdom";
 import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
@@ -16,11 +17,162 @@ import * as uiWeb from "@drts/ui-web";
 
 import { GET as getStatementArtifact } from "../../app/artifacts/statements/[id]/route";
 import { POST as reportStatementDispute } from "../../app/statements/[period]/disputes/route";
+import { mapStatementsFromApi } from "../../lib/bank-dev-read-models";
 import { signSessionRole } from "../../lib/session";
 
 vi.mock("server-only", () => ({}));
 
 const APP_ROOT = resolve(__dirname, "../..");
+
+interface MountedDomHarness {
+  container: HTMLElement;
+  dom: JSDOM;
+  setInputValue: (name: string, value: string) => Promise<void>;
+  click: (selector: string) => Promise<void>;
+  submitForm: () => Promise<void>;
+  unmount: () => Promise<void>;
+}
+
+async function mountInJsdom(
+  element: React.ReactElement,
+): Promise<MountedDomHarness> {
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
+    url: "http://localhost:3000/statements/2026-08",
+  });
+  const priorGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    Event: globalThis.Event,
+    Node: globalThis.Node,
+    IS_REACT_ACT_ENVIRONMENT: (
+      globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+    ).IS_REACT_ACT_ENVIRONMENT,
+  };
+  Object.defineProperty(globalThis, "window", {
+    value: dom.window,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, "document", {
+    value: dom.window.document,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, "HTMLElement", {
+    value: dom.window.HTMLElement,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, "HTMLInputElement", {
+    value: dom.window.HTMLInputElement,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, "Event", {
+    value: dom.window.Event,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, "Node", {
+    value: dom.window.Node,
+    configurable: true,
+    writable: true,
+  });
+  (
+    globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+  ).IS_REACT_ACT_ENVIRONMENT = true;
+
+  const { createRoot } = await import("react-dom/client");
+  const container = dom.window.document.getElementById("root")!;
+  let root!: Root;
+  await React.act(async () => {
+    root = createRoot(container);
+    root.render(element);
+  });
+
+  return {
+    container,
+    dom,
+    async click(selector: string) {
+      const target = container.querySelector<HTMLElement>(selector);
+      if (!target) {
+        throw new Error(`Element not found for selector: ${selector}`);
+      }
+      await React.act(async () => {
+        target.click();
+      });
+    },
+    async setInputValue(name: string, value: string) {
+      const input = container.querySelector<HTMLInputElement>(
+        `input[name="${name}"]`,
+      );
+      if (!input) {
+        throw new Error(`Input not found: ${name}`);
+      }
+      const setter = Object.getOwnPropertyDescriptor(
+        dom.window.HTMLInputElement.prototype,
+        "value",
+      )?.set;
+      await React.act(async () => {
+        setter?.call(input, value);
+        input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+        input.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      });
+    },
+    async submitForm() {
+      const form = container.querySelector<HTMLFormElement>("form");
+      if (!form) {
+        throw new Error("Form element not found");
+      }
+      await React.act(async () => {
+        form.dispatchEvent(
+          new dom.window.Event("submit", { bubbles: true, cancelable: true }),
+        );
+      });
+    },
+    async unmount() {
+      await React.act(async () => {
+        root.unmount();
+      });
+      dom.window.close();
+      Object.defineProperty(globalThis, "window", {
+        value: priorGlobals.window,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, "document", {
+        value: priorGlobals.document,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, "HTMLElement", {
+        value: priorGlobals.HTMLElement,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, "HTMLInputElement", {
+        value: priorGlobals.HTMLInputElement,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, "Event", {
+        value: priorGlobals.Event,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, "Node", {
+        value: priorGlobals.Node,
+        configurable: true,
+        writable: true,
+      });
+      (
+        globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+      ).IS_REACT_ACT_ENVIRONMENT = priorGlobals.IS_REACT_ACT_ENVIRONMENT;
+    },
+  };
+}
 
 function createBankUiLoader(
   cookieValues: Map<string, string>,
@@ -218,7 +370,7 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
         return jsonEnvelope(
           {
             issue_id: "recon-partner_sponsor_mismatch-abc123",
-            statement_id: "settlement-statement-tenant-demo-001-2026-08",
+            statement_id: `settlement-statement-${headers["x-tenant-id"]}-2026-08`,
             tenant_id: headers["x-tenant-id"],
             period: "2026-08",
             trip_id: parsedBody.tripId,
@@ -724,8 +876,8 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
       "x-drts-signature-key-id": "phase1-controlled-download-key-v1",
       "x-drts-signature-version": "1",
       "x-drts-signature": "c".repeat(64),
-      "x-drts-signed-at": "2026-08-06T00:00:00.000Z",
-      "x-drts-expires-at": "2026-08-06T00:15:00.000Z",
+      "x-drts-signed-at": new Date(Date.now() - 60_000).toISOString(),
+      "x-drts-expires-at": new Date(Date.now() + 15 * 60_000).toISOString(),
     });
 
     let activeHeaders = validHeaders();
@@ -824,16 +976,7 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
   });
 
   it("F7: rejects empty/null 201 receipts in both BFF POST and StatementDisputeAction UI", async () => {
-    (
-      globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }
-    ).IS_REACT_ACT_ENVIRONMENT = true;
-    const rtrRequire = createRequire(require.resolve("react-test-renderer"));
-    const rtrReact = rtrRequire("react") as typeof React;
-    const rtrJsxRuntime = rtrRequire("react/jsx-runtime") as typeof jsxRuntime;
-    const load = createBankUiLoader(mockCookieValues, {
-      react: rtrReact,
-      jsxRuntime: rtrJsxRuntime,
-    });
+    const load = createBankUiLoader(mockCookieValues);
     const { StatementDisputeAction } = load<{
       StatementDisputeAction: React.ComponentType<{
         period: string;
@@ -904,57 +1047,34 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
         }),
       ),
     );
-    let nullTree!: TestRenderer.ReactTestRenderer;
-    await act(async () => {
-      nullTree = TestRenderer.create(
-        rtrReact.createElement(StatementDisputeAction, {
-          period: "2026-08",
-          tripId: "trip_ui_null",
-          bankCode: "acme",
-          role: "bank_finance",
-          locale: "en",
-          canReportDispute: true,
-          initialDisputed: false,
-        }),
-      );
-    });
-    await act(async () => {
-      nullTree.root
-        .findByProps({ "data-drt-operation": "bank-statement-report-dispute" })
-        .props.onClick();
-    });
-    await act(async () => {
-      nullTree.root
-        .findByProps({ name: "reason" })
-        .props.onChange({ target: { value: "Null receipt UI check" } });
-    });
-    await act(async () => {
-      await nullTree.root
-        .findByType("form")
-        .props.onSubmit({ preventDefault: () => undefined });
-    });
-    expect(
-      nullTree.root.findAllByProps({ "data-drt-dispute-state": "disputed" }),
-    ).toHaveLength(0);
-    expect(nullTree.root.findByProps({ role: "alert" }).children.join("")).toContain(
-      "Dispute submission failed",
+    const mounted = await mountInJsdom(
+      React.createElement(StatementDisputeAction, {
+        period: "2026-08",
+        tripId: "trip_ui_null",
+        bankCode: "acme",
+        role: "bank_finance",
+        locale: "en",
+        canReportDispute: true,
+        initialDisputed: false,
+      }),
     );
-    await act(async () => {
-      nullTree.unmount();
-    });
+    try {
+      await mounted.click('[data-drt-operation="bank-statement-report-dispute"]');
+      await mounted.setInputValue("reason", "Null receipt UI check");
+      await mounted.submitForm();
+      expect(
+        mounted.container.querySelector('[data-drt-dispute-state="disputed"]'),
+      ).toBeNull();
+      expect(
+        mounted.container.querySelector('[role="alert"]')?.textContent ?? "",
+      ).toContain("Dispute submission failed");
+    } finally {
+      await mounted.unmount();
+    }
   });
 
   it("F3: uses per-attempt idempotency keys (reusing on retry, rotating after resolution for both same and different reasons)", async () => {
-    (
-      globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }
-    ).IS_REACT_ACT_ENVIRONMENT = true;
-    const rtrRequire = createRequire(require.resolve("react-test-renderer"));
-    const rtrReact = rtrRequire("react") as typeof React;
-    const rtrJsxRuntime = rtrRequire("react/jsx-runtime") as typeof jsxRuntime;
-    const load = createBankUiLoader(mockCookieValues, {
-      react: rtrReact,
-      jsxRuntime: rtrJsxRuntime,
-    });
+    const load = createBankUiLoader(mockCookieValues);
     const { StatementDisputeAction } = load<{
       StatementDisputeAction: React.ComponentType<{
         period: string;
@@ -1104,108 +1224,590 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
 
     // Attempt 1: first submit drops response after server persisted, retry reuses exact same key -> replays issue #1.
     dropNextClientResponseOnce = true;
-    let tree1!: TestRenderer.ReactTestRenderer;
-    await act(async () => {
-      tree1 = TestRenderer.create(
-        rtrReact.createElement(StatementDisputeAction, {
-          period: "2026-08",
-          tripId: "trip_f3_001",
-          bankCode: "acme",
-          role: "bank_finance",
-          locale: "en",
-          canReportDispute: true,
-          initialDisputed: false,
-        }),
-      );
-    });
-    await act(async () => {
-      tree1.root
-        .findByProps({ "data-drt-operation": "bank-statement-report-dispute" })
-        .props.onClick();
-    });
-    await act(async () => {
-      tree1.root
-        .findByProps({ name: "reason" })
-        .props.onChange({ target: { value: "Subsidy mismatch on airport trip" } });
-    });
-    await act(async () => {
-      await tree1.root
-        .findByType("form")
-        .props.onSubmit({ preventDefault: () => undefined });
-    });
-    expect(tree1.root.findByProps({ role: "alert" }).children.join("")).toContain(
-      "Simulated transient network drop",
+    const dom1 = await mountInJsdom(
+      React.createElement(StatementDisputeAction, {
+        period: "2026-08",
+        tripId: "trip_f3_001",
+        bankCode: "acme",
+        role: "bank_finance",
+        locale: "en",
+        canReportDispute: true,
+        initialDisputed: false,
+      }),
     );
-    // Retry the exact same submission attempt without changing form fields.
-    await act(async () => {
-      await tree1.root
-        .findByType("form")
-        .props.onSubmit({ preventDefault: () => undefined });
-    });
-    expect(observedKeys).toHaveLength(2);
-    expect(observedKeys[0]).toBe(observedKeys[1]);
-    expect(issueSeq).toBe(1);
-    expect(
-      tree1.root.findByProps({ "data-drt-dispute-state": "disputed" }),
-    ).toBeDefined();
-    expect(
-      JSON.stringify(tree1.toJSON()),
-    ).toContain("recon-partner_sponsor_mismatch-f3-1");
-    await act(async () => {
-      tree1.unmount();
-    });
+    try {
+      await dom1.click('[data-drt-operation="bank-statement-report-dispute"]');
+      await dom1.setInputValue("reason", "Subsidy mismatch on airport trip");
+      await dom1.submitForm();
+      expect(
+        dom1.container.querySelector('[role="alert"]')?.textContent ?? "",
+      ).toContain("Simulated transient network drop");
+      // Retry the exact same submission attempt without changing form fields.
+      await dom1.submitForm();
+      expect(observedKeys).toHaveLength(2);
+      expect(observedKeys[0]).toBe(observedKeys[1]);
+      expect(issueSeq).toBe(1);
+      expect(
+        dom1.container.querySelector('[data-drt-dispute-state="disputed"]'),
+      ).not.toBeNull();
+      expect(dom1.container.textContent).toContain(
+        "recon-partner_sponsor_mismatch-f3-1",
+      );
+    } finally {
+      await dom1.unmount();
+    }
 
     // Resolve issue #1, reload component, re-submit the EXACT SAME reason -> fresh key creates issue #2!
     activeIssue!.status = "resolved";
-    let tree2!: TestRenderer.ReactTestRenderer;
-    await act(async () => {
-      tree2 = TestRenderer.create(
-        rtrReact.createElement(StatementDisputeAction, {
-          period: "2026-08",
-          tripId: "trip_f3_001",
-          bankCode: "acme",
-          role: "bank_finance",
-          locale: "en",
-          canReportDispute: true,
-          initialDisputed: false,
-        }),
-      );
-    });
-    await act(async () => {
-      tree2.root
-        .findByProps({ "data-drt-operation": "bank-statement-report-dispute" })
-        .props.onClick();
-    });
-    await act(async () => {
-      tree2.root
-        .findByProps({ name: "reason" })
-        .props.onChange({ target: { value: "Subsidy mismatch on airport trip" } });
-    });
-    await act(async () => {
-      await tree2.root
-        .findByType("form")
-        .props.onSubmit({ preventDefault: () => undefined });
-    });
-    expect(observedKeys).toHaveLength(3);
-    expect(observedKeys[2]).not.toBe(observedKeys[0]);
-    expect(issueSeq).toBe(2);
-    expect(activeIssue!.issueId).toBe("recon-partner_sponsor_mismatch-f3-2");
-    expect(activeIssue!.status).toBe("open");
-    expect(JSON.stringify(tree2.toJSON())).toContain(
-      "recon-partner_sponsor_mismatch-f3-2",
+    const dom2 = await mountInJsdom(
+      React.createElement(StatementDisputeAction, {
+        period: "2026-08",
+        tripId: "trip_f3_001",
+        bankCode: "acme",
+        role: "bank_finance",
+        locale: "en",
+        canReportDispute: true,
+        initialDisputed: false,
+      }),
     );
-    await act(async () => {
-      tree2.unmount();
-    });
+    try {
+      await dom2.click('[data-drt-operation="bank-statement-report-dispute"]');
+      await dom2.setInputValue("reason", "Subsidy mismatch on airport trip");
+      await dom2.submitForm();
+      expect(observedKeys).toHaveLength(3);
+      expect(observedKeys[2]).not.toBe(observedKeys[0]);
+      expect(issueSeq).toBe(2);
+      expect(activeIssue!.issueId).toBe("recon-partner_sponsor_mismatch-f3-2");
+      expect(activeIssue!.status).toBe("open");
+      expect(dom2.container.textContent).toContain(
+        "recon-partner_sponsor_mismatch-f3-2",
+      );
+    } finally {
+      await dom2.unmount();
+    }
 
     // Resolve issue #2, reload component, re-submit a DIFFERENT reason -> fresh key creates issue #3 (no 409).
     activeIssue!.status = "resolved";
-    let tree3!: TestRenderer.ReactTestRenderer;
-    await act(async () => {
-      tree3 = TestRenderer.create(
-        rtrReact.createElement(StatementDisputeAction, {
+    const dom3 = await mountInJsdom(
+      React.createElement(StatementDisputeAction, {
+        period: "2026-08",
+        tripId: "trip_f3_001",
+        bankCode: "acme",
+        role: "bank_finance",
+        locale: "en",
+        canReportDispute: true,
+        initialDisputed: false,
+      }),
+    );
+    try {
+      await dom3.click('[data-drt-operation="bank-statement-report-dispute"]');
+      await dom3.setInputValue("reason", "Different follow-up discrepancy");
+      await dom3.submitForm();
+      expect(observedKeys).toHaveLength(4);
+      expect(
+        new Set([observedKeys[0], observedKeys[2], observedKeys[3]]).size,
+      ).toBe(3);
+      expect(issueSeq).toBe(3);
+      expect(dom3.container.textContent).toContain(
+        "recon-partner_sponsor_mismatch-f3-3",
+      );
+    } finally {
+      await dom3.unmount();
+    }
+  });
+
+  it("R2.1: derives SSR statement tenant from verified session (same bank, omitted bank for non-default bank, and rejects conflicting bank before reading)", async () => {
+    const acmeSecretSummary = "Expected subsidy TWD 1234.56";
+    const acmeIssueId = "recon-partner_sponsor_mismatch-acme-r21";
+    const contosoIssueId = "recon-partner_sponsor_mismatch-contoso-r21";
+    const observedTenants: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url,
+        );
+        if (url.hostname === "metadata.google.internal") {
+          return new Response("unavailable", { status: 404 });
+        }
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        const tenantId = headers["x-tenant-id"] ?? "";
+        observedTenants.push(tenantId);
+
+        if (url.pathname === "/api/tenant/settlement-statements") {
+          if (tenantId === "tenant-demo-001") {
+            const items = makeStatementsPayload({
+              tenantId: "tenant-demo-001",
+              available: true,
+              disputed: true,
+            });
+            items[0]!.lines[0]!.dispute_issue_id = acmeIssueId;
+            items[0]!.lines[0]!.dispute_summary = acmeSecretSummary;
+            return jsonEnvelope({ items });
+          }
+          if (tenantId === "tenant-contoso-001") {
+            const items = makeStatementsPayload({
+              tenantId: "tenant-contoso-001",
+              available: true,
+              disputed: true,
+            });
+            items[0]!.lines[0]!.dispute_issue_id = contosoIssueId;
+            items[0]!.lines[0]!.dispute_summary = "Contoso own dispute";
+            return jsonEnvelope({ items });
+          }
+          return jsonEnvelope({ items: [] });
+        }
+        return jsonEnvelope({ items: [] });
+      }),
+    );
+
+    const load = createBankUiLoader(mockCookieValues);
+    const StatementDetailPage = load<{
+      default: (props: {
+        params: Promise<{ period: string }>;
+        searchParams?: Promise<Record<string, string | string[] | undefined>>;
+      }) => Promise<React.ReactElement>;
+    }>(resolve(APP_ROOT, "app/statements/[period]/page")).default;
+    const StatementsPage = load<{
+      default: (props: {
+        searchParams?: Promise<Record<string, string | string[] | undefined>>;
+      }) => Promise<React.ReactElement>;
+    }>(resolve(APP_ROOT, "app/statements/page")).default;
+
+    // 1. Same bank (ACME finance with ?bank=acme): sends tenant-demo-001 and renders ACME dispute.
+    observedTenants.length = 0;
+    mockCookieValues.set(
+      "drts_bank_console_session",
+      signSessionRole("bank_finance", "acme"),
+    );
+    const acmeDetailHtml = renderToStaticMarkup(
+      await StatementDetailPage({
+        params: Promise.resolve({ period: "2026-08" }),
+        searchParams: Promise.resolve({ bank: "acme", locale: "en" }),
+      }),
+    );
+    expect(observedTenants.length).toBeGreaterThan(0);
+    expect([...new Set(observedTenants)]).toEqual(["tenant-demo-001"]);
+    expect(acmeDetailHtml).toContain(acmeIssueId);
+    expect(acmeDetailHtml).toContain(acmeSecretSummary);
+
+    // 2. Non-default bank (Contoso finance) OMITTING ?bank on BOTH detail & list:
+    //    MUST send tenant-contoso-001 and NEVER fall back to ACME or leak ACME dispute.
+    observedTenants.length = 0;
+    mockCookieValues.set(
+      "drts_bank_console_session",
+      signSessionRole("bank_finance", "contoso"),
+    );
+    const contosoOmittedDetailHtml = renderToStaticMarkup(
+      await StatementDetailPage({
+        params: Promise.resolve({ period: "2026-08" }),
+        searchParams: Promise.resolve({ locale: "en" }),
+      }),
+    );
+    expect(observedTenants.length).toBeGreaterThan(0);
+    expect([...new Set(observedTenants)]).toEqual(["tenant-contoso-001"]);
+    expect(contosoOmittedDetailHtml).toContain(contosoIssueId);
+    expect(contosoOmittedDetailHtml).not.toContain(acmeIssueId);
+    expect(contosoOmittedDetailHtml).not.toContain("1234.56");
+    expect(contosoOmittedDetailHtml).not.toContain("tenant-demo-001");
+
+    observedTenants.length = 0;
+    const contosoOmittedListHtml = renderToStaticMarkup(
+      await StatementsPage({
+        searchParams: Promise.resolve({ locale: "en" }),
+      }),
+    );
+    expect(observedTenants.length).toBeGreaterThan(0);
+    expect([...new Set(observedTenants)]).toEqual(["tenant-contoso-001"]);
+    expect(contosoOmittedListHtml).toContain(
+      "settlement-statement-tenant-contoso-001-2026-08",
+    );
+    expect(contosoOmittedListHtml).not.toContain("tenant-demo-001");
+
+    // 3. Conflicting ?bank=acme with Contoso session on BOTH detail & list:
+    //    MUST reject BEFORE calling upstream API (zero fetches) and render permission-denied.
+    observedTenants.length = 0;
+    const conflictDetailHtml = renderToStaticMarkup(
+      await StatementDetailPage({
+        params: Promise.resolve({ period: "2026-08" }),
+        searchParams: Promise.resolve({ bank: "acme", locale: "en" }),
+      }),
+    );
+    expect(observedTenants).toEqual([]);
+    expect(conflictDetailHtml).toContain(
+      'data-drt-access-state="permission-denied"',
+    );
+    expect(conflictDetailHtml).not.toContain(acmeIssueId);
+    expect(conflictDetailHtml).not.toContain("1234.56");
+
+    observedTenants.length = 0;
+    const conflictListHtml = renderToStaticMarkup(
+      await StatementsPage({
+        searchParams: Promise.resolve({ bank: "acme", locale: "en" }),
+      }),
+    );
+    expect(observedTenants).toEqual([]);
+    expect(conflictListHtml).toContain(
+      'data-drt-access-state="permission-denied"',
+    );
+    expect(conflictListHtml).not.toContain("tenant-demo-001");
+  });
+
+  it("R2.4: separates billing due status from artifact signature expiry, rejects expired signatures with 410, unavailable with 404, and partial IDs with 404", async () => {
+    const artifactId = "settlement-statement-tenant-demo-001-2026-08";
+    const validPdf = Buffer.from(
+      "%PDF-1.4\n% R2.4 signed artifact payload\n%%EOF\n",
+      "utf8",
+    );
+    const validSha256 = createHash("sha256").update(validPdf).digest("hex");
+
+    // 1. Billing status "due" without expired signature is NOT artifactExpired.
+    const mappedDue = mapStatementsFromApi(
+      [
+        {
+          statement_id: artifactId,
           period: "2026-08",
-          tripId: "trip_f3_001",
+          status: "due",
+          artifact_ref: {
+            artifact_id: artifactId,
+            manifest_hash: "f".repeat(64),
+            available: true,
+            content_type: "application/pdf",
+            filename: `${artifactId}.pdf`,
+          },
+          lines: [{ trip_id: "trip_due_001" }],
+        },
+      ],
+      "Test Program",
+    );
+    expect(mappedDue[0]!.status).toBe("due");
+    expect(mappedDue[0]!.artifactExpired).toBe(false);
+
+    // Explicitly expired artifact_ref metadata IS artifactExpired.
+    const mappedExpired = mapStatementsFromApi(
+      [
+        {
+          statement_id: artifactId,
+          period: "2026-08",
+          status: "published",
+          artifact_ref: {
+            artifact_id: artifactId,
+            manifest_hash: "f".repeat(64),
+            available: true,
+            content_type: "application/pdf",
+            filename: `${artifactId}.pdf`,
+            expires_at: new Date(Date.now() - 1000).toISOString(),
+          },
+          lines: [{ trip_id: "trip_exp_001" }],
+        },
+      ],
+      "Test Program",
+    );
+    expect(mappedExpired[0]!.artifactExpired).toBe(true);
+
+    const statementStatus: "due" | "published" = "due";
+    let artifactAvailable = true;
+    let metadataExpiresAt: string | undefined;
+    let headerSignedAt = new Date(Date.now() - 60_000).toISOString();
+    let headerExpiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url = new URL(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url,
+        );
+        if (url.hostname === "metadata.google.internal") {
+          return new Response("unavailable", { status: 404 });
+        }
+        if (url.pathname === "/api/tenant/program-usage") {
+          return jsonEnvelope({ items: [] });
+        }
+        if (url.pathname === "/api/tenant/settlement-statements") {
+          const items = makeStatementsPayload({
+            tenantId: "tenant-demo-001",
+            available: artifactAvailable,
+          });
+          items[0]!.status = statementStatus as "published";
+          if (metadataExpiresAt) {
+            (
+              items[0]!.artifact_ref as Record<string, unknown>
+            ).expires_at = metadataExpiresAt;
+          }
+          return jsonEnvelope({ items });
+        }
+        if (
+          url.pathname === "/api/tenant/settlement-statements/2026-08/artifact"
+        ) {
+          return new Response(validPdf, {
+            status: 200,
+            headers: {
+              "content-type": "application/pdf",
+              "content-disposition": `attachment; filename="${artifactId}.pdf"`,
+              "x-drts-artifact-id": artifactId,
+              "x-drts-artifact-sha256": validSha256,
+              "x-drts-statement-manifest-hash": "f".repeat(64),
+              "x-drts-signature-key-id": "phase1-controlled-download-key-v1",
+              "x-drts-signature-version": "1",
+              "x-drts-signature": "c".repeat(64),
+              "x-drts-signed-at": headerSignedAt,
+              "x-drts-expires-at": headerExpiresAt,
+            },
+          });
+        }
+        throw new Error(`Unexpected URL in R2.4 test: ${url.pathname}`);
+      }),
+    );
+
+    const financeCookie = signSessionRole("bank_finance", "acme");
+    mockCookieValues.set("drts_bank_console_session", financeCookie);
+    const load = createBankUiLoader(mockCookieValues);
+    const StatementDetailPage = load<{
+      default: (props: {
+        params: Promise<{ period: string }>;
+        searchParams?: Promise<Record<string, string | string[] | undefined>>;
+      }) => Promise<React.ReactElement>;
+    }>(resolve(APP_ROOT, "app/statements/[period]/page")).default;
+
+    // 2. Due statement with valid signature renders "Signed artifact ready" (NOT expired) and downloads 200.
+    const dueDetailHtml = renderToStaticMarkup(
+      await StatementDetailPage({
+        params: Promise.resolve({ period: "2026-08" }),
+        searchParams: Promise.resolve({ bank: "acme", locale: "en" }),
+      }),
+    );
+    expect(dueDetailHtml).toContain("Signed artifact ready");
+    expect(dueDetailHtml).not.toContain("Artifact expired");
+
+    const invoke = (id: string) =>
+      getStatementArtifact(
+        new NextRequest(
+          `http://localhost:3000/artifacts/statements/${id}?bank=acme&role=bank_finance`,
+          { headers: { cookie: `drts_bank_console_session=${financeCookie}` } },
+        ),
+        { params: Promise.resolve({ id }) },
+      );
+
+    // Valid exact artifactId and exact period both return 200 application/pdf.
+    expect((await invoke(`${artifactId}.pdf`)).status).toBe(200);
+    expect((await invoke("2026-08")).status).toBe(200);
+
+    // 3. Partial / substring IDs MUST return 404 NOT_FOUND (never substring-match 2026-08).
+    for (const partialId of [
+      "2026-0.pdf",
+      "tenant-demo-001.pdf",
+      "settlement-statement.pdf",
+      ".pdf",
+    ]) {
+      const partialRes = await invoke(partialId);
+      expect(partialRes.status).toBe(404);
+      expect(await partialRes.json()).toMatchObject({
+        ok: false,
+        error: { code: "NOT_FOUND" },
+      });
+    }
+
+    // 4. Clock past expiresAt (+1s) MUST return 410 ARTIFACT_EXPIRED.
+    headerSignedAt = new Date(Date.now() - 20 * 60_000).toISOString();
+    headerExpiresAt = new Date(Date.now() - 1000).toISOString();
+    const expiredHeaderRes = await invoke(`${artifactId}.pdf`);
+    expect(expiredHeaderRes.status).toBe(410);
+    expect(await expiredHeaderRes.json()).toMatchObject({
+      ok: false,
+      error: { code: "ARTIFACT_EXPIRED" },
+    });
+
+    // 5. Expired statement artifact metadata shows expired in SSR and returns 410 on download.
+    metadataExpiresAt = new Date(Date.now() - 1000).toISOString();
+    const expiredDetailHtml = renderToStaticMarkup(
+      await StatementDetailPage({
+        params: Promise.resolve({ period: "2026-08" }),
+        searchParams: Promise.resolve({ bank: "acme", locale: "en" }),
+      }),
+    );
+    expect(expiredDetailHtml).toContain("Artifact expired, re-issue required");
+    expect(expiredDetailHtml).toContain('data-drt-artifact-state="expired"');
+    expect((await invoke(`${artifactId}.pdf`)).status).toBe(410);
+
+    // 6. Unavailable artifact returns 404 ARTIFACT_UNAVAILABLE.
+    metadataExpiresAt = undefined;
+    artifactAvailable = false;
+    const unavailRes = await invoke(`${artifactId}.pdf`);
+    expect(unavailRes.status).toBe(404);
+    expect(await unavailRes.json()).toMatchObject({
+      ok: false,
+      error: { code: "ARTIFACT_UNAVAILABLE" },
+    });
+  });
+
+  it("R2.5: rejects mismatched tenant/period/statementId/status receipts with 502 in BFF POST and rejects incomplete/invalid receipts in StatementDisputeAction UI", async () => {
+    const financeCookie = signSessionRole("bank_finance", "acme");
+    const validUpstreamReceipt = {
+      issue_id: "recon-partner_sponsor_mismatch-r25",
+      statement_id: "settlement-statement-tenant-demo-001-2026-08",
+      tenant_id: "tenant-demo-001",
+      period: "2026-08",
+      trip_id: "trip_r25_001",
+      issue_type: "partner_sponsor_mismatch",
+      channel_key: "partner_airport",
+      status: "open",
+      summary: "Subsidy discrepancy",
+      benefit_reference_masked: "BEN-...01",
+      issuer_authorization_ref_masked: "AUTH...01",
+      opened_by: "bank-console:tenant-demo-001:bank_finance",
+      created_at: "2026-08-11T00:00:00Z",
+    };
+
+    const callPost = async (upstreamReceipt: Record<string, unknown>) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: string | URL | Request) => {
+          const url = new URL(
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url,
+          );
+          if (url.hostname === "metadata.google.internal") {
+            return new Response("unavailable", { status: 404 });
+          }
+          return jsonEnvelope(upstreamReceipt, 201);
+        }),
+      );
+      return reportStatementDispute(
+        new NextRequest(
+          "http://localhost:3000/statements/2026-08/disputes?bank=acme&role=bank_finance",
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              cookie: `drts_bank_console_session=${financeCookie}`,
+            },
+            body: JSON.stringify({
+              tripId: "trip_r25_001",
+              reason: "Subsidy discrepancy",
+            }),
+          },
+        ),
+        { params: Promise.resolve({ period: "2026-08" }) },
+      );
+    };
+
+    // Positive: valid active statuses (open, assigned, reopened) with matching ownership succeed.
+    for (const status of ["open", "assigned", "reopened"]) {
+      const okRes = await callPost({ ...validUpstreamReceipt, status });
+      expect(okRes.status).toBe(201);
+      expect(await okRes.json()).toMatchObject({
+        ok: true,
+        data: {
+          issueId: validUpstreamReceipt.issue_id,
+          tenantId: "tenant-demo-001",
+          period: "2026-08",
+          tripId: "trip_r25_001",
+          status,
+        },
+      });
+    }
+
+    // Negative: mismatched tenant+statementId, mismatched period+statementId, invalid status, or missing ownership fields -> 502.
+    const invalidUpstreamCases: Array<Record<string, unknown>> = [
+      {
+        ...validUpstreamReceipt,
+        tenant_id: "tenant-contoso-001",
+        statement_id: "settlement-statement-tenant-contoso-001-2026-08",
+      },
+      {
+        ...validUpstreamReceipt,
+        period: "2026-07",
+        statement_id: "settlement-statement-tenant-demo-001-2026-07",
+      },
+      {
+        ...validUpstreamReceipt,
+        status: "failed",
+      },
+      {
+        ...validUpstreamReceipt,
+        status: "resolved",
+      },
+      {
+        ...validUpstreamReceipt,
+        tenant_id: undefined,
+      },
+      {
+        ...validUpstreamReceipt,
+        period: undefined,
+      },
+    ];
+    for (const badReceipt of invalidUpstreamCases) {
+      const badRes = await callPost(badReceipt);
+      expect(badRes.status).toBe(502);
+      expect(await badRes.json()).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_UPSTREAM_RESPONSE" },
+      });
+    }
+
+    // UI negative cases: missing tripId/status/period or invalid status=failed must NOT mark line disputed.
+    const load = createBankUiLoader(mockCookieValues);
+    const { StatementDisputeAction } = load<{
+      StatementDisputeAction: React.ComponentType<{
+        period: string;
+        tripId: string;
+        bankCode: string;
+        role: "bank_finance" | "bank_program_admin" | "bank_ops_viewer";
+        locale: "en" | "zh";
+        canReportDispute: boolean;
+        canViewSummary?: boolean;
+        initialDisputed: boolean;
+        initialIssueId?: string | null;
+        initialSummary?: string | null;
+      }>;
+    }>(resolve(APP_ROOT, "app/statements/[period]/dispute-action"));
+
+    const invalidUiPayloads: Array<Record<string, unknown>> = [
+      { issueId: "recon-missing-fields" },
+      {
+        issueId: "recon-missing-status",
+        period: "2026-08",
+        tripId: "trip_ui_r25",
+      },
+      {
+        issueId: "recon-failed-status",
+        period: "2026-08",
+        tripId: "trip_ui_r25",
+        status: "failed",
+      },
+      {
+        issueId: "recon-wrong-period",
+        period: "2026-07",
+        tripId: "trip_ui_r25",
+        status: "open",
+      },
+    ];
+    for (const badData of invalidUiPayloads) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          new Response(JSON.stringify({ ok: true, data: badData }), {
+            status: 201,
+            headers: { "content-type": "application/json" },
+          }),
+        ),
+      );
+      const mounted = await mountInJsdom(
+        React.createElement(StatementDisputeAction, {
+          period: "2026-08",
+          tripId: "trip_ui_r25",
           bankCode: "acme",
           role: "bank_finance",
           locale: "en",
@@ -1213,32 +1815,21 @@ describe("Bank console statement dispute reporting and signed PDF artifact BFF +
           initialDisputed: false,
         }),
       );
-    });
-    await act(async () => {
-      tree3.root
-        .findByProps({ "data-drt-operation": "bank-statement-report-dispute" })
-        .props.onClick();
-    });
-    await act(async () => {
-      tree3.root
-        .findByProps({ name: "reason" })
-        .props.onChange({ target: { value: "Different follow-up discrepancy" } });
-    });
-    await act(async () => {
-      await tree3.root
-        .findByType("form")
-        .props.onSubmit({ preventDefault: () => undefined });
-    });
-    expect(observedKeys).toHaveLength(4);
-    expect(new Set([observedKeys[0], observedKeys[2], observedKeys[3]]).size).toBe(
-      3,
-    );
-    expect(issueSeq).toBe(3);
-    expect(JSON.stringify(tree3.toJSON())).toContain(
-      "recon-partner_sponsor_mismatch-f3-3",
-    );
-    await act(async () => {
-      tree3.unmount();
-    });
+      try {
+        await mounted.click(
+          '[data-drt-operation="bank-statement-report-dispute"]',
+        );
+        await mounted.setInputValue("reason", "UI receipt validation check");
+        await mounted.submitForm();
+        expect(
+          mounted.container.querySelector('[data-drt-dispute-state="disputed"]'),
+        ).toBeNull();
+        expect(
+          mounted.container.querySelector('[role="alert"]')?.textContent ?? "",
+        ).toContain("Dispute submission failed");
+      } finally {
+        await mounted.unmount();
+      }
+    }
   });
 });
