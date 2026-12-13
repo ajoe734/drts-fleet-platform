@@ -23,6 +23,7 @@ import {
   type DriverScenarioRecordInput,
   type LifecycleScenarioName,
   type NativePlatform,
+  type UnverifiedDeclarationInput,
 } from "../../../e2e/system-remediation/sr-live-driver-001/evidence";
 
 const ARTIFACT_SOURCE_SHA = "0e722795dec202e960e504a8fa67526fc567ed0f";
@@ -3062,6 +3063,563 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
       expect(validInspection.liveAcceptanceEligible).toBe(true);
       expect(validInspection.canAutoRecordAcceptance).toBe(false);
       expect(validInspection.errors).toEqual([]);
+    });
+  });
+
+  describe("round-5 hardening (Codex findings on acc2012628)", () => {
+    const runRound5Case = (
+      mutatePre?: (bundle: DriverLiveEvidenceBundleInput) => void,
+      mutateAttachment?: (
+        index: number,
+        payload: Record<string, unknown>,
+      ) => boolean,
+    ) => {
+      const tmpDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "sr-live-driver-r5-"),
+      );
+      try {
+        const bundle = makeValidBundle();
+        mutatePre?.(bundle);
+        const { evidenceRoot, bundlePath, env } = materializeEvidenceBundle(
+          bundle,
+          tmpDir,
+        );
+        if (mutateAttachment) {
+          let changed = false;
+          for (let i = 0; i < bundle.scenarios.length; i += 1) {
+            const scenario = bundle.scenarios[i]!;
+            const fullPath = path.join(
+              evidenceRoot,
+              scenario.redacted_evidence_path,
+            );
+            const payload = JSON.parse(
+              fs.readFileSync(fullPath, "utf8"),
+            ) as Record<string, unknown>;
+            if (mutateAttachment(i, payload)) {
+              const raw = JSON.stringify(payload);
+              fs.writeFileSync(fullPath, raw, "utf8");
+              scenario.redacted_evidence_sha256 = sha256Hex(raw);
+              changed = true;
+            }
+          }
+          if (changed) {
+            fs.writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+          }
+        }
+        return loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    it("enforces formal SOS event status/id/dutyAcknowledgement and per-scenario push server_readback.status while preserving settled positive control", () => {
+      // 1a. Submitted SOS event with null dutyAcknowledgement must fail
+      const submittedSos = runRound5Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify({
+          event: {
+            status: "submitted",
+            dutyAcknowledgement: {
+              acknowledgedAt: null,
+              acknowledgedByActorId: null,
+            },
+          },
+        });
+      });
+      expect(submittedSos.passed).toBe(false);
+      expect(submittedSos.liveAcceptanceEligible).toBe(false);
+      expect(submittedSos.canAutoRecordAcceptance).toBe(false);
+      expect(submittedSos.gates.background_offline_sos_evidence).toBe("fail");
+
+      // 1b. Closed & acked SOS event with cross-platform sosEventId SOS-IOS-001 on Android [18] must fail
+      const crossSosId = runRound5Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify({
+          event: {
+            sosEventId: "SOS-IOS-001",
+            status: "closed",
+            dutyAcknowledgement: {
+              acknowledgedAt: "2026-12-13T10:19:30Z",
+              acknowledgedByActorId: "DUTY-TEST-01",
+            },
+          },
+        });
+      });
+      expect(crossSosId.passed).toBe(false);
+      expect(crossSosId.liveAcceptanceEligible).toBe(false);
+      expect(crossSosId.canAutoRecordAcceptance).toBe(false);
+      expect(crossSosId.gates.background_offline_sos_evidence).toBe("fail");
+
+      // 1c. Closed SOS event with null dutyAcknowledgement must fail
+      const closedUnacked = runRound5Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify({
+          event: {
+            sosEventId: "SOS-ANDROID-001",
+            status: "closed",
+            dutyAcknowledgement: {
+              acknowledgedAt: null,
+              acknowledgedByActorId: null,
+            },
+          },
+        });
+      });
+      expect(closedUnacked.passed).toBe(false);
+      expect(closedUnacked.liveAcceptanceEligible).toBe(false);
+      expect(closedUnacked.canAutoRecordAcceptance).toBe(false);
+      expect(closedUnacked.gates.background_offline_sos_evidence).toBe("fail");
+
+      // 1d. Push attachment [16] with proof_pending status must fail
+      const pushProofPending = runRound5Case(undefined, (idx, p) => {
+        if (idx === 16) {
+          (p.server_readback as Record<string, unknown>).status =
+            "proof_pending";
+          return true;
+        }
+        return false;
+      });
+      expect(pushProofPending.passed).toBe(false);
+      expect(pushProofPending.liveAcceptanceEligible).toBe(false);
+      expect(pushProofPending.canAutoRecordAcceptance).toBe(false);
+      expect(pushProofPending.errors.map((e) => e.code)).toContain(
+        "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+      );
+
+      // 1e. Positive control: matching closed SOS event with dutyAcknowledgement passes
+      const settledSos = runRound5Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify({
+          event: {
+            sosEventId: "SOS-ANDROID-001",
+            status: "closed",
+            dutyAcknowledgement: {
+              acknowledgedAt: "2026-12-13T10:19:30Z",
+              acknowledgedByActorId: "DUTY-TEST-01",
+            },
+          },
+        });
+      });
+      expect(settledSos.passed).toBe(true);
+      expect(settledSos.liveAcceptanceEligible).toBe(true);
+      expect(settledSos.canAutoRecordAcceptance).toBe(false);
+      expect(settledSos.errors).toEqual([]);
+    });
+
+    it("enforces same-order proof photos, recovery order correlation, acceptance chronology, and offline-then-recovered ordering", () => {
+      // 2a. Proof [6] with proof: null must fail
+      const nullProof = runRound5Case((b) => {
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          proof: null,
+        });
+      });
+      expect(nullProof.passed).toBe(false);
+      expect(nullProof.liveAcceptanceEligible).toBe(false);
+      expect(nullProof.canAutoRecordAcceptance).toBe(false);
+
+      // 2b. Proof [6] with proof: { photos: [] } must fail
+      const emptyPhotos = runRound5Case((b) => {
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          proof: { photos: [] },
+        });
+      });
+      expect(emptyPhotos.passed).toBe(false);
+      expect(emptyPhotos.liveAcceptanceEligible).toBe(false);
+      expect(emptyPhotos.canAutoRecordAcceptance).toBe(false);
+
+      // 2c. Proof [6] with non-empty photos but cross-platform orderId TEST-ORDER-IOS-001 must fail
+      const wrongProofOrder = runRound5Case((b) => {
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-IOS-001",
+          status: "completed",
+          proof: { photos: ["TEST-PHOTO-01"] },
+        });
+      });
+      expect(wrongProofOrder.passed).toBe(false);
+      expect(wrongProofOrder.liveAcceptanceEligible).toBe(false);
+      expect(wrongProofOrder.canAutoRecordAcceptance).toBe(false);
+
+      // 2d. Weak-network recovery [10] referencing iOS orderId must fail
+      const wrongWeakOrder = runRound5Case((b) => {
+        b.scenarios[10]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-IOS-001",
+          status: "on_trip",
+        });
+      });
+      expect(wrongWeakOrder.passed).toBe(false);
+      expect(wrongWeakOrder.liveAcceptanceEligible).toBe(false);
+      expect(wrongWeakOrder.canAutoRecordAcceptance).toBe(false);
+
+      // 2e. Device reboot recovery [14] referencing iOS orderId must fail
+      const wrongRebootOrder = runRound5Case((b) => {
+        b.scenarios[14]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-IOS-001",
+          status: "on_trip",
+        });
+      });
+      expect(wrongRebootOrder.passed).toBe(false);
+      expect(wrongRebootOrder.liveAcceptanceEligible).toBe(false);
+      expect(wrongRebootOrder.canAutoRecordAcceptance).toBe(false);
+
+      // 2f. Proof [6] window 10:12:01-05Z preceding [4] accepted_at_utc 10:12:10Z must fail
+      const earlyProof = runRound5Case((b) => {
+        b.scenarios[6]!.UTC_start = "2026-12-13T10:12:01Z";
+        b.scenarios[6]!.UTC_end = "2026-12-13T10:12:05Z";
+      });
+      expect(earlyProof.passed).toBe(false);
+      expect(earlyProof.liveAcceptanceEligible).toBe(false);
+      expect(earlyProof.canAutoRecordAcceptance).toBe(false);
+      expect(earlyProof.errors.map((e) => e.code)).toContain(
+        "INVALID_SCENARIO_CHRONOLOGY",
+      );
+
+      // 2g. Weak-network [10] reversed order "recovered_then_offline" must fail
+      const reversedNetwork = runRound5Case((b) => {
+        b.scenarios[10]!.lifecycle_detail!.network_state =
+          "recovered_then_offline";
+      });
+      expect(reversedNetwork.passed).toBe(false);
+      expect(reversedNetwork.liveAcceptanceEligible).toBe(false);
+      expect(reversedNetwork.canAutoRecordAcceptance).toBe(false);
+      expect(reversedNetwork.errors.map((e) => e.code)).toContain(
+        "INVALID_OFFLINE_NETWORK_STATE",
+      );
+
+      // 2h. Positive control: matching same-order proof photos and recovery readbacks pass
+      const sameOrderValid = runRound5Case((b) => {
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          proof: { photos: ["TEST-PHOTO-01"] },
+        });
+        b.scenarios[10]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-AND-001",
+          status: "on_trip",
+        });
+        b.scenarios[14]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-AND-001",
+          status: "on_trip",
+        });
+      });
+      expect(sameOrderValid.passed).toBe(true);
+      expect(sameOrderValid.liveAcceptanceEligible).toBe(true);
+      expect(sameOrderValid.canAutoRecordAcceptance).toBe(false);
+      expect(sameOrderValid.errors).toEqual([]);
+    });
+
+    it("rejects non-performed or doc-only readback sources and prevents unverifiedDeclarations downgrade or missing fields", () => {
+      // 3a & 3b. backendVersionReadback.source = server_readback_not_performed / api_documentation_only
+      for (const badSource of [
+        "server_readback_not_performed",
+        "api_documentation_only",
+      ]) {
+        const backRes = runRound5Case((b) => {
+          b.versionBinding.backendVersionReadback!.source = badSource;
+        });
+        expect(backRes.passed).toBe(false);
+        expect(backRes.liveAcceptanceEligible).toBe(false);
+        expect(backRes.canAutoRecordAcceptance).toBe(false);
+
+        // 3c & 3d. Attachment [18].server_readback.source
+        const attRes = runRound5Case(undefined, (idx, p) => {
+          if (idx === 18) {
+            (p.server_readback as Record<string, unknown>).source = badSource;
+            return true;
+          }
+          return false;
+        });
+        expect(attRes.passed).toBe(false);
+        expect(attRes.liveAcceptanceEligible).toBe(false);
+        expect(attRes.canAutoRecordAcceptance).toBe(false);
+      }
+
+      // 3e. unverifiedDeclarations setting blocksLiveAcceptance=false cannot downgrade mandatory gate to pass
+      const downgradedDecl = runRound5Case((b) => {
+        b.unverifiedDeclarations = [
+          {
+            code: "IOS_BACKGROUND_RECEIPT_FORMAT_UNAVAILABLE",
+            gate: "background_offline_sos_evidence",
+            path: "$.scenarios",
+            message: "Missing signed handoff receipt format from field build.",
+            blocksLiveAcceptance: false,
+          },
+        ];
+      });
+      expect(downgradedDecl.passed).toBe(false);
+      expect(downgradedDecl.liveAcceptanceEligible).toBe(false);
+      expect(downgradedDecl.canAutoRecordAcceptance).toBe(false);
+      expect(downgradedDecl.gates.background_offline_sos_evidence).not.toBe(
+        "pass",
+      );
+      expect(downgradedDecl.errors.map((e) => e.code)).toContain(
+        "UNVERIFIED_MANDATORY_GATE_DOWNGRADE_REJECTED",
+      );
+
+      // 3f. Incomplete unverifiedDeclaration missing code/path/message must fail closed
+      const missingFieldsDecl = runRound5Case((b) => {
+        b.unverifiedDeclarations = [
+          {
+            gate: "bundle",
+            blocksLiveAcceptance: false,
+          } as unknown as UnverifiedDeclarationInput,
+        ];
+      });
+      expect(missingFieldsDecl.passed).toBe(false);
+      expect(missingFieldsDecl.liveAcceptanceEligible).toBe(false);
+      expect(missingFieldsDecl.canAutoRecordAcceptance).toBe(false);
+      expect(missingFieldsDecl.errors.map((e) => e.code)).toContain(
+        "INVALID_UNVERIFIED_DECLARATION",
+      );
+      for (const key of ORIGINAL_REQUIRED_ACCEPTANCE_KEYS) {
+        expect(missingFieldsDecl.gates[key]).toBe("fail");
+      }
+    });
+
+    it("detects and redacts CJK sensitive labels and coordinates without diagnostic echo while allowing [REDACTED] in attachment notes", () => {
+      const cjkSecret = "裝置註冊碼：998877";
+      const cjkCoord = "緯度：25.0330，經度：121.5654。";
+
+      // 4a. Main scenarios[2].observed_client with CJK registration code
+      const mainSecret = runRound5Case((b) => {
+        b.scenarios[2]!.observed_client += ` ${cjkSecret}`;
+      });
+      expect(mainSecret.passed).toBe(false);
+      expect(mainSecret.liveAcceptanceEligible).toBe(false);
+      expect(mainSecret.canAutoRecordAcceptance).toBe(false);
+      expect(mainSecret.errors.map((e) => e.code)).toContain(
+        "SENSITIVE_DATA_LEAK",
+      );
+      expect(mainSecret.sensitiveLeaks.map((l) => l.category)).toContain(
+        "labeled_device_or_auth_secret",
+      );
+      expect(formatEvaluationFailureSummary(mainSecret)).not.toContain(
+        "998877",
+      );
+
+      // 4b. Attachment [2].note with CJK registration code
+      const attSecret = runRound5Case(undefined, (idx, p) => {
+        if (idx === 2) {
+          p.note = cjkSecret;
+          return true;
+        }
+        return false;
+      });
+      expect(attSecret.passed).toBe(false);
+      expect(attSecret.liveAcceptanceEligible).toBe(false);
+      expect(attSecret.errors.map((e) => e.code)).toContain(
+        "SENSITIVE_DATA_LEAK",
+      );
+      expect(attSecret.sensitiveLeaks.map((l) => l.category)).toContain(
+        "labeled_device_or_auth_secret",
+      );
+
+      // 4c. Main scenarios[18].observed_client with CJK coordinates
+      const mainCoord = runRound5Case((b) => {
+        b.scenarios[18]!.observed_client += ` ${cjkCoord}`;
+      });
+      expect(mainCoord.passed).toBe(false);
+      expect(mainCoord.liveAcceptanceEligible).toBe(false);
+      expect(mainCoord.errors.map((e) => e.code)).toContain(
+        "SENSITIVE_DATA_LEAK",
+      );
+      expect(mainCoord.sensitiveLeaks.map((l) => l.category)).toContain(
+        "raw_gps_coordinates",
+      );
+
+      // 4d. Attachment [18].note with CJK coordinates
+      const attCoord = runRound5Case(undefined, (idx, p) => {
+        if (idx === 18) {
+          p.note = cjkCoord;
+          return true;
+        }
+        return false;
+      });
+      expect(attCoord.passed).toBe(false);
+      expect(attCoord.liveAcceptanceEligible).toBe(false);
+      expect(attCoord.errors.map((e) => e.code)).toContain(
+        "SENSITIVE_DATA_LEAK",
+      );
+      expect(attCoord.sensitiveLeaks.map((l) => l.category)).toContain(
+        "raw_gps_coordinates",
+      );
+
+      // 4e. Blocking unverifiedDeclarations[0].message zero-echo for both CJK strings
+      for (const [sample, forbiddenTokens] of [
+        [cjkSecret, ["998877"]],
+        [cjkCoord, ["25.0330", "121.5654"]],
+      ] as const) {
+        const redacted = redactDriverEvidenceText(sample);
+        for (const token of forbiddenTokens) {
+          expect(redacted).not.toContain(token);
+        }
+
+        const declRes = runRound5Case((b) => {
+          b.unverifiedDeclarations = [
+            {
+              code: "NO_PROOF",
+              gate: "bundle",
+              path: "$",
+              message: sample,
+              blocksLiveAcceptance: true,
+            },
+          ];
+        });
+        expect(declRes.passed).toBe(false);
+        expect(declRes.canAutoRecordAcceptance).toBe(false);
+        const summary = formatEvaluationFailureSummary(declRes);
+        for (const token of forbiddenTokens) {
+          expect(summary).not.toContain(token);
+          for (const err of declRes.errors) {
+            expect(err.message).not.toContain(token);
+          }
+          for (const item of declRes.unverifiedItems) {
+            expect(item.message).not.toContain(token);
+          }
+        }
+      }
+
+      // 4f. Positive control: [REDACTED] inside attachment note & structured field must pass cleanly
+      const maskedNoteRes = runRound5Case(undefined, (idx, p) => {
+        if (idx === 2) {
+          p.note = "registrationCode=[REDACTED] 裝置註冊碼：[REDACTED]";
+          p.registrationCode = "[REDACTED]";
+          return true;
+        }
+        if (idx === 18) {
+          p.note =
+            "緯度：[REDACTED_COORDINATES]，經度：[REDACTED_COORDINATES]。";
+          return true;
+        }
+        return false;
+      });
+      expect(maskedNoteRes.passed).toBe(true);
+      expect(maskedNoteRes.liveAcceptanceEligible).toBe(true);
+      expect(maskedNoteRes.canAutoRecordAcceptance).toBe(false);
+      expect(maskedNoteRes.sensitiveLeaks).toEqual([]);
+      expect(maskedNoteRes.errors).toEqual([]);
+    });
+
+    it("rejects iOS simulator info_plist contradictions, disjoint CMS signer vs provisioning profile hashes, and extra/errored targetBuildIds", () => {
+      // 5a. info_plist indicating iPhoneSimulator when summary isForIosSimulator=false
+      const simPlist = runRound5Case((b) => {
+        b.buildReceipt!.builds![1]!.artifactReadback!.inspection!.info_plist = {
+          CFBundleSupportedPlatforms: ["iPhoneSimulator"],
+          DTPlatformName: "iphonesimulator",
+        };
+      });
+      expect(simPlist.passed).toBe(false);
+      expect(simPlist.liveAcceptanceEligible).toBe(false);
+      expect(simPlist.canAutoRecordAcceptance).toBe(false);
+      expect(simPlist.gates.native_build_candidate).toBe("fail");
+
+      // 5b. Disjoint provisioning_profile.developer_certificates_sha256 vs main_executable_cms_signature signer
+      const A = "a".repeat(64);
+      const B = "b".repeat(64);
+      const disjointSigner = runRound5Case((b) => {
+        const iosInsp =
+          b.buildReceipt!.builds![1]!.artifactReadback!.inspection!;
+        iosInsp.provisioning_profile = {
+          device_identifiers_recorded: false,
+          developer_certificates_sha256: [A],
+        };
+        iosInsp.main_executable_cms_signature = {
+          cms_verified: true,
+          exit_code: 0,
+          verified_signer_certificates: [{ sha256: B }],
+        };
+        iosInsp.profile_consistency = {
+          verified_cms_signers_matching_profile_sha256: [A],
+          verified_signer_matches_profile: true,
+        };
+      });
+      expect(disjointSigner.passed).toBe(false);
+      expect(disjointSigner.liveAcceptanceEligible).toBe(false);
+      expect(disjointSigner.canAutoRecordAcceptance).toBe(false);
+      expect(disjointSigner.errors.map((e) => e.code)).toContain(
+        "ARTIFACT_SIGNATURE_NOT_VERIFIED",
+      );
+
+      // 5c. Positive control: matching signer hash B === A & iPhoneOS info_plist passes
+      const matchingSigner = runRound5Case((b) => {
+        const iosInsp =
+          b.buildReceipt!.builds![1]!.artifactReadback!.inspection!;
+        iosInsp.info_plist = {
+          CFBundleSupportedPlatforms: ["iPhoneOS"],
+          DTPlatformName: "iphoneos",
+        };
+        iosInsp.provisioning_profile = {
+          device_identifiers_recorded: false,
+          developer_certificates_sha256: [A],
+        };
+        iosInsp.main_executable_cms_signature = {
+          cms_verified: true,
+          exit_code: 0,
+          verified_signer_certificates: [{ sha256: A }],
+        };
+        iosInsp.profile_consistency = {
+          verified_cms_signers_matching_profile_sha256: [A],
+          verified_signer_matches_profile: true,
+        };
+      });
+      expect(matchingSigner.passed).toBe(true);
+      expect(matchingSigner.liveAcceptanceEligible).toBe(true);
+      expect(matchingSigner.canAutoRecordAcceptance).toBe(false);
+      expect(matchingSigner.errors).toEqual([]);
+
+      // 5d. Appending historical ERRORED build ID to targetBuildIds must fail
+      const erroredTarget = runRound5Case((b) => {
+        b.buildReceipt!.downstreamCardBindings![
+          ORIGINAL_TASK_ID
+        ]!.targetBuildIds!.push(KNOWN_HISTORICAL_ERRORED_BUILD_IDS[0]);
+      });
+      expect(erroredTarget.passed).toBe(false);
+      expect(erroredTarget.liveAcceptanceEligible).toBe(false);
+      expect(erroredTarget.gates.native_build_candidate).toBe("fail");
+      expect(erroredTarget.errors.map((e) => e.code)).toContain(
+        "HISTORICAL_ERRORED_BUILD_ID_REJECTED",
+      );
+
+      // 5e. Appending an extra unknown build ID to targetBuildIds must fail
+      const extraTarget = runRound5Case((b) => {
+        b.buildReceipt!.downstreamCardBindings![
+          ORIGINAL_TASK_ID
+        ]!.targetBuildIds!.push("c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f");
+      });
+      expect(extraTarget.passed).toBe(false);
+      expect(extraTarget.liveAcceptanceEligible).toBe(false);
+      expect(extraTarget.gates.native_build_candidate).toBe("fail");
+      expect(extraTarget.errors.map((e) => e.code)).toContain(
+        "INVALID_DOWNSTREAM_TARGET_BUILDS",
+      );
+    });
+
+    it("fails or unverifies native_build_candidate when devices are omitted or Android device is missing", () => {
+      // 6a. Deleting devices array must fail native_build_candidate too
+      const noDevices = runRound5Case((b) => {
+        delete (b as Partial<DriverLiveEvidenceBundleInput>).devices;
+      });
+      expect(noDevices.passed).toBe(false);
+      expect(noDevices.liveAcceptanceEligible).toBe(false);
+      expect(noDevices.canAutoRecordAcceptance).toBe(false);
+      expect(noDevices.gates.authorized_android_ios_devices).toBe("fail");
+      expect(noDevices.gates.native_build_candidate).not.toBe("pass");
+      expect(
+        noDevices.errors.filter(
+          (e) => e.gate === "native_build_candidate" || e.gate === "bundle",
+        ).length,
+      ).toBeGreaterThan(0);
+
+      // 6b. Removing Android device must fail native_build_candidate too
+      const noAndroid = runRound5Case((b) => {
+        b.devices = b.devices.filter((d) => d.platform !== "ANDROID");
+      });
+      expect(noAndroid.passed).toBe(false);
+      expect(noAndroid.liveAcceptanceEligible).toBe(false);
+      expect(noAndroid.canAutoRecordAcceptance).toBe(false);
+      expect(noAndroid.gates.authorized_android_ios_devices).toBe("fail");
+      expect(noAndroid.gates.native_build_candidate).not.toBe("pass");
+      expect(noAndroid.errors.map((e) => e.code)).toContain(
+        "MISSING_INSTALLED_BUILD",
+      );
     });
   });
 });
