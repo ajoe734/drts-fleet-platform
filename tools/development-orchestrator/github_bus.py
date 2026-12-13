@@ -31,7 +31,11 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
-from control_plane.domain.chair_policy import candidate_ci_blockers_recoverable, candidate_ci_recovery_identity
+from control_plane.domain.chair_policy import (
+    candidate_ci_blockers_recoverable, candidate_ci_recovery_identity, retained_ci_retry,
+)
+from control_plane.domain.dispatch_policy import claim_snapshot, material_task_fingerprint
+from control_plane.domain.worker_lifecycle import is_active_worker
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
@@ -1123,6 +1127,8 @@ def reconcile_candidate_lifecycle(
     bus_state: dict[str, Any],
     status: dict[str, Any],
     repo: str,
+    *,
+    runtime_state: dict[str, Any] | None = None,
 ) -> bool:
     """Write GitHub CI/merge evidence only through ai-status' candidate transaction."""
     if not (config.get("github_bus", {}) or {}).get("candidate_reconcile_enabled", True):
@@ -1131,7 +1137,13 @@ def reconcile_candidate_lifecycle(
     changed = False
     for task in status.get("tasks", []):
         blocked = task.get("status") == "blocked"
-        if blocked:
+        retry = runtime_state is not None and retained_ci_retry(status, task)
+        if retry:
+            if (not re.fullmatch(rf"https://github\.com/{re.escape(repo)}/pull/[1-9][0-9]*", task["pr_url"])
+                    or any(w.get("task_id") == task["id"] and is_active_worker(w)
+                           for w in runtime_state.get("workers", {}).values())):
+                continue
+        elif blocked:
             # Refresh eligible waits outside the Chair window as well. The
             # board stays blocked until Chair verification.
             identity = candidate_ci_recovery_identity(task)
@@ -1148,6 +1160,17 @@ def reconcile_candidate_lifecycle(
             continue
         observation = candidate_pr_observation(repo, number)
         head_sha = str(observation.get("headRefOid") or "").strip()
+        if retry:
+            # Failure sent the task to its owner. Only the same, strictly verified
+            # open PR can return to its previous route. No merge or new approval.
+            if (head_sha != candidate_sha or observation.get("url") != task["pr_url"]
+                    or observation.get("headRefName") != task["candidate_branch"]
+                    or observation.get("number") != number or observation.get("isDraft") is not False
+                    or observation.get("mergeCommit")):
+                continue
+            recovered, recovery_url = candidate_ci_recovery_observation_succeeded(observation)
+            if not recovered or not recovery_url.startswith(f"https://github.com/{repo}/actions/runs/"):
+                continue
         if blocked and (
             head_sha != candidate_sha or observation.get("url") != task["pr_url"]
             or observation.get("headRefName") != task["candidate_branch"]
@@ -1210,6 +1233,9 @@ def reconcile_candidate_lifecycle(
         }
         if task.get("candidate_generation"):
             env["OBSERVED_CANDIDATE_GENERATION"] = task["candidate_generation"]
+        if retry:
+            env["OBSERVED_RETRY_SNAPSHOT"] = claim_snapshot(task)
+            env["CI_RUN_URL"] = recovery_url
         if blocked:
             env["OBSERVED_BLOCKED_CI"] = "1"
             recovered, recovery_url = candidate_ci_recovery_observation_succeeded(observation)
@@ -1883,6 +1909,65 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+def wake_progress_on_ci(runtime_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
+    """Expire only the last owner's progress delay. Never hand off from prose."""
+    now = _iso_now_dt()
+    workers = runtime_state.get("workers", {})
+    active = {w.get("task_id") for w in workers.values() if is_active_worker(w)}
+    indexed = {t["id"]: t for t in status.get("tasks", []) if t.get("id")}
+    changed = False
+    for task in indexed.values():
+        if (task.get("status") != "in_progress" or task.get("id") in active
+                or task.get("candidate_sha") or task.get("external_gate") or task.get("waiting_for")
+                or task.get("non_dispatchable") or task.get("dispatch_hold_reason")):
+            continue
+        owner = str(task.get("owner") or "").lower()
+        attempts = [w for w in workers.values() if w.get("task_id") == task.get("id")
+                    and owner and str(w.get("agent_id") or "").lower() == owner]
+        if not attempts:
+            continue
+        attempt = max(attempts, key=lambda w: str(w.get("completed_at") or w.get("last_event_at") or ""))
+        metadata = (attempt.get("request_snapshot") or {}).get("metadata") or {}
+        if (attempt.get("status") != "completed" or attempt.get("terminal_outcome") != "progress"
+                or metadata.get("dispatch_role") != "owner" or not attempt.get("task_branch")
+                or attempt.get("progress_fingerprint") != material_task_fingerprint(task, indexed)):
+            continue
+        end = _parse_iso(attempt.get("completed_at"))
+        resume = _parse_iso(attempt.get("redispatch_after"))
+        match = re.match(rf"https://github\.com/{re.escape(repo)}/pull/([1-9][0-9]*)\b", str(attempt.get("pr_url") or ""))
+        if not match or not end or not resume or not end < now < resume:
+            continue
+        number = int(match[1])
+        try:
+            observed = candidate_pr_observation(repo, number)
+            head = str(observed.get("headRefOid") or "")
+            if (observed.get("state") != "OPEN" or observed.get("url") != match[0]
+                    or observed.get("number") != number or observed.get("headRefName") != attempt["task_branch"]
+                    or not re.fullmatch("[0-9a-f]{40}", head)
+                    or not re.search(rf"(?<![0-9a-f]){head}(?![0-9a-f])", str(task.get("next") or ""))):
+                continue
+            _, runs = latest_workflow_checks(observed)
+            for run in runs:
+                updated = _parse_iso(run.get("updated_at"))
+                if (run.get("event") != "pull_request" or run.get("status") != "completed"
+                        or run.get("conclusion") not in {"success", "failure", "cancelled", "timed_out", "action_required"}
+                        or not any(pr["number"] == number for pr in run["pull_requests"])
+                        or not updated or not end < updated <= now):
+                    continue
+                attempt["progress_ci_wakeup"] = {
+                    "head_sha": head, "run_id": run["id"], "updated_at": run["updated_at"],
+                    "previous_redispatch_after": attempt.pop("redispatch_after"),
+                }
+                changed = True
+                break
+        except GitHubBusOffline:
+            raise
+        except (GitHubBusError, ValueError, TypeError, KeyError):
+            # Malformed or unavailable optional evidence leaves the original timer in force.
+            continue
+    return changed
+
+
 def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bool:
     bus_cfg = config.get("github_bus", {}) or {}
     if not bus_cfg.get("enabled", False):
@@ -1910,7 +1995,7 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
         changed = False
         changed = sync_outbound(config, bus_state, status, runtime_state, repo) or changed
         status = load_status(config)
-        changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
+        changed = reconcile_candidate_lifecycle(config, bus_state, status, repo, runtime_state=runtime_state) or changed
         status = load_status(config)
         changed = poll_pr_reviews(config, bus_state, status, repo) or changed
         status = load_status(config)
@@ -1920,6 +2005,8 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
         status = load_status(config)
         changed = poll_issue_comments(config, bus_state, status, repo) or changed
         status = load_status(config)
+        if bus_cfg.get("candidate_reconcile_enabled", True):
+            changed = wake_progress_on_ci(runtime_state, status, repo) or changed
         bus_state["offline_until"] = None
         bus_state["last_error"] = None
         save_bus_state(config, bus_state)

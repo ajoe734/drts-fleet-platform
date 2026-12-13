@@ -58,6 +58,7 @@ from control_plane.domain.chair_policy import (  # noqa: E402
     candidate_ci_blockers_recoverable,
     open_task_blockers,
     candidate_ci_recovery_identity,
+    retained_ci_retry,
     open_blocker_fingerprint,
 )
 
@@ -2737,6 +2738,15 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     # a replacement handoff even if the owner used the same SHA again.
     observed_generation = os.environ.get("OBSERVED_CANDIDATE_GENERATION")
     if observed_generation and task.get("candidate_generation") != observed_generation:
+        return
+    retry = os.environ.get("OBSERVED_RETRY_SNAPSHOT")
+    if retry and (
+        retry != claim_snapshot(task) or not retained_ci_retry(state, task)
+        or observed_generation != task.get("candidate_generation") or head_sha != candidate_sha
+        or os.environ.get("CANDIDATE_BRANCH") != task["candidate_branch"]
+        or os.environ.get("PR_URL") != task["pr_url"]
+        or ci_status != "success" or merge_sha or not os.environ.get("CI_RUN_URL")
+    ):
         return
     observed_blocked = os.environ.get("OBSERVED_BLOCKED_CI") == "1"
     if observed_blocked and task.get("status") != "blocked":
