@@ -24,9 +24,10 @@ function formatFailureSummary<T>(result: LayerEvaluationResult<T>): string {
     layer: result.layer,
     state: result.state,
     passed: result.passed,
-    proof: result.proof,
+    hasProof: result.proof !== null,
     missingRequirements: result.missingRequirements,
-    reasons: result.reasons,
+    // Field paths can contain arbitrary keys from the submitted JSON.
+    reasons: result.reasons.map(({ layer, code }) => ({ layer, code })),
   });
 }
 

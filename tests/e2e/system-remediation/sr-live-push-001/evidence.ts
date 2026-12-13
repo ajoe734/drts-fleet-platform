@@ -783,6 +783,12 @@ function isPlaceholderApproval(value: unknown): boolean {
   return PLACEHOLDER_APPROVAL_VALUES.has(value.trim().toLowerCase());
 }
 
+// IDs are opaque and may contain colons (e.g. referral-assignment:<id>).
+// Encode typed tuples so no two boundaries can collapse into the same key.
+function evidenceKey(...parts: (string | number)[]): string {
+  return JSON.stringify(parts);
+}
+
 function parseUtcMs(value: unknown): number | null {
   if (!isNonEmptyString(value)) return null;
   const parsed = Date.parse(value);
@@ -1962,10 +1968,11 @@ function evaluateLayerBInternal(
     rejections,
     missingRequirements,
   );
-  for (const [key, entryValue] of Object.entries(bundleRaw)) {
-    if (key === "layerC") continue;
-    scanForProhibitedContent(entryValue, `bundle.${key}`, "common", rejections);
-  }
+  // Scan the root itself, including prohibited field names. C is checked
+  // separately and must never invalidate independent endpoint evidence.
+  const endpointEvidence = { ...bundleRaw };
+  delete endpointEvidence.layerC;
+  scanForProhibitedContent(endpointEvidence, "bundle", "common", rejections);
 
   const layerBRaw = bundleRaw.layerB;
   if (layerBRaw !== undefined && !isPlainObject(layerBRaw)) {
@@ -1987,19 +1994,6 @@ function evaluateLayerBInternal(
     });
   }
   const auth = isPlainObject(authRaw) ? authRaw : null;
-  if (
-    auth &&
-    auth.authorized !== undefined &&
-    !isStrictBoolean(auth.authorized)
-  ) {
-    rejections.push({
-      code: "invalid_authorization_type",
-      layer: "C",
-      path: "layerC.authorization.authorized",
-      message: "layerC.authorization.authorized must be a strict boolean",
-    });
-  }
-
   if (
     !layerB ||
     !auth ||
@@ -2691,7 +2685,7 @@ function evaluateLayerBInternal(
         message: "eventSequence must be a positive safe integer",
       });
     } else if (orderId && outboxId) {
-      const seqKey = `${orderId}:${recordRaw.eventSequence}`;
+      const seqKey = evidenceKey(orderId, recordRaw.eventSequence);
       const existingOutboxForSeq = seenOrderSequences.get(seqKey);
       if (existingOutboxForSeq && existingOutboxForSeq !== outboxId) {
         rejections.push({
@@ -3446,7 +3440,7 @@ function evaluateLayerBInternal(
         isNonEmptyString(receiptRowRaw.outboxId) &&
         isPositiveSafeInteger(receiptRowRaw.fenceToken)
       ) {
-        const dedupeKey = `${receiptRowRaw.outboxId}:${receiptRowRaw.fenceToken}`;
+        const dedupeKey = evidenceKey(receiptRowRaw.outboxId, receiptRowRaw.fenceToken);
         if (seenReceiptDedupeKeys.has(dedupeKey)) {
           rejections.push({
             code: "duplicate_push_receipt_dedupe_key",
@@ -3883,7 +3877,7 @@ function evaluateLayerBInternal(
 
     if (notificationId && ackReceiptId) {
       deliveriesByKey.set(
-        `${notificationId}:${ackReceiptId}`,
+        evidenceKey(notificationId, ackReceiptId),
         recordRaw as unknown as LayerBDeliveryRecord,
       );
     }
@@ -4366,7 +4360,7 @@ function evaluateLayerCInternal(
 
     const correlatedB =
       notificationId && receiptId
-        ? layerBResult.deliveriesByKey.get(`${notificationId}:${receiptId}`)
+        ? layerBResult.deliveriesByKey.get(evidenceKey(notificationId, receiptId))
         : undefined;
     if (
       !correlatedB ||
@@ -4499,7 +4493,7 @@ function evaluateLayerCInternal(
       }
     }
     if (notificationId && deviceCode) {
-      const notifDeviceKey = `${notificationId}:${deviceCode}`;
+      const notifDeviceKey = evidenceKey(notificationId, deviceCode);
       if (seenDeviceNotificationKeys.has(notifDeviceKey)) {
         isDuplicateDeviceObservation = true;
         rejections.push({
@@ -4514,7 +4508,7 @@ function evaluateLayerCInternal(
       }
     }
     if (receiptId && deviceCode) {
-      const receiptDeviceKey = `${receiptId}:${deviceCode}`;
+      const receiptDeviceKey = evidenceKey(receiptId, deviceCode);
       if (seenDeviceReceiptKeys.has(receiptDeviceKey)) {
         isDuplicateDeviceObservation = true;
         rejections.push({
@@ -4534,7 +4528,7 @@ function evaluateLayerCInternal(
       isNonEmptyString(recRaw.appState) &&
       VALID_APP_STATES.has(recRaw.appState)
     ) {
-      const timeKey = `${deviceCode}:${tDevRec}`;
+      const timeKey = evidenceKey(deviceCode, tDevRec);
       const priorAppState = deviceReceiveStateAtTime.get(timeKey);
       if (priorAppState && priorAppState !== recRaw.appState) {
         isDuplicateDeviceObservation = true;
@@ -4574,7 +4568,7 @@ function evaluateLayerCInternal(
       device
     ) {
       verifiedDeviceDeliveriesByKey.set(
-        `${notificationId}:${receiptId}:${deviceCode}`,
+        evidenceKey(notificationId, receiptId, deviceCode),
         {
           record: recRaw as unknown as LayerCDeviceDeliveryRecord,
           platform: device.platform,
@@ -4583,7 +4577,7 @@ function evaluateLayerCInternal(
       );
       if (correlatedB) {
         verifiedDeviceDeliveryByNotifDevice.set(
-          `${notificationId}:${deviceCode}`,
+          evidenceKey(notificationId, deviceCode),
           {
             record: recRaw as unknown as LayerCDeviceDeliveryRecord,
             correlatedB,
@@ -4674,7 +4668,7 @@ function evaluateLayerCInternal(
         : "";
       const dedupeKey =
         dedupeNotifId && dedupeDeviceCode
-          ? `${dedupeNotifId}:${dedupeDeviceCode}`
+          ? evidenceKey(dedupeNotifId, dedupeDeviceCode)
           : "";
       if (dedupeKey) {
         if (seenDedupeNotifDeviceKeys.has(dedupeKey)) {
@@ -4925,7 +4919,7 @@ function evaluateLayerCInternal(
     }
 
     if (notificationId && deviceCode) {
-      const notifClickKey = `${notificationId}:${deviceCode}`;
+      const notifClickKey = evidenceKey(notificationId, deviceCode);
       if (seenClickNotificationKeys.has(notifClickKey)) {
         rejections.push({
           code: "duplicate_click_handoff_observation",
@@ -4939,7 +4933,7 @@ function evaluateLayerCInternal(
       }
     }
     if (receiptId && deviceCode) {
-      const receiptClickKey = `${receiptId}:${deviceCode}`;
+      const receiptClickKey = evidenceKey(receiptId, deviceCode);
       if (seenClickReceiptKeys.has(receiptClickKey)) {
         rejections.push({
           code: "duplicate_click_handoff_observation",
@@ -4959,7 +4953,7 @@ function evaluateLayerCInternal(
       deviceCode &&
       VALID_APP_STATES.has(appState)
         ? verifiedDeviceDeliveriesByKey.get(
-            `${notificationId}:${receiptId}:${deviceCode}`,
+            evidenceKey(notificationId, receiptId, deviceCode),
           )
         : undefined;
 
@@ -5058,7 +5052,7 @@ function evaluateLayerCInternal(
             "Timestamps must satisfy deviceReceivedAtUtc <= clickedAtUtc <= openedAtUtc",
         });
       } else {
-        const clickTimeKey = `${deviceCode}:${tClick}`;
+        const clickTimeKey = evidenceKey(deviceCode, tClick);
         const priorClickState = deviceClickStateAtTime.get(clickTimeKey);
         if (priorClickState && priorClickState !== appState) {
           rejections.push({
@@ -5528,7 +5522,7 @@ export function loadAndEvaluateLayerFromEnv(
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(evidencePath, "utf8")) as unknown;
-  } catch (error) {
+  } catch {
     return {
       layer,
       state: "rejected",
@@ -5539,8 +5533,8 @@ export function loadAndEvaluateLayerFromEnv(
         {
           code: "invalid_evidence_json",
           layer,
-          path: evidencePath,
-          message: `Failed to parse live-push evidence JSON: ${error instanceof Error ? error.message : "invalid JSON"}`,
+          path: "evidence",
+          message: "Live-push evidence could not be read or parsed as JSON",
         },
       ],
     };
@@ -5557,7 +5551,7 @@ export function loadAndEvaluateLayerFromEnv(
         {
           code: "invalid_evidence_json",
           layer,
-          path: evidencePath,
+          path: "evidence",
           message: "Live-push evidence JSON root must be a JSON object",
         },
       ],

@@ -51,6 +51,16 @@ const ENDPOINT_FP_SYNTH = computePartnerEndpointFingerprint({
   ownerRef: null,
 });
 
+function frozenPolicy() {
+  return {
+    maxAttempts: 5,
+    initialBackoffSeconds: 10,
+    backoffMultiplier: 2,
+    maxBackoffSeconds: 300,
+    retryableStatusCodes: [408,429,500,502,503,504],
+  };
+}
+
 function buildDeliveryRecord(
   overrides: Partial<LayerBDeliveryRecord> = {},
 ): LayerBDeliveryRecord {
@@ -326,6 +336,8 @@ function createSyntheticBundle(): LivePushAcceptanceBundle {
         attemptNumber: 1,
         fenceToken: 7,
         attemptedAtUtc: "2026-12-13T10:05:02.000Z",
+        failedAtUtc: "2026-12-13T10:05:03.000Z",
+        nextAttemptAtUtc: "2026-12-13T10:05:13.000Z",
         wirePayloadBytes: computePartnerNotificationWireBytes(delivery2Wire),
         wirePayloadHash: computePartnerNotificationWireHash(delivery2Wire),
         outcome: "timeout",
@@ -3090,5 +3102,236 @@ describe("SR-LIVE-PUSH-001 offline evidence verifier (synthetic regression fixtu
         resBadStub.reasons.some((r) => r.code === "record_sha_mismatch"),
       ).toBe(true);
     });
+  });
+});
+
+// Adjacent candidate b4673cc1e (Codex2 R4). Exercise the shared evaluator
+// with offline observations only. Never promote a synthetic success to live.
+function refreshWire(record: LayerBDeliveryRecord) {
+  const hash = computePartnerNotificationWireHash(record.wirePayload);
+  record.wirePayloadHash = hash;
+  record.deliveryContext.wirePayloadHash = hash;
+  for (const attempt of record.attempts ?? []) {
+    attempt.wirePayloadBytes = computePartnerNotificationWireBytes(record.wirePayload);
+    attempt.wirePayloadHash = hash;
+  }
+}
+
+function retryCase() {
+  const bundle = createSyntheticBundle();
+  const record = bundle.layerB!.deliveries![1]!;
+  const first = record.attempts![0]!;
+  const last = record.attempts![1]!;
+  const device = bundle.layerC!.deviceDeliveries![3]!;
+  const click = bundle.layerC!.clickHandoffs![3]!;
+  const dedupe = bundle.layerC!.dedupeVerifications![0]!;
+  function moveRetry(utc: string) {
+    const after = (seconds: number) => new Date(Date.parse(utc) + seconds * 1000).toISOString();
+    last.attemptedAtUtc = utc;
+    record.timestamps.partnerAcceptedAtUtc = device.partnerAcceptedAtUtc = after(2);
+    record.outbox.deliveredAtUtc = record.outbox.nextAttemptAtUtc = record.deliveryContext.deliveredAtUtc = after(3);
+    device.deviceReceivedAtUtc = after(6);
+    click.clickedAtUtc = after(12);
+    click.openedAtUtc = after(15);
+  }
+  function expireAt(utc: string) {
+    record.wirePayload.data.expires_at = record.deliveryContext.expiresAtUtc = record.outbox.partnerNotification.expiresAtUtc = utc;
+    refreshWire(record);
+  }
+  return {bundle, record, first, last, device, click, dedupe, moveRetry, expireAt};
+}
+
+function recoveryCase(postAck: boolean) {
+  const scenario = retryCase();
+  const {first, last, record, moveRetry} = scenario;
+  first.outcome = "unknown_db_failure";
+  first.failureReason = first.retryDisposition = null;
+  delete first.failedAtUtc;
+  delete first.nextAttemptAtUtc;
+  first.claimedAtUtc = "2026-12-13T10:05:01.000Z";
+  first.leaseExpiresAtUtc = "2026-12-13T10:07:01.000Z";
+  last.claimedAtUtc = first.leaseExpiresAtUtc;
+  moveRetry("2026-12-13T10:07:03.000Z");
+  if (postAck) {
+    first.httpStatus = 200;
+    first.ackStatus = "accepted";
+    first.receiptId = record.ack.receipt_id;
+  } else {
+    last.ackStatus = record.ack.status = "accepted";
+  }
+  return scenario;
+}
+
+function expectRejection(bundle: LivePushAcceptanceBundle, layer: "layerB"|"layerC", code: string) {
+  const result = evaluateSyntheticLivePushBundle(bundle, {expectedCandidateSha: CANDIDATE_SHA});
+  expect(result.overallState).toBe("rejected");
+  expect(result.proof).toBeNull();
+  expect(result[layer].reasons.map(r => r.code)).toContain(code);
+}
+
+describe("Codex2 R4 offline receipt regressions", () => {
+  it.each(["device", "click", "dedupe"])("R4-F1 preserves colon-bearing IDs but refuses a different %s tuple", target => {
+    const {bundle, dedupe} = retryCase();
+    const retried = target === "dedupe";
+    const record = bundle.layerB!.deliveries![retried ? 1 : 0]!;
+    const device = bundle.layerC!.deviceDeliveries![retried ? 3 : 0]!;
+    const click = bundle.layerC!.clickHandoffs![retried ? 3 : 0]!;
+    const id = "referral-assignment:xyz";
+    record.notificationId = record.ack.notification_id = record.wirePayload.data.notification_id = id;
+    for (const row of [record, record.outbox, record.claim, record.deliveryContext, record.pushDeliveryReceipt]) {
+      row.outboxId = id;
+    }
+    refreshWire(record);
+    click.notificationId = device.notificationId = id;
+    if (retried) dedupe.notificationId = id;
+    expect(evaluateSyntheticLivePushBundle(bundle).overallState).toBe("synthetic_valid");
+    if (target === "dedupe") {
+      dedupe.notificationId = "referral-assignment";
+      dedupe.deviceCode = "xyz:" + dedupe.deviceCode;
+      expectRejection(bundle, "layerC", "dedupe_uncorrelated_to_device_delivery");
+    } else {
+      click.notificationId = "referral-assignment";
+      click.receiptId = "xyz:" + click.receiptId;
+      if (target === "device") {
+        device.notificationId = click.notificationId;
+        device.receiptId = click.receiptId;
+        expectRejection(bundle, "layerC", "device_delivery_uncorrelated_to_layer_b");
+      } else {
+        expectRejection(bundle, "layerC", "click_handoff_uncorrelated_to_device_delivery");
+      }
+    }
+  });
+
+  it("R4-F2 measures automatic backoff from failure, including the deadline, with a strict expiry", () => {
+    const {bundle, first, expireAt, moveRetry} = retryCase();
+    first.reason = "partner_notification_deadline";
+    expireAt("2026-12-13T10:05:22.000Z");
+    expectRejection(bundle, "layerB", "retry_attempt_timestamp_invalid");
+    first.failedAtUtc = "2026-12-13T10:05:12.000Z";
+    first.nextAttemptAtUtc = "2026-12-13T10:05:22.000Z";
+    expectRejection(bundle, "layerB", "retry_backoff_exceeds_expiry");
+    expireAt("2026-12-13T10:05:23.000Z");
+    expectRejection(bundle, "layerB", "retry_backoff_not_elapsed");
+    moveRetry(first.nextAttemptAtUtc);
+    expect(evaluateSyntheticLivePushBundle(bundle).overallState).toBe("synthetic_valid");
+  });
+
+  it.each(["missing failure", "missing schedule", "late failure", "wrong schedule"])("R4-F2 rejects %s on an early network interruption", variant => {
+    const {bundle, first} = retryCase();
+    first.outcome = "transient_error";
+    first.reason = "network_error";
+    expect(evaluateSyntheticLivePushBundle(bundle).overallState).toBe("synthetic_valid");
+    if (variant === "missing failure") delete first.failedAtUtc;
+    if (variant === "missing schedule") delete first.nextAttemptAtUtc;
+    if (variant === "late failure") first.failedAtUtc = "2026-12-13T10:05:04.000Z";
+    if (variant === "wrong schedule") first.nextAttemptAtUtc = "2026-12-13T10:05:12.000Z";
+    expectRejection(bundle, "layerB", "retry_attempt_timestamp_invalid");
+  });
+
+  it.each(["missing claim", "missing lease", "missing reclaim", "short lease", "early reclaim", "early send"])("R4-F2 refuses lease recovery with %s", variant => {
+    const {bundle, first, last, moveRetry} = recoveryCase(true);
+    expect(evaluateSyntheticLivePushBundle(bundle).overallState).toBe("synthetic_valid");
+    if (variant === "missing claim") delete first.claimedAtUtc;
+    if (variant === "missing lease") delete first.leaseExpiresAtUtc;
+    if (variant === "missing reclaim") delete last.claimedAtUtc;
+    if (variant === "short lease") first.leaseExpiresAtUtc = "2026-12-13T10:05:07.000Z";
+    if (variant === "early reclaim") last.claimedAtUtc = "2026-12-13T10:07:00.999Z";
+    if (variant === "early send") moveRetry("2026-12-13T10:05:02.001Z");
+    expectRejection(bundle, "layerB", "retry_lease_recovery_timestamp_invalid");
+  });
+
+  it("R4-F3 uses the V0105 WebhookRetryPolicyRecord even after the endpoint budget changes", () => {
+    const {bundle, record} = retryCase();
+    record.deliveryContext.retryPolicySnapshot = frozenPolicy();
+    expect(evaluateSyntheticLivePushBundle(bundle).overallState).toBe("synthetic_valid");
+    bundle.layerB!.bindingSnapshot!.retryPolicySnapshot.maxAttempts = 1;
+    expect(evaluateSyntheticLivePushBundle(bundle).overallState).toBe("synthetic_valid");
+    record.deliveryContext.retryPolicySnapshot.maxAttempts = 1;
+    expectRejection(bundle, "layerB", "outbox_readback_mismatch");
+    Reflect.deleteProperty(record.deliveryContext, "retryPolicySnapshot");
+    expectRejection(bundle, "layerB", "retry_policy_snapshot_invalid");
+  });
+
+  it("R4-F3 accepts http_status_not_eligible only for policy-eligible failures", () => {
+    const {bundle, record, first} = retryCase();
+    first.outcome = "transient_error";
+    first.httpStatus = 503;
+    first.reason = "http_status_not_eligible";
+    expect(evaluateSyntheticLivePushBundle(bundle).overallState).toBe("synthetic_valid");
+    record.deliveryContext.retryPolicySnapshot.retryableStatusCodes = [429];
+    expectRejection(bundle, "layerB", "retry_attempt_evidence_invalid");
+    first.httpStatus = 204;
+    expectRejection(bundle, "layerB", "retry_attempt_evidence_invalid");
+  });
+
+  it("R4-F4 counts sends, excluding an unknown pre-IO failure even with a later ACK", () => {
+    const {bundle, record, last} = recoveryCase(false);
+    expect(evaluateSyntheticLayerBEvidence(bundle).state).toBe("synthetic_valid");
+    expectRejection(bundle, "layerC", "dedupe_resend_evidence_missing");
+    last.ackStatus = record.ack.status = "duplicate";
+    expectRejection(bundle, "layerB", "unexpected_duplicate_on_first_attempt");
+  });
+
+  it("R4-F4 requires device observation to cover all partner resends", () => {
+    const {bundle, dedupe} = retryCase();
+    dedupe.resendSource = "partner_resend";
+    const second = {resendIndex: 2, dispatchedAtUtc: "2026-12-13T10:05:18.000Z", providerDispatchRef: "dispatch-synth-two"};
+    dedupe.partnerResendDispatches = [
+      {resendIndex: 1, dispatchedAtUtc: "2026-12-13T10:05:16.000Z", providerDispatchRef: "dispatch-synth-one"},
+      second,
+    ];
+    expect(evaluateSyntheticLivePushBundle(bundle).overallState).toBe("synthetic_valid");
+    second.dispatchedAtUtc = "2026-12-13T10:05:21.000Z";
+    expectRejection(bundle, "layerC", "dedupe_resend_evidence_invalid");
+    second.dispatchedAtUtc = "2026-12-14T10:01:02.000Z";
+    expectRejection(bundle, "layerC", "dedupe_resend_evidence_invalid");
+  });
+
+  it.each(["2099","2026-02-30T10:10:20Z","2026-12-13T10:15:00","2026-12-13T10:20:00.001Z"])("R4-F4 rejects invalid or post-generation opening time %s", value => {
+    const {bundle, click} = retryCase();
+    click.openedAtUtc = value;
+    expectRejection(bundle, "layerC", "click_handoff_timestamp_invalid");
+  });
+
+  it("R4-F4 bounds each layer independently at the evidence generation time", () => {
+    const {bundle} = retryCase();
+    bundle.generatedAtUtc = "2026-12-13T10:10:08Z";
+    expect(evaluateSyntheticLayerBEvidence(bundle).state).toBe("synthetic_valid");
+    expectRejection(bundle, "layerC", "device_timestamp_invalid");
+    bundle.generatedAtUtc = "2026-12-13T10:10:04Z";
+    expectRejection(bundle, "layerB", "segmented_latency_timestamps_invalid");
+    delete bundle.generatedAtUtc;
+    expectRejection(bundle, "layerB", "invalid_generation_timestamp");
+  });
+
+  it.each(["residentName", "artifact"])("R4-F5 scans root %s without reflecting values or including C in B", key => {
+    const bundle = createSyntheticBundle();
+    Object.assign(bundle.layerC!, {[key]:"redaction-marker"});
+    expect(evaluateSyntheticLayerBEvidence(bundle).state).toBe("synthetic_valid");
+    delete bundle.layerC;
+    Object.assign(bundle, {[key]:"redaction-marker"});
+    expectRejection(bundle, "layerB", "prohibited_pii_or_secret_detected");
+    expect(JSON.stringify(evaluateSyntheticLayerBEvidence(bundle))).not.toContain("redaction-marker");
+  });
+
+  it("R4-F5 keeps invalid B authorization diagnostics specific to B", () => {
+    const bundle = createSyntheticBundle();
+    Object.assign(bundle.layerB!.authorization!, {authorized:"false"});
+    expect(evaluateSyntheticLayerBEvidence(bundle).reasons).toMatchObject([
+      {code:"invalid_authorization_type",layer:"B",path:"layerB.authorization.authorized"}
+    ]);
+  });
+
+  it("R4-F5 never includes parser excerpts or paths in malformed JSON diagnostics", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sr-live-push-r4-"));
+    try {
+      const file = path.join(dir, "private-file.json");
+      writeFileSync(file, '{"residentName":DEMO42}');
+      const result = loadAndEvaluateLayerFromEnv("B", {DRTS_LIVE_PUSH_EVIDENCE_PATH:file, DRTS_LIVE_PUSH_CANDIDATE_SHA:CANDIDATE_SHA});
+      expect(result).toMatchObject({state:"rejected", proof:null, reasons:[{code:"invalid_evidence_json"}]});
+      expect(JSON.stringify(result)).not.toMatch(/DEMO42|private-file/);
+    } finally {
+      rmSync(dir, {recursive:true,force:true});
+    }
   });
 });
