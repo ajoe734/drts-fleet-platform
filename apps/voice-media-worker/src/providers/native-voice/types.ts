@@ -200,6 +200,7 @@ export interface RealtimeResponseCreatedEvent {
   response: {
     id: string;
     status: "in_progress";
+    metadata?: Record<string, string> | null;
   };
 }
 
@@ -408,6 +409,14 @@ export interface OpenAiRealtimeGaResponseCreateEvent {
   event_id?: string;
   type: "response.create";
   response?: {
+    /** Explicit input replaces conversation history for just this response. */
+    input?: Array<{
+      type: "message";
+      role: "user";
+      content: Array<{ type: "input_audio"; audio: string }>;
+    }>;
+    conversation?: "auto" | "none";
+    metadata?: Record<string, string>;
     output_modalities?: OpenAiRealtimeGaOutputModalities;
     instructions?: string;
     tools?: RealtimeToolDefinition[];
