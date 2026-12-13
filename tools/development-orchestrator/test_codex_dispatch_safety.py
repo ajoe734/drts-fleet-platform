@@ -1253,14 +1253,25 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertEqual((worker["status"], worker["attempt_count"], worker["retry_count"]), ("running", 1, 0))
         self.assertEqual(self.spawn.call_count, 2)
 
+    def _assert_original_task_retry(self, event_id):
+        state = self._chair_tick(65)
+        worker, = (w for w in state["workers"].values() if w["status"] == "running")
+        self.assertEqual((worker["queue_event_id"], worker["attempt_count"], worker["retry_count"]), (event_id, 2, 1))
+        self.assertEqual(self.spawn.call_count, 2)
+
     def test_task_contract_equivalent_scope_and_defaults_preserve_retry(self):
         task = self._writing_task()
         event_id = self._task_retry_after_disk_wait(task)
         task.pop("mutates_canonical")
         task.update(write_scopes=["b.py", "a.py", "a.py"], execution_branch=" codex/original ")
-        state = self._chair_tick(65)
-        worker, = (w for w in state["workers"].values() if w["status"] == "running")
-        self.assertEqual((worker["queue_event_id"], worker["attempt_count"], worker["retry_count"]), (event_id, 2, 1))
+        self._assert_original_task_retry(event_id)
+
+    def test_task_contract_explicit_default_branch_preserves_retry(self):
+        task = self._writing_task()
+        task.pop("execution_branch")
+        event_id = self._task_retry_after_disk_wait(task)
+        task["execution_branch"] = "codex/t"
+        self._assert_original_task_retry(event_id)
 
     def test_task_contract_live_owner_keeps_workspace(self):
         task = self._writing_task()
@@ -1276,9 +1287,7 @@ class DispatchSafetyTests(unittest.TestCase):
         task = dict(self._review_task(), execution_branch="codex2/original")
         event_id = self._task_retry_after_disk_wait(task)
         task["execution_branch"] = "codex2/successor"
-        state = self._chair_tick(65)
-        worker, = (w for w in state["workers"].values() if w["status"] == "running")
-        self.assertEqual((worker["queue_event_id"], worker["attempt_count"], worker["retry_count"]), (event_id, 2, 1))
+        self._assert_original_task_retry(event_id)
 
     def _check_task_workspace(self, stage, change, *, replaced=True):
         task = dict(self._writing_task(), last_update="2026-12-13T00:00:00Z")
@@ -1349,9 +1358,10 @@ class DispatchSafetyTests(unittest.TestCase):
 
         launch = self.spawn.call_args
         argv = launch.args[0]
-        branch = task["execution_branch"]
+        branch = task["execution_branch"] or "codex/t"
         self.assertEqual(launch.kwargs["cwd"], self.root / "existing" / branch)
         self.assertEqual(launch.kwargs["env"]["ORCH_TASK_BRANCH"], branch)
+        self.assertEqual(argv[argv.index("-C") + 1], str(launch.kwargs["cwd"]))
         self.assertEqual(argv[argv.index("--model") + 1], "old" if first else "new")
         prompt = argv[-1]
         self.assertIn(f"Task branch: `{branch}`", prompt)
@@ -1366,6 +1376,9 @@ class DispatchSafetyTests(unittest.TestCase):
 
     def test_task_workspace_retry_uses_successor(self):
         self._check_task_workspace("retry", {"execution_branch": "codex/successor"})
+
+    def test_task_workspace_recovery_returns_to_default_branch(self):
+        self._check_task_workspace("recovery_probe", {"execution_branch": None})
 
     def test_task_workspace_retry_keeps_progress_and_budget(self):
         self._check_task_workspace("retry", {"next": "progress"}, replaced=False)
