@@ -1,6 +1,6 @@
-# SIP UA media spike
+# SIP UA 固定 PBX 套件預檢與離線測試收集規格
 
-本頁接回 `VOICE-E2E-SIP-UA-SPIKE-001`（[#3850](https://github.com/ajoe734/drts-fleet-platform/pull/3850)）的同路徑 README。
+本頁補充 `VOICE-E2E-SIP-UA-SPIKE-001`（[#3850](https://github.com/ajoe734/drts-fleet-platform/pull/3850)）的原模組 README。
 `VOICE-E2E-SIP-UA-SPIKE-001-DEV` 只更新套件預檢與離線收集證據。下列程式與重跑指令
 對應[原模組](https://github.com/ajoe734/drts-fleet-platform/tree/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike)
 `087da476a1594412a99c144c5063897f8ea428ee`。原卡仍待隔離環境實測，UA 選型與契約尚未凍結。
@@ -11,8 +11,8 @@
 ## 固定 PBX 套件預檢
 
 沿用 #3813 的 Asterisk 22.12.0 與雙向錄音補丁。#3821 的舊包缺少 timing module。
-依[套件說明](../../../../operations/verification/voice-pbx-release-build/README.md)及
-[#3866 建置紀錄](../../../../operations/verification/voice-pbx-release-build/EVIDENCE.md#uv-pbx-package-timing-20261213)，改用
+依[套件說明](../../../operations/verification/voice-pbx-release-build/README.md)及
+[#3866 建置紀錄](../../../operations/verification/voice-pbx-release-build/EVIDENCE.md#uv-pbx-package-timing-20261213)，改用
 `codex2-offline/check-fixed-1/drts-pbx.tar.gz`。兩輪離線建置的下列檔案逐一相符。
 在載入任何程式前，核對原包及包內兩個檔案的大小與 SHA-256，任一不符即停止。
 
@@ -20,12 +20,12 @@
 - `opt/drts-pbx/share/drts-build.json`（51,399 bytes）`38b941471bc23900be82f14260be7a832360c8ea822aad417d6a07eb173dbdbb`
 - `opt/drts-pbx/lib/asterisk/modules/res_timing_timerfd.so`（257,224 bytes）`6f23b7da49173766de39cfb99009ea89a4f59ba22091501624fef0b0b4d2ada9`
 
-[`package.py` 的 `pack`](../../../../operations/verification/voice-pbx-release-build/package.py) 把建置時的
+[`package.py` 的 `pack`](../../../operations/verification/voice-pbx-release-build/package.py) 把建置時的
 `lock` 寫入 manifest。兩份都與 #3866 合併版 `dce9c63a4f461d7fd38538232772bb1991a515c1` 一致。
 確認 `lock.sourceCommit` 為 `6336b2b94982e5adbe4b02c24221d53a7b130d8c`，
 `asteriskVersion`、`pjprojectVersion`、`srtpVersion` 依序為 `22.12.0`、`2.17`、`2.6.0`。
 [#3832](https://github.com/ajoe734/drts-fleet-platform/pull/3832) 後的
-[`inputs.lock.json`](../../../../operations/verification/voice-pbx-release-build/inputs.lock.json)
+[`inputs.lock.json`](../../../operations/verification/voice-pbx-release-build/inputs.lock.json)
 （`dev` 的 `7edcd587e2b824aec37a3ca291ae3bf6be37bf2c`）保留相同來源及版本，
 將 `sourceFileSha256` 從 2 個檔案擴至 28 個，並新增 `sourceFileMode`、`sourceBytes`。
 這些新增欄位不在舊 manifest 內，重建時仍須依現行 lock 完整核對。
@@ -156,7 +156,7 @@ read_only=no
 3. 讓 runner 提供 Python 3.12、SWIG-built PJSUA2 binding 2.17、
    [websockets 15.0.1](https://websockets.readthedocs.io/en/15.0.1/reference/asyncio/client.html)
    及 tcpdump/tshark。沿用
-   [`inputs.lock.json`](../../../../operations/verification/voice-pbx-release-build/inputs.lock.json)
+   [`inputs.lock.json`](../../../operations/verification/voice-pbx-release-build/inputs.lock.json)
    的 pjproject archive SHA-256。2.17 Python binding 的建置入口是從該來源
    `./configure CFLAGS=-fPIC CXXFLAGS=-fPIC --disable-sound --disable-video`，
    `make dep`、`make`，再在 `pjsip-apps/src/swig/python` 執行 `make wheel`；
@@ -194,11 +194,11 @@ git diff --check
 
 ### 共用 CI 收集條件
 
-[`ci.yml` 的 `Verify SIP audio spike offline`](../../../../.github/workflows/ci.yml#L77-L96)
+[`ci.yml` 的 `Verify SIP audio spike offline`](../../../.github/workflows/ci.yml#L77-L96)
 只在模組路徑完全不存在時略過。目錄存在就必須有 `test_spike.py`，實際收集數須大於零，
 報告末行須恰為 `OK`。空集合、匯入失敗、跳過、預期失敗及測試失敗都會擋下。
-[`test_sip_absent_module_and_discovery_results`](../../../../tools/ci/test_voice_audio_pr_checks.py)
-涵蓋這些分支。[`check_test_coverage.py`](../../../../tools/ci/check_test_coverage.py)
+[`test_sip_absent_module_and_discovery_results`](../../../tools/ci/test_voice_audio_pr_checks.py)
+涵蓋這些分支。[`check_test_coverage.py`](../../../tools/ci/check_test_coverage.py)
 透過 `covered_targets`、`collected_files` 核對兩份 workflow 是否能從每個受版本控制的
 Python 測試檔收集到案例。這個檔案數不能當作 SIP 測試數。
 
@@ -208,13 +208,13 @@ Python 測試檔收集到案例。這個檔案數不能當作 SIP 測試數。
 
 | Run 與 job                                                                                                             | SIP 離線執行                                                                                  | 覆蓋檢查       | Run 終態            |
 | ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | -------------- | ------------------- |
-| [49044304937 · changes](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49044304937/job/150862248942)      | [ci-integ.yml](../../../../.github/workflows/ci-integ.yml) 無獨立 SIP 步驟，未驗 SIP 執行數。 | 121/121 個檔案 | `completed/success` |
+| [49044304937 · changes](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49044304937/job/150862248942)      | [ci-integ.yml](../../../.github/workflows/ci-integ.yml) 無獨立 SIP 步驟，未驗 SIP 執行數。 | 121/121 個檔案 | `completed/success` |
 | [49044305078 · Change scope](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49044305078/job/150857840002) | `Ran 11 tests`，`OK`，零跳過。                                                                | 121/121 個檔案 | `completed/success` |
 
 `dev` 的 `0507bedda1b3e77cf6dc67336a71b087a8b34fad` 尚無 #3850 模組。
-在此版只加本頁，原 CI 離線步驟會報 `Missing SIP spike tests` 並退出 1。
+在此版只加模組 README，原 CI 離線步驟會報 `Missing SIP spike tests` 並退出 1。
 同一步驟使用 #3850 的 `test_spike.py`、`audio.py`、`verify_capture.py` 則通過 11 項。
-整合時保留 #3850 的實作與測試，僅將本頁相對於原 README 的差異接回同一路徑。
+整合時保留 #3850 的實作與測試，將套件預檢與離線收集差異接回原 README。
 
 ### 原卡驗收狀態
 
