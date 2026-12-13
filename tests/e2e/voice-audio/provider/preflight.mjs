@@ -6,6 +6,7 @@ import {
   scanObjectForDeniedPatterns,
 } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
+  EvidenceError,
   LIVE,
   caseId,
   controlledArtifact,
@@ -122,6 +123,9 @@ function estimate({ scope, cases }) {
 export function preflightProvider(request, controller) {
   let reason = "invalid_request";
   try {
+    if (!scanObjectForDeniedPatterns(request?.output).ok) {
+      return denied("unsafe_output");
+    }
     requestShape(request, "request");
     const { run, output } = request;
     const { scope, cases, validFrom, validUntil } = run;
@@ -133,10 +137,7 @@ export function preflightProvider(request, controller) {
     ) {
       return denied("invalid_request");
     }
-    if (
-      !scanObjectForDeniedPatterns(request).ok ||
-      output.some((record) => !cases.includes(record.caseId))
-    ) {
+    if (output.some((record) => !cases.includes(record.caseId))) {
       return denied("unsafe_output");
     }
 
@@ -155,8 +156,14 @@ export function preflightProvider(request, controller) {
     }
     reason = "budget_unverified";
     return estimate(run);
-  } catch {
+  } catch (error) {
     // Avoid reflecting arbitrary field names, values, or exception messages.
+    if (
+      error instanceof EvidenceError &&
+      error.path.startsWith("request.output")
+    ) {
+      return denied("unsafe_output");
+    }
     return denied(reason);
   }
 }

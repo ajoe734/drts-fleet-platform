@@ -270,3 +270,76 @@ test("the controller clock must be canonical and inside [validFrom, validUntil)"
     "outside_authorization_window",
   );
 });
+
+test("the approved micro-USD limit includes compute and TTS and cannot exceed the envelope", () => {
+  const run = proposedRun();
+  run.scope.costCeilingUsdMicros = 73_690;
+  assert.equal(evaluate(run).ok, true);
+  run.scope.costCeilingUsdMicros--;
+  rejected(evaluate(run), "budget_exhausted");
+  for (const cap of [0, 5_000_001]) {
+    run.scope.costCeilingUsdMicros = cap;
+    rejected(evaluate(run), "invalid_cost_ceiling");
+  }
+  for (const cap of [0.1, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    const controller = simulatedController(proposedRun());
+    run.scope.costCeilingUsdMicros = cap;
+    rejected(evaluate(run, controller), "invalid_request");
+  }
+});
+
+test("unrecognized pricing, protocol and model combinations fail even with a matching pin", () => {
+  for (const change of [
+    { pricingSha256: id("other-card") },
+    { model: "gpt-realtime" },
+    { model: "unknown" },
+    { protocol: "ga" },
+    { provider: "deterministic" },
+  ]) {
+    const run = proposedRun();
+    Object.assign(run.scope, change);
+    rejected(evaluate(run), "budget_unverified");
+  }
+  const run = proposedRun();
+  delete run.scope.pricingSha256;
+  rejected(evaluate(run), "budget_unverified");
+});
+
+test("compute-only, shared boot, absent TTS, missing prepared quotas and masked omissions fail closed", () => {
+  for (const cases of [
+    ["VA-B06"],
+    ["VA-A04", "VA-A01"],
+    ["VA-A01"],
+    ["VA-C07"],
+    ["VA-G08"],
+    ["VA-R06", "VA-B06"],
+    [...D2_CASE_IDS],
+  ]) {
+    rejected(evaluate(proposedRun(cases)), "budget_unverified");
+  }
+});
+
+test("sensitive and out-of-scope output is rejected without echoing data or field names", () => {
+  const run = proposedRun();
+  const controller = simulatedController(run);
+  const record = { caseId: "VA-R03", trace: ref("timeline") };
+  for (const extra of [
+    { caller_phone: "redacted" },
+    { raw_audio: "fixture" },
+    { transcript: "fixture" },
+    { raw_payload: "fixture" },
+    { otp: "123456" },
+    { address: "synthetic-location" },
+    { metadata: [{ api_key: "fixture" }] },
+    { callIdHash: "Bearer synthetic_token_0123456789" },
+    { providerSessionIdHash: "fixture@example.invalid" },
+    { trace: { ...ref("timeline"), uri: "https://example.invalid/audio" } },
+    { caseId: "VA-A04" },
+    { "untrusted-field-name": "untrusted-value" },
+  ]) {
+    rejected(
+      evaluate(run, controller, [record, { ...record, ...extra }]),
+      "unsafe_output",
+    );
+  }
+});
