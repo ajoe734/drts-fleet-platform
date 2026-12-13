@@ -94,7 +94,9 @@ def check_git(root, source, task):
     check_current_tooling(root, head)
     require(git("rev-parse", current + ":" + PACKAGE) == git("rev-parse", head + "^1:" + PACKAGE),
             "intervening tooling requires coordinated release")
-    paths = git("diff", "--name-only", head + "^1", head).splitlines()
+    # Report moves as deletion + addition. NUL-delimited status/path pairs
+    # preserve both paths verbatim, including whitespace in file names.
+    paths = git("diff", "--no-renames", "--name-status", "-z", head + "^1", head).split("\0")[1::2]
     require(paths and all(p.startswith(PACKAGE + "/") for p in paths), "not tooling only")
     return head
 

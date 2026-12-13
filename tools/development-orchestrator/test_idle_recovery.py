@@ -167,6 +167,58 @@ class Idle(unittest.TestCase):
                 run.assert_called_once()
 
 
+class ReleasePaths(unittest.TestCase):
+    def check_rename(self, source, destination):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        def git(*args):
+            return fixture_git(root, *args)
+
+        git("init", "-q")
+        git("config", "diff.renames", "true")
+        (root / rel.PACKAGE).mkdir(parents=True)
+        (root / rel.PACKAGE / "base").write_text("base")
+        (root / "apps").mkdir()
+        (root / source).write_text("rename fixture")
+        git("add", ".")
+        git("commit", "-qm", "active release")
+        git("mv", source, destination)
+        tree = git("write-tree")
+        candidate = git("commit-tree", tree, "-p", "HEAD", "-m", "candidate")
+        head = git("commit-tree", tree, "-p", "HEAD", "-m", "merged")
+        git("update-ref", "refs/remotes/origin/dev", head)
+        self.assertEqual(git("diff", "--name-status", "HEAD", head), f"R100\t{source}\t{destination}")
+
+        t = Idle.release()
+        t.update(candidate_sha=candidate, reviewed_sha=candidate, ci_sha=candidate, merge_sha=head)
+        t["acceptance_evidence"]["review_ci_merge"].update(
+            candidate_sha=candidate, reviewed_sha=candidate, ci_sha=candidate, merge_sha=head, tree=tree)
+        t["worker_outcomes"]["rev"]["candidate_sha"] = candidate
+        run = rel.run
+        def github(*args, **kwargs):
+            if args[:3] == ("gh", "pr", "view"):
+                return json.dumps(dict(url=t["pr_url"], state="MERGED", baseRefName="dev",
+                                       headRefOid=candidate, mergeCommit={"oid": head}))
+            if args[:3] == ("gh", "pr", "checks"):
+                return json.dumps([dict(name="orchestrator-tests", bucket="pass")])
+            self.assertEqual(args[0], "git")
+            return run(*args, **kwargs)
+        with patch.object(rel, "run", side_effect=github):
+            self.assertEqual(rel.check_git(root, root, t), head)
+
+    def test_rename_into_tooling_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "not tooling only"):
+            self.check_rename("apps/example.txt", rel.PACKAGE + "/example.txt")
+
+    def test_rename_out_of_tooling_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "not tooling only"):
+            self.check_rename(rel.PACKAGE + "/example.txt", "apps/example.txt")
+
+    def test_rename_inside_tooling_allowed(self):
+        self.check_rename(rel.PACKAGE + "/example.txt", rel.PACKAGE + "/renamed.txt")
+
+
 class IdleCI(unittest.TestCase):
     def setUp(self):
         from test_chair_review import CandidateCiResumeTests
