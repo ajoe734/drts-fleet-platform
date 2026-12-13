@@ -1088,8 +1088,26 @@ class DispatchSafetyTests(unittest.TestCase):
     def test_task_retry_unchanged(self):
         self._check_task_retry({}, ("codex", "owned_in_progress_dispatch"))
 
-    def _check_task_model_probe(self, task, *, change=None, request_change=None):
-        self._task_tick_setup(task)
+    def test_task_retry_same_owner_new_reason(self):
+        self._check_task_retry({"status": "todo"}, ("codex", "owned_ready_dispatch"))
+
+    def test_task_retry_same_owner_new_generation(self):
+        self._check_task_retry({"candidate_generation": "new"}, ("codex", "owned_in_progress_dispatch"))
+
+    def test_task_retry_acceptance_keeps_original_event_and_budget(self):
+        event_id = self._task_retry_after_disk_wait(requested_task())
+        for seconds in (65, 67):
+            state = self._chair_tick(seconds)
+            worker, = (w for w in state["workers"].values() if w["status"] == "running")
+            self.assertEqual((worker["queue_event_id"], worker["attempt_count"], worker["retry_count"]),
+                             (event_id, 2, 1))
+            self.assertEqual(self.spawn.call_count, 2)
+
+    def _check_task_model_probe(self, task, *, change=None, request_change=None, retry=False):
+        if retry:
+            self._task_retry_after_disk_wait(task)
+        else:
+            self._task_tick_setup(task)
         original_probe = self.probe.side_effect
         starts = []
 
@@ -1104,11 +1122,11 @@ class DispatchSafetyTests(unittest.TestCase):
             return result
 
         self.probe.side_effect = probe
-        state = self._chair_tick(0)
-        self.assertEqual(starts, [0])
+        state = self._chair_tick(65 if retry else 0)
+        self.assertEqual(starts, [int(retry)])
         if change or request_change:
-            self.assertEqual(self.spawn.call_count, 0)
-            self.assertFalse(state["workers"])
+            self.assertEqual(self.spawn.call_count, int(retry))
+            self.assertFalse(any(runtime.is_active_worker(w) for w in state["workers"].values()))
             self.assertFalse(state["queue"]["events"])
         else:
             self.spawn.assert_called_once()
@@ -1127,6 +1145,10 @@ class DispatchSafetyTests(unittest.TestCase):
 
     def test_task_model_probe_acceptance_replaced(self):
         self._check_task_model_probe(requested_task(), request_change={"request_id": "request-2"})
+        worker, = self._chair_tick(2)["workers"].values()
+        self.assertEqual(worker["request_snapshot"]["metadata"]["task"]["acceptance_review_request"]["request_id"],
+                         "request-2")
+        self.spawn.assert_called_once()
 
     def test_task_model_probe_acceptance_gated(self):
         self._check_task_model_probe(requested_task(), change={"external_gate": True})
@@ -1139,6 +1161,9 @@ class DispatchSafetyTests(unittest.TestCase):
 
     def test_task_model_probe_review_generation_only(self):
         self._check_task_model_probe(self._review_task(), change={"candidate_generation": "next"})
+        worker, = self._chair_tick(2)["workers"].values()
+        self.assertEqual(worker["request_snapshot"]["metadata"]["dispatch_candidate_generation"], "next")
+        self.spawn.assert_called_once()
 
     def test_task_model_probe_review_integrating(self):
         self._check_task_model_probe(self._review_task(), change={"status": "integrating"})
@@ -1151,6 +1176,32 @@ class DispatchSafetyTests(unittest.TestCase):
 
     def test_task_model_probe_owner_unchanged(self):
         self._check_task_model_probe({"id": "T", "owner": "Codex", "status": "in_progress"})
+
+    def test_task_model_probe_reviewer_no_longer_eligible(self):
+        self._check_task_model_probe(self._review_task(), change={"eligible_agents": {"owner": ["Codex2"], "reviewer": []}})
+
+    def test_task_model_probe_owner_retry_blocked(self):
+        self._check_task_model_probe({"id": "T", "owner": "Codex", "status": "in_progress"},
+                                     change={"status": "blocked"}, retry=True)
+
+    def test_task_model_probe_acceptance_retry_gated(self):
+        self._check_task_model_probe(requested_task(), change={"external_gate": True}, retry=True)
+
+    def test_task_environment_prepared_after_candidate_changed(self):
+        task = self._review_task()
+        self._task_tick_setup(task)
+        prepare = codex.apply_worker_unit_env
+
+        def finish_preparation(*args):
+            unit = prepare(*args)
+            task["candidate_generation"] = "next"
+            return unit
+
+        with mock.patch.object(codex, "apply_worker_unit_env", side_effect=finish_preparation) as prepare_env:
+            state = self._chair_tick(0)
+        prepare_env.assert_called_once()
+        self.assertEqual(self.spawn.call_count, 0)
+        self.assertFalse(state["queue"]["events"])
 
     def _enqueue_owned_job(self):
         self.task = {"id": "T", "owner": "Codex", "status": "in_progress"}
