@@ -3333,3 +3333,179 @@ describe("Round 12 Finding 3: busy protection on driver online/offline (service 
     expect(sysCleared.bindingState).toBe("not_bound");
   });
 });
+
+describe("PlatformPresenceRepository SQL parameter type consistency (PG 42P08 regression)", () => {
+  function findParameterTypeConflicts(sql: string): string[] {
+    const varcharColumns = [
+      "driver_id",
+      "platform_code",
+      "account_id",
+      "online_status",
+      "eligibility",
+    ];
+    const paramTypes = new Map<string, Set<string>>();
+    const addType = (param: string, type: string) => {
+      let set = paramTypes.get(param);
+      if (!set) {
+        set = new Set<string>();
+        paramTypes.set(param, set);
+      }
+      set.add(type);
+    };
+
+    for (const match of sql.matchAll(/(\$\d+)::([a-zA-Z_][a-zA-Z0-9_]*)/g)) {
+      addType(match[1]!, match[2]!.toLowerCase());
+    }
+
+    const varcharAssignRegex = new RegExp(
+      `\\b(?:${varcharColumns.join("|")})\\s*=\\s*(\\$\\d+)(?!::)`,
+      "g",
+    );
+    for (const match of sql.matchAll(varcharAssignRegex)) {
+      addType(match[1]!, "varchar");
+    }
+
+    const conflicts: string[] = [];
+    for (const [param, types] of paramTypes.entries()) {
+      if (types.size > 1) {
+        conflicts.push(`${param}: ${[...types].sort().join(" vs ")}`);
+      }
+    }
+    return conflicts;
+  }
+
+  it("emits consistent PG parameter types without untyped varchar vs ::text 42P08 conflicts across all conditional mutations", async () => {
+    const capturedQueries: Array<{ method: string; sql: string }> = [];
+    let currentMethod = "unknown";
+    const nowIso = "2026-12-13T14:00:00.000Z";
+    const mockDb = {
+      isEnabled: () => true,
+      query: async (sql: string) => {
+        capturedQueries.push({ method: currentMethod, sql });
+        return {
+          rows: [
+            {
+              driver_id: "driver-sql-type-check",
+              platform_code: "forwarder_sandbox",
+              account_id: "sandbox-sql-type-check",
+              online_status: "offline",
+              eligibility: "eligible",
+              token_expires_at: null,
+              reauth_required: false,
+              last_online_at: null,
+              last_offline_at: new Date(nowIso),
+              last_heartbeat_at: null,
+              updated_at: new Date(nowIso),
+              record: {
+                _bindingEpoch: "epoch-1",
+                _rowVersion: 1,
+              },
+            },
+          ],
+          rowCount: 1,
+        };
+      },
+    } as unknown as DatabaseService;
+
+    const repo = new PlatformPresenceRepository(mockDb);
+    const baseRecord = {
+      driverId: "driver-sql-type-check",
+      platformCode: "forwarder_sandbox" as const,
+      accountId: "sandbox-sql-type-check",
+      status: "offline" as const,
+      eligibility: "eligible" as const,
+      tokenExpiresAt: null,
+      reauthRequired: false,
+      lastOnlineAt: null,
+      lastOfflineAt: nowIso,
+      lastHeartbeatAt: null,
+      updatedAt: nowIso,
+    };
+
+    currentMethod = "bindIfUnbound";
+    await repo.bindIfUnbound(baseRecord);
+
+    currentMethod = "updateStatusWhileBound(online+expiry)";
+    await repo.updateStatusWhileBound({
+      driverId: baseRecord.driverId,
+      platformCode: baseRecord.platformCode,
+      expectedAccountId: "sandbox-sql-type-check",
+      expectedToken: { bindingEpoch: "epoch-1", rowVersion: 1 },
+      status: "online",
+      tokenExpiresAt: "2026-12-16T14:00:00.000Z",
+      reauthRequired: false,
+      reauthCutoff: nowIso,
+      nowIso,
+    });
+
+    currentMethod = "updateStatusWhileBound(online)";
+    await repo.updateStatusWhileBound({
+      driverId: baseRecord.driverId,
+      platformCode: baseRecord.platformCode,
+      expectedAccountId: "sandbox-sql-type-check",
+      expectedToken: { bindingEpoch: "epoch-1", rowVersion: 1 },
+      status: "online",
+      rejectIfBusy: true,
+      reauthCutoff: nowIso,
+      nowIso,
+    });
+
+    currentMethod = "updateStatusWhileBound(offline)";
+    await repo.updateStatusWhileBound({
+      driverId: baseRecord.driverId,
+      platformCode: baseRecord.platformCode,
+      expectedAccountId: "sandbox-sql-type-check",
+      expectedToken: { bindingEpoch: "epoch-1", rowVersion: 1 },
+      status: "offline",
+      rejectIfBusy: true,
+      reauthCutoff: nowIso,
+      nowIso,
+    });
+
+    currentMethod = "updateStatusWhileBound(busy)";
+    await repo.updateStatusWhileBound({
+      driverId: baseRecord.driverId,
+      platformCode: baseRecord.platformCode,
+      expectedAccountId: "sandbox-sql-type-check",
+      expectedToken: { bindingEpoch: "epoch-1", rowVersion: 1 },
+      status: "busy",
+      reauthCutoff: nowIso,
+      nowIso,
+    });
+
+    currentMethod = "updateHeartbeatWhileBound";
+    await repo.updateHeartbeatWhileBound({
+      driverId: baseRecord.driverId,
+      platformCode: baseRecord.platformCode,
+      expectedAccountId: "sandbox-sql-type-check",
+      expectedToken: { bindingEpoch: "epoch-1", rowVersion: 1 },
+      heartbeatAt: nowIso,
+      reauthRequired: false,
+    });
+
+    currentMethod = "unbindBoundAccount";
+    await repo.unbindBoundAccount(
+      { ...baseRecord, accountId: null },
+      "sandbox-sql-type-check",
+      { bindingEpoch: "epoch-1", rowVersion: 1 },
+    );
+
+    currentMethod = "unbindBoundAccount(rejectIfBusy)";
+    await repo.unbindBoundAccount(
+      { ...baseRecord, accountId: null },
+      "sandbox-sql-type-check",
+      { bindingEpoch: "epoch-1", rowVersion: 1 },
+      { rejectIfBusy: true },
+    );
+
+    expect(capturedQueries).toHaveLength(8);
+    const conflictsByMethod = capturedQueries
+      .map(({ method, sql }) => ({
+        method,
+        conflicts: findParameterTypeConflicts(sql),
+      }))
+      .filter((entry) => entry.conflicts.length > 0);
+
+    expect(conflictsByMethod).toEqual([]);
+  });
+});

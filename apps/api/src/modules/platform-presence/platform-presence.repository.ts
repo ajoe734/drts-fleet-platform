@@ -482,8 +482,8 @@ export class PlatformPresenceRepository {
       `UPDATE ops.phase1_platform_presence
        SET
          account_id = NULL,
-         online_status = $4,
-         eligibility = $5,
+         online_status = $4::text,
+         eligibility = $5::text,
          token_expires_at = NULL,
          reauth_required = false,
          last_offline_at = $6::timestamptz,
