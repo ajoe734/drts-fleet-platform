@@ -2335,7 +2335,9 @@ def start_worker_for_request(
     ):
         return False, CODEX_DISPATCH_PAUSED, None
     admission_state = state
-    if parent_run_id and request.reason == "chair_review:approval_triage":
+    if parent_run_id and queue_event_id and (
+        adapter_name == "codex" or request.reason == "chair_review:approval_triage"
+    ):
         # The retry replaces the exited attempt in its reserved slot. All
         # other workers and resource limits still count toward admission.
         workers = state.get("workers", {})
