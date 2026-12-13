@@ -66,19 +66,6 @@ class Idle(unittest.TestCase):
         self.check()
         self.dependency_ready_blocked_task_records.assert_not_called()
 
-    def test_recheck_only_explicit_candidate_ci(self):
-        rec = {"candidate_ci_recovery": {"candidate_sha": "a"*40}, "task": self.board["tasks"][0],
-               "task_id": "TASK"}
-        self.dependency_ready_blocked_task_records.return_value = [rec]
-        self.board["blockers"] = [{"task_id": "TASK", "status": "open"}]
-        self.check()
-        self.apply_chair_candidate_ci_resume_action.assert_not_called()
-        self.board["blockers"][0]["kind"] = "candidate_ci"
-        self.state["deadlock_recovery"]["idle"]["checked_at"] = past(302)
-        self.check()
-        self.apply_chair_candidate_ci_resume_action.assert_called_once()
-        self.assertTrue(self.apply_chair_candidate_ci_resume_action.call_args.kwargs["automatic"])
-
     def test_retry_only_unserved_chair_when_lane_available(self):
         self.dependency_ready_blocked_task_records.return_value = [{"task_id": "T"}]
         self.state["chair_review"] = {"blocked": {"reason": "blocked_task_triage", "blocked_at": past(600)},
@@ -216,6 +203,71 @@ class IdleCI(unittest.TestCase):
 
     def test_launch_failures_do_not_alternate_or_starve_ci(self):
         self.check_offers(subprocess.CalledProcessError(1, "systemd-run"))
+
+    def test_green_observation_waits_for_explicit_chair_decision(self):
+        before = self.fixture.path.read_bytes()
+        with patch.object(github_bus, "gh_json", side_effect=self.fixture.observe) as reads:
+            self.check()
+            self.assertEqual(reads.call_count, 2)
+            self.assertEqual(self.fixture.path.read_bytes(), before)
+            self.assertTrue(rt.apply_chair_parent_resume_action(self.config, {}, self.action))
+            self.assertEqual(reads.call_count, 4)
+        board = rt.load_status(self.config)
+        self.assertEqual(board["tasks"][-1]["status"], "review")
+        self.assertEqual(board["blockers"][0]["status"], "resolved")
+
+    def test_system_hold_during_idle_ci_observation_remains_blocked(self):
+        def observe(args):
+            result = self.fixture.observe(args)
+            if args[0] == "api":
+                hold = rt.run_task_board_command(
+                    self.config, "system-block", [self.action["task_id"], "maintenance"],
+                    environ={"AI_NAME": "Supervisor"})
+                self.assertTrue(hold.ok, hold.error)
+            return result
+        with patch.object(github_bus, "gh_json", side_effect=observe):
+            self.check()
+        board = rt.load_status(self.config)
+        current = board["tasks"][-1]
+        self.assertEqual((current["status"], current["next"]), ("blocked", "maintenance"))
+        self.assertEqual(board["blockers"][0]["status"], "open")
+
+    def test_legacy_or_empty_blockers_never_polled_by_idle(self):
+        original = self.board["blockers"][0]
+        legacy = {k: v for k, v in original.items() if k not in ("kind", "candidate_ci_identity")}
+        for rows in ([], [legacy], [dict(legacy, status="OPEN")],
+                     [original, {"task_id": original["task_id"], "kind": "general", "status": "OPEN"}]):
+            with self.subTest(rows=rows):
+                self.board["blockers"] = rows
+                self.state["deadlock_recovery"]["idle"] = {"since": past(301)}
+                self.fixture.path.write_text(json.dumps(self.board))
+                before = self.fixture.path.read_bytes()
+                with patch.object(github_bus, "gh_json", side_effect=self.fixture.observe) as reads:
+                    self.check()
+                    self.assertEqual(rt.load_status(self.config)["tasks"][-1]["status"], "blocked")
+                    self.assertEqual(self.fixture.path.read_bytes(), before)
+                    reads.assert_not_called()
+
+    def test_dirty_pr_stays_blocked(self):
+        before = self.fixture.path.read_bytes()
+        self.fixture.pr["mergeStateStatus"] = "DIRTY"
+        with patch.object(github_bus, "gh_json", side_effect=self.fixture.observe) as reads:
+            self.check()
+        self.assertEqual(reads.call_count, 2)
+        self.assertEqual(self.fixture.path.read_bytes(), before)
+
+    def test_uppercase_typed_wait_is_observed_without_duplicate_log_or_resume(self):
+        self.board["blockers"][0]["status"] = "OPEN"
+        self.fixture.path.write_text(json.dumps(self.board))
+        before = self.fixture.path.read_bytes()
+        with patch.object(github_bus, "gh_json", side_effect=self.fixture.observe) as reads:
+            self.check()
+            self.check()
+        self.assertEqual(reads.call_count, 4)
+        self.assertEqual(self.fixture.path.read_bytes(), before)
+        rows = [json.loads(line) for line in self.fixture.runtime_log.read_text().splitlines()]
+        self.assertEqual([r["task_id"] for r in rows if r["type"] == "idle_ci_observed"],
+                         [self.action["task_id"]])
 
 
 class DispatchClock(unittest.TestCase):

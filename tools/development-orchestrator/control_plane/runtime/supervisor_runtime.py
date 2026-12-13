@@ -82,6 +82,7 @@ from control_plane.domain.chair_policy import (
     candidate_ci_recovery_identity,
     normalize_review_defaults as normalize_domain_review_defaults,
     open_blocker_fingerprint,
+    open_task_blockers,
 )
 from control_plane.infra.approval_repo import load_approval_state
 from control_plane.domain.task_records import (
@@ -9066,6 +9067,26 @@ def apply_chair_parent_resume_action(
     return True
 
 
+def verified_candidate_ci_url(config: dict, parent: dict, identity: dict) -> str | None:
+    """Read the bound PR's own successful workflows without changing the board."""
+    repo = infer_repo_slug(config, {})
+    pr = bound_task_pr(parent, identity["candidate_branch"], identity["candidate_sha"])
+    if not repo or not pr:
+        return None
+    try:
+        observation = candidate_pr_observation(repo, int(pr["number"]))
+        if (
+            observation.get("url") != identity["pr_url"]
+            or observation.get("headRefOid") != identity["candidate_sha"]
+            or observation.get("headRefName") != identity["candidate_branch"]
+        ):
+            return None
+        succeeded, ci_url = candidate_ci_recovery_observation_succeeded(observation)
+    except (GitHubBusError, ValueError, TypeError):
+        return None
+    return ci_url if succeeded else None
+
+
 def apply_chair_candidate_ci_resume_action(
     config: dict[str, Any],
     status: dict[str, Any],
@@ -9073,7 +9094,6 @@ def apply_chair_candidate_ci_resume_action(
     action: dict[str, Any],
     chair_reason: str,
     dependency_done_statuses: set[str],
-    *, automatic: bool = False,
 ) -> bool:
     """Restore the original review route after a verified CI recovery.
 
@@ -9095,25 +9115,11 @@ def apply_chair_candidate_ci_resume_action(
     if recovery is None or action.get("blocker_fingerprint") != recovery["blocker_fingerprint"]:
         return False
     fingerprint = recovery["blocker_fingerprint"]
-    repo = infer_repo_slug(config, {})
-    pr = bound_task_pr(parent, identity["candidate_branch"], identity["candidate_sha"])
-    if not repo or not pr:
+    snapshot = claim_snapshot(parent)
+    ci_url = verified_candidate_ci_url(config, parent, identity)
+    if not ci_url:
         return False
-    try:
-        observation = candidate_pr_observation(repo, int(pr["number"]))
-        if (
-            observation.get("url") != identity["pr_url"]
-            or observation.get("headRefOid") != identity["candidate_sha"]
-            or observation.get("headRefName") != identity["candidate_branch"]
-        ):
-            return False
-        succeeded, ci_url = candidate_ci_recovery_observation_succeeded(observation)
-    except (GitHubBusError, ValueError, TypeError):
-        return False
-    if not succeeded:
-        return False
-    actor = "Supervisor" if automatic else "Chairman"
-    message = brief_reason_text(f"{actor} restored review after candidate CI recovered: {chair_reason}", max_length=280)
+    message = brief_reason_text(f"Chairman restored review after candidate CI recovered: {chair_reason}", max_length=280)
     # The board transaction re-checks identity, handoff and blocker set under its lock.
     result = run_task_board_command(
         config,
@@ -9122,6 +9128,7 @@ def apply_chair_candidate_ci_resume_action(
         environ={
             "AI_NAME": "Supervisor",
             "TASK_RESUME_BASIS": CANDIDATE_CI_RECOVERED,
+            "TASK_CLAIM_SNAPSHOT": snapshot,
             "TASK_RESUME_CANDIDATE_IDENTITY_JSON": json.dumps(identity),
             "TASK_RESUME_BLOCKER_FINGERPRINT": fingerprint,
             "TASK_RESUME_CHAIR_PR_URL": str(action["pr_url"]),
@@ -9141,7 +9148,7 @@ def apply_chair_candidate_ci_resume_action(
     write_activity_log(
         config,
         {
-            "type": "idle_ci_resumed" if automatic else "chair_parent_resume_applied",
+            "type": "chair_parent_resume_applied",
             "task_id": task_id,
             "resume_basis": CANDIDATE_CI_RECOVERED,
             "candidate_sha": identity["candidate_sha"],
@@ -9957,26 +9964,33 @@ def idle_recovery(config: dict, state: dict, status: dict, report: dict, *, busy
         return False
     offered = offer_tooling_release(config, state, status, approvals)
     records = dependency_ready_blocked_task_records(config, status, limit=None)
-    done = set(ReadyDispatchPolicy.from_config(config).dependency_done_statuses)
     eligible = []
     for rec in records:
-        context = rec.get("candidate_ci_recovery")
-        if context and not rec["task"].get("helper_parent") and all(
-            row.get("kind") == "candidate_ci" for row in status.get("blockers", [])
-            if row.get("task_id") == rec["task_id"] and row.get("status") == "open"
-        ):
+        if not rec.get("candidate_ci_recovery") or rec["task"].get("helper_parent"):
+            continue
+        rows = open_task_blockers(status.get("blockers"), rec["task_id"])
+        if rows and all(row.get("kind") == "candidate_ci" for row in rows):
             eligible.append(rec)
-    # Apply only a typed CI blocker. The same PR is read live and the entire
-    # candidate, dependency and blocker snapshot checked again under board lock.
+    # The bus owns CI evidence. Only an explicit Chair action may resume
+    # review, and it must observe GitHub again regardless of this result.
     if eligible:
         index = clock.get("ci_cursor", 0) % len(eligible)
         clock["ci_cursor"] = index + 1
         rec = eligible[index]
-        action = dict(rec["candidate_ci_recovery"], resume_basis=CANDIDATE_CI_RECOVERED)
-        if apply_chair_candidate_ci_resume_action(
-                config, status, rec["task"], action, "idle CI recheck", done, automatic=True):
-            recovery.pop("idle", None)
-            return True
+        identity = rec["candidate_ci_recovery"]
+        ci_url = verified_candidate_ci_url(config, rec["task"], identity)
+        observed = clock.setdefault("ci_observations", {})
+        key = rec["task_id"]
+        evidence = [identity["candidate_generation"], identity["blocker_fingerprint"], ci_url]
+        if not ci_url:
+            observed.pop(key, None)
+        elif observed.get(key) != evidence:
+            observed[key] = evidence
+            write_activity_log(config, {
+                "type": "idle_ci_observed", "task_id": key, "ci_run_url": ci_url,
+                "candidate_sha": identity["candidate_sha"], "candidate_generation": identity["candidate_generation"],
+                "message": "Candidate CI passed. The task remains blocked for Chair review.",
+            })
 
     signature = operational_review_fingerprint(status, approvals, state)
     if signature != clock.get("signature"):
