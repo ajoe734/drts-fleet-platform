@@ -586,12 +586,12 @@ class DispatchSafetyTests(unittest.TestCase):
         runtime.save_runtime_state(self.config, state)
         self._assert_retired_approval(self._chair_tick(151), worker["queue_event_id"], 1)
 
-    def _check_model_probe_approval(self, *, retry=False, resolve=True, other=None):
+    def _check_model_probe_approval(self, *, retry=False, resolve=True, other=None, compatible=True):
         if retry:
             self._chair_timeout_retry()
             self._chair_tick(68)
         else:
-            self._chair_setup(rotation=1)
+            self._chair_setup(rotation=1 if compatible else 0)
             self._add_approval("A")
             if other == "briefed":
                 self._add_approval("B")
@@ -630,6 +630,9 @@ class DispatchSafetyTests(unittest.TestCase):
     def test_chair_model_probe_resolved_before_first_launch(self):
         self._check_model_probe_approval()
 
+    def test_chair_model_probe_resolved_during_failed_preflight(self):
+        self._check_model_probe_approval(compatible=False)
+
     def test_chair_model_probe_resolved_before_retry(self):
         self._check_model_probe_approval(retry=True)
 
@@ -644,6 +647,22 @@ class DispatchSafetyTests(unittest.TestCase):
 
     def test_chair_model_probe_late_id_requires_new_briefing(self):
         self._check_model_probe_approval(other="late")
+
+    def test_chair_resolved_during_worker_environment_preparation(self):
+        self._chair_setup(rotation=1)
+        prepare = codex.apply_worker_unit_env
+
+        def finish_preparation(*args):
+            unit = prepare(*args)
+            runtime.resolve_approval(self.config, "A", decision="deny")
+            return unit
+
+        with mock.patch.object(codex, "apply_worker_unit_env", side_effect=finish_preparation):
+            state = self._chair_tick(0, approval=True)
+        event_id, = (c.args[1]["queue_event_id"] for c in self.activity.call_args_list
+                     if c.args[1]["type"] == "chair_review_queued")
+        self.spawn.assert_not_called()
+        self._assert_retired_approval(state, event_id, 0)
 
     def test_chair_approval_resolved_before_due_retry(self):
         original = self._chair_scheduled_retry()
