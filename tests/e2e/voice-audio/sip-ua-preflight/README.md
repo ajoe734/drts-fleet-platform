@@ -31,23 +31,29 @@ const checked = validateConfig(root, plan);
 
 ## 離線重跑與驗收
 
-從 repo 根目錄執行。Node 測試在暫存目錄建立合成檔案並於結束時移除，實際呼叫兩個公開函式。下列 Vitest 命令只列出檔案。
+從 repo 根目錄執行。Node 測試在暫存目錄建立合成檔案並於結束時移除，實際呼叫兩個公開函式。
+根層 [Vitest](../../../../vitest.config.ts) 在 e2e 只收 `**/*.test.ts`。
+[`config.node.test.ts`](./config.node.test.ts) 是一個 Vitest 案例，使用空環境執行同目錄的 [14 項 Node 測試](./config.test.mjs)。
+Node 在同一子程序內執行全部案例，逾 15 秒終止，外層限時 20 秒。
+須退出 0、TAP 逐項回報 1 到 14 全部成功，且計畫與統計完整、零失敗、零取消、零跳過、零待辦。日後增減案例時須同步更新入口的預期數量。
 
 ```bash
 set -eo pipefail
 d=tests/e2e/voice-audio/sip-ua-preflight
 timeout 30s node --test "$d/config.test.mjs"
 timeout 55s node --test tests/e2e/voice-audio/*/*.test.mjs tests/fixtures/voice-audio-e2e/*.test.mjs
+timeout 45s pnpm run test:unit "$d/config.node.test.ts" --reporter=verbose
+timeout 90s pnpm run test:unit tests/e2e/voice-audio/api-db/{dispatch,handoff,postgres-run,readback}.test.ts "$d/config.node.test.ts" --maxWorkers=2
 timeout 40s pnpm exec vitest list --filesOnly \
   --exclude tests/integration/unattended-voice-postgres.integration.test.ts \
   --exclude 'tests/integration/system-remediation/sr-leave-be-001/**' \
   --exclude tests/e2e/system-remediation/sr-host-fe-001/host-api-sql-acceptance.test.ts \
-  | awk '/^tests\/e2e\/voice-audio\// {print; v++} /\/sip-ua-preflight\// {s++} END {print NR, v+0, s+0}'
+  | awk '/^tests\/e2e\/voice-audio\// {print; v++} /\/sip-ua-preflight\// {s++} END {print NR, v+0, s+0; exit (s != 1)}'
 timeout 35s pnpm exec eslint "$d" --max-warnings=0
 timeout 25s pnpm exec prettier --check "$d"
 ```
 
-實作與測試版本 `5426228cda57c018b059d5792cae2da4080c0b29`，Node 22.23.2、Vitest 4.1.4。
+配置與 Node 測試沿用 `5426228cda57c018b059d5792cae2da4080c0b29`。Vitest 入口及以下本機重驗使用 `adef8b2c52b98f5f2e743825535539a9b8e079ac`、Node 22.23.2、Vitest 4.1.4。
 新功能在原基底沒有前版。下表的舊版是開發中實際重現問題的提交。
 
 | 驗收項或觸發情境           | 依據與驗證結果                                                                                                                                                                                                                                                    | 待驗範圍                                |
@@ -56,12 +62,20 @@ timeout 25s pnpm exec prettier --check "$d"
 | SIP、ARI、Stasis、RTP 隔離 | `config.test.mjs` 驗模板正例，變更位址、網段、埠、codec、路由、參數、回程設定及 RTP 界限皆拒絕。                                                                                                                                                                  | 實際綁定與通話留給 hosted。             |
 | 模組、目錄與一致性         | 逐一移除 41 個模組，測試多餘模組、空檔、硬連結、符號連結、目錄逸出與指令注入。`9a97df04c` 的 `node --test --test-name-pattern refuses` 兩例失敗（退出 1）。補查不可執行 daemon 與未列函式庫後兩例通過。                                                           | runner 維持獨占，負責寫入時的檔案保護。 |
 | 憑證介面                   | 測試核對 `runnerOnly`、`0600`、模板無密碼、拒絕合成注入且錯誤訊息不回顯。                                                                                                                                                                                         | 未接觸真實憑證。                        |
-| 測試收集                   | 上述兩個 Node 命令分別通過 14/14、192/192，零跳過，退出 0。Vitest 列檔退出 0，全部 1250、voice-audio 5、本模組 **0**。                                                                                                                                            | 現有 CI 尚未收集本檔。                  |
-| 同版交付                   | 保留 Codex2 獨審、同 SHA CI 與獨立 dev 合併紀錄。                                                                                                                                                                                                                 | 待補收集入口後交審。                    |
+| 測試收集                   | `1e5c2db4292ba04468a41a923f640b7b9d17e600` 套用 CI 排除條件後列出 1250 檔，voice-audio 5，本目錄 0。加入入口後分別為 1251、6、1。兩版列檔皆退出 0，以上命令另要求本目錄正好一檔。                                                                                 | 檔數隨 checkout 改變。                  |
+| 離線執行                   | 兩個 Node 命令分別通過 14/14、192/192。根層 `test:unit` 單跑入口通過 1/1，合跑 5 個離線檔通過 337/337，均零跳過、退出 0。                                                                                                                                         | 未選取 hosted PG 測試。                 |
+| 入口誤判                   | 暫存目錄保留入口原碼，只替換子程序的測試檔。14 項成功的對照組通過。失敗、取消、跳過、待辦、逾時、異常退出、訊號、空輸出、13 或 15 項，以及缺 TAP 計畫、單筆結果、總數或待辦統計的 14 組負例均被拒絕。                                                             | 獨立探針退出 0，未計入配置測試。        |
+| 同版交付                   | 交給 Codex2 獨審，由 GitHub bus 核對同一 SHA 的 CI 與獨立 dev 合併紀錄。                                                                                                                                                                                          | 待審查、CI 及合併。                     |
 
-[CI](../../../../.github/workflows/ci.yml) 與 [integration CI](../../../../.github/workflows/ci-integ.yml) 的根層分片和 [Vitest 設定](../../../../vitest.config.ts) 在 e2e 只收 `**/*.test.ts`。
+### 兩套 CI 的收集方式
+
+[CI 的 `product_root_unit`](../../../../.github/workflows/ci.yml#L411-L475) 與
+[整合 CI 的 `unit-shard`](../../../../.github/workflows/ci-integ.yml#L1254-L1369) 採用相同的根層排除條件。
+本機分別取兩套 workflow 的參數列檔，與各自彙整步驟的 [`discover_manifest`](../../../../tools/ci/verify_unit_partition_coverage.py) 比對，差集皆為空。
+兩組參數各自單跑入口皆通過。以 Vitest 的 `BaseSequencer.shard` 對清單分片，四片各 313、313、313、312 檔，入口僅在第 2 片。
+這是本機收集與選跑結果。非草稿的 `dev` PR 由整合 CI 執行根層分片，CI 會[檢查委派結果](../../../../.github/workflows/ci.yml#L571-L592)。
+
 `Verify SIP audio spike offline` 只收 #3850 的 Python 模組，本 checkout 實跑步驟回報目錄不存在、略過、退出 0。
-需由 Supervisor 協調本目錄額外的 Vitest 入口，限時呼叫同一 Node 測試並核對執行數、失敗與跳過。單獨執行 Node 的數字只代表本機結果。
 
 依[執行計畫 A0](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)，
 `VOICE-E2E-ASTERISK-001` 保留啟停、readiness、timing test、通道、橋接、ExternalMedia 與清場。
