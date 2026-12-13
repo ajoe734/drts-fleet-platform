@@ -175,6 +175,79 @@ class DiskGuardTests(unittest.TestCase):
         old = time.time() - seconds
         os.utime(marker, (old, old))
 
+    def test_archive_streams_staged_and_unstaged_patch_bytes_verbatim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            self._init_repo(root)
+            _git(root, "config", "core.autocrlf", "false")
+            # Git treats non-NUL bytes as text, even when they are invalid UTF-8.
+            (root / "README.md").write_bytes(b"staged \xff\r\n")
+            (root / "image").write_bytes(b"binary\x00\xff")
+            _git(root, "add", "README.md", "image")
+            (root / "README.md").write_bytes(b"unstaged \xfe\r\n")
+            archive, warnings = worktree_maintenance._archive_dirty_worktree(
+                root, {"archive_root": str(Path(tmpdir) / "archive")},
+            )
+            self.assertEqual(warnings, [])
+            self.assertIsNotNone(archive)
+            for flags, filename, marker in [
+                ([], "git-diff.patch", b"unstaged \xfe\r\n"),
+                (["--cached"], "git-diff-cached.patch", b"staged \xff\r\n"),
+            ]:
+                expected = subprocess.check_output(["git", "diff", *flags, "--binary", "--full-index"], cwd=root)
+                self.assertIn(marker, expected)
+                self.assertEqual((archive / filename).read_bytes(), expected)
+
+    def test_failed_archive_keeps_dirty_worktree_and_continues_sweep(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            self._init_repo(root)
+            dirty, clean = root / "dirty", root / "clean"
+            for path in (dirty, clean):
+                _git(root, "worktree", "add", "--detach", str(path), "dev")
+            (dirty / "scratch").write_bytes(b"keep \xff\r\n")
+            with mock.patch.object(worktree_maintenance.os, "fsync", side_effect=OSError("disk full")):
+                outcome = worktree_maintenance.release_inactive_worker_worktrees(
+                    self._repo_config(root), {"workers": {}}, {"archive_root": str(Path(tmpdir) / "archive")},
+                )
+            self.assertEqual(outcome["failed"], 1)
+            self.assertEqual(outcome["removed"], 1)
+            self.assertEqual(outcome["archived"], 0)
+            self.assertIn("disk full", str(outcome["errors"]))
+            self.assertFalse(clean.exists())
+            self.assertEqual((dirty / "scratch").read_bytes(), b"keep \xff\r\n")
+
+    def test_snapshot_command_copy_and_manifest_failures_never_authorize_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            self._init_repo(root)
+            dirty = root / "dirty"
+            _git(root, "worktree", "add", "--detach", str(dirty), "dev")
+            (dirty / "scratch").write_bytes(b"local-only")
+            run = subprocess.run
+
+            def fail_snapshot(*args, **kwargs):
+                if "stdout" in kwargs and kwargs["stdout"] is not None:
+                    raise subprocess.CalledProcessError(1, args[0])
+                return run(*args, **kwargs)
+
+            for failure in (
+                mock.patch.object(subprocess, "run", side_effect=fail_snapshot),
+                mock.patch.object(worktree_maintenance.shutil, "copy2", side_effect=OSError("copy failed")),
+                mock.patch.object(Path, "write_text", side_effect=OSError("manifest failed")),
+            ):
+                with self.subTest(failure=failure), failure:
+                    outcome = worktree_maintenance._cleanup_registered_worktree(
+                        root, dirty, {"archive_root": str(Path(tmpdir) / "archive"), "remove_dirty_worktrees": True},
+                    )
+                    self.assertFalse(outcome["removed"])
+                    self.assertIsNone(outcome["archived"])
+                    self.assertTrue(outcome["error"])
+                    self.assertEqual((dirty / "scratch").read_bytes(), b"local-only")
+
     def test_release_skips_worktree_whose_add_is_still_in_progress(self) -> None:
         """A live `git worktree add` holds `initializing`; do not race it."""
         with tempfile.TemporaryDirectory() as tmpdir:
