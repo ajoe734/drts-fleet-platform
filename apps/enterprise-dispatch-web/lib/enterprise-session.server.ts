@@ -27,6 +27,9 @@ export interface EnterpriseTenantSession {
   actorId?: string;
   principalId?: string;
   subject?: string;
+  sessionId?: string;
+  authMode?: string;
+  expiresAt?: string;
   roles?: string[];
   scopes?: string[];
   displayName?: string;
@@ -128,6 +131,9 @@ export async function verifyEnterpriseTenantSession(
       "principalId",
     ]);
     const subject = readNonEmptyString(identity, ["subject", "sub"]);
+    const sessionId = readNonEmptyString(identity, ["sessionId", "session_id"]);
+    const authMode = readNonEmptyString(identity, ["authMode", "auth_mode"]);
+    const expiresAt = readNonEmptyString(identity, ["expiresAt", "expires_at"]);
     const roles = readStringArray(identity?.roles);
     const displayName = readNonEmptyString(identity, [
       "display_name",
@@ -146,6 +152,9 @@ export async function verifyEnterpriseTenantSession(
         ...(actorId ? { actorId } : {}),
         ...(principalId ? { principalId } : {}),
         ...(subject ? { subject } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(authMode ? { authMode } : {}),
+        ...(expiresAt ? { expiresAt } : {}),
         ...(roles ? { roles } : {}),
         ...(rawScopes ? { scopes: rawScopes } : {}),
         ...(displayName ? { displayName } : {}),

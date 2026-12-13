@@ -65,7 +65,15 @@ const gateRoutes = [
 const embedRoutes = [
   {
     path: "/embed",
-    marker: /已透過企業 App 登入|handoff_ok|tenant_signature/,
+    marker: /未取得企業 App 身分交接|Enterprise app handoff unavailable/,
+  },
+  ...["home", "new", "review", "submitted?bookingId=unknown", "booking/unknown", "trip"].map((path) => ({
+    path: `/embed/${path}`,
+    marker: /未取得企業 App 身分交接|Enterprise app handoff unavailable/,
+  })),
+  {
+    path: "/embed?handoff=ok&consent=granted",
+    marker: /未取得企業 App 身分交接|Enterprise app handoff unavailable/,
   },
   {
     path: "/embed/reauth-required",
@@ -81,7 +89,7 @@ const embedRoutes = [
   },
   {
     path: "/embed/fallback-to-web",
-    marker: /未偵測到企業登入|fallback_to_web|企業 SSO/,
+    marker: /未取得企業 App 身分交接|Enterprise app handoff unavailable/,
   },
 ] as const;
 
@@ -343,8 +351,10 @@ test.describe("enterprise dispatch surfaces", () => {
       await expect(page.locator("body"), route.path).toContainText("webview");
       await expect(page.locator("body"), route.path).toContainText("內嵌於");
       await expect(page.getByRole("banner"), route.path).toHaveCount(0);
+      await expect(page.getByRole("link", { name: /前往企業網站版|Go to enterprise web/ })).toHaveAttribute("href", "/");
+      await expect(page.locator('a[href^="/embed/"], input, button[type="submit"]')).toHaveCount(0);
       await expect(page.locator("body"), route.path).not.toContainText(
-        /我的預約\s+行程\s+說明|本月額度\s+NT\$ 31,000|後台治理模組/,
+        /已透過企業 App 登入|EB-7K2E1D|已受理|我的預約\s+行程\s+說明|本月額度\s+NT\$ 31,000|後台治理模組/,
       );
     }
   });
