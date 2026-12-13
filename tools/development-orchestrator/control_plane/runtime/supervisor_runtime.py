@@ -7492,7 +7492,7 @@ def operational_review_is_redundant(
 
 
 def _chair_launch_available(config: dict[str, Any], agent_id: str) -> bool:
-    """Check a replacement's effective launch before giving up the original event."""
+    """Use the delivery preflight and its per-launch cache for Chair selection."""
     agent = agent_config_for(config, agent_id)
     if agent.get("adapter") != "codex":
         return True
@@ -7617,9 +7617,21 @@ def queue_chair_review(
         ):
             return False
     approval_state = safe_load_approval_state(config)
+    if active:
+        # A deferred briefing can become obsolete while another decision
+        # resolves its approvals. New IDs need their own briefing.
+        pending = pending_approval_items(approval_state)
+        briefed = active.get("briefed_approval_ids")
+        if not pending or (briefed and not any(item.get("approval_id") in briefed for item in pending)):
+            finalize_queue_event_record(config, state, active, "completed", "Briefed approvals are no longer pending.")
+            chair_state["active_review"] = None
+            return True
+        # A reload can have repaired this launch as well as its alternatives.
+        if _chair_launch_available(config, active["agent_id"]):
+            return False
     ready_blocked_tasks = dependency_ready_blocked_task_records(config, status, limit=1)
     reason = chair_review_reason(state, approval_state, status=status, config=config)
-    if reason is None or (active and reason != "approval_triage"):
+    if reason is None:
         return False
     # Continue an already admitted approval even though its IDs have been
     # briefed. The pending event still excludes its lane from selection.

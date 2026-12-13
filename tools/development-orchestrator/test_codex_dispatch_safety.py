@@ -174,6 +174,7 @@ class DispatchSafetyTests(unittest.TestCase):
 
     def _assert_approval_worker(self, state, lane, starts):
         active = state["chair_review"]["active_review"]
+        self.assertIsNotNone(active)
         self.assertEqual((active["reason"], active["briefed_approval_ids"]), ("approval_triage", ["A"]))
         pending = approval_repo.load_approval_state(self.config)["pending"]
         self.assertEqual([item["approval_id"] for item in pending], ["A"])
