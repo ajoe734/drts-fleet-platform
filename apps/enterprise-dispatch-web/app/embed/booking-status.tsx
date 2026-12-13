@@ -256,6 +256,12 @@ export async function renderBookingStatus(
             <EPill t={tc} tone={getEnterpriseOrderStatusTone(status)} dot>
               {tr(`status.order.${status}`)}
             </EPill>
+            {screen === "trip" && (
+              <p style={{ margin: "8px 0 0", fontSize: 14 }}>
+                {tr("trip.etaUnavailable")} ·{" "}
+                {tr("trip.driverContactUnavailable")}
+              </p>
+            )}
             {received && <p>{tr("submitted.banner.body")}</p>}
           </div>
           <ECard t={tc} title={tr("submitted.card.summary")}>
@@ -326,6 +332,11 @@ export async function renderBookingStatus(
               />
             )}
           </ECard>
+          {screen === "trip" && (
+            <ECard t={tc} title={tr("trip.contactSupport")}>
+              {tr("embed.tripHelp")}
+            </ECard>
+          )}
           {screen !== "booking" && (
             <Link
               href={detail}
