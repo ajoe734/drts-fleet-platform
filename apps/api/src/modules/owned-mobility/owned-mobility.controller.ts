@@ -342,6 +342,27 @@ export class OwnedMobilityController {
     return toApiSuccessEnvelope(result.data, requestId);
   }
 
+  @Post("tenant/bookings/fare-preview")
+  @Throttle(BOOKING_INTAKE_RATE_LIMIT)
+  async previewTenantBookingFare(
+    @Body() command: CreateTenantBookingCommand,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const resolvedTenantId = this.requireTenantId(tenantId);
+    this.assertTenantAccessScope(resolvedTenantId, identity);
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.previewTenantBookingFare(
+        command,
+        resolvedTenantId,
+        identity,
+        requestId,
+      ),
+      requestId,
+    );
+  }
+
   @Post("tenant/bookings")
   @Throttle(BOOKING_INTAKE_RATE_LIMIT)
   async createTenantBooking(
@@ -432,6 +453,30 @@ export class OwnedMobilityController {
         this.requireTenantId(tenantId),
         bookingId,
         identity,
+      ),
+      requestId,
+    );
+  }
+
+  @Post("partner/bookings/:bookingId/cancel")
+  @RequireRealms("partner")
+  @RequireScopes("partner:book")
+  async cancelPartnerBooking(
+    @Param("bookingId") bookingId: string,
+    @Body() command: CancelOwnedOrderCommand,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+    @Headers("idempotency-key") idempotencyKey?: string,
+  ) {
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.cancelPartnerBooking(
+        this.requireTenantId(tenantId),
+        bookingId,
+        command,
+        identity,
+        requestId,
+        idempotencyKey,
       ),
       requestId,
     );
@@ -746,6 +791,46 @@ export class OwnedMobilityController {
       this.ownedMobilityService.getTenantBooking(
         this.requireTenantId(tenantId),
         bookingId,
+      ),
+      requestId,
+    );
+  }
+
+  @Get("tenant/bookings/:bookingId/receipt")
+  @Throttle(READ_HEAVY_RATE_LIMIT)
+  async getTenantBookingReceipt(
+    @Param("bookingId") bookingId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const resolvedTenantId = this.requireTenantId(tenantId);
+    this.assertTenantAccessScope(resolvedTenantId, identity);
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.getTenantBookingReceipt(
+        resolvedTenantId,
+        bookingId,
+        identity,
+      ),
+      requestId,
+    );
+  }
+
+  @Get("tenant/bookings/:bookingId/receipt/pdf")
+  @Throttle(READ_HEAVY_RATE_LIMIT)
+  async getTenantBookingReceiptPdf(
+    @Param("bookingId") bookingId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Headers("x-tenant-id") tenantId?: string,
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const resolvedTenantId = this.requireTenantId(tenantId);
+    this.assertTenantAccessScope(resolvedTenantId, identity);
+    return toApiSuccessEnvelope(
+      await this.ownedMobilityService.getTenantBookingReceiptPdf(
+        resolvedTenantId,
+        bookingId,
+        identity,
       ),
       requestId,
     );

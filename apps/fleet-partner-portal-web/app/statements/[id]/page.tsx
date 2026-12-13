@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import {
+  CanvasBanner,
   CanvasCard,
   CanvasDL,
   CanvasPageHeader,
@@ -32,13 +33,28 @@ export default async function StatementDetailPage({
   const { id } = await params;
   const locale = await getServerLocale();
   const theme = buildFleetTheme();
-  const { statement, source } = await loadStatementDetail(id);
+  const { statement, source, error } = await loadStatementDetail(id);
 
   if (!statement) {
-    // Covers both "does not exist" and "belongs to another fleet partner" —
-    // the portal endpoint only ever returns statements scoped to the caller,
-    // so an id outside that set is denied by construction, not leaked as a
-    // 200 with someone else's data (SR-FLEET-SETTLE-001 acceptance: 跨車行拒絕).
+    // An explicit read failure gets an honest error banner, never a
+    // fabricated statement for this id. Covers both "does not exist" and
+    // "belongs to another fleet partner" when the read succeeded — the
+    // portal endpoint only ever returns statements scoped to the caller, so
+    // an id outside that set is denied by construction, not leaked as a 200
+    // with someone else's data (SR-FLEET-SETTLE-001 acceptance: 跨車行拒絕).
+    if (error) {
+      return (
+        <div style={{ padding: 24 }}>
+          <CanvasBanner
+            theme={theme}
+            tone="danger"
+            icon="warn"
+            title={t("shell.api.down", locale)}
+            body={error}
+          />
+        </div>
+      );
+    }
     notFound();
   }
 

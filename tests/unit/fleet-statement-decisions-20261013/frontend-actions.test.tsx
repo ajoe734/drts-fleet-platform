@@ -83,6 +83,12 @@ function harness(overrides: Record<string, unknown> = {}) {
         fleetPartnerId: "fleet-unit",
       }),
     },
+    "@/lib/api-client.server": {
+      getServerFleetPartnerClient: async () => ({
+        client,
+        fleetPartnerId: "fleet-unit",
+      }),
+    },
     "../../lib/api-client.server": {
       getServerFleetPartnerClient: async () => ({
         client,
@@ -135,6 +141,9 @@ function harness(overrides: Record<string, unknown> = {}) {
   const banner = load<{
     resolveStatementBannerState: (row: Row | null) => string;
   }>(resolve(appRoot, "app/revenue/statement-banner.ts"));
+  const listPage = load<{ default: () => Promise<React.ReactElement> }>(
+    resolve(appRoot, "app/statements/page.tsx"),
+  ).default;
   const detailPage = load<{
     default: (props: {
       params: Promise<{ id: string }>;
@@ -142,9 +151,8 @@ function harness(overrides: Record<string, unknown> = {}) {
   }>(resolve(appRoot, "app/statements/[id]/page.tsx")).default;
   const wrap = (element: React.ReactElement) =>
     render(<LanguageProvider defaultLocale="en">{element}</LanguageProvider>);
-  const mount = async (available = true) => {
-    const { rows } = await data.loadStatements();
-    const row = rows[0]!;
+  const mount = async (available = true, previousRow?: Row) => {
+    const row = previousRow ?? (await data.loadStatements()).rows[0]!;
     return wrap(
       <>
         <FleetStatementActions
@@ -169,6 +177,7 @@ function harness(overrides: Record<string, unknown> = {}) {
     mount,
     wrap,
     detailPage,
+    listPage,
     actions,
     banner,
     record,
@@ -381,14 +390,27 @@ describe("fleet statement decisions: production UI, server action and read mappi
     expect(screen.queryByText(/not wired to a real backend/)).toBeNull();
   });
 
-  it("disables mutations for fixture fallback rows when the live read fails", async () => {
+  it("shows only the error when the statement list cannot be loaded", async () => {
     const h = harness();
+    h.client.listFleetPortalStatements.mockRejectedValue(
+      new Error("DB offline"),
+    );
+    h.wrap(await h.listPage());
+    expect(screen.getByText("DB offline")).toBeTruthy();
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  it("disables mutations on a previously loaded statement when the live read fails", async () => {
+    const h = harness();
+    const [previousRow] = (await h.data.loadStatements()).rows;
     h.client.listFleetPortalStatements.mockRejectedValue(
       new Error("DB offline"),
     );
     const view = await h.data.loadStatements();
     expect(view.source).toBe("fallback");
-    await h.mount(view.source === "live");
+    expect(view.rows).toEqual([]);
+    await h.mount(view.source === "live", previousRow);
     expect(screen.getByRole("button", { name: /^Confirm/ })).toHaveProperty(
       "disabled",
       true,

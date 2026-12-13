@@ -24,6 +24,20 @@ export default async function ReferralStatementDetailPage({
   const theme = buildFleetTheme();
   const detail = await loadReferralStatementDetail(period);
   const statement = detail.statement;
+  const artifactPath = `/control-plane-proxy/partner/referral/statements/${encodeURIComponent(period)}/artifact`;
+  const downloadStyle = {
+    alignItems: "center",
+    background: theme.accent,
+    border: `1px solid ${theme.accent}`,
+    borderRadius: 6,
+    color: "#fff",
+    display: "inline-flex",
+    fontSize: 12,
+    fontWeight: 600,
+    height: 28,
+    padding: "5px 10px",
+    textDecoration: "none",
+  };
   const statusTone =
     statement?.status === "paid"
       ? "success"
@@ -38,26 +52,25 @@ export default async function ReferralStatementDetailPage({
         title={statement?.id ?? t("referral.statements.noStatement", locale)}
         subtitle={t("referral.statements.detailSubtitle", locale)}
         actions={
-          statement ? (
-            <a
-              href={`/control-plane-proxy/partner/referral/statements/${encodeURIComponent(period)}/artifact`}
-              data-drt-operation="channel-statement-download"
-              style={{
-                alignItems: "center",
-                background: theme.accent,
-                border: `1px solid ${theme.accent}`,
-                borderRadius: 6,
-                color: "#fff",
-                display: "inline-flex",
-                fontSize: 12,
-                fontWeight: 600,
-                height: 28,
-                padding: "5px 10px",
-                textDecoration: "none",
-              }}
-            >
-              {t("referral.statements.downloadArtifact", locale)}
-            </a>
+          statement && detail.source === "live" ? (
+            <span style={{ display: "inline-flex", gap: 8 }}>
+              <a
+                href={artifactPath}
+                data-drt-operation="channel-statement-download"
+                style={downloadStyle}
+              >
+                {t("referral.statements.downloadArtifact", locale)}
+              </a>
+              {statement.lines.length > 0 && (
+                <a
+                  href={`${artifactPath}?format=pdf`}
+                  data-drt-operation="channel-statement-download-pdf"
+                  style={downloadStyle}
+                >
+                  {t("referral.statements.downloadPdf", locale)}
+                </a>
+              )}
+            </span>
           ) : undefined
         }
       />

@@ -1,7 +1,13 @@
 import { PlatformNoticeBanner } from "../components/platform-notice-banner";
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
-import type { IdentityContext, TenantBillingProfile } from "@drts/contracts";
+import { ApiClientError } from "@drts/api-client";
+import {
+  PLATFORM_TENANT_MODULES,
+  type IdentityContext,
+  type PlatformTenantModule,
+  type TenantBillingProfile,
+} from "@drts/contracts";
 import { TenantShell } from "@/components/tenant-shell";
 import {
   createTenantBearerClientFromSession,
@@ -25,7 +31,42 @@ type ShellSessionContext = {
   tenantName: string | null;
   tenantId: string | null;
   pendingBookingsCount: number | null;
+  enabledModules: PlatformTenantModule[] | null;
 };
+
+const VALID_PLATFORM_TENANT_MODULES = new Set<string>(PLATFORM_TENANT_MODULES);
+
+function extractEnabledModules(
+  raw: unknown,
+  resolvedTenantId: string | null,
+): PlatformTenantModule[] | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const candidate = raw as {
+    tenantId?: unknown;
+    enabledModules?: unknown;
+  };
+  if (!Array.isArray(candidate.enabledModules)) {
+    return null;
+  }
+  const payloadTenantId =
+    typeof candidate.tenantId === "string" ? candidate.tenantId.trim() : "";
+  if (resolvedTenantId && payloadTenantId !== resolvedTenantId) {
+    return [];
+  }
+  const modules: PlatformTenantModule[] = [];
+  for (const entry of candidate.enabledModules) {
+    if (
+      typeof entry === "string" &&
+      VALID_PLATFORM_TENANT_MODULES.has(entry) &&
+      !modules.includes(entry as PlatformTenantModule)
+    ) {
+      modules.push(entry as PlatformTenantModule);
+    }
+  }
+  return modules;
+}
 
 function extractBillingProfile(
   raw:
@@ -50,16 +91,22 @@ async function loadTenantShellContext(): Promise<ShellSessionContext> {
       tenantName: null,
       tenantId: null,
       pendingBookingsCount: null,
+      enabledModules: [],
     };
   }
 
   const client = createTenantBearerClientFromSession(session);
-  const [identityResult, billingProfileResult, bookingsResult] =
-    await Promise.allSettled([
-      client.getIdentityContext() as Promise<IdentityContext>,
-      client.getBillingProfile(),
-      client.listTenantBookings(),
-    ]);
+  const [
+    identityResult,
+    billingProfileResult,
+    bookingsResult,
+    enabledModulesResult,
+  ] = await Promise.allSettled([
+    client.getIdentityContext() as Promise<IdentityContext>,
+    client.getBillingProfile(),
+    client.listTenantBookings(),
+    client.getTenantEnabledModules(),
+  ]);
 
   const identity =
     identityResult.status === "fulfilled" ? identityResult.value : null;
@@ -102,10 +149,25 @@ async function loadTenantShellContext(): Promise<ShellSessionContext> {
     ).length;
   }
 
+  let enabledModules: PlatformTenantModule[] | null = null;
+  if (enabledModulesResult.status === "fulfilled") {
+    enabledModules = extractEnabledModules(
+      enabledModulesResult.value,
+      resolvedTenantId,
+    );
+  } else if (
+    enabledModulesResult.reason instanceof ApiClientError &&
+    (enabledModulesResult.reason.statusCode === 401 ||
+      enabledModulesResult.reason.statusCode === 403)
+  ) {
+    enabledModules = [];
+  }
+
   return {
     tenantName,
     tenantId: resolvedTenantId,
     pendingBookingsCount,
+    enabledModules,
   };
 }
 
@@ -130,6 +192,7 @@ export default async function RootLayout({
             tenantName={shellContext.tenantName}
             tenantId={shellContext.tenantId}
             pendingBookingsCount={shellContext.pendingBookingsCount}
+            enabledModules={shellContext.enabledModules}
           >
             <PlatformNoticeBanner />
             {children}

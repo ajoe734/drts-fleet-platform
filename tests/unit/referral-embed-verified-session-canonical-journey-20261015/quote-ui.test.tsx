@@ -1051,6 +1051,13 @@ function stubFeeAwareFetch(_name: "fetch", port: unknown) {
   vi.stubGlobal(
     "fetch",
     async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (
+        String(input) === "/api/referral/history" &&
+        (init?.method ?? "GET") === "GET" &&
+        init?.body == null
+      ) {
+        return ok({ items: [] });
+      }
       if (String(input) === "/api/referral/fees")
         return Response.json({
           ok: true,

@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { JSDOM } from "jsdom";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { IssuerContractStatusRecord } from "../../../packages/contracts/src/index";
+import * as contracts from "../../../packages/contracts/src/index";
 import * as auth from "../../../packages/control-plane-auth/src/index";
 import * as tokens from "../../../packages/ui-tokens/src/index";
 import * as ui from "../../../packages/ui-web/src/index";
@@ -30,7 +30,7 @@ type PageProps = {
 };
 const roles = ["bank_program_admin", "bank_finance", "bank_ops_viewer"];
 const seedId = "ctr_acme_world_elite_2026";
-const scopedContract: IssuerContractStatusRecord = {
+const scopedContract: contracts.IssuerContractStatusRecord = {
   contractId: "scoped-contract",
   tenantId: "tenant-contoso-001",
   programId: "scoped-program",
@@ -141,6 +141,7 @@ function harness(
     react: React,
     "react/jsx-runtime": jsxRuntime,
     "server-only": {},
+    "@drts/contracts": contracts,
     "@drts/control-plane-auth": auth,
     "@drts/ui-tokens": tokens,
     "@drts/ui-web": ui,
@@ -180,14 +181,14 @@ function harness(
       tenant: string,
       role: string,
     ) => Promise<{
-      data: { contracts: IssuerContractStatusRecord[] };
+      data: { contracts: contracts.IssuerContractStatusRecord[] };
       degradedMessage: string | null;
     }>;
     loadBankHomeSnapshot: (
       tenant: string,
       role: string,
     ) => Promise<{
-      data: { contracts: IssuerContractStatusRecord[] };
+      data: { contracts: contracts.IssuerContractStatusRecord[] };
       degradedMessage: string | null;
     }>;
   }>(resolve(appRoot, "lib/bank-dev-read-models.ts"));

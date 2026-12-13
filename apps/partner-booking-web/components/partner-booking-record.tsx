@@ -84,6 +84,8 @@ export function PartnerBookingRecord({
   locale,
   screen,
   principal,
+  cancelAction,
+  cancelError,
 }: {
   booking: BookingRecord;
   order: OwnedOrderRecord & { progress?: PartnerOrderProgressRecord };
@@ -92,6 +94,8 @@ export function PartnerBookingRecord({
   locale: Locale;
   screen: "confirmed" | "receipt";
   principal?: PartnerPrincipalReadback;
+  cancelAction?: (formData: FormData) => Promise<void>;
+  cancelError?: string | null;
 }) {
   const label = (key: string) => t(key, undefined, locale);
   const tourIncluded =
@@ -227,6 +231,22 @@ export function PartnerBookingRecord({
         {label(screen === "confirmed" ? "read.confirmation" : "read.record")}
       </h1>
       {principal ? <PartnerPrincipalSummary principal={principal} /> : null}
+      {booking.status === "cancelled" ? (
+        <p role="status" data-testid="partner-booking-cancelled">
+          {label("read.cancelled")}
+        </p>
+      ) : null}
+      {cancelError ? (
+        <p role="alert" data-testid="partner-booking-cancel-error">
+          {label("read.cancelError")}
+        </p>
+      ) : null}
+      {cancelAction && booking.status === "active" ? (
+        <form action={cancelAction} data-testid="partner-booking-cancel-form">
+          <input type="hidden" name="bookingId" value={booking.bookingId} />
+          <button type="submit">{label("read.cancel")}</button>
+        </form>
+      ) : null}
       <dl>
         {rows.map(([name, value]) => (
           <div key={name}>

@@ -167,3 +167,46 @@ describe("tenant booking create form utils", () => {
     );
   });
 });
+
+describe("declared normal tenant airport intent", () => {
+  it("requires an explicitly selected airport direction for validation and preview readiness", () => {
+    const draft = {
+      ...baseDraft,
+      businessDispatchSubtype: "credit_card_airport_transfer" as const,
+    };
+    expect(
+      getTenantBookingFieldErrors(draft, { includeRequired: true }).direction,
+    ).toBe("Choose pickup or dropoff for airport transfer bookings.");
+    expect(isMissingRequiredBookingFields(draft, false)).toBe(true);
+    expect(isReadyForTenantBookingPolicyPreview(draft)).toBe(false);
+    expect(() =>
+      buildTenantBookingCreateCommand({ draft, passengers: [] }),
+    ).toThrow("Choose pickup or dropoff");
+  });
+  it.each(["pickup", "dropoff"] as const)(
+    "serializes declared %s without replacing intent",
+    (direction) => {
+      const draft = {
+        ...baseDraft,
+        businessDispatchSubtype: "credit_card_airport_transfer" as const,
+        direction,
+        flightNo: "SIM-123",
+      };
+      expect(
+        getTenantBookingFieldErrors(draft, { includeRequired: true }).direction,
+      ).toBeUndefined();
+      expect(
+        buildTenantBookingCreateCommand({ draft, passengers: [] }).direction,
+      ).toBe(direction);
+    },
+  );
+  it("keeps nonairport direction omission unchanged", () => {
+    expect(
+      getTenantBookingFieldErrors(baseDraft, { includeRequired: true })
+        .direction,
+    ).toBeUndefined();
+    expect(
+      buildTenantBookingCreateCommand({ draft: baseDraft, passengers: [] }),
+    ).not.toHaveProperty("direction");
+  });
+});

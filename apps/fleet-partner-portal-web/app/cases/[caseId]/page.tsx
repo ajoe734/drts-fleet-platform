@@ -16,12 +16,16 @@ import {
   type FleetCaseTimelineEvent,
   type FleetCaseTimelineAttachment,
 } from "@/lib/fleet-portal-data.server";
-import { DataSourceNotice } from "@/lib/fleet-portal-ui";
+import { DataSourceNotice, formatFleetCodeLabel } from "@/lib/fleet-portal-ui";
 import { CaseReplyComposer } from "./case-reply-composer";
+import {
+  formatIncidentDescription,
+  formatIncidentTimelineBody,
+} from "./incident-timeline-body";
 import { CaseResponseAction } from "../case-response-action";
 import { CaseExportAction } from "../case-export-action";
 import { getServerLocale } from "@/lib/server-locale";
-import { t } from "@/lib/translations";
+import { t, type Locale } from "@/lib/translations";
 
 export const dynamic = "force-dynamic";
 
@@ -29,12 +33,23 @@ interface CaseDetailPageProps {
   params: Promise<{ caseId: string }>;
 }
 
+// The Fleet timeline API sends these system titles alongside incident action codes.
+const fleetTimelineTitleCodes = new Map([
+  ["車行回覆", "fleet_reply"],
+  ["評論", "comment"],
+  ["對帳爭議已建立", "settlement_dispute_created"],
+]);
+
 function TimelineList({
   events,
+  caseType,
   theme,
+  locale,
 }: {
   events: FleetCaseTimelineEvent[];
+  caseType: "complaint" | "incident";
   theme: ReturnType<typeof buildFleetTheme>;
+  locale: Locale;
 }) {
   if (!events || events.length === 0) {
     return (
@@ -42,8 +57,8 @@ function TimelineList({
         <CanvasEmptyState
           theme={theme}
           tone="neutral"
-          title={"歷程 · 空歷程"}
-          body="案件剛建立，尚無歷程事件；這是合法的空狀態。"
+          title={t("cases.accessStates.timelineEmptyCard", locale)}
+          body={t("cases.accessStates.timelineEmptyBody", locale)}
         />
       </div>
     );
@@ -61,20 +76,61 @@ function TimelineList({
       }}
     >
       {events.map((e, i) => {
+        const presentation = e.presentation;
+        const isComplaintNote = presentation?.kind === "complaint_note";
+        const reply =
+          presentation?.kind === "fleet_reply" ? presentation : null;
+        const dispute =
+          presentation?.kind === "settlement_dispute_created"
+            ? presentation
+            : null;
+        const title = formatFleetCodeLabel(
+          locale,
+          "case.timeline.event",
+          isComplaintNote
+            ? "comment"
+            : reply
+              ? "fleet_reply"
+              : (fleetTimelineTitleCodes.get(e.t) ?? e.t),
+          e.t,
+        );
+        const actor =
+          isComplaintNote || dispute
+            ? null
+            : reply?.actorLabel === "fleet_manager"
+              ? t("case.timeline.actor.fleetManager", locale)
+              : e.actor;
+        const actorRealm = isComplaintNote
+          ? "unknown"
+          : reply
+            ? "tenant"
+            : e.actorRealm;
+        const body =
+          reply?.body ??
+          (dispute
+            ? t(
+                "case.timeline.body.settlement_dispute_created",
+                locale,
+                dispute,
+              )
+            : caseType === "incident"
+              ? formatIncidentTimelineBody(e.t, e.body, locale)
+              : e.body);
+        const tone = isComplaintNote ? "warn" : reply ? "accent" : e.tone;
         const toneColor =
-          e.tone === "success"
+          tone === "success"
             ? theme.success
-            : e.tone === "danger"
+            : tone === "danger"
               ? theme.danger
-              : e.tone === "warn"
+              : tone === "warn"
                 ? theme.warn
                 : theme.accent;
         const toneBg =
-          e.tone === "success"
+          tone === "success"
             ? theme.successBg
-            : e.tone === "danger"
+            : tone === "danger"
               ? theme.dangerBg
-              : e.tone === "warn"
+              : tone === "warn"
                 ? theme.warnBg
                 : theme.accentBg;
 
@@ -129,7 +185,7 @@ function TimelineList({
                     color: theme.text,
                   }}
                 >
-                  {e.t}
+                  {title}
                 </span>
                 <span
                   style={{
@@ -142,7 +198,7 @@ function TimelineList({
                   {e.at}
                 </span>
               </div>
-              {e.actor && (
+              {(actor || isComplaintNote) && (
                 <div
                   style={{
                     fontSize: 11,
@@ -153,24 +209,31 @@ function TimelineList({
                     gap: 6,
                   }}
                 >
-                  {e.actorRealm && (
+                  {actorRealm && (
                     <CanvasPill
                       theme={theme}
                       tone={
-                        e.actorRealm === "tenant"
+                        actorRealm === "tenant"
                           ? "accent"
-                          : e.actorRealm === "ops"
+                          : actorRealm === "ops"
                             ? "info"
                             : "neutral"
                       }
                     >
-                      {e.actorRealm}
+                      {isComplaintNote
+                        ? t("case.timeline.source.unknown", locale)
+                        : formatFleetCodeLabel(
+                            locale,
+                            "case.timeline.actorRealm",
+                            actorRealm,
+                            actorRealm,
+                          )}
                     </CanvasPill>
                   )}
-                  <span>{e.actor}</span>
+                  {actor && <span>{actor}</span>}
                 </div>
               )}
-              {e.body && (
+              {body && (
                 <div
                   style={{
                     fontSize: 12,
@@ -179,11 +242,13 @@ function TimelineList({
                     lineHeight: 1.45,
                   }}
                 >
-                  {e.body}
+                  {body}
                 </div>
               )}
               {e.attachments && e.attachments.length > 0 && (
                 <div
+                  role="group"
+                  aria-label={t("cases.reply.attachmentsHeading", locale)}
                   style={{
                     display: "flex",
                     flexWrap: "wrap",
@@ -251,8 +316,8 @@ export default async function FleetCaseDetailPage({
           <CanvasEmptyState
             theme={theme}
             tone="danger"
-            title={"非本車行案件 · CASE_NOT_FLEET_SCOPED"}
-            body="依 API 授權規則隱藏，不可存取。"
+            title={t("case.detail.notFleetScopedTitle", locale)}
+            body={t("case.detail.notFleetScopedBody", locale)}
             action={
               <Link
                 href="/cases"
@@ -262,7 +327,7 @@ export default async function FleetCaseDetailPage({
                   textDecoration: "underline",
                 }}
               >
-                {"← 返回事故 / 申訴列表"}
+                {t("cases.backToIncidentsList", locale)}
               </Link>
             }
           />
@@ -275,9 +340,26 @@ export default async function FleetCaseDetailPage({
   const { caseDetail: c, timeline, attachments, source, error } = detailResult;
 
   if (!c) {
+    // An explicit read failure must show an honest error, never fall
+    // through to another case's fixture; a genuinely missing case (live API,
+    // no error) is a real 404.
+    if (error) {
+      return (
+        <div style={{ padding: 24 }}>
+          <CanvasEmptyState
+            theme={theme}
+            tone="warn"
+            title={t("cases.detailUnavailable", locale)}
+            body={t("cases.detailUnavailableBody", locale)}
+            action={<Link href="/cases">{t("cases.backToList", locale)}</Link>}
+          />
+        </div>
+      );
+    }
     notFound();
   }
-  if (source !== "live" || error || c.id !== caseId) {
+  if (source !== "live" || c.id !== caseId) {
+    // Defensive: a live response must always match the requested caseId.
     return (
       <div style={{ padding: 24 }}>
         <CanvasEmptyState
@@ -294,12 +376,22 @@ export default async function FleetCaseDetailPage({
   const isClosed = c.status === "closed";
   const isPlatform = c.responsibility === "platform";
   const isUnattributed = c.responsibility === "unattributed";
-  // An unattributed case shows its own honest localized label; the existing
-  // platform/fleet/shared values keep their wire code display.
-  const responsibilityLabel = isUnattributed
-    ? t("case.responsibility.unattributed", locale)
-    : c.responsibility;
-  const status = isClosed ? "closed" : c.status;
+  const categoryLabel = formatFleetCodeLabel(locale, "case.category", c.cat);
+  const severityLabel = formatFleetCodeLabel(locale, "case.severity", c.severity);
+  const statusLabel = formatFleetCodeLabel(locale, "case.status", c.status);
+  const responsibilityLabel = formatFleetCodeLabel(
+    locale,
+    "case.responsibility",
+    c.responsibility,
+  );
+  const slaLabel = t(
+    c.slaBreach === null
+      ? "case.sla.unknown"
+      : c.slaBreach
+        ? "case.sla.breached"
+        : "case.sla.on_track",
+    locale,
+  );
 
   return (
     <>
@@ -317,7 +409,7 @@ export default async function FleetCaseDetailPage({
           href="/cases"
           style={{ color: theme.accent, textDecoration: "none" }}
         >
-          {"事故 / 申訴"}
+          {t("cases.title", locale)}
         </Link>
         <span style={{ color: theme.textDim }}>/</span>
         <span style={{ color: theme.text }}>{c.id}</span>
@@ -339,31 +431,27 @@ export default async function FleetCaseDetailPage({
               theme={theme}
               tone={c.type === "incident" ? "danger" : "warn"}
             >
-              {c.type}
+              {formatFleetCodeLabel(locale, "case.type", c.type)}
             </CanvasPill>
             <CanvasPill
               theme={theme}
               tone={isClosed ? "neutral" : (c.slaTone as any)}
               dot
             >
-              {isClosed
-                ? "closed"
-                : c.slaBreach === null
-                  ? t("case.sla.unknown", locale)
-                  : c.slaLabel}
+              {isClosed ? statusLabel : slaLabel}
             </CanvasPill>
             <CanvasPill theme={theme} tone="danger">
-              {c.severity}
+              {severityLabel}
             </CanvasPill>
             <CanvasPill
               theme={theme}
               tone={isPlatform || isUnattributed ? "neutral" : "danger"}
             >
-              {"責任歸屬 · "} {responsibilityLabel}
+              {t("case.responsibility.pillPrefix", locale)} {responsibilityLabel}
             </CanvasPill>
           </span>
         }
-        subtitle={`${c.cat} · ${c.desc}`}
+        subtitle={`${categoryLabel} · ${c.type === "incident" ? formatIncidentDescription(c, timeline, locale) : c.desc}`}
         actions={
           <div style={{ display: "flex", gap: 8 }}>
             <CaseExportAction
@@ -402,7 +490,7 @@ export default async function FleetCaseDetailPage({
               textDecoration: "none",
             }}
           >
-            {"← 返回事故 / 申訴列表"}
+            {t("cases.backToIncidentsList", locale)}
           </Link>
           <span style={{ color: theme.textDim }}>|</span>
           <Link
@@ -413,7 +501,7 @@ export default async function FleetCaseDetailPage({
               textDecoration: "none",
             }}
           >
-            {"案件錯誤指引"}
+            {t("cases.errorGuide", locale)}
           </Link>
           <span style={{ color: theme.textDim }}>|</span>
           <Link
@@ -424,14 +512,14 @@ export default async function FleetCaseDetailPage({
               textDecoration: "none",
             }}
           >
-            {"附件/歷程讀取狀態"}
+            {t("cases.accessStates", locale)}
           </Link>
         </div>
 
         <DataSourceNotice
           theme={theme}
           source={source}
-          body="目前顯示設計範例資料 (fixture)"
+          body={t("data.fixtureNotice", locale)}
         />
 
         <div
@@ -447,32 +535,47 @@ export default async function FleetCaseDetailPage({
               theme={theme}
               tone="info"
               icon="lock"
-              title={"車行可見範圍 · fleet-scoped"}
-              body="僅顯示本車行旗下司機 / 車輛的案件；他車行案件依 API 授權隱藏，不在前端過濾。責任歸屬 platform 的案件維持可見，但唯讀、回覆停用 — 見下方 variant='platform' 範例。Ops 始終保留案件 owner。"
+              title={t("case.detail.scopeBannerTitle", locale)}
+              body={t("case.detail.scopeBannerBody", locale)}
             />
 
-            <CanvasCard theme={theme} title={"案件摘要 · Case summary"}>
+            <CanvasCard
+              theme={theme}
+              title={t("case.detail.summaryCardTitle", locale)}
+            >
               <CanvasDL
                 theme={theme}
                 cols={3}
                 items={[
-                  { k: "CASE", v: c.id, mono: true },
+                  { k: t("case.detail.field.caseId", locale), v: c.id, mono: true },
                   {
-                    k: "TYPE",
+                    k: t("case.detail.field.type", locale),
                     v: (
                       <CanvasPill
                         theme={theme}
                         tone={c.type === "incident" ? "danger" : "warn"}
                       >
-                        {c.type}
+                        {formatFleetCodeLabel(locale, "case.type", c.type)}
                       </CanvasPill>
                     ),
                   },
-                  { k: "OPENED", v: c.openedAt, mono: true },
-                  { k: "CATEGORY", v: c.cat, mono: true },
-                  { k: "SEVERITY", v: c.severity, mono: true },
                   {
-                    k: "責任歸屬",
+                    k: t("case.detail.field.openedAt", locale),
+                    v: c.openedAt,
+                    mono: true,
+                  },
+                  {
+                    k: t("case.detail.field.category", locale),
+                    v: categoryLabel,
+                    mono: true,
+                  },
+                  {
+                    k: t("case.detail.field.severity", locale),
+                    v: severityLabel,
+                    mono: true,
+                  },
+                  {
+                    k: t("case.detail.attributionLabel", locale),
                     v: (
                       <CanvasPill
                         theme={theme}
@@ -486,47 +589,52 @@ export default async function FleetCaseDetailPage({
                     ),
                   },
                   {
-                    k: "STATUS · API-owned",
+                    k: t("case.detail.field.status", locale),
                     v: (
                       <CanvasPill
                         theme={theme}
-                        tone={status === "closed" ? "neutral" : "info"}
+                        tone={isClosed ? "neutral" : "info"}
                         dot
                       >
-                        {c.type === "incident"
-                          ? t(`case.status.${status}`, locale)
-                          : status}
+                        {statusLabel}
                       </CanvasPill>
                     ),
                   },
                   {
-                    k: "SLA STATUS",
-                    v:
-                      c.slaBreach === null
-                        ? t("case.sla.unknown", locale)
-                        : c.slaBreachedAt
-                          ? "breached"
-                          : "on_track",
+                    k: t("case.detail.field.slaStatus", locale),
+                    v: slaLabel,
                     mono: true,
                   },
-                  { k: "SLA DUE AT", v: c.slaDueAt ?? "—", mono: true },
                   {
-                    k: "SLA BREACHED AT",
+                    k: t("case.detail.field.slaDueAt", locale),
+                    v: c.slaDueAt ?? "—",
+                    mono: true,
+                  },
+                  {
+                    k: t("case.detail.field.slaBreachedAt", locale),
                     v: c.slaBreachedAt || "—",
                     mono: true,
                   },
                   {
-                    k: "REOPENS",
-                    v: c.reopenCount === null ? "—" : `${c.reopenCount} 次`,
+                    k: t("case.detail.field.reopens", locale),
+                    v:
+                      c.reopenCount === null
+                        ? "—"
+                        : t("case.detail.reopensCount", locale, {
+                            count: c.reopenCount,
+                          }),
                   },
                   {
-                    k: "司機",
+                    k: t("case.detail.driverLabel", locale),
                     v: `${c.driver} (${c.driverId})`,
                     mono: true,
                   },
-                  { k: "ASSIGNEE · Ops", v: c.assignee },
                   {
-                    k: "RELATED ORDER",
+                    k: t("case.detail.field.assignee", locale),
+                    v: c.assignee,
+                  },
+                  {
+                    k: t("case.detail.field.relatedOrder", locale),
                     v: (
                       <span style={{ color: theme.accent }}>
                         {c.relatedOrder} →
@@ -534,7 +642,7 @@ export default async function FleetCaseDetailPage({
                     ),
                   },
                   {
-                    k: "RELATED CALL",
+                    k: t("case.detail.field.relatedCall", locale),
                     v: c.relatedCall ? (
                       <span style={{ color: theme.accent }}>
                         {c.relatedCall} →
@@ -549,23 +657,28 @@ export default async function FleetCaseDetailPage({
 
             <CanvasCard
               theme={theme}
-              title={"歷程 Timeline · cross-actor"}
-              subtitle="車行僅可見與本案相關、對車行揭露的事件 · 讀取失敗 / 空歷程見 case-access-states"
+              title={t("case.detail.timelineCardTitle", locale)}
+              subtitle={t("case.detail.timelineCardSubtitle", locale)}
             >
               {error ? (
                 <CanvasEmptyState
                   theme={theme}
                   tone="warn"
-                  title={"歷程 · 讀取失敗"}
-                  body="歷程服務暫時無法回應，Ops owner 資訊仍保留於案件摘要。"
+                  title={t("cases.accessStates.timelineReadFailedCard", locale)}
+                  body={t("cases.accessStates.timelineReadFailedBody", locale)}
                   action={
                     <CanvasBtn theme={theme} size="xs" icon="refresh">
-                      {"重新整理"}
+                      {t("cases.accessStates.refresh", locale)}
                     </CanvasBtn>
                   }
                 />
               ) : (
-                <TimelineList events={timeline} theme={theme} />
+                <TimelineList
+                  events={timeline}
+                  caseType={c.type}
+                  theme={theme}
+                  locale={locale}
+                />
               )}
             </CanvasCard>
           </div>
@@ -577,28 +690,38 @@ export default async function FleetCaseDetailPage({
               initialAttachments={attachments}
             />
 
-            <CanvasCard theme={theme} title={"Linked entities"}>
+            <CanvasCard
+              theme={theme}
+              title={t("case.detail.linkedEntitiesTitle", locale)}
+            >
               <CanvasDL
                 theme={theme}
                 cols={1}
                 items={[
-                  { k: "RELATED ORDER", v: c.relatedOrder, mono: true },
                   {
-                    k: "RELATED CALL SESSION",
+                    k: t("case.detail.field.relatedOrder", locale),
+                    v: c.relatedOrder,
+                    mono: true,
+                  },
+                  {
+                    k: t("case.detail.field.relatedCallSession", locale),
                     v: c.relatedCall || "—",
                     mono: true,
                   },
                   {
-                    k: "RELATED INCIDENT",
-                    v: c.type === "incident" ? c.id : "— (未升級)",
+                    k: t("case.detail.field.relatedIncident", locale),
+                    v:
+                      c.type === "incident"
+                        ? c.id
+                        : t("case.detail.notEscalated", locale),
                   },
                   {
-                    k: "DRIVER",
+                    k: t("case.detail.driverLabel", locale),
                     v: `${c.driverId} ${c.driver}`,
                     mono: true,
                   },
                   {
-                    k: "FLEET PARTNER",
+                    k: t("case.detail.field.fleetPartner", locale),
                     v: c.fleetPartnerId || "METRO_FLEET",
                     mono: true,
                   },
