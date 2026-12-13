@@ -1,8 +1,8 @@
 /**
  * R03 acceptance through executeToolCall, real confirmation/qualification,
  * repositories, command enqueue and OwnedMobilityService on the dbqa-v0147
- * disposable PostgreSQL migration harness. Geo/provider results and completed
- * readback playback are the external inputs; no successful confirmation,
+ * disposable PostgreSQL migration harness. The native bridge captures caller
+ * audio after the real arming transaction. No successful confirmation,
  * qualification, order or receipt is injected. Requires the explicit hosted
  * UV_BOOKING_TEST_DATABASE_URL; skipped runs are not acceptance evidence.
  */
@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
@@ -303,7 +304,11 @@ describe.skipIf(!connectionString)(
       return { voiceSessionId, scopeId, callId, pickupRef, dropoffRef };
     }
 
-    async function ctxFor(voiceSessionId: string, executionRef: string) {
+    async function ctxFor(
+      voiceSessionId: string,
+      executionRef: string,
+      answer?: Awaited<ReturnType<typeof captureR03CallerEvidence>>,
+    ) {
       const session = await repository.findSessionById(voiceSessionId);
       if (!session) throw new Error("Missing test session");
       const scope = await repository.findResourceScopeById(
@@ -330,14 +335,17 @@ describe.skipIf(!connectionString)(
           routeProfileVersion: session.routeProfileVersion,
           controlOwner: session.controlOwner,
           executionRef,
-          providerCallId: session.providerCallId,
-          providerResponseId: `response_${executionRef}`,
-          sourceUtteranceRefs: ["utt_1"],
+          ...(answer ?? {
+            providerCallId: session.providerCallId,
+            providerResponseId: `response_${executionRef}`,
+            sourceUtteranceRefs: ["utt_1"],
+          }),
           inputEpoch: session.inputEpoch,
-          lastProcessedInputSequence: 1,
+          lastProcessedInputSequence: session.lastAppliedControlSequence,
           sessionVersion: session.sessionVersion,
           leaseEpoch: session.leaseEpoch,
-          providerConnectionGeneration: 1,
+          providerConnectionGeneration:
+            answer?.confirmationUtterance?.playbackGeneration ?? 1,
         }),
         authorizedOrderIds: await authorization.listAuthorizedOrderIds(
           voiceSessionId,
@@ -385,22 +393,32 @@ describe.skipIf(!connectionString)(
         await ctxFor(session.voiceSessionId, `present_${randomUUID()}`),
       );
       expect(presented.outcome).toBe("ok");
-      // The provider's playback completion is the external media boundary;
-      // arm the real slot through the production confirmation service.
-      expect(
-        await confirmation.markProposalReadbackCompleted({
-          voiceSessionId: session.voiceSessionId,
-          confirmationId: String(presented.data.confirmation_id),
-          playbackSequence: 2,
-          playbackGeneration: 1,
-        }),
-      ).toBe(true);
+      const confirmationId = String(presented.data.confirmation_id);
+      let completions = 0;
+      const answer = await captureR03CallerEvidence(
+        session.voiceSessionId,
+        confirmationId,
+        async (playback) => {
+          completions++;
+          const armed = await confirmation.markProposalReadbackCompleted({
+            voiceSessionId: session.voiceSessionId,
+            confirmationId,
+            ...playback,
+          });
+          expect(armed).toBe(true);
+          return armed;
+        },
+      );
+      expect(completions).toBe(1);
+
+      // Arming advances session_version. Read it again with the current input
+      // epoch and bind only this playback's answer to the confirmation.
       return ports.executeToolCall(
         {
           name: "respond_to_confirmation",
           args: { proposal_ref: proposalRef, decision: "confirm" },
         },
-        await ctxFor(session.voiceSessionId, `confirm_${randomUUID()}`),
+        await ctxFor(session.voiceSessionId, `confirm_${randomUUID()}`, answer),
       );
     }
     async function counts(session: Session) {
