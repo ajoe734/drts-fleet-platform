@@ -159,3 +159,32 @@ checking the controlled evidence. Neither index status grants
 The official APK v2, IPA CMS/CodeDirectory, manifest and entitlement checks,
 physical devices, background/offline/SOS, push, backend and store gates remain
 with the original tasks.
+
+### Offline verification (§0.7)
+
+Base `8594f3ffb` contains #3789 and `baff479f6`. The lookup, inspector and
+existing tests match `2756d655f`. This is a new interface with no previous
+index to rerun. The following results cover the code and tests in
+`76b030805` with Node 22.23.2, Vitest 4.1.4 and TypeScript 5.9.3.
+
+| Check                        | Source and result                                                                                                                                                                                                                                                                                         | Remaining evidence                                                                                     |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Allowlist and original bytes | `createPublicReceiptIndex` in [public-receipt-index.cjs](public-receipt-index.cjs) projects the controlled lookup output. [Synthetic regressions](../../../tests/unit/native-existing-builds/public-receipt-index.test.ts) check exact keys, stable order, immutable bytes and a format-sensitive digest. | The authorized operator retains the original.                                                          |
+| Both platforms and failures  | `indexBuild` checks PD-01 pins. Mixed outcomes, missing rows or artifacts, denial, wrong sources and bad hashes stay blocked or are rejected.                                                                                                                                                             | Synthetic Git, EAS, download and inspection results exercise the real `lookupExistingBuilds` producer. |
+| Disclosure                   | Tests check output and errors with synthetic IDs, URLs, credentials, device data and diagnostics, including malformed input.                                                                                                                                                                              | Private transport and storage remain unverified.                                                       |
+| Local checks                 | Commands below exited 0. All 51 tests passed, including 16 index cases.                                                                                                                                                                                                                                   | Scoped checks only. Gemini review, CI and merge follow the candidate SHA in the task handoff.          |
+| Original acceptance          | The index omits downstream acceptance bindings. The guard, workflow and inspector are unchanged.                                                                                                                                                                                                          | Official readback and device gates remain open.                                                        |
+
+From the repository root, repeat the scoped checks with the following commands.
+The candidate log is under `.local/native-signed-build-readback-20261123-dev/<candidate-sha>.log`
+in the canonical workspace.
+
+```sh
+dir=operations/verification/native-existing-builds
+tests=tests/unit/native-existing-builds
+timeout 180s pnpm exec vitest run "$tests/"
+timeout 90s pnpm exec tsc --noEmit --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes --target ES2022 --module preserve --moduleResolution bundler --types node --allowJs --checkJs "$dir/public-receipt-index.cjs" "$tests"/*.test.ts
+timeout 60s pnpm exec eslint "$dir/public-receipt-index.cjs" "$tests/public-receipt-index.test.ts" --max-warnings=0
+timeout 30s pnpm exec prettier --check "$dir/public-receipt-index.cjs" "$tests/public-receipt-index.test.ts" "$dir/README.md"
+timeout 30s git diff --check 8594f3ffb HEAD
+```
