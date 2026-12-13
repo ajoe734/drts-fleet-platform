@@ -2330,7 +2330,16 @@ def start_worker_for_request(
         request_metadata=request_metadata,
     ):
         return False, CODEX_DISPATCH_PAUSED, None
-    admission = resource_admission_decision(config, state, request_metadata, agent_id=agent["id"])
+    admission_state = state
+    if parent_run_id and request.reason == "chair_review:approval_triage":
+        # The retry replaces the exited attempt in its reserved slot. All
+        # other workers and resource limits still count toward admission.
+        workers = state.get("workers", {})
+        parent = workers.get(parent_run_id, {})
+        if (parent.get("status") == "retry_backoff" and parent.get("queue_event_id") == queue_event_id
+                and not pid_is_alive(parent.get("pid"))):
+            admission_state = {**state, "workers": {key: item for key, item in workers.items() if key != parent_run_id}}
+    admission = resource_admission_decision(config, admission_state, request_metadata, agent_id=agent["id"])
     if not admission.allowed:
         reason = f"resource_admission:{admission.reason}"
         queue_record = queue_status(state, event_id_for_log) if event_id_for_log else {}
@@ -5266,10 +5275,12 @@ def retry_due_workers(
             # The review and its backoff attempts were retired together.
             changed = True
             continue
-        elif request.reason == "chair_review:approval_triage" and outcome and outcome.startswith(PREFLIGHT_PREFIX):
-            # This retry never launched. Leave approval triage with the queue
-            # before poll_workers reaps the exited, taskless attempt.
-            worker.update(status="interrupted", last_error_kind="codex_preflight",
+        elif request.reason == "chair_review:approval_triage" and outcome and (
+            outcome.startswith(PREFLIGHT_PREFIX) or outcome == CODEX_DISPATCH_PAUSED
+        ):
+            # A deferred Codex launch can be reassigned by queue_chair_review.
+            kind = CODEX_DISPATCH_PAUSED if outcome == CODEX_DISPATCH_PAUSED else "codex_preflight"
+            worker.update(status="interrupted", last_error_kind=kind,
                           last_error=outcome, last_event_at=utc_now())
             _return_codex_event_to_queue(state, queue_event_id, outcome)
         else:
