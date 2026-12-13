@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -109,8 +110,8 @@ class DispatchSafetyTests(unittest.TestCase):
                 self.assertIs(self.reload.poll(self.config), self.config)
             probe.assert_not_called()
 
-    def _mock_shared_login(self):
-        self._mock_launch_io()
+    def _mock_shared_login(self, models=("old", "new")):
+        self._mock_launch_io(models)
         self.enterContext(mock.patch.object(provider_permissions, "command_exists", return_value="/opt/codex"))
         self.enterContext(mock.patch.object(provider_permissions, "_codex_auth_ready", return_value=True))
         (self.root / "auth.json").write_text('{"tokens":{"account_id":"same-login"}}')
@@ -205,8 +206,7 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertEqual(state["workers"][record["run_id"]]["metadata"]["codex_model"], "new")
         self.assertEqual(self.probe.call_count, 4)
 
-    def _startup_failure(self, *, sibling_status=None):
-        self._mock_launch_io()
+    def _enqueue_owned_job(self):
         self.task = {"id": "T", "owner": "Codex", "status": "in_progress"}
         self.enterContext(mock.patch.object(runtime, "load_status", return_value={"tasks": [self.task]}))
         event = {"event_id": "job", "target_agent": "codex", "task_id": "T", "message": "work",
@@ -214,6 +214,10 @@ class DispatchSafetyTests(unittest.TestCase):
         event["event_key"] = runtime.current_dispatch_event_key(self.config, event, {"T": self.task})
         self.assertTrue(event["event_key"])
         runtime.enqueue_event(self.config, event)
+
+    def _startup_failure(self, *, sibling_status=None):
+        self._mock_launch_io()
+        self._enqueue_owned_job()
         state = runtime.load_runtime_state(self.config)
         runtime.process_queue(self.config, state, {})
         self.spawn.assert_called_once()
@@ -221,11 +225,14 @@ class DispatchSafetyTests(unittest.TestCase):
         worker = state["workers"][runtime.queue_status(state, "job")["run_id"]]
         if sibling_status:
             state["workers"]["other"] = dict(worker, run_id="other", status=sibling_status)
+        self._fail_startup(state, worker)
+        return state
+
+    def _fail_startup(self, state, worker):
         Path(worker["log_path"]).write_text("Error: unknown configuration field `ask_for_approval` for -c/--config.\n")
         signal = runtime.detect_worker_failure_signal(worker)
         self.assertEqual(runtime.handle_worker_failure_signal(
             self.config, state, {}, worker, signal, current_mode="execution", live=False), (True, True))
-        return state
 
     def _next_tick(self, config, state):
         runtime.reconcile_queue_records(config, state)
@@ -235,6 +242,158 @@ class DispatchSafetyTests(unittest.TestCase):
         runtime.reconcile_queue_records(config, state)
         runtime.prune_event_queue(config, state)
         return state
+
+    def _paused_lanes(self, config, state, report):
+        return [runtime.is_agent_dispatch_paused(config, state, lane, provider_report=report)
+                for lane in ("codex", "codex2")]
+
+    def _check_paused_reload(self, source, *, pause_old=False):
+        self._mock_shared_login(models=("new",) if source == "preflight" else ("old", "new"))
+        self.config["providers"]["codex2"]["codex"]["model"] = "new"
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 3}
+        self.base.write_text(json.dumps(self.config))
+        self.reload = runtime.ModelReload(str(self.base))
+        self._enqueue_owned_job()
+        state = runtime.load_runtime_state(self.config)
+        report = runtime.load_provider_report(self.config)
+        runtime.process_queue(self.config, state, report)
+        record = runtime.queue_status(state, "job")
+        attempts = 0 if source == "preflight" else 1
+        self.assertEqual(self.spawn.call_count, attempts)
+        self.spawn.reset_mock()
+        if source == "preflight":
+            self.assertIn("does not list", record["blocked_reason"])
+        elif source == "startup":
+            self._fail_startup(state, state["workers"][record["run_id"]])
+        else:
+            parent = record["run_id"]
+            runtime.schedule_worker_retry(self.config, state["workers"][parent], "transient")
+        if source != "retry":
+            self.assertEqual(record["status"], "waiting_capacity")
+
+        lane = "codex" if pause_old else "codex2"
+        runtime.pause_provider(state, lane, "quota", kind="quota", reset_seconds=3600,
+                               identity=report["providers"][lane]["identity"])
+        self.assertEqual(self._paused_lanes(self.config, state, report), [pause_old, not pause_old])
+        config = self._reload_primary()
+        state = self._next_tick(config, state)
+        report = runtime.load_provider_report(config)
+        runtime.expire_provider_pauses(config, state, report)
+        runtime.prune_unmatched_provider_pauses(config, config, state, report)
+        self.assertEqual(self._paused_lanes(config, state, report), [not pause_old] * 2)
+
+        def deliver_due():
+            target = state["workers"][parent] if source == "retry" else runtime.queue_status(state, "job")
+            target["next_retry_at"] = "2000-01-01T00:00:00Z"
+            runtime.retry_due_workers(config, state, report, datetime.now(timezone.utc))
+            runtime.dispatch_ready_tasks(config, state, report)
+            self.assertEqual([event["event_id"] for event in runtime.load_event_queue(config)], ["job"])
+            runtime.process_queue(config, state, report)
+            return target
+
+        if not pause_old:
+            held = deliver_due()
+            self.assertEqual((self.spawn.call_count, held["status"], held["attempt_count"]),
+                             (0, "retry_backoff" if source == "retry" else "waiting_capacity", attempts))
+            self.assertGreater(runtime.parse_runtime_timestamp(held["next_retry_at"]), datetime.now(timezone.utc))
+            if source == "retry":
+                self.assertEqual(held["retry_count"], 1)
+            state = self._next_tick(config, state)
+            for pause in state["provider_pauses"].values():
+                pause["resume_at"] = 1
+            self.assertTrue(runtime.expire_provider_pauses(config, state, report))
+        deliver_due()
+        state = self._next_tick(config, state)
+        runtime.retry_due_workers(config, state, report, datetime.now(timezone.utc))
+        runtime.process_queue(config, state, report)
+        self.spawn.assert_called_once()
+        running = [w for w in state["workers"].values() if w["status"] == "running"]
+        self.assertEqual([(w["queue_event_id"], w["attempt_count"], w["metadata"]["codex_model"])
+                          for w in running], [("job", attempts + 1, "new")])
+
+    def test_preflight_queue_waits_for_reloaded_pool(self):
+        self._check_paused_reload("preflight")
+
+    def test_startup_queue_waits_for_reloaded_pool(self):
+        self._check_paused_reload("startup")
+
+    def test_worker_retry_waits_for_reloaded_pool(self):
+        self._check_paused_reload("retry")
+
+    def test_preflight_queue_can_leave_paused_pool(self):
+        self._check_paused_reload("preflight", pause_old=True)
+
+    def test_worker_retry_can_leave_paused_pool(self):
+        self._check_paused_reload("retry", pause_old=True)
+
+    def _check_model_preference(self, source, *, shared=False):
+        self._mock_shared_login()
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 3}
+        event = {"event_id": "job", "target_agent": "codex", "message": "work", "context_files": ["x"]}
+        if source == "agent":
+            self.config["agents"]["codex"]["model_preference"] = "old"
+        elif source == "provider":
+            self.config["providers"]["codex"]["model_preference"] = {"default": "old"}
+        elif source == "event":
+            event["metadata"] = {"model_preference": "old"}
+        if shared:
+            for provider in self.config["providers"].values():
+                provider["codex"]["quota_scope"] = "shared"
+        self.base.write_text(json.dumps(self.config))
+        self.reload = runtime.ModelReload(str(self.base))
+        original = runtime.load_provider_report(self.config)
+        config = self._reload_primary()
+        report = runtime.load_provider_report(config)
+        old = original["providers"]["codex"]["identity"]
+        default = report["providers"]["codex"]["identity"].copy()
+        state = runtime.load_runtime_state(config)
+        runtime.enqueue_event(config, event)
+        runtime.process_queue(config, state, report)
+        worker = state["workers"][runtime.queue_status(state, "job")["run_id"]]
+        command = self.spawn.call_args.args[0]
+        model = "old" if source else "new"
+        self.assertEqual((command[command.index("--model") + 1], worker["metadata"]["codex_model"]), (model, model))
+        with self.subTest(check="worker pool"):
+            self.assertEqual(worker["identity"], old if source else default)
+        runtime.pause_provider(state, "codex", "quota", kind="quota", reset_seconds=3600,
+                               identity=worker["identity"])
+        with self.subTest(check="paused lanes"):
+            self.assertEqual(self._paused_lanes(config, state, report), [True, bool(source or shared)])
+        self.assertEqual(report["providers"]["codex"]["identity"], default)
+
+        # The next delivery must check the requested pool even when the
+        # provider default is available, and vice versa.
+        runtime.clear_provider_pause(state, "codex")
+        runtime.pause_provider(state, "codex2", "quota", kind="quota", reset_seconds=3600, identity=old)
+        runtime.enqueue_event(config, dict(event, event_id="next"))
+        runtime.process_queue(config, state, report)
+        held = bool(source or shared)
+        self.assertEqual(self.spawn.call_count, 1 if held else 2)
+        if held:
+            record = runtime.queue_status(state, "next")
+            self.assertEqual((record["status"], record["attempt_count"]), ("waiting_capacity", 0))
+            runtime.clear_provider_pause(state, "codex2")
+            if not shared:
+                runtime.pause_provider(state, "codex", "quota", kind="quota", reset_seconds=3600, identity=default)
+            record["next_retry_at"] = "2000-01-01T00:00:00Z"
+            runtime.process_queue(config, state, report)
+            self.assertEqual(self.spawn.call_count, 2)
+            self.assertEqual(state["workers"][record["run_id"]]["identity"], old)
+
+    def test_agent_model_preference_controls_quota_after_reload(self):
+        self._check_model_preference("agent")
+
+    def test_provider_model_preference_controls_quota_after_reload(self):
+        self._check_model_preference("provider")
+
+    def test_event_model_preference_controls_quota_after_reload(self):
+        self._check_model_preference("event")
+
+    def test_no_model_preference_uses_reloaded_pool(self):
+        self._check_model_preference(None)
+
+    def test_explicit_shared_scope_wins_over_event_preference(self):
+        self._check_model_preference("event", shared=True)
 
     def test_startup_failure_survives_reload_and_retries_original_event_once(self):
         state = self._startup_failure()
