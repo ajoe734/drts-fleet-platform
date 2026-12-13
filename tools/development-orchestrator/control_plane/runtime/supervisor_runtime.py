@@ -2313,13 +2313,18 @@ def start_worker_for_request(
         # other workers and resource limits still count toward admission.
         workers = state.get("workers", {})
         parent = workers.get(parent_run_id, {})
-        if (parent.get("status") == "retry_backoff" and parent.get("queue_event_id") == queue_event_id
-                and not pid_is_alive(parent.get("pid"))):
-            replaced_parent = parent
-            admission_state = {
-                **state,
-                "workers": {key: item for key, item in workers.items() if key != parent_run_id},
-            }
+        if parent.get("status") == "retry_backoff" and parent.get("queue_event_id") == queue_event_id:
+            if pid_is_alive(parent.get("pid")):
+                # A spare slot can take other tasks, but cannot start a
+                # second copy of this assignment while its PID still runs.
+                if request.task_id and role:
+                    return False, "resource_admission:retry parent still active", None
+            else:
+                replaced_parent = parent
+                admission_state = {
+                    **state,
+                    "workers": {key: item for key, item in workers.items() if key != parent_run_id},
+                }
 
     def check_task_dispatch() -> str | None:
         # Direct retries bypass process_queue. Recompute the decision from a
@@ -5304,10 +5309,6 @@ def retry_due_workers(
             worker["status"] = "retried"
             worker["superseded_by_run_id"] = outcome
             worker["last_event_at"] = utc_now()
-        elif outcome == ORIGINAL_TASK_ACTIVE and pid_is_alive(worker.get("pid")):
-            # A live acceptance reviewer still owns its slot. Failing the
-            # attempt here would let the dispatcher create a duplicate event.
-            continue
         elif outcome in STALE_TASK_DISPATCH:
             # Release this event for the ready dispatcher without counting
             # an obsolete assignment as a failed launch or killing a live PID.
