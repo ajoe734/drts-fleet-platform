@@ -63,6 +63,72 @@ type DriverRatingSummaryRow = QueryResultRow & {
   calculated_at: Date | string;
 };
 
+export const DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS = 90;
+export const MAX_HISTORICAL_ORDER_LOOKBACK_DAYS = 365;
+export const DEFAULT_HISTORICAL_ORDER_LIMIT = 20;
+export const MAX_HISTORICAL_ORDER_LIMIT = 50;
+
+/**
+ * Normalizes a phone string for deterministic ownership comparison (strips
+ * whitespace/punctuation and maps Taiwan +886/886 numbers to local `0...`).
+ */
+export function normalizePhoneForOwnershipMatch(raw: string): string {
+  const stripped = raw.trim().replace(/[\s().-]+/g, "");
+  if (!stripped) {
+    return "";
+  }
+  const twMobileMatch = /^(?:\+?886)0?(9\d{8})$/.exec(stripped);
+  if (twMobileMatch) {
+    return `0${twMobileMatch[1]}`;
+  }
+  const twLandlineMatch = /^(?:\+?886)0?([2-8]\d{7,8})$/.exec(stripped);
+  if (twLandlineMatch) {
+    return `0${twLandlineMatch[1]}`;
+  }
+  return stripped;
+}
+
+/**
+ * Generates non-empty phone representations for SQL matching against historical
+ * order JSON payloads stored in local or E.164 Taiwan formats.
+ */
+export function buildPhoneMatchVariants(raw: string): string[] {
+  const stripped = raw.trim().replace(/[\s().-]+/g, "");
+  if (!stripped) {
+    return [];
+  }
+  const normalized = normalizePhoneForOwnershipMatch(stripped);
+  const variants = new Set<string>([stripped]);
+  if (normalized) {
+    variants.add(normalized);
+  }
+  if (/^0[2-9]\d{7,8}$/.test(normalized)) {
+    const withoutLeadingZero = normalized.slice(1);
+    variants.add(`+886${withoutLeadingZero}`);
+    variants.add(`886${withoutLeadingZero}`);
+    variants.add(`+886${normalized}`);
+    variants.add(`886${normalized}`);
+  }
+  return [...variants].filter((v) => v.length > 0);
+}
+
+export interface HistoricalOrdersByContactPhoneQuery {
+  phone: string;
+  brandId: string;
+  resourceScopeId?: string | null;
+  operatingUnitId?: string | null;
+  tenantId?: string | null;
+  createdSince?: Date;
+  limit?: number;
+  statuses?: readonly string[];
+}
+
+export interface HistoricalOrderWithScopeMeta {
+  order: OwnedOrderRecord;
+  resolvedScopeBrandId: string | null;
+  resolvedScopeOperatingUnitId: string | null;
+}
+
 export type OwnedMobilityQueryExecutor = {
   query<T extends QueryResultRow>(
     text: string,
@@ -996,6 +1062,140 @@ export class OwnedMobilityRepository {
           "ops.phase1_owned_orders",
         )
       : null;
+  }
+
+  /**
+   * Lists bounded historical orders for a verified caller phone scoped to the
+   * voice session's brand, optional operating unit, resource scope, and tenant.
+   * Joins `voice.resource_scope` so voice orders created without an explicit
+   * top-level `brandId` in JSON still resolve their authoritative brand.
+   */
+  async listHistoricalOrdersWithScopeByContactPhone(
+    params: HistoricalOrdersByContactPhoneQuery,
+    executor?: OwnedMobilityQueryExecutor,
+  ): Promise<HistoricalOrderWithScopeMeta[]> {
+    const db =
+      executor ?? (this.isEnabled() ? this.databaseService : undefined);
+    if (!db) {
+      return [];
+    }
+
+    const brandId = params.brandId.trim();
+    if (!brandId) {
+      return [];
+    }
+    const phoneVariants = buildPhoneMatchVariants(params.phone);
+    if (phoneVariants.length === 0) {
+      return [];
+    }
+    const tenantId = params.tenantId?.trim() || null;
+    const operatingUnitId = params.operatingUnitId?.trim() || null;
+    const resourceScopeId = params.resourceScopeId?.trim() || null;
+    const createdSince =
+      params.createdSince ??
+      new Date(Date.now() - DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS * 86_400_000);
+    const limit = Math.max(
+      1,
+      Math.min(
+        MAX_HISTORICAL_ORDER_LIMIT,
+        Math.trunc(params.limit ?? DEFAULT_HISTORICAL_ORDER_LIMIT),
+      ),
+    );
+
+    const values: unknown[] = [
+      createdSince.toISOString(),
+      phoneVariants,
+      tenantId,
+      brandId,
+      operatingUnitId,
+      resourceScopeId,
+    ];
+    let statusesClause = "";
+    if (params.statuses && params.statuses.length > 0) {
+      values.push([...params.statuses]);
+      statusesClause = `AND o.status = ANY($${values.length}::text[])`;
+    }
+    values.push(limit);
+    const limitParamIndex = values.length;
+
+    const result = await db.query<
+      JsonRecordRow & {
+        resolved_scope_brand_id: string | null;
+        resolved_scope_operating_unit_id: string | null;
+      }
+    >(
+      `
+        SELECT
+          o.record,
+          rs.brand_id AS resolved_scope_brand_id,
+          rs.operating_unit_id AS resolved_scope_operating_unit_id
+        FROM ops.phase1_owned_orders o
+        LEFT JOIN voice.resource_scope rs
+          ON rs.scope_id::text = COALESCE(
+            NULLIF(btrim(o.record->>'resourceScopeId'), ''),
+            NULLIF(btrim(o.record->'bookingQualification'->>'resourceScopeId'), '')
+          )
+        WHERE o.created_at >= $1::timestamptz
+          AND (
+            regexp_replace(COALESCE(o.record->'passenger'->>'phone', ''), '[[:space:]().-]+', '', 'g') = ANY($2::text[])
+            OR regexp_replace(COALESCE(o.record->'passenger'->>'mobile', ''), '[[:space:]().-]+', '', 'g') = ANY($2::text[])
+            OR regexp_replace(COALESCE(o.record->'bookingRequirements'->'passengerContact'->>'phone', ''), '[[:space:]().-]+', '', 'g') = ANY($2::text[])
+            OR regexp_replace(COALESCE(o.record->'bookingRequirements'->'bookerContact'->>'phone', ''), '[[:space:]().-]+', '', 'g') = ANY($2::text[])
+          )
+          AND NULLIF(btrim(o.record->>'tenantId'), '') IS NOT DISTINCT FROM $3::text
+          AND (
+            NULLIF(btrim(o.record->>'brandId'), '') IS NULL
+            OR NULLIF(btrim(o.record->>'brandId'), '') = $4::text
+          )
+          AND (
+            rs.brand_id IS NULL
+            OR rs.brand_id = $4::text
+          )
+          AND (
+            $5::text IS NULL
+            OR rs.operating_unit_id IS NULL
+            OR rs.operating_unit_id = $5::text
+          )
+          AND (
+            NULLIF(btrim(o.record->>'brandId'), '') = $4::text
+            OR rs.brand_id = $4::text
+            OR (
+              NULLIF(btrim(o.record->>'brandId'), '') IS NULL
+              AND rs.brand_id IS NULL
+              AND $6::text IS NOT NULL
+              AND COALESCE(
+                NULLIF(btrim(o.record->>'resourceScopeId'), ''),
+                NULLIF(btrim(o.record->'bookingQualification'->>'resourceScopeId'), '')
+              ) = $6::text
+            )
+          )
+          ${statusesClause}
+        ORDER BY o.updated_at DESC, o.created_at DESC, o.order_id DESC
+        LIMIT $${limitParamIndex}
+      `,
+      values,
+    );
+
+    return result.rows.map((row) => ({
+      order: this.parseRecord<OwnedOrderRecord>(
+        row.record,
+        "ops.phase1_owned_orders",
+      ),
+      resolvedScopeBrandId: row.resolved_scope_brand_id ?? null,
+      resolvedScopeOperatingUnitId:
+        row.resolved_scope_operating_unit_id ?? null,
+    }));
+  }
+
+  async listHistoricalOrdersByContactPhone(
+    params: HistoricalOrdersByContactPhoneQuery,
+    executor?: OwnedMobilityQueryExecutor,
+  ): Promise<OwnedOrderRecord[]> {
+    const rows = await this.listHistoricalOrdersWithScopeByContactPhone(
+      params,
+      executor,
+    );
+    return rows.map((row) => row.order);
   }
 
   async loadState(): Promise<OwnedMobilityState> {

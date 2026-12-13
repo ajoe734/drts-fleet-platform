@@ -22,6 +22,11 @@ import {
   type ResolveLocationToolInput,
 } from "../geo/voice-location.service";
 import { newVoiceOrderDefaults } from "../owned-mobility/voice-order-preparation";
+import {
+  DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS,
+  OwnedMobilityRepository,
+  normalizePhoneForOwnershipMatch,
+} from "../owned-mobility/owned-mobility.repository";
 import { OwnedMobilityService } from "../owned-mobility/owned-mobility.service";
 import { ComplaintService } from "../complaint/complaint.service";
 import { PaymentRefundService } from "../passenger-app/payment/payment-refund.service";
@@ -40,6 +45,7 @@ import {
   type VoiceProposalRecord,
   type VoiceQueryExecutor,
 } from "./voice-booking.repository";
+import { VoiceBookingAuthorizationService } from "./voice-booking-authorization.service";
 import { VoiceBookingDraftService } from "./voice-booking-draft.service";
 import { VoiceBookingCommandService } from "./voice-booking-command.service";
 import { recordBookingAuditAndEnqueueFollowUp } from "./voice-command-runner.service";
@@ -354,6 +360,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     private readonly domain?: {
       locationService?: VoiceLocationService;
       ownedMobility?: OwnedMobilityService;
+      ownedMobilityRepository?: OwnedMobilityRepository;
       complaints?: ComplaintService;
       paymentRefund?: PaymentRefundService;
       otp?: PassengerOtpService;
@@ -684,6 +691,17 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           corr,
         );
       }
+      if (
+        matched.purpose === "callback_contact" &&
+        args.purpose !== "callback_contact"
+      ) {
+        return this.rejected(
+          "begin_identity_verification",
+          "RESOURCE_NOT_ACCESSIBLE",
+          "Callback-only contact reference cannot be escalated to booking, case, or refund access.",
+          corr,
+        );
+      }
       destination = resolvedPhone;
     }
 
@@ -867,6 +885,64 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     await this.consumePendingChallenge(repo, sid, args.challenge_ref, corr);
 
     const isCallbackOnly = challenge.purpose === "callback_contact";
+    let allowedResourceRefs: string[] = [];
+    let actorRole:
+      | "passenger"
+      | "booker"
+      | "delegate"
+      | "callback_recipient" = isCallbackOnly
+      ? "callback_recipient"
+      : "passenger";
+    if (!isCallbackOnly) {
+      const authService = new VoiceBookingAuthorizationService(
+        repo,
+        this.domain?.ownedMobilityRepository,
+      );
+      const dbBackedRepo =
+        typeof repo.isEnabled === "function" &&
+        repo.isEnabled() &&
+        typeof (repo as unknown as { withTransaction?: unknown })
+          .withTransaction === "function";
+      const dbBackedOwnedRepo =
+        typeof this.domain?.ownedMobilityRepository?.isEnabled === "function" &&
+        this.domain.ownedMobilityRepository.isEnabled();
+      const fallbackOrders =
+        !dbBackedRepo &&
+        !dbBackedOwnedRepo &&
+        typeof this.domain?.ownedMobility?.listOrdersForRead === "function"
+          ? await this.domain.ownedMobility
+              .listOrdersForRead(undefined, {
+                createdSince: new Date(
+                  Date.now() - DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS * 86_400_000,
+                ),
+              })
+              .catch(() => [])
+          : undefined;
+      const resolved =
+        await authService.resolveAuthorizedHistoricalOrdersForVerifiedPhone({
+          voiceSessionId: sid,
+          resourceScopeId: context.claims.resourceScopeId,
+          verifiedPhone: challenge.destination,
+          purpose: challenge.purpose,
+          verifiedScopeFallback: context.verifiedCallScope?.resourceScope ?? null,
+          ...(this.domain?.ownedMobilityRepository
+            ? { ownedMobilityRepository: this.domain.ownedMobilityRepository }
+            : {}),
+          ...(fallbackOrders ? { fallbackOrders } : {}),
+        });
+      allowedResourceRefs = Array.from(
+        new Set([
+          ...challenge.resourceRefs,
+          ...context.authorizedOrderIds,
+          ...resolved.orderIds,
+        ]),
+      );
+      actorRole = resolved.actorRole;
+    }
+
+    const normalizedSubjectPhone =
+      normalizePhoneForOwnershipMatch(challenge.destination) ||
+      challenge.destination;
     const grantRef = `grant_${randomUUID().slice(0, 12)}`;
     const contactRef = `cref_${randomUUID().slice(0, 12)}`;
     const expiresAt = new Date(Date.now() + 1_800_000).toISOString();
@@ -876,13 +952,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       purpose: challenge.purpose,
       subjectRef: isCallbackOnly
         ? null
-        : `pax_${hashPayload(challenge.destination).slice(0, 12)}`,
-      actorRole: isCallbackOnly ? "callback_recipient" : "passenger",
+        : `pax_${hashPayload(normalizedSubjectPhone).slice(0, 12)}`,
+      actorRole,
       contactRef,
       maskedDestination: challenge.maskedDestination,
       verifiedMethod: challenge.method,
       accountVerified: !isCallbackOnly,
-      allowedResourceRefs: isCallbackOnly ? [] : challenge.resourceRefs,
+      allowedResourceRefs,
       expiresAt,
     });
     await this.storeVerifiedContactDestination(
@@ -1085,6 +1161,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   ): Promise<VoiceToolExecutionResult> {
     const corr = context.trustedContext.executionRef;
     if (context.authorizedOrderIds.length === 0) {
+      const repo = this.booking?.repository;
+      const hasActiveBookingGrant =
+        repo && typeof repo.listActiveIdentityGrants === "function"
+          ? (
+              await repo.listActiveIdentityGrants(
+                context.claims.voiceSessionId,
+                "booking_access",
+              )
+            ).some(
+              (g) =>
+                g.purpose === "booking_access" &&
+                !g.revokedAt &&
+                (!g.expiresAt || Date.parse(g.expiresAt) > Date.now()),
+            )
+          : false;
+      if (hasActiveBookingGrant) {
+        return this.ok("list_bookings", { bookings: [] }, corr);
+      }
       return {
         tool: "list_bookings",
         outcome: "needs_identity",

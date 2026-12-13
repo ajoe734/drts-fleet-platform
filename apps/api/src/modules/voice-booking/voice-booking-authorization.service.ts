@@ -1,12 +1,145 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
 import type {
+  OwnedOrderRecord,
   VoiceCapabilityTokenClaims,
   VoiceIdentityGrant,
 } from "@drts/contracts";
 
 import { assertVoiceCapabilityScope } from "../../common/auth";
 import { ApiRequestError } from "../../common/api-envelope";
+import {
+  DEFAULT_HISTORICAL_ORDER_LIMIT,
+  DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS,
+  MAX_HISTORICAL_ORDER_LIMIT,
+  MAX_HISTORICAL_ORDER_LOOKBACK_DAYS,
+  OwnedMobilityRepository,
+  normalizePhoneForOwnershipMatch,
+  type HistoricalOrderWithScopeMeta,
+} from "../owned-mobility/owned-mobility.repository";
 import { VoiceBookingRepository } from "./voice-booking.repository";
+
+export interface VoiceHistoricalOrderScope {
+  resourceScopeId: string;
+  brandId: string;
+  operatingUnitId?: string | null;
+  tenantId?: string | null;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Extracts the authoritative tenant identifier from a `voice.resource_scope`
+ * runtime mapping when present (null for consumer brand scopes without tenant).
+ */
+export function extractTenantIdFromRuntimeMapping(
+  runtimeMapping: Record<string, unknown> | null | undefined,
+): string | null {
+  return nonEmptyString(runtimeMapping?.tenantId);
+}
+
+/**
+ * Resolves the caller's ownership role for an order against a verified phone
+ * using the existing passenger/booker rules. Never trusts `onsiteContact`,
+ * `bookedBy`, `callId`, or human-editable `linked_order_id`.
+ */
+export function resolveOrderOwnershipRoleForPhone(
+  order: OwnedOrderRecord,
+  verifiedPhone: string,
+): "passenger" | "booker" | null {
+  const normalizedVerified = normalizePhoneForOwnershipMatch(verifiedPhone);
+  if (!normalizedVerified) {
+    return null;
+  }
+
+  const passengerCandidates = [
+    order.passenger?.phone,
+    (order.passenger as { mobile?: string | null } | undefined)?.mobile,
+    order.bookingRequirements?.passengerContact?.phone,
+  ];
+  for (const candidate of passengerCandidates) {
+    if (
+      typeof candidate === "string" &&
+      normalizePhoneForOwnershipMatch(candidate) === normalizedVerified
+    ) {
+      return "passenger";
+    }
+  }
+
+  const bookerPhone = order.bookingRequirements?.bookerContact?.phone;
+  if (
+    typeof bookerPhone === "string" &&
+    normalizePhoneForOwnershipMatch(bookerPhone) === normalizedVerified
+  ) {
+    return "booker";
+  }
+
+  return null;
+}
+
+/**
+ * Fails closed unless an order is strictly bound to the voice session's
+ * brand, optional operating unit, resource scope, and tenant.
+ */
+export function isOrderWithinVoiceScope(
+  order: OwnedOrderRecord,
+  scope: VoiceHistoricalOrderScope,
+  resolvedScopeMeta?: {
+    brandId?: string | null;
+    operatingUnitId?: string | null;
+  } | null,
+): boolean {
+  const sessionBrandId = nonEmptyString(scope.brandId);
+  const sessionScopeId = nonEmptyString(scope.resourceScopeId);
+  if (!sessionBrandId || !sessionScopeId) {
+    return false;
+  }
+
+  const sessionTenantId = nonEmptyString(scope.tenantId);
+  const orderTenantId = nonEmptyString(order.tenantId);
+  if (orderTenantId !== sessionTenantId) {
+    return false;
+  }
+
+  const rawRecord = order as unknown as Record<string, unknown>;
+  const explicitBrandId = nonEmptyString(rawRecord.brandId);
+  const orderScopeId =
+    nonEmptyString(rawRecord.resourceScopeId) ??
+    nonEmptyString(order.bookingQualification?.resourceScopeId);
+  const resolvedBrandId = nonEmptyString(resolvedScopeMeta?.brandId);
+  const resolvedOperatingUnitId = nonEmptyString(
+    resolvedScopeMeta?.operatingUnitId,
+  );
+  const sessionOperatingUnitId = nonEmptyString(scope.operatingUnitId);
+
+  if (explicitBrandId && explicitBrandId !== sessionBrandId) {
+    return false;
+  }
+  if (resolvedBrandId && resolvedBrandId !== sessionBrandId) {
+    return false;
+  }
+  if (
+    sessionOperatingUnitId &&
+    resolvedOperatingUnitId &&
+    resolvedOperatingUnitId !== sessionOperatingUnitId
+  ) {
+    return false;
+  }
+
+  return (
+    explicitBrandId === sessionBrandId ||
+    resolvedBrandId === sessionBrandId ||
+    (!explicitBrandId &&
+      !resolvedBrandId &&
+      orderScopeId !== null &&
+      orderScopeId === sessionScopeId)
+  );
+}
 
 /**
  * SD §4.3 / §12.2: resolves "what order does this call own" and enforces
@@ -20,7 +153,11 @@ import { VoiceBookingRepository } from "./voice-booking.repository";
  */
 @Injectable()
 export class VoiceBookingAuthorizationService {
-  constructor(private readonly repository: VoiceBookingRepository) {}
+  constructor(
+    private readonly repository: VoiceBookingRepository,
+    @Optional()
+    private readonly ownedMobilityRepository?: OwnedMobilityRepository,
+  ) {}
 
   /**
    * Returns the orderId this voice session legitimately owns, or `null` if
@@ -130,6 +267,13 @@ export class VoiceBookingAuthorizationService {
         "Resource scope for this session could not be resolved.",
       );
     }
+    if (resourceScope.status && resourceScope.status !== "active") {
+      throw new ApiRequestError(
+        403,
+        "VOICE_SCOPE_DENIED",
+        "Resource scope for this session is inactive.",
+      );
+    }
 
     const orderIds = new Set<string>();
     const intents = await this.repository.listSessionIntents(voiceSessionId);
@@ -165,14 +309,227 @@ export class VoiceBookingAuthorizationService {
         voiceSessionId,
         "booking_access",
       );
+      const nowMs = Date.now();
       for (const grant of grants) {
+        if (grant.purpose && grant.purpose !== "booking_access") {
+          continue;
+        }
+        if (grant.revokedAt) {
+          continue;
+        }
+        if (grant.expiresAt !== undefined) {
+          const expiresMs = Date.parse(grant.expiresAt);
+          if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
+            continue;
+          }
+        }
+        // Never treat `accountVerified === true` as a wildcard; only grant
+        // explicit resource refs authorized by ownership and scope checks.
+        if (!Array.isArray(grant.allowedResourceRefs)) {
+          continue;
+        }
         for (const ref of grant.allowedResourceRefs) {
-          orderIds.add(ref);
+          if (typeof ref === "string" && ref.trim().length > 0) {
+            orderIds.add(ref);
+          }
         }
       }
     }
 
     return [...orderIds];
+  }
+
+  /**
+   * Resolves historical order IDs owned by the freshly OTP-verified phone
+   * within the session's brand, operating unit, resource scope, and tenant,
+   * bounded by lookback window and row limit. Never grants on
+   * `callback_contact` purpose.
+   */
+  async resolveAuthorizedHistoricalOrdersForVerifiedPhone(input: {
+    voiceSessionId: string;
+    resourceScopeId: string;
+    verifiedPhone: string;
+    purpose:
+      | "booking_access"
+      | "case_access"
+      | "refund_access"
+      | "callback_contact";
+    verifiedScopeFallback?: {
+      brandId: string;
+      operatingUnitId?: string | null;
+      runtimeMapping?: Record<string, unknown>;
+    } | null;
+    ownedMobilityRepository?: OwnedMobilityRepository;
+    fallbackOrders?: readonly OwnedOrderRecord[];
+    nowMs?: number;
+    lookbackDays?: number;
+    limit?: number;
+  }): Promise<{ orderIds: string[]; actorRole: "passenger" | "booker" }> {
+    if (input.purpose === "callback_contact") {
+      return { orderIds: [], actorRole: "passenger" };
+    }
+    if (!normalizePhoneForOwnershipMatch(input.verifiedPhone)) {
+      return { orderIds: [], actorRole: "passenger" };
+    }
+
+    if (typeof this.repository.findSessionById === "function") {
+      const session = await this.repository.findSessionById(
+        input.voiceSessionId,
+      );
+      if (
+        session &&
+        session.resourceScopeId &&
+        session.resourceScopeId !== input.resourceScopeId
+      ) {
+        return { orderIds: [], actorRole: "passenger" };
+      }
+    }
+
+    const resourceScope =
+      typeof this.repository.findResourceScopeById === "function"
+        ? await this.repository.findResourceScopeById(input.resourceScopeId)
+        : null;
+    if (resourceScope && resourceScope.status && resourceScope.status !== "active") {
+      return { orderIds: [], actorRole: "passenger" };
+    }
+
+    const brandId =
+      nonEmptyString(resourceScope?.brandId) ??
+      nonEmptyString(input.verifiedScopeFallback?.brandId) ??
+      "";
+    if (!brandId) {
+      return { orderIds: [], actorRole: "passenger" };
+    }
+    const operatingUnitId =
+      nonEmptyString(resourceScope?.operatingUnitId) ??
+      nonEmptyString(input.verifiedScopeFallback?.operatingUnitId);
+    const tenantId = extractTenantIdFromRuntimeMapping(
+      resourceScope?.runtimeMapping ?? input.verifiedScopeFallback?.runtimeMapping,
+    );
+
+    const nowMs = input.nowMs ?? Date.now();
+    const lookbackDays = Math.max(
+      1,
+      Math.min(
+        MAX_HISTORICAL_ORDER_LOOKBACK_DAYS,
+        Math.trunc(input.lookbackDays ?? DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS),
+      ),
+    );
+    const createdSince = new Date(nowMs - lookbackDays * 86_400_000);
+    const limit = Math.max(
+      1,
+      Math.min(
+        MAX_HISTORICAL_ORDER_LIMIT,
+        Math.trunc(input.limit ?? DEFAULT_HISTORICAL_ORDER_LIMIT),
+      ),
+    );
+
+    let candidates: HistoricalOrderWithScopeMeta[] = [];
+    const ownedRepo =
+      input.ownedMobilityRepository ?? this.ownedMobilityRepository;
+    if (ownedRepo && typeof ownedRepo.isEnabled === "function" && ownedRepo.isEnabled()) {
+      candidates = await ownedRepo.listHistoricalOrdersWithScopeByContactPhone({
+        phone: input.verifiedPhone,
+        brandId,
+        resourceScopeId: input.resourceScopeId,
+        operatingUnitId,
+        tenantId,
+        createdSince,
+        limit,
+      });
+    } else if (
+      typeof this.repository.isEnabled === "function" &&
+      this.repository.isEnabled() &&
+      typeof this.repository.withTransaction === "function"
+    ) {
+      candidates = await this.repository.withTransaction((tx) =>
+        new OwnedMobilityRepository().listHistoricalOrdersWithScopeByContactPhone(
+          {
+            phone: input.verifiedPhone,
+            brandId,
+            resourceScopeId: input.resourceScopeId,
+            operatingUnitId,
+            tenantId,
+            createdSince,
+            limit,
+          },
+          tx,
+        ),
+      );
+    } else if (input.fallbackOrders) {
+      const createdSinceMs = createdSince.getTime();
+      candidates = [...input.fallbackOrders]
+        .filter((order) => {
+          const createdMs = Date.parse(order.createdAt);
+          return Number.isFinite(createdMs) && createdMs >= createdSinceMs;
+        })
+        .sort((a, b) => {
+          const updatedDiff =
+            (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+          if (updatedDiff !== 0) return updatedDiff;
+          const createdDiff =
+            (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0);
+          if (createdDiff !== 0) return createdDiff;
+          return b.orderId.localeCompare(a.orderId);
+        })
+        .map((order) => ({
+          order,
+          resolvedScopeBrandId: null,
+          resolvedScopeOperatingUnitId: null,
+        }));
+    }
+
+    const scope: VoiceHistoricalOrderScope = {
+      resourceScopeId: input.resourceScopeId,
+      brandId,
+      operatingUnitId,
+      tenantId,
+    };
+    const createdSinceMs = createdSince.getTime();
+    const orderIds: string[] = [];
+    const seen = new Set<string>();
+    let hasPassengerMatch = false;
+    let hasBookerMatch = false;
+
+    for (const candidate of candidates) {
+      const { order } = candidate;
+      const createdMs = Date.parse(order.createdAt);
+      if (!Number.isFinite(createdMs) || createdMs < createdSinceMs) {
+        continue;
+      }
+      if (
+        !isOrderWithinVoiceScope(order, scope, {
+          brandId: candidate.resolvedScopeBrandId,
+          operatingUnitId: candidate.resolvedScopeOperatingUnitId,
+        })
+      ) {
+        continue;
+      }
+      const role = resolveOrderOwnershipRoleForPhone(order, input.verifiedPhone);
+      if (!role) {
+        continue;
+      }
+      if (!seen.has(order.orderId)) {
+        seen.add(order.orderId);
+        orderIds.push(order.orderId);
+        if (role === "passenger") {
+          hasPassengerMatch = true;
+        } else {
+          hasBookerMatch = true;
+        }
+        if (orderIds.length >= limit) {
+          break;
+        }
+      }
+    }
+
+    const actorRole: "passenger" | "booker" = hasPassengerMatch
+      ? "passenger"
+      : hasBookerMatch
+        ? "booker"
+        : "passenger";
+
+    return { orderIds, actorRole };
   }
 
   /**

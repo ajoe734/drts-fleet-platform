@@ -1,0 +1,1102 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
+import {
+  voiceAgentToolCallSchema,
+  type OwnedOrderRecord,
+  type TrustedExecutionContext,
+  type VoiceAgentToolCall,
+  type VoiceCapabilityTokenClaims,
+} from "@drts/contracts";
+import type { VoiceCapabilityGuard } from "../../../apps/api/src/common/auth/voice-capability.guard";
+import {
+  OwnedMobilityRepository,
+  buildPhoneMatchVariants,
+  normalizePhoneForOwnershipMatch,
+} from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import {
+  VoiceBookingAuthorizationService,
+  isOrderWithinVoiceScope,
+  resolveOrderOwnershipRoleForPhone,
+} from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
+import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
+import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
+
+const SESSION_ID = "11111111-1111-4111-8111-111111111111";
+const SCOPE_ID = "22222222-2222-4222-8222-222222222222";
+const OTHER_SCOPE_ID = "33333333-3333-4333-8333-333333333333";
+const BRAND_ID = "brand-alpha";
+const OTHER_BRAND_ID = "brand-beta";
+
+function makeClaims(
+  voiceSessionId = SESSION_ID,
+  resourceScopeId = SCOPE_ID,
+): VoiceCapabilityTokenClaims {
+  return {
+    iss: "drts_voice_capability_issuer",
+    aud: "voice-tool-gateway",
+    exp: Math.floor(Date.now() / 1000) + 300,
+    iat: Math.floor(Date.now() / 1000),
+    servicePrincipalId: "voice-worker-principal",
+    voiceSessionId,
+    resourceScopeId,
+    routeProfileVersion: 1,
+    leaseEpoch: 1,
+    scopes: [
+      "address_resolve",
+      "knowledge_search",
+      "order_read_bound",
+      "session_execute",
+      "handoff_request",
+    ],
+  };
+}
+
+function makeTrustedContext(
+  executionRef: string,
+  voiceSessionId = SESSION_ID,
+  resourceScopeId = SCOPE_ID,
+): TrustedExecutionContext {
+  return {
+    voiceSessionId,
+    resourceScopeId,
+    routeProfileVersion: 1,
+    controlOwner: "ai",
+    leaseEpoch: 1,
+    sessionVersion: 1,
+    providerConnectionGeneration: 1,
+    providerResponseId: `resp_${executionRef}`,
+    providerCallId: `call_${executionRef}`,
+    executionRef,
+    sourceUtteranceRefs: ["utt_1"],
+    inputEpoch: 1,
+    lastProcessedInputSequence: 1,
+  };
+}
+
+function makeOrder(
+  overrides: Partial<OwnedOrderRecord> & {
+    brandId?: string | null;
+    resourceScopeId?: string | null;
+  } = {},
+): OwnedOrderRecord {
+  const now = new Date().toISOString();
+  return {
+    orderId: "ord_hist_1",
+    orderNo: "VOICE-HIST-1",
+    orderSource: "phone",
+    orderDomain: "owned",
+    tenantId: null,
+    partnerId: null,
+    partnerProgramId: null,
+    partnerEntrySlug: null,
+    eligibilityVerificationId: null,
+    issuerAuthorizationRef: null,
+    passengerDisclosure: null,
+    serviceBucket: "standard_taxi",
+    dispatchSemantics: "realtime",
+    businessDispatchSubtype: null,
+    serviceProductCode: "taxi_realtime",
+    runtimeProfileCode: "ordinary_taxi",
+    timingMode: "on_demand",
+    status: "created",
+    aggregateVersion: 1,
+    pickup: { address: "台北市信義區市府路1號", lat: 25.0375, lng: 121.5637 },
+    dropoff: { address: "台北車站東三門", lat: 25.0478, lng: 121.5191 },
+    passenger: { name: "王小明", phone: "0912345678" },
+    bookingId: null,
+    bookingType: null,
+    etaSnapshot: null,
+    callId: "call_prior_1",
+    recordingId: null,
+    reservationWindowStart: null,
+    reservationWindowEnd: null,
+    recurrenceRule: null,
+    modifiableUntil: null,
+    cancelableUntil: null,
+    bookedBy: null,
+    onsiteContact: null,
+    costCenter: null,
+    vehiclePreference: null,
+    benefitReference: null,
+    direction: null,
+    flightNo: null,
+    terminal: null,
+    luggageCount: 0,
+    notes: null,
+    fixedPrice: false,
+    quotedFare: null,
+    quotedFareSource: null,
+    quotedFareRuleVersion: null,
+    manualFareOverride: null,
+    exceptionHold: null,
+    proofRequirements: {
+      minPhotoCount: 0,
+      signoffRequired: false,
+      expenseProofRequired: false,
+    },
+    approvalState: "not_required",
+    approvalRequestIds: [],
+    complianceFlags: [],
+    cancelledAt: null,
+    cancelReason: null,
+    reservationHoldStatus: "none",
+    reservationHoldId: null,
+    reservationHoldExpiresAt: null,
+    dispatchAttemptCount: 0,
+    lastDispatchFailureReason: null,
+    noSupplyEscalation: null,
+    dispatchTimeout: null,
+    createdAt: now,
+    updatedAt: now,
+    bookingRequirements: {
+      passengerCount: 1,
+      luggageCount: 0,
+      luggageSize: "standard",
+      requiredCapabilities: [],
+      bookerContact: { name: "王小明", phone: "0912345678" },
+      passengerContact: { name: "王小明", phone: "0912345678" },
+      driverContactRole: "passenger",
+      policyVersion: "scope-v1",
+      validationReference: "prop_prior",
+    },
+    bookingQualification: {
+      resourceScopeId: SCOPE_ID,
+      scopeVersion: 1,
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_realtime",
+      requestedAt: now,
+      timeZone: "Asia/Taipei",
+      timingMode: "on_demand",
+      pickup: {
+        rawText: "台北市信義區市府路1號",
+        selectedCandidateId: "cand_p",
+        entranceId: null,
+        address: { address: "台北市信義區市府路1號", lat: 25.0375, lng: 121.5637 },
+        resolutionVersion: "v1",
+        validUntil: now,
+      },
+      dropoff: {
+        rawText: "台北車站東三門",
+        selectedCandidateId: "cand_d",
+        entranceId: null,
+        address: { address: "台北車站東三門", lat: 25.0478, lng: 121.5191 },
+        resolutionVersion: "v1",
+        validUntil: now,
+      },
+      serviceArea: {
+        decision: "serviceable",
+        serviceProductType: "taxi_realtime",
+        evaluatedAt: now,
+        stops: [],
+        serviceAreaCodes: ["taipei-metro"],
+        geometryVersionRefs: ["v1"],
+        reasonCodes: [],
+        reasonMessages: [],
+      },
+      validatedAt: now,
+      validUntil: now,
+    },
+    ...overrides,
+  } as OwnedOrderRecord;
+}
+
+interface HarnessOptions {
+  orders: OwnedOrderRecord[];
+  sessionScopeId?: string;
+  brandId?: string;
+  operatingUnitId?: string | null;
+  tenantId?: string | null;
+  initialGrants?: Array<Record<string, unknown>>;
+}
+
+function createGatewayHarness(options: HarnessOptions) {
+  const sessionScopeId = options.sessionScopeId ?? SCOPE_ID;
+  const brandId = options.brandId ?? BRAND_ID;
+  const orderMap = new Map(options.orders.map((o) => [o.orderId, o]));
+  const grants: Array<Record<string, unknown>> = [
+    ...(options.initialGrants ?? []),
+  ];
+  const proposals = new Map<string, Record<string, unknown>>();
+  const events: Array<Record<string, unknown>> = [];
+
+  const repo = {
+    isEnabled: () => false,
+    findSessionById: vi.fn(async (sid: string) =>
+      sid === SESSION_ID
+        ? {
+            voiceSessionId: SESSION_ID,
+            callId: "call_new_session",
+            resourceScopeId: sessionScopeId,
+            lineBindingId: "line_1",
+            routeProfileId: "route_1",
+            routeProfileVersion: 1,
+            dialogState: "collecting",
+            mediaState: "active",
+            controlOwner: "ai",
+            leaseEpoch: 1,
+            conversationMode: "active",
+          }
+        : null,
+    ),
+    findResourceScopeById: vi.fn(async (scopeId: string) =>
+      scopeId === sessionScopeId
+        ? {
+            scopeId: sessionScopeId,
+            brandId,
+            operatingUnitId: options.operatingUnitId ?? null,
+            runtimeMapping: {
+              runtimeProfileCode: "ordinary_taxi",
+              serviceProductCode: "taxi_realtime",
+              ...(options.tenantId ? { tenantId: options.tenantId } : {}),
+            },
+            grantedBy: "test",
+            status: "active",
+            version: 1,
+          }
+        : null,
+    ),
+    listSessionIntents: vi.fn(async () => []),
+    listCallResourceLinks: vi.fn(async () => []),
+    createIdentityGrant: vi.fn(async (input: Record<string, unknown>) => {
+      const stored = {
+        grantId: randomUUID(),
+        revokedAt: null,
+        createdAt: new Date().toISOString(),
+        ...input,
+      };
+      grants.unshift(stored);
+      return stored;
+    }),
+    listActiveIdentityGrants: vi.fn(
+      async (sid: string, purpose?: string) =>
+        grants.filter(
+          (g) =>
+            g.voiceSessionId === sid &&
+            (!purpose || g.purpose === purpose) &&
+            g.revokedAt === null &&
+            Date.parse(String(g.expiresAt)) > Date.now(),
+        ) as never,
+    ),
+    appendApplicationEvent: vi.fn(async (ev: Record<string, unknown>) => {
+      events.push(ev);
+      return ev;
+    }),
+    listApplicationEvents: vi.fn(async () => events as never),
+    createOrGetTaskIntent: vi.fn(async (input: Record<string, unknown>) => ({
+      intentId: `int_${randomUUID().slice(0, 8)}`,
+      ...input,
+    })),
+    createProposal: vi.fn(async (input: Record<string, unknown>) => {
+      proposals.set(String(input.proposalRef), input);
+      return input;
+    }),
+  };
+
+  const authorization = new VoiceBookingAuthorizationService(repo as never);
+  const domainPorts = new VoiceDomainToolPorts(
+    new VoiceHandoffToolPorts(repo as never, {} as never),
+    undefined,
+    undefined,
+    {
+      sessions: {} as never,
+      repository: repo as never,
+      contacts: {} as never,
+      drafts: {} as never,
+      confirmation: {} as never,
+      credential: "cred",
+    },
+    undefined,
+    undefined,
+    {
+      ownedMobility: {
+        getOrderForRead: vi.fn(async (id: string) => orderMap.get(id) ?? null),
+        listOrdersForRead: vi.fn(async () => [...orderMap.values()]),
+      } as never,
+      otp: {
+        request: vi.fn(async () => ({
+          success: true,
+          challenge: "chal-token",
+        })),
+        verify: vi.fn(async () => ({ result: "logged_in" })),
+      } as never,
+    },
+  );
+  const guard = {
+    authenticate: vi.fn(async () => makeClaims(SESSION_ID, sessionScopeId)),
+  } as unknown as VoiceCapabilityGuard;
+  const gateway = new VoiceToolGatewayService(
+    guard,
+    repo as never,
+    authorization,
+    domainPorts,
+    {
+      headers: { authorization: "Bearer test-token" },
+      deadline: Date.now() + 10_000,
+      signal: new AbortController().signal,
+    },
+  );
+
+  const runTool = async (
+    name: VoiceAgentToolCall["name"],
+    args: Record<string, unknown>,
+    execRef: string,
+  ) =>
+    gateway.executeToolCall({
+      toolCall: voiceAgentToolCallSchema.parse({ name, args }),
+      trustedContext: makeTrustedContext(execRef, SESSION_ID, sessionScopeId),
+    });
+
+  return { repo, authorization, grants, proposals, runTool };
+}
+
+async function withEncryptionEnv<T>(fn: () => Promise<T>): Promise<T> {
+  const prevKey = process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY;
+  const prevVer = process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION;
+  process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY =
+    randomBytes(32).toString("base64");
+  process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION = "v1-test";
+  try {
+    return await fn();
+  } finally {
+    if (prevKey === undefined)
+      delete process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY;
+    else process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY = prevKey;
+    if (prevVer === undefined)
+      delete process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION;
+    else process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION = prevVer;
+  }
+}
+
+describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization after OTP", () => {
+  it("1. grants access to historical orders for verified phone in same brand/scope on a brand-new session (list, get, change, cancel)", async () => {
+    await withEncryptionEnv(async () => {
+      const h = createGatewayHarness({
+        orders: [
+          makeOrder({
+            orderId: "ord_hist_1",
+            brandId: BRAND_ID,
+            resourceScopeId: SCOPE_ID,
+          }),
+        ],
+      });
+
+      const beforeOtp = await h.runTool("list_bookings", {}, "exec_before");
+      expect(beforeOtp.outcome).toBe("needs_identity");
+      expect(beforeOtp.error_code).toBe("IDENTITY_REQUIRED");
+
+      const beforeGet = await h.runTool(
+        "get_booking",
+        { booking_ref: "ord_hist_1" },
+        "exec_before_get",
+      );
+      expect(beforeGet.outcome).toBe("rejected");
+      expect(beforeGet.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      const beginOtp = await h.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: "0912345678" },
+        },
+        "exec_begin",
+      );
+      expect(beginOtp.outcome).toBe("ok");
+
+      const completeOtp = await h.runTool(
+        "complete_identity_verification",
+        {
+          challenge_ref: String(beginOtp.data.challenge_ref),
+          code: "123456",
+        },
+        "exec_complete",
+      );
+      expect(completeOtp.outcome).toBe("ok");
+      expect(h.grants[0]?.allowedResourceRefs).toEqual(["ord_hist_1"]);
+      expect(h.grants[0]?.actorRole).toBe("passenger");
+
+      const afterOtp = await h.runTool("list_bookings", {}, "exec_after");
+      expect(afterOtp.outcome).toBe("ok");
+      expect(
+        (afterOtp.data.bookings as Array<{ booking_ref: string }>).map(
+          (b) => b.booking_ref,
+        ),
+      ).toEqual(["ord_hist_1"]);
+
+      const getRes = await h.runTool(
+        "get_booking",
+        { booking_ref: "ord_hist_1" },
+        "exec_get",
+      );
+      expect(getRes.outcome).toBe("ok");
+      expect(getRes.data.booking_ref).toBe("ord_hist_1");
+
+      const changePrep = await h.runTool(
+        "prepare_booking_change",
+        {
+          booking_ref: "ord_hist_1",
+          changes: { passenger_count: 2 },
+        },
+        "exec_change_prep",
+      );
+      expect(changePrep.outcome).toBe("ok");
+      expect(changePrep.data.proposal_ref).toBeTruthy();
+
+      const cancelPrep = await h.runTool(
+        "prepare_booking_cancellation",
+        { booking_ref: "ord_hist_1", reason: "行程變更" },
+        "exec_cancel_prep",
+      );
+      expect(cancelPrep.outcome).toBe("ok");
+      expect(cancelPrep.data.proposal_ref).toBeTruthy();
+    });
+  });
+
+  it("2. matches phone formats consistently (+886, 09xx, dashed)", async () => {
+    expect(normalizePhoneForOwnershipMatch("+886 912-345-678")).toBe(
+      "0912345678",
+    );
+    expect(normalizePhoneForOwnershipMatch("886912345678")).toBe("0912345678");
+    expect(buildPhoneMatchVariants("0912-345-678")).toEqual(
+      expect.arrayContaining(["0912345678", "+886912345678", "886912345678"]),
+    );
+
+    await withEncryptionEnv(async () => {
+      const h = createGatewayHarness({
+        orders: [
+          makeOrder({
+            orderId: "ord_fmt_local",
+            brandId: BRAND_ID,
+            passenger: { name: "王小明", phone: "0912-345-678" },
+            bookingRequirements: {
+              ...makeOrder().bookingRequirements!,
+              bookerContact: { name: "王小明", phone: "0912345678" },
+              passengerContact: { name: "王小明", phone: "0912-345-678" },
+            },
+          }),
+          makeOrder({
+            orderId: "ord_fmt_e164",
+            brandId: BRAND_ID,
+            passenger: { name: "王小明", phone: "+886912345678" },
+            bookingRequirements: {
+              ...makeOrder().bookingRequirements!,
+              bookerContact: { name: "王小明", phone: "+886912345678" },
+              passengerContact: { name: "王小明", phone: "+886912345678" },
+            },
+          }),
+        ],
+      });
+
+      const beginOtp = await h.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: "+886912345678" },
+        },
+        "exec_fmt_begin",
+      );
+      expect(beginOtp.outcome).toBe("ok");
+
+      const completeOtp = await h.runTool(
+        "complete_identity_verification",
+        {
+          challenge_ref: String(beginOtp.data.challenge_ref),
+          code: "123456",
+        },
+        "exec_fmt_complete",
+      );
+      expect(completeOtp.outcome).toBe("ok");
+      expect(h.grants[0]?.allowedResourceRefs).toEqual(
+        expect.arrayContaining(["ord_fmt_local", "ord_fmt_e164"]),
+      );
+    });
+  });
+
+  it("3. enforces booker vs passenger ownership and excludes strangers and onsiteContact", async () => {
+    const phoneBookerA = "0922000111";
+    const phonePaxB = "0922000222";
+    const phoneStrangerC = "0922000333";
+    const phoneOnsiteD = "0922000444";
+
+    const ordBookerOwn = makeOrder({
+      orderId: "ord_a_own",
+      brandId: BRAND_ID,
+      passenger: { name: "A", phone: phoneBookerA },
+      bookingRequirements: {
+        ...makeOrder().bookingRequirements!,
+        bookerContact: { name: "A", phone: phoneBookerA },
+        passengerContact: { name: "A", phone: phoneBookerA },
+      },
+    });
+    const ordProxy = makeOrder({
+      orderId: "ord_proxy_ab",
+      brandId: BRAND_ID,
+      passenger: { name: "B", phone: phonePaxB },
+      onsiteContact: { name: "D", phone: phoneOnsiteD },
+      bookingRequirements: {
+        ...makeOrder().bookingRequirements!,
+        bookerContact: { name: "A", phone: phoneBookerA },
+        passengerContact: { name: "B", phone: phonePaxB },
+      },
+    });
+    const ordPaxOwn = makeOrder({
+      orderId: "ord_b_own",
+      brandId: BRAND_ID,
+      passenger: { name: "B", phone: phonePaxB },
+      bookingRequirements: {
+        ...makeOrder().bookingRequirements!,
+        bookerContact: { name: "B", phone: phonePaxB },
+        passengerContact: { name: "B", phone: phonePaxB },
+      },
+    });
+
+    expect(resolveOrderOwnershipRoleForPhone(ordProxy, phoneBookerA)).toBe(
+      "booker",
+    );
+    expect(resolveOrderOwnershipRoleForPhone(ordProxy, phonePaxB)).toBe(
+      "passenger",
+    );
+    expect(resolveOrderOwnershipRoleForPhone(ordProxy, phoneOnsiteD)).toBeNull();
+    expect(resolveOrderOwnershipRoleForPhone(ordProxy, phoneStrangerC)).toBeNull();
+
+    await withEncryptionEnv(async () => {
+      // Booker A verifies: sees A's own + proxy, NOT B's own
+      const harnessA = createGatewayHarness({
+        orders: [ordBookerOwn, ordProxy, ordPaxOwn],
+      });
+      const bA = await harnessA.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: phoneBookerA },
+        },
+        "a_1",
+      );
+      await harnessA.runTool(
+        "complete_identity_verification",
+        { challenge_ref: String(bA.data.challenge_ref), code: "123456" },
+        "a_2",
+      );
+      const listA = await harnessA.runTool("list_bookings", {}, "a_3");
+      expect(
+        (listA.data.bookings as Array<{ booking_ref: string }>).map(
+          (b) => b.booking_ref,
+        ),
+      ).toEqual(expect.arrayContaining(["ord_a_own", "ord_proxy_ab"]));
+      expect(
+        (listA.data.bookings as Array<{ booking_ref: string }>).map(
+          (b) => b.booking_ref,
+        ),
+      ).not.toContain("ord_b_own");
+      const getBFromA = await harnessA.runTool(
+        "get_booking",
+        { booking_ref: "ord_b_own" },
+        "a_4",
+      );
+      expect(getBFromA.outcome).toBe("rejected");
+      expect(getBFromA.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      // Booker verifying ONLY a proxy order receives actorRole: "booker"
+      const harnessBookerOnly = createGatewayHarness({ orders: [ordProxy] });
+      const bBO = await harnessBookerOnly.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: phoneBookerA },
+        },
+        "bo_1",
+      );
+      await harnessBookerOnly.runTool(
+        "complete_identity_verification",
+        { challenge_ref: String(bBO.data.challenge_ref), code: "123456" },
+        "bo_2",
+      );
+      expect(harnessBookerOnly.grants[0]?.actorRole).toBe("booker");
+      expect(harnessBookerOnly.grants[0]?.allowedResourceRefs).toEqual([
+        "ord_proxy_ab",
+      ]);
+
+      // Passenger B verifies: sees B's own + proxy, NOT A's own
+      const harnessB = createGatewayHarness({
+        orders: [ordBookerOwn, ordProxy, ordPaxOwn],
+      });
+      const bB = await harnessB.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: phonePaxB },
+        },
+        "b_1",
+      );
+      await harnessB.runTool(
+        "complete_identity_verification",
+        { challenge_ref: String(bB.data.challenge_ref), code: "123456" },
+        "b_2",
+      );
+      const listB = await harnessB.runTool("list_bookings", {}, "b_3");
+      const refsB = (listB.data.bookings as Array<{ booking_ref: string }>).map(
+        (b) => b.booking_ref,
+      );
+      expect(refsB).toEqual(expect.arrayContaining(["ord_b_own", "ord_proxy_ab"]));
+      expect(refsB).not.toContain("ord_a_own");
+
+      // Stranger C and onsiteContact D get zero orders and cannot access any
+      for (const phone of [phoneStrangerC, phoneOnsiteD]) {
+        const harnessOther = createGatewayHarness({
+          orders: [ordBookerOwn, ordProxy, ordPaxOwn],
+        });
+        const bO = await harnessOther.runTool(
+          "begin_identity_verification",
+          {
+            purpose: "booking_access",
+            method: "sms_otp",
+            target: { kind: "claimed_contact", phone },
+          },
+          "o_1",
+        );
+        await harnessOther.runTool(
+          "complete_identity_verification",
+          { challenge_ref: String(bO.data.challenge_ref), code: "123456" },
+          "o_2",
+        );
+        expect(harnessOther.grants[0]?.allowedResourceRefs).toEqual([]);
+        const listO = await harnessOther.runTool("list_bookings", {}, "o_3");
+        expect(listO.outcome).toBe("ok");
+        expect(listO.data.bookings).toEqual([]);
+        const cancelO = await harnessOther.runTool(
+          "prepare_booking_cancellation",
+          { booking_ref: "ord_proxy_ab" },
+          "o_4",
+        );
+        expect(cancelO.outcome).toBe("rejected");
+        expect(cancelO.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+      }
+    });
+  });
+
+  it("4. isolates cross-brand, cross-tenant, and unscoped orders", async () => {
+    const sameBrandOrder = makeOrder({
+      orderId: "ord_same_brand",
+      brandId: BRAND_ID,
+      tenantId: "tenant-a",
+    });
+    const otherBrandOrder = makeOrder({
+      orderId: "ord_other_brand",
+      brandId: OTHER_BRAND_ID,
+      resourceScopeId: OTHER_SCOPE_ID,
+      bookingQualification: {
+        ...makeOrder().bookingQualification!,
+        resourceScopeId: OTHER_SCOPE_ID,
+      },
+      tenantId: "tenant-a",
+    });
+    const otherTenantOrder = makeOrder({
+      orderId: "ord_other_tenant",
+      brandId: BRAND_ID,
+      tenantId: "tenant-b",
+    });
+    const nullTenantOrder = makeOrder({
+      orderId: "ord_null_tenant",
+      brandId: BRAND_ID,
+      tenantId: null,
+    });
+    const unscopedOrder = makeOrder({
+      orderId: "ord_unscoped",
+      brandId: null,
+      resourceScopeId: null,
+      bookingQualification: undefined,
+      tenantId: "tenant-a",
+    });
+
+    expect(
+      isOrderWithinVoiceScope(unscopedOrder, {
+        resourceScopeId: SCOPE_ID,
+        brandId: BRAND_ID,
+        tenantId: "tenant-a",
+      }),
+    ).toBe(false);
+
+    await withEncryptionEnv(async () => {
+      const h = createGatewayHarness({
+        tenantId: "tenant-a",
+        orders: [
+          sameBrandOrder,
+          otherBrandOrder,
+          otherTenantOrder,
+          nullTenantOrder,
+          unscopedOrder,
+        ],
+      });
+      const begin = await h.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: "0912345678" },
+        },
+        "scope_1",
+      );
+      await h.runTool(
+        "complete_identity_verification",
+        { challenge_ref: String(begin.data.challenge_ref), code: "123456" },
+        "scope_2",
+      );
+      expect(h.grants[0]?.allowedResourceRefs).toEqual(["ord_same_brand"]);
+
+      // Consumer session (tenantId: null) must NOT see tenant-a orders
+      const hConsumer = createGatewayHarness({
+        tenantId: null,
+        orders: [sameBrandOrder, nullTenantOrder],
+      });
+      const bC = await hConsumer.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: "0912345678" },
+        },
+        "c_1",
+      );
+      await hConsumer.runTool(
+        "complete_identity_verification",
+        { challenge_ref: String(bC.data.challenge_ref), code: "123456" },
+        "c_2",
+      );
+      expect(hConsumer.grants[0]?.allowedResourceRefs).toEqual([
+        "ord_null_tenant",
+      ]);
+    });
+  });
+
+  it("5. blocks callback_contact escalation and never uses accountVerified=true as authorization", async () => {
+    await withEncryptionEnv(async () => {
+      const order = makeOrder({ orderId: "ord_cb_guard", brandId: BRAND_ID });
+      const h = createGatewayHarness({ orders: [order] });
+
+      const cbBegin = await h.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "callback_contact",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: "0912345678" },
+        },
+        "cb_1",
+      );
+      expect(cbBegin.outcome).toBe("ok");
+
+      const cbComplete = await h.runTool(
+        "complete_identity_verification",
+        {
+          challenge_ref: String(cbBegin.data.challenge_ref),
+          code: "123456",
+        },
+        "cb_2",
+      );
+      expect(cbComplete.outcome).toBe("ok");
+      expect(h.grants[0]?.purpose).toBe("callback_contact");
+      expect(h.grants[0]?.accountVerified).toBe(false);
+      expect(h.grants[0]?.allowedResourceRefs).toEqual([]);
+
+      const listAfterCb = await h.runTool("list_bookings", {}, "cb_3");
+      expect(listAfterCb.outcome).toBe("needs_identity");
+
+      const cancelAfterCb = await h.runTool(
+        "prepare_booking_cancellation",
+        { booking_ref: "ord_cb_guard" },
+        "cb_4",
+      );
+      expect(cancelAfterCb.outcome).toBe("rejected");
+      expect(cancelAfterCb.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      // Escalating a callback_contact contact_ref to booking_access must be rejected
+      const escalate = await h.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: {
+            kind: "contact_ref",
+            contact_ref: String(cbComplete.data.contact_ref),
+          },
+        },
+        "cb_5",
+      );
+      expect(escalate.outcome).toBe("rejected");
+      expect(escalate.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      // accountVerified=true with empty allowedResourceRefs must grant zero orders
+      const hVerifiedEmpty = createGatewayHarness({
+        orders: [order],
+        initialGrants: [
+          {
+            grantId: "g_empty",
+            grantRef: "grant_empty",
+            voiceSessionId: SESSION_ID,
+            purpose: "booking_access",
+            subjectRef: "pax_test",
+            actorRole: "passenger",
+            contactRef: "cref_1",
+            maskedDestination: "0912***678",
+            verifiedMethod: "sms_otp",
+            accountVerified: true,
+            allowedResourceRefs: [],
+            expiresAt: new Date(Date.now() + 600_000).toISOString(),
+            revokedAt: null,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      });
+      expect(
+        await hVerifiedEmpty.authorization.listAuthorizedOrderIds(
+          SESSION_ID,
+          SCOPE_ID,
+        ),
+      ).toEqual([]);
+      const getDenied = await hVerifiedEmpty.runTool(
+        "get_booking",
+        { booking_ref: "ord_cb_guard" },
+        "ve_1",
+      );
+      expect(getDenied.outcome).toBe("rejected");
+      expect(getDenied.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+    });
+  });
+
+  it("6. enforces lookback time window and row count cap", async () => {
+    const nowMs = Date.now();
+    const expiredWindowOrder = makeOrder({
+      orderId: "ord_too_old",
+      brandId: BRAND_ID,
+      createdAt: new Date(nowMs - 120 * 86_400_000).toISOString(),
+      updatedAt: new Date(nowMs - 120 * 86_400_000).toISOString(),
+    });
+    const recentOrders = Array.from({ length: 24 }, (_, idx) => {
+      const ts = new Date(nowMs - (24 - idx) * 60_000).toISOString();
+      return makeOrder({
+        orderId: `ord_recent_${String(idx + 1).padStart(2, "0")}`,
+        brandId: BRAND_ID,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+    });
+
+    await withEncryptionEnv(async () => {
+      const h = createGatewayHarness({
+        orders: [expiredWindowOrder, ...recentOrders],
+      });
+      const begin = await h.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: "0912345678" },
+        },
+        "cap_1",
+      );
+      await h.runTool(
+        "complete_identity_verification",
+        { challenge_ref: String(begin.data.challenge_ref), code: "123456" },
+        "cap_2",
+      );
+      const refs = h.grants[0]?.allowedResourceRefs as string[];
+      expect(refs).toHaveLength(20);
+      expect(refs).not.toContain("ord_too_old");
+      expect(refs).not.toContain("ord_recent_01");
+      expect(refs).not.toContain("ord_recent_04");
+      expect(refs[0]).toBe("ord_recent_24");
+      expect(refs[19]).toBe("ord_recent_05");
+    });
+  });
+
+  it("7. verifies OwnedMobilityRepository SQL parameters and controller-parity DB tx fallback", async () => {
+    const queries: Array<{ sql: string; values: readonly unknown[] }> = [];
+    const sampleOrder = makeOrder({
+      orderId: "ord_sql_1",
+      resourceScopeId: SCOPE_ID,
+      tenantId: "tenant-sql",
+    });
+
+    const mockDb = {
+      isEnabled: () => true,
+      query: vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+        queries.push({ sql, values });
+        return {
+          rows: [
+            {
+              record: sampleOrder,
+              resolved_scope_brand_id: BRAND_ID,
+              resolved_scope_operating_unit_id: null,
+            },
+          ],
+        };
+      }),
+    };
+
+    const ownedRepo = new OwnedMobilityRepository(mockDb as never);
+    const rows = await ownedRepo.listHistoricalOrdersWithScopeByContactPhone({
+      phone: "+886912345678",
+      brandId: BRAND_ID,
+      resourceScopeId: SCOPE_ID,
+      tenantId: "tenant-sql",
+      limit: 15,
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.order.orderId).toBe("ord_sql_1");
+    expect(queries[0]?.sql).toContain("o.created_at >= $1::timestamptz");
+    expect(queries[0]?.sql).toContain("bookerContact");
+    expect(queries[0]?.sql).toContain("IS NOT DISTINCT FROM");
+    expect(queries[0]?.sql).toContain("LIMIT $7");
+    expect(queries[0]?.values[1]).toEqual(
+      expect.arrayContaining(["+886912345678", "0912345678", "886912345678"]),
+    );
+    expect(queries[0]?.values[2]).toBe("tenant-sql");
+    expect(queries[0]?.values[3]).toBe(BRAND_ID);
+    expect(queries[0]?.values[6]).toBe(15);
+
+    // Controller-wiring parity: VoiceDomainToolPorts WITHOUT domain.ownedMobilityRepository,
+    // while VoiceBookingRepository IS DB-enabled and exposes withTransaction.
+    await withEncryptionEnv(async () => {
+      const txQueries: string[] = [];
+      const grants: Array<Record<string, unknown>> = [];
+      const events: Array<Record<string, unknown>> = [];
+      const dbRepo = {
+        isEnabled: () => true,
+        withTransaction: vi.fn(
+          async (
+            work: (tx: {
+              query: (
+                sql: string,
+                values?: readonly unknown[],
+              ) => Promise<{ rows: unknown[] }>;
+            }) => Promise<unknown>,
+          ) =>
+            work({
+              query: async (sql: string) => {
+                txQueries.push(sql);
+                return {
+                  rows: [
+                    {
+                      record: sampleOrder,
+                      resolved_scope_brand_id: BRAND_ID,
+                      resolved_scope_operating_unit_id: null,
+                    },
+                  ],
+                };
+              },
+            }),
+        ),
+        findSessionById: vi.fn(async () => ({
+          voiceSessionId: SESSION_ID,
+          callId: "call_ctrl",
+          resourceScopeId: SCOPE_ID,
+          lineBindingId: "line_1",
+          routeProfileId: "route_1",
+          routeProfileVersion: 1,
+          dialogState: "collecting",
+          mediaState: "active",
+          controlOwner: "ai",
+          leaseEpoch: 1,
+          conversationMode: "active",
+        })),
+        findResourceScopeById: vi.fn(async () => ({
+          scopeId: SCOPE_ID,
+          brandId: BRAND_ID,
+          operatingUnitId: null,
+          runtimeMapping: { tenantId: "tenant-sql" },
+          grantedBy: "test",
+          status: "active",
+          version: 1,
+        })),
+        createIdentityGrant: vi.fn(async (input: Record<string, unknown>) => {
+          grants.push(input);
+          return { grantId: "g_1", revokedAt: null, createdAt: "", ...input };
+        }),
+        listActiveIdentityGrants: vi.fn(async () => []),
+        appendApplicationEvent: vi.fn(async (ev: Record<string, unknown>) => {
+          events.push(ev);
+          return ev;
+        }),
+        listApplicationEvents: vi.fn(async () => events as never),
+      };
+
+      const ports = new VoiceDomainToolPorts(
+        new VoiceHandoffToolPorts(dbRepo as never, {} as never),
+        undefined,
+        undefined,
+        {
+          sessions: {} as never,
+          repository: dbRepo as never,
+          contacts: {} as never,
+          drafts: {} as never,
+          confirmation: {} as never,
+          credential: "cred",
+        },
+        undefined,
+        undefined,
+        {
+          otp: {
+            request: vi.fn(async () => ({ success: true, challenge: "ch" })),
+            verify: vi.fn(async () => ({ result: "logged_in" })),
+          } as never,
+        },
+      );
+
+      const begin = await ports.executeToolCall(
+        {
+          name: "begin_identity_verification",
+          args: {
+            purpose: "booking_access",
+            method: "sms_otp",
+            target: { kind: "claimed_contact", phone: "0912345678" },
+          },
+        },
+        {
+          claims: makeClaims(),
+          trustedContext: makeTrustedContext("ctrl_1"),
+          authorizedOrderIds: [],
+          verifiedCallScope: {
+            lineBindingId: "line_1",
+            resourceScope: {
+              brandId: BRAND_ID,
+              runtimeMapping: { tenantId: "tenant-sql" },
+            },
+          },
+          signal: new AbortController().signal,
+        },
+      );
+      expect(begin.outcome).toBe("ok");
+
+      const complete = await ports.executeToolCall(
+        {
+          name: "complete_identity_verification",
+          args: {
+            challenge_ref: String(begin.data.challenge_ref),
+            code: "123456",
+          },
+        },
+        {
+          claims: makeClaims(),
+          trustedContext: makeTrustedContext("ctrl_2"),
+          authorizedOrderIds: [],
+          verifiedCallScope: {
+            lineBindingId: "line_1",
+            resourceScope: {
+              brandId: BRAND_ID,
+              runtimeMapping: { tenantId: "tenant-sql" },
+            },
+          },
+          signal: new AbortController().signal,
+        },
+      );
+      expect(complete.outcome).toBe("ok");
+      expect(dbRepo.withTransaction).toHaveBeenCalledTimes(1);
+      expect(txQueries[0]).toContain("FROM ops.phase1_owned_orders");
+      expect(grants[0]?.allowedResourceRefs).toEqual(["ord_sql_1"]);
+    });
+  });
+});
