@@ -338,6 +338,11 @@ function makeHarness(options?: {
       events.push(ev);
       return ev;
     }),
+    listApplicationEvents: vi.fn(async (sid: string, afterSequence = 0) =>
+      events
+        .filter((event) => event.voiceSessionId === sid)
+        .slice(afterSequence),
+    ),
   };
 
   // VOICE-R03-QUALIFICATION-REQUALIFY-20261210: create_booking's dispatch
@@ -875,17 +880,10 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
     expect(prepFail.outcome).toBe("rejected");
   });
 
-  it("F09: persists luggage/pickup_point on change_booking after requalification, rejects wheelchair/oversized requirement changes under the formal qualification core, avoids claiming unknown cancel fee is free, and rejects drifted cancel commits", async () => {
-    const h = makeHarness();
-
-    // VOICE-R03-QUALIFICATION-REQUALIFY-20261210: change_booking now re-runs
-    // the same formal qualification core as create_booking
-    // (`qualifyResolved` -> `validateBookingRequirements`), which requires
-    // verified vehicle capability / human handling for wheelchair or
-    // oversized-luggage requests (SD §6.4) instead of silently persisting
-    // them -- previously change_booking bypassed this validation entirely
-    // and this exact request would have been accepted (old behavior).
-    const chgPrepUnsupported = await h.ports.executeToolCall(
+  it("F09: requires replacement preflight for wheelchair and oversized luggage before allowing cancellation", async () => {
+    const original = makeOrder();
+    const h = makeHarness({ orders: [structuredClone(original)] });
+    const change = await h.ports.executeToolCall(
       {
         name: "prepare_booking_change",
         args: {
@@ -898,26 +896,43 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
       },
       h.ctx("prep_chg_unsupported"),
     );
-    expect(chgPrepUnsupported.outcome).toBe("ok");
-    await expect(
-      h.ports.executeToolCall(
-        {
-          name: "respond_to_confirmation",
-          args: {
-            proposal_ref: String(chgPrepUnsupported.data.proposal_ref),
-            decision: "confirm",
-          },
-        },
-        h.ctx("exec_chg_unsupported"),
-      ),
-    ).rejects.toMatchObject({ code: "BOOKING_REQUIREMENTS_UNSUPPORTED" });
-    expect(h.orders.get(ORDER_ID)?.bookingRequirements?.luggageSize).toBe(
-      "standard",
-    );
-    expect(
-      h.orders.get(ORDER_ID)?.bookingRequirements?.requiredCapabilities,
-    ).toEqual([]);
+    expect(change).toMatchObject({
+      outcome: "ok",
+      suggested_next_actions: ["prepare_booking"],
+      data: {
+        requires_rebooking: true,
+        task_ref: expect.stringMatching(/\S/),
+        booking_ref: ORDER_ID,
+        order_version: original.aggregateVersion,
+      },
+    });
+    expect(change.data.effect).toBeUndefined();
+    expect(change.data.proposal_ref).toBeUndefined();
+    expect(h.orders.get(ORDER_ID)).toStrictEqual(original);
 
+    // Omitting the task must not turn a pending replacement into a standalone cancellation.
+    for (const task of [{ task_ref: String(change.data.task_ref) }, {}]) {
+      const cancel = await h.ports.executeToolCall(
+        {
+          name: "prepare_booking_cancellation",
+          args: { booking_ref: ORDER_ID, ...task },
+        },
+        h.ctx(
+          task.task_ref ? "cancel_before_preflight" : "cancel_without_task",
+        ),
+      );
+      expect(cancel.outcome).toBe("unavailable");
+      expect(cancel.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(cancel.data.proposal_ref).toBeUndefined();
+      expect(h.orders.get(ORDER_ID)).toStrictEqual(original);
+    }
+    expect(h.repository.createProposal).not.toHaveBeenCalled();
+    expect(h.ownedMobility.commitVoiceOrderMutation).not.toHaveBeenCalled();
+    expect(h.ownedMobility.cancelOwnedOrder).not.toHaveBeenCalled();
+  });
+
+  it("F09: persists requalified luggage and pickup edits, keeps unknown cancellation fees distinct from free and rejects version drift", async () => {
+    const h = makeHarness();
     const chgPrep = await h.ports.executeToolCall(
       {
         name: "prepare_booking_change",
@@ -932,6 +947,7 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
       h.ctx("prep_chg_1"),
     );
     expect(chgPrep.outcome).toBe("ok");
+    expect(chgPrep.data.effect).toBe("change_booking");
     const chgExec = await h.ports.executeToolCall(
       {
         name: "respond_to_confirmation",
