@@ -44,6 +44,7 @@ export class ConfirmationEchoReference {
   #audible = false;
   #disposed = false;
   #lastResponseId?: string;
+  #responseStart = 0;
 
   recordSent(frame: Uint8Array): void {
     if (this.#disposed) return;
@@ -82,22 +83,36 @@ export class ConfirmationEchoReference {
    * samples within a response, and preserve the silence-padded edges of
    * earlier playback. Follow-up audio can never qualify a missing prompt. */
   recordFollowUp(responseId: string, chunk: Uint8Array): boolean {
-    const gap = responseId === this.#lastResponseId ? 0 : FRAME;
+    // The PBX does not measure the pause between responses. Keep both the
+    // padded edges and the contiguous transition in the same bounded scan:
+    //   ... tail | silence | head | silence | tail | full new response
+    const boundary = responseId !== this.#lastResponseId;
+    const extra = boundary ? 4 * FRAME : 0;
     if (
       this.#disposed ||
       !this.#audible ||
       !(chunk instanceof Uint8Array) ||
       !chunk.length ||
-      this.#length + gap + chunk.length > MAX_SAMPLES
+      this.#length + extra + chunk.length > MAX_SAMPLES
     ) {
       this.dispose();
       return false;
     }
+    if (boundary) {
+      const end = FRAME + this.#length;
+      this.#responseStart = end + extra;
+      this.#samples.copyWithin(this.#responseStart - FRAME, end - FRAME, end);
+      this.#length += extra;
+      this.#lastResponseId = responseId;
+    }
     const pcm = muLawToPcm16(chunk);
-    this.#samples.set(pcm, FRAME + this.#length + gap);
+    const offset = FRAME + this.#length;
+    this.#samples.set(pcm, offset);
+    const headRemaining = this.#responseStart + FRAME - offset;
+    if (headRemaining > 0)
+      this.#samples.set(pcm.subarray(0, headRemaining), offset - 3 * FRAME);
     pcm.fill(0);
-    this.#length += gap + chunk.length;
-    this.#lastResponseId = responseId;
+    this.#length += chunk.length;
     return true;
   }
 

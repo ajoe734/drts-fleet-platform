@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { followUpAudio } from "./bridge-fixture";
 import {
   muLawToPcm16,
   pcm16ToMuLaw,
@@ -79,6 +80,29 @@ describe("per-playback G.711 confirmation echo reference", () => {
       }
     }
     expect(ref.isLikelyEcho(caller)).toBe(false);
+    ref.dispose();
+  });
+
+  it("covers adjacent responses with or without a silent boundary, even when the first delta is short", () => {
+    const summary = prompt.slice(0, 320);
+    const ref = referenceFor(summary);
+    const next = followUpAudio();
+    for (const part of [
+      next.slice(0, 11),
+      next.slice(11, 125),
+      next.slice(125),
+    ])
+      expect(ref.recordFollowUp("follow", part)).toBe(true);
+    for (const length of [40, 80, 100, 120]) {
+      const tail = summary.slice(-length);
+      const head = next.slice(0, frame - length);
+      for (const audio of [
+        Buffer.concat([tail, head]),
+        Buffer.concat([Buffer.alloc(length, 0xff), head]),
+        Buffer.concat([tail, Buffer.alloc(head.length, 0xff)]),
+      ])
+        expect(ref.isLikelyEcho(muLawToPcm16(audio))).toBe(true);
+    }
     ref.dispose();
   });
 

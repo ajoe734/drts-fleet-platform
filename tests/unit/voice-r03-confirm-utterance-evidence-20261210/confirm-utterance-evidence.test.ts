@@ -1399,50 +1399,53 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     },
   );
 
-  it("does not trust a local speech onset if the player acknowledges completion without a transmitted reference", async () => {
-    const stack = createRealConfirmationStack();
-    const contexts: TrustedExecutionContext[] = [];
-    let provideReference = false;
-    const bridge = createR03Bridge(
-      SESSION_ID,
-      buildApiClient(stack, contexts),
-      async (_input, _signal, onTransmitted) => {
-        if (provideReference) transmitReadback(onTransmitted);
-        return true;
-      },
-    );
-    const present = async () => {
-      const count = bridge.events.length;
-      await bridge.tool({
-        name: "present_confirmation",
-        args: { proposal_ref: "prop_r03_1" },
-      });
-      await bridge.played(count + 1);
-    };
-    const confirm = () => {
-      bridge.speech(329);
-      bridge.silence();
-      return bridge.tool({
-        name: "respond_to_confirmation",
-        args: { proposal_ref: "prop_r03_1", decision: "confirm" },
-      });
-    };
-    try {
-      await present();
-      bridge.followUp([followUpAudio()]);
-      expect((await confirm()).outcome).toBe("rejected");
-      expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
-      expect(stack.getProposal("prop_r03_1")?.status).toBe(
-        "awaiting_confirmation",
+  it.each([false, true])(
+    "does not trust a local speech onset if the player acknowledges completion without a transmitted reference (follow-up=%s)",
+    async (followUp) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      let provideReference = false;
+      const bridge = createR03Bridge(
+        SESSION_ID,
+        buildApiClient(stack, contexts),
+        async (_input, _signal, onTransmitted) => {
+          if (provideReference) transmitReadback(onTransmitted);
+          return true;
+        },
       );
-      provideReference = true;
-      await present();
-      expect((await confirm()).outcome).toBe("ok");
-      expect(contexts.at(-1)?.confirmationUtterance?.echoFiltered).toBe(true);
-    } finally {
-      bridge.close();
-    }
-  });
+      const present = async () => {
+        const count = bridge.events.length;
+        await bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await bridge.played(count + 1);
+      };
+      const confirm = () => {
+        bridge.speech(followUp ? 329 : 233);
+        bridge.silence();
+        return bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+      };
+      try {
+        await present();
+        if (followUp) bridge.followUp([followUpAudio()]);
+        expect((await confirm()).outcome).toBe("rejected");
+        expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+        expect(stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+        provideReference = true;
+        await present();
+        expect((await confirm()).outcome).toBe("ok");
+        expect(contexts.at(-1)?.confirmationUtterance?.echoFiltered).toBe(true);
+      } finally {
+        bridge.close();
+      }
+    },
+  );
 
   it.each([undefined, null, -1, 0.5, "0", "invalid"])(
     "replays after invalid/legacy watermark %s and accepts fresh real caller speech at epoch zero",
