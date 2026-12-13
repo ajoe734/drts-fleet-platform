@@ -250,7 +250,9 @@ class DiskGuardTests(unittest.TestCase):
             for error, failure in (
                 ("git-diff-cached.patch", fail_git_command("diff", "--cached", "--binary", "--full-index")),
                 ("--name-only", fail_git_command("diff", "--name-only")),
-                ("copy failed", mock.patch.object(worktree_maintenance.shutil, "copy2", side_effect=OSError("copy failed"))),
+                ("copy failed", mock.patch.object(
+                    worktree_maintenance.shutil, "copy2", side_effect=OSError("copy failed"),
+                )),
                 ("manifest failed", mock.patch.object(Path, "write_text", side_effect=OSError("manifest failed"))),
             ):
                 with self.subTest(error=error), failure:
@@ -261,6 +263,26 @@ class DiskGuardTests(unittest.TestCase):
                     self.assertEqual((dirty / "scratch").read_bytes(), b"local-only")
                     self.assertEqual(list(archive_root.iterdir()), [previous])
                     self.assertEqual((previous / "files" / "scratch").read_bytes(), b"previous")
+
+    def test_archive_name_collision_preserves_the_existing_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            self._init_repo(root)
+            settings = {"archive_root": str(Path(tmpdir) / "archive")}
+            with mock.patch.object(worktree_maintenance, "datetime") as clock, \
+                    mock.patch.object(worktree_maintenance.time, "time_ns", return_value=42):
+                clock.now.return_value.strftime.return_value = "20261213T000000Z"
+                (root / "scratch").write_bytes(b"original")
+                previous, warnings = worktree_maintenance._archive_dirty_worktree(root, settings)
+                self.assertEqual(warnings, [])
+                self.assertIsNotNone(previous)
+                (root / "scratch").write_bytes(b"retry")
+                archive, warnings = worktree_maintenance._archive_dirty_worktree(root, settings)
+            self.assertIsNone(archive)
+            self.assertIn("archive directory unavailable", warnings[0])
+            self.assertEqual((previous / "files" / "scratch").read_bytes(), b"original")
+            self.assertEqual((root / "scratch").read_bytes(), b"retry")
 
     @unittest.skipUnless(os.name == "posix", "requires byte-valued symlink targets")
     def test_manifest_encoding_error_discards_only_the_partial_archive(self) -> None:
