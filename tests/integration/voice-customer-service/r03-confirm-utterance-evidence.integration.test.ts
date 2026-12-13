@@ -449,27 +449,48 @@ describe.skipIf(!connectionString)(
       expect(await f.count()).toBe(1);
     });
 
-    it("rejects reflected TTS without consuming, then accepts a distinct caller", async () => {
-      const sent: Uint8Array[] = [];
-      const player = createPbxConfirmationReadbackAudioPlayer(
-        {
-          sendAudio: (_sessionId, frame, onTransmitted) => {
-            sent.push(frame.slice());
-            onTransmitted?.();
+    it.each([
+      { gain: 0.45, frames: 1, samples: 320 },
+      { gain: 0.7, frames: 1, samples: 320 },
+      { gain: 0.7, frames: 10, samples: 1920 },
+    ])(
+      "rejects reflected TTS (gain $gain, $frames frames) without consuming, then accepts a distinct caller",
+      async ({ gain, frames, samples }) => {
+        const sent: Uint8Array[] = [];
+        const player = createPbxConfirmationReadbackAudioPlayer(
+          {
+            sendAudio: (_sessionId, frame, onTransmitted) => {
+              sent.push(frame.slice());
+              onTransmitted?.();
+            },
           },
-        },
-        async () => makeValidAsteriskWav(),
-      );
-      const f = await fixture(player);
-      await f.present();
-      expect(sent).toHaveLength(2);
-      f.bridge.inbound(reflectReadback(sent));
+          async () => makeValidAsteriskWav(samples),
+        );
+        const f = await fixture(player);
+        await f.present();
+        expect(sent).toHaveLength(samples / 160);
+        const echo = reflectReadback(sent, gain, frames * 160);
+        for (let i = 0; i < echo.length; i += 160)
+          f.bridge.inbound(echo.subarray(i, i + 160));
+        await assertEchoRejectedThenSingleCallback(f);
+      },
+    );
+
+    async function assertEchoRejectedThenSingleCallback(
+      f: Awaited<ReturnType<typeof fixture>>,
+    ) {
       f.bridge.silence();
+
       expect(await f.respond()).toMatchObject({
         outcome: "rejected",
         error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
       });
+      expect(f.bridge.requests).toHaveLength(0);
       expect(f.contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+      expect(f.contexts.at(-1)?.sourceUtteranceRefs).toEqual([]);
+      expect(
+        (await repository.findActiveSessionConfirmation(f.sid))?.state,
+      ).toBe("awaiting_answer");
       expect(
         (await repository.findProposalByRef(f.p.proposalRef))?.status,
       ).toBe("awaiting_confirmation");
@@ -481,8 +502,12 @@ describe.skipIf(!connectionString)(
       expect(
         (await repository.findProposalByRef(f.p.proposalRef))?.status,
       ).toBe("consumed");
+      expect(f.bridge.requests).toHaveLength(1);
       expect(await f.count()).toBe(1);
-    });
+      await f.respond();
+      expect(f.contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+      expect(await f.count()).toBe(1);
+    }
 
     it.each([undefined, null, -1, 0.5, "0", "1", "invalid"])(
       "rejects legacy/invalid arming epoch %s and recovers by replaying for new evidence",

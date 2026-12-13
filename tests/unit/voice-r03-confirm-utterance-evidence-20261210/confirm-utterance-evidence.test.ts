@@ -1194,11 +1194,19 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     },
   );
 
-  it.each(["unchanged", "delayed", "attenuated", "reflected"])(
+  it.each([
+    "unchanged",
+    "delayed",
+    "attenuated",
+    "reflected",
+    "strong reflection",
+    "long reflection",
+  ])(
     "rejects %s carrier readback echo and then accepts a distinct caller through the bridge",
     async (variant) => {
       const stack = createRealConfirmationStack();
       const contexts: TrustedExecutionContext[] = [];
+      const frames = variant === "long reflection" ? 10 : 1;
       const sent: Uint8Array[] = [];
       const player = createPbxConfirmationReadbackAudioPlayer(
         {
@@ -1207,7 +1215,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
             onTransmitted?.();
           },
         },
-        async () => makeValidAsteriskWav(320),
+        async () => makeValidAsteriskWav(frames === 1 ? 320 : 1920),
       );
       const bridge = createR03Bridge(
         SESSION_ID,
@@ -1228,7 +1236,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         expect(bridge.events[0]?.event_type).toBe(
           "confirmation_readback_completed",
         );
-        expect(sent).toHaveLength(2);
+        expect(sent).toHaveLength(frames === 1 ? 2 : 12);
         // Take the reference from the real WAV -> carrier path. An offset of
         // 37 samples forces the echo to straddle two transmitted frames.
         const first = sent[0]!;
@@ -1239,17 +1247,23 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
               ? pcm16ToMuLaw(
                   muLawToPcm16(first).map((sample) => Math.round(sample / 2)),
                 )
-              : variant === "reflected"
-                ? reflectReadback(sent)
-                : first;
+              : variant === "unchanged"
+                ? first
+                : reflectReadback(
+                    sent,
+                    variant === "reflected" ? 0.45 : 0.7,
+                    frames * 160,
+                  );
         if (variant !== "unchanged") expect(echoed).not.toEqual(first);
         if (variant === "delayed") bridge.silence();
-        bridge.inbound(echoed);
+        for (let i = 0; i < echoed.length; i += 160)
+          bridge.inbound(echoed.subarray(i, i + 160));
         bridge.silence();
         expect(await respond()).toMatchObject({
           outcome: "rejected",
           error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
         });
+        expect(bridge.requests).toHaveLength(0);
         expect(contexts.at(-1)?.sourceUtteranceRefs).toEqual([]);
         expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
         expect(stack.getProposal("prop_r03_1")?.status).toBe(
@@ -1264,6 +1278,9 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         expect((await respond()).outcome).toBe("ok");
         expect(contexts.at(-1)?.confirmationUtterance?.echoFiltered).toBe(true);
         expect(stack.getSessionState().confirmationState).toBe("consumed");
+        expect(bridge.requests).toHaveLength(1);
+        expect((await respond()).outcome).toBe("rejected");
+        expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
       } finally {
         bridge.close();
       }

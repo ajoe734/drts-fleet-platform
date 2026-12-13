@@ -60,14 +60,18 @@ export function makeValidAsteriskWav(sampleCount = 320): Uint8Array {
   return new Uint8Array(buf);
 }
 
-export function reflectReadback(sent: readonly Uint8Array[]): Uint8Array {
+export function reflectReadback(
+  sent: readonly Uint8Array[],
+  gain = 0.45,
+  length = 160,
+): Uint8Array {
   const outgoing = muLawToPcm16(
     Uint8Array.from(sent.flatMap((frame) => [...frame])),
   );
   // The caller leg receives only these two delayed, scaled copies of playback.
   return pcm16ToMuLaw(
-    Int16Array.from({ length: 160 }, (_, i) =>
-      Math.round(0.55 * (outgoing[69 + i]! + 0.45 * outgoing[60 + i]!)),
+    Int16Array.from({ length }, (_, i) =>
+      Math.round(0.55 * (outgoing[69 + i]! + gain * outgoing[60 + i]!)),
     ),
   );
 }
