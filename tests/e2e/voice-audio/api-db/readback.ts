@@ -205,7 +205,9 @@ function verifyQualification(
       qualification.runtimeProfileCode === "ordinary_taxi" &&
       order.runtimeProfileCode === qualification.runtimeProfileCode &&
       order.serviceProductCode === qualification.serviceProductCode &&
-      timing && typeof timing === "object" && "mode" in timing &&
+      timing &&
+      typeof timing === "object" &&
+      "mode" in timing &&
       timing.mode === qualification.timingMode &&
       order.timingMode === timing.mode &&
       ((timing.mode === "on_demand" &&
@@ -224,7 +226,8 @@ function verifyQualification(
   requireState(
     area?.serviceProductType === order.serviceProductCode &&
       isDeepStrictEqual(area.serviceAreaCodes, codes) &&
-      Array.isArray(area.stops) && area.stops.length === 2,
+      Array.isArray(area.stops) &&
+      area.stops.length === 2,
     "Booking qualification is outside the run scope or service area",
   );
   for (const [index, kind] of (["pickup", "dropoff"] as const).entries()) {
@@ -232,11 +235,16 @@ function verifyQualification(
     const address = resolved?.address;
     const stop = area.stops[index];
     requireState(
-      address && Number.isFinite(address.lat) && Number.isFinite(address.lng) &&
+      address &&
+        Number.isFinite(address.lat) &&
+        Number.isFinite(address.lng) &&
         isDeepStrictEqual(resolved, payload[`${kind}Location`]) &&
         isDeepStrictEqual(order[kind], address) &&
         stop?.kind === kind &&
-        isDeepStrictEqual(stop.location, { lat: address.lat, lng: address.lng }) &&
+        isDeepStrictEqual(stop.location, {
+          lat: address.lat,
+          lng: address.lng,
+        }) &&
         isDeepStrictEqual(stop.serviceAreaCodes, codes),
       "Confirmed location, order and service area qualification disagree",
     );
@@ -314,11 +322,20 @@ function verifyDispatch(
     if (assignment.status !== "assigned") continue;
     const task = tasks.get(assignment.taskId);
     requireState(
-      order && task && [assignment, task].every((record) =>
-        record.serviceProductCode === order.serviceProductCode &&
-        isDeepStrictEqual(record.bookingQualification, order.bookingQualification) &&
-        isDeepStrictEqual(record.bookingRequirements, order.bookingRequirements),
-      ),
+      order &&
+        task &&
+        [assignment, task].every(
+          (record) =>
+            record.serviceProductCode === order.serviceProductCode &&
+            isDeepStrictEqual(
+              record.bookingQualification,
+              order.bookingQualification,
+            ) &&
+            isDeepStrictEqual(
+              record.bookingRequirements,
+              order.bookingRequirements,
+            ),
+        ),
       "Offer or driver task differs from the order qualification",
     );
   }
@@ -648,7 +665,11 @@ export function bindVoiceAudioReadback(
             order.aggregateVersion >= receipt.resultVersion,
           "Owned order is missing or outside the run scope or service area",
         );
-        const qualificationSha256 = verifyQualification(order, fixture, proposal);
+        const qualificationSha256 = verifyQualification(
+          order,
+          fixture,
+          proposal,
+        );
 
         // Keep the predicate command-wide. Filtering on the expected session
         // or dedupe key would hide a second, misbound request for this command.

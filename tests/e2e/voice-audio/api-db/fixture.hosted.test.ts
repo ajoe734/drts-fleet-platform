@@ -188,6 +188,20 @@ async function verifyFixture(
   ).toMatchObject({
     decision: "serviceable",
     serviceAreaCodes: [fixture.areaCode],
+    stops: [
+      {
+        kind: "pickup",
+        location: fixture.pickup,
+        decision: "serviceable",
+        serviceAreaCodes: [fixture.areaCode],
+      },
+      {
+        kind: "dropoff",
+        location: fixture.dropoff,
+        decision: "serviceable",
+        serviceAreaCodes: [fixture.areaCode],
+      },
+    ],
   });
   expect(
     areas.evaluate({
@@ -195,18 +209,42 @@ async function verifyFixture(
       pickup: { lat: 24.93, lng: 121.18 },
     }).decision,
   ).toBe("not_serviceable");
+  expect(
+    areas.evaluate({
+      serviceProductType: "taxi_realtime",
+      pickup: fixture.pickup,
+      dropoff: { lat: 24.93, lng: 121.18 },
+    }),
+  ).toMatchObject({
+    decision: "not_serviceable",
+    serviceAreaCodes: [fixture.areaCode],
+    stops: [
+      { kind: "pickup", decision: "serviceable" },
+      { kind: "dropoff", decision: "not_serviceable", serviceAreaCodes: [] },
+    ],
+  });
   const geometry = await run.database.query<{
     srid: number;
-    inside: boolean;
+    pickup: boolean;
+    dropoff: boolean;
     outside: boolean;
   }>(
     `SELECT ST_SRID(geometry) AS srid,
-            ST_Covers(geometry, ST_SetSRID(ST_MakePoint($2, $3), 4326)) AS inside,
+            ST_Covers(geometry, ST_SetSRID(ST_MakePoint($2, $3), 4326)) AS pickup,
+            ST_Covers(geometry, ST_SetSRID(ST_MakePoint($4, $5), 4326)) AS dropoff,
             ST_Covers(geometry, ST_SetSRID(ST_MakePoint(121.18, 24.93), 4326)) AS outside
        FROM ops.service_area_boundaries WHERE service_area_id = $1 AND status = 'active'`,
-    [fixture.serviceAreaId, fixture.pickup.lng, fixture.pickup.lat],
+    [
+      fixture.serviceAreaId,
+      fixture.pickup.lng,
+      fixture.pickup.lat,
+      fixture.dropoff.lng,
+      fixture.dropoff.lat,
+    ],
   );
-  expect(geometry.rows).toEqual([{ srid: 4326, inside: true, outside: false }]);
+  expect(geometry.rows).toEqual([
+    { srid: 4326, pickup: true, dropoff: true, outside: false },
+  ]);
   return {
     areaId: fixture.serviceAreaId,
     lineId: fixture.lineBindingId,

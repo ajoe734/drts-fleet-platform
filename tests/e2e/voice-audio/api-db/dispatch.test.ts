@@ -626,88 +626,72 @@ describe("confirmed locations and service area (offline PG row boundary)", () =>
     },
   );
 
-  it.each([
-    [
-      "overall decision",
-      (q) => {
-        q.serviceArea.decision = "manual_review";
-      },
-    ],
-    [
-      "overall area",
-      (q) => {
-        q.serviceArea.serviceAreaCodes = ["other"];
-      },
-    ],
-    [
-      "service product",
-      (q) => {
-        q.serviceArea.serviceProductType = "taxi_reservation";
-      },
-    ],
-    [
-      "pickup decision",
-      (q) => {
-        q.serviceArea.stops[0]!.decision = "manual_review";
-      },
-    ],
-    [
-      "dropoff decision",
-      (q) => {
-        q.serviceArea.stops[1]!.decision = "not_serviceable";
-      },
-    ],
-    [
-      "pickup area",
-      (q) => {
-        q.serviceArea.stops[0]!.serviceAreaCodes = ["other"];
-      },
-    ],
-    [
-      "dropoff area",
-      (q) => {
-        q.serviceArea.stops[1]!.serviceAreaCodes = [];
-      },
-    ],
-    [
-      "dropoff coordinates",
-      (q) => {
-        q.serviceArea.stops[1]!.location = fixture.pickup;
-      },
-    ],
-    [
-      "duplicate pickup",
-      (q) => {
-        q.serviceArea.stops[1]!.kind = "pickup";
-      },
-    ],
-    [
-      "missing dropoff",
-      (q) => {
-        q.serviceArea.stops.pop();
-      },
-    ],
-    [
-      "pickup candidate",
-      (q) => {
-        q.pickup.selectedCandidateId = "other";
-      },
-    ],
-    [
-      "dropoff entrance",
-      (q) => {
-        q.dropoff.entranceId = "other";
-      },
-    ],
-  ] satisfies [string, (qualification: BookingQualification) => void][])(
-    "rejects changed %s before dispatch",
-    async (_, change) => {
+  it.each(["overall", "pickup", "dropoff"] as const)(
+    "checks the formal autonomous service area decision for %s before dispatch",
+    async (kind) => {
       const b = booking();
       b.pending();
-      change(b.order.bookingQualification);
-      await expect(b.read(false)).rejects.toThrow(
-        /qualification|service.area/i,
-      );
+      const area = b.order.bookingQualification.serviceArea;
+      const target =
+        kind === "overall"
+          ? area
+          : area.stops.find((stop) => stop.kind === kind)!;
+      target.decision =
+        kind === "dropoff" ? "not_serviceable" : "manual_review";
+      await expect(b.read(false)).rejects.toMatchObject({
+        code: "VOICE_SERVICE_AREA_REVIEW_REQUIRED",
+      });
+    },
+  );
+
+  it.each([
+    ["overall area", { serviceAreaCodes: ["other"] }],
+    ["service product", { serviceProductType: "taxi_reservation" }],
+    ["missing dropoff", { stops: [{}] }],
+  ])("rejects changed %s before dispatch", async (_, change) => {
+    const b = booking();
+    b.pending();
+    Object.assign(b.order.bookingQualification.serviceArea, change);
+    await expect(b.read(false)).rejects.toThrow("service area");
+  });
+
+  it.each([
+    [0, { serviceAreaCodes: ["other"] }],
+    [1, { serviceAreaCodes: [] }],
+    [1, { location: fixture.pickup }],
+    [1, { kind: "pickup" }],
+  ] as const)("rejects a mismatched stop %i with %j", async (index, change) => {
+    const b = booking();
+    b.pending();
+    Object.assign(
+      b.order.bookingQualification.serviceArea.stops[index]!,
+      change,
+    );
+    await expect(b.read(false)).rejects.toThrow("service area");
+  });
+
+  it.each([
+    ["pickup", { selectedCandidateId: "other" }],
+    ["dropoff", { entranceId: "other" }],
+  ] as const)(
+    "rejects another %s resolution at identical coordinates",
+    async (kind, change) => {
+      const b = booking();
+      b.pending();
+      Object.assign(b.order.bookingQualification[kind], change);
+      await expect(b.read(false)).rejects.toThrow("qualification");
+    },
+  );
+
+  it.each(["assignment", "task"] as const)(
+    "checks the product and requirements copied to the current %s",
+    async (node) => {
+      const b = booking();
+      b[node].serviceProductCode = "taxi_reservation";
+      await expect(b.readInitial()).rejects.toThrow("qualification");
+      b[node].serviceProductCode = b.order.serviceProductCode;
+      b[node].bookingRequirements.validationReference = "other";
+      await expect(b.readInitial()).rejects.toThrow("qualification");
     },
   );
 
