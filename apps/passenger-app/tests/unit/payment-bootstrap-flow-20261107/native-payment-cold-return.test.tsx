@@ -1821,4 +1821,409 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       expect(f.state.unexpected).toEqual([]);
     },
   );
+
+  it(
+    "R1a: late 409 card_limit_exceeded from an earlier dismissed bind does not delete a subsequent bind's pending key",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      f.state.methodsA = [];
+      const post1Gate = deferred<Response>();
+      f.state.onBindPost = () => post1Gate.promise;
+
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      const { pending: bind1Pending } = await collectAndSubmitBind(
+        proc1.tree!,
+        "sim-cold-opaque-token-r1a-first",
+      );
+      expect(f.binds()).toHaveLength(1);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(true);
+
+      // Navigate away and re-enter Payment Methods, dismiss the first pending state, and start a second bind.
+      await press(proc1.tree!, "app-nav-account");
+      await press(proc1.tree!, "app-nav-payment");
+      await press(proc1.tree!, "payment-dismiss-pending");
+      f.state.onBindPost = null;
+      await collectAndStartVerify(
+        proc1.tree!,
+        "sim-cold-opaque-token-r1a-second",
+      );
+      expect(f.binds()).toHaveLength(2);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(true);
+
+      // Late 409 from the first POST must not delete the second bind's pending key.
+      await act(async () => {
+        post1Gate.resolve(
+          jsonResponse({ error: { code: "card_limit_exceeded" } }, 409),
+        );
+        await bind1Pending;
+        await flush();
+      });
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(true);
+
+      await killProcess(proc1.tree!);
+      const proc2 = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(present(proc2.tree!, "payment-pending")).toBe(true);
+      expect(present(proc2.tree!, "payment-dismiss-pending")).toBe(true);
+      expect(
+        proc2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+      expect(f.binds()).toHaveLength(2);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "R1b: late completed response from an earlier dismissed bind does not overwrite a subsequent bind's pending key with stale expectedId",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      f.state.methodsA = [];
+      const post1Gate = deferred<Response>();
+      f.state.onBindPost = () => post1Gate.promise;
+
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      const { pending: bind1Pending } = await collectAndSubmitBind(
+        proc1.tree!,
+        "sim-cold-opaque-token-r1b-first",
+      );
+      await press(proc1.tree!, "app-nav-account");
+      await press(proc1.tree!, "app-nav-payment");
+      await press(proc1.tree!, "payment-dismiss-pending");
+      f.state.onBindPost = null;
+      await collectAndStartVerify(
+        proc1.tree!,
+        "sim-cold-opaque-token-r1b-second",
+      );
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(true);
+
+      // Late completed from bind #1 must not inject pm_r1_first as expectedId on bind #2.
+      await act(async () => {
+        post1Gate.resolve(
+          jsonResponse({
+            data: {
+              status: "completed",
+              method: method("pm_r1_first", "1111"),
+            },
+          }),
+        );
+        await bind1Pending;
+        await flush();
+      });
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(true);
+      expect(
+        JSON.parse(external.stored.get(PENDING_BIND_KEY)!).expectedId,
+      ).toBeUndefined();
+
+      await killProcess(proc1.tree!);
+      const proc2 = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(present(proc2.tree!, "payment-pending")).toBe(true);
+      expect(
+        proc2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+
+      f.state.methodsA = [method("pm_r1_second", "2222")];
+      await press(proc2.tree!, "payment-refresh");
+      expect(present(proc2.tree!, "payment-method-pm_r1_second")).toBe(true);
+      expect(present(proc2.tree!, "payment-success")).toBe(true);
+      expect(present(proc2.tree!, "payment-pending")).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "R2a: re-entered payment screen syncs on refresh when in-flight bind resolves with 400 invalid_credential so later unrelated card does not show false success",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      f.state.methodsA = [];
+      const post1Gate = deferred<Response>();
+      f.state.onBindPost = () => post1Gate.promise;
+
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      const { pending: bind1Pending } = await collectAndSubmitBind(
+        proc1.tree!,
+        "sim-cold-opaque-token-r2a",
+      );
+      await press(proc1.tree!, "app-nav-account");
+      await press(proc1.tree!, "app-nav-payment");
+      expect(present(proc1.tree!, "payment-pending")).toBe(true);
+
+      await act(async () => {
+        post1Gate.resolve(
+          jsonResponse({ error: { code: "invalid_credential" } }, 400),
+        );
+        await bind1Pending;
+        await flush();
+      });
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+
+      await press(proc1.tree!, "payment-refresh");
+      expect(present(proc1.tree!, "payment-pending")).toBe(false);
+      expect(
+        proc1.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(false);
+      expect(present(proc1.tree!, "payment-success")).toBe(false);
+
+      f.state.methodsA = [method("pm_r2_other", "3333")];
+      await press(proc1.tree!, "payment-refresh");
+      expect(present(proc1.tree!, "payment-method-pm_r2_other")).toBe(true);
+      expect(present(proc1.tree!, "payment-success")).toBe(false);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "R2b: re-entered payment screen syncs expectedId from late completed POST so an unrelated card cannot falsely confirm success",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      f.state.methodsA = [];
+      const post1Gate = deferred<Response>();
+      f.state.onBindPost = () => post1Gate.promise;
+
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      const { pending: bind1Pending } = await collectAndSubmitBind(
+        proc1.tree!,
+        "sim-cold-opaque-token-r2b",
+      );
+      await press(proc1.tree!, "app-nav-account");
+      await press(proc1.tree!, "app-nav-payment");
+      expect(present(proc1.tree!, "payment-pending")).toBe(true);
+
+      await act(async () => {
+        post1Gate.resolve(
+          jsonResponse({
+            data: {
+              status: "completed",
+              method: method("pm_r2_expected", "4444"),
+            },
+          }),
+        );
+        await bind1Pending;
+        await flush();
+      });
+      expect(
+        JSON.parse(external.stored.get(PENDING_BIND_KEY)!).expectedId,
+      ).toBe("pm_r2_expected");
+
+      // Unrelated card must NOT resolve expectedId = pm_r2_expected.
+      f.state.methodsA = [method("pm_r2_other", "5555")];
+      await press(proc1.tree!, "payment-refresh");
+      expect(present(proc1.tree!, "payment-method-pm_r2_other")).toBe(true);
+      expect(present(proc1.tree!, "payment-success")).toBe(false);
+      expect(present(proc1.tree!, "payment-pending")).toBe(true);
+      expect(
+        JSON.parse(external.stored.get(PENDING_BIND_KEY)!).expectedId,
+      ).toBe("pm_r2_expected");
+
+      // Only the expected card ID confirms success and clears pending state.
+      f.state.methodsA = [
+        { ...method("pm_r2_other", "5555"), is_default: false },
+        method("pm_r2_expected", "4444"),
+      ];
+      await press(proc1.tree!, "payment-refresh");
+      expect(present(proc1.tree!, "payment-success")).toBe(true);
+      expect(present(proc1.tree!, "payment-pending")).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "R3a: transient SecureStore delete failure on 400 invalid_credential retries cleanly so restart does not resurrect pending or falsely confirm unrelated card",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      f.state.methodsA = [];
+      f.state.onBindPost = () =>
+        jsonResponse({ error: { code: "invalid_credential" } }, 400);
+
+      let deleteAttempts = 0;
+      external.onSecureStoreDelete = async (key, apply) => {
+        if (key === PENDING_BIND_KEY && ++deleteAttempts === 1) {
+          throw new Error("transient_delete_error");
+        }
+        apply();
+      };
+
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      const { pending: bindPending } = await collectAndSubmitBind(
+        proc1.tree!,
+        "sim-cold-opaque-token-r3a",
+      );
+      await act(async () => {
+        await bindPending;
+        await flush();
+      });
+
+      expect(deleteAttempts).toBeGreaterThanOrEqual(2);
+      expect(present(proc1.tree!, "payment-error")).toBe(true);
+      expect(present(proc1.tree!, "payment-pending")).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+
+      external.onSecureStoreDelete = null;
+      await killProcess(proc1.tree!);
+
+      const proc2 = await coldStartWithInitialUrl(null, f);
+      await press(proc2.tree!, "app-nav-account");
+      await press(proc2.tree!, "app-nav-payment");
+      expect(present(proc2.tree!, "payment-pending")).toBe(false);
+      expect(
+        proc2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(false);
+
+      f.state.methodsA = [method("pm_r3a_other", "6666")];
+      await press(proc2.tree!, "payment-refresh");
+      expect(present(proc2.tree!, "payment-method-pm_r3a_other")).toBe(true);
+      expect(present(proc2.tree!, "payment-success")).toBe(false);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "R3b: transient SecureStore set failure when writing expectedId after completed POST retries cleanly so restart enforces expectedId rather than confirming unrelated card",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      f.state.methodsA = [];
+      f.state.onBindPost = () =>
+        jsonResponse({
+          data: {
+            status: "completed",
+            method: method("pm_r3b_expected", "7777"),
+          },
+        });
+
+      let expectedWriteAttempts = 0;
+      external.onSecureStoreSet = async (key, value, apply) => {
+        if (
+          key === PENDING_BIND_KEY &&
+          value.includes("pm_r3b_expected") &&
+          ++expectedWriteAttempts === 1
+        ) {
+          throw new Error("transient_expected_write_error");
+        }
+        apply();
+      };
+
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      const { pending: bindPending } = await collectAndSubmitBind(
+        proc1.tree!,
+        "sim-cold-opaque-token-r3b",
+      );
+      await act(async () => {
+        await bindPending;
+        await flush();
+      });
+
+      expect(expectedWriteAttempts).toBeGreaterThanOrEqual(2);
+      expect(present(proc1.tree!, "payment-pending")).toBe(true);
+      expect(
+        JSON.parse(external.stored.get(PENDING_BIND_KEY)!).expectedId,
+      ).toBe("pm_r3b_expected");
+
+      external.onSecureStoreSet = null;
+      await killProcess(proc1.tree!);
+
+      f.state.methodsA = [method("pm_r3b_other", "8888")];
+      const proc2 = await coldStartWithInitialUrl(null, f);
+      await press(proc2.tree!, "app-nav-account");
+      await press(proc2.tree!, "app-nav-payment");
+      expect(present(proc2.tree!, "payment-method-pm_r3b_other")).toBe(true);
+      expect(present(proc2.tree!, "payment-success")).toBe(false);
+      expect(present(proc2.tree!, "payment-pending")).toBe(true);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(true);
+
+      // Control: once pm_r3b_expected materializes, refresh confirms success and clears key.
+      f.state.methodsA = [
+        { ...method("pm_r3b_other", "8888"), is_default: false },
+        method("pm_r3b_expected", "7777"),
+      ];
+      await press(proc2.tree!, "payment-refresh");
+      expect(present(proc2.tree!, "payment-success")).toBe(true);
+      expect(present(proc2.tree!, "payment-pending")).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "R4: cold payment return after account switch stays on home even if first pending-key read throws, while preserving same-account transient read recovery",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      f.state.methodsA = [method("pm_r4_A_card", "4242")];
+      f.state.methodsB = [method("pm_r4_B_card", "9999")];
+
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      const procA = await coldStartWithInitialUrl(null, f);
+      await collectAndStartVerify(procA.tree!, "sim-cold-opaque-token-r4-A");
+      expect(
+        JSON.parse(external.stored.get(PENDING_BIND_KEY)!).passengerId,
+      ).toBe(ACCOUNT_A.drtsPassengerId);
+      await killProcess(procA.tree!);
+
+      // Switch to Account B and make the very first pending-key read throw once.
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_B));
+      let pendingReadsB = 0;
+      external.onSecureStoreGet = async (key, fallback) => {
+        if (key === PENDING_BIND_KEY && ++pendingReadsB === 1) {
+          throw new Error("transient_read_error_on_cold_return");
+        }
+        return fallback();
+      };
+      const procB = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      expect(present(procB.tree!, "native-passenger-application")).toBe(true);
+      expect(present(procB.tree!, "payment-refresh")).toBe(false);
+      expect(present(procB.tree!, "payment-pending")).toBe(false);
+      expect(present(procB.tree!, "payment-method-pm_r4_A_card")).toBe(false);
+      await killProcess(procB.tree!);
+
+      // Same-account transient first read failure recovers pending state on payment return.
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      external.stored.set(
+        PENDING_BIND_KEY,
+        JSON.stringify({
+          kind: "payment_bind_pending",
+          passengerId: ACCOUNT_A.drtsPassengerId,
+          beforeIds: ["pm_r4_A_card"],
+        }),
+      );
+      let pendingReadsA = 0;
+      external.onSecureStoreGet = async (key, fallback) => {
+        if (key === PENDING_BIND_KEY && ++pendingReadsA === 1) {
+          throw new Error("transient_read_error_same_account");
+        }
+        return fallback();
+      };
+      const procA2 = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(present(procA2.tree!, "payment-refresh")).toBe(true);
+      expect(present(procA2.tree!, "payment-pending")).toBe(true);
+      expect(
+        procA2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
 });

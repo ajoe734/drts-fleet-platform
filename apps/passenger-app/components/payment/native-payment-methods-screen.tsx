@@ -30,10 +30,26 @@ export type NativePaymentBrowserAvailability =
         openAction(url: string): Promise<{ type: "returned" | "cancelled" }>;
       };
     };
+export interface NativePaymentPendingBindIntent {
+  beforeIds: string[];
+  expectedId?: string;
+  bindId?: string;
+}
 export interface NativePaymentPendingBindPort {
-  read(): Promise<{ beforeIds: string[]; expectedId?: string } | null>;
-  write(intent: { beforeIds: string[]; expectedId?: string }): Promise<void>;
-  clear(): Promise<void>;
+  read(): Promise<NativePaymentPendingBindIntent | null>;
+  write(intent: {
+    beforeIds: string[];
+    expectedId?: string;
+  }): Promise<string | void>;
+  update?(
+    bindId: string,
+    intent: { beforeIds: string[]; expectedId?: string },
+  ): Promise<void>;
+  clear(options?: {
+    bindId?: string;
+    allowInvalidate?: boolean;
+  }): Promise<void>;
+  peek?(): NativePaymentPendingBindIntent | null | undefined;
   isActive?(): boolean;
 }
 export interface NativePaymentMethodsScreenProps {
@@ -45,7 +61,7 @@ export interface NativePaymentMethodsScreenProps {
   onSupport(): void | Promise<void>;
 }
 type Intent =
-  | { kind: "bind"; beforeIds: string[]; expectedId?: string }
+  | { kind: "bind"; beforeIds: string[]; expectedId?: string; bindId?: string }
   | { kind: "default" | "remove"; targetId: string };
 interface Outstanding {
   intent: Intent;
@@ -158,11 +174,18 @@ export function NativePaymentMethodsScreen({
   const [outstanding, setOutstanding] = useState<Outstanding | null>(null);
   const outstandingRef = useRef<Outstanding | null>(null);
   const [pendingStorageState, setPendingStorageState] = useState<
-    "ready" | "read_failed" | "clear_failed"
+    "ready" | "read_failed" | "clear_failed" | "write_failed"
   >("ready");
   const pendingStorageStateRef = useRef<
-    "ready" | "read_failed" | "clear_failed"
+    "ready" | "read_failed" | "clear_failed" | "write_failed"
   >("ready");
+  const failedClearRef = useRef<{
+    bindId?: string;
+    allowInvalidate?: boolean;
+  } | null>(null);
+  const failedWriteIntentRef = useRef<Extract<Intent, { kind: "bind" }> | null>(
+    null,
+  );
   const generation = useRef(0);
   const alive = useRef(false);
   const lock = useRef<number | null>(null);
@@ -188,17 +211,43 @@ export function NativePaymentMethodsScreen({
     (fields.status === "ready" && fields.port.kind === "synthetic") ||
     (browser.status === "ready" && browser.kind === "synthetic");
 
-  async function persistPendingBind(intent: Extract<Intent, { kind: "bind" }>) {
+  async function persistPendingBindUpdate(
+    ticket: number,
+    intent: Extract<Intent, { kind: "bind" }>,
+    port = pendingBindRef.current,
+  ): Promise<boolean> {
+    if (!port) return true;
+    const payload = {
+      beforeIds: intent.beforeIds,
+      ...(intent.expectedId ? { expectedId: intent.expectedId } : {}),
+    };
     try {
-      await pendingBindRef.current?.write({
-        beforeIds: intent.beforeIds,
-        ...(intent.expectedId ? { expectedId: intent.expectedId } : {}),
-      });
+      if (intent.bindId !== undefined && port.update) {
+        await port.update(intent.bindId, payload);
+      } else {
+        const assigned = await port.write(payload);
+        if (typeof assigned === "string") {
+          intent.bindId = assigned;
+        }
+      }
+      if (live(ticket)) {
+        failedWriteIntentRef.current = null;
+        if (pendingStorageStateRef.current === "write_failed") {
+          setPendingStorage("ready");
+        }
+      }
+      return true;
     } catch {
-      // Best-effort refinement must not discard an already tracked live state.
+      if (live(ticket)) {
+        failedWriteIntentRef.current = intent;
+        setPendingStorage("write_failed");
+      }
+      return false;
     }
   }
-  function setPendingStorage(next: "ready" | "read_failed" | "clear_failed") {
+  function setPendingStorage(
+    next: "ready" | "read_failed" | "clear_failed" | "write_failed",
+  ) {
     pendingStorageStateRef.current = next;
     setPendingStorageState(next);
   }
@@ -233,18 +282,35 @@ export function NativePaymentMethodsScreen({
     try {
       const recovered = await port.read();
       if (!live(ticket)) return false;
-      setPendingStorage("ready");
-      if (recovered && !outstandingRef.current) {
+      if (
+        pendingStorageStateRef.current !== "clear_failed" &&
+        pendingStorageStateRef.current !== "write_failed"
+      ) {
+        setPendingStorage("ready");
+      }
+      const current = outstandingRef.current;
+      if (!recovered) {
+        if (current?.intent.kind === "bind" && current.restored) {
+          publishOutstanding(null);
+        }
+        return true;
+      }
+      const nextIntent: Extract<Intent, { kind: "bind" }> = {
+        kind: "bind",
+        beforeIds: recovered.beforeIds,
+        ...(recovered.expectedId ? { expectedId: recovered.expectedId } : {}),
+        ...(recovered.bindId !== undefined ? { bindId: recovered.bindId } : {}),
+      };
+      if (!current) {
         publishOutstanding({
-          intent: {
-            kind: "bind",
-            beforeIds: recovered.beforeIds,
-            ...(recovered.expectedId
-              ? { expectedId: recovered.expectedId }
-              : {}),
-          },
+          intent: nextIntent,
           phase: "pending",
           restored: true,
+        });
+      } else if (current.intent.kind === "bind" && current.restored) {
+        publishOutstanding({
+          ...current,
+          intent: nextIntent,
         });
       }
       return true;
@@ -257,18 +323,51 @@ export function NativePaymentMethodsScreen({
     const result = await client.getMethods();
     if (!live(ticket)) return;
     setMethods(result.methods);
-    const current = outstandingRef.current;
+    if (pendingStorageStateRef.current === "read_failed") return;
+    let current = outstandingRef.current;
+    if (
+      current?.intent.kind === "bind" &&
+      current.restored &&
+      pendingBindRef.current?.peek
+    ) {
+      const latest = pendingBindRef.current.peek();
+      if (latest === null) {
+        publishOutstanding(null);
+        return;
+      }
+      if (latest !== undefined) {
+        const syncedIntent: Extract<Intent, { kind: "bind" }> = {
+          kind: "bind",
+          beforeIds: latest.beforeIds,
+          ...(latest.expectedId ? { expectedId: latest.expectedId } : {}),
+          ...(latest.bindId !== undefined ? { bindId: latest.bindId } : {}),
+        };
+        current = { ...current, intent: syncedIntent };
+        publishOutstanding(current);
+      }
+    }
     if (current && resolved(current.intent, result.methods)) {
       publishOutstanding(null);
       setTarget(null);
       setView("list");
       setNotice("付款方式已依伺服器結果更新。");
       if (current.intent.kind === "bind" && pendingBindRef.current) {
+        failedWriteIntentRef.current = null;
+        const clearOptions = {
+          ...(current.intent.bindId !== undefined
+            ? { bindId: current.intent.bindId }
+            : {}),
+          allowInvalidate: true,
+        };
         try {
-          await pendingBindRef.current.clear();
-          if (live(ticket)) setPendingStorage("ready");
+          await pendingBindRef.current.clear(clearOptions);
+          if (live(ticket)) {
+            failedClearRef.current = null;
+            setPendingStorage("ready");
+          }
         } catch {
           if (live(ticket)) {
+            failedClearRef.current = clearOptions;
             setPendingStorage("clear_failed");
             setError(
               "付款方式已更新，但本機待確認紀錄尚未清除，請點選重新查詢完成清理。",
@@ -282,15 +381,31 @@ export function NativePaymentMethodsScreen({
     const ticket = begin();
     if (ticket === null) return;
     try {
-      if (pendingStorageStateRef.current === "read_failed") {
-        await loadPendingBind(ticket);
-      } else if (pendingStorageStateRef.current === "clear_failed") {
+      if (pendingStorageStateRef.current === "clear_failed") {
         try {
-          await pendingBindRef.current?.clear();
-          if (live(ticket)) setPendingStorage("ready");
+          await pendingBindRef.current?.clear(
+            failedClearRef.current ?? undefined,
+          );
+          if (live(ticket)) {
+            failedClearRef.current = null;
+            setPendingStorage("ready");
+          }
         } catch {
           if (live(ticket)) setPendingStorage("clear_failed");
         }
+      } else if (pendingStorageStateRef.current === "write_failed") {
+        if (failedWriteIntentRef.current) {
+          await persistPendingBindUpdate(ticket, failedWriteIntentRef.current);
+        } else if (live(ticket)) {
+          setPendingStorage("ready");
+        }
+      } else if (
+        pendingStorageStateRef.current === "read_failed" ||
+        !outstandingRef.current ||
+        (outstandingRef.current.intent.kind === "bind" &&
+          outstandingRef.current.restored)
+      ) {
+        await loadPendingBind(ticket);
       }
       if (!live(ticket)) return;
       await readBack(ticket);
@@ -302,6 +417,10 @@ export function NativePaymentMethodsScreen({
       } else if (pendingStorageStateRef.current === "clear_failed") {
         setError(
           "付款方式已更新，但本機待確認紀錄尚未清除，請點選重新查詢完成清理。",
+        );
+      } else if (pendingStorageStateRef.current === "write_failed") {
+        setError(
+          "本機待確認紀錄尚未更新，請點選重新查詢完成同步；請勿重複送出。",
         );
       }
     } catch (reason) {
@@ -334,6 +453,8 @@ export function NativePaymentMethodsScreen({
     setMethods(undefined);
     setView("list");
     setTarget(null);
+    failedClearRef.current = null;
+    failedWriteIntentRef.current = null;
     setPendingStorage("ready");
     publishOutstanding(null);
     void initialize();
@@ -359,7 +480,7 @@ export function NativePaymentMethodsScreen({
           : {}),
       });
       if (intent.kind === "bind" && !persistedBeforeSend)
-        await persistPendingBind(intent);
+        await persistPendingBindUpdate(ticket, intent);
       return;
     }
     const confirmedIntent: Intent =
@@ -367,11 +488,16 @@ export function NativePaymentMethodsScreen({
         ? { ...intent, expectedId: result.method.paymentMethodId }
         : intent;
     publishOutstanding({ intent: confirmedIntent, phase: "pending" });
+    let persisted = true;
     if (confirmedIntent.kind === "bind")
-      await persistPendingBind(confirmedIntent);
+      persisted = await persistPendingBindUpdate(ticket, confirmedIntent);
     await readBack(ticket);
     if (live(ticket) && outstandingRef.current)
-      setError("結果尚未確認，請重新查詢；請勿重複送出。");
+      setError(
+        persisted
+          ? "結果尚未確認，請重新查詢；請勿重複送出。"
+          : "結果尚未確認且本機待確認紀錄尚未更新，請重新查詢；請勿重複送出。",
+      );
   }
   async function bind() {
     if (
@@ -389,6 +515,8 @@ export function NativePaymentMethodsScreen({
       kind: "bind",
       beforeIds: (methods ?? []).map((m) => m.paymentMethodId),
     };
+    const pendingPort = pendingBindRef.current;
+    let bindId: string | undefined;
     let persistedBeforeSend = false;
     let sent = false;
     let bindResponded = false;
@@ -412,14 +540,19 @@ export function NativePaymentMethodsScreen({
         await client.bindMethod(command);
         return;
       }
-      const pendingPort = pendingBindRef.current;
       if (pendingPort) {
         if (pendingPort.isActive && !pendingPort.isActive()) {
           setError("登入身分已變更，尚未送出綁卡，請重新確認帳號。");
           return;
         }
         try {
-          await pendingPort.write({ beforeIds: intent.beforeIds });
+          const assigned = await pendingPort.write({
+            beforeIds: intent.beforeIds,
+          });
+          if (typeof assigned === "string") {
+            bindId = assigned;
+            intent.bindId = assigned;
+          }
           persistedBeforeSend = true;
         } catch {
           if (live(ticket)) {
@@ -431,9 +564,13 @@ export function NativePaymentMethodsScreen({
           }
           return;
         }
+        const abortClearOptions = {
+          ...(bindId !== undefined ? { bindId } : {}),
+          allowInvalidate: true,
+        };
         if (!live(ticket)) {
           if (!pendingPort.isActive || pendingPort.isActive()) {
-            void pendingPort.clear().catch(() => {});
+            await pendingPort.clear(abortClearOptions).catch(() => {});
           }
           return;
         }
@@ -448,7 +585,7 @@ export function NativePaymentMethodsScreen({
           !fieldsReadyRef.current
         ) {
           if (!pendingPort.isActive || pendingPort.isActive()) {
-            await pendingPort.clear().catch(() => {});
+            await pendingPort.clear(abortClearOptions).catch(() => {});
           }
           setError("付款資料收集介面已停用，請重試。");
           return;
@@ -463,19 +600,25 @@ export function NativePaymentMethodsScreen({
           pendingPort &&
           (!pendingPort.isActive || pendingPort.isActive())
         ) {
-          void pendingPort
-            .write({
-              beforeIds: intent.beforeIds,
-              expectedId: response.method.paymentMethodId,
-            })
-            .catch(() => {});
+          const payload = {
+            beforeIds: intent.beforeIds,
+            expectedId: response.method.paymentMethodId,
+          };
+          await (
+            bindId !== undefined && pendingPort.update
+              ? pendingPort.update(bindId, payload)
+              : pendingPort.write(payload)
+          ).catch(() => {});
         }
         return;
       }
       await acceptResult(ticket, response, intent, persistedBeforeSend);
     } catch (reason) {
       const definiteFailure = !bindResponded && isDefiniteBindFailure(reason);
-      const pendingPort = pendingBindRef.current;
+      const clearOptions = {
+        ...(bindId !== undefined ? { bindId } : {}),
+        allowInvalidate: true,
+      };
       if (!live(ticket)) {
         if (
           persistedBeforeSend &&
@@ -483,17 +626,21 @@ export function NativePaymentMethodsScreen({
           pendingPort &&
           (!pendingPort.isActive || pendingPort.isActive())
         ) {
-          void pendingPort.clear().catch(() => {});
+          await pendingPort.clear(clearOptions).catch(() => {});
         }
         return;
       }
       if (definiteFailure) {
         if (persistedBeforeSend && pendingPort) {
           try {
-            await pendingPort.clear();
-            if (live(ticket)) setPendingStorage("ready");
+            await pendingPort.clear(clearOptions);
+            if (live(ticket)) {
+              failedClearRef.current = null;
+              setPendingStorage("ready");
+            }
           } catch {
             if (live(ticket)) {
+              failedClearRef.current = clearOptions;
               setPendingStorage("clear_failed");
               setError(
                 `${failureMessage(reason)} 本機待確認紀錄尚未清除，請點選重新查詢重試。`,
@@ -508,7 +655,8 @@ export function NativePaymentMethodsScreen({
       // Retain pending reconciliation target when the POST outcome is unknown or follow-up GET fails.
       if (sent && !outstandingRef.current) {
         publishOutstanding({ intent, phase: "pending" });
-        if (!persistedBeforeSend) await persistPendingBind(intent);
+        if (!persistedBeforeSend)
+          await persistPendingBindUpdate(ticket, intent);
       }
       setError(failureMessage(reason));
     } finally {
@@ -571,14 +719,21 @@ export function NativePaymentMethodsScreen({
     }
   }
   async function dismissPending() {
-    if (!outstandingRef.current?.restored) return;
+    const current = outstandingRef.current;
+    if (!current?.restored) return;
     const ticket = begin();
     if (ticket === null) return;
     try {
       if (pendingBindRef.current) {
+        const clearOptions =
+          current.intent.kind === "bind" && current.intent.bindId !== undefined
+            ? { bindId: current.intent.bindId }
+            : undefined;
         try {
-          await pendingBindRef.current.clear();
+          await pendingBindRef.current.clear(clearOptions);
           if (!live(ticket)) return;
+          failedClearRef.current = null;
+          failedWriteIntentRef.current = null;
           setPendingStorage("ready");
         } catch {
           if (live(ticket)) setError("暫時無法清除待確認狀態，請重試。");

@@ -42,7 +42,10 @@ import type {
   NativePaymentPendingBindPort,
 } from "../components/payment/native-payment-methods-screen";
 import type { NativeBookingMapAvailability } from "../components/booking/native-booking-screen";
-import type { NativePassengerPendingPaymentBindStore } from "./platform/native-passenger-platform-ports";
+import type {
+  NativePassengerPendingPaymentBind,
+  NativePassengerPendingPaymentBindStore,
+} from "./platform/native-passenger-platform-ports";
 import type {
   NativeP5ScreenActions,
   NativeP5ScreenProps,
@@ -119,6 +122,22 @@ export interface NativePassengerRuntimeOptions {
 }
 type SignedOut = Parameters<PassengerAccountScreenProps["onSignedOut"]>[0];
 
+async function retryStorageOp<T>(
+  operation: () => Promise<T>,
+  maxAttempts = 3,
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      lastError = error;
+      if (attempt + 1 < maxAttempts) await Promise.resolve();
+    }
+  }
+  throw lastError;
+}
+
 /** App composition only. Business authority, token protocol and transport remain in shared SDK. */
 export class NativePassengerRuntime {
   readonly auth: PassengerNativeAuthClient;
@@ -147,9 +166,11 @@ export class NativePassengerRuntime {
   private navigationEpoch = 0;
   private initialRouteIntentConsumed = false;
   private pendingBindQueue: Promise<void> = Promise.resolve();
+  private pendingBindAttemptSeq = 0;
   private verifiedPendingBind: {
     passengerId: string;
     identityVersion: number;
+    bindId: string | null;
     record: { beforeIds: string[]; expectedId?: string } | null;
   } | null = null;
   private state: NativePassengerApplicationState = {
@@ -253,7 +274,7 @@ export class NativePassengerRuntime {
       if (this.disposed || expectedEpoch !== this.epoch)
         return { status: "none" };
       try {
-        const existing = await store.read();
+        const existing = await retryStorageOp(() => store.read(), 3);
         if (this.disposed || expectedEpoch !== this.epoch)
           return { status: "none" };
         if (!existing) return { status: "none" };
@@ -268,7 +289,13 @@ export class NativePassengerRuntime {
             },
           };
         }
-        await store.clear();
+        try {
+          await retryStorageOp(() => store.clear(), 3);
+        } catch {
+          if (store.invalidate) {
+            await retryStorageOp(() => store.invalidate!(), 2).catch(() => {});
+          }
+        }
         return { status: "foreign_cleared" };
       } catch {
         return { status: "error" };
@@ -284,10 +311,16 @@ export class NativePassengerRuntime {
     await this.enqueuePendingBind(async () => {
       if (expectedEpoch !== this.epoch) return;
       try {
-        const existing = await store.read();
+        const existing = await retryStorageOp(() => store.read(), 2);
         if (expectedEpoch !== this.epoch || !existing) return;
         if (expectedOwnerId && existing.passengerId !== expectedOwnerId) return;
-        await store.clear();
+        try {
+          await retryStorageOp(() => store.clear(), 3);
+        } catch {
+          if (store.invalidate) {
+            await retryStorageOp(() => store.invalidate!(), 2).catch(() => {});
+          }
+        }
       } catch {
         // Best-effort cleanup must not block logout or session invalidation.
       }
@@ -306,8 +339,29 @@ export class NativePassengerRuntime {
       this.state.phase === "active" &&
       this.state.identityVersion === expectedVersion &&
       this.state.account?.drtsPassengerId === passengerId;
+    const currentVerified = () =>
+      this.verifiedPendingBind &&
+      this.verifiedPendingBind.passengerId === passengerId &&
+      this.verifiedPendingBind.identityVersion === expectedVersion
+        ? this.verifiedPendingBind
+        : null;
+    const formatIntent = (
+      record: { beforeIds: string[]; expectedId?: string },
+      bindId: string | null,
+    ) => ({
+      beforeIds: [...record.beforeIds],
+      ...(record.expectedId ? { expectedId: record.expectedId } : {}),
+      ...(bindId !== null ? { bindId } : {}),
+    });
     return {
       isActive: isOwner,
+      peek: () => {
+        if (!isOwner()) return undefined;
+        const verified = currentVerified();
+        if (!verified) return undefined;
+        if (!verified.record) return null;
+        return formatIntent(verified.record, verified.bindId);
+      },
       read: () =>
         this.enqueuePendingBind(async () => {
           if (!isOwner()) return null;
@@ -318,48 +372,53 @@ export class NativePassengerRuntime {
               this.verifiedPendingBind = {
                 passengerId,
                 identityVersion: expectedVersion,
+                bindId: null,
                 record: null,
               };
               return null;
             }
             if (stored.passengerId !== passengerId) {
-              await store.clear();
+              try {
+                await retryStorageOp(() => store.clear(), 3);
+              } catch {
+                if (store.invalidate) {
+                  await retryStorageOp(() => store.invalidate!(), 2).catch(
+                    () => {},
+                  );
+                }
+              }
               if (isOwner()) {
                 this.verifiedPendingBind = {
                   passengerId,
                   identityVersion: expectedVersion,
+                  bindId: null,
                   record: null,
                 };
               }
               return null;
             }
+            const prev = currentVerified();
+            const bindId =
+              prev && prev.record !== null && prev.bindId !== null
+                ? prev.bindId
+                : `bind-${++this.pendingBindAttemptSeq}`;
+            const expectedId = stored.expectedId ?? prev?.record?.expectedId;
             const record = {
               beforeIds: [...stored.beforeIds],
-              ...(stored.expectedId ? { expectedId: stored.expectedId } : {}),
+              ...(expectedId ? { expectedId } : {}),
             };
             this.verifiedPendingBind = {
               passengerId,
               identityVersion: expectedVersion,
+              bindId,
               record,
             };
-            return {
-              beforeIds: [...record.beforeIds],
-              ...(record.expectedId ? { expectedId: record.expectedId } : {}),
-            };
+            return formatIntent(record, bindId);
           } catch (error) {
             if (!isOwner()) return null;
-            if (
-              this.verifiedPendingBind &&
-              this.verifiedPendingBind.passengerId === passengerId &&
-              this.verifiedPendingBind.identityVersion === expectedVersion &&
-              this.verifiedPendingBind.record !== null
-            ) {
-              return {
-                beforeIds: [...this.verifiedPendingBind.record.beforeIds],
-                ...(this.verifiedPendingBind.record.expectedId
-                  ? { expectedId: this.verifiedPendingBind.record.expectedId }
-                  : {}),
-              };
+            const verified = currentVerified();
+            if (verified && verified.record !== null) {
+              return formatIntent(verified.record, verified.bindId);
             }
             throw error;
           }
@@ -367,6 +426,7 @@ export class NativePassengerRuntime {
       write: (intent) =>
         this.enqueuePendingBind(async () => {
           if (!isOwner()) throw new NativePassengerSessionChangedError();
+          const bindId = `bind-${++this.pendingBindAttemptSeq}`;
           const nextRecord = {
             beforeIds: [...intent.beforeIds],
             ...(intent.expectedId ? { expectedId: intent.expectedId } : {}),
@@ -379,22 +439,113 @@ export class NativePassengerRuntime {
             this.verifiedPendingBind = {
               passengerId,
               identityVersion: expectedVersion,
+              bindId,
               record: nextRecord,
             };
           }
+          return bindId;
         }),
-      clear: () =>
+      update: (bindId, intent) =>
         this.enqueuePendingBind(async () => {
           if (!isOwner()) return;
-          const stored = await store.read();
-          if (!isOwner()) return;
-          if (stored && stored.passengerId === passengerId) {
-            await store.clear();
+          const verified = currentVerified();
+          if (
+            !verified ||
+            verified.record === null ||
+            verified.bindId !== bindId
+          ) {
+            return;
           }
-          if (isOwner()) {
+          const nextRecord = {
+            beforeIds: [...intent.beforeIds],
+            ...(intent.expectedId ? { expectedId: intent.expectedId } : {}),
+          };
+          let lastError: unknown;
+          let wrote = false;
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            if (!isOwner() || currentVerified()?.bindId !== bindId) return;
+            try {
+              await store.write({
+                passengerId,
+                ...nextRecord,
+              });
+              wrote = true;
+              break;
+            } catch (error) {
+              lastError = error;
+              if (attempt < 2) await Promise.resolve();
+            }
+          }
+          if (isOwner() && currentVerified()?.bindId === bindId) {
             this.verifiedPendingBind = {
               passengerId,
               identityVersion: expectedVersion,
+              bindId,
+              record: nextRecord,
+            };
+          }
+          if (!wrote) throw lastError;
+        }),
+      clear: (options) =>
+        this.enqueuePendingBind(async () => {
+          if (!isOwner()) return;
+          const expectedBindId = options?.bindId;
+          const matchesBind = () => {
+            if (expectedBindId === undefined) return true;
+            const current = currentVerified();
+            return current !== null && current.bindId === expectedBindId;
+          };
+          if (!matchesBind()) return;
+          let stored: NativePassengerPendingPaymentBind | null | undefined;
+          try {
+            stored = await retryStorageOp(() => store.read(), 2);
+          } catch {
+            stored = undefined;
+          }
+          if (!isOwner() || !matchesBind()) return;
+          if (stored === null) {
+            this.verifiedPendingBind = {
+              passengerId,
+              identityVersion: expectedVersion,
+              bindId: null,
+              record: null,
+            };
+            return;
+          }
+          if (stored !== undefined && stored.passengerId !== passengerId) {
+            return;
+          }
+          if (stored === undefined && currentVerified()?.record == null) {
+            throw new Error("pending_bind_owner_unverified");
+          }
+          let lastError: unknown;
+          let cleared = false;
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            if (!isOwner() || !matchesBind()) return;
+            try {
+              await store.clear();
+              cleared = true;
+              break;
+            } catch (error) {
+              lastError = error;
+              if (attempt < 2) await Promise.resolve();
+            }
+          }
+          if (!cleared && options?.allowInvalidate && store.invalidate) {
+            if (!isOwner() || !matchesBind()) return;
+            try {
+              await retryStorageOp(() => store.invalidate!(), 2);
+              cleared = true;
+            } catch (error) {
+              lastError = error;
+            }
+          }
+          if (!cleared) throw lastError;
+          if (isOwner() && matchesBind()) {
+            this.verifiedPendingBind = {
+              passengerId,
+              identityVersion: expectedVersion,
+              bindId: null,
               record: null,
             };
           }
@@ -415,28 +566,13 @@ export class NativePassengerRuntime {
       }
       const account = await this.passenger.getAccount();
       if (epoch !== this.epoch || this.disposed) return;
-      let initialRoute: "home" | "payment" =
+      const initialRoute: "home" | "payment" =
         (await this.consumeInitialRouteIntent()) ?? "home";
-      let preReconciled:
-        | Awaited<
-            ReturnType<
-              NativePassengerRuntime["reconcilePendingPaymentBindOwner"]
-            >
-          >
-        | undefined;
-      if (initialRoute === "payment") {
-        preReconciled = await this.reconcilePendingPaymentBindOwner(
-          account.drtsPassengerId,
-          epoch,
-        );
-        if (preReconciled.status === "foreign_cleared") initialRoute = "home";
-      }
       if (epoch === this.epoch && !this.disposed)
         await this.activateSession(
           account,
           this.state.identityVersion,
           initialRoute,
-          preReconciled,
         );
     } catch {
       if (epoch === this.epoch && !this.disposed)
@@ -461,9 +597,6 @@ export class NativePassengerRuntime {
     account: PassengerAccount,
     expectedVersion: number,
     initialRoute: "home" | "payment",
-    preReconciled?: Awaited<
-      ReturnType<NativePassengerRuntime["reconcilePendingPaymentBindOwner"]>
-    >,
   ) {
     if (this.disposed || expectedVersion !== this.state.identityVersion) return;
     if (!(await this.session.snapshot()))
@@ -471,14 +604,15 @@ export class NativePassengerRuntime {
     if (this.disposed || expectedVersion !== this.state.identityVersion) return;
     const pushMessage = await this.beforeSessionEnd();
     if (this.disposed || expectedVersion !== this.state.identityVersion) return;
-    const reconciled =
-      preReconciled && preReconciled.status !== "error"
-        ? preReconciled
-        : await this.reconcilePendingPaymentBindOwner(
-            account.drtsPassengerId,
-            this.epoch,
-          );
+    const reconciled = await this.reconcilePendingPaymentBindOwner(
+      account.drtsPassengerId,
+      this.epoch,
+    );
     if (this.disposed || expectedVersion !== this.state.identityVersion) return;
+    const resolvedRoute: "home" | "payment" =
+      initialRoute === "payment" && reconciled.status === "foreign_cleared"
+        ? "home"
+        : initialRoute;
     this.push = null;
     this.closeRide();
     ++this.epoch;
@@ -488,15 +622,24 @@ export class NativePassengerRuntime {
         ? {
             passengerId: account.drtsPassengerId,
             identityVersion: nextVersion,
+            bindId: `bind-${++this.pendingBindAttemptSeq}`,
             record: reconciled.record,
           }
-        : null;
+        : reconciled.status === "none" ||
+            reconciled.status === "foreign_cleared"
+          ? {
+              passengerId: account.drtsPassengerId,
+              identityVersion: nextVersion,
+              bindId: null,
+              record: null,
+            }
+          : null;
     this.replaceClients();
     this.publish({
       phase: "active",
       account,
       identityVersion: nextVersion,
-      route: { kind: initialRoute },
+      route: { kind: resolvedRoute },
       message: "",
       pushMessage,
       pushRideNotice: "",

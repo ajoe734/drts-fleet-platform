@@ -965,4 +965,91 @@ describe("Native payment methods actual SDK and rendered actions with external b
     expect(exists(r3, "payment-error")).toBe(true);
     expect(button(r3, "payment-add").disabled).toBe(true);
   });
+
+  it("scopes update/clear by bindId and retries failed expectedId update on refresh", async () => {
+    const updateCalls: Array<{
+      bindId: string;
+      intent: { beforeIds: string[]; expectedId?: string };
+    }> = [];
+    const clearCalls: Array<
+      { bindId?: string; allowInvalidate?: boolean } | undefined
+    > = [];
+    let attempt = 0;
+    let updateShouldFail = true;
+    const pendingBind = {
+      read: vi.fn(async () => null),
+      write: vi.fn(async () => `bind-${++attempt}`),
+      update: vi.fn(
+        async (
+          bindId: string,
+          intent: { beforeIds: string[]; expectedId?: string },
+        ) => {
+          updateCalls.push({ bindId, intent });
+          if (updateShouldFail) throw new Error("update failed");
+        },
+      ),
+      clear: vi.fn(
+        async (options?: { bindId?: string; allowInvalidate?: boolean }) => {
+          clearCalls.push(options);
+        },
+      ),
+    };
+    let postAttempt = 0;
+    const f = fixture([], async (_url, options) => {
+      if (options.method !== "POST") return;
+      postAttempt += 1;
+      if (postAttempt === 1) return fault("card_limit_exceeded", 409);
+      return ok({
+        status: "completed",
+        method: wire(method("CARD-EXPECTED", true)),
+      });
+    });
+    const { r } = await mount(f, { pendingBind });
+    await press(r, "payment-add");
+
+    // Bind #1 definite failure clears with bind-1.
+    await press(r, "payment-bind");
+    expect(clearCalls).toEqual([{ bindId: "bind-1", allowInvalidate: true }]);
+
+    // Bind #2 completed with failing update enters write_failed and retries update on refresh.
+    await press(r, "payment-bind");
+    expect(updateCalls).toEqual([
+      {
+        bindId: "bind-2",
+        intent: { beforeIds: [], expectedId: "CARD-EXPECTED" },
+      },
+    ]);
+    expect(exists(r, "payment-error")).toBe(true);
+    expect(exists(r, "payment-pending")).toBe(true);
+    await press(r, "payment-back");
+    expect(button(r, "payment-add").disabled).toBe(true);
+
+    updateShouldFail = false;
+    f.state.methods = [method("CARD-EXPECTED", true)];
+    await press(r, "payment-refresh");
+    expect(updateCalls).toHaveLength(2);
+    expect(updateCalls[1]).toEqual({
+      bindId: "bind-2",
+      intent: { beforeIds: [], expectedId: "CARD-EXPECTED" },
+    });
+    expect(exists(r, "payment-success")).toBe(true);
+    expect(exists(r, "payment-pending")).toBe(false);
+    expect(clearCalls).toHaveLength(2);
+    expect(clearCalls[1]).toEqual({ bindId: "bind-2", allowInvalidate: true });
+
+    // Restored pending bind dismissal passes restored bindId without allowInvalidate.
+    const pendingRestored = {
+      read: vi.fn(async () => ({ beforeIds: [], bindId: "bind-restored" })),
+      write: vi.fn(async () => "bind-new"),
+      clear: vi.fn(async () => {}),
+    };
+    const fRestored = fixture([]);
+    const { r: rRestored } = await mount(fRestored, {
+      pendingBind: pendingRestored,
+    });
+    await press(rRestored, "payment-dismiss-pending");
+    expect(pendingRestored.clear).toHaveBeenCalledWith({
+      bindId: "bind-restored",
+    });
+  });
 });

@@ -682,5 +682,15 @@ describe("cold payment return intent and minimal pending bind store", () => {
     expect(s.deleteItemAsync).toHaveBeenCalledExactlyOnceWith(
       "drts.passenger.payment.pending.v1",
     );
+
+    await store.invalidate!();
+    expect(s.setItemAsync).toHaveBeenLastCalledWith(
+      "drts.passenger.payment.pending.v1",
+      JSON.stringify({ kind: "payment_bind_cleared" }),
+    );
+    s.getItemAsync.mockResolvedValueOnce(
+      JSON.stringify({ kind: "payment_bind_cleared" }),
+    );
+    expect(await store.read()).toBeNull();
   });
 });

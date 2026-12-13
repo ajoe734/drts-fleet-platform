@@ -140,6 +140,7 @@ export interface NativePassengerPendingPaymentBindStore {
   read(): Promise<NativePassengerPendingPaymentBind | null>;
   write(record: NativePassengerPendingPaymentBind): Promise<void>;
   clear(): Promise<void>;
+  invalidate?(): Promise<void>;
 }
 
 function nonEmptyString(value: unknown): value is string {
@@ -204,6 +205,12 @@ export function createNativePassengerPendingPaymentBindStore(
     },
     async clear() {
       await store.deleteItemAsync(key);
+    },
+    async invalidate() {
+      await store.setItemAsync(
+        key,
+        JSON.stringify({ kind: "payment_bind_cleared" }),
+      );
     },
   };
 }
