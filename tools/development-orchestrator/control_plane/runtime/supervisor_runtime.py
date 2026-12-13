@@ -29,7 +29,7 @@ if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
 from adapters import build_adapter
-from adapters.codex import PREFLIGHT_PREFIX, note_startup_failure, preflight, resolve_codex_model
+from adapters.codex import CodexAdapter, PREFLIGHT_PREFIX, note_startup_failure, preflight, resolve_codex_model
 from approval_queue import prune_stale_approvals, resolve_approval
 from adapters.base import DeliveryRequest
 from branch_routing import route_task
@@ -2255,6 +2255,7 @@ def request_from_snapshot(snapshot: dict[str, Any]) -> DeliveryRequest:
 
 CODEX_DISPATCH_PAUSED = "codex_provider_paused"
 CHAIR_APPROVAL_RESOLVED = "chair_approval_resolved"
+CHAIR_REVIEW_CHANGED = "dispatch_chair_review_changed"
 
 
 def start_worker_for_request(
@@ -2274,16 +2275,19 @@ def start_worker_for_request(
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
     # Chair events have no task assignment. A queued wake or retry snapshot
     # can outlive its review, including across a supervisor restart.
-    if str(request.reason or "").startswith("chair_review:"):
+    def check_chair_review() -> str | None:
         active = (state.get("chair_review") or {}).get("active_review")
         if not queue_event_id or not isinstance(active, dict) or active.get("queue_event_id") != queue_event_id:
-            return False, "dispatch_chair_review_changed", None
-        # A retry can precede Chair selection. A decision can also arrive
-        # between selection and delivery of a queued event.
+            return CHAIR_REVIEW_CHANGED
         if active.get("reason") == "approval_triage" and _retire_resolved_approval_review(
             config, state, active, safe_load_approval_state(config),
         ):
-            return False, CHAIR_APPROVAL_RESOLVED, None
+            return CHAIR_APPROVAL_RESOLVED
+        return None
+
+    is_chair_review = str(request.reason or "").startswith("chair_review:")
+    if is_chair_review and (block := check_chair_review()):
+        return False, block, None
     agent = agent_config_for(config, request.agent_id)
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
@@ -2484,8 +2488,17 @@ def start_worker_for_request(
         return False, reason, None
 
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
-    result = adapter.deliver(request)
+    # Workspace setup and CLI probes can outlast the briefed approvals.
+    # Keep this check local to the delivery, out of persisted snapshots.
+    if is_chair_review and isinstance(adapter, CodexAdapter):
+        result = adapter.deliver(request, launch_guard=check_chair_review)
+    else:
+        if is_chair_review and (block := check_chair_review()):
+            return False, block, None
+        result = adapter.deliver(request)
     if not result.ok:
+        if result.error in {CHAIR_APPROVAL_RESOLVED, CHAIR_REVIEW_CHANGED}:
+            return False, result.error, None
         if (result.error or "").startswith(PREFLIGHT_PREFIX):
             record = queue_status(state, event_id_for_log) if event_id_for_log else {}
             if record.get("blocked_reason") != result.error:

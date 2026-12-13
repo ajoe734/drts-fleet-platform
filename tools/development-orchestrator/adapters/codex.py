@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from adapters.base import BaseAdapter, DeliveryCapability, DeliveryRequest, DeliveryResult
@@ -125,16 +126,22 @@ class CodexAdapter(BaseAdapter):
             notes="Uses verified Codex CLI approval flags for orchestrated runs." if supported else "Codex CLI is not installed.",
         )
 
-    def deliver(self, request: DeliveryRequest) -> DeliveryResult:
+    def deliver(
+        self, request: DeliveryRequest, *, launch_guard: Callable[[], str | None] | None = None,
+    ) -> DeliveryResult:
+        def refused(reason: str) -> DeliveryResult:
+            return DeliveryResult(
+                ok=False, adapter=self.name, mode="codex", target=request.agent_id,
+                auto_delivered=False, manual_confirmation_required=False, error=reason,
+            )
+
         codex_settings = self._settings(request.agent_id)
         workspace_root = delivery_workspace_root(self.config, request.metadata)
         codex_model = resolve_codex_model(codex_settings, request.metadata.get("model_preference"))
         cli, key, version, error = preflight(codex_settings, codex_model, workspace_root)
         if error:
-            return DeliveryResult(
-                ok=False, adapter=self.name, mode="codex", target=request.agent_id,
-                auto_delivered=False, manual_confirmation_required=False, error=error,
-            )
+            # A request withdrawn during the probes should not be requeued.
+            return refused((launch_guard() if launch_guard else None) or error)
         run_id = new_runtime_id("codex")
         result_path = worker_result_path(self.config, run_id)
         command = [
@@ -164,6 +171,8 @@ class CodexAdapter(BaseAdapter):
 
         log_path = runtime_log_path("codex", request.agent_id)
         worker_unit = apply_worker_unit_env(env, self.config, run_id, request.metadata)
+        if launch_guard and (reason := launch_guard()):
+            return refused(reason)
         process, _ = spawn_background_process(
             command,
             cwd=workspace_root,
