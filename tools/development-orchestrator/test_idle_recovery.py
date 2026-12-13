@@ -14,7 +14,7 @@ from control_plane.infra import reviewed_release as rel
 from control_plane.domain.unblock_resolution import approved_scope_path
 from control_plane.infra.queue_repo import QueueRepository
 from control_plane.infra.task_board_repo import task_board_lock_path, task_board_transaction
-from test_dispatch_balance import merged, task
+from test_dispatch_balance import merged, task, worker
 
 
 def past(seconds):
@@ -169,6 +169,58 @@ class Idle(unittest.TestCase):
                 self.assertTrue(offer())
                 self.assertFalse(offer())
                 run.assert_called_once()
+
+
+class DispatchClock(unittest.TestCase):
+    def setUp(self):
+        from test_dispatch_balance import BalanceTests
+
+        self.fixture = BalanceTests()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp()
+        self.state = self.fixture.state
+        self.state["deadlock_recovery"] = {"idle": {"since": past(301)}}
+        self.fixture.config["agents"].clear()
+        self.fixture.board["tasks"] = [task(status="blocked")]
+
+    def assert_fresh_interval(self):
+        recovery = self.state["deadlock_recovery"]
+        self.state["workers"].clear()
+        self.state["provider_pauses"].clear()
+        with patch.object(rt, "load_approval_state", return_value={"pending": []}) as check:
+            self.fixture.dispatch()
+            check.assert_not_called()
+            recovery["idle"]["since"] = past(301)
+            self.fixture.dispatch()
+            check.assert_called_once()
+
+    def test_scope_early_return_with_worker_resets_clock(self):
+        self.fixture.scope_request()
+        self.state["workers"]["other"] = worker("other")
+        self.fixture.dispatch()
+        self.assertEqual(self.fixture.board["tasks"][0]["status"], "in_progress")
+        self.assert_fresh_interval()
+
+    def test_scope_early_return_during_maintenance_resets_clock(self):
+        self.fixture.scope_request()
+        self.state["provider_pauses"]["codex"] = {"kind": "maintenance"}
+        self.fixture.dispatch()
+        self.assert_fresh_interval()
+
+    def test_disabled_dispatch_resets_clock(self):
+        with patch.dict(self.fixture.config["ready_dispatcher"], enabled=False):
+            self.fixture.dispatch()
+        self.assert_fresh_interval()
+
+    def test_disk_hold_resets_clock(self):
+        with patch.object(rt, "disk_guard_dispatch_blocked", return_value=True):
+            self.fixture.dispatch()
+        self.assert_fresh_interval()
+
+    def test_running_worker_resets_clock(self):
+        self.state["workers"]["other"] = worker("other")
+        self.fixture.dispatch()
+        self.assert_fresh_interval()
 
 
 class Activation(unittest.TestCase):

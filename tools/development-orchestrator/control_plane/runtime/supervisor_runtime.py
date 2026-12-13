@@ -1808,6 +1808,10 @@ def update_supervisor_mode_metadata(
             occupancy[bucket]["pending"] += 1
 
     supervisor_state["mode_occupancy"] = occupancy
+    # Planning skips the dispatcher. A worker or review can also appear in
+    # delivery after dispatch and finish during the next reconciliation.
+    if focus_mode != "execution" or idle_interrupted(state):
+        reset_idle_clock(state)
 
 
 def mark_supervisor_stopped(
@@ -1828,6 +1832,7 @@ def mark_supervisor_stopped(
 
     supervisor_state = state.setdefault("supervisor", {})
     previous_pid = supervisor_state.get("pid")
+    reset_idle_clock(state)
     supervisor_state["last_pid"] = previous_pid
     supervisor_state["pid"] = None
     supervisor_state["lifecycle"] = "stopped"
@@ -9911,17 +9916,27 @@ def offer_tooling_release(config, state, status, approvals):
     return False
 
 
+def reset_idle_clock(state):
+    state.get("deadlock_recovery", {}).pop("idle", None)
+
+
+def idle_interrupted(state):
+    return (state.get("chair_review", {}).get("active_review")
+            or state.get("queue", {}).get("events")
+            or any(is_active_worker(w) for w in state.get("workers", {}).values())
+            or any(v.get("kind") == "maintenance" for v in state.get("provider_pauses", {}).values()))
+
+
 def idle_recovery(config: dict, state: dict, status: dict, report: dict, *, busy: bool) -> bool:
     """One bounded check on the existing dispatch path, after normal work got first pick."""
     recovery = state.setdefault("deadlock_recovery", {})
     clock = recovery.get("idle")
     settings = config.get("supervisor", {})
-    if (busy or state.get("chair_review", {}).get("active_review")
+    if (busy or idle_interrupted(state)
             or not settings.get("deadlock_breaker_enabled", True)
-            or any(v.get("kind") == "maintenance" for v in state.get("provider_pauses", {}).values())
             or not any(t.get("status") in {"blocked", "backlog", "todo", "acceptance", "in_progress", "review"}
                        for t in status.get("tasks", []))):
-        recovery.pop("idle", None)
+        reset_idle_clock(state)
         return False
     now = datetime.now(timezone.utc)
     last = parse_runtime_timestamp(clock.get("checked_at") or clock.get("since")) if clock else None
@@ -9934,6 +9949,7 @@ def idle_recovery(config: dict, state: dict, status: dict, report: dict, *, busy
     clock["checked_at"] = utc_now()
     approvals = load_approval_state(config)
     if pending_approval_items(approvals):
+        reset_idle_clock(state)
         return False
     if offer_tooling_release(config, state, status, approvals):
         return True
@@ -9988,8 +10004,10 @@ def dispatch_ready_tasks(
 ) -> bool:
     settings = ready_dispatch_settings(config)
     if not settings.get("enabled", True):
+        reset_idle_clock(state)
         return False
     if disk_guard_dispatch_blocked(config, state):
+        reset_idle_clock(state)
         return note_dispatch_blocked_by_disk_guard(config, state, "ready_dispatcher")
 
     status = load_status(config)
@@ -10016,7 +10034,7 @@ def dispatch_ready_tasks(
             start_cursor = 0
     ordered_agent_ids = agent_ids[start_cursor:] + agent_ids[:start_cursor]
     _, active_task_agents = active_worker_indexes(state, active_statuses)
-    _, pending_task_agents, pending_event_keys = outstanding_delivery_indexes(config, state)
+    pending_agents, pending_task_agents, pending_event_keys = outstanding_delivery_indexes(config, state)
     active_agent_counts = active_worker_agent_counts(state, active_statuses)
     pending_agent_counts = outstanding_delivery_agent_counts(config, state)
     occupied = {tid for tid, _ in active_task_agents | pending_task_agents if tid}
@@ -10024,6 +10042,7 @@ def dispatch_ready_tasks(
     helper_settings = helper_claim_settings(config)
     claim_statuses = {str(v).lower() for v in helper_settings["task_statuses"]}
     if resume_approved_scopes(config, status, occupied):
+        reset_idle_clock(state)
         return True
     unlocks = immediate_unlock_counts(task_map, domain_policy.dependency_done_statuses)
     priority_order = {"p0": 0, "critical": 0, "p1": 1, "high": 1, "p2": 2, "normal": 2, "p3": 3, "low": 3}
@@ -10198,8 +10217,7 @@ def dispatch_ready_tasks(
         else:
             dispatcher_state["next_agent_cursor"] = start_cursor
 
-    busy = bool(dispatches or occupied or state.get("queue", {}).get("events")
-                or any(w.get("status") in ACTIVE_RUNTIME_STATUSES for w in state.get("workers", {}).values()))
+    busy = bool(changed or occupied or pending_agents or pending_event_keys)
     return idle_recovery(config, state, status, provider_report, busy=busy) or changed
 
 
