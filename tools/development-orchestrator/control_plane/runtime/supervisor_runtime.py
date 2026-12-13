@@ -2254,6 +2254,7 @@ def request_from_snapshot(snapshot: dict[str, Any]) -> DeliveryRequest:
 
 
 CODEX_DISPATCH_PAUSED = "codex_provider_paused"
+CHAIR_APPROVAL_RESOLVED = "chair_approval_resolved"
 
 
 def start_worker_for_request(
@@ -2277,6 +2278,12 @@ def start_worker_for_request(
         active = (state.get("chair_review") or {}).get("active_review")
         if not queue_event_id or not isinstance(active, dict) or active.get("queue_event_id") != queue_event_id:
             return False, "dispatch_chair_review_changed", None
+        # A retry can precede Chair selection. A decision can also arrive
+        # between selection and delivery of a queued event.
+        if active.get("reason") == "approval_triage" and _retire_resolved_approval_review(
+            config, state, active, safe_load_approval_state(config),
+        ):
+            return False, CHAIR_APPROVAL_RESOLVED, None
     agent = agent_config_for(config, request.agent_id)
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
@@ -2667,6 +2674,9 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             event_id_for_log=event_id,
         )
         if not ok:
+            if outcome == CHAIR_APPROVAL_RESOLVED:
+                changed = True
+                continue
             if (outcome or "").startswith(PREFLIGHT_PREFIX):
                 defer_codex_dispatch(record, outcome)
                 changed = True
@@ -5252,6 +5262,10 @@ def retry_due_workers(
             worker["status"] = "retried"
             worker["superseded_by_run_id"] = outcome
             worker["last_event_at"] = utc_now()
+        elif outcome == CHAIR_APPROVAL_RESOLVED:
+            # The review and its backoff attempts were retired together.
+            changed = True
+            continue
         elif request.reason == "chair_review:approval_triage" and outcome and outcome.startswith(PREFLIGHT_PREFIX):
             # This retry never launched. Leave approval triage with the queue
             # before poll_workers reaps the exited, taskless attempt.
@@ -6014,6 +6028,13 @@ def poll_workers(
                 console_reason=console_reason,
             ) or changed
             continue
+        if not alive and worker.get("status") == "retry_backoff":
+            # Approval reviews are owned by active_review, not a task role.
+            # Keep the attempt until retry_due_workers or Chair reconciliation.
+            review = (state.get("chair_review") or {}).get("active_review")
+            if (isinstance(review, dict) and review.get("reason") == "approval_triage"
+                    and review.get("queue_event_id") and review["queue_event_id"] == worker.get("queue_event_id")):
+                continue
         if (
             not alive
             and worker.get("queue_event_id")
@@ -7606,6 +7627,38 @@ def choose_chair_reviewer(
     return None
 
 
+def _pending_briefed_approval_ids(
+    approval_state: dict[str, Any], briefed_approval_ids: Iterable[str] | None,
+) -> list[str]:
+    # Legacy reviews without a saved briefing still cover all pending IDs.
+    briefed = None if briefed_approval_ids is None else {str(value).strip() for value in briefed_approval_ids}
+    return [
+        approval_id
+        for item in pending_approval_items(approval_state)
+        if (approval_id := str(item.get("approval_id") or "").strip())
+        and (briefed is None or approval_id in briefed)
+    ]
+
+
+def _retire_resolved_approval_review(
+    config: dict[str, Any], state: dict[str, Any], active: dict[str, Any], approval_state: dict[str, Any],
+) -> bool:
+    """Close an unlaunched briefing without treating it as a missing report."""
+    if _pending_briefed_approval_ids(approval_state, active.get("briefed_approval_ids")):
+        return False
+    event_id = active.get("queue_event_id")
+    attempts = [worker for worker in state.get("workers", {}).values()
+                if worker.get("queue_event_id") == event_id and is_active_worker(worker)]
+    if any(worker["status"] != "retry_backoff" for worker in attempts):
+        return False
+    reason = "Briefed approvals are no longer pending."
+    for worker in attempts:
+        worker.update(status="superseded", last_event_at=utc_now(), last_error=reason)
+    finalize_queue_event_record(config, state, active, "completed", reason)
+    state["chair_review"]["active_review"] = None
+    return True
+
+
 def queue_chair_review(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -7617,11 +7670,16 @@ def queue_chair_review(
         return False
     chair_state = state.setdefault("chair_review", {})
     active = chair_state.get("active_review")
+    approval_state = safe_load_approval_state(config)
     if active:
         if not isinstance(active, dict) or active.get("reason") != "approval_triage":
             return False
         event_id = active.get("queue_event_id")
         record = state.get("queue", {}).get("events", {}).get(event_id, {})
+        if not event_id or record.get("status") in {"completed", "failed"}:
+            return False
+        if _retire_resolved_approval_review(config, state, active, approval_state):
+            return True
         blocked = str(record.get("blocked_reason") or "")
         if (
             record.get("status") != "waiting_capacity"
@@ -7629,16 +7687,6 @@ def queue_chair_review(
             or _chair_review_active_worker(state, event_id, set(ACTIVE_RUNTIME_STATUSES))
         ):
             return False
-    approval_state = safe_load_approval_state(config)
-    if active:
-        # A deferred briefing can become obsolete while another decision
-        # resolves its approvals. New IDs need their own briefing.
-        pending = pending_approval_items(approval_state)
-        briefed = active.get("briefed_approval_ids")
-        if not pending or (briefed and not any(item.get("approval_id") in briefed for item in pending)):
-            finalize_queue_event_record(config, state, active, "completed", "Briefed approvals are no longer pending.")
-            chair_state["active_review"] = None
-            return True
         # A reload can repair the CLI check but move this event into a
         # paused pool. Rebuild the same effective metadata as build_request.
         event = next((item for item in load_event_queue(config) if item.get("event_id") == event_id), None)
@@ -7836,17 +7884,8 @@ def validate_chair_review_context(
     if reason == "approval_triage":
         if payload.get("provider_actions"):
             return "approval_triage must not emit provider_actions"
-        pending_ids = [
-            str(item.get("approval_id") or "").strip()
-            for item in pending_approval_items(approval_state)
-            if str(item.get("approval_id") or "").strip()
-        ]
-        if briefed_approval_ids is not None:
-            # Only what the chair was shown and is still pending. Approvals that
-            # arrived after dispatch, or past the briefing limit, belong to the
-            # next round; demanding them here rejected every packet under load.
-            briefed = {str(approval_id).strip() for approval_id in briefed_approval_ids}
-            pending_ids = [approval_id for approval_id in pending_ids if approval_id in briefed]
+        # Late arrivals and IDs beyond the briefing limit belong to a later review.
+        pending_ids = _pending_briefed_approval_ids(approval_state, briefed_approval_ids)
         if pending_ids:
             action_ids = {
                 str(action.get("approval_id") or "").strip()
