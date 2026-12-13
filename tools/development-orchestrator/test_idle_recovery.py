@@ -232,6 +232,20 @@ class IdleCI(unittest.TestCase):
         self.assertEqual((current["status"], current["next"]), ("blocked", "maintenance"))
         self.assertEqual(board["blockers"][0]["status"], "open")
 
+    def test_explicit_chair_cannot_overwrite_note_after_github_read(self):
+        def observe(args):
+            result = self.fixture.observe(args)
+            if args[0] == "api":
+                note = rt.run_task_board_command(
+                    self.config, "note", [self.action["task_id"], "new instructions"],
+                    environ={"AI_NAME": "Supervisor"})
+                self.assertTrue(note.ok, note.error)
+            return result
+        with patch.object(github_bus, "gh_json", side_effect=observe):
+            self.assertFalse(rt.apply_chair_parent_resume_action(self.config, {}, self.action))
+        current = rt.load_status(self.config)["tasks"][-1]
+        self.assertEqual((current["status"], current["next"]), ("blocked", "new instructions"))
+
     def test_legacy_or_empty_blockers_never_polled_by_idle(self):
         original = self.board["blockers"][0]
         legacy = {k: v for k, v in original.items() if k not in ("kind", "candidate_ci_identity")}
@@ -262,6 +276,7 @@ class IdleCI(unittest.TestCase):
         before = self.fixture.path.read_bytes()
         with patch.object(github_bus, "gh_json", side_effect=self.fixture.observe) as reads:
             self.check()
+            self.assertEqual(self.fixture.path.read_bytes(), before)
             self.check()
         self.assertEqual(reads.call_count, 4)
         self.assertEqual(self.fixture.path.read_bytes(), before)
@@ -500,6 +515,18 @@ class Activation(unittest.TestCase):
     def test_pending_approval_during_stop_cancels(self):
         self.after_stop = lambda: self.approvals.write_text('{"pending":[{"id":"new"}]}')
         self.assert_cancelled_before_selection()
+
+    def test_activation_matches_approval_pruning_lock_order(self):
+        # prune_stale_approvals takes the approval lock and then reads the
+        # event queue. An opposite order here can deadlock a stopped unit.
+        take_queue_lock = rel.hold_jsonl_lock
+        def check_order(path):
+            with self.approvals.with_suffix(".lock").open("a") as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return take_queue_lock(path)
+        with patch.object(rel, "hold_jsonl_lock", side_effect=check_order):
+            with rel.selection_transaction(self.root):
+                pass
 
     def test_healthy_switch_serializes_board_and_delivery_writers(self):
         def select(*args, **kwargs):

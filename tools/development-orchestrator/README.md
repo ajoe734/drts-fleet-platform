@@ -87,12 +87,16 @@ fallbacks on every pass. A missing test file in the status checkout can be
 matched to a regular blob at the exact pre-authorized path in origin/dev.
 The board lock rechecks conflicts. No path is inferred from task prose.
 
-Every five idle minutes one explicitly typed candidate CI wait can be checked
-against the live PR again. Only a matching candidate, generation, handoff and
-blocker set may return to review. A failed chair launch can be reconsidered
-when a lane returns. Unchanged observations do not repeatedly enqueue reviews.
-See idle_recovery_checked in the activity log and deadlock_recovery.idle in
-runtime state.
+After five uninterrupted idle minutes the dispatcher rechecks one explicit
+candidate CI wait against the live PR. Workers, deliveries, maintenance,
+disabled dispatch, disk holds and successful scope grants restart the clock.
+The read-only check logs new successful observations as `idle_ci_observed`.
+The GitHub bus records CI evidence. Only an explicit Chair decision can
+restore the original review handoff. That path rechecks GitHub and compares
+the task snapshot, dependencies and open blockers under the board lock.
+An independent system hold keeps the task blocked even after CI recovers.
+A failed Chair launch can be reconsidered when a lane returns. See
+`idle_recovery_checked` and `deadlock_recovery.idle` for the last check.
 
 Unattended activation is off by default. Set the local supervisor option
 `auto_activate_reviewed_tooling` to true and restart via the reviewed release
@@ -102,15 +106,20 @@ must identify an independent approval receipt and the exact merged tree.
 The transient drts-tooling-activation unit invokes the reviewed subcommand of
 release-lifecycle. It checks PR head, dev merge, CI, tool-only changes, release
 lineage, detached tree, isolated suite and approval broker before taking the
-tick lock. A busy queue or changed task defers activation without stopping
-workers. A fresh PID and advancing heartbeat are required. Failed startup
-restores the previous selector when no work has begun. An occupied service
-requires operator review. No automatic acceptance evidence is written.
+tick lock. After stopping the idle supervisor it checks the original task,
+opt-in, workers and queues again, holding the board, approval and event
+queue locks through selection. A change during shutdown cancels the switch
+and restarts the previous service. Activation requires the new systemd PID
+and an advancing heartbeat. Before rollback, the controller checks the
+startup PID, runtime state, independent worker units and queues even if
+the supervisor exited. In-flight work or an uncertain identity requires
+operator review. No automatic acceptance evidence is written.
 
 Check the release-lifecycle audit, the unit journal and the board to follow a
-deferred attempt. An unchanged SHA is not retried on every tick. Keep the
-manual activation path for a coordinated retry, a multi-component merge or
-an installation whose approval receipt has already expired.
+deferred attempt. Each merge SHA gets one automatic attempt, recorded in
+`deadlock_recovery.release_attempts` even if launch fails. The same idle
+pass still checks CI waits. Use manual activation for a coordinated retry,
+a multi-component merge or an installation whose approval receipt expired.
 
 ## CI boundary
 

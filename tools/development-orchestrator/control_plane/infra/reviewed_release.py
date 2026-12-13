@@ -116,10 +116,11 @@ def load(file):
 def selection_transaction(root):
     # The tick lock does not cover CLI and broker writers. Shutdown itself
     # reads the event queue, so acquire these locks only after stop returns.
+    # Match prune_stale_approvals, which reads the queue under approval.lock.
     d = root / ".orchestrator"
     with (task_board_transaction(root / "ai-status.json"),
-          hold_jsonl_lock(d / "event-queue.jsonl"),
-          ApprovalRepository(d / "approval-queue.json").lock()):
+          ApprovalRepository(d / "approval-queue.json").lock(),
+          hold_jsonl_lock(d / "event-queue.jsonl")):
         yield
 
 
