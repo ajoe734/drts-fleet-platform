@@ -241,6 +241,10 @@ export class ConfirmationEchoReference {
     const variances = new Float64Array(2 * size);
     const covariances = new Float64Array(2 * size);
     const cross = new Float64Array(size);
+    // Each outgoing pair entered exactly 'middle' offsets ago. A product
+    // of two signed PCM16 samples fits in int32. Reuse that exact product
+    // so the same budget covers more offsets without skipping any delay.
+    const edgeProducts = new Int32Array(middle * size);
     const inputMean = middleSum / middle;
     let refSum = 0;
     let refPower = 0;
@@ -279,17 +283,20 @@ export class ConfirmationEchoReference {
       const inversePower = xx > 0 ? 1 / xx : 0;
       const slope = xy * inversePower;
       const needed = minExplained - slope * xy;
-      remaining -= 2 * limit;
+      remaining -= limit;
       if (remaining < 0) return undefined;
+      const edge = (start % middle) * size;
       // One bit per non-zero delay (1..32). Keep the expensive edge
       // verification outside the sliding correlation loop.
       let matches = 0;
       for (let d = 1; d <= limit; d++) {
         const other = index + d;
-        const product =
-          cross[d]! +
-          enter * reference[left + d]! -
-          leave * reference[right + d]!;
+        const entering = enter * reference[left + d]!;
+        // Entirely silent windows may have skipped the lag loop. Their
+        // outgoing product is zero even if the ring still holds older data.
+        const leaving = leave === 0 ? 0 : edgeProducts[edge + d]!;
+        edgeProducts[edge + d] = entering;
+        const product = cross[d]! + entering - leaving;
         cross[d] = product;
         const xz = product - mean * sums[other]!;
         const residualPower = variances[other]! - xz * xz * inversePower;

@@ -1490,6 +1490,129 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     },
   );
 
+  it.each([7, 10])(
+    "screens a dense %i second prompt within the bounded echo scan",
+    async (seconds) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      const sent: Uint8Array[] = [];
+      const player = createPbxConfirmationReadbackAudioPlayer(
+        {
+          sendAudio: (_id, frame, transmitted) => {
+            sent.push(frame.slice());
+            transmitted?.();
+          },
+        },
+        async () => makeValidAsteriskWav(seconds * 8000),
+      );
+      const bridge = createR03Bridge(
+        SESSION_ID,
+        buildApiClient(stack, contexts),
+        player,
+      );
+      try {
+        await bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await bridge.played(1);
+        expect(sent).toHaveLength(seconds * 50);
+        expect(bridge.events[0]?.event_type).toBe(
+          "confirmation_readback_completed",
+        );
+        // A reflection of early audio is never independent, even on exhaustion.
+        bridge.inbound(reflectReadback(sent, 0.7));
+        bridge.silence();
+        expect(bridge.requests).toHaveLength(0);
+        for (let frame = 0; frame < 5; frame++) bridge.speech(329);
+        bridge.silence();
+        const result = await bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+        if (seconds === 7) {
+          expect(bridge.requests).toHaveLength(1);
+          expect(bridge.requests[0]?.audio).toHaveLength(800);
+          expect(result.outcome).toBe("ok");
+        } else {
+          expect(bridge.requests).toHaveLength(0);
+          expect(result.outcome).toBe("rejected");
+          expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+          expect(stack.getProposal("prop_r03_1")?.status).toBe(
+            "awaiting_confirmation",
+          );
+        }
+      } finally {
+        bridge.close();
+      }
+    },
+  );
+
+  it.each(["discard", "reconnect", "handoff", "late on reconnect"])(
+    "isolates pre-prompt audio on %s",
+    async (scenario) => {
+      const stack = createRealConfirmationStack();
+      let settle: (() => void) | undefined;
+      const bridge = createR03Bridge(
+        SESSION_ID,
+        buildApiClient(stack, []),
+        undefined,
+        false,
+        (_id, _frame, sent, discarded) => {
+          if (scenario === "discard") return discarded?.();
+          if (scenario === "late on reconnect") {
+            settle = sent;
+            return "queued";
+          }
+          return sent?.();
+        },
+      );
+      try {
+        bridge.followUp([makeSpeechMuLawFrame()]);
+        if (scenario === "handoff") {
+          const fence = bridge.bridge.get(SESSION_ID)!.fence;
+          expect(
+            fence.transfer(
+              fence.issueAccess("native_voice_provider")!,
+              "human",
+              "agent",
+            ),
+          ).toBe(true);
+          expect(
+            fence.transfer(
+              fence.issueAccess("agent")!,
+              "ai",
+              "native_voice_provider",
+            ),
+          ).toBe(true);
+        }
+        if (scenario.includes("reconnect")) {
+          bridge.emit({ kind: "reconnected", attempt: 1 });
+          settle?.();
+        }
+        expect(bridge.sentFrames).toHaveLength(scenario === "discard" ? 0 : 1);
+        await bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await bridge.played(1);
+        bridge.speech();
+        bridge.silence();
+        expect(bridge.requests).toHaveLength(1);
+        expect(
+          (
+            await bridge.tool({
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+            })
+          ).outcome,
+        ).toBe("ok");
+      } finally {
+        bridge.close();
+      }
+    },
+  );
+
   it.each(["before presentation", "previous rendering", "previous follow-up"])(
     "excludes previously transmitted output (%s) without lending it to the new readback",
     async (source) => {

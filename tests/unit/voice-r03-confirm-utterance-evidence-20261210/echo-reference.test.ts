@@ -4,7 +4,10 @@ import {
   muLawToPcm16,
   pcm16ToMuLaw,
 } from "../../../apps/voice-media-worker/src/media/audio-codec";
-import { ConfirmationEchoReference } from "../../../apps/voice-media-worker/src/media/confirmation-echo-reference";
+import {
+  ConfirmationEchoReference,
+  RecentCarrierAudio,
+} from "../../../apps/voice-media-worker/src/media/confirmation-echo-reference";
 
 const frame = 160;
 function signal(length: number, frequency: number, overtone: number) {
@@ -37,6 +40,50 @@ function replay(start: number, gain: number, size = frame) {
 }
 
 describe("per-playback G.711 confirmation echo reference", () => {
+  it("keeps only recent sent audio in order across wrap and never qualifies a silent or missing prompt", () => {
+    const history = new RecentCarrierAudio();
+    const old = pcm16ToMuLaw(caller);
+    const recent = pcm16ToMuLaw(
+      Int16Array.from({ length: frame }, (_, i) =>
+        Math.round(7500 * Math.sin(i * i * 0.037)),
+      ),
+    );
+    history.recordSent("earlier", old);
+    history.recordSent("padding", new Uint8Array(3 * 8000 - 223).fill(0xff));
+    history.recordSent("recent", recent.slice(0, 23));
+    history.recordSent("recent", recent.slice(23));
+    expect(JSON.stringify(history)).toBe("{}");
+    const ref = history.beginReadback();
+    expect(ref.isLikelyEcho(caller)).toBeUndefined();
+    ref.recordSent(new Uint8Array(frame).fill(0xff));
+    expect(ref.isLikelyEcho(caller)).toBeUndefined();
+    ref.recordSent(prompt.subarray(0, frame));
+    const echoed = muLawToPcm16(recent.subarray(0, frame));
+    history.clear();
+    expect(ref.isLikelyEcho(echoed)).toBe(true);
+    expect(ref.isLikelyEcho(caller)).toBe(false);
+    const next = history.beginReadback();
+    next.recordSent(prompt.subarray(0, frame));
+    expect(next.isLikelyEcho(echoed)).toBe(false);
+    ref.dispose();
+    next.dispose();
+  });
+
+  it("preserves reflected and contiguous echoes across prior output and the new prompt", () => {
+    const history = new RecentCarrierAudio();
+    const earlier = prompt.slice();
+    history.recordSent(1, earlier);
+    earlier.fill(0);
+    const ref = history.beginReadback();
+    const current = followUpAudio().slice(0, frame);
+    ref.recordSent(current);
+    const mixed = Buffer.concat([prompt.slice(-80), current.slice(0, 80)]);
+    expect(ref.isLikelyEcho(muLawToPcm16(mixed))).toBe(true);
+    expect(ref.isLikelyEcho(replay(173, -0.5))).toBe(true);
+    ref.dispose();
+    history.clear();
+  });
+
   it("rejects the sent frame and re-encoded attenuated, inverted echoes at every delay phase", () => {
     const ref = referenceFor(prompt);
     expect(ref.isLikelyEcho(sent.subarray(0, frame))).toBe(true);
