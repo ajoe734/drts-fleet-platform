@@ -4,6 +4,8 @@ import type { Pool } from "pg";
 import { expect } from "vitest";
 import { DatabaseService } from "../../../../apps/api/src/common/db";
 import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { VoiceHandoffQueueRepository } from "../../../../apps/api/src/modules/callcenter/voice-handoff-queue.repository";
+import { VoiceHandoffQueueService } from "../../../../apps/api/src/modules/callcenter/voice-handoff-queue.service";
 import { OwnedMobilityRepository } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { ServiceAreaService } from "../../../../apps/api/src/modules/service-area/service-area.service";
 import { ServiceProductService } from "../../../../apps/api/src/modules/service-product/service-product.service";
@@ -12,6 +14,7 @@ import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-b
 import { VoiceCheckpointRepository } from "../../../../apps/api/src/modules/voice-booking/voice-checkpoint.repository";
 import { VoiceCommandRunnerService } from "../../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
 import { VoiceEvidenceService } from "../../../../apps/api/src/modules/voice-booking/voice-evidence.service";
+import { VoiceHandoffService } from "../../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceSessionService } from "../../../../apps/api/src/modules/voice-booking/voice-session.service";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
@@ -64,6 +67,30 @@ export function recordingFixture(
     recording_state: order.recordingId ? "finalized" : "capturing",
     provider_call_id: randomUUID(),
   };
+  const proof = {
+    carrierChannelId: session.provider_call_id,
+    agentChannelId: randomUUID(),
+    relayChannelId: randomUUID(),
+    bridgeId: randomUUID(),
+    endpointName: fixture.agentEndpoint,
+  };
+  const handoff = {
+    ...row,
+    handoff_id: randomUUID(),
+    target_kind: "human_queue",
+    target: fixture.handoffQueueTarget,
+    agent_id: fixture.agentId,
+    queue_status: "connected",
+    handoff_status: "connected",
+    media_ack_at: new Date(close.closeEvent.occurredAt),
+    media_ack_version: 1,
+    rebound_lease_epoch: 2,
+    enqueued_at: new Date(close.closeEvent.occurredAt),
+    priority: "normal",
+    bridge_attempts: 1,
+    redispatch_count: 0,
+    summary: { pbxBridge: proof },
+  };
   const events: { occurred_at: Date }[] = [];
   const jobs: {
     work_id: string;
@@ -100,6 +127,27 @@ export function recordingFixture(
         brand_id: scope.brandId,
         bound_order_id: order.orderId,
       });
+    }
+    if (sql.startsWith("SELECT * FROM voice.handoff")) {
+      expect(p[0]).toBe(handoff.handoff_id);
+      return rows(handoff);
+    }
+    if (sql.startsWith("UPDATE voice.handoff SET")) {
+      expect(p[0]).toBe(handoff.handoff_id);
+      Object.assign(handoff, {
+        state: p[1],
+        queue_status: p[2],
+        handoff_status: p[9],
+      });
+      return rows(handoff);
+    }
+    if (sql.startsWith("SELECT leg_id FROM voice.call_leg")) {
+      expect(p).toEqual([
+        sid,
+        fixture.providerAccountId,
+        proof.carrierChannelId,
+      ]);
+      return rows({ leg_id: scope.legId });
     }
     if (sql.startsWith("SELECT se.media_epoch")) return rows();
     if (sql.startsWith("UPDATE voice.call_leg")) {
@@ -289,16 +337,53 @@ export function recordingFixture(
     { runId: fixture.runId, database: db } as VoiceAudioDatabaseRun,
     fixture,
   );
+  const service = new VoiceSessionService(sessions);
   return {
     reader,
-    session,
+    service,
+    handoff,
     events,
     jobs,
     journal,
     patches,
     call,
-    audits,
-    service: new VoiceSessionService(sessions),
+    async acknowledgedBridge() {
+      Object.assign(session, {
+        control_owner: "human",
+        dialog_state: "human_controlled",
+        conversation_mode: "human",
+        lease_epoch: 3,
+      });
+      const transfer = new VoiceHandoffService(
+        sessions,
+        service,
+        voice,
+        new VoiceHandoffQueueService(new VoiceHandoffQueueRepository(db)),
+      );
+      const handoffId = handoff.handoff_id;
+      const ack = await reader.handoff({
+        sessionId: sid,
+        handoffId,
+        phase: "acknowledged",
+        initialLease: 1,
+        lease: 3,
+        mediaAckVersion: 1,
+      });
+      expect(ack.publicStatus).toBe("connected");
+      return () =>
+        transfer.handlePostBridgeDrop({
+          voiceSessionId: sid,
+          handoffId,
+          agentId: fixture.agentId,
+          resourceScopeId: fixture.scopeId,
+          expectedSessionVersion: undefined,
+          expectedLeaseEpoch: ack.lease,
+          expectedBridgeAttempt: 1,
+          pbx: { proof, routeProfileVersion: fixture.routeProfileVersion },
+          callerStillConnected: false,
+          hangupReason: "caller_hangup",
+        });
+    },
     appendClosure: () =>
       voice.appendRecordingContinuation(sid, {
         kind: "closure",

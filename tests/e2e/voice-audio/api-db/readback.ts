@@ -80,6 +80,7 @@ interface CreatedBooking {
   close?: {
     voiceSessionId: string;
     pbxCarrierLegId: string;
+    /** Expected recorder identity, even when the session closed before it was known. */
     recordingId: string;
     closeEvent: {
       source: string;
@@ -746,20 +747,33 @@ export async function readHangup(
     legId: close.pbxCarrierLegId,
   };
   requireState(
-    !closure ||
-      (closures.length === 1 &&
-        closure.eventKey === "closure" &&
-        isDeepStrictEqual(closure.scope, scope)),
+    typeof close.recordingId === "string" &&
+      close.recordingId.trim() &&
+      (!closure ||
+        (closures.length === 1 &&
+          closure.eventKey === "closure" &&
+          isDeepStrictEqual(closure.scope, scope))),
     "Expected one matching recording closure",
   );
-  const sessionFirst = isDeepStrictEqual(payload, {
+  const sessionPayload = {
     voiceSessionId,
     callId,
     brandId,
     linkedOrderId: context.linkedOrderId,
     recordingId: close.recordingId,
     closedAt: expected.occurredAt,
-  });
+  };
+  // handlePostBridgeDrop uses the session service's default close event
+  // and supplies no recording ID. Only a matching persisted closure can
+  // resolve its explicit null. Keep hashing the original work payload.
+  const sessionFirst =
+    isDeepStrictEqual(payload, sessionPayload) ||
+    (closure &&
+      expected.source === "media_worker" &&
+      expected.sourceEventId === `session-close:${voiceSessionId}` &&
+      expected.eventType === "call.ended" &&
+      expected.payload === null &&
+      isDeepStrictEqual(payload, { ...sessionPayload, recordingId: null }));
   const recorderFirst =
     closure && isDeepStrictEqual(payload, { ...scope, voiceSessionId });
   requireState(

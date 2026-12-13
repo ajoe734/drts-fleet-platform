@@ -323,6 +323,17 @@ describe("hangup readback (offline PG row boundary)", () => {
       "finalize_recording",
     );
   });
+  it("does not infer a missing ID for an explicit close or recorder payload", async () => {
+    for (const original of [payload, recorderPayload]) {
+      const item = {
+        ...work,
+        payload_ref: JSON.stringify({ ...original, recordingId: null }),
+      };
+      await expect(read([event], [setup, item], [closure])).rejects.toThrow(
+        "finalize_recording",
+      );
+    }
+  });
   it.each([
     { fault: "duplicate", journal: [closure, closure] },
     { fault: "other event key", journal: [{ ...closure, eventKey: "other" }] },

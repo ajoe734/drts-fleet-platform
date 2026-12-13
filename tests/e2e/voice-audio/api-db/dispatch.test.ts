@@ -1999,7 +1999,7 @@ describe("recording completion during hangup replay (offline PG rows)", () => {
         { orderRecordingSha256: "e".repeat(64) },
         { receiptId: "different" },
         { dispatchWorkId: "different" },
-        { dispatchJobs: [{ id: "different", status: "assigned" }] },
+        { dispatchJobs: [{ id: "different", status: "assigned" as const }] },
       ])
         rejects({ ...after, ...change });
       if (!bound) {
@@ -2040,6 +2040,102 @@ describe("recording completion during hangup replay (offline PG rows)", () => {
       b.order.complianceFlags = ["recording_bound"];
       b.order.recordingEvidenceRef = "other";
       await expect(observe()).rejects.toThrow("differs from the order");
+    },
+  );
+});
+
+describe("post-bridge drop with recording closure (offline PG rows)", () => {
+  it.each(["session", "recorder"])(
+    "binds the durable recording after media ACK with %s first",
+    async (producer) => {
+      const b = booking();
+      b.pending();
+      const f = recordingFixture(fixture, b.storage);
+      const drop = await f.acknowledgedBridge();
+      const bookingInput = { ...input, expectOffer: false };
+      const before = await f.reader.createdBooking(bookingInput);
+      if (producer === "recorder") await f.appendClosure();
+      const result = await drop();
+      expect(result.sessionClosed).toBe(true);
+      expect(f.handoff.queue_status).toBe("caller_dropped");
+      const close = {
+        ...b.storage.close,
+        closeEvent: {
+          ...b.storage.close.closeEvent,
+          sourceEventId: `session-close:${input.sessionId}`,
+          occurredAt: f.events[0]!.occurred_at.toISOString(),
+          payload: null,
+        },
+      };
+      const read = () => f.reader.createdBooking({ ...bookingInput, close });
+      const job = f.jobs[0]!;
+      const original = JSON.parse(job.payload_ref);
+      expect(original.recordingId).toBe(
+        producer === "session" ? null : close.recordingId,
+      );
+      if (producer === "session") {
+        await expect(read()).rejects.toThrow("finalize_recording");
+        await f.appendClosure();
+      }
+      const closed = await read();
+      expect(closed.hangup?.workPayloadSha256).toBe(
+        computePayloadHash(original),
+      );
+      expect(await drop()).toEqual(result);
+      assertHangupReplay(before, closed, await read());
+      expect(f.events).toHaveLength(1);
+      expect(f.jobs).toHaveLength(1);
+      expect(f.journal).toHaveLength(1);
+
+      const saved = f.journal.pop()!;
+      await expect(read()).rejects.toThrow("finalize_recording");
+      f.journal.push(saved, saved);
+      await expect(read()).rejects.toThrow("closure");
+      f.journal.pop();
+      for (const key of [
+        "callId",
+        "legId",
+        "brandId",
+        "recordingId",
+      ] as const) {
+        const changed = structuredClone(saved);
+        changed.payload.scope[key] = "foreign";
+        f.journal[0] = changed;
+        await expect(read()).rejects.toThrow("closure");
+      }
+      f.journal[0] = saved;
+      for (const change of [
+        { recordingId: "other" },
+        { recordingId: undefined },
+        { callId: "other" },
+        { voiceSessionId: "other" },
+      ]) {
+        job.payload_ref = JSON.stringify({ ...original, ...change });
+        await expect(read()).rejects.toThrow("finalize_recording");
+      }
+      if (producer === "session") {
+        job.payload_ref = JSON.stringify({
+          ...original,
+          recordingId: close.recordingId,
+        });
+        const substituted = await read();
+        expect(() => assertHangupReplay(before, closed, substituted)).toThrow(
+          "changed the close event",
+        );
+      }
+      job.payload_ref = JSON.stringify(original);
+      await f.complete();
+      const after = await read();
+      expect(after.hangup?.workPayloadSha256).toBe(
+        computePayloadHash(original),
+      );
+      expect(after.orderVersion).toBe(before.orderVersion + 1);
+      expect(f.patches).toHaveLength(1);
+      assertHangupReplay(before, closed, after);
+      expect(await drop()).toEqual(result);
+      assertHangupReplay(before, after, await read());
+      f.call.recordingId = "other";
+      await expect(read()).rejects.toThrow("bound recording");
     },
   );
 });
