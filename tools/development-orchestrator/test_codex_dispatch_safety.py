@@ -19,6 +19,11 @@ from control_plane.infra import approval_repo
 from control_plane.runtime import supervisor_runtime as runtime
 
 
+TIMEOUT_LOG = '{"type":"turn.failed","error":{"message":"reason: timed out"}}'
+STARTUP_LOG = "Error: unknown configuration field `ask_for_approval` for -c/--config."
+ONE_RETRY = {"max_attempts": 1, "jitter_seconds": 0, "backoff_schedule_seconds": [5]}
+
+
 class DispatchSafetyTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -145,17 +150,7 @@ class DispatchSafetyTests(unittest.TestCase):
         state["chair_review"]["rotation_index"] = rotation
         runtime.save_runtime_state(self.config, state)
 
-        start = datetime.now(timezone.utc).replace(microsecond=0)
-        self.seconds = 0
-
-        class Clock(datetime):
-            @classmethod
-            def now(cls, tz=None):
-                return (start + timedelta(seconds=self.seconds)).astimezone(tz)
-
-        for module in (runtime, common):
-            self.enterContext(mock.patch.object(module, "datetime", Clock))
-        self.enterContext(mock.patch.object(codex, "time")).monotonic.side_effect = lambda: self.seconds
+        self._mock_clock()
         self.alive = self.enterContext(mock.patch.object(runtime, "pid_is_alive", return_value=True))
         self.terminate = self.enterContext(mock.patch.object(runtime, "terminate_worker_pid"))
         self.enterContext(mock.patch.object(runtime, "worker_process_tree_cpu_ticks", return_value={}))
@@ -167,6 +162,19 @@ class DispatchSafetyTests(unittest.TestCase):
                      "log_runtime_summary"):
             self.enterContext(mock.patch.object(runtime, name, return_value=False))
         self.runner = runtime.SupervisorTickRunner(runtime.supervisor_tick_ports())
+
+    def _mock_clock(self):
+        start = datetime.now(timezone.utc).replace(microsecond=0)
+        self.seconds = 0
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return (start + timedelta(seconds=self.seconds)).astimezone(tz)
+
+        for module in (runtime, common):
+            self.enterContext(mock.patch.object(module, "datetime", Clock))
+        self.enterContext(mock.patch.object(codex, "time")).monotonic.side_effect = lambda: self.seconds
 
     def _chair_tick(self, seconds, *, approval=False, paused=False):
         self.seconds = seconds
@@ -198,11 +206,11 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertEqual(list(state["queue"]["events"]), [active["queue_event_id"]])
         self.assertEqual(self.spawn.call_count, starts)
 
-    def _chair_exit(self, state, diagnostic="Error: unknown configuration field `ask_for_approval` for -c/--config."):
-        worker, = state["workers"].values()
+    def _chair_exit(self, state, diagnostic=STARTUP_LOG, *, seconds=2):
+        worker, = (w for w in state["workers"].values() if w["status"] == "running")
         Path(worker["log_path"]).write_text(diagnostic + "\n")
-        self.alive.side_effect = lambda pid: pid != worker["pid"]
-        state = self._chair_tick(2)
+        self.alive.side_effect = lambda pid: pid > worker["pid"]
+        state = self._chair_tick(seconds)
         Path(worker["log_path"]).unlink()
         return state
 
@@ -468,7 +476,7 @@ class DispatchSafetyTests(unittest.TestCase):
     def test_chair_approval_resolved_during_quota_wait(self):
         self._check_resolved_after_deferral("quota")
 
-    def _chair_scheduled_retry(self, *, slots=2, models=("new",)):
+    def _chair_first_attempt(self, slots, models):
         self.config["ready_dispatcher"] = {"max_tasks_per_agent": slots}
         self._chair_setup(secondary="old", models=models)
         original = self._chair_tick(0, approval=True)["chair_review"]["active_review"]
@@ -476,11 +484,67 @@ class DispatchSafetyTests(unittest.TestCase):
         state = self._chair_tick(65)
         self.assertEqual(state["chair_review"]["active_review"], original)
         self._assert_approval_worker(state, "codex", 1)
+        return state, original
+
+    def _chair_scheduled_retry(self, *, slots=2, models=("new",)):
+        state, original = self._chair_first_attempt(slots, models)
         worker, = state["workers"].values()
         runtime.schedule_worker_retry(self.config, worker, "transient")
         runtime.save_runtime_state(self.config, state)
         self.alive.side_effect = lambda pid: pid != worker["pid"]
         return original
+
+    def _chair_timeout_retry(self, slots=1):
+        self.config["worker_retry"] = dict(ONE_RETRY)
+        self.config["supervisor"]["disk_guard"] = {"enabled": True}
+        self.enterContext(mock.patch.object(runtime, "disk_usage_snapshot",
+                                            return_value={"usage_percent": 50, "free_gb": 80}))
+        state, original = self._chair_first_attempt(slots, ("new",))
+        state = self._chair_exit(state, TIMEOUT_LOG, seconds=66)
+        worker, = state["workers"].values()
+        self.assertEqual((worker["status"], worker["retry_count"]), ("retry_backoff", 1))
+        self.assertEqual(worker["queue_event_id"], original["queue_event_id"])
+        return state, worker
+
+    def _check_chair_retry_budget(self, delay):
+        state, worker = self._chair_timeout_retry()
+        event_id = worker["queue_event_id"]
+        if delay == "quota":
+            self._pause_new_pool(state, 80)
+        elif delay == "preflight":
+            codex.note_startup_failure(worker["metadata"], "same launch failed")
+        self._chair_tick(68, paused=delay == "quota")
+        state = self._chair_tick(130, paused=delay == "quota")
+        if delay == "startup":
+            self._assert_approval_worker(state, "codex", 2)
+            state = self._chair_exit(state, seconds=131)
+        for seconds in {"direct": (), "quota": (146,), "preflight": (146, 200, 265, 330, 395),
+                        "startup": (200, 265, 330, 395, 460)}[delay]:
+            self.assertEqual(self.spawn.call_count, 2 if delay == "startup" else 1)
+            state = self._chair_tick(seconds)
+        expected = 3 if delay == "startup" else 2
+        self._assert_approval_worker(state, "codex", expected)
+        running, = (w for w in state["workers"].values() if w["status"] == "running")
+        self.assertEqual(running["queue_event_id"], event_id)
+        counts = running["attempt_count"], running["retry_count"]
+        # Exhausting the budget must not schedule another retry of this event.
+        exit_at = self.seconds + 1
+        self._chair_exit(state, TIMEOUT_LOG, seconds=exit_at)
+        self._chair_tick(exit_at + 2)
+        self._chair_tick(exit_at + 10)
+        self.assertEqual((counts, self.spawn.call_count), ((expected, 1), expected))
+
+    def test_chair_retry_budget_direct(self):
+        self._check_chair_retry_budget("direct")
+
+    def test_chair_retry_budget_after_quota(self):
+        self._check_chair_retry_budget("quota")
+
+    def test_chair_retry_budget_after_preflight(self):
+        self._check_chair_retry_budget("preflight")
+
+    def test_chair_retry_budget_after_native_exit(self):
+        self._check_chair_retry_budget("startup")
 
     def test_chair_approval_resolved_before_due_retry(self):
         original = self._chair_scheduled_retry()
@@ -838,11 +902,15 @@ class DispatchSafetyTests(unittest.TestCase):
         self._fail_startup(state, worker)
         return state
 
-    def _fail_startup(self, state, worker):
-        Path(worker["log_path"]).write_text("Error: unknown configuration field `ask_for_approval` for -c/--config.\n")
+    def _fail_job(self, state, worker, diagnostic):
+        Path(worker["log_path"]).write_text(diagnostic + "\n")
         signal = runtime.detect_worker_failure_signal(worker)
         self.assertEqual(runtime.handle_worker_failure_signal(
             self.config, state, {}, worker, signal, current_mode="execution", live=False), (True, True))
+        Path(worker["log_path"]).unlink()
+
+    def _fail_startup(self, state, worker):
+        self._fail_job(state, worker, STARTUP_LOG)
 
     def _next_tick(self, config, state):
         runtime.reconcile_queue_records(config, state)
@@ -884,6 +952,43 @@ class DispatchSafetyTests(unittest.TestCase):
         for _ in range(2):
             runtime.dispatch_ready_tasks(config, state, report)
             runtime.process_queue(config, state, report)
+
+    def _check_job_retry_budget(self, *, startup):
+        self.config["worker_retry"] = dict(ONE_RETRY, fallback_mode="none")
+        state, report = self._quota_job("new")
+        self._mock_clock()
+        runtime.process_queue(self.config, state, report)
+        first, = state["workers"].values()
+        self.seconds = 1
+        self._fail_job(state, first, TIMEOUT_LOG)
+        self.seconds = 10
+        state, report = self._quota_tick(self.config, state)
+        runtime.retry_due_workers(self.config, state, report, runtime.datetime.now(timezone.utc))
+        worker, = (w for w in state["workers"].values() if w["status"] == "running")
+        self.assertEqual((worker["attempt_count"], worker["retry_count"]), (2, 1))
+        if startup:
+            self.seconds = 11
+            self._fail_startup(state, worker)
+            self.config = self._reload_primary()
+            self.seconds = 75
+            state, report = self._quota_tick(self.config, state)
+            self._dispatch_twice(self.config, state, report)
+            worker, = (w for w in state["workers"].values() if w["status"] == "running")
+        self.assertEqual(worker["queue_event_id"], "job")
+        counts = worker["attempt_count"], worker["retry_count"]
+        self.seconds += 1
+        self._fail_job(state, worker, TIMEOUT_LOG)
+        self.seconds += 10
+        state, report = self._quota_tick(self.config, state)
+        runtime.retry_due_workers(self.config, state, report, runtime.datetime.now(timezone.utc))
+        expected = 3 if startup else 2
+        self.assertEqual((counts, self.spawn.call_count), ((expected, 1), expected))
+
+    def test_job_retry_budget_direct(self):
+        self._check_job_retry_budget(startup=False)
+
+    def test_job_retry_budget_after_native_exit(self):
+        self._check_job_retry_budget(startup=True)
 
     def _leave_paused_pool(self):
         state, report = self._quota_job("new")
