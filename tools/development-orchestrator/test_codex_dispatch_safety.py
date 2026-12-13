@@ -1240,6 +1240,28 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertEqual(state["queue"]["events"][current]["status"], "waiting_capacity")
         self.spawn.assert_not_called()
 
+    def test_task_contract_exited_parent_releases_slot_during_backoff(self):
+        task = self._writing_task()
+        self._task_tick_setup(task)
+        state = self._chair_exit(self._chair_tick(0), TIMEOUT_LOG, seconds=1)
+        parent, = state["workers"].values()
+        self.assertEqual(parent["status"], "retry_backoff")
+        task["execution_branch"] = "codex/successor"
+        state = self._chair_tick(2)
+        self.assertNotIn(parent["queue_event_id"], state["queue"]["events"])
+        worker, = (w for w in state["workers"].values() if runtime.is_active_worker(w))
+        self.assertEqual((worker["status"], worker["attempt_count"], worker["retry_count"]), ("running", 1, 0))
+        self.assertEqual(self.spawn.call_count, 2)
+
+    def test_task_contract_equivalent_scope_and_defaults_preserve_retry(self):
+        task = self._writing_task()
+        event_id = self._task_retry_after_disk_wait(task)
+        task.pop("mutates_canonical")
+        task.update(write_scopes=["b.py", "a.py", "a.py"], execution_branch=" codex/original ")
+        state = self._chair_tick(65)
+        worker, = (w for w in state["workers"].values() if w["status"] == "running")
+        self.assertEqual((worker["queue_event_id"], worker["attempt_count"], worker["retry_count"]), (event_id, 2, 1))
+
     def test_task_contract_live_owner_keeps_workspace(self):
         task = self._writing_task()
         self._task_tick_setup(task)
@@ -1258,7 +1280,7 @@ class DispatchSafetyTests(unittest.TestCase):
         worker, = (w for w in state["workers"].values() if w["status"] == "running")
         self.assertEqual((worker["queue_event_id"], worker["attempt_count"], worker["retry_count"]), (event_id, 2, 1))
 
-    def _check_task_workspace(self, stage, change):
+    def _check_task_workspace(self, stage, change, *, replaced=True):
         task = dict(self._writing_task(), last_update="2026-12-13T00:00:00Z")
         render = watch_events.render_wakeup_message
         workspace = runtime.ensure_execution_workspace
@@ -1312,7 +1334,6 @@ class DispatchSafetyTests(unittest.TestCase):
             self.assertEqual(original, [event_id])
 
         old_id, = original
-        replaced = bool(change and change.keys() - {"next"})
         if replaced and stage in {"first_probe", "recovery_probe"}:
             self.assertFalse(state["queue"]["events"])
             self.spawn.assert_not_called()
@@ -1347,7 +1368,7 @@ class DispatchSafetyTests(unittest.TestCase):
         self._check_task_workspace("retry", {"execution_branch": "codex/successor"})
 
     def test_task_workspace_retry_keeps_progress_and_budget(self):
-        self._check_task_workspace("retry", {"next": "progress"})
+        self._check_task_workspace("retry", {"next": "progress"}, replaced=False)
 
     def test_task_workspace_recovery_probe_rebuilds_report_instructions(self):
         self._check_task_workspace("recovery_probe", {"mutates_canonical": False, "write_scopes": []})
@@ -1356,7 +1377,7 @@ class DispatchSafetyTests(unittest.TestCase):
         self._check_task_workspace("same_second", {"write_scopes": ["a.py"]})
 
     def test_task_workspace_recovery_unchanged(self):
-        self._check_task_workspace("recovery_probe", None)
+        self._check_task_workspace("recovery_probe", None, replaced=False)
 
     def test_task_model_probe_reviewer_no_longer_eligible(self):
         self._check_task_model_probe(self._review_task(), change={"eligible_agents": {"owner": ["Codex2"], "reviewer": []}})
