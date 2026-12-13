@@ -1384,8 +1384,8 @@ export class VoiceBookingRepository {
     const inserted = await db.query<VoiceIntentRow>(
       `INSERT INTO voice.intent (
          voice_session_id, action, task_ref, operation_ref, effect,
-         target_resource_type, target_resource_ref
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+         target_resource_type, target_resource_ref, status
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (voice_session_id, operation_ref)
          WHERE operation_ref IS NOT NULL
        DO UPDATE SET updated_at = now()
@@ -1398,6 +1398,7 @@ export class VoiceBookingRepository {
         input.effect,
         input.targetResourceType ?? null,
         input.targetResourceRef ?? null,
+        input.effect === "create_booking" ? "drafting" : "collecting",
       ],
     );
     return mapIntentRow(inserted.rows[0]!);
@@ -3160,7 +3161,14 @@ function mapOperationReceiptRow(
     ? String(row.receipt_status)
     : null;
   const intentStatus = row.intent_status ? String(row.intent_status) : "drafting";
-  if (!receiptStatus && (intentStatus === "drafting" || intentStatus === "qualified")) {
+  // V0086 also stores unsubmitted intents as collecting. A rolled-back
+  // confirmation leaves the task intact without a durable command (SD §7.1).
+  if (
+    !receiptStatus &&
+    (intentStatus === "collecting" ||
+      intentStatus === "drafting" ||
+      intentStatus === "qualified")
+  ) {
     return null;
   }
   const state: VoiceOperationReceiptView["state"] =
