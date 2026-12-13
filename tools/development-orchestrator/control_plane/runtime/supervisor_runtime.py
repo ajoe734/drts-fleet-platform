@@ -2343,7 +2343,9 @@ def start_worker_for_request(
                 return "dispatch_original_task_active"
         return None
 
+    launch_guard = check_chair_review if is_chair_review else None
     if request.task_id and role:
+        launch_guard = check_task_dispatch
         if block := check_task_dispatch():
             return False, block, None
         request.metadata.update({"dispatch_role": role, "dispatch_task_id": request.task_id,
@@ -2485,16 +2487,18 @@ def start_worker_for_request(
         return False, reason, None
 
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
-    # Workspace setup and CLI probes can outlast the briefed approvals.
-    # Keep this check local to the delivery, out of persisted snapshots.
-    if is_chair_review and isinstance(adapter, CodexAdapter):
-        result = adapter.deliver(request, launch_guard=check_chair_review)
+    # Worktree setup and CLI probes can outlast either assignment. Codex
+    # invokes this after preparation, without persisting the callback.
+    if launch_guard and isinstance(adapter, CodexAdapter):
+        result = adapter.deliver(request, launch_guard=launch_guard)
     else:
         if is_chair_review and (block := check_chair_review()):
             return False, block, None
         result = adapter.deliver(request)
     if not result.ok:
-        if result.error in {CHAIR_APPROVAL_RESOLVED, CHAIR_REVIEW_CHANGED}:
+        if result.error in STALE_TASK_DISPATCH or result.error in {
+            CHAIR_APPROVAL_RESOLVED, CHAIR_REVIEW_CHANGED, "dispatch_original_task_active",
+        }:
             return False, result.error, None
         if (result.error or "").startswith(PREFLIGHT_PREFIX):
             record = queue_status(state, event_id_for_log) if event_id_for_log else {}
@@ -2619,6 +2623,22 @@ def _return_codex_event_to_queue(
     _defer_queue_dispatch(config, record, reason)
 
 
+def _skip_stale_dispatch(
+    config: dict[str, Any], record: dict[str, Any], event: dict[str, Any], message: str,
+) -> None:
+    record.update(status="completed", processed_at=utc_now(), skip_reason="stale_dispatch_event")
+    write_activity_log(
+        config,
+        {
+            "type": "wake_skipped",
+            "task_id": event.get("task_id"),
+            "target_agent": event.get("target_display_name") or event.get("target_agent"),
+            "message": message,
+            "queue_event_id": event["event_id"],
+        },
+    )
+
+
 def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report: dict[str, Any]) -> bool:
     changed = False
     task_map = task_index_from_status(config, load_status(config))
@@ -2652,19 +2672,7 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             continue
         skip_message = stale_dispatch_skip_message(config, event, task_map)
         if skip_message:
-            record["status"] = "completed"
-            record["processed_at"] = utc_now()
-            record["skip_reason"] = "stale_dispatch_event"
-            write_activity_log(
-                config,
-                {
-                    "type": "wake_skipped",
-                    "task_id": event.get("task_id"),
-                    "target_agent": event.get("target_display_name") or event.get("target_agent"),
-                    "message": skip_message,
-                    "queue_event_id": event_id,
-                },
-            )
+            _skip_stale_dispatch(config, record, event, skip_message)
             changed = True
             continue
         if disk_guard_dispatch_blocked(config, state):
@@ -2710,7 +2718,9 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             if outcome == CHAIR_APPROVAL_RESOLVED:
                 changed = True
                 continue
-            if outcome and (outcome == CODEX_DISPATCH_PAUSED or outcome.startswith(
+            if outcome in STALE_TASK_DISPATCH:
+                _skip_stale_dispatch(config, record, event, outcome)
+            elif outcome and (outcome == CODEX_DISPATCH_PAUSED or outcome.startswith(
                 (PREFLIGHT_PREFIX, "resource_admission:", "reviewer_workspace_unavailable:")
             )):
                 _defer_queue_dispatch(config, record, outcome)
