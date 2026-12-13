@@ -2277,6 +2277,16 @@ def _task_execution_contract(task: dict[str, Any], role: str) -> tuple[bool, obj
     )
 
 
+def _snapshot_contract_changed(snapshot: dict[str, Any], task: dict[str, Any]) -> bool:
+    """Queued events and worker retries both carry the task that produced their prompt."""
+    role = task_role_for_dispatch_reason(snapshot.get("reason"))
+    if not role:
+        return False
+    payload = (snapshot.get("metadata") or {}).get("task", snapshot.get("task"))
+    payload = payload if isinstance(payload, dict) else {}
+    return _task_execution_contract(payload, role) != _task_execution_contract(task, role)
+
+
 def start_worker_for_request(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -6105,6 +6115,13 @@ def poll_workers(
             ) or changed
             continue
         if not alive and worker.get("status") == "retry_backoff":
+            # Release the exited attempt's slot even if its timer has not
+            # elapsed or disk admission is still blocked. Leave live work alone.
+            if task and _snapshot_contract_changed(worker.get("request_snapshot") or {}, task):
+                changed = supersede_worker(
+                    config, state, worker, alive=False, reason=TASK_CONTRACT_CHANGED, console_reason="",
+                ) or changed
+                continue
             # Approval reviews are owned by active_review, not a task role.
             # Keep the attempt until retry_due_workers or Chair reconciliation.
             review = (state.get("chair_review") or {}).get("active_review")
@@ -6731,6 +6748,10 @@ def stale_dispatch_skip_message(config: dict[str, Any], event: dict[str, Any], t
     queued_key = str(event.get("event_key") or "")
     if queued_key and queued_key != expected_key:
         return f"Skipped stale queued wake event for {task_id}: task state changed after the wake-up was queued."
+
+    # The key can stay identical across two board edits in the same second.
+    if _snapshot_contract_changed(event, task_map[task_id]):
+        return f"Skipped stale queued wake event for {task_id}: task execution contract changed."
 
     return None
 
