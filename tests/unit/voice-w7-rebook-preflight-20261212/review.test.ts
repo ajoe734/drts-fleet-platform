@@ -153,6 +153,7 @@ describe("Codex review of 8ddf5b137", () => {
   it.each([
     { required_capabilities: ["wheelchair"] },
     { luggage_size: "oversized" },
+    { luggage_size: "oversized", required_capabilities: ["wheelchair"] },
   ])("requires preflight without task_ref for %j", async (changes) => {
     const h = fixture();
     Object.assign(h.order, {
@@ -166,6 +167,7 @@ describe("Codex review of 8ddf5b137", () => {
     });
     expect.soft(change.data.requires_rebooking).toBe(true);
     expect.soft(change.data.effect).toBeUndefined();
+    expect.soft(change.data.proposal_ref).toBeUndefined();
     const cancel = await h.cancellation();
     if (cancel.data.proposal_ref) {
       const ref = String(cancel.data.proposal_ref);
@@ -227,6 +229,65 @@ describe("Codex review of 8ddf5b137", () => {
       }
     },
   );
+
+  it.each(["link", "receipt", "foreign link", "foreign receipt"])(
+    "rechecks independent order access via %s",
+    async (via) => {
+      const h = fixture();
+      const { oldRef, newRef } = await h.pair();
+      await h.arm(oldRef);
+      h.access.active = false;
+      const callId = via.startsWith("foreign") ? "other" : h.session.callId;
+      if (via.endsWith("link")) {
+        h.access.links.push({
+          voiceSessionId: h.session.voiceSessionId,
+          callId,
+          intentId: null,
+          resourceType: "order",
+          resourceRef: "original",
+        });
+      } else {
+        const intent = h.intents.get(h.proposals.get(newRef)!.intentId)!;
+        h.intents.set("prior", {
+          ...intent,
+          intentId: "prior",
+          boundOrderId: "original",
+          operationRef: "before",
+          status: "committed",
+        });
+        h.access.receipt = {
+          intentId: "prior",
+          brandId: h.scope.brandId,
+          callId,
+          action: intent.action,
+          status: "succeeded",
+          orderId: "original",
+        };
+      }
+      const cancelled = await gatewayConfirm(h, oldRef, ["utt_call-session_2"]);
+      if (via.startsWith("foreign")) {
+        expect(cancelled.outcome).toBe("rejected");
+        expect(h.cancel).not.toHaveBeenCalled();
+        return;
+      }
+      expect(cancelled.data.status).toBe("cancelled");
+      await h.arm(newRef);
+      const created = await gatewayConfirm(h, newRef, ["utt_call-session_3"]);
+      expect(created.data.receipt_status).toBe("succeeded");
+    },
+  );
+
+  it("rejects a missing playback watermark even when the input epoch is zero", async () => {
+    const h = fixture();
+    const { oldRef } = await h.pair();
+    h.session.inputEpoch = 0;
+    const slot = await h.arm(oldRef);
+    delete (slot.evidence as Record<string, unknown>).armedAtInputEpoch;
+    expect(
+      (await gatewayConfirm(h, oldRef, ["utt_call-session_2"])).outcome,
+    ).toBe("rejected");
+    expect(h.cancel).not.toHaveBeenCalled();
+  });
 
   it("uses the same pickup time for the list and the booking", async () => {
     const h = fixture();

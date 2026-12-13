@@ -185,6 +185,7 @@ export function fixture() {
     revokeAtTransaction: false,
     reads: [] as boolean[],
     links: [] as Record<string, unknown>[],
+    receipt: null as Record<string, unknown> | null,
   };
   const repo = new VoiceBookingRepository({
     isEnabled: () => true,
@@ -245,10 +246,18 @@ export function fixture() {
     bindIntentResource: async (input: VoiceIntentRecord) =>
       Object.assign(intents.get(input.intentId)!, input),
     listSessionIntents: async () => [...intents.values()],
-    findReceiptByActionKey: async () => null,
+    findReceiptByActionKey: async (
+      _brand: string,
+      _call: string,
+      intent: string,
+    ) => (access.receipt?.intentId === intent ? access.receipt : null),
     listCallResourceLinks: async () => access.links,
     upsertCallResourceLink: async (link: Record<string, unknown>) => {
-      access.links.push(link);
+      const existing = access.links.find(
+        (item) => item.resourceRef === link.resourceRef,
+      );
+      if (existing) existing.intentId ??= link.intentId;
+      else access.links.push(link);
     },
     listActiveIdentityGrants: async (
       sessionId: string,
