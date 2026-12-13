@@ -1155,6 +1155,7 @@ function PlatformHealthCard({
   reauthCount,
   degradedCount,
   forwardedPendingCount,
+  statusUncertain = false,
   onPress,
 }: {
   rows: PlatformWorkspaceRow[];
@@ -1163,6 +1164,7 @@ function PlatformHealthCard({
   reauthCount: number;
   degradedCount: number;
   forwardedPendingCount: number;
+  statusUncertain?: boolean;
   onPress: () => void;
 }) {
   useDriverLocale();
@@ -1194,7 +1196,9 @@ function PlatformHealthCard({
         <View>
           <Text style={styles.sectionEyebrow}>{driverMessage("m0304")}</Text>
           <Text style={styles.sectionTitle}>
-            {driverMessage("m1876", [onlineCount, totalCount])}
+            {statusUncertain
+              ? driverMessage("m1900")
+              : driverMessage("m1876", [onlineCount, totalCount])}
           </Text>
         </View>
       </View>
@@ -1709,13 +1713,16 @@ export default function WorkspaceIndex() {
       realBusyOwnedBlock ||
       hasOtherOwnedDispatchBlock,
   );
+  const platformDispatchUncertain = Boolean(
+    workspace.platformLoadError || workspace.platformSummary === null,
+  );
   const offShiftDispatchNote = driverIncidentHeld
     ? driverMessage("m2037")
     : driverOnLeave
       ? driverMessage("m2045")
       : realBusyOwnedBlock
         ? driverMessage("m2039")
-        : hasOtherOwnedDispatchBlock || Boolean(workspace.platformLoadError)
+        : hasOtherOwnedDispatchBlock || platformDispatchUncertain
           ? driverMessage("m2046")
           : driverMessage("m1848");
   const adapterStatuses = workspace.platformSummary?.adapterStatuses ?? [];
@@ -1745,7 +1752,7 @@ export default function WorkspaceIndex() {
             ? driverMessage("m2040")
             : driverOnLeave
               ? driverMessage("m2031")
-              : hasOtherOwnedDispatchBlock
+              : hasOtherOwnedDispatchBlock || platformDispatchUncertain
                 ? driverMessage("m2042")
                 : driverMessage("m0119", [
                     formatClockLabel(workspace.activeShift?.clockedInAt),
@@ -1759,7 +1766,7 @@ export default function WorkspaceIndex() {
       tone: isDriverOnShift
         ? driverIncidentHeld
           ? "danger"
-          : hasDriverDispatchSuppression
+          : hasDriverDispatchSuppression || platformDispatchUncertain
             ? "warn"
             : "success"
         : "neutral",
@@ -1831,6 +1838,7 @@ export default function WorkspaceIndex() {
     hasOtherOwnedDispatchBlock,
     isDriverOnShift,
     locale,
+    platformDispatchUncertain,
     realBusyOwnedBlock,
     workspace.activeShift,
     workspace.shiftFeatureEnabled,
@@ -1870,12 +1878,18 @@ export default function WorkspaceIndex() {
     () =>
       externalPresences.filter((record) =>
         isExternalPresenceLiveOnline(record),
-      ).length + (isDriverOnShift && !hasDriverDispatchSuppression ? 1 : 0),
+      ).length +
+      (isDriverOnShift &&
+      !hasDriverDispatchSuppression &&
+      !platformDispatchUncertain
+        ? 1
+        : 0),
     [
       externalPresences,
       hasDriverDispatchSuppression,
       isDriverOnShift,
       isExternalPresenceLiveOnline,
+      platformDispatchUncertain,
     ],
   );
 
@@ -1883,7 +1897,7 @@ export default function WorkspaceIndex() {
   // any backend-suppressed state so home prompts never advertise fleet standby
   // or incoming dispatch while owned-fleet dispatch is blocked.
   const dispatchReadyPlatformCount = useMemo(() => {
-    if (hasDriverDispatchSuppression) {
+    if (hasDriverDispatchSuppression || platformDispatchUncertain) {
       return 0;
     }
     const liveRealPlatformCount = externalPresences.filter(
@@ -1897,6 +1911,7 @@ export default function WorkspaceIndex() {
     hasDriverDispatchSuppression,
     isDriverOnShift,
     isExternalPresenceLiveOnline,
+    platformDispatchUncertain,
   ]);
 
   const degradedPlatformCount = useMemo(
@@ -2021,7 +2036,7 @@ export default function WorkspaceIndex() {
       };
     }
 
-    if (externalPresences.length === 0) {
+    if (externalPresences.length === 0 && !platformDispatchUncertain) {
       return {
         tone: "info",
         // When no platform can be bound in-app (older API), explain that
@@ -2072,6 +2087,7 @@ export default function WorkspaceIndex() {
       taskSummary.pendingCount === 0 &&
       taskSummary.orderedTasks.length === 0 &&
       !hasDriverDispatchSuppression &&
+      !platformDispatchUncertain &&
       dispatchReadyPlatformCount > 0
     ) {
       return {
@@ -2113,6 +2129,7 @@ export default function WorkspaceIndex() {
     onlinePlatformCount,
     dispatchReadyPlatformCount,
     degradedPlatformCount,
+    platformDispatchUncertain,
     taskSummary.activeTripTask,
     taskSummary.actionRequiredTask,
     taskSummary.orderedTasks.length,
@@ -2192,9 +2209,10 @@ export default function WorkspaceIndex() {
         key: "off-shift-pending",
         tone: "info",
         title: driverMessage("m0850"),
-        body: hasDriverDispatchSuppression
-          ? offShiftDispatchNote
-          : driverMessage("m1886"),
+        body:
+          hasDriverDispatchSuppression || platformDispatchUncertain
+            ? offShiftDispatchNote
+            : driverMessage("m1886"),
         action: createWorkspaceAction("/shift", "open_shift"),
         iconName: "time-outline",
       });
@@ -2206,6 +2224,7 @@ export default function WorkspaceIndex() {
     isDriverOnShift,
     locale,
     offShiftDispatchNote,
+    platformDispatchUncertain,
     reauthPlatforms,
     taskSummary.actionRequiredTask,
     taskSummary.pendingCount,
@@ -2355,7 +2374,7 @@ export default function WorkspaceIndex() {
         state: "off_shift",
         tone: driverIncidentHeld
           ? "danger"
-          : hasDriverDispatchSuppression
+          : hasDriverDispatchSuppression || platformDispatchUncertain
             ? "warn"
             : "accent",
         eyebrow: driverMessage("m0944"),
@@ -2403,6 +2422,28 @@ export default function WorkspaceIndex() {
               : isDriverOnShift
                 ? driverMessage("m2041")
                 : driverMessage("m2046"),
+        meta: "",
+        primaryAction: createWorkspaceAction(
+          "/platform-presence",
+          "open_platform_presence",
+        ),
+        secondaryAction: workspace.shiftFeatureEnabled
+          ? createWorkspaceAction("/shift", "open_shift")
+          : null,
+      };
+    }
+
+    if (platformDispatchUncertain) {
+      return {
+        state: "go_online",
+        tone: "warn",
+        eyebrow: driverMessage("m0944"),
+        title: isDriverOnShift
+          ? driverMessage("m0083")
+          : driverMessage("m1900"),
+        detail: isDriverOnShift
+          ? driverMessage("m2041")
+          : driverMessage("m2046"),
         meta: "",
         primaryAction: createWorkspaceAction(
           "/platform-presence",
@@ -2463,6 +2504,7 @@ export default function WorkspaceIndex() {
     isDriverOnShift,
     locale,
     offShiftDispatchNote,
+    platformDispatchUncertain,
     realBusyOwnedBlock,
     reauthPlatforms,
     taskSummary.actionRequiredTask,
@@ -2525,14 +2567,19 @@ export default function WorkspaceIndex() {
         helper:
           reauthPlatforms.length > 0
             ? driverMessage("m0051", [reauthPlatforms.length])
-            : onlinePlatformCount > 0
-              ? driverMessage("m0050", [onlinePlatformCount])
-              : driverMessage("m0981"),
+            : platformDispatchUncertain
+              ? driverMessage("m0981")
+              : onlinePlatformCount > 0
+                ? driverMessage("m0050", [onlinePlatformCount])
+                : driverMessage("m0981"),
         action: createWorkspaceAction(
           "/platform-presence",
           "open_platform_presence",
         ),
-        tone: reauthPlatforms.length > 0 ? "warn" : "accent",
+        tone:
+          reauthPlatforms.length > 0 || platformDispatchUncertain
+            ? "warn"
+            : "accent",
       },
       {
         iconName: "cash-outline",
@@ -2563,6 +2610,7 @@ export default function WorkspaceIndex() {
   }, [
     locale,
     onlinePlatformCount,
+    platformDispatchUncertain,
     reauthPlatforms.length,
     taskSummary.activeTripTask,
     taskSummary.pendingCount,
@@ -2958,6 +3006,7 @@ export default function WorkspaceIndex() {
         reauthCount={reauthPlatforms.length}
         degradedCount={degradedPlatformCount}
         forwardedPendingCount={taskSummary.pendingPlatformCount}
+        statusUncertain={platformDispatchUncertain}
         onPress={navigate("/platform-presence")}
       />
 

@@ -1554,4 +1554,525 @@ describe("DriverHomeScreen externalPresences filtering for not_bound", () => {
       }
     }
   });
+
+  it("Round 10g: keeps home dispatch eligibility uncertain on platform GET 503 failure while preserving shift facts, restores blocked state on retry, and recovers standing-by only after block clears", async () => {
+    const activeShift = {
+      shiftId: "shift-home-r10g-001",
+      driverId: "driver-home-001",
+      status: "active",
+      clockedInAt: "2026-12-13T07:00:00Z",
+      clockedOutAt: null,
+    };
+    const sandboxOnline = {
+      driverId: "driver-home-001",
+      platformCode: "forwarder_sandbox",
+      status: "online",
+      bindingState: "bound_online",
+      accountId: "sandbox-driver-home-001",
+      eligibility: "eligible",
+      reauthRequired: false,
+      tokenExpiresAt: null,
+      lastOnlineAt: "2026-12-13T08:00:00Z",
+      lastOfflineAt: null,
+      lastHeartbeatAt: "2026-12-13T08:00:00Z",
+      updatedAt: "2026-12-13T08:00:00Z",
+      canReceiveOrders: true,
+    };
+    const sandboxNotBound = {
+      ...sandboxOnline,
+      status: "offline",
+      bindingState: "not_bound",
+      accountId: null,
+      eligibility: "pending",
+      lastOnlineAt: null,
+      lastHeartbeatAt: null,
+      canReceiveOrders: false,
+    };
+    const healthyAdapter = [
+      {
+        platformCode: "forwarder_sandbox",
+        status: "healthy",
+        blockingReason: null,
+        lastSyncAt: null,
+      },
+    ];
+
+    const flushAsync = async () => {
+      await act(async () => {
+        for (let i = 0; i < 20; i += 1) {
+          await Promise.resolve();
+        }
+      });
+    };
+
+    const assertUncertainUi = (joined: string, locale: "zh-TW" | "en") => {
+      if (locale === "zh-TW") {
+        expect(joined).toContain("外部平台暫時不可用");
+        expect(joined).toContain("平台狀態更新延遲");
+        expect(joined).toContain("上班中");
+        expect(joined).toContain("您已上班，車隊派單資格以後端即時判定為準。");
+        expect(joined).toContain("上班中 · 派單狀態以後端為準");
+        expect(joined).toContain("查看平台狀態");
+        expect(joined).not.toContain("工作台待命中");
+        expect(joined).not.toContain("新的派單會出現在這裡");
+        expect(joined).not.toContain("新的派單會優先出現在這裡");
+        expect(joined).not.toContain("在線 1／1");
+        expect(joined).not.toContain("1 個平台在線");
+        expect(joined).not.toContain("已上線 ·");
+        expect(joined).not.toContain("暫停派單中");
+        expect(joined).not.toContain("事故暫停中");
+        expect(joined).not.toContain("目前沒有可接單的平台");
+        expect(joined).not.toContain("新的派單暫時不會送達");
+      } else {
+        expect(joined).toContain("External platform temporarily unavailable");
+        expect(joined).toContain("Platform status update delayed");
+        expect(joined).toContain("On duty");
+        expect(joined).toContain(
+          "You are on shift; fleet dispatch eligibility is determined live by the backend.",
+        );
+        expect(joined).toContain(
+          "On shift · Dispatch status determined by backend",
+        );
+        expect(joined).toContain("View platform status");
+        expect(joined).not.toContain("Workspace standing by");
+        expect(joined).not.toContain("New dispatches will appear here");
+        expect(joined).not.toContain("New dispatches will appear here first");
+        expect(joined).not.toContain("Online 1/1");
+        expect(joined).not.toContain("1 platforms online");
+        expect(joined).not.toContain("Online · Since");
+        expect(joined).not.toContain("Dispatch paused");
+        expect(joined).not.toContain("Incident hold");
+        expect(joined).not.toContain(
+          "No platforms available to accept orders",
+        );
+        expect(joined).not.toContain("New dispatches will not arrive right now");
+        expect(joined).not.toMatch(/[\u3400-\u9fff]/u);
+      }
+    };
+
+    const scenarios = [
+      {
+        name: "uber_busy",
+        blockedSummary: {
+          driverId: "driver-home-001",
+          presences: [
+            {
+              driverId: "driver-home-001",
+              platformCode: "uber",
+              status: "busy",
+              bindingState: "not_bound",
+              accountId: null,
+              eligibility: "eligible",
+              reauthRequired: false,
+              tokenExpiresAt: null,
+              lastOnlineAt: "2026-12-13T07:50:00Z",
+              lastOfflineAt: null,
+              lastHeartbeatAt: "2026-12-13T08:00:00Z",
+              updatedAt: "2026-12-13T08:00:00Z",
+              canReceiveOrders: false,
+            },
+            sandboxOnline,
+          ],
+          bindablePlatforms: [sandboxOnline],
+          adapterStatuses: healthyAdapter,
+          driverSuppression: { incidentHeld: false, onLeave: false },
+          ownedDispatchBlock: { platformCode: "uber", reason: "busy" },
+        },
+        expectBlocked: (joined: string, locale: "zh-TW" | "en") => {
+          expect(joined).toContain(
+            locale === "zh-TW"
+              ? "上班中 · 外部平台載客中"
+              : "On shift · Busy on external platform",
+          );
+          expect(joined).not.toContain(
+            locale === "zh-TW" ? "工作台待命中" : "Workspace standing by",
+          );
+        },
+      },
+      {
+        name: "incident_held",
+        blockedSummary: {
+          driverId: "driver-home-001",
+          presences: [],
+          bindablePlatforms: [sandboxNotBound],
+          adapterStatuses: healthyAdapter,
+          driverSuppression: { incidentHeld: true, onLeave: false },
+          ownedDispatchBlock: null,
+        },
+        expectBlocked: (joined: string, locale: "zh-TW" | "en") => {
+          expect(joined).toContain(
+            locale === "zh-TW" ? "事故暫停中" : "Incident hold",
+          );
+          expect(joined).not.toContain(
+            locale === "zh-TW" ? "工作台待命中" : "Workspace standing by",
+          );
+        },
+      },
+      {
+        name: "on_leave",
+        blockedSummary: {
+          driverId: "driver-home-001",
+          presences: [],
+          bindablePlatforms: [sandboxNotBound],
+          adapterStatuses: healthyAdapter,
+          driverSuppression: { incidentHeld: false, onLeave: true },
+          ownedDispatchBlock: null,
+        },
+        expectBlocked: (joined: string, locale: "zh-TW" | "en") => {
+          expect(joined).toContain(
+            locale === "zh-TW" ? "暫停派單中" : "Dispatch paused",
+          );
+          expect(joined).not.toContain(
+            locale === "zh-TW" ? "工作台待命中" : "Workspace standing by",
+          );
+        },
+      },
+      {
+        name: "bound_uber_offline",
+        blockedSummary: {
+          driverId: "driver-home-001",
+          presences: [
+            {
+              driverId: "driver-home-001",
+              platformCode: "uber",
+              status: "offline",
+              bindingState: "bound_offline",
+              accountId: "uber-acct-001",
+              eligibility: "eligible",
+              reauthRequired: false,
+              tokenExpiresAt: null,
+              lastOnlineAt: "2026-12-13T07:50:00Z",
+              lastOfflineAt: "2026-12-13T08:00:00Z",
+              lastHeartbeatAt: null,
+              updatedAt: "2026-12-13T08:00:00Z",
+              canReceiveOrders: false,
+            },
+            sandboxOnline,
+          ],
+          bindablePlatforms: [sandboxOnline],
+          adapterStatuses: healthyAdapter,
+          driverSuppression: { incidentHeld: false, onLeave: false },
+          ownedDispatchBlock: { platformCode: "uber", reason: "offline" },
+        },
+        expectBlocked: (joined: string, locale: "zh-TW" | "en") => {
+          expect(joined).toContain(
+            locale === "zh-TW" ? "暫停派單中" : "Dispatch paused",
+          );
+          expect(joined).not.toContain(
+            locale === "zh-TW" ? "工作台待命中" : "Workspace standing by",
+          );
+        },
+      },
+      {
+        name: "bound_uber_heartbeat_expired",
+        blockedSummary: {
+          driverId: "driver-home-001",
+          presences: [
+            {
+              driverId: "driver-home-001",
+              platformCode: "uber",
+              status: "online",
+              bindingState: "bound_online",
+              accountId: "uber-acct-001",
+              eligibility: "eligible",
+              reauthRequired: false,
+              tokenExpiresAt: null,
+              lastOnlineAt: "2026-12-13T07:50:00Z",
+              lastOfflineAt: null,
+              lastHeartbeatAt: "2026-12-13T07:54:00Z",
+              updatedAt: "2026-12-13T07:54:00Z",
+              canReceiveOrders: true,
+            },
+          ],
+          bindablePlatforms: [sandboxNotBound],
+          adapterStatuses: healthyAdapter,
+          driverSuppression: { incidentHeld: false, onLeave: false },
+          ownedDispatchBlock: {
+            platformCode: "uber",
+            reason: "heartbeat_expired",
+          },
+        },
+        expectBlocked: (joined: string, locale: "zh-TW" | "en") => {
+          expect(joined).toContain(
+            locale === "zh-TW" ? "暫停派單中" : "Dispatch paused",
+          );
+          expect(joined).not.toContain(
+            locale === "zh-TW" ? "工作台待命中" : "Workspace standing by",
+          );
+        },
+      },
+      {
+        name: "unblocked_control",
+        blockedSummary: null,
+        expectBlocked: (joined: string, locale: "zh-TW" | "en") => {
+          expect(joined).toContain(
+            locale === "zh-TW" ? "工作台待命中" : "Workspace standing by",
+          );
+        },
+      },
+    ];
+
+    const unblockedSummary = {
+      driverId: "driver-home-001",
+      presences: [sandboxOnline],
+      bindablePlatforms: [sandboxOnline],
+      adapterStatuses: healthyAdapter,
+      driverSuppression: { incidentHeld: false, onLeave: false },
+      ownedDispatchBlock: null,
+    };
+
+    try {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-13T11:30:00Z"));
+
+      for (const locale of ["zh-TW", "en"] as const) {
+        localeState.locale = locale;
+        commitDriverLocale(locale, "driver-home-001");
+        listShifts.mockResolvedValue([activeShift]);
+        listUnifiedDriverTasks.mockResolvedValue([]);
+
+        for (const scenario of scenarios) {
+          const initialPayload = scenario.blockedSummary ?? unblockedSummary;
+          getPlatformPresence.mockReset();
+          getPlatformPresence
+            .mockResolvedValueOnce(initialPayload)
+            .mockRejectedValueOnce(new Error("API error 503"))
+            .mockResolvedValueOnce(initialPayload);
+          if (scenario.blockedSummary !== null) {
+            getPlatformPresence.mockResolvedValueOnce(unblockedSummary);
+          }
+
+          const screen = await mountHome();
+          await flushAsync();
+          try {
+            scenario.expectBlocked(visibleText(screen).join("\n"), locale);
+
+            await act(async () => {
+              await vi.advanceTimersByTimeAsync(15000);
+            });
+            await flushAsync();
+            assertUncertainUi(visibleText(screen).join("\n"), locale);
+
+            await act(async () => {
+              await vi.advanceTimersByTimeAsync(15000);
+            });
+            await flushAsync();
+            scenario.expectBlocked(visibleText(screen).join("\n"), locale);
+
+            if (scenario.blockedSummary !== null) {
+              await act(async () => {
+                await vi.advanceTimersByTimeAsync(15000);
+              });
+              await flushAsync();
+              const recoveredText = visibleText(screen).join("\n");
+              expect(recoveredText).toContain(
+                locale === "zh-TW" ? "工作台待命中" : "Workspace standing by",
+              );
+              expect(recoveredText).toContain(
+                locale === "zh-TW"
+                  ? "新的派單會出現在這裡"
+                  : "New dispatches will appear here",
+              );
+              expect(recoveredText).toContain(
+                locale === "zh-TW" ? "在線 2／2" : "Online 2/2",
+              );
+              expect(recoveredText).toContain(
+                locale === "zh-TW" ? "2 個平台在線" : "2 platforms online",
+              );
+            }
+          } finally {
+            await act(async () => screen.unmount());
+          }
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Round 10g: handles initial-mount 503, off-shift 503, and preserves task and reauth priority", async () => {
+    const activeShift = {
+      shiftId: "shift-home-r10g-002",
+      driverId: "driver-home-001",
+      status: "active",
+      clockedInAt: "2026-12-13T07:00:00Z",
+      clockedOutAt: null,
+    };
+    const reauthSandbox = {
+      driverId: "driver-home-001",
+      platformCode: "forwarder_sandbox",
+      status: "offline",
+      bindingState: "reauth_required",
+      accountId: "sandbox-driver-home-001",
+      eligibility: "eligible",
+      reauthRequired: true,
+      tokenExpiresAt: null,
+      lastOnlineAt: null,
+      lastOfflineAt: null,
+      lastHeartbeatAt: null,
+      updatedAt: "2026-12-13T08:00:00Z",
+      canReceiveOrders: false,
+    };
+    const healthySummary = {
+      driverId: "driver-home-001",
+      presences: [],
+      bindablePlatforms: [],
+      adapterStatuses: [],
+      driverSuppression: { incidentHeld: false, onLeave: false },
+      ownedDispatchBlock: null,
+    };
+
+    const flushAsync = async () => {
+      await act(async () => {
+        for (let i = 0; i < 20; i += 1) {
+          await Promise.resolve();
+        }
+      });
+    };
+
+    try {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-13T11:30:00Z"));
+
+      for (const locale of ["zh-TW", "en"] as const) {
+        localeState.locale = locale;
+        commitDriverLocale(locale, "driver-home-001");
+
+        // 1) Initial-mount 503 while on shift -> uncertain, then recovers on 15s refresh
+        listShifts.mockResolvedValue([activeShift]);
+        listUnifiedDriverTasks.mockResolvedValue([]);
+        getPlatformPresence
+          .mockRejectedValueOnce(new Error("API error 503"))
+          .mockResolvedValueOnce(healthySummary);
+        const initialFailScreen = await mountHome();
+        await flushAsync();
+        try {
+          const joined = visibleText(initialFailScreen).join("\n");
+          expect(joined).toContain(
+            locale === "zh-TW"
+              ? "外部平台暫時不可用"
+              : "External platform temporarily unavailable",
+          );
+          expect(joined).not.toContain(
+            locale === "zh-TW" ? "工作台待命中" : "Workspace standing by",
+          );
+          expect(joined).not.toContain(
+            locale === "zh-TW" ? "暫停派單中" : "Dispatch paused",
+          );
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(15000);
+          });
+          await flushAsync();
+          expect(visibleText(initialFailScreen).join("\n")).toContain(
+            locale === "zh-TW" ? "工作台待命中" : "Workspace standing by",
+          );
+        } finally {
+          await act(async () => initialFailScreen.unmount());
+        }
+
+        // 2) Off-shift 503 -> preserves Start a shift first + m2046 (no m1848 guarantee), recovers on refresh
+        listShifts.mockResolvedValue([]);
+        getPlatformPresence
+          .mockRejectedValueOnce(new Error("API error 503"))
+          .mockResolvedValueOnce(healthySummary);
+        const offShiftScreen = await mountHome();
+        await flushAsync();
+        try {
+          const joined = visibleText(offShiftScreen).join("\n");
+          expect(joined).toContain(
+            locale === "zh-TW" ? "先開始班次" : "Start a shift first",
+          );
+          expect(joined).toContain(
+            locale === "zh-TW"
+              ? "車隊派單資格以後端即時判定為準。"
+              : "Fleet dispatch eligibility is determined live by the backend.",
+          );
+          expect(joined).not.toContain(
+            locale === "zh-TW"
+              ? "上班打卡後就能接車隊派單。"
+              : "Clock in to accept fleet dispatches.",
+          );
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(15000);
+          });
+          await flushAsync();
+          expect(visibleText(offShiftScreen).join("\n")).toContain(
+            locale === "zh-TW"
+              ? "上班打卡後就能接車隊派單。"
+              : "Clock in to accept fleet dispatches.",
+          );
+        } finally {
+          await act(async () => offShiftScreen.unmount());
+        }
+
+        // 3) Task hero priority preserved during 503 while platform card stays uncertain
+        listShifts.mockResolvedValue([activeShift]);
+        listUnifiedDriverTasks.mockResolvedValue([
+          {
+            taskId: "task-r10g-001",
+            orderId: "order-r10g-001",
+            orderDomain: "owned",
+            sourcePlatform: "drts",
+            platformDisplayName: "DRTS",
+            driverActionState: "action_required",
+            localStatus: "assigned",
+            allowedActions: ["accept", "reject"],
+            pickupSummary: "台北車站",
+            dropoffSummary: "松山機場",
+            updatedAt: "2026-12-13T08:05:00Z",
+          },
+        ]);
+        getPlatformPresence.mockRejectedValueOnce(new Error("API error 503"));
+        const taskScreen = await mountHome();
+        await flushAsync();
+        try {
+          const joined = visibleText(taskScreen).join("\n");
+          expect(joined).toContain(
+            locale === "zh-TW" ? "接受任務" : "Accept task",
+          );
+          expect(joined).toContain(
+            locale === "zh-TW"
+              ? "平台狀態更新延遲"
+              : "Platform status update delayed",
+          );
+          expect(joined).toContain(
+            locale === "zh-TW"
+              ? "上班中 · 派單狀態以後端為準"
+              : "On shift · Dispatch status determined by backend",
+          );
+          expect(joined).not.toContain(
+            locale === "zh-TW" ? "在線 1／1" : "Online 1/1",
+          );
+        } finally {
+          await act(async () => taskScreen.unmount());
+        }
+
+        // 4) Reauth priority intact when GET returns reauth_required
+        listUnifiedDriverTasks.mockResolvedValue([]);
+        getPlatformPresence.mockResolvedValueOnce({
+          driverId: "driver-home-001",
+          presences: [reauthSandbox],
+          bindablePlatforms: [reauthSandbox],
+          adapterStatuses: [],
+          driverSuppression: { incidentHeld: false, onLeave: false },
+          ownedDispatchBlock: null,
+        });
+        const reauthScreen = await mountHome();
+        await flushAsync();
+        try {
+          expect(visibleText(reauthScreen).join("\n")).toContain(
+            locale === "zh-TW"
+              ? "先恢復 Forwarder Sandbox 授權"
+              : "Restore Forwarder Sandbox authorization first",
+          );
+        } finally {
+          await act(async () => reauthScreen.unmount());
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
