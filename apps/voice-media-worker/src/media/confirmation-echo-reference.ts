@@ -5,11 +5,30 @@ const MAX_SAMPLES = 30 * 8_000;
 // Limit work on the synchronous media path even for a long, dense reference.
 // Exhaustion leaves the result indeterminate.
 const MAX_SAMPLE_PRODUCTS = 8_000_000;
+const MAX_REFLECTION_DELAY = 32; // 4 ms at 8 kHz
 const MIN_VARIANCE = 64 ** 2;
 const MATCH_SQUARED = 0.86 ** 2;
 // A close match may also be a reflected/requantized copy. It is insufficient
 // to qualify independent speech.
 const AMBIGUOUS_SQUARED = 0.82 ** 2;
+
+// Energy explained by the least-squares fit y = a*x + b*z, where x and z
+// are two delayed copies of the sent audio. All three are mean-centred.
+// Collinear copies span only one direction (including a single-path echo).
+function explainedEnergy(
+  xx: number,
+  xy: number,
+  zz: number,
+  zy: number,
+  xz: number,
+): number {
+  if (xx <= 0) return zz > 0 ? (zy * zy) / zz : 0;
+  const residualPower = zz - (xz * xz) / xx;
+  const first = (xy * xy) / xx;
+  if (residualPower <= 0) return first;
+  const residualDot = zy - (xz * xy) / xx;
+  return first + (residualDot * residualDot) / residualPower;
+}
 
 /**
  * One private reference per readback, owned by the route for one playback
@@ -70,78 +89,125 @@ export class ConfirmationEchoReference {
       return undefined;
 
     const n = input.length;
-    const half = Math.floor(n / 2);
-    let inputSum = 0;
-    let inputPower = 0;
-    let tailSum = 0;
-    let tailPower = 0;
+    // A fit over a subset cannot have more residual energy than a fit
+    // over the full frame. Use the middle 60% to rule out offsets cheaply,
+    // then verify possible matches against every sample, including edges.
+    let trim = Math.floor(n / 5);
+    let middle = n - 2 * trim;
+    let sum = 0,
+      power = 0,
+      middleSum = 0,
+      middlePower = 0;
     for (let i = 0; i < n; i++) {
-      const value = input[i]!;
-      inputSum += value;
-      inputPower += value * value;
-      if (i >= half) {
-        tailSum += value;
-        tailPower += value * value;
+      const y = input[i]!;
+      sum += y;
+      power += y * y;
+      if (i >= trim && i < n - trim) {
+        middleSum += y;
+        middlePower += y * y;
       }
     }
-    const inputMean = inputSum / n;
-    const inputVariance = inputPower - inputSum * inputMean;
-    if (inputVariance < n * MIN_VARIANCE) return undefined;
-    const centeredTailSum = tailSum - (n - half) * inputMean;
-    const centeredTailPower =
-      tailPower - 2 * inputMean * tailSum + (n - half) * inputMean ** 2;
+    const variance = power - (sum * sum) / n;
+    if (variance < n * MIN_VARIANCE) return undefined;
+    let middleVariance = middlePower - (middleSum * middleSum) / middle;
+    // An echo cutting across a silent boundary can carry all its energy
+    // at the edges. In that case screen the entire frame from the start.
+    if (middleVariance < variance / 2) {
+      trim = 0;
+      middle = n;
+      middleSum = sum;
+      middleVariance = variance;
+    }
+    const minExplained = middleVariance - (1 - AMBIGUOUS_SQUARED) * variance;
 
-    // Sliding zero-mean normalized cross-correlation over every offset.
-    // Search the most recently played audio first. A signature match (or
-    // index miss) cannot exclude copies distorted by a short reflection.
+    // Slide the reference backwards. Keep the last few window statistics
+    // and update each lag's cross-product by just its two edge samples.
+    // No single-delay peak is required: two paths can partly cancel.
     const reference = this.#samples;
     const last = FRAME + this.#length - 1;
-    let refSum = reference[last]!;
-    let refPower = refSum * refSum;
-    let refTailSum = 0;
-    let refTailPower = 0;
-    let ambiguous = false;
+    const size = MAX_REFLECTION_DELAY + 1;
+    const sums = new Float64Array(size);
+    const powers = new Float64Array(size);
+    const dots = new Float64Array(size);
+    const cross = new Float64Array(size);
+    let refSum = 0;
+    let refPower = 0;
+    let lastNonzero = Infinity;
     let remaining = MAX_SAMPLE_PRODUCTS;
+    let ambiguous = false;
     for (let start = last; start > FRAME - n; start--) {
-      const refMean = refSum / n;
-      const refVariance = refPower - refSum * refMean;
-      if (refVariance > 0) {
-        remaining -= half;
+      const left = start + trim;
+      const right = left + middle;
+      const enter = reference[left]!;
+      const leave = reference[right]!;
+      refSum += enter - leave;
+      refPower += enter * enter - leave * leave;
+      const limit = Math.min(MAX_REFLECTION_DELAY, last - start);
+      if (enter || leave) {
+        remaining -= 2 * limit;
         if (remaining < 0) return undefined;
-        let dot = 0;
-        for (let i = 0; i < half; i++) {
-          dot += reference[start + i]! * input[i]!;
-        }
-        const headCovariance =
-          dot - inputMean * (refSum - refTailSum) + refMean * centeredTailSum;
-        const refTailVariance =
-          refTailPower - 2 * refMean * refTailSum + (n - half) * refMean ** 2;
-        // Cauchy–Schwarz bounds what the remainder could contribute.
-        // Skip the remaining samples only if even that bound cannot match.
-        const upperBound =
-          Math.abs(headCovariance) +
-          Math.sqrt(centeredTailPower * Math.max(0, refTailVariance));
-        const normalizer = inputVariance * refVariance;
-        if (upperBound ** 2 >= AMBIGUOUS_SQUARED * normalizer) {
-          remaining -= n - half;
-          if (remaining < 0) return undefined;
-          for (let i = half; i < n; i++) {
-            dot += reference[start + i]! * input[i]!;
-          }
-          const covariance = dot - inputMean * refSum;
-          if (covariance ** 2 >= MATCH_SQUARED * normalizer) return true;
-          if (covariance ** 2 >= AMBIGUOUS_SQUARED * normalizer)
-            ambiguous = true;
+        for (let d = 1; d <= limit; d++) {
+          cross[d] =
+            cross[d]! +
+            enter * reference[left + d]! -
+            leave * reference[right + d]!;
         }
       }
+      let dot = 0;
+      if (refPower > 0) {
+        remaining -= middle;
+        if (remaining < 0) return undefined;
+        for (let i = trim; i < n - trim; i++)
+          dot += reference[start + i]! * input[i]!;
+      }
+      const index = start % size;
+      sums[index] = refSum;
+      powers[index] = refPower;
+      dots[index] = dot;
+      if (refPower) lastNonzero = start;
+      if (lastNonzero > start + limit) continue;
+      const xx = refPower - (refSum * refSum) / middle;
+      const xy = dot - (refSum * middleSum) / middle;
+      for (let d = 0; d <= limit; d++) {
+        const other = (start + d) % size;
+        const otherSum = sums[other]!;
+        const zz = powers[other]! - (otherSum * otherSum) / middle;
+        const zy = dots[other]! - (otherSum * middleSum) / middle;
+        const xz = d === 0 ? xx : cross[d]! - (refSum * otherSum) / middle;
+        if (explainedEnergy(xx, xy, zz, zy, xz) < minExplained) continue;
 
-      const entering = reference[start - 1]!;
-      const enteringTail = reference[start + half - 1]!;
-      const leaving = reference[start + n - 1]!;
-      refSum += entering - leaving;
-      refPower += entering * entering - leaving * leaving;
-      refTailSum += enteringTail - leaving;
-      refTailPower += enteringTail * enteringTail - leaving * leaving;
+        remaining -= 2 * trim * 5;
+        if (remaining < 0) return undefined;
+        let sx = refSum,
+          sz = otherSum;
+        let px = refPower,
+          pz = powers[other]!;
+        let dx = dot,
+          dz = dots[other]!,
+          mix = d === 0 ? refPower : cross[d]!;
+        for (let edge = 0; edge < 2 * trim; edge++) {
+          const i = edge < trim ? edge : edge + middle;
+          const x = reference[start + i]!;
+          const z = reference[start + d + i]!;
+          const y = input[i]!;
+          sx += x;
+          sz += z;
+          px += x * x;
+          pz += z * z;
+          dx += x * y;
+          dz += z * y;
+          mix += x * z;
+        }
+        const fit = explainedEnergy(
+          px - (sx * sx) / n,
+          dx - (sx * sum) / n,
+          pz - (sz * sz) / n,
+          dz - (sz * sum) / n,
+          mix - (sx * sz) / n,
+        );
+        if (fit >= MATCH_SQUARED * variance) return true;
+        if (fit >= AMBIGUOUS_SQUARED * variance) ambiguous = true;
+      }
     }
     return ambiguous ? undefined : false;
   }
