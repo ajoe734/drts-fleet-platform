@@ -83,6 +83,10 @@ const en = {
   "embed.missingDraft": "Start a new booking to review its details.",
   "embed.changed": "The cost or approval decision has changed. Review the new details before submitting.",
   "embed.date": "Pickup date (Taipei)",
+  "embed.cancellationNote":
+    "This preview does not show the cancellation deadline. It may have passed by the time you book. Check your booking details after submission. The system determines whether you can cancel and how your quota changes.",
+  "embed.cancellationDeadline": "Cancellation deadline (Taipei time)",
+  "embed.deadlineUnavailable": "Not provided",
   "embed.readback": "Booking status",
   "embed.retryAction": "Retry the same booking",
   "embed.retry": "Unable to confirm submission. Retry here to avoid creating a duplicate.",
@@ -988,6 +992,10 @@ const zh: Record<TranslationKey, string> = {
   "embed.missingDraft": "請先建立預約，再確認內容。",
   "embed.changed": "費用或審批條件有變動，請重新確認後再送出。",
   "embed.date": "用車日期（台北時間）",
+  "embed.cancellationNote":
+    "預覽未提供取消期限，送出時可能已超過期限。送出後請查看預約詳情。能否取消及額度變動以系統處理結果為準。",
+  "embed.cancellationDeadline": "取消期限（台北時間）",
+  "embed.deadlineUnavailable": "未提供",
   "embed.readback": "預約狀態",
   "embed.retryAction": "重試原預約",
   "embed.retry": "目前無法確認送單結果。請在此頁重試，避免重複預約。",

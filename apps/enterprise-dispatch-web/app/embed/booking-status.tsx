@@ -1,6 +1,7 @@
 import Link from "next/link";
 import {
   BOOKING_STATUSES,
+  isIso8601InstantWithTimezone,
   OWNED_ORDER_STATUSES,
   type BookingRecord,
   type OwnedOrderStatus,
@@ -224,6 +225,7 @@ export async function renderBookingStatus(
     ? `/embed/booking/${encodeURIComponent(booking.bookingId)}`
     : "";
   const status = booking?.orderStatus;
+  const showDeadline = screen === "booking" && booking?.status === "active";
   const received =
     screen === "submitted" &&
     booking &&
@@ -304,8 +306,25 @@ export async function renderBookingStatus(
               t={tc}
               k={tr("new.field.window")}
               v={formatEnterpriseBookingTime(booking.reservationWindowStart)}
-              last
+              last={!showDeadline}
             />
+            {showDeadline && (
+              <ERow
+                t={tc}
+                k={tr("embed.cancellationDeadline")}
+                v={
+                  booking.cancelableUntil &&
+                  isIso8601InstantWithTimezone(booking.cancelableUntil) ? (
+                    <time dateTime={booking.cancelableUntil}>
+                      {formatEnterpriseBookingTime(booking.cancelableUntil)}
+                    </time>
+                  ) : (
+                    tr("embed.deadlineUnavailable")
+                  )
+                }
+                last
+              />
+            )}
           </ECard>
           {screen !== "booking" && (
             <Link

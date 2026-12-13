@@ -555,7 +555,7 @@ export function EmbedReview({
         )}
         <ERow t={tc} k={tr("new.field.notes")} v={draft.notes || "—"} last />
       </ECard>
-      <small>{tr("review.policy.cancel")}</small>
+      <small>{tr("embed.cancellationNote")}</small>
       {error && (
         <div role="alert" style={{ color: tc.danger }}>
           {error}
