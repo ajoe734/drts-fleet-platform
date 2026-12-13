@@ -84,6 +84,8 @@ export interface NativeVoiceToolCallMeta {
   readonly confirmationUtterance?: NativeConfirmationUtterance;
   /** Rechecked after asynchronous session and capability lookups. */
   readonly isConfirmationCurrent?: (leaseEpoch: number) => boolean;
+  /** Aborted synchronously if a newer onset, handoff, replay, or disconnect supersedes this decision. */
+  readonly confirmationSignal?: AbortSignal;
   readonly playbackGeneration: number;
   readonly playbackSequence: number;
 }
@@ -377,7 +379,20 @@ export class NativeVoiceCallRoute {
 
   constructor(private readonly options: NativeVoiceCallRouteOptions) {
     const sink: VoiceMediaOutputSink = {
-      clear: () => options.pbx.flush(options.sessionId),
+      clear: () => {
+        try {
+          options.pbx.flush(options.sessionId);
+        } finally {
+          if (
+            this.confirmationDecision &&
+            this.completedReadback &&
+            this.fence.getGeneration() !==
+              this.completedReadback.currentGeneration
+          ) {
+            this.retireConfirmationInput();
+          }
+        }
+      },
       write: this.writePbxAudio,
     };
     this.fence = new VoiceMediaOutputFence({
@@ -1201,6 +1216,12 @@ export class NativeVoiceCallRoute {
               echoFiltered: true,
             }
           : undefined;
+      const confirmationSignal =
+        evidence && decision
+          ? event.confirmationSignal
+            ? AbortSignal.any([decision.signal, event.confirmationSignal])
+            : decision.signal
+          : undefined;
       const toolMeta: NativeVoiceToolCallMeta = {
         sourceUtteranceRefs: confirming
           ? evidence
@@ -1208,7 +1229,11 @@ export class NativeVoiceCallRoute {
             : []
           : [...this.recentCallerUtteranceRefs],
         ...(evidence
-          ? { confirmationUtterance: evidence, isConfirmationCurrent: current }
+          ? {
+              confirmationUtterance: evidence,
+              isConfirmationCurrent: current,
+              ...(confirmationSignal ? { confirmationSignal } : {}),
+            }
           : {}),
         playbackGeneration: this.fence.getGeneration(),
         playbackSequence: this.readbackPlaybackSeq,
@@ -1222,15 +1247,40 @@ export class NativeVoiceCallRoute {
           toolMeta,
         );
       } catch (err) {
-        result = {
-          tool: event.proposal.name,
-          outcome: "unavailable",
-          error_code: "CAPABILITY_UNAVAILABLE",
-          error_message:
-            err instanceof Error ? err.message : "Tool execution failed.",
-          data: {},
-          correlation_ref: event.callId,
-        };
+        if (
+          confirming &&
+          evidence &&
+          confirmationSignal?.aborted &&
+          !signal.aborted
+        ) {
+          result = {
+            tool: event.proposal.name,
+            outcome: "pending",
+            error_code: "OPERATION_PENDING",
+            error_message:
+              "Confirmation decision was superseded while in flight; reconcile operation status via get_operation_status instead of assuming rollback.",
+            retryable: true,
+            suggested_next_actions: ["get_operation_status"],
+            data: {
+              ...(event.proposal.name === "respond_to_confirmation"
+                ? { proposal_ref: event.proposal.args.proposal_ref }
+                : {}),
+              status: "unknown",
+              recovery_required: true,
+            },
+            correlation_ref: event.callId,
+          };
+        } else {
+          result = {
+            tool: event.proposal.name,
+            outcome: "unavailable",
+            error_code: "CAPABILITY_UNAVAILABLE",
+            error_message:
+              err instanceof Error ? err.message : "Tool execution failed.",
+            data: {},
+            correlation_ref: event.callId,
+          };
+        }
       }
       if (this.closed) return;
       try {
@@ -1242,6 +1292,13 @@ export class NativeVoiceCallRoute {
         this.retireConfirmationInput();
         if (confirming && result.outcome === "ok")
           this.clearConfirmationReadback();
+      } else if (
+        confirming &&
+        result.outcome === "ok" &&
+        decision &&
+        decision.readback === this.completedReadback
+      ) {
+        this.clearConfirmationReadback();
       }
       if (
         event.proposal.name === "present_confirmation" &&

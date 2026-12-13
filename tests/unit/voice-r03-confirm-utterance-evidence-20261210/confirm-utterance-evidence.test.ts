@@ -13,6 +13,7 @@ import {
 } from "../../../apps/voice-media-worker/src/media/audio-codec";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import type {
   TrustedExecutionContext,
@@ -40,7 +41,7 @@ import {
   type NativePbxAudioPort,
   type NativeVoiceCallBridgeSource,
 } from "../../../apps/voice-media-worker/src/server/native-voice-route";
-import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
+import { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
 
 /** Worker playback-evidence regressions. External PBX/provider and the raw
  * repository boundary are doubled here; authoritative domain/repository/PG
@@ -1968,4 +1969,342 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     expect(stack.getSessionState().inputEpoch).toBe(0);
     bridge.close();
   });
+
+  it.each([
+    "onset",
+    "provider onset",
+    "ended",
+    "replay",
+    "request_handoff",
+    "unrelated confirm",
+    "fence transfer",
+  ] as const)(
+    "revokes in-flight confirmation before API delivery on %s without consuming, then accepts fresh answer",
+    async (trigger) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      const baseApi = buildApiClient(stack, contexts);
+      const send = baseApi.executeToolCall;
+      let intercepted = false;
+      let httpSignalAborted = false;
+      let decisionSignalAborted = false;
+      let apiCallsForConfirm = 0;
+
+      const client = new VoiceApiClient(
+        {
+          baseUrl: "https://fake.invalid",
+          fetchImpl: async (_url, init) => {
+            const req = JSON.parse(String(init?.body ?? "{}")) as {
+              toolCall: VoiceAgentToolCall;
+            } & Parameters<typeof send>[2];
+            if (
+              req.toolCall.name === "respond_to_confirmation" &&
+              req.toolCall.args.proposal_ref === "prop_r03_1"
+            ) {
+              if (!intercepted) {
+                intercepted = true;
+                const signal = init?.signal as AbortSignal;
+                if (trigger === "onset") {
+                  bridge.speech(329);
+                  bridge.silence();
+                } else if (trigger === "provider onset") {
+                  bridge.emit({
+                    kind: "input_speech_started",
+                    itemId: "prov_onset",
+                  });
+                } else if (trigger === "ended") {
+                  bridge.emit({
+                    kind: "ended",
+                    reason: "closed_by_provider",
+                  });
+                } else if (trigger === "replay") {
+                  bridge.emit({
+                    kind: "tool_proposal",
+                    callId: "replay_present",
+                    itemId: "item_replay",
+                    responseId: "resp_replay",
+                    proposal: {
+                      name: "present_confirmation",
+                      args: { proposal_ref: "prop_r03_1" },
+                    },
+                  });
+                } else if (trigger === "request_handoff") {
+                  bridge.emit({
+                    kind: "tool_proposal",
+                    callId: "handoff_call",
+                    itemId: "item_handoff",
+                    responseId: "resp_handoff",
+                    proposal: {
+                      name: "request_handoff",
+                      args: {
+                        initiated_by: "customer_request",
+                        reason_summary: "caller_requested_agent",
+                        customer_goal: "speak_with_agent",
+                      },
+                    },
+                  });
+                } else if (trigger === "unrelated confirm") {
+                  bridge.emit({
+                    kind: "tool_proposal",
+                    callId: "unrelated_confirm",
+                    itemId: "item_unrelated",
+                    responseId: "resp_unrelated",
+                    proposal: {
+                      name: "respond_to_confirmation",
+                      args: { proposal_ref: "prop_other", decision: "confirm" },
+                    },
+                  });
+                } else if (trigger === "fence transfer") {
+                  const fence = bridge.bridge.get(SESSION_ID)!.fence;
+                  fence.transfer(
+                    fence.issueAccess("native_voice_provider")!,
+                    "human",
+                    "agent",
+                  );
+                }
+                decisionSignalAborted = bridge.requests[0]!.signal.aborted;
+                httpSignalAborted = signal.aborted;
+                signal.throwIfAborted();
+              }
+              apiCallsForConfirm += 1;
+            }
+            const data = await send(
+              SESSION_ID,
+              "fixture",
+              req,
+              init?.signal as AbortSignal | undefined,
+            );
+            return Response.json({ data });
+          },
+        },
+        { getToken: async () => "fixture" },
+      );
+      baseApi.executeToolCall = client.executeToolCall.bind(client);
+
+      const bridge = createR03Bridge(SESSION_ID, baseApi);
+      try {
+        const args = { proposal_ref: "prop_r03_1" };
+        await bridge.tool({ name: "present_confirmation", args });
+        await bridge.played(1);
+        bridge.speech();
+        bridge.silence();
+
+        const firstResult = await bridge.tool({
+          name: "respond_to_confirmation",
+          args: { ...args, decision: "confirm" },
+        });
+        expect(decisionSignalAborted).toBe(true);
+        expect(httpSignalAborted).toBe(true);
+        expect(apiCallsForConfirm).toBe(0);
+        expect(firstResult).toMatchObject({
+          tool: "respond_to_confirmation",
+          outcome: "pending",
+          error_code: "OPERATION_PENDING",
+          suggested_next_actions: ["get_operation_status"],
+        });
+        expect(stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+
+        if (trigger === "onset") {
+          expect(bridge.requests).toHaveLength(2);
+          const secondResult = await bridge.tool(
+            {
+              name: "respond_to_confirmation",
+              args: { ...args, decision: "confirm" },
+            },
+            bridge.requests[1]!.requestId,
+          );
+          expect(secondResult.outcome).toBe("ok");
+          expect(stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+        }
+      } finally {
+        bridge.close();
+      }
+    },
+  );
+
+  it("never calls fetchImpl when VoiceApiClient.executeToolCall receives an already-aborted signal", async () => {
+    let fetchCalls = 0;
+    const client = new VoiceApiClient(
+      {
+        baseUrl: "https://fake.invalid",
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          return Response.json({ data: {} });
+        },
+      },
+      { getToken: async () => "fixture" },
+    );
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      client.executeToolCall(
+        SESSION_ID,
+        "token",
+        {
+          toolCall: {
+            name: "respond_to_confirmation",
+            args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+          },
+          trustedContext: {
+            voiceSessionId: SESSION_ID,
+            resourceScopeId: SCOPE_ID,
+            routeProfileVersion: 1,
+            controlOwner: "ai",
+            leaseEpoch: 1,
+            sessionVersion: 1,
+            providerConnectionGeneration: 1,
+            providerResponseId: "resp_aborted",
+            providerCallId: "call_aborted",
+            executionRef: "exec_aborted",
+            sourceUtteranceRefs: ["utt_1"],
+            inputEpoch: 0,
+            lastProcessedInputSequence: 0,
+          },
+        },
+        controller.signal,
+      ),
+    ).rejects.toThrow(/aborted/i);
+    expect(fetchCalls).toBe(0);
+  });
+
+  it("preserves already-accepted confirmation when HTTP aborts after API commit without rolling back", async () => {
+    const stack = createRealConfirmationStack();
+    const contexts: TrustedExecutionContext[] = [];
+    const baseApi = buildApiClient(stack, contexts);
+    const send = baseApi.executeToolCall;
+
+    const client = new VoiceApiClient(
+      {
+        baseUrl: "https://fake.invalid",
+        fetchImpl: async (_url, init) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as Parameters<
+            typeof send
+          >[2];
+          const data = await send(
+            SESSION_ID,
+            "fixture",
+            req,
+            init?.signal as AbortSignal | undefined,
+          );
+          if (req.toolCall.name === "respond_to_confirmation") {
+            // Simulate caller speech arriving after API durably accepted, before HTTP reply completes.
+            bridge.speech(329);
+            bridge.silence();
+            (init?.signal as AbortSignal).throwIfAborted();
+          }
+          return Response.json({ data });
+        },
+      },
+      { getToken: async () => "fixture" },
+    );
+    baseApi.executeToolCall = client.executeToolCall.bind(client);
+
+    const bridge = createR03Bridge(SESSION_ID, baseApi);
+    try {
+      const args = { proposal_ref: "prop_r03_1" };
+      await bridge.tool({ name: "present_confirmation", args });
+      await bridge.played(1);
+      bridge.speech();
+      bridge.silence();
+
+      const result = await bridge.tool({
+        name: "respond_to_confirmation",
+        args: { ...args, decision: "confirm" },
+      });
+      expect(result).toMatchObject({
+        tool: "respond_to_confirmation",
+        outcome: "pending",
+        error_code: "OPERATION_PENDING",
+        suggested_next_actions: ["get_operation_status"],
+      });
+      // Durable commit is preserved (not rolled back or treated as rejected).
+      expect(stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+      expect(stack.getSessionState().confirmationState).toBe("consumed");
+    } finally {
+      bridge.close();
+    }
+  });
+
+  it.each([
+    [40, 0.85],
+    [40, 1.0],
+    [40, 0.7],
+    [32, 0.85],
+    [9, 0.7],
+    [80, 0.85],
+    [160, 0.85],
+    [240, 0.85],
+  ] as const)(
+    "rejects Mandarin WAV two-path reflection at delay %i samples and gain %s, then accepts fresh speech(329)",
+    async (delay, gain) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      const transmitted: Uint8Array[] = [];
+      const seedPcm = muLawToPcm16(
+        readFileSync("tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw"),
+      );
+      const wav = makeValidAsteriskWav(4800);
+      for (let i = 0; i < 4800; i += 1) {
+        new DataView(wav.buffer).setInt16(44 + 2 * i, seedPcm[i]!, true);
+      }
+      const player = createPbxConfirmationReadbackAudioPlayer(
+        {
+          sendAudio: (_id, frame, onTransmitted) => {
+            transmitted.push(frame.slice());
+            onTransmitted?.();
+          },
+        },
+        async () => wav,
+      );
+      const bridge = createR03Bridge(
+        SESSION_ID,
+        buildApiClient(stack, contexts),
+        player,
+      );
+      try {
+        const args = { proposal_ref: "prop_r03_1" };
+        await bridge.tool({ name: "present_confirmation", args });
+        await bridge.played(1);
+        const playedPcm = muLawToPcm16(Buffer.concat(transmitted));
+        for (let j = 960; j < 1760; j += 160) {
+          bridge.inbound(
+            pcm16ToMuLaw(
+              Int16Array.from({ length: 160 }, (_, i) =>
+                Math.round(
+                  0.55 * (playedPcm[j + i]! + gain * playedPcm[j + i - delay]!),
+                ),
+              ),
+            ),
+          );
+        }
+        bridge.silence();
+        expect(bridge.requests).toHaveLength(0);
+        const echoResult = await bridge.tool({
+          name: "respond_to_confirmation",
+          args: { ...args, decision: "confirm" },
+        });
+        expect(echoResult).toMatchObject({
+          outcome: "rejected",
+          error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+        });
+        expect(stack.getProposal("prop_r03_1")?.status).toBe(
+          "awaiting_confirmation",
+        );
+
+        bridge.speech(329);
+        bridge.silence();
+        const freshResult = await bridge.tool({
+          name: "respond_to_confirmation",
+          args: { ...args, decision: "confirm" },
+        });
+        expect(freshResult.outcome).toBe("ok");
+        expect(bridge.requests).toHaveLength(1);
+        expect(stack.getProposal("prop_r03_1")?.status).toBe("consumed");
+      } finally {
+        bridge.close();
+      }
+    },
+  );
 });

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { followUpAudio } from "./bridge-fixture";
 import {
@@ -251,5 +252,70 @@ describe("per-playback G.711 confirmation echo reference", () => {
     expect(ref.isLikelyEcho(caller)).toBeUndefined();
     expect(ref.isLikelyEcho(sent.subarray(0, frame))).toBe(true);
     ref.dispose();
+  });
+
+  it("detects extended two-path reflections up to 30 ms (240 samples) on broadband and Mandarin speech while keeping independent speech", () => {
+    let seed = 13;
+    const bbAudio = pcm16ToMuLaw(
+      Int16Array.from({ length: 1600 }, () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed >>> 18) - 8192;
+      }),
+    );
+    const bbPcm = muLawToPcm16(bbAudio);
+    const bbRef = referenceFor(bbAudio);
+    for (const delay of [33, 40, 64, 80, 120, 160, 200, 240]) {
+      for (const gain of [-1, 0.7, 0.85, 1]) {
+        const start = 260 + (delay % 40) * 5;
+        const incoming = Int16Array.from({ length: frame }, (_, i) =>
+          Math.round(
+            0.5 * (bbPcm[start + i]! + gain * bbPcm[start + i - delay]!),
+          ),
+        );
+        expect(
+          bbRef.isLikelyEcho(muLawToPcm16(pcm16ToMuLaw(incoming))),
+          `broadband delay=${delay} gain=${gain}`,
+        ).toBe(true);
+      }
+    }
+    expect(bbRef.isLikelyEcho(caller)).toBe(false);
+    bbRef.dispose();
+
+    const mandarinBytes = readFileSync(
+      "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+    ).subarray(0, 4800);
+    const mandarinPcm = muLawToPcm16(mandarinBytes);
+    const mandarinRef = referenceFor(mandarinBytes);
+    for (const delay of [40, 80, 160, 240]) {
+      for (const gain of [0.85, 1]) {
+        let matched = false;
+        for (let j = 960; j < 1760; j += 160) {
+          const incoming = muLawToPcm16(
+            pcm16ToMuLaw(
+              Int16Array.from({ length: frame }, (_, i) =>
+                Math.round(
+                  0.55 *
+                    (mandarinPcm[j + i]! + gain * mandarinPcm[j + i - delay]!),
+                ),
+              ),
+            ),
+          );
+          if (mandarinRef.isLikelyEcho(incoming) === true) matched = true;
+        }
+        expect(matched, `mandarin delay=${delay} gain=${gain}`).toBe(true);
+      }
+    }
+    expect(mandarinRef.isLikelyEcho(caller)).toBe(false);
+    const noiseBytes = readFileSync(
+      "tests/fixtures/voice-audio-e2e/seeds/l01-procedural-noise.ulaw",
+    );
+    for (let j = 0; j + frame <= noiseBytes.length; j += frame) {
+      expect(
+        mandarinRef.isLikelyEcho(
+          muLawToPcm16(noiseBytes.subarray(j, j + frame)),
+        ),
+      ).toBe(false);
+    }
+    mandarinRef.dispose();
   });
 });

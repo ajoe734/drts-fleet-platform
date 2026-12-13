@@ -121,36 +121,71 @@ export function createNativeToolCallExecutor(
     );
     // A new onset or ownership change during either await invalidates the
     // queued decision. Let the API reject the unproven call without consuming.
-    const evidence = meta?.isConfirmationCurrent?.(session.leaseEpoch)
-      ? meta.confirmationUtterance
-      : undefined;
-    return voiceApiClient.executeToolCall(
-      sessionId,
-      capability.token,
-      {
-        toolCall,
-        trustedContext: buildTrustedExecutionContext({
-          voiceSessionId: session.voiceSessionId,
-          resourceScopeId: session.resourceScopeId,
-          routeProfileVersion: session.routeProfileVersion,
-          leaseEpoch: session.leaseEpoch,
-          sessionVersion: session.sessionVersion,
-          inputEpoch: session.inputEpoch ?? 0,
-          lastProcessedInputSequence: session.lastAppliedControlSequence ?? 0,
-          sourceUtteranceRefs:
-            meta?.confirmationUtterance && !evidence
-              ? []
-              : [...(meta?.sourceUtteranceRefs ?? [])],
-          confirmationUtterance: evidence,
-          ...(evidence
-            ? { providerResponseId: evidence.providerResponseId }
-            : {}),
-          providerConnectionGeneration: meta?.playbackGeneration ?? 1,
-          providerCallId: callId,
-        }),
-      },
-      signal,
+    const evidence =
+      meta?.isConfirmationCurrent?.(session.leaseEpoch) &&
+      !meta?.confirmationSignal?.aborted
+        ? meta.confirmationUtterance
+        : undefined;
+    const confirmingWithEvidence = Boolean(
+      evidence && meta?.confirmationSignal,
     );
+    const executeSignal = confirmingWithEvidence
+      ? AbortSignal.any([signal, meta!.confirmationSignal!])
+      : signal;
+    try {
+      return await voiceApiClient.executeToolCall(
+        sessionId,
+        capability.token,
+        {
+          toolCall,
+          trustedContext: buildTrustedExecutionContext({
+            voiceSessionId: session.voiceSessionId,
+            resourceScopeId: session.resourceScopeId,
+            routeProfileVersion: session.routeProfileVersion,
+            leaseEpoch: session.leaseEpoch,
+            sessionVersion: session.sessionVersion,
+            inputEpoch: session.inputEpoch ?? 0,
+            lastProcessedInputSequence: session.lastAppliedControlSequence ?? 0,
+            sourceUtteranceRefs:
+              meta?.confirmationUtterance && !evidence
+                ? []
+                : [...(meta?.sourceUtteranceRefs ?? [])],
+            confirmationUtterance: evidence,
+            ...(evidence
+              ? { providerResponseId: evidence.providerResponseId }
+              : {}),
+            providerConnectionGeneration: meta?.playbackGeneration ?? 1,
+            providerCallId: callId,
+          }),
+        },
+        executeSignal,
+      );
+    } catch (err) {
+      if (
+        confirmingWithEvidence &&
+        meta?.confirmationSignal?.aborted &&
+        !signal.aborted
+      ) {
+        return {
+          tool: toolCall.name,
+          outcome: "pending",
+          error_code: "OPERATION_PENDING",
+          error_message:
+            "Confirmation decision was superseded while in flight; reconcile operation status via get_operation_status instead of assuming rollback.",
+          retryable: true,
+          suggested_next_actions: ["get_operation_status"],
+          data: {
+            ...(toolCall.name === "respond_to_confirmation"
+              ? { proposal_ref: toolCall.args.proposal_ref }
+              : {}),
+            status: "unknown",
+            recovery_required: true,
+          },
+          correlation_ref: callId,
+        };
+      }
+      throw err;
+    }
   };
 }
 

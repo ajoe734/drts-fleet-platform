@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   voiceToolExecutionRequestSchema,
   type TrustedExecutionContext,
+  type VoiceAgentToolCall,
   type VoiceCapabilityTokenClaims,
   type VoiceToolExecutionRequest,
 } from "@drts/contracts";
@@ -24,7 +25,11 @@ import { VoiceContactService } from "../../../apps/api/src/modules/voice-booking
 import { VoiceCallbackService } from "../../../apps/api/src/modules/voice-booking/voice-callback.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
-import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
+import { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
+import {
+  muLawToPcm16,
+  pcm16ToMuLaw,
+} from "../../../apps/voice-media-worker/src/media/audio-codec";
 import {
   createPbxConfirmationReadbackAudioPlayer,
   type NativeConfirmationReadbackAudioPlayer,
@@ -178,6 +183,11 @@ describe.skipIf(!connectionString)(
     async function fixture(
       playAudio?: NativeConfirmationReadbackAudioPlayer,
       transcript = false,
+      fetchImpl?: (
+        req: VoiceToolExecutionRequest,
+        signal: AbortSignal | undefined,
+        deliver: () => ReturnType<VoiceDomainToolPorts["executeToolCall"]>,
+      ) => Promise<Response>,
     ) {
       const sid = randomUUID(),
         scopeId = randomUUID(),
@@ -306,6 +316,32 @@ describe.skipIf(!connectionString)(
           }),
         }),
       };
+      if (fetchImpl) {
+        const directExecute = api.executeToolCall;
+        const httpClient = new VoiceApiClient(
+          {
+            baseUrl: "https://fake.invalid",
+            fetchImpl: async (_url, init) => {
+              const req = voiceToolExecutionRequestSchema.parse(
+                JSON.parse(String(init?.body ?? "{}")),
+              );
+              return fetchImpl(
+                req,
+                init?.signal as AbortSignal | undefined,
+                () =>
+                  directExecute(
+                    sid,
+                    "external-worker-capability",
+                    req,
+                    init?.signal as AbortSignal | undefined,
+                  ),
+              );
+            },
+          },
+          { getToken: async () => "fixture" },
+        );
+        api.executeToolCall = httpClient.executeToolCall.bind(httpClient);
+      }
       const bridge = createR03Bridge(sid, api, playAudio, transcript);
       bridges.push(bridge);
       return {
@@ -763,5 +799,212 @@ describe.skipIf(!connectionString)(
       expect((await f.respond(corrected.proposalRef)).outcome).toBe("ok");
       expect(await f.count()).toBe(1);
     });
+
+    it.each([
+      "onset",
+      "provider onset",
+      "ended",
+      "replay",
+      "request_handoff",
+      "unrelated confirm",
+    ] as const)(
+      "revokes in-flight confirmation before API acceptance on %s with zero DB mutations, then executes fresh answer once",
+      async (trigger) => {
+        let intercepted = false;
+        let httpAborted = false;
+        let decisionAborted = false;
+        let deliveredConfirmCalls = 0;
+        const f = await fixture(
+          undefined,
+          false,
+          async (req, signal, deliver) => {
+            if (
+              req.toolCall.name === "respond_to_confirmation" &&
+              req.toolCall.args.proposal_ref === f.p.proposalRef
+            ) {
+              if (!intercepted) {
+                intercepted = true;
+                if (trigger === "onset") {
+                  f.bridge.speech(329);
+                  f.bridge.silence();
+                } else if (trigger === "provider onset") {
+                  f.bridge.emit({
+                    kind: "input_speech_started",
+                    itemId: "pg_prov_onset",
+                  });
+                } else if (trigger === "ended") {
+                  f.bridge.emit({
+                    kind: "ended",
+                    reason: "closed_by_provider",
+                  });
+                } else if (trigger === "replay") {
+                  f.bridge.emit({
+                    kind: "tool_proposal",
+                    callId: "pg_replay_present",
+                    itemId: "pg_item_replay",
+                    responseId: "pg_resp_replay",
+                    proposal: {
+                      name: "present_confirmation",
+                      args: { proposal_ref: f.p.proposalRef },
+                    },
+                  });
+                } else if (trigger === "request_handoff") {
+                  f.bridge.emit({
+                    kind: "tool_proposal",
+                    callId: "pg_handoff",
+                    itemId: "pg_item_handoff",
+                    responseId: "pg_resp_handoff",
+                    proposal: {
+                      name: "request_handoff",
+                      args: {
+                        initiated_by: "customer_request",
+                        reason_summary: "caller_requested_agent",
+                        customer_goal: "speak_with_agent",
+                      },
+                    },
+                  });
+                } else if (trigger === "unrelated confirm") {
+                  f.bridge.emit({
+                    kind: "tool_proposal",
+                    callId: "pg_unrelated",
+                    itemId: "pg_item_unrelated",
+                    responseId: "pg_resp_unrelated",
+                    proposal: {
+                      name: "respond_to_confirmation",
+                      args: {
+                        proposal_ref: "prop_unrelated",
+                        decision: "confirm",
+                      },
+                    },
+                  });
+                }
+                decisionAborted = f.bridge.requests[0]!.signal.aborted;
+                httpAborted = signal?.aborted ?? false;
+                signal?.throwIfAborted();
+              }
+              deliveredConfirmCalls += 1;
+            }
+            return Response.json({ data: await deliver() });
+          },
+        );
+        await f.present();
+        f.bridge.speech();
+        f.bridge.silence();
+
+        const first = await f.respond();
+        expect(decisionAborted).toBe(true);
+        expect(httpAborted).toBe(true);
+        expect(deliveredConfirmCalls).toBe(0);
+        expect(first).toMatchObject({
+          outcome: "pending",
+          error_code: "OPERATION_PENDING",
+        });
+        expect(
+          (await repository.findActiveSessionConfirmation(f.sid))?.state,
+        ).toBe("awaiting_answer");
+        expect(
+          (await repository.findProposalByRef(f.p.proposalRef))?.status,
+        ).toBe("awaiting_confirmation");
+        expect(await f.count()).toBe(0);
+
+        if (trigger === "onset") {
+          expect(f.bridge.requests).toHaveLength(2);
+          const second = await f.bridge.tool(
+            {
+              name: "respond_to_confirmation",
+              args: { proposal_ref: f.p.proposalRef, decision: "confirm" },
+            } satisfies VoiceAgentToolCall,
+            f.bridge.requests[1]!.requestId,
+          );
+          expect(second.outcome).toBe("ok");
+          expect(
+            (await repository.findProposalByRef(f.p.proposalRef))?.status,
+          ).toBe("consumed");
+          expect(await f.count()).toBe(1);
+          const replay = await f.respond();
+          expect(replay).toMatchObject({
+            outcome: "ok",
+            data: { idempotent_replay: true },
+          });
+          expect(await f.count()).toBe(1);
+        }
+      },
+    );
+
+    it("preserves durable PG receipt when HTTP aborts after API commit without rolling back", async () => {
+      const f = await fixture(
+        undefined,
+        false,
+        async (req, signal, deliver) => {
+          const data = await deliver();
+          if (req.toolCall.name === "respond_to_confirmation") {
+            f.bridge.speech(329);
+            f.bridge.silence();
+            signal?.throwIfAborted();
+          }
+          return Response.json({ data });
+        },
+      );
+      await f.present();
+      f.bridge.speech();
+      f.bridge.silence();
+
+      const res = await f.respond();
+      expect(res).toMatchObject({
+        outcome: "pending",
+        error_code: "OPERATION_PENDING",
+      });
+      expect(
+        (await repository.findProposalByRef(f.p.proposalRef))?.status,
+      ).toBe("consumed");
+      expect(await f.count()).toBe(1);
+
+      const replay = await f.respond();
+      expect(replay).toMatchObject({
+        outcome: "ok",
+        data: { idempotent_replay: true },
+      });
+      expect(await f.count()).toBe(1);
+    });
+
+    it.each([0.85, 1])(
+      "rejects 40-sample (5ms) Mandarin WAV reflection at gain %s without consuming or creating callbacks, then accepts fresh caller once",
+      async (gain) => {
+        const transmitted: Uint8Array[] = [];
+        const seedPcm = muLawToPcm16(
+          readFileSync(
+            "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+          ),
+        );
+        const wav = makeValidAsteriskWav(4800);
+        for (let i = 0; i < 4800; i += 1) {
+          new DataView(wav.buffer).setInt16(44 + 2 * i, seedPcm[i]!, true);
+        }
+        const player = createPbxConfirmationReadbackAudioPlayer(
+          {
+            sendAudio: (_id, frame, onTransmitted) => {
+              transmitted.push(frame.slice());
+              onTransmitted?.();
+            },
+          },
+          async () => wav,
+        );
+        const f = await fixture(player);
+        await f.present();
+        const playedPcm = muLawToPcm16(Buffer.concat(transmitted));
+        for (let j = 960; j < 1760; j += 160) {
+          f.bridge.inbound(
+            pcm16ToMuLaw(
+              Int16Array.from({ length: 160 }, (_, i) =>
+                Math.round(
+                  0.55 * (playedPcm[j + i]! + gain * playedPcm[j + i - 40]!),
+                ),
+              ),
+            ),
+          );
+        }
+        await assertEchoRejectedThenSingleCallback(f, 329);
+      },
+    );
   },
 );

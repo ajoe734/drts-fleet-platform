@@ -262,11 +262,14 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     }, this.options);
     child.isolatedInstructions = input.instructions;
     const callId = `confirmation_${input.requestId}`;
+    const proposalCancel = new AbortController();
+    let submitted = false;
     const close = () => {
       if (this.evaluation?.close !== close) return;
       this.evaluation = undefined;
       clearTimeout(deadline);
       signal.removeEventListener("abort", close);
+      if (!submitted) proposalCancel.abort();
       child.terminate();
     };
     const deadline = setTimeout(close, 10_000);
@@ -304,6 +307,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       evaluation.submit = (result) => {
         try {
           if (!isConfirmationCurrent()) return;
+          submitted = true;
           child.submitToolResult(event.callId, result);
           // Only the isolated connection knows the function ID. Relay the
           // actual result to the continuing call as context, never as a
@@ -334,6 +338,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         responseId: `${input.requestId}:${event.responseId}`,
         confirmationRequestId: input.requestId,
         isConfirmationCurrent,
+        confirmationSignal: AbortSignal.any([signal, proposalCancel.signal]),
       });
     });
     void child

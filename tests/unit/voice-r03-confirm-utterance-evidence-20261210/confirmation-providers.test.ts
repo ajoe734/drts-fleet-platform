@@ -273,6 +273,9 @@ describe("R03 provider confirmation correlation", () => {
             c.isConfirmationCurrent?.(),
         );
         expect(current).toHaveLength(scenario === "matched" ? 1 : 0);
+        if (scenario === "cancelled") {
+          expect(calls[0]?.confirmationSignal?.aborted).toBe(true);
+        }
         cancel.abort();
         expect(isolated.closed).toBe(true);
       } finally {

@@ -130,6 +130,8 @@ export interface NativeVoiceToolProposalEvent {
   readonly confirmationRequestId?: string;
   /** Provider cancellation can race the serialized mutation queue. */
   readonly isConfirmationCurrent?: () => boolean;
+  /** Aborts when this confirmation proposal is revoked before completion. */
+  readonly confirmationSignal?: AbortSignal;
   kind: "tool_proposal";
   responseId: string;
   itemId: string;

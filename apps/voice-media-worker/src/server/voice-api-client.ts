@@ -1421,6 +1421,7 @@ export class VoiceApiClient {
   ): Promise<T> {
     if (!signal) return operation;
     if (signal.aborted) {
+      void operation.catch(() => undefined);
       return Promise.reject(
         new Error(
           "voice_api_client_aborted: operation was already aborted before it could run.",
@@ -1489,6 +1490,7 @@ export class VoiceApiClient {
     const fetchImpl = this.config.fetchImpl ?? fetch;
     let response: Response;
     try {
+      signal?.throwIfAborted();
       response = await this.raceAgainstAbort(
         signal,
         fetchImpl(new URL(path, this.config.baseUrl), {

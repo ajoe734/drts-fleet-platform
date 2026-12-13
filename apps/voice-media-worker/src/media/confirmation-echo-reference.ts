@@ -9,6 +9,10 @@ const HISTORY_SAMPLES = 3 * 8_000;
 // Exhaustion leaves the result indeterminate.
 const MAX_SAMPLE_PRODUCTS = 8_000_000;
 const MAX_REFLECTION_DELAY = 32; // 4 ms at 8 kHz
+const MAX_EXTENDED_REFLECTION_DELAY = 240; // 30 ms at 8 kHz
+const MAX_NEIGHBORHOOD_PEAKS = 8;
+const PEAK_MIN_SEPARATION = 8;
+const PEAK_MIN_R2 = 0.12;
 const MIN_VARIANCE = 64 ** 2;
 const MATCH_SQUARED = 0.86 ** 2;
 // A close match may also be a reflected/requantized copy. It is insufficient
@@ -234,6 +238,7 @@ export class ConfirmationEchoReference {
     // No single-delay peak is required: two paths can partly cancel.
     const reference = this.#samples;
     const last = FRAME + this.#length - 1;
+    const first = FRAME - n + 1;
     const size = MAX_REFLECTION_DELAY + 1;
     const sums = new Float64Array(2 * size);
     const powers = new Float64Array(2 * size);
@@ -251,6 +256,35 @@ export class ConfirmationEchoReference {
     let lastNonzero = Infinity;
     let remaining = MAX_SAMPLE_PRODUCTS;
     let ambiguous = false;
+    const peaks: Array<{ start: number; score: number }> = [];
+    const peakMinScore = PEAK_MIN_R2 * middleVariance;
+    let prevStart = last;
+    let prevScore = -1;
+    let prevRising = false;
+    const considerPeak = (s: number, score: number) => {
+      if (score < peakMinScore) return;
+      for (let i = 0; i < peaks.length; i++) {
+        if (Math.abs(peaks[i]!.start - s) < PEAK_MIN_SEPARATION) {
+          if (score > peaks[i]!.score) {
+            peaks[i]!.start = s;
+            peaks[i]!.score = score;
+          }
+          return;
+        }
+      }
+      if (peaks.length < MAX_NEIGHBORHOOD_PEAKS) {
+        peaks.push({ start: s, score });
+        return;
+      }
+      let minIdx = 0;
+      for (let i = 1; i < peaks.length; i++) {
+        if (peaks[i]!.score < peaks[minIdx]!.score) minIdx = i;
+      }
+      if (score > peaks[minIdx]!.score) {
+        peaks[minIdx]!.start = s;
+        peaks[minIdx]!.score = score;
+      }
+    };
     for (let start = last; start > FRAME - n; start--) {
       const left = start + trim;
       const right = left + middle;
@@ -276,6 +310,13 @@ export class ConfirmationEchoReference {
       const xy = dot - refSum * inputMean;
       variances[index] = variances[index + size] = xx;
       covariances[index] = covariances[index + size] = xy;
+      const singleExplained = xx > 0 ? (xy * xy) / xx : 0;
+      if (singleExplained < prevScore && prevRising) {
+        considerPeak(prevStart, prevScore);
+      }
+      prevRising = singleExplained >= prevScore;
+      prevStart = start;
+      prevScore = singleExplained;
       if (refPower) lastNonzero = start;
       if (lastNonzero > start + limit) continue;
       // Factor the first path once per offset. The residual dot product
@@ -344,6 +385,115 @@ export class ConfirmationEchoReference {
         );
         if (fit >= MATCH_SQUARED * variance) return true;
         if (fit >= AMBIGUOUS_SQUARED * variance) ambiguous = true;
+      }
+    }
+    if (prevRising) considerPeak(prevStart, prevScore);
+    if (peaks.length > 0) {
+      peaks.sort((a, b) => b.score - a.score);
+      // Stage 2: around top single-path correlation peaks, check extended
+      // local reflection lags (up to 30 ms) within the remaining work budget.
+      // Require MATCH_SQUARED so short periodic stubs (< 80 samples) cannot
+      // falsely trigger ambiguity at wide separations.
+      const matchExplained = middleVariance - (1 - MATCH_SQUARED) * variance;
+      for (let pi = 0; pi < peaks.length; pi++) {
+        const p = peaks[pi]!.start;
+        remaining -= middle;
+        if (remaining < 0) return undefined;
+        let sx = 0;
+        let px = 0;
+        let dx = 0;
+        for (let i = trim; i < n - trim; i++) {
+          const x = reference[p + i]!;
+          sx += x;
+          px += x * x;
+          dx += x * input[i]!;
+        }
+        const xMean = sx / middle;
+        const xx = px - sx * xMean;
+        const xy = dx - sx * inputMean;
+        if (xx <= 0) continue;
+        const invXX = 1 / xx;
+        const slope = xy * invXX;
+        const needed = matchExplained - slope * xy;
+        for (const dir of [-1, 1] as const) {
+          const qStart = p + dir * (MAX_REFLECTION_DELAY + 1);
+          const qEnd = p + dir * MAX_EXTENDED_REFLECTION_DELAY;
+          const lo = Math.max(first, Math.min(qStart, qEnd));
+          const hi = Math.min(last, Math.max(qStart, qEnd));
+          if (lo > hi) continue;
+          remaining -= middle;
+          if (remaining < 0) return undefined;
+          let sz = 0;
+          let pz = 0;
+          for (let i = trim; i < n - trim; i++) {
+            const z = reference[lo + i]!;
+            sz += z;
+            pz += z * z;
+          }
+          for (let q = lo; q <= hi; q++) {
+            if (q > lo) {
+              const leave = reference[q - 1 + trim]!;
+              const enter = reference[q + trim + middle - 1]!;
+              sz += enter - leave;
+              pz += enter * enter - leave * leave;
+            }
+            if (pz <= 0) continue;
+            remaining -= 2 * middle;
+            if (remaining < 0) return undefined;
+            let dz = 0;
+            let mix = 0;
+            for (let i = trim; i < n - trim; i++) {
+              const z = reference[q + i]!;
+              dz += z * input[i]!;
+              mix += z * reference[p + i]!;
+            }
+            const zz = pz - (sz * sz) / middle;
+            const zy = dz - sz * inputMean;
+            const xz = mix - sz * xMean;
+            const resPow = zz - xz * xz * invXX;
+            const resDot = zy - slope * xz;
+            if (
+              needed <= 0 ||
+              (resPow > 0 && resDot * resDot >= needed * resPow)
+            ) {
+              let fit: number;
+              if (trim === 0) {
+                fit = explainedEnergy(xx, xy, zz, zy, xz);
+              } else {
+                remaining -= 2 * trim * 5;
+                if (remaining < 0) return undefined;
+                let fsx = sx,
+                  fsz = sz,
+                  fpx = px,
+                  fpz = pz,
+                  fdx = dx,
+                  fdz = dz,
+                  fmix = mix;
+                for (let e = 0; e < 2 * trim; e++) {
+                  const i = e < trim ? e : e + middle;
+                  const x = reference[p + i]!;
+                  const z = reference[q + i]!;
+                  const y = input[i]!;
+                  fsx += x;
+                  fsz += z;
+                  fpx += x * x;
+                  fpz += z * z;
+                  fdx += x * y;
+                  fdz += z * y;
+                  fmix += x * z;
+                }
+                fit = explainedEnergy(
+                  fpx - (fsx * fsx) / n,
+                  fdx - (fsx * sum) / n,
+                  fpz - (fsz * fsz) / n,
+                  fdz - (fsz * sum) / n,
+                  fmix - (fsx * fsz) / n,
+                );
+              }
+              if (fit >= MATCH_SQUARED * variance) return true;
+            }
+          }
+        }
       }
     }
     return ambiguous ? undefined : false;
