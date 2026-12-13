@@ -11,6 +11,7 @@ import type {
   VoiceSessionRecord,
 } from "./voice-booking.repository";
 import {
+  type RebookBinding,
   isRebook,
   latestRequest,
   rebookRefs,
@@ -104,6 +105,82 @@ function playbackAnswer(
   return answer;
 }
 
+// The gateway's order list is a pre-check. Under the session lock, re-read
+// the same three sources as VoiceBookingAuthorizationService, with shared
+// row locks. The cancellation itself cannot turn a revocable grant into
+// permanent permission for a second action via its new call_resource_link.
+export async function hasRebookAccess(
+  repo: VoiceBookingRepository,
+  tx: VoiceQueryExecutor,
+  session: VoiceSessionRecord,
+  binding: RebookBinding,
+  context: TrustedExecutionContext,
+) {
+  const { voiceSessionId: sid, resourceScopeId, callId } = session;
+  const { bookingRef } = binding;
+  if (
+    context.voiceSessionId !== sid ||
+    context.resourceScopeId !== resourceScopeId
+  )
+    return false;
+  const scope = await repo.findResourceScopeById(resourceScopeId, tx);
+  if (!scope || scope.scopeId !== resourceScopeId || scope.status !== "active")
+    return false;
+  const grants = await repo.listActiveIdentityGrants(sid, "booking_access", tx);
+  if (
+    grants.some(
+      (g) =>
+        g.voiceSessionId === sid &&
+        g.purpose === "booking_access" &&
+        g.revokedAt === null &&
+        Date.parse(g.expiresAt) > Date.now() &&
+        g.allowedResourceRefs.includes(bookingRef),
+    )
+  )
+    return true;
+
+  const intents = await repo.listSessionIntents(sid, tx);
+  const cancelOp = rebookRefs(binding.attemptRef).cancelOp;
+  const cancellation = intents.find((i) => i.operationRef === cancelOp);
+  const links = await repo.listCallResourceLinks(sid, "order", tx);
+  if (
+    links.some(
+      (l) =>
+        l.voiceSessionId === sid &&
+        l.callId === callId &&
+        l.resourceType === "order" &&
+        l.resourceRef === bookingRef &&
+        l.intentId !== cancellation?.intentId,
+    )
+  )
+    return true;
+  for (const intent of intents) {
+    if (
+      intent.voiceSessionId !== sid ||
+      intent.boundOrderId !== bookingRef ||
+      intent.operationRef === cancelOp
+    )
+      continue;
+    const receipt = await repo.findReceiptByActionKey(
+      scope.brandId,
+      callId,
+      intent.intentId,
+      intent.action,
+      tx,
+    );
+    if (
+      receipt?.status === "succeeded" &&
+      receipt.orderId === bookingRef &&
+      receipt.brandId === scope.brandId &&
+      receipt.callId === callId &&
+      receipt.intentId === intent.intentId &&
+      receipt.action === intent.action
+    )
+      return true;
+  }
+  return false;
+}
+
 // Called under the session lock at presentation and again immediately before
 // consumption. A plain cancellation prepared before a replacement request
 // must not survive that request, even if the caller omits both references.
@@ -152,7 +229,8 @@ export async function canConfirmRebookStep(
     !b ||
     b.callId !== session.callId ||
     b.lease !== session.leaseEpoch ||
-    !context.authorizedOrderIds?.includes(b.bookingRef)
+    !context.authorizedOrderIds?.includes(b.bookingRef) ||
+    !(await hasRebookAccess(repo, tx, session, b, context.trustedContext))
   )
     return false;
 

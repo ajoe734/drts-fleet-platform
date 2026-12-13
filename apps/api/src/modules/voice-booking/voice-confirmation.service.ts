@@ -34,7 +34,10 @@ import {
   type QualifyVoiceBookingCommand,
 } from "./voice-booking-draft.service";
 import { assertAutonomousServiceArea } from "../service-area/autonomous-service-area";
-import { canConfirmRebookStep } from "./voice-rebook-confirmation";
+import {
+  canConfirmRebookStep,
+  hasRebookAccess,
+} from "./voice-rebook-confirmation";
 import { isRebook, type RebookBinding } from "./voice-rebook-preflight";
 import { VoiceEvidenceService } from "./voice-evidence.service";
 
@@ -1130,6 +1133,13 @@ export class VoiceConfirmationService {
               binding.callId !== session.callId ||
               binding.lease !== session.leaseEpoch ||
               !input.authorizedOrderIds?.includes(binding.bookingRef) ||
+              !(await hasRebookAccess(
+                this.repository,
+                tx,
+                session,
+                binding,
+                input.trustedContext,
+              )) ||
               recoveredReceipt.operationRef !== proposal.operationRef ||
               recoveredReceipt.taskRef !== proposal.taskRef ||
               recoveredReceipt.effect !== proposal.effect ||
