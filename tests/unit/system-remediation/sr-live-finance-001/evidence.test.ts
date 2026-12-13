@@ -10,6 +10,8 @@ import { AuditNotificationService } from "../../../../apps/api/src/modules/audit
 import type { BillingSettlementRepository } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.repository";
 import { BillingSettlementService } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.service";
 import { PlatformManualPaymentRecoveryPort } from "../../../../apps/api/src/modules/billing-settlement/payment-recovery.port";
+import { deriveEcpayMerchantTradeNo } from "../../../../apps/api/src/modules/passenger-app/payment/ecpay-cipher";
+import { captureDisposition } from "../../../../apps/api/src/modules/passenger-app/payment/payment-capture.policy";
 import {
   BANK_CARD_INLINE_ELIGIBILITY_ADAPTER_CODE,
   BankCardInlineEligibilityAdapter,
@@ -18,6 +20,10 @@ import {
   REFERENCE_TOKEN_ELIGIBILITY_ADAPTER_CODE,
   ReferenceTokenEligibilityAdapter,
 } from "../../../../apps/api/src/modules/tenant-partner/reference-token-eligibility.adapter";
+import {
+  STAGE_TEST_CARD,
+  digest12,
+} from "../../../e2e/pax-psp-sandbox/evidence";
 import {
   PAX_PSP_STAGE_RECEIPT_SCHEMA,
   SR_LIVE_FINANCE_EVIDENCE_SCHEMA,
@@ -29,6 +35,8 @@ import {
   classifyRefundEvidence,
   evaluateSrLiveFinanceEvidence,
   scanDeidentifiedPayloadForLeaks,
+  validatePaymentScenarioReceipt,
+  validateSandboxAuthorization,
   type ErpReconciliationEvidence,
   type IssuerEligibilityEvidence,
   type PaymentRecoveryEvidence,
@@ -97,8 +105,24 @@ function buildScenarioReceipt(
   const paymentId = `pax-payment:${orderId}`;
   const captureKey = `pax:capture:${orderId}`;
   const captureRefDigest = syntheticDigest12(`capture:${orderId}`);
+  const expectedMerchantTradeNoSha12 = digest12(
+    deriveEcpayMerchantTradeNo(captureKey),
+  );
 
   if (scenario === "declined") {
+    const disposition = captureDisposition(
+      {
+        retryDelaysMs: [],
+        retryDefinitiveDeclines: false,
+        unknownReadbackDelaysMs: [],
+      },
+      {
+        result: { status: "failed", error: "card_declined", retryable: false },
+        attemptCount: 1,
+        readbackCount: 0,
+        now: new Date("2026-12-13T00:00:00.000Z"),
+      },
+    );
     return {
       schema: PAX_PSP_STAGE_RECEIPT_SCHEMA,
       candidateSha: CURRENT_CANDIDATE_SHA,
@@ -128,19 +152,19 @@ function buildScenarioReceipt(
       },
       paymentOutcome: {
         status: "failed",
-        errorCode: "card_declined",
+        errorCode: disposition.error,
         providerCaptureRef_sha12: null,
-        merchantTradeNo_sha12: syntheticDigest12(`mtn:${orderId}`),
+        merchantTradeNo_sha12: expectedMerchantTradeNoSha12,
         tradeNo_sha12: syntheticDigest12(`trade:${orderId}`),
         attemptCount: 1,
         readbackCount: 0,
-        nextOperation: null,
+        nextOperation: disposition.nextOperation,
       },
       dualLedger: {
         chargeRecord: {
           orderId,
           paymentId,
-          status: "failed",
+          status: disposition.status,
           amountMinor: 8500,
           providerCaptureRef_sha12: null,
           rowCount: 1,
@@ -150,7 +174,7 @@ function buildScenarioReceipt(
         billingPayment: {
           orderId,
           paymentId,
-          status: "failed",
+          status: disposition.status,
           amountMinor: 8500,
           providerPaymentRef_sha12: null,
           rowCount: 1,
@@ -198,7 +222,7 @@ function buildScenarioReceipt(
         status: "unknown",
         errorCode: "unknown",
         providerCaptureRef_sha12: null,
-        merchantTradeNo_sha12: syntheticDigest12(`mtn:${orderId}`),
+        merchantTradeNo_sha12: expectedMerchantTradeNoSha12,
         tradeNo_sha12: null,
         attemptCount: 1,
         readbackCount: 0,
@@ -264,7 +288,7 @@ function buildScenarioReceipt(
       status: "completed",
       errorCode: null,
       providerCaptureRef_sha12: captureRefDigest,
-      merchantTradeNo_sha12: syntheticDigest12(`mtn:${orderId}`),
+      merchantTradeNo_sha12: expectedMerchantTradeNoSha12,
       tradeNo_sha12: syntheticDigest12(`trade:${orderId}`),
       attemptCount: 1,
       readbackCount: 0,
@@ -670,7 +694,9 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           status: "completed",
           errorCode: null,
           providerCaptureRef_sha12: captureDigest,
-          merchantTradeNo_sha12: syntheticDigest12(`mtn:${orderId}`),
+          merchantTradeNo_sha12: digest12(
+            deriveEcpayMerchantTradeNo(`pax:capture:${orderId}`),
+          ),
           tradeNo_sha12: syntheticDigest12(`trade:${orderId}`),
           attemptCount: 1,
           readbackCount: 1,
@@ -698,6 +724,8 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           electronicReceipt: {
             verified: true,
             orderId,
+            receiptHtmlContainsMaskedCard: true,
+            receiptPdfMagicHeader: "%PDF-1.7",
           },
         },
       });
@@ -1155,8 +1183,13 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       );
 
       expect(report.isSynthetic).toBe(false);
-      expect(report.gates.authorized_financial_sandbox.satisfied).toBe(true);
-      expect(report.gates.live_candidate_sha.satisfied).toBe(true);
+      expect(report.offlineCorrelationPassed).toBe(true);
+      expect(report.gates.authorized_financial_sandbox.satisfied).toBe(false);
+      expect(report.gates.authorized_financial_sandbox.status).toBe(
+        "missing_evidence",
+      );
+      expect(report.gates.live_candidate_sha.satisfied).toBe(false);
+      expect(report.gates.live_candidate_sha.status).toBe("missing_evidence");
       expect(report.gates.issuer_eligibility_receipts.satisfied).toBe(false);
       expect(report.gates.payment_recovery_reconciliation.satisfied).toBe(
         false,
@@ -1248,6 +1281,891 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       expect(report.liveAcceptancePassed).toBe(false);
       expect(report.rejectionCodes).toContain("deidentification_leak_detected");
       expect(JSON.stringify(report)).not.toContain(rawPan);
+    });
+  });
+
+  describe("G. Finding 1 — Synthetic/self-reported fixtures & undefined contracts never pass live acceptance", () => {
+    it("blocks live acceptance for fixture-issuer, fixture-psp (HTTP 503), fixture-erp, and unverified authorizationSource", () => {
+      const stageRefund: RefundRecordEvidence = {
+        candidateSha: CURRENT_CANDIDATE_SHA,
+        orderId: PRIMARY_ORDER_ID,
+        paymentId: PRIMARY_PAYMENT_ID,
+        controllerEndpoint:
+          "POST /api/passenger-app/platform/rides/:orderId/refund",
+        refundIdempotencyKey: `pax:refund:${PRIMARY_ORDER_ID}`,
+        controllerHttpStatus: 201,
+        refundReplayHttpStatus: 201,
+        dbChargeStatusAfterRefund: "refunded",
+        dbBillingStatusAfterRefund: "refunded",
+        dbRefundJournalOutcome: "completed",
+        providerRefundRef_sha12: syntheticDigest12("stage-refund-f1"),
+        errorCode: null,
+        classification: "stage_refund_succeeded_via_product_controller",
+      };
+
+      const forgedLiveBundle: SrLiveFinanceEvidenceBundle = {
+        schema: SR_LIVE_FINANCE_EVIDENCE_SCHEMA,
+        parentTaskId: SR_LIVE_FINANCE_PARENT_TASK_ID,
+        candidateSha: CURRENT_CANDIDATE_SHA,
+        evidenceOrigin: "live_sandbox_run",
+        sandboxAuthorization: buildSyntheticAuth({
+          isSynthetic: false,
+          authorizationSource: "unverified",
+          authorizationRef: "ecpay-stage-grant-20261213",
+          runUrl:
+            "https://github.com/ajoe734/drts-fleet-platform/actions/runs/999999999",
+          runId: "999999999",
+        }),
+        scenarios: [
+          buildScenarioReceipt("success", { isSynthetic: false }),
+          buildScenarioReceipt("declined", { isSynthetic: false }),
+          buildScenarioReceipt("timeout", { isSynthetic: false }),
+          buildScenarioReceipt("duplicate_callback", { isSynthetic: false }),
+        ],
+        issuerEligibility: {
+          candidateSha: CURRENT_CANDIDATE_SHA,
+          orderId: PRIMARY_ORDER_ID,
+          adapterCode: "fixture-issuer",
+          verificationStatus: "eligible",
+          decisionSource: "issuer_realtime",
+          verificationReasonCode: "CARD_PROGRAM_MATCHED",
+          issuerAuthorizationRef_sha12: syntheticDigest12(
+            "fixture-issuer-auth",
+          ),
+          referenceTokenHash: null,
+          upstreamHttpStatus: 200,
+          issuerVendorContractStatus: "contracted_and_verified",
+          liveUpstreamConfirmed: true,
+        },
+        paymentRecovery: {
+          candidateSha: CURRENT_CANDIDATE_SHA,
+          orderId: PRIMARY_ORDER_ID,
+          paymentId: PRIMARY_PAYMENT_ID,
+          action: "retry_capture",
+          idempotencyKey: `retry-${PRIMARY_ORDER_ID}`,
+          providerAdapterName: "fixture-psp",
+          pspContractProvisioned: true,
+          httpStatus: 503,
+          resultStatus: "completed",
+          errorCode: null,
+          resultingLedgerStatus: "captured",
+          providerCaptureRef_sha12: syntheticDigest12("fixture-psp-cap"),
+          idempotentReplayVerified: true,
+        },
+        refundRecord: stageRefund,
+        erpReconciliation: {
+          kind: "external_erp_receipt",
+          candidateSha: CURRENT_CANDIDATE_SHA,
+          orderId: PRIMARY_ORDER_ID,
+          erpContractStatus: "contracted_and_verified",
+          erpSystemContractRef: "fixture-erp",
+          reconciliationReceiptRef_sha12: syntheticDigest12("fixture-erp-rec"),
+          ledgerConsistent: true,
+        },
+      };
+
+      const report = evaluateSrLiveFinanceEvidence(forgedLiveBundle, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+
+      expect(report.isSynthetic).toBe(true);
+      expect(report.liveAcceptancePassed).toBe(false);
+      expect(report.offlineCorrelationPassed).toBe(false);
+      expect(report.rejectionCodes).toContain(
+        "sandbox_authorization_unverified",
+      );
+      expect(report.rejectionCodes).toContain(
+        "synthetic_data_cannot_satisfy_live_acceptance",
+      );
+      expect(report.missingEvidence).toContain(
+        "issuer_vendor_contract_undefined_in_repo",
+      );
+      expect(report.missingEvidence).toContain(
+        "retry_capture_psp_provider_not_provisioned",
+      );
+      expect(report.missingEvidence).toContain(
+        "erp_provider_contract_undefined_in_repo",
+      );
+      for (const key of SR_LIVE_FINANCE_REQUIRED_ACCEPTANCE_KEYS) {
+        expect(report.gates[key].satisfied).toBe(false);
+        expect(report.gates[key].status).toBe("rejected");
+      }
+    });
+
+    it("keeps undefined repo contracts as missing evidence even with non-synthetic self-reported adapter/contract values", () => {
+      const selfReportedBundle: SrLiveFinanceEvidenceBundle = {
+        schema: SR_LIVE_FINANCE_EVIDENCE_SCHEMA,
+        parentTaskId: SR_LIVE_FINANCE_PARENT_TASK_ID,
+        candidateSha: CURRENT_CANDIDATE_SHA,
+        evidenceOrigin: "live_sandbox_run",
+        sandboxAuthorization: buildSyntheticAuth({
+          isSynthetic: false,
+          authorizationSource: "explicit_grant",
+          authorizationRef: "ecpay-stage-grant-20261213",
+          runUrl:
+            "https://github.com/ajoe734/drts-fleet-platform/actions/runs/999999999",
+          runId: "999999999",
+        }),
+        scenarios: [
+          buildScenarioReceipt("success", { isSynthetic: false }),
+          buildScenarioReceipt("declined", { isSynthetic: false }),
+          buildScenarioReceipt("timeout", { isSynthetic: false }),
+          buildScenarioReceipt("duplicate_callback", { isSynthetic: false }),
+        ],
+        issuerEligibility: {
+          candidateSha: CURRENT_CANDIDATE_SHA,
+          orderId: PRIMARY_ORDER_ID,
+          adapterCode: "external-bank-issuer",
+          verificationStatus: "eligible",
+          decisionSource: "issuer_realtime",
+          verificationReasonCode: "CARD_PROGRAM_MATCHED",
+          issuerAuthorizationRef_sha12: syntheticDigest12("ext-issuer-auth"),
+          referenceTokenHash: null,
+          upstreamHttpStatus: 200,
+          issuerVendorContractStatus: "contracted_and_verified",
+          liveUpstreamConfirmed: true,
+        },
+        paymentRecovery: {
+          candidateSha: CURRENT_CANDIDATE_SHA,
+          orderId: PRIMARY_ORDER_ID,
+          paymentId: PRIMARY_PAYMENT_ID,
+          action: "retry_capture",
+          idempotencyKey: `retry-ext-${PRIMARY_ORDER_ID}`,
+          providerAdapterName: "external-psp-retry",
+          pspContractProvisioned: true,
+          httpStatus: 200,
+          resultStatus: "completed",
+          errorCode: null,
+          resultingLedgerStatus: "captured",
+          providerCaptureRef_sha12: syntheticDigest12("ext-psp-cap"),
+          idempotentReplayVerified: true,
+        },
+        refundRecord: null,
+        erpReconciliation: {
+          kind: "external_erp_receipt",
+          candidateSha: CURRENT_CANDIDATE_SHA,
+          orderId: PRIMARY_ORDER_ID,
+          erpContractStatus: "contracted_and_verified",
+          erpSystemContractRef: "external-erp-v1",
+          reconciliationReceiptRef_sha12: syntheticDigest12("ext-erp-rec"),
+          ledgerConsistent: true,
+        },
+      };
+
+      const report = evaluateSrLiveFinanceEvidence(selfReportedBundle, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+
+      expect(report.isSynthetic).toBe(false);
+      expect(report.liveAcceptancePassed).toBe(false);
+      expect(report.missingEvidence).toContain(
+        "issuer_vendor_contract_undefined_in_repo",
+      );
+      expect(report.missingEvidence).toContain(
+        "retry_capture_psp_provider_not_provisioned",
+      );
+      expect(report.missingEvidence).toContain(
+        "erp_provider_contract_undefined_in_repo",
+      );
+      expect(report.missingEvidence).toContain(
+        "external_live_sandbox_authorization_unverified_offline",
+      );
+      expect(report.missingEvidence).toContain(
+        "external_live_run_sha_unverified_offline",
+      );
+      for (const key of SR_LIVE_FINANCE_REQUIRED_ACCEPTANCE_KEYS) {
+        expect(report.gates[key].satisfied).toBe(false);
+        expect(report.gates[key].status).toBe("missing_evidence");
+      }
+    });
+
+    it("rejects isSynthetic=true across issuer, payment recovery, and ERP classifiers and rejects retry_capture HTTP 503 completion", () => {
+      const issuerSynth = classifyIssuerEligibilityEvidence(
+        {
+          candidateSha: CURRENT_CANDIDATE_SHA,
+          orderId: PRIMARY_ORDER_ID,
+          adapterCode: "external-bank-issuer",
+          verificationStatus: "eligible",
+          decisionSource: "issuer_realtime",
+          verificationReasonCode: "CARD_PROGRAM_MATCHED",
+          issuerAuthorizationRef_sha12: syntheticDigest12("s-iss"),
+          referenceTokenHash: null,
+          upstreamHttpStatus: 200,
+          issuerVendorContractStatus: "contracted_and_verified",
+          liveUpstreamConfirmed: true,
+          isSynthetic: true,
+        },
+        CURRENT_CANDIDATE_SHA,
+        PRIMARY_ORDER_ID,
+      );
+      expect(issuerSynth.canSatisfyLiveGate).toBe(false);
+      expect(issuerSynth.rejectionCodes).toContain(
+        "synthetic_data_cannot_satisfy_live_acceptance",
+      );
+
+      const recoverySynth = classifyPaymentRecoveryEvidence(
+        {
+          candidateSha: CURRENT_CANDIDATE_SHA,
+          orderId: PRIMARY_ORDER_ID,
+          paymentId: PRIMARY_PAYMENT_ID,
+          action: "retry_capture",
+          idempotencyKey: `retry-${PRIMARY_ORDER_ID}`,
+          providerAdapterName: "external-psp-retry",
+          pspContractProvisioned: true,
+          httpStatus: 200,
+          resultStatus: "completed",
+          errorCode: null,
+          resultingLedgerStatus: "captured",
+          providerCaptureRef_sha12: syntheticDigest12("s-psp"),
+          idempotentReplayVerified: true,
+          isSynthetic: true,
+        },
+        CURRENT_CANDIDATE_SHA,
+        PRIMARY_ORDER_ID,
+        PRIMARY_PAYMENT_ID,
+      );
+      expect(recoverySynth.canSatisfyLiveRetryCapture).toBe(false);
+      expect(recoverySynth.rejectionCodes).toContain(
+        "synthetic_data_cannot_satisfy_live_acceptance",
+      );
+
+      const recovery503Completed = classifyPaymentRecoveryEvidence(
+        {
+          candidateSha: CURRENT_CANDIDATE_SHA,
+          orderId: PRIMARY_ORDER_ID,
+          paymentId: PRIMARY_PAYMENT_ID,
+          action: "retry_capture",
+          idempotencyKey: `retry-${PRIMARY_ORDER_ID}`,
+          providerAdapterName: "external-psp-retry",
+          pspContractProvisioned: true,
+          httpStatus: 503,
+          resultStatus: "completed",
+          errorCode: null,
+          resultingLedgerStatus: "captured",
+          providerCaptureRef_sha12: syntheticDigest12("s-psp-503"),
+          idempotentReplayVerified: true,
+        },
+        CURRENT_CANDIDATE_SHA,
+        PRIMARY_ORDER_ID,
+        PRIMARY_PAYMENT_ID,
+      );
+      expect(recovery503Completed.category).toBe(
+        "rejected_fabricated_retry_capture",
+      );
+      expect(recovery503Completed.canSatisfyLiveRetryCapture).toBe(false);
+      expect(recovery503Completed.rejectionCodes).toContain(
+        "invalid_retry_capture_receipt",
+      );
+
+      const erpSynth = classifyErpReconciliationEvidence(
+        {
+          kind: "external_erp_receipt",
+          candidateSha: CURRENT_CANDIDATE_SHA,
+          orderId: PRIMARY_ORDER_ID,
+          erpContractStatus: "contracted_and_verified",
+          erpSystemContractRef: "external-erp-v1",
+          reconciliationReceiptRef_sha12: syntheticDigest12("s-erp"),
+          ledgerConsistent: true,
+          isSynthetic: true,
+        },
+        CURRENT_CANDIDATE_SHA,
+        PRIMARY_ORDER_ID,
+      );
+      expect(erpSynth.canSatisfyLiveErpGate).toBe(false);
+      expect(erpSynth.rejectionCodes).toContain(
+        "synthetic_data_cannot_satisfy_live_acceptance",
+      );
+    });
+  });
+
+  describe("H. Finding 2 — Missing evidence rejection & runtime structure/type validation", () => {
+    it("fails offlineCorrelationPassed when sandboxAuthorization is null or scenarios are incomplete", () => {
+      const report = evaluateSrLiveFinanceEvidence(
+        buildSyntheticBundle({
+          sandboxAuthorization: null,
+          scenarios: [buildScenarioReceipt("success")],
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+
+      expect(report.offlineCorrelationPassed).toBe(false);
+      expect(report.liveAcceptancePassed).toBe(false);
+      expect(report.rejectionCodes).toContain("missing_sandbox_authorization");
+      expect(report.rejectionCodes).toContain("incomplete_payment_scenarios");
+      expect(report.missingEvidence).toContain("missing_scenario:declined");
+      expect(report.missingEvidence).toContain("missing_scenario:timeout");
+      expect(report.missingEvidence).toContain(
+        "missing_scenario:duplicate_callback",
+      );
+    });
+
+    it("rejects unverified or missing authorizationSource", () => {
+      const unverifiedAuth = validateSandboxAuthorization(
+        buildSyntheticAuth({ authorizationSource: "unverified" }),
+        CURRENT_CANDIDATE_SHA,
+        "synthetic_offline_fixture",
+      );
+      expect(unverifiedAuth.valid).toBe(false);
+      expect(unverifiedAuth.rejectionCodes).toContain(
+        "sandbox_authorization_unverified",
+      );
+
+      const omittedAuth = validateSandboxAuthorization(
+        buildSyntheticAuth({ authorizationSource: undefined }),
+        CURRENT_CANDIDATE_SHA,
+        "synthetic_offline_fixture",
+      );
+      expect(omittedAuth.valid).toBe(false);
+      expect(omittedAuth.rejectionCodes).toContain(
+        "sandbox_authorization_unverified",
+      );
+    });
+
+    it("rejects omitted rowCount, replayCount, readbackCount, or dualLedger with concrete codes instead of passing or throwing TypeError", () => {
+      const missingRowCount = buildScenarioReceipt("success");
+      delete (
+        missingRowCount.dualLedger.chargeRecord as unknown as Record<
+          string,
+          unknown
+        >
+      ).rowCount;
+      const rowRes = validatePaymentScenarioReceipt(
+        missingRowCount,
+        CURRENT_CANDIDATE_SHA,
+      );
+      expect(rowRes.valid).toBe(false);
+      expect(rowRes.rejectionCodes).toContain("missing_ledger_row_count");
+
+      const missingReplayCount = buildScenarioReceipt("duplicate_callback");
+      delete (
+        missingReplayCount.callbackDelivery as unknown as Record<
+          string,
+          unknown
+        >
+      ).replayCount;
+      const replayRes = validatePaymentScenarioReceipt(
+        missingReplayCount,
+        CURRENT_CANDIDATE_SHA,
+      );
+      expect(replayRes.valid).toBe(false);
+      expect(replayRes.rejectionCodes).toContain(
+        "missing_or_invalid_replay_count",
+      );
+
+      const orderId = "00000000-0000-4000-8000-000000000103";
+      const capDigest = syntheticDigest12(`rb-missing:${orderId}`);
+      const missingReadbackCount = buildScenarioReceipt("timeout", {
+        timeoutResolution: "resolved_captured_via_readback",
+        paymentOutcome: {
+          status: "completed",
+          errorCode: null,
+          providerCaptureRef_sha12: capDigest,
+          merchantTradeNo_sha12: digest12(
+            deriveEcpayMerchantTradeNo(`pax:capture:${orderId}`),
+          ),
+          tradeNo_sha12: syntheticDigest12(`trade:${orderId}`),
+          attemptCount: 1,
+          readbackCount: 1,
+          nextOperation: null,
+        },
+        dualLedger: {
+          chargeRecord: {
+            orderId,
+            paymentId: `pax-payment:${orderId}`,
+            status: "captured",
+            amountMinor: 8500,
+            providerCaptureRef_sha12: capDigest,
+            rowCount: 1,
+            idempotencyKey: `pax:capture:${orderId}`,
+            idempotencyOutcome: "completed",
+          },
+          billingPayment: {
+            orderId,
+            paymentId: `pax-payment:${orderId}`,
+            status: "captured",
+            amountMinor: 8500,
+            providerPaymentRef_sha12: capDigest,
+            rowCount: 1,
+          },
+          electronicReceipt: {
+            verified: true,
+            orderId,
+            receiptHtmlContainsMaskedCard: true,
+            receiptPdfMagicHeader: "%PDF-1.7",
+          },
+        },
+      });
+      delete (missingReadbackCount.paymentOutcome as Record<string, unknown>)
+        .readbackCount;
+      const rbRes = validatePaymentScenarioReceipt(
+        missingReadbackCount,
+        CURRENT_CANDIDATE_SHA,
+      );
+      expect(rbRes.valid).toBe(false);
+      expect(rbRes.rejectionCodes).toContain("invalid_readback_count");
+
+      const missingDualLedger = buildScenarioReceipt("success");
+      delete (missingDualLedger as unknown as Record<string, unknown>)
+        .dualLedger;
+      const dualRes = validatePaymentScenarioReceipt(
+        missingDualLedger,
+        CURRENT_CANDIDATE_SHA,
+      );
+      expect(dualRes.valid).toBe(false);
+      expect(dualRes.rejectionCodes).toContain("missing_dual_ledger_evidence");
+    });
+  });
+
+  describe("I. Finding 3 — Same-order merchantTradeNo_sha12, tradeNo_sha12, attempt/replay counts, and receipt fields", () => {
+    it("rejects merchantTradeNo_sha12 derived from a different order captureIdempotencyKey", () => {
+      const base = buildScenarioReceipt("success");
+      const otherOrderMtn = buildScenarioReceipt("success", {
+        paymentOutcome: {
+          ...base.paymentOutcome,
+          merchantTradeNo_sha12: digest12(
+            deriveEcpayMerchantTradeNo(
+              "pax:capture:00000000-0000-4000-8000-000000000999",
+            ),
+          ),
+        },
+      });
+      const res = validatePaymentScenarioReceipt(
+        otherOrderMtn,
+        CURRENT_CANDIDATE_SHA,
+      );
+      expect(res.valid).toBe(false);
+      expect(res.rejectionCodes).toContain(
+        "merchant_trade_no_correlation_mismatch",
+      );
+    });
+
+    it("rejects null merchantTradeNo_sha12 on success", () => {
+      const base = buildScenarioReceipt("success");
+      const nullMtn = buildScenarioReceipt("success", {
+        paymentOutcome: {
+          ...base.paymentOutcome,
+          merchantTradeNo_sha12: null,
+        },
+      });
+      const res = validatePaymentScenarioReceipt(
+        nullMtn,
+        CURRENT_CANDIDATE_SHA,
+      );
+      expect(res.valid).toBe(false);
+      expect(res.rejectionCodes).toContain(
+        "merchant_trade_no_correlation_mismatch",
+      );
+    });
+
+    it("rejects null tradeNo_sha12 on success", () => {
+      const base = buildScenarioReceipt("success");
+      const nullTrade = buildScenarioReceipt("success", {
+        paymentOutcome: {
+          ...base.paymentOutcome,
+          tradeNo_sha12: null,
+        },
+      });
+      const res = validatePaymentScenarioReceipt(
+        nullTrade,
+        CURRENT_CANDIDATE_SHA,
+      );
+      expect(res.valid).toBe(false);
+      expect(res.rejectionCodes).toContain(
+        "missing_or_invalid_trade_no_digest",
+      );
+    });
+
+    it("rejects attemptCount=0 on success", () => {
+      const base = buildScenarioReceipt("success");
+      const zeroAttempt = buildScenarioReceipt("success", {
+        paymentOutcome: {
+          ...base.paymentOutcome,
+          attemptCount: 0,
+        },
+      });
+      const res = validatePaymentScenarioReceipt(
+        zeroAttempt,
+        CURRENT_CANDIDATE_SHA,
+      );
+      expect(res.valid).toBe(false);
+      expect(res.rejectionCodes).toContain("invalid_capture_attempt_count");
+    });
+
+    it("rejects duplicate_callback when attemptCount > 1", () => {
+      const base = buildScenarioReceipt("duplicate_callback");
+      const extraAttempt = buildScenarioReceipt("duplicate_callback", {
+        paymentOutcome: {
+          ...base.paymentOutcome,
+          attemptCount: 2,
+        },
+      });
+      const res = validatePaymentScenarioReceipt(
+        extraAttempt,
+        CURRENT_CANDIDATE_SHA,
+      );
+      expect(res.valid).toBe(false);
+      expect(res.rejectionCodes).toContain(
+        "duplicate_callback_extra_capture_attempt",
+      );
+    });
+
+    it("rejects verified electronic receipt when masked card display is false", () => {
+      const base = buildScenarioReceipt("success");
+      const unmaskedReceipt = buildScenarioReceipt("success", {
+        dualLedger: {
+          ...base.dualLedger,
+          electronicReceipt: {
+            ...base.dualLedger.electronicReceipt,
+            verified: true,
+            receiptHtmlContainsMaskedCard: false,
+          },
+        },
+      });
+      const res = validatePaymentScenarioReceipt(
+        unmaskedReceipt,
+        CURRENT_CANDIDATE_SHA,
+      );
+      expect(res.valid).toBe(false);
+      expect(res.rejectionCodes).toContain(
+        "electronic_receipt_contract_violation",
+      );
+    });
+
+    it("rejects verified electronic receipt when PDF magic header is invalid", () => {
+      const base = buildScenarioReceipt("success");
+      const badPdf = buildScenarioReceipt("success", {
+        dualLedger: {
+          ...base.dualLedger,
+          electronicReceipt: {
+            ...base.dualLedger.electronicReceipt,
+            verified: true,
+            receiptPdfMagicHeader: "<html>not-pdf",
+          },
+        },
+      });
+      const res = validatePaymentScenarioReceipt(badPdf, CURRENT_CANDIDATE_SHA);
+      expect(res.valid).toBe(false);
+      expect(res.rejectionCodes).toContain(
+        "electronic_receipt_contract_violation",
+      );
+    });
+  });
+
+  describe("J. Finding 4 — Declined & readback state alignment with production captureDisposition", () => {
+    it("accepts non-retryable ECPay card_declined disposition (manual_recovery, nextOperation=null) and rejects failed+nextOperation=null", () => {
+      const disposition = captureDisposition(
+        {
+          retryDelaysMs: [],
+          retryDefinitiveDeclines: false,
+          unknownReadbackDelaysMs: [],
+        },
+        {
+          result: {
+            status: "failed",
+            error: "card_declined",
+            retryable: false,
+          },
+          attemptCount: 1,
+          readbackCount: 0,
+          now: new Date("2026-12-13T00:00:00.000Z"),
+        },
+      );
+      expect(disposition.status).toBe("manual_recovery");
+      expect(disposition.nextOperation).toBeNull();
+
+      const validDeclined = buildScenarioReceipt("declined");
+      expect(
+        validatePaymentScenarioReceipt(validDeclined, CURRENT_CANDIDATE_SHA)
+          .valid,
+      ).toBe(true);
+
+      const invalidFailedNullNext = buildScenarioReceipt("declined", {
+        paymentOutcome: {
+          ...validDeclined.paymentOutcome,
+          nextOperation: null,
+        },
+        dualLedger: {
+          ...validDeclined.dualLedger,
+          chargeRecord: {
+            ...validDeclined.dualLedger.chargeRecord,
+            status: "failed",
+          },
+          billingPayment: {
+            ...validDeclined.dualLedger.billingPayment,
+            status: "failed",
+          },
+        },
+      });
+      const invalidRes = validatePaymentScenarioReceipt(
+        invalidFailedNullNext,
+        CURRENT_CANDIDATE_SHA,
+      );
+      expect(invalidRes.valid).toBe(false);
+      expect(invalidRes.rejectionCodes).toContain(
+        "declined_scenario_contract_violation",
+      );
+    });
+
+    it("accepts retryable failure disposition (failed, nextOperation=capture) from captureDisposition", () => {
+      const disposition = captureDisposition(
+        {
+          retryDelaysMs: [60_000],
+          retryDefinitiveDeclines: true,
+          unknownReadbackDelaysMs: [30_000],
+        },
+        {
+          result: {
+            status: "failed",
+            error: "card_declined",
+            retryable: true,
+          },
+          attemptCount: 1,
+          readbackCount: 0,
+          now: new Date("2026-12-13T00:00:00.000Z"),
+        },
+      );
+      expect(disposition.status).toBe("failed");
+      expect(disposition.nextOperation).toBe("capture");
+
+      const baseDeclined = buildScenarioReceipt("declined");
+      const retryableDeclined = buildScenarioReceipt("declined", {
+        paymentOutcome: {
+          ...baseDeclined.paymentOutcome,
+          errorCode: disposition.error,
+          nextOperation: disposition.nextOperation,
+        },
+        dualLedger: {
+          ...baseDeclined.dualLedger,
+          chargeRecord: {
+            ...baseDeclined.dualLedger.chargeRecord,
+            status: disposition.status,
+          },
+          billingPayment: {
+            ...baseDeclined.dualLedger.billingPayment,
+            status: disposition.status,
+          },
+        },
+      });
+      expect(
+        validatePaymentScenarioReceipt(retryableDeclined, CURRENT_CANDIDATE_SHA)
+          .valid,
+      ).toBe(true);
+    });
+
+    it("accepts resolved_failed_via_readback aligned with captureDisposition and rejects idempotencyOutcome=completed", () => {
+      const disposition = captureDisposition(
+        {
+          retryDelaysMs: [],
+          retryDefinitiveDeclines: false,
+          unknownReadbackDelaysMs: [],
+        },
+        {
+          result: {
+            status: "failed",
+            error: "card_declined",
+            retryable: false,
+          },
+          attemptCount: 1,
+          readbackCount: 1,
+          now: new Date("2026-12-13T00:00:00.000Z"),
+        },
+      );
+      expect(disposition.status).toBe("manual_recovery");
+      expect(disposition.nextOperation).toBeNull();
+
+      const baseTimeout = buildScenarioReceipt("timeout");
+      const validFailedReadback = buildScenarioReceipt("timeout", {
+        timeoutResolution: "resolved_failed_via_readback",
+        paymentOutcome: {
+          ...baseTimeout.paymentOutcome,
+          status: "failed",
+          errorCode: disposition.error,
+          readbackCount: 1,
+          nextOperation: disposition.nextOperation,
+        },
+        dualLedger: {
+          ...baseTimeout.dualLedger,
+          chargeRecord: {
+            ...baseTimeout.dualLedger.chargeRecord,
+            status: disposition.status,
+            idempotencyOutcome: "failed",
+          },
+          billingPayment: {
+            ...baseTimeout.dualLedger.billingPayment,
+            status: disposition.status,
+          },
+        },
+      });
+      expect(
+        validatePaymentScenarioReceipt(
+          validFailedReadback,
+          CURRENT_CANDIDATE_SHA,
+        ).valid,
+      ).toBe(true);
+
+      const completedJournalMismatch = buildScenarioReceipt("timeout", {
+        ...validFailedReadback,
+        dualLedger: {
+          ...validFailedReadback.dualLedger,
+          chargeRecord: {
+            ...validFailedReadback.dualLedger.chargeRecord,
+            idempotencyOutcome: "completed",
+          },
+        },
+      });
+      const mismatchRes = validatePaymentScenarioReceipt(
+        completedJournalMismatch,
+        CURRENT_CANDIDATE_SHA,
+      );
+      expect(mismatchRes.valid).toBe(false);
+      expect(mismatchRes.rejectionCodes).toContain(
+        "timeout_readback_failure_contract_violation",
+      );
+
+      const failedNullNextMismatch = buildScenarioReceipt("timeout", {
+        ...validFailedReadback,
+        dualLedger: {
+          ...validFailedReadback.dualLedger,
+          chargeRecord: {
+            ...validFailedReadback.dualLedger.chargeRecord,
+            status: "failed",
+          },
+          billingPayment: {
+            ...validFailedReadback.dualLedger.billingPayment,
+            status: "failed",
+          },
+        },
+      });
+      expect(
+        validatePaymentScenarioReceipt(
+          failedNullNextMismatch,
+          CURRENT_CANDIDATE_SHA,
+        ).valid,
+      ).toBe(false);
+    });
+
+    it("accepts unresolved_readback_pending exhausted to manual_recovery via captureDisposition and rejects manual_recovery+readback", () => {
+      const disposition = captureDisposition(
+        {
+          retryDelaysMs: [],
+          retryDefinitiveDeclines: false,
+          unknownReadbackDelaysMs: [],
+        },
+        {
+          result: { status: "unknown" },
+          attemptCount: 1,
+          readbackCount: 0,
+          now: new Date("2026-12-13T00:00:00.000Z"),
+        },
+      );
+      expect(disposition.status).toBe("manual_recovery");
+      expect(disposition.nextOperation).toBeNull();
+
+      const baseTimeout = buildScenarioReceipt("timeout");
+      const exhaustedUnresolved = buildScenarioReceipt("timeout", {
+        timeoutResolution: "unresolved_readback_pending",
+        paymentOutcome: {
+          ...baseTimeout.paymentOutcome,
+          status: "unknown",
+          errorCode: disposition.error,
+          nextOperation: disposition.nextOperation,
+        },
+        dualLedger: {
+          ...baseTimeout.dualLedger,
+          chargeRecord: {
+            ...baseTimeout.dualLedger.chargeRecord,
+            status: disposition.status,
+            idempotencyOutcome: "unknown",
+          },
+          billingPayment: {
+            ...baseTimeout.dualLedger.billingPayment,
+            status: disposition.status,
+          },
+        },
+      });
+      expect(
+        validatePaymentScenarioReceipt(
+          exhaustedUnresolved,
+          CURRENT_CANDIDATE_SHA,
+        ).valid,
+      ).toBe(true);
+
+      const badManualWithReadback = buildScenarioReceipt("timeout", {
+        ...exhaustedUnresolved,
+        paymentOutcome: {
+          ...exhaustedUnresolved.paymentOutcome,
+          nextOperation: "readback",
+        },
+      });
+      expect(
+        validatePaymentScenarioReceipt(
+          badManualWithReadback,
+          CURRENT_CANDIDATE_SHA,
+        ).valid,
+      ).toBe(false);
+    });
+  });
+
+  describe("K. Finding 5 — De-identification bypasses & non-echoing object key redaction", () => {
+    it("detects STAGE_TEST_CARD.number inside runId (string and numeric) without echoing it", () => {
+      const stringRunIdFindings = scanDeidentifiedPayloadForLeaks({
+        runId: STAGE_TEST_CARD.number,
+      });
+      expect(stringRunIdFindings.map((f) => f.kind)).toContain("raw_card_pan");
+      expect(JSON.stringify(stringRunIdFindings)).not.toContain(
+        STAGE_TEST_CARD.number,
+      );
+
+      const numericRunIdFindings = scanDeidentifiedPayloadForLeaks({
+        runId: Number(STAGE_TEST_CARD.number),
+      });
+      expect(numericRunIdFindings.map((f) => f.kind)).toContain("raw_card_pan");
+      expect(JSON.stringify(numericRunIdFindings)).not.toContain(
+        STAGE_TEST_CARD.number,
+      );
+    });
+
+    it("detects Token, providerPaymentRef, issuerAuthorizationRef, ThreeDURL, and raw ECPay IDs without echoing values", () => {
+      const secretPayload = {
+        Token: "ecpay-secret-token-value",
+        providerPaymentRef: "DR1234567890ABCDEF12:2412130001",
+        issuerAuthorizationRef: "ISSUER-AUTH-RAW-999",
+        ThreeDURL: "https://payment-stage.ecpay.com.tw/3ds?token=secret",
+      };
+      const findings = scanDeidentifiedPayloadForLeaks(secretPayload);
+      expect(findings.map((f) => f.kind)).toContain("forbidden_secret_field");
+      const serialized = JSON.stringify(findings);
+      expect(serialized).not.toContain("ecpay-secret-token-value");
+      expect(serialized).not.toContain("DR1234567890ABCDEF12");
+      expect(serialized).not.toContain("ISSUER-AUTH-RAW-999");
+      expect(serialized).not.toContain("payment-stage.ecpay.com.tw");
+
+      const rawDerivedMtn = deriveEcpayMerchantTradeNo(
+        `pax:capture:${PRIMARY_ORDER_ID}`,
+      );
+      const rawEcpayFindings = scanDeidentifiedPayloadForLeaks({
+        notes: `raw trade ${rawDerivedMtn} mbr_0123456789abcdef0123456789abcdef`,
+      });
+      expect(rawEcpayFindings.map((f) => f.kind)).toContain(
+        "forbidden_secret_field",
+      );
+      expect(JSON.stringify(rawEcpayFindings)).not.toContain(rawDerivedMtn);
+    });
+
+    it("redacts non-fixed object keys in findings.path so raw PAN keys are never echoed", () => {
+      const panKeyPayload = {
+        [STAGE_TEST_CARD.number]: {
+          providerCaptureRef_sha12: "not-12-hex",
+        },
+      };
+      const findings = scanDeidentifiedPayloadForLeaks(panKeyPayload);
+      const kinds = findings.map((f) => f.kind);
+      expect(kinds).toContain("raw_card_pan");
+      expect(kinds).toContain("invalid_digest12_field");
+      expect(findings.some((f) => f.path.includes("[REDACTED_KEY]"))).toBe(
+        true,
+      );
+      expect(JSON.stringify(findings)).not.toContain(STAGE_TEST_CARD.number);
     });
   });
 });
