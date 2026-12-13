@@ -12,7 +12,9 @@ import {
  * Rules (SR-LIVE-PUSH-001 / SR-LIVE-PUSH-001.md):
  *   - Never skip when authorization or real receipts are missing; missing evidence fails non-zero
  *     while preserving explicit `unverified` state (`proof: null`).
- *   - Layer A controlled receivers and synthetic offline fixtures never satisfy B or C.
+ *   - `loadAndEvaluateLayerFromEnv` runs strictly in live mode: requires independent
+ *     `DRTS_LIVE_PUSH_CANDIDATE_SHA` (or `CANDIDATE_SHA`), rejects synthetic offline fixtures,
+ *     rejects Layer A controlled receivers, and never echoes prohibited values in summaries.
  *   - Real endpoint, real device, formal receipts, and same-SHA live execution remain on
  *     parent task `SR-LIVE-PUSH-001`.
  */
@@ -36,6 +38,9 @@ test.describe("SR-LIVE-PUSH-001 Layer B: Real Partner HTTPS Endpoint, Matching A
     expect(result.state, summary).toBe("verified");
     expect(result.passed, summary).toBe(true);
     expect(result.proof, summary).not.toBeNull();
+    expect(result.proof?.targetStatus, summary).toBe(
+      "partner_endpoint_verified",
+    );
     expect(result.missingRequirements, summary).toEqual([]);
     expect(result.reasons, summary).toEqual([]);
   });
@@ -49,6 +54,7 @@ test.describe("SR-LIVE-PUSH-001 Layer C: Native App Real-Device Delivery & Click
     expect(result.state, summary).toBe("verified");
     expect(result.passed, summary).toBe(true);
     expect(result.proof, summary).not.toBeNull();
+    expect(result.proof?.targetStatus, summary).toBe("pilot_ready");
     expect(result.missingRequirements, summary).toEqual([]);
     expect(result.reasons, summary).toEqual([]);
   });
