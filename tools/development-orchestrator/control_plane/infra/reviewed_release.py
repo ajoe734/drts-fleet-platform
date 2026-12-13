@@ -147,19 +147,38 @@ def check_idle(root, expected_pid, task):
         "auto_activate_reviewed_tooling") is True, "activation disabled")
 
 
-def check_health(root, old_pid, target):
+class SupervisorChanged(RuntimeError):
+    """A different service instance was observed. Only an operator may intervene."""
+
+
+def check_startup_identity(root, live, old_pid, launched):
+    """Allow a missing first tick or clean exit, but never a replacement."""
+    current = pid()
+    if (not launched or launched == old_pid or current not in (0, launched)
+            or live["pid"] not in (None, launched)
+            or live.get("last_pid") not in (None, old_pid, launched)):
+        raise SupervisorChanged("different supervisor")
+    try:
+        recorded = (root / ".orchestrator/supervisor.pid").read_text().strip()
+    except FileNotFoundError:
+        recorded = None
+    if recorded is not None and recorded != str(launched):
+        raise SupervisorChanged("different supervisor PID file")
+    return current == live["pid"] == launched and recorded is not None
+
+
+def check_health(root, old_pid, target, launched):
     path = root / ".orchestrator"
     first = None
     for _ in range(45):
         sleep(1)
         live = load(path / "state.json")["supervisor"]
-        current = pid()
-        if current and current != old_pid and current == live.get("pid") == int((path / "supervisor.pid").read_text()):
+        if check_startup_identity(root, live, old_pid, launched):
             stamp = live["last_heartbeat_at"]
-            if first and first[0] == current and stamp > first[1]:
+            if first and stamp > first:
                 require((root / ".artifacts/releases/active").resolve() == target, "selector changed")
-                return current, stamp
-            first = first or (current, stamp)
+                return launched, stamp
+            first = first or stamp
     raise RuntimeError("no fresh supervisor heartbeat")
 
 
@@ -262,29 +281,26 @@ def switch_and_check(args, lifecycle, source, target, lock, detail, task):
         control("start", UNIT)
         launched = pid()
         fcntl.flock(lock, fcntl.LOCK_UN)
-        new_pid, heartbeat = check_health(root, args.pid, target)
-        require(new_pid == launched, "different supervisor")
+        new_pid, heartbeat = check_health(root, args.pid, target, launched)
         lifecycle._audit(args, {"mode": "healthy", "task": args.task, "ts": lifecycle.now(),
                                 "release": target.name, "pid": new_pid, "heartbeat": heartbeat, "tests": detail})
+    except SupervisorChanged:
+        # A later clean exit cannot make a previously observed replacement
+        # safe to stop, roll back or restart.
+        raise
     except Exception:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if selected:
             require(active.resolve() == target, "selector changed")
-            live = check_work(root)
-            current = pid()
-            require(launched != args.pid and (not current or current == launched)
-                    and live["pid"] in (None, launched), "different supervisor")
-            pid_file = root / ".orchestrator/supervisor.pid"
-            if pid_file.exists():
-                require(int(pid_file.read_text()) == launched, "different supervisor")
+            check_startup_identity(root, check_work(root), args.pid, launched)
             # Cancel a pending systemd restart even if the process has exited.
             control("stop", UNIT)
             with selection_transaction(root):
-                check_work(root)
+                check_startup_identity(root, check_work(root), args.pid, launched)
                 require(pid() == 0 and active.resolve() == target, "supervisor or selector changed")
                 lifecycle.select_release(args, source, verified=False, expected=target.name)
         if active.resolve() == source and not pid():
             fcntl.flock(lock, fcntl.LOCK_UN)
             control("start", UNIT)
-            check_health(root, args.pid, source)
+            check_health(root, launched or args.pid, source, pid())
         raise

@@ -498,6 +498,21 @@ class Activation(unittest.TestCase):
         self.on_tick = lambda: setattr(self, "main", 0)
         self.assert_rollback()
 
+    def exit_cleanly(self, previous):
+        self.main = 0
+        self.state["supervisor"].update(pid=None, last_pid=previous)
+        (self.runtime / "supervisor.pid").unlink(missing_ok=True)
+
+    def test_launched_pid_heartbeat_then_idle_exit_rolls_back(self):
+        def tick():
+            if self.state["supervisor"]["pid"] is None and self.main:
+                self.heartbeat()
+            else:
+                self.exit_cleanly(2)
+        self.on_tick = tick
+        self.assert_rollback()
+        self.assertEqual(self.stops, [1, 0])
+
     def assert_operator_required(self):
         with self.assertRaises(RuntimeError):
             self.activate()
@@ -532,6 +547,53 @@ class Activation(unittest.TestCase):
             self.state["supervisor"]["pid"] = 4
             (self.runtime / "supervisor.pid").write_text("4")
         self.on_tick = replace
+        self.assert_operator_required()
+
+    def test_replacement_heartbeat_then_clean_exit_requires_operator(self):
+        def tick():
+            if self.main == 2:
+                self.main = 4
+                self.state["supervisor"].update(pid=4, last_heartbeat_at="1")
+                (self.runtime / "supervisor.pid").write_text("4")
+            else:
+                self.exit_cleanly(4)
+        self.on_tick = tick
+        self.assert_operator_required()
+
+    def test_replacement_exits_between_health_samples(self):
+        self.on_tick = lambda: self.exit_cleanly(4)
+        self.assert_operator_required()
+
+    def test_transient_state_pid_disagreement_requires_operator(self):
+        def tick():
+            live = self.state["supervisor"]
+            if live["pid"] is None:
+                live["pid"] = 4
+            else:
+                self.heartbeat()
+        self.on_tick = tick
+        self.assert_operator_required()
+
+    def test_transient_pid_file_disagreement_requires_operator(self):
+        def tick():
+            pid_file = self.runtime / "supervisor.pid"
+            pid_file.write_text("4" if self.state["supervisor"]["pid"] is None else "2")
+            self.heartbeat()
+        self.on_tick = tick
+        self.assert_operator_required()
+
+    def test_transient_replacement_without_shutdown_record_requires_operator(self):
+        # The replacement can disappear before the next MainPID query.
+        def show_once(command, *args):
+            if command == "show" and self.starts == [self.new] and self.main == 4:
+                self.main = 0
+                return "4"
+            return self.control(command, *args)
+        def tick():
+            if self.main == 2:
+                self.main = 4
+        rel.control.side_effect = show_once
+        self.on_tick = tick
         self.assert_operator_required()
 
     def assert_cancelled_before_selection(self):
