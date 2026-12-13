@@ -34,26 +34,28 @@ if (!result.ok) throw new Error(result.reason);
 
 ### 計價與拒絕原因
 
-[既有計算器](../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs) 的 `reserveRunBudget` 以 `dry_run: false`、`includes_tts: true` 計算 Job、provider 和 TTS，無付費操作。匯出的 `pricingSha256` 是 `JSON.stringify(CONSERVATIVE_PRICING_SCHEDULE)` UTF-8 位元組的 SHA-256。只接受該表及下列正式 Worker 組合。
+[既有計算器](../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs) 的 `reserveRunBudget` 以 `dry_run: false`、`includes_tts: true` 計算 Job、provider 和 TTS，無付費操作。匯出的 `pricingSha256` 是 `JSON.stringify(CONSERVATIVE_PRICING_SCHEDULE)` UTF-8 位元組的 SHA-256。該費率表僅涵蓋 `us-central1` 的 Cloud Run Job 計算費（1 vCPU + 1 GiB RAM），且沿用 [probe workflow](../../../../.github/workflows/voice-d2-live-provider-probe.yml#L347-L392) 的同區約定（將單一 `region` 同時傳入 Job `--region` 與 Gemini location）；因此 `preflightProvider` 匯出 `PRICED_JOB_REGION = "us-central1"`，只接受該費率表及下列 `region` 為 `us-central1` 的正式 Worker 組合。
 
-| provider          | model                                | protocol  |
-| ----------------- | ------------------------------------ | --------- |
-| `gemini_live`     | `gemini-live-2.5-flash-native-audio` | `v1beta1` |
-| `openai_realtime` | `gpt-realtime`                       | `ga`      |
+| provider          | model                                | protocol  | region        |
+| ----------------- | ------------------------------------ | --------- | ------------- |
+| `gemini_live`     | `gemini-live-2.5-flash-native-audio` | `v1beta1` | `us-central1` |
+| `openai_realtime` | `gpt-realtime`                       | `ga`      | `us-central1` |
+
+若原卡未來改用非 `us-central1` 區域，或將 provider endpoint 與 Cloud Run Job 拆為不同區域，禁止直接套用本模組的 `us-central1` 費率；控制端必須獨立綁定 Job 區域並對應已驗證的區域費率表後才能放行。
 
 每案至少計一個獨立 session，VA-R06 重連再計一個。目前 #3752 可完整估算 VA-R01、VA-R03、VA-R05、VA-R06、VA-A02、VA-A04、VA-A05。其餘案例可能只計算運算費、共用 session 或需要單獨配額，預檢會拒絕。原卡的唯讀工具情境可先比對 VA-R03 的 `get_booking` 和 `search_service_knowledge` 需求，工具仍由模型自行選擇。
 
-| reason                          | 拒絕情境                                                      |
-| ------------------------------- | ------------------------------------------------------------- |
-| `invalid_request`               | 計畫形狀、隔離條件、案例或預填收據不合規                      |
-| `unsafe_output`                 | 摘要含敏感內容、未知欄位、錯誤引用或其他案例                  |
-| `invalid_authorization`         | 缺少受控輸入、回執非本卡批准、時間戳或引用格式錯誤            |
-| `authorization_digest_mismatch` | 回執與獨立取得的摘要不符                                      |
-| `authorization_scope_mismatch`  | 實際計畫與核准計畫不同                                        |
-| `outside_authorization_window`  | 尚未生效、已過期或窗口為空                                    |
-| `invalid_cost_ceiling`          | 上限為零或超過 #3752 每次 5 美元的技術限制                    |
-| `budget_unverified`             | 缺費率摘要、模型或協定未計價、TTS 或 session 漏計、缺獨立配額 |
-| `budget_exhausted`              | 預留上界超過本次批准上限或計算器的 session 限制               |
+| reason                          | 拒絕情境                                                                  |
+| ------------------------------- | ------------------------------------------------------------------------- |
+| `invalid_request`               | 計畫形狀、隔離條件、案例或預填收據不合規                                  |
+| `unsafe_output`                 | 摘要含敏感內容、未知欄位、錯誤引用或其他案例                              |
+| `invalid_authorization`         | 缺少受控輸入、回執非本卡批准、時間戳或引用格式錯誤                        |
+| `authorization_digest_mismatch` | 回執與獨立取得的摘要不符                                                  |
+| `authorization_scope_mismatch`  | 實際計畫與核准計畫不同                                                    |
+| `outside_authorization_window`  | 尚未生效、已過期或窗口為空                                                |
+| `invalid_cost_ceiling`          | 上限為零或超過 #3752 每次 5 美元的技術限制                                |
+| `budget_unverified`             | 缺費率摘要、區域未計價、模型或協定未計價、TTS 或 session 漏計、缺獨立配額 |
+| `budget_exhausted`              | 預留上界超過本次批准上限或計算器的 session 限制                           |
 
 原卡執行前仍須核實當期費率、所有付費項目、實際 Job 資源與 `EXECUTION_ENVELOPE`，在受控端預留整次費用並強制執行窗口、併發、速率、通話時長及金額限制。未涵蓋的額外費用、無法強制上限或缺執行授權時不得啟動。取得真實收據後，才將 `executionAuthorization`、`budgetReservation` 加回 evidence scope 並凍結最終摘要。原卡另收真 Asterisk、雙向 RTP、正式 Worker、模型自選工具與同 session 回送、API/DB、usage 及清理證據。
 
@@ -66,11 +68,12 @@ timeout 30s node_modules/.bin/eslint tests/e2e/voice-audio/provider/*.mjs --max-
 timeout 30s node_modules/.bin/prettier --check tests/e2e/voice-audio/provider
 ```
 
-實作版本 `253a142e5268b73b9229624d574ea0586d45e60b`（`preflight.mjs` 未變更）、測試版本 `d9ff966faef1322110ec188bc9dfefe07a095b18`，Node v22.23.2。上述命令皆退出 0，預檢 13/13、共用工具 5/5，無跳過。離線紀錄 SHA-256 為 `269dea88a82a69f659e3324998f730403f2a3193d383469dc30274dcfa93f998`。最終候選及複驗結果由本卡交接紀錄綁定。
+程式與測試複驗版本 `758945692dc17a0b25ffe2c5258b4282dbf276df`（前次 PR #3893 退修版 `2db1c5058a017f8167759161b00abb0273d9b7e1`），Node `v22.23.2`。上述命令皆退出 0，預檢 14/14、共用工具 5/5，無跳過；R1 最小重現紀錄於 `/home/lupin/workspace/drts-fleet-platform/.local/voice-e2e-live-provider-001-dev/20261213T165558Z-758945692dc17a0b25ffe2c5258b4282dbf276df.txt`（SHA-256 `496f2c8c3f4a928b96137ab9db71c1aafd34a37e35f7ff5f437fe436b8f657c4`）。最終候選由本卡交接紀錄綁定。
 
-| 驗收項               | 程式依據與結果                                                                                                                                                                         | 尚待驗證                                                  |
-| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| 可重用介面、授權範圍 | base 無此介面。`preflightProvider` 測試 1–9 驗證兩種模型、欄位逐一刪除、範圍差異、時間邊界與舊回執拒絕                                                                                 | 真實受控授權及身分由原卡核實                              |
-| 超額與未知定價       | base 的 `reserveRunBudget` 對 VA-B06 回報 0 session，VA-A04 加 VA-A01 只計 1。測試 10–12 驗證 `estimate` 拒絕漏計、缺價及少 1 微美元的上限，VA-R06 重連另計                            | 未查即時價格、未預留真實額度                              |
-| 去識別與純離線       | `cb9311b9fd33af4d473f09991480ca564e0d24d9` 對敏感欄位已拒絕但回傳 `invalid_request`。新增測試 13 重現後統一回傳 `unsafe_output`，不回顯內容。全套攔截 fetch 和 TCP connect，呼叫數皆 0 | 無 hosted 執行、通話或 live 通過證據                      |
-| 同版本交審及接回     | 以本卡 PR head 交 Codex2 獨審                                                                                                                                                          | 待同 SHA CI、dev 合併後回填原卡介面及版本。merge SHA 另記 |
+| Finding／驗收項                                  | 原始碼依據與修改位置                                                                                                                                                                                                    | 舊版重現 → 修正版結果                                                                                                                                                                                                                                         | 命令、退出碼、執行版本與證據位置                                                                                                                                                                                                                                                          | 未驗項與具體限制                                                   |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| R1（PR #3893 退修：未知定價之 Job 區域不能放行） | `tools/voice-d2-live-provider/budget-and-privacy.mjs:24-29`、`.github/workflows/voice-d2-live-provider-probe.yml:347-354,388-392`、`preflight.mjs` `PRICED_JOB_REGION` 與 `pricedProfile`、`preflight.test.mjs` 測試 14 | 舊 SHA `2db1c5058a017f8167759161b00abb0273d9b7e1` 雙邊改 `asia-east1` 實得 `{ok:true,reason:null,reservedUsdMicros:73690}`（exit 1）；改後先加測試 13/14 失敗，修正 `758945692dc17a0b25ffe2c5258b4282dbf276df` 回傳 `budget_unverified`（exit 0，預檢 14/14） | 最小重現（`timeout 30s node --input-type=module`）：舊版 exit 1、修正版 exit 0；`timeout 120s node --test tests/e2e/voice-audio/provider/preflight.test.mjs` exit 0（14 pass/0 fail/0 skip）；Node `v22.23.2`；`.local/.../20261213T165558Z-758945692dc17a0b25ffe2c5258b4282dbf276df.txt` | 採同區約定離線驗證；若未來 provider 與 Job 分區須獨立綁定 Job 區域 |
+| 驗收 1–2：可重用介面、授權範圍                   | `preflight.mjs` `preflightProvider`、`scopeShape`、`manifestSha256`、`preflight.test.mjs` 測試 1–9                                                                                                                      | 基準無此介面；`758945692dc17a0b25ffe2c5258b4282dbf276df` 驗證雙模型正例、欄位刪除、範圍／區域漂移（`authorization_scope_mismatch`）、時間窗口與舊八案／F4 回執拒絕                                                                                            | `timeout 120s node --test tests/e2e/voice-audio/provider/preflight.test.mjs` exit 0（14/14）；Node `v22.23.2`；ESLint / Prettier / `git diff --check` 皆 exit 0                                                                                                                           | 真實受控授權、核准者權限與 hosted 身分由原卡核實                   |
+| 驗收 3：超額與未知定價                           | `preflight.mjs` `estimate`、`pricedProfile`、`PRICED_JOB_REGION`、`budget-and-privacy.mjs` `reserveRunBudget`、`preflight.test.mjs` 測試 10–12、14                                                                      | 舊版 `reserveRunBudget` 對 VA-B06 計 0 session、VA-A04+VA-A01 只計 1；`758945692dc17a0b25ffe2c5258b4282dbf276df` 補齊未定價區域（含雙模型 5 個無費率 region）與少 1 微美元上限均拒絕                                                                          | `timeout 120s node --test tests/e2e/voice-audio/provider/preflight.test.mjs`（14/14）與 `tests/d2/voice-customer-service/budget-and-privacy.test.mjs`（5/5）皆 exit 0；Node `v22.23.2`                                                                                                    | 未查詢即時雲端牌價、未於受控端預留真實額度                         |
+| 驗收 3–4：去識別與純離線                         | `preflight.mjs` `scanObjectForDeniedPatterns`、`output` 白名單、`preflight.test.mjs` 測試 13 與全域 `fetch`/`Socket.connect` 攔截                                                                                       | 舊版 `cb9311b9` 對敏感欄位回傳 `invalid_request`；現行版統一回傳 `unsafe_output` 且不回顯內容；模組載入與全套測試網路呼叫 0 次                                                                                                                                | `timeout 120s node --test tests/e2e/voice-audio/provider/preflight.test.mjs` exit 0（14/14，fetch=0、TCP=0）；Node `v22.23.2`                                                                                                                                                             | 無 hosted 執行、真 SIP/RTP 通話、API/DB 寫入或 live 通過證據       |
+| 驗收 5：同版本交審及接回                         | PR #3893（`codex/voice-e2e-live-provider-001-dev` → `dev`）三檔 `write_scopes`、`README.md` 接線契約                                                                                                                    | `2db1c505`（已通過 CI 49120355842/49120355845）由 Codex2 R1 退修；新候選推送並鎖定後交回 Codex2 獨審                                                                                                                                                          | `check_commit_trailers.py`、`eslint`、`prettier --check`、`git diff --check` 皆 exit 0                                                                                                                                                                                                    | 新候選 hosted CI 待交審觸發、dev 合併後再回填原卡介面與 merge SHA  |
