@@ -23,6 +23,13 @@ def past(seconds):
     return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
 
 
+def fixture_git(root, *args):
+    return subprocess.check_output(
+        ["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", *args],
+        cwd=root, text=True, timeout=10,
+    ).strip()
+
+
 class Idle(unittest.TestCase):
     def setUp(self):
         self.state = {"workers": {}, "queue": {"events": {}}, "provider_pauses": {},
@@ -429,6 +436,8 @@ class Activation(unittest.TestCase):
         (self.runtime / "state.json").write_text(json.dumps(self.state))
 
     def git(self, *args, **kwargs):
+        if "--show-toplevel" in args:
+            return str(self.new)
         if "status" in args:
             return ""
         return "HEAD" if "--abbrev-ref" in args else self.task["merge_sha"]
@@ -532,6 +541,78 @@ class Activation(unittest.TestCase):
         self.assertEqual(self.starts, [self.old])
         self.assertEqual(self.link.resolve(), self.old)
 
+    def detached_target(self):
+        fixture_git(self.new, "init", "-q")
+        module = self.new / rel.PACKAGE / "control_plane/runtime/fixture.py"
+        module.parent.mkdir(parents=True)
+        module.write_text("# fixture\n")
+        fixture_git(self.new, "add", ".")
+        fixture_git(self.new, "commit", "-qm", "release")
+        fixture_git(self.new, "checkout", "-q", "--detach")
+        head = fixture_git(self.new, "rev-parse", "HEAD")
+        self.task["merge_sha"] = self.task["acceptance_evidence"]["review_ci_merge"]["merge_sha"] = head
+        self.board.write_text(json.dumps({"tasks": [self.task], "blockers": []}))
+        self.new = self.new.rename(self.new.parent / ("orchestrator-" + head[:12]))
+        rel.check_git.return_value = head
+
+        def git(*args, cwd, **kwargs):
+            if cwd == self.new:
+                return fixture_git(cwd, *args[1:])
+            return self.git(*args, **kwargs)
+        rel.run.side_effect = git
+        self.on_tick = self.heartbeat
+        return self.new / rel.PACKAGE / "control_plane/runtime/drift_fixture.py"
+
+    def heartbeat(self):
+        live = self.state["supervisor"]
+        live.update(pid=2, last_heartbeat_at=str(int(live["last_heartbeat_at"]) + 1))
+
+    def test_clean_detached_target_after_stop_is_selected(self):
+        self.detached_target()
+        self.activate()
+        self.assertEqual(self.starts, [self.new])
+        self.assertEqual(self.link.resolve(), self.new)
+        self.lifecycle._audit.assert_called_once()
+
+    def test_untracked_tool_during_stop_cancels(self):
+        drift = self.detached_target()
+        self.after_stop = lambda: drift.write_text("# new code\n")
+        self.assert_cancelled_before_selection()
+        self.assertTrue(drift.exists())
+
+    def test_ignored_tool_during_stop_cancels(self):
+        drift = self.detached_target()
+        (self.new / ".git/info/exclude").write_text(drift.name + "\n")
+        self.after_stop = lambda: drift.write_text("# ignored\n")
+        self.assert_cancelled_before_selection()
+
+    def test_newer_dev_tooling_during_stop_cancels(self):
+        def git(*args, **kwargs):
+            if self.stops and "origin/dev:" + rel.PACKAGE in args:
+                return "d" * 40
+            return self.git(*args, **kwargs)
+        rel.run.side_effect = git
+        self.on_tick = self.heartbeat
+        self.assert_cancelled_before_selection()
+
+    def test_reattached_head_during_stop_cancels(self):
+        self.detached_target()
+        self.after_stop = lambda: fixture_git(self.new, "checkout", "-qb", "other")
+        self.assert_cancelled_before_selection()
+
+    def test_new_commit_during_stop_cancels(self):
+        self.detached_target()
+        self.after_stop = lambda: fixture_git(self.new, "commit", "--allow-empty", "-qm", "replacement")
+        self.assert_cancelled_before_selection()
+
+    def test_retargeted_path_during_stop_cancels(self):
+        self.detached_target()
+        def replace():
+            moved = self.new.rename(self.new.parent / "moved")
+            self.new.symlink_to(moved)
+        self.after_stop = replace
+        self.assert_cancelled_before_selection()
+
     def test_reopen_during_stop_cancels(self):
         def reopen():
             with task_board_transaction(self.board):
@@ -573,11 +654,8 @@ class Activation(unittest.TestCase):
                 with path.open("a") as competing_writer, self.assertRaises(BlockingIOError, msg=str(path)):
                     fcntl.flock(competing_writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.select(*args, **kwargs)
-        def heartbeat():
-            live = self.state["supervisor"]
-            live.update(pid=2, last_heartbeat_at=str(int(live["last_heartbeat_at"]) + 1))
         self.lifecycle.select_release.side_effect = select
-        self.on_tick = heartbeat
+        self.on_tick = self.heartbeat
         self.activate()
         self.assertEqual(self.starts, [self.new])
         self.lifecycle._audit.assert_called_once()

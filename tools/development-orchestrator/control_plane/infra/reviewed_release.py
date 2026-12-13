@@ -91,8 +91,7 @@ def check_git(root, source, task):
     git("merge-base", "--is-ancestor", head, "origin/dev")
     current = run("git", "rev-parse", "HEAD", cwd=source)
     git("merge-base", "--is-ancestor", current, head)
-    require(git("rev-parse", head + ":" + PACKAGE) == git("rev-parse", "origin/dev:" + PACKAGE),
-            "newer tooling already merged")
+    check_current_tooling(root, head)
     require(git("rev-parse", current + ":" + PACKAGE) == git("rev-parse", head + "^1:" + PACKAGE),
             "intervening tooling requires coordinated release")
     paths = git("diff", "--name-only", head + "^1", head).splitlines()
@@ -195,6 +194,20 @@ def bridge(target, root):
             and "approval_prompt" in {t["name"] for t in replies[2]["result"]["tools"]}, "bridge unavailable")
 
 
+def verify_tree(target, head):
+    require(target.resolve() == target
+            and run("git", "rev-parse", "--show-toplevel", cwd=target) == str(target)
+            and run("git", "rev-parse", "HEAD", cwd=target) == head
+            and run("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=target) == "HEAD"
+            and not run("git", "status", "--porcelain", "--ignored", "--untracked-files=all",
+                        "--", PACKAGE, cwd=target), "release drift")
+
+
+def check_current_tooling(root, head):
+    require(run("git", "rev-parse", "origin/dev:" + PACKAGE, cwd=root)
+            == run("git", "rev-parse", head + ":" + PACKAGE, cwd=root), "newer tooling merged")
+
+
 def activate_reviewed(args, lifecycle):
     """One transient operation. Only the fixed service on this host is eligible."""
     import tempfile
@@ -213,17 +226,12 @@ def activate_reviewed(args, lifecycle):
         run("git", "worktree", "add", "--detach", "--lock", "--reason", "Reviewed tooling release",
             target, head, cwd=root, timeout=90)
 
-    def verify_tree():
-        require(run("git", "rev-parse", "HEAD", cwd=target) == head and
-                run("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=target) == "HEAD"
-                and not run("git", "status", "--porcelain", "--ignored", "--", PACKAGE, cwd=target),
-                "release drift")
-    verify_tree()
+    verify_tree(target, head)
     with tempfile.TemporaryDirectory(dir=root / ".local", prefix="release-test-") as tmp:
         env = isolated_environment(root, target, Path(tmp) / "status")
         ok, detail = lifecycle.verify_release(target, root, "origin/dev", env=env)
         require(ok, detail)
-    verify_tree()
+    verify_tree(target, head)
     bridge(target, root)
     require(head == check_git(root, source, task), "review changed")
     # Same lock as the supervisor tick. A new delivery during validation
@@ -231,8 +239,7 @@ def activate_reviewed(args, lifecycle):
     with (root / ".orchestrator/rollover.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         require(active.resolve() == source and head == reviewed_release(task), "stale target")
-        require(run("git", "rev-parse", "origin/dev:" + PACKAGE, cwd=root)
-                == run("git", "rev-parse", head + ":" + PACKAGE, cwd=root), "newer tooling merged")
+        check_current_tooling(root, head)
         check_idle(root, old_pid, task)
         switch_and_check(args, lifecycle, source, target, lock, detail, task)
 
@@ -247,6 +254,8 @@ def switch_and_check(args, lifecycle, source, target, lock, detail, task):
         with selection_transaction(root):
             require(active.resolve() == source, "selector changed")
             check_idle(root, 0, task)
+            check_current_tooling(root, task["merge_sha"])
+            verify_tree(target, task["merge_sha"])
             lifecycle.select_release(args, target, verified=True, expected=source.name)
             selected = True
         # Type=simple publishes MainPID before the first tick writes state.
