@@ -171,14 +171,19 @@ class DispatchSafetyTests(unittest.TestCase):
     def _chair_tick(self, seconds, *, approval=False, paused=False):
         self.seconds = seconds
         if approval:
-            item = {"approval_id": "A", "task_id": "T", "status": "pending", "created_at": common.utc_now()}
-            approval_repo.save_approval_state(self.config, {"pending": [item]})
+            self._add_approval("A")
         result = self.runner.run(self.config, runtime.SupervisorTickOptions(watch=True, manage_pid_file=False))
         self.assertTrue(result.saved)
         self.assertEqual(result.focus_mode, "execution")
         state = runtime.load_runtime_state(self.config)
         self.assertEqual(bool(state["provider_pauses"]), paused)
         return state
+
+    def _add_approval(self, approval_id):
+        approvals = approval_repo.load_approval_state(self.config)
+        approvals["pending"].append({"approval_id": approval_id, "task_id": "T", "status": "pending",
+                                     "created_at": common.utc_now()})
+        approval_repo.save_approval_state(self.config, approvals)
 
     def _assert_approval_worker(self, state, lane, starts):
         active = state["chair_review"]["active_review"]
@@ -489,6 +494,76 @@ class DispatchSafetyTests(unittest.TestCase):
             state = self._chair_tick(seconds)
             self.assertEqual(state["chair_review"]["active_review"], original)
             self._assert_approval_worker(state, "codex", 2)
+
+    def test_chair_approval_pending_through_backoff_tick(self):
+        original = self._chair_scheduled_retry()
+        state = self._chair_tick(66)
+        self.assertEqual(state["chair_review"]["active_review"], original)
+        self.spawn.assert_called_once()
+        state = self._chair_tick(130)
+        self.assertEqual(state["chair_review"]["active_review"], original)
+        self._assert_approval_worker(state, "codex", 2)
+
+    def test_chair_approval_resolved_during_backoff_tick(self):
+        original = self._chair_scheduled_retry()
+        runtime.resolve_approval(self.config, "A", decision="deny")
+        for seconds in (66, 130):
+            self._assert_retired_approval(self._chair_tick(seconds), original["queue_event_id"], 1)
+
+    def test_chair_approval_late_id_gets_fresh_briefing_on_retry(self):
+        original = self._chair_scheduled_retry()
+        runtime.resolve_approval(self.config, "A", decision="deny")
+        self._add_approval("B")
+        for seconds in (130, 132):
+            state = self._chair_tick(seconds)
+            active = state["chair_review"]["active_review"]
+            self.assertIsNotNone(active)
+            self.assertEqual(active["briefed_approval_ids"], ["B"])
+            self.assertNotIn(original["queue_event_id"], state["queue"]["events"])
+            self.assertEqual([w["queue_event_id"] for w in state["workers"].values() if w["status"] == "running"],
+                             [active["queue_event_id"]])
+            self.assertEqual(self.spawn.call_count, 2)
+
+    def test_chair_approval_resolved_between_selection_and_delivery(self):
+        self._chair_setup(secondary="old")
+        state = self._chair_tick(0, approval=True)
+        event_id = state["chair_review"]["active_review"]["queue_event_id"]
+        self.config = self._reload_primary()
+        self.seconds = 65
+        report = runtime.load_provider_report(self.config)
+        self.assertFalse(runtime.queue_chair_review(self.config, state, self.board, report))
+        runtime.resolve_approval(self.config, "A", decision="deny")
+        self.assertTrue(runtime.process_queue(self.config, state, report))
+        self.spawn.assert_not_called()
+        self.assertEqual(state["queue"]["events"][event_id]["status"], "completed")
+        runtime.prune_event_queue(self.config, state)
+        self._assert_retired_approval(state, event_id, 0)
+
+    def test_chair_approval_partially_resolved_briefing_keeps_original(self):
+        self._chair_setup(secondary="old")
+        self._add_approval("A")
+        self._add_approval("B")
+        original = self._chair_tick(0)["chair_review"]["active_review"]
+        self.assertEqual(original["briefed_approval_ids"], ["A", "B"])
+        runtime.resolve_approval(self.config, "B", decision="deny")
+        self._add_approval("C")
+        self.config = self._reload_primary()
+        state = self._chair_tick(65)
+        self.assertEqual(state["chair_review"]["active_review"], original)
+        self.assertEqual([w["queue_event_id"] for w in state["workers"].values()], [original["queue_event_id"]])
+        self.spawn.assert_called_once()
+
+    def test_chair_approval_resolved_while_running_keeps_worker(self):
+        self._chair_setup(rotation=1)
+        state = self._chair_tick(0, approval=True)
+        original = state["chair_review"]["active_review"]
+        worker, = state["workers"].values()
+        runtime.resolve_approval(self.config, "A", decision="deny")
+        state = self._chair_tick(2)
+        self.assertEqual(state["chair_review"]["active_review"], original)
+        self.assertEqual(state["workers"][worker["run_id"]]["status"], "running")
+        self.spawn.assert_called_once()
+        self.terminate.assert_not_called()
 
     def test_chair_approval_rotates_when_due_retry_fails_preflight(self):
         self._chair_setup(models=("old", "new"))
