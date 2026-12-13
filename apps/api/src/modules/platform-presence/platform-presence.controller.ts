@@ -80,6 +80,37 @@ export class PlatformPresenceController {
     return identity?.realm === "driver" || identity?.actorType === "driver_user";
   }
 
+  private hasWriteScope(identity: BootstrapRequestIdentity | null): boolean {
+    if (!identity) {
+      return false;
+    }
+    if (
+      !this.isDriverCaller(identity) &&
+      identity.realm !== "system" &&
+      identity.actorType !== "system"
+    ) {
+      return false;
+    }
+    const scopes = Array.isArray(identity.scopes) ? identity.scopes : [];
+    return (
+      scopes.includes("driver:write") ||
+      scopes.includes("driver:*") ||
+      scopes.includes("*")
+    );
+  }
+
+  private assertWritePermission(
+    identity: BootstrapRequestIdentity | null,
+  ): void {
+    if (!this.hasWriteScope(identity)) {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "DRIVER_WRITE_FORBIDDEN",
+        "Caller lacks driver:write permission for platform presence mutations.",
+      );
+    }
+  }
+
   @Get()
   @RequireRealms("system", "platform", "ops", "driver")
   @RequireScopes("driver:read")
@@ -98,7 +129,9 @@ export class PlatformPresenceController {
     // rows without an accountId (which fallback logic that checks
     // `presences.length` would treat as a bound account).
     const summary = this.isDriverCaller(identity)
-      ? await this.service.summaryWithBindableCatalog(driverId)
+      ? await this.service.summaryWithBindableCatalog(driverId, {
+          canWrite: this.hasWriteScope(identity),
+        })
       : await this.service.summaryForNonDriver(driverId);
     return toApiSuccessEnvelope<PlatformPresenceSummary>(summary, requestId);
   }
@@ -112,12 +145,14 @@ export class PlatformPresenceController {
     @Query("driverId") requestedDriverId?: string,
     @Headers("x-request-id") requestId?: string,
   ) {
+    this.assertWritePermission(identity);
     const driverId = this.resolveDriverId(identity, requestedDriverId);
 
     const rec = await this.service.bindAccount(
       driverId,
       body.platformCode,
       body.accountId ?? null,
+      { enforceDriverSelfService: this.isDriverCaller(identity) },
     );
     return toApiSuccessEnvelope(rec, requestId);
   }
@@ -131,9 +166,15 @@ export class PlatformPresenceController {
     @Query("driverId") requestedDriverId?: string,
     @Headers("x-request-id") requestId?: string,
   ) {
+    this.assertWritePermission(identity);
     const driverId = this.resolveDriverId(identity, requestedDriverId);
 
-    const rec = await this.service.unbindAccount(driverId, body.platformCode);
+    const rec = await this.service.unbindAccount(driverId, body.platformCode, {
+      expectedAccountId: body.expectedAccountId,
+      expectedBindingEpoch: body.expectedBindingEpoch,
+      reason: body.reason,
+      enforceDriverSelfService: this.isDriverCaller(identity),
+    });
     return toApiSuccessEnvelope(rec, requestId);
   }
 
@@ -146,12 +187,18 @@ export class PlatformPresenceController {
     @Query("driverId") requestedDriverId?: string,
     @Headers("x-request-id") requestId?: string,
   ) {
+    this.assertWritePermission(identity);
     const driverId = this.resolveDriverId(identity, requestedDriverId);
 
     const rec = await this.service.setOnline(
       driverId,
       body.platformCode,
       body.tokenExpiresAt,
+      {
+        expectedAccountId: body.expectedAccountId,
+        expectedBindingEpoch: body.expectedBindingEpoch,
+        enforceDriverSelfService: this.isDriverCaller(identity),
+      },
     );
     return toApiSuccessEnvelope(rec, requestId);
   }
@@ -165,9 +212,14 @@ export class PlatformPresenceController {
     @Query("driverId") requestedDriverId?: string,
     @Headers("x-request-id") requestId?: string,
   ) {
+    this.assertWritePermission(identity);
     const driverId = this.resolveDriverId(identity, requestedDriverId);
 
-    const rec = await this.service.setOffline(driverId, body.platformCode);
+    const rec = await this.service.setOffline(driverId, body.platformCode, {
+      expectedAccountId: body.expectedAccountId,
+      expectedBindingEpoch: body.expectedBindingEpoch,
+      enforceDriverSelfService: this.isDriverCaller(identity),
+    });
     return toApiSuccessEnvelope(rec, requestId);
   }
 
@@ -180,6 +232,7 @@ export class PlatformPresenceController {
     @Query("driverId") requestedDriverId?: string,
     @Headers("x-request-id") requestId?: string,
   ) {
+    this.assertWritePermission(identity);
     const driverId = this.resolveDriverId(identity, requestedDriverId);
 
     const rec = await this.service.setBusy(driverId, body.platformCode);
@@ -195,6 +248,7 @@ export class PlatformPresenceController {
     @Query("driverId") requestedDriverId?: string,
     @Headers("x-request-id") requestId?: string,
   ) {
+    this.assertWritePermission(identity);
     const driverId = this.resolveDriverId(identity, requestedDriverId);
 
     const rec = await this.service.recordHeartbeat(driverId, body.platformCode);

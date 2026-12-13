@@ -32,7 +32,7 @@ function makeController(sandboxAdapter?: SandboxAdapter) {
 
 describe("Driver platform binding gap at the origin/dev baseline", () => {
   it("has no persisted record, so the backend-owned 'not_bound' state used to be invisible", async () => {
-    const { controller } = makeController();
+    const { controller } = makeController(new SandboxAdapter());
     const summary = await controller.getSummary(driver);
     // Before this change, PlatformPresenceService.summary() only ever
     // returned rows the driver already had presence data for: a brand new
@@ -60,7 +60,7 @@ describe("Driver platform binding gap at the origin/dev baseline", () => {
   });
 
   it("rejects an online request before a sandbox account is bound", async () => {
-    const { controller } = makeController();
+    const { controller } = makeController(new SandboxAdapter());
     await expect(
       controller.setOnline(driver, { platformCode: "forwarder_sandbox" }),
     ).rejects.toMatchObject({ status: 409, code: "PLATFORM_ACCOUNT_NOT_BOUND" });
@@ -1405,7 +1405,7 @@ describe("PR #3875 review findings regression suite", () => {
     releaseOn();
     await expect(delayedOnPromise).rejects.toMatchObject({
       status: 409,
-      code: "PLATFORM_ACCOUNT_NOT_BOUND",
+      code: "PLATFORM_BINDING_CHANGED",
     });
     const afterOnRebindRow = rows.get(`${raceDriver}:forwarder_sandbox`)!;
     expect(afterOnRebindRow.online_status).toBe("offline");
@@ -2063,16 +2063,22 @@ describe("Round 10 Finding 1: driver-level suppression and ownedDispatchBlock in
     });
     expect(neverBoundHeld.data.ownedDispatchBlock).toBeNull();
 
-    // 2) Bind + setOnline(forwarder_sandbox) while incident hold is active -> bindingState is incident_hold and driverSuppression.incidentHeld is true
-    await controller.bindAccount(heldDriver, {
+    // 2) Bind while incident hold is active -> bindingState is incident_hold and driverSuppression.incidentHeld is true;
+    //    driver setOnline while held is rejected 409 PLATFORM_INCIDENT_HOLD, while pre-hold online transitions to incident_hold with go_offline available.
+    const boundWhileHeld = await controller.bindAccount(heldDriver, {
       platformCode: "forwarder_sandbox",
     });
-    const onlineWhileHeld = await controller.setOnline(heldDriver, {
-      platformCode: "forwarder_sandbox",
-    });
-    expect(onlineWhileHeld.data).toMatchObject({
+    expect(boundWhileHeld.data).toMatchObject({
       bindingState: "incident_hold",
       canReceiveOrders: false,
+    });
+    await expect(
+      controller.setOnline(heldDriver, {
+        platformCode: "forwarder_sandbox",
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_INCIDENT_HOLD",
     });
 
     // 3) Unbind while incident hold remains active -> catalog stays not_bound (not turned into bound/incident_hold), driverSuppression stays incidentHeld: true
@@ -2320,5 +2326,398 @@ describe("Round 10 Finding 3: isolates legacy unbound online rows from driver bi
         reauthRequired: true,
       }),
     );
+  });
+});
+
+describe("Round 11 Finding 1: binding identity/epoch check, maskedAccountId, and required unbind reason", () => {
+  it("rejects stale unbind/online/offline after another entry swaps A -> B or rebinds same account A -> A, preserving the newer binding", async () => {
+    const { controller } = makeController(new SandboxAdapter());
+    const d: BootstrapRequestIdentity = {
+      ...driver,
+      actorId: "driver-r11-f1-001",
+    };
+    const b = { platformCode: "forwarder_sandbox" as const };
+
+    // 1) Bind A and go online -> capture maskedAccountId and bindingEpoch E1
+    const boundA = await controller.bindAccount(d, {
+      ...b,
+      accountId: "sandbox-A1234",
+    });
+    expect(boundA.data.maskedAccountId).toBe("sa••••1234");
+    expect(typeof boundA.data.bindingEpoch).toBe("string");
+    const onlineA = await controller.setOnline(d, {
+      ...b,
+      expectedAccountId: boundA.data.accountId,
+      expectedBindingEpoch: boundA.data.bindingEpoch,
+    });
+    expect(onlineA.data).toMatchObject({
+      bindingState: "bound_online",
+      maskedAccountId: "sa••••1234",
+      bindingEpoch: boundA.data.bindingEpoch,
+    });
+
+    // 2) Another entry unbinds A and binds B -> B is bound_offline with epoch E2
+    await controller.unbindAccount(d, b);
+    const boundB = await controller.bindAccount(d, {
+      ...b,
+      accountId: "sandbox-B5678",
+    });
+    expect(boundB.data.bindingState).toBe("bound_offline");
+    expect(boundB.data.maskedAccountId).toBe("sa••••5678");
+    expect(boundB.data.bindingEpoch).not.toBe(boundA.data.bindingEpoch);
+
+    // 3) Stale unbind targeting A (accountId + E1) is rejected 409 PLATFORM_BINDING_CHANGED and leaves B untouched
+    await expect(
+      controller.unbindAccount(d, {
+        ...b,
+        expectedAccountId: "sandbox-A1234",
+        expectedBindingEpoch: boundA.data.bindingEpoch,
+        reason: "不再使用",
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_BINDING_CHANGED",
+    });
+
+    // Stale setOffline targeting A is also rejected 409 PLATFORM_BINDING_CHANGED
+    await expect(
+      controller.setOffline(d, {
+        ...b,
+        expectedAccountId: "sandbox-A1234",
+        expectedBindingEpoch: boundA.data.bindingEpoch,
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_BINDING_CHANGED",
+    });
+
+    const summaryAfterStale = await controller.getSummary(d);
+    expect(summaryAfterStale.data.presences[0]).toMatchObject({
+      accountId: "sandbox-B5678",
+      maskedAccountId: "sa••••5678",
+      bindingState: "bound_offline",
+      bindingEpoch: boundB.data.bindingEpoch,
+    });
+
+    // 4) Unbind B with blank/whitespace reason -> 400 PLATFORM_UNBIND_REASON_REQUIRED; valid reason succeeds
+    await expect(
+      controller.unbindAccount(d, {
+        ...b,
+        expectedAccountId: "sandbox-B5678",
+        expectedBindingEpoch: boundB.data.bindingEpoch,
+        reason: "   ",
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "PLATFORM_UNBIND_REASON_REQUIRED",
+    });
+
+    const unboundB = await controller.unbindAccount(d, {
+      ...b,
+      expectedAccountId: "sandbox-B5678",
+      expectedBindingEpoch: boundB.data.bindingEpoch,
+      reason: "切換回主帳號",
+    });
+    expect(unboundB.data).toMatchObject({
+      accountId: null,
+      maskedAccountId: null,
+      bindingEpoch: null,
+      bindingState: "not_bound",
+    });
+
+    // 5) Same-account rebind (A -> unbind -> A): old E1 fails 409 PLATFORM_BINDING_CHANGED, fresh E3 succeeds
+    const rebindA = await controller.bindAccount(d, {
+      ...b,
+      accountId: "sandbox-A1234",
+    });
+    expect(rebindA.data.bindingEpoch).not.toBe(boundA.data.bindingEpoch);
+
+    await expect(
+      controller.unbindAccount(d, {
+        ...b,
+        expectedAccountId: "sandbox-A1234",
+        expectedBindingEpoch: boundA.data.bindingEpoch,
+        reason: "過期畫面操作",
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_BINDING_CHANGED",
+    });
+
+    await expect(
+      controller.setOnline(d, {
+        ...b,
+        expectedAccountId: "sandbox-A1234",
+        expectedBindingEpoch: boundA.data.bindingEpoch,
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "PLATFORM_BINDING_CHANGED",
+    });
+
+    const summaryStillA = await controller.getSummary(d);
+    expect(summaryStillA.data.presences[0]).toMatchObject({
+      accountId: "sandbox-A1234",
+      bindingEpoch: rebindA.data.bindingEpoch,
+      bindingState: "bound_offline",
+    });
+
+    const validUnbindA = await controller.unbindAccount(d, {
+      ...b,
+      expectedAccountId: "sandbox-A1234",
+      expectedBindingEpoch: rebindA.data.bindingEpoch,
+      reason: "測試結束",
+    });
+    expect(validUnbindA.data.bindingState).toBe("not_bound");
+  });
+});
+
+describe("Round 11 Finding 2 & 3: driver online/offline controls, availableActions, adapter & permission enforcement", () => {
+  it("computes backend-authoritative availableActions across all states and enforces driver self-service, adapter presence, config, and write scope", async () => {
+    // 1) Absent adapter -> GET advertises no bindable platforms, no actions, and mutations reject 400
+    const noAdapterController = new PlatformPresenceController(
+      new PlatformPresenceService(),
+    );
+    const noAdapterSummary = await noAdapterController.getSummary(driver);
+    expect(noAdapterSummary.data.bindablePlatforms).toEqual([]);
+    await expect(
+      noAdapterController.bindAccount(driver, {
+        platformCode: "forwarder_sandbox",
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "PLATFORM_BINDING_UNSUPPORTED" });
+    await expect(
+      noAdapterController.setOnline(driver, {
+        platformCode: "forwarder_sandbox",
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "PLATFORM_BINDING_UNSUPPORTED" });
+
+    // 2) Self-service disabled via platform config -> GET returns driverSelfServiceBinding:false, availableActions:[], bindablePlatforms:[], mutations reject 403
+    const disabledService = new PlatformPresenceService(
+      undefined,
+      undefined,
+      undefined,
+      new SandboxAdapter(),
+      { driverSelfServiceBinding: { forwarder_sandbox: false } },
+    );
+    await disabledService.bindAccount("driver-r11-disabled", "forwarder_sandbox", "sandbox-D001");
+    const disabledController = new PlatformPresenceController(disabledService);
+    const disabledDriver: BootstrapRequestIdentity = {
+      ...driver,
+      actorId: "driver-r11-disabled",
+    };
+    const disabledSummary = await disabledController.getSummary(disabledDriver);
+    expect(disabledSummary.data.bindablePlatforms).toEqual([]);
+    expect(disabledSummary.data.presences[0]).toMatchObject({
+      driverSelfServiceBinding: false,
+      availableActions: [],
+    });
+    await expect(
+      disabledController.setOnline(disabledDriver, {
+        platformCode: "forwarder_sandbox",
+      }),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: "PLATFORM_SELF_SERVICE_DISABLED",
+    });
+    await expect(
+      disabledController.unbindAccount(disabledDriver, {
+        platformCode: "forwarder_sandbox",
+        reason: "試圖解除",
+      }),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: "PLATFORM_SELF_SERVICE_DISABLED",
+    });
+
+    // 3) Read-only driver (without driver:write) & ops caller -> availableActions:[], bindablePlatforms:[], mutations reject 403 DRIVER_WRITE_FORBIDDEN
+    let incidentHeld = false;
+    let onLeave = false;
+    let adapterHealthStatus: "healthy" | "degraded" | "down" = "healthy";
+    const repoStub = {
+      isEnabled: () => false,
+      hasActiveIncidentHold: async () => incidentHeld,
+    };
+    const forwarderStub = {
+      listAdapterHealth: () => [
+        {
+          platformCode: "forwarder_sandbox" as const,
+          status: adapterHealthStatus,
+          reason: adapterHealthStatus === "healthy" ? "ok" : "upstream_fault",
+          credentialStatus: "valid",
+          authStatus: "authenticated",
+          webhookStatus: "healthy",
+          rateLimitStatus: "ok",
+          lastError: null,
+          lastCheckedAt: "2026-12-13T10:00:00Z",
+          capabilitySummary: {
+            mode: "hybrid" as const,
+            productionStatus: "sandbox_only" as const,
+            supportsInboundWebhook: true,
+            supportsOutboundActions: true,
+            supportedWebhookEvents: [],
+            notes: [],
+          },
+        },
+      ],
+    };
+    const leaveStub = {
+      isDriverOnLeave: async () => onLeave,
+      assertDriverCanGoOnline: async () => {},
+    } as unknown as DriverLeaveService;
+
+    const fullService = new PlatformPresenceService(
+      repoStub as never,
+      forwarderStub as never,
+      leaveStub,
+      new SandboxAdapter(),
+    );
+    const fullController = new PlatformPresenceController(fullService);
+    const dId = "driver-r11-actions";
+    const fullDriver: BootstrapRequestIdentity = { ...driver, actorId: dId };
+    const readOnlyDriver: BootstrapRequestIdentity = {
+      ...driver,
+      actorId: dId,
+      scopes: ["driver:read"],
+    };
+    const opsUser: BootstrapRequestIdentity = {
+      authMode: "bootstrap_headers",
+      actorType: "ops_user",
+      actorId: "ops-r11",
+      realm: "ops",
+      tenantId: null,
+      roleFamilies: [],
+      roles: [],
+      scopes: ["driver:read"],
+    };
+
+    const readOnlyUnbound = await fullController.getSummary(readOnlyDriver);
+    expect(readOnlyUnbound.data.bindablePlatforms).toEqual([]);
+    await expect(
+      fullController.bindAccount(readOnlyDriver, {
+        platformCode: "forwarder_sandbox",
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "DRIVER_WRITE_FORBIDDEN" });
+
+    // Authorized driver not_bound -> bind action
+    const unboundSummary = await fullController.getSummary(fullDriver);
+    expect(unboundSummary.data.bindablePlatforms?.[0]).toMatchObject({
+      bindingState: "not_bound",
+      driverSelfServiceBinding: true,
+      availableActions: [{ action: "bind", enabled: true, riskLevel: "medium" }],
+    });
+
+    // Bind -> bound_offline -> go_online (enabled) + unbind (high risk, requiresReason)
+    const bound = await fullController.bindAccount(fullDriver, {
+      platformCode: "forwarder_sandbox",
+      accountId: "sandbox-R1100",
+    });
+    expect(bound.data.availableActions).toEqual([
+      { action: "go_online", enabled: true, riskLevel: "medium" },
+      { action: "unbind", enabled: true, requiresReason: true, riskLevel: "high" },
+    ]);
+
+    // Read-only driver & ops caller on bound record get availableActions: []
+    const readOnlyBound = await fullController.getSummary(readOnlyDriver);
+    expect(readOnlyBound.data.presences[0]?.availableActions).toEqual([]);
+    const opsBound = await fullController.getSummary(opsUser, dId);
+    expect(opsBound.data.presences[0]?.availableActions).toEqual([]);
+
+    // Go online -> bound_online -> go_offline (enabled) + unbind, and sandbox still isolated from owned dispatch
+    const online = await fullController.setOnline(fullDriver, {
+      platformCode: "forwarder_sandbox",
+      expectedAccountId: bound.data.accountId,
+      expectedBindingEpoch: bound.data.bindingEpoch,
+    });
+    expect(online.data).toMatchObject({
+      bindingState: "bound_online",
+      canReceiveOrders: true,
+      availableActions: [
+        { action: "go_offline", enabled: true, riskLevel: "medium" },
+        { action: "unbind", enabled: true, requiresReason: true, riskLevel: "high" },
+      ],
+    });
+    expect(await fullService.findDispatchBlockingPresence(dId)).toBeNull();
+
+    // Go offline -> bound_offline, keeps accountId
+    const offline = await fullController.setOffline(fullDriver, {
+      platformCode: "forwarder_sandbox",
+      expectedAccountId: online.data.accountId,
+      expectedBindingEpoch: online.data.bindingEpoch,
+    });
+    expect(offline.data).toMatchObject({
+      accountId: "sandbox-R1100",
+      bindingState: "bound_offline",
+      canReceiveOrders: false,
+      availableActions: [
+        { action: "go_online", enabled: true, riskLevel: "medium" },
+        { action: "unbind", enabled: true, requiresReason: true, riskLevel: "high" },
+      ],
+    });
+
+    // Suppressed / degraded / reauth states while offline -> go_online disabled with explicit reason & rejected on direct POST
+    incidentHeld = true;
+    const heldSummary = await fullController.getSummary(fullDriver);
+    expect(heldSummary.data.presences[0]).toMatchObject({
+      bindingState: "incident_hold",
+      availableActions: [
+        {
+          action: "go_online",
+          enabled: false,
+          disabledReasonCode: "INCIDENT_HOLD",
+          riskLevel: "medium",
+        },
+        { action: "unbind", enabled: true, requiresReason: true, riskLevel: "high" },
+      ],
+    });
+    await expect(
+      fullController.setOnline(fullDriver, {
+        platformCode: "forwarder_sandbox",
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "PLATFORM_INCIDENT_HOLD" });
+    incidentHeld = false;
+
+    onLeave = true;
+    const leaveSummary = await fullController.getSummary(fullDriver);
+    expect(leaveSummary.data.presences[0]?.availableActions?.[0]).toMatchObject({
+      action: "go_online",
+      enabled: false,
+      disabledReasonCode: "DRIVER_ON_LEAVE",
+    });
+    await expect(
+      fullController.setOnline(fullDriver, {
+        platformCode: "forwarder_sandbox",
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "PLATFORM_DRIVER_ON_LEAVE" });
+    onLeave = false;
+
+    adapterHealthStatus = "down";
+    const downSummary = await fullController.getSummary(fullDriver);
+    expect(downSummary.data.presences[0]?.availableActions?.[0]).toMatchObject({
+      action: "go_online",
+      enabled: false,
+      disabledReasonCode: "ADAPTER_UNAVAILABLE",
+    });
+    await expect(
+      fullController.setOnline(fullDriver, {
+        platformCode: "forwarder_sandbox",
+      }),
+    ).rejects.toMatchObject({ status: 503, code: "PLATFORM_ADAPTER_UNAVAILABLE" });
+    adapterHealthStatus = "healthy";
+
+    // Real platform remains read-only for driver caller
+    await fullService.setOnline(dId, "uber");
+    const uberStored = (await fullService.listForDriver(dId)).find(
+      (p) => p.platformCode === "uber",
+    )!;
+    uberStored.accountId = "uber-acct-r11";
+    const withUber = await fullController.getSummary(fullDriver);
+    const uberRec = withUber.data.presences.find((p) => p.platformCode === "uber");
+    expect(uberRec).toMatchObject({
+      driverSelfServiceBinding: false,
+      availableActions: [],
+    });
+    await expect(
+      fullController.setOffline(fullDriver, { platformCode: "uber" }),
+    ).rejects.toMatchObject({ status: 400, code: "PLATFORM_BINDING_UNSUPPORTED" });
   });
 });

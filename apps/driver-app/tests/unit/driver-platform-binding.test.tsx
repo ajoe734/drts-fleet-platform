@@ -12,6 +12,7 @@ vi.mock("react-native", () => ({
   ActivityIndicator: "ActivityIndicator",
   StyleSheet: { create: <T,>(style: T) => style },
   Text: "Text",
+  TextInput: "TextInput",
   TouchableOpacity: "TouchableOpacity",
   View: "View",
 }));
@@ -50,6 +51,10 @@ const notBoundSandbox = {
   status: "offline",
   bindingState: "not_bound",
   accountId: null,
+  maskedAccountId: null,
+  bindingEpoch: null,
+  driverSelfServiceBinding: true,
+  availableActions: [{ action: "bind", enabled: true, riskLevel: "medium" }],
   eligibility: "pending",
   reauthRequired: false,
   tokenExpiresAt: null,
@@ -64,6 +69,12 @@ const boundSandbox = {
   status: "offline",
   bindingState: "bound_offline",
   accountId: "sandbox-driver-binding-001",
+  maskedAccountId: "sa••••-001",
+  bindingEpoch: "epoch-binding-001",
+  availableActions: [
+    { action: "go_online", enabled: true, riskLevel: "medium" },
+    { action: "unbind", enabled: true, requiresReason: true, riskLevel: "high" },
+  ],
   eligibility: "eligible",
 };
 
@@ -101,6 +112,41 @@ function findBindButton(screen: Renderer) {
       node.type === "TouchableOpacity" &&
       typeof node.props.onPress === "function",
   );
+}
+
+function findButtonByLabel(screen: Renderer, label: string) {
+  return screen.root.findAll(
+    (node) =>
+      node.type === "TouchableOpacity" &&
+      typeof node.props.onPress === "function" &&
+      flattenChildren(node.props.children).includes(label),
+  )[0];
+}
+
+async function confirmBindAction(screen: Renderer) {
+  const openBtn = findButtonByLabel(screen, "綁定帳號");
+  await act(async () => {
+    (openBtn!.props.onPress as () => void)();
+  });
+  const confirmBtn = findButtonByLabel(screen, "確認綁定");
+  await act(async () => {
+    (confirmBtn!.props.onPress as () => void)();
+  });
+}
+
+async function confirmUnbindAction(screen: Renderer, reason = "不再使用") {
+  const openBtn = findButtonByLabel(screen, "解除綁定");
+  await act(async () => {
+    (openBtn!.props.onPress as () => void)();
+  });
+  const input = screen.root.findAll((node) => node.type === "TextInput")[0];
+  await act(async () => {
+    (input!.props.onChangeText as (v: string) => void)(reason);
+  });
+  const confirmBtn = findButtonByLabel(screen, "確認解除綁定");
+  await act(async () => {
+    (confirmBtn!.props.onPress as () => void)();
+  });
 }
 
 beforeEach(() => {
@@ -156,10 +202,7 @@ describe("PlatformBinding", () => {
 
     const screen = await mount();
     try {
-      const [bindButton] = findBindButton(screen);
-      await act(async () => {
-        (bindButton.props.onPress as () => void)();
-      });
+      await confirmBindAction(screen);
 
       expect(post).toHaveBeenCalledWith(
         "/api/platform-presence/bind",
@@ -190,10 +233,7 @@ describe("PlatformBinding", () => {
 
     const screen = await mount();
     try {
-      const [bindButton] = findBindButton(screen);
-      await act(async () => {
-        (bindButton.props.onPress as () => void)();
-      });
+      await confirmBindAction(screen);
       await act(async () => {
         await Promise.resolve();
         await Promise.resolve();
@@ -230,9 +270,7 @@ describe("PlatformBinding", () => {
         { status: 400, code: "PLATFORM_BINDING_UNSUPPORTED" },
       );
       post.mockRejectedValueOnce(definite400);
-      await act(async () => {
-        (findBindButton(screen)[0]!.props.onPress as () => void)();
-      });
+      await confirmBindAction(screen);
       await act(async () => {
         await Promise.resolve();
         await Promise.resolve();
@@ -466,10 +504,7 @@ describe("PlatformBinding", () => {
 
     const screen = await mount();
     try {
-      const [bindButton] = findBindButton(screen);
-      await act(async () => {
-        (bindButton.props.onPress as () => void)();
-      });
+      await confirmBindAction(screen);
 
       const texts = allTexts(screen);
       // Must NOT misreport the POST as "綁定失敗" and must NOT keep showing stale "綁定帳號"
@@ -669,10 +704,7 @@ describe("PlatformBinding", () => {
 
     const screen = await mount();
     try {
-      const [bindBtn] = findBindButton(screen);
-      await act(async () => {
-        (bindBtn.props.onPress as () => void)();
-      });
+      await confirmBindAction(screen);
       // Button is already open & says "解除綁定" from reconcilePresenceRecord.
       expect(allTexts(screen)).toContain("解除綁定");
 
@@ -683,10 +715,7 @@ describe("PlatformBinding", () => {
         presences: [notBoundSandbox],
         adapterStatuses: [],
       });
-      const [unbindBtn] = findBindButton(screen);
-      await act(async () => {
-        (unbindBtn.props.onPress as () => void)();
-      });
+      await confirmUnbindAction(screen, "測試解綁");
       expect(allTexts(screen)).toContain("綁定帳號");
 
       // Now deliver the stale post-bind GET (`bound_offline`). Must be ignored!

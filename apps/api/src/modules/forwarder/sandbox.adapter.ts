@@ -141,9 +141,13 @@ export class SandboxAdapter implements ForwarderAdapterInterface {
   async unbindAccount(input: {
     driverId: string;
     accountId: string | null;
+    reason?: string | null;
   }): Promise<{ acknowledged: true }> {
+    const reasonSuffix = input.reason?.trim()
+      ? ` (reason: ${input.reason.trim()})`
+      : "";
     this.logger.log(
-      `Sandbox unbind account ${input.accountId ?? ""} for driver ${input.driverId}.`,
+      `Sandbox unbind account ${input.accountId ?? ""} for driver ${input.driverId}${reasonSuffix}.`,
     );
     return { acknowledged: true };
   }

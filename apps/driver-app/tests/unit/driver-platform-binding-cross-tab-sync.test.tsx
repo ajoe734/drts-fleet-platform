@@ -90,12 +90,27 @@ type Renderer = ReactTestRenderer & {
 };
 
 function makeRecord(driverId: string, accountId: string | null) {
+  const masked =
+    accountId && accountId.length > 6
+      ? `${accountId.slice(0, 2)}••••${accountId.slice(-4)}`
+      : accountId
+        ? "••"
+        : null;
   return {
     driverId,
     platformCode: "forwarder_sandbox",
     status: "offline",
     bindingState: accountId ? "bound_offline" : "not_bound",
     accountId,
+    maskedAccountId: masked,
+    bindingEpoch: accountId ? `epoch-${driverId}` : null,
+    driverSelfServiceBinding: true,
+    availableActions: accountId
+      ? [
+          { action: "go_online", enabled: true, riskLevel: "medium" },
+          { action: "unbind", enabled: true, requiresReason: true, riskLevel: "high" },
+        ]
+      : [{ action: "bind", enabled: true, riskLevel: "medium" }],
     eligibility: accountId ? "eligible" : "pending",
     reauthRequired: false,
     tokenExpiresAt: null,
@@ -176,6 +191,50 @@ async function flush() {
   });
 }
 
+function getConfirmSubmitLabel(buttonLabel: string): string {
+  switch (buttonLabel) {
+    case "綁定帳號":
+      return "確認綁定";
+    case "解除綁定":
+      return "確認解除綁定";
+    case "上線":
+      return "確認切換平台上線";
+    case "下線":
+      return "確認切換平台下線";
+    default:
+      return buttonLabel;
+  }
+}
+
+async function openConfirmationPanel(
+  screen: Renderer,
+  buttonLabel: string,
+  reason = "切換帳號",
+) {
+  await act(async () => {
+    (findButtonByText(screen, buttonLabel).props.onPress as () => void)();
+  });
+  if (buttonLabel === "解除綁定") {
+    const inputs = screen.root.findAll((node) => node.type === "TextInput");
+    const input = inputs[inputs.length - 1]!;
+    await act(async () => {
+      (input.props.onChangeText as (v: string) => void)(reason);
+    });
+  }
+}
+
+async function triggerConfirmedPress(
+  screen: Renderer,
+  buttonLabel: string,
+  reason = "切換帳號",
+) {
+  await openConfirmationPanel(screen, buttonLabel, reason);
+  const confirmLabel = getConfirmSubmitLabel(buttonLabel);
+  await act(async () => {
+    (findButtonByText(screen, confirmLabel).props.onPress as () => void)();
+  });
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   mockState.currentDriverId = "driver-sync-001";
@@ -239,9 +298,7 @@ describe("Round 7 Finding 3: cross-tab platform binding synchronization & confli
       expect(visibleTexts(presenceScreen)).toContain("綁定帳號");
 
       // 1) Bind on Settings PlatformBinding -> mounted PlatformPresenceScreen immediately updates to bound_offline / 解除綁定.
-      await act(async () => {
-        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "綁定帳號");
       await flush();
 
       expect(visibleTexts(settingsBinding)).toContain("解除綁定");
@@ -250,9 +307,7 @@ describe("Round 7 Finding 3: cross-tab platform binding synchronization & confli
       expect(visibleTexts(presenceScreen)).toContain("離線");
 
       // 2) Unbind on mounted PlatformPresenceScreen -> mounted Settings PlatformBinding immediately updates to not_bound / 綁定帳號 (no 409 loop).
-      await act(async () => {
-        (findButtonByText(presenceScreen, "解除綁定").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(presenceScreen, "解除綁定");
       await flush();
 
       expect(visibleTexts(presenceScreen)).toContain("綁定帳號");
@@ -261,9 +316,7 @@ describe("Round 7 Finding 3: cross-tab platform binding synchronization & confli
       expect(visibleTexts(settingsBinding)).toContain("尚未綁定");
 
       // 3) Re-bind on Settings PlatformBinding succeeds cleanly with no 409.
-      await act(async () => {
-        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "綁定帳號");
       await flush();
       expect(mockState.accountsByDriver.get("driver-sync-001")).toBe("sandbox-driver-sync-001");
       expect(visibleTexts(settingsBinding)).toContain("解除綁定");
@@ -298,9 +351,7 @@ describe("Round 7 Finding 3: cross-tab platform binding synchronization & confli
       });
 
       // Meanwhile user binds via PlatformBinding while stale GET is still pending.
-      await act(async () => {
-        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "綁定帳號");
       await flush();
 
       expect(visibleTexts(settingsBinding)).toContain("解除綁定");
@@ -336,18 +387,14 @@ describe("Round 7 Finding 3: cross-tab platform binding synchronization & confli
 
       // External unbind happened without component knowing; tapping 解除綁定 hits 409 PLATFORM_ACCOUNT_NOT_BOUND.
       mockState.accountsByDriver.set("driver-sync-001", null);
-      await act(async () => {
-        (findButtonByText(settingsBinding, "解除綁定").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "解除綁定");
       await flush();
 
       // After 409, component must have refreshed from server truth to show 綁定帳號.
       expect(visibleTexts(settingsBinding)).toContain("綁定帳號");
 
       // Next tap binds cleanly without getting stuck in 409.
-      await act(async () => {
-        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "綁定帳號");
       await flush();
       expect(visibleTexts(settingsBinding)).toContain("解除綁定");
       expect(mockState.accountsByDriver.get("driver-sync-001")).toBe("sandbox-driver-sync-001");
@@ -362,17 +409,13 @@ describe("Round 7 Finding 3: cross-tab platform binding synchronization & confli
       try {
         expect(visibleTexts(presenceScreen)).toContain("綁定帳號");
         mockState.accountsByDriver.set("driver-sync-001", "sandbox-driver-sync-001");
-        await act(async () => {
-          (findButtonByText(presenceScreen, "綁定帳號").props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(presenceScreen, "綁定帳號");
         await flush();
 
         // After 409 PLATFORM_ACCOUNT_ALREADY_BOUND, PlatformPresenceScreen auto-refreshes to 解除綁定,
         // and the next tap unbinds cleanly.
         expect(visibleTexts(presenceScreen)).toContain("解除綁定");
-        await act(async () => {
-          (findButtonByText(presenceScreen, "解除綁定").props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(presenceScreen, "解除綁定");
         await flush();
         expect(visibleTexts(presenceScreen)).toContain("綁定帳號");
         expect(mockState.accountsByDriver.get("driver-sync-001")).toBeNull();
@@ -409,9 +452,7 @@ describe("Round 7 Finding 3: cross-tab platform binding synchronization & confli
       expect(visibleTexts(screenB)).toContain("綁定帳號");
 
       // Bind driver-B -> screenA (driver-A) must stay not_bound / 綁定帳號.
-      await act(async () => {
-        (findButtonByText(screenB, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(screenB, "綁定帳號");
       await flush();
 
       expect(visibleTexts(screenB)).toContain("解除綁定");
@@ -459,9 +500,11 @@ describe("Round 9 Findings 2 & 4: session generation isolation on cache-clear an
             }),
         );
 
+      await openConfirmationPanel(settingsBinding, "綁定帳號");
+      await openConfirmationPanel(presenceScreen, "綁定帳號");
       await act(async () => {
-        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-        (findButtonByText(presenceScreen, "綁定帳號").props.onPress as () => void)();
+        (findButtonByText(settingsBinding, "確認綁定").props.onPress as () => void)();
+        (findButtonByText(presenceScreen, "確認綁定").props.onPress as () => void)();
       });
 
       // Logout / clear protected cache while Driver A's POSTs are still in flight, then switch to unbound Driver B.
@@ -550,9 +593,11 @@ describe("Round 9 Findings 2 & 4: session generation isolation on cache-clear an
             }),
         );
 
+      await openConfirmationPanel(settingsBinding, "解除綁定");
+      await openConfirmationPanel(presenceScreen, "解除綁定");
       await act(async () => {
-        (findButtonByText(settingsBinding, "解除綁定").props.onPress as () => void)();
-        (findButtonByText(presenceScreen, "解除綁定").props.onPress as () => void)();
+        (findButtonByText(settingsBinding, "確認解除綁定").props.onPress as () => void)();
+        (findButtonByText(presenceScreen, "確認解除綁定").props.onPress as () => void)();
       });
 
       mockState.currentDriverId = "driver-B";
@@ -570,9 +615,7 @@ describe("Round 9 Findings 2 & 4: session generation isolation on cache-clear an
       expect(visibleTexts(presenceScreen)).toContain("綁定帳號");
 
       // Driver B starts a bind (in flight), then Driver A's held POSTs reject.
-      await act(async () => {
-        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "綁定帳號");
       await act(async () => {
         rejectUnbindSettingsA(new Error("old driver A failure"));
         rejectUnbindPresenceA(makeConflictError(409, "PLATFORM_ACCOUNT_NOT_BOUND", "old 409"));
@@ -624,9 +667,7 @@ describe("Round 9 Findings 2 & 4: session generation isolation on cache-clear an
 
     try {
       // Unbind on PlatformPresenceScreen while PlatformBinding's initial GET #1 is still in flight.
-      await act(async () => {
-        (findButtonByText(presenceScreen, "解除綁定").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(presenceScreen, "解除綁定");
       await flush();
       expect(visibleTexts(presenceScreen)).toContain("綁定帳號");
 
@@ -647,9 +688,7 @@ describe("Round 9 Findings 2 & 4: session generation isolation on cache-clear an
       expect(visibleTexts(settingsBinding)).not.toContain("解除綁定");
 
       // Tapping 綁定帳號 succeeds cleanly without 409.
-      await act(async () => {
-        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "綁定帳號");
       await flush();
       expect(visibleTexts(settingsBinding)).toContain("解除綁定");
       expect(visibleTexts(presenceScreen)).toContain("解除綁定");
@@ -681,9 +720,7 @@ describe("Round 9 Findings 2 & 4: session generation isolation on cache-clear an
       presenceScreen = create(<PlatformPresenceScreen />) as Renderer;
     });
     try {
-      await act(async () => {
-        (findButtonByText(settingsBinding, "解除綁定").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "解除綁定");
       await flush();
       expect(visibleTexts(settingsBinding)).toContain("綁定帳號");
 
@@ -737,8 +774,9 @@ describe("Round 9 Findings 2 & 4: session generation isolation on cache-clear an
       // Switch mock GET identity back to driver-iso-A before driver-iso-B binds,
       // while post still runs for driver-iso-B (capturing driver-iso-B on screenIsoB).
       mockState.currentDriverId = "driver-iso-B";
+      await openConfirmationPanel(screenIsoB, "綁定帳號");
       await act(async () => {
-        const bindB = findButtonByText(screenIsoB, "綁定帳號").props.onPress as () => void;
+        const bindB = findButtonByText(screenIsoB, "確認綁定").props.onPress as () => void;
         mockState.currentDriverId = "driver-iso-A";
         // Ensure post uses driver-iso-B for screenIsoB's bind, then GET uses driver-iso-A.
         post.mockImplementationOnce(async () => {
@@ -816,9 +854,7 @@ describe("Round 10 Finding 2: out-of-order cross-tab POST responses and uncertai
           }),
       );
 
-      await act(async () => {
-        (findButtonByText(settingsBinding, "解除綁定").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "解除綁定");
       expect(mockState.accountsByDriver.get("driver-sync-001")).toBeNull();
 
       // PlatformPresenceScreen focuses -> GET sees not_bound -> user taps 綁定帳號 -> POST + both tabs refresh to bound_offline.
@@ -828,9 +864,7 @@ describe("Round 10 Finding 2: out-of-order cross-tab POST responses and uncertai
       await flush();
       expect(visibleTexts(presenceScreen)).toContain("綁定帳號");
 
-      await act(async () => {
-        (findButtonByText(presenceScreen, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(presenceScreen, "綁定帳號");
       await flush();
       expect(mockState.accountsByDriver.get("driver-sync-001")).toBe(
         "sandbox-driver-sync-001",
@@ -898,9 +932,7 @@ describe("Round 10 Finding 2: out-of-order cross-tab POST responses and uncertai
           }),
       );
 
-      await act(async () => {
-        (findButtonByText(presenceScreen, "解除綁定").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(presenceScreen, "解除綁定");
 
       await act(async () => {
         for (const cb of focusCallbacks) cb();
@@ -908,9 +940,7 @@ describe("Round 10 Finding 2: out-of-order cross-tab POST responses and uncertai
       await flush();
       expect(visibleTexts(settingsBinding)).toContain("綁定帳號");
 
-      await act(async () => {
-        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "綁定帳號");
       await flush();
       expect(mockState.accountsByDriver.get("driver-sync-001")).toBe(
         "sandbox-driver-sync-001",
@@ -975,9 +1005,7 @@ describe("Round 10 Finding 2: out-of-order cross-tab POST responses and uncertai
             }),
         );
 
-        await act(async () => {
-          (findButtonByText(firstTab, "綁定帳號").props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(firstTab, "綁定帳號");
 
         await act(async () => {
           for (const cb of focusCallbacks) cb();
@@ -985,9 +1013,7 @@ describe("Round 10 Finding 2: out-of-order cross-tab POST responses and uncertai
         await flush();
         expect(visibleTexts(secondTab)).toContain("解除綁定");
 
-        await act(async () => {
-          (findButtonByText(secondTab, "解除綁定").props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(secondTab, "解除綁定");
         await flush();
         expect(mockState.accountsByDriver.get("driver-sync-001")).toBeNull();
         expect(visibleTexts(settingsBinding)).toContain("尚未綁定");
@@ -1047,13 +1073,9 @@ describe("Round 10 Finding 2: out-of-order cross-tab POST responses and uncertai
           }),
       );
 
-      await act(async () => {
-        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "綁定帳號");
 
-      await act(async () => {
-        (findButtonByText(presenceScreen, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(presenceScreen, "綁定帳號");
       await flush();
 
       expect(visibleTexts(settingsBinding)).toContain("解除綁定");
@@ -1120,9 +1142,7 @@ describe("Round 10b Finding 2: uncertain POST transport failure & 409-with-GET-f
       });
       getPlatformPresence.mockRejectedValueOnce(new Error("transient GET failure"));
 
-      await act(async () => {
-        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "綁定帳號");
       await flush();
 
       expect(mockState.bindCalls).toBe(1);
@@ -1160,9 +1180,7 @@ describe("Round 10b Finding 2: uncertain POST transport failure & 409-with-GET-f
         throw new Error("Request timeout");
       });
 
-      await act(async () => {
-        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "綁定帳號");
       await flush();
 
       expect(mockState.bindCalls).toBe(1);
@@ -1199,9 +1217,7 @@ describe("Round 10b Finding 2: uncertain POST transport failure & 409-with-GET-f
           .mockRejectedValueOnce(new Error("transient GET failure 1"))
           .mockRejectedValueOnce(new Error("transient GET failure 2"));
 
-        await act(async () => {
-          (findButtonByText(activeTab, "解除綁定").props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(activeTab, "解除綁定");
         await flush();
 
         expect(mockState.unbindCalls).toBe(1);
@@ -1249,9 +1265,7 @@ describe("Round 10b Finding 2: uncertain POST transport failure & 409-with-GET-f
         .mockRejectedValueOnce(new Error("transient GET failure 1"))
         .mockRejectedValueOnce(new Error("transient GET failure 2"));
 
-      await act(async () => {
-        (findButtonByText(settingsBinding, "解除綁定").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "解除綁定");
       await flush();
 
       expect(hasEnabledButton(settingsBinding, "解除綁定")).toBe(false);
@@ -1289,9 +1303,7 @@ describe("Round 10b Finding 2: uncertain POST transport failure & 409-with-GET-f
         .mockRejectedValueOnce(new Error("transient GET failure 1"))
         .mockRejectedValueOnce(new Error("transient GET failure 2"));
 
-      await act(async () => {
-        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "綁定帳號");
       await flush();
 
       expect(hasEnabledButton(settingsBinding, "綁定帳號")).toBe(false);
@@ -1346,9 +1358,11 @@ describe("Round 10b Finding 2: uncertain POST transport failure & 409-with-GET-f
             }),
         );
 
+      await openConfirmationPanel(presenceScreen, "解除綁定");
+      await openConfirmationPanel(settingsBinding, "解除綁定");
       await act(async () => {
-        (findButtonByText(presenceScreen, "解除綁定").props.onPress as () => void)();
-        (findButtonByText(settingsBinding, "解除綁定").props.onPress as () => void)();
+        (findButtonByText(presenceScreen, "確認解除綁定").props.onPress as () => void)();
+        (findButtonByText(settingsBinding, "確認解除綁定").props.onPress as () => void)();
       });
 
       // Deliver presence unbind success first, then settings 409 + fail the follow-up GETs once.
@@ -1406,9 +1420,7 @@ describe("Round 10b Finding 2: uncertain POST transport failure & 409-with-GET-f
         const getsBefore = getPlatformPresence.mock.calls.length;
         post.mockRejectedValueOnce(err);
 
-        await act(async () => {
-          (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(settingsBinding, "綁定帳號");
         await flush();
 
         expect(getPlatformPresence.mock.calls.length).toBe(getsBefore);
@@ -1443,9 +1455,7 @@ describe("Round 10b Finding 2: uncertain POST transport failure & 409-with-GET-f
             rejectDriverA = reject;
           }),
       );
-      await act(async () => {
-        (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(settingsBinding, "綁定帳號");
 
       mockState.currentDriverId = "driver-B";
       await act(async () => {
@@ -1493,9 +1503,7 @@ describe("Round 10b Finding 2: uncertain POST transport failure & 409-with-GET-f
       post.mockRejectedValueOnce(new Error("Request timeout"));
       getPlatformPresence.mockRejectedValueOnce(new Error("transient GET failure"));
 
-      await act(async () => {
-        (findButtonByText(screenA, "綁定帳號").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(screenA, "綁定帳號");
       await flush();
 
       expect(hasEnabledButton(screenA, "綁定帳號")).toBe(false);
@@ -1624,9 +1632,7 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
 
           const activeTab =
             initiator === "presence" ? presenceScreen : settingsBinding;
-          await act(async () => {
-            (findButtonByText(activeTab, "解除綁定").props.onPress as () => void)();
-          });
+          await triggerConfirmedPress(activeTab, "解除綁定");
           await flush();
 
           // Release delayed GET (still bound_online), then activate incident hold on backend.
@@ -1689,9 +1695,7 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
       });
       await flush();
       post.mockRejectedValueOnce(makeConflictError(403, "FORBIDDEN", "Forbidden"));
-      await act(async () => {
-        (findButtonByText(presenceControl, "解除綁定").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(presenceControl, "解除綁定");
       await flush();
       incidentHeld = true;
       const getsBefore = getPlatformPresence.mock.calls.length;
@@ -1763,9 +1767,7 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
         vi.advanceTimersByTime(15_000);
       });
       post.mockRejectedValueOnce(makeConflictError(403, "FORBIDDEN", "Forbidden"));
-      await act(async () => {
-        (findButtonByText(presenceScreen, "解除綁定").props.onPress as () => void)();
-      });
+      await triggerConfirmedPress(presenceScreen, "解除綁定");
       mockState.currentDriverId = "driver-sync-002";
       incidentHeld = false;
       await act(async () => {
@@ -1947,9 +1949,7 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
 
         expect(hasEnabledButton(settingsBinding, initialButton)).toBe(true);
 
-        await act(async () => {
-          (findButtonByText(settingsBinding, initialButton).props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(settingsBinding, initialButton);
 
         // Client aborts at 30_000ms; immediate GET returns OLD state before server write settles.
         await act(async () => {
@@ -2024,9 +2024,7 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
           const activeTab =
             initiator === "settings" ? settingsBinding : presenceScreen;
 
-          await act(async () => {
-            (findButtonByText(activeTab, initialButton).props.onPress as () => void)();
-          });
+          await triggerConfirmedPress(activeTab, initialButton);
 
           await act(async () => {
             vi.advanceTimersByTime(30_001);
@@ -2086,9 +2084,7 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
         const failurePrefix =
           direction === "bind" ? "綁定失敗" : "解除綁定失敗";
 
-        await act(async () => {
-          (findButtonByText(settingsBinding, initialButton).props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(settingsBinding, initialButton);
         await act(async () => {
           vi.advanceTimersByTime(30_001);
         });
@@ -2142,9 +2138,7 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
 
       try {
         const getsBefore = state.getCalls;
-        await act(async () => {
-          (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(settingsBinding, "綁定帳號");
         await flush();
 
         expect(state.postCalls).toBe(1);
@@ -2170,9 +2164,7 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
       await flush();
 
       try {
-        await act(async () => {
-          (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(settingsBinding, "綁定帳號");
         await act(async () => {
           vi.advanceTimersByTime(30_001);
         });
@@ -2227,9 +2219,7 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
         const failurePrefix =
           direction === "bind" ? "綁定失敗" : "解除綁定失敗";
 
-        await act(async () => {
-          (findButtonByText(presenceScreen, initialButton).props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(presenceScreen, initialButton);
 
         // At t=29s mount PlatformBinding with a delayed initial GET (driverId unknown at t=30_001ms).
         await act(async () => {
@@ -2324,9 +2314,7 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
         const failurePrefix =
           direction === "bind" ? "綁定失敗" : "解除綁定失敗";
 
-        await act(async () => {
-          (findButtonByText(presenceScreen, initialButton).props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(presenceScreen, initialButton);
 
         await act(async () => {
           vi.advanceTimersByTime(30_001);
@@ -2395,9 +2383,7 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
       await flush();
 
       try {
-        await act(async () => {
-          (findButtonByText(presenceScreen, "綁定帳號").props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(presenceScreen, "綁定帳號");
         await act(async () => {
           vi.advanceTimersByTime(30_001);
         });
@@ -2448,9 +2434,7 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
       await flush();
 
       try {
-        await act(async () => {
-          (findButtonByText(settingsBinding, "綁定帳號").props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(settingsBinding, "綁定帳號");
         await act(async () => {
           vi.advanceTimersByTime(30_001);
         });
@@ -2495,9 +2479,7 @@ describe("Round 10c Findings 1 & 2: in-flight GET tracking on overlapping 4xx an
       await flush();
 
       try {
-        await act(async () => {
-          (findButtonByText(presenceScreen, "綁定帳號").props.onPress as () => void)();
-        });
+        await triggerConfirmedPress(presenceScreen, "綁定帳號");
         await act(async () => {
           vi.advanceTimersByTime(30_001);
         });
@@ -2882,12 +2864,7 @@ describe("Round 10e: PlatformBinding focus-GET overlap with definite 4xx POST re
 
             // Tap 解除綁定 while focus GET is in flight -> POST rejects with definite 4xx.
             state.forcePostError = { ...rejection };
-            await act(async () => {
-              (
-                findButtonByText(settingsBinding, transition.buttonToTap).props
-                  .onPress as () => void
-              )();
-            });
+            await triggerConfirmedPress(settingsBinding, transition.buttonToTap);
             await flush();
 
             // Deliver the held focus GET, then advance 4 x 15s.
@@ -2951,12 +2928,7 @@ describe("Round 10e: PlatformBinding focus-GET overlap with definite 4xx POST re
             const getsBeforePost = state.getCalls;
 
             state.forcePostError = { ...rejection };
-            await act(async () => {
-              (
-                findButtonByText(settingsBinding, buttonLabel).props
-                  .onPress as () => void
-              )();
-            });
+            await triggerConfirmedPress(settingsBinding, buttonLabel);
             await flush();
 
             expect(state.postCalls).toBe(1);
@@ -3048,12 +3020,7 @@ describe("Round 10e: PlatformBinding focus-GET overlap with definite 4xx POST re
                 code: "FORBIDDEN",
                 message: "Forbidden",
               };
-              await act(async () => {
-                (
-                  findButtonByText(activeTab, transition.buttonToTap).props
-                    .onPress as () => void
-                )();
-              });
+              await triggerConfirmedPress(activeTab, transition.buttonToTap);
               await flush();
               expect(state.releaseHeldPostError).not.toBeNull();
 
@@ -3071,12 +3038,7 @@ describe("Round 10e: PlatformBinding focus-GET overlap with definite 4xx POST re
                 code: "FORBIDDEN",
                 message: "Forbidden",
               };
-              await act(async () => {
-                (
-                  findButtonByText(activeTab, transition.buttonToTap).props
-                    .onPress as () => void
-                )();
-              });
+              await triggerConfirmedPress(activeTab, transition.buttonToTap);
               await flush();
 
               state.releaseHeldGet?.();
@@ -3152,11 +3114,7 @@ describe("Round 10e: PlatformBinding focus-GET overlap with definite 4xx POST re
             code: "FORBIDDEN",
             message: "Forbidden",
           };
-          await act(async () => {
-            (
-              findButtonByText(tab, "解除綁定").props.onPress as () => void
-            )();
-          });
+          await triggerConfirmedPress(tab, "解除綁定");
           await flush();
           expect(state.getCalls).toBe(getsBefore);
           expect(visibleTexts(tab).join("\n")).toContain("解除綁定失敗");
@@ -3201,21 +3159,11 @@ describe("Round 10e: PlatformBinding focus-GET overlap with definite 4xx POST re
           code: "FORBIDDEN",
           message: "Forbidden",
         };
-        await act(async () => {
-          (
-            findButtonByText(settingsBinding, "綁定帳號").props
-              .onPress as () => void
-          )();
-        });
+        await triggerConfirmedPress(settingsBinding, "綁定帳號");
         await flush();
 
         // Meanwhile PlatformPresenceScreen successfully binds on the server.
-        await act(async () => {
-          (
-            findButtonByText(presenceScreen, "綁定帳號").props
-              .onPress as () => void
-          )();
-        });
+        await triggerConfirmedPress(presenceScreen, "綁定帳號");
         await flush();
         expect(state.bindingState).toBe("bound_offline");
         expect(visibleTexts(settingsBinding)).toContain("已綁定．離線");
@@ -3263,12 +3211,7 @@ describe("Round 10e: PlatformBinding focus-GET overlap with definite 4xx POST re
           code: "FORBIDDEN",
           message: "Forbidden",
         };
-        await act(async () => {
-          (
-            findButtonByText(settingsBinding, "解除綁定").props
-              .onPress as () => void
-          )();
-        });
+        await triggerConfirmedPress(settingsBinding, "解除綁定");
         await flush();
 
         // Logout / switch to Driver B (not_bound) before Driver A's GET & 403 settle.
@@ -3349,11 +3292,7 @@ describe("Round 10e: PlatformBinding focus-GET overlap with definite 4xx POST re
           code: "FORBIDDEN",
           message: "Forbidden",
         };
-        await act(async () => {
-          (
-            findButtonByText(screenB, "解除綁定").props.onPress as () => void
-          )();
-        });
+        await triggerConfirmedPress(screenB, "解除綁定");
         await flush();
         expect(state.getCalls).toBe(getsBeforeBPost);
 
@@ -3389,12 +3328,7 @@ describe("Round 10e: PlatformBinding focus-GET overlap with definite 4xx POST re
 
       try {
         state.holdTimeoutPost = true;
-        await act(async () => {
-          (
-            findButtonByText(settingsBinding, "綁定帳號").props
-              .onPress as () => void
-          )();
-        });
+        await triggerConfirmedPress(settingsBinding, "綁定帳號");
 
         state.failGetsWith503 = true;
         await act(async () => {

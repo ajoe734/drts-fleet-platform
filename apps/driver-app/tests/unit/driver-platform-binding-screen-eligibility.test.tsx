@@ -70,6 +70,10 @@ const notBoundSandbox = {
   status: "offline",
   bindingState: "not_bound",
   accountId: null,
+  maskedAccountId: null,
+  bindingEpoch: null,
+  driverSelfServiceBinding: true,
+  availableActions: [{ action: "bind", enabled: true, riskLevel: "medium" }],
   eligibility: "pending",
   reauthRequired: false,
   tokenExpiresAt: null,
@@ -78,6 +82,11 @@ const notBoundSandbox = {
   lastHeartbeatAt: null,
   updatedAt: "2026-12-12T08:00:00Z",
 };
+
+const boundUnbindActions = [
+  { action: "go_online", enabled: true, riskLevel: "medium" },
+  { action: "unbind", enabled: true, requiresReason: true, riskLevel: "high" },
+];
 
 async function mount(): Promise<Renderer> {
   let screen!: Renderer;
@@ -114,6 +123,38 @@ function findActionButtons(screen: Renderer) {
       typeof node.props.onPress === "function" &&
       !node.props.disabled,
   );
+}
+
+function findButtonByLabel(screen: Renderer, label: string) {
+  return findActionButtons(screen).find((node) =>
+    flattenChildren(node.props.children).includes(label),
+  );
+}
+
+async function confirmBind(screen: Renderer) {
+  const openBtn = findButtonByLabel(screen, "綁定帳號");
+  await act(async () => {
+    (openBtn!.props.onPress as () => void)();
+  });
+  const confirmBtn = findButtonByLabel(screen, "確認綁定");
+  await act(async () => {
+    (confirmBtn!.props.onPress as () => void)();
+  });
+}
+
+async function confirmUnbind(screen: Renderer, reason = "暫停使用") {
+  const openBtn = findButtonByLabel(screen, "解除綁定");
+  await act(async () => {
+    (openBtn!.props.onPress as () => void)();
+  });
+  const input = screen.root.findAll((node) => node.type === "TextInput")[0];
+  await act(async () => {
+    (input!.props.onChangeText as (v: string) => void)(reason);
+  });
+  const confirmBtn = findButtonByLabel(screen, "確認解除綁定");
+  await act(async () => {
+    (confirmBtn!.props.onPress as () => void)();
+  });
 }
 
 beforeEach(() => {
@@ -193,6 +234,9 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
       ...notBoundSandbox,
       bindingState: "bound_offline",
       accountId: "sandbox-driver-screen-001",
+      maskedAccountId: "sa••••-001",
+      bindingEpoch: "epoch-screen-001",
+      availableActions: boundUnbindActions,
       eligibility: "eligible",
     };
     getPlatformPresence.mockResolvedValueOnce({
@@ -209,20 +253,18 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
 
     const screen = await mount();
     try {
-      const unbindButtons = screen.root.findAll(
-        (node) =>
-          (node.type === "Pressable" || node.type === "TouchableOpacity") &&
-          typeof node.props.onPress === "function" &&
-          !node.props.disabled,
-      );
-      expect(unbindButtons.length).toBeGreaterThan(0);
-      await act(async () => {
-        (unbindButtons[unbindButtons.length - 1]!.props.onPress as () => void)();
-      });
+      await confirmUnbind(screen, "測試結束");
 
       expect(post).toHaveBeenCalledWith(
         "/api/platform-presence/unbind",
-        expect.objectContaining({ body: { platformCode: "forwarder_sandbox" } }),
+        expect.objectContaining({
+          body: {
+            platformCode: "forwarder_sandbox",
+            expectedAccountId: "sandbox-driver-screen-001",
+            expectedBindingEpoch: "epoch-screen-001",
+            reason: "測試結束",
+          },
+        }),
       );
       const texts = visibleText(screen);
       expect(texts.some((text) => text.includes("目前不符合派單資格"))).toBe(
@@ -392,6 +434,9 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
       ...notBoundSandbox,
       bindingState: "bound_offline",
       accountId: "sandbox-driver-screen-001",
+      maskedAccountId: "sa••••-001",
+      bindingEpoch: "epoch-screen-001",
+      availableActions: boundUnbindActions,
       eligibility: "eligible",
       canReceiveOrders: false,
     };
@@ -405,10 +450,7 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
 
     const screen = await mount();
     try {
-      const unbindButtons = findActionButtons(screen);
-      await act(async () => {
-        (unbindButtons[unbindButtons.length - 1]!.props.onPress as () => void)();
-      });
+      await confirmUnbind(screen, "測試解綁");
 
       const texts = visibleText(screen);
       expect(texts.some((t) => t.includes("解除綁定失敗"))).toBe(false);
@@ -425,6 +467,9 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
       ...notBoundSandbox,
       bindingState: "bound_offline",
       accountId: "sandbox-driver-screen-001",
+      maskedAccountId: "sa••••-001",
+      bindingEpoch: "epoch-screen-001",
+      availableActions: boundUnbindActions,
       eligibility: "eligible",
       canReceiveOrders: false,
     };
@@ -437,10 +482,7 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
 
     const screen = await mount();
     try {
-      const unbindButtons = findActionButtons(screen);
-      await act(async () => {
-        (unbindButtons[unbindButtons.length - 1]!.props.onPress as () => void)();
-      });
+      await confirmUnbind(screen, "測試失敗");
 
       const texts = visibleText(screen);
       expect(texts.some((t) => t.includes("unbind rejected"))).toBe(true);
@@ -461,6 +503,8 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
           status: "busy",
           bindingState: "not_bound",
           accountId: null,
+          driverSelfServiceBinding: false,
+          availableActions: [],
           eligibility: "eligible",
         },
         {
@@ -469,6 +513,8 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
           status: "online",
           bindingState: "not_bound",
           accountId: null,
+          driverSelfServiceBinding: false,
+          availableActions: [],
           eligibility: "eligible",
         },
       ],
@@ -570,6 +616,9 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
       ...notBoundSandbox,
       bindingState: "bound_offline",
       accountId: "sandbox-driver-screen-001",
+      maskedAccountId: "sa••••-001",
+      bindingEpoch: "epoch-screen-001",
+      availableActions: boundUnbindActions,
       eligibility: "eligible",
       canReceiveOrders: false,
     };
@@ -593,10 +642,7 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
 
     const screen = await mount();
     try {
-      const bindBtns = findActionButtons(screen);
-      await act(async () => {
-        (bindBtns[bindBtns.length - 1]!.props.onPress as () => void)();
-      });
+      await confirmBind(screen);
       expect(visibleText(screen)).toContain("解除綁定");
 
       // Also start a manual refresh while bound, and let it hang before unbind.
@@ -619,10 +665,7 @@ describe("PlatformPresenceScreen eligibility banner vs. the synthesized not_boun
         bindablePlatforms: [notBoundSandbox],
         adapterStatuses: [],
       });
-      const unbindBtns = findActionButtons(screen);
-      await act(async () => {
-        (unbindBtns[unbindBtns.length - 1]!.props.onPress as () => void)();
-      });
+      await confirmUnbind(screen, "測試亂序");
       expect(visibleText(screen)).toContain("綁定帳號");
 
       await act(async () => {

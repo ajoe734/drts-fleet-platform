@@ -1,4 +1,5 @@
 import type { PlatformCode } from "./platform-codes";
+import type { ResourceActionDescriptor } from "./ui-runtime";
 
 export type PlatformPresenceStatus = "online" | "offline" | "busy";
 
@@ -39,6 +40,14 @@ export interface PlatformPresenceRecord {
    * Always false for not_bound, bound_offline, incident_hold, suspended,
    * reauth_required, degraded, busy, or non-eligible records. */
   canReceiveOrders?: boolean;
+  /** Safely masked platform account identifier for UI presentation. */
+  maskedAccountId?: string | null;
+  /** Opaque backend binding instance epoch for optimistic concurrency checks. */
+  bindingEpoch?: string | null;
+  /** Backend-authoritative platform configuration flag (Q-DRV06). */
+  driverSelfServiceBinding?: boolean;
+  /** Backend-authoritative per-resource action descriptors (Q-X13 / amendment §3.1). */
+  availableActions?: ResourceActionDescriptor[];
 }
 
 /** Reason a driver's cross-platform presence blocks a new owned-fleet
@@ -95,10 +104,14 @@ export interface PlatformPresenceSummary {
 export interface SetPlatformOnlineCommand {
   platformCode: PlatformCode;
   tokenExpiresAt?: string | null;
+  expectedAccountId?: string | null;
+  expectedBindingEpoch?: string | null;
 }
 
 export interface SetPlatformOfflineCommand {
   platformCode: PlatformCode;
+  expectedAccountId?: string | null;
+  expectedBindingEpoch?: string | null;
 }
 
 export interface SetPlatformBusyCommand {
@@ -118,4 +131,7 @@ export interface BindPlatformAccountCommand {
 
 export interface UnbindPlatformAccountCommand {
   platformCode: PlatformCode;
+  expectedAccountId?: string | null;
+  expectedBindingEpoch?: string | null;
+  reason?: string | null;
 }

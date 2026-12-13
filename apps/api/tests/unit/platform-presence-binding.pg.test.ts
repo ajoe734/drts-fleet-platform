@@ -316,7 +316,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
       onlineIntercept.release();
       await expect(delayedOnline).rejects.toMatchObject({
         status: 409,
-        code: "PLATFORM_ACCOUNT_NOT_BOUND",
+        code: "PLATFORM_BINDING_CHANGED",
       });
 
       reread = await makeService(database).summary(driverId);
@@ -714,6 +714,99 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(summary.presences).toContainEqual(
         expect.objectContaining({
           platformCode: "forwarder_sandbox",
+          bindingState: "bound_offline",
+        }),
+      );
+    });
+
+    it("rejects stale expectedAccountId/expectedBindingEpoch unbind on real PG across different-account and same-account rebinds, preserving the newer binding", async () => {
+      const database = new DatabaseService();
+      databases.push(database);
+      const service = makeService(database);
+      const driverId = trackDriver(freshId("drv_pg_expected_binding"));
+
+      // 1) Bind A -> read epoch E1 -> unbind -> bind B -> stale unbind(A, E1) rejected 409 PLATFORM_BINDING_CHANGED
+      const boundA = await service.bindAccount(
+        driverId,
+        "forwarder_sandbox",
+        "sandbox-A1234",
+      );
+      expect(boundA.bindingEpoch).toBeTruthy();
+      expect(boundA.maskedAccountId).toBe("sa••••1234");
+
+      await service.unbindAccount(driverId, "forwarder_sandbox", {
+        expectedAccountId: "sandbox-A1234",
+        expectedBindingEpoch: boundA.bindingEpoch,
+        reason: "換綁另一個帳號",
+      });
+      const boundB = await service.bindAccount(
+        driverId,
+        "forwarder_sandbox",
+        "sandbox-B5678",
+      );
+
+      await expect(
+        service.unbindAccount(driverId, "forwarder_sandbox", {
+          expectedAccountId: "sandbox-A1234",
+          expectedBindingEpoch: boundA.bindingEpoch,
+          reason: "舊畫面解綁",
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "PLATFORM_BINDING_CHANGED",
+      });
+
+      let reread = await makeService(database).summary(driverId);
+      expect(reread.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          accountId: "sandbox-B5678",
+          bindingEpoch: boundB.bindingEpoch,
+          bindingState: "bound_offline",
+        }),
+      );
+
+      // 2) Unbind B with blank reason rejected 400; valid unbind succeeds -> rebind A (new epoch E3) -> stale E1 unbind rejected 409
+      await expect(
+        service.unbindAccount(driverId, "forwarder_sandbox", {
+          expectedAccountId: "sandbox-B5678",
+          expectedBindingEpoch: boundB.bindingEpoch,
+          reason: " ",
+        }),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "PLATFORM_UNBIND_REASON_REQUIRED",
+      });
+
+      await service.unbindAccount(driverId, "forwarder_sandbox", {
+        expectedAccountId: "sandbox-B5678",
+        expectedBindingEpoch: boundB.bindingEpoch,
+        reason: "恢復 A",
+      });
+      const reboundA = await service.bindAccount(
+        driverId,
+        "forwarder_sandbox",
+        "sandbox-A1234",
+      );
+      expect(reboundA.bindingEpoch).not.toBe(boundA.bindingEpoch);
+
+      await expect(
+        service.unbindAccount(driverId, "forwarder_sandbox", {
+          expectedAccountId: "sandbox-A1234",
+          expectedBindingEpoch: boundA.bindingEpoch,
+          reason: "舊畫面重複解綁",
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "PLATFORM_BINDING_CHANGED",
+      });
+
+      reread = await makeService(database).summary(driverId);
+      expect(reread.presences).toContainEqual(
+        expect.objectContaining({
+          platformCode: "forwarder_sandbox",
+          accountId: "sandbox-A1234",
+          bindingEpoch: reboundA.bindingEpoch,
           bindingState: "bound_offline",
         }),
       );

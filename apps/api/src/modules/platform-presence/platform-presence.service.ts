@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { HttpStatus, Injectable, Logger, Optional } from "@nestjs/common";
+import { HttpStatus, Inject, Injectable, Logger, Optional } from "@nestjs/common";
 import type {
   AdapterHealthRecord,
   PlatformEligibility,
@@ -9,6 +9,7 @@ import type {
   PlatformPresenceDispatchBlock,
   PlatformPresenceRecord,
   PlatformPresenceSummary,
+  ResourceActionDescriptor,
 } from "@drts/contracts";
 import { PLATFORM_CODE_REGISTRY } from "@drts/contracts";
 import { ApiRequestError } from "../../common/api-envelope";
@@ -49,6 +50,13 @@ const sharedMemoryTokens = new WeakMap<
   Map<string, PresenceConcurrencyToken>
 >();
 
+export const PLATFORM_PRESENCE_SELF_SERVICE_CONFIG =
+  "PLATFORM_PRESENCE_SELF_SERVICE_CONFIG";
+
+export interface PlatformPresenceSelfServiceConfig {
+  driverSelfServiceBinding?: Partial<Record<PlatformCode, boolean>>;
+}
+
 @Injectable()
 export class PlatformPresenceService {
   private readonly logger = new Logger(PlatformPresenceService.name);
@@ -62,6 +70,9 @@ export class PlatformPresenceService {
     // Nest must resolve the leave authority in the application graph.
     private readonly driverLeaveService?: DriverLeaveService,
     @Optional() private readonly sandboxAdapter?: SandboxAdapter,
+    @Optional()
+    @Inject(PLATFORM_PRESENCE_SELF_SERVICE_CONFIG)
+    private readonly selfServiceConfig?: PlatformPresenceSelfServiceConfig,
   ) {}
 
   private dbEnabled(): boolean {
@@ -448,15 +459,32 @@ export class PlatformPresenceService {
     return record;
   }
 
-  // Platforms with a confirmed bind/unbind flow (currently only the
-  // forwarder sandbox); other platform codes have no adapter wired for
-  // account confirmation yet, so presence on them is not gated on binding.
+  // Platforms with a confirmed bind/unbind flow (currently only an injected
+  // forwarder sandbox with self-service binding enabled); other platform codes
+  // have no adapter wired for account confirmation yet.
+  private isDriverSelfServiceBindingEnabled(
+    platformCode: PlatformCode,
+  ): boolean {
+    if (!this.resolveBindableAdapter(platformCode)) {
+      return false;
+    }
+    return (
+      this.selfServiceConfig?.driverSelfServiceBinding?.[platformCode] !== false
+    );
+  }
+
   private bindableAdapterPlatformCodes(): PlatformCode[] {
-    return [this.sandboxAdapter?.platformCode ?? FORWARDER_SANDBOX_PLATFORM_CODE];
+    return this.sandboxAdapter &&
+      this.isDriverSelfServiceBindingEnabled(this.sandboxAdapter.platformCode)
+      ? [this.sandboxAdapter.platformCode]
+      : [];
   }
 
   private requiresAccountBinding(platformCode: PlatformCode): boolean {
-    return this.bindableAdapterPlatformCodes().includes(platformCode);
+    return (
+      platformCode === FORWARDER_SANDBOX_PLATFORM_CODE ||
+      this.sandboxAdapter?.platformCode === platformCode
+    );
   }
 
   private resolveBindableAdapter(platformCode: PlatformCode): SandboxAdapter | null {
@@ -465,10 +493,127 @@ export class PlatformPresenceService {
       : null;
   }
 
+  private assertDriverSelfServiceAllowed(
+    driverId: string,
+    platformCode: PlatformCode,
+  ): SandboxAdapter {
+    const adapter = this.resolveBindableAdapter(platformCode);
+    if (!adapter) {
+      throw new ApiRequestError(
+        HttpStatus.BAD_REQUEST,
+        "PLATFORM_BINDING_UNSUPPORTED",
+        `Self-service binding and presence control is not available for platform ${platformCode}.`,
+        { driverId, platformCode },
+      );
+    }
+    if (!this.isDriverSelfServiceBindingEnabled(platformCode)) {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "PLATFORM_SELF_SERVICE_DISABLED",
+        `Driver self-service control is disabled for platform ${platformCode}.`,
+        { driverId, platformCode },
+      );
+    }
+    return adapter;
+  }
+
+  private assertExpectedBinding(
+    driverId: string,
+    platformCode: PlatformCode,
+    existingAccountId: string,
+    existingToken: PresenceConcurrencyToken | undefined,
+    expected?: {
+      expectedAccountId?: string | null;
+      expectedBindingEpoch?: string | null;
+    },
+  ): void {
+    if (expected?.expectedAccountId !== undefined) {
+      const targetAccountId = expected.expectedAccountId?.trim() || null;
+      if (!targetAccountId || existingAccountId !== targetAccountId) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "PLATFORM_BINDING_CHANGED",
+          `The bound ${platformCode} account has changed. Reload and confirm the current account before continuing.`,
+          {
+            driverId,
+            platformCode,
+            expectedAccountId: targetAccountId,
+            currentAccountId: existingAccountId,
+            expectedBindingEpoch: expected.expectedBindingEpoch ?? null,
+            currentBindingEpoch: existingToken?.bindingEpoch ?? null,
+          },
+        );
+      }
+    }
+    if (expected?.expectedBindingEpoch !== undefined) {
+      const targetEpoch = expected.expectedBindingEpoch?.trim() || null;
+      const currentEpoch = existingToken?.bindingEpoch ?? null;
+      if (targetEpoch !== currentEpoch) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "PLATFORM_BINDING_CHANGED",
+          `The bound ${platformCode} session has changed. Reload and confirm the current account before continuing.`,
+          {
+            driverId,
+            platformCode,
+            expectedAccountId: expected.expectedAccountId ?? null,
+            currentAccountId: existingAccountId,
+            expectedBindingEpoch: targetEpoch,
+            currentBindingEpoch: currentEpoch,
+          },
+        );
+      }
+    }
+  }
+
+  private maskAccountId(accountId: string | null | undefined): string | null {
+    const trimmed = accountId?.trim();
+    if (!trimmed) {
+      return null;
+    }
+    if (trimmed.length <= 2) {
+      return "••";
+    }
+    if (trimmed.length <= 6) {
+      return `${trimmed.slice(0, 1)}•••${trimmed.slice(-2)}`;
+    }
+    return `${trimmed.slice(0, 2)}••••${trimmed.slice(-4)}`;
+  }
+
+  private async throwBindingConflictAfterFailedWrite(
+    driverId: string,
+    platformCode: PlatformCode,
+    notBoundMessage: string,
+  ): Promise<never> {
+    const latest = (await this.listStoredForDriver(driverId)).find(
+      (r) => r.platformCode === platformCode,
+    );
+    const latestAccountId = latest?.accountId?.trim() || null;
+    if (latestAccountId) {
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "PLATFORM_BINDING_CHANGED",
+        `The bound ${platformCode} account has changed. Reload and confirm the current account before continuing.`,
+        {
+          driverId,
+          platformCode,
+          currentAccountId: latestAccountId,
+          currentBindingEpoch: this.getConcurrencyToken(latest)?.bindingEpoch ?? null,
+        },
+      );
+    }
+    return this.throwNotBound(driverId, platformCode, notBoundMessage);
+  }
+
   async setOnline(
     driverId: string,
     platformCode: PlatformCode,
     tokenExpiresAt?: string | null,
+    options?: {
+      expectedAccountId?: string | null;
+      expectedBindingEpoch?: string | null;
+      enforceDriverSelfService?: boolean;
+    },
   ): Promise<PlatformPresenceRecord> {
     const providedTokenExpiresAt = this.parseOptionalTokenExpiresAt(
       tokenExpiresAt,
@@ -476,6 +621,9 @@ export class PlatformPresenceService {
       platformCode,
     );
     return this.runExclusive(driverId, platformCode, async () => {
+      if (options?.enforceDriverSelfService) {
+        this.assertDriverSelfServiceAllowed(driverId, platformCode);
+      }
       await this.driverLeaveService?.assertDriverCanGoOnline(driverId);
       const existing = (await this.listStoredForDriver(driverId)).find(
         (r) => r.platformCode === platformCode,
@@ -492,7 +640,72 @@ export class PlatformPresenceService {
       }
 
       const existingToken = this.getConcurrencyToken(existing);
+      if (existingAccountId) {
+        this.assertExpectedBinding(
+          driverId,
+          platformCode,
+          existingAccountId,
+          existingToken,
+          options,
+        );
+      }
       const suspensionContext = await this.resolveSuspensionContext(driverId);
+      const adapterStatus = this.mapAdapterStatus(
+        platformCode,
+        this.listAdapterHealthSafely(),
+      );
+      if (options?.enforceDriverSelfService) {
+        if (suspensionContext.incidentHeld) {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "PLATFORM_INCIDENT_HOLD",
+            `Platform ${platformCode} cannot go online while an incident hold is active.`,
+            { driverId, platformCode },
+          );
+        }
+        if (suspensionContext.onLeave) {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "PLATFORM_DRIVER_ON_LEAVE",
+            `Platform ${platformCode} cannot go online while on leave.`,
+            { driverId, platformCode },
+          );
+        }
+        if (existing?.eligibility === "ineligible") {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "PLATFORM_DRIVER_INELIGIBLE",
+            `Driver is not eligible to go online on ${platformCode}.`,
+            { driverId, platformCode },
+          );
+        }
+        if (
+          adapterStatus.status === "degraded" ||
+          adapterStatus.status === "down"
+        ) {
+          throw new ApiRequestError(
+            HttpStatus.SERVICE_UNAVAILABLE,
+            "PLATFORM_ADAPTER_UNAVAILABLE",
+            `Platform ${platformCode} adapter is currently ${adapterStatus.status}.`,
+            { driverId, platformCode, adapterStatus: adapterStatus.status },
+          );
+        }
+        const renewsToken =
+          providedTokenExpiresAt !== null &&
+          !this.computeReauthRequired(providedTokenExpiresAt);
+        if (
+          existing?.status === "offline" &&
+          this.computeEffectiveReauthRequired(existing) &&
+          !renewsToken
+        ) {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "PLATFORM_REAUTH_REQUIRED",
+            `Re-authenticate ${platformCode} before going online.`,
+            { driverId, platformCode },
+          );
+        }
+      }
 
       const nowIso = isoNow();
       let saved: PlatformPresenceRecord | null;
@@ -539,13 +752,15 @@ export class PlatformPresenceService {
         });
       }
       if (!saved) {
-        this.throwNotBound(
+        await this.throwBindingConflictAfterFailedWrite(
           driverId,
           platformCode,
           `Bind a ${platformCode} account before going online.`,
         );
       }
-      return this.attachBindingState(saved, suspensionContext);
+      return this.attachBindingState(saved, suspensionContext, {
+        canWrite: true,
+      });
     });
   }
 
@@ -553,9 +768,14 @@ export class PlatformPresenceService {
     driverId: string,
     platformCode: PlatformCode,
     accountId: string | null,
+    options?: {
+      enforceDriverSelfService?: boolean;
+    },
   ): Promise<PlatformPresenceRecord> {
     return this.runExclusive(driverId, platformCode, async () => {
-      const adapter = this.resolveBindableAdapter(platformCode);
+      const adapter = options?.enforceDriverSelfService
+        ? this.assertDriverSelfServiceAllowed(driverId, platformCode)
+        : this.resolveBindableAdapter(platformCode);
       if (!adapter) {
         throw new ApiRequestError(
           HttpStatus.BAD_REQUEST,
@@ -614,7 +834,9 @@ export class PlatformPresenceService {
         );
         const latestAccountId = latest?.accountId?.trim() || null;
         if (latest && latestAccountId === confirmed.accountId) {
-          return this.attachBindingState(latest, suspensionContext);
+          return this.attachBindingState(latest, suspensionContext, {
+            canWrite: true,
+          });
         }
         if (latestAccountId && latestAccountId !== confirmed.accountId) {
           throw new ApiRequestError(
@@ -657,14 +879,18 @@ export class PlatformPresenceService {
 
       const bound = await this.persistFirstBind(cleanRecord);
       if (bound) {
-        return this.attachBindingState(bound, suspensionContext);
+        return this.attachBindingState(bound, suspensionContext, {
+          canWrite: true,
+        });
       }
 
       const latest = (await this.listStoredForDriver(driverId)).find(
         (r) => r.platformCode === platformCode,
       );
       if (latest?.accountId?.trim() === confirmed.accountId) {
-        return this.attachBindingState(latest, suspensionContext);
+        return this.attachBindingState(latest, suspensionContext, {
+          canWrite: true,
+        });
       }
       throw new ApiRequestError(
         HttpStatus.CONFLICT,
@@ -678,6 +904,12 @@ export class PlatformPresenceService {
   async unbindAccount(
     driverId: string,
     platformCode: PlatformCode,
+    options?: {
+      expectedAccountId?: string | null;
+      expectedBindingEpoch?: string | null;
+      reason?: string | null;
+      enforceDriverSelfService?: boolean;
+    },
   ): Promise<PlatformPresenceRecord> {
     return this.runExclusive(driverId, platformCode, async () => {
       // Reject exactly like bindAccount for a platform with no confirmed
@@ -685,7 +917,9 @@ export class PlatformPresenceService {
       // path this service controls (bindAccount, or a pre-existing legacy
       // row), and unbind must not be laxer than bind about which platforms
       // it will act on.
-      const adapter = this.resolveBindableAdapter(platformCode);
+      const adapter = options?.enforceDriverSelfService
+        ? this.assertDriverSelfServiceAllowed(driverId, platformCode)
+        : this.resolveBindableAdapter(platformCode);
       if (!adapter) {
         throw new ApiRequestError(
           HttpStatus.BAD_REQUEST,
@@ -693,6 +927,20 @@ export class PlatformPresenceService {
           `Account binding is not available for platform ${platformCode}.`,
           { driverId, platformCode },
         );
+      }
+
+      let trimmedReason: string | undefined;
+      if (options?.reason !== undefined) {
+        trimmedReason =
+          typeof options.reason === "string" ? options.reason.trim() : "";
+        if (!trimmedReason) {
+          throw new ApiRequestError(
+            HttpStatus.BAD_REQUEST,
+            "PLATFORM_UNBIND_REASON_REQUIRED",
+            `A non-empty reason is required to unbind ${platformCode}.`,
+            { driverId, platformCode },
+          );
+        }
       }
 
       const existing = (await this.listStoredForDriver(driverId)).find(
@@ -708,12 +956,24 @@ export class PlatformPresenceService {
         );
       }
 
+      this.assertExpectedBinding(
+        driverId,
+        platformCode,
+        existingAccountId,
+        existingToken,
+        options,
+      );
+
       // Resolve suspension signals before mutating adapter or DB state so a
       // transient read failure never leaves an unbind persisted while the
       // endpoint reports failure.
       const suspensionContext = await this.resolveSuspensionContext(driverId);
 
-      await adapter.unbindAccount({ driverId, accountId: existingAccountId });
+      await adapter.unbindAccount({
+        driverId,
+        accountId: existingAccountId,
+        ...(trimmedReason ? { reason: trimmedReason } : {}),
+      });
 
       // Unbinding also takes the platform offline: an "online" status with no
       // bound account is meaningless, and the driver can no longer be live on
@@ -738,21 +998,31 @@ export class PlatformPresenceService {
         existingToken,
       );
       if (!saved) {
-        this.throwNotBound(
+        await this.throwBindingConflictAfterFailedWrite(
           driverId,
           platformCode,
           `No ${platformCode} account is bound for this driver.`,
         );
       }
-      return this.attachBindingState(saved, suspensionContext);
+      return this.attachBindingState(saved, suspensionContext, {
+        canWrite: true,
+      });
     });
   }
 
   async setOffline(
     driverId: string,
     platformCode: PlatformCode,
+    options?: {
+      expectedAccountId?: string | null;
+      expectedBindingEpoch?: string | null;
+      enforceDriverSelfService?: boolean;
+    },
   ): Promise<PlatformPresenceRecord> {
     return this.runExclusive(driverId, platformCode, async () => {
+      if (options?.enforceDriverSelfService) {
+        this.assertDriverSelfServiceAllowed(driverId, platformCode);
+      }
       const existing = (await this.listStoredForDriver(driverId)).find(
         (r) => r.platformCode === platformCode,
       );
@@ -765,6 +1035,23 @@ export class PlatformPresenceService {
           driverId,
           platformCode,
           `Bind a ${platformCode} account before going offline.`,
+        );
+      }
+      if (existingAccountId) {
+        this.assertExpectedBinding(
+          driverId,
+          platformCode,
+          existingAccountId,
+          existingToken,
+          options,
+        );
+      }
+      if (options?.enforceDriverSelfService && existing?.status === "busy") {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "PLATFORM_DRIVER_BUSY",
+          `Platform ${platformCode} cannot go offline while a trip is active.`,
+          { driverId, platformCode },
         );
       }
 
@@ -798,13 +1085,15 @@ export class PlatformPresenceService {
             updatedAt: nowIso,
           });
       if (!saved) {
-        this.throwNotBound(
+        await this.throwBindingConflictAfterFailedWrite(
           driverId,
           platformCode,
           `Bind a ${platformCode} account before going offline.`,
         );
       }
-      return this.attachBindingState(saved, suspensionContext);
+      return this.attachBindingState(saved, suspensionContext, {
+        canWrite: true,
+      });
     });
   }
 
@@ -966,12 +1255,81 @@ export class PlatformPresenceService {
     return record.status === "offline" ? "bound_offline" : "bound_online";
   }
 
+  private buildAvailableActions(input: {
+    canWrite: boolean;
+    isSelfService: boolean;
+    hasAccount: boolean;
+    status: PlatformPresenceRecord["status"];
+    context: { onLeave: boolean; incidentHeld: boolean };
+    effectiveEligibility: PlatformEligibility;
+    effectiveReauthRequired: boolean;
+    adapterStatus?: PlatformPresenceAdapterStatusRecord;
+  }): ResourceActionDescriptor[] {
+    if (!input.canWrite || !input.isSelfService) {
+      return [];
+    }
+    if (!input.hasAccount) {
+      return [{ action: "bind", enabled: true, riskLevel: "medium" }];
+    }
+    const actions: ResourceActionDescriptor[] = [];
+    if (input.status === "offline") {
+      let disabledReasonCode: string | undefined;
+      if (input.context.incidentHeld) {
+        disabledReasonCode = "INCIDENT_HOLD";
+      } else if (input.context.onLeave) {
+        disabledReasonCode = "DRIVER_ON_LEAVE";
+      } else if (input.effectiveEligibility === "ineligible") {
+        disabledReasonCode = "DRIVER_INELIGIBLE";
+      } else if (input.effectiveReauthRequired) {
+        disabledReasonCode = "REAUTH_REQUIRED";
+      } else if (
+        input.adapterStatus?.status === "degraded" ||
+        input.adapterStatus?.status === "down"
+      ) {
+        disabledReasonCode = "ADAPTER_UNAVAILABLE";
+      }
+      actions.push({
+        action: "go_online",
+        enabled: !disabledReasonCode,
+        ...(disabledReasonCode ? { disabledReasonCode } : {}),
+        riskLevel: "medium",
+      });
+    } else if (input.status === "online") {
+      actions.push({
+        action: "go_offline",
+        enabled: true,
+        riskLevel: "medium",
+      });
+    } else if (input.status === "busy") {
+      actions.push({
+        action: "go_offline",
+        enabled: false,
+        disabledReasonCode: "DRIVER_BUSY",
+        riskLevel: "medium",
+      });
+    }
+    actions.push({
+      action: "unbind",
+      enabled: true,
+      requiresReason: true,
+      riskLevel: "high",
+    });
+    return actions;
+  }
+
   private decoratePresenceRecord(
     record: PlatformPresenceRecord,
     context: { onLeave: boolean; incidentHeld: boolean },
     adapterStatus?: PlatformPresenceAdapterStatusRecord,
+    access?: { canWrite?: boolean },
   ): PlatformPresenceRecord {
+    // Look up WeakMap concurrency token on the raw stored/mapped record before
+    // spreading into a new object reference.
+    const token = this.getConcurrencyToken(record);
     const hasAccount = this.hasBoundAccount(record);
+    const isSelfService = this.isDriverSelfServiceBindingEnabled(
+      record.platformCode,
+    );
     const effectiveEligibility: PlatformEligibility =
       (context.onLeave || context.incidentHeld) &&
       (hasAccount || record.status !== "offline")
@@ -995,10 +1353,24 @@ export class PlatformPresenceService {
       !effectiveReauthRequired &&
       adapterStatus?.status !== "degraded" &&
       adapterStatus?.status !== "down";
+    const availableActions = this.buildAvailableActions({
+      canWrite: Boolean(access?.canWrite),
+      isSelfService,
+      hasAccount,
+      status: record.status,
+      context,
+      effectiveEligibility,
+      effectiveReauthRequired,
+      adapterStatus,
+    });
     return {
       ...effectiveRecord,
       bindingState,
       canReceiveOrders,
+      maskedAccountId: hasAccount ? this.maskAccountId(record.accountId) : null,
+      bindingEpoch: hasAccount ? (token?.bindingEpoch ?? null) : null,
+      driverSelfServiceBinding: isSelfService,
+      availableActions,
     };
   }
 
@@ -1010,18 +1382,21 @@ export class PlatformPresenceService {
   private attachBindingState(
     record: PlatformPresenceRecord,
     context: { onLeave: boolean; incidentHeld: boolean },
+    access?: { canWrite?: boolean },
   ): PlatformPresenceRecord {
     const adapterStatus = this.mapAdapterStatus(
       record.platformCode,
       this.listAdapterHealthSafely(),
     );
-    return this.decoratePresenceRecord(record, context, adapterStatus);
+    return this.decoratePresenceRecord(record, context, adapterStatus, access);
   }
 
   private buildNotBoundRecord(
     driverId: string,
     platformCode: PlatformCode,
+    canWrite = false,
   ): PlatformPresenceRecord {
+    const isSelfService = this.isDriverSelfServiceBindingEnabled(platformCode);
     return {
       driverId,
       platformCode,
@@ -1036,6 +1411,13 @@ export class PlatformPresenceService {
       updatedAt: isoNow(),
       bindingState: "not_bound",
       canReceiveOrders: false,
+      maskedAccountId: null,
+      bindingEpoch: null,
+      driverSelfServiceBinding: isSelfService,
+      availableActions:
+        canWrite && isSelfService
+          ? [{ action: "bind", enabled: true, riskLevel: "medium" }]
+          : [],
     };
   }
 
@@ -1185,7 +1567,11 @@ export class PlatformPresenceService {
     };
   }
 
-  async summary(driverId: string): Promise<PlatformPresenceSummary> {
+  async summary(
+    driverId: string,
+    options?: { canWrite?: boolean },
+  ): Promise<PlatformPresenceSummary> {
+    const canWrite = Boolean(options?.canWrite);
     const [presences, context] = await Promise.all([
       this.listStoredForDriver(driverId),
       this.resolveSuspensionContext(driverId),
@@ -1203,6 +1589,7 @@ export class PlatformPresenceService {
           presence,
           context,
           adapterStatuses[index],
+          { canWrite },
         ),
       ),
       driverSuppression: {
@@ -1225,7 +1612,7 @@ export class PlatformPresenceService {
   async summaryForNonDriver(
     driverId: string,
   ): Promise<PlatformPresenceSummary> {
-    const base = await this.summary(driverId);
+    const base = await this.summary(driverId, { canWrite: false });
     const filteredPresences = base.presences.filter(
       (presence) =>
         this.hasBoundAccount(presence) || presence.status === "busy",
@@ -1250,17 +1637,19 @@ export class PlatformPresenceService {
   // `bindablePlatforms` too so the driver receives a clean `not_bound` entry.
   async summaryWithBindableCatalog(
     driverId: string,
+    options?: { canWrite?: boolean },
   ): Promise<PlatformPresenceSummary> {
-    const base = await this.summary(driverId);
+    const canWrite = options?.canWrite ?? true;
+    const base = await this.summary(driverId, { canWrite });
     const realPresences = base.presences.filter(
       (presence) =>
         this.hasBoundAccount(presence) || presence.status === "busy",
     );
-    const bindableCodes = this.bindableAdapterPlatformCodes();
+    const bindableCodes = canWrite ? this.bindableAdapterPlatformCodes() : [];
     const bindablePlatforms = bindableCodes.map(
       (code) =>
         realPresences.find((presence) => presence.platformCode === code) ??
-        this.buildNotBoundRecord(driverId, code),
+        this.buildNotBoundRecord(driverId, code, canWrite),
     );
 
     const visibleCodes = new Set([
