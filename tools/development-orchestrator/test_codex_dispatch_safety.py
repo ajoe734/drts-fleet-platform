@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -17,6 +18,7 @@ import watch_events
 from adapters import codex
 from control_plane.infra import approval_repo
 from control_plane.runtime import supervisor_runtime as runtime
+from control_plane.tests.acceptance_review_routing.fixtures import requested_task
 
 
 TIMEOUT_LOG = '{"type":"turn.failed","error":{"message":"reason: timed out"}}'
@@ -1002,6 +1004,153 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertNotIn("blocked_reason", record)
         self.assertEqual(state["workers"][record["run_id"]]["metadata"]["codex_model"], "new")
         self.assertEqual(self.probe.call_count, 4)
+
+    def _task_tick_setup(self, task):
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 1, "helper_claim": {"enabled": False}}
+        self.config["worker_retry"] = dict(ONE_RETRY, fallback_mode="none")
+        self._enable_disk_guard()
+        self._chair_setup(models=("old", "new"))
+        self.config["chair_review"]["enabled"] = False
+        self.config["schema"].update(status_field="status", assignee_field="owner", reviewer_field="reviewer")
+        self.board["tasks"] = [task]
+        for module in (runtime, watch_events):
+            self.enterContext(mock.patch.object(module, "load_status", side_effect=lambda config: deepcopy(self.board)))
+        self.enterContext(mock.patch.object(watch_events, "render_wakeup_message", return_value="work"))
+        self.enterContext(mock.patch.object(watch_events, "selected_shared_files", return_value=[self.base]))
+        self.enterContext(mock.patch.object(watch_events, "write_activity_log"))
+
+        def workspace(config, request, routing):
+            if request.reason == "review_ready_dispatch":
+                return self.root / "reviews", request.metadata["task"]["candidate_sha"], "dev", "existing_review_worktree"
+            return self.root, None, None, "test"
+
+        runtime.ensure_execution_workspace.side_effect = workspace
+        self.runner = runtime.SupervisorTickRunner(runtime.supervisor_tick_ports())
+
+    def _task_retry_after_disk_wait(self, task):
+        self._task_tick_setup(task)
+        state = self._chair_tick(0)
+        first, = state["workers"].values()
+        state = self._chair_exit(state, TIMEOUT_LOG, seconds=1)
+        self.assertEqual(state["workers"][first["run_id"]]["status"], "retry_backoff")
+        state["disk_guard"]["dispatch_blocked"] = True
+        runtime.save_runtime_state(self.config, state)
+        state = self._chair_tick(10)
+        self.spawn.assert_called_once()
+        self.assertEqual(state["workers"][first["run_id"]]["status"], "retry_backoff")
+        state["disk_guard"]["dispatch_blocked"] = False
+        runtime.save_runtime_state(self.config, state)
+        return first["queue_event_id"]
+
+    def _check_task_retry(self, change, expected=None):
+        task = {"id": "T", "status": "in_progress", "owner": "Codex", "reviewer": "Codex2"}
+        event_id = self._task_retry_after_disk_wait(task)
+        if change == "removed":
+            self.board["tasks"].clear()
+        else:
+            task.update(change)
+            if task.get("depends_on"):
+                self.board["tasks"].append({"id": "D", "status": "blocked"})
+        for seconds in (15, 17):
+            state = self._chair_tick(seconds)
+            running = [w for w in state["workers"].values() if w["status"] == "running"]
+            self.assertEqual([(w["agent_id"], w["request_snapshot"]["reason"]) for w in running],
+                             [expected] if expected else [])
+            self.assertEqual(self.spawn.call_count, 1 + bool(expected))
+            if change:
+                self.assertNotIn(event_id, state["queue"]["events"])
+                self.assertFalse(any(c.args[1].get("queue_event_id") == event_id
+                                     and c.args[1]["type"] == "worker_retried" for c in self.activity.call_args_list))
+            if expected:
+                worker, = running
+                self.assertEqual(worker["queue_event_id"] == event_id, not change)
+                self.assertEqual((worker["attempt_count"], worker["retry_count"]), (1, 0) if change else (2, 1))
+
+    def test_task_retry_handed_to_reviewer(self):
+        self._check_task_retry({"status": "review", "candidate_sha": "a" * 40, "candidate_generation": "new"},
+                               ("codex2", "review_ready_dispatch"))
+
+    def test_task_retry_done(self):
+        self._check_task_retry({"status": "done"})
+
+    def test_task_retry_blocked(self):
+        self._check_task_retry({"status": "blocked"})
+
+    def test_task_retry_dependency_blocked(self):
+        self._check_task_retry({"depends_on": ["D"]})
+
+    def test_task_retry_removed(self):
+        self._check_task_retry("removed")
+
+    def test_task_retry_reassigned(self):
+        self._check_task_retry({"owner": "Codex2", "reviewer": "Codex"}, ("codex2", "owned_in_progress_dispatch"))
+
+    def test_task_retry_unchanged(self):
+        self._check_task_retry({}, ("codex", "owned_in_progress_dispatch"))
+
+    def _check_task_model_probe(self, task, *, change=None, request_change=None):
+        self._task_tick_setup(task)
+        original_probe = self.probe.side_effect
+        starts = []
+
+        def probe(command, **kwargs):
+            result = original_probe(command, **kwargs)
+            if command[-1] == "models":
+                starts.append(self.spawn.call_count)
+                if request_change:
+                    task["acceptance_review_request"].update(request_change)
+                if change:
+                    task.update(change)
+            return result
+
+        self.probe.side_effect = probe
+        state = self._chair_tick(0)
+        self.assertEqual(starts, [0])
+        if change or request_change:
+            self.assertEqual(self.spawn.call_count, 0)
+            self.assertFalse(state["workers"])
+            self.assertFalse(state["queue"]["events"])
+        else:
+            self.spawn.assert_called_once()
+            worker, = state["workers"].values()
+            self.assertEqual((worker["status"], worker["agent_id"]), ("running", "codex"))
+            snapshot = worker["request_snapshot"]["metadata"]
+            self.assertEqual(snapshot["dispatch_candidate_generation"], task.get("candidate_generation", ""))
+            self.assertEqual(snapshot["task"].get("acceptance_review_request"), task.get("acceptance_review_request"))
+
+    def _review_task(self):
+        return {"id": "T", "status": "review", "owner": "Codex2", "reviewer": "Codex",
+                "candidate_sha": "b" * 40, "candidate_generation": "first"}
+
+    def test_task_model_probe_acceptance_declined(self):
+        self._check_task_model_probe(requested_task(), request_change={"state": "declined"})
+
+    def test_task_model_probe_acceptance_replaced(self):
+        self._check_task_model_probe(requested_task(), request_change={"request_id": "request-2"})
+
+    def test_task_model_probe_acceptance_gated(self):
+        self._check_task_model_probe(requested_task(), change={"external_gate": True})
+
+    def test_task_model_probe_acceptance_unchanged(self):
+        self._check_task_model_probe(requested_task())
+
+    def test_task_model_probe_review_replaced(self):
+        self._check_task_model_probe(self._review_task(), change={"candidate_sha": "c" * 40, "candidate_generation": "next"})
+
+    def test_task_model_probe_review_generation_only(self):
+        self._check_task_model_probe(self._review_task(), change={"candidate_generation": "next"})
+
+    def test_task_model_probe_review_integrating(self):
+        self._check_task_model_probe(self._review_task(), change={"status": "integrating"})
+
+    def test_task_model_probe_review_unchanged(self):
+        self._check_task_model_probe(self._review_task())
+
+    def test_task_model_probe_owner_blocked(self):
+        self._check_task_model_probe({"id": "T", "owner": "Codex", "status": "in_progress"}, change={"status": "blocked"})
+
+    def test_task_model_probe_owner_unchanged(self):
+        self._check_task_model_probe({"id": "T", "owner": "Codex", "status": "in_progress"})
 
     def _enqueue_owned_job(self):
         self.task = {"id": "T", "owner": "Codex", "status": "in_progress"}
