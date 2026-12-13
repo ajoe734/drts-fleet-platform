@@ -911,7 +911,7 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
     });
     callTransport.emitServerEvent({
       type: "response.done",
-      response: { id: "resp_call_2", status: "completed", output: [{type: "function_call", name: "respond_to_confirmation", id: "item_fc_2", call_id: "call_confirm_1"}] },
+      response: { id: "resp_call_2", status: "completed", output: [{type: "function_call", name: "respond_to_confirmation", id: "item_fc_2", call_id: "call_confirm_1", arguments: JSON.stringify({proposal_ref:"prop_wire_1",decision:"confirm"})}] },
     });
 
     await waitFor(() => {
@@ -1062,7 +1062,7 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
       });
       callTransport.emitServerEvent({
         type: "response.done",
-        response: { id: `resp_c_${i}`, status: "completed", output: [{type: "function_call", name: "respond_to_confirmation", id: `item_c_${i}`, call_id: confirmCallId}] },
+        response: { id: `resp_c_${i}`, status: "completed", output: [{type: "function_call", name: "respond_to_confirmation", id: `item_c_${i}`, call_id: confirmCallId, arguments: JSON.stringify({proposal_ref:prop.proposalRef,decision:"confirm"})}] },
       });
 
       await waitFor(() => {

@@ -954,7 +954,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     }
   });
 
-  it.each(["second onset", "handoff", "disconnect", "reconnect", "unknown source", "lease", "capability await"])(
+  it.each(["second onset", "provider onset", "handoff", "disconnect", "reconnect", "unknown source", "lease", "capability await"])(
     "invalidates a queued decision on %s without borrowing current speech",
     async (change) => {
       const stack = createRealConfirmationStack();
@@ -990,6 +990,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
           const fence = bridge.bridge.get(SESSION_ID)!.fence;
           expect(fence.transfer(fence.issueAccess("native_voice_provider")!, "human", "agent")).toBe(true);
         }
+        if (change === "provider onset") bridge.emit({ kind: "input_speech_started", itemId: "unknown" });
         if (change === "disconnect") bridge.emit({ kind: "ended", reason: "closed_by_provider" });
         if (change === "reconnect") bridge.emit({ kind: "reconnected", attempt: 1 });
         if (change === "lease") stack.getSessionState().leaseEpoch++;

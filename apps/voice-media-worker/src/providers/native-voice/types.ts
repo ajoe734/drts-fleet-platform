@@ -277,6 +277,7 @@ export interface RealtimeResponseDoneEvent {
   response: {
     id: string;
     status: "completed" | "cancelled" | "failed" | "incomplete";
+    metadata?: Record<string, string> | null;
     status_details?: Record<string, unknown>;
     output: Array<{
       id: string;

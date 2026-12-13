@@ -213,8 +213,11 @@ export function createNativeConfirmationReadbackPlayer(options: {
       },
       signal,
     );
-    if (ack.armed && !signal.aborted) meta?.onArmed?.(session.leaseEpoch);
-    return Boolean(ack.armed);
+    if (signal.aborted || ack.armed !== true || ack.confirmationId !== confirmationId ||
+        ack.playbackSequence !== (meta?.playbackSequence ?? 1) ||
+        ack.playbackGeneration !== (meta?.playbackGeneration ?? 1)) return false;
+    meta?.onArmed?.(session.leaseEpoch);
+    return true;
   };
 }
 

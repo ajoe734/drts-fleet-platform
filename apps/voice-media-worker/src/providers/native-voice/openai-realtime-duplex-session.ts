@@ -204,6 +204,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     generation: number;
     responseId?: string;
     proposal?: NativeVoiceToolProposalEvent;
+    arguments?: string;
     ambiguous: boolean;
     signal: AbortSignal;
   } | undefined;
@@ -1031,6 +1032,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
               pending.ambiguous = true;
               return;
             }
+            pending.arguments = event.arguments;
             pending.proposal = {
               kind: "tool_proposal",
               responseId: event.response_id,
@@ -1101,6 +1103,8 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
               Array.isArray(output) && output.length === 1 &&
               output[0]?.type === "function_call" && output[0].id === proposal.itemId &&
               output[0].call_id === proposal.callId && output[0].name === proposal.proposal.name &&
+              output[0].arguments === pending.arguments &&
+              (!event.response.metadata || event.response.metadata.confirmation_request_id === pending.requestId) &&
               pending.generation === this.connectGeneration && !pending.signal.aborted) {
             this.trackPendingToolCall(proposal.callId);
             this.emit({
