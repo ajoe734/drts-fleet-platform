@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
+  bookingTimingSchema,
   isIso8601InstantWithTimezone,
+  voiceAbsoluteTimeSchema,
   type AutonomousDispatchOfferResult,
   type OwnedOrderRecord,
 } from "@drts/contracts";
@@ -238,21 +240,37 @@ function verifyRequirements(
   return computePayloadHash(expected);
 }
 
+function bookingInstant(value: unknown) {
+  const parsed = voiceAbsoluteTimeSchema.safeParse(value);
+  const ms = parsed.success ? Date.parse(parsed.data) : NaN;
+  requireState(Number.isFinite(ms), "Invalid booking timing instant");
+  return ms;
+}
+
+function normalizedQualification(
+  value: OwnedOrderRecord["bookingQualification"],
+) {
+  requireState(value, "Missing booking qualification");
+  return {
+    ...value,
+    requestedAt: new Date(bookingInstant(value.requestedAt)).toISOString(),
+  };
+}
+
 function verifyQualification(
   order: OwnedOrderRecord,
   fixture: VoiceAudioFixture,
   { payload }: VoiceProposalRecord,
 ) {
-  const qualification = order.bookingQualification;
-  const timing = payload.timing;
+  const qualification = normalizedQualification(order.bookingQualification);
+  const timing = bookingTimingSchema.safeParse(payload.timing).data;
   requireState(
-    qualification?.resourceScopeId === fixture.scopeId &&
+    qualification.resourceScopeId === fixture.scopeId &&
+      qualification.timeZone === "Asia/Taipei" &&
       qualification.runtimeProfileCode === "ordinary_taxi" &&
       order.runtimeProfileCode === qualification.runtimeProfileCode &&
       order.serviceProductCode === qualification.serviceProductCode &&
       timing &&
-      typeof timing === "object" &&
-      "mode" in timing &&
       timing.mode === qualification.timingMode &&
       order.timingMode === timing.mode &&
       ((timing.mode === "on_demand" &&
@@ -261,8 +279,29 @@ function verifyQualification(
         (timing.mode === "scheduled" &&
           order.dispatchSemantics === "reservation" &&
           order.serviceProductCode === "taxi_reservation")),
-    "Booking qualification is outside the run scope or confirmed product",
+    "Booking qualification is outside the run scope or confirmed product and timing",
   );
+
+  // executeConfirmedProposalEffect fixes the instants at creation. A later
+  // replay can be past pickup, so creation-time lead limits do not apply.
+  const requested = Date.parse(qualification.requestedAt);
+  if (timing.mode === "scheduled") {
+    const pickup = bookingInstant(timing.pickup_at);
+    requireState(
+      requested === pickup &&
+        bookingInstant(order.reservationWindowStart) === pickup &&
+        bookingInstant(order.reservationWindowEnd) === pickup + 30 * 60_000,
+      "Reservation timing differs from the confirmed pickup",
+    );
+  } else {
+    requireState(
+      order.reservationWindowStart === null &&
+        order.reservationWindowEnd === null &&
+        requested === bookingInstant(order.createdAt) &&
+        requested === bookingInstant(qualification.validatedAt),
+      "On-demand timing differs from booking creation",
+    );
+  }
 
   // evaluate() unions the codes of both stops. A single in-area stop can
   // therefore leave the expected code on an unserviceable journey.
@@ -426,8 +465,8 @@ async function verifyDispatch(
           (record) =>
             record.serviceProductCode === order.serviceProductCode &&
             isDeepStrictEqual(
-              record.bookingQualification,
-              order.bookingQualification,
+              normalizedQualification(record.bookingQualification),
+              normalizedQualification(order.bookingQualification),
             ) &&
             isDeepStrictEqual(
               record.bookingRequirements,

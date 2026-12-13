@@ -82,7 +82,7 @@ beforeAll(async () => {
       areaCode: fixture.areaCode,
       displayName: "Synthetic",
       geometry: { type: "circle", center: fixture.pickup, radiusMeters: 1_000 },
-      serviceProductTypes: ["taxi_realtime"],
+      serviceProductTypes: ["taxi_realtime", "taxi_reservation"],
       effectiveFrom: qualifiedAt,
     },
     actor,
@@ -292,6 +292,9 @@ function booking({
     luggageCount: 0,
     notes: null as string | null,
     dispatchSemantics: "realtime",
+    createdAt: qualifiedAt,
+    reservationWindowStart: null as string | null,
+    reservationWindowEnd: null as string | null,
     timingMode: qualification.timingMode,
     runtimeProfileCode: qualification.runtimeProfileCode,
     serviceProductCode: qualification.serviceProductCode,
@@ -972,6 +975,127 @@ describe("confirmed booking requirements (offline PG row boundary)", () => {
       await expect(b.readInitial()).rejects.toThrow("differs from the order");
     },
   );
+});
+
+describe("confirmed pickup time (offline PG row boundary)", () => {
+  const pickup = "2032-03-01T00:15+08:00";
+  const start = "2032-02-29T16:15:00.000Z";
+  const end = "2032-02-29T16:45:00.000Z";
+  const shifted = {
+    reservationWindowStart: "2032-03-01T00:15:00Z",
+    reservationWindowEnd: "2032-03-01T00:45:00Z",
+  };
+
+  function scheduled(pickup_at = pickup) {
+    const timing = { mode: "scheduled", pickup_at, time_zone: "Asia/Taipei" };
+    const b = booking({ confirmedPayload: { ...payload, timing } });
+    b.pending();
+    b.order.dispatchSemantics = "reservation";
+    b.order.serviceProductCode = "taxi_reservation";
+    b.order.timingMode = "scheduled";
+    b.order.reservationWindowStart = start;
+    b.order.reservationWindowEnd = end;
+    b.order.bookingQualification = {
+      ...b.order.bookingQualification,
+      serviceProductCode: "taxi_reservation",
+      timingMode: "scheduled",
+      requestedAt: start,
+      serviceArea: areas.evaluate({
+        serviceProductType: "taxi_reservation",
+        pickup: b.order.pickup,
+        dropoff: b.order.dropoff,
+        requestedAt: start,
+      }),
+    };
+    return b;
+  }
+
+  it.each([pickup, start, "2032-02-29T11:15:00-0500"])(
+    "replays the same scheduled instant %s after pickup without reapplying creation limits",
+    async (value) => {
+      const b = scheduled(value);
+      const before = await b.read(false);
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse(end));
+      try {
+        b.order.reservationWindowStart = pickup;
+        b.order.reservationWindowEnd = "2032-03-01T00:45:00+08:00";
+        expect(await b.read(false)).toEqual(before);
+        b.hangup();
+        const closed = await b.read(false);
+        b.order.bookingQualification.requestedAt = pickup;
+        assertHangupReplay(before, closed, await b.read(false));
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    ["start", { reservationWindowStart: end }],
+    ["end", { reservationWindowEnd: start }],
+    ["missing start", { reservationWindowStart: null }],
+    ["missing end", { reservationWindowEnd: null }],
+    ["no offset", { reservationWindowStart: "2032-02-29T16:15:00" }],
+    ["invalid date", { reservationWindowEnd: "2032-02-30T00:45:00+08:00" }],
+    ["eight-hour shift", shifted],
+    ["requested time", {}],
+    ["window and requested time", shifted],
+  ] as const)(
+    "rejects changed scheduled %s on confirmation and hangup replay",
+    async (change, window) => {
+      const b = scheduled();
+      const original = structuredClone(b.order);
+      const alter = () => {
+        Object.assign(b.order, window);
+        if (change.includes("requested time"))
+          b.order.bookingQualification.requestedAt =
+            shifted.reservationWindowStart;
+      };
+      await b.read(false);
+      alter();
+      await expect(b.read(false)).rejects.toThrow("timing");
+      Object.assign(b.order, original);
+      b.hangup();
+      await b.read(false);
+      alter();
+      await expect(b.read(false)).rejects.toThrow("timing");
+    },
+  );
+
+  it.each(["2032-02-29T16:15:00", "2032-02-30T16:15:00Z", "invalid"])(
+    "refuses an invalid confirmed pickup %s",
+    async (value) => {
+      await expect(scheduled(value).read(false)).rejects.toThrow("timing");
+    },
+  );
+
+  it.each([
+    { reservationWindowStart: start },
+    { reservationWindowEnd: end },
+    shifted,
+  ])(
+    "rejects an on-demand reservation window %j before dispatch and after hangup",
+    async (window) => {
+      const b = booking();
+      await b.readInitial();
+      b.hangup();
+      await b.readInitial();
+      Object.assign(b.order, window);
+      await expect(b.readInitial()).rejects.toThrow("timing");
+      const queued = booking();
+      queued.pending();
+      await queued.read(false);
+      Object.assign(queued.order, window);
+      await expect(queued.read(false)).rejects.toThrow("timing");
+    },
+  );
+
+  it("rejects a changed on-demand request time even when both dispatch copies agree", async () => {
+    const b = booking();
+    for (const target of [b.order, b.assignment, b.task])
+      target.bookingQualification.requestedAt = start;
+    await expect(b.readInitial()).rejects.toThrow("timing");
+  });
 });
 
 describe("confirmed locations and service area (offline PG row boundary)", () => {
