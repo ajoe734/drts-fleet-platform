@@ -26,6 +26,7 @@ export function fixture() {
     controlOwner: "ai",
     dialogState: "active",
     leaseEpoch: 1,
+    routeProfileVersion: 1,
     sessionVersion: 2,
     inputEpoch: 1,
     pendingInput: false,
@@ -33,6 +34,7 @@ export function fixture() {
     activeConfirmationId: null as string | null,
   };
   const scope = {
+    brandId: "brand",
     scopeId: "scope",
     version: 7,
     status: "active",
@@ -49,6 +51,11 @@ export function fixture() {
     serviceProductCode: "enterprise_dispatch",
     runtimeProfileCode: "business_dispatch",
     dispatchSemantics: "reservation",
+    createdAt: new Date(Date.now() - 3_600_000).toISOString(),
+    reservationWindowStart: new Date(Date.now() + 7_200_000).toISOString(),
+    luggageCount: 0,
+    pickup: { address: "甲地", lat: 25.05, lng: 121.55 },
+    dropoff: { address: "乙地", lat: 25.07, lng: 121.55 },
     cancelableUntil: new Date(Date.now() + 600_000).toISOString(),
     cancellationFeeMinor: 75,
   };
@@ -163,12 +170,19 @@ export function fixture() {
     return rows();
   };
   const tx = { query };
+  const access = {
+    active: true,
+    revokeAtTransaction: false,
+    reads: [] as boolean[],
+    links: [] as Record<string, unknown>[],
+  };
   const repo = new VoiceBookingRepository({
     isEnabled: () => true,
     query,
   } as never);
   Object.assign(repo, {
     withTransaction: async (work: (client: typeof tx) => Promise<unknown>) => {
+      if (access.revokeAtTransaction) access.active = false;
       const before = structuredClone({ slots, proposals, session });
       try {
         return await work(tx);
@@ -220,7 +234,31 @@ export function fixture() {
     },
     bindIntentResource: async (input: VoiceIntentRecord) =>
       Object.assign(intents.get(input.intentId)!, input),
-    upsertCallResourceLink: async () => undefined,
+    listSessionIntents: async () => [...intents.values()],
+    findReceiptByActionKey: async () => null,
+    listCallResourceLinks: async () => access.links,
+    upsertCallResourceLink: async (link: Record<string, unknown>) => {
+      access.links.push(link);
+    },
+    listActiveIdentityGrants: async (
+      sessionId: string,
+      purpose: string,
+      executor?: unknown,
+    ) => {
+      access.reads.push(executor === tx);
+      return access.active
+        ? [
+            {
+              voiceSessionId: sessionId,
+              purpose,
+              grantRef: "grant1",
+              allowedResourceRefs: ["original"],
+              revokedAt: null,
+              expiresAt: new Date(Date.now() + 600_000).toISOString(),
+            },
+          ]
+        : [];
+    },
   });
   const products = new ServiceProductService({} as never);
   function setActive(active: boolean) {
@@ -365,6 +403,8 @@ export function fixture() {
     );
   return {
     run,
+    access,
+    ports,
     change,
     preview,
     cancellation,
