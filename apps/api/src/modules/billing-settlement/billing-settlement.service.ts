@@ -5352,11 +5352,8 @@ export class BillingSettlementService implements OnModuleInit {
       tripMap.set(trip.orderId, trip);
     }
 
-    return [...tripMap.values()].sort(
-      (left, right) =>
-        right.completedAt.localeCompare(left.completedAt) ||
-        left.orderId.localeCompare(right.orderId) ||
-        left.settlementId.localeCompare(right.settlementId),
+    return [...tripMap.values()].sort((left, right) =>
+      right.completedAt.localeCompare(left.completedAt),
     );
   }
 
