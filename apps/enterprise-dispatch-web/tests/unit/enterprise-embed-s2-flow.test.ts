@@ -956,6 +956,39 @@ it("uses verified booking addresses instead of stale upcoming summary text", asy
   expect(view.container.textContent).not.toContain(booking.pickup.address);
 });
 
+it("finds the nearest three enterprise bookings beyond a dashboard filled by referrals", async () => {
+  const state = bookingApi();
+  const referrals = Array.from({ length: 5 }, (_, index) => ({
+    ...state.record,
+    bookingId: "partner-" + index,
+    orderId: "order-partner-" + index,
+    partnerId: "community",
+    pickup: { address: "Private pickup" },
+  }));
+  state.upcoming = referrals.map(summary);
+  const later = [5, 4, 3, 2].map((day) => ({
+    ...state.record,
+    bookingId: "day-" + day,
+    orderId: "order-day-" + day,
+    reservationWindowStart: `2099-02-0${day}T02:00:00Z`,
+    reservationWindowEnd: `2099-02-0${day}T02:30:00Z`,
+  }));
+  state.bookings = [later.slice(0, 2), [...later.slice(2), ...referrals]];
+  for (const row of [...referrals, ...later])
+    state.details.set(row.bookingId, row);
+  const view = render(await app.page("home"));
+  expect(view.container.textContent).not.toContain("Private pickup");
+  expect(
+    [...view.container.querySelectorAll('a[href^="/embed/booking/"]')].map(
+      (link) => link.getAttribute("href"),
+    ),
+  ).toEqual([
+    "/embed/booking/day-2",
+    "/embed/booking/day-3",
+    "/embed/booking/day-4",
+  ]);
+});
+
 it.each(["zh", "en"] as const)(
   "explains the unavailable cancellation deadline and quota on the real %s review",
   async (language) => {

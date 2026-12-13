@@ -78,7 +78,7 @@ async function readEnterpriseBooking(
     : null;
 }
 
-const upcomingStatuses = new Set<OwnedOrderStatus>([
+const upcomingStatuses: OwnedOrderStatus[] = [
   "created",
   "recording_pending",
   "ready_for_dispatch",
@@ -89,7 +89,22 @@ const upcomingStatuses = new Set<OwnedOrderStatus>([
   "arrived_pickup",
   "redispatch_required",
   "delayed_queue",
-]);
+];
+
+function isActiveBooking(record: BookingRecord) {
+  return record.status === "active" && approvalStates[record.approvalState];
+}
+
+function isUpcoming(record: BookingRecord, now: number) {
+  return (
+    isActiveBooking(record) &&
+    upcomingStatuses.includes(record.orderStatus) &&
+    Date.parse(record.reservationWindowStart) >= now
+  );
+}
+
+const dashboardLimit = 5;
+const homeLimit = 3;
 
 export async function upcoming(
   client: EnterpriseDispatchTenantClient,
@@ -105,7 +120,7 @@ export async function upcoming(
         item.serviceProduct !== "enterprise_dispatch" ||
         !identifier(item.bookingId) ||
         !identifier(item.orderId) ||
-        !upcomingStatuses.has(item.status)
+        !upcomingStatuses.includes(item.status)
       )
         return null;
       try {
@@ -123,54 +138,84 @@ export async function upcoming(
     }),
   );
   const now = Date.now();
-  return records.filter(
+  const eligible = records.filter(
     (record): record is BookingRecord =>
-      record !== null &&
-      record.status === "active" &&
-      approvalStates[record.approvalState] &&
-      upcomingStatuses.has(record.orderStatus) &&
-      Date.parse(record.reservationWindowStart) >= now,
+      record !== null && isUpcoming(record, now),
   );
+  // A full dashboard may have crowded out valid later bookings. Never
+  // reintroduce a row whose detail was missing or failed verification.
+  if (records.length >= dashboardLimit && eligible.length < homeLimit) {
+    const seen = new Set(
+      dashboard.upcomingBookings.map((row) => row.bookingId),
+    );
+    for await (const record of enterpriseBookings(
+      client,
+      tenantId,
+      upcomingStatuses,
+      new Date(now).toISOString(),
+    )) {
+      if (seen.has(record.bookingId) || !isUpcoming(record, now)) continue;
+      seen.add(record.bookingId);
+      eligible.push(record);
+    }
+  }
+  return eligible
+    .sort(
+      (a, b) =>
+        Date.parse(a.reservationWindowStart) -
+        Date.parse(b.reservationWindowStart),
+    )
+    .slice(0, homeLimit);
 }
 
 function isActiveTrip(record: BookingRecord) {
   return (
-    record.status === "active" &&
-    approvalStates[record.approvalState] &&
-    isEnterpriseActiveTripStatus(record.orderStatus)
+    isActiveBooking(record) && isEnterpriseActiveTripStatus(record.orderStatus)
   );
 }
 
-// The dashboard contains only the next five reservations. Search active
-// orders without a lower date bound, including trips already under way.
-export async function activeTrip(
+async function* enterpriseBookings(
   client: EnterpriseDispatchTenantClient,
   tenantId: string,
+  orderStatus: OwnedOrderStatus[],
+  dateFrom?: string,
 ) {
-  const now = Date.now();
-  let nearest: BookingRecord | null = null;
   for (let page = 1; ; page++) {
     const { items, pagination } = await client.queryBookings({
       bookingStatus: "active",
-      orderStatus: OWNED_ORDER_STATUSES.filter(isEnterpriseActiveTripStatus),
+      orderStatus,
+      ...(dateFrom ? { dateField: "reservationStart", dateFrom } : {}),
       serviceBucket: "business_dispatch",
       subtype: "enterprise_dispatch",
       page,
       pageSize: 100,
     });
     for (const record of items) {
-      if (!isEnterpriseBooking(record, tenantId) || !isActiveTrip(record))
-        continue;
-      if (record.orderStatus === "on_trip") return record;
-      if (
-        !nearest ||
-        Math.abs(Date.parse(record.reservationWindowStart) - now) <
-          Math.abs(Date.parse(nearest.reservationWindowStart) - now)
-      )
-        nearest = record;
+      if (isEnterpriseBooking(record, tenantId)) yield record;
     }
-    if (!items.length || !(page < pagination.totalPages)) return nearest;
+    if (!items.length || !(page < pagination.totalPages)) return;
   }
+}
+
+// Trips already under way have no lower date bound.
+export async function activeTrip(
+  client: EnterpriseDispatchTenantClient,
+  tenantId: string,
+) {
+  const now = Date.now();
+  let nearest: BookingRecord | null = null;
+  const statuses = OWNED_ORDER_STATUSES.filter(isEnterpriseActiveTripStatus);
+  for await (const record of enterpriseBookings(client, tenantId, statuses)) {
+    if (!isActiveTrip(record)) continue;
+    if (record.orderStatus === "on_trip") return record;
+    if (
+      !nearest ||
+      Math.abs(Date.parse(record.reservationWindowStart) - now) <
+        Math.abs(Date.parse(nearest.reservationWindowStart) - now)
+    )
+      nearest = record;
+  }
+  return nearest;
 }
 
 export async function renderBookingStatus(

@@ -60,7 +60,7 @@ export default async function EmbedHomePage() {
         {!bookings.length ? (
           <p>{tr("home.upcoming.empty")}</p>
         ) : (
-          bookings.slice(0, 3).map((item) => (
+          bookings.map((item) => (
             <Link
               key={item.bookingId}
               href={`/embed/booking/${encodeURIComponent(item.bookingId)}`}
