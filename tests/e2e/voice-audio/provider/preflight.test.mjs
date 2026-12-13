@@ -345,3 +345,47 @@ test("sensitive and out-of-scope output is rejected without echoing data or fiel
     );
   }
 });
+
+test("unpriced Cloud Run Job regions fail closed even when request and receipt match", async () => {
+  const geminiRun = proposedRun();
+  geminiRun.scope.costCeilingUsdMicros = 73_690;
+  const geminiController = simulatedController(geminiRun);
+  assert.deepEqual(evaluate(geminiRun, geminiController), {
+    ok: true,
+    liveAuthorized: false,
+    reason: null,
+    sessions: 1,
+    reservedUsdMicros: 73_690,
+  });
+
+  const driftedGemini = structuredClone(geminiRun);
+  driftedGemini.scope.region = "asia-east1";
+  rejected(
+    evaluate(driftedGemini, geminiController),
+    "authorization_scope_mismatch",
+  );
+
+  for (const region of [
+    "asia-east1",
+    "us-east1",
+    "europe-west1",
+    "global",
+    "US-CENTRAL1",
+  ]) {
+    const unpricedGemini = proposedRun();
+    unpricedGemini.scope.region = region;
+    rejected(evaluate(unpricedGemini), "budget_unverified");
+
+    const unpricedOpenAi = proposedRun(["VA-R03", "VA-R06"]);
+    Object.assign(unpricedOpenAi.scope, {
+      provider: "openai_realtime",
+      model: "gpt-realtime",
+      protocol: "ga",
+      region,
+    });
+    rejected(evaluate(unpricedOpenAi), "budget_unverified");
+  }
+
+  const { PRICED_JOB_REGION } = await import("./preflight.mjs");
+  assert.equal(PRICED_JOB_REGION, "us-central1");
+});

@@ -57,7 +57,13 @@ const controllerShape = shape({
   }),
 });
 
-function pricedProfile({ provider, model, protocol }) {
+// tools/voice-d2-live-provider/budget-and-privacy.mjs only prices Cloud Run
+// Jobs in us-central1; .github/workflows/voice-d2-live-provider-probe.yml
+// passes the same region to both the Cloud Run Job and the Gemini endpoint.
+export const PRICED_JOB_REGION = "us-central1";
+
+function pricedProfile({ provider, model, protocol, region }) {
+  if (region !== PRICED_JOB_REGION) return false;
   return (
     (provider === "gemini_live" &&
       model === "gemini-live-2.5-flash-native-audio" &&
