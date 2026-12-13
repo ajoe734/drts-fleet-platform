@@ -118,18 +118,30 @@ base 均為 `8a69dd2e09803427b269dfed8bdcf9de47b3e233`。
 | [49044304937 · changes](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49044304937/job/150862248942)      | [`ci-integ.yml`](../../../.github/workflows/ci-integ.yml) 無獨立 SIP 步驟，無法確認 SIP 實跑數。 | 121/121  | `completed/success` |
 | [49044305078 · Change scope](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49044305078/job/150857840002) | `Verify SIP audio spike offline` 列出 11 個 `test_spike` 案例，`Ran 11 tests`、`OK`，零跳過。    | 121/121  | `completed/success` |
 
-#3896 前版的 [49115278399](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49115278399)
-和 [49115278453](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49115278453) 在 2026-12-13 13:30 UTC 查詢時均為 `queued`。
-當時沒有失敗步驟可核對，前版缺檔錯誤來自本機重現。文件交付只採用 #3896 新候選本身的 CI 與獨立審查。
+### #3896 文件修正紀錄
+
+`fe7a24afa` 的 [49115278399](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49115278399)
+和 [49115278453](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49115278453) 均已取消。兩個 scope job 都沒有執行步驟，缺檔錯誤只在本機重現。
+
+文件移至 UAT 目錄後，`0b9411e1ee0edbef64b1eb57238e9632682bd584` 的
+[Change scope](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49116521852/job/151088739955)
+和 [changes](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49116521847/job/151091788603)
+都在測試合併版 `b49922e58ed9d2a65b9e70fd8c089a72a01bdb76` 通過檔案覆蓋（124/124）。前者明列模組不存在，略過 SIP 測試。
+
+同一 PR head 的 [Canonical consistency](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49116521852/job/151088739704)
+將接回段落引用的 #3850 README 視為本地檔案。`check_cited_paths` 找不到該檔，CI 與本機均退出 1。
+下節改用固定提交的三段原文連結後，於 `747da9687362d346ac42e7ed5e2126b7705d02c6` 本機執行
+`python3 tools/ci/git/check_canonical_consistency.py --ci --base origin/dev --head HEAD`，零項發現，退出 0。
+文件交付仍須核對最終候選的 CI 與獨立審查。
 
 ## 接回原卡與未實測項目
 
 已比對 #3850 原 README、專用工作區草稿（SHA-256 `3217c6b1680e6b52c9d1e8f46d1fc1953bcd51db14b618a9df9cc0794597905d`）及 #3896 前版。
 待本頁完成獨審、同版 CI 與合併後，原卡依 #3850 的 `087da476a` 接回下列三處，保留原模組的程式、設定與重跑程序。
 
-1. [套件說明](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/README.md#L6-L12)記錄 #3821 被拒原因、#3866 三項雜湊與來源版本。
-2. [受控 hosted 重跑第 1 步](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/README.md#L74-L81)在載入前核對固定包、manifest 與 timerfd ELF，保留載入後的 `timing test`。
-3. [離線回歸與驗收](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/README.md#L156-L170)補入負例與實際收集結果，區分原模組實跑、文件版略過及檔案覆蓋。
+1. [套件說明](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/README.md?plain=1#L6-L12)記錄 #3821 被拒原因、#3866 三項雜湊與來源版本。
+2. [受控 hosted 重跑第 1 步](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/README.md?plain=1#L74-L81)在載入前核對固定包、manifest 與 timerfd ELF，保留載入後的 `timing test`。
+3. [離線回歸與驗收](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/README.md?plain=1#L156-L170)補入負例與實際收集結果，區分原模組實跑、文件版略過及檔案覆蓋。
 
 文件版不在測試樹建立目錄，也不調整 CI 或 PBX。
 
