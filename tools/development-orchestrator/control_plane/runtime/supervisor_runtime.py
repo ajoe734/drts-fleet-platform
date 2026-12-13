@@ -2179,12 +2179,19 @@ def summarize_command_for_activity_log(command: list[str]) -> dict[str, Any]:
     return summary
 
 
-def build_request(config: dict[str, Any], event: dict[str, Any]) -> DeliveryRequest:
-    agent = agent_config_for(config, event["target_agent"])
-    metadata = dict(event.get("metadata", {}) or {})
+def _new_request_metadata(
+    config: dict[str, Any], agent: dict[str, Any], overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    metadata = dict(overrides or {})
     model_preference = resolve_agent_model_preference(config, agent)
     if model_preference and "model_preference" not in metadata:
         metadata["model_preference"] = model_preference
+    return metadata
+
+
+def build_request(config: dict[str, Any], event: dict[str, Any]) -> DeliveryRequest:
+    agent = agent_config_for(config, event["target_agent"])
+    metadata = _new_request_metadata(config, agent, event.get("metadata"))
     task_payload = metadata.get("task") if isinstance(metadata.get("task"), dict) else {}
     mode = str(metadata.get("mode") or "").strip().lower()
     if mode not in {"planning", "execution", "coordination"}:
@@ -3302,9 +3309,9 @@ def _dispatch_identity(
     settings = config.get("providers", {}).get(agent.get("provider", "codex"), {}).get("codex", {})
     # build_request has already applied lane defaults to concrete requests.
     # A retry must use the saved request, including an explicit empty override.
-    preference = (resolve_agent_model_preference(config, agent) if request_metadata is None
-                  else request_metadata.get("model_preference"))
-    scope = settings.get("quota_scope") or resolve_codex_model(settings, preference)
+    if request_metadata is None:
+        request_metadata = _new_request_metadata(config, agent)
+    scope = settings.get("quota_scope") or resolve_codex_model(settings, request_metadata.get("model_preference"))
     pool = quota_pool_key("codex", identity["fingerprint"], scope)
     return {**identity, "quota_pool": pool}
 
@@ -9532,6 +9539,14 @@ def dispatch_ready_tasks(
     dispatches = 0
     last_dispatched_agent_id: str | None = None
 
+    # Ready tasks inherit the lane defaults. A concurrent request can be
+    # pinned to a different, paused model without consuming this pool.
+    def paused_for_new_work(agent_id: str) -> bool:
+        return is_agent_dispatch_paused(
+            config, state, agent_id, provider_report=provider_report,
+            request_metadata=_new_request_metadata(config, agent_config_for(config, agent_id)),
+        )
+
     def record_pending_dispatch(agent_id: str, target_agent: str, task_id: str, reason: str, event_key: str) -> None:
         seen[event_key] = utc_now()
         pending_event_keys.add(event_key)
@@ -9556,7 +9571,7 @@ def dispatch_ready_tasks(
                 display_name
                 and lane_load < lane_capacity
                 and not display_name_is_legacy_alias(display_name)
-                and not is_agent_dispatch_paused(config, state, agent_id, provider_report=provider_report)
+                and not paused_for_new_work(agent_id)
             ):
                 idle_agent_names.append(display_name)
 
@@ -9568,7 +9583,7 @@ def dispatch_ready_tasks(
             lane_load = active_agent_counts.get(agent_id, 0) + pending_agent_counts.get(agent_id, 0)
             if lane_load >= lane_capacity:
                 continue
-            if is_agent_dispatch_paused(config, state, agent_id, provider_report=provider_report):
+            if paused_for_new_work(agent_id):
                 continue
 
             target_agent = display_name_for(config, agent_id)

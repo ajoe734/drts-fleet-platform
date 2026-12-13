@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import common
 import provider_permissions
+import watch_events
 from adapters import codex
 from control_plane.runtime import supervisor_runtime as runtime
 
@@ -394,6 +395,36 @@ class DispatchSafetyTests(unittest.TestCase):
 
     def test_explicit_shared_scope_wins_over_event_preference(self):
         self._check_model_preference("event", shared=True)
+
+    def test_active_event_override_does_not_block_new_work_in_a_different_pool(self):
+        self._mock_shared_login()
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 3}
+        self.base.write_text(json.dumps(self.config))
+        self.reload = runtime.ModelReload(str(self.base))
+        config = self._reload_primary()
+        report = runtime.load_provider_report(config)
+        state = runtime.load_runtime_state(config)
+        runtime.enqueue_event(config, {"event_id": "pinned", "target_agent": "codex",
+                                       "message": "work", "context_files": ["x"],
+                                       "metadata": {"model_preference": "old"}})
+        runtime.process_queue(config, state, report)
+        worker = state["workers"][runtime.queue_status(state, "pinned")["run_id"]]
+        runtime.pause_provider(state, "codex", "quota", kind="quota", reset_seconds=3600,
+                               identity=worker["identity"])
+        self.assertEqual(self._paused_lanes(config, state, report), [True, True])
+        status = {"tasks": [{"id": "T", "owner": "Codex", "status": "in_progress"}]}
+        with (
+            mock.patch.object(runtime, "load_status", return_value=status),
+            mock.patch.object(watch_events, "load_status", return_value=status),
+            mock.patch.object(watch_events, "render_wakeup_message", return_value="work"),
+            mock.patch.object(watch_events, "selected_shared_files", return_value=[self.base]),
+            mock.patch.object(watch_events, "write_activity_log"),
+        ):
+            self.assertTrue(runtime.dispatch_ready_tasks(config, state, report))
+            runtime.process_queue(config, state, report)
+        self.assertEqual(self.spawn.call_count, 2)
+        self.assertEqual({w["task_id"]: w["metadata"]["codex_model"] for w in state["workers"].values()},
+                         {None: "old", "T": "new"})
 
     def test_queued_override_keeps_its_pause_when_both_lane_defaults_move(self):
         self._mock_shared_login()
