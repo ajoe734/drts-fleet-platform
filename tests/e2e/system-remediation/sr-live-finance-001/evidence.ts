@@ -18,9 +18,12 @@ import type {
 import {
   PARTNER_ELIGIBILITY_DECISION_SOURCES,
   PARTNER_ELIGIBILITY_STATUSES,
+  RECONCILIATION_ISSUE_STATUSES,
+  RECONCILIATION_ISSUE_TYPES,
 } from "@drts/contracts";
 import { deriveEcpayMerchantTradeNo } from "../../../../apps/api/src/modules/passenger-app/payment/ecpay-cipher";
 import { minorUnitsToWholeTwd } from "../../../../apps/api/src/modules/passenger-app/payment/ecpay-payment-provider";
+import { paymentMethodId } from "../../../../apps/api/src/modules/passenger-app/payment/payment-method.service";
 import {
   PAYMENT_RECOVERY_ACTIONS,
   type PaymentRecoveryAction,
@@ -62,6 +65,15 @@ export const DEMO_ONLY_ISSUER_ADAPTER_CODES = [
 export const ISSUER_UNCONFIGURED_REASON_CODES = [
   "BANK_CARD_ISSUER_INTEGRATION_NOT_CONFIGURED",
   "REFERENCE_ISSUER_INTEGRATION_NOT_CONFIGURED",
+] as const;
+
+export const PROVISIONED_MANUAL_PAYMENT_RECOVERY_ADAPTERS = [
+  "PlatformManualPaymentRecoveryPort",
+  "PassengerCoreManualPaymentRecoveryPort",
+] as const;
+
+export const UNAVAILABLE_PAYMENT_RECOVERY_ADAPTERS = [
+  "UnavailablePaymentRecoveryPort",
 ] as const;
 
 export const MANUAL_ONLY_PAYMENT_RECOVERY_ADAPTERS = [
@@ -595,6 +607,38 @@ export function isValidUuid(value: unknown): value is string {
   return typeof value === "string" && STRICT_UUID_REGEX.test(value);
 }
 
+function normalizeCanonicalUuid(value: unknown): string | null {
+  if (!isValidUuid(value)) {
+    return null;
+  }
+  return paymentMethodId(value);
+}
+
+function normalizeOrderId(value: unknown): string | null {
+  if (!isNonEmptyString(value)) {
+    return null;
+  }
+  const trimmed = value.trim();
+  return isValidUuid(trimmed) ? paymentMethodId(trimmed) : trimmed;
+}
+
+function normalizePrefixedUuidKey(
+  value: unknown,
+  prefix: "pax-payment:" | "pax:capture:" | "pax:refund:",
+): string | null {
+  if (!isNonEmptyString(value)) {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (trimmed.startsWith(prefix)) {
+    const suffix = trimmed.slice(prefix.length);
+    if (isValidUuid(suffix)) {
+      return `${prefix}${paymentMethodId(suffix)}`;
+    }
+  }
+  return trimmed;
+}
+
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -773,22 +817,63 @@ export function scanDeidentifiedPayloadForLeaks(
   return findings;
 }
 
+function parseTraceableRunUrl(runUrl: string | null | undefined): {
+  url: URL;
+  githubActionsRunId: string | null;
+} | null {
+  if (!isNonEmptyString(runUrl)) {
+    return null;
+  }
+  const raw = runUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username !== "" ||
+    parsed.password !== ""
+  ) {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host ||
+    !host.includes(".") ||
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    host === "[::1]" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".invalid") ||
+    host.endsWith(".example")
+  ) {
+    return null;
+  }
+  if (parsed.pathname.length <= 1) {
+    return null;
+  }
+  if (parsed.pathname.includes("/actions/runs/") || host === "github.com") {
+    const match =
+      /^\/[^/]+\/[^/]+\/actions\/runs\/(\d+)(?:\/attempts\/([1-9]\d*))?\/?$/.exec(
+        parsed.pathname,
+      );
+    if (!match) {
+      return null;
+    }
+    return { url: parsed, githubActionsRunId: match[1]! };
+  }
+  return { url: parsed, githubActionsRunId: null };
+}
+
 function hasLocalOrUnverifiedRunUrl(
   runUrl: string | null | undefined,
 ): boolean {
-  if (!isNonEmptyString(runUrl)) {
-    return true;
-  }
-  const trimmed = runUrl.trim().toLowerCase();
-  if (!trimmed.startsWith("https://")) {
-    return true;
-  }
-  return (
-    trimmed.includes("localhost") ||
-    trimmed.includes("127.0.0.1") ||
-    trimmed.includes("0.0.0.0") ||
-    trimmed.includes(".invalid")
-  );
+  return parseTraceableRunUrl(runUrl) === null;
 }
 
 /**
@@ -920,11 +1005,17 @@ export function validateSandboxAuthorization(
   ) {
     rejectionCodes.push("production_or_non_isolated_environment_rejected");
   }
+  if (auth.serverType == null || auth.sandboxFlag == null) {
+    rejectionCodes.push("missing_stage_isolation_evidence");
+    missingEvidence.push("missing_stage_isolation_evidence");
+  }
   if (
     !isNonEmptyString(auth.provider) ||
     NON_REAL_PROVIDERS.has(auth.provider.trim().toLowerCase())
   ) {
     rejectionCodes.push("non_real_payment_provider_rejected");
+  } else if (auth.provider.trim().toLowerCase() !== "ecpay") {
+    rejectionCodes.push("unsupported_stage_payment_provider");
   }
   if (
     !isNonEmptyString(auth.authorizationRef) ||
@@ -938,11 +1029,50 @@ export function validateSandboxAuthorization(
   ) {
     rejectionCodes.push("cross_version_candidate_sha_mismatch");
   }
-  if (
-    evidenceOrigin === "live_sandbox_run" &&
-    (hasLocalOrUnverifiedRunUrl(auth.runUrl) || !isNonEmptyString(auth.runId))
-  ) {
-    missingEvidence.push("missing_traceable_run_provenance");
+  const parsedRun = parseTraceableRunUrl(auth.runUrl);
+  const trimmedRunId = isNonEmptyString(auth.runId) ? auth.runId.trim() : null;
+  if (evidenceOrigin === "live_sandbox_run") {
+    if (!parsedRun || !trimmedRunId) {
+      missingEvidence.push("missing_traceable_run_provenance");
+      if (isNonEmptyString(auth.runUrl) && !parsedRun) {
+        rejectionCodes.push("invalid_run_url");
+      }
+    } else if (/^local/i.test(trimmedRunId)) {
+      rejectionCodes.push("run_url_run_id_mismatch");
+      missingEvidence.push("missing_traceable_run_provenance");
+    } else if (parsedRun.githubActionsRunId !== null) {
+      if (
+        !/^\d+$/.test(trimmedRunId) ||
+        parsedRun.githubActionsRunId !== trimmedRunId
+      ) {
+        rejectionCodes.push("run_url_run_id_mismatch");
+        missingEvidence.push("missing_traceable_run_provenance");
+      }
+    } else {
+      const segments = parsedRun.url.pathname.split("/").filter(Boolean);
+      if (!segments.includes(trimmedRunId)) {
+        rejectionCodes.push("run_url_run_id_mismatch");
+        missingEvidence.push("missing_traceable_run_provenance");
+      }
+    }
+  } else if (isNonEmptyString(auth.runUrl)) {
+    if (!parsedRun) {
+      rejectionCodes.push("invalid_run_url");
+    } else if (trimmedRunId) {
+      const matchesGitHubRun =
+        parsedRun.githubActionsRunId !== null &&
+        parsedRun.githubActionsRunId === trimmedRunId;
+      const matchesPathSegment =
+        parsedRun.githubActionsRunId === null &&
+        !/^local/i.test(trimmedRunId) &&
+        parsedRun.url.pathname
+          .split("/")
+          .filter(Boolean)
+          .includes(trimmedRunId);
+      if (!matchesGitHubRun && !matchesPathSegment) {
+        rejectionCodes.push("run_url_run_id_mismatch");
+      }
+    }
   }
 
   return {
@@ -1034,14 +1164,18 @@ export function validatePaymentScenarioReceipt(
     };
   }
 
-  const orderIdValid = isValidUuid(order.orderId);
-  const orderId = orderIdValid ? order.orderId : "";
-  const expectedPaymentId = `pax-payment:${orderId}`;
-  const expectedCaptureKey = `pax:capture:${orderId}`;
+  const canonicalOrderId = normalizeCanonicalUuid(order.orderId);
+  const orderIdValid = canonicalOrderId !== null;
+  const expectedPaymentId = orderIdValid
+    ? `pax-payment:${canonicalOrderId}`
+    : "";
+  const expectedCaptureKey = orderIdValid
+    ? `pax:capture:${canonicalOrderId}`
+    : "";
 
   if (
     !orderIdValid ||
-    !isValidUuid(order.paymentMethodId) ||
+    normalizeCanonicalUuid(order.paymentMethodId) === null ||
     typeof order.cardLast4 !== "string" ||
     !/^\d{4}$/.test(order.cardLast4) ||
     order.currency !== "TWD" ||
@@ -1059,12 +1193,16 @@ export function validatePaymentScenarioReceipt(
       rejectionCodes.push("ledger_amount_mismatch");
     }
   }
-  const requiresValidEcpayCaptureAmount =
+  const isSubmittedToEcpayStage =
     receipt.scenario === "success" ||
     receipt.scenario === "duplicate_callback" ||
-    (receipt.scenario === "timeout" &&
-      receipt.timeoutResolution === "resolved_captured_via_readback");
-  if (requiresValidEcpayCaptureAmount) {
+    receipt.scenario === "timeout" ||
+    outcome.status === "completed" ||
+    outcome.status === "pending" ||
+    outcome.status === "unknown" ||
+    (isSafeInt(outcome.readbackCount) && outcome.readbackCount > 0) ||
+    outcome.tradeNo_sha12 !== null;
+  if (isSubmittedToEcpayStage) {
     const wholeTwd = isSafeInt(order.amountMinor)
       ? minorUnitsToWholeTwd(order.amountMinor)
       : null;
@@ -1089,12 +1227,12 @@ export function validatePaymentScenarioReceipt(
   const { chargeRecord, billingPayment, electronicReceipt } = ledger;
   if (
     !orderIdValid ||
-    chargeRecord.orderId !== orderId ||
+    normalizeCanonicalUuid(chargeRecord.orderId) !== canonicalOrderId ||
     chargeRecord.paymentId !== expectedPaymentId ||
     chargeRecord.idempotencyKey !== expectedCaptureKey ||
-    billingPayment.orderId !== orderId ||
+    normalizeCanonicalUuid(billingPayment.orderId) !== canonicalOrderId ||
     billingPayment.paymentId !== expectedPaymentId ||
-    electronicReceipt.orderId !== orderId
+    normalizeCanonicalUuid(electronicReceipt.orderId) !== canonicalOrderId
   ) {
     rejectionCodes.push("cross_order_correlation_mismatch");
   }
@@ -1224,14 +1362,27 @@ export function validatePaymentScenarioReceipt(
     rejectionCodes.push("electronic_receipt_contract_violation");
   }
 
+  if (
+    receipt.scenario !== "timeout" &&
+    receipt.timeoutResolution !== undefined &&
+    receipt.timeoutResolution !== null
+  ) {
+    rejectionCodes.push("unexpected_timeout_resolution_for_scenario");
+  }
+
   if (receipt.scenario === "success") {
     if (cb.captureReplayZeroExtraPspCalls !== true) {
       rejectionCodes.push("capture_replay_extra_psp_call_detected");
+    }
+    if (!isSafeInt(cb.replayCount) || cb.replayCount < 1) {
+      rejectionCodes.push("missing_success_callback_replay");
     }
     if (!isSafeInt(outcome.attemptCount) || outcome.attemptCount !== 1) {
       rejectionCodes.push("invalid_capture_attempt_count");
     }
     if (
+      !isSafeInt(cb.replayCount) ||
+      cb.replayCount < 1 ||
       outcome.status !== "completed" ||
       outcome.errorCode !== null ||
       !isValidDigest12(outcome.providerCaptureRef_sha12) ||
@@ -1585,11 +1736,19 @@ export function classifyPaymentRecoveryEvidence(
   ) {
     rejectionCodes.push("cross_version_candidate_sha_mismatch");
   }
+  const canonicalOrderId = normalizeCanonicalUuid(record.orderId);
+  const canonicalExpectedOrderId = normalizeOrderId(expectedOrderId);
+  const expectedNormalizedPaymentId =
+    normalizePrefixedUuidKey(expectedPaymentId, "pax-payment:") ??
+    expectedPaymentId;
   if (
-    !isValidUuid(record.orderId) ||
-    (expectedOrderId !== null && record.orderId !== expectedOrderId) ||
-    (expectedPaymentId !== null && record.paymentId !== expectedPaymentId) ||
-    record.paymentId !== `pax-payment:${record.orderId}`
+    canonicalOrderId === null ||
+    (canonicalExpectedOrderId !== null &&
+      canonicalOrderId !== canonicalExpectedOrderId) ||
+    (expectedNormalizedPaymentId !== null &&
+      normalizePrefixedUuidKey(record.paymentId, "pax-payment:") !==
+        expectedNormalizedPaymentId) ||
+    record.paymentId !== `pax-payment:${canonicalOrderId}`
   ) {
     rejectionCodes.push("cross_order_correlation_mismatch");
   }
@@ -1800,6 +1959,40 @@ export function classifyPaymentRecoveryEvidence(
   }
 
   if (
+    (UNAVAILABLE_PAYMENT_RECOVERY_ADAPTERS as readonly string[]).includes(
+      record.providerAdapterName,
+    )
+  ) {
+    if (
+      record.resultStatus === "rejected" &&
+      record.httpStatus === 409 &&
+      record.errorCode === "payment_recovery_provider_not_provisioned" &&
+      record.resultingLedgerStatus === "failed" &&
+      record.pspContractProvisioned === false
+    ) {
+      return {
+        category: "missing_payment_recovery_evidence",
+        canSatisfyLiveRetryCapture: false,
+        rejectionCodes: [],
+        missingEvidence: ["manual_recovery_provider_not_provisioned"],
+      };
+    }
+    return {
+      category: "rejected_fabricated_retry_capture",
+      canSatisfyLiveRetryCapture: false,
+      rejectionCodes: [
+        "unavailable_payment_recovery_adapter_claimed_success",
+        "invalid_manual_recovery_receipt",
+      ],
+      missingEvidence: [],
+    };
+  }
+
+  if (
+    (
+      PROVISIONED_MANUAL_PAYMENT_RECOVERY_ADAPTERS as readonly string[]
+    ).includes(record.providerAdapterName) &&
+    record.pspContractProvisioned === false &&
     record.resultStatus === "accepted" &&
     record.httpStatus >= 200 &&
     record.httpStatus < 300 &&
@@ -1865,12 +2058,20 @@ export function classifyRefundEvidence(
   ) {
     rejectionCodes.push("cross_version_candidate_sha_mismatch");
   }
+  const canonicalOrderId = normalizeCanonicalUuid(record.orderId);
+  const canonicalExpectedOrderId = normalizeOrderId(expectedOrderId);
+  const expectedNormalizedPaymentId =
+    normalizePrefixedUuidKey(expectedPaymentId, "pax-payment:") ??
+    expectedPaymentId;
   if (
-    !isValidUuid(record.orderId) ||
-    (expectedOrderId !== null && record.orderId !== expectedOrderId) ||
-    (expectedPaymentId !== null && record.paymentId !== expectedPaymentId) ||
-    record.paymentId !== `pax-payment:${record.orderId}` ||
-    record.refundIdempotencyKey !== `pax:refund:${record.orderId}`
+    canonicalOrderId === null ||
+    (canonicalExpectedOrderId !== null &&
+      canonicalOrderId !== canonicalExpectedOrderId) ||
+    (expectedNormalizedPaymentId !== null &&
+      normalizePrefixedUuidKey(record.paymentId, "pax-payment:") !==
+        expectedNormalizedPaymentId) ||
+    record.paymentId !== `pax-payment:${canonicalOrderId}` ||
+    record.refundIdempotencyKey !== `pax:refund:${canonicalOrderId}`
   ) {
     rejectionCodes.push("cross_order_correlation_mismatch");
   }
@@ -2015,19 +2216,22 @@ export function classifyRefundEvidence(
   if (record.dbChargeStatusAfterRefund !== record.dbBillingStatusAfterRefund) {
     unconfirmedViolations.push("stage_refund_ledger_mismatch");
   }
+  const validUnconfirmedTuple =
+    (record.controllerHttpStatus === 409 &&
+      record.errorCode === "payment_refund_failed" &&
+      record.dbRefundJournalOutcome === "failed") ||
+    (record.controllerHttpStatus === 503 &&
+      record.errorCode === "payment_processing_pending" &&
+      record.dbRefundJournalOutcome === "unknown") ||
+    (record.controllerHttpStatus === 503 &&
+      record.errorCode === "payment_provider_unavailable" &&
+      record.dbRefundJournalOutcome === null);
   if (
     record.dbChargeStatusAfterRefund !== "captured" ||
     record.dbBillingStatusAfterRefund !== "captured" ||
     record.providerRefundRef_sha12 !== null ||
-    record.dbRefundJournalOutcome === "completed" ||
-    record.controllerHttpStatus === null ||
-    (record.controllerHttpStatus >= 200 && record.controllerHttpStatus < 300) ||
     record.refundReplayHttpStatus !== null ||
-    !isNonEmptyString(record.errorCode) ||
-    (record.dbRefundJournalOutcome === "unknown" &&
-      record.controllerHttpStatus !== 503) ||
-    (record.dbRefundJournalOutcome === "failed" &&
-      record.controllerHttpStatus !== 409)
+    !validUnconfirmedTuple
   ) {
     unconfirmedViolations.push("stage_refund_contract_violation");
   }
@@ -2110,10 +2314,14 @@ export function classifyErpReconciliationEvidence(
   ) {
     rejectionCodes.push("cross_version_candidate_sha_mismatch");
   }
-  if (
-    expectedOrderId !== null &&
-    record.orderId !== null &&
-    record.orderId !== expectedOrderId
+  const canonicalExpectedOrderId = normalizeOrderId(expectedOrderId);
+  const canonicalRecordOrderId = normalizeOrderId(record.orderId);
+  if (record.orderId !== null && !isNonEmptyString(record.orderId)) {
+    rejectionCodes.push("cross_order_correlation_mismatch");
+  } else if (
+    canonicalExpectedOrderId !== null &&
+    canonicalRecordOrderId !== null &&
+    canonicalRecordOrderId !== canonicalExpectedOrderId
   ) {
     rejectionCodes.push("cross_order_correlation_mismatch");
   }
@@ -2131,24 +2339,63 @@ export function classifyErpReconciliationEvidence(
     rejectionCodes.push("invalid_erp_receipt_structure");
   }
 
-  if (rejectionCodes.length > 0) {
-    return {
-      category: "rejected_invalid_erp_receipt",
-      canSatisfyLiveErpGate: false,
-      rejectionCodes: dedupe(rejectionCodes),
-      missingEvidence: [],
-    };
-  }
-
   if (record.kind === "internal_c074_reconciliation_issue") {
+    if (!isNonEmptyString(record.internalIssueId)) {
+      rejectionCodes.push("invalid_internal_reconciliation_issue_id");
+    }
+    if (
+      typeof record.internalIssueType !== "string" ||
+      !(RECONCILIATION_ISSUE_TYPES as readonly string[]).includes(
+        record.internalIssueType,
+      )
+    ) {
+      rejectionCodes.push("invalid_internal_reconciliation_issue_type");
+    }
+    if (
+      typeof record.internalIssueStatus !== "string" ||
+      !(RECONCILIATION_ISSUE_STATUSES as readonly string[]).includes(
+        record.internalIssueStatus,
+      )
+    ) {
+      rejectionCodes.push("invalid_internal_reconciliation_issue_status");
+    }
+    if (
+      !isValidFullSha(record.candidateSha) ||
+      record.candidateSha !== expectedCandidateSha
+    ) {
+      rejectionCodes.push("cross_version_candidate_sha_mismatch");
+    }
+    if (canonicalExpectedOrderId !== null && canonicalRecordOrderId === null) {
+      rejectionCodes.push("cross_order_correlation_mismatch");
+    }
+    if (rejectionCodes.length > 0) {
+      return {
+        category: "rejected_invalid_erp_receipt",
+        canSatisfyLiveErpGate: false,
+        rejectionCodes: dedupe(rejectionCodes),
+        missingEvidence: [],
+      };
+    }
     return {
       category: "internal_reconciliation_issue_only",
       canSatisfyLiveErpGate: false,
       rejectionCodes: [],
       missingEvidence: [
         "internal_c074_issue_is_not_external_erp_receipt",
+        ...(canonicalRecordOrderId === null
+          ? ["internal_c074_issue_unlinked_to_order"]
+          : []),
         "erp_provider_contract_undefined_in_repo",
       ],
+    };
+  }
+
+  if (rejectionCodes.length > 0) {
+    return {
+      category: "rejected_invalid_erp_receipt",
+      canSatisfyLiveErpGate: false,
+      rejectionCodes: dedupe(rejectionCodes),
+      missingEvidence: [],
     };
   }
 
@@ -2376,6 +2623,19 @@ export function evaluateSrLiveFinanceEvidence(
     string,
     { scenarioKey: SrLiveFinancePaymentScenario | null; snapshot: string }
   >();
+  const seenPaymentMethodLast4 = new Map<
+    string,
+    { cardLast4: string; scenarioKey: SrLiveFinancePaymentScenario | null }
+  >();
+  const seenCaptureRefs = new Map<
+    string,
+    {
+      scenarioKey: SrLiveFinancePaymentScenario | null;
+      orderId: string | null;
+      merchantTradeNo: string | null;
+      snapshot: string;
+    }
+  >();
   for (const receipt of scenarios) {
     if (
       !isPlainObject(receipt) ||
@@ -2394,43 +2654,73 @@ export function evaluateSrLiveFinanceEvidence(
       )
         ? (receipt.scenario as SrLiveFinancePaymentScenario)
         : null;
-    const orderId = isNonEmptyString(receipt.productOrder.orderId)
-      ? receipt.productOrder.orderId
-      : null;
-    const paymentId = isNonEmptyString(receipt.productOrder.paymentId)
-      ? receipt.productOrder.paymentId
-      : null;
-    const captureKey = isNonEmptyString(
+    const orderId = normalizeOrderId(receipt.productOrder.orderId);
+    const paymentId = normalizePrefixedUuidKey(
+      receipt.productOrder.paymentId,
+      "pax-payment:",
+    );
+    const captureKey = normalizePrefixedUuidKey(
       receipt.productOrder.captureIdempotencyKey,
-    )
-      ? receipt.productOrder.captureIdempotencyKey
-      : null;
-    const ledgerKey = isNonEmptyString(
+      "pax:capture:",
+    );
+    const ledgerKey = normalizePrefixedUuidKey(
       receipt.dualLedger.chargeRecord.idempotencyKey,
-    )
-      ? receipt.dualLedger.chargeRecord.idempotencyKey
+      "pax:capture:",
+    );
+    const normalizedPaymentMethodId = normalizeOrderId(
+      receipt.productOrder.paymentMethodId,
+    );
+    const cardLast4 = isNonEmptyString(receipt.productOrder.cardLast4)
+      ? receipt.productOrder.cardLast4.trim()
       : null;
     const merchantTradeNo = isNonEmptyString(
       receipt.paymentOutcome.merchantTradeNo_sha12,
     )
       ? receipt.paymentOutcome.merchantTradeNo_sha12
       : null;
+
+    if (normalizedPaymentMethodId && cardLast4 && /^\d{4}$/.test(cardLast4)) {
+      const existingMethod = seenPaymentMethodLast4.get(
+        normalizedPaymentMethodId,
+      );
+      if (!existingMethod) {
+        seenPaymentMethodLast4.set(normalizedPaymentMethodId, {
+          cardLast4,
+          scenarioKey,
+        });
+      } else if (existingMethod.cardLast4 !== cardLast4) {
+        rejectionCodes.push("payment_method_card_last4_mismatch");
+        if (existingMethod.scenarioKey) {
+          scenarioResults[existingMethod.scenarioKey].valid = false;
+          scenarioResults[existingMethod.scenarioKey].rejectionCodes = dedupe([
+            ...scenarioResults[existingMethod.scenarioKey].rejectionCodes,
+            "payment_method_card_last4_mismatch",
+          ]);
+        }
+        if (scenarioKey) {
+          scenarioResults[scenarioKey].valid = false;
+          scenarioResults[scenarioKey].rejectionCodes = dedupe([
+            ...scenarioResults[scenarioKey].rejectionCodes,
+            "payment_method_card_last4_mismatch",
+          ]);
+        }
+      }
+    }
+
     const keys: string[] = [];
     if (orderId) keys.push(`order:${orderId}`);
     if (paymentId) keys.push(`payment:${paymentId}`);
     if (captureKey) keys.push(`captureKey:${captureKey}`);
     if (ledgerKey) keys.push(`ledgerKey:${ledgerKey}`);
     if (merchantTradeNo) keys.push(`mtn:${merchantTradeNo}`);
-    if (keys.length === 0) {
-      continue;
-    }
 
     const snapshot = JSON.stringify({
       orderId,
       paymentId,
       captureKey,
       ledgerKey,
-      paymentMethodId: receipt.productOrder.paymentMethodId ?? null,
+      paymentMethodId: normalizedPaymentMethodId,
+      cardLast4,
       amountMinor: receipt.productOrder.amountMinor ?? null,
       currency: receipt.productOrder.currency ?? null,
       outcomeStatus: receipt.paymentOutcome.status ?? null,
@@ -2472,6 +2762,62 @@ export function evaluateSrLiveFinanceEvidence(
         }
       }
     }
+
+    const captureRefs = dedupe(
+      [
+        receipt.paymentOutcome.providerCaptureRef_sha12,
+        receipt.dualLedger.chargeRecord.providerCaptureRef_sha12,
+        receipt.dualLedger.billingPayment.providerPaymentRef_sha12,
+      ].filter((ref): ref is string => isNonEmptyString(ref)),
+    );
+    for (const ref of captureRefs) {
+      const existingRef = seenCaptureRefs.get(ref);
+      if (!existingRef) {
+        seenCaptureRefs.set(ref, {
+          scenarioKey,
+          orderId,
+          merchantTradeNo,
+          snapshot,
+        });
+        continue;
+      }
+      if (
+        existingRef.orderId !== orderId ||
+        existingRef.merchantTradeNo !== merchantTradeNo
+      ) {
+        rejectionCodes.push("cross_order_capture_ref_reuse");
+        if (existingRef.scenarioKey) {
+          scenarioResults[existingRef.scenarioKey].valid = false;
+          scenarioResults[existingRef.scenarioKey].rejectionCodes = dedupe([
+            ...scenarioResults[existingRef.scenarioKey].rejectionCodes,
+            "cross_order_capture_ref_reuse",
+          ]);
+        }
+        if (scenarioKey) {
+          scenarioResults[scenarioKey].valid = false;
+          scenarioResults[scenarioKey].rejectionCodes = dedupe([
+            ...scenarioResults[scenarioKey].rejectionCodes,
+            "cross_order_capture_ref_reuse",
+          ]);
+        }
+      } else if (existingRef.snapshot !== snapshot) {
+        rejectionCodes.push("conflicting_terminal_state_for_same_key");
+        if (existingRef.scenarioKey) {
+          scenarioResults[existingRef.scenarioKey].valid = false;
+          scenarioResults[existingRef.scenarioKey].rejectionCodes = dedupe([
+            ...scenarioResults[existingRef.scenarioKey].rejectionCodes,
+            "conflicting_terminal_state_for_same_key",
+          ]);
+        }
+        if (scenarioKey) {
+          scenarioResults[scenarioKey].valid = false;
+          scenarioResults[scenarioKey].rejectionCodes = dedupe([
+            ...scenarioResults[scenarioKey].rejectionCodes,
+            "conflicting_terminal_state_for_same_key",
+          ]);
+        }
+      }
+    }
   }
 
   const anchorReceipt =
@@ -2479,10 +2825,8 @@ export function evaluateSrLiveFinanceEvidence(
     scenarios[0] ??
     null;
   const primaryOrderId =
-    isPlainObject(anchorReceipt) &&
-    isPlainObject(anchorReceipt.productOrder) &&
-    isNonEmptyString(anchorReceipt.productOrder.orderId)
-      ? anchorReceipt.productOrder.orderId
+    isPlainObject(anchorReceipt) && isPlainObject(anchorReceipt.productOrder)
+      ? normalizeOrderId(anchorReceipt.productOrder.orderId)
       : null;
   const primaryPaymentId = primaryOrderId
     ? `pax-payment:${primaryOrderId}`
@@ -2496,28 +2840,29 @@ export function evaluateSrLiveFinanceEvidence(
   rejectionCodes.push(...issuerClassification.rejectionCodes);
   missingEvidence.push(...issuerClassification.missingEvidence);
 
-  const requestedRecoveryOrderId =
-    isPlainObject(bundle.paymentRecovery) &&
-    isNonEmptyString(bundle.paymentRecovery.orderId)
-      ? bundle.paymentRecovery.orderId
-      : null;
+  const requestedRecoveryOrderId = isPlainObject(bundle.paymentRecovery)
+    ? normalizeOrderId(bundle.paymentRecovery.orderId)
+    : null;
   const matchedRecoveryScenario = requestedRecoveryOrderId
     ? (scenarios.find(
         (s) =>
           isPlainObject(s) &&
           isPlainObject(s.productOrder) &&
-          s.productOrder.orderId === requestedRecoveryOrderId,
+          normalizeOrderId(s.productOrder.orderId) === requestedRecoveryOrderId,
       ) ?? null)
     : null;
   const recoveryTargetOrderId =
     matchedRecoveryScenario &&
     isPlainObject(matchedRecoveryScenario.productOrder)
-      ? matchedRecoveryScenario.productOrder.orderId
+      ? normalizeOrderId(matchedRecoveryScenario.productOrder.orderId)
       : (primaryOrderId ?? "__no_matching_scenario__");
   const recoveryTargetPaymentId =
     matchedRecoveryScenario &&
     isPlainObject(matchedRecoveryScenario.productOrder)
-      ? matchedRecoveryScenario.productOrder.paymentId
+      ? (normalizePrefixedUuidKey(
+          matchedRecoveryScenario.productOrder.paymentId,
+          "pax-payment:",
+        ) ?? matchedRecoveryScenario.productOrder.paymentId)
       : (primaryPaymentId ?? "__no_matching_scenario__");
   const recoveryOptions =
     matchedRecoveryScenario &&
@@ -2542,26 +2887,27 @@ export function evaluateSrLiveFinanceEvidence(
   rejectionCodes.push(...paymentRecoveryClassification.rejectionCodes);
   missingEvidence.push(...paymentRecoveryClassification.missingEvidence);
 
-  const requestedRefundOrderId =
-    isPlainObject(bundle.refundRecord) &&
-    isNonEmptyString(bundle.refundRecord.orderId)
-      ? bundle.refundRecord.orderId
-      : null;
+  const requestedRefundOrderId = isPlainObject(bundle.refundRecord)
+    ? normalizeOrderId(bundle.refundRecord.orderId)
+    : null;
   const matchedRefundScenario = requestedRefundOrderId
     ? (scenarios.find(
         (s) =>
           isPlainObject(s) &&
           isPlainObject(s.productOrder) &&
-          s.productOrder.orderId === requestedRefundOrderId,
+          normalizeOrderId(s.productOrder.orderId) === requestedRefundOrderId,
       ) ?? null)
     : null;
   const refundTargetOrderId =
     matchedRefundScenario && isPlainObject(matchedRefundScenario.productOrder)
-      ? matchedRefundScenario.productOrder.orderId
+      ? normalizeOrderId(matchedRefundScenario.productOrder.orderId)
       : (primaryOrderId ?? "__no_matching_scenario__");
   const refundTargetPaymentId =
     matchedRefundScenario && isPlainObject(matchedRefundScenario.productOrder)
-      ? matchedRefundScenario.productOrder.paymentId
+      ? (normalizePrefixedUuidKey(
+          matchedRefundScenario.productOrder.paymentId,
+          "pax-payment:",
+        ) ?? matchedRefundScenario.productOrder.paymentId)
       : (primaryPaymentId ?? "__no_matching_scenario__");
   const refundOptions =
     matchedRefundScenario &&
@@ -2607,8 +2953,16 @@ export function evaluateSrLiveFinanceEvidence(
       const hasMatchingConfirmedRefund =
         refundClassification.category === "stage_refund_receipt_recorded" &&
         isPlainObject(bundle.refundRecord) &&
-        bundle.refundRecord.orderId === receipt.productOrder.orderId &&
-        bundle.refundRecord.paymentId === receipt.productOrder.paymentId;
+        normalizeOrderId(bundle.refundRecord.orderId) ===
+          normalizeOrderId(receipt.productOrder.orderId) &&
+        normalizePrefixedUuidKey(
+          bundle.refundRecord.paymentId,
+          "pax-payment:",
+        ) ===
+          normalizePrefixedUuidKey(
+            receipt.productOrder.paymentId,
+            "pax-payment:",
+          );
       if (!hasMatchingConfirmedRefund) {
         rejectionCodes.push("refunded_ledger_missing_refund_receipt");
         if (
@@ -2701,7 +3055,10 @@ export function evaluateSrLiveFinanceEvidence(
           ? ["cross_version_candidate_sha_mismatch"]
           : []),
         ...authOutcome.rejectionCodes.filter(
-          (c) => c === "cross_version_candidate_sha_mismatch",
+          (c) =>
+            c === "cross_version_candidate_sha_mismatch" ||
+            c === "invalid_run_url" ||
+            c === "run_url_run_id_mismatch",
         ),
         ...SR_LIVE_FINANCE_PAYMENT_SCENARIOS.flatMap((s) =>
           scenarioResults[s].rejectionCodes.filter(
