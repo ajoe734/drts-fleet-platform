@@ -9,7 +9,9 @@ import {
 import { useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import {
+  PLATFORM_CODE_FORWARDER_SANDBOX,
   PLATFORM_CODE_REGISTRY,
+  PlatformPresenceAdapterStatusRecord,
   PlatformPresenceRecord,
   PlatformPresenceSummary,
   ShiftRecord,
@@ -485,6 +487,36 @@ function resolveWorkspaceIssue(identityOk: boolean): string | null {
   return null;
 }
 
+function isPlatformReauthRequired(record: PlatformPresenceRecord): boolean {
+  if (
+    record.bindingState === "incident_hold" ||
+    record.bindingState === "suspended"
+  ) {
+    return false;
+  }
+  return record.bindingState === "reauth_required" || record.reauthRequired;
+}
+
+function canOnboardingPlatformReceiveOrders(
+  record: PlatformPresenceRecord,
+  assessment: ReturnType<typeof assessPlatformHealth>,
+): boolean {
+  if (
+    record.bindingState === "not_bound" ||
+    record.bindingState === "bound_offline" ||
+    record.bindingState === "incident_hold" ||
+    record.bindingState === "suspended" ||
+    record.bindingState === "reauth_required" ||
+    record.bindingState === "degraded"
+  ) {
+    return false;
+  }
+  if (typeof record.canReceiveOrders === "boolean") {
+    return record.canReceiveOrders && assessment.canReceiveOrders;
+  }
+  return assessment.canReceiveOrders;
+}
+
 export default function OnboardingScreen() {
   const locale = useDriverLocale();
   const { driverActivationSteps, driverAuthStrings, driverStrings } =
@@ -731,18 +763,47 @@ export default function OnboardingScreen() {
   );
   // Unbound leftovers from the old in-app bind form are not platforms.
   const externalPresences = useMemo(
-    () => (platformSummary?.presences ?? []).filter(isRealPlatformPresence),
+    () =>
+      (platformSummary?.presences ?? []).filter(
+        (record) =>
+          isRealPlatformPresence(record) &&
+          (record.bindingState !== "not_bound" || record.status === "busy"),
+      ),
     [platformSummary],
   );
+  const hasBindablePlatforms = useMemo(() => {
+    const catalog = platformSummary?.bindablePlatforms ?? [];
+    if (catalog.length > 0) {
+      return true;
+    }
+    return (platformSummary?.presences ?? []).some(
+      (record) => record.platformCode === PLATFORM_CODE_FORWARDER_SANDBOX,
+    );
+  }, [platformSummary]);
+  const adapterStatusByCode = useMemo(() => {
+    const statuses = platformSummary?.adapterStatuses ?? [];
+    return statuses.reduce<
+      Partial<Record<string, PlatformPresenceAdapterStatusRecord>>
+    >((map, status) => {
+      map[status.platformCode] = status;
+      return map;
+    }, {});
+  }, [platformSummary]);
   const reauthPlatforms = useMemo(
-    () => externalPresences.filter((record) => record.reauthRequired),
+    () => externalPresences.filter(isPlatformReauthRequired),
     [externalPresences],
   );
 
   const platformRows = useMemo(() => {
     return externalPresences
       .map((record) => {
-        const assessment = assessPlatformHealth(record);
+        const adapterStatus = adapterStatusByCode[record.platformCode];
+        const assessment = assessPlatformHealth(record, adapterStatus);
+        const canAcceptOrders = canOnboardingPlatformReceiveOrders(
+          record,
+          assessment,
+        );
+        const isReauth = isPlatformReauthRequired(record);
         const displayName =
           PLATFORM_CODE_REGISTRY[record.platformCode]?.displayName ??
           record.platformCode;
@@ -766,7 +827,13 @@ export default function OnboardingScreen() {
               ? driverMessage("m1789")
               : driverMessage("m1640");
 
-        if (record.reauthRequired) {
+        if (record.bindingState === "incident_hold") {
+          tone = "danger";
+          statusLabel = driverMessage("m2032");
+        } else if (record.bindingState === "suspended") {
+          tone = "warning";
+          statusLabel = driverMessage("m2031");
+        } else if (isReauth) {
           tone = "warning";
           statusLabel = driverMessage("m1513");
         } else if (syncIssueCount > 0) {
@@ -781,19 +848,37 @@ export default function OnboardingScreen() {
             pendingPlatformCount > 1
               ? driverMessage("m0058", [pendingPlatformCount])
               : driverMessage("m0947");
-        } else if (assessment.canReceiveOrders) {
+        } else if (
+          adapterStatus?.status === "down" ||
+          adapterStatus?.status === "degraded" ||
+          record.bindingState === "degraded"
+        ) {
+          tone = adapterStatus?.status === "down" ? "danger" : "warning";
+          statusLabel =
+            adapterStatus?.status === "down"
+              ? driverMessage("m0584")
+              : driverMessage("m2033");
+        } else if (canAcceptOrders) {
           tone = "success";
           statusLabel = driverMessage("m0258");
+        } else if (record.eligibility === "ineligible") {
+          tone = "danger";
+          statusLabel = driverMessage("m1437");
+        } else if (record.eligibility === "pending") {
+          tone = "warning";
+          statusLabel = driverMessage("m1444");
         } else if (record.status === "online") {
           tone = assessment.statusTone === "danger" ? "danger" : "warning";
-          statusLabel = assessment.statusLabel;
+          statusLabel = assessment.canReceiveOrders
+            ? driverMessage("m0198")
+            : assessment.statusLabel;
         }
 
         const latestAt =
           record.status === "online"
             ? record.lastOnlineAt
             : record.lastOfflineAt;
-        const subtitle = record.reauthRequired
+        const subtitle = isReauth
           ? driverMessage("m1605", [formatCompactDateTime(record.updatedAt)])
           : record.status === "online"
             ? driverMessage("m1835", [
@@ -811,15 +896,17 @@ export default function OnboardingScreen() {
           tone,
           isReady:
             record.status === "online" &&
-            assessment.canReceiveOrders &&
-            !record.reauthRequired &&
+            canAcceptOrders &&
+            !isReauth &&
             syncIssueCount === 0,
           hasShiftMismatch:
             shiftFeatureEnabled === true &&
             !shiftLoadError &&
             !isDriverOnShift &&
             record.status === "online" &&
-            !record.reauthRequired,
+            !isReauth &&
+            record.bindingState !== "incident_hold" &&
+            record.bindingState !== "suspended",
         };
       })
       .sort((left, right) => {
@@ -847,6 +934,7 @@ export default function OnboardingScreen() {
         );
       });
   }, [
+    adapterStatusByCode,
     externalPresences,
     isDriverOnShift,
     locale,
@@ -915,6 +1003,10 @@ export default function OnboardingScreen() {
     shiftLoadError,
   ]);
 
+  const emptyExternalPlatformMessage = hasBindablePlatforms
+    ? driverMessage("m2034")
+    : driverStrings.platformPresence.noInAppBinding;
+
   const externalReadiness = useMemo(() => {
     if (platformLoadError && externalPresences.length === 0) {
       return {
@@ -928,7 +1020,7 @@ export default function OnboardingScreen() {
       return {
         tone: "neutral" as StatusTone,
         label: driverMessage("m1841"),
-        description: driverStrings.platformPresence.noInAppBinding,
+        description: emptyExternalPlatformMessage,
       };
     }
 
@@ -939,12 +1031,17 @@ export default function OnboardingScreen() {
           reauthPlatforms.length > 1
             ? driverMessage("m0051", [reauthPlatforms.length])
             : driverMessage("m0063", [
-                platformRows.find((row) => row.record.reauthRequired)
+                platformRows.find((row) => isPlatformReauthRequired(row.record))
                   ?.displayName ?? driverMessage("m0304"),
               ]),
         description: driverMessage("m1165"),
       };
     }
+
+    const hasDangerPlatform = platformRows.some((row) => row.tone === "danger");
+    const hasWarningPlatform = platformRows.some(
+      (row) => row.tone === "warning",
+    );
 
     if (readyExternalCount === externalPresences.length) {
       return {
@@ -959,12 +1056,23 @@ export default function OnboardingScreen() {
 
     if (readyExternalCount > 0) {
       return {
-        tone: "warning" as StatusTone,
+        tone: (hasDangerPlatform ? "danger" : "warning") as StatusTone,
         label: driverMessage("m0064", [
           readyExternalCount,
           externalPresences.length,
         ]),
         description: driverMessage("m1248"),
+      };
+    }
+
+    if (hasDangerPlatform || hasWarningPlatform) {
+      return {
+        tone: (hasDangerPlatform ? "danger" : "warning") as StatusTone,
+        label: driverMessage("m0064", [
+          readyExternalCount,
+          externalPresences.length,
+        ]),
+        description: driverMessage("m0475"),
       };
     }
 
@@ -974,7 +1082,7 @@ export default function OnboardingScreen() {
       description: driverMessage("m0475"),
     };
   }, [
-    driverStrings.platformPresence.noInAppBinding,
+    emptyExternalPlatformMessage,
     externalPresences.length,
     locale,
     platformLoadError,
@@ -1444,7 +1552,7 @@ export default function OnboardingScreen() {
   }
 
   const reauthPlatform =
-    platformRows.find((row) => row.record.reauthRequired) ?? null;
+    platformRows.find((row) => isPlatformReauthRequired(row.record)) ?? null;
 
   return (
     <AppScreen contentContainerStyle={styles.cockpitContent}>
@@ -1624,7 +1732,7 @@ export default function OnboardingScreen() {
         ) : (
           <WarningCallout
             iconName="swap-horizontal-outline"
-            message={driverStrings.platformPresence.noInAppBinding}
+            message={emptyExternalPlatformMessage}
             tone="info"
           />
         )}
