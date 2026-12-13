@@ -3276,8 +3276,8 @@ def clear_provider_pause(
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
     registry = provider_pause_registry(state)
     keys = pause_keys if pause_keys is not None else [
-        key for key, entry in _lane_pause_items(state)
-        if key == normalized or entry.get("lane_id") == normalized
+        key for key, entry in registry.items()
+        if key == normalized or (isinstance(entry, dict) and entry.get("lane_id") == normalized)
     ]
     cleared = {key: registry.pop(key) for key in keys if key in registry}
     lanes = affected_lanes or {normalized}
@@ -4163,8 +4163,10 @@ def prune_unmatched_provider_pauses(
     if not registry:
         return False
     agent_ids = list((config.get("agents", {}) or {}))
-    identities = {lane: provider_info_for_agent(config, provider_report, lane).get("identity")
-                  for lane in agent_ids}
+    identities = {
+        lane: provider_info_for_agent(config, provider_report, lane).get("identity")
+        for lane in agent_ids
+    }
     identities_resolved = any(isinstance(identity, dict) for identity in identities.values())
     codex_accounts = {
         identity["fingerprint"] for lane, identity in identities.items()
@@ -4173,7 +4175,8 @@ def prune_unmatched_provider_pauses(
     }
     kept: dict[str, Any] = {}
     retired: list[str] = []
-    override_pools = None
+    active_pools = None
+    requested_pools = None
     changed = False
     for key, entry in registry.items():
         if not isinstance(entry, dict):
@@ -4183,16 +4186,27 @@ def prune_unmatched_provider_pauses(
             kept[key] = entry
             continue
         covered = any(pause_covers_lane(config, provider_report, entry, agent_id) for agent_id in agent_ids)
-        # An event can still request a pool no lane selects by default.
+        retain_deadline = False
         if not covered and entry.get("scope") == "quota_pool":
-            if override_pools is None:
-                override_pools = _codex_override_pools(config, state, provider_report, include_queued=True)
-            covered = entry.get("quota_pool") in override_pools
+            retain_deadline = (
+                entry.get("kind") == "quota" and entry.get("resume_at") is not None
+                and entry.get("identity_fingerprint") in codex_accounts
+            )
+            if retain_deadline:
+                # An active override affects lane health. A queued override
+                # needs the deadline at delivery, but doesn't occupy a lane.
+                if active_pools is None:
+                    active_pools = _codex_override_pools(config, state, provider_report)
+                covered = entry.get("quota_pool") in active_pools
+            else:
+                # Preserve the existing check for legacy or unbounded pauses.
+                if requested_pools is None:
+                    requested_pools = _codex_override_pools(config, state, provider_report, include_queued=True)
+                covered = entry.get("quota_pool") in requested_pools
         if covered:
             if entry.pop("inactive_pool", False):
                 changed = True
-        elif (entry.get("scope") == "quota_pool" and entry.get("kind") == "quota"
-              and entry.get("resume_at") is not None and entry.get("identity_fingerprint") in codex_accounts):
+        elif retain_deadline:
             if not entry.get("inactive_pool"):
                 entry["inactive_pool"] = True
                 changed = True
@@ -9087,6 +9101,8 @@ def apply_chair_provider_action(
     agent_id = normalize_agent_id(agent)
     if agent_id not in (config.get("agents", {}) or {}):
         return False
+    lane_pauses = {key: entry for key, entry in _lane_pause_items(state) if entry.get("lane_id") == agent_id}
+    existing = next(iter(lane_pauses.values()), None)
     reason = str(action.get("reason") or "").strip()
     if action_name == "pause":
         kind = str(action.get("kind") or "").strip()
@@ -9106,14 +9122,6 @@ def apply_chair_provider_action(
             )
             return False
         reset_seconds = action.get("reset_seconds")
-        existing = next(
-            (
-                entry
-                for _, entry in _lane_pause_items(state)
-                if entry.get("lane_id") == agent_id
-            ),
-            None,
-        )
         if (
             isinstance(existing, dict)
             and reset_seconds is None
@@ -9157,14 +9165,6 @@ def apply_chair_provider_action(
             },
         )
         return True
-    existing = next(
-        (
-            entry
-            for _, entry in _lane_pause_items(state)
-            if entry.get("lane_id") == agent_id
-        ),
-        None,
-    )
     if isinstance(existing, dict):
         resume_at = existing.get("resume_at")
         if resume_at is not None and float(resume_at) > datetime.now(timezone.utc).timestamp():
@@ -9186,7 +9186,7 @@ def apply_chair_provider_action(
         if str(existing.get("kind") or "") == "auth" and not reason:
             return False
     if existing is not None:
-        clear_provider_pause(state, agent_id)
+        clear_provider_pause(state, agent_id, pause_keys=list(lane_pauses))
         write_activity_log(
             config,
             {
@@ -9872,25 +9872,18 @@ def break_full_deadlock(
             quiet=False,
         )
     fresh_report = _force_recovery_probe(config)
-    paused = sorted(
-        {
-            str(entry.get("lane_id") or key)
-            for key, entry in _lane_pause_items(state)
-        }
-    )
-    recovered = [
-        agent_id
-        for agent_id in paused
-        if any(
-            isinstance(entry, dict)
-            and str(entry.get("lane_id") or key) == agent_id
-            and str(entry.get("kind") or "") == "auth"
-            for key, entry in provider_pause_registry(state).items()
-        )
-        and _lane_probe_healthy(config, fresh_report, agent_id) is True
-    ]
+    # An auth probe cannot establish that an independent quota has reset.
+    paused_lanes = set()
+    auth_keys: dict[str, list[str]] = {}
+    for key, entry in _lane_pause_items(state):
+        lane = str(entry.get("lane_id") or key)
+        paused_lanes.add(lane)
+        if entry.get("kind") == "auth":
+            auth_keys.setdefault(lane, []).append(key)
+    paused = sorted(paused_lanes)
+    recovered = [lane for lane in sorted(auth_keys) if _lane_probe_healthy(config, fresh_report, lane) is True]
     for agent_id in recovered:
-        clear_provider_pause(state, agent_id)
+        clear_provider_pause(state, agent_id, pause_keys=auth_keys[agent_id])
     if recovered:
         rec.pop("operator_attention", None)
         console_log(f"deadlock breaker cleared lanes {recovered} via fresh healthy probe", quiet=False)
