@@ -954,6 +954,116 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     }
   });
 
+  it.each(["second onset", "handoff", "disconnect", "reconnect", "unknown source", "lease", "capability await"])(
+    "invalidates a queued decision on %s without borrowing current speech",
+    async (change) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      const api = buildApiClient(stack, contexts);
+      const bridge = createR03Bridge(SESSION_ID, api);
+      const confirmation = { name: "respond_to_confirmation", args: { proposal_ref: "prop_r03_1", decision: "confirm" } } as const;
+      try {
+        await bridge.tool({ name: "present_confirmation", args: { proposal_ref: "prop_r03_1" } });
+        await bridge.played(1);
+        bridge.speech();
+        bridge.silence();
+        const request = bridge.requests[0]!;
+        expect(request.audio).toEqual(makeSpeechMuLawFrame());
+        const issue = api.issueCapability;
+        if (change === "capability await") {
+          api.issueCapability = async (...args) => {
+            const token = await issue(...args);
+            bridge.speech();
+            bridge.silence();
+            return token;
+          };
+        }
+        // The mutation tail runs after this turn. Its original provider
+        // response must not acquire evidence from a later onset.
+        const queued = bridge.tool(confirmation, request.requestId);
+        if (change === "second onset") {
+          bridge.speech();
+          bridge.silence();
+          expect(bridge.requests[1]?.requestId).not.toBe(request.requestId);
+        }
+        if (change === "handoff") {
+          const fence = bridge.bridge.get(SESSION_ID)!.fence;
+          expect(fence.transfer(fence.issueAccess("native_voice_provider")!, "human", "agent")).toBe(true);
+        }
+        if (change === "disconnect") bridge.emit({ kind: "ended", reason: "closed_by_provider" });
+        if (change === "reconnect") bridge.emit({ kind: "reconnected", attempt: 1 });
+        if (change === "lease") stack.getSessionState().leaseEpoch++;
+        if (change === "unknown source") bridge.emit({
+          kind: "tool_proposal", callId: "unknown", itemId: "item", responseId: "late",
+          proposal: confirmation,
+        });
+        expect(await queued).toMatchObject({ outcome: "rejected" });
+        expect(contexts[1]?.confirmationUtterance).toBeUndefined();
+        expect(contexts[1]?.sourceUtteranceRefs).toEqual([]);
+        expect(stack.getProposal("prop_r03_1")?.status).toBe("awaiting_confirmation");
+        expect(request.signal.aborted).toBe(true);
+      } finally {
+        bridge.close();
+      }
+    },
+  );
+
+  it("rejects an old request on replay, including after another screened caller segment", async () => {
+    const stack = createRealConfirmationStack();
+    const contexts: TrustedExecutionContext[] = [];
+    const bridge = createR03Bridge(SESSION_ID, buildApiClient(stack, contexts));
+    const confirm = {name:"respond_to_confirmation", args: { proposal_ref: "prop_r03_1", decision: "confirm" }} as const;
+    try {
+      for (const count of [1,2]) {
+        await bridge.tool({name:"present_confirmation", args: { proposal_ref: "prop_r03_1" }});
+        await bridge.played(count);
+        bridge.speech();
+        bridge.silence();
+      }
+      expect(bridge.requests).toHaveLength(2);
+      expect(bridge.requests[0]?.signal.aborted).toBe(true);
+      expect((await bridge.tool(confirm, bridge.requests[0]!.requestId)).outcome).toBe("rejected");
+      expect((await bridge.tool(confirm, bridge.requests[1]!.requestId)).outcome).toBe("rejected");
+      expect(stack.getProposal("prop_r03_1")?.status).toBe("awaiting_confirmation");
+      bridge.speech();
+      bridge.silence();
+      expect((await bridge.tool(confirm)).outcome).toBe("ok");
+      expect(contexts.at(-1)?.confirmationUtterance?.startedAfterPlaybackSeq).toBe(2);
+    } finally {
+      bridge.close();
+    }
+  });
+
+  it("excludes an unfinished, mixed echo or indeterminate segment and uses only one completed caller input", async () => {
+    const stack = createRealConfirmationStack();
+    const bridge = createR03Bridge(SESSION_ID, buildApiClient(stack, []));
+    const confirm = {name:"respond_to_confirmation", args: { proposal_ref: "prop_r03_1", decision: "confirm" }} as const;
+    try {
+      await bridge.tool({name:"present_confirmation", args: { proposal_ref: "prop_r03_1" }});
+      await bridge.played(1);
+      bridge.speech();
+      expect((await bridge.tool(confirm, null)).outcome).toBe("rejected");
+      bridge.silence();
+      bridge.speech();
+      transmitReadback(bridge.inbound);
+      bridge.silence();
+      bridge.speech();
+      bridge.inbound(new Uint8Array(160).fill(0x1e));
+      bridge.silence();
+      expect(bridge.requests).toHaveLength(0);
+      expect(stack.getProposal("prop_r03_1")?.status).toBe("awaiting_confirmation");
+      bridge.speech();
+      bridge.inbound(new Uint8Array(160).fill(0xff));
+      bridge.speech();
+      bridge.silence();
+      expect(bridge.requests).toHaveLength(1);
+      expect(bridge.requests[0]!.audio).toEqual(Uint8Array.from([...makeSpeechMuLawFrame(), ...new Uint8Array(160).fill(0xff), ...makeSpeechMuLawFrame()]));
+      expect((await bridge.tool(confirm)).outcome).toBe("ok");
+    } finally {
+      bridge.close();
+    }
+  });
+
   it.each(["reconnected", "late-frame"])(
     "retires a prior playback reference on %s without consuming the proposal",
     async (scenario) => {
@@ -1188,6 +1298,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     "old-seq",
     "wrong-generation",
     "echo",
+    "no-request", "other-response", "other-call", "multiple-refs",
     "unbound-ref",
     "future-epoch",
   ])(
@@ -1209,6 +1320,10 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
           if (failure === "old-seq") e.startedAfterPlaybackSeq -= 1;
           if (failure === "wrong-generation") e.playbackGeneration += 1;
           if (failure === "echo") e.echoFiltered = false;
+          if (failure === "no-request") e.requestId = "";
+          if (failure === "other-response") e.providerResponseId = "different-response";
+          if (failure === "other-call") e.providerCallId = "different-call";
+          if (failure === "multiple-refs") req.trustedContext.sourceUtteranceRefs.push("unrelated");
           if (failure === "unbound-ref")
             e.sourceUtteranceRef = "never-observed";
           if (failure === "future-epoch") req.trustedContext.inputEpoch += 1;

@@ -522,10 +522,11 @@ describe.skipIf(!connectionString)(
       "old-seq",
       "wrong-generation",
       "echo",
+    "no-request", "other-response", "other-call", "multiple-refs",
       "unbound-ref",
       "future-epoch",
     ])(
-      "fails closed for %s evidence without consuming; original worker evidence succeeds",
+      "fails closed for %s evidence without consuming; fresh worker evidence succeeds",
       async (failure) => {
         const f = await fixture();
         await f.present();
@@ -540,6 +541,10 @@ describe.skipIf(!connectionString)(
           if (failure === "old-seq") e.startedAfterPlaybackSeq -= 1;
           if (failure === "wrong-generation") e.playbackGeneration += 1;
           if (failure === "echo") e.echoFiltered = false;
+          if (failure === "no-request") e.requestId = "";
+          if (failure === "other-response") e.providerResponseId = "different-response";
+          if (failure === "other-call") e.providerCallId = "different-call";
+          if (failure === "multiple-refs") ctx.sourceUtteranceRefs.push("unrelated");
           if (failure === "unbound-ref")
             e.sourceUtteranceRef = "never-observed";
           if (failure === "future-epoch") ctx.inputEpoch += 1;
