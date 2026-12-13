@@ -19,6 +19,7 @@ import {
 import {
   createNativeConfirmationReadbackPlayer,
   createNativeToolCallExecutor,
+  createPbxConfirmationReadbackAudioPlayer,
   type NativeConfirmationReadbackAudioPlayer,
 } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
 import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
@@ -86,6 +87,31 @@ export function makeSpeechMuLawFrame(frequency = 233): Uint8Array {
       );
     }),
   );
+}
+
+/** Two acoustically different renderings of the same proposal. Only the
+ * actual PBX frames, after conversion by the production player, are replayed. */
+export function differentReadbackRenderings(varyFirst = true) {
+  const sent: Uint8Array[] = [];
+  const player = createPbxConfirmationReadbackAudioPlayer(
+    {
+      sendAudio: (_id, chunk, onTransmitted) => {
+        sent.push(chunk.slice());
+        onTransmitted?.();
+      },
+    },
+    async () => {
+      const wav = makeValidAsteriskWav(1600);
+      if (varyFirst && sent.length === 0) {
+        const samples = muLawToPcm16(makeSpeechMuLawFrame());
+        const view = new DataView(wav.buffer);
+        for (let i = 0; i < 1600; i++)
+          view.setInt16(44 + 2 * i, samples[i % samples.length]!, true);
+      }
+      return wav;
+    },
+  );
+  return { sent, player };
 }
 
 // Same 34-sample period as the post-arm OpenAI and Gemini probes.

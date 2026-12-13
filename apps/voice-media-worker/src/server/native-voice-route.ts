@@ -6,7 +6,10 @@ import {
 } from "@drts/contracts";
 import { type VerifiedNativeDialogueInput } from "../dialogue/call-turn-coordinator";
 import type { ControlledReadback } from "../dialogue/confirmation/confirmation-controller";
-import { ConfirmationEchoReference } from "../media/confirmation-echo-reference";
+import {
+  type ConfirmationEchoReference,
+  RecentCarrierAudio,
+} from "../media/confirmation-echo-reference";
 import { VoiceVadEchoGate, muLawToPcm16 } from "../media/audio-codec";
 import {
   VoiceMediaOutputFence,
@@ -274,6 +277,8 @@ export class NativeVoiceCallRoute {
   private responseTriggerPending = false;
   private callerUtteranceSeq = 0;
   private readbackPlaybackSeq = 0;
+  private readonly recentOutput = new RecentCarrierAudio();
+  private outputEpoch: number;
   private echoReference: ConfirmationEchoReference | undefined;
   private completedReadback: CompletedReadback | undefined;
   private callerSegment:
@@ -317,20 +322,29 @@ export class NativeVoiceCallRoute {
   ) => {
     const readback = this.completedReadback;
     const responseId = this.activeResponseId;
+    this.checkOutputEpoch();
     let settled = false;
     const transmitted = () => {
       if (settled) return;
       settled = true;
       if (
-        this.echoReference &&
-        (!readback ||
-          readback !== this.completedReadback ||
-          access.generation !== this.fence.getGeneration() ||
-          access.generation !== readback.currentGeneration ||
-          !responseId ||
-          !this.echoReference.recordFollowUp(responseId, chunk))
+        this.closed ||
+        !responseId ||
+        access.generation !== this.fence.getGeneration() ||
+        access.outputEpoch !== this.fence.getOutputEpoch() ||
+        readback !== this.completedReadback
       ) {
         this.clearConfirmationReadback();
+      } else if (this.options.playConfirmationReadback) {
+        this.recentOutput.recordSent(responseId, chunk);
+        if (
+          this.echoReference &&
+          (!readback ||
+            access.generation !== readback.currentGeneration ||
+            !this.echoReference.recordFollowUp(responseId, chunk))
+        ) {
+          this.clearConfirmationReadback();
+        }
       }
       onTransmitted?.();
     };
@@ -370,6 +384,7 @@ export class NativeVoiceCallRoute {
       initialOwner: "ai",
       initialPrincipalId: options.principalId,
     });
+    this.outputEpoch = this.fence.getOutputEpoch();
     this.duplexSession = options.createDuplexSession(this.fence);
     this.vad = new VoiceVadEchoGate({
       speechRmsThreshold: options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD,
@@ -972,6 +987,7 @@ export class NativeVoiceCallRoute {
         }
         return;
       case "reconnected":
+        this.recentOutput.clear();
         this.clearConfirmationReadback();
         this.retireNativeInput();
         this.supersededUnboundEndSeqs.length = 0;
@@ -980,6 +996,7 @@ export class NativeVoiceCallRoute {
         this.abortPendingNativeOutput();
         return;
       case "ended":
+        this.recentOutput.clear();
         this.clearConfirmationReadback();
         this.retireNativeInput();
         this.supersededUnboundEndSeqs.length = 0;
@@ -1002,6 +1019,16 @@ export class NativeVoiceCallRoute {
     }
   }
 
+  private checkOutputEpoch(): void {
+    // Barge-in and replay advance the generation, but only a transfer
+    // changes output ownership. No history crosses an ownership change.
+    const epoch = this.fence.getOutputEpoch();
+    if (epoch !== this.outputEpoch) {
+      this.recentOutput.clear();
+      this.outputEpoch = epoch;
+    }
+  }
+
   private clearConfirmationReadback(): void {
     this.activeReadbackCancel?.abort();
     this.activeReadbackCancel = undefined;
@@ -1012,6 +1039,7 @@ export class NativeVoiceCallRoute {
   }
 
   private expireStaleReadback(): void {
+    this.checkOutputEpoch();
     const readback = this.completedReadback;
     if (
       readback &&
@@ -1086,6 +1114,7 @@ export class NativeVoiceCallRoute {
   private claimConfirmation(
     event: NativeVoiceToolProposalEvent,
   ): ConfirmationDecision | undefined {
+    if (event.proposal.name === "request_handoff") this.recentOutput.clear();
     if (
       event.proposal.name === "request_handoff" ||
       event.proposal.name === "present_confirmation"
@@ -1222,7 +1251,8 @@ export class NativeVoiceCallRoute {
         // later, still-live proposal would need.
         this.recentCallerUtteranceRefs.length = 0;
         this.clearConfirmationReadback();
-        const reference = new ConfirmationEchoReference();
+        this.checkOutputEpoch();
+        const reference = this.recentOutput.beginReadback();
         this.echoReference = reference;
         const readbackSequence = ++this.readbackPlaybackSeq;
         const readbackGeneration = this.fence.getGeneration();
@@ -1244,6 +1274,7 @@ export class NativeVoiceCallRoute {
               this.readbackPlaybackSeq === readbackSequence
             ) {
               reference.recordSent(frame);
+              this.recentOutput.recordSent(readbackSequence, frame);
             }
           },
         };
@@ -1535,6 +1566,7 @@ export class NativeVoiceCallRoute {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.recentOutput.clear();
     this.clearConfirmationReadback();
     this.retireNativeInput();
     this.supersededUnboundEndSeqs.length = 0;

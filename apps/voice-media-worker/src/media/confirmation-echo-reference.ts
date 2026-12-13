@@ -2,6 +2,9 @@ import { muLawToPcm16 } from "./audio-codec";
 
 const FRAME = 160; // 20 ms of mono G.711 μ-law at 8 kHz
 const MAX_SAMPLES = 30 * 8_000;
+// Keep a short, fixed suffix of actual output before each prompt. This
+// includes earlier renderings, even if no ordinary response followed them.
+const HISTORY_SAMPLES = 3 * 8_000;
 // Limit work on the synchronous media path even for a long, dense reference.
 // Exhaustion leaves the result indeterminate.
 const MAX_SAMPLE_PRODUCTS = 8_000_000;
@@ -30,6 +33,60 @@ function explainedEnergy(
   return first + (residualDot * residualDot) / residualPower;
 }
 
+/** A call-local ring of transmitted G.711 bytes. Retain response boundaries
+ * independently of packet sizes, without retaining provider events or IDs
+ * for every delta. Old audio can only exclude a candidate. */
+export class RecentCarrierAudio {
+  #audio = new Uint8Array(HISTORY_SAMPLES);
+  #starts = new Uint8Array(HISTORY_SAMPLES);
+  #next = 0;
+  #length = 0;
+  #source: string | number | undefined;
+
+  recordSent(source: string | number, chunk: Uint8Array): void {
+    // Numbers identify local prompt sequences, strings provider responses.
+    const start = Math.max(0, chunk.length - HISTORY_SAMPLES);
+    for (let i = start; i < chunk.length; i++) {
+      this.#starts[this.#next] = i === 0 && source !== this.#source ? 1 : 0;
+      this.#audio[this.#next] = chunk[i]!;
+      this.#next = (this.#next + 1) % HISTORY_SAMPLES;
+    }
+    this.#length = Math.min(HISTORY_SAMPLES, this.#length + chunk.length);
+    this.#source = source;
+  }
+
+  beginReadback(): ConfirmationEchoReference {
+    return new ConfirmationEchoReference(this.#responses());
+  }
+
+  *#responses(): Generator<Uint8Array> {
+    const first =
+      (this.#next + HISTORY_SAMPLES - this.#length) % HISTORY_SAMPLES;
+    const ordered = new Uint8Array(this.#length);
+    let start = 0;
+    try {
+      for (let i = 0; i < this.#length; i++) {
+        const index = (first + i) % HISTORY_SAMPLES;
+        if (i && this.#starts[index]) {
+          yield ordered.subarray(start, i);
+          start = i;
+        }
+        ordered[i] = this.#audio[index]!;
+      }
+      if (this.#length) yield ordered.subarray(start);
+    } finally {
+      ordered.fill(0);
+    }
+  }
+
+  clear(): void {
+    this.#audio.fill(0);
+    this.#starts.fill(0);
+    this.#length = this.#next = 0;
+    this.#source = undefined;
+  }
+}
+
 /**
  * One private reference per readback, owned by the route for one playback
  * generation and sequence. Record in transmission order only on actual send.
@@ -43,22 +100,26 @@ export class ConfirmationEchoReference {
   #length = 0;
   #audible = false;
   #disposed = false;
-  #lastResponseId?: string;
+  #lastResponseId: string | symbol | undefined;
   #responseStart = 0;
+
+  constructor(previousResponses: Iterable<Uint8Array> = []) {
+    for (const response of previousResponses) {
+      if (!this.#append(Symbol(), response)) break;
+    }
+    // Only recordSent on this playback can set #audible. The prefix has
+    // no authority and shares the current comparison and storage limits.
+  }
 
   recordSent(frame: Uint8Array): void {
     if (this.#disposed) return;
-    if (
-      !(frame instanceof Uint8Array) ||
-      frame.length !== FRAME ||
-      this.#length + FRAME > MAX_SAMPLES
-    ) {
+    if (!(frame instanceof Uint8Array) || frame.length !== FRAME) {
       // A gap or truncation destroys the correspondence with the sent leg.
       this.dispose();
       return;
     }
-    const pcm = muLawToPcm16(frame);
-    this.#samples.set(pcm, FRAME + this.#length);
+    if (!this.#append(undefined, frame)) return;
+    const pcm = this.#samples.subarray(this.#length, this.#length + FRAME);
     let sum = 0;
     let power = 0;
     let min = 0;
@@ -69,8 +130,6 @@ export class ConfirmationEchoReference {
       min = Math.min(min, sample);
       max = Math.max(max, sample);
     }
-    pcm.fill(0);
-    this.#length += FRAME;
     const mean = sum / FRAME;
     const variance = power - sum * mean;
     const peak = Math.max(max - mean, mean - min);
@@ -83,14 +142,21 @@ export class ConfirmationEchoReference {
    * samples within a response, and preserve the silence-padded edges of
    * earlier playback. Follow-up audio can never qualify a missing prompt. */
   recordFollowUp(responseId: string, chunk: Uint8Array): boolean {
+    if (!this.#audible) {
+      this.dispose();
+      return false;
+    }
+    return this.#append(responseId, chunk);
+  }
+
+  #append(responseId: string | symbol | undefined, chunk: Uint8Array): boolean {
     // The PBX does not measure the pause between responses. Keep both the
     // padded edges and the contiguous transition in the same bounded scan:
     //   ... tail | silence | head | silence | tail | full new response
-    const boundary = responseId !== this.#lastResponseId;
+    const boundary = this.#length > 0 && responseId !== this.#lastResponseId;
     const extra = boundary ? 4 * FRAME : 0;
     if (
       this.#disposed ||
-      !this.#audible ||
       !(chunk instanceof Uint8Array) ||
       !chunk.length ||
       this.#length + extra + chunk.length > MAX_SAMPLES
@@ -103,8 +169,8 @@ export class ConfirmationEchoReference {
       this.#responseStart = end + extra;
       this.#samples.copyWithin(this.#responseStart - FRAME, end - FRAME, end);
       this.#length += extra;
-      this.#lastResponseId = responseId;
     }
+    this.#lastResponseId = responseId;
     const pcm = muLawToPcm16(chunk);
     const offset = FRAME + this.#length;
     this.#samples.set(pcm, offset);

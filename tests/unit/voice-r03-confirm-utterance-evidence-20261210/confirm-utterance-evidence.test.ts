@@ -1,5 +1,6 @@
 import {
   createR03Bridge,
+  differentReadbackRenderings,
   followUpAudio,
   makeSpeechMuLawFrame,
   makeValidAsteriskWav,
@@ -1483,6 +1484,76 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         expect(stack.getSessionState().confirmationState).toBe("consumed");
         expect((await respond()).outcome).toBe("rejected");
         expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+      } finally {
+        bridge.close();
+      }
+    },
+  );
+
+  it.each(["before presentation", "previous rendering", "previous follow-up"])(
+    "excludes previously transmitted output (%s) without lending it to the new readback",
+    async (source) => {
+      const stack = createRealConfirmationStack();
+      const contexts: TrustedExecutionContext[] = [];
+      const { player, sent } = differentReadbackRenderings(
+        source === "previous rendering",
+      );
+      const bridge = createR03Bridge(
+        SESSION_ID,
+        buildApiClient(stack, contexts),
+        player,
+      );
+      const present = async (count: number) => {
+        await bridge.tool({
+          name: "present_confirmation",
+          args: { proposal_ref: "prop_r03_1" },
+        });
+        await bridge.played(count);
+        expect(sent).toHaveLength(10 * count);
+      };
+      const confirm = () =>
+        bridge.tool({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_r03_1", decision: "confirm" },
+        });
+      try {
+        const replay = source !== "before presentation";
+        if (replay) await present(1);
+        if (source !== "previous rendering") {
+          const output = followUpAudio();
+          bridge.followUp([
+            output.slice(0, 11),
+            output.slice(11, 499),
+            output.slice(499),
+          ]);
+        }
+        const earlier =
+          source === "previous rendering" ? sent.slice() : bridge.sentFrames;
+        const returned = Buffer.concat(earlier);
+        expect(returned).toHaveLength(1600);
+        await present(replay ? 2 : 1);
+        expect(returned).not.toEqual(Buffer.concat(sent.slice(-10)));
+        for (const wire of [returned, Buffer.concat(sent.slice(-10))]) {
+          for (let i = 0; i < wire.length; i += 160)
+            bridge.inbound(wire.subarray(i, i + 160));
+          bridge.silence();
+          const outcome = await confirm();
+          expect(bridge.requests).toHaveLength(0);
+          expect(outcome.outcome).toBe("rejected");
+          expect(contexts.at(-1)?.confirmationUtterance).toBeUndefined();
+          expect(contexts.at(-1)?.sourceUtteranceRefs).toEqual([]);
+          expect(stack.getProposal("prop_r03_1")?.status).toBe(
+            "awaiting_confirmation",
+          );
+        }
+        bridge.speech(329);
+        bridge.silence();
+        expect((await confirm()).outcome).toBe("ok");
+        expect(bridge.requests).toHaveLength(1);
+        expect(
+          contexts.at(-1)?.confirmationUtterance?.startedAfterPlaybackSeq,
+        ).toBe(replay ? 2 : 1);
+        expect((await confirm()).outcome).toBe("rejected");
       } finally {
         bridge.close();
       }

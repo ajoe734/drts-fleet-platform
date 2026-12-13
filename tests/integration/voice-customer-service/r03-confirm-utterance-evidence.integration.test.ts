@@ -31,6 +31,7 @@ import {
 } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
 import {
   createR03Bridge,
+  differentReadbackRenderings,
   followUpAudio,
   makeValidAsteriskWav,
   reflectReadback,
@@ -520,6 +521,32 @@ describe.skipIf(!connectionString)(
       );
       expect(f.bridge.sentFrames).toHaveLength(10);
       for (const frame of f.bridge.sentFrames) f.bridge.inbound(frame);
+      await assertEchoRejectedThenSingleCallback(f, 329);
+    });
+
+    it("rejects PBX feedback of system speech sent immediately before presentation", async () => {
+      const f = await fixture();
+      const audio = followUpAudio();
+      f.bridge.followUp(
+        Array.from({ length: 10 }, (_, i) =>
+          audio.slice(i * 160, (i + 1) * 160),
+        ),
+      );
+      expect(f.bridge.sentFrames).toHaveLength(10);
+      await f.present();
+      for (const frame of f.bridge.sentFrames) f.bridge.inbound(frame);
+      await assertEchoRejectedThenSingleCallback(f, 329);
+    });
+
+    it("rejects the previous rendering after replaying the same proposal with a new waveform", async () => {
+      const { player, sent } = differentReadbackRenderings();
+      const f = await fixture(player);
+      await f.present();
+      expect(sent).toHaveLength(10);
+      await f.present();
+      expect(sent).toHaveLength(20);
+      expect(sent.slice(0, 10)).not.toEqual(sent.slice(10));
+      for (const frame of sent.slice(0, 10)) f.bridge.inbound(frame);
       await assertEchoRejectedThenSingleCallback(f, 329);
     });
 
