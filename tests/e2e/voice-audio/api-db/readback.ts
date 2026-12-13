@@ -647,18 +647,44 @@ export async function readHangup(
   } catch {
     throw new Error("Invalid finalize_recording payload");
   }
+  // Both producers insert the same dedupe key. Only the session producer
+  // can win before a recorder closure exists. Read all scopes so neither a
+  // duplicate closure nor a conflicting leg can disappear under a filter.
+  const journal = await voice.readRecordingContinuation(
+    voiceSessionId,
+    undefined,
+    tx,
+  );
+  const closures = journal.filter((entry) => entry.kind === "closure");
+  const closure = closures[0];
+  const scope = {
+    brandId,
+    callId,
+    recordingId: close.recordingId,
+    legId: close.pbxCarrierLegId,
+  };
+  requireState(
+    !closure ||
+      (closures.length === 1 &&
+        closure.eventKey === "closure" &&
+        isDeepStrictEqual(closure.scope, scope)),
+    "Expected one matching recording closure",
+  );
+  const sessionFirst = isDeepStrictEqual(payload, {
+    voiceSessionId,
+    callId,
+    brandId,
+    linkedOrderId: context.linkedOrderId,
+    recordingId: close.recordingId,
+    closedAt: expected.occurredAt,
+  });
+  const recorderFirst =
+    closure && isDeepStrictEqual(payload, { ...scope, voiceSessionId });
   requireState(
     finalizations.length === 1 &&
       item?.work_id &&
       item.dedupe_key === `finalize_recording:ai:${voiceSessionId}` &&
-      isDeepStrictEqual(payload, {
-        voiceSessionId,
-        callId,
-        brandId,
-        linkedOrderId: context.linkedOrderId,
-        recordingId: close.recordingId,
-        closedAt: expected.occurredAt,
-      }),
+      (sessionFirst || recorderFirst),
     "Expected one matching durable finalize_recording work item",
   );
   // Check each snapshot independently. A worker may claim or finish this
@@ -675,6 +701,8 @@ export async function readHangup(
     sourceEventId: event.source_event_id,
     workId: item.work_id,
     dedupeKey: item.dedupe_key,
+    workPayloadSha256: computePayloadHash(payload),
+    closureSha256: closure ? computePayloadHash(closure) : null,
   };
 }
 
@@ -1126,8 +1154,13 @@ export function assertHangupReplay(
       after.hangup,
     "Replay must be observed across persisted call closure",
   );
+  // The append-only journal may acquire the closure after the first read.
+  const expectedHangup = {
+    ...closed.hangup,
+    closureSha256: closed.hangup.closureSha256 ?? after.hangup.closureSha256,
+  };
   requireState(
-    isDeepStrictEqual(closed.hangup, after.hangup),
+    isDeepStrictEqual(expectedHangup, after.hangup),
     "Hangup replay changed the close event or finalize_recording work",
   );
   // The comparison happens after real replay through the normal API. A
@@ -1137,7 +1170,7 @@ export function assertHangupReplay(
       { ...before, callState: "closed", hangup: closed.hangup },
       closed,
     ) ||
-    !isDeepStrictEqual(closed, after)
+    !isDeepStrictEqual({ ...closed, hangup: expectedHangup }, after)
   ) {
     // Keep discrepancies out of the error text. Rows are returned as safe
     // evidence by createdBooking when the caller needs to diagnose a failure.

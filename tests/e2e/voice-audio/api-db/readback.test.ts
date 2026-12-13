@@ -1,6 +1,7 @@
 import type { Pool } from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseService } from "../../../../apps/api/src/common/db";
+import { computePayloadHash } from "../../../../apps/api/src/common/idempotency";
 import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { hostedControlUrl, withVoiceAudioDatabase } from "./postgres-run";
 import { assertHangupReplay, readHangup } from "./readback";
@@ -126,7 +127,29 @@ describe("hangup readback (offline PG row boundary)", () => {
     status: "pending",
     payload_ref: JSON.stringify(payload),
   };
-  function read(events: unknown[], items: unknown[]) {
+  const scope = {
+    brandId: payload.brandId,
+    callId: session.callId,
+    recordingId: close.recordingId,
+    legId: close.pbxCarrierLegId,
+  };
+  const closure = {
+    kind: "closure",
+    eventKey: "closure",
+    scope,
+    payload: {
+      closedEventId: "recorder-ended",
+      endedAt: close.closeEvent.occurredAt,
+      endMs: 1000,
+      checkpointRefs: [],
+    },
+  };
+  const recorderPayload = { ...scope, voiceSessionId: session.voiceSessionId };
+  const recorderWork = {
+    ...work,
+    payload_ref: JSON.stringify(recorderPayload),
+  };
+  function read(events: unknown[], items: unknown[], journal: unknown[] = []) {
     const link = {
       voice_session_id: session.voiceSessionId,
       call_id: session.callId,
@@ -142,7 +165,8 @@ describe("hangup readback (offline PG row boundary)", () => {
       .mockResolvedValueOnce({ rows: events })
       .mockResolvedValueOnce({ rows: items })
       .mockResolvedValueOnce({ rows: [link] })
-      .mockResolvedValueOnce({ rows: [link] });
+      .mockResolvedValueOnce({ rows: [link] })
+      .mockResolvedValueOnce({ rows: journal.map((payload) => ({ payload })) });
     const voice = new VoiceBookingRepository(
       new DatabaseService({ query } as unknown as Pool),
     );
@@ -165,6 +189,8 @@ describe("hangup readback (offline PG row boundary)", () => {
     sourceEventId: "source-1",
     workId: "work-1",
     dedupeKey: "finalize_recording:ai:session",
+    workPayloadSha256: computePayloadHash(payload),
+    closureSha256: null,
   };
   it("distinguishes the close work from the completed recorder prerequisite", async () => {
     await expect(read([event], [work, setup])).resolves.toEqual(hangup);
@@ -242,6 +268,76 @@ describe("hangup readback (offline PG row boundary)", () => {
   });
 
   const closed = { ...replayFixture, callState: "closed", hangup };
+  it.each(["recorder", "session"])(
+    "accepts either closure order with %s first",
+    async (producer) => {
+      const items = [setup, producer === "recorder" ? recorderWork : work];
+      const first = await read(
+        [event],
+        items,
+        producer === "recorder" ? [closure] : [],
+      );
+      const replayed = await read([event], items, [closure]);
+      assertHangupReplay(
+        replayFixture,
+        { ...closed, hangup: first },
+        { ...closed, hangup: replayed },
+      );
+      expect(replayed?.closureSha256).toBe(computePayloadHash(closure));
+    },
+  );
+  it("requires durable closure for the recorder payload", async () => {
+    await expect(read([event], [setup, recorderWork])).rejects.toThrow(
+      "finalize_recording",
+    );
+  });
+  it.each([
+    { fault: "duplicate", journal: [closure, closure] },
+    { fault: "other event key", journal: [{ ...closure, eventKey: "other" }] },
+    ...Object.keys(scope).map((key) => ({
+      fault: key,
+      journal: [{ ...closure, scope: { ...scope, [key]: "foreign" } }],
+    })),
+  ])(
+    "rejects a conflicting persisted closure ($fault) with either producer",
+    async ({ journal }) => {
+      for (const item of [work, recorderWork])
+        await expect(read([event], [setup, item], journal)).rejects.toThrow(
+          "closure",
+        );
+    },
+  );
+  it.each([...Object.keys(recorderPayload), "linkedOrderId", "closedAt"])(
+    "rejects a changed or mixed recorder payload (%s)",
+    async (key) => {
+      const item = {
+        ...work,
+        payload_ref: JSON.stringify({ ...recorderPayload, [key]: "other" }),
+      };
+      await expect(read([event], [setup, item], [closure])).rejects.toThrow(
+        "finalize_recording",
+      );
+    },
+  );
+  it("pins the original producer and any observed closure through replay", async () => {
+    const first = await read([event], [setup, work], [closure]);
+    const changed = {
+      ...closure,
+      payload: { ...closure.payload, endMs: 1001 },
+    };
+    for (const replayed of [
+      await read([event], [setup, recorderWork], [closure]),
+      await read([event], [setup, work], [changed]),
+      await read([event], [setup, work]),
+    ])
+      expect(() =>
+        assertHangupReplay(
+          replayFixture,
+          { ...closed, hangup: first },
+          { ...closed, hangup: replayed },
+        ),
+      ).toThrow("changed the close event");
+  });
   async function replayWithStatus(status: string) {
     const first = await read([event], [setup, work]);
     const replayed = await read([event], [setup, { ...work, status }]);

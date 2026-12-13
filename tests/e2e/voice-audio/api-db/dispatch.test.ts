@@ -511,6 +511,10 @@ function booking({
         },
       );
     switch (/FROM voice\.(\w+)/.exec(sql)?.[1]) {
+      case "recording_continuation_event":
+        expect(inReadTransaction).toEqual(true);
+        expect(args).toEqual([input.sessionId]);
+        return result();
       case "session_event":
         return result(
           closed && {
