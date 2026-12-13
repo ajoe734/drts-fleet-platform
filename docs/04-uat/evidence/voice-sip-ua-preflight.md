@@ -124,10 +124,13 @@ base 均為 `8a69dd2e09803427b269dfed8bdcf9de47b3e233`。
 
 ## 接回原卡與未實測項目
 
-對照 [#3850 原 README](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/README.md)、
-專用工作區草稿（SHA-256 `3217c6b1680e6b52c9d1e8f46d1fc1953bcd51db14b618a9df9cc0794597905d`）及 #3896 前版，
-接回位置是 `tests/e2e/voice-audio/sip-ua-spike/README.md` 的套件說明、受控 hosted 重跑第 1 步與離線回歸段落。
-待本頁完成獨審、同版 CI 與合併後，原卡接回 #3866 三項預檢、來源版本、負例與上列實際收集差異，保留原模組的程式、設定與重跑程序。
+已比對 #3850 原 README、專用工作區草稿（SHA-256 `3217c6b1680e6b52c9d1e8f46d1fc1953bcd51db14b618a9df9cc0794597905d`）及 #3896 前版。
+待本頁完成獨審、同版 CI 與合併後，原卡依 #3850 的 `087da476a` 接回下列三處，保留原模組的程式、設定與重跑程序。
+
+1. [套件說明](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/README.md#L6-L12)記錄 #3821 被拒原因、#3866 三項雜湊與來源版本。
+2. [受控 hosted 重跑第 1 步](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/README.md#L74-L81)在載入前核對固定包、manifest 與 timerfd ELF，保留載入後的 `timing test`。
+3. [離線回歸與驗收](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/README.md#L156-L170)補入負例與實際收集結果，區分原模組實跑、文件版略過及檔案覆蓋。
+
 文件版不在測試樹建立目錄，也不調整 CI 或 PBX。
 
 #3850 的設計起點是 [#3847 原稿](https://github.com/ajoe734/drts-fleet-platform/tree/35e4cfa5c33ca24f6a63f38693d06f28a9c3a7ad)。
