@@ -20,6 +20,7 @@ const root = resolve(__dirname, "../..");
 const push = vi.fn();
 const replace = vi.fn();
 let cookie: string | undefined;
+let locale: "zh" | "en";
 const identity = {
   authMode: "jwt_bearer",
   realm: "tenant",
@@ -49,10 +50,12 @@ function routes(simulateAuthority = false) {
     "@drts/contracts": contracts,
     "next/headers": {
       cookies: async () => ({
-        get: (name: string) =>
-          name === "drts_tenant_session" && cookie
+        get: (name: string) => {
+          if (name === "drts-locale-v2") return { value: locale };
+          return name === "drts_tenant_session" && cookie
             ? { value: cookie }
-            : undefined,
+            : undefined;
+        },
       }),
     },
     "next/navigation": {
@@ -94,6 +97,7 @@ const fetchBoundary = vi.fn<
   (url: URL | string, init?: RequestInit) => Promise<Response>
 >(async () => respond({ active: true, identity }));
 beforeEach(() => {
+  locale = "zh";
   cookie = "tenant-session";
   handoff = { ...grant };
   vi.stubGlobal("fetch", fetchBoundary);
@@ -201,7 +205,33 @@ it("enters the compact flow only with matching server evidence", async () => {
   );
 });
 
+function summary(
+  record: contracts.BookingRecord,
+): contracts.TenantBookingSummary {
+  return {
+    bookingId: record.bookingId,
+    orderId: record.orderId,
+    serviceProduct: record.businessDispatchSubtype,
+    status: record.orderStatus,
+    pickupAddress: record.pickup.address,
+    dropoffAddress: record.dropoff.address,
+    reservationWindowStart: record.reservationWindowStart,
+    reservationWindowEnd: record.reservationWindowEnd,
+    passengerName: record.passenger.name,
+    costCenterCode: record.costCenter,
+    tenantServiceProgramId: record.partnerProgramId ?? "company-program",
+  };
+}
+
 function bookingApi() {
+  const record: contracts.BookingRecord = {
+    ...booking,
+    reservationWindowStart: "2099-02-01T02:00:00.000Z",
+    reservationWindowEnd: "2099-02-01T02:30:00.000Z",
+    cancelableUntil: "2099-02-01T01:15:00.000Z",
+    approvalState: "pending",
+    orderStatus: "created",
+  };
   const state = {
     decision: "require_approval",
     quota: "none",
@@ -214,11 +244,7 @@ function bookingApi() {
       serviceBucket: "business_dispatch",
       status: "created",
     },
-    record: {
-      ...booking,
-      approvalState: "pending",
-      orderStatus: "created",
-    } as contracts.BookingRecord,
+    record,
     status: 200,
     posts: [] as RequestInit[],
     previews: [] as contracts.CreateTenantBookingCommand[],
@@ -256,7 +282,8 @@ function bookingApi() {
       },
     ],
     bookings: [] as contracts.BookingRecord[][],
-    upcoming: true,
+    upcoming: [summary(record)],
+    details: new Map([[record.bookingId, record]]),
     loseResponse: false,
     processing: false,
   };
@@ -341,25 +368,17 @@ function bookingApi() {
       case "/api/tenant/dashboard":
         return respond({
           tenantId: booking.tenantId,
-          upcomingBookings: !state.upcoming
-            ? []
-            : [
-                {
-                  bookingId: booking.bookingId,
-                  orderId: booking.orderId,
-                  serviceProduct: "enterprise_dispatch",
-                  status: "assigned",
-                  pickupAddress: "Start",
-                  dropoffAddress: "End",
-                },
-              ],
+          upcomingBookings: state.upcoming,
         });
-      case "/api/tenant/bookings/booking-001":
+      default: {
+        const detail = state.details.get(
+          path.replace("/api/tenant/bookings/", ""),
+        );
+        if (!detail) return new Response(null, { status: 404 });
         return state.status === 200
-          ? respond(state.record)
+          ? respond(detail)
           : new Response(null, { status: state.status });
-      default:
-        return new Response(null, { status: 404 });
+      }
     }
   });
   return state;
@@ -403,7 +422,9 @@ async function toReview(fromDirectory = false) {
   change("reservationTime", "10:00");
   change("vehicle", "van");
   change("notes", "Meet outside");
-  fireEvent.click(screen.getByRole("button", { name: "前往確認頁" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: /前往確認頁|Go to review/ }),
+  );
   await waitFor(() => expect(push).toHaveBeenCalledWith("/embed/review"));
   view.rerender(wrapped(await app.page("review")));
   return view;
@@ -540,7 +561,9 @@ it("reads pending submission and then refreshes the actual booking and active tr
   view.rerender(wrapped(await app.page("trip", id)));
   expect(view.container.textContent).toContain(state.record.passenger.name);
   view.rerender(wrapped(await app.page("home")));
-  expect(view.container.textContent).toContain("Start → End");
+  expect(view.container.textContent).toContain(
+    "1 Dispatch Plaza → 99 Fleet Avenue",
+  );
   expect(state.posts).toHaveLength(1);
 });
 it.each([
@@ -850,9 +873,125 @@ it("replays the original POST after losing the response to the last available ri
   );
 });
 
+it("filters same-subtype referrals and cancelled orders before taking three upcoming bookings", async () => {
+  const state = bookingApi();
+  const row = (
+    id: string,
+    overrides: Partial<contracts.BookingRecord> = {},
+  ) => ({
+    ...state.record,
+    bookingId: id,
+    orderId: "order-" + id,
+    pickup: { address: id + " pickup" },
+    dropoff: { address: id + " dropoff" },
+    ...overrides,
+  });
+  const records = [
+    row("referral", {
+      partnerId: "community",
+      partnerProgramId: "referral-program",
+      partnerEntrySlug: "referral-entry",
+    }),
+    row("cancelled", { status: "cancelled", orderStatus: "cancelled" }),
+    state.record,
+    row("second", { approvalState: "approved", orderStatus: "assigned" }),
+    row("third", { approvalState: "not_required" }),
+  ];
+  state.upcoming = records.map(summary);
+  state.details = new Map(records.map((record) => [record.bookingId, record]));
+  const view = render(await app.page("home"));
+  const links = () =>
+    [...view.container.querySelectorAll('a[href^="/embed/booking/"]')].map(
+      (link) => link.getAttribute("href"),
+    );
+  expect
+    .soft(links())
+    .toEqual([
+      "/embed/booking/booking-001",
+      "/embed/booking/second",
+      "/embed/booking/third",
+    ]);
+  expect
+    .soft(view.container.textContent)
+    .not.toMatch(/referral (pickup|dropoff)|cancelled (pickup|dropoff)/);
+  expect
+    .soft(view.container.textContent)
+    .toContain("third pickup → third dropoff");
+  // The dashboard can lag a cancellation. A fresh detail must win.
+  state.record.status = "cancelled";
+  state.record.orderStatus = "cancelled";
+  view.rerender(await app.page("home"));
+  expect(links()).toEqual(["/embed/booking/second", "/embed/booking/third"]);
+  expect(view.container.textContent).not.toContain(booking.pickup.address);
+});
+
+it.each([
+  { tenantId: "foreign" },
+  { orderId: "different" },
+  { bookingId: "different" },
+  { partnerProgramId: "another-program" },
+  { partnerEntrySlug: "another-entry" },
+  { partnerId: undefined },
+  { approvalState: "rejected" },
+  { status: "completed" },
+  { orderStatus: "cancelled" },
+  { orderStatus: "no_supply" },
+  { reservationWindowStart: "2000-01-01T00:00:00Z" },
+])("omits an unverified or inactive upcoming booking %j", async (detail) => {
+  const state = bookingApi();
+  Object.assign(state.record, detail);
+  const view = render(await app.page("home"));
+  expect(view.container.querySelector('a[href^="/embed/booking/"]')).toBeNull();
+  expect(view.container.textContent).not.toContain(booking.pickup.address);
+});
+
+it("uses verified booking addresses instead of stale upcoming summary text", async () => {
+  const state = bookingApi();
+  state.record.pickup = { address: "Updated pickup" };
+  state.record.dropoff = { address: "Updated dropoff" };
+  const view = render(await app.page("home"));
+  expect(view.container.textContent).toContain(
+    "Updated pickup → Updated dropoff",
+  );
+  expect(view.container.textContent).not.toContain(booking.pickup.address);
+});
+
+it.each(["zh", "en"] as const)(
+  "explains the unavailable cancellation deadline and quota on the real %s review",
+  async (language) => {
+    locale = language;
+    const state = bookingApi();
+    const view = await toReview();
+    expect(state.previews).toHaveLength(1);
+    expect(view.container.textContent).not.toMatch(/1 小時|1 趟|1h|1 ride/i);
+    expect(view.container.textContent).toMatch(
+      language === "zh"
+        ? /預覽.*取消期限.*預約詳情.*額度/
+        : /preview.*cancellation deadline.*booking details.*quota/i,
+    );
+    expect(state.posts).toHaveLength(0);
+  },
+);
+
+it("shows the returned cancellation deadline in Taipei time only when available", async () => {
+  const state = bookingApi();
+  const detail = () => app.page("booking/[bookingId]", booking.bookingId);
+  const view = render(await detail());
+  expect(view.container.querySelector("time")?.getAttribute("datetime")).toBe(
+    state.record.cancelableUntil,
+  );
+  expect(view.container.textContent).toMatch(
+    /取消期限.*台北時間.*02\/01 09:15/,
+  );
+  state.record.cancelableUntil = null;
+  view.rerender(await detail());
+  expect(view.container.querySelector("time")).toBeNull();
+  expect(view.container.textContent).toMatch(/取消期限.*未提供/);
+});
+
 it("finds an already started trip outside the upcoming dashboard on home and parameterless trip", async () => {
   const state = bookingApi();
-  state.upcoming = false;
+  state.upcoming = [];
   state.record.orderStatus = "on_trip";
   state.record.approvalState = "approved";
   state.record.reservationWindowStart = new Date(
@@ -889,12 +1028,21 @@ it("finds an already started trip outside the upcoming dashboard on home and par
     view.container.querySelector('[data-booking-status="on_trip"]'),
   ).not.toBeNull();
   expect(view.container.textContent).toContain(booking.bookingId);
+  expect.soft(view.container.textContent).toContain("ETA 暫不提供");
+  expect.soft(view.container.textContent).toMatch(/企業 App.*客服.*預約編號/);
+  expect(view.container.querySelector('a[href^="tel:"]')).toBeNull();
+  locale = "en";
+  view.rerender(await app.page("trip", booking.bookingId));
+  expect.soft(view.container.textContent).toContain("ETA not available");
+  expect(view.container.textContent).toMatch(
+    /enterprise app.*support.*booking ID/i,
+  );
 });
 it.each(["empty", "terminal", "partner", "other tenant", "other product"])(
   "keeps an %s list out of the active trip",
   async (reason) => {
     const state = bookingApi();
-    state.upcoming = false;
+    state.upcoming = [];
     state.record.orderStatus = "on_trip";
     if (reason === "terminal") state.record.orderStatus = "completed";
     if (reason === "partner") state.record.partnerEntrySlug = "p";
@@ -921,6 +1069,7 @@ it.each(failures)(
     const state = bookingApi();
     for (const [page, endpoint] of [
       ["home", "dashboard"],
+      ["home", "bookings/booking-001"],
       ["home", "bookings"],
       ["new", "passengers"],
       ["new", "addresses"],
@@ -928,6 +1077,9 @@ it.each(failures)(
     ] as const) {
       state.failures.set("/api/tenant/" + endpoint, status);
       const view = render(wrapped(await app.page(page)));
+      expect
+        .soft(view.container.textContent)
+        .not.toContain(booking.pickup.address);
       expect
         .soft(
           view.container
