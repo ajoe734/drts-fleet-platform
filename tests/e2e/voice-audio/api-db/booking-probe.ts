@@ -336,9 +336,72 @@ export async function verifyBooking(
       },
     };
   }
+  // Pin the independent policy inputs before the confirmation transaction
+  // refreshes them. Never derive the expected versions from the order.
+  const scope = await voice.findResourceScopeById(session.resourceScopeId);
+  const { record: product, policy } = await new ServiceProductRepository(
+    database,
+  ).findRuntimeContext("ordinary_taxi", "taxi_realtime");
+  if (
+    !scope ||
+    scope.scopeId !== fixture.scopeId ||
+    scope.brandId !== fixture.brandId ||
+    scope.status !== "active" ||
+    !product?.active ||
+    product.timing !== "realtime" ||
+    product.serviceProductType !== "taxi_realtime" ||
+    !policy?.active ||
+    policy.runtimeProfileCode !== "ordinary_taxi" ||
+    policy.serviceProductCode !== product.serviceProductType
+  ) {
+    throw new Error("Missing D1 booking scope or product policy");
+  }
+
+  async function storeStop(field: "pickup" | "dropoff") {
+    const locationRef = `locref_${randomUUID()}`;
+    const resolvedLocation = {
+      ...location(`Synthetic ${field}`, fixture[field]),
+      locationRef,
+    };
+    await voice.upsertLocationTask({
+      voiceSessionId: sessionId,
+      taskRef,
+      field,
+      locationTaskRef: `loctask_${randomUUID()}`,
+      resolutionState: "operationally_validated",
+      currentClues: [],
+      rejectedCandidateRefs: [],
+      candidates: [],
+      selectedCandidateRef: resolvedLocation.selectedCandidateId,
+      locationRef,
+      locationKind: "street_address",
+      resolvedLocation,
+      pickupPlan: null,
+      operationalStatus: "eligible",
+      expiresAt,
+    });
+    const snapshot = await voice.findResolvedLocationByRef(
+      sessionId,
+      locationRef,
+    );
+    expect(snapshot).toEqual({
+      ...resolvedLocation,
+      pickupPlan: null,
+      operationalStatus: "eligible",
+    });
+    return { locationRef, snapshot };
+  }
+  const pickup = await storeStop("pickup");
+  const dropoff = await storeStop("dropoff");
   const payload = {
-    pickupLocation: location("Synthetic pickup", fixture.pickup),
-    dropoffLocation: location("Synthetic dropoff", fixture.dropoff),
+    qualificationScope: {
+      resourceScopeId: scope.scopeId,
+      scopeVersion: scope.version,
+    },
+    runtimePolicyUpdatedAt: policy.updatedAt,
+    serviceProductUpdatedAt: product.updatedAt,
+    pickupLocation: pickup.snapshot,
+    dropoffLocation: dropoff.snapshot,
     timing: { mode: "on_demand" },
     passengerCount: 1,
     luggageCount: 0,
@@ -362,8 +425,8 @@ export async function verifyBooking(
     payload,
     payloadHash: digest(payload),
     resourceVersions: {},
-    policyVersion: "voice-audio-d1",
-    locationEvidenceRefs: [],
+    policyVersion: `scope-v${scope.version}`,
+    locationEvidenceRefs: [pickup.locationRef, dropoff.locationRef],
     authoritativeReadback: "Synthetic pickup and dropoff",
     readbackVersion: "v1",
     confirmationPurpose: "create_booking",

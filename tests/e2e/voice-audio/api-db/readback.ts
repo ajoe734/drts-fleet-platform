@@ -202,9 +202,21 @@ function matchesVoiceOrder(
   );
 }
 
+// The original offline dispatch fixtures predate location tasks. Only that
+// exact proposal format uses the proposal ref as its validation reference.
+function isLegacyProposal(proposal: VoiceProposalRecord) {
+  return (
+    proposal.policyVersion === "voice-audio-d1" &&
+    proposal.locationEvidenceRefs.length === 0 &&
+    !("qualificationScope" in proposal.payload) &&
+    !("runtimePolicyUpdatedAt" in proposal.payload) &&
+    !("serviceProductUpdatedAt" in proposal.payload)
+  );
+}
+
 function verifyRequirements(
   order: OwnedOrderRecord,
-  { payload, proposalRef, policyVersion }: VoiceProposalRecord,
+  proposal: VoiceProposalRecord,
   assertedCaller: string | null,
   originalCaller?: string,
 ) {
@@ -212,6 +224,34 @@ function verifyRequirements(
   // Validate the stored shape and eligibility before checking the defaults
   // and projections written by executeConfirmedProposalEffect.
   const requirements = validateBookingRequirements(order.bookingRequirements);
+  const { payload, proposalRef } = proposal;
+  let policyVersion = proposal.policyVersion;
+  let validationReference = proposalRef;
+  if (!isLegacyProposal(proposal)) {
+    // qualifyResolved issues a fresh UUID and binds both catalog revisions.
+    // The original presentation pins the scope and revisions independently.
+    const q = order.bookingQualification;
+    const { runtimePolicyUpdatedAt, serviceProductUpdatedAt } = payload;
+    requireState(
+      q &&
+        Number.isSafeInteger(q.scopeVersion) &&
+        q.scopeVersion > 0 &&
+        policyVersion === `scope-v${q.scopeVersion}` &&
+        isDeepStrictEqual(payload.qualificationScope, {
+          resourceScopeId: q.resourceScopeId,
+          scopeVersion: q.scopeVersion,
+        }) &&
+        voiceAbsoluteTimeSchema.safeParse(runtimePolicyUpdatedAt).success &&
+        voiceAbsoluteTimeSchema.safeParse(serviceProductUpdatedAt).success &&
+        requirements.validationReference !== proposalRef &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+          requirements.validationReference,
+        ),
+      "Booking requirements lack the confirmed scope, policy or validation reference",
+    );
+    policyVersion = `voice-v1:${q.scopeVersion}:${runtimePolicyUpdatedAt}:${serviceProductUpdatedAt}`;
+    validationReference = requirements.validationReference;
+  }
   const expected = {
     passengerCount: payload.passengerCount ?? 1,
     luggageCount: payload.luggageCount ?? 0,
@@ -219,7 +259,7 @@ function verifyRequirements(
     requiredCapabilities: payload.requiredCapabilities ?? [],
     driverContactRole: "passenger",
     policyVersion,
-    validationReference: proposalRef,
+    validationReference,
   };
   const contact = { name: "Voice Caller", phone: assertedCaller };
   const notes =
@@ -242,7 +282,7 @@ function verifyRequirements(
     "Booking requirements differ from confirmed booking",
   );
   // No contact data or free text in the replay digest.
-  return computePayloadHash(expected);
+  return computePayloadHash({ ...expected, proposalRef });
 }
 
 function bookingInstant(value: unknown) {
@@ -265,8 +305,10 @@ function normalizedQualification(
 function verifyQualification(
   order: OwnedOrderRecord,
   fixture: VoiceAudioFixture,
-  { payload }: VoiceProposalRecord,
+  proposal: VoiceProposalRecord,
 ) {
+  const { payload, locationEvidenceRefs } = proposal;
+  const legacy = isLegacyProposal(proposal);
   const qualification = normalizedQualification(order.bookingQualification);
   const timing = bookingTimingSchema.safeParse(payload.timing).data;
   requireState(
@@ -287,9 +329,30 @@ function verifyQualification(
     "Booking qualification is outside the run scope or confirmed product and timing",
   );
 
-  // executeConfirmedProposalEffect fixes the instants at creation. A later
-  // replay can be past pickup, so creation-time lead limits do not apply.
+  // The request starts at creation. Qualification finishes after the scope
+  // and product reads, while both D1 stops must still be valid. Check the
+  // original instants so a later replay can be past pickup.
   const requested = Date.parse(qualification.requestedAt);
+  const validated = bookingInstant(qualification.validatedAt);
+  if (!legacy) {
+    const expiry = bookingInstant(qualification.validUntil);
+    requireState(
+      validated >= bookingInstant(order.createdAt) &&
+        validated < expiry &&
+        expiry <= bookingInstant(order.createdAt) + 120_000 &&
+        expiry ===
+          Math.min(
+            bookingInstant(qualification.pickup.validUntil),
+            bookingInstant(qualification.dropoff.validUntil),
+          ),
+      "Booking qualification timing is outside the confirmed location window",
+    );
+    requireState(
+      locationEvidenceRefs.length === 2 &&
+        locationEvidenceRefs[0] !== locationEvidenceRefs[1],
+      "Missing distinct confirmed location references",
+    );
+  }
   if (timing.mode === "scheduled") {
     const pickup = bookingInstant(timing.pickup_at);
     requireState(
@@ -303,7 +366,7 @@ function verifyQualification(
       order.reservationWindowStart === null &&
         order.reservationWindowEnd === null &&
         requested === bookingInstant(order.createdAt) &&
-        requested === bookingInstant(qualification.validatedAt),
+        (!legacy || requested === validated),
       "On-demand timing differs from booking creation",
     );
   }
@@ -327,6 +390,11 @@ function verifyQualification(
       address &&
         Number.isFinite(address.lat) &&
         Number.isFinite(address.lng) &&
+        (legacy ||
+          ("locationRef" in resolved &&
+            resolved.locationRef === locationEvidenceRefs[index] &&
+            "operationalStatus" in resolved &&
+            resolved.operationalStatus === "eligible")) &&
         isDeepStrictEqual(resolved, payload[`${kind}Location`]) &&
         isDeepStrictEqual(order[kind], address) &&
         stop?.kind === kind &&
