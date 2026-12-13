@@ -418,20 +418,34 @@ describe.skipIf(!connectionString)(
       await f.present();
       f.bridge.speech();
       f.bridge.silence();
-      f.bridge.emit({ kind: "input_transcript", itemId: "earlier-answer", transcript: "好" });
+      f.bridge.emit({
+        kind: "input_transcript",
+        itemId: "earlier-answer",
+        transcript: "好",
+      });
       f.bridge.emit({ kind: "response_started", responseId: "resp_2" });
-      const old = await f.bridge.tool({
-        name: "respond_to_confirmation",
-        args: { proposal_ref: f.p.proposalRef, decision: "confirm" },
-      }, null);
-      expect(old).toMatchObject({ outcome: "rejected", error_code: "CONFIRMATION_SOURCE_AMBIGUOUS" });
+      const old = await f.bridge.tool(
+        {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: f.p.proposalRef, decision: "confirm" },
+        },
+        null,
+      );
+      expect(old).toMatchObject({
+        outcome: "rejected",
+        error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+      });
       expect(f.contexts.at(-1)?.sourceUtteranceRefs).toEqual([]);
-      expect((await repository.findProposalByRef(f.p.proposalRef))?.status).toBe("awaiting_confirmation");
+      expect(
+        (await repository.findProposalByRef(f.p.proposalRef))?.status,
+      ).toBe("awaiting_confirmation");
       expect(await f.count()).toBe(0);
       f.bridge.speech();
       f.bridge.silence();
       expect((await f.respond()).outcome).toBe("ok");
-      expect((await repository.findProposalByRef(f.p.proposalRef))?.status).toBe("consumed");
+      expect(
+        (await repository.findProposalByRef(f.p.proposalRef))?.status,
+      ).toBe("consumed");
       expect(await f.count()).toBe(1);
     });
 
@@ -522,7 +536,10 @@ describe.skipIf(!connectionString)(
       "old-seq",
       "wrong-generation",
       "echo",
-    "no-request", "other-response", "other-call", "multiple-refs",
+      "no-request",
+      "other-response",
+      "other-call",
+      "multiple-refs",
       "unbound-ref",
       "future-epoch",
     ])(
@@ -542,9 +559,11 @@ describe.skipIf(!connectionString)(
           if (failure === "wrong-generation") e.playbackGeneration += 1;
           if (failure === "echo") e.echoFiltered = false;
           if (failure === "no-request") e.requestId = "";
-          if (failure === "other-response") e.providerResponseId = "different-response";
+          if (failure === "other-response")
+            e.providerResponseId = "different-response";
           if (failure === "other-call") e.providerCallId = "different-call";
-          if (failure === "multiple-refs") ctx.sourceUtteranceRefs.push("unrelated");
+          if (failure === "multiple-refs")
+            ctx.sourceUtteranceRefs.push("unrelated");
           if (failure === "unbound-ref")
             e.sourceUtteranceRef = "never-observed";
           if (failure === "future-epoch") ctx.inputEpoch += 1;

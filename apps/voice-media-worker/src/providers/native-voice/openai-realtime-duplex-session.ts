@@ -199,15 +199,17 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     string,
     { generation: number; submitted: boolean }
   >();
-  private confirmation: {
-    requestId: string;
-    generation: number;
-    responseId?: string;
-    proposal?: NativeVoiceToolProposalEvent;
-    arguments?: string;
-    ambiguous: boolean;
-    signal: AbortSignal;
-  } | undefined;
+  private confirmation:
+    | {
+        requestId: string;
+        generation: number;
+        responseId?: string;
+        proposal?: NativeVoiceToolProposalEvent;
+        arguments?: string;
+        ambiguous: boolean;
+        signal: AbortSignal;
+      }
+    | undefined;
   private readonly utteranceRefs: NativeVoiceInputUtteranceRef[] = [];
   /** `input_item_id` -> playback-sequence snapshot taken at
    * `input_audio_buffer.speech_started`, consumed at the matching
@@ -644,33 +646,53 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     });
   }
 
-  requestConfirmationDecision(input: NativeConfirmationInput, signal: AbortSignal): void {
+  requestConfirmationDecision(
+    input: NativeConfirmationInput,
+    signal: AbortSignal,
+  ): void {
     signal.throwIfAborted();
-    if (!this.isConnected() || this.sessionConfig.audio?.input?.format.type !== "audio/pcmu" ||
-        !input.audio.length) {
+    if (
+      !this.isConnected() ||
+      this.sessionConfig.audio?.input?.format.type !== "audio/pcmu" ||
+      !input.audio.length
+    ) {
       throw new Error("Confirmation requires a connected G.711 caller input");
     }
     const request = {
-      generation: this.connectGeneration, requestId: input.requestId, signal, ambiguous: false,
+      generation: this.connectGeneration,
+      requestId: input.requestId,
+      signal,
+      ambiguous: false,
     };
     this.confirmation = request;
-    signal.addEventListener("abort", () => {
-      if (this.confirmation === request) this.confirmation = undefined;
-    }, { once: true });
+    signal.addEventListener(
+      "abort",
+      () => {
+        if (this.confirmation === request) this.confirmation = undefined;
+      },
+      { once: true },
+    );
     this.sendClientEvent({
       type: "response.create",
       response: {
         // Only this audio is input. Write the function call to the normal
         // conversation so submitToolResult can deliver its matching output.
         conversation: "auto",
-        input: [{
-          type: "message", role: "user",
-          content: [{ type: "input_audio", audio: bytesToBase64(input.audio) }],
-        }],
+        input: [
+          {
+            type: "message",
+            role: "user",
+            content: [
+              { type: "input_audio", audio: bytesToBase64(input.audio) },
+            ],
+          },
+        ],
         metadata: { confirmation_request_id: input.requestId },
         instructions: input.instructions,
         output_modalities: ["text"],
-        tools: getRealtimeVoiceTools().filter(tool => tool.name === "respond_to_confirmation"),
+        tools: getRealtimeVoiceTools().filter(
+          (tool) => tool.name === "respond_to_confirmation",
+        ),
         tool_choice: "required",
       },
     });
@@ -986,8 +1008,11 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           return;
         }
         const pending = this.confirmation;
-        if (pending && pending.generation === this.connectGeneration &&
-            pending.requestId === event.response.metadata?.confirmation_request_id) {
+        if (
+          pending &&
+          pending.generation === this.connectGeneration &&
+          pending.requestId === event.response.metadata?.confirmation_request_id
+        ) {
           if (pending.responseId !== undefined) pending.ambiguous = true;
           else pending.responseId = responseId;
         }
@@ -1027,8 +1052,11 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           if (pending && pending.responseId === event.response_id) {
             // An arguments-done event can be followed by a cancellation,
             // incomplete output, or a second decision. Wait for final status.
-            if (pending.proposal || this.pendingToolCalls.has(event.call_id) ||
-                event.name !== "respond_to_confirmation") {
+            if (
+              pending.proposal ||
+              this.pendingToolCalls.has(event.call_id) ||
+              event.name !== "respond_to_confirmation"
+            ) {
               pending.ambiguous = true;
               return;
             }
@@ -1052,7 +1080,8 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
             proposal,
           });
         } catch (error) {
-          if (this.confirmation?.responseId === event.response_id) this.confirmation.ambiguous = true;
+          if (this.confirmation?.responseId === event.response_id)
+            this.confirmation.ambiguous = true;
           this.emit({
             kind: "error",
             code: "voice_tool_proposal_invalid",
@@ -1099,19 +1128,30 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           this.confirmation = undefined;
           const proposal = pending.proposal;
           const output = event.response.output;
-          if (event.response.status === "completed" && proposal && !pending.ambiguous &&
-              Array.isArray(output) && output.length === 1 &&
-              output[0]?.type === "function_call" && output[0].id === proposal.itemId &&
-              output[0].call_id === proposal.callId && output[0].name === proposal.proposal.name &&
-              output[0].arguments === pending.arguments &&
-              (!event.response.metadata || event.response.metadata.confirmation_request_id === pending.requestId) &&
-              pending.generation === this.connectGeneration && !pending.signal.aborted) {
+          if (
+            event.response.status === "completed" &&
+            proposal &&
+            !pending.ambiguous &&
+            Array.isArray(output) &&
+            output.length === 1 &&
+            output[0]?.type === "function_call" &&
+            output[0].id === proposal.itemId &&
+            output[0].call_id === proposal.callId &&
+            output[0].name === proposal.proposal.name &&
+            output[0].arguments === pending.arguments &&
+            (!event.response.metadata ||
+              event.response.metadata.confirmation_request_id ===
+                pending.requestId) &&
+            pending.generation === this.connectGeneration &&
+            !pending.signal.aborted
+          ) {
             this.trackPendingToolCall(proposal.callId);
             this.emit({
               ...proposal,
               confirmationRequestId: pending.requestId,
               isConfirmationCurrent: () =>
-                pending.generation === this.connectGeneration && !pending.signal.aborted,
+                pending.generation === this.connectGeneration &&
+                !pending.signal.aborted,
             });
           }
         }

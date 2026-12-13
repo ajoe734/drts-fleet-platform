@@ -1252,10 +1252,12 @@ export class VoiceConfirmationService {
         evidence.data.callerLegId !== input.voiceSessionId ||
         input.trustedContext.voiceSessionId !== input.voiceSessionId ||
         evidence.data.confirmationId !== active.confirmationId ||
-        evidence.data.providerResponseId !== input.trustedContext.providerResponseId ||
+        evidence.data.providerResponseId !==
+          input.trustedContext.providerResponseId ||
         evidence.data.providerCallId !== input.trustedContext.providerCallId ||
         input.trustedContext.sourceUtteranceRefs.length !== 1 ||
-        input.trustedContext.sourceUtteranceRefs[0] !== evidence.data.sourceUtteranceRef ||
+        input.trustedContext.sourceUtteranceRefs[0] !==
+          evidence.data.sourceUtteranceRef ||
         evidence.data.startedAfterPlaybackSeq !==
           active.armedAfterPlaybackSeq ||
         evidence.data.playbackGeneration !== active.playbackGeneration

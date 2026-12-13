@@ -137,10 +137,14 @@ export function createNativeToolCallExecutor(
           sessionVersion: session.sessionVersion,
           inputEpoch: session.inputEpoch ?? 0,
           lastProcessedInputSequence: session.lastAppliedControlSequence ?? 0,
-          sourceUtteranceRefs: meta?.confirmationUtterance && !evidence
-            ? [] : [...(meta?.sourceUtteranceRefs ?? [])],
+          sourceUtteranceRefs:
+            meta?.confirmationUtterance && !evidence
+              ? []
+              : [...(meta?.sourceUtteranceRefs ?? [])],
           confirmationUtterance: evidence,
-          ...(evidence ? { providerResponseId: evidence.providerResponseId } : {}),
+          ...(evidence
+            ? { providerResponseId: evidence.providerResponseId }
+            : {}),
           providerConnectionGeneration: meta?.playbackGeneration ?? 1,
           providerCallId: callId,
         }),
@@ -213,9 +217,14 @@ export function createNativeConfirmationReadbackPlayer(options: {
       },
       signal,
     );
-    if (signal.aborted || ack.armed !== true || ack.confirmationId !== confirmationId ||
-        ack.playbackSequence !== (meta?.playbackSequence ?? 1) ||
-        ack.playbackGeneration !== (meta?.playbackGeneration ?? 1)) return false;
+    if (
+      signal.aborted ||
+      ack.armed !== true ||
+      ack.confirmationId !== confirmationId ||
+      ack.playbackSequence !== (meta?.playbackSequence ?? 1) ||
+      ack.playbackGeneration !== (meta?.playbackGeneration ?? 1)
+    )
+      return false;
     meta?.onArmed?.(session.leaseEpoch);
     return true;
   };

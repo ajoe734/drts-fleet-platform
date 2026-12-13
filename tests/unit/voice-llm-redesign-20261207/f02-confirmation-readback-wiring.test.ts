@@ -110,7 +110,9 @@ function createFakeDuplexSession() {
 
   const confirmations: string[] = [];
   const session: NativeAudioDuplexSession = {
-    requestConfirmationDecision: ({ requestId }) => { confirmations.push(requestId); },
+    requestConfirmationDecision: ({ requestId }) => {
+      confirmations.push(requestId);
+    },
     candidateId: "cand-f02-test",
     supportsInputTranscript: true,
     isConnected: () => true,

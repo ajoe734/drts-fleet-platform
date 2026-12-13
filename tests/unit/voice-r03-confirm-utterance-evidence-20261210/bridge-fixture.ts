@@ -114,10 +114,18 @@ export function createR03Bridge(
   const listeners = new Set<(event: NativeVoiceDuplexEvent) => void>();
   const results = new Map<string, VoiceToolExecutionResult>();
   const events: Array<{ event_type: string }> = [];
-  const requests: { requestId: string; audio: Uint8Array; signal: AbortSignal }[] = [];
+  const requests: {
+    requestId: string;
+    audio: Uint8Array;
+    signal: AbortSignal;
+  }[] = [];
   const session: NativeAudioDuplexSession = {
     requestConfirmationDecision(input, signal) {
-      requests.push({ requestId: input.requestId, audio: input.audio.slice(), signal });
+      requests.push({
+        requestId: input.requestId,
+        audio: input.audio.slice(),
+        signal,
+      });
     },
     candidateId: "r03-external-provider",
     supportsInputTranscript,
@@ -190,7 +198,10 @@ export function createR03Bridge(
     silence: () => {
       for (let i = 0; i < 15; ++i) inbound(new Uint8Array(160).fill(0xff));
     },
-    async tool(proposal: VoiceAgentToolCall, requestId: string | null | undefined = requests.at(-1)?.requestId) {
+    async tool(
+      proposal: VoiceAgentToolCall,
+      requestId: string | null | undefined = requests.at(-1)?.requestId,
+    ) {
       const callId = `r03_call_${++sequence}`;
       emit({
         kind: "tool_proposal",
@@ -238,7 +249,10 @@ export async function captureR03CallerEvidence(
   let captured:
     | Pick<
         import("@drts/contracts").TrustedExecutionContext,
-        "sourceUtteranceRefs" | "confirmationUtterance" | "providerCallId" | "providerResponseId"
+        | "sourceUtteranceRefs"
+        | "confirmationUtterance"
+        | "providerCallId"
+        | "providerResponseId"
       >
     | undefined;
   const api: Parameters<typeof createR03Bridge>[1] = {

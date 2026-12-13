@@ -646,10 +646,18 @@ function createFakeRealtimeTransport(): FakeRealtimeTransport {
 // The provider acknowledges the explicit input sent by the worker. An
 // automatic response from the continuous stream carries no such identifier.
 function confirmationMetadata(transport: FakeRealtimeTransport) {
-  const sent = [...transport.sentEvents].reverse().find(event =>
-    event.type === "response.create" && (event.response as {input?: unknown[]})?.input?.length === 1);
-  const response = sent?.response as {metadata?: Record<string, string>} | undefined;
-  if (!response?.metadata?.confirmation_request_id) throw new Error("Missing confirmation input");
+  const sent = [...transport.sentEvents]
+    .reverse()
+    .find(
+      (event) =>
+        event.type === "response.create" &&
+        (event.response as { input?: unknown[] })?.input?.length === 1,
+    );
+  const response = sent?.response as
+    | { metadata?: Record<string, string> }
+    | undefined;
+  if (!response?.metadata?.confirmation_request_id)
+    throw new Error("Missing confirmation input");
   return response.metadata;
 }
 
@@ -892,11 +900,18 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
     });
 
     for (let frame = 0; frame < 15; ++frame) {
-      pbx.emit("audio.inbound", {sessionId: SESSION_ID, chunk: makeSilenceMuLawFrame()});
+      pbx.emit("audio.inbound", {
+        sessionId: SESSION_ID,
+        chunk: makeSilenceMuLawFrame(),
+      });
     }
     callTransport.emitServerEvent({
       type: "response.created",
-      response: { id: "resp_call_2", status: "in_progress", metadata: confirmationMetadata(callTransport) },
+      response: {
+        id: "resp_call_2",
+        status: "in_progress",
+        metadata: confirmationMetadata(callTransport),
+      },
     });
     callTransport.emitServerEvent({
       type: "response.function_call_arguments.done",
@@ -911,7 +926,22 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
     });
     callTransport.emitServerEvent({
       type: "response.done",
-      response: { id: "resp_call_2", status: "completed", output: [{type: "function_call", name: "respond_to_confirmation", id: "item_fc_2", call_id: "call_confirm_1", arguments: JSON.stringify({proposal_ref:"prop_wire_1",decision:"confirm"})}] },
+      response: {
+        id: "resp_call_2",
+        status: "completed",
+        output: [
+          {
+            type: "function_call",
+            name: "respond_to_confirmation",
+            id: "item_fc_2",
+            call_id: "call_confirm_1",
+            arguments: JSON.stringify({
+              proposal_ref: "prop_wire_1",
+              decision: "confirm",
+            }),
+          },
+        ],
+      },
     });
 
     await waitFor(() => {
@@ -1043,11 +1073,18 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
       });
 
       for (let frame = 0; frame < 15; ++frame) {
-        pbx.emit("audio.inbound", {sessionId: SESSION_ID, chunk: makeSilenceMuLawFrame()});
+        pbx.emit("audio.inbound", {
+          sessionId: SESSION_ID,
+          chunk: makeSilenceMuLawFrame(),
+        });
       }
       callTransport.emitServerEvent({
         type: "response.created",
-        response: { id: `resp_c_${i}`, status: "in_progress", metadata: confirmationMetadata(callTransport) },
+        response: {
+          id: `resp_c_${i}`,
+          status: "in_progress",
+          metadata: confirmationMetadata(callTransport),
+        },
       });
       callTransport.emitServerEvent({
         type: "response.function_call_arguments.done",
@@ -1062,7 +1099,22 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
       });
       callTransport.emitServerEvent({
         type: "response.done",
-        response: { id: `resp_c_${i}`, status: "completed", output: [{type: "function_call", name: "respond_to_confirmation", id: `item_c_${i}`, call_id: confirmCallId, arguments: JSON.stringify({proposal_ref:prop.proposalRef,decision:"confirm"})}] },
+        response: {
+          id: `resp_c_${i}`,
+          status: "completed",
+          output: [
+            {
+              type: "function_call",
+              name: "respond_to_confirmation",
+              id: `item_c_${i}`,
+              call_id: confirmCallId,
+              arguments: JSON.stringify({
+                proposal_ref: prop.proposalRef,
+                decision: "confirm",
+              }),
+            },
+          ],
+        },
       });
 
       await waitFor(() => {
@@ -1193,13 +1245,21 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
     });
 
     for (let frame = 0; frame < 15; ++frame) {
-      pbx.emit("audio.inbound", { sessionId: SESSION_ID, chunk: makeSilenceMuLawFrame() });
+      pbx.emit("audio.inbound", {
+        sessionId: SESSION_ID,
+        chunk: makeSilenceMuLawFrame(),
+      });
     }
     // Reply only on the fresh connection after the worker has sent its
     // single caller input and marked the end of that activity.
     await waitFor(() => {
       const sent = geminiTransports[1]?.sentMessages;
-      if (!sent?.some(msg => (msg.realtimeInput as { activityEnd?: unknown })?.activityEnd))
+      if (
+        !sent?.some(
+          (msg) =>
+            (msg.realtimeInput as { activityEnd?: unknown })?.activityEnd,
+        )
+      )
         throw new Error("Waiting for isolated Gemini input");
     });
     const gemini = geminiTransports[1]!;
