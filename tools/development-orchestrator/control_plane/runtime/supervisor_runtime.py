@@ -2271,6 +2271,12 @@ def start_worker_for_request(
     activity_type: str = "worker_started",
     activity_message: str | None = None,
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
+    # Chair events have no task assignment. A queued wake or retry snapshot
+    # can outlive its review, including across a supervisor restart.
+    if str(request.reason or "").startswith("chair_review:"):
+        active = (state.get("chair_review") or {}).get("active_review")
+        if not queue_event_id or not isinstance(active, dict) or active.get("queue_event_id") != queue_event_id:
+            return False, "dispatch_chair_review_changed", None
     agent = agent_config_for(config, request.agent_id)
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
@@ -6358,7 +6364,9 @@ def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
             still_needed = has_active_worker or event_id in referenced_event_ids
             skip_message = stale_dispatch_skip_message(config, event, task_map)
 
-            if skip_message and not still_needed:
+            # A deferred Chair event without its active_review reference
+            # must also stop reserving the lane before the next selection.
+            if not still_needed and (skip_message or str(event.get("reason") or "").startswith("chair_review:")):
                 completed = queue_status(state, event_id)
                 completed["status"] = "completed"
                 completed["processed_at"] = completed.get("processed_at") or utc_now()
@@ -9353,7 +9361,9 @@ def refresh_chair_review_state(
             active_worker["status"] = "superseded"
             active_worker["last_event_at"] = now
             active_worker["last_error"] = message
-            finalize_queue_event_record(config, state, active_worker, "completed", message)
+        # Preflight and native startup failures leave the review itself as
+        # the only owner of the queued event.
+        finalize_queue_event_record(config, state, active_worker or active, "completed", message)
         chair_state["active_review"] = None
         chair_state["cooldown_until"] = None
         write_activity_log(
