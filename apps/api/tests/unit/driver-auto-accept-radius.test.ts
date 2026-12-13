@@ -470,7 +470,8 @@ describe("autonomous offer rounds", () => {
               assignmentVersion: offer.round,
               acceptanceDeadline: offer.acceptanceDeadline!,
             });
-      const result = await retry();
+      const [result, concurrent] = await Promise.all([retry(), retry()]);
+      expect(concurrent).toEqual(result);
       const next = result.nextOffer!;
       expect(next).toMatchObject({
         driverId,
@@ -479,6 +480,13 @@ describe("autonomous offer rounds", () => {
       });
       expect(mobility.getDriverTask(next.taskId!).status).toBe("accepted");
       expect(await retry()).toEqual(result);
+      if (action === "reject") {
+        expect(
+          audit
+            .listAuditLogs()
+            .filter((log) => log.actionName === "reject_task"),
+        ).toHaveLength(1);
+      }
       expect(await executor.executeOfferRound(orderId, { round: 2 })).toEqual(
         next,
       );
