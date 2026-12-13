@@ -369,10 +369,17 @@ describe("booking dispatch readback (offline PG row boundary)", () => {
     await expect(read()).rejects.toThrow("offer");
   });
 
+  it("accepts a valid leap day and an explicit timezone offset", async () => {
+    const { assignment, read } = booking();
+    assignment.acceptanceDeadline = "2096-02-29T00:30:00+08:00";
+    await expect(read()).resolves.toMatchObject({ orderStatus: "assigned" });
+  });
+
   it.each([
     "invalid",
     "",
     "2099",
+    "2099-02-30T00:00:00.000Z",
     "2099-12-13T12:30:00",
     new Date(0).toISOString(),
   ])("rejects an invalid or expired deadline %j", async (deadline) => {

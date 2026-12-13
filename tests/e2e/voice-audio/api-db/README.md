@@ -4,7 +4,15 @@
 
 `seedVoiceAudioRun(run, syntheticRecording?)` verifies the database name before writing. It seeds a synthetic tenant, brand, resource scope, line, route profile, service area, products and one driver/vehicle pair. Use the returned identifiers to configure the isolated API and worker. Ordinary taxi order ownership derives from the voice resource scope and succeeded receipt. Its order `tenantId` can be null. The optional recording policy accepts synthetic disclosure inputs and is scoped to this run's line.
 
-`bindVoiceAudioReadback(run, fixture)` exposes `createdBooking`, `handoff` and `requireScopeDenied`. Use stable references from the real API or worker events. A booking read checks the proposal, consumed confirmation, action receipt, order version, service area, dispatch work, and the job–assignment–driver task linkage. `expectOffer: true` requires completed dispatch work and an active offer paired with a pending driver task for the isolated supply. Each read uses a repeatable-read, read-only transaction.
+`bindVoiceAudioReadback(run, fixture)` exposes `createdBooking`, `handoff` and `requireScopeDenied`. Use stable references from the real API or worker events. A booking read checks the proposal, consumed confirmation, action receipt, order version, service area, dispatch work, and the job–assignment–driver task linkage. Each read uses a repeatable-read, read-only transaction.
+
+## Dispatch and replay
+
+1. Before the runner processes `request_dispatch`, use `createdBooking({ ...input, expectOffer: false })`. The queue item may be pending and the dispatch graph empty. Every read checks each JSON record's order ID against the authorized booking, including historical attempts, trace logs and disclosure snapshots. Each assignment must link to a unique task for the same job, driver and vehicle.
+2. Use `expectOffer: true` for a live offer. The work item must be complete. The order, the linked job and the assignment must be `assigned`, with a `pending_acceptance` task. Each read checks the deadline against the current time. An expired deadline, an impossible calendar date or a timestamp without a timezone fails. A previous failed job can coexist with a valid offer.
+3. For the initial on-demand dispatch, pass the runner's `result.dispatchJobId` as `initialDispatchJobId` on all three offer reads, including both post-close reads. This also requires a live offer on that job. The D1 probe compares the runner's assignment, task and deadline to the stored offer.
+
+The mobility service and dispatch executor share an `IdempotencyService` connected to the run's database. A fresh `IdempotencyRepository` reads scope `dispatch:order:<orderId>:assign` and key `order:<orderId>:request_dispatch` in each snapshot. The verifier checks the tenant, path, automatic dispatch payload hash and completed HTTP 200 result. The response captures the job at `matching`, before the offer changes its state to `assigned`. The job ID must match throughout. A missing, failed or replaced command fails replay. The stable `dispatchCommandId` contributes to `bookingReadbackSha256`. This check covers the dispatch command. The executor keeps its own round receipts in memory.
 
 ## PBX handoff
 
@@ -37,7 +45,8 @@ timeout 90s env -u VOICE_AUDIO_PG_CONTROL_URL -u DATABASE_URL -u UV_BOOKING_TEST
     tests/unit/voice-customer-service/confirm.test.ts tests/unit/voice-customer-service/handoff.test.ts \
     tests/unit/voice-dispatch-workitem-20261018/committed-order-dispatch.test.ts \
     tests/unit/voice-r03-confirm-tx-dispatch-20261210/owned-mobility-repository-savepoint.test.ts \
-    tests/unit/voice-recording-order-context-20261018/context.test.ts --maxWorkers=3
+    tests/unit/voice-recording-order-context-20261018/context.test.ts \
+    tests/unit/idempotency-foundation.test.ts --maxWorkers=3 --no-cache
 timeout 120s env NODE_OPTIONS=--max-old-space-size=4096 \
   pnpm exec tsc --noEmit -p tests/e2e/voice-audio/api-db/tsconfig.json --pretty false
 timeout 60s pnpm exec eslint tests/e2e/voice-audio/api-db --max-warnings=0
@@ -53,6 +62,6 @@ The component probe calls the production API's tool gateway, admission and hando
 | `receipt_dispatch_handoff`     | Consumed confirmation correlates to one receipt, order, job, offer and task. Queued, connecting and ACKed handoff readbacks track the lease and owner. | Early confirmation and media ACK are refused. Confirmation replay preserves the order. Repeated close is deduplicated, a closed session refuses a new confirm and an authorized receipt lookup returns the original IDs. | Hosted receipt pending. Offline row tests reject missing, duplicate, misbound and replaced closure records and changes to the business snapshot. |
 | `same_sha_review_ci_dev_merge` | Candidate SHA, reviewer SHA, CI head and PR head agree. The bus records the `dev` merge separately.                                                    | Reject mismatched evidence.                                                                                                                                                                                              | Candidate lifecycle.                                                                                                                             |
 
-The repair check passed 58 module cases and 30 existing confirmation, handoff, dispatch, savepoint and recording context cases. The worker skipped the single hosted case. The offline handoff tests supply PG rows to the production repositories and cover invalid ownership, leases, scope, agent, bridge state and ACK evidence. The local checks cover the module type configuration. The earlier root typecheck exhausted its heap and timed out on retry.
+The repair check passed 101 module cases and 45 existing confirmation, handoff, dispatch, savepoint, recording context and idempotency cases. The 43 dispatch cases use simulated PG rows with production repositories and authorization. They cover foreign records, broken links, offer deadlines, missing or inconsistent dispatch commands and replay. The worker skipped the single hosted case. The offline handoff tests supply PG rows to the production repositories and cover invalid ownership, leases, scope, agent, bridge state and ACK evidence. The local checks cover the module type configuration. The earlier root typecheck exhausted its heap and timed out on retry.
 
 The fixture uses the W7 journey and handoff probes as references ([#3817](https://github.com/ajoe734/drts-fleet-platform/pull/3817), [#3820](https://github.com/ajoe734/drts-fleet-platform/pull/3820)) and the R03 confirmation transaction test. The synthetic playback exercise leaves caller-leg utterance provenance to [#3818](https://github.com/ajoe734/drts-fleet-platform/pull/3818) and the composed runtime.

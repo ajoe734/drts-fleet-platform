@@ -55,6 +55,14 @@ interface CreatedBooking {
   };
 }
 
+function hasLiveDeadline(value: string | null | undefined, now: number) {
+  if (!value || !isIso8601InstantWithTimezone(value)) return false;
+  // Date.parse rolls an impossible day such as February 30 into March.
+  // Check the calendar date separately to preserve valid timezone offsets.
+  const day = value.slice(0, 10);
+  return Date.parse(value) > now && new Date(day).toISOString().startsWith(day);
+}
+
 function verifyDispatch(
   dispatch: OwnedOrderActionContext,
   fixture: VoiceAudioFixture,
@@ -124,9 +132,7 @@ function verifyDispatch(
             dispatchJobId === initialDispatchJobId) &&
           jobs.get(dispatchJobId)?.status === "assigned" &&
           tasks.get(taskId)?.status === "pending_acceptance" &&
-          typeof acceptanceDeadline === "string" &&
-          isIso8601InstantWithTimezone(acceptanceDeadline) &&
-          Date.parse(acceptanceDeadline) > now,
+          hasLiveDeadline(acceptanceDeadline, now),
       ),
     "No active offer with an assigned order, matching job and pending driver task",
   );
