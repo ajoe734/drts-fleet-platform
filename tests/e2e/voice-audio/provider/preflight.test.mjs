@@ -1,0 +1,272 @@
+import assert from "node:assert/strict";
+import { Socket } from "node:net";
+import { after, mock, test } from "node:test";
+import { D2_CASE_IDS } from "../../../../tools/voice-d2-live-provider/offline-contract.mjs";
+import {
+  LIVE,
+  artifactRef,
+  digestBytes,
+  fixtureSha256,
+  manifestSha256,
+} from "../evidence/format.mjs";
+
+// Cover module initialization as well as all requests. Never open a socket.
+const offline = () => assert.fail("unexpected network activity");
+const fetchGuard = mock.method(globalThis, "fetch", offline);
+const socketGuard = mock.method(Socket.prototype, "connect", offline);
+after(() => {
+  mock.restoreAll();
+  assert.equal(fetchGuard.mock.callCount(), 0);
+  assert.equal(socketGuard.mock.callCount(), 0);
+});
+const { preflightProvider, pricingSha256 } = await import("./preflight.mjs");
+
+const id = (label) => digestBytes("fixture:" + label);
+const ref = (label) => artifactRef(id(label));
+const now = "2026-01-01T12:00:00.000Z";
+
+function proposedRun(cases = ["VA-R03"]) {
+  return {
+    cases,
+    projectIdHash: id("project"),
+    runnerIdHash: id("runner"),
+    runtimePrincipalHash: id("principal"),
+    dataScope: "isolated_synthetic",
+    validFrom: "2026-01-01T11:00:00.000Z",
+    validUntil: "2026-01-01T13:00:00.000Z",
+    scope: {
+      candidateSha: "ab".repeat(20),
+      candidateIdHash: id("candidate"),
+      apiImageDigest: "sha256:" + id("api"),
+      workerImageDigest: "sha256:" + id("worker"),
+      pbxPackageDigest: "sha256:" + id("pbx"),
+      pbxModuleManifest: ref("modules"),
+      schemaVersion: "1",
+      migrationSha256: id("migration"),
+      fixtureSha256,
+      dataSha256: id("data"),
+      configSha256: id("config"),
+      corpusSha256: id("corpus"),
+      promptSha256: id("prompt"),
+      toolSchemaSha256: id("tools"),
+      environment: "isolated_hosted",
+      runNamespaceHash: id("namespace"),
+      evidenceClass: LIVE,
+      provider: "gemini_live",
+      model: "gemini-live-2.5-flash-native-audio",
+      region: "us-central1",
+      protocol: "v1beta1",
+      profile: "fixture",
+      audioProfile: {
+        codec: "PCMU",
+        sampleRateHz: 8000,
+        channels: 1,
+        packetizationMs: 20,
+      },
+      costCeilingUsdMicros: 1_000_000,
+      pricingSha256,
+    },
+  };
+}
+
+// Simulate only the independent controller inputs. Never use this fixture
+// to supply a pin, time or approval in the hosted runner.
+function simulatedController(run) {
+  const receipt = {
+    version: 1,
+    taskId: "VOICE-E2E-LIVE-PROVIDER-001",
+    decision: "approved",
+    approverIdHash: id("approver"),
+    run: structuredClone(run),
+  };
+  return {
+    now,
+    receipt,
+    executionAuthorization: artifactRef(manifestSha256(receipt)),
+  };
+}
+
+function evaluate(run, controller = simulatedController(run), output = []) {
+  return preflightProvider({ run, output }, controller);
+}
+
+function rejected(result, reason) {
+  assert.deepEqual(result, { ok: false, liveAuthorized: false, reason });
+}
+
+test("a synthetic Gemini match estimates a live session, never live authorization or evidence", () => {
+  const run = proposedRun();
+  const controller = simulatedController(run);
+  const output = [
+    {
+      caseId: "VA-R03",
+      callIdHash: id("call"),
+      providerSessionIdHash: id("session"),
+      trace: ref("timeline"),
+    },
+  ];
+  const before = structuredClone({ run, controller, output });
+  assert.deepEqual(evaluate(run, controller, output), {
+    ok: true,
+    liveAuthorized: false,
+    reason: null,
+    sessions: 1,
+    reservedUsdMicros: 73690,
+  });
+  assert.deepEqual({ run, controller, output }, before);
+});
+
+test("OpenAI GA includes compute, TTS and both R06 sessions", () => {
+  const run = proposedRun(["VA-R03", "VA-R06"]);
+  Object.assign(run.scope, {
+    provider: "openai_realtime",
+    model: "gpt-realtime",
+    protocol: "ga",
+  });
+  assert.deepEqual(evaluate(run), {
+    ok: true,
+    liveAuthorized: false,
+    reason: null,
+    sessions: 3,
+    reservedUsdMicros: 606651,
+  });
+});
+
+test("no request, rate card, ceiling or self-supplied receipt can authorize a run", () => {
+  const run = proposedRun();
+  const controller = simulatedController(run);
+  const request = { run, output: [] };
+  rejected(preflightProvider(), "invalid_request");
+  rejected(preflightProvider(request), "invalid_authorization");
+  rejected(preflightProvider({ ...request, ...controller }), "invalid_request");
+  for (const key of ["receipt", "executionAuthorization", "now"]) {
+    const incomplete = structuredClone(controller);
+    delete incomplete[key];
+    rejected(evaluate(run, incomplete), "invalid_authorization");
+  }
+  for (const key of ["executionAuthorization", "budgetReservation"]) {
+    const injected = proposedRun();
+    injected.scope[key] = ref("unverified");
+    rejected(evaluate(injected), "invalid_request");
+  }
+});
+
+test("old eight-case and prepared grants, fixtures and denied decisions are not SIP approval", () => {
+  const run = proposedRun([...D2_CASE_IDS]);
+  for (const changes of [
+    { taskId: "VOICE-R03-D2-LIVE-PROVIDER-HARNESS-20261211" },
+    { release: "F4" },
+    { source: "offline_fixture" },
+    { decision: "denied" },
+  ]) {
+    const controller = simulatedController(run);
+    Object.assign(controller.receipt, changes);
+    controller.executionAuthorization = artifactRef(
+      manifestSha256(controller.receipt),
+    );
+    rejected(evaluate(run, controller), "invalid_authorization");
+  }
+});
+
+test("receipt content must match the controller's independent hash and controlled URI", () => {
+  const run = proposedRun();
+  const controller = simulatedController(run);
+  controller.receipt.approverIdHash = id("other");
+  rejected(evaluate(run, controller), "authorization_digest_mismatch");
+  controller.executionAuthorization.uri = ref("other").uri;
+  rejected(evaluate(run, controller), "invalid_authorization");
+});
+
+test("required fields cannot be omitted on either side of the comparison", () => {
+  const run = proposedRun();
+  for (const section of ["run", "scope"]) {
+    for (const key of Object.keys(section === "run" ? run : run.scope)) {
+      const incomplete = proposedRun();
+      delete (section === "run" ? incomplete : incomplete.scope)[key];
+      const badRequest = evaluate(incomplete, simulatedController(run));
+      const badReceipt = evaluate(run, simulatedController(incomplete));
+      assert.equal(badRequest.ok, false, "request " + key);
+      assert.equal(badReceipt.ok, false, "receipt " + key);
+    }
+  }
+});
+
+test("a pinned grant binds exact case order and every hosted, data, model, window and cost field", () => {
+  const run = proposedRun(["VA-R03", "VA-R06"]);
+  const controller = simulatedController(run);
+  for (const change of [
+    { cases: ["VA-R03"] },
+    { cases: ["VA-R06", "VA-R03"] },
+    { cases: ["VA-R03", "VA-A04"] },
+    { projectIdHash: id("project2") },
+    { runnerIdHash: id("runner2") },
+    { runtimePrincipalHash: id("principal2") },
+    { validFrom: now },
+    { validUntil: "2026-01-01T12:30:00.000Z" },
+  ]) {
+    rejected(
+      evaluate({ ...run, ...change }, controller),
+      "authorization_scope_mismatch",
+    );
+  }
+  for (const [key, value] of Object.entries({
+    candidateSha: "ef".repeat(20),
+    runNamespaceHash: id("other"),
+    region: "other-region",
+    provider: "openai_realtime",
+    model: "other-model",
+    protocol: "ga",
+    profile: "other-profile",
+    dataSha256: id("other-data"),
+    corpusSha256: id("other-audio"),
+    pricingSha256: id("other-pricing"),
+    costCeilingUsdMicros: 999_999,
+  })) {
+    const changed = structuredClone(run);
+    changed.scope[key] = value;
+    rejected(evaluate(changed, controller), "authorization_scope_mismatch");
+  }
+});
+
+test("even a matching receipt cannot widen isolation or admit malformed inputs", () => {
+  const run = proposedRun();
+  for (const change of [
+    { cases: [] },
+    { cases: ["VA-R03", "VA-R03"] },
+    { cases: ["VA-Z99"] },
+    { dataScope: "human_consented" },
+    { runtimePrincipalHash: "unhashed" },
+    { validFrom: "2026-02-30T11:00:00.000Z" },
+    { validUntil: "tomorrow" },
+  ]) {
+    rejected(evaluate({ ...run, ...change }), "invalid_request");
+  }
+  for (const change of [
+    { candidateSha: "ab12345" },
+    { environment: "local" },
+    { evidenceClass: "D2_sip_audio_deterministic_provider" },
+    { provider: "unknown" },
+    { costCeilingUsdMicros: "5000000" },
+    { costCeilingUsdMicros: -1 },
+  ]) {
+    rejected(
+      evaluate({ ...run, scope: { ...run.scope, ...change } }),
+      "invalid_request",
+    );
+  }
+});
+
+test("the controller clock must be canonical and inside [validFrom, validUntil)", () => {
+  const run = proposedRun();
+  const at = (time) =>
+    evaluate(run, { ...simulatedController(run), now: time });
+  rejected(at("2026-01-01"), "invalid_authorization");
+  rejected(at("2026-01-01T10:59:59.999Z"), "outside_authorization_window");
+  assert.equal(at(run.validFrom).ok, true);
+  assert.equal(at("2026-01-01T12:59:59.999Z").ok, true);
+  rejected(at(run.validUntil), "outside_authorization_window");
+  rejected(
+    evaluate({ ...run, validUntil: run.validFrom }),
+    "outside_authorization_window",
+  );
+});
