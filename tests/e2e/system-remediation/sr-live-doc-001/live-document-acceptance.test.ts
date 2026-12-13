@@ -86,9 +86,8 @@ interface StatementServerOptions {
  * blocked -- see the routing evidence this task was dispatched from). Every
  * request crosses a real TCP/HTTP boundary via `fetch()`; nothing here is an
  * in-process function call. Session verification is the actual
- * `resolveServerSessionRole` from `lib/session.ts`; artifact bytes are built
- * with the actual `buildArtifactText` from `artifact-crypto.ts` -- the same
- * two functions the real Next.js routes call.
+ * `resolveServerSessionRole` from `lib/session.ts`. This local harness covers
+ * the legacy text manifest. Live statements require the downloaded PDF.
  */
 function startBankStatementServer(
   options: StatementServerOptions = {},
@@ -725,6 +724,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         const statementPath = process.env.SR_LIVE_DOC_LIVE_STATEMENT_PATH;
 
         expect(bank, "SR_LIVE_DOC_LIVE_BANK_CODE is required").toBeTruthy();
+        expect(publicKeyPath?.trim(), "SR_LIVE_DOC_LIVE_PUBLIC_KEY_PATH is required").toBeTruthy();
         expect(
           statementPath,
           "SR_LIVE_DOC_LIVE_STATEMENT_PATH is required",
@@ -743,6 +743,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         );
         expect(outcome.status).toBe(200);
         expect(outcome.bytes).not.toBeNull();
+        expect(outcome.pdfManifest, "Expected an application/pdf statement").not.toBeNull();
         expect(
           outcome.candidateSha,
           "x-drts-candidate-sha header should match deployed SHA",
@@ -752,6 +753,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         const verifierOutcome = runIndependentBankVerifier({
           verifierScriptPath: VERIFIER_SCRIPT_PATH,
           artifactBytes: outcome.bytes!,
+          pdfManifest: outcome.pdfManifest,
           publicKeyPem: readFileSync(publicKeyPath!, "utf-8"),
         });
 
