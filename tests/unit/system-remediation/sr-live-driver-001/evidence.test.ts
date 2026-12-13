@@ -3284,20 +3284,34 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         "INVALID_OFFLINE_NETWORK_STATE",
       );
 
-      // 2h. Positive control: matching same-order proof photos and recovery readbacks pass
+      // 2h. Positive control: matching same-order/taskId on_trip recovery before completed proof photos passes
       const sameOrderValid = runRound5Case((b) => {
-        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+        b.scenarios[10]!.UTC_start = "2026-12-13T10:13:00Z";
+        b.scenarios[10]!.UTC_end = "2026-12-13T10:13:45Z";
+        b.scenarios[14]!.UTC_start = "2026-12-13T10:14:00Z";
+        b.scenarios[14]!.UTC_end = "2026-12-13T10:14:45Z";
+        b.scenarios[6]!.UTC_start = "2026-12-13T10:17:00Z";
+        b.scenarios[6]!.UTC_end = "2026-12-13T10:17:45Z";
+        b.scenarios[4]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
           orderId: "TEST-ORDER-AND-001",
-          status: "completed",
-          proof: { photos: ["TEST-PHOTO-01"] },
+          status: "accepted",
         });
         b.scenarios[10]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
           orderId: "TEST-ORDER-AND-001",
           status: "on_trip",
         });
         b.scenarios[14]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
           orderId: "TEST-ORDER-AND-001",
           status: "on_trip",
+        });
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          proof: { photos: ["TEST-PHOTO-01"] },
         });
       });
       expect(sameOrderValid.passed).toBe(true);
@@ -3620,6 +3634,764 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
       expect(noAndroid.errors.map((e) => e.code)).toContain(
         "MISSING_INSTALLED_BUILD",
       );
+    });
+  });
+
+  describe("round-6 hardening (Codex findings on da198c7b1)", () => {
+    const camelToSnake = (key: string): string =>
+      key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
+
+    const deepToSnake = (value: unknown): unknown => {
+      if (Array.isArray(value)) {
+        return value.map(deepToSnake);
+      }
+      if (value !== null && typeof value === "object") {
+        return Object.fromEntries(
+          Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+            camelToSnake(k),
+            deepToSnake(v),
+          ]),
+        );
+      }
+      return value;
+    };
+
+    const toSnakeCaseApiEnvelope = (
+      data: unknown,
+      requestId: string,
+      timestamp: string,
+    ): Record<string, unknown> => ({
+      data: deepToSnake(data),
+      meta: {
+        request_id: requestId,
+        timestamp,
+      },
+    });
+
+    const runRound6Case = (
+      mutatePre?: (bundle: DriverLiveEvidenceBundleInput) => void,
+      mutateAttachment?: (
+        index: number,
+        payload: Record<string, unknown>,
+      ) => boolean,
+    ) => {
+      const tmpDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "sr-live-driver-r6-"),
+      );
+      try {
+        const bundle = makeValidBundle();
+        mutatePre?.(bundle);
+        const { evidenceRoot, bundlePath, env } = materializeEvidenceBundle(
+          bundle,
+          tmpDir,
+        );
+        if (mutateAttachment) {
+          let changed = false;
+          for (let i = 0; i < bundle.scenarios.length; i += 1) {
+            const scenario = bundle.scenarios[i]!;
+            const fullPath = path.join(
+              evidenceRoot,
+              scenario.redacted_evidence_path,
+            );
+            const payload = JSON.parse(
+              fs.readFileSync(fullPath, "utf8"),
+            ) as Record<string, unknown>;
+            if (mutateAttachment(i, payload)) {
+              const raw = JSON.stringify(payload);
+              fs.writeFileSync(fullPath, raw, "utf8");
+              scenario.redacted_evidence_sha256 = sha256Hex(raw);
+              changed = true;
+            }
+          }
+          if (changed) {
+            fs.writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+          }
+        }
+        return loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    it("unwraps official snake_case API envelopes uniformly and rejects malformed JSON observations", () => {
+      // 1a. Official API envelope on [18] with submitted SOS & null duty_acknowledgement must fail
+      const wrappedSubmittedSos = runRound6Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            {
+              event: {
+                sosEventId: "SOS-ANDROID-001",
+                status: "submitted",
+                dutyAcknowledgement: {
+                  acknowledgedAt: null,
+                  acknowledgedByActorId: null,
+                },
+              },
+              timeline: [],
+            },
+            "REQ-TEST-01",
+            "2026-12-13T10:19:45Z",
+          ),
+        );
+      });
+      expect(wrappedSubmittedSos.passed).toBe(false);
+      expect(wrappedSubmittedSos.liveAcceptanceEligible).toBe(false);
+      expect(wrappedSubmittedSos.canAutoRecordAcceptance).toBe(false);
+      expect(wrappedSubmittedSos.gates.background_offline_sos_evidence).toBe(
+        "fail",
+      );
+
+      // 1b. Official API envelope on [10] with cross-platform order_id TEST-ORDER-IOS-001 must fail
+      const wrappedCrossOrder = runRound6Case((b) => {
+        b.scenarios[10]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            {
+              orderId: "TEST-ORDER-IOS-001",
+              status: "on_trip",
+            },
+            "REQ-TEST-02",
+            "2026-12-13T10:15:30Z",
+          ),
+        );
+      });
+      expect(wrappedCrossOrder.passed).toBe(false);
+      expect(wrappedCrossOrder.liveAcceptanceEligible).toBe(false);
+      expect(wrappedCrossOrder.canAutoRecordAcceptance).toBe(false);
+      expect(wrappedCrossOrder.gates.background_offline_sos_evidence).toBe(
+        "fail",
+      );
+
+      // 1c. Malformed JSON with trailing comma on [6] must fail (never treated as valid prose)
+      const malformedProofJson = runRound6Case((b) => {
+        b.scenarios[6]!.observed_server_or_recipient =
+          '{"orderId":"TEST-ORDER-AND-001","status":"completed","proof":null,}';
+      });
+      expect(malformedProofJson.passed).toBe(false);
+      expect(malformedProofJson.liveAcceptanceEligible).toBe(false);
+      expect(malformedProofJson.canAutoRecordAcceptance).toBe(false);
+      expect(malformedProofJson.gates.background_offline_sos_evidence).toBe(
+        "fail",
+      );
+
+      // 1d. Wrapped data with proof: null on [6] must fail
+      const wrappedNullProof = runRound6Case((b) => {
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          data: {
+            order_id: "TEST-ORDER-AND-001",
+            status: "completed",
+            proof: null,
+          },
+        });
+      });
+      expect(wrappedNullProof.passed).toBe(false);
+      expect(wrappedNullProof.liveAcceptanceEligible).toBe(false);
+      expect(wrappedNullProof.canAutoRecordAcceptance).toBe(false);
+
+      // 1e. Positive control: official snake_case API envelope on [6] with non-empty proof.photos passes
+      const wrappedValidProof = runRound6Case((b) => {
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            {
+              orderId: "TEST-ORDER-AND-001",
+              status: "completed",
+              proof: { photos: ["TEST-PHOTO-AND-01"] },
+            },
+            "REQ-TEST-03",
+            "2026-12-13T10:13:40Z",
+          ),
+        );
+      });
+      expect(wrappedValidProof.passed).toBe(true);
+      expect(wrappedValidProof.liveAcceptanceEligible).toBe(true);
+      expect(wrappedValidProof.canAutoRecordAcceptance).toBe(false);
+      expect(wrappedValidProof.errors).toEqual([]);
+
+      // 1f. Positive control: official snake_case API envelope on [18] with closed SOS + valid timeline passes
+      const wrappedValidSos = runRound6Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            {
+              event: {
+                sosEventId: "SOS-ANDROID-001",
+                status: "closed",
+                offlineAtTrigger: true,
+                originalTriggeredAt: "2026-12-13T10:19:05Z",
+                serverReceivedAt: "2026-12-13T10:19:20Z",
+                dutyAcknowledgement: {
+                  acknowledgedAt: "2026-12-13T10:19:30Z",
+                  acknowledgedByActorId: "DUTY-TEST-01",
+                },
+                updatedAt: "2026-12-13T10:19:40Z",
+              },
+              timeline: [],
+            },
+            "REQ-TEST-04",
+            "2026-12-13T10:19:45Z",
+          ),
+        );
+      });
+      expect(wrappedValidSos.passed).toBe(true);
+      expect(wrappedValidSos.liveAcceptanceEligible).toBe(true);
+      expect(wrappedValidSos.canAutoRecordAcceptance).toBe(false);
+      expect(wrappedValidSos.errors).toEqual([]);
+    });
+
+    it("enforces SOS offline/ingest/ack chronology and post_test_cleanup backend device binding revocation", () => {
+      // 2a. SOS event dutyAcknowledgement.acknowledgedAt on previous day (2026-12-12) must fail
+      const earlyAckSos = runRound6Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify({
+          event: {
+            sosEventId: "SOS-ANDROID-001",
+            status: "closed",
+            dutyAcknowledgement: {
+              acknowledgedAt: "2026-12-12T10:19:30Z",
+              acknowledgedByActorId: "DUTY-TEST-01",
+            },
+          },
+        });
+      });
+      expect(earlyAckSos.passed).toBe(false);
+      expect(earlyAckSos.liveAcceptanceEligible).toBe(false);
+      expect(earlyAckSos.canAutoRecordAcceptance).toBe(false);
+
+      // 2b. SOS event with offlineAtTrigger = false must fail
+      const nonOfflineSos = runRound6Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify({
+          event: {
+            sosEventId: "SOS-ANDROID-001",
+            status: "closed",
+            offlineAtTrigger: false,
+            serverReceivedAt: "2026-12-13T10:19:20Z",
+            dutyAcknowledgement: {
+              acknowledgedAt: "2026-12-13T10:19:30Z",
+              acknowledgedByActorId: "DUTY-TEST-01",
+            },
+          },
+        });
+      });
+      expect(nonOfflineSos.passed).toBe(false);
+      expect(nonOfflineSos.liveAcceptanceEligible).toBe(false);
+      expect(nonOfflineSos.canAutoRecordAcceptance).toBe(false);
+
+      // 2c. SOS event with serverReceivedAt = null must fail
+      const nullServerReceivedSos = runRound6Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify({
+          event: {
+            sosEventId: "SOS-ANDROID-001",
+            status: "closed",
+            offlineAtTrigger: true,
+            serverReceivedAt: null,
+            dutyAcknowledgement: {
+              acknowledgedAt: "2026-12-13T10:19:30Z",
+              acknowledgedByActorId: "DUTY-TEST-01",
+            },
+          },
+        });
+      });
+      expect(nullServerReceivedSos.passed).toBe(false);
+      expect(nullServerReceivedSos.liveAcceptanceEligible).toBe(false);
+      expect(nullServerReceivedSos.canAutoRecordAcceptance).toBe(false);
+
+      // 2d. SOS event with serverReceivedAt before emitted_at_utc must fail
+      const earlyServerReceivedSos = runRound6Case((b) => {
+        b.scenarios[18]!.observed_server_or_recipient = JSON.stringify({
+          event: {
+            sosEventId: "SOS-ANDROID-001",
+            status: "closed",
+            offlineAtTrigger: true,
+            serverReceivedAt: "2026-12-13T10:19:01Z",
+            dutyAcknowledgement: {
+              acknowledgedAt: "2026-12-13T10:19:30Z",
+              acknowledgedByActorId: "DUTY-TEST-01",
+            },
+          },
+        });
+      });
+      expect(earlyServerReceivedSos.passed).toBe(false);
+      expect(earlyServerReceivedSos.liveAcceptanceEligible).toBe(false);
+      expect(earlyServerReceivedSos.canAutoRecordAcceptance).toBe(false);
+
+      // 2e. post_test_cleanup [20] readback showing active non-revoked binding must fail
+      const activeBinding = runRound6Case((b) => {
+        b.scenarios[20]!.observed_server_or_recipient = JSON.stringify({
+          bindingId: "TEST-BIND-01",
+          status: "active",
+          revokedAt: null,
+        });
+      });
+      expect(activeBinding.passed).toBe(false);
+      expect(activeBinding.liveAcceptanceEligible).toBe(false);
+      expect(activeBinding.canAutoRecordAcceptance).toBe(false);
+      expect(activeBinding.gates.background_offline_sos_evidence).toBe("fail");
+
+      // 2f. post_test_cleanup [20] wrapped snake_case active binding must also fail
+      const wrappedActiveBinding = runRound6Case((b) => {
+        b.scenarios[20]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            {
+              bindingId: "TEST-BIND-01",
+              status: "active",
+              revokedAt: null,
+            },
+            "REQ-CLEAN-01",
+            "2026-12-13T10:20:30Z",
+          ),
+        );
+      });
+      expect(wrappedActiveBinding.passed).toBe(false);
+      expect(wrappedActiveBinding.liveAcceptanceEligible).toBe(false);
+      expect(wrappedActiveBinding.canAutoRecordAcceptance).toBe(false);
+
+      // 2g. post_test_cleanup [20] status="revoked" with null or early revokedAt must fail
+      const nullRevokedAt = runRound6Case((b) => {
+        b.scenarios[20]!.observed_server_or_recipient = JSON.stringify({
+          bindingId: "TEST-BIND-01",
+          status: "revoked",
+          revokedAt: null,
+        });
+      });
+      expect(nullRevokedAt.passed).toBe(false);
+      expect(nullRevokedAt.liveAcceptanceEligible).toBe(false);
+
+      const earlyRevokedAt = runRound6Case((b) => {
+        b.scenarios[20]!.observed_server_or_recipient = JSON.stringify({
+          bindingId: "TEST-BIND-01",
+          status: "revoked",
+          revokedAt: "2026-12-12T10:20:30Z",
+        });
+      });
+      expect(earlyRevokedAt.passed).toBe(false);
+      expect(earlyRevokedAt.liveAcceptanceEligible).toBe(false);
+
+      // 2h. Positive controls: revoked binding in camelCase and wrapped snake_case both pass
+      const revokedBindingCamel = runRound6Case((b) => {
+        b.scenarios[20]!.observed_server_or_recipient = JSON.stringify({
+          bindingId: "TEST-BIND-AND-01",
+          status: "revoked",
+          revokedAt: "2026-12-13T10:20:30Z",
+        });
+      });
+      expect(revokedBindingCamel.passed).toBe(true);
+      expect(revokedBindingCamel.liveAcceptanceEligible).toBe(true);
+      expect(revokedBindingCamel.canAutoRecordAcceptance).toBe(false);
+      expect(revokedBindingCamel.errors).toEqual([]);
+
+      const revokedBindingSnake = runRound6Case((b) => {
+        b.scenarios[20]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            {
+              bindingId: "TEST-BIND-AND-01",
+              status: "revoked",
+              revokedAt: "2026-12-13T10:20:30Z",
+            },
+            "REQ-CLEAN-02",
+            "2026-12-13T10:20:30Z",
+          ),
+        );
+      });
+      expect(revokedBindingSnake.passed).toBe(true);
+      expect(revokedBindingSnake.liveAcceptanceEligible).toBe(true);
+      expect(revokedBindingSnake.canAutoRecordAcceptance).toBe(false);
+      expect(revokedBindingSnake.errors).toEqual([]);
+    });
+
+    it("rejects cross-platform proof photo reuse, client/server photo mismatch, and non-terminal completed->on_trip regression", () => {
+      // 3a. Cross-platform proof photo name reuse across Android [6] and iOS [7]
+      const sharedPhotoName = runRound6Case((b) => {
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          proof: { photos: ["TEST-PHOTO-01"] },
+        });
+        b.scenarios[7]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-IOS-001",
+          status: "completed",
+          proof: { photos: ["TEST-PHOTO-01"] },
+        });
+      });
+      expect(sharedPhotoName.passed).toBe(false);
+      expect(sharedPhotoName.liveAcceptanceEligible).toBe(false);
+      expect(sharedPhotoName.canAutoRecordAcceptance).toBe(false);
+      expect(sharedPhotoName.errors.map((e) => e.code)).toContain(
+        "CROSS_PLATFORM_PROOF_PHOTO_REUSE",
+      );
+
+      // 3b. Cross-platform proof photo SHA256 reuse even with distinct filenames
+      const sharedPhotoSha = sha256Hex("shared-proof-photo-bytes");
+      const sharedPhotoHashRes = runRound6Case((b) => {
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          proof: {
+            photos: ["TEST-PHOTO-AND-01"],
+            photoSha256: sharedPhotoSha,
+          },
+        });
+        b.scenarios[7]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-IOS-001",
+          status: "completed",
+          proof: {
+            photos: ["TEST-PHOTO-IOS-01"],
+            photoSha256: sharedPhotoSha,
+          },
+        });
+      });
+      expect(sharedPhotoHashRes.passed).toBe(false);
+      expect(sharedPhotoHashRes.liveAcceptanceEligible).toBe(false);
+      expect(sharedPhotoHashRes.errors.map((e) => e.code)).toContain(
+        "CROSS_PLATFORM_PROOF_PHOTO_REUSE",
+      );
+
+      // 3c. Client/server proof photo mismatch on [6]
+      const clientServerMismatch = runRound6Case((b) => {
+        b.scenarios[6]!.observed_client = JSON.stringify({
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          proof: { photos: ["TEST-PHOTO-02"] },
+        });
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          proof: { photos: ["TEST-PHOTO-01"] },
+        });
+      });
+      expect(clientServerMismatch.passed).toBe(false);
+      expect(clientServerMismatch.liveAcceptanceEligible).toBe(false);
+      expect(clientServerMismatch.errors.map((e) => e.code)).toContain(
+        "PROOF_PHOTO_CLIENT_SERVER_MISMATCH",
+      );
+
+      // 3d. Terminal completed [6] at 10:13 followed by on_trip [10]/[14] at 10:15/10:17 on same taskId must fail
+      const completedToOnTrip = runRound6Case((b) => {
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          proof: { photos: ["TEST-PHOTO-AND-01"] },
+        });
+        b.scenarios[10]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "on_trip",
+        });
+        b.scenarios[14]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "on_trip",
+        });
+      });
+      expect(completedToOnTrip.passed).toBe(false);
+      expect(completedToOnTrip.liveAcceptanceEligible).toBe(false);
+      expect(completedToOnTrip.errors.map((e) => e.code)).toContain(
+        "INVALID_TASK_STATUS_TRANSITION",
+      );
+
+      // 3e. Inconsistent taskId across same-platform same-order scenarios must fail
+      const inconsistentTaskId = runRound6Case((b) => {
+        b.scenarios[4]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "accepted",
+        });
+        b.scenarios[10]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-999",
+          orderId: "TEST-ORDER-AND-001",
+          status: "on_trip",
+        });
+      });
+      expect(inconsistentTaskId.passed).toBe(false);
+      expect(inconsistentTaskId.liveAcceptanceEligible).toBe(false);
+      expect(inconsistentTaskId.errors.map((e) => e.code)).toContain(
+        "INCONSISTENT_PLATFORM_TASK_ID",
+      );
+
+      // 3f. Positive control: distinct platform photos & hashes with matching client/server + legal completed->completed recovery
+      const distinctPhotosAndCompletedRecovery = runRound6Case((b) => {
+        const androidSha = sha256Hex("android-proof-photo");
+        const iosSha = sha256Hex("ios-proof-photo");
+        b.scenarios[4]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "accepted",
+        });
+        b.scenarios[6]!.observed_client = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          proof: { photos: ["TEST-PHOTO-AND-01"], photoSha256: androidSha },
+        });
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          proof: { photos: ["TEST-PHOTO-AND-01"], photoSha256: androidSha },
+        });
+        b.scenarios[7]!.observed_client = JSON.stringify({
+          taskId: "TASK-IOS-001",
+          orderId: "TEST-ORDER-IOS-001",
+          status: "completed",
+          proof: { photos: ["TEST-PHOTO-IOS-01"], photoSha256: iosSha },
+        });
+        b.scenarios[7]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-IOS-001",
+          orderId: "TEST-ORDER-IOS-001",
+          status: "completed",
+          proof: { photos: ["TEST-PHOTO-IOS-01"], photoSha256: iosSha },
+        });
+        b.scenarios[10]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+        });
+        b.scenarios[14]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+        });
+      });
+      expect(distinctPhotosAndCompletedRecovery.passed).toBe(true);
+      expect(distinctPhotosAndCompletedRecovery.liveAcceptanceEligible).toBe(
+        true,
+      );
+      expect(distinctPhotosAndCompletedRecovery.canAutoRecordAcceptance).toBe(
+        false,
+      );
+      expect(distinctPhotosAndCompletedRecovery.errors).toEqual([]);
+
+      // 3g. Positive control: chronological on_trip (10:13/10:14) before completed (10:17) passes
+      const onTripBeforeCompleted = runRound6Case((b) => {
+        b.scenarios[10]!.UTC_start = "2026-12-13T10:13:00Z";
+        b.scenarios[10]!.UTC_end = "2026-12-13T10:13:45Z";
+        b.scenarios[14]!.UTC_start = "2026-12-13T10:14:00Z";
+        b.scenarios[14]!.UTC_end = "2026-12-13T10:14:45Z";
+        b.scenarios[6]!.UTC_start = "2026-12-13T10:17:00Z";
+        b.scenarios[6]!.UTC_end = "2026-12-13T10:17:45Z";
+        b.scenarios[10]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "on_trip",
+        });
+        b.scenarios[14]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "on_trip",
+        });
+        b.scenarios[6]!.observed_server_or_recipient = JSON.stringify({
+          taskId: "TASK-AND-001",
+          orderId: "TEST-ORDER-AND-001",
+          status: "completed",
+          proof: { photos: ["TEST-PHOTO-AND-01"] },
+        });
+      });
+      expect(onTripBeforeCompleted.passed).toBe(true);
+      expect(onTripBeforeCompleted.liveAcceptanceEligible).toBe(true);
+      expect(onTripBeforeCompleted.canAutoRecordAcceptance).toBe(false);
+      expect(onTripBeforeCompleted.errors).toEqual([]);
+    });
+
+    it("inspects parsed JSON synthetic/origin flags, rejects synthetic observation strings and unstarted sources, and enforces readback source allowlists", () => {
+      const validSosEvent = {
+        sosEventId: "SOS-ANDROID-001",
+        status: "closed",
+        dutyAcknowledgement: {
+          acknowledgedAt: "2026-12-13T10:19:30Z",
+          acknowledgedByActorId: "DUTY-TEST-01",
+        },
+      };
+
+      // 4a. Sibling synthetic/origin flags inside JSON string on [18].observed_server_or_recipient
+      for (const extraFields of [
+        { isSynthetic: true },
+        { is_synthetic: true },
+        { offlineSimulation: true },
+        { evidenceOrigin: "synthetic_unit_fixture" },
+      ] as const) {
+        const res = runRound6Case((b) => {
+          b.scenarios[18]!.observed_server_or_recipient = JSON.stringify({
+            event: validSosEvent,
+            ...extraFields,
+          });
+        });
+        expect(res.passed).toBe(false);
+        expect(res.liveAcceptanceEligible).toBe(false);
+        expect(res.canAutoRecordAcceptance).toBe(false);
+        expect(
+          res.errors.some(
+            (e) =>
+              e.code === "SYNTHETIC_EVIDENCE_REJECTED" ||
+              e.code === "NON_LIVE_EVIDENCE_REJECTED",
+          ),
+        ).toBe(true);
+      }
+
+      // 4b. All 22 scenarios[i].observed_server_or_recipient = "synthetic_unit_fixture"
+      const allSyntheticObs = runRound6Case((b) => {
+        for (const scenario of b.scenarios) {
+          scenario.observed_server_or_recipient = "synthetic_unit_fixture";
+        }
+      });
+      expect(allSyntheticObs.passed).toBe(false);
+      expect(allSyntheticObs.liveAcceptanceEligible).toBe(false);
+      expect(allSyntheticObs.errors.map((e) => e.code)).toContain(
+        "SYNTHETIC_EVIDENCE_REJECTED",
+      );
+
+      // 4c & 4d. server_readback_not_started on backendVersionReadback.source and attachment [18].server_readback.source
+      const notStartedBack = runRound6Case((b) => {
+        b.versionBinding.backendVersionReadback!.source =
+          "server_readback_not_started";
+      });
+      expect(notStartedBack.passed).toBe(false);
+      expect(notStartedBack.liveAcceptanceEligible).toBe(false);
+      expect(notStartedBack.canAutoRecordAcceptance).toBe(false);
+
+      const notStartedAtt = runRound6Case(undefined, (idx, p) => {
+        if (idx === 18) {
+          (p.server_readback as Record<string, unknown>).source =
+            "server_readback_not_started";
+          return true;
+        }
+        return false;
+      });
+      expect(notStartedAtt.passed).toBe(false);
+      expect(notStartedAtt.liveAcceptanceEligible).toBe(false);
+      expect(notStartedAtt.canAutoRecordAcceptance).toBe(false);
+
+      // 4e. Unknown source containing server+readback keywords ("server_readback_uncontracted_v2") must block as unverifiable
+      const unknownBack = runRound6Case((b) => {
+        b.versionBinding.backendVersionReadback!.source =
+          "server_readback_uncontracted_v2";
+      });
+      expect(unknownBack.passed).toBe(false);
+      expect(unknownBack.liveAcceptanceEligible).toBe(false);
+      expect(
+        unknownBack.unverifiedItems
+          .filter((u) => u.blocksLiveAcceptance)
+          .map((u) => u.code),
+      ).toContain("BACKEND_VERSION_READBACK_SOURCE_UNVERIFIABLE");
+
+      const unknownAtt = runRound6Case(undefined, (idx, p) => {
+        if (idx === 18) {
+          (p.server_readback as Record<string, unknown>).source =
+            "server_readback_uncontracted_v2";
+          return true;
+        }
+        return false;
+      });
+      expect(unknownAtt.passed).toBe(false);
+      expect(unknownAtt.liveAcceptanceEligible).toBe(false);
+      expect(
+        unknownAtt.unverifiedItems
+          .filter((u) => u.blocksLiveAcceptance)
+          .map((u) => u.code),
+      ).toContain("SERVER_READBACK_SOURCE_UNVERIFIABLE");
+
+      // 4f. Positive control: contracted readback sources + default cleanup prose pass
+      const contractedValid = runRound6Case(
+        (b) => {
+          b.versionBinding.backendVersionReadback!.source =
+            "cloud_run_revision_readback";
+        },
+        (idx, p) => {
+          if (idx === 18) {
+            (p.server_readback as Record<string, unknown>).source =
+              "driver_sos_api_readback";
+            return true;
+          }
+          return false;
+        },
+      );
+      expect(contractedValid.passed).toBe(true);
+      expect(contractedValid.liveAcceptanceEligible).toBe(true);
+      expect(contractedValid.canAutoRecordAcceptance).toBe(false);
+      expect(contractedValid.errors).toEqual([]);
+    });
+
+    it("unifies structural/text CJK secret keys, redacts full-width colon quoted secrets without diagnostic echo, and preserves [REDACTED]", () => {
+      // 5a. Main bundle scenarios[16]["推播權杖"] = "offline-fixture-opaque" must fail and redactDriverEvidenceObject must mask it
+      const mainPushKeyLeak = runRound6Case((b) => {
+        (b.scenarios[16] as unknown as Record<string, unknown>)["推播權杖"] =
+          "offline-fixture-opaque";
+      });
+      expect(mainPushKeyLeak.passed).toBe(false);
+      expect(mainPushKeyLeak.liveAcceptanceEligible).toBe(false);
+      expect(mainPushKeyLeak.canAutoRecordAcceptance).toBe(false);
+      expect(mainPushKeyLeak.errors.map((e) => e.code)).toContain(
+        "SENSITIVE_DATA_LEAK",
+      );
+      expect(mainPushKeyLeak.sensitiveLeaks.map((l) => l.category)).toContain(
+        "forbidden_key:推播權杖",
+      );
+      expect(
+        redactDriverEvidenceObject({ 推播權杖: "offline-fixture-opaque" }),
+      ).toEqual({ 推播權杖: "[REDACTED]" });
+
+      // 5b. Full-width colon quoted secret registrationCode："998877" on main scenarios[2].note must fail
+      const fullWidthQuoted = 'registrationCode："998877"';
+      const mainNoteLeak = runRound6Case((b) => {
+        (b.scenarios[2] as unknown as Record<string, unknown>).note =
+          fullWidthQuoted;
+      });
+      expect(mainNoteLeak.passed).toBe(false);
+      expect(mainNoteLeak.liveAcceptanceEligible).toBe(false);
+      expect(mainNoteLeak.errors.map((e) => e.code)).toContain(
+        "SENSITIVE_DATA_LEAK",
+      );
+      expect(mainNoteLeak.sensitiveLeaks.map((l) => l.category)).toContain(
+        "labeled_device_or_auth_secret",
+      );
+
+      // 5c. Blocking unverifiedDeclaration with registrationCode："998877" must never echo 998877
+      expect(redactDriverEvidenceText(fullWidthQuoted)).not.toContain("998877");
+      const declLeak = runRound6Case((b) => {
+        b.unverifiedDeclarations = [
+          {
+            gate: "bundle",
+            path: "$",
+            code: "NO_PROOF",
+            blocksLiveAcceptance: true,
+            message: fullWidthQuoted,
+          },
+        ];
+      });
+      expect(declLeak.passed).toBe(false);
+      expect(declLeak.canAutoRecordAcceptance).toBe(false);
+      expect(formatEvaluationFailureSummary(declLeak)).not.toContain("998877");
+      for (const err of declLeak.errors) {
+        expect(err.message).not.toContain("998877");
+      }
+      for (const item of declLeak.unverifiedItems) {
+        expect(item.message).not.toContain("998877");
+      }
+
+      // 5d. Positive control: [REDACTED] on both CJK structural key and full-width quoted note passes cleanly
+      const redactedValid = runRound6Case(
+        (b) => {
+          (b.scenarios[16] as unknown as Record<string, unknown>)["推播權杖"] =
+            "[REDACTED]";
+          (b.scenarios[2] as unknown as Record<string, unknown>).note =
+            'registrationCode："[REDACTED]"';
+        },
+        (idx, p) => {
+          if (idx === 16) {
+            p["推播權杖"] = "[REDACTED]";
+            return true;
+          }
+          if (idx === 2) {
+            p.note = 'registrationCode："[REDACTED]"';
+            return true;
+          }
+          return false;
+        },
+      );
+      expect(redactedValid.passed).toBe(true);
+      expect(redactedValid.liveAcceptanceEligible).toBe(true);
+      expect(redactedValid.canAutoRecordAcceptance).toBe(false);
+      expect(redactedValid.sensitiveLeaks).toEqual([]);
+      expect(redactedValid.errors).toEqual([]);
+      expect(redactDriverEvidenceObject({ 推播權杖: "[REDACTED]" })).toEqual({
+        推播權杖: "[REDACTED]",
+      });
     });
   });
 });
