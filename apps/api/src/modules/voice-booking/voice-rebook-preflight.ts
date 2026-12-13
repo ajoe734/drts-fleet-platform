@@ -23,16 +23,14 @@ type Booking = Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"];
 export const rebookEvent = "booking_replacement_requested";
 export const rebookReadbackVersion = "rebook-v1";
 
-// Time-only changes remain on the ordinary change path. The ordinary vehicle
-// class has no verified seating above four (validateBookingRequirements).
-export function needsReplacement(order: OwnedOrderRecord, changes: Changes) {
-  const preference = changes.product_preference;
-  return (
-    (changes.passenger_count ?? 0) > 4 ||
-    (preference !== undefined &&
-      preference !== order.serviceProductCode &&
-      preference !== order.runtimeProfileCode)
-  );
+// The existing task_ref is the only workflow handle exposed to the model.
+// The server derives it from the authorized order, never from caller text.
+export function replacementTaskRef(sid: string, order: OwnedOrderRecord) {
+  return `task_rebook_${computePayloadHash([sid, originalConditions(order)]).slice(0, 32)}`;
+}
+
+export function isReplacementTask(taskRef?: string) {
+  return taskRef?.startsWith("task_rebook_") === true;
 }
 
 export function originalConditions(order: OwnedOrderRecord) {
@@ -97,8 +95,7 @@ export function matchesRequest(
     ...args,
   };
   return (
-    event.eventRef === args.rebook_ref &&
-    (!args.task_ref || event.taskRef === args.task_ref) &&
+    event.taskRef === args.task_ref &&
     event.resourceVersion === String(order.aggregateVersion) &&
     p.original_hash === originalConditions(order) &&
     p.scope_hash ===
@@ -115,7 +112,7 @@ export function matchesRequest(
 export async function latestRequest(
   repo: VoiceBookingRepository,
   sid: string,
-  filter: { bookingRef?: string; requestRef?: string; taskRef?: string },
+  filter: { bookingRef?: string; taskRef?: string },
   tx?: VoiceQueryExecutor,
 ) {
   const events = (await repo.listApplicationEvents(sid, 0, tx))
@@ -126,8 +123,8 @@ export async function latestRequest(
     .reverse();
   const request = events.find(
     (event) =>
-      event.eventRef === filter.requestRef ||
-      event.publicProjection.booking_ref === filter.bookingRef ||
+      (filter.bookingRef &&
+        event.publicProjection.booking_ref === filter.bookingRef) ||
       (filter.taskRef && event.taskRef === filter.taskRef),
   );
   if (!request) return null;
@@ -219,6 +216,7 @@ export function rebookRefs(ref: string) {
 
 export function isRebook(p: VoiceProposalRecord) {
   return (
+    isReplacementTask(p.taskRef) ||
     p.payload.rebook !== undefined ||
     p.readbackVersion === rebookReadbackVersion ||
     p.proposalRef.startsWith("prop_new_rebook_") ||

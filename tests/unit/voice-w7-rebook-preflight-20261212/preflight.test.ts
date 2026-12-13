@@ -54,7 +54,7 @@ describe("VA-B11 cross-product change", () => {
       booking_ref: "original",
     });
     expect.soft(change.data.effect).toBeUndefined();
-    expect.soft(change.data.rebook_ref).toEqual(expect.any(String));
+    expect.soft(change.data.task_ref).toEqual(expect.any(String));
     expect(cancel.error_code).toBe("CAPABILITY_UNAVAILABLE");
   });
 });

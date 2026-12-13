@@ -19,7 +19,8 @@ import {
   isRebook,
   latestRequest,
   matchesRequest,
-  needsReplacement,
+  isReplacementTask,
+  replacementTaskRef,
   originalConditions,
   qualificationHash,
   rebookEvent,
@@ -54,6 +55,7 @@ import {
 import type { FrequentPickupPlace } from "../callcenter-assist/frequent-places";
 import {
   VoiceBookingRepository,
+  type VoiceApplicationEventRecord,
   type VoiceProposalRecord,
   type VoiceQueryExecutor,
 } from "./voice-booking.repository";
@@ -1176,6 +1178,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         booking_ref: bookingRef,
         status: order?.status ?? "active",
         order_version: order?.aggregateVersion ?? 1,
+        ...(order && order.orderId === bookingRef
+          ? {
+              replacement_task_ref: replacementTaskRef(
+                context.claims.voiceSessionId,
+                order,
+              ),
+            }
+          : {}),
         service_product_code: order?.serviceProductCode ?? null,
         passenger_count: order?.bookingRequirements?.passengerCount ?? null,
         required_capabilities:
@@ -1293,26 +1303,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       productPreference: args.product_preference ?? "ordinary_taxi",
       passengerInstructions: args.passenger_instructions ?? null,
     };
-    if (args.rebook_ref) {
+    if (isReplacementTask(args.task_ref)) {
       return this.prepareReplacement(
         args,
         context,
         session.callId,
         payload,
         `${timingLabel}，上車地點 ${pickupAddr}，下車地點 ${dropoffAddr}，乘客 ${args.passenger_count} 位，行李 ${payload.luggageCount} 件`,
-      );
-    }
-    if (
-      args.task_ref &&
-      typeof repo.listApplicationEvents === "function" &&
-      (await latestRequest(repo, context.claims.voiceSessionId, {
-        taskRef: args.task_ref,
-      }))
-    ) {
-      return this.unavailable(
-        "prepare_booking",
-        "換車須使用原單的 rebook_ref。",
-        corr,
       );
     }
     const payloadHash = hashPayload(payload);
@@ -1428,12 +1425,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const corr = context.trustedContext.executionRef;
     const repo = this.booking!.repository;
     const request = await latestRequest(repo, sid, {
-      requestRef: args.rebook_ref!,
+      taskRef: args.task_ref!,
     });
     const bookingRef = request?.publicProjection.booking_ref;
     if (
       !request?.taskRef ||
-      request.eventRef !== args.rebook_ref ||
+      request.taskRef !== args.task_ref ||
       typeof bookingRef !== "string" ||
       !context.authorizedOrderIds.includes(bookingRef)
     ) {
@@ -1455,6 +1452,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       !order?.aggregateVersion ||
       order.orderId !== bookingRef ||
       !order.serviceProductCode ||
+      !args.product_preference ||
       !isOrderCancelableWindow(order).cancelable ||
       !matchesRequest(
         request,
@@ -1581,7 +1579,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
   private async prepareRebookCancellation(
     order: OwnedOrderRecord,
-    request: import("./voice-booking.repository").VoiceApplicationEventRecord,
+    request: VoiceApplicationEventRecord,
     reason: string | undefined,
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
   ) {
@@ -1765,7 +1763,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "prepare_booking_change",
         corr,
       );
-    if (needsReplacement(order, args.changes)) {
+    // Time-only edits stay on the existing change path. Requests beyond the
+    // ordinary vehicle class cannot be edited in place even without a hint.
+    if (
+      isReplacementTask(args.task_ref) ||
+      (args.changes.passenger_count ?? 0) > 4
+    ) {
       const sid = context.claims.voiceSessionId;
       const session = await repo.findSessionById(sid);
       if (
@@ -1780,6 +1783,18 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           corr,
         );
       }
+      const replacementTask = replacementTaskRef(sid, order);
+      if (
+        isReplacementTask(args.task_ref) &&
+        args.task_ref !== replacementTask
+      ) {
+        return this.rejected(
+          "prepare_booking_change",
+          "ORDER_VERSION_CHANGED",
+          "原單已變更，請重新查詢。",
+          corr,
+        );
+      }
       const request = await repo.appendApplicationEvent({
         eventRef: this.deterministicRef(
           "rebook",
@@ -1788,7 +1803,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           corr,
         ),
         voiceSessionId: sid,
-        taskRef,
+        taskRef: replacementTask,
         eventType: rebookEvent,
         resourceVersion: String(order.aggregateVersion),
         publicProjection: requestProjection(
@@ -1806,23 +1821,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         {
           task_ref: request.taskRef,
           booking_ref: order.orderId,
-          rebook_ref: request.eventRef,
           requires_rebooking: true,
           order_version: order.aggregateVersion,
-          message: "原單不能直接換車。請先預查新方案，未核對前保留原單。",
+          message:
+            "跨產品換車須另訂新單。請以此 task_ref 及指定產品預查新方案，未核對前保留原單。",
         },
         corr,
         ["prepare_booking"],
-      );
-    }
-    if (
-      args.changes.product_preference &&
-      Object.keys(args.changes).length === 1
-    ) {
-      return this.unavailable(
-        "prepare_booking_change",
-        "所選產品與原單相同，沒有可變更的項目。",
-        corr,
       );
     }
     const operationRef = this.deterministicRef(
@@ -1989,13 +1994,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         bookingRef: args.booking_ref,
         ...(args.task_ref ? { taskRef: args.task_ref } : {}),
       }));
-    if (request || args.replacement_proposal_ref) {
+    if (request || isReplacementTask(args.task_ref)) {
       if (
         !request ||
-        !args.replacement_proposal_ref ||
         request.publicProjection.booking_ref !== args.booking_ref ||
-        (args.task_ref && request.taskRef !== args.task_ref) ||
-        args.replacement_proposal_ref !== rebookRefs(request.eventRef).create
+        request.taskRef !== args.task_ref
       ) {
         return this.unavailable(
           "prepare_booking_cancellation",
