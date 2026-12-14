@@ -44,6 +44,9 @@ import {
   followUpAudio,
   longReadback,
   longReflectionCases,
+  mandarinReadback,
+  threePathCases,
+  threePathEcho,
   makeValidAsteriskWav,
   reflectReadback,
   transmitReadback,
@@ -1080,6 +1083,19 @@ describe.skipIf(!connectionString)(
             ),
           ),
         );
+        await assertEchoRejectedThenSingleCallback(f, 329);
+      },
+    );
+
+    it.each(threePathCases)(
+      "rejects only three-path TTS via %s (%i samples in %i) with zero requests or effects before fresh speech",
+      async (kind, samples, total) => {
+        const { sent, player } = mandarinReadback(kind, samples, total);
+        const f = await fixture(player);
+        await f.present();
+        expect(sent).toHaveLength(total / 160);
+        for (const frame of threePathEcho(sent, samples))
+          f.bridge.inbound(frame);
         await assertEchoRejectedThenSingleCallback(f, 329);
       },
     );

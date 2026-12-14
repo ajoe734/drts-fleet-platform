@@ -19,6 +19,7 @@ import {
 } from "../../../apps/voice-media-worker/src/server/native-voice-route";
 import {
   createNativeConfirmationReadbackPlayer,
+  createNativeDuplexConfirmationReadbackAudioPlayer,
   createNativeToolCallExecutor,
   createPbxConfirmationReadbackAudioPlayer,
   type NativeConfirmationReadbackAudioPlayer,
@@ -101,25 +102,113 @@ export const longReflectionCases = [
   [3200, 80, -1, 52000],
 ] as const;
 
-export function longReadback(samples: number) {
-  const sent: Uint8Array[] = [];
-  const prefix = 64000 - samples;
-  const seed = muLawToPcm16(
-    readFileSync("tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw"),
-  );
-  const wav = makeValidAsteriskWav(prefix + samples);
-  const view = new DataView(wav.buffer);
-  for (let i = 0; i < prefix + samples; i++)
-    view.setInt16(44 + 2 * i, i < prefix ? 0 : seed[i - prefix]!, true);
-  const player = createPbxConfirmationReadbackAudioPlayer(
-    {
-      sendAudio: (_id, chunk, transmitted) => {
-        sent.push(chunk.slice());
-        transmitted?.();
-      },
+export const threePathCases = [
+  ["wav", 4800, 4800],
+  ["native", 4800, 4800],
+  ["wav", 4800, 64000],
+  ["native", 4800, 64000],
+  ["wav", 52000, 64000],
+  ["native", 52000, 64000],
+] as const;
+
+// Synthesis is external. The production player still splits and transmits
+// the audio, and only its carrier bytes can be reflected into the caller leg.
+function readbackDuplex(audio: Uint8Array): NativeAudioDuplexSession {
+  let listener: (event: NativeVoiceDuplexEvent) => void;
+  return {
+    candidateId: "r03-readback",
+    supportsInputTranscript: false,
+    connect: async () => {},
+    reconnect: async () => {},
+    isConnected: () => true,
+    isTerminated: () => false,
+    appendApplicationEvent: () => {},
+    sendAudioFrame: () => {},
+    clearInput: () => {},
+    commitInput: () => {},
+    cancelResponse: () => {},
+    terminate: () => {},
+    truncate: async () => {
+      throw new Error("Unexpected readback truncation");
     },
-    async () => wav,
+    onEvent(fn) {
+      listener = fn;
+      return () => {};
+    },
+    requestResponse() {
+      listener({
+        kind: "audio_output",
+        audio,
+        sequence: 0,
+        responseId: "rb",
+        itemId: "item",
+        outputIndex: 0,
+        contentIndex: 0,
+      });
+      listener({
+        kind: "response_terminal",
+        status: "completed",
+        responseId: "rb",
+      });
+    },
+  };
+}
+
+export function mandarinReadback(
+  kind: "wav" | "native",
+  samples: number,
+  total: number,
+) {
+  const sent: Uint8Array[] = [];
+  const carrier: Pick<NativePbxAudioPort, "sendAudio"> = {
+    sendAudio: (_id, chunk, transmitted) => {
+      sent.push(chunk.slice());
+      transmitted?.();
+    },
+  };
+  const audio = Buffer.alloc(total, 0xff);
+  readFileSync("tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw").copy(
+    audio,
+    total - samples,
+    0,
+    samples,
   );
+  if (kind === "native") {
+    return {
+      sent,
+      player: createNativeDuplexConfirmationReadbackAudioPlayer(carrier, () =>
+        readbackDuplex(audio),
+      ),
+    };
+  }
+  const pcm = muLawToPcm16(audio);
+  const wav = makeValidAsteriskWav(total);
+  const view = new DataView(wav.buffer);
+  for (let i = 0; i < total; i++) view.setInt16(44 + 2 * i, pcm[i]!, true);
+  return {
+    sent,
+    player: createPbxConfirmationReadbackAudioPlayer(carrier, async () => wav),
+  };
+}
+
+export function threePathEcho(sent: readonly Uint8Array[], samples: number) {
+  const pcm = muLawToPcm16(Buffer.concat(sent));
+  const start = pcm.length - samples + 1120;
+  return Array.from({ length: 4 }, (_, frame) =>
+    pcm16ToMuLaw(
+      Int16Array.from({ length: 160 }, (_, i) => {
+        const k = start + frame * 160 + i;
+        return Math.round(
+          0.4 * (pcm[k]! + 0.85 * pcm[k - 40]! + 0.7 * pcm[k - 96]!),
+        );
+      }),
+    ),
+  );
+}
+
+export function longReadback(samples: number) {
+  const { sent, player } = mandarinReadback("wav", samples, 64000);
+  const prefix = 64000 - samples;
   return {
     sent,
     player,

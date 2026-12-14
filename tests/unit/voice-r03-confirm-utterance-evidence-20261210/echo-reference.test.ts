@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { followUpAudio } from "./bridge-fixture";
+import {
+  followUpAudio,
+  makeSpeechMuLawFrame,
+  threePathEcho,
+} from "./bridge-fixture";
 import {
   muLawToPcm16,
   pcm16ToMuLaw,
@@ -340,6 +344,33 @@ describe("per-playback G.711 confirmation echo reference", () => {
     expect(mandarinRef.isLikelyEcho(speech329)).toBe(false);
     mandarinRef.dispose();
   });
+
+  it.each([
+    [4800, 4800],
+    [4800, 64000],
+    [52000, 64000],
+  ])(
+    "does not qualify any isolated packet of a three-path replay (%i samples in %i)",
+    (samples, total) => {
+      const sent = Buffer.alloc(total, 0xff);
+      readFileSync(
+        "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+      ).copy(sent, total - samples, 0, samples);
+      const ref = referenceFor(sent);
+      try {
+        for (const [i, frame] of threePathEcho([sent], samples).entries()) {
+          expect(ref.isLikelyEcho(muLawToPcm16(frame)), `packet ${i}`).not.toBe(
+            false,
+          );
+        }
+        expect(ref.isLikelyEcho(muLawToPcm16(makeSpeechMuLawFrame(329)))).toBe(
+          false,
+        );
+      } finally {
+        ref.dispose();
+      }
+    },
+  );
 
   it("keeps the padded head of a fragmented follow-up in the long readback scan at odd offsets", () => {
     const ref = referenceFor(new Uint8Array(24000).fill(0xff));
