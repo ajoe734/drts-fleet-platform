@@ -160,12 +160,13 @@ function setup(gemini = false, getAccessToken?: () => Promise<string>) {
     },
   };
   const execute = createNativeToolCallExecutor(api);
+  const sendAudio = vi.fn();
   const route = new NativeVoiceCallRoute({
     sessionId: "session",
     scopeId: "scope",
     principalId: "worker",
     outputSampleRateHz: 8000,
-    pbx: { sendAudio: vi.fn(), flush: vi.fn() },
+    pbx: { sendAudio, flush: vi.fn() },
     createDuplexSession: () => adapter,
     executeToolCall: (proposal, id, signal, meta) => {
       metadata.push(meta!);
@@ -185,6 +186,7 @@ function setup(gemini = false, getAccessToken?: () => Promise<string>) {
       return sockets[0]!;
     },
     sockets,
+    sendAudio,
     api,
     contexts,
     metadata,
@@ -258,7 +260,7 @@ it("captures the admitting turn of a serialized write across a later response an
 });
 
 it("keeps the provider generation independent from a caller barge-in and rejects old response audio/tool attribution", async () => {
-  const { socket, route, contexts, metadata, finish } = setup();
+  const { socket, route, contexts, metadata, finish, sendAudio } = setup();
   socket.ready();
   socket.start("old");
   socket.propose("old", "old-call");
@@ -266,6 +268,19 @@ it("keeps the provider generation independent from a caller barge-in and rejects
   route.handleInboundAudio(new Uint8Array(160).fill(0x1e));
   socket.propose("old", "barred");
   socket.start("new");
+  const audio = (id: string) =>
+    socket.event({
+      type: "response.output_audio.delta",
+      response_id: id,
+      item_id: "audio-" + id,
+      output_index: 0,
+      content_index: 0,
+      delta: Buffer.alloc(160, 0xff).toString("base64"),
+    });
+  audio("old");
+  expect(sendAudio).not.toHaveBeenCalled();
+  audio("new");
+  expect(sendAudio).toHaveBeenCalledTimes(1);
   socket.propose("new", "new-call");
   await tick();
   expect(
@@ -332,10 +347,46 @@ it("fences an old in-flight reply and queued mutation after the real OpenAI adap
   expect(fresh.frames("response.create")).toHaveLength(1);
 });
 
+it("keeps the first OpenAI response when session.created arrives before reconnect resolves", async () => {
+  const { adapter, socket, sockets, contexts, finish } = setup();
+  socket.ready();
+  socket.start("old");
+  socket.propose("old", "pending");
+  await tick();
+  const connected = adapter.reconnect();
+  const fresh = sockets[1]!;
+  fresh.ready();
+  fresh.start("new");
+  fresh.propose("new", "first");
+  await connected;
+  await tick();
+  expect(contexts[1]).toMatchObject({
+    providerConnectionGeneration: 2,
+    providerResponseId: "new",
+    providerCallId: "first",
+  });
+  await finish("first");
+  expect(fresh.results()).toEqual([["first", "exec_first"]]);
+  expect(fresh.frames("response.create")).toHaveLength(0);
+  fresh.finish("new");
+  expect(fresh.frames("response.create")).toHaveLength(1);
+  await finish("pending");
+  expect(fresh.results()).toEqual([["first", "exec_first"]]);
+  expect(fresh.frames("response.create")).toHaveLength(1);
+});
+
 it("does not dispatch empty or malformed call IDs or elevate model-supplied fields", async () => {
   const { socket, contexts, finish } = setup();
   socket.ready();
   socket.start("wire");
+  socket.event({
+    type: "response.function_call_arguments.done",
+    response_id: "wire",
+    item_id: "missing-call-id",
+    output_index: 0,
+    name: "list_bookings",
+    arguments: "{}",
+  });
   for (const id of ["", " ", " padded ", "x".repeat(161)])
     socket.propose("wire", id);
   socket.propose("wire", "forged", "search_service_knowledge", {
@@ -387,7 +438,7 @@ it("uses Gemini's live connection generation without promoting its local respons
       },
     });
   ready(socket);
-  calls(socket, ["one", "two"]);
+  calls(socket, ["", " leading", "one", "two", "one"]);
   await tick();
   expect(
     contexts.map((c) => [

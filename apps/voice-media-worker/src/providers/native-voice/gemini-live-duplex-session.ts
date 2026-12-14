@@ -64,7 +64,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   private connectAbort: AbortController | null = null;
   private terminated = false;
   private reconnects = 0;
-  private pendingReconnect: number | undefined;
   private nextConnection = 0;
   private nextResponse = 0;
   private sequence = 0;
@@ -184,12 +183,11 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (this.terminated) throw new Error("Gemini Live session ended");
     this.disconnect();
     const attempt = ++this.reconnects;
-    this.pendingReconnect = attempt;
-    try {
-      await this.connect();
-    } finally {
-      if (this.pendingReconnect === attempt) this.pendingReconnect = undefined;
-    }
+    await this.connect();
+    // A token refresh wraps connection.ready in another promise. Use the
+    // live attempt to exclude superseded reconnects on both auth paths.
+    if (attempt === this.reconnects && this.isConnected())
+      this.emit({ kind: "reconnected", attempt });
   }
 
   isConnected(): boolean {
@@ -503,12 +501,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         connection.sessionReady = true;
         clearTimeout(connection.deadline);
         connection.resolveReady();
-        // Retire the old scheduler before new frames can be dispatched.
-        // Token refresh wraps connection.ready in a different promise.
-        if (this.pendingReconnect !== undefined) {
-          this.emit({ kind: "reconnected", attempt: this.pendingReconnect });
-          if (this.connection !== connection) return;
-        }
         this.emit({
           kind: "session_ready",
           sessionId:
@@ -576,11 +568,15 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       if (this.connection !== connection || this.mutedTurn) return;
       const call = asObject(raw);
       const id = call?.id;
+      // Validate before adding the generation prefix, which would hide
+      // leading whitespace from the route's opaque ID check.
+      const validId =
+        typeof id === "string" && id.length > 0 && id.trim() === id;
       const result = voiceAgentToolCallSchema.safeParse({
         name: call?.name,
         args: call?.args ?? {},
       });
-      if (typeof id !== "string" || !id || !result.success) {
+      if (!validId || !result.success) {
         this.emit({
           kind: "error",
           code: "voice_tool_proposal_invalid",
@@ -588,8 +584,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         });
         if (
           !result.success &&
-          typeof id === "string" &&
-          id &&
+          validId &&
           typeof call?.name === "string" &&
           (VOICE_AGENT_TOOL_NAMES as readonly string[]).includes(call.name) &&
           asObject(call.args ?? {}) !== null &&

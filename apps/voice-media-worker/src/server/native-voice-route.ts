@@ -279,6 +279,7 @@ export class NativeVoiceCallRoute {
   /** Per-session Tool Execution & Response Scheduler state */
   private readonly submittedToolCallIds = new Set<string>();
   private toolConnection = new AbortController();
+  private readyConnectionGeneration = 0;
   private responseConnectionGeneration: number | undefined;
   private toolMutationTail: Promise<void> = Promise.resolve();
   private readonly activeReadPromises = new Set<Promise<void>>();
@@ -869,7 +870,17 @@ export class NativeVoiceCallRoute {
 
   private handleDuplexEvent(event: NativeVoiceDuplexEvent): void {
     switch (event.kind) {
-      case "session_ready":
+      case "session_ready": {
+        // A ready frame can arrive before reconnect() resumes. Retire the
+        // previous socket before accepting any work on the new one.
+        const generation = this.providerGeneration();
+        if (
+          this.toolConnection.signal.aborted ||
+          (this.readyConnectionGeneration > 0 &&
+            this.readyConnectionGeneration !== generation)
+        )
+          this.resetAfterReconnect();
+        this.readyConnectionGeneration = generation;
         // The provider's own actual readiness signal (UV-NATIVE-002
         // review r4) -- distinct from `connect()` merely resolving (see
         // `flushPendingInboundAudio`'s own doc). Drains, in order, any
@@ -877,6 +888,7 @@ export class NativeVoiceCallRoute {
         // opening and the provider confirming its session.
         this.flushPendingInboundAudio();
         return;
+      }
       case "input_speech_started":
         // R03 F02: provider events carry no local echo assessment. Only
         // handleInboundAudio's non-echo caller onset can supply evidence;
@@ -1015,17 +1027,12 @@ export class NativeVoiceCallRoute {
         }
         return;
       case "reconnected":
-        this.clearRecentOutput();
-        this.retireToolConnection();
-        this.toolConnection = new AbortController();
-        this.activeResponseId = null;
-        this.activeItemId = null;
-        this.clearConfirmationReadback();
-        this.retireNativeInput();
-        this.supersededUnboundEndSeqs.length = 0;
-        this.inSpeech = false;
-        this.silentSinceSpeechMs = 0;
-        this.abortPendingNativeOutput();
+        // Do not discard the first response if session_ready ran first.
+        if (
+          !this.readyConnectionGeneration ||
+          this.readyConnectionGeneration !== this.providerGeneration()
+        )
+          this.resetAfterReconnect();
         return;
       case "ended":
         this.clearRecentOutput();
@@ -1074,6 +1081,22 @@ export class NativeVoiceCallRoute {
     this.echoReference = undefined;
     this.completedReadback = undefined;
     this.retireConfirmationInput();
+  }
+
+  private resetAfterReconnect(): void {
+    this.clearRecentOutput();
+    this.retireToolConnection();
+    this.toolConnection = new AbortController();
+    this.readyConnectionGeneration = 0;
+    this.responseConnectionGeneration = undefined;
+    this.activeResponseId = null;
+    this.activeItemId = null;
+    this.clearConfirmationReadback();
+    this.retireNativeInput();
+    this.supersededUnboundEndSeqs.length = 0;
+    this.inSpeech = false;
+    this.silentSinceSpeechMs = 0;
+    this.abortPendingNativeOutput();
   }
 
   private retireToolConnection(): void {
@@ -1205,8 +1228,8 @@ export class NativeVoiceCallRoute {
     // and the next response can both arrive before a serialized write runs.
     const { callId, responseId } = event;
     const connection = this.toolConnection.signal;
-    // Gemini's isolated confirmation is bound by the worker request, not
-    // by a response_started on the continuing conversation socket.
+    // Gemini's isolated confirmation is bound by the worker request. Its
+    // response_started belongs to the separate decision socket.
     const isolatedDecision =
       this.duplexSession.candidateId === "gemini_live" &&
       event.proposal.name === "respond_to_confirmation" &&
@@ -1259,6 +1282,7 @@ export class NativeVoiceCallRoute {
       this.expireStaleReadback();
       return (
         !!decision &&
+        !connection.aborted &&
         !decision.signal.aborted &&
         decision === this.confirmationDecision &&
         decision.readback === this.completedReadback &&

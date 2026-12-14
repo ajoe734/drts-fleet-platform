@@ -128,7 +128,7 @@ export function createNativeToolCallExecutor(
     requireCurrentConnection();
     // Zero marks an unknown transport generation. Playback has its own fence.
     const generation = meta?.providerConnectionGeneration ?? 0;
-    const connected = Number.isSafeInteger(generation) && generation > 0;
+    const hasGeneration = Number.isSafeInteger(generation) && generation > 0;
     // A new onset or ownership change during either await invalidates the
     // queued decision. Let the API reject the unproven call without consuming.
     const evidence =
@@ -140,7 +140,7 @@ export function createNativeToolCallExecutor(
     // including Gemini's isolated decision on a separate socket.
     const providerResponseId =
       evidence?.providerResponseId ??
-      (connected ? meta?.providerResponseId : undefined);
+      (hasGeneration ? meta?.providerResponseId : undefined);
     const confirmingWithEvidence = Boolean(
       evidence && meta?.confirmationSignal,
     );
@@ -167,7 +167,7 @@ export function createNativeToolCallExecutor(
                 : [...(meta?.sourceUtteranceRefs ?? [])],
             confirmationUtterance: evidence,
             ...(providerResponseId ? { providerResponseId } : {}),
-            providerConnectionGeneration: connected ? generation : 0,
+            providerConnectionGeneration: hasGeneration ? generation : 0,
             providerCallId: callId,
           }),
         },
