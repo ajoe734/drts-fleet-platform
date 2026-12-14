@@ -485,6 +485,7 @@ class DiskGuardTests(unittest.TestCase):
 
     def _run_cleanup_and_delivery(
         self, config: dict, *, review: dict | None = None, reviewer_first: bool = True,
+        running: Path | None = None,
     ) -> dict:
         repo = Path(config["paths"]["status_file"]).parent
         config["paths"].update(status_file=str(repo / "board.json"), event_queue=str(repo / "queue.jsonl"))
@@ -509,6 +510,8 @@ class DiskGuardTests(unittest.TestCase):
             process_queue=supervisor.process_queue,
             save_runtime_state=supervisor.save_runtime_state,
         )
+        if running is not None:
+            ports.load_runtime_state(config)["workers"]["live"] = {"status": "running", "workspace_root": str(running)}
         with (mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
               mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
               mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
@@ -526,7 +529,10 @@ class DiskGuardTests(unittest.TestCase):
         active = worktree_maintenance.active_worker_workspace_roots(supervisor.load_runtime_state(config))
         with Path(config["paths"]["activity_log"]).open(encoding="utf-8") as log:
             started = [row for row in map(json.loads, log) if row["type"] == "worker_started"]
-        self.assertEqual(len(state["workers"]), len(tasks))
+        self.assertEqual(len(state["workers"]), len(tasks) + int(running is not None))
+        if running is not None:
+            self.assertEqual(state["workers"]["live"]["status"], "running")
+            self.assertIn(str(running), active)
         for event, call, row in zip(events, spawn.call_args_list, started, strict=True):
             self._assert_delivery(repo, state, event, call, row, active)
         return state
@@ -671,6 +677,121 @@ class DiskGuardTests(unittest.TestCase):
                 self.assertFalse(clean.exists())
                 self.assertEqual(list(prior.parent.iterdir()), [prior])
 
+    @unittest.skipUnless(os.name == "posix", "requires directory permissions and byte-valued names")
+    def test_unsearchable_root_keeps_index_through_cleanup_and_delivery(self) -> None:
+        for case in ("active", "inactive", "locked"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                config, tree, clean, prior = self._archive_tick_fixture(tmp)
+                repo = tmp / "repo"
+                reason = "keep" if case == "locked" else None
+                if reason:
+                    _git(repo, "worktree", "lock", "--reason", reason, str(tree))
+                source = tree / os.fsdecode(b"local-\xff")
+                source.write_bytes(b"only local copy")
+                tracked = tree / "README.md"
+                tracked.write_bytes(b"staged\0\xff")
+                _git(tree, "add", tracked.name)
+                tracked.write_bytes(b"edited\0\xfe")
+                index = Path(_git(tree, "rev-parse", "--absolute-git-dir").stdout.strip()) / "index"
+                before = index.read_bytes()
+                tree.chmod(0)
+                try:
+                    if os.access(tree, os.X_OK):
+                        self.skipTest("process can search mode 000 directories")
+                    state = self._run_cleanup_and_delivery(config, running=tree if case == "active" else None)
+                finally:
+                    tree.chmod(0o700)
+
+                self.assertEqual(index.read_bytes(), before)
+                self.assertEqual(subprocess.check_output(["git", "show", ":README.md"], cwd=tree), b"staged\0\xff")
+                self.assertEqual(tracked.read_bytes(), b"edited\0\xfe")
+                self._assert_retained_tree(repo, tree, source, b"only local copy")
+                self.assertEqual(worktree_maintenance._registered_worktrees(repo)[tree], reason)
+                self.assertFalse(clean.exists())
+                self.assertEqual(list(prior.parent.iterdir()), [prior])
+                for result in (state["disk_guard"]["last_cleanup"],
+                               state["maintenance"]["worker_workspace_cleanup"]["last_result"]):
+                    self.assertEqual(result["archived"], 0)
+                    if case != "active":
+                        self.assertEqual(result["failed"], 1, result)
+                        self.assertIn(str(tree), result["errors"][0])
+
+    def test_only_missing_unprotected_roots_lose_their_registration(self) -> None:
+        for disk in (False, True):
+            with self.subTest(disk=disk), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                config, tree, clean, _ = self._archive_tick_fixture(tmp)
+                repo = tmp / "repo"
+                gone, locked, active = tmp / "gone", tmp / "locked", tmp / "active"
+                for path in (gone, locked, active):
+                    _git(repo, "worktree", "add", "--detach", str(path), "dev")
+                    if path == locked:
+                        _git(repo, "worktree", "lock", str(path))
+                    shutil.rmtree(path)
+                # A missing pointer in a present checkout also looks prunable to Git.
+                index = Path(_git(tree, "rev-parse", "--absolute-git-dir").stdout.strip()) / "index"
+                (tree / ".git").unlink()
+                state = {"workers": {"live": {"status": "running", "workspace_root": str(active)}}}
+                if disk:
+                    result = worktree_maintenance.prune_stale_worker_worktrees(config, state, {"worktree_retention_days": 0})
+                else:
+                    self.assertTrue(worktree_maintenance.cleanup_inactive_worker_worktrees(config, state))
+                    result = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
+                records = worktree_maintenance._registered_worktrees(repo)
+                self.assertNotIn(gone, records)
+                self.assertFalse(clean.exists())
+                self.assertIn(active, records)
+                self.assertEqual(records[locked], "")
+                self.assertIn(tree, records)
+                self.assertTrue(index.exists())
+                self.assertEqual(result["failed"], 1, result)
+
+    def _review_retry_fixture(self, config: dict, repo: Path) -> tuple[dict, Path]:
+        review = {
+            "id": "RETRY-REVIEW", "status": "review", "owner": "Claude", "reviewer": "Codex2",
+            "candidate_sha": _git(repo, "rev-parse", "HEAD").stdout.strip(),
+            "candidate_generation": "ab" * 16, "depends_on": [],
+        }
+        request = supervisor.DeliveryRequest(
+            "codex2", "codex2", "codex", "wake", review["id"], "review_ready_dispatch",
+            metadata={"mode": "execution", "task": review},
+        )
+        old, _, _, kind = supervisor.ensure_execution_workspace(config, request, None)
+        self.assertEqual(kind, "created_review_worktree")
+        return review, old
+
+    @unittest.skipUnless(os.name == "posix", "requires directory permissions and byte-valued names")
+    def test_review_retry_skips_unsearchable_root_even_without_cleanup(self) -> None:
+        for cleanup, first in product((False, True), repeat=2):
+            with self.subTest(cleanup=cleanup, reviewer_first=first), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                config, _, clean, prior = self._archive_tick_fixture(tmp)
+                repo = tmp / "repo"
+                review, old = self._review_retry_fixture(config, repo)
+                source = old / os.fsdecode(b"local-\xff")
+                source.write_bytes(b"only local copy")
+                for key in ("disk_guard", "worker_workspace_cleanup"):
+                    config["supervisor"][key]["enabled"] = cleanup
+                old.chmod(0)
+                try:
+                    if os.access(old, os.X_OK):
+                        self.skipTest("process can search mode 000 directories")
+                    state = self._run_cleanup_and_delivery(config, review=review, reviewer_first=first)
+                finally:
+                    old.chmod(0o700)
+
+                self.assertEqual(clean.exists(), not cleanup)
+                self.assertEqual(list(prior.parent.iterdir()), [prior])
+                self._assert_retained_tree(repo, old, source, b"only local copy")
+                worker, = (w for w in state["workers"].values() if w["task_id"] == review["id"])
+                workspace = Path(worker["workspace_root"])
+                self.assertEqual(workspace, old.with_name(old.name + "-2"))
+                self.assertEqual(worker["workspace_source"], "created_review_worktree")
+                self.assertEqual(worker["task_branch"], review["candidate_sha"])
+                self.assertEqual(_git(workspace, "rev-parse", "HEAD").stdout.strip(), review["candidate_sha"])
+                self.assertEqual(_git(workspace, "status", "--porcelain", "--untracked-files=all").stdout, "")
+
     @unittest.skipUnless(os.name == "posix", "requires byte-valued names and directory permissions")
     def test_review_retry_after_cleanup_delivers_both_tasks_once_in_either_order(self) -> None:
         cases = ("byte", "hidden", "denied", "denied-byte", "plain", "quoted", "archived", "clean-locked")
@@ -683,17 +804,8 @@ class DiskGuardTests(unittest.TestCase):
                     _git(repo, "config", "core.quotePath", "false")
                 if case == "hidden":
                     _git(repo, "config", "status.showUntrackedFiles", "no")
-                sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
-                review = {
-                    "id": "RETRY-REVIEW", "status": "review", "owner": "Claude", "reviewer": "Codex2",
-                    "candidate_sha": sha, "candidate_generation": "ab" * 16, "depends_on": [],
-                }
-                request = supervisor.DeliveryRequest(
-                    "codex2", "codex2", "codex", "wake", review["id"], "review_ready_dispatch",
-                    metadata={"mode": "execution", "task": review},
-                )
-                old, _, _, kind = supervisor.ensure_execution_workspace(config, request, None)
-                self.assertEqual(kind, "created_review_worktree")
+                review, old = self._review_retry_fixture(config, repo)
+                sha = review["candidate_sha"]
                 parent = old
                 if case.startswith("denied"):
                     parent = old / ("hidden" if case == "denied" else os.fsdecode(b"dir-\xff"))
