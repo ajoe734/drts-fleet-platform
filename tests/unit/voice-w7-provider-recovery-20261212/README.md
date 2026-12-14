@@ -1,6 +1,6 @@
 # W7 語音模型斷線恢復
 
-`VOICE-W7-PROVIDER-SESSION-RECOVERY-20261212` 的 VA-R06 離線驗收紀錄。基準為 `f072287ee20d275152616557a7ea83e37227d325`。下列實作與測試的版本為 `b03227d6eae131c8a185bd0169f04bf42346e92b`。最終候選 SHA、PR 與驗證結果由同一任務的 handoff 記錄。
+`VOICE-W7-PROVIDER-SESSION-RECOVERY-20261212` 的 VA-R06 離線驗收紀錄。基準為 `f072287ee20d275152616557a7ea83e37227d325`。首輪實作與測試的版本為 `b03227d6eae131c8a185bd0169f04bf42346e92b`。最終候選 SHA、PR 與驗證結果由同一任務的 handoff 記錄。
 
 ## 重跑方式
 
@@ -8,13 +8,13 @@
 
 ```bash
 timeout 100s pnpm --filter @drts/contracts build
-timeout 140s pnpm exec vitest run --maxWorkers=2 tests/unit/voice-w7-provider-recovery-20261212
-timeout 110s pnpm --filter @drts/voice-media-worker typecheck
-timeout 120s pnpm exec tsc --project tests/unit/voice-w7-provider-recovery-20261212/tsconfig.json --incremental false --noEmit
+timeout 140s pnpm exec vitest run --maxWorkers=2 --testTimeout=20000 tests/unit/voice-w7-provider-recovery-20261212
+timeout 120s pnpm --filter @drts/voice-media-worker typecheck
+timeout 210s pnpm exec tsc --project tests/unit/voice-w7-provider-recovery-20261212/tsconfig.json --incremental false --noEmit
 files=$(git diff --name-only f072287ee...HEAD -- apps/voice-media-worker/src tests/unit/voice-w7-provider-recovery-20261212)
-timeout 100s pnpm exec eslint --max-warnings=0 $(printf '%s\n' $files | grep '\.ts$')
-timeout 45s pnpm exec prettier --check $files
-git diff --check f072287ee...HEAD
+timeout 120s pnpm exec eslint --max-warnings=0 $(printf '%s\n' $files | grep '\.ts$')
+timeout 60s pnpm exec prettier --check $files
+timeout 20s git diff --check f072287ee...HEAD
 ```
 
 以下範圍涵蓋上述恢復測試、既有 provider、工具排程、確認證據、主程式組裝及 PBX 案例。
@@ -59,9 +59,17 @@ Codex2 審查的候選為 `ec9058436ff4e06ff60fb36d3fce3fcbdccdbc8f`。依 [VA-R
 | D，重查後晚到成功                                                | `NativeTasks.record`、`reconcile`、`rejection` 與原工具佇列                                                                                                          | 原本同一 task 可再次 prepare。`2549a58e2` 在佇列放行下一個寫入前保護已受理工作，撤銷該 proposal，保留不同工作。唯讀查詢不會消耗新的輸入，下一次工作寫入合併已核對的收據。                                        | `d-more.log` 選取 11 項全過，退出 0。另於 `97b065be6` 加測首次從查詢取得收據與後續快照遺漏工作，兩項失敗。`7480f8a58` 選取 15 項全過，見 `missing-before.log` 與 `missing-after.log`。                 |
 | E，預設 main 沒有工作快照                                        | `NativeVoiceCallRoute.enqueueToolProposal`、`NativeProviderRecovery.persistTask`、`VoiceApiClient.resolveInput` 與 `persistDialogueSnapshot`，V0106 每個版本至多一列 | 原本 active 及 connecting 均寫入 0 次。`97b065be6` 從空快照取得第一筆 prepare 結果，通過版本與輸入檢查，使用同一 session_execute capability 寫入。驗明回應後才交予模型。缺失、過期、回退、寫入未定或撤權時停止。 | `e.log` 選取 16 項全過，退出 0。`7480f8a58` 增加跨版本合併、回應矛盾與中斷。mock fetch 只模擬 API 儲存邊界，未驗證 PG、加密或實際保留期限。                                                            |
 | B，重驗更換 operation                                            | `VoiceDomainToolPorts.handlePrepareBooking` 1437–1506、`deterministicRef` 3979 起及 `VoiceBookingRepository.createOrGetTaskIntent`、`createProposal`                 | `one` 和 `two` 分別產生 `op_book_9af464a6de57`、`op_book_45d6d1d6fa98`。worker 已拒絕交付不符的新 proposal，但 repository 已收到第二個 operation。                                                               | **仍失敗**。正式工具函式配 repository IO 替身。原重現 B 使用第一次取得的 operation 補入讀取，修復 E 後改為讀取正式 worker 自行寫入的快照。相同 intent、新 proposal 及第三代對帳的正向驗收待 API 修復。 |
-| 已恢復的通話在工具入場前換租約，或正在等候回撥                   | `createNativeToolCallExecutor` 取得的即時 session，契約 §8.1、§8.4                                                                                                   | `7480f8a58` 加案例會向不同租約申請 capability，或在 handoff_wait 用 active 快照條件擋掉合法回撥。                                                                                                                | `guard-before.log` 選取兩項失敗，退出 1。                                                                                                                                                              |
+| 已恢復的通話在工具入場前換租約，或等候真人時改約回撥             | `createNativeToolCallExecutor` 取得的即時 session，契約 §8.1、§8.4                                                                                                   | `7480f8a58` 加案例會向不同租約申請 capability，或在 handoff_wait 用 active 快照條件擋掉合法回撥。`f69e9a6b1` 在發權前核對通話範圍與原租約，回撥維持 API 授權，等候時不寫 active 快照也不恢復媒體。               | `guard-before.log` 選取兩項失敗，退出 1。`guard-after.log` 選取 24 項全過，退出 0。                                                                                                                    |
 | `voice_w7_provider_session_recovery_20261212_offline_regression` | `7480f8a584ca7c88d3c07a963600dfb1e3b3b745`                                                                                                                           | 專項 91/92，含專項 20 檔 696/697，皆僅 B 失敗。worker 和測試型別、ESLint、Prettier、diff 檢查均通過。                                                                                                            | 上列重跑方式，專項另加 `--testTimeout=20000`。見 `round2-focused.log`、`round2-suite.log`，均退出 1，無跳過。靜態檢查見 `types.log`、`round2-results.log`，均退出 0。                                  |
 | `same_sha_review_ci_dev_merge`                                   | PR #3968 退修中                                                                                                                                                      | 未交審。原候選 CI 49350552928、49350553105 查詢時均排隊。                                                                                                                                                        | 待新候選同 SHA 審查、受保護 CI 與 dev 合併。未開服務或連真 provider。F4 留給 VCS-INTEGRATION-001。                                                                                                     |
+
+### 最新離線檢查
+
+驗證版本為 `f69e9a6b1b621185ffe4d1433727b43abf6acc4e`。依上方指令執行，結果如下。此版本是退修中的工作錨點，仍未符合 `voice_w7_provider_session_recovery_20261212_offline_regression`。
+
+- 專項通過 93/94，20 檔擴大回歸通過 698/699。兩者都只在 B 的 `createOrGetTaskIntent` 入參斷言失敗，都退出 1，無跳過。日誌為 `guard-focused.log`、`guard-suite.log`。
+- worker、測試型別、ESLint、Prettier 和 diff 檢查均退出 0。見 `guard-results.log` 與 `guard-checks.sh`。
+- 重現 B 可在專項指令後加 `-t 'VA-R06 B revalidates'`。測試直接關閉原傳輸，透過正式 adapter、route、`createNativeToolCallExecutor`、`VoiceApiClient` 送出請求。行程內 fetch 以契約 schema 解析後呼叫正式 `VoiceDomainToolPorts.executeToolCall`，替代查詢與儲存 IO。未經實際 HTTP 授權、資料庫及外部媒體環境。
 
 ### B 的修正邊界
 
