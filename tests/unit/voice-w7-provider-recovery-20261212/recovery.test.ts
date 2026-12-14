@@ -96,7 +96,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function setup(provider: NativeVoiceProviderKind = "openai_realtime") {
+function fixture() {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const session = {
     voice_session_id: "voice",
@@ -208,6 +208,38 @@ async function setup(provider: NativeVoiceProviderKind = "openai_realtime") {
     { getToken: async () => "workload" },
   );
   const wires: Wire[] = [];
+  const transportFactory = () => {
+    const wire = new Wire();
+    wires.push(wire);
+    return wire;
+  };
+  const pbx = Object.assign(new EventEmitter(), {
+    start: vi.fn(),
+    stop: vi.fn(),
+    sendAudio: vi.fn(),
+    flush: vi.fn(),
+  });
+  function attach() {
+    for (const event of ["media.started", "call.media_attached", "media.ready"])
+      pbx.emit(event, { sessionId: "voice", format: "ulaw" });
+  }
+  return {
+    session,
+    snapshot,
+    wires,
+    api,
+    calls,
+    scopes,
+    pbx,
+    transportFactory,
+    statusOverride,
+    attach,
+  };
+}
+
+async function setup(provider: NativeVoiceProviderKind = "openai_realtime") {
+  const boundary = fixture();
+  const { pbx, api, transportFactory } = boundary;
   const access = new AbortController();
   const token = vi.fn(async () => "offline");
   const create = composeNativeVoiceDuplexSessionFactoryForProvider(provider, {
@@ -216,16 +248,8 @@ async function setup(provider: NativeVoiceProviderKind = "openai_realtime") {
       VOICE_NATIVE_GEMINI_PROJECT: "fixture-abc",
     },
     vertexTokenSource: { getAccessToken: token },
-    transportFactory: () => {
-      const wire = new Wire();
-      wires.push(wire);
-      return wire;
-    },
+    transportFactory,
   })!;
-  const pbx = Object.assign(new EventEmitter(), {
-    sendAudio: vi.fn(),
-    flush: vi.fn(),
-  });
   const playReadback = vi
     .fn<
       (
@@ -245,25 +269,17 @@ async function setup(provider: NativeVoiceProviderKind = "openai_realtime") {
     executeToolCall: createNativeToolCallExecutor(api),
   });
   bridges.push(bridge);
-  for (const event of ["media.started", "call.media_attached", "media.ready"])
-    pbx.emit(event, { sessionId: "voice", format: "ulaw" });
+  boundary.attach();
   await vi.advanceTimersByTimeAsync(0);
-  expect(wires).toHaveLength(1);
+  expect(boundary.wires).toHaveLength(1);
   return {
-    session,
-    snapshot,
-    wires,
-    api,
-    calls,
-    scopes,
-    pbx,
+    ...boundary,
     access,
     token,
     bridge,
     adapter,
     create,
     playReadback,
-    statusOverride,
     route: bridge.get("voice")!,
   };
 }
@@ -299,10 +315,35 @@ it.each(["openai_realtime", "gemini_live"] as const)(
       s.includes("APPLICATION_EVENT"),
     );
     expect(restored).toHaveLength(1);
-    expect(restored[0]).toContain("order");
-    expect(restored[0]).toContain("next");
-    expect(restored[0]).toContain("revalidation_required");
-    expect(restored[0]).not.toContain("old-proposal");
+    const frame = JSON.parse(restored[0]!);
+    const text =
+      provider === "gemini_live"
+        ? frame.clientContent.turns[0].parts[0].text
+        : frame.item.content[0].text;
+    expect(text).toMatch(/^\[APPLICATION_EVENT:dialogue_restored\] /);
+    expect(JSON.parse(text.slice(text.indexOf(" ") + 1))).toEqual({
+      active_task_ref: "next",
+      connection_generation: 2,
+      confirmation_armed: false,
+      tasks: [
+        {
+          task_ref: "first",
+          kind: "booking",
+          status: "succeeded",
+          operation_ref: "op1",
+          resource_ref: "order",
+          revalidation_required: false,
+        },
+        {
+          task_ref: "next",
+          kind: "booking",
+          status: "drafting",
+          operation_ref: "op2",
+          resource_ref: null,
+          revalidation_required: true,
+        },
+      ],
+    });
   },
 );
 
@@ -342,6 +383,8 @@ it.each([
   { dialog_state: "handoff_pending" },
   { conversation_mode: "handoff_wait" },
   { media_state: "ended" },
+  { media_state: "connecting" },
+  { media_state: "reconnecting" },
   { media_state: "invalid" },
 ])("never opens a replacement after authority changes to %j", async (patch) => {
   const f = await setup();
@@ -779,4 +822,104 @@ it("terminates the isolated readback during socket open without scheduling its o
   await tick(30000);
   expect(f.wires).toHaveLength(2);
   expect(f.pbx.sendAudio).not.toHaveBeenCalled();
+});
+
+it("does not reset the per-call budget on success or confuse a third socket with a playback generation", async () => {
+  const f = await setup();
+  const second = await drop(f);
+  second.ready();
+  await tick();
+  expect(f.route.isConnected()).toBe(true);
+  second.close();
+  await tick(500);
+  const third = f.wires[2]!;
+  third.ready();
+  await tick();
+  expect(f.route.isConnected()).toBe(true);
+  expect(
+    f.calls.map((c) => c.trustedContext.providerConnectionGeneration),
+  ).toEqual([2, 2, 3, 3]);
+  third.close();
+  await tick(60000);
+  expect(f.wires).toHaveLength(3);
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("wires recovery through main with the HTTP server, PBX and external IO replaced in-process", async () => {
+  const f = fixture();
+  const start = vi.fn(async () => 0);
+  vi.doMock(
+    "../../../apps/voice-media-worker/src/server/media-worker-server",
+    () => ({
+      MediaWorkerServer: class {
+        start = start;
+      },
+    }),
+  );
+  vi.doMock("../../../apps/voice-media-worker/src/pbx/pbx-gateway", () => ({
+    createPbxGatewayFromEnv: () => f.pbx,
+  }));
+  vi.doMock(
+    "../../../apps/voice-media-worker/src/server/voice-api-client-factory",
+    () => ({
+      createVoiceApiClient: () => f.api,
+    }),
+  );
+  vi.doMock(
+    "../../../apps/voice-media-worker/src/handoff/pbx-handoff-worker",
+    () => ({
+      attachPbxHandoffWorker: () => () => undefined,
+    }),
+  );
+  vi.stubEnv("VOICE_NATIVE_ROUTE_ENABLED", "true");
+  vi.stubEnv("VOICE_NATIVE_PROVIDER", "openai_realtime");
+  vi.stubEnv("VOICE_NATIVE_REALTIME_API_KEY", "offline");
+  vi.stubEnv("VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED", "false");
+  vi.stubEnv("VOICE_PBX_RECORDING_NOTICE_DIR", "");
+  const sigterm = process.listeners("SIGTERM");
+  const sigint = process.listeners("SIGINT");
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const { main } =
+      await import("../../../apps/voice-media-worker/src/server");
+    await main({ nativeVoiceTransportFactory: f.transportFactory });
+    expect(start).toHaveBeenCalledOnce();
+    f.attach();
+    await tick();
+    f.wires[0]!.ready();
+    f.wires[0]!.close();
+    await tick(250);
+    expect(f.wires).toHaveLength(2);
+    f.wires[1]!.ready();
+    await tick();
+    expect(f.calls.map((c) => c.toolCall.name)).toEqual([
+      "get_operation_status",
+      "get_operation_status",
+    ]);
+    f.wires[1]!.start("resumed");
+    f.wires[1]!.audio("resumed");
+    expect(f.pbx.sendAudio).toHaveBeenCalledOnce();
+  } finally {
+    f.pbx.emit("media.closed", { sessionId: "voice" });
+    for (const name of ["SIGTERM", "SIGINT"] as const) {
+      const prior = name === "SIGTERM" ? sigterm : sigint;
+      for (const listener of process.listeners(name))
+        if (!prior.includes(listener)) process.removeListener(name, listener);
+    }
+    log.mockRestore();
+    warn.mockRestore();
+    vi.unstubAllEnvs();
+    vi.doUnmock(
+      "../../../apps/voice-media-worker/src/server/media-worker-server",
+    );
+    vi.doUnmock("../../../apps/voice-media-worker/src/pbx/pbx-gateway");
+    vi.doUnmock(
+      "../../../apps/voice-media-worker/src/server/voice-api-client-factory",
+    );
+    vi.doUnmock(
+      "../../../apps/voice-media-worker/src/handoff/pbx-handoff-worker",
+    );
+  }
 });
