@@ -89,6 +89,11 @@ def worktree_cleanup_settings(config: dict[str, Any], overrides: dict[str, Any] 
     settings.setdefault("archive_dirty_worktrees", True)
     settings.setdefault("force_remove_dirty_worktrees_after_archive", True)
     settings.setdefault("archive_root", str(Path(tempfile.gettempdir()) / f"{REPO_ROOT.name}-worktree-archive"))
+    # maintain_disk_guard asks for the original policy again after the sweep.
+    # Keep the writer's location available without overriding that policy.
+    guard = disk_guard_settings(config)
+    if "archive_root" in guard:
+        settings["_disk_guard_archive_root"] = guard["archive_root"]
     settings.setdefault("max_worktrees_removed_per_tick", 200)
     settings.setdefault("worktree_retention_days", 3.0)
     settings.setdefault("remove_dirty_worktrees", False)
@@ -301,6 +306,26 @@ def _archive_size_bytes(path: Path, *, strict: bool) -> int:
     return total
 
 
+def _archive_snapshot_dirs(settings: dict[str, Any]) -> list[Path]:
+    """Enumerate snapshots at each configured level inside the pruning root."""
+    root = _worktree_archive_root(settings)
+    roots = [root]
+    if "_disk_guard_archive_root" in settings:
+        guard = {"archive_root": settings["_disk_guard_archive_root"]}
+        nested = _worktree_archive_root(guard)
+        if root in nested.parents:
+            roots.append(nested)
+
+    # A directory containing the other root is never a snapshot. Do not
+    # recurse into arbitrary directories (in particular, snapshot payloads).
+    return [
+        child
+        for parent in roots
+        for child in parent.iterdir()
+        if not any(other.is_relative_to(child) for other in roots)
+    ]
+
+
 def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
     """Keep the dirty-worktree archive bounded.
 
@@ -312,8 +337,7 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
     pushed branches/PRs), so we cap them by age then by total size.
     """
     try:
-        root = _worktree_archive_root(settings)
-        children = list(root.iterdir())
+        children = _archive_snapshot_dirs(settings)
     except (OSError, RuntimeError, ValueError):
         # An unavailable or unresolvable root is never a reason to prune
         # another directory. The disk guard can continue its other work.
@@ -324,10 +348,12 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
     entries: list[tuple[Path, float, int]] = []
     for child in children:
         try:
-            mtime = child.stat().st_mtime
+            info = child.lstat()
         except OSError:
             continue
-        entries.append((child, mtime, _archive_size_bytes(child, strict=False)))
+        # An alias can point at a whole root or at an unrelated directory.
+        if stat.S_ISDIR(info.st_mode):
+            entries.append((child, info.st_mtime, _archive_size_bytes(child, strict=False)))
 
     removed = 0
     freed = 0
