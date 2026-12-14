@@ -94,6 +94,10 @@ def worktree_cleanup_settings(config: dict[str, Any], overrides: dict[str, Any] 
     guard = disk_guard_settings(config)
     if "archive_root" in guard:
         settings["_disk_guard_archive_root"] = guard["archive_root"]
+    if overrides is None and "_pending_worktree_archives" in config:
+        # The guard passes only config between its cleanup and prune calls.
+        # Consume this sweep's reservations once, before the next regular cleanup.
+        settings["_reserved_archives"] = config.pop("_pending_worktree_archives")
     settings.setdefault("max_worktrees_removed_per_tick", 200)
     settings.setdefault("worktree_retention_days", 3.0)
     settings.setdefault("remove_dirty_worktrees", False)
@@ -359,8 +363,15 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
     retention_days = max(0.0, float(settings.get("archive_retention_days", 1.0) or 0.0))
     max_total_bytes = _archive_retention_limit(settings)
 
+    reserved = settings.get("_reserved_archives", {})
+    reserved_bytes = 0
     entries: list[tuple[Path, float, int]] = []
     for child in children:
+        # A just-removed tree must survive this prune even under clock skew
+        # or a retention period shorter than the sweep itself.
+        if str(child) in reserved:
+            reserved_bytes += reserved[str(child)]
+            continue
         try:
             info = child.lstat()
         except OSError:
@@ -383,7 +394,7 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
             survivors.append((child, mtime, size))
 
     if max_total_bytes > 0:
-        total = sum(size for _child, _mtime, size in survivors)
+        total = reserved_bytes + sum(size for _child, _mtime, size in survivors)
         survivors.sort(key=lambda item: item[1])  # oldest first
         for child, _mtime, size in survivors:
             if total <= max_total_bytes:
@@ -439,7 +450,9 @@ def _resolve_archive_path(path: Path) -> Path:
         raise OSError(str(exc)) from exc
 
 
-def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[Path | None, list[str]]:
+def _archive_dirty_worktree(
+    worktree: Path, settings: dict[str, Any], *, batch: dict[str, int] | None = None,
+) -> tuple[Path | None, list[str]]:
     try:
         archive_root = _worktree_archive_root(settings, create=True)
     except (OSError, RuntimeError, ValueError) as exc:
@@ -457,7 +470,7 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
     # consume the retention budget of earlier, recoverable archives.
     complete = False
     try:
-        warnings = _write_worktree_archive(worktree, archive_dir, settings)
+        warnings = _write_worktree_archive(worktree, archive_dir, settings, batch=batch)
         if warnings:
             return None, warnings
         complete = True
@@ -490,7 +503,9 @@ def _matches_archived_entry(worktree_root: Path, files_root: Path, entry: dict[s
         return not copy.read(1)
 
 
-def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[str, Any]) -> list[str]:
+def _write_worktree_archive(
+    worktree: Path, archive_dir: Path, settings: dict[str, Any], *, batch: dict[str, int] | None = None,
+) -> list[str]:
     warnings: list[str] = []
     # Classify before either patch. A later git add must never turn a
     # required copy into an optional one. Check the index across the listing
@@ -597,12 +612,14 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
 
     # The disk guard prunes immediately after cleanup. Count the whole
     # snapshot, including both patches and metadata, against its own limit.
-    # Older snapshots can still be evicted to make room for this one.
+    # Older snapshots may be evicted, but not earlier copies from this sweep.
     retention_limit = _archive_retention_limit(settings)
+    size = 0
     if retention_limit:
         size = _archive_size_bytes(archive_dir, strict=True)
-        if size > retention_limit:
-            return [f"snapshot size {size} exceeds archive_max_total_bytes {retention_limit}"]
+        reserved = sum(batch.values()) if batch else 0
+        if reserved + size > retention_limit:
+            return [f"snapshot size {size} plus {reserved} reserved exceeds archive_max_total_bytes {retention_limit}"]
 
     # Untracked files have no patch to fall back on. Verify both membership
     # and contents while the caller can still roll back this attempt.
@@ -620,6 +637,8 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
         return ["manifest.json differs from the recorded archive"]
     if _staged_archive_state(worktree) != staged:
         return ["Git index changed during archive"]
+    if batch is not None:
+        batch[str(archive_dir)] = size
     return warnings
 
 
@@ -627,6 +646,8 @@ def _cleanup_registered_worktree(
     repo_root: Path,
     worktree: Path,
     settings: dict[str, Any],
+    *,
+    batch: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     try:
         status = _git_capture(
@@ -645,7 +666,7 @@ def _cleanup_registered_worktree(
     archive_dir: Path | None = None
     if dirty and bool(settings.get("archive_dirty_worktrees", True)):
         try:
-            archive_dir, warnings = _archive_dirty_worktree(worktree, settings)
+            archive_dir, warnings = _archive_dirty_worktree(worktree, settings, batch=batch)
         except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
             archive_dir, warnings = None, [str(exc)]
         if archive_dir is None or warnings:
@@ -782,6 +803,7 @@ def _cleanup_registered_worker_worktrees(
     max_removed = max(0, int(cleanup_settings.get("max_worktrees_removed_per_tick", 200)))
     active_roots = active_worker_workspace_roots(state)
     archive_roots = _protected_archive_roots(config, cleanup_settings)
+    batch: dict[str, int] | None = {} if respect_retention else None
     checked = removed = skipped = failed = archived = unlocked = 0
     errors: list[str] = []
     warnings: list[str] = []
@@ -824,7 +846,7 @@ def _cleanup_registered_worker_worktrees(
         if cutoff is not None and stat.st_mtime > cutoff:
             skipped += 1
             continue
-        outcome = _cleanup_registered_worktree(repo_root, path, cleanup_settings)
+        outcome = _cleanup_registered_worktree(repo_root, path, cleanup_settings, batch=batch)
         if outcome.get("removed"):
             removed += 1
             if outcome.get("archived"):
@@ -853,6 +875,9 @@ def _cleanup_registered_worker_worktrees(
     }
     if warnings:
         result["warnings"] = warnings
+    if batch:
+        # Only the stale-worktree sweep is immediately followed by pruning.
+        config["_pending_worktree_archives"] = batch
     return result
 
 
