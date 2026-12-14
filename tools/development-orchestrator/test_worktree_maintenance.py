@@ -471,8 +471,20 @@ class DiskGuardTests(unittest.TestCase):
     def test_disk_guard_checks_entire_snapshot_before_removing_source(self) -> None:
         name = os.fsdecode(b"local-\xff")
         big = b"x" * 2048 + b"\n"
-        for limit in (1024, 16384, 0, "exact", "one_short"):
-            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as tmpdir:
+        for limit, override, fits in (
+            (1024, None, False),
+            (1024, 0, False),
+            (1024, 16384, False),
+            (16384, 512, False),
+            (0, 512, False),
+            (16384, None, True),
+            (0, None, True),
+            (0, 0, True),
+            (16384, 16384, True),
+            ("exact", 0, True),
+            ("one_short", None, False),
+        ):
+            with self.subTest(limit=limit, override=override), tempfile.TemporaryDirectory() as tmpdir:
                 tmp = Path(tmpdir)
                 config, dirty, clean, previous = self._archive_tick_fixture(tmp)
                 (dirty / name).write_bytes(b"local")
@@ -489,12 +501,14 @@ class DiskGuardTests(unittest.TestCase):
                     settings["archive_max_total_bytes"] = size if limit == "exact" else size - 1
                 else:
                     settings["archive_max_total_bytes"] = limit
+                if override is not None:
+                    config["supervisor"]["disk_guard"]["archive_max_total_bytes"] = override
                 earlier = time.time() - 60
                 os.utime(previous, (earlier, earlier))
                 guard = self._run_disk_guard_tick(config)
                 result = guard["last_cleanup"]
                 self.assertFalse(clean.exists())
-                if limit in (1024, "one_short"):
+                if not fits:
                     self.assertEqual((result["failed"], result["removed"], result["archived"]), (1, 1, 0), result)
                     self.assertIn("archive_max_total_bytes", result["errors"][0])
                     self.assertEqual((dirty / name).read_bytes(), b"local")
@@ -513,6 +527,43 @@ class DiskGuardTests(unittest.TestCase):
                 else:
                     self.assertNotIn("last_archive_prune", guard)
                     self.assertEqual((previous / "files" / "a").read_bytes(), b"prior")
+
+    @unittest.skipUnless(os.name == "posix", "requires directory permissions and byte-valued names")
+    def test_unreadable_directory_with_only_untracked_file_preserves_git_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            config, dirty, clean, previous = self._archive_tick_fixture(tmp)
+            directory = dirty / "中文"
+            directory.mkdir()
+            source = directory / os.fsdecode(b"local-\xff")
+            source.write_bytes(b"local")
+            index = Path(_git(dirty, "rev-parse", "--absolute-git-dir").stdout.strip()) / "index"
+            staged = _git(dirty, "ls-files", "--stage", "-z").stdout
+
+            directory.chmod(0)
+            try:
+                if os.access(directory, os.R_OK):
+                    self.skipTest("process can read mode 000 directories")
+                with mock.patch.object(subprocess, "run", wraps=subprocess.run) as run:
+                    self._assert_archive_failure_isolated(config, dirty, clean, previous)
+            finally:
+                directory.chmod(0o700)
+
+            removals = [call.args[0][-1] for call in run.call_args_list
+                        if call.args[0][:3] == ["git", "worktree", "remove"]]
+            self.assertEqual(removals, [str(clean.resolve())])
+            registered = _git(tmp / "repo", "worktree", "list", "--porcelain", "-z").stdout.split("\0")
+            self.assertIn(f"worktree {dirty.resolve()}", registered)
+            self.assertTrue(index.is_file())
+            self.assertEqual(_git(dirty, "ls-files", "--stage", "-z").stdout, staged)
+            status = subprocess.check_output(["git", "status", "--porcelain", "-z", "--untracked-files=all"], cwd=dirty)
+            self.assertEqual(status, b"?? " + os.fsencode(source.relative_to(dirty)) + b"\0")
+            self.assertEqual(source.read_bytes(), b"local")
+
+            guard = self._run_disk_guard_tick(config)
+            self.assertEqual(guard["last_cleanup"]["archived"], 1)
+            archive, = set(previous.parent.iterdir()) - {previous}
+            self.assertEqual((archive / "files" / source.relative_to(dirty)).read_bytes(), b"local")
 
     @unittest.skipUnless(os.name == "posix", "requires byte-valued filenames")
     def test_untracked_file_created_during_copy_prevents_removal(self) -> None:
