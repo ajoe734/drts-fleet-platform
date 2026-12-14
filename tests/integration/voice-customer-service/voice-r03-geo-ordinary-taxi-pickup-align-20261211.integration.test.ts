@@ -447,6 +447,7 @@ describe.skipIf(!connectionString)(
         let playedText: string | undefined;
         let premature: VoiceToolExecutionResult | undefined;
         let ordersBeforePlayback: number | undefined;
+        let confirmationError: unknown;
         const bridge = createR03Bridge(
           sid,
           {
@@ -472,11 +473,19 @@ describe.skipIf(!connectionString)(
             }),
             executeToolCall: async (_sid, _token, raw, signal) => {
               const request = voiceToolExecutionRequestSchema.parse(raw);
-              return ports.executeToolCall(request.toolCall, {
-                ...(await context()),
-                trustedContext: request.trustedContext,
-                signal: signal ?? AbortSignal.timeout(10000),
-              });
+              try {
+                return await ports.executeToolCall(request.toolCall, {
+                  ...(await context()),
+                  trustedContext: request.trustedContext,
+                  signal: signal ?? AbortSignal.timeout(10000),
+                });
+              } catch (error) {
+                // Observe the domain error before the native bridge maps it
+                // to CAPABILITY_UNAVAILABLE. Preserve the original exception.
+                if (request.toolCall.name === "respond_to_confirmation")
+                  confirmationError = error;
+                throw error;
+              }
             },
             markConfirmationReadbackCompleted: async (
               _sid,
@@ -525,17 +534,28 @@ describe.skipIf(!connectionString)(
           bridge.speech();
           bridge.silence();
           const confirmed = await bridge.tool(response);
-          return { presented, playedText, confirmed };
+          return { presented, playedText, confirmed, confirmationError };
         } finally {
           bridge.close();
         }
       }
-      return { sid, execute, search, select, prepare, confirm };
+      return { sid, callId, execute, search, select, prepare, confirm };
     }
 
     it.each([
       {
-        label: "hospital emergency entrance and wheelchair",
+        label: "hospital emergency entrance",
+        candidate: hospital,
+        clues: {
+          relation: "at_entrance",
+          entrance_description: "急診門口",
+          mobility_constraints: ["不能過馬路"],
+        } as VoiceLocationClues,
+        notes: ["急診門口", "不能過馬路"],
+        wheelchair: false,
+      },
+      {
+        label: "hospital with wheelchair request",
         candidate: hospital,
         clues: {
           relation: "at_entrance",
@@ -561,7 +581,7 @@ describe.skipIf(!connectionString)(
         wheelchair: false,
       },
     ])(
-      "$label: confirms passenger notes and commits them to the driver-visible order",
+      "$label: reads passenger notes and commits only qualified orders",
       async ({ candidate, clues, notes, wheelchair }) => {
         const f = await fixture([candidate]);
         const selected = await f.select(await f.search("pickup", clues));
@@ -598,7 +618,10 @@ describe.skipIf(!connectionString)(
         expect(
           (proposal!.payload.pickupLocation as { address: unknown }).address,
         ).toEqual(address);
-        const { presented, playedText, confirmed } =
+        expect(proposal!.payload.requiredCapabilities).toEqual(
+          wheelchair ? ["wheelchair"] : [],
+        );
+        const { presented, playedText, confirmed, confirmationError } =
           await f.confirm(proposalRef);
         expect(playedText).toBe(prepared.data!.authoritative_readback);
         expect(playedText).toContain(
@@ -608,6 +631,45 @@ describe.skipIf(!connectionString)(
         expect(playedText).toContain(
           `下車地點 ${dropoff.address}（乘客描述：東側大門）`,
         );
+        if (wheelchair) {
+          // SD §6.4 requires verified vehicle equipment. The eligible
+          // entrance and passenger notes cannot satisfy that requirement.
+          expect(playedText).toContain("需求 wheelchair");
+          expect(confirmationError).toMatchObject({
+            code: "BOOKING_REQUIREMENTS_UNSUPPORTED",
+          });
+          expect(confirmed).toMatchObject({
+            outcome: "unavailable",
+            error_code: "CAPABILITY_UNAVAILABLE",
+          });
+          expect(
+            await repository.findActiveSessionConfirmation(f.sid),
+          ).toMatchObject({
+            confirmationId: presented.data!.confirmation_id,
+            state: "awaiting_answer",
+          });
+          expect(
+            (
+              await pool.query(
+                "SELECT 1 FROM ops.phase1_owned_orders WHERE call_id=$1",
+                [f.callId],
+              )
+            ).rows,
+          ).toEqual([]);
+          expect(
+            (
+              await pool.query(
+                "SELECT 1 FROM voice.command_receipt WHERE intent_id=$1",
+                [proposal!.intentId],
+              )
+            ).rows,
+          ).toEqual([]);
+          expect(
+            await repository.listCallResourceLinks(f.sid, "order"),
+          ).toEqual([]);
+          return;
+        }
+        expect(confirmationError).toBeUndefined();
         expect(confirmed).toMatchObject({
           outcome: "ok",
           data: { receipt_status: "succeeded" },
@@ -628,9 +690,7 @@ describe.skipIf(!connectionString)(
         expect(order?.bookingQualification?.serviceArea.decision).toBe(
           "serviceable",
         );
-        expect(order?.bookingRequirements?.requiredCapabilities).toEqual(
-          wheelchair ? ["wheelchair"] : [],
-        );
+        expect(order?.bookingRequirements?.requiredCapabilities).toEqual([]);
         expect(order?.pickup.addressName).toContain("乘客描述");
         for (const note of notes) expect(order?.pickup.address).toContain(note);
         const linked = await repository.listCallResourceLinks(f.sid, "order");
