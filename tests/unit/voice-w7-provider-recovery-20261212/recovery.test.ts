@@ -1,14 +1,17 @@
 import { EventEmitter } from "node:events";
 import { afterEach, expect, it, vi } from "vitest";
 import {
-  trustedExecutionContextSchema,
+  voiceToolExecutionRequestSchema,
   type VoiceToolExecutionRequest,
 } from "@drts/contracts";
 import {
   composeNativeVoiceDuplexSessionFactoryForProvider,
   type NativeVoiceProviderKind,
 } from "../../../apps/voice-media-worker/src/dialogue/dialogue-provider-composition";
-import type { NativeVoiceTransportLike } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
+import type {
+  NativeVoiceTransportLike,
+  NativeAudioDuplexSession,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 import {
   attachNativeVoiceCallBridge,
   createPbxNativeAttachGate,
@@ -27,6 +30,48 @@ class Wire extends EventEmitter implements NativeVoiceTransportLike {
   });
   message(frame: object) {
     this.emit("message", { data: JSON.stringify(frame) });
+  }
+  private sequence = 0;
+  frame(event: object) {
+    this.message({ event_id: String(++this.sequence), ...event });
+  }
+  start(id: string) {
+    this.frame({
+      type: "response.created",
+      response: { id, status: "in_progress" },
+    });
+  }
+  audio(id: string) {
+    this.frame({
+      type: "response.output_audio.delta",
+      response_id: id,
+      item_id: "audio-" + id,
+      output_index: 0,
+      content_index: 0,
+      delta: Buffer.alloc(160, 0xff).toString("base64"),
+    });
+  }
+  propose(
+    id: string,
+    call: string,
+    name = "search_service_knowledge",
+    args: object = { query: "help" },
+  ) {
+    this.frame({
+      type: "response.function_call_arguments.done",
+      response_id: id,
+      call_id: call,
+      item_id: "item-" + call,
+      name,
+      arguments: JSON.stringify(args),
+      output_index: 0,
+    });
+  }
+  outputs() {
+    return this.sent
+      .map((s) => JSON.parse(s))
+      .filter((f) => f.item?.type === "function_call_output")
+      .map((f) => [f.item.call_id, JSON.parse(f.item.output).outcome]);
   }
   ready(provider: NativeVoiceProviderKind = "openai_realtime") {
     this.emit("open", {});
@@ -104,6 +149,7 @@ async function setup(provider: NativeVoiceProviderKind = "openai_realtime") {
   };
   const calls: VoiceToolExecutionRequest[] = [];
   const scopes: string[][] = [];
+  const statusOverride: Record<string, unknown> = {};
   const api = new VoiceApiClient(
     {
       baseUrl: "https://fixture.invalid",
@@ -120,8 +166,24 @@ async function setup(provider: NativeVoiceProviderKind = "openai_realtime") {
           return ok({ session, snapshot });
         if (path.endsWith("/tool-executions")) {
           const { toolCall, trustedContext } = body;
-          trustedExecutionContextSchema.parse(trustedContext);
-          calls.push(body);
+          calls.push(voiceToolExecutionRequestSchema.parse(body));
+          if (toolCall.name !== "get_operation_status") {
+            return ok({
+              tool: toolCall.name,
+              outcome: "ok",
+              correlation_ref: trustedContext.executionRef,
+              data:
+                toolCall.name === "prepare_booking"
+                  ? { proposal_ref: "new-proposal", task_ref: "next" }
+                  : toolCall.name === "present_confirmation"
+                    ? {
+                        proposal_ref: toolCall.args.proposal_ref,
+                        confirmation_id: "test-readback",
+                        authoritative_readback: "offline",
+                      }
+                    : {},
+            });
+          }
           const first = toolCall.args.operation_ref === "op1";
           return ok({
             tool: toolCall.name,
@@ -133,6 +195,7 @@ async function setup(provider: NativeVoiceProviderKind = "openai_realtime") {
               status: first ? "succeeded" : "drafting",
               resource_ref: first ? "order" : null,
               effect: "create_booking",
+              ...statusOverride,
             },
           });
         }
@@ -160,11 +223,16 @@ async function setup(provider: NativeVoiceProviderKind = "openai_realtime") {
     sendAudio: vi.fn(),
     flush: vi.fn(),
   });
+  const playReadback = vi.fn(
+    async (_session: string, _result: unknown, _signal: AbortSignal) => false,
+  );
+  let adapter!: NativeAudioDuplexSession;
   const bridge = attachNativeVoiceCallBridge(pbx, {
     decision: { enabled: true, reason: "offline" },
     beforeAttach: createPbxNativeAttachGate(api),
     providerRecovery: { api, signal: access.signal },
-    createDuplexSession: create,
+    createDuplexSession: (id, fence) => (adapter = create(id, fence)),
+    playConfirmationReadback: playReadback,
     executeToolCall: createNativeToolCallExecutor(api),
   });
   bridges.push(bridge);
@@ -183,6 +251,9 @@ async function setup(provider: NativeVoiceProviderKind = "openai_realtime") {
     access,
     token,
     bridge,
+    adapter,
+    playReadback,
+    statusOverride,
     route: bridge.get("voice")!,
   };
 }
@@ -224,3 +295,408 @@ it.each(["openai_realtime", "gemini_live"] as const)(
     expect(restored[0]).not.toContain("old-proposal");
   },
 );
+
+const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+type Fixture = Awaited<ReturnType<typeof setup>>;
+async function drop({ wires }: Fixture) {
+  wires[0]!.ready();
+  wires[0]!.close();
+  await tick(250);
+  expect(wires).toHaveLength(2);
+  return wires[1]!;
+}
+
+function inbound({ pbx }: Fixture, value = 0xff) {
+  pbx.emit("audio.inbound", {
+    sessionId: "voice",
+    chunk: Buffer.alloc(160, value),
+  });
+}
+
+function deferred() {
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { ready, release };
+}
+
+it.each([
+  { voice_session_id: "other" },
+  { call_id: "other" },
+  { resource_scope_id: "other" },
+  { route_profile_version: 3 },
+  { lease_epoch: 4 },
+  { control_owner: "human" },
+  { dialog_state: "closed" },
+  { dialog_state: "handoff_pending" },
+  { conversation_mode: "handoff_wait" },
+  { media_state: "ended" },
+  { media_state: "invalid" },
+])("never opens a replacement after authority changes to %j", async (patch) => {
+  const f = await setup();
+  f.wires[0]!.ready();
+  f.wires[0]!.close();
+  Object.assign(f.session, patch);
+  await tick(1000);
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(f.wires).toHaveLength(1);
+  expect(f.scopes).toEqual([]);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each([
+  "no-ready",
+  "explicit",
+  "media-closed",
+  "revoked",
+  "transfer",
+  "shutdown",
+] as const)("cancels backoff or skips scheduling on %s", async (reason) => {
+  const f = await setup();
+  const old = f.wires[0]!;
+  if (reason === "no-ready") old.emit("open", {});
+  else old.ready();
+  if (reason === "explicit") f.adapter.terminate("closed_by_caller");
+  else old.close();
+  if (reason === "media-closed")
+    f.pbx.emit("media.closed", { sessionId: "voice" });
+  if (reason === "revoked") f.access.abort();
+  if (reason === "shutdown") f.bridge.close();
+  if (reason === "transfer") {
+    const access = f.route.fence.issueAccess("native_voice_provider")!;
+    f.route.fence.transfer(access, "human", "operator");
+  }
+  old.start("late");
+  old.audio("late");
+  await tick(30000);
+  expect(f.wires).toHaveLength(1);
+  expect(f.pbx.sendAudio).not.toHaveBeenCalled();
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("waits for OpenAI session_ready, keeps gap audio and queued events out, then rejects the abandoned wire", async () => {
+  const f = await setup();
+  const old = f.wires[0]!;
+  old.ready();
+  old.start("first");
+  old.audio("first");
+  expect(f.pbx.sendAudio).toHaveBeenCalledTimes(1);
+  f.route.fence.localClear();
+  f.route.fence.localClear();
+  old.emit("error", {});
+  old.close();
+  expect(f.pbx.flush).toHaveBeenCalledTimes(3);
+  f.adapter.appendApplicationEvent!({
+    event_ref: "obsolete",
+    session_ref: "voice",
+    event_type: "confirmation_readback_completed",
+    event_sequence: 0,
+    occurred_at: new Date().toISOString(),
+    public_projection: { marker: "old-event" },
+  });
+  inbound(f, 0x1e);
+  await tick(250);
+  const next = f.wires[1]!;
+  next.emit("open", {});
+  inbound(f, 0x1e);
+  await tick();
+  expect(f.route.isConnected()).toBe(false);
+  expect(f.calls).toHaveLength(0);
+  expect(next.sent).toHaveLength(1);
+  next.message({
+    type: "session.created",
+    event_id: "ready",
+    session: { id: "replacement" },
+  });
+  inbound(f, 0x1e);
+  next.start("during");
+  next.propose("during", "premature");
+  next.audio("during");
+  await tick();
+  expect(f.route.isConnected()).toBe(true);
+  expect(f.calls).toHaveLength(2);
+  expect(f.calls[0]!.trustedContext.providerConnectionGeneration).toBe(2);
+  expect(next.sent.join("")).not.toMatch(
+    /old-event|input_audio_buffer.append|response.create/,
+  );
+  old.start("stale");
+  old.audio("stale");
+  old.propose("stale", "stale");
+  next.audio("during");
+  expect(f.pbx.sendAudio).toHaveBeenCalledTimes(1);
+  next.start("current");
+  next.audio("current");
+  expect(f.pbx.sendAudio).toHaveBeenCalledTimes(2);
+  inbound(f);
+  expect(next.sent.at(-1)).toContain("input_audio_buffer.append");
+  await tick();
+  expect(f.calls).toHaveLength(2);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["close", "revoke", "deadline"] as const)(
+  "fences late ready callbacks on %s during reconnect",
+  async (reason) => {
+    const f = await setup();
+    const next = await drop(f);
+    if (reason === "close") f.route.close();
+    if (reason === "revoke") f.access.abort();
+    if (reason === "deadline") await tick(15000);
+    expect(next.close).toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    next.ready();
+    await tick(20000);
+    expect(f.route.isConnected()).toBe(false);
+    expect(f.scopes).toHaveLength(0);
+    expect(f.wires).toHaveLength(2);
+  },
+);
+
+it("does not race a late Gemini token resolution against revocation", async () => {
+  const f = await setup("gemini_live");
+  const gate = deferred();
+  f.token.mockImplementationOnce(async () => {
+    await gate.ready;
+    return "late";
+  });
+  f.wires[0]!.ready("gemini_live");
+  f.wires[0]!.close();
+  await tick(250);
+  expect(f.token).toHaveBeenCalledTimes(2);
+  f.access.abort();
+  gate.release();
+  await tick(30000);
+  expect(f.wires).toHaveLength(1);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("bounds setup failures even when an error also closes the socket and a duplicate close follows", async () => {
+  const f = await setup();
+  const next = await drop(f);
+  next.emit("open", {});
+  next.emit("error", {});
+  next.close();
+  await tick(499);
+  expect(f.wires).toHaveLength(2);
+  await tick(1);
+  expect(f.wires).toHaveLength(3);
+  f.wires[2]!.close();
+  await tick(60000);
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(f.wires).toHaveLength(3);
+  expect(f.calls).toEqual([]);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each([
+  "null",
+  "empty",
+  "invalid",
+  "expired",
+  "wrong-call",
+  "scope",
+  "future",
+  "handoff",
+  "unavailable",
+] as const)("closes without projecting a %s snapshot", async (reason) => {
+  const f = await setup();
+  const next = await drop(f);
+  if (reason === "empty") f.snapshot.content.tasks = [];
+  if (reason === "wrong-call") f.snapshot.voice_session_id = "foreign";
+  if (reason === "scope") f.session.resource_scope_id = "foreign";
+  if (reason === "future") f.snapshot.session_version++;
+  if (reason === "expired")
+    f.snapshot.retention_expires_at = new Date(0).toISOString();
+  if (reason === "handoff")
+    f.snapshot.content.conversation_mode = "handoff_wait";
+  if (reason === "invalid") f.snapshot.content.tasks[0]!.kind = "alien";
+  if (reason === "unavailable")
+    vi.spyOn(f.api, "getDialogueSnapshotRestoration").mockRejectedValue(
+      new Error("offline"),
+    );
+  if (reason === "null") {
+    const original = f.api.getDialogueSnapshotRestoration.bind(f.api);
+    vi.spyOn(f.api, "getDialogueSnapshotRestoration").mockImplementation(
+      async (...args) => ({ ...(await original(...args)), snapshot: null }),
+    );
+  }
+  next.ready();
+  await tick();
+  expect(f.calls).toEqual([]);
+  expect(next.sent).toHaveLength(1);
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each([
+  { task_ref: "other" },
+  { operation_ref: "other" },
+  { status: "drafting" },
+  { status: "invalid" },
+])("aborts on inconsistent operation response %j", async (patch) => {
+  const f = await setup();
+  Object.assign(f.statusOverride, patch);
+  const next = await drop(f);
+  next.ready();
+  await tick();
+  expect(f.calls).toHaveLength(1);
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(next.sent).toHaveLength(1);
+});
+
+it.each([
+  "lease",
+  "revocation",
+  "media.closed",
+  "handoff",
+  "lost-provider",
+] as const)(
+  "rechecks authority before exposing any recovered data after %s during receipt read",
+  async (reason) => {
+    const f = await setup();
+    const next = await drop(f);
+    const gate = deferred();
+    const execute = f.api.executeToolCall.bind(f.api);
+    const read = vi
+      .spyOn(f.api, "executeToolCall")
+      .mockImplementationOnce(async (...args) => {
+        const result = await execute(...args);
+        await gate.ready;
+        return result;
+      });
+    next.ready();
+    await tick();
+    expect(read).toHaveBeenCalledOnce();
+    expect(f.route.isConnected()).toBe(false);
+    inbound(f, 0x1e);
+    if (reason === "lease") f.session.lease_epoch++;
+    if (reason === "handoff") f.session.control_owner = "human";
+    if (reason === "revocation") f.access.abort();
+    if (reason === "media.closed")
+      f.pbx.emit("media.closed", { sessionId: "voice" });
+    if (reason === "lost-provider") next.close();
+    gate.release();
+    await tick(30000);
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(read.mock.calls[0]![3]?.aborted).toBe(true);
+    expect(f.wires).toHaveLength(2);
+    expect(next.sent).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+
+const booking = (task_ref: string) => ({
+  task_ref,
+  pickup_location_ref: "pickup",
+  dropoff_location_ref: "dropoff",
+  timing: { mode: "on_demand" },
+  passenger_count: 1,
+});
+
+it("rejects old proposals and completed task retries, then permits fresh prepare and readback for unfinished work", async () => {
+  const f = await setup();
+  const next = await drop(f);
+  next.ready();
+  await tick();
+  next.start("resumed");
+  next.propose("resumed", "retry", "prepare_booking", booking("first"));
+  next.propose("resumed", "stale", "present_confirmation", {
+    proposal_ref: "old-proposal",
+  });
+  next.propose("resumed", "confirm", "respond_to_confirmation", {
+    proposal_ref: "old-proposal",
+    decision: "confirm",
+  });
+  await tick();
+  expect(f.calls).toHaveLength(2);
+  expect(f.playReadback).not.toHaveBeenCalled();
+  expect(next.outputs()).toEqual([
+    ["retry", "rejected"],
+    ["stale", "rejected"],
+    ["confirm", "rejected"],
+  ]);
+  next.propose("resumed", "fresh", "prepare_booking", booking("next"));
+  next.propose("resumed", "present", "present_confirmation", {
+    proposal_ref: "new-proposal",
+  });
+  await tick();
+  expect(f.calls.slice(2).map((c) => c.toolCall.name)).toEqual([
+    "prepare_booking",
+    "present_confirmation",
+  ]);
+  expect(f.playReadback).toHaveBeenCalledOnce();
+});
+
+it("detaches a hung mutation and queued reads without sending late results or replaying caller refs", async () => {
+  const f = await setup();
+  const gate = deferred();
+  const execute = f.api.executeToolCall.bind(f.api);
+  const oldCall = vi
+    .spyOn(f.api, "executeToolCall")
+    .mockImplementationOnce(async (...args) => {
+      const result = await execute(...args);
+      await gate.ready;
+      return result;
+    });
+  const old = f.wires[0]!;
+  old.ready();
+  inbound(f, 0x1e);
+  old.start("old-response");
+  old.propose("old-response", "late", "prepare_booking", booking("next"));
+  old.propose("old-response", "queued");
+  await tick();
+  expect(oldCall).toHaveBeenCalledOnce();
+  expect(f.calls[0]!.trustedContext.sourceUtteranceRefs).not.toHaveLength(0);
+  old.close();
+  expect(oldCall.mock.calls[0]![3]?.aborted).toBe(true);
+  await tick(250);
+  const next = f.wires[1]!;
+  next.ready();
+  await tick();
+  next.start("fresh-response");
+  next.propose("fresh-response", "new");
+  await tick();
+  expect(next.outputs()).toEqual([["new", "ok"]]);
+  expect(f.calls.at(-1)!.trustedContext.sourceUtteranceRefs).toEqual([]);
+  gate.release();
+  await tick();
+  expect(next.outputs()).toEqual([["new", "ok"]]);
+  expect(f.calls.map((c) => c.trustedContext.providerCallId)).not.toContain(
+    "queued",
+  );
+  expect(next.sent.join("")).not.toContain("response.create");
+});
+
+it("retires a readback during disconnect, ignores its late completion, and unblocks new audio", async () => {
+  const f = await setup();
+  const gate = deferred();
+  f.playReadback.mockImplementationOnce(async () => {
+    await gate.ready;
+    return true;
+  });
+  const old = f.wires[0]!;
+  old.ready();
+  old.start("old");
+  old.propose("old", "readback", "present_confirmation", {
+    proposal_ref: "old-proposal",
+  });
+  await tick();
+  expect(f.playReadback).toHaveBeenCalledOnce();
+  old.close();
+  expect(f.playReadback.mock.calls[0]![2].aborted).toBe(true);
+  await tick(250);
+  const next = f.wires[1]!;
+  next.ready();
+  await tick();
+  next.start("fresh");
+  next.audio("fresh");
+  expect(f.pbx.sendAudio).toHaveBeenCalledOnce();
+  gate.release();
+  await tick();
+  expect(next.sent.filter((s) => s.includes("APPLICATION_EVENT"))).toHaveLength(
+    1,
+  );
+  expect(next.sent.join("")).not.toContain("old-proposal");
+});

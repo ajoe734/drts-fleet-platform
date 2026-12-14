@@ -833,11 +833,12 @@ export class NativeVoiceCallRoute {
         confirm = resolve;
       },
     );
+    const connection = this.toolConnection.signal;
     const turn: NativeInputTurn = {
       cancel,
       begin: Promise.resolve()
         .then(() =>
-          cancel.signal.aborted
+          connection.aborted
             ? undefined
             : begin(this.options.sessionId, occurredAt, cancel.signal),
         )
