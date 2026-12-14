@@ -483,12 +483,20 @@ class DiskGuardTests(unittest.TestCase):
         names = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=tree)
         self.assertIn(os.fsencode(source.relative_to(tree)), names.split(b"\0"))
 
-    def _run_cleanup_and_delivery(self, config: dict) -> dict:
+    def _run_cleanup_and_delivery(
+        self, config: dict, *, review: dict | None = None, reviewer_first: bool = True,
+    ) -> dict:
         repo = Path(config["paths"]["status_file"]).parent
         config["paths"].update(status_file=str(repo / "board.json"), event_queue=str(repo / "queue.jsonl"))
         task = {"id": "ISOLATED-NEXT", "owner": "Codex", "reviewer": "Claude", "status": "todo", "depends_on": []}
-        (repo / "board.json").write_text(json.dumps({"tasks": [task]}), encoding="utf-8")
-        config["agents"] = {"codex": {"display_name": "Codex", "provider": "codex", "adapter": "codex"}}
+        tasks = [task]
+        if review is not None:
+            tasks.insert(0 if reviewer_first else 1, review)
+        (repo / "board.json").write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
+        agents = [t["reviewer"] if t["status"] == "review" else t["owner"] for t in tasks]
+        config["agents"] = {
+            name.lower(): {"display_name": name, "provider": "codex", "adapter": "codex"} for name in agents
+        }
         config["supervisor"]["disk_guard"].update(
             worktree_retention_days=0, block_dispatch_usage_percent=101, min_free_gb=0,
         )
@@ -512,37 +520,41 @@ class DiskGuardTests(unittest.TestCase):
             tick = SupervisorTickRunner(ports).run(config, SupervisorTickOptions(watch=False, manage_pid_file=False))
 
         self.assertTrue(tick.saved)
-        spawn.assert_called_once()
-        workspace = spawn.call_args.kwargs["cwd"]
-        command, = spawn.call_args.args
+        events = supervisor.load_event_queue(config)
+        self.assertEqual([event["task_id"] for event in events], [t["id"] for t in tasks])
+        state = json.loads(Path(config["paths"]["state_file"]).read_text(encoding="utf-8"))
+        active = worktree_maintenance.active_worker_workspace_roots(supervisor.load_runtime_state(config))
+        with Path(config["paths"]["activity_log"]).open(encoding="utf-8") as log:
+            started = [row for row in map(json.loads, log) if row["type"] == "worker_started"]
+        self.assertEqual(len(state["workers"]), len(tasks))
+        for event, call, row in zip(events, spawn.call_args_list, started, strict=True):
+            self._assert_delivery(repo, state, event, call, row, active)
+        return state
+
+    def _assert_delivery(self, repo: Path, state: dict, event: dict, call, started: dict, active: set[str]) -> None:
+        workspace = call.kwargs["cwd"]
+        command, = call.args
         self.assertEqual(command[command.index("-C") + 1], str(workspace))
-        self.assertEqual(spawn.call_args.kwargs["env"]["ORCH_WORKSPACE_ROOT"], str(workspace))
+        self.assertEqual(call.kwargs["env"]["ORCH_WORKSPACE_ROOT"], str(workspace))
         base = repo / ".artifacts/worktrees/auto"
         self.assertTrue(workspace.is_relative_to(base))
-        self.assertFalse(workspace.is_relative_to(base / "review"))
         self.assertTrue(workspace.is_dir(), workspace)
-        self.assertEqual(_git(workspace, "branch", "--show-current").stdout, "codex/isolated-next\n")
-        event, = supervisor.load_event_queue(config)
-        self.assertEqual(event["task_id"], task["id"])
-        state = json.loads(Path(config["paths"]["state_file"]).read_text(encoding="utf-8"))
+        reviewer = event["task_id"] == "RETRY-REVIEW"
+        self.assertEqual(workspace.is_relative_to(base / "review"), reviewer)
+        self.assertEqual(_git(workspace, "branch", "--show-current").stdout, "" if reviewer else "codex/isolated-next\n")
         record = state["queue"]["events"][event["event_id"]]
         self.assertEqual((record["status"], record["attempt_count"]), ("started", 1))
         worker = state["workers"][record["run_id"]]
         self.assertEqual(worker["workspace_root"], str(workspace))
         self.assertEqual(worker["command"], command)
         request = supervisor.request_from_snapshot(worker["request_snapshot"])
-        self.assertEqual(request.task_id, task["id"])
+        self.assertEqual(request.task_id, event["task_id"])
         self.assertEqual(request.metadata["workspace_root"], str(workspace))
         self.assertEqual(request.message, command[-1])
-        self.assertIn(str(workspace), worktree_maintenance.active_worker_workspace_roots(
-            supervisor.load_runtime_state(config)
-        ))
-        with Path(config["paths"]["activity_log"]).open(encoding="utf-8") as log:
-            started, = (row for row in map(json.loads, log) if row["type"] == "worker_started")
+        self.assertIn(str(workspace), active)
         self.assertEqual(started["worker_run_id"], record["run_id"])
         preview = started["command_summary"]["args_preview"]
         self.assertEqual(preview[preview.index("-C") + 1], str(workspace))
-        return state
 
     def test_json_writers_escape_only_surrogates_after_serializing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -658,6 +670,72 @@ class DiskGuardTests(unittest.TestCase):
                 self._assert_retained_tree(repo, tree, source, b"only local copy")
                 self.assertFalse(clean.exists())
                 self.assertEqual(list(prior.parent.iterdir()), [prior])
+
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued names and directory permissions")
+    def test_review_retry_after_cleanup_delivers_both_tasks_once_in_either_order(self) -> None:
+        cases = ("byte", "hidden", "denied", "denied-byte", "plain", "quoted", "archived", "clean-locked")
+        for case, first in product(cases, (True, False)):
+            with self.subTest(case=case, reviewer_first=first), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                config, _, clean, prior = self._archive_tick_fixture(tmp)
+                repo = tmp / "repo"
+                if case == "byte":
+                    _git(repo, "config", "core.quotePath", "false")
+                if case == "hidden":
+                    _git(repo, "config", "status.showUntrackedFiles", "no")
+                sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+                review = {
+                    "id": "RETRY-REVIEW", "status": "review", "owner": "Claude", "reviewer": "Codex2",
+                    "candidate_sha": sha, "candidate_generation": "ab" * 16, "depends_on": [],
+                }
+                request = supervisor.DeliveryRequest(
+                    "codex2", "codex2", "codex", "wake", review["id"], "review_ready_dispatch",
+                    metadata={"mode": "execution", "task": review},
+                )
+                old, _, _, kind = supervisor.ensure_execution_workspace(config, request, None)
+                self.assertEqual(kind, "created_review_worktree")
+                parent = old
+                if case.startswith("denied"):
+                    parent = old / ("hidden" if case == "denied" else os.fsdecode(b"dir-\xff"))
+                    parent.mkdir()
+                source = parent / ("local" if case == "plain" else os.fsdecode(b"local-\xff"))
+                payload = b"yes" if case == "archived" else b"only local copy"
+                if case == "clean-locked":
+                    _git(repo, "worktree", "lock", "--reason", "keep", str(old))
+                else:
+                    source.write_bytes(payload)
+                try:
+                    if parent != old:
+                        parent.chmod(0)
+                        if os.access(parent, os.R_OK):
+                            self.skipTest("process can read mode 000 directories")
+                    state = self._run_cleanup_and_delivery(config, review=review, reviewer_first=first)
+                finally:
+                    if parent != old:
+                        parent.chmod(0o700)
+
+                worker, = (w for w in state["workers"].values() if w["task_id"] == review["id"])
+                workspace = Path(worker["workspace_root"])
+                self.assertEqual(worker["task_branch"], sha)
+                self.assertEqual(_git(workspace, "rev-parse", "HEAD").stdout.strip(), sha)
+                self.assertFalse(clean.exists())
+                guard = state["disk_guard"]["last_cleanup"]
+                regular = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
+                if case == "clean-locked":
+                    self.assertEqual((workspace, worker["workspace_source"]), (old, "existing_review_worktree"))
+                    self.assertEqual(worktree_maintenance._registered_worktrees(repo)[old], "keep")
+                elif case == "archived":
+                    self.assertEqual((workspace, worker["workspace_source"]), (old, "created_review_worktree"))
+                    self.assertEqual(guard["archived"] + regular["archived"], 1)
+                    archive, = set(prior.parent.iterdir()) - {prior}
+                    self.assertEqual((archive / "files" / source.name).read_bytes(), payload)
+                else:
+                    self.assertEqual((guard["failed"], regular["failed"]), (1, 1))
+                    self.assertEqual(list(prior.parent.iterdir()), [prior])
+                    self._assert_retained_tree(repo, old, source, payload)
+                    self.assertNotEqual(workspace, old)
+                    self.assertEqual(worker["workspace_source"], "created_review_worktree")
+                self.assertEqual(_git(workspace, "status", "--porcelain", "--untracked-files=all").stdout, "")
 
     def test_dirty_removal_requires_a_fresh_archive_in_each_sweep(self) -> None:
         for guard_archives, remove_dirty in product((False, True), repeat=2):
