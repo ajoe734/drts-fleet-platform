@@ -733,7 +733,7 @@ def _cleanup_registered_worktree(
             raise ValueError("contains another registered worktree")
         # A surviving directory with a missing .git file is not a missing
         # checkout. Git might otherwise report the enclosing repo's status.
-        if not stat.S_ISREG((worktree / ".git").lstat().st_mode):
+        if worktree != repo_root and not stat.S_ISREG((worktree / ".git").lstat().st_mode):
             raise ValueError("expected a linked worktree .git file")
         status = _git_capture(
             worktree, ["-c", "core.quotePath=true", "status", "--porcelain", "--untracked-files=all"],

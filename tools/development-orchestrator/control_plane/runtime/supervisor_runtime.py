@@ -11,6 +11,7 @@ import random
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -983,8 +984,13 @@ def _worktree_for_branch(
 
 
 def _current_branch(path: Path) -> str | None:
-    result = _git_capture(path, ["branch", "--show-current"])
-    if result.returncode != 0:
+    # An unrelated checkout can occupy the preferred owner path. If we
+    # cannot confirm its branch, keep looking for an available suffix.
+    try:
+        result = _git_capture(path, ["branch", "--show-current"])
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    if result.returncode != 0 or result.stderr:
         return None
     return (result.stdout or "").strip() or None
 
@@ -1144,7 +1150,7 @@ def _reusable_review_worktree(path: Path, commit: str) -> bool:
     """
     try:
         # Don't discover the enclosing repository through a missing .git.
-        if not (path / ".git").is_file():
+        if not stat.S_ISREG((path / ".git").lstat().st_mode):
             return False
         head = _git_capture(path, ["rev-parse", "--is-inside-work-tree", "--verify", "--quiet", "HEAD"])
         if head.returncode or head.stderr or head.stdout.splitlines() != ["true", commit]:
@@ -1179,7 +1185,9 @@ def _select_review_worktree(review_base: Path, agent_id: str, task_id: str, comm
     for index in range(1, 20):
         candidate = review_base / (slug if index == 1 else f"{slug}-{index}")
         try:
-            candidate.lstat()
+            # A link can resolve outside the isolated reviewer directory.
+            if not stat.S_ISDIR(candidate.lstat().st_mode):
+                continue
         except FileNotFoundError:
             return candidate, False
         except OSError:

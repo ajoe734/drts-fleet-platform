@@ -762,6 +762,46 @@ class DiskGuardTests(unittest.TestCase):
         return review, old
 
     @unittest.skipUnless(os.name == "posix", "requires directory permissions and byte-valued names")
+    def test_delivery_skips_unrelated_checkouts_at_preferred_paths(self) -> None:
+        for case in ("denied", "byte-branch", "review-link"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                config, original, clean, _ = self._archive_tick_fixture(tmp)
+                repo = tmp / "repo"
+                base = repo / ".artifacts/worktrees/auto"
+                review = None
+                if case == "review-link":
+                    review, preferred = self._review_retry_fixture(config, repo)
+                    tree = tmp / "other"
+                    _git(repo, "worktree", "move", str(preferred), str(tree))
+                    preferred.symlink_to(tree)
+                else:
+                    base.mkdir(parents=True)
+                    preferred = tree = base / "codex-isolated-next"
+                    _git(repo, "worktree", "move", str(original), str(tree))
+                    if case == "byte-branch":
+                        _git(tree, "switch", "-q", "-c", os.fsdecode(b"other-\xff"))
+                _git(repo, "worktree", "lock", "--reason", "keep", str(tree))
+                index = Path(_git(tree, "rev-parse", "--absolute-git-dir").stdout.strip()) / "index"
+                before = index.read_bytes()
+                try:
+                    if case == "denied":
+                        tree.chmod(0)
+                        if os.access(tree, os.X_OK):
+                            self.skipTest("process can search mode 000 directories")
+                    state = self._run_cleanup_and_delivery(config, review=review)
+                finally:
+                    if case == "denied":
+                        tree.chmod(0o700)
+
+                task = review["id"] if review else "ISOLATED-NEXT"
+                worker, = (w for w in state["workers"].values() if w["task_id"] == task)
+                self.assertEqual(Path(worker["workspace_root"]), preferred.with_name(preferred.name + "-2"))
+                self.assertEqual(index.read_bytes(), before)
+                self.assertEqual(worktree_maintenance._registered_worktrees(repo)[tree], "keep")
+                self.assertFalse(clean.exists())
+
+    @unittest.skipUnless(os.name == "posix", "requires directory permissions and byte-valued names")
     def test_review_retry_skips_unsearchable_root_even_without_cleanup(self) -> None:
         for cleanup, first in product((False, True), repeat=2):
             with self.subTest(cleanup=cleanup, reviewer_first=first), tempfile.TemporaryDirectory() as tmpdir:
