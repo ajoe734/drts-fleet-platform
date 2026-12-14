@@ -756,6 +756,10 @@ const CANONICAL_LATIN_SECRET_KEYS = [
   "mobile",
   "national_id",
   "address",
+  "address_name",
+  "address_text",
+  "normalized_address",
+  "normalized_address_text",
   "pickup_address",
   "dropoff_address",
   "street_address",
@@ -1103,8 +1107,6 @@ const FORBIDDEN_APPLE_UDID_GLOBAL_REGEX = /\b00008\d{3}-[0-9A-Fa-f]{16}\b/gi;
 const SECRET_QUOTED_OPEN = "\\\\?[\"'“‘「『]";
 const SECRET_QUOTED_CLOSE = "\\\\?[\"'”’」』]";
 const SECRET_REDACTED_LITERAL = "\\[REDACTED(?:_[A-Z0-9_]+)?\\]";
-const SECRET_UNQUOTED_STOP =
-  "(?:$|[\\s\"',;}\\]，。；：、！？）】」』》〉]|\\\\[\"'])";
 
 const FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_REGEX = new RegExp(
   `((?:${SECRET_QUOTED_OPEN})?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*${SECRET_QUOTED_OPEN})(?!${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE}|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE})((?:(?!${SECRET_QUOTED_CLOSE})[^\\r\\n])+?)(${SECRET_QUOTED_CLOSE})`,
@@ -1112,14 +1114,6 @@ const FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_REGEX = new RegExp(
 );
 const FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_GLOBAL_REGEX = new RegExp(
   `((?:${SECRET_QUOTED_OPEN})?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*${SECRET_QUOTED_OPEN})(?!${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE}|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE})((?:(?!${SECRET_QUOTED_CLOSE})[^\\r\\n])+?)(${SECRET_QUOTED_CLOSE})`,
-  "gi",
-);
-const FORBIDDEN_LABELED_DEVICE_SECRET_UNQUOTED_REGEX = new RegExp(
-  `((?:${SECRET_QUOTED_OPEN})?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*)(?!${SECRET_QUOTED_OPEN}|\\[|\\{|${SECRET_REDACTED_LITERAL}${SECRET_UNQUOTED_STOP}|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+${SECRET_REDACTED_LITERAL}${SECRET_UNQUOTED_STOP}|null\\b|undefined\\b)([^\\s"',;}\\]，。；：、！？）】」』》〉]+)`,
-  "i",
-);
-const FORBIDDEN_LABELED_DEVICE_SECRET_UNQUOTED_GLOBAL_REGEX = new RegExp(
-  `((?:${SECRET_QUOTED_OPEN})?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*)(?!${SECRET_QUOTED_OPEN}|\\[|\\{|${SECRET_REDACTED_LITERAL}${SECRET_UNQUOTED_STOP}|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+${SECRET_REDACTED_LITERAL}${SECRET_UNQUOTED_STOP}|null\\b|undefined\\b)([^\\s"',;}\\]，。；：、！？）】」』》〉]+)`,
   "gi",
 );
 const FORBIDDEN_LABELED_DEVICE_SECRET_ARRAY_REGEX = new RegExp(
@@ -1137,13 +1131,112 @@ const FORBIDDEN_CJK_LABELED_SECRET_QUOTED_GLOBAL_REGEX = new RegExp(
   `((?:${SECRET_QUOTED_OPEN})?(?:${CJK_SENSITIVE_LABEL_PATTERN})(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*${SECRET_QUOTED_OPEN})(?!${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE})((?:(?!${SECRET_QUOTED_CLOSE})[^\\r\\n])+?)(${SECRET_QUOTED_CLOSE})`,
   "g",
 );
-const FORBIDDEN_CJK_LABELED_SECRET_UNQUOTED_REGEX = new RegExp(
-  `((?:${SECRET_QUOTED_OPEN})?(?:${CJK_SENSITIVE_LABEL_PATTERN})(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*)(?!${SECRET_QUOTED_OPEN}|${SECRET_REDACTED_LITERAL}${SECRET_UNQUOTED_STOP}|null\\b|undefined\\b)([^\\s"',;}\\]，。；：、！？）】」』》〉]+)`,
+const UNQUOTED_LABELED_SECRET_PREFIX_GLOBAL_REGEX = new RegExp(
+  `(?:(?:${SECRET_QUOTED_OPEN})?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b(?:${SECRET_QUOTED_CLOSE})?|(?:${SECRET_QUOTED_OPEN})?(?:${CJK_SENSITIVE_LABEL_PATTERN})(?:${SECRET_QUOTED_CLOSE})?)\\s*[:=：＝]\\s*`,
+  "gi",
 );
-const FORBIDDEN_CJK_LABELED_SECRET_UNQUOTED_GLOBAL_REGEX = new RegExp(
-  `((?:${SECRET_QUOTED_OPEN})?(?:${CJK_SENSITIVE_LABEL_PATTERN})(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*)(?!${SECRET_QUOTED_OPEN}|${SECRET_REDACTED_LITERAL}${SECRET_UNQUOTED_STOP}|null\\b|undefined\\b)([^\\s"',;}\\]，。；：、！？）】」』》〉]+)`,
-  "g",
+const NEXT_LABELED_FIELD_AFTER_WS_REGEX = new RegExp(
+  `^\\s+(?:${SECRET_QUOTED_OPEN})?(?:(?:${SENSITIVE_INLINE_KEY_PATTERN})|(?:${CJK_SENSITIVE_LABEL_PATTERN})|[A-Za-z_][A-Za-z0-9_.-]{1,30}|[\\u4e00-\\u9fff]{2,12})(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]`,
+  "i",
 );
+const ALREADY_REDACTED_MULTI_VALUE_REGEX =
+  /^(?:(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\s+)?\[REDACTED(?:_[A-Z0-9_]+)?\](?:\s*(?:、|→|->)\s*\[REDACTED(?:_[A-Z0-9_]+)?\])*$/i;
+const REDACTED_TOKEN_AT_START_REGEX = /^\[REDACTED(?:_[A-Z0-9_]+)?\]/;
+
+function findUnquotedLabeledSecretSpans(
+  text: string,
+): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  UNQUOTED_LABELED_SECRET_PREFIX_GLOBAL_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while (
+    (match = UNQUOTED_LABELED_SECRET_PREFIX_GLOBAL_REGEX.exec(text)) !== null
+  ) {
+    const valStart = match.index + match[0].length;
+    if (valStart >= text.length) {
+      continue;
+    }
+    const rest = text.slice(valStart);
+    if (
+      /^(?:\\?["'“‘「『]|\\?\{)/.test(rest) ||
+      (rest.startsWith("[") && !REDACTED_TOKEN_AT_START_REGEX.test(rest))
+    ) {
+      continue;
+    }
+    let idx = valStart;
+    while (idx < text.length) {
+      const sliceFromIdx = text.slice(idx);
+      const redMatch = REDACTED_TOKEN_AT_START_REGEX.exec(sliceFromIdx);
+      if (redMatch) {
+        idx += redMatch[0].length;
+        continue;
+      }
+      const ch = text[idx]!;
+      if (
+        ch === "\r" ||
+        ch === "\n" ||
+        ch === '"' ||
+        ch === "'" ||
+        ch === "”" ||
+        ch === "’" ||
+        ch === "」" ||
+        ch === "』" ||
+        ch === ";" ||
+        ch === "}" ||
+        ch === "]" ||
+        ch === "。" ||
+        ch === "；" ||
+        ch === "！" ||
+        ch === "？" ||
+        ch === "】" ||
+        ch === "》" ||
+        ch === "〉"
+      ) {
+        break;
+      }
+      if (ch === "\\" && (text[idx + 1] === '"' || text[idx + 1] === "'")) {
+        break;
+      }
+      if (ch === "," || ch === "，") {
+        const afterComma = text.slice(idx + 1);
+        const currentCaptured = text.slice(valStart, idx).trim();
+        if (
+          ALREADY_REDACTED_MULTI_VALUE_REGEX.test(currentCaptured) ||
+          /^\s*(?:[\]}]|$)/.test(afterComma) ||
+          NEXT_LABELED_FIELD_AFTER_WS_REGEX.test(` ${afterComma}`)
+        ) {
+          break;
+        }
+      }
+      if (
+        /\s/.test(ch) &&
+        NEXT_LABELED_FIELD_AFTER_WS_REGEX.test(sliceFromIdx)
+      ) {
+        break;
+      }
+      idx += 1;
+    }
+    let valEnd = idx;
+    while (valEnd > valStart && /\s/.test(text[valEnd - 1]!)) {
+      valEnd -= 1;
+    }
+    if (valEnd <= valStart) {
+      continue;
+    }
+    const rawVal = text.slice(valStart, valEnd);
+    if (
+      /^(?:null|undefined)$/i.test(rawVal) ||
+      ALREADY_REDACTED_MULTI_VALUE_REGEX.test(rawVal)
+    ) {
+      continue;
+    }
+    const prev = spans[spans.length - 1];
+    if (!prev || valStart >= prev.end) {
+      spans.push({ start: valStart, end: valEnd });
+    }
+  }
+  return spans;
+}
 const FORBIDDEN_AUTH_HEADER_REGEX =
   /(["']?\b(?:proxy-)?authorization\b["']?\s*[:=：＝]\s*["']?)(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:$|[\s,"';}\]，。；：、！？）】」』》〉]))(?:(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:$|[\s,"';}\]，。；：、！？）】」』》〉]))[^\s"',;}\]，。；：、！？）】」』》〉]+|(?:Digest|MAC|AWS4-HMAC-SHA256)\s+(?!\[REDACTED(?:_[A-Z0-9_]+)?\])[^\r\n"';}\]，。；：、！？）】」』》〉]+)/i;
 const FORBIDDEN_AUTH_HEADER_GLOBAL_REGEX =
@@ -1245,29 +1338,75 @@ const SAME_ORDER_RECOVERY_OR_PROOF_SCENARIOS = new Set<LifecycleScenarioName>([
   "device_reboot_recovery",
 ]);
 
-const SCENARIO_OBSERVATION_KEYWORDS: Record<LifecycleScenarioName, RegExp> = {
-  permissions_denied_and_regranted:
-    /\b(?:permission|permissions|location|camera|notification|notifications|regranted|denied)\b|(?:權限|定位|相機|通知|拒絕|授權)/i,
-  auth_and_keyboard_input:
-    /\b(?:auth|login|register|registration|keyboard|session|binding|task[\s_-]*list)\b|(?:登入|註冊|鍵盤|工作階段|任務列表|會話)/i,
-  order_accept_trip_navigation:
-    /\b(?:order|task|accept|accepted|driver_accepted|trip|navigation|nav|route|map)\b|(?:接單|訂單|行程|導航|地圖)/i,
-  proof_photo_capture_and_readback:
-    /\b(?:proof|photo|photos|camera|attachment|capture|readback)\b|(?:完成證明|照片|拍照|附件|回讀)/i,
-  foreground_background_lockscreen:
-    /\b(?:foreground|background|lockscreen|lock[\s_-]*screen|replay|replayed)\b|(?:前景|背景|鎖屏|鎖定畫面)/i,
-  weak_network_offline_recovery:
-    /\b(?:weak[\s_-]*network|offline|reconnect|recovered|recovery|4g|lte)\b|(?:弱網|離線|斷網|恢復|復網|重連)/i,
-  process_kill_and_reopen:
-    /\b(?:process|kill|killed|force[\s_-]*stop|reopen|relaunch|restart)\b|(?:終止|殺程序|重開|重新開啟)/i,
-  device_reboot_recovery:
-    /\b(?:reboot|rebooted|device[\s_-]*restart|cold[\s_-]*boot|recovery)\b|(?:重啟|重新開機|全機重啟)/i,
-  push_notification_delivery:
-    /\b(?:push|fcm|apns|notification|delivered|delivery)\b|(?:推播|推送|通知送達)/i,
-  offline_sos_recovery_and_settlement:
-    /\b(?:sos|incident|emergency|duty|ack|acked|acknowledged|settled|settlement|isolated)\b|(?:緊急|警報|接收端|簽收|結清|事件)/i,
-  post_test_cleanup:
-    /\b(?:cleanup|cleaned|logout|logged[\s_-]*out|revoked|released|untouched)\b|(?:清理|登出|撤銷|解除|未影響)/i,
+const SCENARIO_POSITIVE_OBSERVATION_SPECS: Record<
+  LifecycleScenarioName,
+  { subject: RegExp; outcome: RegExp }
+> = {
+  permissions_denied_and_regranted: {
+    subject:
+      /\b(?:permission|permissions|location|camera|notification|notifications)\b|(?:權限|定位|相機|通知)/i,
+    outcome:
+      /\b(?:regrant(?:ed)?|granted|authorized|allowed|enabled|restored|confirmed|verified|readback)\b|(?:重新授權|已授權|恢復授權|確認|驗證|回讀|讀回)/i,
+  },
+  auth_and_keyboard_input: {
+    subject:
+      /\b(?:auth|login|logged[\s_-]*in|register|registration|keyboard|session|binding|task[\s_-]*list)\b|(?:登入|註冊|鍵盤|工作階段|會話|綁定|任務列表)/i,
+    outcome:
+      /\b(?:active|authenticated|logged[\s_-]*in|completed|entered|reached|input|typed|submitted|bound|issued|confirmed|verified|readback)\b|(?:完成|成功|進入|顯示|已輸入|有效|確認|驗證|回讀|讀回)/i,
+  },
+  order_accept_trip_navigation: {
+    subject:
+      /\b(?:order|task|trip|navigation|nav|map|route|pickup|drop[\s-]*off|planned[\s_-]*stops|meeting[\s_-]*point|claim)\b|(?:接單|訂單|行程|導航|地圖|上車|下車|集合地點|停靠點|旅客名單|理賠|聯絡人|領隊|導遊|代步使用人|姓氏)/i,
+    outcome:
+      /\b(?:accept(?:ed)?|driver_accepted|opened|launched|returned|displayed|shown|rendered|loaded|confirmed|verified|readback)\b|\[REDACTED|(?:已接單|接單成功|開啟|打開|返回|回跳|顯示|完成|回讀|讀回|確認|清除)/i,
+  },
+  proof_photo_capture_and_readback: {
+    subject:
+      /\b(?:proof|photo|photos|camera|attachment)\b|(?:完成證明|照片|拍照|相機|附件)/i,
+    outcome:
+      /\b(?:captured|attached|uploaded|saved|submitted|completed|confirmed|verified|matched|readback)\b|(?:已拍|拍攝|上傳|附加|完成|回讀|讀回|確認|比對一致|已存|驗證)/i,
+  },
+  foreground_background_lockscreen: {
+    subject:
+      /\b(?:foreground|background|lock[\s_-]*screen|lockscreen)\b|(?:前景|背景|鎖屏|鎖定畫面)/i,
+    outcome:
+      /\b(?:replayed|resumed|recovered|restored|correlated|confirmed|verified|readback|preserved|deferred)\b|(?:恢復|回放|同單|回讀|讀回|一致|確認|對照|正常)/i,
+  },
+  weak_network_offline_recovery: {
+    subject:
+      /\b(?:weak[\s_-]*network|offline|network|reconnect(?:ed)?|4g|lte)\b|(?:弱網|離線|斷網|網路|連線)/i,
+    outcome:
+      /\b(?:recovered|reconnected|restored|replayed|synced|correlated|confirmed|verified|readback)\b|(?:恢復|復網|重連|回放|同步|回讀|讀回|確認|同單)/i,
+  },
+  process_kill_and_reopen: {
+    subject:
+      /\b(?:process|kill(?:ed)?|force[\s_-]*stop|reopen(?:ed)?|relaunch(?:ed)?)\b|(?:終止|殺程序|重開|重新開啟)/i,
+    outcome:
+      /\b(?:reopen(?:ed)?|relaunch(?:ed)?|recovered|restored|correlated|confirmed|verified|readback)\b|(?:重開|重新開啟|恢復|同單|回讀|讀回|確認)/i,
+  },
+  device_reboot_recovery: {
+    subject:
+      /\b(?:reboot(?:ed)?|cold[\s_-]*boot|device[\s_-]*restart)\b|(?:重啟|重新開機|全機重啟)/i,
+    outcome:
+      /\b(?:recovered|restored|reopen(?:ed)?|relaunch(?:ed)?|correlated|confirmed|verified|readback)\b|(?:恢復|同單|回讀|讀回|確認|重開)/i,
+  },
+  push_notification_delivery: {
+    subject: /\b(?:push|fcm|apns|notification)\b|(?:推播|推送|通知)/i,
+    outcome:
+      /\b(?:delivered|received|displayed|arrived|correlated|confirmed|verified|readback)\b|(?:實收|收到|送達|顯示|對照|回讀|讀回|確認)/i,
+  },
+  offline_sos_recovery_and_settlement: {
+    subject:
+      /\b(?:sos|incident|emergency|duty|recipient|acked|acknowledged|settled|settlement)\b|(?:緊急|警報|接收端|值班|事件|簽收|結清)/i,
+    outcome:
+      /\b(?:acked|acknowledged|settled|closed|received|delivered|confirmed|verified|readback)\b|(?:簽收|結清|實收|已收|回執|確認|回讀|讀回)/i,
+  },
+  post_test_cleanup: {
+    subject:
+      /\b(?:cleanup|logout|logged[\s_-]*out|session|binding|order|customer)\b|(?:清理|登出|工作階段|會話|綁定|專用訂單|測試訂單|客戶資料)/i,
+    outcome:
+      /\b(?:logged[\s_-]*out|revoked|released|cleared|cleaned|untouched|confirmed|verified|readback)\b|(?:已登出|撤銷|解除|清除|清理完成|未影響|確認|回讀|讀回)/i,
+  },
 };
 
 const GENERIC_NON_DISTINGUISHABLE_OBSERVATION_REGEX =
@@ -1290,7 +1429,21 @@ function findForeignScenarioMention(
 }
 
 const BARE_SCENARIO_LABEL_FILLER_REGEX =
-  /^(?:[\s:：=,.;\-_/()[\]「」『』【】]|scenario|case|test|step|check|pass|passed|ok|done|ready|available|verified|confirmed|observed|recorded|readback|server|client|recipient|state|status|result|evidence|for|on|of|in|at|to|the|a|an|review|only)*$/i;
+  /^(?:[\s:：=,.;\-_/()[\]「」『』【】]|scenario|case|test|step|check|pass|passed|ok|done|ready|available|verified|confirmed|observed|recorded|readback|server|client|recipient|state|status|result|evidence|for|on|of|in|at|to|the|a|an|review|only|僅供檢視|詳見附件|同上|已完成檢查)*$/i;
+
+function stripMatchedReferenceTokens(
+  text: string,
+  tokens: ReadonlyArray<string | null | undefined>,
+): string {
+  let out = text;
+  for (const token of tokens) {
+    if (!token || token.length < 4) {
+      continue;
+    }
+    out = out.replace(new RegExp(escapeRegexLiteral(token), "gi"), " ");
+  }
+  return out.replace(/\s+/g, " ").trim();
+}
 
 function hasDistinguishableScenarioObservation(
   text: string,
@@ -1308,40 +1461,24 @@ function hasDistinguishableScenarioObservation(
   if (GENERIC_NON_DISTINGUISHABLE_OBSERVATION_REGEX.test(trimmed)) {
     return false;
   }
-  const withoutScenario = trimmed
-    .replace(new RegExp(escapeRegexLiteral(ctx.scenario), "gi"), " ")
-    .replace(
-      new RegExp(escapeRegexLiteral(ctx.scenario.replace(/_/g, " ")), "gi"),
-      " ",
-    )
-    .trim();
+  const substantiveRemainder = stripMatchedReferenceTokens(trimmed, [
+    ctx.scenario,
+    ctx.scenario.replace(/_/g, " "),
+    ctx.deviceAlias,
+    ctx.expectedTaskRef,
+    ctx.isolatedSosRecipientRef,
+  ]);
   if (
-    withoutScenario.length === 0 ||
-    BARE_SCENARIO_LABEL_FILLER_REGEX.test(withoutScenario)
+    substantiveRemainder.length === 0 ||
+    BARE_SCENARIO_LABEL_FILLER_REGEX.test(substantiveRemainder)
   ) {
     return false;
   }
-  const lowerRest = withoutScenario.toLowerCase();
-  if (
-    ctx.deviceAlias.length >= 4 &&
-    lowerRest.includes(ctx.deviceAlias.toLowerCase())
-  ) {
-    return true;
-  }
-  if (
-    ctx.expectedTaskRef.length >= 4 &&
-    lowerRest.includes(ctx.expectedTaskRef.toLowerCase())
-  ) {
-    return true;
-  }
-  if (
-    ctx.isolatedSosRecipientRef &&
-    ctx.isolatedSosRecipientRef.length >= 4 &&
-    lowerRest.includes(ctx.isolatedSosRecipientRef.toLowerCase())
-  ) {
-    return true;
-  }
-  return SCENARIO_OBSERVATION_KEYWORDS[ctx.scenario].test(withoutScenario);
+  const spec = SCENARIO_POSITIVE_OBSERVATION_SPECS[ctx.scenario];
+  return (
+    spec.subject.test(substantiveRemainder) &&
+    spec.outcome.test(substantiveRemainder)
+  );
 }
 
 const SCENARIO_DETAIL_KEY_MAP: Record<LifecycleScenarioName, string> = {
@@ -1949,6 +2086,67 @@ const CORE_NEGATIVE_READBACK_PATTERNS: readonly RegExp[] = [
   /(?:未|沒有|無法|尚未)(?:在|於|經|以)?(?:實機|真機|實際|实际|实机|真机)?(?:執行|測試|驗證|觀測|回讀|讀回|执行|测试|验证|观测)/,
 ];
 
+const NATURAL_LANGUAGE_NEGATIVE_PATTERNS: readonly RegExp[] = [
+  /(?:尚待|待測(?:試)?|待執行|待驗證|待驗收|待觀測|待確認|待補|尚未進行|未進行|仍在待送|仍處於待送|持續待送|待送中|仍待送)/,
+  /\b(?:pending\s+(?:test(?:ing)?|execution|verification|recovery|delivery|ack(?:nowledgement)?|settlement|logout|cleanup)|to\s+be\s+tested|not\s+yet\s+(?:tested|executed|verified|observed|recovered|reconnected|regranted|captured|uploaded|logged\s+out|revoked|cleaned|delivered|received|acked|settled)|still\s+(?:pending|queued|offline|active|valid|logged\s+in|open|unrevoked|unsettled|unreceived|undelivered))\b/i,
+  /(?:皆|均|都|仍|一直|完全|從|始終)?(?:尚未|還未|還沒(?:有)?|未曾|並未|沒有|沒|未|無法|未能)(?:任何)?(?:開啟|打開|啟動|拍照|拍攝|上傳|附上|附加|收到|接收|送達|回傳|回讀|讀回|回執|簽收|結清|確認|驗證|核對|觀測|紀錄|記錄|恢復|復網|重連|重新連線|重新授權|授權|登入|註冊|輸入|接單|導航|重開|重新開啟|重啟|推播|登出|撤銷|解除|清理|清除|完成)/,
+  /(?:沒有|無)(?:任何)?(?:紀錄|記錄|資料|照片|附件|回讀|讀回|回執|簽收|推播|通知|證據|權限|恢復|連線|網路)/,
+  /(?:照片|附件|回執|紀錄|記錄|推播)(?:數|量|筆數)?(?:為|是|=|：|:)?\s*(?:零|0)(?=$|[\s，,；;。.\n張筆份個])/,
+  /(?:工作階段|會話|連線|綁定|session|token|binding)(?:仍(?:然)?|還(?:是)?|依舊)(?:有效|啟用|存在|保持登入|未撤銷|active|valid)/i,
+  /\b(?:never|not|did\s+not|didn't|was\s+not|wasn't|were\s+not|weren't|has\s+not|hasn't|have\s+not|haven't|could\s+not|couldn't|failed\s+to|unable\s+to)\s+(?:open(?:ed)?|launch(?:ed)?|capture(?:d)?|upload(?:ed)?|attach(?:ed)?|regrant(?:ed)?|grant(?:ed)?|authoriz(?:e|ed)|recover(?:ed)?|reconnect(?:ed)?|restor(?:e|ed)|receiv(?:e|ed)|deliver(?:ed)?|ack(?:ed|nowledged)?|settle(?:d)?|log\s*out|logged\s*out|revok(?:e|ed)|clear(?:ed)?|releas(?:e|ed)|clean(?:ed)?|reopen(?:ed)?|reboot(?:ed)?|accept(?:ed)?)\b/i,
+  /\b(?:zero|0)\s+(?:photos?|attachments?|records?|receipts?|deliveries|notifications?)\b/i,
+  /\b(?:session|binding|token)\s+(?:is\s+)?(?:still\s+|remains?\s+)?(?:active|valid|logged\s+in)\b/i,
+];
+
+function stripSafeDomainNonNegativePhrases(text: string): string {
+  return text
+    .replace(
+      /無重複(?:資料)?|未重複|沒有重複|\bno\s+duplicates?\b|\bwithout\s+duplicates?\b/gi,
+      " ",
+    )
+    .replace(
+      /未影響(?:既有)?客戶資料|未清除(?:既有)?客戶資料|\bcustomer\s+data\s+untouched\b|\bproduction\s+dispatch\s+untouched\b/gi,
+      " ",
+    )
+    .replace(/非個資|\bnon[- ]pii\b|非導航路線/gi, " ")
+    .replace(
+      /未觸發(?:真|正式)?警報|未撥打緊急號碼|\bno\s+real\s+emergency\b/gi,
+      " ",
+    )
+    .replace(
+      /不偽稱持續追蹤|未偽稱持續追蹤|\bno\s+continuous\s+tracking\s+claimed\b/gi,
+      " ",
+    )
+    .replace(/無未清項|\bno\s+unresolved\s+items?\b/gi, " ");
+}
+
+function matchesGeneralNegativeClause(
+  clause: string,
+  checkNaturalLanguage: boolean,
+): boolean {
+  if (CORE_NEGATIVE_READBACK_PATTERNS.some((re) => re.test(clause))) {
+    return true;
+  }
+  if (!checkNaturalLanguage) {
+    return false;
+  }
+  const stripped = stripSafeDomainNonNegativePhrases(clause);
+  return NATURAL_LANGUAGE_NEGATIVE_PATTERNS.some((re) => re.test(stripped));
+}
+
+function isPermissionsInitialDeniedPhaseClause(clause: string): boolean {
+  const hasDenialNegationOrMetaFailure =
+    /(?:(?:未|皆未|均未|都未|沒有|無法|未能)重新授權|not\s+regranted|failed\s+to\s+regrant|未測試|未觀測|未驗證|尚待測試|not\s+tested|not\s+observed)/i.test(
+      clause,
+    );
+  if (hasDenialNegationOrMetaFailure) {
+    return false;
+  }
+  return /(?:(?:權限|定位|相機|通知).*(?:被拒(?:絕)?|遭拒(?:絕)?|拒絕|denied)|(?:先|初始|初次|首次|first|initially).*(?:被拒|遭拒|拒絕|denied)|(?:被拒(?:絕)?|遭拒(?:絕)?|拒絕|denied)\s*(?:後|后|提示|畫面|狀態|first|initially|prompt))/i.test(
+    clause,
+  );
+}
+
 function isOfflineUnreceivedPhaseClause(clause: string): boolean {
   const hasOfflineMarker =
     /(?:離線時|離線期間|離線中|斷網時|斷網期間|恢復網路前|連網前|while\s+offline|during\s+offline|before\s+reconnect)/i.test(
@@ -1978,7 +2176,7 @@ function isPostRecoveryPositiveSosClause(
   clause: string,
   requireSettlement = false,
 ): boolean {
-  if (CORE_NEGATIVE_READBACK_PATTERNS.some((re) => re.test(clause))) {
+  if (matchesGeneralNegativeClause(clause, true)) {
     return false;
   }
   const hasPositiveReceiptOrAck =
@@ -2002,7 +2200,54 @@ function isNegativeOrMissingReadbackText(
     return true;
   }
   const trimmed = value.trim();
+  const isJsonLike = looksLikeStructuredJson(trimmed);
   if (
+    !isJsonLike &&
+    options?.scenario === "permissions_denied_and_regranted" &&
+    (options.field === "observed_client" ||
+      options.field === "observed_server_or_recipient")
+  ) {
+    const clauses = trimmed
+      .split(/[，,；;。.\n]+/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    const deniedPhaseFlags = clauses.map((clause) =>
+      isPermissionsInitialDeniedPhaseClause(clause),
+    );
+    const lastDeniedIdx = deniedPhaseFlags.lastIndexOf(true);
+    if (lastDeniedIdx >= 0) {
+      for (let i = 0; i < clauses.length; i += 1) {
+        if (
+          !deniedPhaseFlags[i] &&
+          matchesGeneralNegativeClause(clauses[i]!, true)
+        ) {
+          return true;
+        }
+      }
+      const postClauses = clauses.slice(lastDeniedIdx + 1);
+      const regrantRegex =
+        /(?:已重新授權|都已重新授權|重新授權(?:完成|成功)?|已授權|恢復授權|\b(?:regranted|granted|authorized)\b)/i;
+      const hasPostRegrant = postClauses.some(
+        (clause) =>
+          !matchesGeneralNegativeClause(clause, true) &&
+          regrantRegex.test(clause),
+      );
+      if (hasPostRegrant) {
+        return false;
+      }
+      const transitionClause = clauses[lastDeniedIdx]!;
+      const hasInlineTransitionRegrant =
+        /(?:後|后|then|after)\b.*(?:regranted|granted|authorized)|(?:後|后).*(?:已重新授權|都已重新授權|重新授權(?:完成|成功)?|已授權|恢復授權)/i.test(
+          transitionClause,
+        ) &&
+        !/(?:未|皆未|均未|都未|沒有|無法|未能)重新授權|not\s+regranted|failed\s+to\s+regrant/i.test(
+          transitionClause,
+        );
+      return !hasInlineTransitionRegrant;
+    }
+  }
+  if (
+    !isJsonLike &&
     options?.scenario === "offline_sos_recovery_and_settlement" &&
     (options.field === "observed_server_or_recipient" ||
       options.field === "observed_client")
@@ -2019,7 +2264,7 @@ function isNegativeOrMissingReadbackText(
       for (let i = 0; i < clauses.length; i += 1) {
         if (
           !offlinePhaseFlags[i] &&
-          CORE_NEGATIVE_READBACK_PATTERNS.some((re) => re.test(clauses[i]!))
+          matchesGeneralNegativeClause(clauses[i]!, true)
         ) {
           return true;
         }
@@ -2044,7 +2289,7 @@ function isNegativeOrMissingReadbackText(
       return !hasPostRecoveryPositive;
     }
   }
-  return CORE_NEGATIVE_READBACK_PATTERNS.some((re) => re.test(trimmed));
+  return matchesGeneralNegativeClause(trimmed, !isJsonLike);
 }
 
 function looksLikeStructuredJson(trimmed: string): boolean {
@@ -3345,9 +3590,114 @@ function extractDeviceBindingMetadata(
   };
 }
 
+function getNormalizedPhotoDedupKeys(entry: unknown): {
+  canonical: string;
+  ref: string | null;
+  hash: string | null;
+} {
+  if (typeof entry === "string") {
+    const trimmed = entry.trim().toLowerCase();
+    return isValidSha64(trimmed)
+      ? { canonical: trimmed, ref: null, hash: trimmed }
+      : { canonical: trimmed, ref: trimmed, hash: null };
+  }
+  const rec = isRecord(entry) ? entry : {};
+  const rawRef =
+    rec.id ??
+    rec.photoId ??
+    rec.photo_id ??
+    rec.ref ??
+    rec.photoRef ??
+    rec.photo_ref ??
+    rec.url;
+  const rawHash = rec.sha256 ?? rec.photoSha256 ?? rec.photo_sha256 ?? rec.hash;
+  const ref =
+    typeof rawRef === "string" && rawRef.trim() !== ""
+      ? rawRef.trim().toLowerCase()
+      : null;
+  const hash =
+    typeof rawHash === "string" && rawHash.trim() !== ""
+      ? rawHash.trim().toLowerCase()
+      : null;
+  return {
+    canonical: `${ref ?? ""}#${hash ?? ""}`,
+    ref,
+    hash,
+  };
+}
+
+function summarizeContainersProof(
+  containers: readonly Record<string, unknown>[],
+): {
+  hasActualProof: boolean;
+  distinctPhotoCount: number;
+  expenseItemCount: number;
+  signatureId: string | null;
+  minPhotoCount: number | null;
+} {
+  const proofHolder = containers.find((c) => "proof" in c && isRecord(c.proof));
+  const photosHolder = containers.find(
+    (c) => "photos" in c && Array.isArray(c.photos),
+  );
+  let hasActualProof = false;
+  let distinctPhotoCount = 0;
+  let expenseItemCount = 0;
+  let signatureId: string | null = null;
+  const countDistinctPhotos = (arr: readonly unknown[]): number => {
+    const seenCanonical = new Set<string>();
+    for (const item of arr) {
+      if (isValidPhotoEntry(item)) {
+        seenCanonical.add(getNormalizedPhotoDedupKeys(item).canonical);
+      }
+    }
+    return seenCanonical.size;
+  };
+  if (proofHolder && isRecord(proofHolder.proof)) {
+    const rp = proofHolder.proof;
+    hasActualProof = true;
+    if (Array.isArray(rp.photos)) {
+      distinctPhotoCount = countDistinctPhotos(rp.photos);
+    }
+    const rawExp = rp.expenseItems ?? rp.expense_items;
+    if (Array.isArray(rawExp)) {
+      expenseItemCount = rawExp.length;
+    }
+    const rawSig = rp.signatureId ?? rp.signature_id;
+    if (typeof rawSig === "string" && rawSig.trim() !== "") {
+      signatureId = rawSig.trim();
+    }
+  } else if (photosHolder && Array.isArray(photosHolder.photos)) {
+    hasActualProof = true;
+    distinctPhotoCount = countDistinctPhotos(photosHolder.photos);
+  }
+  let minPhotoCount: number | null = null;
+  for (const c of containers) {
+    const rawReq =
+      "proofRequirements" in c
+        ? c.proofRequirements
+        : "proof_requirements" in c
+          ? c.proof_requirements
+          : undefined;
+    if (isRecord(rawReq)) {
+      const mp = rawReq.minPhotoCount ?? rawReq.min_photo_count;
+      if (typeof mp === "number" && Number.isInteger(mp) && mp >= 0) {
+        minPhotoCount = mp;
+      }
+    }
+  }
+  return {
+    hasActualProof,
+    distinctPhotoCount,
+    expenseItemCount,
+    signatureId,
+    minPhotoCount,
+  };
+}
+
 function validateProofComplianceGates(
   containers: readonly Record<string, unknown>[],
 ): string | null {
+  const actualProof = summarizeContainersProof(containers);
   for (const c of containers) {
     const hasCamel = "complianceGates" in c;
     const hasSnake = "compliance_gates" in c;
@@ -3440,6 +3790,97 @@ function validateProofComplianceGates(
           }
         }
       }
+      const hasCamelRefs = "evidenceRefs" in gate;
+      const hasSnakeRefs = "evidence_refs" in gate;
+      if (
+        hasCamelRefs &&
+        hasSnakeRefs &&
+        gate.evidenceRefs !== undefined &&
+        gate.evidence_refs !== undefined &&
+        stableStringify(gate.evidenceRefs) !==
+          stableStringify(gate.evidence_refs)
+      ) {
+        return "proof_compliance_gate_evidence_mismatch";
+      }
+      const rawEvRefs = hasCamelRefs ? gate.evidenceRefs : gate.evidence_refs;
+      if (rawEvRefs !== undefined) {
+        if (
+          !Array.isArray(rawEvRefs) ||
+          rawEvRefs.some((r) => !isNonEmptyString(r))
+        ) {
+          return "proof_compliance_gate_evidence_mismatch";
+        }
+        const photoRefCounts: number[] = [];
+        const expenseRefCounts: number[] = [];
+        const otherRefs: string[] = [];
+        for (const rawRef of rawEvRefs) {
+          const ref = String(rawRef).trim();
+          const photoMatch = /^photos:(\d+)$/i.exec(ref);
+          if (photoMatch) {
+            photoRefCounts.push(Number.parseInt(photoMatch[1]!, 10));
+            continue;
+          }
+          const expenseMatch = /^expense_items:(\d+)$/i.exec(ref);
+          if (expenseMatch) {
+            expenseRefCounts.push(Number.parseInt(expenseMatch[1]!, 10));
+            continue;
+          }
+          otherRefs.push(ref);
+        }
+        if (
+          new Set(photoRefCounts).size > 1 ||
+          photoRefCounts.some((count) => count <= 0)
+        ) {
+          return "proof_compliance_gate_evidence_mismatch";
+        }
+        if (photoRefCounts.length > 0) {
+          const refPhotoCount = photoRefCounts[0]!;
+          if (
+            actualProof.hasActualProof &&
+            refPhotoCount !== actualProof.distinctPhotoCount
+          ) {
+            return "proof_compliance_gate_evidence_mismatch";
+          }
+          if (
+            actualProof.minPhotoCount !== null &&
+            refPhotoCount < actualProof.minPhotoCount
+          ) {
+            return "proof_compliance_gate_evidence_mismatch";
+          }
+        } else if (
+          actualProof.hasActualProof &&
+          actualProof.distinctPhotoCount > 0
+        ) {
+          return "proof_compliance_gate_evidence_mismatch";
+        }
+        if (
+          new Set(expenseRefCounts).size > 1 ||
+          expenseRefCounts.some((count) => count <= 0)
+        ) {
+          return "proof_compliance_gate_evidence_mismatch";
+        }
+        if (expenseRefCounts.length > 0) {
+          const refExpenseCount = expenseRefCounts[0]!;
+          if (
+            actualProof.hasActualProof &&
+            refExpenseCount !== actualProof.expenseItemCount
+          ) {
+            return "proof_compliance_gate_evidence_mismatch";
+          }
+        } else if (
+          actualProof.hasActualProof &&
+          actualProof.expenseItemCount > 0
+        ) {
+          return "proof_compliance_gate_evidence_mismatch";
+        }
+        if (
+          actualProof.hasActualProof &&
+          actualProof.signatureId !== null &&
+          !otherRefs.includes(actualProof.signatureId)
+        ) {
+          return "proof_compliance_gate_evidence_mismatch";
+        }
+      }
     }
   }
   return null;
@@ -3503,15 +3944,42 @@ function validateStructuredProofPayload(
   let expenseItems: unknown = undefined;
   let hasProofBundle = false;
 
+  const validateDistinctPhotos = (
+    photos: readonly unknown[],
+  ): string | null => {
+    if (photos.length === 0 || photos.some((p) => !isValidPhotoEntry(p))) {
+      return "missing_proof_photos";
+    }
+    const seenCanonical = new Set<string>();
+    const seenRefs = new Set<string>();
+    const seenHashes = new Set<string>();
+    for (const p of photos) {
+      const keys = getNormalizedPhotoDedupKeys(p);
+      if (
+        seenCanonical.has(keys.canonical) ||
+        (keys.ref !== null && seenRefs.has(keys.ref)) ||
+        (keys.hash !== null && seenHashes.has(keys.hash))
+      ) {
+        return "duplicate_proof_photos";
+      }
+      seenCanonical.add(keys.canonical);
+      if (keys.ref !== null) {
+        seenRefs.add(keys.ref);
+      }
+      if (keys.hash !== null) {
+        seenHashes.add(keys.hash);
+      }
+    }
+    return null;
+  };
+
   if (proofHolder !== undefined) {
     if (!isRecord(rawProof) || !Array.isArray(rawProof.photos)) {
       return "missing_proof_bundle";
     }
-    if (
-      rawProof.photos.length === 0 ||
-      rawProof.photos.some((p) => !isValidPhotoEntry(p))
-    ) {
-      return "missing_proof_photos";
+    const photoErr = validateDistinctPhotos(rawProof.photos);
+    if (photoErr !== null) {
+      return photoErr;
     }
     for (const hashKey of ["photoSha256", "photo_sha256", "sha256"] as const) {
       const hv = rawProof[hashKey];
@@ -3522,17 +3990,84 @@ function validateStructuredProofPayload(
         return "invalid_proof_photo_hash";
       }
     }
+    if (
+      "signatureId" in rawProof &&
+      "signature_id" in rawProof &&
+      rawProof.signatureId !== rawProof.signature_id
+    ) {
+      return "invalid_proof_signature";
+    }
+    const hasCamelExp = "expenseItems" in rawProof;
+    const hasSnakeExp = "expense_items" in rawProof;
+    if (
+      hasCamelExp &&
+      hasSnakeExp &&
+      rawProof.expenseItems !== undefined &&
+      rawProof.expense_items !== undefined &&
+      stableStringify(rawProof.expenseItems) !==
+        stableStringify(rawProof.expense_items)
+    ) {
+      return "invalid_proof_expense_items";
+    }
     hasProofBundle = true;
     photoCount = rawProof.photos.length;
     signatureId = rawProof.signatureId ?? rawProof.signature_id;
-    expenseItems = rawProof.expenseItems ?? rawProof.expense_items;
+    expenseItems = hasCamelExp ? rawProof.expenseItems : rawProof.expense_items;
+    if (expenseItems !== undefined) {
+      if (!Array.isArray(expenseItems)) {
+        return "invalid_proof_expense_items";
+      }
+      for (const item of expenseItems) {
+        if (
+          !isRecord(item) ||
+          !isNonEmptyString(item.type) ||
+          isPlaceholderValue(item.type)
+        ) {
+          return "invalid_proof_expense_items";
+        }
+        const hasCamelAmt =
+          "amountMinor" in item && item.amountMinor !== undefined;
+        const hasSnakeAmt =
+          "amount_minor" in item && item.amount_minor !== undefined;
+        if (
+          (!hasCamelAmt && !hasSnakeAmt) ||
+          (hasCamelAmt && hasSnakeAmt && item.amountMinor !== item.amount_minor)
+        ) {
+          return "invalid_proof_expense_items";
+        }
+        const rawAmt = hasCamelAmt ? item.amountMinor : item.amount_minor;
+        if (
+          typeof rawAmt !== "number" ||
+          !Number.isInteger(rawAmt) ||
+          rawAmt < 0
+        ) {
+          return "invalid_proof_expense_items";
+        }
+        const hasCamelAtt =
+          "attachmentId" in item && item.attachmentId !== undefined;
+        const hasSnakeAtt =
+          "attachment_id" in item && item.attachment_id !== undefined;
+        if (
+          (!hasCamelAtt && !hasSnakeAtt) ||
+          (hasCamelAtt &&
+            hasSnakeAtt &&
+            item.attachmentId !== item.attachment_id)
+        ) {
+          return "invalid_proof_expense_items";
+        }
+        const rawAtt = hasCamelAtt ? item.attachmentId : item.attachment_id;
+        if (!isValidReferenceId(rawAtt, { allowSyntheticTaskPrefix: true })) {
+          return "invalid_proof_expense_items";
+        }
+      }
+    }
   } else if (photosHolder !== undefined) {
-    if (
-      !Array.isArray(rawPhotos) ||
-      rawPhotos.length === 0 ||
-      rawPhotos.some((p) => !isValidPhotoEntry(p))
-    ) {
+    if (!Array.isArray(rawPhotos)) {
       return "missing_proof_photos";
+    }
+    const photoErr = validateDistinctPhotos(rawPhotos);
+    if (photoErr !== null) {
+      return photoErr;
     }
     hasProofBundle = true;
     photoCount = rawPhotos.length;
@@ -3894,10 +4429,7 @@ function validateCleanupCandidate(
         isRevokedStatusOrOfficial = true;
       }
     } else {
-      if (
-        ctx.field === "observed_server_or_recipient" &&
-        (hasUnknown || !hasRevoked)
-      ) {
+      if (hasUnknown || !hasRevoked) {
         return { error: "cleanup_session_not_revoked", revokedInWindow: false };
       }
       if (isBindingSummaryShape && revokedAtUs === null) {
@@ -4774,13 +5306,14 @@ function inspectStructuredPayloadObject(
 
     if (
       !options?.isAttachmentServerReadback &&
-      (field === "observed_server_or_recipient" ||
-        taskObj !== null ||
-        orderRec !== null) &&
       !hasOrderRefKey &&
       !hasExplicitStatus &&
       !hasReceiptStatus &&
-      !primaryOrderContainers.some((c) => "proof" in c || "photos" in c)
+      !primaryOrderContainers.some((c) => "proof" in c || "photos" in c) &&
+      !(
+        canonicalDetailKey in payload ||
+        snakeToCamelKey(canonicalDetailKey) in payload
+      )
     ) {
       return "unrelated_or_incomplete_order_payload";
     }
@@ -5956,9 +6489,41 @@ function inspectStructuredPayloadObject(
       return "sos_invalid_created_at";
     }
 
+    const VALID_DRIVER_SOS_TIMELINE_EVENTS = new Set<string>([
+      "sos_local_triggered",
+      "fleet_report_confirmed",
+      "server_received",
+      "incident_created",
+      "duty_alert_dispatched",
+      "duty_acknowledged",
+      "supplement_added",
+      "attachment_uploaded",
+      "attachment_scan_updated",
+      "ops_alert_rendered",
+      "false_alarm_dismissed",
+      "investigation_started",
+      "resolved",
+      "closed",
+    ]);
+    const VALID_DRIVER_SOS_TIMELINE_ACTOR_TYPES = new Set<string>([
+      "system",
+      "driver",
+      "ops",
+    ]);
+    const SOS_INDEPENDENT_ATTACHMENT_TIMELINE_EVENTS = new Set<string>([
+      "attachment_uploaded",
+      "attachment_scan_updated",
+    ]);
+
     if ("timeline" in payload && payload.timeline !== undefined) {
       if (!Array.isArray(payload.timeline)) {
         return "invalid_sos_timeline";
+      }
+      if (
+        field === "observed_server_or_recipient" &&
+        payload.timeline.length === 0
+      ) {
+        return "sos_timeline_incomplete";
       }
       const SOS_LIFECYCLE_STAGES = [
         "incident_created",
@@ -5975,6 +6540,11 @@ function inspectStructuredPayloadObject(
         { occUs: bigint; recUs: bigint }
       >();
       const seenTimelineIds = new Set<string>();
+      const attachmentUploadedAtById = new Map<string, bigint>();
+      const attachmentScanEvents: Array<{
+        attachmentId: string;
+        occUs: bigint;
+      }> = [];
       let dutyAckTimelineCount = 0;
       for (const entry of payload.timeline) {
         if (!isRecord(entry)) {
@@ -5999,6 +6569,42 @@ function inspectStructuredPayloadObject(
             return "sos_duplicate_timeline_id";
           }
           seenTimelineIds.add(trimmedTlId);
+        }
+        if (
+          "eventType" in entry &&
+          "event_type" in entry &&
+          entry.eventType !== entry.event_type
+        ) {
+          return "invalid_sos_timeline";
+        }
+        const rawEvType = entry.eventType ?? entry.event_type;
+        const evType =
+          typeof rawEvType === "string" ? rawEvType.trim().toLowerCase() : "";
+        if (!evType || !VALID_DRIVER_SOS_TIMELINE_EVENTS.has(evType)) {
+          return "invalid_sos_timeline";
+        }
+        if (evType === "false_alarm_dismissed") {
+          return "sos_false_alarm_dismissed";
+        }
+        if ("actorType" in entry || "actor_type" in entry) {
+          if (
+            "actorType" in entry &&
+            "actor_type" in entry &&
+            entry.actorType !== entry.actor_type
+          ) {
+            return "invalid_sos_timeline";
+          }
+          const rawActorTypeVal = entry.actorType ?? entry.actor_type;
+          const normActorTypeVal =
+            typeof rawActorTypeVal === "string"
+              ? rawActorTypeVal.trim().toLowerCase()
+              : "";
+          if (
+            !normActorTypeVal ||
+            !VALID_DRIVER_SOS_TIMELINE_ACTOR_TYPES.has(normActorTypeVal)
+          ) {
+            return "invalid_sos_timeline";
+          }
         }
         const nestedPayload = isRecord(entry.payload) ? entry.payload : null;
         const hasTimelineSosIdKey =
@@ -6034,6 +6640,8 @@ function inspectStructuredPayloadObject(
             return "sos_timeline_event_id_mismatch";
           }
         }
+        const isIndependentAttachmentEvent =
+          SOS_INDEPENDENT_ATTACHMENT_TIMELINE_EVENTS.has(evType);
         const rawOcc = entry.occurredAt ?? entry.occurred_at;
         const occUs = parseUtcTimestampUs(rawOcc);
         if (
@@ -6047,7 +6655,13 @@ function inspectStructuredPayloadObject(
           ) ||
           (origTrigUs !== null && occUs < origTrigUs) ||
           (sosTimeline?.emittedUs != null && occUs < sosTimeline.emittedUs) ||
-          (eventUpdatedAtUs !== null && occUs > eventUpdatedAtUs)
+          (isIndependentAttachmentEvent &&
+            ((srvRecvUs !== null && occUs < srvRecvUs) ||
+              (sosTimeline?.ingestedUs != null &&
+                occUs < sosTimeline.ingestedUs))) ||
+          (!isIndependentAttachmentEvent &&
+            eventUpdatedAtUs !== null &&
+            occUs > eventUpdatedAtUs)
         ) {
           return "sos_timeline_timestamp_invalid";
         }
@@ -6075,11 +6689,20 @@ function inspectStructuredPayloadObject(
         if (metaTsUs !== null && metaTsUs < recUs) {
           return "invalid_api_meta_timestamp";
         }
-        const rawEvType = entry.eventType ?? entry.event_type;
-        const evType =
-          typeof rawEvType === "string" ? rawEvType.trim().toLowerCase() : "";
-        if (evType === "false_alarm_dismissed") {
-          return "sos_false_alarm_dismissed";
+        if (isIndependentAttachmentEvent && nestedPayload !== null) {
+          const rawAttId =
+            nestedPayload.attachmentId ?? nestedPayload.attachment_id;
+          if (typeof rawAttId === "string" && rawAttId.trim() !== "") {
+            const attId = rawAttId.trim();
+            if (evType === "attachment_uploaded") {
+              const prevUp = attachmentUploadedAtById.get(attId);
+              if (prevUp === undefined || occUs < prevUp) {
+                attachmentUploadedAtById.set(attId, occUs);
+              }
+            } else {
+              attachmentScanEvents.push({ attachmentId: attId, occUs });
+            }
+          }
         }
         const tlContainers: Record<string, unknown>[] = nestedPayload
           ? [entry, nestedPayload]
@@ -6292,6 +6915,18 @@ function inspectStructuredPayloadObject(
           seenLifecycleStages.set(evType, { occUs, recUs });
         }
       }
+      if (
+        field === "observed_server_or_recipient" &&
+        dutyAckTimelineCount === 0
+      ) {
+        return "sos_timeline_missing_duty_acknowledged";
+      }
+      for (const scanEv of attachmentScanEvents) {
+        const uploadedAtUs = attachmentUploadedAtById.get(scanEv.attachmentId);
+        if (uploadedAtUs !== undefined && scanEv.occUs < uploadedAtUs) {
+          return "sos_timeline_timestamp_invalid";
+        }
+      }
       let prevOccUs: bigint | null = null;
       let prevRecUs: bigint | null = null;
       for (const stage of SOS_LIFECYCLE_STAGES) {
@@ -6343,20 +6978,50 @@ function inspectStructuredPayloadObject(
         return "invalid_driver_id";
       }
     }
+    const foreignPushKeys = [
+      "task",
+      "order",
+      "taskId",
+      "task_id",
+      "orderId",
+      "order_id",
+      "acceptedAt",
+      "accepted_at",
+      "accepted_at_utc",
+      "sosEventId",
+      "sos_event_id",
+      "bindingId",
+      "binding_id",
+      "revokedAt",
+      "revoked_at",
+      "permissions_detail",
+      "permissionsDetail",
+    ] as const;
     if (
-      !options?.isAttachmentServerReadback &&
-      field === "observed_server_or_recipient" &&
       !pushIdKeys.some((k) => k in payload) &&
-      rawTopStatus === undefined &&
-      !("deliveryStatus" in payload) &&
-      !("delivery_status" in payload) &&
-      !("deliveredAt" in payload) &&
-      !("delivered_at" in payload)
+      foreignPushKeys.some((k) => k in payload && payload[k] !== undefined)
     ) {
       return "unrelated_or_incomplete_push_payload";
     }
     if (
-      field === "observed_server_or_recipient" &&
+      !options?.isAttachmentServerReadback &&
+      !pushIdKeys.some((k) => k in payload) &&
+      rawTopStatus === undefined &&
+      !("deliveryStatus" in payload) &&
+      !("delivery_status" in payload) &&
+      !("pushStatus" in payload) &&
+      !("push_status" in payload) &&
+      !("deliveredAt" in payload) &&
+      !("delivered_at" in payload) &&
+      !("delivered_at_utc" in payload) &&
+      !("receivedAt" in payload) &&
+      !("received_at" in payload) &&
+      !("push_detail" in payload) &&
+      !("pushDetail" in payload)
+    ) {
+      return "unrelated_or_incomplete_push_payload";
+    }
+    if (
       rawTopStatus !== undefined &&
       !VALID_PUSH_READBACK_STATUSES.has(normalizedTopStatus) &&
       normalizedTopStatus !== "received"
@@ -6571,7 +7236,6 @@ function inspectStructuredPayloadObject(
         payload.session;
       if (
         !options?.isAttachmentServerReadback &&
-        field === "observed_server_or_recipient" &&
         singleNested === undefined &&
         !(
           "bindingId" in payload ||
@@ -6587,7 +7251,9 @@ function inspectStructuredPayloadObject(
           "bindingStatus" in payload ||
           "binding_status" in payload ||
           "sessionStatus" in payload ||
-          "session_status" in payload
+          "session_status" in payload ||
+          "cleanup_detail" in payload ||
+          "cleanupDetail" in payload
         )
       ) {
         return "unrelated_or_incomplete_cleanup_payload";
@@ -7000,7 +7666,7 @@ function isAllowedRedactedValue(value: unknown): boolean {
   if (typeof value === "string") {
     return /^\[REDACTED(?:_[A-Z0-9_]+)?\]$/.test(value.trim());
   }
-  if (Array.isArray(value) && value.length > 0) {
+  if (Array.isArray(value)) {
     return value.every(
       (item) =>
         typeof item === "string" &&
@@ -7190,18 +7856,15 @@ function redactDriverEvidenceTextInternal(
       `${prefix}[REDACTED]${suffix}`,
   );
   result = result.replace(
-    FORBIDDEN_LABELED_DEVICE_SECRET_UNQUOTED_GLOBAL_REGEX,
-    (_m, prefix: string) => `${prefix}[REDACTED]`,
-  );
-  result = result.replace(
     FORBIDDEN_CJK_LABELED_SECRET_QUOTED_GLOBAL_REGEX,
     (_m, prefix: string, _val: string, suffix: string) =>
       `${prefix}[REDACTED]${suffix}`,
   );
-  result = result.replace(
-    FORBIDDEN_CJK_LABELED_SECRET_UNQUOTED_GLOBAL_REGEX,
-    (_m, prefix: string) => `${prefix}[REDACTED]`,
-  );
+  const unquotedSecretSpans = findUnquotedLabeledSecretSpans(result);
+  for (let i = unquotedSecretSpans.length - 1; i >= 0; i -= 1) {
+    const span = unquotedSecretSpans[i]!;
+    result = `${result.slice(0, span.start)}[REDACTED]${result.slice(span.end)}`;
+  }
   result = result.replace(
     FORBIDDEN_LABELED_GPS_COORD_GLOBAL_REGEX,
     (_m, prefix: string, _val: string, suffix: string) =>
@@ -7310,15 +7973,7 @@ function scanStringForLeaks(
       "labeled_device_or_auth_secret",
     ],
     [
-      FORBIDDEN_LABELED_DEVICE_SECRET_UNQUOTED_REGEX,
-      "labeled_device_or_auth_secret",
-    ],
-    [
       FORBIDDEN_CJK_LABELED_SECRET_QUOTED_REGEX,
-      "labeled_device_or_auth_secret",
-    ],
-    [
-      FORBIDDEN_CJK_LABELED_SECRET_UNQUOTED_REGEX,
       "labeled_device_or_auth_secret",
     ],
     [FORBIDDEN_E164_PHONE_REGEX, "e164_phone"],
@@ -7342,6 +7997,13 @@ function scanStringForLeaks(
         category,
       });
     }
+  }
+  if (findUnquotedLabeledSecretSpans(text).length > 0) {
+    findings.push({
+      code: "SENSITIVE_DATA_LEAK",
+      path: fieldPath,
+      category: "labeled_device_or_auth_secret",
+    });
   }
 
   FORBIDDEN_GPS_COORDS_REGEX.lastIndex = 0;
@@ -11093,25 +11755,38 @@ export function evaluateLiveDriverEvidence(
                 photoRefs: new Set<string>(),
                 photoHashes: new Set<string>(),
               };
-        if (
-          (clientProof.photoRefs.size > 0 &&
-            serverProof.photoRefs.size > 0 &&
-            !setsHaveSameValues(
-              clientProof.photoRefs,
-              serverProof.photoRefs,
-            )) ||
-          (clientProof.photoHashes.size > 0 &&
-            serverProof.photoHashes.size > 0 &&
-            !setsHaveSameValues(
-              clientProof.photoHashes,
-              serverProof.photoHashes,
-            ))
+        const proofSources = [clientProof, serverProof, detailProof];
+        let hasProofSourceMismatch = false;
+        for (
+          let i = 0;
+          i < proofSources.length && !hasProofSourceMismatch;
+          i += 1
         ) {
+          for (
+            let j = i + 1;
+            j < proofSources.length && !hasProofSourceMismatch;
+            j += 1
+          ) {
+            const srcA = proofSources[i]!;
+            const srcB = proofSources[j]!;
+            if (
+              (srcA.photoRefs.size > 0 &&
+                srcB.photoRefs.size > 0 &&
+                !setsHaveSameValues(srcA.photoRefs, srcB.photoRefs)) ||
+              (srcA.photoHashes.size > 0 &&
+                srcB.photoHashes.size > 0 &&
+                !setsHaveSameValues(srcA.photoHashes, srcB.photoHashes))
+            ) {
+              hasProofSourceMismatch = true;
+            }
+          }
+        }
+        if (hasProofSourceMismatch) {
           pushError(
             "PROOF_PHOTO_CLIENT_SERVER_MISMATCH",
             "background_offline_sos_evidence",
             sPath,
-            `Scenario ${compositeKey} client and server proof photo references/hashes do not match.`,
+            `Scenario ${compositeKey} client, server, and proof_detail photo references/hashes do not match.`,
           );
         }
         const combinedRefs = new Set<string>([
@@ -12643,6 +13318,32 @@ export function evaluateLiveDriverEvidence(
                       photoRefs: srProof.photoRefs,
                       photoHashes: srProof.photoHashes,
                       explicitNullProof: srNullProof,
+                    });
+                  }
+                }
+                if (
+                  ref.scenario === "proof_photo_capture_and_readback" &&
+                  isRecord(parsedArtifact.proof_detail)
+                ) {
+                  const attDetailProof = extractProofPhotoArtifacts(
+                    parsedArtifact.proof_detail,
+                  );
+                  if (
+                    attDetailProof.photoRefs.size > 0 ||
+                    attDetailProof.photoHashes.size > 0
+                  ) {
+                    let platProofObs = proofObsByPlatform.get(ref.platform);
+                    if (!platProofObs) {
+                      platProofObs = [];
+                      proofObsByPlatform.set(ref.platform, platProofObs);
+                    }
+                    platProofObs.push({
+                      scenario: ref.scenario,
+                      path: `${ref.fieldPath}.proof_detail`,
+                      endUs: ref.utcEndUs,
+                      photoRefs: attDetailProof.photoRefs,
+                      photoHashes: attDetailProof.photoHashes,
+                      explicitNullProof: false,
                     });
                   }
                 }
