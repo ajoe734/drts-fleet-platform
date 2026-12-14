@@ -91,7 +91,7 @@ Supervisor 正常補配兩個 API 原檔後，`passenger-booking.service.ts` 用
 2. 確認叫車時以 `fareSnapshotId` 引用報價，無須再傳輪椅選項。`PassengerBookingService.createRide` 從該乘客的報價快照取用 `serviceSelection`。記下原單 `orderId`，在 Ops 一般派遣頁核對「輪椅需求」，由調度員手動指派合成車司 B。
 3. Driver 核對原單及所派任務，輸入車資並完程。乘客重整後仍應看見原單和輪椅需求，報價快照不變。Ops 讀回原單及唯一的司機任務，兩者均為 `completed` 且保留 `accessible=true`。核對任務的 `assignmentId`、`taskId` 與原指派一致。
 
-[三角色旅程](../../../tests/e2e/pax-review-shared-order-demo.spec.ts) 的兩案均以保留輪椅需求的報價建單並完程。逐列比對附件 `wheelchair-review-b-same-order-facts` 與 `A-ordinary-Ops-assign-facts`。兩案皆記錄 `autoTrialAssignmentUsed=false`，車輛為 `pax-review-vehicle-b`。
+下表列出同一項[輪椅預約測試](../../../tests/e2e/pax-review-shared-order-demo.spec.ts) 的兩次完程紀錄。請依每次執行的 `wheelchair-review-b-same-order-facts` 附件核對該列的四個 UUID。兩次紀錄均顯示 `serviceSelection.accessible=true`、`autoTrialAssignmentUsed=false` 和 `vehicleId=pax-review-vehicle-b`。
 
 | 環境與原始附件                                                                                                                                  | 報價快照 UUID                          | 訂單 UUID                              | 指派 UUID                              | 任務 UUID                              |
 | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- | -------------------------------------- | -------------------------------------- | -------------------------------------- |
