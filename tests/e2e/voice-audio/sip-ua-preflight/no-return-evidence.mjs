@@ -1,0 +1,474 @@
+import { createHash } from "node:crypto";
+import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+
+// The three #3866 digests are measured by the runner before staging.
+// The input WAVs are the exact outputs of #3850 audio.make_inputs.
+const pins = {
+  pbx_package_sha256:
+    "77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7",
+  pbx_package_manifest_sha256:
+    "38b941471bc23900be82f14260be7a832360c8ea822aad417d6a07eb173dbdbb",
+  timerfd_sha256:
+    "6f23b7da49173766de39cfb99009ea89a4f59ba22091501624fef0b0b4d2ada9",
+};
+const sources = {
+  "caller-first.wav":
+    "d5fff15d664054e5442d102f3c11a088a1f2b3ee50d6ac09f3e482edb17dee5f",
+  "caller-interrupt.wav":
+    "bf1261f9e3fc627eeb4c1418a67e0a84f11b187392b50e31c54dc751cff9f2f4",
+};
+const samples = 160;
+const rate = 8000;
+const minMarkers = 6;
+const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+
+function requireEvidence(condition, reason) {
+  if (!condition) throw new Error(reason);
+}
+
+function checkRunner(candidate, run) {
+  requireEvidence(
+    typeof candidate === "string" &&
+      /^[a-f0-9]{40}$/.test(candidate) &&
+      !/^0+$/.test(candidate) &&
+      candidate === run?.candidate_sha,
+    "Missing or wrong candidate SHA",
+  );
+  for (const [key, value] of Object.entries(pins)) {
+    requireEvidence(run[key] === value, "Missing or wrong " + key);
+  }
+  requireEvidence(run.ua_version === "2.17", "Missing or wrong UA version");
+  requireEvidence(
+    run.mode === "no-return" &&
+      Array.isArray(run.peer_options) &&
+      run.peer_options.length === 1 &&
+      run.peer_options[0] === "--no-return",
+    "Missing peer suppression",
+  );
+  requireEvidence(
+    run.caller_status === 1 &&
+      run.peer_status === 0 &&
+      run.capture_status === 0,
+    "Unexpected or missing exit status",
+  );
+}
+
+function readEvidence(path, limit) {
+  try {
+    const file = lstatSync(path);
+    if (
+      file.isFile() &&
+      file.nlink === 1 &&
+      file.size > 0 &&
+      file.size <= limit
+    ) {
+      return readFileSync(path);
+    }
+  } catch {
+    // Keep private paths and file contents out of diagnostics.
+  }
+  throw new Error("Missing, empty or invalid evidence file");
+}
+
+function parseJson(data) {
+  try {
+    return JSON.parse(data.toString("utf8"));
+  } catch {
+    throw new Error("Invalid evidence JSON");
+  }
+}
+
+function cleanupEvidence(data) {
+  const peer = parseJson(data);
+  const keys = ["pbx_channel_sha256", "bridge_sha256", "external_media_sha256"];
+  const hashes = keys.map((key) => peer?.[key]);
+  requireEvidence(
+    peer?.cleanup === "verified" &&
+      new Set(hashes).size === keys.length &&
+      hashes.every(
+        (hash) =>
+          typeof hash === "string" &&
+          /^[a-f0-9]{64}$/.test(hash) &&
+          !/^0+$/.test(hash) &&
+          hash !== sha256(""),
+      ),
+    "Missing PBX cleanup or correlation",
+  );
+  // peer.json is the flat json.dump object from pbx_peer.run. Reject duplicate
+  // cleanup keys and unrelated data instead of exporting the original object.
+  requireEvidence(
+    Object.keys(peer).length === 4 && data.toString().split(":").length === 5,
+    "Ambiguous peer evidence",
+  );
+  return peer;
+}
+
+function captureCount(log) {
+  const lines = log.toString("utf8").trimEnd().split("\n");
+  const counts = lines.filter((line) => line.includes("captured"));
+  const drops = lines.filter((line) => line.includes("dropped"));
+  requireEvidence(
+    lines.some((line) => line.startsWith("tcpdump: listening on lo,")) &&
+      drops.length === 1 &&
+      drops[0] === "0 packets dropped by kernel" &&
+      counts.length === 1 &&
+      /^[1-9]\d* packets captured$/.test(counts[0]),
+    "Missing or inconsistent capture counters",
+  );
+  return Number.parseInt(counts[0], 10);
+}
+
+// Same 20 ms spectral test as audio.has_tone. A single forbidden frame
+// invalidates the control even though the caller needs three to interrupt.
+function hasTone(frame, hz) {
+  let real = 0,
+    imag = 0,
+    energy = 0;
+  for (const [i, value] of frame.entries()) {
+    if (Math.abs(value) >= 32000) return false;
+    const phase = (2 * Math.PI * hz * i) / rate;
+    real += value * Math.cos(phase);
+    imag += value * Math.sin(phase);
+    energy += value * value;
+  }
+  return (
+    energy > samples * 500 ** 2 &&
+    real ** 2 + imag ** 2 >= 0.35 * samples * energy
+  );
+}
+
+function firstMarker(frame) {
+  requireEvidence(!hasTone(frame, 700), "Unexpected second caller WAV");
+  requireEvidence(!hasTone(frame, 950), "Unexpected return marker");
+  return Number(hasTone(frame, 450));
+}
+
+function verifyIngress(wav) {
+  // Python wave writes an uncompressed PCM header followed by one data chunk.
+  requireEvidence(
+    wav.length > 44 &&
+      (wav.length - 44) % (2 * samples) === 0 &&
+      wav.toString("latin1", 0, 4) === "RIFF" &&
+      wav.readUInt32LE(4) === wav.length - 8 &&
+      wav.toString("latin1", 8, 16) === "WAVEfmt " &&
+      wav.readUInt32LE(16) === 16 &&
+      wav.readUInt16LE(20) === 1 &&
+      wav.readUInt16LE(22) === 1 &&
+      wav.readUInt32LE(24) === rate &&
+      wav.readUInt32LE(28) === rate * 2 &&
+      wav.readUInt16LE(32) === 2 &&
+      wav.readUInt16LE(34) === 16 &&
+      wav.toString("latin1", 36, 40) === "data" &&
+      wav.readUInt32LE(40) === wav.length - 44,
+    "Invalid PBX ingress WAV",
+  );
+  let first = 0;
+  const frame = new Int16Array(samples);
+  for (let at = 44; at < wav.length; at += 2 * samples) {
+    for (let i = 0; i < samples; i++) frame[i] = wav.readInt16LE(at + 2 * i);
+    first += firstMarker(frame);
+  }
+  requireEvidence(
+    first >= minMarkers,
+    "Missing first caller WAV in PBX ingress",
+  );
+  return first;
+}
+
+function ulaw(byte) {
+  const code = byte ^ 255;
+  const magnitude = (((code & 15) << 3) + 132) << ((code >> 4) & 7);
+  return code & 128 ? 132 - magnitude : magnitude - 132;
+}
+
+// Read the original tcpdump -i lo -s 0 output, never a detached list of
+// claimed markers. Restrict parsing to Linux classic PCAP, Ethernet, IPv4/UDP.
+function* datagrams(pcap) {
+  requireEvidence(
+    pcap.length >= 24 &&
+      pcap.readUInt32LE(0) === 0xa1b2c3d4 &&
+      pcap.readUInt16LE(4) === 2 &&
+      pcap.readUInt16LE(6) === 4 &&
+      pcap.readUInt32LE(20) === 1,
+    "Unsupported PCAP header",
+  );
+  let previous = 0;
+  for (let offset = 24; offset < pcap.length; ) {
+    requireEvidence(offset + 16 <= pcap.length, "Truncated PCAP record");
+    const usec = pcap.readUInt32LE(offset + 4);
+    const time = pcap.readUInt32LE(offset) * 1e6 + usec;
+    const length = pcap.readUInt32LE(offset + 8);
+    requireEvidence(
+      usec < 1e6 &&
+        time >= previous &&
+        length === pcap.readUInt32LE(offset + 12) &&
+        length >= 42 &&
+        length <= pcap.readUInt32LE(16) &&
+        offset + 16 + length <= pcap.length,
+      "Invalid PCAP timestamp or packet length",
+    );
+    previous = time;
+    offset += 16;
+    const packet = pcap.subarray(offset, offset + length);
+    offset += length;
+    requireEvidence(
+      packet.readUInt16BE(12) === 0x0800 &&
+        packet[14] === 0x45 &&
+        packet.readUInt16BE(16) === length - 14 &&
+        !(packet.readUInt16BE(20) & 0x3fff) &&
+        packet[23] === 17 &&
+        packet.readUInt32BE(26) === 0x7f000001 &&
+        packet.readUInt32BE(30) === 0x7f000001 &&
+        packet.readUInt16BE(38) === length - 34,
+      "Expected complete loopback UDP",
+    );
+    yield {
+      time,
+      src: packet.readUInt16BE(34),
+      dst: packet.readUInt16BE(36),
+      data: packet.subarray(42),
+    };
+  }
+}
+
+function signal(dialog, { src, dst, data, time }) {
+  const [headers, body = ""] = data.toString("latin1").split("\r\n\r\n");
+  const [start, ...lines] = headers.split("\r\n");
+  const ids = lines.filter((line) => /^(?:Call-ID|i):/i.test(line));
+  const sequences = lines.filter((line) => /^CSeq:/i.test(line));
+  const id = ids[0]?.split(":").slice(1).join(":").trim();
+  const seq = /^CSeq:\s*(\d+)\s+(INVITE|ACK|BYE)$/i.exec(sequences[0]);
+  requireEvidence(
+    ids.length === 1 &&
+      id &&
+      sequences.length === 1 &&
+      seq &&
+      Number(seq[1]) < 2 ** 31,
+    "Missing or ambiguous SIP headers",
+  );
+  const [, number, method] = seq;
+  dialog.id ??= sha256(id);
+  requireEvidence(dialog.id === sha256(id), "Multiple SIP dialogs");
+  const status = /^SIP\/2\.0 (\d{3}) /.exec(start)?.[1];
+  requireEvidence(
+    status
+      ? src === 15060 && dst === 15061
+      : src === 15061 &&
+          dst === 15060 &&
+          start.startsWith(method + " ") &&
+          start.endsWith(" SIP/2.0"),
+    "Unexpected SIP direction or method",
+  );
+  if (method === "INVITE" && status?.startsWith("1")) {
+    requireEvidence(
+      dialog.step === 1 && number === dialog.invite,
+      "Unexpected provisional response",
+    );
+    return;
+  }
+  const expected = ["INVITE", "INVITE 200", "ACK", "BYE", "BYE 200"];
+  requireEvidence(
+    expected[dialog.step] === (status ? method + " " + status : method),
+    "Unexpected SIP transaction",
+  );
+  if (method === "INVITE") {
+    const media = body.split("\r\n").filter((line) => line.startsWith("m="));
+    const audio = /^m=audio (\d+) RTP\/AVP 0(?: \d+)*$/.exec(media[0]);
+    requireEvidence(media.length === 1 && audio, "Invalid SDP audio profile");
+    if (!status) {
+      requireEvidence(
+        start === "INVITE sip:media-spike@127.0.0.1:15060 SIP/2.0" &&
+          audio[1] === "16000",
+        "Unexpected SIP target or caller port",
+      );
+      dialog.invite = number;
+    } else {
+      dialog.port = Number(audio[1]);
+      requireEvidence(
+        dialog.port >= 16010 && dialog.port <= 16019,
+        "Unexpected PBX port",
+      );
+    }
+  }
+  if (method === "ACK") dialog.ack = time;
+  if (method === "BYE" && !status) {
+    requireEvidence(Number(number) > Number(dialog.invite), "Invalid BYE CSeq");
+    dialog.bye = time;
+    dialog.disconnect = number;
+  }
+  requireEvidence(
+    number === (method === "BYE" ? dialog.disconnect : dialog.invite),
+    "SIP CSeq mismatch",
+  );
+  dialog.step++;
+}
+
+function rtp(stream, { data, time }, outgoing) {
+  requireEvidence(
+    data.length === 12 + samples && data[0] === 0x80 && (data[1] & 127) === 0,
+    "Expected 160-byte PCMU RTP",
+  );
+  const ssrc = data.readUInt32BE(8);
+  const seq = data.readUInt16BE(2);
+  const timestamp = data.readUInt32BE(4);
+  if (stream.packets) {
+    requireEvidence(
+      stream.ssrc === ssrc &&
+        seq === ((stream.lastSeq + 1) & 65535) &&
+        timestamp === (stream.lastTs + samples) >>> 0,
+      "RTP loss, reorder, duplicate or stream change",
+    );
+    const delta = Math.abs((time - stream.lastTime) / 1000 - 20);
+    stream.jitter += (delta - stream.jitter) / 16;
+  } else {
+    Object.assign(stream, {
+      ssrc,
+      firstSeq: seq,
+      firstTs: timestamp,
+      firstTime: time,
+    });
+  }
+  Object.assign(stream, { lastSeq: seq, lastTs: timestamp, lastTime: time });
+  stream.packets++;
+  const frame = Int16Array.from(data.subarray(12), ulaw);
+  if (outgoing) stream.first += firstMarker(frame);
+  else
+    requireEvidence(
+      frame.every((sample) => sample === 0),
+      "Return audio on wire",
+    );
+}
+
+function verifyTrace(pcap, count) {
+  const dialog = { step: 0 };
+  const sent = { packets: 0, first: 0, jitter: 0 };
+  const returned = { packets: 0, jitter: 0 };
+  let records = 0;
+  for (const packet of datagrams(pcap)) {
+    records++;
+    const { src, dst, data, time } = packet;
+    if (src === 15060 || dst === 15060) {
+      signal(dialog, packet);
+      continue;
+    }
+    const port = dialog.port;
+    // tcpdump includes adjacent RTCP ports. Never discard an RTP packet
+    // merely because the payload looks like a control report.
+    if (
+      (src === 16001 && dst === port + 1) ||
+      (src === port + 1 && dst === 16001)
+    ) {
+      requireEvidence(
+        data.length >= 8 &&
+          data[0] >> 6 === 2 &&
+          [200, 201, 203].includes(data[1]),
+        "Unexpected RTCP packet",
+      );
+      continue;
+    }
+    const outgoing = src === 16000 && dst === port;
+    requireEvidence(
+      dialog.step === 3 &&
+        time > dialog.ack &&
+        (outgoing || (src === port && dst === 16000)),
+      "Unexpected RTP flow or call window",
+    );
+    rtp(outgoing ? sent : returned, packet, outgoing);
+  }
+  requireEvidence(
+    records === count && dialog.step === 5,
+    "Capture count or SIP teardown mismatch",
+  );
+  requireEvidence(sent.first >= minMarkers, "Missing first caller WAV on wire");
+  // caller.wait(..., "duplex media", 7) runs between ACK and cleanup BYE.
+  // noVad keeps the caller clock running after the 30-frame first clip.
+  const duration = dialog.bye - dialog.ack;
+  requireEvidence(
+    duration >= 7e6 &&
+      duration < 23e6 &&
+      sent.packets >= 350 &&
+      sent.lastTime - sent.firstTime >= 6.9e6,
+    "Incomplete duplex wait",
+  );
+  return {
+    call_id_sha256: dialog.id,
+    caller_to_pbx: sent,
+    pbx_to_caller: returned,
+  };
+}
+
+// The caller supplies a trusted runner record independently of the private
+// directory. run-hosted.sh currently keeps several of these values only in RAM.
+export function verifyNoReturnEvidence(directory, candidate, run) {
+  checkRunner(candidate, run);
+  let names;
+  try {
+    if (
+      typeof directory === "string" &&
+      realpathSync(directory) === directory
+    ) {
+      names = readdirSync(directory);
+    }
+  } catch {
+    // Report only the missing artifact type.
+  }
+  requireEvidence(names, "Missing private run directory");
+  requireEvidence(
+    !["ua.json", "ua-return.wav", "summary.json"].some((name) =>
+      names.includes(name),
+    ),
+    "Contradictory baseline artifacts",
+  );
+
+  const hashes = {};
+  function read(name, limit = 16384) {
+    requireEvidence(names.includes(name), "Missing " + name);
+    const data = readEvidence(join(directory, name), limit);
+    const expected = sources[name] ?? run.file_sha256?.[name];
+    hashes[name] = sha256(data);
+    requireEvidence(
+      expected === hashes[name],
+      "Missing or wrong SHA-256 for " + name,
+    );
+    return data;
+  }
+  requireEvidence(
+    read("caller.log").equals(Buffer.from("duplex media: timeout\n")),
+    "Wrong caller timeout",
+  );
+  const count = captureCount(read("capture.log"));
+  const pbx = cleanupEvidence(read("peer.json"));
+  for (const name of Object.keys(sources)) read(name);
+  const ingress = verifyIngress(read("pbx-ingress.wav", 1024 * 1024));
+  const trace = verifyTrace(read("sip-rtp.pcap", 50 * 1024 * 1024), count);
+  return {
+    evidence_class: "media_only_deterministic",
+    verification: "offline_no_return",
+    hosted: "not_run",
+    live_d2_passes: 0,
+    candidate_sha: candidate,
+    ...pins,
+    file_sha256: hashes,
+    ingress_first_markers: ingress,
+    trace,
+    pbx,
+  };
+}
+
+if (import.meta.main) {
+  try {
+    const [, , directory, candidate, receipt] = process.argv;
+    requireEvidence(
+      process.argv.length === 5,
+      "Expected RUN_DIR CANDIDATE_SHA RUNNER_RECORD",
+    );
+    const run = parseJson(readEvidence(receipt, 16384));
+    console.log(
+      JSON.stringify(verifyNoReturnEvidence(directory, candidate, run)),
+    );
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}
