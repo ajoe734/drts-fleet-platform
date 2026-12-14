@@ -6,6 +6,7 @@ import { useSearchParams } from "next/navigation";
 import { formatDateTime, usePlatformAdminClient } from "@/lib/admin-client";
 import { useTranslation } from "@/lib/i18n";
 import { formatPlatformCodeLabel } from "@/lib/localized-labels";
+import { usePlatformAdminAuthority } from "@/lib/platform-admin-authority";
 import { getRuntimeOpsConsoleOrigin } from "@/lib/runtime-config";
 import { t as translateKey } from "@/lib/translations";
 import type { Locale } from "@/lib/translations";
@@ -36,17 +37,26 @@ import {
   type CanvasTone,
 } from "@drts/ui-web";
 import {
+  DEFAULT_FLEET_FILTER,
   OPS_LINK_ACTIONS,
   actionLabel,
+  buildBlockedDriversCsv,
   describeActionFailure,
   describeExclusivityOperatorBinding,
   dispatchFlagForAction,
+  filterFleetContracts,
+  filterFleetDeviceBindings,
+  filterFleetDrivers,
+  filterFleetExclusivities,
+  filterFleetOffboardingVehicles,
+  filterFleetVehicles,
   isSupportedAction,
   makeAction,
   resolveCrossAppHref,
   resolveEmptyReason,
   vehicleDispatchAction,
   type ActionFailure,
+  type FleetFilterState,
   type GovernedDriverRecord,
   type GovernedVehicleRecord,
 } from "./fleet-governance";
@@ -224,6 +234,40 @@ const stepperRowStyle: CSSProperties = {
   gap: 0,
   alignItems: "center",
   padding: "6px 0",
+};
+
+const filterBarStyle: CSSProperties = {
+  display: "flex",
+  flexWrap: "wrap",
+  gap: 8,
+  alignItems: "center",
+  padding: "10px 12px",
+  marginBottom: 12,
+  borderRadius: 8,
+  border: `1px solid ${theme.border}`,
+  background: theme.surfaceLo,
+};
+
+const filterInputStyle: CSSProperties = {
+  flex: "1 1 220px",
+  minWidth: 180,
+  padding: "6px 10px",
+  borderRadius: 6,
+  border: `1px solid ${theme.border}`,
+  background: theme.surface,
+  color: theme.text,
+  fontSize: 12.5,
+  fontFamily: "inherit",
+};
+
+const filterSelectStyle: CSSProperties = {
+  padding: "6px 10px",
+  borderRadius: 6,
+  border: `1px solid ${theme.border}`,
+  background: theme.surface,
+  color: theme.text,
+  fontSize: 12.5,
+  fontFamily: "inherit",
 };
 
 function formatFreshness(
@@ -463,6 +507,8 @@ function openExternal(href: string) {
 export default function FleetPage() {
   const { locale, t } = useTranslation();
   const client = usePlatformAdminClient();
+  const authority = usePlatformAdminAuthority();
+  const actorId = authority.actorId?.trim() || "platform-admin-web";
   const searchParams = useSearchParams();
   const queryTab = TAB_QUERY_ALIAS[searchParams.get("tab") ?? ""] ?? "vehicles";
   const previewEmptyReason = searchParams.get(
@@ -470,6 +516,9 @@ export default function FleetPage() {
   ) as EmptyReason | null;
 
   const [activeTab, setActiveTab] = useState<TabKey>(queryTab);
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
+  const [filterQuery, setFilterQuery] = useState(DEFAULT_FLEET_FILTER.query);
+  const [filterStatus, setFilterStatus] = useState(DEFAULT_FLEET_FILTER.status);
   const [vehicles, setVehicles] = useState<GovernedVehicleRecord[]>([]);
   const [drivers, setDrivers] = useState<GovernedDriverRecord[]>([]);
   const [contracts, setContracts] = useState<GovernedContractRecord[]>([]);
@@ -740,7 +789,7 @@ export default function FleetPage() {
               return;
             }
             await client.approveExclusivity(context.exclusivity.vehicleId, {
-              reviewerId: "platform-admin-web",
+              reviewerId: actorId,
               ...(context.exclusivity.exclusiveOperatorId
                 ? {
                     exclusiveOperatorId:
@@ -755,18 +804,35 @@ export default function FleetPage() {
               return;
             }
             await client.rejectExclusivity(context.exclusivity.vehicleId, {
-              reviewerId: "platform-admin-web",
+              reviewerId: actorId,
               reason,
             });
             await loadFleet();
             break;
-          case "initiate_offboarding":
-            if (context.kind !== "offboarding") {
+          case "initiate_offboarding": {
+            let targetVehicleId: string | null = null;
+            if (context.kind === "offboarding") {
+              targetVehicleId = context.vehicle.vehicleId;
+            } else if (context.kind === "page") {
+              const candidateVehicle =
+                vehicles.find(
+                  (vehicle) =>
+                    vehicle.supplyLifecycle.offboarding.status === "none",
+                ) ?? vehicles[0];
+              const promptedVehicleId = window.prompt(
+                t("fleetUi.vehicleIdPrompt"),
+                candidateVehicle?.vehicleId ?? "",
+              );
+              if (!promptedVehicleId?.trim()) {
+                return;
+              }
+              targetVehicleId = promptedVehicleId.trim();
+            } else {
               return;
             }
-            await client.initiateVehicleOffboarding(context.vehicle.vehicleId, {
+            await client.initiateVehicleOffboarding(targetVehicleId, {
               reason: reason ?? "governance_offboarding",
-              requestedBy: "platform-admin-web",
+              requestedBy: actorId,
               debrandingRequired: true,
               debrandingDueAt: new Date(Date.now() + 7 * 86400_000)
                 .toISOString()
@@ -774,6 +840,7 @@ export default function FleetPage() {
             });
             await loadFleet();
             break;
+          }
           case "complete_debranding":
             if (context.kind !== "offboarding") {
               return;
@@ -825,7 +892,7 @@ export default function FleetPage() {
         setBusyAction(null);
       }
     },
-    [client, loadFleet, locale, resolveOpsHref, t, vehicles],
+    [actorId, client, loadFleet, locale, resolveOpsHref, t, vehicles],
   );
 
   const tabLabels: Record<TabKey, string> =
@@ -884,6 +951,136 @@ export default function FleetPage() {
     exclusivity: exclusivities.length,
     offboarding: offboardingVehicles.length,
   };
+
+  const activeFilter: FleetFilterState = useMemo(
+    () => ({ query: filterQuery, status: filterStatus }),
+    [filterQuery, filterStatus],
+  );
+  const hasActiveFilter =
+    filterQuery.trim().length > 0 || filterStatus !== "all";
+
+  const filteredVehicles = useMemo(
+    () => filterFleetVehicles(vehicles, activeFilter),
+    [vehicles, activeFilter],
+  );
+  const filteredDrivers = useMemo(
+    () => filterFleetDrivers(drivers, activeFilter),
+    [drivers, activeFilter],
+  );
+  const filteredContracts = useMemo(
+    () => filterFleetContracts(contracts, activeFilter),
+    [contracts, activeFilter],
+  );
+  const filteredBindings = useMemo(
+    () => filterFleetDeviceBindings(activeBindings, activeFilter),
+    [activeBindings, activeFilter],
+  );
+  const filteredExclusivities = useMemo(
+    () => filterFleetExclusivities(exclusivities, activeFilter),
+    [exclusivities, activeFilter],
+  );
+  const filteredOffboardingVehicles = useMemo(
+    () => filterFleetOffboardingVehicles(offboardingVehicles, activeFilter),
+    [offboardingVehicles, activeFilter],
+  );
+
+  const filteredTabCounts: Record<TabKey, number> = {
+    vehicles: filteredVehicles.length,
+    drivers: filteredDrivers.length,
+    contracts: filteredContracts.length,
+    device_binding: filteredBindings.length,
+    exclusivity: filteredExclusivities.length,
+    offboarding: filteredOffboardingVehicles.length,
+  };
+
+  const clearFilters = useCallback(() => {
+    setFilterQuery(DEFAULT_FLEET_FILTER.query);
+    setFilterStatus(DEFAULT_FLEET_FILTER.status);
+  }, []);
+
+  const handleExportBlockedDrivers = useCallback(() => {
+    if (blockedDrivers.length === 0) {
+      return;
+    }
+    const csv = buildBlockedDriversCsv(blockedDrivers);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `fleet-blocked-drivers-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(url);
+  }, [blockedDrivers]);
+
+  const statusFilterOptions = useMemo<Array<{ value: string; label: string }>>(
+    () => {
+      const base = [{ value: "all", label: t("fleetUi.filterStatusAll") }];
+      switch (activeTab) {
+        case "vehicles":
+          return [
+            ...base,
+            {
+              value: "dispatchable",
+              label: t("fleetUi.filterStatus.dispatchable"),
+            },
+            { value: "blocked", label: t("fleetUi.filterStatus.blocked") },
+            {
+              value: "insurance_expired",
+              label: t("fleetUi.filterStatus.insuranceExpired"),
+            },
+            {
+              value: "exclusivity_pending",
+              label: t("fleetUi.filterStatus.exclusivityPending"),
+            },
+          ];
+        case "drivers":
+          return [
+            ...base,
+            { value: "active", label: t("fleetUi.filterStatus.active") },
+            { value: "suspended", label: t("fleetUi.filterStatus.suspended") },
+            { value: "retired", label: t("fleetUi.filterStatus.retired") },
+            { value: "blocked", label: t("fleetUi.filterStatus.blocked") },
+          ];
+        case "contracts":
+          return [
+            ...base,
+            { value: "active", label: t("fleetUi.filterStatus.active") },
+            { value: "pending", label: t("fleetUi.filterStatus.pending") },
+            { value: "expired", label: t("fleetUi.filterStatus.expired") },
+            {
+              value: "terminated",
+              label: t("fleetUi.filterStatus.terminated"),
+            },
+          ];
+        case "device_binding":
+          return [
+            ...base,
+            { value: "active", label: t("fleetUi.filterStatus.active") },
+            { value: "revoked", label: t("fleetUi.filterStatus.revoked") },
+          ];
+        case "exclusivity":
+          return [
+            ...base,
+            { value: "draft", label: t("fleetUi.filterStatus.draft") },
+            { value: "pending", label: t("fleetUi.filterStatus.pending") },
+            { value: "approved", label: t("fleetUi.filterStatus.approved") },
+            { value: "rejected", label: t("fleetUi.filterStatus.rejected") },
+          ];
+        case "offboarding":
+          return [
+            ...base,
+            {
+              value: "debranding_pending",
+              label: t("fleetUi.filterStatus.debrandingPending"),
+            },
+            { value: "completed", label: t("fleetUi.filterStatus.completed") },
+          ];
+      }
+    },
+    [activeTab, t],
+  );
 
   const pageActions = useMemo<Record<TabKey, ResourceActionDescriptor[]>>(
     () => ({
@@ -963,7 +1160,8 @@ export default function FleetPage() {
     previewEmptyReason,
     envelopeEmptyReason,
     loadError,
-    itemCount: tabCounts[activeTab],
+    itemCount: filteredTabCounts[activeTab],
+    totalItemCount: tabCounts[activeTab],
   });
 
   const activePageActions = pageActions[activeTab];
@@ -1008,18 +1206,20 @@ export default function FleetPage() {
               enabled && busyAction === `${descriptor.action}:${keyBase}`;
             const title = enabled
               ? undefined
-              : !supported
-                ? t("fleetUi.actionNotWired")
-                : opsLinkUnavailable
-                  ? t("fleetUi.opsConsoleNotConfigured")
-                  : descriptor.disabledReasonCode
-                    ? t("fleetUi.actionBlockedBy", {
-                        reason: formatPlatformCodeLabel(
-                          locale,
-                          descriptor.disabledReasonCode,
-                        ),
-                      })
-                    : t("fleetUi.unavailable");
+              : descriptor.action === "advance_offboarding_step"
+                ? t("fleetUi.offboardingAdvanceNotProvisioned")
+                : !supported
+                  ? t("fleetUi.actionNotWired")
+                  : opsLinkUnavailable
+                    ? t("fleetUi.opsConsoleNotConfigured")
+                    : descriptor.disabledReasonCode
+                      ? t("fleetUi.actionBlockedBy", {
+                          reason: formatPlatformCodeLabel(
+                            locale,
+                            descriptor.disabledReasonCode,
+                          ),
+                        })
+                      : t("fleetUi.unavailable");
             return (
               <span key={`${descriptor.action}-${index}`} title={title}>
                 <CanvasBtn
@@ -1511,18 +1711,26 @@ export default function FleetPage() {
     switch (activeTab) {
       case "vehicles":
         return (
-          <CanvasTable theme={theme} columns={vehicleColumns} rows={vehicles} />
+          <CanvasTable
+            theme={theme}
+            columns={vehicleColumns}
+            rows={filteredVehicles}
+          />
         );
       case "drivers":
         return (
-          <CanvasTable theme={theme} columns={driverColumns} rows={drivers} />
+          <CanvasTable
+            theme={theme}
+            columns={driverColumns}
+            rows={filteredDrivers}
+          />
         );
       case "contracts":
         return (
           <CanvasTable
             theme={theme}
             columns={contractColumns}
-            rows={contracts}
+            rows={filteredContracts}
           />
         );
       case "device_binding":
@@ -1530,7 +1738,7 @@ export default function FleetPage() {
           <CanvasTable
             theme={theme}
             columns={bindingColumns}
-            rows={activeBindings}
+            rows={filteredBindings}
           />
         );
       case "exclusivity":
@@ -1538,7 +1746,7 @@ export default function FleetPage() {
           <CanvasTable
             theme={theme}
             columns={exclusivityColumns}
-            rows={exclusivities}
+            rows={filteredExclusivities}
           />
         );
       case "offboarding":
@@ -1546,7 +1754,7 @@ export default function FleetPage() {
           <CanvasTable
             theme={theme}
             columns={offboardingColumns}
-            rows={offboardingVehicles}
+            rows={filteredOffboardingVehicles}
           />
         );
       default:
@@ -1561,6 +1769,7 @@ export default function FleetPage() {
       style={tabButtonStyle(activeTab === tab)}
       onClick={() => {
         setActiveTab(tab);
+        setFilterStatus(DEFAULT_FLEET_FILTER.status);
         updateUrlForTab(tab);
       }}
     >
@@ -1601,11 +1810,14 @@ export default function FleetPage() {
         activeTab={tabs[TAB_ORDER.indexOf(activeTab)]}
         actions={
           <>
-            <span title={t("fleetUi.filterReserved")}>
-              <CanvasBtn theme={theme} icon="filter" disabled>
-                {t("fleetUi.filter")}
-              </CanvasBtn>
-            </span>
+            <CanvasBtn
+              theme={theme}
+              icon="filter"
+              variant={filtersExpanded || hasActiveFilter ? "primary" : "secondary"}
+              onClick={() => setFiltersExpanded((prev) => !prev)}
+            >
+              {filtersExpanded ? t("fleetUi.filterHide") : t("fleetUi.filter")}
+            </CanvasBtn>
             {activeHeaderActions.length > 0
               ? renderActionButtons(activeHeaderActions, {
                   kind: "page",
@@ -1701,11 +1913,13 @@ export default function FleetPage() {
             })}
             body={t("fleetUi.blockedDriversBody")}
             actions={
-              <span title={t("fleetUi.filterReserved")}>
-                <CanvasBtn theme={theme} variant="secondary" disabled>
-                  {t("fleetUi.exportList")}
-                </CanvasBtn>
-              </span>
+              <CanvasBtn
+                theme={theme}
+                variant="secondary"
+                onClick={handleExportBlockedDrivers}
+              >
+                {t("fleetUi.exportList")}
+              </CanvasBtn>
             }
           />
         ) : null}
@@ -1792,6 +2006,50 @@ export default function FleetPage() {
             freshness: activeFreshnessLabel,
           })}
         >
+          {filtersExpanded ? (
+            <div
+              style={filterBarStyle}
+              role="search"
+              aria-label={t("fleetUi.filter")}
+            >
+              <input
+                type="text"
+                style={filterInputStyle}
+                value={filterQuery}
+                onChange={(event) => setFilterQuery(event.target.value)}
+                placeholder={t("fleetUi.filterSearchPlaceholder")}
+                aria-label={t("fleetUi.filterSearchPlaceholder")}
+              />
+              <select
+                style={filterSelectStyle}
+                value={filterStatus}
+                onChange={(event) => setFilterStatus(event.target.value)}
+                aria-label={t("fleetUi.filterStatusAll")}
+              >
+                {statusFilterOptions.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+              {hasActiveFilter ? (
+                <CanvasBtn
+                  theme={theme}
+                  size="xs"
+                  variant="secondary"
+                  onClick={clearFilters}
+                >
+                  {t("fleetUi.filterClear")}
+                </CanvasBtn>
+              ) : null}
+              <span style={secondaryCellTextStyle}>
+                {t("fleetUi.filterSummary", {
+                  shown: filteredTabCounts[activeTab],
+                  total: tabCounts[activeTab],
+                })}
+              </span>
+            </div>
+          ) : null}
           {activeEmptyReason && emptyConfig ? (
             <div style={emptyPanelStyle(emptyConfig.tone)}>
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -1812,6 +2070,15 @@ export default function FleetPage() {
                 >
                   {activeRefreshMetadata?.dataFreshness ?? "fresh"}
                 </CanvasPill>
+                {activeEmptyReason === "filtered_empty" && hasActiveFilter ? (
+                  <CanvasBtn
+                    theme={theme}
+                    variant="secondary"
+                    onClick={clearFilters}
+                  >
+                    {t("fleetUi.filterClear")}
+                  </CanvasBtn>
+                ) : null}
                 <CanvasBtn theme={theme} onClick={() => void loadFleet()}>
                   {t("fleetUi.refreshTab")}
                 </CanvasBtn>

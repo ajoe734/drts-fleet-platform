@@ -17,7 +17,7 @@ import {
   buildCanvasTheme,
   type CanvasTableColumn,
 } from "@drts/ui-web";
-import { getOpsClient } from "@/lib/api-client";
+import { getOpsClient } from "../../lib/api-client";
 import { OpsLeaveTypeChip } from "./leave-chips";
 import {
   LeaveConflictView,
@@ -26,8 +26,9 @@ import {
 import { LeaveDetailView } from "./leave-detail-view";
 import { LeaveHistoryView } from "./leave-history-view";
 import { LeaveShiftImpactView } from "./leave-shift-impact-view";
-import { fmtTaipei, formatLeaveRangeZh, type OpsLeaveRow } from "./leave-types";
-import { LEAVE_OPS_COPY, tLeave } from "./translations";
+import { fmtTaipei, formatLeaveRange, formatLeaveRangeZh, type OpsLeaveRow } from "./leave-types";
+import { useTranslation } from "../../lib/i18n";
+import { LEAVE_OPS_TRANSLATIONS } from "./translations";
 
 const theme = buildCanvasTheme({
   surface: "ops",
@@ -52,13 +53,15 @@ function toLeaveRow(item: DriverLeaveRecord): OpsLeaveRow {
 }
 
 export default function OpsLeavePage() {
+  const { locale } = useTranslation();
+  const copy = LEAVE_OPS_TRANSLATIONS[locale];
   const [activeTab, setActiveTab] = useState<QueueTab>("pending");
   const [leaves, setLeaves] = useState<OpsLeaveRow[]>([]);
   const [selectedLeave, setSelectedLeave] = useState<OpsLeaveRow | null>(null);
   const [conflictVariant, setConflictVariant] =
     useState<OpsConflictVariant | null>(null);
   const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<"loadError" | "reviewError" | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [typeFilter, setTypeFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -76,7 +79,7 @@ export default function OpsLeavePage() {
       setLeaves(res.items.map(toLeaveRow));
     } catch {
       setLeaves([]);
-      setError(LEAVE_OPS_COPY.loadError);
+      setError("loadError");
     } finally {
       setIsLoading(false);
     }
@@ -112,7 +115,7 @@ export default function OpsLeavePage() {
       } else if (msg.includes("LEAVE_OVERLAPPING_REQUEST")) {
         setConflictVariant("overlap");
       } else {
-        setError(LEAVE_OPS_COPY.reviewError);
+        setError("reviewError");
       }
     } finally {
       setIsSubmitting(false);
@@ -145,12 +148,12 @@ export default function OpsLeavePage() {
   const pendingCount = leaves.filter((r) => r.status === "pending").length;
 
   const tabList = [
-    { id: "pending", label: `Pending (${pendingCount})` },
-    { id: "approved", label: "Approved" },
-    { id: "rejected", label: "Rejected" },
-    { id: "withdrawn", label: "Withdrawn" },
-    { id: "history", label: "歷史紀錄" },
-    { id: "shift_impact", label: "班表連動" },
+    { id: "pending", label: `${copy.pending} (${pendingCount})` },
+    { id: "approved", label: copy.approved },
+    { id: "rejected", label: copy.rejected },
+    { id: "withdrawn", label: copy.withdrawn },
+    { id: "history", label: copy.historyTab },
+    { id: "shift_impact", label: copy.shiftImpactTab },
   ] as const;
 
   const tabNodes = tabList.map((t) => (
@@ -169,15 +172,15 @@ export default function OpsLeavePage() {
   if (error) {
     return (
       <div>
-        <PageHeader title={tLeave("pageTitle")} theme={theme} />
+        <PageHeader title={copy.pageTitle} theme={theme} />
         <div role="alert" style={{ padding: 24 }}>
           <EmptyState
-            title={LEAVE_OPS_COPY.errorTitle}
-            body={error}
+            title={copy.errorTitle}
+            body={copy[error]}
             theme={theme}
           />
           <ActionButton
-            label={LEAVE_OPS_COPY.reloadLatestState}
+            label={copy.reloadLatestState}
             onClick={() => {
               setSelectedLeave(null);
               void fetchLeaves();
@@ -225,10 +228,10 @@ export default function OpsLeavePage() {
       <div>
         <PageHeader
           activeTab={activeTabNode}
-          subtitle="N01 / C052 · driver:write + dispatch:write · tenant boundary 內司機假單"
+          subtitle={copy.pageSubtitle}
           tabs={tabNodes}
           theme={theme}
-          title={tLeave("pageTitle")}
+          title={copy.pageTitle}
         />
         <LeaveHistoryView
           onSelectLeave={(lv) => setSelectedLeave(lv)}
@@ -244,17 +247,17 @@ export default function OpsLeavePage() {
       <div>
         <PageHeader
           activeTab={activeTabNode}
-          subtitle="N01 / C052 · driver:write + dispatch:write · tenant boundary 內司機假單"
+          subtitle={copy.pageSubtitle}
           tabs={tabNodes}
           theme={theme}
-          title={tLeave("pageTitle")}
+          title={copy.pageTitle}
         />
         <LeaveShiftImpactView
           board={leaves.flatMap((leave) =>
             leave.impactedShiftIds.map((shift) => ({
               shift,
               driver: leave.driverId,
-              zh: leave.zhRange,
+              zh: formatLeaveRange(leave.startTime, leave.endTime, locale),
               tagged: leave.status === "approved",
               pendingReview: leave.status === "pending",
               elig: "unknown" as const,
@@ -268,12 +271,12 @@ export default function OpsLeavePage() {
 
   const columns: CanvasTableColumn<OpsLeaveRow>[] = [
     {
-      h: "司機",
+      h: copy.driver,
       w: 150,
       r: (r) => <span style={{ fontWeight: 600 }}>{r.driver}</span>,
     },
     {
-      h: "申請單",
+      h: copy.request,
       w: 110,
       mono: true,
       r: (r) => (
@@ -283,34 +286,34 @@ export default function OpsLeavePage() {
       ),
     },
     {
-      h: "假別",
+      h: copy.type,
       w: 110,
       r: (r) => <OpsLeaveTypeChip theme={theme} type={r.leaveType} />,
     },
     {
-      h: "時段（UTC+8）",
+      h: copy.periodTaipei,
       w: 220,
-      r: (r) => r.zhRange,
+      r: (r) => formatLeaveRange(r.startTime, r.endTime, locale),
     },
     {
-      h: "事由",
+      h: copy.reason,
       w: 260,
       r: (r) => r.reason,
     },
     {
-      h: "班次連動",
+      h: copy.affectedShifts,
       w: 100,
       r: (r) =>
         r.impactedShiftIds.length > 0 ? (
           <Pill dot theme={theme} tone="warn">
-            {r.impactedShiftIds.length} {LEAVE_OPS_COPY.unitRecords}
+            {r.impactedShiftIds.length} {copy.unitRecords}
           </Pill>
         ) : (
           <span style={{ color: theme.textDim }}>—</span>
         ),
     },
     {
-      h: "提交時間（UTC+8）",
+      h: copy.submittedAt,
       w: 150,
       r: (r) => (
         <span style={{ fontFamily: theme.monoFamily, fontSize: 11 }}>
@@ -319,14 +322,14 @@ export default function OpsLeavePage() {
       ),
     },
     {
-      h: "操作",
+      h: copy.actions,
       w: 180,
       r: (r) =>
         r.status === "pending" ? (
           <div style={{ display: "flex", gap: 6 }}>
             <ActionButton
               disabled={isSubmitting}
-              label="核准"
+              label={copy.approve}
               onClick={() => handleReview(r.leaveId, { decision: "approve" })}
               size="xs"
               theme={theme}
@@ -335,7 +338,7 @@ export default function OpsLeavePage() {
             <ActionButton
               danger
               disabled={isSubmitting}
-              label="駁回"
+              label={copy.reject}
               onClick={() => handleReview(r.leaveId, { decision: "reject" })}
               size="xs"
               theme={theme}
@@ -348,7 +351,7 @@ export default function OpsLeavePage() {
               theme={theme}
               variant="ghost"
             >
-              {LEAVE_OPS_COPY.detailsAction}
+              {copy.detailsAction}
             </Btn>
           </div>
         ) : (
@@ -359,7 +362,7 @@ export default function OpsLeavePage() {
             theme={theme}
             variant="ghost"
           >
-            {LEAVE_OPS_COPY.detailsAction}
+            {copy.detailsAction}
           </Btn>
         ),
     },
@@ -382,22 +385,22 @@ export default function OpsLeavePage() {
               }}
               value={typeFilter}
             >
-              <option value="all">{LEAVE_OPS_COPY.filterTypeAll}</option>
-              <option value="annual">{LEAVE_OPS_COPY.filterTypeAnnual}</option>
-              <option value="sick">{LEAVE_OPS_COPY.filterTypeSick}</option>
+              <option value="all">{copy.filterTypeAll}</option>
+              <option value="annual">{copy.filterTypeAnnual}</option>
+              <option value="sick">{copy.filterTypeSick}</option>
               <option value="personal">
-                {LEAVE_OPS_COPY.filterTypePersonal}
+                {copy.filterTypePersonal}
               </option>
               <option value="bereavement">
-                {LEAVE_OPS_COPY.filterTypeFuneral}
+                {copy.filterTypeFuneral}
               </option>
               <option value="emergency">
-                {LEAVE_OPS_COPY.filterTypeEmergency}
+                {copy.filterTypeEmergency}
               </option>
             </select>
             <input
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={LEAVE_OPS_COPY.searchPlaceholder}
+              placeholder={copy.searchPlaceholder}
               style={{
                 width: 180,
                 background: theme.bgRaised,
@@ -412,24 +415,24 @@ export default function OpsLeavePage() {
           </div>
         }
         activeTab={activeTabNode}
-        subtitle="N01 / C052 · driver:write + dispatch:write · tenant boundary 內司機假單"
+        subtitle={copy.pageSubtitle}
         tabs={tabNodes}
         theme={theme}
-        title={tLeave("pageTitle")}
+        title={copy.pageTitle}
       />
 
       <div style={{ padding: 24 }}>
         {isLoading ? (
           <EmptyState
-            body={LEAVE_OPS_COPY.loadingSubtitle}
+            body={copy.loadingSubtitle}
             theme={theme}
-            title={LEAVE_OPS_COPY.loadingTitle}
+            title={copy.loadingTitle}
           />
         ) : rows.length === 0 ? (
           <EmptyState
-            body={LEAVE_OPS_COPY.emptyRequestsSubtitle}
+            body={copy.emptyRequestsSubtitle}
             theme={theme}
-            title={tLeave("emptyRequestsTitle")}
+            title={copy.emptyRequestsTitle}
           />
         ) : (
           <Card padding={0} theme={theme}>

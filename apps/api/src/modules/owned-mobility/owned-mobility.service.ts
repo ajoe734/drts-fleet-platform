@@ -171,6 +171,7 @@ import type {
 
 import {
   BOOKING_STATUSES,
+  DEFAULT_PRODUCT_TIMEZONE,
   OWNED_ORDER_STATUSES,
   isIso8601InstantWithTimezone,
   PLATFORM_CURRENCY,
@@ -2576,6 +2577,102 @@ export class OwnedMobilityService
     });
   }
 
+  async previewTenantBookingFare(
+    command: CreateTenantBookingCommand,
+    tenantId: string,
+    identity: BootstrapRequestIdentity | null,
+    requestId?: string,
+  ) {
+    if (!identity?.actorId) {
+      throw new ApiRequestError(
+        HttpStatus.UNAUTHORIZED,
+        "AUTH_REQUIRED",
+        "Tenant authentication is required.",
+      );
+    }
+    this.assertTenantAccessScope(tenantId, identity);
+    if (
+      command?.businessDispatchSubtype !== "enterprise_dispatch" ||
+      typeof command.pickup?.address !== "string" ||
+      typeof command.dropoff?.address !== "string" ||
+      typeof command.passenger?.name !== "string" ||
+      typeof command.passenger?.phone !== "string" ||
+      typeof command.reservationWindowEnd !== "string" ||
+      !isIso8601InstantWithTimezone(command.reservationWindowEnd) ||
+      !isIso8601InstantWithTimezone(command.reservationWindowStart) ||
+      Date.parse(command.reservationWindowEnd) <=
+        Date.parse(command.reservationWindowStart) ||
+      [
+        command.pickupAddressId,
+        command.dropoffAddressId,
+        command.passengerId,
+        command.costCenter,
+        command.vehiclePreference,
+      ].some((value) => value != null && typeof value !== "string")
+    ) {
+      throw new ApiRequestError(
+        400,
+        "INVALID_BOOKING_DRAFT",
+        "A valid enterprise booking draft is required.",
+      );
+    }
+    this.requireActiveBookingServiceProduct(command.businessDispatchSubtype);
+    this.assertBookingLeadTime(command.reservationWindowStart);
+    const directory =
+      this.hasTenantMasterReferences(command) &&
+      this.tenantPartnerService?.isPersistenceEnabled()
+        ? await this.tenantPartnerService.readTenantMasterDirectory(tenantId)
+        : undefined;
+    const costCenterCode = this.resolveTenantBookingCostCenter(
+      tenantId,
+      command.costCenter,
+      directory,
+    );
+    const passenger = this.resolveTenantPassengerProfile(
+      tenantId,
+      command.passengerId ?? null,
+      { name: command.passenger.name, phone: command.passenger.phone },
+      directory,
+    );
+    const pickup = this.resolveTenantAddressPayload(
+      tenantId,
+      command.pickupAddressId ?? null,
+      command.pickup,
+      "pickup",
+      directory,
+    );
+    const dropoff = this.resolveTenantAddressPayload(
+      tenantId,
+      command.dropoffAddressId ?? null,
+      command.dropoff,
+      "dropoff",
+      directory,
+    );
+    const { quotedFare } = await this.resolveTenantBookingFareQuote(
+      pickup,
+      dropoff,
+      command.reservationWindowStart,
+      identity,
+      requestId,
+    );
+    const inputSnapshot: TenantApprovalEvaluationInputSnapshot = {
+      costCenterCode,
+      businessDispatchSubtype: command.businessDispatchSubtype,
+      reservationWindowStart: command.reservationWindowStart,
+      reservationWindowEnd: command.reservationWindowEnd,
+      passengerId: passenger.passengerId ?? null,
+      passengerRole: passenger.roles?.[0] ?? null,
+      amountMinor: quotedFare.amountMinor,
+      currency: quotedFare.currency,
+      vehiclePreference: this.normalizeNullableText(command.vehiclePreference),
+      partnerEntrySlug: null,
+      eligibilityVerificationId: null,
+      signoffRequired: command.signoffRequired === true,
+      expenseProofRequired: command.expenseProofRequired === true,
+    };
+    return { quotedFare, inputSnapshot };
+  }
+
   /**
    * Guard is intentionally synchronous (not declared `async`) so that
    * callers without the published-tariff/geo infra wired up (the common
@@ -3317,8 +3414,150 @@ export class OwnedMobilityService
     orderId: string,
     identity?: BootstrapRequestIdentity | null,
   ): Promise<PartnerOrderReceiptRecord> {
-    // Preserve the original async owner check before task/payment authority reads.
-    let order = await this.resolvePersistedOrder(orderId, identity);
+    const initial = await this.resolvePersistedOrder(orderId, identity);
+    const { receipt } = await this.readOwnedOrderReceipt(initial, (snapshot) =>
+      this.assertPartnerOrderIdentityAsync(identity, snapshot),
+    );
+    return receipt;
+  }
+
+  async getTenantBookingReceipt(
+    tenantId: string,
+    bookingId: string,
+    identity: BootstrapRequestIdentity | null,
+  ) {
+    const { order, actualFare, completedAt } =
+      await this.readTenantBookingReceipt(tenantId, bookingId, identity);
+    return {
+      tenantId,
+      bookingId,
+      orderId: order.orderId,
+      actualFare,
+      completedAt,
+    };
+  }
+
+  async getTenantBookingReceiptPdf(
+    tenantId: string,
+    bookingId: string,
+    identity: BootstrapRequestIdentity | null,
+  ): Promise<import("@drts/contracts").ReferralPassengerReceiptPdfDocument> {
+    const { order, actualFare, completedAt } =
+      await this.readTenantBookingReceipt(tenantId, bookingId, identity);
+    const { renderBillingDocumentPdf } =
+      await import("../billing-settlement/billing-document-pdf.renderer");
+    const amount = new Intl.NumberFormat("en-TW", {
+      style: "currency",
+      currency: actualFare.currency,
+      currencyDisplay: "code",
+    }).format(actualFare.amountMinor / 100);
+    const completionTime = new Intl.DateTimeFormat("en-GB", {
+      dateStyle: "medium",
+      timeStyle: "short",
+      timeZone: DEFAULT_PRODUCT_TIMEZONE,
+    }).format(new Date(completedAt));
+    const bytes = await renderBillingDocumentPdf([
+      "DRTS 企業派車乘車明細 / Enterprise trip receipt",
+      "非正式稅務憑證 / Not an official tax receipt",
+      "",
+      `預約 / Booking: ${bookingId}`,
+      `訂單 / Order: ${order.orderNo}`,
+      `乘客 / Passenger: ${order.passenger.name}`,
+      `上車 / Pickup: ${order.pickup.address}`,
+      `下車 / Drop-off: ${order.dropoff.address}`,
+      `完成時間 / Completed (Taipei): ${completionTime}`,
+      `實際車資 / Actual fare: ${amount}`,
+      ...(order.costCenter
+        ? [`成本中心 / Cost center: ${order.costCenter}`]
+        : []),
+    ]);
+    return {
+      orderId: order.orderId,
+      fileName: `receipt-${order.orderId}.pdf`,
+      mimeType: "application/pdf",
+      contentBase64: bytes.toString("base64"),
+      bytes: bytes.byteLength,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      formalTaxReceipt: false,
+    };
+  }
+
+  private async readTenantBookingReceipt(
+    tenantId: string,
+    bookingId: string,
+    identity: BootstrapRequestIdentity | null,
+  ) {
+    if (!identity?.actorId) {
+      throw new ApiRequestError(
+        401,
+        "AUTH_REQUIRED",
+        "Tenant authentication is required.",
+      );
+    }
+    this.assertTenantAccessScope(tenantId, identity);
+    function assertOwnership(
+      order: OwnedOrderRecord | null,
+    ): asserts order is OwnedOrderRecord {
+      if (
+        !order ||
+        order.bookingId !== bookingId ||
+        order.tenantId !== tenantId
+      ) {
+        throw new ApiRequestError(
+          404,
+          "BOOKING_NOT_FOUND",
+          "Booking was not found.",
+        );
+      }
+      if (
+        order.orderSource !== "portal" ||
+        order.orderDomain !== "owned" ||
+        order.serviceBucket !== "business_dispatch" ||
+        order.partnerId ||
+        order.partnerProgramId ||
+        order.partnerEntrySlug
+      ) {
+        throw new ApiRequestError(
+          409,
+          "TENANT_RECEIPT_UNAVAILABLE",
+          "This booking channel does not issue a tenant receipt.",
+        );
+      }
+    }
+    const repository = this.ownedMobilityRepository;
+    if (!repository?.isEnabled()) {
+      throw new ApiRequestError(
+        503,
+        "TENANT_RECEIPT_CONTEXT_UNAVAILABLE",
+        "The persisted receipt context is unavailable.",
+      );
+    }
+    const initial = await repository.findOrderByBookingId(bookingId, tenantId);
+    assertOwnership(initial);
+    const { order, receipt } = await this.readOwnedOrderReceipt(
+      initial,
+      assertOwnership,
+      false,
+    );
+    const actualFare = receipt.completion?.actualFare;
+    const completedAt = receipt.completion?.completedAt;
+    if (!actualFare || !completedAt) {
+      throw new ApiRequestError(
+        409,
+        "TENANT_RECEIPT_UNAVAILABLE",
+        "The actual trip fare or completion time has not been recorded.",
+      );
+    }
+    return { order, actualFare, completedAt };
+  }
+
+  private async readOwnedOrderReceipt(
+    initial: OwnedOrderRecord,
+    assertSnapshot: (order: OwnedOrderRecord) => void | Promise<void>,
+    includePayment = true,
+  ): Promise<{ order: OwnedOrderRecord; receipt: PartnerOrderReceiptRecord }> {
+    let order = initial;
+    const { orderId } = initial;
     let completion: PartnerOrderReceiptRecord["completion"] = null;
     const money = (
       value: MoneyAmount | null | undefined,
@@ -3351,11 +3590,13 @@ export class OwnedMobilityService
       if (!context || !snapshot)
         throw new ApiRequestError(
           HttpStatus.SERVICE_UNAVAILABLE,
-          "PARTNER_RECEIPT_CONTEXT_UNAVAILABLE",
+          includePayment
+            ? "PARTNER_RECEIPT_CONTEXT_UNAVAILABLE"
+            : "TENANT_RECEIPT_CONTEXT_UNAVAILABLE",
           "The persisted receipt context is unavailable.",
         );
       // The aggregate can be fresher than the first read. Use its actual owner.
-      await this.assertPartnerOrderIdentityAsync(identity, snapshot);
+      await assertSnapshot(snapshot);
       order = snapshot;
       if (order.status === "completed") {
         const matchingTasks = context.driverTasks.filter(
@@ -3417,7 +3658,7 @@ export class OwnedMobilityService
       status: null,
       amount: null,
     };
-    if (this.multiTaxiRepository?.isEnabled()) {
+    if (includePayment && this.multiTaxiRepository?.isEnabled()) {
       // Errors intentionally propagate. A failed read is not an empty ledger.
       const ledger =
         await this.multiTaxiRepository.findPassengerPayment(orderId);
@@ -3430,13 +3671,16 @@ export class OwnedMobilityService
         : { availability: "not_recorded", status: null, amount: null };
     }
     return {
-      orderId: order.orderId,
-      bookingId: order.bookingId,
-      orderNo: order.orderNo,
-      orderStatus: order.status,
-      quotedFare: money(order.quotedFare),
-      completion,
-      payment,
+      order,
+      receipt: {
+        orderId: order.orderId,
+        bookingId: order.bookingId,
+        orderNo: order.orderNo,
+        orderStatus: order.status,
+        quotedFare: money(order.quotedFare),
+        completion,
+        payment,
+      },
     };
   }
 
@@ -8138,11 +8382,32 @@ export class OwnedMobilityService
     }
     const committed = repository?.isEnabled()
       ? await repository.withTransaction(async (tx) => {
-          const prepared = prepare(
-            await repository.loadOrderCancellationForUpdate(tx, orderId),
+          const locked = await repository.loadOrderCancellationForUpdate(
+            tx,
+            orderId,
           );
+          const prepared = prepare(locked);
+          // Write the order exactly once. The workflow upsert would otherwise
+          // preserve the preview version and bypass the aggregate fence.
+          try {
+            prepared.order.aggregateVersion =
+              await repository.updateOrderWithCas(
+                tx,
+                prepared.order,
+                locked.aggregateVersion,
+              );
+          } catch (error) {
+            if (error instanceof OwnedOrderVersionConflictError) {
+              throw new ApiRequestError(
+                HttpStatus.CONFLICT,
+                "ORDER_VERSION_CHANGED",
+                "Order version changed before cancellation.",
+                { orderId },
+              );
+            }
+            throw error;
+          }
           await repository.persistOrderWorkflow(tx, {
-            orders: [prepared.order],
             dispatchJobs: prepared.dispatchJobs,
             dispatchAssignments: prepared.assignment
               ? [prepared.assignment]
@@ -8349,56 +8614,179 @@ export class OwnedMobilityService
    * a terminal state (lost_race, cancelled_by_platform).  Called by
    * ForwarderService when the external platform resolves the race.
    */
-  cancelForwarderTasks(
+  async cancelForwarderTasks(
     mirrorOrderId: string,
     terminalStatus: string,
     requestId?: string,
   ) {
-    const activeTasks = this.driverTasks.filter(
-      (task) =>
-        task.orderId === mirrorOrderId &&
-        !["completed", "cancelled", "rejected"].includes(task.status),
+    const repository = this.ownedMobilityRepository;
+    // Initialization is best-effort; a failed load (or a second instance's
+    // commit) must not make a durable mirror-linked task invisible here.
+    // Discovery failures propagate so the terminal event can be retried.
+    const candidates = repository?.isEnabled()
+      ? (await repository.listDriverTasksForRead(mirrorOrderId)).filter(
+          (task) => task.orderId === mirrorOrderId,
+        )
+      : this.driverTasks.filter((task) => task.orderId === mirrorOrderId);
+    const activeTasks = candidates.filter(
+      (task) => !["completed", "cancelled", "rejected"].includes(task.status),
     );
-    if (activeTasks.length === 0) {
+    if (
+      candidates.length === 0 ||
+      (activeTasks.length === 0 &&
+        !candidates.some(
+          (task) =>
+            this.driverTasks.some(
+              (cached) =>
+                cached.taskId === task.taskId && cached.status !== task.status,
+            ) ||
+            this.dispatchAssignments.some(
+              (cached) =>
+                cached.orderId === mirrorOrderId &&
+                cached.taskId === task.taskId &&
+                ["assigned", "accepted"].includes(cached.status),
+            ),
+        ))
+    )
       return [];
-    }
 
     const now = new Date().toISOString();
     const cancelledTasks: DriverTaskRecord[] = [];
+    const cancelledAssignments: DispatchAssignmentRecord[] = [];
+    const observedTasks: DriverTaskRecord[] = [];
+    const observedAssignments: DispatchAssignmentRecord[] = [];
+    const traceLogs: DispatchTraceLogRecord[] = [];
+    const recordCancellation = (task: DriverTaskRecord) => {
+      const closed: DriverTaskRecord = {
+        ...this.cloneTask(task),
+        status: "cancelled",
+        completedAt: now,
+      };
+      cancelledTasks.push(closed);
+      traceLogs.push(
+        this.buildTraceLog(mirrorOrderId, "forwarder.terminal_state", {
+          terminalStatus,
+          taskId: task.taskId,
+          driverId: task.driverId,
+        }),
+      );
+    };
 
-    for (const task of activeTasks) {
-      task.status = "cancelled";
-      task.completedAt = now;
-
-      const assignment = this.findTaskByAssignmentId(task.assignmentId)
-        ? this.dispatchAssignments.find(
-            (a) => a.assignmentId === task.assignmentId,
-          )
-        : null;
-      if (assignment && ["assigned", "accepted"].includes(assignment.status)) {
-        assignment.status = "cancelled";
-        assignment.updatedAt = now;
-      }
-
-      this.appendTrace(mirrorOrderId, "forwarder.terminal_state", {
-        terminalStatus,
-        taskId: task.taskId,
-        driverId: task.driverId,
+    // Mirror ingest currently creates only virtual tasks. For any synthetic
+    // mirror-linked owned rows, use the durable assignment -> task lock order
+    // before deciding whether to cancel or release. A stale projection (or
+    // an ACK lost after COMMIT) must not upsert a terminal row or add a trace.
+    if (repository?.isEnabled()) {
+      await repository.withTransaction(async (tx) => {
+        for (const candidate of [...candidates].sort(
+          (a, b) =>
+            a.assignmentId.localeCompare(b.assignmentId) ||
+            a.taskId.localeCompare(b.taskId),
+        )) {
+          const assignment = candidate.assignmentId
+            ? await repository.lockDispatchAssignmentForUpdate(
+                tx,
+                candidate.assignmentId,
+              )
+            : null;
+          const task = await repository.lockDriverTaskForUpdate(
+            tx,
+            candidate.taskId,
+          );
+          if (
+            !task ||
+            task.orderId !== mirrorOrderId ||
+            task.assignmentId !== candidate.assignmentId
+          ) {
+            continue;
+          }
+          // A foreign or incoherent assignment cannot authorize any change
+          // to that assignment. Its status must not prevent closing our task.
+          const ownAssignment =
+            assignment?.orderId === mirrorOrderId &&
+            assignment.taskId === task.taskId
+              ? assignment
+              : null;
+          observedTasks.push(task);
+          if (ownAssignment) observedAssignments.push(ownAssignment);
+          if (!DRIVER_TASK_TRANSITIONS[task.status]?.includes("cancelled")) {
+            continue;
+          }
+          // Incoherent assignment/task pairs cannot authorize capacity release.
+          // The task itself may still be cancelled without touching the
+          // assignment; its reservation remains held for reconciliation.
+          if (
+            ownAssignment &&
+            this.isReconciledAssignmentTask(ownAssignment, task)
+          ) {
+            cancelledAssignments.push({
+              ...ownAssignment,
+              status: "cancelled",
+              updatedAt: now,
+            });
+          }
+          recordCancellation(task);
+        }
+        if (cancelledTasks.length) {
+          await repository.persistOrderWorkflow(tx, {
+            dispatchAssignments: cancelledAssignments,
+            driverTasks: cancelledTasks,
+            dispatchTraceLogs: traceLogs,
+          });
+          for (const assignment of cancelledAssignments) {
+            await repository.releaseDispatchResourceReservations(
+              assignment.assignmentId,
+              tx,
+            );
+          }
+        }
       });
-
-      cancelledTasks.push(task);
+    } else {
+      for (const task of activeTasks) {
+        const assignment = this.dispatchAssignments.find(
+          (candidate) =>
+            candidate.assignmentId === task.assignmentId &&
+            candidate.orderId === mirrorOrderId &&
+            this.isReconciledAssignmentTask(candidate, task),
+        );
+        if (assignment) {
+          cancelledAssignments.push({
+            ...assignment,
+            status: "cancelled",
+            updatedAt: now,
+          });
+        }
+        recordCancellation(task);
+      }
     }
-
-    this.persistChanges(
-      {
-        driverTasks: cancelledTasks,
-        dispatchTraceLogs: this.dispatchTraceLogs.slice(
-          0,
-          cancelledTasks.length,
+    // Reconcile only records verified under the transaction locks, and only
+    // after COMMIT succeeds. A lost ACK is repaired on the next invocation;
+    // a rollback leaves the local projection unchanged.
+    const refreshedTasks = repository?.isEnabled()
+      ? [...observedTasks, ...cancelledTasks]
+      : cancelledTasks;
+    const refreshedAssignments = repository?.isEnabled()
+      ? [...observedAssignments, ...cancelledAssignments]
+      : cancelledAssignments;
+    for (const task of refreshedTasks) {
+      this.driverTasks = [
+        ...this.driverTasks.filter((cached) => cached.taskId !== task.taskId),
+        this.cloneTask(task),
+      ];
+    }
+    for (const assignment of refreshedAssignments) {
+      this.dispatchAssignments = [
+        ...this.dispatchAssignments.filter(
+          (cached) => cached.assignmentId !== assignment.assignmentId,
         ),
-      },
-      "cancel_forwarder_tasks",
-    );
+        { ...assignment },
+      ];
+    }
+    if (!cancelledTasks.length) return [];
+    this.dispatchTraceLogs = [
+      ...traceLogs.reverse(),
+      ...this.dispatchTraceLogs,
+    ];
     this.recordAudit(
       {
         actorId: null,

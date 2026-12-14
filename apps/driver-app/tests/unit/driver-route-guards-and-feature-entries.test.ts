@@ -821,8 +821,13 @@ describe("DRV-AUTH-002: Route guards and feature entries agree with server autho
         .findAllByType("DL")
         .flatMap((node: any) => node.props.items);
       expect(facts.map((item: any) => item.label)).not.toContain("Token");
-      expect(facts.map((item: any) => item.value)).toEqual(
-        expect.arrayContaining(["可接單", "審核中"]),
+      expect(facts).toEqual(
+        expect.arrayContaining([
+          { label: "接單狀態", value: "可以接單" },
+          { label: "接單狀態", value: "暫停接單" },
+          { label: "資格", value: "符合資格" },
+          { label: "資格", value: "審核中" },
+        ]),
       );
       expect(
         facts.some((item: any) =>

@@ -34,7 +34,7 @@ import {
   getEvidenceGovernanceCatalog,
   getEvidenceRetentionPolicy,
 } from "../../common/evidence-governance";
-import { maskEmail } from "../../common/sensitive-data-policy";
+import { maskEmail, maskOpaqueToken } from "../../common/sensitive-data-policy";
 import {
   BOOTSTRAP_AUDIT_LOG,
   cloneAuditLog,
@@ -81,6 +81,124 @@ function cloneEvidenceDeletionException(
   exception: EvidenceDeletionExceptionRecord,
 ): EvidenceDeletionExceptionRecord {
   return { ...exception };
+}
+
+const MASKED_AUDIT_REFERENCE_KEYS = new Set([
+  "benefitReference",
+  "benefit_reference",
+  "issuerAuthorizationRef",
+  "issuer_authorization_ref",
+  "sponsorReference",
+  "sponsor_reference",
+]);
+
+const FINANCIAL_DISPUTE_FREE_TEXT_KEYS = new Set([
+  "summary",
+  "disputeSummary",
+  "dispute_summary",
+  "resolutionSummary",
+  "resolution_summary",
+  "reason",
+  "detail",
+]);
+
+function isTenantScopedAuditCaller(
+  identity?: EvidenceAccessIdentity | null,
+): boolean {
+  return identity?.realm === "tenant" || identity?.realm === "partner";
+}
+
+function canReadFinancialDisputeAuditSummary(
+  identity?: EvidenceAccessIdentity | null,
+): boolean {
+  if (!isTenantScopedAuditCaller(identity)) {
+    return true;
+  }
+  return Boolean(identity?.scopes?.includes("tenant:billing:write"));
+}
+
+function isBillingDisputeAuditRecord(record: AuditLogRecord): boolean {
+  return (
+    record.actionName === "report_tenant_settlement_statement_dispute" ||
+    record.resourceType === "reconciliation_issue" ||
+    record.resourceType === "settlement_statement" ||
+    (record.moduleName === "billing-settlement" &&
+      (record.actionName.includes("dispute") ||
+        record.actionName.includes("reconciliation_issue")))
+  );
+}
+
+function sanitizeAuditSummaryValue(
+  value: unknown,
+  options: { stripFinancialFreeText: boolean },
+): unknown {
+  if (value instanceof Date) {
+    return new Date(value.getTime());
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeAuditSummaryValue(item, options));
+  }
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (
+      options.stripFinancialFreeText &&
+      FINANCIAL_DISPUTE_FREE_TEXT_KEYS.has(key)
+    ) {
+      continue;
+    }
+    if (MASKED_AUDIT_REFERENCE_KEYS.has(key)) {
+      if (entry === null || entry === undefined) {
+        sanitized[key] = entry;
+      } else if (typeof entry === "string") {
+        const trimmed = entry.trim();
+        sanitized[key] = trimmed
+          ? (maskOpaqueToken(trimmed, 4, 2) ?? "***")
+          : entry;
+      } else {
+        sanitized[key] = maskOpaqueToken(String(entry), 4, 2) ?? "***";
+      }
+      continue;
+    }
+    sanitized[key] = sanitizeAuditSummaryValue(entry, options);
+  }
+  return sanitized;
+}
+
+function redactAuditLogForIdentity(
+  record: AuditLogRecord,
+  identity?: EvidenceAccessIdentity | null,
+): AuditLogRecord {
+  if (!isTenantScopedAuditCaller(identity)) {
+    return record;
+  }
+
+  const stripFinancialFreeText =
+    isBillingDisputeAuditRecord(record) &&
+    !canReadFinancialDisputeAuditSummary(identity);
+
+  return {
+    ...record,
+    ...(record.oldValuesSummary
+      ? {
+          oldValuesSummary: sanitizeAuditSummaryValue(
+            record.oldValuesSummary,
+            { stripFinancialFreeText },
+          ) as Record<string, unknown>,
+        }
+      : {}),
+    ...(record.newValuesSummary
+      ? {
+          newValuesSummary: sanitizeAuditSummaryValue(
+            record.newValuesSummary,
+            { stripFinancialFreeText },
+          ) as Record<string, unknown>,
+        }
+      : {}),
+  };
 }
 
 @Injectable()
@@ -391,7 +509,9 @@ export class AuditNotificationService implements OnModuleInit {
     }
     this.recordAuditLog(accessAudit);
 
-    return items.map((auditLog) => cloneAuditLog(auditLog));
+    return items.map((auditLog) =>
+      redactAuditLogForIdentity(cloneAuditLog(auditLog), identity),
+    );
   }
 
   getAuditLogsSnapshot() {

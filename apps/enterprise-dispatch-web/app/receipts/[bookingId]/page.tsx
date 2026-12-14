@@ -1,8 +1,10 @@
+import { ApiClientError } from "@drts/api-client";
+import type { BookingRecord } from "@drts/contracts";
+import { cookies } from "next/headers";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import {
   EBanner,
-  EBtn,
   EBtnContent,
   ECard,
   EIcon,
@@ -10,7 +12,18 @@ import {
   entBtnStyle,
 } from "@/components/ent-kit";
 import { EntPageHead } from "@/components/enterprise-shell";
-import { getEnterpriseBooking } from "@/lib/enterprise-fixtures";
+import { EnterpriseGatePage } from "@/components/enterprise-state-page";
+import {
+  createEnterpriseDispatchSessionClient,
+  ENTERPRISE_DISPATCH_CANCELLATION_REASON,
+  formatEnterpriseBookingTime,
+  type EnterpriseBookingReceipt,
+} from "@/lib/api-client";
+import { formatEnterpriseMoney } from "@/lib/enterprise-booking-draft";
+import {
+  ENTERPRISE_TENANT_SESSION_COOKIE,
+  verifyEnterpriseTenantSession,
+} from "@/lib/enterprise-session.server";
 import { enterpriseTheme as t } from "@/lib/enterprise-theme";
 import { getServerLocale } from "@/lib/server-locale";
 import { type TranslationKey, t as translate } from "@/lib/translations";
@@ -24,21 +37,121 @@ export default async function ReceiptPage({
   const locale = await getServerLocale();
   const tr = (key: TranslationKey, params2?: Record<string, string | number>) =>
     translate(key, params2, locale);
-  const booking = getEnterpriseBooking(bookingId, locale);
-  if (!booking) {
+  const cookieStore = await cookies();
+  const { session, status } = await verifyEnterpriseTenantSession(
+    cookieStore.get(ENTERPRISE_TENANT_SESSION_COOKIE)?.value,
+  );
+  if (!session) {
+    if (status === 403) {
+      return <EnterpriseGatePage kind="suspended" />;
+    }
+    return (
+      <EnterpriseGatePage
+        kind={status === 503 ? "degraded" : "auth-required"}
+      />
+    );
+  }
+
+  const client = createEnterpriseDispatchSessionClient(session);
+  let booking: BookingRecord;
+  try {
+    booking = await client.getBooking(bookingId);
+  } catch (error) {
+    if (error instanceof ApiClientError) {
+      if (error.statusCode === 401) {
+        return <EnterpriseGatePage kind="auth-required" />;
+      }
+      if (error.statusCode === 403 || error.statusCode === 404) {
+        notFound();
+      }
+    }
+    return <EnterpriseGatePage kind="degraded" />;
+  }
+  if (
+    !booking ||
+    booking.bookingId !== bookingId ||
+    booking.tenantId !== session.tenantId
+  ) {
     notFound();
   }
-  const fare = booking.fare ?? "NT$ 2,180";
+
+  const completed = booking.status === "completed";
+  let tripOutcome: TranslationKey = "receipt.incomplete";
+  let unavailableExplanation: TranslationKey = "receipt.unavailable.incomplete";
+  if (completed) {
+    tripOutcome = "receipt.completed";
+    unavailableExplanation = "receipt.banner.body";
+  } else if (booking.status === "cancelled") {
+    tripOutcome = "status.order.cancelled";
+    unavailableExplanation = "receipt.unavailable.cancelled";
+    if (booking.approvalState === "rejected") {
+      unavailableExplanation = "receipt.unavailable.approvalRejected";
+    } else if (booking.orderId) {
+      const order = await client.getOrder(booking.orderId).catch(() => null);
+      if (
+        order?.tenantId === session.tenantId &&
+        order.bookingId === bookingId &&
+        order.orderId === booking.orderId &&
+        order.status === "cancelled"
+      ) {
+        switch (order.cancelReason) {
+          case ENTERPRISE_DISPATCH_CANCELLATION_REASON:
+            unavailableExplanation =
+              "receipt.unavailable.enterpriseDispatchCancelled";
+            break;
+          case "no_supply_cancelled":
+            unavailableExplanation = "receipt.unavailable.noSupplyCancelled";
+            break;
+          case "booking_approval_rejected":
+            unavailableExplanation = "receipt.unavailable.approvalRejected";
+            break;
+        }
+      }
+    }
+  } else if (booking.orderStatus === "proof_pending") {
+    tripOutcome = "receipt.proofPending";
+    unavailableExplanation = "receipt.unavailable.proofPending";
+  } else if (booking.orderStatus) {
+    tripOutcome = `status.order.${booking.orderStatus}`;
+  }
+
+  let receipt: EnterpriseBookingReceipt | null = null;
+  if (completed) {
+    try {
+      const record = await client.getBookingReceipt(bookingId);
+      if (
+        record?.bookingId === bookingId &&
+        record.orderId === booking.orderId &&
+        record.tenantId === session.tenantId
+      ) {
+        receipt = record;
+      }
+    } catch (error) {
+      if (error instanceof ApiClientError && error.statusCode === 401) {
+        return <EnterpriseGatePage kind="auth-required" />;
+      }
+      if (
+        !(error instanceof ApiClientError) ||
+        ![403, 404, 409].includes(error.statusCode)
+      ) {
+        unavailableExplanation = "receipt.readUnavailable";
+      }
+    }
+  }
 
   return (
     <>
       <EntPageHead
-        back={`${tr("receipt.back")} ${booking.id}`}
-        title={tr("receipt.title")}
+        back={
+          <Link href={`/bookings/${encodeURIComponent(booking.bookingId)}`}>
+            {tr("receipt.back")}
+          </Link>
+        }
+        title={tr("receipt.title", { id: booking.bookingId })}
         sub={tr("receipt.subtitle")}
       />
       <div style={{ maxWidth: 600, margin: "0 auto" }}>
-        <ECard t={t} accent={t.success}>
+        <ECard t={t} accent={completed ? t.success : t.muted}>
           <div style={{ textAlign: "center", padding: "8px 0 6px" }}>
             <div
               style={{
@@ -46,21 +159,22 @@ export default async function ReceiptPage({
                 height: 60,
                 borderRadius: 30,
                 margin: "0 auto 14px",
-                background: t.successBg,
-                color: t.success,
+                background: completed ? t.successBg : t.surfaceLo,
+                color: completed ? t.success : t.muted,
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
               }}
             >
-              <EIcon name="check" size={28} stroke={2.4} />
+              <EIcon
+                name={completed ? "check" : "info"}
+                size={28}
+                stroke={2.4}
+              />
             </div>
             <h2 style={{ fontSize: 19, fontWeight: 800, margin: "0 0 4px" }}>
-              {tr("receipt.completed")}
+              {tr(tripOutcome)}
             </h2>
-            <div style={{ fontSize: 12.5, color: t.muted, fontFamily: t.mono }}>
-              {booking.id}
-            </div>
           </div>
           <div
             style={{
@@ -74,36 +188,66 @@ export default async function ReceiptPage({
             <ERow
               t={t}
               k={tr("receipt.passenger")}
-              v={`${booking.passenger} · ${booking.bookedBy}`}
+              v={booking.passenger.name}
+            />
+            <ERow
+              t={t}
+              k={tr("detail.bookedBy")}
+              v={booking.bookedBy?.name || "—"}
             />
             <ERow
               t={t}
               k={tr("receipt.route")}
-              v={`${booking.from} → ${booking.to}`}
+              v={`${booking.pickup.address} → ${booking.dropoff.address}`}
             />
             <ERow
               t={t}
-              k={tr("receipt.card.summary")}
-              v={booking.window}
+              k={tr(receipt ? "receipt.completedAt" : "detail.time")}
+              v={formatEnterpriseBookingTime(
+                receipt?.completedAt ?? booking.reservationWindowStart,
+              )}
               mono
             />
-            <ERow t={t} k={tr("new.policy.vehicle")} v={booking.vehicle} />
             <ERow
               t={t}
               k={tr("receipt.costCenter")}
-              v={booking.costCenter}
+              v={booking.costCenter || "—"}
               mono
+              last={!receipt}
             />
-            <ERow t={t} k={tr("receipt.fare")} v={fare} strong last />
+            {receipt && (
+              <ERow
+                t={t}
+                k={tr("receipt.fare")}
+                v={formatEnterpriseMoney(receipt.actualFare, locale)}
+                mono
+                last
+              />
+            )}
           </div>
-          <EBanner
-            t={t}
-            tone="info"
-            icon="building"
-            style={{ marginTop: 14 }}
-            body={tr("receipt.banner.body")}
-          />
+          {receipt ? (
+            <p style={{ color: t.muted, fontSize: 13 }}>
+              {tr("receipt.expenseNote")}
+            </p>
+          ) : (
+            <EBanner
+              t={t}
+              tone="info"
+              icon="building"
+              style={{ marginTop: 14 }}
+              title={tr("receipt.banner.title")}
+              body={tr(unavailableExplanation)}
+            />
+          )}
           <div style={{ marginTop: 16, display: "flex", gap: 10 }}>
+            {receipt && (
+              <a
+                href={`/receipts/${encodeURIComponent(bookingId)}/download`}
+                style={entBtnStyle(t, { variant: "primary", block: true })}
+              >
+                <EBtnContent>{tr("receipt.download")}</EBtnContent>
+              </a>
+            )}
             <Link
               href="/bookings"
               style={entBtnStyle(t, { variant: "default", block: true })}
@@ -112,9 +256,6 @@ export default async function ReceiptPage({
                 {tr("receipt.backHistory")}
               </EBtnContent>
             </Link>
-            <EBtn t={t} variant="primary" block icon="download">
-              {tr("receipt.download")}
-            </EBtn>
           </div>
         </ECard>
       </div>

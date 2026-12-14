@@ -1082,11 +1082,7 @@ async function main(argv = process.argv.slice(2), env = process.env) {
         phase: "guard",
         result: "pass",
         mode: config.mode,
-        projectId: config.projectId,
-        androidBuildId: config.androidBuildId,
-        iosBuildId: config.iosBuildId,
-        expectedSourceSha: config.expectedSourceSha,
-        checkedOutHeadSha: config.headSha,
+        cliVersion: LIMITS.cliVersion,
       })}\n`,
     );
     return 0;
@@ -1100,7 +1096,7 @@ async function main(argv = process.argv.slice(2), env = process.env) {
       receipt.status !== "verified_terminal_with_build_error"
     ) {
       process.stderr.write(
-        `Existing Driver EAS build lookup finished with status=${receipt.status}; redacted receipt written to ${outputPath}\n`,
+        `Existing Driver EAS build lookup finished with status=${receipt.status}; controlled receipt written.\n`,
       );
       return 1;
     }
@@ -1116,10 +1112,9 @@ if (require.main === module) {
     .then((code) => {
       process.exitCode = code;
     })
-    .catch((err) => {
-      const code = err?.code || "LOOKUP_FAILED";
+    .catch(() => {
       process.stderr.write(
-        `Existing Driver EAS build lookup failed (${code}); sensitive details withheld.\n`,
+        "Existing Driver EAS build lookup failed (LOOKUP_FAILED); sensitive details withheld.\n",
       );
       process.exitCode = 1;
     });

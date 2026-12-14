@@ -180,7 +180,7 @@ function makeOrderForQualification(
 }
 
 /** Minimal Postgres stand-in for ops.phase1_owned_orders, covering exactly
- * the statements issued by insertVoiceOrder/findOrderForUpdate/updateOrderWithCas. */
+ * the CAS statements and cancellation of an unassigned order. */
 function createFakeOwnedOrdersDb(seed: OwnedOrderRecord[] = []) {
   type Row = { aggregateVersion: number; record: OwnedOrderRecord };
   let committed = new Map<string, Row>(
@@ -216,7 +216,28 @@ function createFakeOwnedOrdersDb(seed: OwnedOrderRecord[] = []) {
       return { rows: [] };
     }
     if (normalized.startsWith("SET LOCAL")) return { rows: [] };
+    // Cancellation tests let the outer transaction own commit or rollback.
+    if (
+      /^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT) sp_voice_/.test(
+        normalized,
+      )
+    )
+      return { rows: [] };
+    if (
+      normalized.startsWith(
+        "SELECT count(*) FROM ops.phase1_dispatch_assignments",
+      )
+    )
+      return { rows: [{ count: "0" }] };
+    if (
+      normalized.includes("FROM ops.phase1_dispatch_assignments") ||
+      normalized.includes("FROM ops.phase1_dispatch_jobs") ||
+      normalized.startsWith("INSERT INTO ops.phase1_dispatch_trace_logs")
+    )
+      return { rows: [] };
     if (normalized.startsWith("INSERT INTO ops.phase1_owned_orders")) {
+      if (normalized.includes("DO UPDATE"))
+        throw new Error("cancellation must not upsert the order");
       const orderId = params[0] as string;
       const recordJson = params[14] as string;
       const state = activeState();
@@ -247,11 +268,10 @@ function createFakeOwnedOrdersDb(seed: OwnedOrderRecord[] = []) {
       const state = activeState();
       const row = state.get(orderId);
       if (!row || row.aggregateVersion !== expectedVersion) return { rows: [] };
-      const nextVersion = expectedVersion + 1;
-      state.set(orderId, {
-        aggregateVersion: nextVersion,
-        record: JSON.parse(recordJson) as OwnedOrderRecord,
-      });
+      // V0089 derives the stored version from the written JSON.
+      const record = JSON.parse(recordJson) as OwnedOrderRecord;
+      const nextVersion = record.aggregateVersion ?? 1;
+      state.set(orderId, { aggregateVersion: nextVersion, record });
       return { rows: [{ aggregate_version: nextVersion }] };
     }
     throw new Error(`createFakeOwnedOrdersDb: unhandled SQL: ${normalized}`);
@@ -517,6 +537,93 @@ describe("VCS-ORDERCORE-001: OwnedMobilityService.commitVoiceOrderMutation versi
 });
 
 describe("VCS-ORDERCORE-001: cancelOwnedOrder reuse keeps existing tenant/passenger/multi-taxi guards, no bypass", () => {
+  it.each([1, 7])(
+    "cancels v%i once and projects the CAS result only after the voice transaction commits",
+    async (version) => {
+      const seed = makeOrderForQualification({ aggregateVersion: version });
+      const fakeDb = createFakeOwnedOrdersDb([seed]);
+      const repository = new OwnedMobilityRepository(fakeDb.db as never);
+      const service = createRealOwnedMobilityService(repository);
+      const cancellation = await repository.withTransaction(
+        async (executor) => {
+          const result = await service.cancelOwnedOrder(
+            seed.orderId,
+            {},
+            undefined,
+            {
+              executor,
+              verifyAggregatePrecondition: (locked) => {
+                expect(locked.aggregateVersion).toBe(version);
+              },
+            },
+          );
+          expect(fakeDb.getCommitted(seed.orderId)?.record).toEqual(seed);
+          expect(service.listOrders()).toHaveLength(0);
+          return result;
+        },
+      );
+
+      const expected = { status: "cancelled", aggregateVersion: version + 1 };
+      expect(cancellation.order).toMatchObject(expected);
+      expect(fakeDb.getCommitted(seed.orderId)).toMatchObject({
+        aggregateVersion: version + 1,
+        record: expected,
+      });
+      expect(service.listOrders()).toHaveLength(0);
+      await cancellation.finalize();
+      expect(service.getOrder(seed.orderId)).toMatchObject(expected);
+      await expect(
+        service.cancelOwnedOrder(seed.orderId, {}),
+      ).rejects.toMatchObject({
+        code: "ORDER_NOT_CANCELABLE",
+      });
+      expect(fakeDb.getCommitted(seed.orderId)?.aggregateVersion).toBe(
+        version + 1,
+      );
+    },
+  );
+
+  it("rolls cancellation back when confirmation fails after the savepoint", async () => {
+    const seed = makeOrderForQualification();
+    const fakeDb = createFakeOwnedOrdersDb([seed]);
+    const repository = new OwnedMobilityRepository(fakeDb.db as never);
+    const service = createRealOwnedMobilityService(repository);
+    await expect(
+      repository.withTransaction(async (executor) => {
+        const result = await service.cancelOwnedOrder(
+          seed.orderId,
+          {},
+          undefined,
+          {
+            executor,
+          },
+        );
+        expect(result.order.aggregateVersion).toBe(2);
+        throw new Error("receipt write failed");
+      }),
+    ).rejects.toThrow("receipt write failed");
+    expect(fakeDb.getCommitted(seed.orderId)?.record).toEqual(seed);
+    expect(service.listOrders()).toHaveLength(0);
+  });
+
+  it("rejects a stale cancellation write without publishing a projection", async () => {
+    const seed = makeOrderForQualification();
+    const fakeDb = createFakeOwnedOrdersDb([seed]);
+    const repository = new OwnedMobilityRepository(fakeDb.db as never);
+    const service = createRealOwnedMobilityService(repository);
+    await expect(
+      repository.withTransaction((executor) =>
+        service.cancelOwnedOrder(seed.orderId, {}, undefined, {
+          executor,
+          verifyAggregatePrecondition: () =>
+            fakeDb.bumpVersionDirectly(seed.orderId),
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "ORDER_VERSION_CHANGED" });
+    expect(fakeDb.getCommitted(seed.orderId)?.record).toEqual(seed);
+    expect(service.listOrders()).toHaveLength(0);
+  });
+
   it("cancels an existing voice ordinary-taxi order via the same real cancellation path, without systemBypassCancelableCheck", async () => {
     const service = createRealOwnedMobilityService(undefined);
     const order = makeOrderForQualification({

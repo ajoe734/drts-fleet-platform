@@ -13,7 +13,7 @@ import {
   formatBookingNotesWithPlacard,
   formatDefaultPlacard,
   formatReservationWindowLabel,
-  getEnterpriseBookingPreview,
+  buildEnterpriseBookingPreviewCommand,
   isCustomPlacard,
   isEnterpriseDraftComplete,
   parseEnterpriseBookingDraft,
@@ -405,8 +405,9 @@ describe("SR-ENTERPRISE-FORM-001 — 企業預約乘客、日期與手機表單"
         notes: "Very long instructions for airport terminal VIP pickup with oversized luggage",
       };
 
-      const preview = getEnterpriseBookingPreview(draft, "zh");
-      expect(preview.estimatedFare).toBeGreaterThan(0);
+      const preview = buildEnterpriseBookingPreviewCommand(draft, referenceNow);
+      expect(preview.passenger.name).toBe(longName);
+      expect(preview).not.toHaveProperty("notes");
       expect(isEnterpriseDraftComplete(draft, referenceNow)).toBe(true);
 
       const cmd = buildEnterpriseBookingCommand(draft, referenceNow);

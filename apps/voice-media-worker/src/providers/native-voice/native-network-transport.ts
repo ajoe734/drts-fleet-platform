@@ -88,6 +88,13 @@ type Listener = (event: NativeVoiceTransportEvent) => void;
  * protocol. */
 export type OutboundFrameGuard = (data: string | Uint8Array) => boolean;
 
+/** Internal hook for a provider-specific projection. The socket and its
+ * authorization material never cross this boundary. */
+export type TransportFrameHook = (
+  phase: "open" | "message" | "sent" | "error" | "close",
+  data?: string | Uint8Array,
+) => void | Promise<void>;
+
 /**
  * Generic framed network transport over a raw socket: handshake timeout,
  * access-window expiry, inbound/outbound frame size limits, and
@@ -114,11 +121,14 @@ export class FramedNetworkTransport implements NativeVoiceTransportLike {
     private readonly expiresAt: number,
     private readonly signal: AbortSignal,
     private readonly guardFirstSend: OutboundFrameGuard | undefined,
+    private readonly observe?: TransportFrameHook,
   ) {
     socket.binaryType = "arraybuffer";
     socket.addEventListener("open", () => {
       clearTimeout(this.handshakeTimer);
-      if (this.checkActive() && !this.emit("open", {})) this.finish("error");
+      if (!this.checkActive()) return;
+      this.notifyObserver("open");
+      if (!this.emit("open", {})) this.finish("error");
     });
     socket.addEventListener("message", (event) => {
       if (this.checkActive())
@@ -159,10 +169,24 @@ export class FramedNetworkTransport implements NativeVoiceTransportLike {
       this.finish("error");
       throw new Error("Native voice transport socket could not send a frame.");
     }
+    this.notifyObserver("sent", data);
   }
 
   close(): void {
     this.finish("close");
+  }
+
+  private notifyObserver(
+    phase: Parameters<TransportFrameHook>[0],
+    data?: string | Uint8Array,
+  ): void {
+    if (!this.observe) return;
+    try {
+      const observed = this.observe(phase, data);
+      if (observed) void observed.catch(() => undefined);
+    } catch {
+      // Projection errors must not change delivery or transport retirement.
+    }
   }
 
   private checkActive(): boolean {
@@ -191,7 +215,11 @@ export class FramedNetworkTransport implements NativeVoiceTransportLike {
               data.byteLength <= MAX_SOCKET_MESSAGE_BYTES
             ? this.decoder.decode(data)
             : undefined;
-      if (text !== undefined && this.emit("message", { data: text })) return;
+      if (text !== undefined) {
+        // Observe arrival before the adapter can synchronously dispatch work.
+        this.notifyObserver("message", text);
+        if (this.emit("message", { data: text })) return;
+      }
     } catch {
       // No provider content is included in a transport error.
     }
@@ -213,6 +241,7 @@ export class FramedNetworkTransport implements NativeVoiceTransportLike {
   private finish(name: "error" | "close"): void {
     if (this.ended) return;
     this.ended = true;
+    this.notifyObserver(name);
     clearTimeout(this.handshakeTimer);
     clearTimeout(this.expiryTimer);
     this.signal.removeEventListener("abort", this.onRevoke);

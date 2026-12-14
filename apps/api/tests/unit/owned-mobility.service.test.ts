@@ -9,6 +9,7 @@ import type {
   DispatchJobRecord,
   DriverTaskRecord,
   DriverProfileRecord,
+  OwnedOrderRecord,
 } from "@drts/contracts";
 import { OwnedMobilityController } from "../../src/modules/owned-mobility/owned-mobility.controller";
 import { RegulatoryRegistryRepository } from "../../src/modules/regulatory-registry/regulatory-registry.repository";
@@ -305,8 +306,11 @@ function createOwnedMobilityService(options?: {
     options.repository.loadOrderCancellationForUpdate = vi.fn(
       async (_tx, orderId) => {
         const snapshot = service.getReportingSnapshot();
+        const order = service.getOrder(orderId);
+        const aggregateVersion = order.aggregateVersion ?? 1;
         return {
-          order: service.getOrder(orderId),
+          order: { ...order, aggregateVersion },
+          aggregateVersion,
           assignment:
             snapshot.dispatchAssignments.find(
               (assignment) =>
@@ -3991,10 +3995,29 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
       const tx = {};
+      const orderVersions = new Map<string, number>();
       const repository = {
         isEnabled: () => true,
         persistChanges: vi.fn(async () => undefined),
         persistOrderWorkflow: vi.fn(async () => undefined),
+        updateOrderWithCas: vi.fn(
+          async (
+            _tx: unknown,
+            order: OwnedOrderRecord,
+            expectedVersion: number,
+          ) => {
+            const currentVersion = orderVersions.get(order.orderId) ?? 1;
+            if (currentVersion !== expectedVersion) {
+              throw new OwnedOrderVersionConflictError(
+                order.orderId,
+                expectedVersion,
+              );
+            }
+            const nextVersion = expectedVersion + 1;
+            orderVersions.set(order.orderId, nextVersion);
+            return nextVersion;
+          },
+        ),
         withTransaction: vi.fn(
           async (work: (tx: unknown) => Promise<unknown>) => work(tx),
         ),
@@ -4031,6 +4054,21 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       // Ensure no outbox was created for tenant booking cancellation
       const outboxAfterTenant = (service as any).consumerNotificationOutbox;
       expect(outboxAfterTenant).toHaveLength(0);
+      if (persisted) {
+        expect(repository.updateOrderWithCas).toHaveBeenNthCalledWith(
+          1,
+          tx,
+          expect.objectContaining({
+            orderId: tenantBooking.orderId,
+            status: "cancelled",
+          }),
+          1,
+        );
+        expect(repository.persistOrderWorkflow).toHaveBeenLastCalledWith(
+          tx,
+          expect.objectContaining({ consumerNotificationOutbox: [] }),
+        );
+      }
 
       const authorization = {
         authorizationId: "auth-mtx-001",
@@ -4069,28 +4107,20 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
         "Cancel partner",
       );
       if (persisted) {
+        expect(repository.updateOrderWithCas).toHaveBeenNthCalledWith(
+          2,
+          tx,
+          expect.objectContaining({
+            orderId: partnerBooking.orderId,
+            status: "cancelled",
+          }),
+          1,
+        );
+        expect(service.getOrder(partnerBooking.orderId).aggregateVersion).toBe(2);
         expect(repository.persistOrderWorkflow).toHaveBeenLastCalledWith(
           tx,
           expect.objectContaining({
-            orders: [
-              expect.objectContaining({
-                orderId: partnerBooking.orderId,
-                status: "cancelled",
-              }),
-            ],
             consumerNotificationOutbox: [outboxAfterPartner[0]],
-          }),
-        );
-        expect(repository.persistOrderWorkflow).toHaveBeenCalledWith(
-          tx,
-          expect.objectContaining({
-            orders: [
-              expect.objectContaining({
-                orderId: tenantBooking.orderId,
-                status: "cancelled",
-              }),
-            ],
-            consumerNotificationOutbox: [],
           }),
         );
       }
@@ -4099,6 +4129,9 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
           reason: "Retry cancellation",
         }),
       ).rejects.toMatchObject({ code: "ORDER_NOT_CANCELABLE" });
+      if (persisted) {
+        expect(repository.updateOrderWithCas).toHaveBeenCalledTimes(2);
+      }
       expect((service as any).consumerNotificationOutbox).toEqual(
         outboxAfterPartner,
       );

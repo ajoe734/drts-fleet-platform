@@ -6,10 +6,13 @@ import {
   CanvasBtn,
 } from "@drts/ui-web";
 import { buildFleetTheme } from "@/lib/fleet-portal-theme";
+import { getServerLocale } from "@/lib/server-locale";
+import { t } from "@/lib/translations";
 
 export const dynamic = "force-dynamic";
 
-export default function FleetCaseAccessStatesPage() {
+export default async function FleetCaseAccessStatesPage() {
+  const locale = await getServerLocale();
   const theme = buildFleetTheme();
 
   return (
@@ -28,16 +31,18 @@ export default function FleetCaseAccessStatesPage() {
           href="/cases"
           style={{ color: theme.accent, textDecoration: "none" }}
         >
-          {"事故 / 申訴"}
+          {t("cases.title", locale)}
         </Link>
         <span style={{ color: theme.textDim }}>/</span>
-        <span style={{ color: theme.text }}>{"讀取狀態"}</span>
+        <span style={{ color: theme.text }}>
+          {t("cases.accessStates.breadcrumb", locale)}
+        </span>
       </div>
 
       <CanvasPageHeader
         theme={theme}
-        title={"附件 / 歷程 · 讀取狀態"}
-        subtitle="R12 · GET 失敗與空狀態，非指令錯誤代碼 — 見 case-errors 頁的寫入/指令錯誤"
+        title={t("cases.accessStates.title", locale)}
+        subtitle={t("cases.accessStates.subtitle", locale)}
       />
 
       <div
@@ -60,7 +65,7 @@ export default function FleetCaseAccessStatesPage() {
               textDecoration: "none",
             }}
           >
-            {"← 返回事故 / 申訴列表"}
+            {t("cases.backToIncidentsList", locale)}
           </Link>
           <span style={{ color: theme.textDim }}>|</span>
           <Link
@@ -71,7 +76,7 @@ export default function FleetCaseAccessStatesPage() {
               textDecoration: "none",
             }}
           >
-            {"查看案件錯誤指引"}
+            {t("cases.viewErrorGuide", locale)}
           </Link>
         </div>
 
@@ -82,57 +87,87 @@ export default function FleetCaseAccessStatesPage() {
             gap: 16,
           }}
         >
-          <CanvasCard theme={theme} title={"附件 · 無權限"}>
+          <CanvasCard
+            theme={theme}
+            title={t("cases.accessStates.attachmentNoPermissionCard", locale)}
+          >
             <CanvasEmptyState
               theme={theme}
               tone="danger"
-              title={"無權限授權回讀"}
-              body="您的角色無權授權回讀此附件，請聯繫 Ops 確認存取範圍。"
+              title={t(
+                "cases.accessStates.attachmentNoPermissionTitle",
+                locale,
+              )}
+              body={t(
+                "cases.accessStates.attachmentNoPermissionBody",
+                locale,
+              )}
             />
           </CanvasCard>
 
-          <CanvasCard theme={theme} title={"附件 · 不存在"}>
+          <CanvasCard
+            theme={theme}
+            title={t("cases.accessStates.attachmentNotFoundCard", locale)}
+          >
             <CanvasEmptyState
               theme={theme}
               tone="neutral"
-              title={"附件不存在"}
-              body="附件不存在或已被移除，請確認案件歷程中的原始上傳紀錄。"
+              title={t("cases.accessStates.attachmentNotFoundTitle", locale)}
+              body={t("cases.accessStates.attachmentNotFoundBody", locale)}
             />
           </CanvasCard>
 
-          <CanvasCard theme={theme} title={"附件 · 讀取失敗"}>
+          <CanvasCard
+            theme={theme}
+            title={t("cases.accessStates.attachmentReadFailedCard", locale)}
+          >
             <CanvasEmptyState
               theme={theme}
               tone="warn"
-              title={"讀取失敗"}
-              body="附件下載連結讀取失敗，請點擊重試或聯繫 Ops。"
+              title={t(
+                "cases.accessStates.attachmentReadFailedTitle",
+                locale,
+              )}
+              body={t("cases.accessStates.attachmentReadFailedBody", locale)}
               action={
                 <CanvasBtn theme={theme} size="xs" icon="arrow">
-                  {"重試"}
+                  {t("cases.accessStates.retry", locale)}
                 </CanvasBtn>
               }
             />
           </CanvasCard>
 
-          <CanvasCard theme={theme} title={"歷程 · 空歷程"}>
+          <CanvasCard
+            theme={theme}
+            title={t("cases.accessStates.timelineEmptyCard", locale)}
+          >
             <CanvasEmptyState
               theme={theme}
               tone="neutral"
-              title={"尚無歷程"}
-              body="案件剛建立，尚無歷程事件；這是合法的空狀態。"
+              title={t("cases.accessStates.timelineEmptyTitle", locale)}
+              body={t("cases.accessStates.timelineEmptyBody", locale)}
             />
           </CanvasCard>
 
           <div style={{ gridColumn: "1 / -1" }}>
-            <CanvasCard theme={theme} title={"歷程 · 讀取失敗"}>
+            <CanvasCard
+              theme={theme}
+              title={t("cases.accessStates.timelineReadFailedCard", locale)}
+            >
               <CanvasEmptyState
                 theme={theme}
                 tone="warn"
-                title={"歷程服務異常"}
-                body="歷程服務暫時無法回應，Ops owner 資訊仍保留於案件摘要。"
+                title={t(
+                  "cases.accessStates.timelineReadFailedTitle",
+                  locale,
+                )}
+                body={t(
+                  "cases.accessStates.timelineReadFailedBody",
+                  locale,
+                )}
                 action={
                   <CanvasBtn theme={theme} size="xs" icon="arrow">
-                    {"重新整理"}
+                    {t("cases.accessStates.refresh", locale)}
                   </CanvasBtn>
                 }
               />
