@@ -1910,12 +1910,13 @@ function DriverDraftFields({
             id={fid("licenseExpiry")}
             type="date"
             value={form.professionalDriverLicenseExpiry}
-            onChange={(e) =>
+            onChange={(e) => {
+              const nextValue = e.currentTarget.value;
               setForm((current) => ({
                 ...current,
-                professionalDriverLicenseExpiry: e.currentTarget.value,
-              }))
-            }
+                professionalDriverLicenseExpiry: nextValue,
+              }));
+            }}
           />
         </FormField>
         <FormField
@@ -1963,12 +1964,13 @@ function DriverDraftFields({
             id={fid("registrationExpiry")}
             type="date"
             value={form.taxiDriverRegistrationExpiry}
-            onChange={(e) =>
+            onChange={(e) => {
+              const nextValue = e.currentTarget.value;
               setForm((current) => ({
                 ...current,
-                taxiDriverRegistrationExpiry: e.currentTarget.value,
-              }))
-            }
+                taxiDriverRegistrationExpiry: nextValue,
+              }));
+            }}
           />
         </FormField>
         <FormField

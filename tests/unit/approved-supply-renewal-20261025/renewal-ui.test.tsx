@@ -307,6 +307,137 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025: Fleet & Platform Ren
     );
   });
 
+  it("updates both driver license and registration expiry dates sequentially in NewSupplyRenewalForm and creates a single profile_correction draft", async () => {
+    const targetsWithMultipleDrivers: FleetSupplyRenewalTargetsResponse = {
+      ...sampleTargets,
+      drivers: [
+        {
+          driverId: "drv-other-000",
+          fleetPartnerId: "fleet-ui-001",
+          name: "王其他",
+          mobile: "0912000111",
+          professionalDriverLicenseNo: "PDL-OTHER-000",
+          professionalDriverLicenseExpiry: "2024-01-01",
+          taxiDriverRegistrationNo: "REG-OTHER-000",
+          taxiDriverRegistrationArea: "新北市",
+          taxiDriverRegistrationExpiry: "2024-02-01",
+          supportedServiceProductCodes: ["taxi_realtime"],
+          lifecycleStatus: "active",
+          licensesValid: false,
+          ready: false,
+          reasonCodes: ["DRIVER_LICENSE_EXPIRED"],
+        },
+        ...sampleTargets.drivers,
+      ],
+    };
+
+    const fetcher = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        data: {
+          submission: {
+            submissionId: "sub-drv-ren-dates-001",
+            fleetPartnerId: "fleet-ui-001",
+            submissionType: "profile_correction",
+            status: "draft",
+            revisionNo: 1,
+            subjectDriverId: "drv-canon-001",
+            canonicalDriverId: "drv-canon-001",
+          },
+          driverDraft: {
+            submissionId: "sub-drv-ren-dates-001",
+            name: "林續期",
+            mobile: "0912333444",
+            professionalDriverLicenseNo: "PDL-UI-001",
+            professionalDriverLicenseExpiry: "2030-06-15",
+            taxiDriverRegistrationNo: "REG-UI-001",
+            taxiDriverRegistrationArea: "台北市",
+            taxiDriverRegistrationExpiry: "2031-03-20",
+            supportedServiceProductCodes: ["taxi_realtime"],
+            preferredVehicleSubmissionId: null,
+          },
+          vehicleDraft: null,
+          documents: [],
+        },
+      }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+
+    const { container } = render(
+      <FleetLanguageProvider defaultLocale="zh">
+        <NewSupplyRenewalForm
+          draftScope="fleet-ui-001:actor-1"
+          initialTargets={targetsWithMultipleDrivers}
+        />
+      </FleetLanguageProvider>,
+    );
+
+    const typeSelect = container.querySelector(
+      "#form-new-renewal-submissionType",
+    ) as HTMLSelectElement;
+    expect(typeSelect).not.toBeNull();
+    fireEvent.change(typeSelect, { target: { value: "profile_correction" } });
+
+    const driverSelect = container.querySelector(
+      "#form-new-renewal-subjectDriverId",
+    ) as HTMLSelectElement;
+    expect(driverSelect).not.toBeNull();
+    fireEvent.change(driverSelect, { target: { value: "drv-canon-001" } });
+
+    expect(
+      await screen.findByText(/目前主檔效期與派工狀態 \(drv-canon-001\)/),
+    ).toBeDefined();
+
+    const licenseExpiryInput = container.querySelector(
+      "#form-new-renewal-driver-licenseExpiry",
+    ) as HTMLInputElement;
+    const registrationExpiryInput = container.querySelector(
+      "#form-new-renewal-driver-registrationExpiry",
+    ) as HTMLInputElement;
+    expect(licenseExpiryInput.value).toBe("2025-10-01");
+    expect(registrationExpiryInput.value).toBe("2025-10-01");
+
+    fireEvent.change(licenseExpiryInput, { target: { value: "2030-06-15" } });
+    fireEvent.change(registrationExpiryInput, {
+      target: { value: "2031-03-20" },
+    });
+
+    expect(licenseExpiryInput.value).toBe("2030-06-15");
+    expect(registrationExpiryInput.value).toBe("2031-03-20");
+
+    const createBtn = screen.getByRole("button", { name: /建立草稿/ });
+    await act(async () => {
+      fireEvent.click(createBtn);
+    });
+
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    expect(fetcher.mock.calls[0]?.[0]).toBe(
+      "/control-plane-proxy/fleet-partner/supply-submissions/renewals",
+    );
+    expect(fetcher.mock.calls[0]?.[1]?.method).toBe("POST");
+    const requestHeaders = new Headers(fetcher.mock.calls[0]?.[1]?.headers);
+    expect(requestHeaders.get("idempotency-key")).toBeTruthy();
+
+    const driverCreateBody = JSON.parse(
+      String(fetcher.mock.calls[0]?.[1]?.body),
+    );
+    expect(driverCreateBody).toMatchObject({
+      submissionType: "profile_correction",
+      subjectDriverId: "drv-canon-001",
+      driverDraft: expect.objectContaining({
+        name: "林續期",
+        professionalDriverLicenseNo: "PDL-UI-001",
+        professionalDriverLicenseExpiry: "2030-06-15",
+        taxiDriverRegistrationNo: "REG-UI-001",
+        taxiDriverRegistrationExpiry: "2031-03-20",
+      }),
+    });
+    expect(navMocks.push).toHaveBeenCalledTimes(1);
+    expect(navMocks.push).toHaveBeenCalledWith(
+      "/supply/submissions/sub-drv-ren-dates-001",
+    );
+    expect(navMocks.refresh).toHaveBeenCalledTimes(1);
+  });
+
   it("recovers original renewal submission from NewSupplyRenewalForm when create ACK is lost and retry receives 409 ACTIVE_RENEWAL_SUBMISSION_EXISTS", async () => {
     const fetcher = vi
       .fn()
@@ -481,9 +612,7 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025: Fleet & Platform Ren
         }),
       )
       // 4. Upload bytes PUT
-      .mockResolvedValueOnce(
-        Response.json({ data: { scan_state: "clean" } }),
-      )
+      .mockResolvedValueOnce(Response.json({ data: { scan_state: "clean" } }))
       // 5. Confirm upload POST .../documents/confirm
       .mockResolvedValueOnce(Response.json({ data: uploadedDoc }))
       // 6. Finalize canonical readback GET
@@ -536,7 +665,9 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025: Fleet & Platform Ren
     );
 
     // Default document type for contract_update is fleet_participation_contract
-    const docTypeSelect = screen.getByLabelText(/文件類型/) as HTMLSelectElement;
+    const docTypeSelect = screen.getByLabelText(
+      /文件類型/,
+    ) as HTMLSelectElement;
     expect(docTypeSelect.value).toBe("fleet_participation_contract");
 
     // Plate input is read-only for contract_update
@@ -545,7 +676,9 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025: Fleet & Platform Ren
 
     // Save draft calls PUT .../renewal
     const saveBtn = await screen.findByRole("button", { name: /儲存草稿/ });
-    await waitFor(() => expect((saveBtn as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() =>
+      expect((saveBtn as HTMLButtonElement).disabled).toBe(false),
+    );
     await act(async () => {
       fireEvent.click(saveBtn);
     });
