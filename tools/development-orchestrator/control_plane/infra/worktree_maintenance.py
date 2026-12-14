@@ -95,6 +95,12 @@ def worktree_cleanup_settings(config: dict[str, Any], overrides: dict[str, Any] 
     guard = disk_guard_settings(config)
     if "archive_root" in guard:
         settings["_disk_guard_archive_root"] = guard["archive_root"]
+    # Pruning runs separately, even when worktree cleanup is disabled.
+    # The checkout owning the status file may differ from the running release.
+    try:
+        settings["_worktree_repo_root"] = str(config_path(config, "status_file").parent)
+    except KeyError:
+        settings["_worktree_repo_root"] = None
     if overrides is None and "_pending_worktree_archives" in config:
         # The guard passes only config between its cleanup and prune calls.
         # Consume this sweep's reservations once, before the next regular cleanup.
@@ -354,6 +360,13 @@ def _archive_snapshot_dirs(settings: dict[str, Any]) -> list[Path]:
             if root in nested.parents:
                 roots.append(nested)
 
+    # Take a fresh inventory after cleanup. A retained checkout can look
+    # exactly like an expired snapshot, including under a grouping directory.
+    repo_root = settings.get("_worktree_repo_root", REPO_ROOT)
+    if not repo_root:
+        return []
+    registered = _registered_worktrees(Path(repo_root).resolve())
+    protected.update(registered)
     # Also protect the actual writer's root if an alias became unavailable.
     protected.update(Path(name).parent for name in settings.get("_reserved_archives", {}))
     # A directory containing the other root is never a snapshot. Do not
@@ -361,6 +374,7 @@ def _archive_snapshot_dirs(settings: dict[str, Any]) -> list[Path]:
     return [
         child
         for parent in roots
+        if parent not in registered
         for child in parent.iterdir()
         if not any(location.is_relative_to(child) for location in protected)
     ]
@@ -378,9 +392,9 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
     """
     try:
         children = _archive_snapshot_dirs(settings)
-    except (OSError, RuntimeError, ValueError):
-        # An unavailable or unresolvable root is never a reason to prune
-        # another directory. The disk guard can continue its other work.
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        # Neither an unresolvable root nor an uncertain worktree inventory
+        # permits recursive deletion. Continue the rest of the disk guard.
         return {"removed": 0, "freed_bytes": 0}
     retention_days = max(0.0, float(settings.get("archive_retention_days", 1.0) or 0.0))
     max_total_bytes = _archive_retention_limit(settings)
@@ -837,10 +851,14 @@ def _cleanup_registered_worker_worktrees(
             "errors": [_diagnostic(f"git worktree list: {exc}")[:240]],
         }
 
+    # Git can remove an entire ignored directory without noticing a second
+    # checkout inside it. Protect parents before lock, age or status checks,
+    # including when a child is itself ineligible for this sweep.
+    ancestors = {parent for tree in records for parent in tree.parents}
     for path, lock_reason in sorted(records.items(), key=lambda item: str(item[0])):
         if max_removed and removed >= max_removed:
             break
-        if _protected_worktree(path, repo_root, active_roots, archive_roots) is not None:
+        if path in ancestors or _protected_worktree(path, repo_root, active_roots, archive_roots) is not None:
             continue
         checked += 1
         # A lock is an explicit ownership signal from Git, so it is respected --
