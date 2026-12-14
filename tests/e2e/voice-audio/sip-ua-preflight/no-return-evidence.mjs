@@ -496,6 +496,15 @@ function rtcpReport(packet, sender, peer, count) {
     sender.sent = packets;
   }
   if (!count) return;
+  // pjmedia_rtcp_build_rtcp keeps count=1 in both RR and SR before
+  // the first incoming RTP. Only that caller block can be entirely zero.
+  if (packet.subarray(start).every((byte) => byte === 0)) {
+    requireEvidence(
+      sender.isCaller && !peer.rtp.packets,
+      "Unexpected empty RTCP report block",
+    );
+    return;
+  }
   requireEvidence(
     packet.readUInt32BE(start) === peer.rtp.ssrc,
     "Unknown RTCP report source",
@@ -586,7 +595,7 @@ function verifyTrace(pcap, count) {
   const dialog = { step: 0, times: {} };
   const sent = { packets: 0, first: 0, jitter: 0 };
   const returned = { packets: 0, jitter: 0 };
-  const caller = { rtp: sent, firstMarker: markerDetector() };
+  const caller = { isCaller: true, rtp: sent, firstMarker: markerDetector() };
   const pbx = { rtp: returned };
   let records = 0;
   for (const packet of datagrams(pcap)) {
