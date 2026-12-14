@@ -9,7 +9,8 @@ Required Acceptance Key: `existing_driver_eas_hosted_readback_and_signed_artifac
 **Controlled evidence.** The historical workflow and findings below predate
 [PD-01](../../../support/unblock/NATIVE-SIGNED-BUILD-READBACK-20261123/NATIVE-SIGNED-BUILD-READBACK-20261123-UNBLOCK-PLANNING-DECISION.md).
 Keep new build IDs, lookup inputs, logs and original receipts private. See
-[the offline public index](#5-offline-public-index) for the selected Driver pair.
+[the offline public index](#5-offline-public-index) for the selected Driver pair
+and [the CLI output contract](#7-cli-output-contract) for the limits of log protection.
 
 ## 1. Purpose and Scope
 
@@ -148,8 +149,8 @@ provides no bytes to index.
 
 After merge, the release operator for `NATIVE-SIGNED-BUILD-READBACK-20261123`
 must still verify private input, transport, logs, retention and access controls
-before any official exact-ID readback. The existing guard prints IDs and the
-workflow uploads the original receipt. This module leaves both unchanged.
+before any official exact-ID readback. The [guard output](#7-cli-output-contract)
+omits IDs. The workflow still receives the inputs and uploads the original receipt.
 Keep the exact-ID mapping, originals and failures under those controls. Only
 the index may be referenced publicly after that review.
 
@@ -270,3 +271,55 @@ timeout 60s pnpm exec eslint "${modules[@]}" "${cases[@]}" --max-warnings=0
 timeout 30s pnpm exec prettier --check "${modules[@]}" "${cases[@]}" "$dir/README.md"
 timeout 30s git diff --check 334b8d092 HEAD
 ```
+
+## 7. CLI output contract
+
+The [Driver workflow](../../../.github/workflows/build-driver-ios.yml) runs
+`lookup.cjs guard` as a separate step. It checks the exit status and never
+parses stdout. On success [main](lookup.cjs) exits 0, leaves stderr empty and
+writes exactly one line. The mode is validated by `guardConfig`. The version
+is the pinned EAS CLI version. The guard never runs EAS.
+
+```text
+{"phase":"guard","result":"pass","mode":"lookup-existing","cliVersion":"21.4.0"}
+```
+
+On rejection or an unexpected exception the CLI exits 1 with empty stdout
+and one fixed `LOOKUP_FAILED` diagnostic on stderr. The separate `lookup`
+step validates the environment again. A blocked or incomplete lookup writes
+its controlled receipt, reports only the status and a fixed message on stderr,
+then exits 1. The receipt retains both build IDs, project identity, source and
+checkout SHAs, and downstream bindings for §§5–6.
+
+### Offline verification and handoff (§0.7)
+
+`NATIVE-SIGNED-BUILD-READBACK-20261123-DEV-3` started from `origin/dev`
+`9f7baa950a06f45516ee5b8f0f6927b25d51b702` with #3805, #3902 and #3915.
+The [CLI tests](../../../tests/unit/native-existing-builds/lookup.test.ts)
+spawn Node with a synthetic environment and the repository's pinned project
+constant. An isolated PATH excludes Git and npx so the checkout falls back
+to a synthetic SHA and no external lookup can run.
+
+| Check                        | Base → code at `ca6a84c7d`                                                                                                                                                            | Evidence and limits                                                                                                                                            |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Successful guard             | The probe found the project ID, both build IDs and both SHAs in stdout (probe exit 1). No input matched either stream after the change (probe exit 0). The guard exited 0 both times. | Exact stdout and stderr assertions exclude extra lines and fields.                                                                                             |
+| Failure and private original | The CLI forwarded exception codes and printed the absolute receipt path on incomplete lookup. It now withholds both. All 10 new cases failed at base and passed after repair.         | Invalid inputs and a filesystem error still exit 1. The test reads the file from `writeReceipt` and checks IDs, SHAs and both target lists.                    |
+| Callers and regression       | Repository search found no consumer of guard JSON. The workflow, permissions, `guardConfig`, receipt producer, inspector, index and binding checks are unchanged.                     | 113 Vitest cases and 3 workflow timeout tests passed. Scoped typecheck, lint, formatting and diff checks exited 0. Signed fixtures cover parser behavior only. |
+
+Repeat the checks from the repository root with Node 22.23.2 and pnpm 10.33.0.
+The canonical workspace keeps commands and exit codes under
+`.local/native-signed-build-readback-20261123-dev-3/` in `base-and-callers.log`,
+`<sha>-probe.log`, `<sha>-cli.log` and `<candidate-sha>.log`.
+
+```bash
+tests=tests/unit/native-existing-builds
+timeout 90s pnpm exec vitest run "$tests/lookup.test.ts" -t "lookup.cjs CLI output"
+timeout 180s pnpm exec vitest run "$tests/" tests/unit/driver-native-build/driver-native-build.test.ts tests/unit/driver-native-production-order-api/driver-native-production-order-api.test.ts --maxWorkers=3
+timeout 30s python3 -B -m unittest tools/ci/test_workflow_timeouts.py
+```
+
+After Gemini review and CI on the same candidate, cite the **merge SHA** and
+offline results in the next `NATIVE-SIGNED-BUILD-READBACK-20261123` report
+under PD-01 step 5. Dispatch inputs, runner logs, artifact paths, access and
+retention still require independent verification. No hosted readback was run.
+The original acceptance remains blocked, including the step 6 signed evidence.

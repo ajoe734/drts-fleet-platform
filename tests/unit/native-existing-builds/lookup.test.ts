@@ -923,7 +923,7 @@ describe("NATIVE-EXISTING-EAS-HOSTED-BUILD-LOOKUP-20261123", () => {
     ).toThrow(/CMS/i);
   }, 30000);
 
-  it("produces a non-confidential receipt with zero URLs when both 11/22 Driver builds finish and pass signature inspection", async () => {
+  it("produces a controlled receipt with zero URLs when both 11/22 Driver builds finish and pass signature inspection", async () => {
     const receipt = await lookup.lookupExistingBuilds(baseEnv(), {
       repoRoot: REPO_ROOT,
       viewBuild: async (buildId: string) => {
