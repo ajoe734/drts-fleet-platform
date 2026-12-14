@@ -183,14 +183,21 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (this.terminated) throw new Error("Gemini Live session ended");
     this.disconnect();
     const attempt = ++this.reconnects;
-    const ready = this.connect();
-    await ready;
-    if (this.connection?.ready === ready)
+    await this.connect();
+    // A token refresh wraps connection.ready in another promise. Use the
+    // live attempt to exclude superseded reconnects on both auth paths.
+    if (attempt === this.reconnects && this.isConnected())
       this.emit({ kind: "reconnected", attempt });
   }
 
   isConnected(): boolean {
     return this.connection?.sessionReady ?? false;
+  }
+
+  getConnectionGeneration(): number | undefined {
+    return this.connection?.sessionReady
+      ? this.connection.generation
+      : undefined;
   }
 
   isTerminated(): boolean {
@@ -561,11 +568,15 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       if (this.connection !== connection || this.mutedTurn) return;
       const call = asObject(raw);
       const id = call?.id;
+      // Validate before adding the generation prefix, which would hide
+      // leading whitespace from the route's opaque ID check.
+      const validId =
+        typeof id === "string" && id.length > 0 && id.trim() === id;
       const result = voiceAgentToolCallSchema.safeParse({
         name: call?.name,
         args: call?.args ?? {},
       });
-      if (typeof id !== "string" || !id || !result.success) {
+      if (!validId || !result.success) {
         this.emit({
           kind: "error",
           code: "voice_tool_proposal_invalid",
@@ -573,8 +584,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         });
         if (
           !result.success &&
-          typeof id === "string" &&
-          id &&
+          validId &&
           typeof call?.name === "string" &&
           (VOICE_AGENT_TOOL_NAMES as readonly string[]).includes(call.name) &&
           asObject(call.args ?? {}) !== null &&

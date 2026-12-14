@@ -217,6 +217,9 @@ export type NativeVoiceDuplexEvent =
 export interface NativeAudioDuplexSession {
   readonly candidateId: string;
   readonly supportsInputTranscript: boolean;
+  /** Adapter-owned connection identity. Media clears and playback attempts
+   * are independent of the provider socket's generation. */
+  getConnectionGeneration?(): number | undefined;
   /** Provider server-VAD silence window (ms) that ends an input item, if known. */
   readonly inputSilenceDurationMs?: number | undefined;
   connect(): Promise<void>;
