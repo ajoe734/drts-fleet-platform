@@ -574,6 +574,49 @@ class DiskGuardTests(unittest.TestCase):
                 self.assertEqual(manifest["worktree_path"], str(tree))
                 self.assertEqual((archive / "files" / source.name).read_bytes(), b"local")
 
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued names")
+    def test_archive_root_that_is_a_locked_worktree_keeps_its_contents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            config, _, clean, prior = self._archive_tick_fixture(tmp)
+            repo = tmp / "repo"
+            tree = prior.parent / os.fsdecode(b"checkout-\xff\n ")
+            _git(repo, "worktree", "add", "--detach", str(tree), "dev")
+            _git(repo, "worktree", "lock", "--reason", os.fsdecode(b"keep\nworktree /other\xff"), str(tree))
+            config["supervisor"]["disk_guard"]["archive_root"] = str(tree)
+            source = tree / "local" / "only"
+            source.parent.mkdir()
+            source.write_bytes(b"keep")
+            os.utime(source.parent, (1, 1))
+            os.utime(prior, (1, 1))
+
+            result = self._run_disk_guard_tick(config)["last_cleanup"]
+            self._assert_retained_tree(repo, tree, source, b"keep")
+            self.assertFalse(clean.exists())
+            self.assertFalse(prior.exists())
+            self.assertEqual(result["skipped"], 1, result)
+            self.assertIn(r"\udcff", result["warnings"][0])
+            json.dumps(result, ensure_ascii=False).encode("utf-8")
+
+    def test_incomplete_worktree_listing_suspends_recursive_removals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, parent, clean, prior = self._archive_tick_fixture(Path(tmpdir))
+            os.utime(prior, (1, 1))
+            run = subprocess.run
+
+            def truncated_listing(command, *args, **kwargs):
+                result = run(command, *args, **kwargs)
+                if command[:3] == ["git", "worktree", "list"]:
+                    result.stdout = result.stdout[:-1]
+                return result
+
+            with mock.patch.object(subprocess, "run", side_effect=truncated_listing):
+                result = self._run_disk_guard_tick(config)["last_cleanup"]
+            self.assertTrue(parent.is_dir())
+            self.assertTrue(clean.is_dir())
+            self.assertTrue(prior.is_dir())
+            self.assertIn("worktree list", result["errors"][0])
+
     @unittest.skipUnless(os.name == "posix", "requires byte-valued names and symbolic links")
     def test_cleanup_protects_worktree_holding_current_archive(self) -> None:
         name = os.fsdecode(b"local-\xff")
