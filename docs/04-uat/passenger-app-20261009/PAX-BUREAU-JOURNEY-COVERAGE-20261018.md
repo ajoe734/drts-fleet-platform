@@ -79,20 +79,26 @@ Supervisor 正常補配兩個 API 原檔後，`passenger-booking.service.ts` 用
 | `taxi_realtime`    | `realtime` / `on_demand`    | 與現在相差至多 120 秒，無預約起迄時窗。         |
 | `taxi_reservation` | `reservation` / `scheduled` | 時間須可解析，距現在超過 5 分鐘且不超過 30 天。 |
 
-在 `voice-order-preparation.ts` 路徑，`prepareVoiceOrder` 依確認過的時間模式決定派遣語意。`applyVoiceBookingQualification` 核對 `owned` / `phone` / `standard_taxi` 訂單的產品與資格，拒絕不相符的組合（`409 VOICE_PRODUCT_HANDOFF_REQUIRED`）或過期資格（`409 VOICE_QUALIFICATION_STALE`）。預約不能直接套用即時資格。明確改單切換時段時，須按變更後的資料重新判定。
+[prepareVoiceOrder](../../../apps/api/src/modules/owned-mobility/voice-order-preparation.ts) 依確認過的時間模式決定派遣語意。[applyVoiceBookingQualification](../../../apps/api/src/modules/owned-mobility/voice-booking-qualification.ts) 核對 `owned` / `phone` / `standard_taxi` 訂單與資格快照。**已有預約的訂單可以通過資格檢查。** 若原單的派遣語意為 `reservation`，產品碼未填或為 `taxi_reservation`，且有效快照符合上表預約列，便可走 `isScheduledReservation`。即時單同樣須匹配即時列。拿即時資格套用到預約單，或把其他產品轉為一般計程車，會得到 `409 VOICE_PRODUCT_HANDOFF_REQUIRED`。資格過期則回 `409 VOICE_QUALIFICATION_STALE`。明確改單切換時段時，須按新資料重新判定。
+
+[語音訂單單元測試](../../../tests/unit/voice-customer-service/ordercore.test.ts) 分別核對即時與預約建單、預約套用即時資格遭拒，以及一般計程車誤用 `multi_taxi_direct` 遭拒。建單測試使用模擬資料庫，未驗證真人來電或實際接送。
 
 ### UC16 輪椅需求的兩條路徑
 
 **乘客網頁預約**
 
-`booking-screen.tsx` 試算時送出 `serviceSelection.accessible=true`，報價未回傳輪椅需求時無法確認。`PassengerBookingService.createRide` 取用該乘客的報價快照。`OwnedMobilityService.bookingRequirementCandidateAllowed` 要求車輛能力啟用且車型為 `accessible`，供給不足時不得改派普通車。
+1. 乘客勾選「輪椅需求」後試算車資。核對 `POST /api/passenger-app/quotes` 請求與回覆均有 `serviceSelection.accessible=true`。若回覆漏掉需求，`booking-screen.tsx` 顯示「無法確認輪椅需求，請重新試算。」且不送出訂單。
+2. 確認叫車時以 `fareSnapshotId` 引用報價，無須再傳輪椅選項。`PassengerBookingService.createRide` 從該乘客的報價快照取用 `serviceSelection`。記下原單 `orderId`，在 Ops 一般派遣頁核對「輪椅需求」，由調度員手動指派合成車司 B。
+3. Driver 核對原單及所派任務，輸入車資並完程。乘客重整後仍應看見原單和輪椅需求，報價快照不變。Ops 讀回原單及唯一的司機任務，兩者均為 `completed` 且保留 `accessible=true`。核對任務的 `assignmentId`、`taskId` 與原指派一致。
 
-`tests/e2e/pax-review-shared-order-demo.spec.ts` 的 `wheelchair-review-b-same-order-facts` 可從報價快照追到原單、指派與司機任務。下列兩案均由 Ops 手動指派合成車司 B，Driver 完程後原單與任務仍保留輪椅需求。
+[三角色旅程](../../../tests/e2e/pax-review-shared-order-demo.spec.ts) 的兩次執行各自通過上述流程。逐列比對附件 `wheelchair-review-b-same-order-facts` 與 `A-ordinary-Ops-assign-facts`。兩案皆記錄 `autoTrialAssignmentUsed=false`，車輛為 `pax-review-vehicle-b`。
 
-| 環境與原始附件                                                                                                                                  | 訂單 UUID                              | 任務 UUID                              |
-| ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- | -------------------------------------- |
-| 12 月 10 日舊共享 `2e8270f6c` · [16442446003](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48611000413/artifacts/16442446003)    | `aa78d316-16fd-4f9c-ba84-82d04b03b164` | `9be2d16f-049c-495b-bb24-3ad343093315` |
-| #3786 隔離測試合併版 `d5d41aa64` · [16517891622](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48766616836/artifacts/16517891622) | `5599c315-ae63-41e6-b8c0-270a0a6f0ef2` | `a790709d-897f-4c1d-aeef-b2673983c04f` |
+| 環境與原始附件                                                                                                                                  | 報價快照 UUID                          | 訂單 UUID                              | 指派 UUID                              | 任務 UUID                              |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- | -------------------------------------- | -------------------------------------- | -------------------------------------- |
+| 12 月 10 日舊共享 `2e8270f6c` · [16442446003](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48611000413/artifacts/16442446003)    | `4ebf006a-e26c-4fa7-a6b0-d3eea13c244c` | `aa78d316-16fd-4f9c-ba84-82d04b03b164` | `f0462742-89cc-4b67-9574-452c1116a9b1` | `9be2d16f-049c-495b-bb24-3ad343093315` |
+| #3786 隔離測試合併版 `d5d41aa64` · [16517891622](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48766616836/artifacts/16517891622) | `92f3ac38-d977-4bd8-95e8-1969e516df96` | `5599c315-ae63-41e6-b8c0-270a0a6f0ef2` | `aee2cb3d-9cdf-4971-88fa-e20b9ab256c3` | `a790709d-897f-4c1d-aeef-b2673983c04f` |
+
+[乘客預約單元測試](../../../tests/unit/pax-web-booking-ui-20261009/booking-ui.test.tsx) 另驗證缺少輪椅需求的報價無法確認。`OwnedMobilityService.bookingRequirementCandidateAllowed` 要求車輛能力啟用且車型為 `accessible`。[合成供給單元測試](../../../tests/unit/passenger-accessible-SIM-supply-20261108/sim-supply.test.ts) 驗證合格司機忙碌、車輛停派或指派時車型失效，原單仍保留需求，不產生普通車指派或司機任務。車型在指派交易中失效時回 `409 BOOKING_REQUIREMENTS_NOT_MET`。
 
 **語音能力需求**
 
@@ -360,7 +366,7 @@ validation, its own candidate/CI and review are not supplied by that runtime run
 | UC13 高分評價與送出後不可修改   | 4cf8共享原完程單五星後以1星及4星重送均回409；重整隱藏評價入口，原五星及不要求聯絡保持。61fa E兩星及拒絕改分仍是舊共享證據。                                                                                                                                | 其他合法星等、標籤、留言及快速重送組合未因本次五星分支全部通過。                                                                                                                   |
 | UC14 低分評價與客服聯絡意願     | 61fa B一星同意聯絡建立同單案、E兩星拒絕聯絡無案保留；2fd897原核心與加驗的隔離流程亦通過。4cf8本次五星不要求聯絡及另行車資／服務申訴，不能替代B／E低分分支。                                                                                                | 本版共享B／E低分頁面與案件讀回尚未執行；真人客服接案、實際聯繫及通知送達未證明，建案不代表已聯繫本人。                                                                             |
 | UC15 遺失物車資與服務申訴       | 4cf8共享同一完程單建立車資與服務兩案，各經備註、指派、解決及關閉，保留建立加四動作的精確五筆歷程，以及各四筆後續完成回執與稽核編號。61fa遺失物五次原回執仍屬舊共享證據，不與本輪四次混計。                                                                 | 本次沒有重跑遺失物分支；真人聯繫、電話與錄音、實際爭議處理、失物認領及物品返還均未執行，系統結案不代表物品已歸還。                                                                 |
-| UC16 福利優惠與輪椅無障礙服務   | 既有七種服務產品、資格／權益與輪椅能力需求的規格對應已有程式核對；2fd897隔離及4cf8共享八測試均沒有真正福利資格或無障礙車司完整正向旅程。一般預約、無福利參考值與合成車司不構成本案通過。                                                                   | 福利方案／身分／區域／費用、真正合格供給、完整選址至完程，以及無專車／資格不符／取消／照護者協助均待。原轉人工提示只證明系統拒絕處理，不能聲稱轉介成功、可用專車或永久排除原需求。 |
+| UC16 福利優惠與輪椅無障礙服務   | 既有七種服務產品、資格／權益與輪椅能力需求的規格對應已有程式核對；2fd897隔離及4cf8共享八測試均沒有真正福利資格或無障礙車司完整正向旅程。後續兩筆合成車司完程另見 [UC16 同單證據](#uc16-輪椅需求的兩條路徑)，仍未證實福利資格或實車供給。                   | 福利方案／身分／區域／費用、真正合格供給、完整選址至完程，以及無專車／資格不符／取消／照護者協助均待。原轉人工提示只證明系統拒絕處理，不能聲稱轉介成功、可用專車或永久排除原需求。 |
 
 保留所有原五組與完整UC01–16條件。E04正式開立業者／歷史營運業者／已結清付款／總額通行費規格及原USER未答條件仍待；本Guide不自行回答或新增USER問題。
 unknown COMMIT只採原booking/receipt範圍，非全部audit／outbox／通知送達；3s鎖競爭仍需同key/body正常重試。
