@@ -247,6 +247,12 @@
       "amended_at": "2026-12-08",
       "scope": "Append V0147__voice_continuous_llm_multi_task.sql to voice_callback_allocations and this amendment; preserve all prior allocations, amendments, and push-channel-sd-20261006 length pin.",
       "reason": "Registers V0147__voice_continuous_llm_multi_task.sql for PR #3625 (VOICE-LLM-REDESIGN-20261207) on top of V0146 so schema-allocation guards account for V0147."
+    },
+    {
+      "amended_by_task_id": "VOICE-R03-GEO-PORTS-WIRING-20261211-DEV-2",
+      "amended_at": "2026-12-14",
+      "scope": "Append V0148__voice_geo_call_budget.sql to voice_callback_allocations and this amendment. Preserve all prior allocations and amendments.",
+      "reason": "PR #3931 adds a shared Google Destinations budget per CRM call. Register V0148 after V0147 so the migration allocation checks cover the new schema change."
     }
   ],
   "voice_application_allocations": [
@@ -393,6 +399,22 @@
         "Creates voice.proposal, voice.identity_grant, voice.location_task, and append-only voice.application_event; extends voice.handoff with waiting-mode statuses, rebound_lease_epoch, and media_ack columns."
       ],
       "description": "Continuous conversational voice LLM multi-task, location resolution, single active confirmation slot, and handoff media-ack schema."
+    },
+    {
+      "task_id": "VOICE-R03-GEO-PORTS-WIRING-20261211-DEV-2",
+      "version": "V0148",
+      "migration_filename": "V0148__voice_geo_call_budget.sql",
+      "domain": "voice_geo_call_budget",
+      "target_schema": "crm",
+      "primary_tables": [],
+      "modifies_existing_tables": ["crm.phase1_call_sessions", "voice.session"],
+      "referenced_tables": ["crm.phase1_call_sessions", "voice.session"],
+      "table_invariants": [
+        "All voice.session rows with the same call_id share one crm.phase1_call_sessions row. Its voice_destinations_used and voice_destinations_limit columns are non-null smallints bounded from 0 to 3, with defaults of 0 and 3 respectively.",
+        "On CRM updates, voice.guard_geo_call_budget prevents usage from decreasing and the limit from increasing. It sets the limit to zero if either the old or new row has a closed status, a closed record.status or a non-null record.endedAt.",
+        "On session insert or state update, voice.end_geo_call_budget sets the parent limit to zero for dialog_state = 'closed', media_state = 'ended' or conversation_mode in ('closing', 'closed'). The migration applies the same rule to active CRM calls with existing terminal sessions before session cleanup."
+      ],
+      "description": "Keep Google Destinations reservations on the CRM call across voice session reconnects, concurrent workers and session cleanup."
     }
   ],
   "additional_allocations": [
