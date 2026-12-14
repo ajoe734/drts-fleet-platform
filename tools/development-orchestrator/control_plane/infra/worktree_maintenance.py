@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -374,6 +375,29 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
             shutil.rmtree(archive_dir, ignore_errors=True)
 
 
+def _matches_archived_entry(worktree_root: Path, files_root: Path, entry: dict[str, Any]) -> bool:
+    source = worktree_root / entry["path"]
+    if not _resolve_archive_path(source.parent).is_relative_to(worktree_root):
+        return False
+    current = source.lstat()
+    if entry["kind"] == "symlink":
+        return stat.S_ISLNK(current.st_mode) and os.readlink(source) == entry["target"]
+
+    if not stat.S_ISREG(current.st_mode) or current.st_size != entry["size"]:
+        return False
+    destination = files_root / entry["path"]
+    saved = destination.lstat()
+    if saved.st_mode != current.st_mode or saved.st_size != current.st_size:
+        return False
+    # A rewrite can preserve both length and mtime. Compare actual bytes
+    # without buffering the whole file, even when copy limits are disabled.
+    with source.open("rb") as live, destination.open("rb") as copy:
+        while chunk := live.read(128 * 1024):
+            if copy.read(len(chunk)) != chunk:
+                return False
+        return not copy.read(1)
+
+
 def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[str, Any]) -> list[str]:
     warnings: list[str] = []
     snapshots = (
@@ -476,13 +500,17 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
     except OSError as exc:
         return [f"manifest.json: {exc}"]
 
-    # Files created during the copy never reached skipped_files. Check the
-    # live list against successful copies and recorded links before committing
-    # this archive, while the caller can still roll back this attempt.
-    archived = {entry["path"] for entry in manifest["copied_files"]}
-    missing = set(_git_archive_paths(worktree, _UNTRACKED_ARGS)) - archived
-    if missing:
-        return [f"{len(missing)} untracked paths not archived (worktree changed during archive)"]
+    # Untracked files have no patch to fall back on. Verify both membership
+    # and contents while the caller can still roll back this attempt.
+    archived = {entry["path"]: entry for entry in manifest["copied_files"] if paths[entry["path"]]}
+    if set(_git_archive_paths(worktree, _UNTRACKED_ARGS)) != archived.keys():
+        return ["untracked paths changed during archive"]
+    for name, entry in archived.items():
+        try:
+            if not _matches_archived_entry(worktree_root, files_root, entry):
+                return [f"untracked path differs from archive: {name!r}"]
+        except OSError as exc:
+            return [f"cannot verify untracked path {name!r}: {exc}"]
     return warnings
 
 
