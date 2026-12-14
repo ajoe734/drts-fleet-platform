@@ -32008,6 +32008,293 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           expect(detectSensitiveDataLeaks(raw)).toEqual([]);
       }, 120_000);
 
+      it("Round-42: nested SOS readbacks settle and acknowledge before observation, fragments stay independent", () => {
+        const bundle = makeValidBundle();
+        const f = makeFixturesR37().find((item) => item.idx === 18)!;
+        const env = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
+        const d = env.data as Record<string, unknown>;
+        const event = d.event as Record<string, unknown>;
+        const timeline = d.timeline as Array<Record<string, unknown>>;
+        const ack = event.duty_acknowledgement as Record<string, unknown>;
+        const cases = [
+          { ...d, event: { ...event, status: "submitted" } },
+          {
+            ...d,
+            event: {
+              ...event,
+              duty_acknowledgement: {
+                ...ack,
+                acknowledged_at: null,
+                acknowledged_by_actor_id: null,
+              },
+            },
+          },
+          {
+            ...d,
+            timeline: timeline.filter(
+              (item) => item.event_type !== "duty_acknowledged",
+            ),
+          },
+          { ...d, timeline: [] },
+          { ...d, event: { ...event, updated_at: "2026-12-13T10:20:40Z" } },
+          {
+            ...d,
+            event: {
+              ...event,
+              status: "submitted",
+              duty_acknowledgement: {
+                ...ack,
+                acknowledged_at: null,
+                acknowledged_by_actor_id: null,
+              },
+              updated_at: event.created_at,
+            },
+            timeline: timeline.slice(0, 1),
+          },
+        ];
+        for (const wrap of [
+          (x: unknown) => ({ result: { sos: x } }),
+          (x: unknown) => ({ payload: { record: x } }),
+        ]) {
+          const good = placeServerContainerR37(
+            18,
+            f.detailKey,
+            "sr",
+            false,
+            bundle.scenarios[18]!.observed_client,
+            wrap(d),
+          );
+          expect(good.errors).toEqual([]);
+          for (const bad of cases) {
+            const result = placeServerContainerR37(
+              18,
+              f.detailKey,
+              "sr",
+              false,
+              bundle.scenarios[18]!.observed_client,
+              wrap(bad),
+            );
+            expect(
+              result.liveAcceptanceEligible,
+              JSON.stringify(bad).slice(0, 85),
+            ).toBe(false);
+          }
+        }
+        // Event fragments are not full SOS timelines, but their state and timestamps remain binding.
+        for (const key of ["sos_event", "payload"]) {
+          const good = placeServerContainerR37(
+            18,
+            f.detailKey,
+            "sr",
+            false,
+            bundle.scenarios[18]!.observed_client,
+            { [key]: event },
+          );
+          expect(good.errors).toEqual([]);
+          for (const change of [
+            { status: "submitted" },
+            { updated_at: "2026-12-13T10:20:40Z" },
+            {
+              duty_acknowledgement: {
+                ...ack,
+                acknowledged_at: null,
+                acknowledged_by_actor_id: null,
+              },
+            },
+          ]) {
+            const bad = placeServerContainerR37(
+              18,
+              f.detailKey,
+              "sr",
+              false,
+              bundle.scenarios[18]!.observed_client,
+              { [key]: { ...event, ...change } },
+            );
+            expect(bad.liveAcceptanceEligible).toBe(false);
+          }
+        }
+      }, 180_000);
+
+      it("Round-42: quoted SOS subtitle redacts both complete labels, never ID fallbacks", () => {
+        for (const type of ["Other", "其他"])
+          for (const name of ['Sample "Tester" Person', '虛構"測試"名甲']) {
+            const raw = `${type} · ${name} · TEST-PLATE-001 · —`;
+            for (const place of [
+              "observed_client",
+              "observed_server_or_recipient",
+            ] as const) {
+              const res = runRound9Case((bundle) => {
+                bundle.scenarios[18]![place] += `\n${raw}`;
+              });
+              expect(res.liveAcceptanceEligible).toBe(false);
+            }
+            expect(detectSensitiveDataLeaks(raw).length).toBeGreaterThan(0);
+            const declared = runRound9Case((bundle) => {
+              bundle.unverifiedDeclarations = [
+                {
+                  gate: "background_offline_sos_evidence",
+                  code: "CUSTOM_CHECK",
+                  path: "$.scenarios[18]",
+                  message: raw,
+                  blocksLiveAcceptance: true,
+                },
+              ];
+            });
+            for (const diagnostic of [
+              redactDriverEvidenceText(raw),
+              JSON.stringify(redactDriverEvidenceObject({ note: raw })),
+              JSON.stringify(declared.errors),
+              JSON.stringify(declared.unverifiedItems),
+              formatEvaluationFailureSummary(declared),
+            ]) {
+              expect(diagnostic).not.toContain(name);
+              expect(diagnostic).not.toContain("PLATE-001");
+            }
+          }
+        for (const raw of [
+          "其他 · TEST-DRIVER-01 · VEH-AND-01 · —",
+          "Other · [REDACTED] · [REDACTED] · —",
+        ])
+          expect(detectSensitiveDataLeaks(raw)).toEqual([]);
+      }, 120_000);
+
+      it("Round-42: provenance stays with each branch inside a native envelope", () => {
+        const bundle = makeValidBundle();
+        const f = makeFixturesR37().find((item) => item.idx === 6)!;
+        const b = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
+        const d = b.data as Record<string, unknown>;
+        const c = toSnakeCaseApiEnvelope(f.payload, f.newUuid, f.prevTs);
+        (c.data as Record<string, unknown>).proof = {
+          ...((c.data as Record<string, unknown>).proof as Record<
+            string,
+            unknown
+          >),
+          notes: "driver verified receipt",
+        };
+        const merged = { task: d, result: c };
+        for (const placement of [
+          "obs",
+          "row_root",
+          "att_root",
+          "detail",
+          "sr",
+        ] as const) {
+          for (const [client, server, copy] of [
+            [
+              {
+                data: merged,
+                meta: {
+                  ...(c.meta as Record<string, unknown>),
+                  request_id: "[REDACTED]",
+                },
+              },
+              b,
+              true,
+            ],
+            [
+              b,
+              {
+                data: merged,
+                meta: {
+                  ...(c.meta as Record<string, unknown>),
+                  request_id: "[REDACTED]",
+                },
+              },
+              true,
+            ],
+            [
+              {
+                data: merged,
+                meta: {
+                  timestamp: (c.meta as Record<string, unknown>).timestamp,
+                },
+              },
+              b,
+              true,
+            ],
+            [
+              {
+                data: merged,
+                meta: {
+                  ...(c.meta as Record<string, unknown>),
+                  timestamp: (b.meta as Record<string, unknown>).timestamp,
+                },
+              },
+              b,
+              true,
+            ],
+            [{ data: merged, meta: c.meta }, b, false],
+            [
+              {
+                task: {
+                  ...d,
+                  proof: {
+                    ...(d.proof as Record<string, unknown>),
+                    notes: "different",
+                  },
+                },
+                result: c,
+              },
+              b,
+              false,
+            ],
+          ] as const) {
+            const result = placeServerContainerR37(
+              6,
+              f.detailKey,
+              placement,
+              false,
+              `${bundle.scenarios[6]!.observed_client}\n${JSON.stringify(client)}`,
+              server,
+            );
+            if (copy)
+              expect(
+                result.errors.map((e) => e.code),
+                placement,
+              ).toContain("REUSED_SCENARIO_OBSERVATION");
+            else expect(result.errors, placement).toEqual([]);
+          }
+        }
+      }, 180_000);
+
+      it("Round-42: task proof and paired order requirements are a single readback", () => {
+        const bundle = makeValidBundle();
+        const f = makeFixturesR37().find((item) => item.idx === 6)!;
+        for (const value of [
+          makeRichOrderTask(),
+          toSnakeCaseApiEnvelope(makeRichOrderTask(), f.origUuid, f.ts)
+            .data as ReturnType<typeof makeRichOrderTask>,
+        ]) {
+          const good = placeServerContainerR37(
+            6,
+            f.detailKey,
+            "sr",
+            false,
+            bundle.scenarios[6]!.observed_client,
+            value,
+          );
+          expect(good.errors).toEqual([]);
+          const orderOnly = placeServerContainerR37(
+            6,
+            f.detailKey,
+            "sr",
+            false,
+            bundle.scenarios[6]!.observed_client,
+            { order: value.order },
+          );
+          expect(orderOnly.liveAcceptanceEligible).toBe(false);
+          const cancelled = placeServerContainerR37(
+            6,
+            f.detailKey,
+            "sr",
+            false,
+            bundle.scenarios[6]!.observed_client,
+            { ...value, task: { ...value.task, status: "cancelled" } },
+          );
+          expect(cancelled.liveAcceptanceEligible).toBe(false);
+        }
+      }, 120_000);
+
       it("Round-40: bare entity wrappers in receipt validate scenario, explicit meta and earliest observation", () => {
         const baseBundle = makeValidBundle();
         for (const f of makeFixturesR37()) {

@@ -2590,7 +2590,7 @@ const SOS_SCOPE_ACTION_VALUE_REGEX =
 // Ops SOS detail subtitle: typeLabel · driverLabel · plateLabel · orderLabel.
 // Preserve the event type, order ID, already-masked labels, and ID fallbacks.
 const SOS_SUBTITLE_REGEX =
-  /(?:Traffic accident|Passenger medical emergency|Driver injury|Safety incident|Vehicle damage|Other|交通事故|乘客急病|駕駛受傷|治安事件|車損事件|其他)\s*·\s*([^"\r\n}]+)/gi;
+  /(?:Traffic accident|Passenger medical emergency|Driver injury|Safety incident|Vehicle damage|Other|交通事故|乘客急病|駕駛受傷|治安事件|車損事件|其他)\s*·\s*([^\r\n}]+)/gi;
 
 function findSosSubtitleSpans(
   text: string,
@@ -2603,7 +2603,11 @@ function findSosSubtitleSpans(
     // display names may themselves contain any number of middle dots (with
     // or without surrounding spaces). Locate the last two fields from the
     // right, not by enumerating sample name prefixes or splitting from left.
-    const segments = Array.from(tail.matchAll(/[^·]+/g));
+    // JSON-quoted observations may contain escaped quotes inside a displayed
+    // name. The final closing quote is a transport delimiter, not part of
+    // the final order label; inner quotes belong to the name.
+    const subtitleTail = tail.replace(/(?:\\?"\s*)$/, "");
+    const segments = Array.from(subtitleTail.matchAll(/[^·]+/g));
     if (segments.length < 3) continue;
     const startOfTail = match.index + match[0].indexOf(tail);
     const driverFirst = segments[0]!;
@@ -13267,9 +13271,8 @@ function validateStructuredEnvelopeLayers(
       }
     }
     if (entityPayload && !("data" in obj)) {
-      // Only the receipt itself has the receipt-status vocabulary. A bare
-      // session in its payload is an active session, not an outer confirmed
-      // receipt; nevertheless it inherits the earliest observation ceiling.
+      // A complete SOS readback must satisfy settlement and timeline checks
+      // even when wrapped more than once. An event alone is only a fragment.
       if (Object.keys(obj).length === 0) return "invalid_wrapped_payload";
       const bareIssue = inspectStructuredPayloadObject(
         obj,
@@ -13278,6 +13281,57 @@ function validateStructuredEnvelopeLayers(
         { isAttachmentServerReadback: false },
       );
       if (bareIssue !== null) return bareIssue;
+    }
+    if (
+      ctx.scenario === "offline_sos_recovery_and_settlement" &&
+      entityPayload &&
+      !("data" in obj) &&
+      !("event" in obj) &&
+      !("timeline" in obj) &&
+      ("sosEventId" in obj || "sos_event_id" in obj)
+    ) {
+      // An isolated event does not need a second copy of the timeline, but
+      // cannot claim an unacknowledged/submitted or future readback.
+      const status = obj.status;
+      if (
+        status !== undefined &&
+        (typeof status !== "string" ||
+          !CANONICAL_SETTLED_DRIVER_SOS_EVENT_STATUS_SET.has(
+            status.trim().toLowerCase(),
+          ))
+      )
+        return "sos_not_settled";
+      const ack = obj.dutyAcknowledgement ?? obj.duty_acknowledgement;
+      if (
+        isRecord(ack) &&
+        (ack.acknowledged_at === null ||
+          ack.acknowledgedAt === null ||
+          ack.acknowledged_by_actor_id === null ||
+          ack.acknowledgedByActorId === null)
+      )
+        return "sos_duty_ack_missing";
+      for (const key of [
+        "updatedAt",
+        "updated_at",
+        "createdAt",
+        "created_at",
+      ]) {
+        if (key in obj && obj[key] != null) {
+          const at = parseUtcTimestampUs(obj[key]);
+          if (
+            at === null ||
+            (effectiveCeilingUs !== null && at > effectiveCeilingUs) ||
+            !isTimestampInWindows(
+              at,
+              ctx.utcStartUs,
+              ctx.utcEndUs,
+              ctx.devWindowStartUs,
+              ctx.devWindowEndUs,
+            )
+          )
+            return "sos_event_invalid_timestamp";
+        }
+      }
     }
     if ("data" in obj) {
       const envelope = unwrapStructuredApiEnvelope(obj);
@@ -13304,6 +13358,23 @@ function validateStructuredEnvelopeLayers(
       )
         return "nested_api_envelope_depth_exceeded";
       continue;
+    }
+    // Proof belongs to task; evaluate a paired task/order together, rather
+    // than demanding that the order's requirement summary contain photos.
+    if (
+      ctx.scenario === "proof_photo_capture_and_readback" &&
+      readbackAtUs !== null &&
+      isRecord(obj.task) &&
+      isRecord(obj.order) &&
+      !("data" in obj)
+    ) {
+      const pairIssue = inspectStructuredPayloadObject(
+        { task: obj.task, order: obj.order },
+        ctx,
+        effectiveCeilingUs,
+        { isAttachmentServerReadback: false },
+      );
+      if (pairIssue !== null) return pairIssue;
     }
     for (const [k, v] of Object.entries(obj)) {
       const canonicalKey = canonicalizeKeyForComparison(k);
@@ -13333,12 +13404,18 @@ function validateStructuredEnvelopeLayers(
           // Other known aliases carry a complete bare entity when present
           // directly on the server receipt; envelope data is checked above.
           entityPayload:
-            depth === 0 &&
             readbackAtUs !== null &&
             isEntityWrapper &&
+            !(
+              ctx.scenario === "proof_photo_capture_and_readback" &&
+              canonicalKey === "order" &&
+              isRecord(obj.task)
+            ) &&
             (ctx.scenario !== "offline_sos_recovery_and_settlement" ||
               "event" in v ||
-              "timeline" in v),
+              "timeline" in v ||
+              "sosEventId" in v ||
+              "sos_event_id" in v),
         });
       }
     }
@@ -14249,13 +14326,26 @@ function structuredCopyCandidates(
     obj: Record<string, unknown>;
     depth: number;
     comparable: boolean;
-  }> = [{ obj: obs.root, depth: 0, comparable: true }];
+    inheritedMeta: Record<string, unknown> | null;
+  }> = [{ obj: obs.root, depth: 0, comparable: true, inheritedMeta: null }];
   while (queue.length > 0) {
-    const { obj, depth, comparable } = queue.shift()!;
+    const { obj, depth, comparable, inheritedMeta } = queue.shift()!;
     if (visited.has(obj)) continue;
     visited.add(obj);
-    if (obj !== obs.root && (comparable || isRecord(obj.meta))) {
-      candidates.push(unwrapStructuredApiEnvelope(obj));
+    if (
+      obj !== obs.root &&
+      (comparable || isRecord(obj.meta) || inheritedMeta !== null)
+    ) {
+      // A bare sibling of an independent reread cannot borrow its sibling's
+      // provenance. Carry only its own enclosing envelope's meta; if that
+      // meta is missing/redacted, it cannot establish independent delivery.
+      candidates.push(
+        unwrapStructuredApiEnvelope(
+          isRecord(obj.meta) || inheritedMeta === null
+            ? obj
+            : { data: obj, meta: inheritedMeta },
+        ),
+      );
     }
     if (depth >= 6) continue;
     const entityBranches = Object.entries(obj).filter(
@@ -14278,6 +14368,7 @@ function structuredCopyCandidates(
           obj: v,
           depth: depth + 1,
           comparable: comparable && !(k === "data" && isRecord(obj.meta)),
+          inheritedMeta: isRecord(obj.meta) ? obj.meta : inheritedMeta,
         });
       }
     }
@@ -14536,7 +14627,11 @@ function isSameStructuredClientServerContainerCopy(
   if (
     depth === 0 &&
     isRecord(clientObs.root) &&
-    !isRecord(clientObs.root.meta)
+    (!isRecord(clientObs.root.meta) ||
+      (isRecord(clientObs.root.data) &&
+        Object.keys(clientObs.root.data).filter((key) =>
+          PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(key)),
+        ).length > 1))
   ) {
     const nestedClientEnvelopes = structuredCopyCandidates(clientObs).filter(
       (candidate) =>
@@ -14557,6 +14652,7 @@ function isSameStructuredClientServerContainerCopy(
           candidate,
           container,
           wrapperKeys,
+          depth + 1,
         ),
       );
     }
