@@ -188,3 +188,85 @@ timeout 60s pnpm exec eslint "$dir/public-receipt-index.cjs" "$tests/public-rece
 timeout 30s pnpm exec prettier --check "$dir/public-receipt-index.cjs" "$tests/public-receipt-index.test.ts" "$dir/README.md"
 timeout 30s git diff --check 8594f3ffb HEAD
 ```
+
+## 6. Controlled PD-01 binding check
+
+After `NATIVE-SIGNED-BUILD-READBACK-20261123-DEV-2` merges, the owner of
+`NATIVE-SIGNED-BUILD-READBACK-20261123` can cite the merged verifier revision
+in the next report. Use [verifyControlledReceiptBinding](controlled-receipt-binding.cjs)
+at PD-01 step 6, inside the authorized evidence review, before referencing the
+§5 index. The verifier runs entirely in memory. It performs no lookup, file
+access or environment reads.
+
+1. Obtain the two distinct lowercase build UUIDs from the controlled platform
+   mapping and the full lowercase checkout SHA from the independently reviewed
+   lookup revision containing the inspector fix. Never infer them from the
+   receipt. The build source stays pinned to
+   `fe90a5812bbf9ee3f2c31f1f0c35b674d5fcf2b2`. Using it as the lookup checkout
+   SHA is rejected.
+2. Supply the original `writeReceipt` Buffer and the previously retained §5
+   index object. Recreating both inputs from a replacement defeats the
+   comparison. The verifier regenerates the entire index, including its
+   byte-for-byte SHA-256 reference and both platform artifact checks.
+3. Pass the private expectations in memory. Keep them, the original and any
+   failures within the controlled route. Never log the inputs.
+
+```js
+const {
+  verifyControlledReceiptBinding,
+} = require("./controlled-receipt-binding.cjs");
+const result = verifyControlledReceiptBinding(receiptBytes, retainedIndex, {
+  androidBuildId,
+  iosBuildId,
+  reviewedHeadSha,
+});
+```
+
+`binding_matched` means the indexed pair agrees with those inputs. Each row's
+`id` and observed `metadataComparison.id` must match its platform. The receipt's
+`checkedOutHeadSha` and each observed `metadataComparison.sourceRevision.checkedOutHeadSha`
+must match the execution SHA. Both downstream cards must list Android then iOS, use the producer's exact
+acceptance keys and agree with the observed and signed states. The live card
+must leave all physical-device gates open. Even a queued build can count as
+observed in `lookupExistingBuilds`.
+
+Stop on `blocked` or any exception. Results contain only `status`, a fixed
+`reason` (null on match), `controlledReceiptSha256` and the two platform/status
+rows. The rows preserve §5 failure categories. Exceptions use the §5 codes,
+`INVALID_EXPECTATIONS` or `PUBLIC_INDEX_MISMATCH`. Neither a match nor a digest
+authenticates the caller, the retained index or the hosted execution. The
+authorized private route, official signed artifact checks and all original
+acceptance gates in §5 remain outstanding. No workflow or permission changes
+are part of this check.
+
+### Controlled verification evidence (§0.7)
+
+Base `334b8d092` contains #3902. The [synthetic tests](../../../tests/unit/native-existing-builds/controlled-receipt-binding.test.ts)
+call the real producer with simulated Git, EAS, download and inspection results.
+Code and tests at `5ca4f6ea4` passed all 77 tests (26 new), strict scoped
+typechecking and ESLint, each with exit 0. The canonical workspace stores
+the local logs under `.local/native-signed-build-readback-20261123-dev-2/`.
+
+| Check                                | Evidence                                                                                                                                                                                                                                                           | Limit                                                                                                    |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| Pair, execution and downstream cards | The §5 index alone still returns `pair_indexed` for a coordinated ID swap. `checkRows` and `checkBindings` block it, missing or repeated IDs, checkout drift, false summaries and conflicting keys, targets or gates.                                              | The caller supplies the independent mapping and review evidence.                                         |
+| Source, artifacts and failures       | `createPublicReceiptIndex` rejects source, platform and digest changes. Missing rows, denied or skipped lookups, cancellations, errors and pending builds stay blocked.                                                                                            | No official EAS or device results.                                                                       |
+| Private errors and exact bytes       | The targeted tests below failed with exit 1 at `8ebd2264e` (caller exception escaped) and `20c237ff1` (Buffer conversion used the old bytes). Fixed errors and a direct byte copy pass both. Changing a private field or dropping a newline also fails comparison. | See `8ebd2264e-input-error-probe.log` and `20c237ff1-buffer-probe.log`. Only synthetic inputs were used. |
+| Candidate                            | Repeat the scoped checks below. The handoff identifies the full SHA and its `<candidate-sha>.log`.                                                                                                                                                                 | Gemini review, hosted CI and merge are tracked separately for that SHA.                                  |
+
+From the repository root in Bash, the first two commands after setup isolate
+the regressions. The remaining commands cover both modules.
+
+```bash
+dir=operations/verification/native-existing-builds
+tests=tests/unit/native-existing-builds
+modules=("$dir/public-receipt-index.cjs" "$dir/controlled-receipt-binding.cjs")
+cases=("$tests/public-receipt-index.test.ts" "$tests/controlled-receipt-binding.test.ts")
+timeout 90s pnpm exec vitest run "$tests/controlled-receipt-binding.test.ts" -t "does not forward"
+timeout 90s pnpm exec vitest run "$tests/controlled-receipt-binding.test.ts" -t "actual Buffer"
+timeout 180s pnpm exec vitest run "$tests/"
+timeout 90s pnpm exec tsc --noEmit --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes --target ES2022 --module preserve --moduleResolution bundler --types node --allowJs --checkJs "${modules[@]}" "$tests"/*.test.ts
+timeout 60s pnpm exec eslint "${modules[@]}" "${cases[@]}" --max-warnings=0
+timeout 30s pnpm exec prettier --check "${modules[@]}" "${cases[@]}" "$dir/README.md"
+timeout 30s git diff --check 334b8d092 HEAD
+```
