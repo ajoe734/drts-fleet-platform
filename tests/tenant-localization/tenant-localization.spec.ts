@@ -35,7 +35,7 @@ const PARTNER_BOOKING_ROUTES = [
   "/bank-demo-alpha-airport/program",
   "/bank-demo-alpha-airport/program/site",
   "/bank-demo-alpha-airport/program/site/landing",
-  "/bank-demo-alpha-airport/program/embed",
+  "/acme/program/embed",
   "/bank-demo-alpha-airport/program/embed/embed-handoff",
 ] as const;
 
