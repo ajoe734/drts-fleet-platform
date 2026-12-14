@@ -470,6 +470,110 @@ class DiskGuardTests(unittest.TestCase):
         self.assertLess(calls.index("dispatch_ready"), calls.index("process_queue"))
         return state["disk_guard"]
 
+    def _assert_retained_tree(self, repo: Path, tree: Path, source: Path, payload: bytes) -> None:
+        self.assertTrue(source.is_file(), source)
+        self.assertEqual(source.read_bytes(), payload)
+        records = subprocess.check_output(["git", "worktree", "list", "--porcelain", "-z"], cwd=repo)
+        self.assertIn(b"worktree " + os.fsencode(tree.resolve()), records.split(b"\0"))
+        index = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=tree)
+        self.assertIn(b"\tREADME.md\0", index)
+        names = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=tree)
+        self.assertIn(os.fsencode(source.relative_to(tree)), names.split(b"\0"))
+
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued names and symbolic links")
+    def test_archive_prune_spares_registered_trees_and_their_ancestors(self) -> None:
+        for location in ("inner", "group", "outer", "locked", "quota"):
+            with self.subTest(location=location), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                config, _, clean, prior = self._archive_tick_fixture(tmp)
+                repo = tmp / "repo"
+                inner = prior.parent / "disk"
+                inner.mkdir()
+                alias = tmp / "alias"
+                alias.symlink_to(inner)
+                config["supervisor"]["disk_guard"]["archive_root"] = str(alias)
+                parent = {"group": inner / "group", "outer": prior.parent}.get(location, inner)
+                tree = parent / "restore"
+                _git(repo, "worktree", "add", "--detach", str(tree), "dev")
+                if location == "locked":
+                    _git(repo, "worktree", "lock", "--reason", "retain", str(tree))
+                source = tree / os.fsdecode(b"local-\xff")
+                payload = b"only local copy"
+                when = 1
+                if location == "quota":
+                    config["supervisor"]["worker_workspace_cleanup"]["archive_max_total_bytes"] = 512
+                    payload = b"x" * 600
+                    when = time.time() - 120
+                source.write_bytes(payload)
+                os.utime(tree, (when, when))
+                if location == "group":
+                    os.utime(parent, (1, 1))
+                os.utime(prior, (1, 1))
+
+                guard = self._run_disk_guard_tick(config)
+                self._assert_retained_tree(repo, tree, source, payload)
+                self.assertFalse(clean.exists())
+                self.assertFalse(prior.exists())
+                self.assertEqual(guard["last_archive_prune"]["removed"], 1)
+                result = guard["last_cleanup"]
+                self.assertEqual(result["archived"], 0)
+                self.assertEqual(result["skipped" if location == "locked" else "failed"], 1, result)
+
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued names")
+    def test_neither_sweep_removes_parent_of_ignored_registered_worktree(self) -> None:
+        for guard, claim in product((False, True), ("locked", "session", "dirty")):
+            with self.subTest(guard=guard, claim=claim), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                config, parent, clean, _ = self._archive_tick_fixture(tmp)
+                repo = tmp / "repo"
+                (repo / ".git/info/exclude").write_text(".artifacts/\n", encoding="utf-8")
+                child = parent / ".artifacts/worktrees/nested"
+                _git(repo, "worktree", "add", "--detach", str(child), "dev")
+                if claim == "locked":
+                    _git(repo, "worktree", "lock", "--reason", "retain", str(child))
+                elif claim == "session":
+                    (child / ".orchestrator-session").touch()
+                source = child / os.fsdecode(b"local-\xff")
+                source.write_bytes(b"only local copy")
+                self.assertEqual(_git(parent, "status", "--porcelain").stdout, "")
+
+                result = (self._run_disk_guard_tick(config)["last_cleanup"] if guard
+                          else self._run_archive_tick(config))
+                self._assert_retained_tree(repo, child, source, b"only local copy")
+                self.assertEqual((result["removed"], result["archived"]), (1, 0), result)
+                self.assertFalse(clean.exists())
+                self.assertIn("README.md", _git(parent, "ls-files", "--stage").stdout)
+
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued names")
+    def test_registered_names_are_literal_during_cleanup_and_utf8_in_diagnostics(self) -> None:
+        for guard, name in product((False, True), (" a ", "a\nb", os.fsdecode(b"a-\xff"))):
+            with self.subTest(guard=guard, name=name), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                config, original, clean, prior = self._archive_tick_fixture(tmp)
+                repo, tree = tmp / "repo", tmp / name
+                _git(repo, "worktree", "move", str(original), str(tree))
+                source = tree / "中文"
+                source.write_bytes(b"only local copy")
+                run = self._run_disk_guard_tick if guard else self._run_archive_tick
+                first = run(config)
+                result = first["last_cleanup"] if guard else first
+                self._assert_retained_tree(repo, tree, source, b"only local copy")
+                self.assertFalse(clean.exists())
+                self.assertEqual(result["failed"], 1, result)
+                self.assertIn("file_too_large", result["errors"][0])
+                json.dumps(result, ensure_ascii=False).encode("utf-8")
+
+                source.write_bytes(b"local")
+                Path(config["paths"]["activity_log"]).unlink()
+                second = run(config)
+                result = second["last_cleanup"] if guard else second
+                self.assertEqual((result["removed"], result["archived"]), (1, 1), result)
+                self.assertFalse(tree.exists())
+                archive, = set(prior.parent.iterdir()) - {prior}
+                manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["worktree_path"], str(tree))
+                self.assertEqual((archive / "files" / source.name).read_bytes(), b"local")
+
     @unittest.skipUnless(os.name == "posix", "requires byte-valued names and symbolic links")
     def test_cleanup_protects_worktree_holding_current_archive(self) -> None:
         name = os.fsdecode(b"local-\xff")
