@@ -189,6 +189,7 @@ function makeHarness(options?: {
   assertedCallerPhone?: string | null;
   orders?: OwnedOrderRecord[];
   refundGrants?: Array<Record<string, unknown>>;
+  extraGrants?: Array<Record<string, unknown>>;
   policyAutoMaxMinor?: number;
   callbacksOverride?: Record<string, unknown>;
   complaintsOverride?: Record<string, unknown>;
@@ -201,16 +202,19 @@ function makeHarness(options?: {
   const orders = new Map<string, OwnedOrderRecord>(
     (options?.orders ?? [makeOrder()]).map((o) => [o.orderId, o]),
   );
-  const grants = options?.refundGrants ?? [
-    {
-      grantId: "grant_refund_1",
-      grantRef: "grant_refund_1",
-      voiceSessionId: SID,
-      purpose: "refund_access",
-      allowedResourceRefs: [ORDER_ID],
-      revokedAt: null,
-      expiresAt: new Date(Date.now() + 300_000).toISOString(),
-    },
+  const grants = [
+    ...(options?.refundGrants ?? [
+      {
+        grantId: "grant_refund_1",
+        grantRef: "grant_refund_1",
+        voiceSessionId: SID,
+        purpose: "refund_access",
+        allowedResourceRefs: [ORDER_ID],
+        revokedAt: null,
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      },
+    ]),
+    ...(options?.extraGrants ?? []),
   ];
   const locations = new Map<string, Record<string, unknown>>([
     [
@@ -266,6 +270,7 @@ function makeHarness(options?: {
     })),
     findResourceScopeById: vi.fn(async () => ({
       scopeId: SCOPE_ID,
+      brandId: "brand_1",
       status: "active",
       version: 1,
       runtimeMapping: {
@@ -331,8 +336,11 @@ function makeHarness(options?: {
           (!resourceType || l.resourceType === resourceType),
       ),
     ),
-    listActiveIdentityGrants: vi.fn(async (_sid: string, purpose?: string) =>
-      grants.filter((g) => !purpose || g.purpose === purpose),
+    listActiveIdentityGrants: vi.fn(async (sid: string, purpose?: string) =>
+      grants.filter(
+        (g) =>
+          g.voiceSessionId === sid && (!purpose || g.purpose === purpose),
+      ),
     ),
     appendApplicationEvent: vi.fn(async (ev: Record<string, unknown>) => {
       events.push(ev);
@@ -876,7 +884,51 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
   });
 
   it("F09: persists luggage/pickup_point on change_booking after requalification, rejects wheelchair/oversized requirement changes under the formal qualification core, avoids claiming unknown cancel fee is free, and rejects drifted cancel commits", async () => {
-    const h = makeHarness();
+    const refundOnly = makeHarness();
+    const prepRefundOnly = await refundOnly.ports.executeToolCall(
+      {
+        name: "prepare_booking_change",
+        args: {
+          booking_ref: ORDER_ID,
+          changes: { luggage_count: 2 },
+        },
+      },
+      refundOnly.ctx("prep_chg_refund_only"),
+    );
+    expect(prepRefundOnly.outcome).toBe("ok");
+    const execRefundOnly = await refundOnly.ports.executeToolCall(
+      {
+        name: "respond_to_confirmation",
+        args: {
+          proposal_ref: String(prepRefundOnly.data.proposal_ref),
+          decision: "confirm",
+        },
+      },
+      refundOnly.ctx("exec_chg_refund_only"),
+    );
+    expect(execRefundOnly).toMatchObject({
+      outcome: "rejected",
+      error_code: "RESOURCE_NOT_ACCESSIBLE",
+    });
+    expect(refundOnly.orders.get(ORDER_ID)?.luggageCount).toBe(0);
+
+    const h = makeHarness({
+      extraGrants: [
+        {
+          grantId: "grant_booking_f09",
+          grantRef: "grant_booking_f09",
+          voiceSessionId: SID,
+          purpose: "booking_access",
+          subjectRef: "phone:0912345678",
+          actorRole: "passenger",
+          verifiedMethod: "otp",
+          accountVerified: false,
+          allowedResourceRefs: [ORDER_ID],
+          revokedAt: null,
+          expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        },
+      ],
+    });
 
     // VOICE-R03-QUALIFICATION-REQUALIFY-20261210: change_booking now re-runs
     // the same formal qualification core as create_booking
