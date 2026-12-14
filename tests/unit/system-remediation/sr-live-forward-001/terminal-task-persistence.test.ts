@@ -25,6 +25,8 @@ function harness() {
   const traces = new Map<string, DispatchTraceLogRecord>();
   const reservations = new Map<string, "held" | "released">();
   let fail = false;
+  let loseCommitAck = false;
+  let failRelease = false;
   const writes: Array<{
     assignments: string[];
     tasks: string[];
@@ -57,19 +59,22 @@ function harness() {
       transactionWrite = { assignments: [], tasks: [], traces: [] };
     } else if (sql === "ROLLBACK" && prior) {
       transactionWrite = null;
-      for (const [target, snapshot] of [
-        [assignments, prior.assignments],
-        [tasks, prior.tasks],
-        [traces, prior.traces],
-        [reservations, prior.reservations],
-      ] as const) {
+      function restore<T>(target: Map<string, T>, snapshot: Map<string, T>) {
         target.clear();
         for (const [key, value] of snapshot) target.set(key, value);
       }
+      restore(assignments, prior.assignments);
+      restore(tasks, prior.tasks);
+      restore(traces, prior.traces);
+      restore(reservations, prior.reservations);
     } else if (sql === "COMMIT") {
       if (transactionWrite) writes.push(transactionWrite);
       transactionWrite = null;
       prior = null;
+      if (loseCommitAck) {
+        loseCommitAck = false;
+        throw new Error("commit ACK lost");
+      }
     }
     const table = /ops\.(phase1_\w+)/.exec(sql)?.[1] as
       | keyof typeof tables
@@ -90,9 +95,17 @@ function harness() {
     } else if (sql.includes("UPDATE ops.dispatch_resource_reservations")) {
       if (reservations.get(args[0] as string) === "held")
         reservations.set(args[0] as string, "released");
+      if (failRelease) throw new Error("release failed");
       return { rows: [], rowCount: 1 };
     } else if (sql.includes("SELECT record") && table && table in tables) {
       const records = tables[table] as Map<string, unknown>;
+      if (sql.includes("FOR UPDATE")) {
+        const record = records.get(args[0] as string);
+        return {
+          rows: record ? [{ record: structuredClone(record) }] : [],
+          rowCount: record ? 1 : 0,
+        };
+      }
       return {
         rows: [...records.values()].map((record) => ({
           record: structuredClone(record),
@@ -113,14 +126,16 @@ function harness() {
     audit,
     new DriverProfileService(audit),
   );
-  const owned = new OwnedMobilityService(
-    registry,
-    audit,
-    new CallcenterService(audit),
-    new OwnedMobilityTaskEventsService(new EventEmitter() as never),
-    new OpsDispatchEventsService(new EventEmitter() as never),
-    repository,
-  );
+  const newOwned = () =>
+    new OwnedMobilityService(
+      registry,
+      audit,
+      new CallcenterService(audit),
+      new OwnedMobilityTaskEventsService(new EventEmitter() as never),
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      repository,
+    );
+  const owned = newOwned();
   const forwarder = new ForwarderService(registry, audit, [], undefined, owned);
   function seed(orderId: string, id: string) {
     const task: DriverTaskRecord = {
@@ -172,6 +187,7 @@ function harness() {
   }
   return {
     owned,
+    newOwned,
     forwarder,
     seed,
     assignments,
@@ -182,6 +198,12 @@ function harness() {
     repository,
     setFail: (value: boolean) => {
       fail = value;
+    },
+    loseCommitAck: () => {
+      loseCommitAck = true;
+    },
+    setFailRelease: (value: boolean) => {
+      failRelease = value;
     },
   };
 }
@@ -241,7 +263,7 @@ describe("terminal mirror cancellation repository contract (offline, synthetic l
         assignments: [matched.assignment.assignmentId],
         tasks: [matched.task.taskId],
       });
-      expect(h.writes[0].traces).toHaveLength(1);
+      expect(h.writes[0]?.traces).toHaveLength(1);
       expect(h.assignments.get(matched.assignment.assignmentId)?.status).toBe(
         "cancelled",
       );
@@ -338,6 +360,188 @@ describe("terminal mirror cancellation repository contract (offline, synthetic l
     },
   );
 
+  it.each(["sync", "reconciliation"] as const)(
+    "%s rejects mismatched linked resources for both terminal statuses",
+    async (entry) => {
+      for (const status of ["lost_race", "cancelled_by_platform"] as const) {
+        for (const mismatch of [
+          "driverId",
+          "vehicleId",
+          "dispatchJobId",
+          "status",
+        ] as const) {
+          const h = harness();
+          const mirror = await h.forwarder.ingestExternalOrder({
+            platformCode: PLATFORM_CODE_UBER,
+            externalOrderId: `${entry}-${status}-${mismatch}`,
+            payload: {},
+          });
+          const { assignment, task } = h.seed(mirror.mirrorOrderId, mismatch);
+          const stored = h.tasks.get(task.taskId);
+          if (!stored) throw new Error("missing seeded task");
+          if (mismatch === "status") stored.status = "pending_acceptance";
+          else stored[mismatch] = `different-${mismatch}`;
+          // Force a fresh projection, so the mismatch is not masked by a stale cache.
+          await h.owned.onModuleInit();
+          if (entry === "reconciliation") {
+            await h.forwarder.engageManualFallback(mirror.mirrorOrderId, {
+              reason: "test",
+            });
+            await h.forwarder.completeReconciliation(mirror.mirrorOrderId, {
+              nativeStatus: status,
+              mismatchCount: 0,
+            });
+          } else {
+            await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+              nativeStatus: status,
+            });
+          }
+          expect(h.assignments.get(assignment.assignmentId)?.status).toBe(
+            "accepted",
+          );
+          expect(h.reservations.get(assignment.assignmentId)).toBe("held");
+          expect(
+            (await h.repository.loadState()).dispatchAssignments.find(
+              (item) => item.assignmentId === assignment.assignmentId,
+            )?.status,
+          ).toBe("accepted");
+        }
+      }
+    },
+  );
+
+  it.each(["sync", "reconciliation"] as const)(
+    "%s fences stale completed rows and deduplicates committed retries",
+    async (entry) => {
+      for (const status of ["lost_race", "cancelled_by_platform"] as const) {
+        const h = harness();
+        const mirror = await h.forwarder.ingestExternalOrder({
+          platformCode: PLATFORM_CODE_UBER,
+          externalOrderId: `${entry}-${status}-stale`,
+          payload: {},
+        });
+        const { assignment, task } = h.seed(mirror.mirrorOrderId, "stale");
+        await h.owned.onModuleInit();
+        const storedAssignment = h.assignments.get(assignment.assignmentId);
+        const storedTask = h.tasks.get(task.taskId);
+        if (!storedAssignment || !storedTask) throw new Error("missing rows");
+        storedAssignment.status = "completed";
+        storedTask.status = "completed";
+        h.reservations.set(assignment.assignmentId, "released");
+        if (entry === "reconciliation") {
+          await h.forwarder.engageManualFallback(mirror.mirrorOrderId, {
+            reason: "test",
+          });
+          await h.forwarder.completeReconciliation(mirror.mirrorOrderId, {
+            nativeStatus: status,
+            mismatchCount: 0,
+          });
+        } else
+          await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+            nativeStatus: status,
+          });
+        expect(h.assignments.get(assignment.assignmentId)?.status).toBe(
+          "completed",
+        );
+        expect(h.tasks.get(task.taskId)?.status).toBe("completed");
+        expect(h.traces.size).toBe(0);
+        expect(h.writes.every((write) => write.traces.length === 0)).toBe(true);
+      }
+    },
+  );
+
+  it.each(["sync", "reconciliation"] as const)(
+    "%s does not duplicate trace after lost COMMIT ACK",
+    async (entry) => {
+      const h = harness();
+      const mirror = await h.forwarder.ingestExternalOrder({
+        platformCode: PLATFORM_CODE_UBER,
+        externalOrderId: `${entry}-ack`,
+        payload: {},
+      });
+      const { assignment } = h.seed(mirror.mirrorOrderId, "ack");
+      if (entry === "reconciliation")
+        await h.forwarder.engageManualFallback(mirror.mirrorOrderId, {
+          reason: "test",
+        });
+      h.loseCommitAck();
+      if (entry === "reconciliation") {
+        await expect(
+          h.forwarder.completeReconciliation(mirror.mirrorOrderId, {
+            nativeStatus: "lost_race",
+            mismatchCount: 0,
+          }),
+        ).rejects.toThrow("commit ACK lost");
+        await h.forwarder.completeReconciliation(mirror.mirrorOrderId, {
+          nativeStatus: "lost_race",
+          mismatchCount: 0,
+        });
+      } else {
+        await expect(
+          h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+            nativeStatus: "lost_race",
+          }),
+        ).rejects.toThrow("commit ACK lost");
+        await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+          nativeStatus: "lost_race",
+        });
+      }
+      expect(h.traces.size).toBe(1);
+      expect(h.assignments.get(assignment.assignmentId)?.status).toBe(
+        "cancelled",
+      );
+    },
+  );
+
+  it.each(["lost_race", "cancelled_by_platform"] as const)(
+    "two service instances loaded before %s only persist one closure/trace",
+    async (status) => {
+      const h = harness();
+      const mirror = await h.forwarder.ingestExternalOrder({
+        platformCode: PLATFORM_CODE_UBER,
+        externalOrderId: `two-${status}`,
+        payload: {},
+      });
+      const { assignment } = h.seed(mirror.mirrorOrderId, "two");
+      const second = h.newOwned();
+      await h.owned.onModuleInit();
+      await second.onModuleInit();
+      await h.owned.cancelForwarderTasks(mirror.mirrorOrderId, status);
+      await second.cancelForwarderTasks(mirror.mirrorOrderId, status);
+      expect(h.traces.size).toBe(1);
+      expect(h.writes.filter((write) => write.traces.length > 0)).toHaveLength(
+        1,
+      );
+      expect(h.reservations.get(assignment.assignmentId)).toBe("released");
+    },
+  );
+
+  it("release failure rolls back the workflow and a retry closes exactly once", async () => {
+    const h = harness();
+    const mirror = await h.forwarder.ingestExternalOrder({
+      platformCode: PLATFORM_CODE_UBER,
+      externalOrderId: "release-rollback",
+      payload: {},
+    });
+    const { assignment, task } = h.seed(mirror.mirrorOrderId, "release");
+    h.setFailRelease(true);
+    await expect(
+      h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+        nativeStatus: "lost_race",
+      }),
+    ).rejects.toThrow("release failed");
+    expect(h.traces.size).toBe(0);
+    expect(h.assignments.get(assignment.assignmentId)?.status).toBe("accepted");
+    expect(h.tasks.get(task.taskId)?.status).toBe("accepted");
+    expect(h.reservations.get(assignment.assignmentId)).toBe("held");
+    h.setFailRelease(false);
+    await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+      nativeStatus: "lost_race",
+    });
+    expect(h.traces.size).toBe(1);
+    expect(h.reservations.get(assignment.assignmentId)).toBe("released");
+  });
+
   it("nonterminal sync leaves owned task, assignment and reservation untouched", async () => {
     const h = harness();
     const mirror = await h.forwarder.ingestExternalOrder({
@@ -366,10 +570,9 @@ describe("terminal mirror cancellation repository contract (offline, synthetic l
       payload: {},
     });
     const matched = h.seed(mirror.mirrorOrderId, "mismatch");
-    const state = h.owned as unknown as {
-      dispatchAssignments: DispatchAssignmentRecord[];
-    };
-    state.dispatchAssignments[0].taskId = "some-other-task";
+    const stored = h.assignments.get(matched.assignment.assignmentId);
+    if (!stored) throw new Error("missing seeded assignment");
+    stored.taskId = "some-other-task";
     await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
       nativeStatus: "lost_race",
     });
