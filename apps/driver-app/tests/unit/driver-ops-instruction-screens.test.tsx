@@ -3648,6 +3648,237 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
     }
   });
 
+  it("keeps Trip locked after 409 when /api/driver/tasks returns empty items with fresh refresh while /api/driver/task-views omits refresh (R11-D)", async () => {
+    let phase:
+      | "superseded_409"
+      | "missing_all"
+      | "single_view_missing_refresh"
+      | "recovered" = "superseded_409";
+    const postCalls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const nowIso = new Date().toISOString();
+      if (url.includes("/api/driver/tasks")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [],
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs: 5000,
+                dataFreshness: "fresh" as const,
+                source: "live" as const,
+              },
+            },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+      if (url.includes("/api/driver/task-views/FWD-r11d-trip")) {
+        const singleView = makeForwardedBroadcastView("FWD-r11d-trip");
+        delete (singleView as { refresh?: unknown }).refresh;
+        return new Response(JSON.stringify({ data: singleView }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/driver/task-views")) {
+        if (phase === "single_view_missing_refresh") {
+          return new Response(
+            JSON.stringify({
+              data: {
+                items: [],
+                refresh: {
+                  generatedAt: nowIso,
+                  staleAfterMs: 5000,
+                  dataFreshness: "fresh" as const,
+                  source: "live" as const,
+                },
+                opsInstructions: [],
+                matchingSuppressions: [],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        const taskRefresh =
+          phase === "missing_all"
+            ? undefined
+            : {
+                generatedAt: nowIso,
+                staleAfterMs: 5000,
+                dataFreshness: "fresh" as const,
+                source: "live" as const,
+              };
+        const view = makeForwardedBroadcastView(
+          "FWD-r11d-trip",
+          taskRefresh ? { refresh: taskRefresh } : {},
+        );
+        if (!taskRefresh) {
+          delete (view as { refresh?: unknown }).refresh;
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [view],
+              ...(taskRefresh ? { refresh: taskRefresh } : {}),
+              opsInstructions: [],
+              matchingSuppressions: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/platform-presence")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              driverId: "drv-trip-001",
+              presences: [
+                {
+                  platformCode: "forwarder_sandbox",
+                  driverId: "drv-trip-001",
+                  status: "online",
+                  bindingState: "bound_online",
+                  accountId: "acc-1",
+                  eligibility: "eligible",
+                  reauthRequired: false,
+                  updatedAt: nowIso,
+                  availableActions: [],
+                },
+              ],
+              adapterStatuses: [],
+              matchingSuppressions: [],
+              opsInstructions: [],
+              ...(phase === "missing_all"
+                ? {}
+                : {
+                    refresh: {
+                      generatedAt: nowIso,
+                      staleAfterMs: 5000,
+                      dataFreshness: "fresh" as const,
+                      source: "live" as const,
+                    },
+                  }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/forwarded-orders/FWD-r11d-trip/accept")) {
+        postCalls.push(url);
+        if (phase === "superseded_409") {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "FORWARDED_OFFER_SUPERSEDED",
+                message: "Superseded",
+              },
+            }),
+            { status: 409, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              action: "accept",
+              outcome: "accept_pending",
+              driverMessage: "OK",
+              taskView: makeForwardedBroadcastView("FWD-r11d-trip", {
+                localStatus: "accept_pending",
+                driverActionState: "awaiting_platform",
+                allowedActions: [],
+                availableActions: [],
+              }),
+              actionReceipt: {
+                actionId: "act-r11d-trip",
+                auditId: "aud-r11d-trip",
+                resourceType: "forwarded_order",
+                resourceId: "FWD-r11d-trip",
+                status: "accepted",
+                message: "OK",
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    screenMocks.params = { taskId: "FWD-r11d-trip" };
+    await initializeDriverIdentity();
+    let renderer!: ScreenTestRenderer;
+    await act(async () => {
+      renderer = createScreen(<Trip />);
+    });
+    try {
+      await flushFake();
+      await act(async () => {
+        findButtonByText(renderer, "接受平台訂單")!.props.onPress();
+      });
+      await flushFake();
+      expect(postCalls).toHaveLength(1);
+
+      // Reload with /api/driver/tasks returning items:[] + fresh refresh, while task-views omits refresh
+      phase = "missing_all";
+      await act(async () => {
+        findButtonByText(renderer, "重新整理")!.props.onPress();
+      });
+      await flushFake();
+      const lockedMissingAll = findButtonByText(renderer, "接受平台訂單", {
+        includeDisabled: true,
+      });
+      expect(lockedMissingAll?.props.disabled).toBe(true);
+      await act(async () => {
+        lockedMissingAll?.props.onPress?.();
+      });
+      await flushFake();
+      expect(postCalls).toHaveLength(1);
+
+      // Reload where /api/driver/task-views returns items:[] + fresh refresh, and /task-views/:taskId returns the task WITHOUT refresh -> stays locked
+      phase = "single_view_missing_refresh";
+      await act(async () => {
+        findButtonByText(renderer, "重新整理")!.props.onPress();
+      });
+      await flushFake();
+      const lockedSingleView = findButtonByText(renderer, "接受平台訂單", {
+        includeDisabled: true,
+      });
+      expect(lockedSingleView?.props.disabled).toBe(true);
+      await act(async () => {
+        lockedSingleView?.props.onPress?.();
+      });
+      await flushFake();
+      expect(postCalls).toHaveLength(1);
+
+      // Confirmed fresh/live task-views covering FWD-r11d-trip unlocks and sends 2nd POST
+      phase = "recovered";
+      await act(async () => {
+        findButtonByText(renderer, "重新整理")!.props.onPress();
+      });
+      await flushFake();
+      const recoveredAccept = findButtonByText(renderer, "接受平台訂單");
+      expect(recoveredAccept?.props.disabled).toBe(false);
+      await act(async () => {
+        recoveredAccept!.props.onPress();
+      });
+      await flushFake();
+      expect(postCalls).toHaveLength(2);
+      expect(visibleScreenText(renderer)).toContain("aud-r11d-trip");
+    } finally {
+      screenMocks.params = {};
+      act(() => renderer.unmount());
+    }
+  });
+
   it("clears pending modal, alerts, and locks Trip forwarded actions until live online reload when /reject fails with network TypeError or API error (R6-A)", async () => {
     const rejectPosts: string[] = [];
     let rejectMode: "network_error" | "api_error" | "succeed" = "network_error";

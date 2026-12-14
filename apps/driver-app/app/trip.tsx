@@ -2445,19 +2445,25 @@ export default function TripScreen() {
         setTaskViewDetail(resolvedView);
         const nowForCommitMs = Date.now();
         const forwardedTask = isForwardedTask(resolvedTask, resolvedView);
+        const unifiedListCoversTask = Boolean(
+          resolvedTask &&
+            unifiedTasks?.some((item) => item.taskId === resolvedTask.taskId),
+        );
+        const ownedListCoversTask = Boolean(
+          resolvedOwnedTask &&
+            resolvedTask &&
+            resolvedOwnedTask.taskId === resolvedTask.taskId,
+        );
         const relevantRefreshes = forwardedTask
-          ? unifiedMeta?.refresh || resolvedView?.refresh
-            ? [
-                unifiedMeta?.refresh,
-                resolvedView?.refresh,
-                resolvedTask?.refresh,
-              ]
-            : [resolvedTask?.refresh, ownedMeta?.refresh]
+          ? [
+              ...(unifiedListCoversTask ? [unifiedMeta?.refresh] : []),
+              resolvedView?.refresh,
+            ]
           : [
-              ownedMeta?.refresh,
+              ...(ownedListCoversTask ? [ownedMeta?.refresh] : []),
               resolvedTask?.refresh,
               resolvedView?.refresh,
-              unifiedMeta?.refresh,
+              ...(unifiedListCoversTask ? [unifiedMeta?.refresh] : []),
             ];
         const taskEffectiveRefresh = pickEarliestExpiringRefresh(
           relevantRefreshes,
@@ -2482,7 +2488,11 @@ export default function TripScreen() {
         const taskRefreshConfirmedFresh =
           isUiRefreshConfirmedFresh(effectiveTaskRefresh, nowForCommitMs) &&
           !isUiRefreshStaleOrCached(resolvedView?.refresh, nowForCommitMs) &&
-          !isUiRefreshStaleOrCached(resolvedTask?.refresh, nowForCommitMs);
+          !isUiRefreshStaleOrCached(resolvedTask?.refresh, nowForCommitMs) &&
+          !(
+            unifiedListCoversTask &&
+            isUiRefreshStaleOrCached(unifiedMeta?.refresh, nowForCommitMs)
+          );
         const authoritativeLiveRead =
           Boolean(firstTask) &&
           !transientReadFailure &&

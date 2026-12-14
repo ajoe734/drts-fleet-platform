@@ -103,6 +103,9 @@ export class PlatformPresenceService {
     const presences = await this.listStoredForDriver(driverId);
     const record = presences.find((item) => item.platformCode === platformCode);
     if (!record) {
+      if (this.requiresAccountBinding(platformCode)) {
+        return this.buildNotBoundRecord(driverId, platformCode, false);
+      }
       return null;
     }
     const context = await this.resolveSuspensionContext(driverId);

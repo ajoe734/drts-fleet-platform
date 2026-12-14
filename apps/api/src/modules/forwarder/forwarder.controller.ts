@@ -103,8 +103,23 @@ export class ForwarderController {
     return null;
   }
 
+  private hasPlatformPresenceAuthority(): boolean {
+    if (
+      typeof this.platformPresenceService
+        ?.getDriverPlatformPresenceForForwarder === "function"
+    ) {
+      return true;
+    }
+    const serviceReads = this.forwarderService as unknown as {
+      hasPlatformPresenceAuthority?: () => boolean;
+    };
+    return serviceReads.hasPlatformPresenceAuthority?.() === true;
+  }
+
   private resolvePlatformPresenceBlockMeta(
     presence: PlatformPresenceRecord | null | undefined,
+    platformCode?: string | null,
+    hasPresenceAuthority = false,
   ): {
     requiresReauth: boolean;
     platformCannotReceiveOrders: boolean;
@@ -112,6 +127,14 @@ export class ForwarderController {
     blockingReason?: string;
   } {
     if (!presence) {
+      if (hasPresenceAuthority && platformCode === "forwarder_sandbox") {
+        return {
+          requiresReauth: false,
+          platformCannotReceiveOrders: true,
+          platformBlockedReasonCode: "PLATFORM_ACCOUNT_NOT_BOUND",
+          blockingReason: "尚未綁定外部平台帳號，暫無法接受此平台訂單。",
+        };
+      }
       return {
         requiresReauth: false,
         platformCannotReceiveOrders: false,
@@ -129,9 +152,16 @@ export class ForwarderController {
         blockingReason: "需重新授權平台後才能繼續操作。",
       };
     }
+    if (presence.bindingState === "not_bound") {
+      return {
+        requiresReauth: false,
+        platformCannotReceiveOrders: true,
+        platformBlockedReasonCode: "PLATFORM_ACCOUNT_NOT_BOUND",
+        blockingReason: "尚未綁定外部平台帳號，暫無法接受此平台訂單。",
+      };
+    }
     if (
       presence.bindingState === "bound_offline" ||
-      presence.bindingState === "not_bound" ||
       presence.status === "offline"
     ) {
       return {
@@ -248,7 +278,11 @@ export class ForwarderController {
       view.localStatus === "completed";
     const presenceMeta =
       view.orderDomain === "forwarded" && !isTerminal
-        ? this.resolvePlatformPresenceBlockMeta(presence)
+        ? this.resolvePlatformPresenceBlockMeta(
+            presence,
+            view.sourcePlatform,
+            this.hasPlatformPresenceAuthority(),
+          )
         : { requiresReauth: false, platformCannotReceiveOrders: false };
     const presenceBlockingReason = presenceMeta.requiresReauth
       ? (presenceMeta.blockingReason ?? null)
@@ -466,7 +500,6 @@ export class ForwarderController {
     identity: BootstrapRequestIdentity | null,
     options?: { allowViewNotFoundPassthrough?: boolean },
   ): Promise<{ wasBroadcasted: boolean; offerEpoch: number | undefined }> {
-    const offerEpoch = this.getOrderOfferEpoch(taskId);
     const serviceReads = this.forwarderService as unknown as {
       getDriverTaskViewForRead?: (
         targetDriverId: string,
@@ -491,26 +524,30 @@ export class ForwarderController {
         error instanceof ApiRequestError &&
         error.code === "DRIVER_TASK_VIEW_NOT_FOUND"
       ) {
-        return { wasBroadcasted: false, offerEpoch };
+        return { wasBroadcasted: false, offerEpoch: this.getOrderOfferEpoch(taskId) };
       }
       throw error;
     }
 
+    const offerEpoch = this.getOrderOfferEpoch(taskId);
     if (currentView && currentView.localStatus !== "broadcasted") {
       return { wasBroadcasted: false, offerEpoch };
     }
-
-    const matchingSuppressions = await this.loadMatchingSuppressions(
-      driverId,
-      identity,
-    );
 
     const scopeTarget = this.resolveOrderSuppressionScope(taskId, currentView);
     const presence = await this.resolveDriverPlatformPresence(
       driverId,
       scopeTarget.platformCode,
     );
-    const presenceMeta = this.resolvePlatformPresenceBlockMeta(presence);
+    const presenceMeta = this.resolvePlatformPresenceBlockMeta(
+      presence,
+      scopeTarget.platformCode,
+      this.hasPlatformPresenceAuthority(),
+    );
+    const matchingSuppressions = await this.loadMatchingSuppressions(
+      driverId,
+      identity,
+    );
     const isSuppressed = hasApplicableActiveMatchingSuppression(
       matchingSuppressions,
       scopeTarget,
