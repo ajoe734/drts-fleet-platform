@@ -31470,6 +31470,8 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         const fs = makeFixturesR37();
         for (const f of fs) {
           const original = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
+          const originalMeta = original.meta as Record<string, unknown>;
+          const originalData = original.data as Record<string, unknown>;
           const wrapper =
             f.idx === 16 ? "notification" : f.idx === 18 ? "sos" : "payload";
           for (const placement of [
@@ -31483,11 +31485,11 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               { ...original, data: {} },
               {
                 ...original,
-                meta: { ...original.meta, timestamp: "not-a-date" },
+                meta: { ...originalMeta, timestamp: "not-a-date" },
               },
               {
                 ...original,
-                meta: { ...original.meta, timestamp: "2026-12-13T10:57:00Z" },
+                meta: { ...originalMeta, timestamp: "2026-12-13T10:57:00Z" },
               },
               { ...original, platform: "IOS" },
               { ...original, source_SHA: "f".repeat(40) },
@@ -31496,7 +31498,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 ? [
                     {
                       ...original,
-                      data: { ...original.data, delivery_status: "failed" },
+                      data: { ...originalData, delivery_status: "failed" },
                     },
                   ]
                 : []),
