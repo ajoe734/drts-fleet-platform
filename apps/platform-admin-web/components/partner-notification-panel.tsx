@@ -3,7 +3,10 @@
 import React, { useEffect, useState, useCallback } from "react";
 import { usePlatformAdminClient } from "@/lib/admin-client";
 import { useTranslation } from "@/lib/i18n";
-import { PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME } from "@drts/contracts";
+import {
+  PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME,
+  type PartnerPassengerEventType,
+} from "@drts/contracts";
 
 import {
   buildCanvasTheme,
@@ -22,6 +25,30 @@ import {
 import { resolveCrossAppHref } from "./assistant/route-context";
 
 const PN_RETRY_INFLIGHT_STATUSES = new Set(["queued", "pending", "sending"]);
+
+function buildPartnerNotificationEvents(
+  t: (key: string) => string,
+): [PartnerPassengerEventType, string, string][] {
+  const eventLabels: Record<PartnerPassengerEventType, string> = {
+    assignment_disclosure_ready:
+      t("partnerNotification.event.assignment_disclosure_ready") ??
+      "派車揭露就緒",
+    assignment_replaced:
+      t("partnerNotification.event.assignment_replaced") ?? "派車已更換",
+    eta_changed: t("partnerNotification.event.eta_changed") ?? "ETA 變更",
+    driver_arrived:
+      t("partnerNotification.event.driver_arrived") ?? "駕駛已抵達",
+    receipt_ready: t("partnerNotification.event.receipt_ready") ?? "收據就緒",
+    trip_cancelled:
+      t("partnerNotification.event.trip_cancelled") ?? "行程已取消",
+  };
+  return (
+    Object.entries(PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME) as [
+      PartnerPassengerEventType,
+      string,
+    ][]
+  ).map(([k, v]) => [k, v, eventLabels[k] || k]);
+}
 
 export function PanelActionBtn({
   theme,
@@ -93,20 +120,7 @@ function PnBinding({
     "neutral",
   ];
 
-  const ZH_MAP: Record<string, string> = {
-    assignment_disclosure_ready:
-      t("partnerNotification.event.assignment_disclosure_ready") ??
-      "派車揭露就緒",
-    assignment_replaced:
-      t("partnerNotification.event.assignment_replaced") ?? "派車已更換",
-    eta_changed: t("partnerNotification.event.eta_changed") ?? "ETA 變更",
-    driver_arrived:
-      t("partnerNotification.event.driver_arrived") ?? "駕駛已抵達",
-    receipt_ready: t("partnerNotification.event.receipt_ready") ?? "收據就緒",
-  };
-  const PN_EVENTS: [string, string, string][] = Object.entries(
-    PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME,
-  ).map(([k, v]) => [k, v, ZH_MAP[k] || k]);
+  const PN_EVENTS = buildPartnerNotificationEvents(t);
 
   return (
     <CanvasCard
@@ -1019,20 +1033,7 @@ function PnEditView({
     !canWriteBinding ||
     webhookError === "missing_scope";
 
-  const ZH_MAP: Record<string, string> = {
-    assignment_disclosure_ready:
-      t("partnerNotification.event.assignment_disclosure_ready") ??
-      "派車揭露就緒",
-    assignment_replaced:
-      t("partnerNotification.event.assignment_replaced") ?? "派車已更換",
-    eta_changed: t("partnerNotification.event.eta_changed") ?? "ETA 變更",
-    driver_arrived:
-      t("partnerNotification.event.driver_arrived") ?? "駕駛已抵達",
-    receipt_ready: t("partnerNotification.event.receipt_ready") ?? "收據就緒",
-  };
-  const PN_EVENTS: [string, string, string][] = Object.entries(
-    PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME,
-  ).map(([k, v]) => [k, v, ZH_MAP[k] || k]);
+  const PN_EVENTS = buildPartnerNotificationEvents(t);
 
   return (
     <div

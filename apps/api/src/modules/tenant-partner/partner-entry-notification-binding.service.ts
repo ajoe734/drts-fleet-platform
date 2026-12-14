@@ -35,13 +35,9 @@ import {
 } from "./partner-entry-notification-binding.repository";
 import { TenantPartnerService } from "./tenant-partner.service";
 
-const VALID_EVENT_TYPES: readonly PartnerPassengerEventType[] = [
-  "assignment_disclosure_ready",
-  "assignment_replaced",
-  "eta_changed",
-  "driver_arrived",
-  "receipt_ready",
-];
+const VALID_EVENT_TYPE_SET: ReadonlySet<string> = new Set(
+  Object.keys(PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME),
+);
 
 export type PutPartnerEntryNotificationBindingCommand = {
   webhookId: string;
@@ -283,13 +279,14 @@ export class PartnerEntryNotificationBindingService {
     }
     const deduped = [...new Set(eventTypes)];
     const invalid = deduped.filter(
-      (eventType) => !VALID_EVENT_TYPES.includes(eventType),
+      (eventType) =>
+        typeof eventType !== "string" || !VALID_EVENT_TYPE_SET.has(eventType),
     );
     if (invalid.length > 0) {
       throw new ApiRequestError(
         HttpStatus.BAD_REQUEST,
         "PARTNER_NOTIFICATION_BINDING_EVENT_TYPES_INVALID",
-        "eventTypes contains values outside the five passenger notification events.",
+        "eventTypes contains unsupported passenger notification events.",
         { invalid },
       );
     }
