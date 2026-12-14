@@ -31829,7 +31829,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             );
             expect(
               result.passed,
-              `${f.idx}/${key}/${JSON.stringify(mutated).slice(0, 80)}`,
+              `${f.idx}/${key}/${JSON.stringify((mutated.event as Record<string, unknown> | undefined)?.status ?? mutated.status ?? (mutated.event as Record<string, unknown> | undefined)?.duty_acknowledgement ?? mutated.meta ?? mutated.delivery_status)}`,
             ).toBe(false);
           }
           const valid = placeServerContainerR37(

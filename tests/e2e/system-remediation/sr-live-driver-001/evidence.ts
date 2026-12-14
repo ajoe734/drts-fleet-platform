@@ -9377,7 +9377,13 @@ function inspectStructuredPayloadObject(
     const wrapperDepth = options?.wrapperDepth ?? 0;
     if (wrapperCanonicalKeys.size === 1) {
       const onlyWrapperKey = Array.from(wrapperCanonicalKeys)[0]!;
-      if (PURE_ENTITY_WRAPPER_KEYS.has(onlyWrapperKey) && wrapperDepth < 3) {
+      if (
+        (NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(onlyWrapperKey) ||
+          (PURE_ENTITY_WRAPPER_KEYS.has(onlyWrapperKey) &&
+            isRecord(nonBindingEntries[0]![1]) &&
+            "data" in nonBindingEntries[0]![1])) &&
+        wrapperDepth < 3
+      ) {
         const nested = nonBindingEntries[0]![1];
         const envelope =
           isRecord(nested) && "data" in nested
@@ -13266,15 +13272,7 @@ function validateStructuredEnvelopeLayers(
         effectiveCeilingUs = ts;
       }
     }
-    if (
-      entityPayload &&
-      !("data" in obj) &&
-      !Object.entries(obj).some(
-        ([k, v]) =>
-          isRecord(v) &&
-          PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)),
-      )
-    ) {
+    if (entityPayload && !("data" in obj)) {
       // A bare entity inside a known wrapper is still an observed server
       // readback. Check its scenario semantics against the earliest receipt
       // ceiling rather than treating it as incidental wrapper metadata.
@@ -13324,7 +13322,12 @@ function validateStructuredEnvelopeLayers(
           obj: v,
           depth: depth + 1,
           ceilingUs: effectiveCeilingUs,
-          entityPayload: k !== "data",
+          entityPayload:
+            depth === 0 &&
+            readbackAtUs !== null &&
+            ["payload", "notification", "sos"].includes(
+              canonicalizeKeyForComparison(k),
+            ),
         });
       }
     }
@@ -14247,7 +14250,12 @@ function structuredCopyCandidates(
       if (
         isRecord(v) &&
         (k === "data" ||
-          PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)))
+          NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(
+            canonicalizeKeyForComparison(k),
+          ) ||
+          (PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)) &&
+            "data" in v &&
+            isRecord(v.meta)))
       ) {
         queue.push({
           obj: v,
@@ -14257,16 +14265,22 @@ function structuredCopyCandidates(
       }
     }
   }
-  // An outer wrapper is not an independent response when it contains an
-  // envelope. Bare sibling branches are independent candidates, though.
+  // Do not discard an independent bare sibling when another branch contains
+  // an envelope. A single wrapped envelope, by contrast, may only be
+  // compared with its own provenance; flattening it would false-match rereads.
+  const hasNestedEnvelope = candidates.some(
+    (nested) =>
+      nested !== obs && isRecord(nested.root) && isRecord(nested.root.meta),
+  );
+  if (!hasNestedEnvelope) return candidates;
+  const hasSiblingEntities =
+    Object.keys(obs.root).filter((key) =>
+      PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(key)),
+    ).length > 1;
   return candidates.filter(
     (candidate) =>
-      candidate !== obs ||
-      isRecord(obs.root.meta) ||
-      !candidates.some(
-        (nested) =>
-          nested !== obs && isRecord(nested.root) && isRecord(nested.root.meta),
-      ),
+      (isRecord(candidate.root) && isRecord(candidate.root.meta)) ||
+      (hasSiblingEntities && candidate !== obs && candidate.root !== null),
   );
 }
 
@@ -14517,36 +14531,38 @@ function isSameStructuredClientServerContainerCopy(
         isRecord(candidate.root) &&
         isRecord(candidate.root.meta),
     );
-    if (
-      nestedClientEnvelopes.some((candidate) =>
+    if (nestedClientEnvelopes.length > 0) {
+      // Compare each branch on its own. Falling back to the parent wrapper
+      // after an independent envelope would erase its request/time identity.
+      const bareSiblings =
+        Object.keys(clientObs.root).filter((key) =>
+          PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(key)),
+        ).length > 1
+          ? structuredCopyCandidates(clientObs).filter(
+              (candidate) =>
+                candidate !== clientObs &&
+                !(isRecord(candidate.root) && isRecord(candidate.root.meta)),
+            )
+          : [];
+      return [...nestedClientEnvelopes, ...bareSiblings].some((candidate) =>
         isSameStructuredClientServerContainerCopy(
           candidate,
           container,
           wrapperKeys,
         ),
-      )
-    )
-      return true;
-    // Preserve bare siblings even when another branch carries an envelope.
-    if (
-      structuredCopyCandidates(clientObs).some(
-        (candidate) =>
-          candidate !== clientObs &&
-          !(isRecord(candidate.root) && isRecord(candidate.root.meta)) &&
-          isSameStructuredClientServerContainerCopy(
-            candidate,
-            container,
-            wrapperKeys,
-          ),
-      )
-    )
-      return true;
+      );
+    }
   }
   if (depth < 6) {
     for (const [k, v] of Object.entries(container)) {
       if (
         isRecord(v) &&
-        PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)) &&
+        (NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(
+          canonicalizeKeyForComparison(k),
+        ) ||
+          (PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)) &&
+            "data" in v &&
+            isRecord(v.meta))) &&
         isSameStructuredClientServerContainerCopy(
           clientObs,
           v,
