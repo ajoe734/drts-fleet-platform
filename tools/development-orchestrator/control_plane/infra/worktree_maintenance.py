@@ -733,7 +733,11 @@ def _cleanup_registered_worktree(
         return {"removed": False, "archived": None, "warning": None, "error": _diagnostic(message)[:240]}
 
     archive_dir: Path | None = None
-    if dirty and bool(settings.get("archive_dirty_worktrees", True)):
+    if dirty:
+        # The two sweeps can have different policies. Never let one discard
+        # work that the other could not archive, even with removal enabled.
+        if not settings.get("archive_dirty_worktrees", True):
+            return {"removed": False, "archived": None, "skipped": True, "warning": None, "error": None}
         try:
             archive_dir, warnings = _archive_dirty_worktree(worktree, settings, batch=batch)
         except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
@@ -749,7 +753,7 @@ def _cleanup_registered_worktree(
         settings.get("force_remove_dirty_worktrees_after_archive", True)
         or settings.get("remove_dirty_worktrees", False)
     )
-    if dirty and force_remove:
+    if archive_dir is not None and force_remove:
         command.append("--force")
     command.append(str(worktree))
     result = _git_capture(repo_root, command, timeout=60.0)
@@ -922,6 +926,9 @@ def _cleanup_registered_worker_worktrees(
             skipped += 1
             continue
         outcome = _cleanup_registered_worktree(repo_root, path, cleanup_settings, batch=batch, ancestors=ancestors)
+        if outcome.get("skipped"):
+            skipped += 1
+            continue
         if outcome.get("removed"):
             removed += 1
             if outcome.get("archived"):
