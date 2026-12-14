@@ -1346,4 +1346,134 @@ it("VA-R06 D retires a new proposal on receipt and permits a distinct task", asy
     ["another", "ok"],
   ]);
   expect(f.playReadback).not.toHaveBeenCalled();
+  expect(f.store.writes.map((w) => w.expectedSessionVersion)).toEqual([5, 6]);
+  expect(f.store.writes[1]?.content.tasks).toMatchObject([
+    {
+      taskRef: "first",
+      status: "succeeded",
+      operationRef: "op1",
+      resourceRefs: ["order"],
+    },
+    {
+      taskRef: "next",
+      status: "pending",
+      operationRef: "op2",
+      activeProposalRef: null,
+    },
+    { taskRef: "another", status: "prepared", operationRef: "op-another" },
+  ]);
+});
+
+it.each(["cas", "write", "ack", "revoke", "drop", "lease"] as const)(
+  "VA-R06 E withholds a prepared proposal if the snapshot fails at %s",
+  async (reason) => {
+    const f = await setup("openai_realtime", admitted());
+    f.store.snapshot = null;
+    const save = f.api.persistDialogueSnapshot.bind(f.api);
+    const gate = deferred();
+    const write = vi
+      .spyOn(f.api, "persistDialogueSnapshot")
+      .mockImplementation(async (...args) => {
+        if (reason === "write") throw new Error("storage unavailable");
+        const saved = await save(...args);
+        if (reason === "ack") saved.snapshot.turnId = "other";
+        if (reason === "drop" || reason === "revoke") await gate.ready;
+        return saved;
+      });
+    if (reason === "cas")
+      vi.spyOn(f.api, "resolveInput").mockRejectedValue(new Error("stale"));
+    if (reason === "lease") {
+      const resolve = f.api.resolveInput.bind(f.api);
+      vi.spyOn(f.api, "resolveInput").mockImplementation(async (...args) => {
+        const result = await resolve(...args);
+        result.session.leaseEpoch++;
+        return result;
+      });
+    }
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    first.propose("initial", "one", "prepare_booking", booking("next"));
+    await tick();
+    if (reason === "drop") first.close();
+    if (reason === "revoke") f.access.abort();
+    gate.release();
+    await tick(20000);
+    expect(write).toHaveBeenCalledTimes(
+      reason === "cas" || reason === "lease" ? 0 : 1,
+    );
+    expect(first.outputs()).toEqual([]);
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(f.wires).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+
+it("VA-R06 E stops when the API returns a snapshot older than the last acknowledged write", async () => {
+  const f = await setup();
+  const first = f.wires[0]!;
+  first.ready();
+  first.start("initial");
+  first.propose("initial", "other", "prepare_booking", booking("another"));
+  await tick();
+  expect(first.outputs()).toEqual([["other", "ok"]]);
+  expect(f.store.writes[0]!.expectedSessionVersion).toBe(5);
+  f.store.snapshot = f.snapshot;
+  first.close();
+  await tick(250);
+  f.wires[1]!.ready();
+  await tick();
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(f.calls).toHaveLength(1);
+});
+
+it("VA-R06 B stops before delivering a new proposal for a mismatched operation", async () => {
+  const f = await setup();
+  const next = await drop(f);
+  next.ready();
+  await tick();
+  const execute = f.api.executeToolCall.bind(f.api);
+  vi.spyOn(f.api, "executeToolCall").mockImplementationOnce(async (...args) => {
+    const result = await execute(...args);
+    result.data.operation_ref = "other";
+    return result;
+  });
+  next.start("new");
+  next.propose("new", "retry", "prepare_booking", booking("next"));
+  await tick();
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(next.outputs()).toEqual([]);
+  expect(f.store.writes).toHaveLength(0);
+});
+
+it("VA-R06 D protects an operation first learned from an authoritative status read", async () => {
+  const f = await setup();
+  const first = f.wires[0]!;
+  first.ready();
+  first.start("initial");
+  first.propose("initial", "check", "get_operation_status", {
+    operation_ref: "op1",
+  });
+  first.propose("initial", "retry", "prepare_booking", booking("first"));
+  await tick();
+  expect(f.calls.map((c) => c.toolCall.name)).toEqual(["get_operation_status"]);
+  expect(first.outputs()).toEqual([
+    ["check", "ok"],
+    ["retry", "rejected"],
+  ]);
+});
+
+it("VA-R06 E stops if a later snapshot omits a protected operation", async () => {
+  const f = await setup();
+  const second = await drop(f);
+  second.ready();
+  await tick();
+  expect(f.route.isConnected()).toBe(true);
+  f.snapshot.content.tasks.shift();
+  second.close();
+  await tick(500);
+  f.wires[2]!.ready();
+  await tick();
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(f.wires[2]!.sent).toHaveLength(1);
 });

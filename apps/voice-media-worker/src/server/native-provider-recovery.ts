@@ -93,7 +93,17 @@ class NativeTasks {
   private readonly effects = new Map<string, string>();
   private recovered = false;
 
-  beginRecovery() {
+  beginRecovery(tasks: Task[]) {
+    for (const known of this.known.values()) {
+      requireValid(
+        tasks.some(
+          (task) =>
+            task.taskRef === known.taskRef &&
+            task.kind === known.kind &&
+            task.operationRef === known.operationRef,
+        ),
+      );
+    }
     this.recovered = true;
     for (const ref of this.fresh.keys()) this.retire(ref);
   }
@@ -134,16 +144,19 @@ class NativeTasks {
     this.bind(task, result.data.effect);
     if (!receipt.draft) {
       const { status, resource_ref } = receipt;
-      task.status =
-        status === "succeeded"
-          ? "succeeded"
-          : status === "abandoned"
-            ? "abandoned"
-            : status === "failed" || status === "rejected"
-              ? "failed"
-              : status === "accepted"
-                ? "accepted"
-                : "pending";
+      switch (status) {
+        case "succeeded":
+        case "abandoned":
+        case "accepted":
+          task.status = status;
+          break;
+        case "rejected":
+        case "failed":
+          task.status = "failed";
+          break;
+        default:
+          task.status = "pending";
+      }
       if (validRef(resource_ref)) task.resourceRefs = [resource_ref];
       if (task.activeProposalRef) this.retire(task.activeProposalRef);
       task.activeProposalRef = null;
@@ -192,10 +205,21 @@ class NativeTasks {
     }
     if (result.outcome !== "ok") return;
     if (call.name === "get_operation_status") {
-      const task = [...this.known.values()].find(
-        (t) => t.operationRef === call.args.operation_ref,
+      // An explicit status lookup can be the first tool result for an
+      // existing operation. Bind it only to the server's returned task.
+      const kind = (Object.keys(taskEffects) as Task["kind"][]).find((k) =>
+        matchesEffect(k, effect),
       );
-      if (task) this.reconcile(task, executionRef, result);
+      requireValid(
+        kind && validRef(task_ref) && operation_ref === call.args.operation_ref,
+      );
+      const task = this.known.get(task_ref) ?? {
+        taskRef: task_ref,
+        operationRef: operation_ref,
+        kind,
+        status: "collecting",
+      };
+      this.reconcile(task, executionRef, result);
       return;
     }
     const kind = prepareKinds[call.name];
@@ -575,7 +599,7 @@ export class NativeProviderRecovery {
       check();
       const { voiceSessionId, inputEpoch, sessionVersion } = session;
       requireValid(
-        !session.pendingInput &&
+        session.pendingInput === false &&
           session.commitStatus !== "pending" &&
           session.confirmationState !== "accepted",
       );
@@ -648,7 +672,7 @@ export class NativeProviderRecovery {
     const { voiceSessionId } = binding;
     requireValid(snapshot && content?.tasks?.length);
     const tasks = content.tasks;
-    this.tasks.beginRecovery();
+    this.tasks.beginRecovery(tasks);
     if (content.activeConfirmationSlot)
       this.tasks.retire(content.activeConfirmationSlot.proposalRef);
     const projection = [];
