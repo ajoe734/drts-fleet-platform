@@ -54,13 +54,13 @@ function checkRunner(candidate, run) {
   );
 }
 
-function readEvidence(path, limit) {
+function readEvidence(path, limit, allowEmpty = false) {
   try {
     const file = lstatSync(path);
     if (
       file.isFile() &&
       file.nlink === 1 &&
-      file.size > 0 &&
+      (allowEmpty || file.size > 0) &&
       file.size <= limit
     ) {
       return readFileSync(path);
@@ -72,11 +72,20 @@ function readEvidence(path, limit) {
 }
 
 function parseJson(data) {
+  // The two evidence contracts use ASCII tokens with no embedded whitespace.
+  // A normalized round trip exposes duplicate keys lost by JSON.parse.
+  const text = data.toString("utf8");
+  let parsed;
   try {
-    return JSON.parse(data.toString("utf8"));
+    parsed = JSON.parse(text);
   } catch {
     throw new Error("Invalid evidence JSON");
   }
+  requireEvidence(
+    text.replace(/[ \n\r\t]/g, "") === JSON.stringify(parsed),
+    "Ambiguous evidence JSON",
+  );
+  return parsed;
 }
 
 function cleanupEvidence(data) {
@@ -95,12 +104,7 @@ function cleanupEvidence(data) {
       ),
     "Missing PBX cleanup or correlation",
   );
-  // peer.json is the flat json.dump object from pbx_peer.run. Reject duplicate
-  // cleanup keys and unrelated data instead of exporting the original object.
-  requireEvidence(
-    Object.keys(peer).length === 4 && data.toString().split(":").length === 5,
-    "Ambiguous peer evidence",
-  );
+  requireEvidence(Object.keys(peer).length === 4, "Unexpected peer fields");
   return peer;
 }
 
@@ -422,13 +426,13 @@ export function verifyNoReturnEvidence(directory, candidate, run) {
   );
 
   const hashes = {};
-  function read(name, limit = 16384) {
+  function read(name, limit = 16384, allowEmpty = false) {
     requireEvidence(names.includes(name), "Missing " + name);
-    const data = readEvidence(join(directory, name), limit);
-    const expected = sources[name] ?? run.file_sha256?.[name];
+    const data = readEvidence(join(directory, name), limit, allowEmpty);
     hashes[name] = sha256(data);
     requireEvidence(
-      expected === hashes[name],
+      run.file_sha256?.[name] === hashes[name] &&
+        (!sources[name] || sources[name] === hashes[name]),
       "Missing or wrong SHA-256 for " + name,
     );
     return data;
@@ -438,6 +442,13 @@ export function verifyNoReturnEvidence(directory, candidate, run) {
     "Wrong caller timeout",
   );
   const count = captureCount(read("capture.log"));
+  // peer.ready is created by touch(). A successful peer emits no output.
+  for (const name of ["peer.ready", "peer.log"]) {
+    requireEvidence(
+      read(name, 16384, true).length === 0,
+      "Unexpected content in " + name,
+    );
+  }
   const pbx = cleanupEvidence(read("peer.json"));
   for (const name of Object.keys(sources)) read(name);
   const ingress = verifyIngress(read("pbx-ingress.wav", 1024 * 1024));
@@ -448,6 +459,12 @@ export function verifyNoReturnEvidence(directory, candidate, run) {
     hosted: "not_run",
     live_d2_passes: 0,
     candidate_sha: candidate,
+    ua_version: run.ua_version,
+    caller_status: run.caller_status,
+    peer_status: run.peer_status,
+    capture_status: run.capture_status,
+    captured_packets: count,
+    kernel_drops: 0,
     ...pins,
     file_sha256: hashes,
     ingress_first_markers: ingress,

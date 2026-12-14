@@ -190,6 +190,8 @@ function fixture(t) {
     );
   }
   write("caller.log", caller);
+  write("peer.ready", "");
+  write("peer.log", "");
   write("peer.json", JSON.stringify(peer));
   write("caller-first.wav", wav(...Array(30).fill(450)));
   write("caller-interrupt.wav", wav(...Array(30).fill(700)));
@@ -247,15 +249,24 @@ test("refuses the #3850 log-only success case, missing runner facts and empty fi
     const saved = readFileSync(file);
     unlinkSync(file);
     assert.throws(check, /Missing/);
-    write(name, "");
-    assert.throws(check, /empty/);
+    if (saved.length) {
+      write(name, "");
+      assert.throws(check, /empty/);
+    }
     write(name, saved);
   }
   for (const name of readdirSync(root)) {
-    if (!name.endsWith(".log")) unlinkSync(join(root, name));
+    if (!["capture.log", "caller.log"].includes(name))
+      unlinkSync(join(root, name));
   }
   write("capture.log", "0 packets dropped by kernel\n");
   assert.throws(check, /capture counters/);
+});
+
+test("rejects peer errors even with status 0 and cleanup verified", (t) => {
+  const { check, write } = fixture(t);
+  write("peer.log", "ARI cleanup failed for bridges\n");
+  assert.throws(check, /peer.log/);
 });
 
 test("rejects conflicting baseline results and linked evidence", (t) => {
@@ -340,11 +351,9 @@ test("does not trust the receipt instead of hashing the actual files", (t) => {
     writeFileSync(path, Buffer.concat([before, Buffer.of(0)]));
     assert.throws(check, /SHA-256/);
     write(name, before);
-    if (!name.startsWith("caller-")) {
-      delete run.file_sha256[name];
-      assert.throws(check, /SHA-256/);
-      write(name, before);
-    }
+    delete run.file_sha256[name];
+    assert.throws(check, /SHA-256/);
+    write(name, before);
   }
   write("caller-first.wav", wav(...Array(30).fill(700)));
   assert.throws(check, /SHA-256 for caller-first/);
@@ -501,8 +510,8 @@ test("refuses a short capture with a plausible log, clean teardown and valid fir
 test("the command uses the same verifier and fails closed without leaking file content", (t) => {
   const { root, run, check, write } = fixture(t);
   const receipt = join(root, "runner.json");
-  function invoke() {
-    writeFileSync(receipt, JSON.stringify(run));
+  function invoke(text = JSON.stringify(run)) {
+    writeFileSync(receipt, text);
     return spawnSync(
       process.execPath,
       [
@@ -517,6 +526,11 @@ test("the command uses the same verifier and fails closed without leaking file c
   const ok = invoke();
   assert.equal(ok.status, 0, ok.stderr);
   assert.deepEqual(JSON.parse(ok.stdout), check());
+  const conflict = invoke(
+    '{"caller_status":124,' + JSON.stringify(run).slice(1),
+  );
+  assert.equal(conflict.status, 1);
+  assert.match(conflict.stderr, /Ambiguous/);
   write("caller.log", caller + "private-test-data");
   const failed = invoke();
   assert.equal(failed.status, 1);
