@@ -113,6 +113,18 @@ def task_index_from_status(config: dict[str, Any], status: dict[str, Any]) -> di
     }
 
 
+def implementation_owners(task: dict[str, Any]) -> set[str]:
+    """Retain prior owners across reassignment and bounded receipt pruning."""
+    owners = set(task.get("previous_owners") or [])
+    # An unstarted assignment can still be swapped with its reviewer.
+    if task.get("owner") and task.get("candidate_sha"):
+        owners.add(task["owner"])
+    for receipt in (task.get("worker_outcomes") or {}).values():
+        if isinstance(receipt, dict) and receipt.get("role") == "owner" and receipt.get("agent"):
+            owners.add(receipt["agent"])
+    return owners
+
+
 def task_is_dispatch_eligible_for_agent(
     task: dict[str, Any], agent_name: str, role: str | None = None,
 ) -> bool:
@@ -121,6 +133,11 @@ def task_is_dispatch_eligible_for_agent(
     Legacy lists constrain both roles. Explicit empty role lists permit nobody;
     malformed maps fail closed rather than granting every lane access.
     """
+    role = role or ("reviewer" if task.get("status") == "review" or pending_acceptance_review(task) else "owner")
+    # Check fallback candidates before the role swap. Current assignments
+    # are checked by the board writer when the change is made.
+    if role == "reviewer" and agent_name != task.get("reviewer") and agent_name in implementation_owners(task):
+        return False
     raw = task.get("eligible_agents")
     if raw is None:
         raw = task.get("eligibility")
@@ -134,7 +151,6 @@ def task_is_dispatch_eligible_for_agent(
             if any(not isinstance(v, list) or any(not isinstance(a, str) or not a.strip() for a in v)
                    for v in raw.values()):
                 return False
-            role = role or ("reviewer" if task.get("status") == "review" or pending_acceptance_review(task) else "owner")
             allowed = raw.get(role)
             return isinstance(allowed, list) and agent_name in allowed
         allowed = raw.get("agents") if set(raw) == {"agents"} else None

@@ -4,16 +4,16 @@ import { act } from "@testing-library/react";
 import React from "react";
 import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { LanguageProvider } from "@/lib/i18n";
+import { t } from "../../../../apps/platform-admin-web/lib/translations";
 import { PartnerNotificationPanel } from "../../../../apps/platform-admin-web/components/partner-notification-panel";
 import { usePlatformAdminClient } from "@/lib/admin-client";
+
+vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 
 // Mock dependencies
 vi.mock("@/lib/admin-client", () => ({
   usePlatformAdminClient: vi.fn(),
-}));
-
-vi.mock("@/lib/i18n", () => ({
-  useTranslation: () => ({ t: (k: string) => k }),
 }));
 
 describe("PartnerNotificationPanel", () => {
@@ -84,6 +84,24 @@ describe("PartnerNotificationPanel", () => {
     (usePlatformAdminClient as any).mockReturnValue(mockClient);
   });
 
+  it("renders the notification actions in the selected English locale", async () => {
+    render(
+      <LanguageProvider defaultLocale="en">
+        <PartnerNotificationPanel
+          entrySlug="test-entry"
+          tenantId="test-tenant"
+          canWriteBinding
+          canReadWebhooks
+          canWriteWebhooks
+        />
+      </LanguageProvider>,
+    );
+    expect(await screen.findByRole("button", { name: /Send Test Event/i })).toBeDefined();
+    expect(await screen.findByRole("button", { name: /^Resend/i })).toBeDefined();
+    fireEvent.click(await screen.findByRole("button", { name: /^Edit/i }));
+    expect(await screen.findByRole("button", { name: /^Save/i })).toBeDefined();
+  });
+
   it("renders PartnerNotificationPanel and exercises interactions", async () => {
     render(
       <PartnerNotificationPanel
@@ -97,7 +115,7 @@ describe("PartnerNotificationPanel", () => {
     );
 
     // Wait for the binding loading to finish by waiting for the edit button
-    await screen.findByRole("button", { name: /partnerNotification\.edit/i });
+    await screen.findByRole("button", { name: /編輯/ });
 
     // Verify management link
     await waitFor(() => {
@@ -146,12 +164,12 @@ describe("PartnerNotificationPanel", () => {
 
     await waitFor(() => {
       expect(
-        screen.getByText("partnerNotification.binding.title"),
+        screen.getByText(t("partnerNotification.binding.title", "zh")),
       ).toBeDefined();
     });
 
     const editBtn = await screen.findByRole("button", {
-      name: /partnerNotification\.edit/i,
+      name: /編輯/,
     });
     fireEvent.click(editBtn);
 
@@ -181,7 +199,7 @@ describe("PartnerNotificationPanel", () => {
     expect(conflictBanner).toBeDefined();
 
     const reloadBtn = await screen.findByRole("button", {
-      name: /partnerNotification.reload/i,
+      name: /重新載入/,
     });
     fireEvent.click(reloadBtn);
 
@@ -204,7 +222,7 @@ describe("PartnerNotificationPanel", () => {
       />,
     );
     const editBtn = await screen.findByRole("button", {
-      name: /partnerNotification\.edit/i,
+      name: /編輯/,
     });
     fireEvent.click(editBtn);
 
@@ -254,7 +272,7 @@ describe("PartnerNotificationPanel", () => {
       />,
     );
     const editBtn = await screen.findByRole("button", {
-      name: /partnerNotification\.edit/i,
+      name: /編輯/,
     });
     fireEvent.click(editBtn);
 
@@ -265,7 +283,7 @@ describe("PartnerNotificationPanel", () => {
     fireEvent.click(saveBtn);
 
     const reloadBtn = await screen.findByRole("button", {
-      name: /partnerNotification\.reload/i,
+      name: /重新載入/,
     });
     expect(reloadBtn).toBeDefined();
 
@@ -290,7 +308,7 @@ describe("PartnerNotificationPanel", () => {
     const selectAfter = await screen.findByRole("combobox");
     expect((selectAfter as HTMLSelectElement).value).toBe("test-webhook");
 
-    const receiptReadyCheckbox = await screen.findByLabelText(/receipt_ready/i); // Matches "receipt_ready" or "收據就緒" depending on DOM, usually the checkbox label text contains the translation.
+    const receiptReadyCheckbox = await screen.findByLabelText(/收據就緒/i);
     fireEvent.click(receiptReadyCheckbox);
 
     // Resubmit
@@ -327,7 +345,7 @@ describe("PartnerNotificationPanel", () => {
     );
 
     const createBtn = await screen.findByRole("button", {
-      name: /partnerNotification\.createBinding/i,
+      name: /建立綁定/,
     });
     fireEvent.click(createBtn);
 
@@ -480,7 +498,7 @@ describe("PartnerNotificationPanel", () => {
       />,
     );
 
-    const enableBtn = await screen.findByRole("button", { name: /enable/i });
+    const enableBtn = await screen.findByRole("button", { name: /啟用/ });
     fireEvent.click(enableBtn);
     await waitFor(() =>
       expect(
@@ -503,7 +521,7 @@ describe("PartnerNotificationPanel", () => {
       />,
     );
     expect(
-      await screen.findByText(/partnerNotification\.scopeDeniedTitle/i),
+      await screen.findByText(t("partnerNotification.scopeDeniedTitle", "zh")),
     ).toBeDefined();
 
     // No permission for binding and NO permission for webhooks
@@ -525,18 +543,18 @@ describe("PartnerNotificationPanel", () => {
     );
 
     expect(
-      await screen.findByText(/partnerNotification\.permissionDenied/i),
+      await screen.findByText(t("partnerNotification.permissionDenied", "zh")),
     ).toBeDefined();
 
     // Edit button should be disabled when canWriteBinding=false
     const editBtn = await screen.findByRole("button", {
-      name: /partnerNotification\.edit/i,
+      name: /編輯/,
     });
     expect((editBtn as HTMLButtonElement).disabled).toBe(true);
 
     // Missing-webhook permission denial should be rendered
     const disabledWebhookLinks = await screen.findAllByText(
-      /partnerNotification\.webhookHelp/i,
+      t("partnerNotification.webhookHelp", "zh"),
     );
     expect(disabledWebhookLinks.length).toBeGreaterThan(0);
     // Button should be disabled because canWriteWebhooks is false
@@ -574,7 +592,7 @@ describe("PartnerNotificationPanel", () => {
 
     // Click edit to check the other link
     const editBtn = await screen.findByRole("button", {
-      name: /partnerNotification\.edit/i,
+      name: /編輯/,
     });
     fireEvent.click(editBtn);
 
@@ -611,7 +629,7 @@ describe("PartnerNotificationPanel", () => {
     );
 
     const editBtn = await screen.findByRole("button", {
-      name: /partnerNotification\.edit/i,
+      name: /編輯/,
     });
     fireEvent.click(editBtn);
 
@@ -672,7 +690,7 @@ describe("PartnerNotificationPanel", () => {
     });
 
     // Exit edit mode if stuck
-    const cancelBtn = screen.queryByRole("button", { name: /取消|partnerNotification\.cancel/i });
+    const cancelBtn = screen.queryByRole("button", { name: /取消/ });
     if (cancelBtn) {
       fireEvent.click(cancelBtn);
     }
@@ -1238,11 +1256,11 @@ describe("PartnerNotificationPanel", () => {
 
     // Transient in-flight display from the automatic post-retry refetch.
     await screen.findByText("已受理重新入列");
-    await screen.findByText("partnerNotification.enqueued");
+    await screen.findByText(t("partnerNotification.enqueued", "zh"));
 
     // Explicit refresh reads back the authoritative delivered state.
     const refreshBtn = await screen.findByRole("button", {
-      name: /partnerNotification\.refresh/i,
+      name: /重新整理/,
     });
     fireEvent.click(refreshBtn);
 
@@ -1250,9 +1268,9 @@ describe("PartnerNotificationPanel", () => {
       expect(mockClient.listPartnerNotificationDeliveries).toHaveBeenCalledTimes(3);
     });
 
-    await screen.findByText("partnerNotification.accepted_unknown");
+    await screen.findByText(t("partnerNotification.accepted_unknown", "zh"));
     expect(screen.queryByText("已受理重新入列")).toBeNull();
-    expect(screen.queryByText("partnerNotification.enqueued")).toBeNull();
+    expect(screen.queryByText(t("partnerNotification.enqueued", "zh"))).toBeNull();
     expect(screen.queryByText("排隊中")).toBeNull();
   });
 
@@ -1328,10 +1346,10 @@ describe("PartnerNotificationPanel", () => {
     });
 
     await screen.findByText("已受理重新入列");
-    await screen.findByText("partnerNotification.enqueued");
+    await screen.findByText(t("partnerNotification.enqueued", "zh"));
 
     const refreshBtn = await screen.findByRole("button", {
-      name: /partnerNotification\.refresh/i,
+      name: /重新整理/,
     });
     fireEvent.click(refreshBtn);
 
@@ -1343,10 +1361,10 @@ describe("PartnerNotificationPanel", () => {
     // downgraded or cleared.
     await waitFor(() => {
       expect(screen.queryByText("已受理重新入列")).not.toBeNull();
-      expect(screen.queryByText("partnerNotification.enqueued")).not.toBeNull();
+      expect(screen.queryByText(t("partnerNotification.enqueued", "zh"))).not.toBeNull();
     });
-    expect(screen.queryByText("partnerNotification.accepted_unknown")).toBeNull();
-    expect(screen.queryByText("partnerNotification.historical_unknown")).toBeNull();
+    expect(screen.queryByText(t("partnerNotification.accepted_unknown", "zh"))).toBeNull();
+    expect(screen.queryByText(t("partnerNotification.historical_unknown", "zh"))).toBeNull();
   });
 
   it("keeps the accepted retry locked (no second POST) while the post-retry readback is still pending (SR-PARTNER-NOTIFY-FIX-RETRY-READBACK-20260929 F1)", async () => {
@@ -1398,7 +1416,7 @@ describe("PartnerNotificationPanel", () => {
     // "failed" data. The row must be shown as in-flight and the resend
     // control must not accept another click while this readback is pending.
     await screen.findByText("已受理重新入列");
-    await screen.findByText("partnerNotification.enqueued");
+    await screen.findByText(t("partnerNotification.enqueued", "zh"));
 
     const retryBtnAfterAccept = screen.queryByRole("button", {
       name: /重送/i,
@@ -1507,8 +1525,8 @@ describe("PartnerNotificationPanel", () => {
     // automatic readback - no additional manual refresh should be required.
     await waitFor(() => {
       expect(screen.queryByText("已受理重新入列")).toBeNull();
-      expect(screen.queryByText("partnerNotification.enqueued")).toBeNull();
+      expect(screen.queryByText(t("partnerNotification.enqueued", "zh"))).toBeNull();
     });
-    await screen.findByText("partnerNotification.accepted_unknown");
+    await screen.findByText(t("partnerNotification.accepted_unknown", "zh"));
   });
 });

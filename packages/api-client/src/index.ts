@@ -423,7 +423,13 @@ import type {
   UpdateStopPolicyCommand,
   PartnerNotificationDeliveryQuery,
   PartnerNotificationDeliveryRecord,
+  PlatformTenantModule,
 } from "@drts/contracts";
+
+export interface TenantEnabledModulesPayload {
+  tenantId: string;
+  enabledModules: PlatformTenantModule[];
+}
 
 export interface ApiClientConfig {
   baseUrl: string;
@@ -3616,6 +3622,15 @@ export class ApiClient {
 
   async getTenantIntegrationReadinessSummary(): Promise<TenantIntegrationReadinessSummary> {
     return this.getTenantIntegrationReadiness();
+  }
+
+  async getTenantEnabledModules(
+    options?: RequestOptions,
+  ): Promise<TenantEnabledModulesPayload> {
+    return this.get<TenantEnabledModulesPayload>(
+      "/api/tenant/modules",
+      options,
+    );
   }
 
   async getNotificationPreferences(): Promise<TenantNotificationPreferences> {

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { EAvatar, EIcon } from "@/components/ent-kit";
+import type { EnterpriseShellSessionContext } from "@/lib/api-client";
 import {
   enterpriseQuotaSummary,
   enterpriseTenant,
@@ -12,10 +13,13 @@ import {
 import { enterpriseTheme as t } from "@/lib/enterprise-theme";
 import { getRuntimeApiBaseUrl } from "@/lib/runtime-config";
 import { useTranslation } from "@/lib/i18n";
-import type { TranslationKey } from "@/lib/translations";
+import {
+  formatEnterpriseQuotaDisplay,
+  formatEnterpriseRoleLabel,
+  resolveEnterpriseTenantMark,
+  type TranslationKey,
+} from "@/lib/translations";
 import { resolveRuntimeHealth } from "@drts/ui-web";
-
-const TENANT_MARK = "鴻";
 
 function isActive(pathname: string, href: string) {
   if (href === "/") return pathname === "/";
@@ -228,15 +232,66 @@ function EnterpriseShellControls({
 export function EnterpriseShell({
   children,
   env,
+  sessionContext,
+  demoMode = false,
 }: {
   children: ReactNode;
   env?: string | undefined;
+  sessionContext?: EnterpriseShellSessionContext | null | undefined;
+  demoMode?: boolean | undefined;
 }) {
   const { t: tr, locale, setLocale } = useTranslation();
   const pathname = usePathname() ?? "/";
-  const tenant = enterpriseTenant;
-  const user = getEnterpriseUser(locale);
-  const quota = enterpriseQuotaSummary;
+  const useDemoFixture = demoMode && !sessionContext;
+  const sessionStatus = useDemoFixture
+    ? "authenticated"
+    : (sessionContext?.status ?? "unauthenticated");
+  const quotaStatus = useDemoFixture
+    ? "ready"
+    : (sessionContext?.quota.status ?? "unavailable");
+
+  const resolvedTenantDisplay = useDemoFixture
+    ? enterpriseTenant.name
+    : sessionStatus === "authenticated"
+      ? sessionContext?.tenantName?.trim() ||
+        sessionContext?.tenantId?.trim() ||
+        tr("shell.tenant.unknown")
+      : sessionStatus === "error"
+        ? tr("shell.tenant.error")
+        : tr("shell.tenant.unknown");
+
+  const resolvedTenantMark = useDemoFixture
+    ? resolveEnterpriseTenantMark(enterpriseTenant.name, "?")
+    : sessionStatus === "authenticated"
+      ? resolveEnterpriseTenantMark(
+          sessionContext?.tenantName || sessionContext?.tenantId,
+          "?",
+        )
+      : sessionStatus === "error"
+        ? "!"
+        : "?";
+
+  const demoUser = useDemoFixture ? getEnterpriseUser(locale) : null;
+  const resolvedUserName = demoUser
+    ? demoUser.name
+    : sessionStatus === "authenticated"
+      ? sessionContext?.userName?.trim() || tr("shell.user.unknown")
+      : sessionStatus === "error"
+        ? tr("shell.user.error")
+        : tr("shell.user.unauthenticated");
+
+  const resolvedUserRole = demoUser
+    ? demoUser.role
+    : sessionStatus === "authenticated"
+      ? formatEnterpriseRoleLabel(sessionContext?.userRole, locale) ??
+        tr("shell.role.unknown")
+      : sessionStatus === "error"
+        ? tr("shell.user.errorSub")
+        : tr("shell.user.unauthenticatedSub");
+
+  const resolvedQuotaLabel = useDemoFixture
+    ? enterpriseQuotaSummary.rides
+    : formatEnterpriseQuotaDisplay(sessionContext?.quota ?? null, locale);
 
   const navItems = [
     { key: "home", href: "/", label: tr("shell.nav.home") },
@@ -249,6 +304,8 @@ export function EnterpriseShell({
     <div
       data-testid="enterprise-shell"
       data-environment={env ?? "unknown"}
+      data-session-status={sessionStatus}
+      data-quota-status={quotaStatus}
       style={{
         minHeight: "100dvh",
         display: "flex",
@@ -282,6 +339,7 @@ export function EnterpriseShell({
           }}
         >
           <div
+            data-testid="enterprise-shell-tenant"
             style={{ display: "inline-flex", alignItems: "center", gap: 11 }}
           >
             <span
@@ -298,13 +356,13 @@ export function EnterpriseShell({
                 fontWeight: 800,
               }}
             >
-              {TENANT_MARK}
+              {resolvedTenantMark}
             </span>
             <span style={{ lineHeight: 1.15 }}>
               <span
                 style={{ display: "block", fontSize: 14.5, fontWeight: 700 }}
               >
-                {tenant.name}
+                {resolvedTenantDisplay}
               </span>
               <span
                 style={{ display: "block", fontSize: 10.5, color: t.muted }}
@@ -341,36 +399,55 @@ export function EnterpriseShell({
               env={env}
             />
             <span
+              data-testid="enterprise-shell-quota"
               style={{
                 display: "inline-flex",
                 alignItems: "center",
                 gap: 7,
                 padding: "6px 12px",
                 borderRadius: 999,
-                border: `1px solid ${t.line}`,
-                background: t.surface,
+                border: `1px solid ${
+                  quotaStatus === "error" ? "rgba(239,68,68,.32)" : t.line
+                }`,
+                background:
+                  quotaStatus === "error" ? "rgba(239,68,68,.08)" : t.surface,
                 fontSize: 12,
-                color: t.ink2,
+                color: quotaStatus === "error" ? t.danger : t.ink2,
               }}
             >
-              <EIcon name="bolt" size={13} style={{ color: t.primary }} />
+              <EIcon
+                name="bolt"
+                size={13}
+                style={{
+                  color: quotaStatus === "error" ? t.danger : t.primary,
+                }}
+              />
               {tr("shell.quota")}
-              <strong style={{ fontFamily: t.mono }}>{quota.rides}</strong>
+              <strong style={{ fontFamily: t.mono }}>
+                {resolvedQuotaLabel}
+              </strong>
             </span>
             <span
+              data-testid="enterprise-shell-user"
               style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
             >
-              <EAvatar t={t} name={user.name} size={30} />
+              <EAvatar
+                t={t}
+                name={
+                  sessionStatus === "authenticated" ? resolvedUserName : "?"
+                }
+                size={30}
+              />
               <span style={{ lineHeight: 1.15 }}>
                 <span
                   style={{ display: "block", fontSize: 12.5, fontWeight: 600 }}
                 >
-                  {user.name}
+                  {resolvedUserName}
                 </span>
                 <span
                   style={{ display: "block", fontSize: 10.5, color: t.muted }}
                 >
-                  {user.role}
+                  {resolvedUserRole}
                 </span>
               </span>
             </span>
@@ -407,7 +484,7 @@ export function EnterpriseShell({
         }}
       >
         <span>
-          © 2026 {tenant.name} · {tr("shell.footer.product")}
+          © 2026 {resolvedTenantDisplay} · {tr("shell.footer.product")}
         </span>
         <span>
           {tr("shell.footer.operatedBy", { operator: tr("shell.operator") })}
@@ -547,17 +624,26 @@ export function EntPageHead({
 // ── compact embed shell (S2) — fills the host webview viewport ────────────────
 export function EnterpriseEmbedShell({
   children,
-  host = "hongshuo-workspace",
+  host,
+  tenantName,
+  demoMode = false,
   state = "live",
   footer,
 }: {
   children: ReactNode;
-  host?: string;
+  host?: string | undefined;
+  tenantName?: string | undefined;
+  demoMode?: boolean | undefined;
   state?: "live" | "warn" | "err" | "neutral";
   footer?: ReactNode;
 }) {
   const { t: tr } = useTranslation();
-  const tenant = enterpriseTenant;
+  const resolvedTenantName =
+    tenantName?.trim() ||
+    (demoMode ? enterpriseTenant.name : tr("shell.tenant.unknown"));
+  const resolvedHost =
+    host?.trim() ||
+    (demoMode ? enterpriseTenant.appHost : tr("shell.embed.unknownHost"));
   const dotC =
     state === "live"
       ? t.success
@@ -645,7 +731,7 @@ export function EnterpriseEmbedShell({
             {tr("shell.embed.title")}
           </div>
           <div style={{ fontSize: 10, opacity: 0.74 }}>
-            {tr("shell.embed.subtitle", { tenant: tenant.name })}
+            {tr("shell.embed.subtitle", { tenant: resolvedTenantName })}
           </div>
         </div>
         <span
@@ -662,7 +748,7 @@ export function EnterpriseEmbedShell({
           }}
         >
           <EIcon name="lock" size={10} />
-          {host}
+          {resolvedHost}
         </span>
       </div>
 
@@ -685,7 +771,7 @@ export function EnterpriseEmbedShell({
         />
         <span style={{ fontFamily: t.mono }}>webview</span>
         <span style={{ color: t.faint }}>
-          {tr("shell.embed.status", { tenant: tenant.name })}
+          {tr("shell.embed.status", { tenant: resolvedTenantName })}
         </span>
       </div>
 

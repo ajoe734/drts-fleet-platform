@@ -7,6 +7,7 @@ import {
   SurfaceCard,
 } from "@/components/page-primitives";
 import {
+  BANK_DEMO_TENANTS,
   getBankTenantName,
   resolveBankDemoTenant,
   resolveLocale,
@@ -85,7 +86,6 @@ export default async function StatementsPage({
 }) {
   const resolvedSearchParams = searchParams ? await searchParams : {};
   const locale = resolveLocale(resolvedSearchParams.locale);
-  const tenant = resolveBankDemoTenant(resolvedSearchParams.bank);
   let cookieRole: string | undefined;
   try {
     const cookieStore = await cookies();
@@ -96,13 +96,58 @@ export default async function StatementsPage({
     // Fallback for test / non-HTTP contexts
   }
   const roleParam = one(resolvedSearchParams.role);
-  const sessionRole = resolveServerSessionRole(cookieRole, roleParam).role;
-  const session = getBankConsoleSession(tenant, locale, sessionRole);
+  const sessionAuth = resolveServerSessionRole(cookieRole, roleParam);
+  const requestedBankCode = one(resolvedSearchParams.bank)?.trim().toLowerCase();
+  const sessionBankCode = sessionAuth.bankCode?.trim().toLowerCase();
+  const hasTenantScopeMismatch = Boolean(
+    sessionBankCode &&
+      (!(sessionBankCode in BANK_DEMO_TENANTS) ||
+        (requestedBankCode && requestedBankCode !== sessionBankCode)),
+  );
+  const tenant = resolveBankDemoTenant(
+    sessionBankCode && sessionBankCode in BANK_DEMO_TENANTS
+      ? sessionBankCode
+      : requestedBankCode,
+  );
+  const session = getBankConsoleSession(tenant, locale, sessionAuth.role);
+  const issuerBrand = tenant.template;
+  if (hasTenantScopeMismatch) {
+    return (
+      <div
+        className="page-shell bank-statements-page"
+        data-drt-access-state="permission-denied"
+        style={
+          {
+            "--issuer-primary": issuerBrand.primary,
+            "--issuer-primary-dark": issuerBrand.primaryDark,
+            "--issuer-accent": issuerBrand.accent,
+            "--issuer-soft": issuerBrand.tokens.dark.theme.accentSoft,
+          } as CSSProperties
+        }
+      >
+        <PageHero
+          eyebrow={t("statements.eyebrow", locale)}
+          title={t("statements.title", locale)}
+          description={t("statements.purpose", locale)}
+        />
+        <CalloutPanel
+          title={t("statements.tenantMismatch.title", locale)}
+          description={t("statements.tenantMismatch.description", locale)}
+          tone="warning"
+        />
+        <a
+          className="statement-back-link"
+          href={bankConsoleHref("/statements", tenant, locale, session.role)}
+        >
+          {t("statements.detail.back", locale)}
+        </a>
+      </div>
+    );
+  }
   const statementData = await loadBankStatementsData(
     tenant.tenantId,
     session.role,
   );
-  const issuerBrand = tenant.template;
   const baseQuery = {
     bank: tenant.code,
     locale,
@@ -336,6 +381,30 @@ export default async function StatementsPage({
                     }}
                   >
                     {t("statements.actions.download", locale)}
+                  </span>
+                ) : !statement.artifactAvailable ? (
+                  <span
+                    className="statement-link is-disabled"
+                    data-drt-artifact-state="unavailable"
+                    style={{
+                      opacity: 0.5,
+                      pointerEvents: "none",
+                      cursor: "not-allowed",
+                    }}
+                  >
+                    {t("statements.detail.artifactUnavailable", locale)}
+                  </span>
+                ) : statement.artifactExpired ? (
+                  <span
+                    className="statement-link is-disabled"
+                    data-drt-artifact-state="expired"
+                    style={{
+                      opacity: 0.5,
+                      pointerEvents: "none",
+                      cursor: "not-allowed",
+                    }}
+                  >
+                    {t("statements.detail.artifactExpired", locale)}
                   </span>
                 ) : (
                   <a

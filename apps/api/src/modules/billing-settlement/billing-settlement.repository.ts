@@ -29,6 +29,26 @@ import { DatabaseService } from "../../common/db";
 import type { ControlledDownloadMetadata } from "../reporting-filing/download-signing.util";
 import type { PaymentRecoveryAction } from "./payment-recovery.port";
 
+export const BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN =
+  "bank_statement_dispute" as const;
+
+export type StoredReconciliationIssueRecord = ReconciliationIssueRecord & {
+  settlementStatementDispute?: {
+    origin: typeof BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN;
+    statementId: string;
+    period: string;
+  };
+};
+
+export function isBankSettlementStatementDispute(
+  issue: StoredReconciliationIssueRecord | null | undefined,
+): boolean {
+  return (
+    issue?.settlementStatementDispute?.origin ===
+    BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN
+  );
+}
+
 type JsonRecordRow = {
   record: unknown;
 };
@@ -562,12 +582,19 @@ export class BillingSettlementRepository {
     issueId: string,
     execute: (target: {
       issue: ReconciliationIssueRecord | null;
+      conflictingActiveDispute?: ReconciliationIssueRecord | null;
       persist: (changes: PersistBillingSettlementChanges) => Promise<void>;
     }) => Promise<T>,
+    options?: {
+      enforceSingleActiveSettlementDispute?: boolean;
+      fallbackIssue?: ReconciliationIssueRecord | null;
+    },
   ): Promise<T> {
     const client = await this.databaseService!.connect();
     const key = `reconciliation-issue:${issueId}`;
     let locked = false;
+    let inTransaction = false;
+    let rollbackError: Error | undefined;
     try {
       await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [
         key,
@@ -580,23 +607,109 @@ export class BillingSettlementRepository {
       const issue =
         result.rows
           .map((row) =>
-            this.parseRecord<ReconciliationIssueRecord>(
+            this.parseRecord<StoredReconciliationIssueRecord>(
               row.record,
               "billing.phase1_reconciliation_issues",
             ),
           )
           .find((candidate) => candidate.issueId === issueId) ?? null;
-      return await execute({
+
+      const candidateIssue: StoredReconciliationIssueRecord | null =
+        issue ?? options?.fallbackIssue ?? null;
+      const requiresSettlementDisputeDedup = Boolean(
+        options?.enforceSingleActiveSettlementDispute &&
+          candidateIssue &&
+          isBankSettlementStatementDispute(candidateIssue) &&
+          candidateIssue.status === "resolved" &&
+          candidateIssue.channelKey === "partner_airport" &&
+          candidateIssue.tenantId &&
+          candidateIssue.orderId,
+      );
+
+      if (!requiresSettlementDisputeDedup) {
+        return await execute({
+          issue,
+          conflictingActiveDispute: null,
+          persist: (changes) => this.persistChanges(changes, client),
+        });
+      }
+
+      const disputeTenantId = candidateIssue!.tenantId!;
+      const disputeChannelKey = candidateIssue!.channelKey!;
+      const disputeOrderId = candidateIssue!.orderId!;
+      const disputeLockKey = `settlement-statement-dispute:${disputeTenantId}:${disputeChannelKey}:${disputeOrderId}`;
+
+      await client.query("BEGIN");
+      inTransaction = true;
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [disputeLockKey],
+      );
+      const conflictResult = await client.query<JsonRecordRow>(
+        `SELECT record
+           FROM billing.phase1_reconciliation_issues
+          WHERE channel_key = $1
+            AND COALESCE(record->>'tenantId', '') = $2
+            AND COALESCE(record->>'orderId', '') = $3
+            AND COALESCE(record->'settlementStatementDispute'->>'origin', '') = $5
+            AND issue_id <> $4
+            AND status <> 'resolved'
+          ORDER BY updated_at DESC, created_at DESC, issue_id ASC
+          LIMIT 1`,
+        [
+          disputeChannelKey,
+          disputeTenantId,
+          disputeOrderId,
+          issueId,
+          BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN,
+        ],
+      );
+      const conflictingActiveDispute =
+        conflictResult.rows
+          .map((row) =>
+            this.parseRecord<StoredReconciliationIssueRecord>(
+              row.record,
+              "billing.phase1_reconciliation_issues",
+            ),
+          )
+          .find(
+            (candidate) =>
+              candidate.issueId !== issueId &&
+              candidate.channelKey === disputeChannelKey &&
+              candidate.tenantId === disputeTenantId &&
+              candidate.orderId === disputeOrderId &&
+              isBankSettlementStatementDispute(candidate) &&
+              candidate.status !== "resolved",
+          ) ?? null;
+
+      const output = await execute({
         issue,
+        conflictingActiveDispute,
         persist: (changes) => this.persistChanges(changes, client),
       });
+      await client.query("COMMIT");
+      inTransaction = false;
+      return output;
+    } catch (error) {
+      if (inTransaction) {
+        try {
+          await client.query("ROLLBACK");
+          inTransaction = false;
+        } catch (err) {
+          rollbackError = err instanceof Error ? err : new Error(String(err));
+        }
+      }
+      throw error;
     } finally {
       if (!locked) {
         client.release(
-          new Error(
-            "Reconciliation issue lock acquisition was not acknowledged.",
-          ),
+          rollbackError ??
+            new Error(
+              "Reconciliation issue lock acquisition was not acknowledged.",
+            ),
         );
+      } else if (rollbackError) {
+        client.release(rollbackError);
       } else {
         try {
           await client.query(
@@ -1152,6 +1265,143 @@ export class BillingSettlementRepository {
     );
   }
 
+  async listCommittedReconciliationIssuesForTenantChannel(
+    tenantId: string,
+    channelKey: string,
+  ): Promise<StoredReconciliationIssueRecord[]> {
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      `SELECT record
+         FROM billing.phase1_reconciliation_issues
+        WHERE channel_key = $1
+          AND COALESCE(record->>'tenantId', '') = $2
+          AND COALESCE(record->'settlementStatementDispute'->>'origin', '') = $3
+        ORDER BY updated_at DESC, created_at DESC, issue_id ASC`,
+      [channelKey, tenantId, BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN],
+    );
+    return result.rows
+      .map((row) =>
+        this.parseRecord<StoredReconciliationIssueRecord>(
+          row.record,
+          "billing.phase1_reconciliation_issues",
+        ),
+      )
+      .filter((issue) => isBankSettlementStatementDispute(issue));
+  }
+
+  /**
+   * Atomically deduplicates and inserts an active bank settlement statement
+   * dispute for `(tenantId, channelKey, tripId)` across concurrent callers and
+   * multiple API instances using a transaction-scoped PostgreSQL advisory lock.
+   */
+  async createTenantSettlementStatementDisputeIfAbsent(input: {
+    tenantId: string;
+    period: string;
+    tripId: string;
+    channelKey: string;
+    issue: StoredReconciliationIssueRecord;
+  }): Promise<
+    | { created: true; issue: StoredReconciliationIssueRecord }
+    | { created: false; existingIssue: StoredReconciliationIssueRecord }
+  > {
+    if (!this.isEnabled()) {
+      throw new Error("Billing settlement persistence is unavailable.");
+    }
+    const client = await this.databaseService!.connect();
+    const lockKey = `settlement-statement-dispute:${input.tenantId}:${input.channelKey}:${input.tripId}`;
+    let inTransaction = false;
+    let releaseError: Error | undefined;
+    try {
+      await client.query("BEGIN");
+      inTransaction = true;
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [lockKey],
+      );
+      const existingResult = await client.query<JsonRecordRow>(
+        `SELECT record
+           FROM billing.phase1_reconciliation_issues
+          WHERE channel_key = $1
+            AND COALESCE(record->>'tenantId', '') = $2
+            AND COALESCE(record->>'orderId', '') = $3
+            AND COALESCE(record->'settlementStatementDispute'->>'origin', '') = $4
+            AND status <> 'resolved'
+          ORDER BY updated_at DESC, created_at DESC, issue_id ASC
+          LIMIT 1`,
+        [
+          input.channelKey,
+          input.tenantId,
+          input.tripId,
+          BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN,
+        ],
+      );
+      const existingIssue = existingResult.rows
+        .map((row) =>
+          this.parseRecord<StoredReconciliationIssueRecord>(
+            row.record,
+            "billing.phase1_reconciliation_issues",
+          ),
+        )
+        .find(
+          (issue) =>
+            issue.status !== "resolved" &&
+            isBankSettlementStatementDispute(issue),
+        );
+      if (existingIssue) {
+        await client.query("COMMIT");
+        inTransaction = false;
+        return { created: false, existingIssue };
+      }
+
+      await client.query(
+        `
+          INSERT INTO billing.phase1_reconciliation_issues (
+            issue_id,
+            issue_type,
+            status,
+            channel_key,
+            owner_id,
+            created_at,
+            updated_at,
+            record
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8::jsonb
+          )
+        `,
+        [
+          input.issue.issueId,
+          input.issue.issueType,
+          input.issue.status,
+          input.issue.channelKey,
+          input.issue.ownerId,
+          input.issue.createdAt,
+          input.issue.updatedAt,
+          JSON.stringify(input.issue),
+        ],
+      );
+      await client.query("COMMIT");
+      inTransaction = false;
+      return { created: true, issue: input.issue };
+    } catch (error) {
+      if (inTransaction) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          releaseError =
+            rollbackError instanceof Error
+              ? rollbackError
+              : new Error(String(rollbackError));
+        }
+      }
+      throw error;
+    } finally {
+      if (releaseError) {
+        client.release(releaseError);
+      } else {
+        client.release();
+      }
+    }
+  }
+
   async findCommittedReconciliationIssue(
     issueId: string,
   ): Promise<ReconciliationIssueRecord | null> {
@@ -1346,7 +1596,7 @@ export class BillingSettlementRepository {
           AND COALESCE(orders.record->>'serviceBucket', '') = 'business_dispatch'
           AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} >= $2
           AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} <= $3
-        ORDER BY ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} DESC
+        ORDER BY ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} DESC, orders.order_id ASC
       `,
       [tenantId, periodStart, periodEnd],
     );

@@ -393,6 +393,10 @@ def render_wakeup_message(
             "先做 task-scoped anchor commit 或正式 closeout commit。\n"
             "工作樹已有不相關修改不是跳過 commit 的理由；只 stage 你 own 的檔案，必要時切到乾淨 branch/worktree 再繼續。\n"
             "若安全 commit 或普通 non-force push 做不到，必須明確回報 `progress` / `blocker` 與原因，不能把工作描述成已完成。\n"
+            "若缺少必要寫入範圍，請用 `blocker <task-id> <檔案與理由> <指定reviewer帳號>` 交協調流程處理，勿重複回報相同 progress。\n"
+            "僅在現有候選 CI 失敗且已查證另有上游實作工單修復時，用 `progress <task-id> <證據> --wait-for-task <上游ID> ...` 等待，"
+            "上游完成後由 owner 重驗。若未核准的原候選只待同 SHA CI 重跑，可用 `blocker <task-id> <證據> <指定reviewer帳號> --candidate-ci`，"
+            "由 Chair 核對結果。不可推測相依、忽略其他阻礙或自行放行。\n"
             "完成實作時，先用 `CANDIDATE_SHA=$(git rev-parse HEAD)` 與 `CANDIDATE_BRANCH=$(git branch --show-current)` handoff；"
             "不要呼叫 `done`。CI、merge 與外部 acceptance 由 candidate lifecycle 寫入。"
         )

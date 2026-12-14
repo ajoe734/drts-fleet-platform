@@ -1,5 +1,6 @@
 import { cookies } from "next/headers";
 import Link from "next/link";
+import type { TenantCostCenterRecord } from "@drts/contracts";
 import { BookingSubmitButton } from "./booking-submit-button";
 import {
   EBanner,
@@ -14,8 +15,10 @@ import {
 import { EntParty, EntRoute } from "../../../components/ent-screen-bits";
 import { EntPageHead } from "../../../components/enterprise-shell";
 import {
+  buildEnterpriseBookingPreviewCommand,
+  formatEnterpriseBookingPolicyPreview,
   formatDefaultPlacard,
-  getEnterpriseBookingPreview,
+  formatReservationWindowLabel,
   getVehicleLabelFromDraft,
   isEnterpriseDraftComplete,
   parseEnterpriseBookingDraft,
@@ -24,7 +27,10 @@ import {
   serializeEnterpriseBookingDraft,
   validateReservationWindow,
 } from "../../../lib/enterprise-booking-draft";
-import { createEnterpriseDispatchSessionClient } from "../../../lib/api-client";
+import {
+  createEnterpriseDispatchSessionClient,
+  type EnterpriseDispatchTenantClient,
+} from "../../../lib/api-client";
 import {
   ENTERPRISE_TENANT_SESSION_COOKIE,
   verifyEnterpriseTenantSession,
@@ -61,9 +67,10 @@ export default async function ReviewBookingPage({
   const tr = (key: TranslationKey, params?: Record<string, string | number>) =>
     translate(key, params, locale);
   let verifiedTenantId: string | undefined;
+  let tenantClient: EnterpriseDispatchTenantClient | undefined;
   // Creation still requires a cost center when its directory cannot be read.
   // Existing-booking edits preserve their original optional value.
-  let activeCostCenterCount: number | null = null;
+  let costCenters: TenantCostCenterRecord[] | null = null;
   try {
     const cookieStore = await cookies();
     const verified = await verifyEnterpriseTenantSession(
@@ -71,29 +78,53 @@ export default async function ReviewBookingPage({
     );
     verifiedTenantId = verified.session?.tenantId;
     if (verified.session) {
-      activeCostCenterCount = (
-        await createEnterpriseDispatchSessionClient(
-          verified.session,
-        ).listActiveCostCenters()
-      ).filter((row) => row.activeFlag).length;
+      tenantClient = createEnterpriseDispatchSessionClient(verified.session);
+      costCenters = await tenantClient.listCostCenters();
     }
   } catch {
     // A failed cost-center read must not unset an already verified tenant.
-    activeCostCenterCount = null;
+    costCenters = null;
   }
   const resolvedSearchParams = (await searchParams) ?? {};
   const draft = parseEnterpriseBookingDraft(resolvedSearchParams, locale);
   const bookingId = Array.isArray(resolvedSearchParams.bookingId)
     ? resolvedSearchParams.bookingId[0]
     : resolvedSearchParams.bookingId;
+  const activeCostCenters = costCenters?.filter((row) => row.activeFlag);
   const costCenterMode = bookingId
     ? "optional"
-    : resolveCostCenterMode(activeCostCenterCount);
+    : resolveCostCenterMode(activeCostCenters?.length ?? null);
+  const costCenterCode = draft.costCenterCode.trim();
+  const costCenter = activeCostCenters?.find(
+    (row) => row.code === costCenterCode.toUpperCase(),
+  );
+  // Tenants without any directory entries can still book with a legacy code.
+  const acceptsLegacyCostCenter = costCenters?.length === 0;
   const costCenterUsed =
-    costCenterMode === "required" ||
-    (costCenterMode === "optional" && draft.costCenterCode.trim().length > 0);
+    costCenterMode === "required" || costCenterCode.length > 0;
+  let costCenterLabel = costCenterCode;
+  let costCenterStatus: TranslationKey = "new.check.pending";
+  if (costCenter) {
+    costCenterLabel = `${costCenter.code} · ${costCenter.name}`;
+    costCenterStatus = "new.check.valid";
+  } else if (costCenterCode) {
+    if (costCenters === null) {
+      costCenterLabel = draft.costCenterLabel || costCenterCode;
+      costCenterStatus = "review.costCenter.unverified";
+    } else {
+      costCenterStatus = acceptsLegacyCostCenter
+        ? "review.costCenter.legacy"
+        : "review.costCenter.noActiveMatch";
+    }
+  }
 
-  const preview = getEnterpriseBookingPreview(draft, locale);
+  const quotaCode =
+    costCenter?.code ?? (costCenters === null ? costCenterCode : null);
+  const canPreviewCostCenter =
+    !costCenterCode ||
+    Boolean(costCenter) ||
+    acceptsLegacyCostCenter ||
+    costCenters === null;
   const vehicleLabel = getVehicleLabelFromDraft(draft, locale);
   const airportParts = [draft.flight.trim(), draft.terminal.trim()].filter(
     Boolean,
@@ -111,7 +142,18 @@ export default async function ReviewBookingPage({
   const canSubmit =
     timeValidation.isValid &&
     isEnterpriseDraftComplete(draft, now, costCenterMode);
-  const costCenterFilled = draft.costCenterCode.trim().length > 0;
+
+  const policy = await tenantClient?.getBookingPolicyPreview({
+    costCenterCode: quotaCode,
+    command:
+      !bookingId && canSubmit && canPreviewCostCenter
+        ? buildEnterpriseBookingPreviewCommand(draft, now)
+        : null,
+  });
+  const policyBlocked =
+    policy?.decision === "block" || policy?.impact?.combinedTriggered === "block";
+  const preview = formatEnterpriseBookingPolicyPreview(policy, locale);
+  const costCenterBalance = quotaCode ? preview.balance : undefined;
 
   const effectivePassenger =
     draft.passengerMode === "self" ? draft.bookedBy : draft.passenger;
@@ -194,59 +236,39 @@ export default async function ReviewBookingPage({
                 </span>
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: 14, fontWeight: 700 }}>
-                    {displayDraftValue(draft.costCenterLabel)}
+                    {displayDraftValue(costCenterLabel)}
                   </div>
-                  <div style={{ fontSize: 12, color: t.muted, marginTop: 1 }}>
-                    {tr("review.approval.costNote", {
-                      remain: preview.remainingBudgetLabel,
-                    })}
-                  </div>
+                  {costCenterBalance ? (
+                    <div style={{ fontSize: 12, color: t.muted, marginTop: 1 }}>
+                      {costCenterBalance}
+                    </div>
+                  ) : null}
                 </div>
-                <EPill t={t} tone={costCenterFilled ? "success" : "warn"} dot>
-                  {tr(
-                    costCenterFilled ? "new.check.valid" : "new.check.pending",
-                  )}
+                <EPill t={t} tone={costCenter ? "success" : "warn"} dot>
+                  {tr(costCenterStatus)}
                 </EPill>
               </div>
             ) : null}
             <ERow
               t={t}
               k={tr("new.check.fare")}
-              v={preview.estimatedFareLabel}
-              mono
+              v={bookingId ? "—" : preview.fare}
             />
             <ERow
               t={t}
               k={tr("review.approval.quotaImpact")}
-              v={preview.quotaImpactLabel}
+              v={bookingId ? tr("review.preview.edit") : preview.quotaImpact}
             />
             <ERow
               t={t}
               k={tr("new.policy.approval")}
               v={
-                <EPill
-                  t={t}
-                  tone={preview.approvalRequired ? "warn" : "success"}
-                  dot
-                >
-                  {preview.approvalLabel}
+                <EPill t={t} tone={preview.approvalTone} dot>
+                  {bookingId ? tr("review.preview.edit") : preview.approval}
                 </EPill>
               }
               last
             />
-            <div style={{ marginTop: 12 }}>
-              <EBanner
-                t={t}
-                tone={preview.bannerTone}
-                icon={preview.approvalRequired ? "shield" : "check"}
-                title={
-                  preview.approvalRequired
-                    ? tr("review.banner.title")
-                    : tr("new.check.title")
-                }
-                body={preview.bannerBody}
-              />
-            </div>
           </ECard>
 
           <ECard
@@ -330,7 +352,7 @@ export default async function ReviewBookingPage({
               t={t}
               from={draft.pickup}
               to={draft.dropoff}
-              win={preview.reservationWindowLabel}
+              win={formatReservationWindowLabel(draft)}
               airportLabel={airportLabel}
             />
             <div style={{ marginTop: 16 }}>
@@ -399,7 +421,7 @@ export default async function ReviewBookingPage({
               <BookingSubmitButton
                 draft={draft}
                 locale={locale}
-                approvalRequired={preview.approvalRequired}
+                policyBlocked={policyBlocked}
                 {...(verifiedTenantId ? { tenantId: verifiedTenantId } : {})}
                 {...(bookingId ? { bookingId } : {})}
               />
@@ -415,17 +437,11 @@ export default async function ReviewBookingPage({
                 title={timeValidation.errorMessage}
               >
                 <EBtnContent icon="check">
-                  {preview.approvalRequired
-                    ? resolveCopyByLocale(
-                        locale,
-                        "送出並送審（時間無效）",
-                        "Submit for Approval (Invalid Time)",
-                      )
-                    : resolveCopyByLocale(
-                        locale,
-                        "確認送出（時間無效）",
-                        "Confirm and Submit (Invalid Time)",
-                      )}
+                  {resolveCopyByLocale(
+                    locale,
+                    "確認送出（時間無效）",
+                    "Confirm and Submit (Invalid Time)",
+                  )}
                 </EBtnContent>
               </button>
             )}

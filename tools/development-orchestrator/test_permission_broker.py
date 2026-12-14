@@ -1265,12 +1265,7 @@ class ShellLikeToolTests(unittest.TestCase):
 
 
 class SubstitutionDoesNotUnlockOutwardActionsTests(unittest.TestCase):
-    """Judging `$(...)` must not turn a merge or a deploy dispatch into an allow.
-
-    Such a line used to defer whole because of the substitution. The
-    substitution is now judged, but a merge, rerun, workflow dispatch or a
-    write to the GitHub API on that line still goes to review.
-    """
+    """Judging `$(...)` must not turn a merge or a deploy dispatch into an allow."""
 
     def test_outward_gh_and_curl_actions_on_a_substitution_line_are_reviewed(self) -> None:
         for command in (
@@ -1297,12 +1292,103 @@ class SubstitutionDoesNotUnlockOutwardActionsTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(permission_broker.classify_command(command), "allow")
 
-    def test_a_line_without_substitution_is_unchanged(self) -> None:
-        # Out of scope here: what a plain line may already do stays as it was.
-        self.assertEqual(
-            permission_broker.classify_command("gh run rerun 1 --failed"),
-            permission_broker.classify_command("gh run rerun 1 --failed"),
-        )
+
+
+class OutwardActionsAlwaysGoToReviewTests(unittest.TestCase):
+    """A merge, dispatch, rerun or API write is reviewed on a plain line too.
+
+    The broad `^gh` and `^curl` allows used to let a one-line `gh pr merge` or
+    `gh workflow run` through unreviewed. The user decided on 2026-12-11 that
+    these always go to review, however they are written.
+    """
+
+    def test_plain_outward_gh_actions_are_reviewed(self) -> None:
+        for command in (
+            "gh pr merge 12 --squash",
+            "gh pr close 3",
+            "gh pr ready 4",
+            "gh workflow run deploy-dev.yml --ref dev -f source_ref=abc",
+            "gh workflow enable nightly-publish.yml",
+            "gh run rerun 1 --failed",
+            "gh run cancel 5",
+            "gh secret set TOKEN",
+            "gh variable set DEV_FLAG --body 1",
+            "gh release create v1",
+            "gh repo edit --visibility public",
+            "gh label create triage",
+            "gh api repos/o/r/statuses/abc -f state=success",
+            "gh api repos/o/r/issues -fbody=x",
+            "gh api -X DELETE repos/o/r/git/refs/heads/x",
+            "gh api --method=PATCH repos/o/r -f name=y",
+            "gh api graphql -f query='mutation { addComment(input: {}) { clientMutationId } }'",
+            "gh api graphql -F query=@q.graphql",
+            "gh api graphql --input q.json",
+            "curl -X POST https://example.com/x",
+            "curl -XPOST https://example.com/x",
+            "curl --request=PUT https://example.com/x",
+            "curl -d a=b https://example.com/x",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "defer")
+
+    def test_wrapped_or_prefixed_outward_actions_are_reviewed(self) -> None:
+        for command in (
+            "timeout 60 gh pr merge 1",
+            "GH_TOKEN=x gh pr merge 1",
+            "/usr/bin/gh pr merge 1",
+            "\\gh pr merge 1",
+            "command gh pr merge 1",
+            "env gh pr merge 1",
+            "nohup gh workflow run x.yml &",
+            "echo 1 | xargs -I{} gh pr merge {} --squash",
+            "xargs -n1 gh run rerun < ids.txt",
+            "find . -name x -exec gh pr merge 1 \\;",
+            "for n in 1 2; do gh pr merge $n; done",
+            "if true; then gh pr merge 1; fi",
+            "(gh pr merge 1)",
+            "bash -c 'gh pr merge 1'",
+            "cd /home/lupin/workspace/drts-fleet-platform && gh pr merge 1 --squash && gh pr view 1",
+            "gh run rerun 1 --failed && gh run watch 1",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "defer")
+
+    def test_reads_and_reporting_stay_allowed(self) -> None:
+        for command in (
+            "gh pr view 12",
+            "gh pr checks 12",
+            "gh pr diff 12",
+            "gh pr list --json number,title",
+            "gh pr checkout 12",
+            "gh run list -L5",
+            "gh run view 1 --log-failed",
+            "gh run watch 1",
+            "gh release download v1",
+            "gh search prs foo",
+            "gh auth status",
+            "gh status",
+            "gh --version",
+            "gh api repos/o/r/commits/abc/check-runs --jq '.check_runs[].name'",
+            "gh api -X GET repos/o/r/actions/runs -f branch=dev",
+            "gh api graphql -f query='query { viewer { login } }'",
+            "gh pr create --title x --body y",
+            "gh pr comment 1 --body ok",
+            "gh pr edit 1 --add-label x",
+            "gh issue comment 1 --body ok",
+            "curl -sS https://example.com",
+            "curl -sS -G https://example.com --data-urlencode a=b",
+            "git push origin HEAD:claude/x",
+            "git commit -m 'handle gh pr merge failures'",
+            "grep -n 'gh workflow run' docs/x.md",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(permission_broker.classify_command(command), "allow")
+
+    def test_review_is_a_defer_not_a_hard_boundary(self) -> None:
+        # A reviewer may still approve a merge or a dispatch.
+        for command in ("gh pr merge 12 --squash", "gh workflow run deploy-dev.yml --ref dev"):
+            with self.subTest(command=command):
+                self.assertIsNone(permission_broker.command_hard_boundary_reason(command))
 
 
 class ReadOnlyTextToolTests(unittest.TestCase):

@@ -16,8 +16,10 @@ import {
   fleetMutationHeaders,
   fleetDocumentProxyPath,
   putFleetDocument,
+  createFleetDocumentError,
   type FleetDocumentUploadIntent,
   type FleetStagedUploadSession,
+  type FleetDocumentRequestError,
 } from "../../../lib/fleet-document-upload";
 import { FleetActionButton } from "../../../components/fleet-action-button";
 import { buildFleetTheme } from "../../../lib/fleet-portal-theme";
@@ -25,6 +27,112 @@ import type {
   FleetCaseItem,
   FleetCaseAttachmentRecord,
 } from "@/lib/fleet-portal-data.server";
+
+// The API's error.message is written in a single language and is never
+// localized, so only its stable error.code (not the message text) may be
+// shown to the user; unknown/missing codes fall back to a generic
+// current-locale message instead of leaking the raw API text.
+const REPLY_ERROR_CODE_KEYS: Record<string, string> = {
+  CASE_CLOSED_NO_REPLY: "cases.reply.error.caseClosedNoReply",
+  CASE_PLATFORM_OWNED: "cases.reply.error.casePlatformOwned",
+  CASE_NOT_FLEET_SCOPED: "cases.reply.error.caseNotFleetScoped",
+  CASE_NOT_FOUND: "cases.reply.error.caseNotFound",
+  VALIDATION_ERROR: "cases.reply.error.validationError",
+};
+
+// Attachment failures are tracked separately from the reply-submit banner so
+// an upload error (e.g. selecting an oversized file) never overwrites or is
+// overwritten by an unrelated reply submit failure message.
+// CASE_ATTACHMENT_TOO_LARGE is handled separately below (not via this map)
+// since its message needs the API's error.details.maxSize.
+const ATTACHMENT_ERROR_CODE_KEYS: Record<string, string> = {
+  CASE_CLOSED_NO_REPLY: "cases.reply.attachmentError.caseClosedNoReply",
+};
+
+/** Bytes-to-human-readable, matching the API's "N MiB" phrasing (fleet-cases-screen-contract.md). */
+function formatByteSizeLimit(bytes: number): string {
+  const mib = bytes / (1024 * 1024);
+  const rounded = Math.round(mib * 10) / 10;
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} MiB`;
+}
+
+// The API serializes every response with snake_case keys (SnakeCaseInterceptor),
+// so a response body read off the wire must be camelized before use, same as
+// the shared fleetDocumentRequest helper does.
+function camelizeWireValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(camelizeWireValue);
+  if (value && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()),
+        camelizeWireValue(item),
+      ]),
+    );
+  return value;
+}
+
+// The upload-url intent request uses a bespoke fetch (instead of the shared
+// fleetDocumentRequest helper) solely because fleetDocumentRequest discards
+// error.details, and CASE_ATTACHMENT_TOO_LARGE's details.maxSize is the only
+// authoritative source for the size limit shown to the user (the API's
+// contract-defined limit, not a value baked into this UI).
+async function createCaseAttachmentUploadIntent(
+  caseId: string,
+  metadata: { fileName: string; fileSize: number; contentType: string },
+): Promise<
+  FleetDocumentUploadIntent & { attachmentId: string; objectKey: string }
+> {
+  const headers = fleetMutationHeaders({ method: "POST" });
+  if (!headers.has("content-type"))
+    headers.set("content-type", "application/json");
+  const response = await fetch(
+    fleetDocumentProxyPath(
+      `/api/fleet-partner/cases/${caseId}/attachments/upload-url`,
+    ),
+    { method: "POST", headers, body: JSON.stringify(metadata) },
+  );
+  const payload = camelizeWireValue(
+    await response.json().catch(() => null),
+  ) as {
+    data?: FleetDocumentUploadIntent & {
+      attachmentId: string;
+      objectKey: string;
+    };
+    error?:
+      | string
+      | {
+          code?: string;
+          message?: string;
+          details?: Record<string, unknown>;
+        };
+  } | null;
+  if (!response.ok || !payload || payload.data === undefined) {
+    const errorObj =
+      payload?.error && typeof payload.error === "object"
+        ? payload.error
+        : undefined;
+    const errorMsg =
+      typeof payload?.error === "string" ? payload.error : errorObj?.message;
+    const error = createFleetDocumentError(
+      errorMsg || `Upload intent request failed (${response.status})`,
+      response.status,
+      errorObj?.code,
+    ) as FleetDocumentRequestError & {
+      details?: { maxSize?: number; fileSize?: number };
+    };
+    const rawDetails = errorObj?.details;
+    if (rawDetails && typeof rawDetails === "object") {
+      const rawMaxSize =
+        (rawDetails as Record<string, unknown>).maxSize ??
+        (rawDetails as Record<string, unknown>).max_size;
+      if (typeof rawMaxSize === "number") {
+        error.details = { maxSize: rawMaxSize };
+      }
+    }
+    throw error;
+  }
+  return payload.data;
+}
 
 interface CaseReplyComposerProps {
   caseDetail: FleetCaseItem;
@@ -45,6 +153,9 @@ export function CaseReplyComposer({
   const [attachments, setAttachments] =
     useState<FleetCaseAttachmentRecord[]>(initialAttachments);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [attachmentErrorMessage, setAttachmentErrorMessage] = useState<
+    string | null
+  >(null);
   const [sentContent, setSentContent] = useState<string | null>(null);
   const pendingReply = useRef<{
     caseId: string;
@@ -106,6 +217,7 @@ export function CaseReplyComposer({
     pendingReply.current = null;
     setSentContent(null);
     setErrorMessage(null);
+    setAttachmentErrorMessage(null);
     setDownloadNotice(null);
   }
   if (
@@ -129,7 +241,9 @@ export function CaseReplyComposer({
 
   const handleDownload = async (attachment: FleetCaseAttachmentRecord) => {
     try {
-      setDownloadNotice(`正在獲取「${attachment.name}」的授權下載連結…`);
+      setDownloadNotice(
+        t("cases.reply.downloadFetching", { name: attachment.name }),
+      );
       const data = await fleetDocumentRequest<{
         downloadUrl: string;
         expiresAt: string;
@@ -137,11 +251,13 @@ export function CaseReplyComposer({
         `/api/fleet-partner/cases/${caseDetail.id}/attachments/${attachment.attachmentId}/read-url`,
       );
       setDownloadNotice(
-        `已核發授權下載連結（有效期至 ${new Date(data.expiresAt).toLocaleTimeString()}）`,
+        t("cases.reply.downloadReady", {
+          time: new Date(data.expiresAt).toLocaleTimeString(),
+        }),
       );
       window.location.assign(fleetDocumentProxyPath(data.downloadUrl));
     } catch {
-      setDownloadNotice("授權回讀失敗：網路錯誤");
+      setDownloadNotice(t("cases.reply.downloadFailed"));
     }
   };
 
@@ -192,7 +308,7 @@ export function CaseReplyComposer({
       ...previous.filter((item) => item.attachmentId !== temporaryId),
       pending,
     ]);
-    setErrorMessage(null);
+    setAttachmentErrorMessage(null);
     const metadata = {
       fileName: file.name,
       fileSize: file.size,
@@ -212,15 +328,7 @@ export function CaseReplyComposer({
         },
         isActive: isOperationActive,
         createIntent: () =>
-          fleetDocumentRequest<
-            FleetDocumentUploadIntent & {
-              attachmentId: string;
-              objectKey: string;
-            }
-          >(`/api/fleet-partner/cases/${targetCaseId}/attachments/upload-url`, {
-            method: "POST",
-            body: JSON.stringify(metadata),
-          }),
+          createCaseAttachmentUploadIntent(targetCaseId, metadata),
         putContent: (intent, targetFile) =>
           putFleetDocument(intent, targetFile),
         readCanonical: async (intent) => {
@@ -271,7 +379,7 @@ export function CaseReplyComposer({
             confirmed.state !== "done" ||
             !confirmed.attachmentId
           ) {
-            throw new Error("附件確認讀回無效");
+            throw new Error(t("cases.reply.attachmentConfirmInvalid"));
           }
           await Promise.resolve(router.refresh());
           if (!isOperationActive()) return;
@@ -298,7 +406,31 @@ export function CaseReplyComposer({
           item.attachmentId === temporaryId ? { ...item, state: "fail" } : item,
         ),
       );
-      setErrorMessage(error instanceof Error ? error.message : "附件上傳失敗");
+      const errorCode =
+        error && typeof error === "object" && "code" in error
+          ? (error as { code?: unknown }).code
+          : undefined;
+      const errorKey =
+        typeof errorCode === "string"
+          ? ATTACHMENT_ERROR_CODE_KEYS[errorCode]
+          : undefined;
+      if (errorCode === "CASE_ATTACHMENT_TOO_LARGE") {
+        const maxSize =
+          error && typeof error === "object" && "details" in error
+            ? (error as { details?: { maxSize?: unknown } }).details?.maxSize
+            : undefined;
+        setAttachmentErrorMessage(
+          typeof maxSize === "number" && maxSize > 0
+            ? t("cases.reply.attachmentError.tooLarge", {
+                maxSize: formatByteSizeLimit(maxSize),
+              })
+            : t("cases.reply.attachmentError.tooLargeUnknownLimit"),
+        );
+      } else {
+        setAttachmentErrorMessage(
+          t(errorKey ?? "cases.reply.attachmentError.unknown"),
+        );
+      }
     } finally {
       if (operationEpochs.current.get(temporaryId) === opEpoch) {
         inFlightUploads.current.delete(temporaryId);
@@ -371,7 +503,14 @@ export function CaseReplyComposer({
 
         if (!res.ok) {
           const errData = await res.json().catch(() => null);
-          setErrorMessage(errData?.error?.message || "回覆送出失敗");
+          const errorCode = errData?.error?.code;
+          const errorKey =
+            typeof errorCode === "string"
+              ? REPLY_ERROR_CODE_KEYS[errorCode]
+              : undefined;
+          setErrorMessage(
+            t(errorKey ?? "cases.reply.submitFailedFallback"),
+          );
           setReplyState("failed");
           return;
         }
@@ -380,7 +519,7 @@ export function CaseReplyComposer({
         setSentContent(intent.body.content);
         setReplyState("sent");
         router.refresh();
-      } catch (err) {
+      } catch {
         if (
           pendingReply.current !== intent ||
           !mountedRef.current ||
@@ -389,9 +528,12 @@ export function CaseReplyComposer({
         ) {
           return;
         }
-        setErrorMessage(
-          err instanceof Error ? err.message : "網路錯誤，無法連線",
-        );
+        // Everything reaching this catch is a transport-layer rejection from
+        // the fetch() call itself (e.g. TypeError: Failed to fetch) -- the
+        // API never throws into here, it always resolves a Response -- so
+        // err.message is unlocalized browser/runtime text, not a message
+        // meant for display.
+        setErrorMessage(t("cases.reply.networkError"));
         setReplyState("failed");
       }
     });
@@ -400,8 +542,8 @@ export function CaseReplyComposer({
   return (
     <CanvasCard
       theme={theme}
-      title={"回覆處理 · Reply"}
-      subtitle="回覆內容、可回覆狀態與錯誤代碼皆由 API 決定"
+      title={t("cases.reply.cardTitle")}
+      subtitle={t("cases.reply.cardSubtitle")}
     >
       {isPlatform ? (
         <div style={{ marginBottom: 12 }}>
@@ -409,8 +551,8 @@ export function CaseReplyComposer({
             theme={theme}
             tone="info"
             icon="lock"
-            title={"唯讀檢視 · CASE_PLATFORM_OWNED"}
-            body="責任歸屬 platform，回覆按鈕停用，車行無法處理。如認為責任歸屬有誤，請聯繫 Ops 申請重新歸屬。"
+            title={t("cases.reply.platformOwnedTitle")}
+            body={t("cases.reply.platformOwnedBody")}
           />
         </div>
       ) : isClosed ? (
@@ -419,8 +561,8 @@ export function CaseReplyComposer({
             theme={theme}
             tone="info"
             icon="lock"
-            title={"已結案 · CASE_CLOSED_NO_REPLY"}
-            body="closed 案件不得再回覆。如需追加說明，請聯繫 Ops 申請 reopen；reopen 後才會重新開放回覆與附件上傳。"
+            title={t("cases.reply.closedTitle")}
+            body={t("cases.reply.closedBody")}
           />
         </div>
       ) : isUnattributed ? (
@@ -443,8 +585,8 @@ export function CaseReplyComposer({
             theme={theme}
             tone="success"
             icon="check"
-            title={"回覆已送出 · CASE_REPLY_RECEIVED"}
-            body="已寫入案件歷程，Ops 可即時回讀。回覆以 idempotency-key 去重：重複送出同一操作只回傳原始收據，不會建立第二筆。"
+            title={t("cases.reply.sentTitle")}
+            body={t("cases.reply.sentBody")}
           />
           <div
             style={{
@@ -455,7 +597,7 @@ export function CaseReplyComposer({
               marginBottom: 6,
             }}
           >
-            {"已送出回覆（唯讀）"}
+            {t("cases.reply.sentReadOnlyLabel")}
           </div>
           <div
             style={{
@@ -489,8 +631,8 @@ export function CaseReplyComposer({
                 theme={theme}
                 tone="info"
                 icon="clock"
-                title={"回覆送出中"}
-                body="請勿重複點擊「送出回覆」；送出完成前按鈕維持停用。"
+                title={t("cases.reply.submittingTitle")}
+                body={t("cases.reply.submittingBody")}
               />
             </div>
           )}
@@ -500,11 +642,8 @@ export function CaseReplyComposer({
                 theme={theme}
                 tone="danger"
                 icon="warn"
-                title={"回覆送出失敗 · CASE_REPLY_SUBMIT_FAILED"}
-                body={
-                  errorMessage ||
-                  "內容未遺失，可直接重試；重試沿用同一 idempotency-key，不會建立重複回覆。"
-                }
+                title={t("cases.reply.failedTitle")}
+                body={errorMessage || t("cases.reply.failedBodyFallback")}
                 actions={
                   <CanvasBtn
                     theme={theme}
@@ -512,7 +651,7 @@ export function CaseReplyComposer({
                     icon="arrow"
                     onClick={handleSubmit}
                   >
-                    {"重試送出"}
+                    {t("cases.reply.retrySubmit")}
                   </CanvasBtn>
                 }
               />
@@ -520,9 +659,9 @@ export function CaseReplyComposer({
           )}
           <CanvasField
             theme={theme}
-            label="回覆內容 · reply"
+            label={t("cases.replyContent")}
             required
-            hint="回覆將寫入案件歷程，Ops 可即時回讀。"
+            hint={t("cases.reply.fieldHint")}
           >
             <textarea
               id="case-reply-content"
@@ -544,7 +683,7 @@ export function CaseReplyComposer({
                 boxSizing: "border-box",
                 opacity: replyState === "submitting" ? 0.6 : 1,
               }}
-              placeholder={"說明已完成的處置與後續預防措施…"}
+              placeholder={t("cases.reply.placeholder")}
             />
           </CanvasField>
           <div
@@ -566,8 +705,11 @@ export function CaseReplyComposer({
                   : {}),
                 riskLevel: "medium",
               }}
-              label={replyState === "submitting" ? "送出中…" : "送出回覆"}
-              en="respond"
+              label={
+                replyState === "submitting"
+                  ? t("cases.reply.submittingLabel")
+                  : t("cases.reply.submitLabel")
+              }
               icon={replyState === "submitting" ? "clock" : "check"}
               onClick={handleSubmit}
             />
@@ -585,9 +727,21 @@ export function CaseReplyComposer({
         }}
       >
         {isReadOnlyOwnership
-          ? "附件 · attachments（唯讀）"
-          : "附件 · attachments"}
+          ? t("cases.reply.attachmentsHeadingReadOnly")
+          : t("cases.reply.attachmentsHeading")}
       </div>
+
+      {attachmentErrorMessage && (
+        <div style={{ marginBottom: 8 }}>
+          <CanvasBanner
+            theme={theme}
+            tone="danger"
+            icon="warn"
+            title={t("cases.reply.attachmentUploadFailed")}
+            body={attachmentErrorMessage}
+          />
+        </div>
+      )}
 
       {downloadNotice && (
         <div
@@ -620,10 +774,10 @@ export function CaseReplyComposer({
                 : "warn";
           const label =
             file.state === "done"
-              ? "已上傳"
+              ? t("cases.reply.attachmentStateDone")
               : file.state === "uploading"
-                ? "上傳中"
-                : "上傳失敗";
+                ? t("cases.reply.attachmentStateUploading")
+                : t("cases.reply.attachmentStateFailed");
 
           return (
             <div
@@ -700,7 +854,7 @@ export function CaseReplyComposer({
                 {label}
               </span>
               {file.state === "done" && (
-                <span title={"授權回讀（簽章由 API 核發）"}>
+                <span title={t("cases.reply.downloadTooltip")}>
                   <CanvasBtn
                     theme={theme}
                     size="xs"
@@ -708,7 +862,7 @@ export function CaseReplyComposer({
                     icon="download"
                     onClick={() => handleDownload(file)}
                   >
-                    {"下載"}
+                    {t("cases.reply.downloadLabel")}
                   </CanvasBtn>
                 </span>
               )}
@@ -716,8 +870,7 @@ export function CaseReplyComposer({
                 <FleetActionButton
                   size="xs"
                   icon="arrow"
-                  label="重試"
-                  en="retry"
+                  label={t("cases.reply.retryLabel")}
                   descriptor={
                     isClosed
                       ? {
@@ -774,8 +927,7 @@ export function CaseReplyComposer({
               riskLevel: "low",
             }}
             icon="audit"
-            label="新增附件"
-            en="attach"
+            label={t("cases.reply.addAttachment")}
             onClick={handleAddAttachment}
           />
         </div>
@@ -790,8 +942,8 @@ export function CaseReplyComposer({
         }}
       >
         {isClosed
-          ? "案件已 closed，附件唯讀，僅授權回讀，不可再上傳或重試。"
-          : "附件上傳失敗不影響已送出的回覆內容，可個別重試。回覆以 idempotency-key 去重：同一次操作重複送出只保留第一筆，UI 不自行判斷重複。"}
+          ? t("cases.reply.closedAttachmentsNotice")
+          : t("cases.reply.attachmentsFooterNotice")}
       </div>
     </CanvasCard>
   );

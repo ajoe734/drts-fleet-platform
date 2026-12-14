@@ -1,5 +1,10 @@
 import Link from "next/link";
-import { CanvasCard, CanvasPageHeader, CanvasIcon } from "@drts/ui-web";
+import {
+  CanvasBanner,
+  CanvasCard,
+  CanvasPageHeader,
+  CanvasIcon,
+} from "@drts/ui-web";
 import { buildFleetTheme } from "@/lib/fleet-portal-theme";
 import { loadCases } from "@/lib/fleet-portal-data.server";
 import { DataSourceNotice } from "@/lib/fleet-portal-ui";
@@ -16,7 +21,7 @@ interface CasesPageProps {
 export default async function FleetCasesPage({ searchParams }: CasesPageProps) {
   const locale = await getServerLocale();
   const theme = buildFleetTheme();
-  const { rows, source } = await loadCases();
+  const { rows, source, error } = await loadCases();
   const params = searchParams ? await searchParams : {};
   const activeTabKey = params.tab || "all";
 
@@ -148,11 +153,22 @@ export default async function FleetCasesPage({ searchParams }: CasesPageProps) {
           </div>
         </div>
 
-        <DataSourceNotice
-          theme={theme}
-          source={source}
-          body={t("data.fixtureNotice", locale)}
-        />
+        {error ? (
+          <CanvasBanner
+            theme={theme}
+            tone="danger"
+            icon="warn"
+            title={t("shell.api.down", locale)}
+            body={error}
+          />
+        ) : null}
+        {!error && source === "fallback" ? (
+          <DataSourceNotice
+            theme={theme}
+            source={source}
+            body={t("data.fixtureNotice", locale)}
+          />
+        ) : null}
         <CanvasCard theme={theme} padding={0}>
           <CasesTable rows={filteredRows} />
         </CanvasCard>

@@ -1,0 +1,1235 @@
+import React from "react";
+import { act, create } from "react-test-renderer";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Script } from "node:vm";
+import * as ts from "typescript";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// SIM boundaries only: real +native-intent, Expo Router linking, Expo WebBrowser,
+// NativePassengerBootstrap, NativePassengerRuntime, NativePassengerApplication,
+// NativePaymentMethodsScreen and @drts/passenger-client execute unchanged.
+// No device, server, or real payment transaction is executed.
+const external = vi.hoisted(() => ({
+  urls: new Set<(event: { url: string }) => unknown>(),
+  appStates: new Set<(state: string) => void>(),
+  initialURL: null as string | null,
+  stored: "",
+  writes: [] as Array<{ accessToken: string; refreshToken: string }>,
+  events: [] as string[],
+  injections: [] as string[],
+  browserCalls: [] as string[],
+  browserResults: [] as unknown[],
+  sdkBrowser: null as
+    | null
+    | ((url: string, callback: string) => Promise<unknown>),
+  sequence: 0,
+}));
+
+vi.mock("react-native-safe-area-context", () => ({
+  SafeAreaView: "SafeAreaView",
+}));
+vi.mock("react-native", () => ({
+  Platform: { OS: "android", Version: 34 },
+  View: "View",
+  ScrollView: "ScrollView",
+  Text: "Text",
+  Pressable: "Pressable",
+  TextInput: "TextInput",
+  Modal: "Modal",
+  Switch: "Switch",
+  ActivityIndicator: "ActivityIndicator",
+  StyleSheet: { create: <T,>(styles: T) => styles },
+  AppState: {
+    currentState: "active",
+    addEventListener(type: string, listener: (state: string) => void) {
+      if (type !== "change")
+        throw new Error(`unexpected_appstate_event:${type}`);
+      external.appStates.add(listener);
+      return { remove: () => external.appStates.delete(listener) };
+    },
+  },
+}));
+vi.mock("expo-router", () => ({ Stack: "ExpoStack" }));
+vi.mock("expo-constants", () => ({ default: { expoConfig: {} } }));
+vi.mock("react-native-maps", () => ({
+  default: "NativeMapView",
+  Marker: "NativeMapMarker",
+  Polyline: "NativeMapPolyline",
+  PROVIDER_GOOGLE: "google",
+}));
+vi.mock("react-native-webview", async () => {
+  const react = await import("react");
+  return {
+    WebView: react.forwardRef<unknown, Record<string, unknown>>(
+      function MockNativePaymentWebView(props, ref) {
+        react.useImperativeHandle(ref, () => ({
+          injectJavaScript(script: string) {
+            external.injections.push(script);
+          },
+        }));
+        return react.createElement("MockNativePaymentWebView", props);
+      },
+    ),
+  };
+});
+vi.mock("expo-secure-store", () => ({
+  getItemAsync: async () => external.stored || null,
+  setItemAsync: async (key: string, value: string) => {
+    const pair = JSON.parse(value) as {
+      accessToken: string;
+      refreshToken: string;
+    };
+    external.writes.push(pair);
+    external.events.push(`persist:${key}:${pair.accessToken}`);
+    external.stored = value;
+  },
+  deleteItemAsync: async () => {
+    external.events.push("clear_store");
+    external.stored = "";
+  },
+}));
+vi.mock("expo-web-browser", () => ({
+  async openAuthSessionAsync(url: string, callback: string) {
+    if (!external.sdkBrowser) throw new Error("actual_sdk_not_loaded");
+    const result = await external.sdkBrowser(url, callback);
+    external.browserResults.push(result);
+    return result;
+  },
+}));
+vi.mock("expo-linking", () => ({ openURL: vi.fn(async () => {}) }));
+vi.mock("expo-modules-core", () => ({
+  uuid: { v4: () => `cold-payment-req-${++external.sequence}` },
+}));
+vi.mock("expo-file-system", () => ({
+  Paths: { cache: { uri: "file:///cold-payment-cache" } },
+  File: vi.fn(),
+}));
+vi.mock("expo-sharing", () => ({
+  isAvailableAsync: vi.fn(async () => false),
+  shareAsync: vi.fn(async () => {}),
+}));
+
+import PassengerAppEntry from "../../../app/index";
+import PassengerRootLayout from "../../../app/_layout";
+import {
+  NATIVE_PASSENGER_PAYMENT_RETURN_URI,
+  redirectSystemPath,
+} from "../../../app/+native-intent";
+import { NativePassengerRuntime } from "../../../lib/native-passenger-runtime";
+
+(
+  globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
+
+const APP = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../../..",
+);
+const BASE = "https://native-payment-cold-return.example.invalid";
+const CALLBACK = "drtspassenger://auth/callback";
+const PAYMENT_RETURN = NATIVE_PASSENGER_PAYMENT_RETURN_URI;
+const PAYMENT_3DS_URL = "https://cc-stage.ecpay.com.tw/ThreeD/ColdReturnVerify";
+const METHODS = "/api/passenger-app/payment-methods";
+const SESSION = `${METHODS}?binding_session=1`;
+const CHANNEL = "drts-native-ecpay-fields";
+
+const PAIR_A = {
+  accessToken: "sim-cold-access-A",
+  refreshToken: "sim-cold-refresh-A",
+};
+const PAIR_A2 = {
+  accessToken: "sim-cold-access-A2",
+  refreshToken: "sim-cold-refresh-A2",
+};
+const PAIR_B = {
+  accessToken: "sim-cold-access-B",
+  refreshToken: "sim-cold-refresh-B",
+};
+
+const ACCOUNT_A = {
+  drtsPassengerId: "sim-cold-passenger-A",
+  displayName: "冷啟動測試乘客 A",
+  contactPhone: "+886900000001",
+  contactPhoneVerified: true,
+  feeAcknowledgementVersion: "sim-cold-fee",
+  status: "active" as const,
+  createdAt: "2026-11-23T00:00:00Z",
+};
+
+const ACCOUNT_B = {
+  drtsPassengerId: "sim-cold-passenger-B",
+  displayName: "冷啟動測試乘客 B",
+  contactPhone: "+886900000002",
+  contactPhoneVerified: true,
+  feeAcknowledgementVersion: "sim-cold-fee",
+  status: "active" as const,
+  createdAt: "2026-11-23T00:00:00Z",
+};
+
+function method(id: string, last4 = "4242") {
+  return {
+    payment_method_id: id,
+    last4,
+    card_type: "VISA",
+    expiry_month: "12",
+    expiry_year: "2099",
+    is_default: true,
+  };
+}
+
+function jsonResponse(data: unknown, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+interface HttpCall {
+  url: string;
+  path: string;
+  method: string;
+  authorization: string | null;
+  body: string | undefined;
+}
+
+function httpBoundary() {
+  const state = {
+    methodsA: [] as Array<ReturnType<typeof method>>,
+    methodsB: [] as Array<ReturnType<typeof method>>,
+    rejectAccessAOnce: false,
+    revokeA: false,
+    merchantSequence: 0,
+    unexpected: [] as string[],
+  };
+  const calls: HttpCall[] = [];
+
+  function resolveOwner(authorization: string | null): "A" | "B" | null {
+    if (authorization === `Bearer ${PAIR_A.accessToken}`) {
+      if (state.revokeA) return null;
+      if (state.rejectAccessAOnce) {
+        state.rejectAccessAOnce = false;
+        return null;
+      }
+      return "A";
+    }
+    if (authorization === `Bearer ${PAIR_A2.accessToken}`) {
+      return state.revokeA ? null : "A";
+    }
+    if (authorization === `Bearer ${PAIR_B.accessToken}`) return "B";
+    return null;
+  }
+
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const parsed = new URL(url);
+    const reqPath = `${parsed.pathname}${parsed.search}`;
+    const call: HttpCall = {
+      url,
+      path: reqPath,
+      method: init?.method ?? "GET",
+      authorization: new Headers(init?.headers).get("Authorization"),
+      body: typeof init?.body === "string" ? init.body : undefined,
+    };
+    calls.push(call);
+    external.events.push(
+      `http:${call.method}:${reqPath}:${call.authorization ?? "none"}`,
+    );
+
+    if (!url.startsWith(`${BASE}/`)) {
+      state.unexpected.push(`${call.method} ${url}`);
+      throw new Error(`Unexpected HTTP boundary: ${call.method} ${url}`);
+    }
+
+    if (call.method === "GET") {
+      if (reqPath === "/api/passenger-app/auth/providers") {
+        return jsonResponse({ data: { providers: ["google"] } });
+      }
+      if (reqPath === "/api/passenger-app/me/identities") {
+        return jsonResponse({ data: { identities: [] } });
+      }
+      if (reqPath === "/api/passenger-app/me") {
+        const owner = resolveOwner(call.authorization);
+        if (!owner) {
+          return jsonResponse({ error: { code: "unauthorized" } }, 401);
+        }
+        return jsonResponse({
+          data: { account: owner === "A" ? ACCOUNT_A : ACCOUNT_B },
+        });
+      }
+      if (reqPath === "/api/passenger-app/fares") {
+        return jsonResponse({
+          data: {
+            currentVersion: {
+              version: "sim-cold-fee",
+              effectiveAt: "2023-04-01T00:00:00Z",
+              baseFare: 85,
+              baseDistanceMeters: 1250,
+              distanceRate: 5,
+              distanceIncrementMeters: 200,
+              delayRate: 5,
+              delayIncrementSeconds: 60,
+              nightSurcharge: 20,
+              nightSurchargeWindowStart: "23:00",
+              nightSurchargeWindowEnd: "06:00",
+              additionalFees: {},
+            },
+          },
+        });
+      }
+      if (reqPath === "/api/passenger-app/settings") {
+        return jsonResponse({
+          data: { minLeadTimeMinutes: 30, requireSmsVerification: false },
+        });
+      }
+      if (reqPath === METHODS) {
+        const owner = resolveOwner(call.authorization);
+        if (!owner) {
+          return jsonResponse({ error: { code: "unauthorized" } }, 401);
+        }
+        return jsonResponse({
+          data: { methods: owner === "A" ? state.methodsA : state.methodsB },
+        });
+      }
+      if (reqPath === SESSION) {
+        const owner = resolveOwner(call.authorization);
+        if (!owner) {
+          return jsonResponse({ error: { code: "unauthorized" } }, 401);
+        }
+        return jsonResponse({
+          data: {
+            provider: "ecpay",
+            merchant_token: `sim-cold-merchant-${++state.merchantSequence}`,
+            token_expire_date: "2099/12/31 23:59:59",
+            sandbox: true,
+            server_type: "Stage",
+            sdk_script_url:
+              "https://ecpg-stage.ecpay.com.tw/Scripts/sdk-1.0.0.js",
+            approved_action_origins: [
+              "https://ecpg-stage.ecpay.com.tw",
+              "https://payment-stage.ecpay.com.tw",
+              "https://cc-stage.ecpay.com.tw",
+            ],
+          },
+        });
+      }
+    }
+
+    if (call.method === "POST") {
+      if (reqPath === METHODS) {
+        const owner = resolveOwner(call.authorization);
+        if (!owner) {
+          return jsonResponse({ error: { code: "unauthorized" } }, 401);
+        }
+        return jsonResponse({
+          data: {
+            status: "action_required",
+            next_action_url: PAYMENT_3DS_URL,
+          },
+        });
+      }
+      if (reqPath === "/api/passenger-app/auth/refresh") {
+        const parsedBody = JSON.parse(call.body ?? "{}") as {
+          refreshToken?: string;
+        };
+        if (parsedBody.refreshToken === PAIR_A.refreshToken && !state.revokeA) {
+          return jsonResponse({ data: PAIR_A2 });
+        }
+        if (parsedBody.refreshToken === PAIR_B.refreshToken) {
+          return jsonResponse({ data: PAIR_B });
+        }
+        return jsonResponse({ error: { code: "invalid_grant" } }, 401);
+      }
+      if (reqPath === "/api/passenger-app/auth/logout") {
+        return jsonResponse({ data: { success: true } });
+      }
+    }
+
+    state.unexpected.push(`${call.method} ${url}`);
+    throw new Error(`Unexpected HTTP boundary: ${call.method} ${url}`);
+  });
+
+  return {
+    state,
+    calls,
+    fetch,
+    meGets: () =>
+      calls.filter(
+        (c) => c.path === "/api/passenger-app/me" && c.method === "GET",
+      ),
+    methodGets: () =>
+      calls.filter((c) => c.path === METHODS && c.method === "GET"),
+    binds: () => calls.filter((c) => c.path === METHODS && c.method === "POST"),
+    refreshes: () =>
+      calls.filter(
+        (c) =>
+          c.path === "/api/passenger-app/auth/refresh" && c.method === "POST",
+      ),
+  };
+}
+
+interface TestNode {
+  type: unknown;
+  props: Record<string, unknown>;
+  findByProps(props: Record<string, unknown>): TestNode;
+  findAllByProps(props: Record<string, unknown>): TestNode[];
+  findAll(predicate: (node: TestNode) => boolean): TestNode[];
+}
+interface Renderer {
+  root: TestNode;
+  unmount(): void;
+}
+type PaymentWebViewInstance = TestNode & {
+  props: {
+    testID: string;
+    source: { html: string };
+    onMessage(event: { nativeEvent: { data: string } }): void;
+  };
+};
+interface NavigationState {
+  routes: Array<{ name: string; state?: NavigationState }>;
+}
+interface LinkingOptions {
+  config: { screens: Record<string, unknown> };
+  getInitialURL(): string | null | Promise<string | null>;
+  subscribe(listener: (url: string) => void): () => void;
+  getStateFromPath(value: string, config: unknown): NavigationState | undefined;
+  getActionFromState(state: NavigationState, config: unknown): unknown;
+}
+interface Navigation {
+  getRootState(): { routeNames: string[] };
+  dispatch(action: unknown): void;
+  resetRoot(state: NavigationState): void;
+}
+interface ProcessSdk {
+  linking: LinkingOptions;
+  useLinking(
+    ref: { current: Navigation },
+    options: LinkingOptions,
+    onUnhandled: (path: unknown) => void,
+  ): { getInitialState(): Promise<NavigationState | undefined> };
+  extractPath(prefixes: string[], url: string): string;
+  loaded: Set<string>;
+}
+type CjsModule = { exports: unknown };
+type CjsWrapper = (
+  module: CjsModule,
+  exports: unknown,
+  require: (specifier: string) => unknown,
+  filename: string,
+  dirname: string,
+) => void;
+
+function record(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null)
+    throw new Error("expected_sdk_module_exports");
+  return value as Record<string, unknown>;
+}
+
+/**
+ * Instantiates a fresh Expo Router + WebBrowser module graph for one OS process
+ * lifetime so `getLinkingConfig`'s `hasCachedInitialUrl` and URL listeners
+ * reset across simulated OS process kills.
+ */
+function createProcessSdk(): ProcessSdk {
+  const appRequire = createRequire(path.join(APP, "package.json"));
+  const routerPackage = appRequire.resolve("expo-router/package.json");
+  const routerRoot = path.dirname(routerPackage);
+  const browserRoot = path.dirname(
+    appRequire.resolve("expo-web-browser/package.json"),
+  );
+  const nativePackage = createRequire(routerPackage).resolve(
+    "@react-navigation/native/package.json",
+  );
+  const coreRoot = path.dirname(
+    createRequire(nativePackage).resolve("@react-navigation/core/package.json"),
+  );
+  const modules = new Map<string, CjsModule>();
+  const loaded = new Set<string>();
+  const nativeExports: Record<string, unknown> = {};
+  const linking = {
+    addEventListener(
+      type: string,
+      listener: (event: { url: string }) => unknown,
+    ) {
+      if (type !== "url") throw new Error(`unexpected_linking_event:${type}`);
+      external.urls.add(listener);
+      return { remove: () => external.urls.delete(listener) };
+    },
+    getInitialURL: async () => external.initialURL,
+    getLinkingURL: () => external.initialURL,
+    createURL: (route: string) => `drtspassenger://${route}`,
+    openURL: async () => {},
+  };
+  const appState = {
+    currentState: "active",
+    addEventListener(type: string, listener: (state: string) => void) {
+      if (type !== "change")
+        throw new Error(`unexpected_appstate_event:${type}`);
+      external.appStates.add(listener);
+      return { remove: () => external.appStates.delete(listener) };
+    },
+  };
+  const nativeBrowser = {
+    async openBrowserAsync(url: string) {
+      external.browserCalls.push(url);
+      return { type: "opened" };
+    },
+  };
+  const rn = {
+    Platform: { OS: "android" },
+    Linking: linking,
+    AppState: appState,
+    processColor: (color: unknown) => color,
+  };
+  const expoCore = {
+    Platform: rn.Platform,
+    UnavailabilityError: class extends Error {},
+    requireNativeModule(name: string) {
+      if (name !== "ExpoWebBrowser")
+        throw new Error(`unexpected_native:${name}`);
+      return nativeBrowser;
+    },
+  };
+
+  function load(filename: string): unknown {
+    const cached = modules.get(filename);
+    if (cached) return cached.exports;
+    const module: CjsModule = { exports: {} };
+    modules.set(filename, module);
+    loaded.add(filename);
+    if (filename.endsWith(".json")) {
+      module.exports = JSON.parse(readFileSync(filename, "utf8")) as unknown;
+      return module.exports;
+    }
+    const nativeRequire = createRequire(filename);
+    function localRequire(specifier: string): unknown {
+      if (specifier === "react") return React;
+      if (specifier === "react-native") return rn;
+      if (specifier === "expo-linking") return linking;
+      if (specifier === "expo-modules-core") return expoCore;
+      if (specifier === "@react-navigation/native") return nativeExports;
+      if (!specifier.startsWith(".")) return nativeRequire(specifier);
+      const base = path.resolve(path.dirname(filename), specifier);
+      const choices = [
+        base,
+        `${base}.android.js`,
+        `${base}.native.js`,
+        `${base}.js`,
+        `${base}.ts`,
+      ];
+      const found = choices.find((candidate) => existsSync(candidate));
+      if (!found) return load(nativeRequire.resolve(specifier));
+      return load(found);
+    }
+    const result = ts.transpileModule(readFileSync(filename, "utf8"), {
+      fileName: filename,
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.CommonJS,
+        jsx: ts.JsxEmit.React,
+        esModuleInterop: true,
+        allowJs: true,
+      },
+    });
+    const run = new Script(
+      `(function(module,exports,require,__filename,__dirname){\n${result.outputText}\n})`,
+      { filename },
+    ).runInThisContext() as CjsWrapper;
+    run(module, module.exports, localRequire, filename, path.dirname(filename));
+    return module.exports;
+  }
+
+  for (const name of [
+    "getActionFromState",
+    "validatePathConfig",
+    "useNavigationIndependentTree",
+  ]) {
+    Object.assign(
+      nativeExports,
+      record(load(path.join(coreRoot, "lib/module", `${name}.js`))),
+    );
+  }
+  const webBrowser = record(load(path.join(browserRoot, "src/WebBrowser.ts")));
+  external.sdkBrowser = webBrowser.openAuthSessionAsync as NonNullable<
+    typeof external.sdkBrowser
+  >;
+  const routeFiles = readdirSync(path.join(APP, "app")).filter((name) =>
+    /\.[tj]sx?$/.test(name),
+  );
+  const context = Object.assign(
+    (key: string) => {
+      if (key === "./index.tsx") return { default: PassengerAppEntry };
+      if (key === "./_layout.tsx") return { default: PassengerRootLayout };
+      return load(path.join(APP, "app", key.slice(2)));
+    },
+    { keys: () => routeFiles.map((name) => `./${name}`) },
+  );
+  const getRoutes = record(load(path.join(routerRoot, "build/getRoutes.js")))
+    .getRoutes as (context: unknown, options: unknown) => unknown;
+  const routes = getRoutes(context, {
+    platform: "android",
+    importMode: "sync",
+    ignoreEntryPoints: true,
+  });
+  const getLinkingConfig = record(
+    load(path.join(routerRoot, "build/getLinkingConfig.js")),
+  ).getLinkingConfig as (...args: unknown[]) => LinkingOptions;
+  const options = getLinkingConfig(routes, context, () => ({ segments: [] }), {
+    metaOnly: true,
+  });
+  const useLinking = record(
+    load(path.join(routerRoot, "build/fork/useLinking.native.js")),
+  ).useLinking as ProcessSdk["useLinking"];
+  const extractPath = record(
+    load(path.join(routerRoot, "build/fork/extractPathFromURL.js")),
+  ).extractExpoPathFromURL as ProcessSdk["extractPath"];
+  return { linking: options, useLinking, extractPath, loaded };
+}
+
+const mounted: Renderer[] = [];
+
+async function flush() {
+  for (let i = 0; i < 80; ++i) await Promise.resolve();
+}
+
+function present(tree: Renderer, id: string) {
+  return tree.root.findAllByProps({ testID: id }).length > 0;
+}
+
+async function press(tree: Renderer, id: string) {
+  await act(async () => {
+    await (
+      tree.root.findByProps({ testID: id }).props as {
+        onPress(): void | Promise<void>;
+      }
+    ).onPress();
+    await flush();
+  });
+}
+
+function webview(tree: Renderer) {
+  const nodes = tree.root.findAll(
+    (node) => node.type === "MockNativePaymentWebView",
+  );
+  expect(
+    nodes,
+    "configured payment add must mount the hosted WebView renderer",
+  ).toHaveLength(1);
+  return nodes[0]! as PaymentWebViewInstance;
+}
+
+async function sendWebView(
+  node: PaymentWebViewInstance,
+  message: Record<string, unknown>,
+) {
+  await act(async () => {
+    node.props.onMessage({
+      nativeEvent: { data: JSON.stringify({ channel: CHANNEL, ...message }) },
+    });
+    await flush();
+  });
+}
+
+async function collectAndStartVerify(tree: Renderer, providerToken: string) {
+  await press(tree, "app-nav-account");
+  await press(tree, "app-nav-payment");
+  await press(tree, "payment-add");
+  const view = webview(tree);
+  await sendWebView(view, { type: "ready" });
+  const beforeInject = external.injections.length;
+  let collectPending!: Promise<void>;
+  await act(async () => {
+    collectPending = (
+      tree.root.findByProps({ testID: "payment-bind" }).props as {
+        onPress(): Promise<void>;
+      }
+    ).onPress();
+    await flush();
+  });
+  expect(external.injections).toHaveLength(beforeInject + 1);
+  const captured = /collect\((["'])([^"']+)\1\)/.exec(
+    external.injections[beforeInject]!,
+  );
+  expect(captured).not.toBeNull();
+  await sendWebView(view, {
+    type: "credential",
+    requestId: captured![2]!,
+    providerToken,
+  });
+  await act(async () => {
+    await collectPending;
+    await flush();
+  });
+  expect(present(tree, "payment-verify")).toBe(true);
+  // Simulate launching the external 3DS browser while keeping the promise open
+  // until the OS kills the app process.
+  let verifyPending!: Promise<void>;
+  await act(async () => {
+    verifyPending = (
+      tree.root.findByProps({ testID: "payment-verify" }).props as {
+        onPress(): Promise<void>;
+      }
+    ).onPress();
+    await flush();
+  });
+  expect(external.browserCalls.at(-1)).toBe(PAYMENT_3DS_URL);
+  return { verifyPending };
+}
+
+function RouterObserver({
+  sdk,
+  actions,
+}: {
+  sdk: ProcessSdk;
+  actions: unknown[];
+}) {
+  const navigation = React.useRef<Navigation>({
+    getRootState: () => ({
+      routeNames: Object.keys(sdk.linking.config.screens),
+    }),
+    dispatch: (action) => actions.push(action),
+    resetRoot: (state) => actions.push({ type: "RESET", payload: state }),
+  });
+  sdk.useLinking(navigation, sdk.linking, () => {});
+  return null;
+}
+
+/**
+ * Simulates the OS terminating the Expo/React Native process while retaining
+ * only SecureStore (`external.stored`).
+ */
+async function killProcess(tree: Renderer) {
+  await act(async () => {
+    for (const listener of [...external.appStates]) listener("background");
+    tree.unmount();
+    await flush();
+  });
+  const index = mounted.indexOf(tree);
+  if (index !== -1) mounted.splice(index, 1);
+  external.urls.clear();
+  external.appStates.clear();
+  external.initialURL = null;
+  external.sdkBrowser = null;
+}
+
+/**
+ * Simulates a cold OS launch from `initialURL`: runs actual Expo Router
+ * `getLinkingConfig().getInitialURL()` -> `redirectSystemPath({ path, initial: true })`,
+ * resolves navigation state via `getStateFromPath`, and mounts `<PassengerAppEntry />`
+ * (which owns `<NativePassengerBootstrap />`) when the initial path resolves to the app root.
+ */
+async function coldStartWithInitialUrl(
+  initialUrl: string | null,
+  f: ReturnType<typeof httpBoundary>,
+) {
+  vi.stubGlobal("fetch", f.fetch);
+  external.initialURL = initialUrl;
+  const sdk = createProcessSdk();
+  const resolvedUrl = await sdk.linking.getInitialURL();
+  const navState =
+    typeof resolvedUrl === "string"
+      ? sdk.linking.getStateFromPath(
+          sdk.extractPath([], resolvedUrl),
+          sdk.linking.config,
+        )
+      : undefined;
+  const serializedState = JSON.stringify(navState ?? null);
+  const isNotFound = serializedState.includes("+not-found");
+  const actions: unknown[] = [];
+  let tree: Renderer | null = null;
+  if (!isNotFound) {
+    await act(async () => {
+      tree = create(
+        <>
+          <RouterObserver sdk={sdk} actions={actions} />
+          <PassengerAppEntry />
+        </>,
+      ) as unknown as Renderer;
+      await flush();
+    });
+    mounted.push(tree!);
+  }
+  return {
+    sdk,
+    resolvedUrl,
+    navState,
+    serializedState,
+    isNotFound,
+    actions,
+    tree,
+  };
+}
+
+beforeEach(() => {
+  external.urls.clear();
+  external.appStates.clear();
+  external.initialURL = null;
+  external.stored = "";
+  external.writes.length = 0;
+  external.events.length = 0;
+  external.injections.length = 0;
+  external.browserCalls.length = 0;
+  external.browserResults.length = 0;
+  external.sdkBrowser = null;
+  external.sequence = 0;
+  vi.stubGlobal("window", {});
+  vi.stubGlobal("expo", undefined);
+  vi.stubEnv("EXPO_PUBLIC_PASSENGER_MODE", "configured");
+  vi.stubEnv("EXPO_PUBLIC_PASSENGER_API_BASE_URL", BASE);
+  vi.stubEnv("EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI", CALLBACK);
+});
+
+afterEach(async () => {
+  await act(async () => {
+    for (const renderer of mounted.splice(0)) renderer.unmount();
+    await flush();
+  });
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+describe("Cold-start payment 3DS return via real +native-intent, NativePassengerBootstrap, and authenticated owner readback", () => {
+  it(
+    "cold-starts via redirectSystemPath -> NativePassengerBootstrap, restores the same account, and reads back the materialized card after navigating to Payment Methods (retaining the direct-landing gap)",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored = JSON.stringify(PAIR_A);
+      const startSpy = vi.spyOn(NativePassengerRuntime.prototype, "start");
+      const disposeSpy = vi.spyOn(NativePassengerRuntime.prototype, "dispose");
+
+      // Process 1: Passenger A starts bind and launches 3DS browser, then OS kills app.
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      expect(proc1.tree).not.toBeNull();
+      expect(present(proc1.tree!, "native-passenger-application")).toBe(true);
+      const { verifyPending: verifyInProc1 } = await collectAndStartVerify(
+        proc1.tree!,
+        "sim-cold-opaque-token-A",
+      );
+      let proc1VerifySettled = false;
+      void verifyInProc1.then(
+        () => {
+          proc1VerifySettled = true;
+        },
+        () => {
+          proc1VerifySettled = true;
+        },
+      );
+      expect(f.binds()).toHaveLength(1);
+      await killProcess(proc1.tree!);
+      expect(proc1VerifySettled).toBe(false);
+      expect(disposeSpy).toHaveBeenCalledTimes(1);
+
+      // Server completes 3DS binding while the app process is dead.
+      f.state.methodsA = [method("pm_cold_card_A", "4242")];
+
+      // Process 2: OS cold-launches app from the dedicated payment return link.
+      const proc2 = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(
+        [...proc2.sdk.loaded].some((filename) =>
+          filename.endsWith("/app/+native-intent.ts"),
+        ),
+      ).toBe(true);
+      expect(proc2.resolvedUrl).toBe("/");
+      expect(proc2.isNotFound).toBe(false);
+      expect(proc2.serializedState).toContain('"index"');
+      expect(proc2.tree).not.toBeNull();
+
+      // Fresh NativePassengerRuntime instance created and started on cold start.
+      expect(startSpy).toHaveBeenCalledTimes(2);
+      expect(startSpy.mock.contexts[1]).not.toBe(startSpy.mock.contexts[0]);
+      expect(present(proc2.tree!, "native-passenger-application")).toBe(true);
+      expect(f.meGets().at(-1)?.authorization).toBe(
+        `Bearer ${PAIR_A.accessToken}`,
+      );
+
+      // Product gap check: cold return opens Home ("/") rather than landing
+      // directly on Payment Methods; no payment-success is shown on Home.
+      expect(present(proc2.tree!, "app-nav-account")).toBe(true);
+      expect(present(proc2.tree!, "payment-refresh")).toBe(false);
+      expect(present(proc2.tree!, "payment-method-pm_cold_card_A")).toBe(false);
+      expect(present(proc2.tree!, "payment-success")).toBe(false);
+
+      // Passenger navigates Account -> Payment Methods in the restored session
+      // and sees the same-account card read back from authenticated GET.
+      const getsBeforePaymentNav = f.methodGets().length;
+      await press(proc2.tree!, "app-nav-account");
+      await press(proc2.tree!, "app-nav-payment");
+      expect(f.methodGets().length).toBe(getsBeforePaymentNav + 1);
+      expect(f.methodGets().at(-1)?.authorization).toBe(
+        `Bearer ${PAIR_A.accessToken}`,
+      );
+      expect(present(proc2.tree!, "payment-method-pm_cold_card_A")).toBe(true);
+      expect(present(proc2.tree!, "payment-default-pm_cold_card_A")).toBe(true);
+      expect(present(proc2.tree!, "payment-success")).toBe(false);
+      expect(f.binds()).toHaveLength(1);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "reproduces the lost-pending gap when OS kills an active 3DS bind before server materialization, then reads back via manual refresh without duplicate POST",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored = JSON.stringify(PAIR_A);
+      f.state.methodsA = [];
+      const startSpy = vi.spyOn(NativePassengerRuntime.prototype, "start");
+      const disposeSpy = vi.spyOn(NativePassengerRuntime.prototype, "dispose");
+
+      // Process 1: Passenger A runs formal card bind and launches 3DS browser.
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      expect(proc1.tree).not.toBeNull();
+      expect(present(proc1.tree!, "native-passenger-application")).toBe(true);
+      const { verifyPending: verifyInProc1 } = await collectAndStartVerify(
+        proc1.tree!,
+        "sim-cold-opaque-token-pending-A",
+      );
+      let proc1VerifySettled = false;
+      void verifyInProc1.then(
+        () => {
+          proc1VerifySettled = true;
+        },
+        () => {
+          proc1VerifySettled = true;
+        },
+      );
+
+      // Confirm active pending/outstanding state before OS kill while browser has not returned.
+      expect(f.binds()).toHaveLength(1);
+      expect(present(proc1.tree!, "payment-outstanding")).toBe(true);
+      expect(present(proc1.tree!, "payment-pending")).toBe(true);
+      expect(present(proc1.tree!, "payment-success")).toBe(false);
+      expect(external.browserResults).toHaveLength(0);
+      expect(proc1VerifySettled).toBe(false);
+
+      // OS terminates the app process while retaining same-account SecureStore.
+      await killProcess(proc1.tree!);
+      expect(proc1VerifySettled).toBe(false);
+      expect(external.browserResults).toHaveLength(0);
+      expect(disposeSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(external.stored)).toEqual(PAIR_A);
+
+      // Server still has no materialized card across cold return and opening Payment Methods.
+      expect(f.state.methodsA).toEqual([]);
+      const proc2 = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(proc2.resolvedUrl).toBe("/");
+      expect(proc2.isNotFound).toBe(false);
+      expect(proc2.serializedState).toContain('"index"');
+      expect(proc2.tree).not.toBeNull();
+      expect(startSpy).toHaveBeenCalledTimes(2);
+      expect(startSpy.mock.contexts[1]).not.toBe(startSpy.mock.contexts[0]);
+      expect(present(proc2.tree!, "native-passenger-application")).toBe(true);
+      expect(f.meGets().at(-1)?.authorization).toBe(
+        `Bearer ${PAIR_A.accessToken}`,
+      );
+      expect(present(proc2.tree!, "app-nav-account")).toBe(true);
+      expect(present(proc2.tree!, "payment-refresh")).toBe(false);
+      expect(present(proc2.tree!, "payment-pending")).toBe(false);
+      expect(present(proc2.tree!, "payment-empty")).toBe(false);
+      expect(present(proc2.tree!, "payment-success")).toBe(false);
+
+      // Navigating Account -> Payment Methods reads same-account GET with empty methodsA.
+      // Product gap 2: in-memory outstanding pending state was lost on OS kill, so UI
+      // falls back to payment-empty (without payment-pending) and never shows false payment-success.
+      const getsBeforePaymentNav = f.methodGets().length;
+      await press(proc2.tree!, "app-nav-account");
+      await press(proc2.tree!, "app-nav-payment");
+      expect(f.methodGets().length).toBe(getsBeforePaymentNav + 1);
+      expect(f.methodGets().at(-1)?.authorization).toBe(
+        `Bearer ${PAIR_A.accessToken}`,
+      );
+      expect(present(proc2.tree!, "payment-empty")).toBe(true);
+      expect(present(proc2.tree!, "payment-pending")).toBe(false);
+      expect(present(proc2.tree!, "payment-outstanding")).toBe(false);
+      expect(present(proc2.tree!, "payment-success")).toBe(false);
+      expect(f.binds()).toHaveLength(1);
+
+      // Once backend materializes the card, manual refresh reads it back without duplicate POST.
+      f.state.methodsA = [method("pm_cold_pending_settled_A", "5678")];
+      const getsBeforeRefresh = f.methodGets().length;
+      await press(proc2.tree!, "payment-refresh");
+      expect(f.methodGets().length).toBe(getsBeforeRefresh + 1);
+      expect(f.methodGets().at(-1)?.authorization).toBe(
+        `Bearer ${PAIR_A.accessToken}`,
+      );
+      expect(
+        present(proc2.tree!, "payment-method-pm_cold_pending_settled_A"),
+      ).toBe(true);
+      expect(
+        present(proc2.tree!, "payment-default-pm_cold_pending_settled_A"),
+      ).toBe(true);
+      expect(present(proc2.tree!, "payment-empty")).toBe(false);
+      expect(present(proc2.tree!, "payment-success")).toBe(false);
+      expect(f.binds()).toHaveLength(1);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "refreshes an expired access token on cold start before reading payment methods, never treats ?ecpay_3ds=completed|failed|unknown as binding proof, and preserves cold/warm URI isolation",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored = JSON.stringify(PAIR_A);
+      f.state.rejectAccessAOnce = true;
+      f.state.methodsA = [];
+
+      const proc = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(proc.resolvedUrl).toBe("/");
+      expect(proc.isNotFound).toBe(false);
+      expect(proc.tree).not.toBeNull();
+
+      // Refresh persisted PAIR_A2 before retrying /me and loading methods.
+      expect(f.refreshes()).toHaveLength(1);
+      expect(JSON.parse(f.refreshes()[0]!.body ?? "{}")).toEqual({
+        refreshToken: PAIR_A.refreshToken,
+      });
+      expect(f.refreshes()[0]?.authorization).toBeNull();
+      expect(JSON.parse(external.stored)).toEqual(PAIR_A2);
+      expect(external.writes).toContainEqual(PAIR_A2);
+      const initialExpiredMeIndex = external.events.indexOf(
+        `http:GET:/api/passenger-app/me:Bearer ${PAIR_A.accessToken}`,
+      );
+      const refreshEventIndex = external.events.indexOf(
+        "http:POST:/api/passenger-app/auth/refresh:none",
+      );
+      const persistA2Index = external.events.indexOf(
+        `persist:drts.passenger.session.v1:${PAIR_A2.accessToken}`,
+      );
+      const firstA2MeIndex = external.events.indexOf(
+        `http:GET:/api/passenger-app/me:Bearer ${PAIR_A2.accessToken}`,
+      );
+      const firstA2MethodsIndex = external.events.indexOf(
+        `http:GET:${METHODS}:Bearer ${PAIR_A2.accessToken}`,
+      );
+      expect(initialExpiredMeIndex).toBeGreaterThanOrEqual(0);
+      expect(refreshEventIndex).toBeGreaterThanOrEqual(0);
+      expect(persistA2Index).toBeGreaterThanOrEqual(0);
+      expect(firstA2MeIndex).toBeGreaterThanOrEqual(0);
+      expect(firstA2MethodsIndex).toBeGreaterThanOrEqual(0);
+      expect(initialExpiredMeIndex).toBeLessThan(refreshEventIndex);
+      expect(refreshEventIndex).toBeLessThan(persistA2Index);
+      expect(persistA2Index).toBeLessThan(firstA2MeIndex);
+      expect(persistA2Index).toBeLessThan(firstA2MethodsIndex);
+      expect(firstA2MeIndex).toBeLessThan(firstA2MethodsIndex);
+
+      // Navigate to Payment Methods while server still has no card (no-bind query-param baseline):
+      // ?ecpay_3ds=completed alone must NOT show payment-success or payment-pending.
+      const getsBeforePaymentNav = f.methodGets().length;
+      await press(proc.tree!, "app-nav-account");
+      await press(proc.tree!, "app-nav-payment");
+      expect(f.methodGets().length).toBe(getsBeforePaymentNav + 1);
+      expect(f.methodGets().at(-1)?.authorization).toBe(
+        `Bearer ${PAIR_A2.accessToken}`,
+      );
+      const paymentNavMethodGetIndex = external.events.lastIndexOf(
+        `http:GET:${METHODS}:Bearer ${PAIR_A2.accessToken}`,
+      );
+      expect(paymentNavMethodGetIndex).toBeGreaterThan(firstA2MethodsIndex);
+      expect(persistA2Index).toBeLessThan(paymentNavMethodGetIndex);
+      expect(
+        f
+          .methodGets()
+          .every(
+            (call) => call.authorization === `Bearer ${PAIR_A2.accessToken}`,
+          ),
+      ).toBe(true);
+      expect(present(proc.tree!, "payment-empty")).toBe(true);
+      expect(present(proc.tree!, "payment-success")).toBe(false);
+      expect(present(proc.tree!, "payment-pending")).toBe(false);
+
+      // Once backend settles, manual refresh reads with refreshed PAIR_A2.
+      f.state.methodsA = [method("pm_cold_delayed_A", "5678")];
+      await press(proc.tree!, "payment-refresh");
+      expect(f.methodGets().at(-1)?.authorization).toBe(
+        `Bearer ${PAIR_A2.accessToken}`,
+      );
+      expect(present(proc.tree!, "payment-method-pm_cold_delayed_A")).toBe(
+        true,
+      );
+      expect(f.binds()).toHaveLength(0);
+
+      // Failed and unknown query params also rewrite cold-start to "/" without
+      // treating URL params as payment success when server list is empty.
+      await killProcess(proc.tree!);
+      f.state.methodsA = [];
+      for (const status of ["failed", "unknown"] as const) {
+        const nextProc = await coldStartWithInitialUrl(
+          `${PAYMENT_RETURN}?ecpay_3ds=${status}`,
+          f,
+        );
+        expect(nextProc.resolvedUrl).toBe("/");
+        expect(nextProc.isNotFound).toBe(false);
+        await press(nextProc.tree!, "app-nav-account");
+        await press(nextProc.tree!, "app-nav-payment");
+        expect(present(nextProc.tree!, "payment-empty")).toBe(true);
+        expect(present(nextProc.tree!, "payment-success")).toBe(false);
+        await killProcess(nextProc.tree!);
+      }
+
+      // Unrelated cold URLs stay untouched (resolve to +not-found) and warm
+      // payment return continues to return "" while demo mode passes through.
+      for (const unrelated of [
+        `${PAYMENT_RETURN}-other?ecpay_3ds=completed`,
+        `${CALLBACK}?code=cold-code&state=cold-state`,
+      ]) {
+        const sdk = createProcessSdk();
+        external.initialURL = unrelated;
+        const resolved = await sdk.linking.getInitialURL();
+        expect(resolved).toBe(unrelated);
+        const state = sdk.linking.getStateFromPath(
+          sdk.extractPath([], String(resolved)),
+          sdk.linking.config,
+        );
+        expect(JSON.stringify(state)).toContain("+not-found");
+      }
+
+      expect(
+        redirectSystemPath({
+          path: `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+          initial: false,
+        }),
+      ).toBe("");
+      vi.stubEnv("EXPO_PUBLIC_PASSENGER_MODE", "demo");
+      expect(
+        redirectSystemPath({
+          path: `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+          initial: true,
+        }),
+      ).toBe(`${PAYMENT_RETURN}?ecpay_3ds=completed`);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "lands on login without reading payment methods or showing binding success when cold-started unauthenticated or with a revoked session",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      f.state.methodsA = [method("pm_must_not_leak_unauth", "4242")];
+
+      // Case A: Empty SecureStore on cold payment return.
+      const unauthProc = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(unauthProc.resolvedUrl).toBe("/");
+      expect(unauthProc.isNotFound).toBe(false);
+      expect(unauthProc.tree).not.toBeNull();
+      expect(present(unauthProc.tree!, "app-login")).toBe(true);
+      expect(present(unauthProc.tree!, "native-passenger-application")).toBe(
+        false,
+      );
+      expect(present(unauthProc.tree!, "payment-success")).toBe(false);
+      expect(
+        present(unauthProc.tree!, "payment-method-pm_must_not_leak_unauth"),
+      ).toBe(false);
+      expect(f.meGets()).toHaveLength(0);
+      expect(f.methodGets()).toHaveLength(0);
+      await killProcess(unauthProc.tree!);
+
+      // Case B: Revoked/invalid tokens in SecureStore (401 on /me and /auth/refresh).
+      external.stored = JSON.stringify(PAIR_A);
+      f.state.revokeA = true;
+      const revokedProc = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(revokedProc.resolvedUrl).toBe("/");
+      expect(revokedProc.tree).not.toBeNull();
+      expect(present(revokedProc.tree!, "app-login")).toBe(true);
+      expect(present(revokedProc.tree!, "native-passenger-application")).toBe(
+        false,
+      );
+      expect(present(revokedProc.tree!, "payment-success")).toBe(false);
+      expect(external.stored).toBe("");
+      expect(f.methodGets()).toHaveLength(0);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "isolates payment methods to the restored account on cold start after account switch and after logout",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      f.state.methodsA = [method("pm_account_A_card", "4242")];
+      f.state.methodsB = [method("pm_account_B_card", "9999")];
+
+      // Process 1: Account A views its card, then OS terminates the process.
+      external.stored = JSON.stringify(PAIR_A);
+      const procA = await coldStartWithInitialUrl(null, f);
+      await press(procA.tree!, "app-nav-account");
+      await press(procA.tree!, "app-nav-payment");
+      expect(present(procA.tree!, "payment-method-pm_account_A_card")).toBe(
+        true,
+      );
+      await killProcess(procA.tree!);
+
+      // Account switches to B before the cold payment return arrives.
+      external.stored = JSON.stringify(PAIR_B);
+      const methodGetsBeforeSwitch = f.methodGets().length;
+      const procB = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(procB.resolvedUrl).toBe("/");
+      expect(present(procB.tree!, "native-passenger-application")).toBe(true);
+      expect(f.meGets().at(-1)?.authorization).toBe(
+        `Bearer ${PAIR_B.accessToken}`,
+      );
+
+      await press(procB.tree!, "app-nav-account");
+      await press(procB.tree!, "app-nav-payment");
+      const procBMethodGets = f.methodGets().slice(methodGetsBeforeSwitch);
+      expect(procBMethodGets.length).toBeGreaterThanOrEqual(2);
+      expect(
+        procBMethodGets.every(
+          (call) => call.authorization === `Bearer ${PAIR_B.accessToken}`,
+        ),
+      ).toBe(true);
+      expect(present(procB.tree!, "payment-method-pm_account_B_card")).toBe(
+        true,
+      );
+      expect(present(procB.tree!, "payment-method-pm_account_A_card")).toBe(
+        false,
+      );
+      expect(present(procB.tree!, "payment-success")).toBe(false);
+
+      // Logout clears SecureStore; a subsequent cold payment return stays on login.
+      await press(procB.tree!, "app-nav-account");
+      await press(procB.tree!, "account-logout");
+      expect(external.stored).toBe("");
+      expect(present(procB.tree!, "app-login")).toBe(true);
+      await killProcess(procB.tree!);
+
+      const methodGetsBeforeLogoutCold = f.methodGets().length;
+      const procAfterLogout = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(procAfterLogout.resolvedUrl).toBe("/");
+      expect(present(procAfterLogout.tree!, "app-login")).toBe(true);
+      expect(
+        present(procAfterLogout.tree!, "payment-method-pm_account_B_card"),
+      ).toBe(false);
+      expect(present(procAfterLogout.tree!, "payment-success")).toBe(false);
+      expect(f.methodGets()).toHaveLength(methodGetsBeforeLogoutCold);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+});

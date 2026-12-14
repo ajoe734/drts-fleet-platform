@@ -792,12 +792,6 @@ function buildRevenuePageAvailableActions(ctx: {
       enabled: true,
       riskLevel: "low",
     }),
-    makeDescriptor({
-      action: "export",
-      enabled: false,
-      disabledReasonCode: "phase1_no_export",
-      riskLevel: "low",
-    }),
   ];
 }
 
@@ -1201,6 +1195,11 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
             {renderHeaderAction(descriptor)}
           </Fragment>
         ))}
+        <span title={t("revenue.action.exportDisabled", locale)}>
+          <Btn theme={theme} icon="ext" disabled>
+            {t("revenue.action.export", locale)}
+          </Btn>
+        </span>
       </>
     );
   }
@@ -1251,17 +1250,6 @@ export default async function RevenuePage({ searchParams }: RevenuePageProps) {
         // unavailable so the disabled reason is visible.
         return descriptor.enabled ? null : (
           <Btn key={descriptor.action} theme={theme} icon="filter" disabled>
-            {label}
-          </Btn>
-        );
-      case "export":
-        return (
-          <Btn
-            key={descriptor.action}
-            theme={theme}
-            icon="ext"
-            disabled={!descriptor.enabled}
-          >
             {label}
           </Btn>
         );

@@ -8,8 +8,10 @@ import {
   type VoiceCapabilityTokenClaims,
   type VoiceOperationReceiptView,
   type VoiceProposalEffect,
+  type VoiceResolvedLocation,
   type VoiceToolErrorCode,
   type VoiceToolExecutionResult,
+  voiceToolErrorCodeSchema,
 } from "@drts/contracts";
 import { ApiRequestError } from "../../common/api-envelope";
 import { GeoService } from "../geo/geo.service";
@@ -19,6 +21,12 @@ import {
   type ConversationalLocationTaskState,
   type ResolveLocationToolInput,
 } from "../geo/voice-location.service";
+import { newVoiceOrderDefaults } from "../owned-mobility/voice-order-preparation";
+import {
+  DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS,
+  OwnedMobilityRepository,
+  normalizePhoneForOwnershipMatch,
+} from "../owned-mobility/owned-mobility.repository";
 import { OwnedMobilityService } from "../owned-mobility/owned-mobility.service";
 import { ComplaintService } from "../complaint/complaint.service";
 import { PaymentRefundService } from "../passenger-app/payment/payment-refund.service";
@@ -36,7 +44,13 @@ import {
   VoiceBookingRepository,
   type VoiceProposalRecord,
   type VoiceQueryExecutor,
+  type VoiceSessionRecord,
 } from "./voice-booking.repository";
+import {
+  CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION,
+  VoiceBookingAuthorizationService,
+  resolveSessionConversationMode,
+} from "./voice-booking-authorization.service";
 import { VoiceBookingDraftService } from "./voice-booking-draft.service";
 import { VoiceBookingCommandService } from "./voice-booking-command.service";
 import { recordBookingAuditAndEnqueueFollowUp } from "./voice-command-runner.service";
@@ -52,6 +66,7 @@ import {
   encryptDialogueSnapshotContent,
   resolveDialogueSnapshotEncryptionKey,
 } from "./voice-dialogue-snapshot-crypto";
+import { readFinalizedCallRecording } from "./voice-recording-context";
 import { VoiceSessionRepository } from "./voice-session.repository";
 import { VoiceSessionService } from "./voice-session.service";
 import type { VoiceToolDomainPorts } from "./voice-tool-gateway.service";
@@ -350,6 +365,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     private readonly domain?: {
       locationService?: VoiceLocationService;
       ownedMobility?: OwnedMobilityService;
+      ownedMobilityRepository?: OwnedMobilityRepository;
       complaints?: ComplaintService;
       paymentRefund?: PaymentRefundService;
       otp?: PassengerOtpService;
@@ -658,6 +674,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
+    if (typeof repo.findSessionById === "function") {
+      const session = await repo.findSessionById(sid);
+      const modeCheck = this.checkSessionAllowsVerificationPurpose(
+        session,
+        args.purpose,
+      );
+      if (!modeCheck.ok) {
+        return this.rejected(
+          "begin_identity_verification",
+          modeCheck.errorCode,
+          modeCheck.message,
+          corr,
+          modeCheck.data,
+        );
+      }
+    }
+
     let destination = "";
     if (args.target.kind === "claimed_contact") {
       destination = args.target.phone;
@@ -677,6 +710,17 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           "begin_identity_verification",
           "RESOURCE_NOT_ACCESSIBLE",
           "Unmasked verified contact destination is not available in this session.",
+          corr,
+        );
+      }
+      if (
+        matched.purpose === "callback_contact" &&
+        args.purpose !== "callback_contact"
+      ) {
+        return this.rejected(
+          "begin_identity_verification",
+          "RESOURCE_NOT_ACCESSIBLE",
+          "Callback-only contact reference cannot be escalated to booking, case, or refund access.",
           corr,
         );
       }
@@ -740,7 +784,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       destination,
       maskedDestination,
       expiresAt,
-      resourceRefs: [...context.authorizedOrderIds],
+      resourceRefs: [],
     };
 
     const repoAny = repo as unknown as {
@@ -841,6 +885,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
+    if (typeof repo.findSessionById === "function") {
+      const session = await repo.findSessionById(sid);
+      const modeCheck = this.checkSessionAllowsVerificationPurpose(
+        session,
+        challenge.purpose,
+      );
+      if (!modeCheck.ok) {
+        return this.rejected(
+          "complete_identity_verification",
+          modeCheck.errorCode,
+          modeCheck.message,
+          corr,
+          modeCheck.data,
+        );
+      }
+    }
+
     try {
       await otpService.verify(
         {
@@ -863,24 +924,153 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     await this.consumePendingChallenge(repo, sid, args.challenge_ref, corr);
 
     const isCallbackOnly = challenge.purpose === "callback_contact";
-    const grantRef = `grant_${randomUUID().slice(0, 12)}`;
+    let grantPlans: Array<{
+      actorRole: "passenger" | "booker" | "callback_recipient";
+      allowedResourceRefs: string[];
+    }> = [
+      {
+        actorRole: isCallbackOnly ? "callback_recipient" : "passenger",
+        allowedResourceRefs: [],
+      },
+    ];
+    if (!isCallbackOnly) {
+      const authService = new VoiceBookingAuthorizationService(
+        repo,
+        this.domain?.ownedMobilityRepository,
+      );
+      const dbBackedRepo =
+        typeof repo.isEnabled === "function" &&
+        repo.isEnabled() &&
+        typeof (repo as unknown as { withTransaction?: unknown })
+          .withTransaction === "function";
+      const dbBackedOwnedRepo =
+        typeof this.domain?.ownedMobilityRepository?.isEnabled === "function" &&
+        this.domain.ownedMobilityRepository.isEnabled();
+      const fallbackOrders =
+        !dbBackedRepo &&
+        !dbBackedOwnedRepo &&
+        typeof this.domain?.ownedMobility?.listOrdersForRead === "function"
+          ? await this.domain.ownedMobility
+              .listOrdersForRead(undefined, {
+                createdSince: new Date(
+                  Date.now() - DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS * 86_400_000,
+                ),
+              })
+              .catch(() => [])
+          : undefined;
+      const resolved =
+        await authService.resolveAuthorizedHistoricalOrdersForVerifiedPhone({
+          voiceSessionId: sid,
+          resourceScopeId: context.claims.resourceScopeId,
+          verifiedPhone: challenge.destination,
+          purpose: challenge.purpose,
+          verifiedScopeFallback: context.verifiedCallScope?.resourceScope ?? null,
+          ...(this.domain?.ownedMobilityRepository
+            ? { ownedMobilityRepository: this.domain.ownedMobilityRepository }
+            : {}),
+          ...(fallbackOrders ? { fallbackOrders } : {}),
+        });
+      const rolePlans: typeof grantPlans = [];
+      if (resolved.orderIdsByRole.passenger.length > 0) {
+        rolePlans.push({
+          actorRole: "passenger",
+          allowedResourceRefs: resolved.orderIdsByRole.passenger,
+        });
+      }
+      if (resolved.orderIdsByRole.booker.length > 0) {
+        rolePlans.push({
+          actorRole: "booker",
+          allowedResourceRefs: resolved.orderIdsByRole.booker,
+        });
+      }
+      if (rolePlans.length > 0) {
+        grantPlans = rolePlans;
+      }
+    }
+
+    const normalizedSubjectPhone =
+      normalizePhoneForOwnershipMatch(challenge.destination) ||
+      challenge.destination;
+    const subjectRef = isCallbackOnly
+      ? null
+      : `pax_${hashPayload(normalizedSubjectPhone).slice(0, 12)}`;
     const contactRef = `cref_${randomUUID().slice(0, 12)}`;
     const expiresAt = new Date(Date.now() + 1_800_000).toISOString();
-    const grant = await repo.createIdentityGrant({
-      grantRef,
-      voiceSessionId: sid,
-      purpose: challenge.purpose,
-      subjectRef: isCallbackOnly
-        ? null
-        : `pax_${hashPayload(challenge.destination).slice(0, 12)}`,
-      actorRole: isCallbackOnly ? "callback_recipient" : "passenger",
-      contactRef,
-      maskedDestination: challenge.maskedDestination,
-      verifiedMethod: challenge.method,
-      accountVerified: !isCallbackOnly,
-      allowedResourceRefs: isCallbackOnly ? [] : challenge.resourceRefs,
-      expiresAt,
-    });
+    const createPlannedGrants = async (tx?: VoiceQueryExecutor) => {
+      const created = [];
+      for (const plan of grantPlans) {
+        const grantRef = `grant_${randomUUID().slice(0, 12)}`;
+        const grantInput = {
+          grantRef,
+          voiceSessionId: sid,
+          purpose: challenge.purpose,
+          subjectRef,
+          actorRole: plan.actorRole,
+          contactRef,
+          maskedDestination: challenge.maskedDestination,
+          verifiedMethod: challenge.method,
+          accountVerified: !isCallbackOnly,
+          allowedResourceRefs: plan.allowedResourceRefs,
+          expiresAt,
+        };
+        const stored = tx
+          ? await repo.createIdentityGrant(grantInput, tx)
+          : await repo.createIdentityGrant(grantInput);
+        created.push(stored);
+      }
+      return created;
+    };
+    const dbBackedForGrantTx =
+      typeof repo.isEnabled === "function" &&
+      repo.isEnabled() &&
+      typeof (repo as unknown as { withTransaction?: unknown })
+        .withTransaction === "function";
+    const txResult = dbBackedForGrantTx
+      ? await repo.withTransaction(async (tx) => {
+          await tx.query(
+            "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+            [sid],
+          );
+          const liveSession = await repo.findSessionById(sid, tx);
+          const modeCheck = this.checkSessionAllowsVerificationPurpose(
+            liveSession,
+            challenge.purpose,
+          );
+          if (!modeCheck.ok) {
+            return { ok: false as const, check: modeCheck };
+          }
+          return {
+            ok: true as const,
+            grants: await createPlannedGrants(tx),
+          };
+        })
+      : await (async () => {
+          if (typeof repo.findSessionById === "function") {
+            const liveSession = await repo.findSessionById(sid);
+            const modeCheck = this.checkSessionAllowsVerificationPurpose(
+              liveSession,
+              challenge.purpose,
+            );
+            if (!modeCheck.ok) {
+              return { ok: false as const, check: modeCheck };
+            }
+          }
+          return {
+            ok: true as const,
+            grants: await createPlannedGrants(),
+          };
+        })();
+    if (!txResult.ok) {
+      return this.rejected(
+        "complete_identity_verification",
+        txResult.check.errorCode,
+        txResult.check.message,
+        corr,
+        txResult.check.data,
+      );
+    }
+    const createdGrants = txResult.grants;
+    const primaryGrant = createdGrants[0]!;
     await this.storeVerifiedContactDestination(
       repo,
       sid,
@@ -892,12 +1082,22 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     return this.ok(
       "complete_identity_verification",
       {
-        grant_ref: grant.grantRef,
-        purpose: grant.purpose,
-        contact_ref: grant.contactRef,
-        masked_destination: grant.maskedDestination,
-        account_verified: grant.accountVerified,
-        expires_at: grant.expiresAt,
+        grant_ref: primaryGrant.grantRef,
+        ...(createdGrants.length > 1
+          ? {
+              grant_refs: createdGrants.map((g) => g.grantRef),
+              grants: createdGrants.map((g) => ({
+                grant_ref: g.grantRef,
+                actor_role: g.actorRole,
+              })),
+            }
+          : {}),
+        purpose: primaryGrant.purpose,
+        actor_role: primaryGrant.actorRole,
+        contact_ref: primaryGrant.contactRef,
+        masked_destination: primaryGrant.maskedDestination,
+        account_verified: primaryGrant.accountVerified,
+        expires_at: primaryGrant.expiresAt,
       },
       corr,
     );
@@ -1081,6 +1281,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   ): Promise<VoiceToolExecutionResult> {
     const corr = context.trustedContext.executionRef;
     if (context.authorizedOrderIds.length === 0) {
+      const repo = this.booking?.repository;
+      const hasActiveBookingGrant =
+        repo && typeof repo.listActiveIdentityGrants === "function"
+          ? (
+              await repo.listActiveIdentityGrants(
+                context.claims.voiceSessionId,
+                "booking_access",
+              )
+            ).some(
+              (g) =>
+                g.purpose === "booking_access" &&
+                !g.revokedAt &&
+                (!g.expiresAt || Date.parse(g.expiresAt) > Date.now()),
+            )
+          : false;
+      if (hasActiveBookingGrant) {
+        return this.ok("list_bookings", { bookings: [] }, corr);
+      }
       return {
         tool: "list_bookings",
         outcome: "needs_identity",
@@ -1206,6 +1424,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+    const scope = await repo.findResourceScopeById(
+      context.claims.resourceScopeId,
+    );
+    if (!scope)
+      return this.unavailable(
+        "prepare_booking",
+        "Resource scope unavailable.",
+        corr,
+      );
 
     const taskRef =
       args.task_ref ??
@@ -1245,6 +1472,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
     const payload = {
       taskRef,
+      qualificationScope: {
+        resourceScopeId: scope.scopeId,
+        scopeVersion: scope.version,
+      },
       pickupLocation: pickupLoc,
       dropoffLocation: dropoffLoc,
       timing: args.timing,
@@ -1278,7 +1509,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       payload,
       payloadHash,
       resourceVersions: {},
-      policyVersion: `scope-v${context.claims.routeProfileVersion}`,
+      policyVersion: `scope-v${scope.version}`,
       locationEvidenceRefs: [
         args.pickup_location_ref,
         args.dropoff_location_ref,
@@ -1329,6 +1560,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+    const prepareAuth = await new VoiceBookingAuthorizationService(
+      repo,
+      this.domain?.ownedMobilityRepository,
+    ).resolveOrderMutationAuthorization({
+      voiceSessionId: context.claims.voiceSessionId,
+      resourceScopeId: context.claims.resourceScopeId,
+      orderId: args.booking_ref,
+    });
+    if (
+      !prepareAuth.authorized &&
+      typeof repo.isEnabled === "function" &&
+      repo.isEnabled()
+    ) {
+      return this.rejected(
+        "prepare_booking_change",
+        "RESOURCE_NOT_ACCESSIBLE",
+        "Order is not accessible in this session.",
+        corr,
+      );
+    }
     const order = await this.domain.ownedMobility
       .getOrderForRead(args.booking_ref)
       .catch(() => null);
@@ -1348,6 +1599,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+
+    const scope = await repo.findResourceScopeById(
+      context.claims.resourceScopeId,
+    );
+    if (!scope)
+      return this.unavailable(
+        "prepare_booking_change",
+        "Resource scope unavailable.",
+        corr,
+      );
 
     const taskRef =
       args.task_ref ??
@@ -1404,6 +1665,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const payload = {
       bookingRef: args.booking_ref,
       changes: args.changes,
+      qualificationScope: {
+        resourceScopeId: scope.scopeId,
+        scopeVersion: scope.version,
+      },
       expectedAggregateVersion: order.aggregateVersion ?? 1,
     };
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
@@ -1432,6 +1697,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         [args.booking_ref]: String(order.aggregateVersion ?? 1),
       },
       policyVersion: `order-v${order.aggregateVersion ?? 1}`,
+      identityGrantRef: prepareAuth.authorized ? prepareAuth.grantRef : null,
       locationEvidenceRefs: [
         ...(args.changes.pickup_location_ref
           ? [args.changes.pickup_location_ref]
@@ -1480,6 +1746,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
     if (!context.authorizedOrderIds.includes(args.booking_ref)) {
+      return this.rejected(
+        "prepare_booking_cancellation",
+        "RESOURCE_NOT_ACCESSIBLE",
+        "Order is not accessible in this session.",
+        corr,
+      );
+    }
+    const prepareAuth = await new VoiceBookingAuthorizationService(
+      repo,
+      this.domain?.ownedMobilityRepository,
+    ).resolveOrderMutationAuthorization({
+      voiceSessionId: context.claims.voiceSessionId,
+      resourceScopeId: context.claims.resourceScopeId,
+      orderId: args.booking_ref,
+    });
+    if (
+      !prepareAuth.authorized &&
+      typeof repo.isEnabled === "function" &&
+      repo.isEnabled()
+    ) {
       return this.rejected(
         "prepare_booking_cancellation",
         "RESOURCE_NOT_ACCESSIBLE",
@@ -1564,6 +1850,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         [args.booking_ref]: String(order.aggregateVersion ?? 1),
       },
       policyVersion: `cancel-policy-v1:${order.runtimeProfileCode}`,
+      identityGrantRef: prepareAuth.authorized ? prepareAuth.grantRef : null,
       locationEvidenceRefs: [],
       amountMinor: evaluation.feeMinor,
       currency: "TWD",
@@ -2291,6 +2578,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           message: "OwnedMobilityService unavailable.",
         };
       }
+      if (typeof this.booking?.drafts?.qualifyResolved !== "function") {
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
+          message: "Booking qualification service unavailable.",
+        };
+      }
       if (!assertedCallerPhone) {
         return {
           ok: false,
@@ -2301,10 +2595,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       const orderId = `ord_v_${randomUUID().slice(0, 12)}`;
       const payload = proposal.payload;
-      const pickupLoc =
-        payload.pickupLocation as BookingQualification["pickup"];
-      const dropoffLoc =
-        payload.dropoffLocation as BookingQualification["dropoff"];
+      const [pickupRef, dropoffRef] = proposal.locationEvidenceRefs;
+      if (!pickupRef || !dropoffRef)
+        return {
+          ok: false,
+          errorCode: "LOCATION_AMBIGUOUS",
+          message: "Pickup and dropoff location evidence is required.",
+        };
+      const [pickupLoc, dropoffLoc] = await Promise.all([
+        repo.findResolvedLocationByRef(sid, pickupRef, tx),
+        repo.findResolvedLocationByRef(sid, dropoffRef, tx),
+      ]);
+      if (!pickupLoc || !dropoffLoc)
+        return {
+          ok: false,
+          errorCode: "LOCATION_AMBIGUOUS",
+          message:
+            "Resolve eligible pickup and dropoff locations again before confirmation.",
+        };
       const timing = payload.timing as
         | { mode: "on_demand" }
         | { mode: "scheduled"; pickup_at: string; time_zone: string };
@@ -2331,115 +2639,146 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         reservationWindowStart = scheduledWindow.requestedAtIso;
         reservationWindowEnd = scheduledWindow.windowEndIso;
       }
-      const requirements: BookingRequirements = {
-        passengerCount: Number(payload.passengerCount ?? 1),
-        luggageCount: Number(payload.luggageCount ?? 0),
-        luggageSize:
-          (payload.luggageSize as "standard" | "oversized") ?? "standard",
-        requiredCapabilities:
-          (payload.requiredCapabilities as Array<
-            "wheelchair" | "child_seat"
-          >) ?? [],
-        bookerContact: { name: "Voice Caller", phone: dialPhone },
-        passengerContact: { name: "Voice Caller", phone: dialPhone },
-        driverContactRole: "passenger",
-        policyVersion: proposal.policyVersion,
-        validationReference: proposal.proposalRef,
+      let qualifyResult: {
+        bookingRequirements: BookingRequirements;
+        bookingQualification: BookingQualification;
       };
-      const serviceProductCode = isScheduled
-        ? "taxi_reservation"
-        : "taxi_realtime";
-      const draftAreas = (
-        this.booking?.drafts as unknown as
-          | {
-              areas?: {
-                evaluate?: (cmd: {
-                  serviceProductType: BookingQualification["serviceProductCode"];
-                  pickup: BookingQualification["pickup"]["address"];
-                  dropoff: BookingQualification["dropoff"]["address"];
-                  requestedAt: string;
-                }) => BookingQualification["serviceArea"];
-              };
-            }
-          | undefined
-      )?.areas;
-      if (typeof draftAreas?.evaluate !== "function") {
+      try {
+        qualifyResult = await this.booking!.drafts.qualifyResolved(
+          sid,
+          {
+            pickup: pickupLoc as unknown as VoiceResolvedLocation,
+            dropoff: dropoffLoc as unknown as VoiceResolvedLocation,
+            expectedScope: payload.qualificationScope as {
+              resourceScopeId: string;
+              scopeVersion: number;
+            },
+            timingMode: timing.mode,
+            requestedAt: requestedAtIso,
+            timeZone: "Asia/Taipei",
+            requirements: {
+              passengerCount: Number(payload.passengerCount ?? 1),
+              luggageCount: Number(payload.luggageCount ?? 0),
+              luggageSize:
+                (payload.luggageSize as "standard" | "oversized") ?? "standard",
+              requiredCapabilities:
+                (payload.requiredCapabilities as Array<
+                  "wheelchair" | "child_seat"
+                >) ?? [],
+              bookerContact: { name: "Voice Caller", phone: dialPhone },
+              passengerContact: { name: "Voice Caller", phone: dialPhone },
+              driverContactRole: "passenger",
+            },
+            productPreference:
+              (payload.productPreference as string | null | undefined) ?? null,
+          },
+          tx,
+        );
+      } catch (err) {
+        const mapped = this.mapQualificationError(err);
+        if (mapped) return mapped;
+        throw err;
+      }
+      const requirements = qualifyResult.bookingRequirements;
+      const qualification = qualifyResult.bookingQualification;
+      // VOICE-R03-QUALIFICATION-REQUALIFY-20261210 user decision
+      // (2026-12-11): the follow-up enqueue below (command receipt, booking
+      // audit, dispatch) must never be silently skipped once the order is
+      // written -- a confirmation that cannot enqueue dispatch is a hard
+      // failure, not a quiet no-op that still reports `succeeded`. Checked
+      // before `createVoiceOrder` so a missing `tx`/`commands` never leaves
+      // behind an order with no dispatch follow-up.
+      if (!tx || typeof this.booking?.commands?.enqueue !== "function") {
         return {
           ok: false,
           errorCode: "CAPABILITY_UNAVAILABLE",
           message:
-            "Service area evaluator unavailable; cannot qualify booking.",
+            "Booking confirmation transaction or command service is unavailable; cannot durably enqueue dispatch follow-up.",
         };
       }
-      const evaluatedServiceArea: BookingQualification["serviceArea"] =
-        draftAreas.evaluate({
-          serviceProductType: serviceProductCode,
-          pickup: pickupLoc.address,
-          dropoff: dropoffLoc.address,
-          requestedAt: requestedAtIso,
-        });
-      if (evaluatedServiceArea.decision !== "serviceable") {
-        return {
-          ok: false,
-          errorCode: "PICKUP_NOT_SERVICEABLE",
-          message:
-            evaluatedServiceArea.reasonMessages?.[0] ??
-            "Pickup or dropoff location is outside the serviceable area.",
-        };
-      }
-      const qualification: BookingQualification = {
+      const finalizedRecording =
+        tx && typeof tx.query === "function"
+          ? await readFinalizedCallRecording(tx, callId)
+          : null;
+      const boundRecording =
+        finalizedRecording &&
+        finalizedRecording.recordingId.trim().length > 0 &&
+        finalizedRecording.recordingEvidenceRef.trim().length > 0
+          ? {
+              recordingId: finalizedRecording.recordingId.trim(),
+              recordingEvidenceRef:
+                finalizedRecording.recordingEvidenceRef.trim(),
+            }
+          : null;
+      const confirmationMetadata = {
+        brandId,
         resourceScopeId: context.claims.resourceScopeId,
-        scopeVersion: 1,
-        runtimeProfileCode: "ordinary_taxi",
-        serviceProductCode,
-        requestedAt: requestedAtIso,
-        timeZone: "Asia/Taipei",
-        timingMode: timing.mode,
-        pickup: pickupLoc,
-        dropoff: dropoffLoc,
-        serviceArea: evaluatedServiceArea,
-        validatedAt: nowIso,
-        validUntil: proposal.expiresAt,
+        customerConfirmationId: confirmationId,
+        bookingActor: {
+          type: "voice_agent" as const,
+          voiceSessionId: sid,
+          principalId: context.claims.servicePrincipalId,
+        },
+      };
+      const order: OwnedOrderRecord &
+        typeof confirmationMetadata & { recordingEvidenceRef?: string } = {
+        ...newVoiceOrderDefaults(),
+        ...confirmationMetadata,
+        orderId,
+        orderNo: `VOICE-${orderId}`,
+        orderDomain: "owned",
+        orderSource: "phone",
+        serviceBucket: "standard_taxi",
+        dispatchSemantics: isScheduled ? "reservation" : "realtime",
+        businessDispatchSubtype: null,
+        runtimeProfileCode: qualification.runtimeProfileCode,
+        serviceProductCode: qualification.serviceProductCode,
+        timingMode: qualification.timingMode,
+        reservationWindowStart,
+        reservationWindowEnd,
+        operatingAuthorizationId: null,
+        callId,
+        voiceIntentId: proposal.intentId,
+        aggregateVersion: 1,
+        recordingId: boundRecording?.recordingId ?? null,
+        ...(boundRecording
+          ? { recordingEvidenceRef: boundRecording.recordingEvidenceRef }
+          : {}),
+        pickup: qualification.pickup.address,
+        dropoff: qualification.dropoff.address,
+        passenger: requirements.passengerContact,
+        luggageCount: requirements.luggageCount,
+        notes:
+          typeof payload.passengerInstructions === "string"
+            ? payload.passengerInstructions
+            : typeof payload.pickupNotes === "string"
+              ? payload.pickupNotes
+              : null,
+        bookingQualification: qualification,
+        bookingRequirements: requirements,
+        complianceFlags: [
+          boundRecording ? "recording_bound" : "recording_pending",
+        ],
+        status: "created",
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
       let created: OwnedOrderRecord;
+      let finalizeCreation: (() => Promise<void>) | undefined;
       try {
-        created = await this.domain.ownedMobility.createVoiceOrder(
-          {
-            orderId,
-            orderNo: `VOICE-${orderId}`,
-            orderDomain: "owned",
-            orderSource: "phone",
-            serviceBucket: "standard_taxi",
-            dispatchSemantics: isScheduled ? "reservation" : "realtime",
-            businessDispatchSubtype: null,
-            runtimeProfileCode: "ordinary_taxi",
-            serviceProductCode: qualification.serviceProductCode,
-            timingMode: timing.mode,
-            reservationWindowStart,
-            reservationWindowEnd,
-            operatingAuthorizationId: null,
-            brandId,
-            callId,
-            voiceIntentId: proposal.intentId,
-            customerConfirmationId: confirmationId,
-            bookingActor: {
-              type: "voice_agent",
-              voiceSessionId: sid,
-              principalId: context.claims.servicePrincipalId,
-            },
-            pickup: pickupLoc.address,
-            dropoff: dropoffLoc.address,
-            passenger: requirements.passengerContact,
-            luggageCount: requirements.luggageCount,
-            bookingQualification: qualification,
-            bookingRequirements: requirements,
-            status: "created",
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          } as unknown as OwnedOrderRecord,
+        const result = await this.domain.ownedMobility.createVoiceOrder(
+          order,
           "voice-domain-tool-ports:create_booking",
           tx,
         );
+        // As with cancellation, an outer transaction returns staged work;
+        // standalone calls and existing test doubles return the order itself.
+        if ("order" in result) {
+          created = result.order;
+          finalizeCreation = result.finalize;
+        } else {
+          created = result;
+        }
       } catch (err) {
         // Another writer already committed an order for this exact
         // voiceIntentId/callId (SD §7.2/§7.5 unique constraints) -- most
@@ -2485,11 +2824,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       // enqueue dispatch/notify/audit follow-up work in the same
       // transaction as the order commit above (SD §7.2;
       // VOICE-R03-CONFIRM-TX-DISPATCH-20261210) -- without this, a
-      // voice-confirmed order was never picked up for dispatch. Skips
-      // gracefully (not a hard failure) when `tx` or `commands` is
-      // unavailable, matching mocked/legacy test harnesses that do not wire
-      // the full confirmation transaction.
-      if (tx && this.booking?.commands) {
+      // voice-confirmed order was never picked up for dispatch. `tx`/
+      // `this.booking.commands` are already asserted present above (fail
+      // closed, VOICE-R03-QUALIFICATION-REQUALIFY-20261210); this never
+      // runs on a confirmation that could not durably enqueue it.
+      {
         const commandId = randomUUID();
         const payloadHash = createHash("sha256")
           .update(
@@ -2546,6 +2885,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return {
         ok: true,
         resourceVersion: String(created.aggregateVersion ?? 1),
+        ...(finalizeCreation ? { finalize: finalizeCreation } : {}),
         data: {
           effect: "create_booking",
           booking_ref: created.orderId,
@@ -2565,7 +2905,32 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           message: "OwnedMobilityService unavailable.",
         };
       }
+      if (typeof this.booking?.drafts?.qualifyResolved !== "function") {
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
+          message: "Booking qualification service unavailable.",
+        };
+      }
       const bookingRef = String(proposal.payload.bookingRef);
+      const commitAuth = await new VoiceBookingAuthorizationService(
+        repo,
+        this.domain?.ownedMobilityRepository,
+      ).resolveOrderMutationAuthorization({
+        voiceSessionId: sid,
+        resourceScopeId: context.claims.resourceScopeId,
+        orderId: bookingRef,
+        expectedGrantRef: proposal.identityGrantRef ?? null,
+        ...(tx ? { executor: tx } : {}),
+      });
+      if (!commitAuth.authorized) {
+        return {
+          ok: false,
+          errorCode: "RESOURCE_NOT_ACCESSIBLE",
+          message:
+            "Order authorization is missing, revoked, or expired at confirmation commit time.",
+        };
+      }
       const expectedVersion = Number(
         proposal.payload.expectedAggregateVersion ?? 1,
       );
@@ -2578,15 +2943,50 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           ? await this.findLocationByLocationRef(
               sid,
               changes.pickup_location_ref,
+              tx,
             )
-          : null;
+          : typeof changes.pickup_point_ref === "string"
+            ? await repo.findResolvedPickupByPointRef(
+                sid,
+                changes.pickup_point_ref,
+                tx,
+              )
+            : null;
       const updatedDropoff =
         typeof changes.dropoff_location_ref === "string"
           ? await this.findLocationByLocationRef(
               sid,
               changes.dropoff_location_ref,
+              tx,
             )
           : null;
+      if (
+        ((typeof changes.pickup_location_ref === "string" ||
+          typeof changes.pickup_point_ref === "string") &&
+          !updatedPickup) ||
+        (typeof changes.dropoff_location_ref === "string" && !updatedDropoff)
+      ) {
+        return {
+          ok: false,
+          errorCode: "LOCATION_AMBIGUOUS",
+          message:
+            "Updated pickup or dropoff location still needs input or is ineligible.",
+        };
+      }
+      if (
+        typeof changes.pickup_point_ref === "string" &&
+        !this.isPickupPointRefConsistent(
+          updatedPickup,
+          changes.pickup_point_ref,
+        )
+      ) {
+        return {
+          ok: false,
+          errorCode: "LOCATION_AMBIGUOUS",
+          message:
+            "pickup_point_ref is not part of the resolved pickup location's pickup plan.",
+        };
+      }
       const changedTimingInput =
         changes.timing && typeof changes.timing === "object"
           ? (changes.timing as { mode?: string; pickup_at?: string })
@@ -2614,9 +3014,129 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           windowEndIso: checkedWindow.windowEndIso,
         };
       }
-      let updated: OwnedOrderRecord;
+      // VOICE-R03-QUALIFICATION-REQUALIFY-20261210 finding 1+2: a change
+      // must re-run the same formal qualification core as create_booking
+      // and overwrite `bookingQualification`/`bookingRequirements` with its
+      // result, not merely patch the changed fields onto the old snapshot.
+      // `commitVoiceOrderMutation`'s `prepare` callback is synchronous, so
+      // the (async) requalification runs on a pre-read here; the in-tx
+      // version check below (against the proposal's locked-in
+      // `expectedVersion`) still guards the authoritative commit against a
+      // concurrent change in that narrow window, same as the pre-existing
+      // CAS contract.
+      const currentOrder = await this.domain.ownedMobility
+        .getOrderForRead(bookingRef)
+        .catch(() => null);
+      if (!currentOrder) {
+        return {
+          ok: false,
+          errorCode: "RESOURCE_NOT_ACCESSIBLE",
+          message: "Order not found at change commit time.",
+        };
+      }
+      if ((currentOrder.aggregateVersion ?? 1) !== expectedVersion) {
+        return {
+          ok: false,
+          errorCode: "ORDER_VERSION_CHANGED",
+          message: "Order changed concurrently before confirmation commit.",
+        };
+      }
+      const existingQualification = currentOrder.bookingQualification;
+      const existingRequirements = currentOrder.bookingRequirements;
+      if (!existingQualification || !existingRequirements) {
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
+          message:
+            "Order is missing a qualification snapshot; cannot requalify this change.",
+        };
+      }
+      const nextLuggageSize: "standard" | "oversized" | undefined =
+        changes.luggage_size === "standard" ||
+        changes.luggage_size === "oversized"
+          ? changes.luggage_size
+          : undefined;
+      const mergedRequirementsInput: Omit<
+        BookingRequirements,
+        "policyVersion" | "validationReference"
+      > = {
+        passengerCount:
+          typeof changes.passenger_count === "number"
+            ? changes.passenger_count
+            : existingRequirements.passengerCount,
+        luggageCount:
+          typeof changes.luggage_count === "number"
+            ? changes.luggage_count
+            : existingRequirements.luggageCount,
+        luggageSize: nextLuggageSize ?? existingRequirements.luggageSize,
+        requiredCapabilities: Array.isArray(changes.required_capabilities)
+          ? (changes.required_capabilities as BookingRequirements["requiredCapabilities"])
+          : existingRequirements.requiredCapabilities,
+        bookerContact: existingRequirements.bookerContact,
+        passengerContact: existingRequirements.passengerContact,
+        driverContactRole: existingRequirements.driverContactRole,
+      };
+      const mergedPickup: VoiceResolvedLocation = updatedPickup
+        ? (updatedPickup as unknown as VoiceResolvedLocation)
+        : existingQualification.pickup;
+      const mergedDropoff: VoiceResolvedLocation = updatedDropoff
+        ? (updatedDropoff as unknown as VoiceResolvedLocation)
+        : existingQualification.dropoff;
+      const mergedTimingMode: "on_demand" | "scheduled" =
+        changedTimingInput?.mode === "scheduled" ||
+        changedTimingInput?.mode === "on_demand"
+          ? changedTimingInput.mode
+          : existingQualification.timingMode;
+      const mergedRequestedAtIso =
+        mergedTimingMode === "on_demand"
+          ? new Date().toISOString()
+          : scheduledTimingWindow
+            ? scheduledTimingWindow.requestedAtIso
+            : existingQualification.requestedAt;
+      let qualifyResult: {
+        bookingRequirements: BookingRequirements;
+        bookingQualification: BookingQualification;
+      };
       try {
-        updated = await this.domain.ownedMobility.commitVoiceOrderMutation(
+        qualifyResult = await this.booking!.drafts.qualifyResolved(
+          sid,
+          {
+            pickup: mergedPickup,
+            dropoff: mergedDropoff,
+            timingMode: mergedTimingMode,
+            requestedAt: mergedRequestedAtIso,
+            timeZone: "Asia/Taipei",
+            requirements: mergedRequirementsInput,
+            expectedScope: proposal.payload.qualificationScope as {
+              resourceScopeId: string;
+              scopeVersion: number;
+            },
+          },
+          tx,
+        );
+      } catch (err) {
+        const mapped = this.mapQualificationError(err);
+        if (mapped) return mapped;
+        throw err;
+      }
+      const nextQualification = qualifyResult.bookingQualification;
+      const nextRequirements = qualifyResult.bookingRequirements;
+      const nextPickupAddress: VoiceResolvedLocation["address"] =
+        typeof changes.pickup_point_ref === "string"
+          ? {
+              ...nextQualification.pickup.address,
+              addressId: changes.pickup_point_ref,
+            }
+          : nextQualification.pickup.address;
+      nextQualification.pickup = {
+        ...nextQualification.pickup,
+        address: nextPickupAddress,
+      };
+
+      let updated: OwnedOrderRecord;
+      let finalizeChange: (() => Promise<void>) | undefined;
+      try {
+        const result = await this.domain.ownedMobility.commitVoiceOrderMutation(
           bookingRef,
           "voice-domain-tool-ports:change_booking",
           (current, currentVersion) => {
@@ -2627,112 +3147,29 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 "Order changed concurrently before confirmation commit.",
               );
             }
-            const hasRequirementChanges =
-              typeof changes.passenger_count === "number" ||
-              typeof changes.luggage_count === "number" ||
-              changes.luggage_size === "standard" ||
-              changes.luggage_size === "oversized" ||
-              Array.isArray(changes.required_capabilities);
-            const nextLuggageSize: "standard" | "oversized" | undefined =
-              changes.luggage_size === "standard" ||
-              changes.luggage_size === "oversized"
-                ? changes.luggage_size
-                : undefined;
-            const nextRequirements: BookingRequirements | undefined =
-              hasRequirementChanges && current.bookingRequirements
-                ? {
-                    ...current.bookingRequirements,
-                    ...(typeof changes.passenger_count === "number"
-                      ? { passengerCount: changes.passenger_count }
-                      : {}),
-                    ...(typeof changes.luggage_count === "number"
-                      ? { luggageCount: changes.luggage_count }
-                      : {}),
-                    ...(nextLuggageSize !== undefined
-                      ? { luggageSize: nextLuggageSize }
-                      : {}),
-                    ...(Array.isArray(changes.required_capabilities)
-                      ? {
-                          requiredCapabilities:
-                            changes.required_capabilities as BookingRequirements["requiredCapabilities"],
-                        }
-                      : {}),
-                  }
-                : current.bookingRequirements;
-            const resolvedPickupAddress = updatedPickup
-              ? ((updatedPickup.address as
-                  | OwnedOrderRecord["pickup"]
-                  | undefined) ??
-                (updatedPickup as unknown as OwnedOrderRecord["pickup"]))
-              : current.pickup;
-            if (
-              typeof changes.pickup_point_ref === "string" &&
-              (typeof resolvedPickupAddress?.lat !== "number" ||
-                !Number.isFinite(resolvedPickupAddress.lat) ||
-                typeof resolvedPickupAddress?.lng !== "number" ||
-                !Number.isFinite(resolvedPickupAddress.lng))
-            ) {
-              throw new ApiRequestError(
-                409,
-                "LOCATION_AMBIGUOUS",
-                "Pickup point change requires verified pickup coordinates.",
-              );
-            }
-            const nextPickup =
-              typeof changes.pickup_point_ref === "string"
-                ? {
-                    ...resolvedPickupAddress,
-                    addressId: changes.pickup_point_ref,
-                  }
-                : updatedPickup
-                  ? resolvedPickupAddress
-                  : undefined;
-            const resolvedDropoffAddress = updatedDropoff
-              ? ((updatedDropoff.address as
-                  | OwnedOrderRecord["dropoff"]
-                  | undefined) ??
-                (updatedDropoff as unknown as OwnedOrderRecord["dropoff"]))
-              : undefined;
             const nextOrder: OwnedOrderRecord = {
               ...current,
-              ...(nextRequirements
-                ? { bookingRequirements: nextRequirements }
-                : {}),
-              ...(typeof changes.luggage_count === "number"
-                ? { luggageCount: changes.luggage_count }
-                : {}),
-              ...(nextPickup ? { pickup: nextPickup } : {}),
-              ...(resolvedDropoffAddress
-                ? { dropoff: resolvedDropoffAddress }
-                : {}),
-              ...(changedTimingInput?.mode === "scheduled" ||
-              changedTimingInput?.mode === "on_demand"
-                ? {
-                    timingMode: changedTimingInput.mode,
-                    dispatchSemantics:
-                      changedTimingInput.mode === "scheduled"
-                        ? "reservation"
-                        : "realtime",
-                    serviceProductCode:
-                      changedTimingInput.mode === "scheduled"
-                        ? "taxi_reservation"
-                        : "taxi_realtime",
-                    ...(changedTimingInput.mode === "on_demand"
-                      ? {
-                          reservationWindowStart: null,
-                          reservationWindowEnd: null,
-                        }
-                      : {}),
-                  }
-                : {}),
-              ...(scheduledTimingWindow
-                ? {
-                    requestedAt: scheduledTimingWindow.requestedAtIso,
-                    reservationWindowStart:
-                      scheduledTimingWindow.requestedAtIso,
-                    reservationWindowEnd: scheduledTimingWindow.windowEndIso,
-                  }
-                : {}),
+              bookingQualification: nextQualification,
+              bookingRequirements: nextRequirements,
+              luggageCount: nextRequirements.luggageCount,
+              pickup: nextPickupAddress,
+              dropoff: nextQualification.dropoff.address,
+              timingMode: nextQualification.timingMode,
+              dispatchSemantics:
+                nextQualification.timingMode === "scheduled"
+                  ? "reservation"
+                  : "realtime",
+              serviceProductCode: nextQualification.serviceProductCode,
+              reservationWindowStart: scheduledTimingWindow
+                ? scheduledTimingWindow.requestedAtIso
+                : nextQualification.timingMode === "on_demand"
+                  ? null
+                  : current.reservationWindowStart,
+              reservationWindowEnd: scheduledTimingWindow
+                ? scheduledTimingWindow.windowEndIso
+                : nextQualification.timingMode === "on_demand"
+                  ? null
+                  : current.reservationWindowEnd,
               ...(typeof changes.passenger_instructions === "string"
                 ? { notes: changes.passenger_instructions }
                 : {}),
@@ -2741,6 +3178,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           },
           tx,
         );
+        if ("order" in result) {
+          updated = result.order;
+          finalizeChange = result.finalize;
+        } else {
+          updated = result;
+        }
       } catch (err) {
         if (err instanceof ApiRequestError) {
           return {
@@ -2770,6 +3213,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           intentId: proposal.intentId,
           resourceType: "order",
           resourceRef: bookingRef,
+          ownershipSource:
+            commitAuth.source === "same_call_bound"
+              ? "receipt_bound"
+              : CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION,
         },
         tx,
       );
@@ -2778,6 +3225,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         resourceVersion: String(
           updated.aggregateVersion ?? expectedVersion + 1,
         ),
+        ...(finalizeChange ? { finalize: finalizeChange } : {}),
         data: {
           effect: "change_booking",
           booking_ref: bookingRef,
@@ -2797,6 +3245,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         };
       }
       const bookingRef = String(proposal.payload.bookingRef);
+      const commitAuth = await new VoiceBookingAuthorizationService(
+        repo,
+        this.domain?.ownedMobilityRepository,
+      ).resolveOrderMutationAuthorization({
+        voiceSessionId: sid,
+        resourceScopeId: context.claims.resourceScopeId,
+        orderId: bookingRef,
+        expectedGrantRef: proposal.identityGrantRef ?? null,
+        ...(tx ? { executor: tx } : {}),
+      });
+      if (!commitAuth.authorized) {
+        return {
+          ok: false,
+          errorCode: "RESOURCE_NOT_ACCESSIBLE",
+          message:
+            "Order authorization is missing, revoked, or expired at confirmation commit time.",
+        };
+      }
       const reason = String(proposal.payload.reason ?? "passenger_requested");
       const mobilityRead = this.domain.ownedMobility as unknown as {
         getOrderForRead?: (
@@ -2973,6 +3439,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           intentId: proposal.intentId,
           resourceType: "order",
           resourceRef: bookingRef,
+          ownershipSource:
+            commitAuth.source === "same_call_bound"
+              ? "receipt_bound"
+              : CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION,
         },
         tx,
       );
@@ -3579,9 +4049,102 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   private async findLocationByLocationRef(
     voiceSessionId: string,
     locationRef: string,
+    executor?: VoiceQueryExecutor,
   ): Promise<Record<string, unknown> | null> {
     const repo = this.booking?.repository;
     if (!repo) return null;
-    return repo.findResolvedLocationByRef(voiceSessionId, locationRef);
+    return repo.findResolvedLocationByRef(
+      voiceSessionId,
+      locationRef,
+      executor,
+    );
+  }
+
+  /** The pickup point must be the selection stored in the server's location task. */
+  private isPickupPointRefConsistent(
+    loc: Record<string, unknown> | null,
+    pickupPointRef: string,
+  ): boolean {
+    if (!loc) return false;
+    const pickupPlan = (loc as { pickupPlan?: unknown }).pickupPlan;
+    if (!pickupPlan || typeof pickupPlan !== "object") return false;
+    const ref = (pickupPlan as { pickupPointRef?: unknown }).pickupPointRef;
+    return ref === pickupPointRef;
+  }
+
+  /** Maps an `ApiRequestError` thrown by `VoiceBookingDraftService.qualifyResolved`
+   * into a `{ok:false}` effect result when (and only when) its code is a
+   * valid `VoiceToolErrorCode` the voice tool contract can carry -- e.g.
+   * the area-review failure is remapped onto the pre-existing
+   * `PICKUP_NOT_SERVICEABLE` code callers already handle. Anything else
+   * (`VOICE_PRODUCT_HANDOFF_REQUIRED`, `VOICE_QUALIFICATION_STALE`,
+   * `VOICE_SESSION_NOT_OWNER`, `VOICE_ABSOLUTE_TIME_REQUIRED`,
+   * `VOICE_RESERVATION_WINDOW_INVALID`, `BOOKING_REQUIREMENTS_UNSUPPORTED`,
+   * ...) is not in that contract and is returned as `null` so the caller
+   * rethrows it as a genuine failure instead of inventing a tool error code
+   * for it. */
+  private mapQualificationError(
+    err: unknown,
+  ): { ok: false; errorCode: VoiceToolErrorCode; message: string } | null {
+    if (!(err instanceof ApiRequestError)) return null;
+    if (err.code === "VOICE_SERVICE_AREA_REVIEW_REQUIRED") {
+      return {
+        ok: false,
+        errorCode: "PICKUP_NOT_SERVICEABLE",
+        message: err.message,
+      };
+    }
+    const parsed = voiceToolErrorCodeSchema.safeParse(err.code);
+    if (parsed.success) {
+      return { ok: false, errorCode: parsed.data, message: err.message };
+    }
+    return null;
+  }
+
+  private checkSessionAllowsVerificationPurpose(
+    session: Pick<
+      VoiceSessionRecord,
+      "dialogState" | "controlOwner" | "conversationMode"
+    > | null,
+    purpose: PendingVerificationChallenge["purpose"],
+  ):
+    | { ok: true }
+    | {
+        ok: false;
+        errorCode: "OWNER_CHANGED" | "HANDOFF_WAIT_ACTIVE";
+        message: string;
+        data?: Record<string, unknown>;
+      } {
+    if (
+      !session ||
+      session.dialogState === "closed" ||
+      (session.controlOwner && session.controlOwner !== "ai")
+    ) {
+      return {
+        ok: false,
+        errorCode: "OWNER_CHANGED",
+        message: "Session is closed or no longer controlled by AI.",
+      };
+    }
+    const mode = resolveSessionConversationMode(session);
+    if (mode === "connecting" || mode === "human") {
+      return {
+        ok: false,
+        errorCode: "OWNER_CHANGED",
+        message:
+          "Session is currently connecting or controlled by a human agent.",
+        data: { conversation_mode: mode },
+      };
+    }
+    if (mode === "handoff_wait" && purpose !== "callback_contact") {
+      return {
+        ok: false,
+        errorCode: "HANDOFF_WAIT_ACTIVE",
+        message:
+          "Only callback_contact verification is permitted while waiting for handoff.",
+        data: { conversation_mode: mode, purpose },
+      };
+    }
+    return { ok: true };
   }
 }

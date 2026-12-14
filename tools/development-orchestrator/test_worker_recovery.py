@@ -103,6 +103,31 @@ class PollWorkersRecoveryTests(EvidenceOutputIsolation, unittest.TestCase):
         self.assertEqual(worker["status"], "completed")
         self.assertIn("worker_completed", [entry.get("type") for entry in logged])
 
+    def test_review_waits_for_in_progress_owner_even_after_dispatch_cooldown(self) -> None:
+        config = {
+            "agents": {"codex": {"id": "codex", "display_name": "Codex"}},
+            "ready_dispatcher": {"max_tasks_per_agent": 1, "dispatch_cooldown_seconds": 0},
+        }
+        tasks = {
+            "BUILD": {"id": "BUILD", "status": "in_progress", "owner": "Codex"},
+            "REVIEW": {"id": "REVIEW", "status": "review", "owner": "Claude", "reviewer": "Codex"},
+        }
+        worker = {"run_id": "build", "task_id": "BUILD", "agent_id": "codex", "status": "running",
+                  "request_snapshot": {"reason": "owned_ready_dispatch"}}
+        state = {"workers": {"build": worker}}
+        with mock.patch.object(supervisor, "load_event_queue", return_value=[]):
+            for reason in ("owned_ready_dispatch", "owned_in_progress_dispatch"):
+                worker["request_snapshot"]["reason"] = reason
+                self.assertFalse(supervisor.higher_priority_ready_task_exists(config, worker, tasks, state=state))
+            tasks["BUILD"]["status"] = "todo"
+            worker["request_snapshot"]["reason"] = "owned_ready_dispatch"
+            self.assertTrue(supervisor.higher_priority_ready_task_exists(config, worker, tasks, state=state))
+            state["workers"]["wait"] = {
+                "task_id": "REVIEW", "agent_id": "codex", "status": "completed",
+                "terminal_outcome": "progress", "redispatch_after": "2999-01-01T00:00:00Z",
+            }
+            self.assertFalse(supervisor.higher_priority_ready_task_exists(config, worker, tasks, state=state))
+
     def test_lower_priority_worker_is_superseded_when_review_backlog_exists(self) -> None:
         config = {
             "schema": {

@@ -1,9 +1,13 @@
 import Link from "next/link";
-import { CanvasCard, CanvasEmptyState, CanvasPageHeader } from "@drts/ui-web";
+import {
+  CanvasBanner,
+  CanvasCard,
+  CanvasEmptyState,
+  CanvasPageHeader,
+} from "@drts/ui-web";
 import { buildFleetTheme } from "@/lib/fleet-portal-theme";
 import { getServerFleetPartnerClient } from "@/lib/api-client.server";
 import { loadStatements } from "@/lib/fleet-portal-data.server";
-import { DataSourceNotice } from "@/lib/fleet-portal-ui";
 import { StatementsTable } from "@/components/portal-tables";
 import { getServerLocale } from "@/lib/server-locale";
 import { t } from "@/lib/translations";
@@ -14,15 +18,10 @@ export const dynamic = "force-dynamic";
 export default async function FleetStatementsPage() {
   const locale = await getServerLocale();
   const theme = buildFleetTheme();
-  const [{ rows, source }, { fleetPartnerId }] = await Promise.all([
+  const [{ rows, source, error }, { fleetPartnerId }] = await Promise.all([
     loadStatements(),
     getServerFleetPartnerClient(),
   ]);
-  // A reachable endpoint returning zero rows is legitimate zero data, not a
-  // generation failure — render an honest empty state instead of an empty
-  // table with no explanation (SR-FLEET-SETTLE-001 / R13).
-  const isLegitimatelyEmpty = source === "live" && rows.length === 0;
-
   return (
     <>
       <CanvasPageHeader
@@ -38,12 +37,15 @@ export default async function FleetStatementsPage() {
           gap: 12,
         }}
       >
-        <DataSourceNotice
-          theme={theme}
-          source={source}
-          body={t("data.fixtureNotice", locale)}
-        />
-        {isLegitimatelyEmpty ? (
+        {source === "fallback" ? (
+          <CanvasBanner
+            theme={theme}
+            tone="danger"
+            icon="warn"
+            title={t("shell.api.down", locale)}
+            body={error}
+          />
+        ) : rows.length === 0 ? (
           <CanvasCard theme={theme}>
             <CanvasEmptyState
               theme={theme}

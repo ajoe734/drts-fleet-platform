@@ -1,0 +1,68 @@
+#include <assert.h>
+#include <stdio.h>
+#include "paired-capture-timeline.h"
+
+static struct drts_paired_clock_window slot(uint64_t first_sample)
+{
+	const long offset = (first_sample / 8) * 1000;
+	return (struct drts_paired_clock_window) {
+		.first_sample = first_sample,
+		.utc_epoch = { .tv_sec=1700000000, .tv_usec=960000 },
+		.utc_start = { .tv_sec=1700000000 + (960000+offset)/1000000,
+			       .tv_usec=(960000+offset)%1000000 },
+		.expirations=1,
+	};
+}
+
+static struct drts_capture_timeline two_slots(void)
+{
+	struct drts_capture_timeline t = {0};
+	struct drts_paired_clock_window first = slot(160), second = slot(320);
+	assert(drts_capture_accept_window(&t, &first, UINT16_MAX, UINT32_MAX-159));
+	assert(drts_capture_accept_window(&t, &second, 0, 0));
+	return t;
+}
+
+int main(void)
+{
+	uint64_t cutoff = 0;
+	struct timeval event = { .tv_sec=1700000001, .tv_usec=25000 };
+	struct drts_paired_clock_window early=slot(0), first=slot(160), next=slot(480), gap=slot(640);
+	struct drts_capture_timeline t = two_slots();
+	assert(!drts_capture_terminal_cutoff(&t, 320, &event, &cutoff)); /* Stasis with no departure. */
+	drts_capture_note_departure(&t,true);
+	drts_capture_note_gap(&t, &next);  /* Empty mixer tick after the carrier leaves. */
+	drts_capture_note_departure(&t,false);
+	assert(!drts_capture_accept_window(&t, &next, 1,160));
+	assert(!drts_capture_terminal_cutoff(&t, 160, &event, &cutoff)); /* Incomplete spool. */
+	assert(drts_capture_terminal_cutoff(&t, 320, &event, &cutoff) && cutoff==320);
+	event.tv_usec=19999;
+	assert(!drts_capture_terminal_cutoff(&t, 320, &event, &cutoff)); /* Proof extends beyond end. */
+
+	t = (struct drts_capture_timeline) {0};
+	drts_capture_note_gap(&t, &early);
+	assert(drts_capture_accept_window(&t, &first, 9, 9000)); /* Start after leading gap. */
+	t = (struct drts_capture_timeline) {0};
+	drts_capture_note_gap(&t, &first);
+	assert(!drts_capture_accept_window(&t, &early, 9, 9000) && t.invalid); /* Late pre-gap window. */
+
+	t = two_slots();
+	assert(!drts_capture_accept_window(&t, &gap, 1, 160) && t.invalid);
+	t = two_slots();
+	assert(!drts_capture_accept_window(&t, &next, 2, 160) && t.invalid); /* RTP seq gap. */
+	t = two_slots();
+	assert(!drts_capture_accept_window(&t, &next, 1, 320) && t.invalid); /* RTP timestamp gap. */
+	t = two_slots();
+	next.utc_epoch.tv_sec++;
+	next.utc_start.tv_sec++;
+	assert(!drts_capture_accept_window(&t, &next, 1, 160) && t.invalid); /* New clock generation. */
+
+	t = two_slots();
+	drts_capture_note_gap(&t, NULL);
+	assert(t.invalid);
+	t = two_slots();
+	drts_capture_note_departure(&t,false);
+	drts_capture_note_departure(&t,true);
+	assert(t.invalid && !drts_capture_terminal_cutoff(&t, 320, &event, &cutoff));
+	puts("passed carrier-before-peer departure, exact PCM cutoff, clock/RTP wrap and continuity, late trailing events, incomplete and invalid terminal rejection");
+}
