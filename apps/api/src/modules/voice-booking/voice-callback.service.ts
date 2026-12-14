@@ -131,6 +131,8 @@ export interface CreateVoiceCallbackInput {
 }
 
 export interface CreateVoiceCallbackDurableInput {
+  /** Server-resolved verification destination. Never persisted in plaintext. */
+  verifiedContactPhone?: string;
   contactRevisionNumber?: number | undefined;
   consentRef?: string | undefined;
   replacesTaskId?: string | undefined;
@@ -1615,6 +1617,9 @@ export class VoiceCallbackService {
     return this.sha256(
       JSON.stringify({
         voiceSessionId: input.voiceSessionId,
+        ...(input.verifiedContactPhone === undefined
+          ? {}
+          : { verifiedContactPhone: input.verifiedContactPhone }),
         contactPhoneEncrypted: input.contactPhoneEncrypted?.trim() ?? null,
         contactPhoneLookupToken: input.contactPhoneLookupToken ?? null,
         consentSnapshotHash: input.consentSnapshotHash?.trim() ?? null,
@@ -1834,6 +1839,16 @@ export class VoiceCallbackService {
         input.voiceSessionId,
         client,
       );
+      if (
+        input.verifiedContactPhone !== undefined &&
+        input.verifiedContactPhone !== effective?.callbackRecipient.phone
+      ) {
+        throw new ApiRequestError(
+          409,
+          "CALLBACK_CONTACT_REVISION_CHANGED",
+          "The verified phone does not match the current callback recipient.",
+        );
+      }
       let bindRevisionNumber: number | null = null;
       let sealedPhone = contactPhoneEncrypted;
       let lookupToken = input.contactPhoneLookupToken;

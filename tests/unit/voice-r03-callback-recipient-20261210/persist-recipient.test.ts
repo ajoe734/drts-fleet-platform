@@ -60,3 +60,90 @@ it("rejects a different dialable phone even with the current revision and consen
   );
   expect(tasks).toHaveLength(1);
 });
+
+// Exercise the ledger and SAVEPOINT through one SQL transport. The hosted
+// gateway cases independently exercise consent, transaction rollback and replay.
+it.each([null, "prior-A"])(
+  "appends explicit B in the outer transaction with prior consent %s",
+  async (consentRef) => {
+    vi.stubEnv("VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION", "v1");
+    vi.stubEnv(
+      "VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY",
+      randomBytes(32).toString("base64"),
+    );
+    const { db, repo, contacts, tasks, revisions } = callbackTransport();
+    const voiceSessionId = randomUUID();
+    const confirmationId = randomUUID();
+    const initial = await contacts.initializeContacts({
+      voiceSessionId,
+      callerPhone: "0900000111",
+      consentRef,
+    });
+    const expectedVersion =
+      await contacts.getCallbackContactVersion(voiceSessionId);
+    expect(expectedVersion).toBe(initial.latestRevisionNumber);
+    const tx = await db.connect();
+    const sql = vi.spyOn(tx, "query");
+    const connect = vi.spyOn(db, "connect");
+    const phone = "0912000222";
+    const binding = await contacts.bindConfirmedCallbackRecipient(
+      voiceSessionId,
+      expectedVersion!,
+      phone,
+      confirmationId,
+      tx as never,
+    );
+    expect(binding).toEqual({
+      contactRevisionNumber: initial.latestRevisionNumber + 1,
+      consentRef: confirmationId,
+    });
+    expect(revisions.at(-1)).toMatchObject({
+      role: "callbackRecipient",
+      role_source: "explicit",
+      consent_ref: confirmationId,
+      replaced_revision: initial.revisions.find(
+        (r) => r.role === "callbackRecipient",
+      )!.revision,
+    });
+    expect(
+      contacts.getEffectiveContacts(voiceSessionId).callbackRecipient.phone,
+    ).toBe("0900000111");
+    const service = new VoiceCallbackService(repo, db as never, contacts);
+    const input = {
+      voiceSessionId,
+      ...binding,
+      actionKey: randomUUID(),
+      verifiedContactPhone: phone,
+    };
+    await expect(
+      service.createCallbackDurable(
+        { ...input, verifiedContactPhone: "0912999222" },
+        tx as never,
+      ),
+    ).rejects.toMatchObject({ code: "CALLBACK_CONTACT_REVISION_CHANGED" });
+    expect(tasks).toHaveLength(0);
+    const { task } = await service.createCallbackDurable(input, tx as never);
+    expect(task).toMatchObject({ contactPhone: phone, ...binding });
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]?.contact_phone_encrypted).not.toContain(phone);
+    expect(connect).not.toHaveBeenCalled();
+    expect(sql.mock.calls.map(([query]) => query)).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("INSERT INTO voice.contact_role_revision"),
+        "SAVEPOINT voice_callback_create",
+        "ROLLBACK TO SAVEPOINT voice_callback_create",
+        "RELEASE SAVEPOINT voice_callback_create",
+      ]),
+    );
+    await expect(
+      contacts.bindConfirmedCallbackRecipient(
+        voiceSessionId,
+        expectedVersion!,
+        phone,
+        randomUUID(),
+        tx as never,
+      ),
+    ).rejects.toMatchObject({ code: "CALLBACK_CONTACT_REVISION_CHANGED" });
+    expect(revisions).toHaveLength(initial.latestRevisionNumber + 1);
+  },
+);
