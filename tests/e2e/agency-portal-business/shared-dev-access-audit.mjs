@@ -563,7 +563,12 @@ const PHONE_END_BOUNDARY = `${PHONE_EXT_SUFFIX}(?![0-9A-Za-z])`;
 // still masked.
 const ISO_DATE_TOKEN_RE =
   /(?<![0-9])(?<!0[2-8][\s._()/-]{0,4})(?<!(?:00)?886[\s._()/-]{0,4}0?[2-8][\s._()/-]{0,4})(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![0-9])/g;
-const PHONE_START_BOUNDARY = "(?:(?<![0-9A-Za-z])|(?<=[Tt][Ee][Ll][.:]?))";
+// A phone-type label (TEL/MOBILE/PHONE, any case via the "i" flag below)
+// immediately preceding the digits also counts as a start boundary, so a
+// labelled number is not missed just because the label itself is alnum
+// (e.g. "MOBILE0912-345-678", "Phone02-2345-6789").
+const PHONE_LABEL_LEAD_IN = "(?:TEL|MOBILE|PHONE)[.:]?";
+const PHONE_START_BOUNDARY = `(?:(?<![0-9A-Za-z])|(?<=${PHONE_LABEL_LEAD_IN}))`;
 const TAIWAN_MOBILE_RE = new RegExp(
   `(?:${PHONE_START_BOUNDARY}(?:(?:00)?886${PHONE_SEP_OR_PAREN}0?9|09)|\\(09)(?:${PHONE_SEP_OR_PAREN}\\d){8}${PHONE_END_BOUNDARY}`,
   "i",
@@ -833,11 +838,18 @@ function toSafeReceiptIdentifier(value, { maxLength = 120 } = {}) {
 }
 
 function hasPhoneNumberPattern(text) {
-  if (TAIWAN_MOBILE_RE.test(text) || INTL_PHONE_RE.test(text)) {
+  // Excluding date-shaped tokens before testing applies uniformly to every
+  // phone pattern, not just the landline one: a safe date-prefixed id like
+  // "2026-09-01-000001" would otherwise parse its "09-01-000001" tail as a
+  // mobile number shape.
+  const dateExcludedCandidate = text.replace(ISO_DATE_TOKEN_RE, " ");
+  if (
+    TAIWAN_MOBILE_RE.test(dateExcludedCandidate) ||
+    INTL_PHONE_RE.test(dateExcludedCandidate)
+  ) {
     return true;
   }
-  const landlineCandidate = text.replace(ISO_DATE_TOKEN_RE, " ");
-  return TAIWAN_LANDLINE_RE.test(landlineCandidate);
+  return TAIWAN_LANDLINE_RE.test(dateExcludedCandidate);
 }
 
 function stringHasSensitivePattern(text) {
@@ -1708,6 +1720,20 @@ function projectReceiptOperation(op) {
       throw new Error("invalid-observed-at");
     }
   }
+  if (readDualField(op, "observedAt", "observed_at").conflict) {
+    throw new Error("invalid-observed-at");
+  }
+  if (readDualField(op, "expectedOutcome", "expected_outcome").conflict) {
+    throw new Error("invalid-operation-outcome");
+  }
+  if (readDualField(op, "httpStatus", "http_status").conflict) {
+    throw new Error("invalid-operation-http-status");
+  }
+  if (
+    readDualField(op, "expectedManifestHash", "expected_manifest_hash").conflict
+  ) {
+    throw new Error("invalid-manifest-hash");
+  }
   if (
     op.denialLayer !== undefined &&
     op.denialLayer !== null &&
@@ -2357,6 +2383,16 @@ export function normalizeAccessLogRecord(raw) {
         if (!isValidSourceIpPrefix(fields.sourceIpPrefix)) {
           return { valid: false, reason: "invalid-source-ip-prefix" };
         }
+      } else if (
+        optStrKey === "resourceId" ||
+        optStrKey === "exportManifestHash"
+      ) {
+        // These are compared byte-for-byte against the repository's own
+        // readback (recordId/jobId identity, manifest hash of the actual
+        // exported bytes): trimming whitespace or folding an empty string
+        // into null would let a corrupted/truncated value silently pass
+        // as a legitimate, differently-shaped, or omitted one. Keep the
+        // raw string exactly as read back.
       } else {
         fields[optStrKey] = readOptionalString(fields[optStrKey]);
       }
@@ -2365,7 +2401,13 @@ export function normalizeAccessLogRecord(raw) {
   if (fields.reasonCode && !SAFE_REASON_CODE_RE.test(fields.reasonCode)) {
     return { valid: false, reason: "invalid-access-log-contract" };
   }
-  if (fields.resourceId && !SAFE_TOKEN_ID_RE.test(fields.resourceId)) {
+  if (fields.resourceId !== null && !SAFE_TOKEN_ID_RE.test(fields.resourceId)) {
+    return { valid: false, reason: "invalid-access-log-contract" };
+  }
+  if (
+    fields.exportManifestHash !== null &&
+    !SHA256_RE.test(fields.exportManifestHash)
+  ) {
     return { valid: false, reason: "invalid-access-log-contract" };
   }
   if (
@@ -2600,6 +2642,24 @@ function inspectRoleBinding(roleName, binding, expectedAgencyId) {
       };
     }
   }
+  // principalId additionally accepts actor_id/actorId (RequestIdentity
+  // shape, see extractDeidentifiedRoleBinding above); a binding object
+  // inspected directly (bypassing extraction) must reject the same
+  // conflicting aliases rather than silently ignoring them.
+  if (
+    resolveConflictFreeAlias(binding, [
+      "principal_id",
+      "principalId",
+      "actor_id",
+      "actorId",
+    ]).conflict
+  ) {
+    return {
+      state: "invalid",
+      reason: `invalid-${roleName}-role-binding`,
+      binding: null,
+    };
+  }
   const principalId = readOptionalString(binding.principalId);
   const membershipId = readOptionalString(binding.membershipId);
   const sessionId = readOptionalString(binding.sessionId);
@@ -2672,17 +2732,24 @@ function validateOperationExpectations(
   ) {
     return "invalid-operation-poll-index";
   }
-  if (op.agencyId !== undefined && op.agencyId !== null) {
-    if (
-      typeof op.agencyId !== "string" ||
-      !SAFE_ID_RE.test(op.agencyId) ||
-      op.agencyId !== expectedAgencyId
-    ) {
+  {
+    // Resolve agencyId from either alias so a snake_case-only value (with
+    // no camelCase present to anchor the earlier value-check) still gets
+    // validated against expectedAgencyId instead of being silently
+    // skipped.
+    const opAgencyIdRes = readDualField(op, "agencyId", "agency_id");
+    if (opAgencyIdRes.conflict) {
       return "operation-agency-mismatch";
     }
-  }
-  if (readDualField(op, "agencyId", "agency_id").conflict) {
-    return "operation-agency-mismatch";
+    if (opAgencyIdRes.present && opAgencyIdRes.value !== null) {
+      if (
+        typeof opAgencyIdRes.value !== "string" ||
+        !SAFE_ID_RE.test(opAgencyIdRes.value) ||
+        opAgencyIdRes.value !== expectedAgencyId
+      ) {
+        return "operation-agency-mismatch";
+      }
+    }
   }
   if (!AGENCY_ACCESS_LOG_ACTIONS.includes(op.action)) {
     return "invalid-operation-action";
@@ -3087,6 +3154,26 @@ function validateOperationExpectations(
     }
   } else if (op.requestIdProvenance === CONFIRMED_REQUEST_ID_PROVENANCE) {
     return "operation-request-id-provenance-contradiction";
+  }
+
+  // A conflicting snake_case alias sitting alongside the already-validated
+  // camelCase field (expectedOutcome/httpStatus/observedAt/
+  // expectedManifestHash) must not vanish before this evaluator, the
+  // projection in projectReceiptOperation, and inspectRoleBinding's own
+  // alias checks above all agree on the same single source of truth.
+  if (readDualField(op, "expectedOutcome", "expected_outcome").conflict) {
+    return "invalid-operation-outcome";
+  }
+  if (readDualField(op, "httpStatus", "http_status").conflict) {
+    return "invalid-operation-http-status";
+  }
+  if (readDualField(op, "observedAt", "observed_at").conflict) {
+    return "operation-observed-at-conflict";
+  }
+  if (
+    readDualField(op, "expectedManifestHash", "expected_manifest_hash").conflict
+  ) {
+    return "invalid-operation-expected-manifest-hash";
   }
 
   return null;
@@ -6446,6 +6533,26 @@ export function evaluateAgencyAccessAuditEvidence({
         }
         const matches = byRequestId.get(op.requestId) ?? [];
         if (matches.length === 0) {
+          // A page short of `total` (or explicitly marked truncated/
+          // incomplete) cannot prove this request-id's record is absent,
+          // and an unrelated record found elsewhere on that same
+          // incomplete readback cannot be reliably attributed to this
+          // operation either: it may simply be an unconnected record,
+          // while the real one sits on a page this readback never
+          // included. Check incompleteness before considering any
+          // uncorrelated candidate as a definite match or mismatch.
+          if (isAuditReadbackIncomplete) {
+            anyPending = true;
+            firstPendingReason ??= "audit-log-readback-truncated";
+            operationResults.push({
+              operationKey: opKey,
+              role: op.role,
+              action: op.action,
+              status: "pending",
+              reason: "audit-log-readback-truncated",
+            });
+            continue;
+          }
           if (uncorrelatableRecords.length > 0) {
             const candidates = uncorrelatableRecords.filter(
               (rec) =>
@@ -6517,21 +6624,6 @@ export function evaluateAgencyAccessAuditEvidence({
               });
               continue;
             }
-          }
-          // A page short of `total` (or explicitly marked truncated/
-          // incomplete) cannot prove this request-id's record is absent: it
-          // may simply be on a page this readback did not include.
-          if (isAuditReadbackIncomplete) {
-            anyPending = true;
-            firstPendingReason ??= "audit-log-readback-truncated";
-            operationResults.push({
-              operationKey: opKey,
-              role: op.role,
-              action: op.action,
-              status: "pending",
-              reason: "audit-log-readback-truncated",
-            });
-            continue;
           }
           anyFailed = true;
           firstFailReason ??= "missing-audit-record-for-request-id";

@@ -11318,4 +11318,559 @@ describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
       correlatedOperationCount: 12,
     });
   });
+
+  it("Round-17 Finding 1: rejects a MOBILE/Phone-labelled number across leaks/receipts/fixtures/exportRecord/save while preserving a safe date-prefixed id that could otherwise parse as a mobile shape", async () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r17-f1-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const mobileOrPhoneLabelMarkers = [
+      "SYNTHETIC_PASSENGER_NAME-MOBILE0912-345-678",
+      "SYNTHETIC_PASSENGER_NAME-Phone02-2345-6789",
+    ];
+    for (const marker of mobileOrPhoneLabelMarkers) {
+      expect(
+        findSensitiveReceiptLeaks({ expectedFilter: { orderId: marker } }),
+      ).toEqual([{ path: "expectedFilter.orderId", kind: "phone-pattern" }]);
+
+      const okMatrix = structuredClone(buildPositiveMatrix());
+      const j0 = okMatrix.persistenceEvidence.jobs[0]!;
+      okMatrix.operations[4]!.expectedFilter = { orderId: marker };
+      okMatrix.auditEvidence.records[4]!.filter = { orderId: marker };
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: okMatrix.operations[6]!.expectedFilter,
+          operations: okMatrix.operations.slice(4),
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+      for (const res of Object.values(runBoth(okMatrix))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "sensitive-field-detected-in-receipt",
+        });
+        expect(JSON.stringify(res)).not.toContain(marker);
+      }
+
+      const errMatrix = structuredClone(buildPositiveMatrix());
+      errMatrix.operations[5]!.expectedFilter = {
+        month: "2099-13",
+        orderId: marker,
+      };
+      errMatrix.auditEvidence.records[5]!.filter = {
+        month: "2099-13",
+        orderId: marker,
+      };
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: errMatrix.operations[6]!.expectedFilter,
+          operations: errMatrix.operations.slice(4),
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+      for (const res of Object.values(runBoth(errMatrix))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "sensitive-field-detected-in-receipt",
+        });
+        expect(JSON.stringify(res)).not.toContain(marker);
+      }
+
+      expect(() =>
+        validateSingleFixture({
+          agencyId: AGENCY_ID,
+          recordId: SCOPE.recordId,
+          orderId: marker,
+          tripId: SCOPE.tripId,
+          serviceDate: "2026-11-19",
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+
+      const originalCwd = process.cwd();
+      const saveTmp = mkdtempSync(join(tmpdir(), "r17-save-"));
+      try {
+        process.chdir(saveTmp);
+        expect(() =>
+          saveTripRecordReceipt("trip-record", {
+            checks: [{ expectedFilter: { orderId: marker } }],
+          }),
+        ).toThrow("sensitive-field-detected-in-receipt");
+      } finally {
+        process.chdir(originalCwd);
+        rmSync(saveTmp, { recursive: true, force: true });
+      }
+    }
+
+    for (const probeMarker of mobileOrPhoneLabelMarkers) {
+      const taintedFixture = {
+        agencyId: AGENCY_ID,
+        recordId: SCOPE.recordId,
+        orderId: probeMarker,
+        tripId: SCOPE.tripId,
+      };
+      await expect(
+        exportRecord(
+          createExportPageStub({ role: "viewer" }),
+          "viewer",
+          {
+            origin: "https://fixture.invalid",
+            runtimeSha: RUNTIME_SHA,
+            fixture: taintedFixture,
+          },
+          { record_id: SCOPE.recordId },
+          playwrightExpectMock,
+        ),
+      ).rejects.toThrow("sensitive-field-detected-in-receipt");
+
+      const taintedCsvBytes = Buffer.from(
+        "recordId,orderId,tripId,routeSource,collectedFareMinor,paymentStatus,tollMinor,retainUntil\r\n" +
+          `${SCOPE.recordId},${probeMarker},${SCOPE.tripId},driver_gps,25000,captured,0,2030-01-01T00:00:00Z\r\n`,
+        "utf8",
+      );
+      const taintedManifestHash = createHash("sha256")
+        .update(taintedCsvBytes)
+        .digest("hex");
+      await expect(
+        exportRecord(
+          createExportPageStub({
+            role: "exporter",
+            previewPayload: {
+              scope: {
+                record_id: SCOPE.recordId,
+                order_id: probeMarker,
+                trip_id: SCOPE.tripId,
+              },
+              record_count: 1,
+              format: "csv",
+              purpose_required: true,
+              previewed_at: new Date().toISOString(),
+            },
+            statusPayloads: [
+              {
+                job_id: "JOB-synth-1",
+                status: "completed",
+                scope: {
+                  record_id: SCOPE.recordId,
+                  order_id: probeMarker,
+                  trip_id: SCOPE.tripId,
+                },
+                purpose:
+                  "Authorized shared-dev synthetic same-trip R11 acceptance",
+                record_count: 1,
+                requested_by_actor_id: EXPORTER_BINDING.principalId,
+                agency_id: AGENCY_ID,
+                download_available: true,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+            ],
+            csvBytes: taintedCsvBytes,
+            manifestHash: taintedManifestHash,
+          }),
+          "exporter",
+          {
+            origin: "https://fixture.invalid",
+            runtimeSha: RUNTIME_SHA,
+            fixture: taintedFixture,
+          },
+          {
+            record_id: SCOPE.recordId,
+            order_id: probeMarker,
+            trip_id: SCOPE.tripId,
+            route: { source: "driver_gps" },
+            collected_fare_minor: 25000,
+            payment_status: "captured",
+            toll_minor: 0,
+            retain_until: "2030-01-01T00:00:00Z",
+          },
+          playwrightExpectMock,
+          EXPORTER_BINDING,
+        ),
+      ).rejects.toThrow("sensitive-field-detected-in-receipt");
+    }
+
+    // Preserve safe date-prefixed IDs, including one shaped like a date
+    // whose "MM-01-NNNNNN" tail could otherwise parse as a mobile number.
+    for (const safeId of [
+      "order_synth_01",
+      "req-2026-04-01-001-01",
+      "2026-04-01-00001",
+      "req-2026-04-15-00001",
+      "2026-09-01-000001",
+    ]) {
+      expect(
+        findSensitiveReceiptLeaks({ expectedFilter: { orderId: safeId } }),
+      ).toEqual([]);
+    }
+  });
+
+  it("Round-17 Finding 2: treats an unrelated record (no request id) found on an incomplete audit-log page as no proof of a mismatch, keeping the operation pending rather than attributing an unconnected record to it", async () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r17-f2-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const base = buildPositiveMatrix();
+    const originalRecords = base.auditEvidence.records;
+    const repo = new AgencyAccessLogRepository();
+    vi.useFakeTimers();
+    try {
+      for (const { accessId, occurredAt, ...rest } of originalRecords) {
+        void accessId;
+        vi.setSystemTime(new Date(occurredAt));
+        await repo.append(rest);
+      }
+      // An unrelated record sharing the viewer:export_preview denial's
+      // role/action/resourceType/principalId, but with no request id and
+      // occurring ~3 minutes after that operation's observedAt, lands on
+      // the same page as a 13th, uncorrelated record.
+      const {
+        accessId: extraAccessId,
+        occurredAt: extraOccurredAt,
+        ...extraRest
+      } = originalRecords[0]!;
+      void extraAccessId;
+      void extraOccurredAt;
+      vi.setSystemTime(new Date("2026-11-20T04:03:00.000Z"));
+      await repo.append({ ...extraRest, requestId: null });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const page1 = await repo.list({
+      agencyId: AGENCY_ID,
+      page: 1,
+      pageSize: 12,
+    });
+    const page2 = await repo.list({
+      agencyId: AGENCY_ID,
+      page: 2,
+      pageSize: 12,
+    });
+    expect(page1.items).toHaveLength(12);
+    expect(page2.items).toHaveLength(1);
+    expect(page1.total).toBe(13);
+    expect(page2.items[0]?.requestId).toBe("req-v-preview");
+    expect(page1.items.some((rec) => rec.requestId === "req-v-preview")).toBe(
+      false,
+    );
+    expect(page1.items.some((rec) => rec.requestId === null)).toBe(true);
+
+    // The short page (12 of 13) cannot prove req-v-preview's record is
+    // absent, and the unrelated extra record found on this same
+    // incomplete page must not be attributed to it as a definite mismatch.
+    const shortPage = structuredClone(base);
+    const shortPageAuditEvidence = shortPage.auditEvidence as unknown as Record<
+      string,
+      unknown
+    >;
+    shortPageAuditEvidence.records = page1.items;
+    shortPageAuditEvidence.total = page1.total;
+    for (const res of Object.values(runBoth(shortPage))) {
+      expect(res).toMatchObject({
+        status: "pending",
+        reason: "audit-log-readback-truncated",
+      });
+    }
+
+    // Merging both pages recovers all 12 correlatable operations; the
+    // unrelated 13th record (no request id) is simply uncorrelated and
+    // does not block the pass.
+    const merged = structuredClone(base);
+    merged.auditEvidence.records = [...page1.items, ...page2.items];
+    (merged.auditEvidence as unknown as Record<string, unknown>).total = 13;
+    for (const res of Object.values(runBoth(merged))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+      });
+    }
+
+    // A merge that duplicates an access id is still rejected.
+    const mergedDuplicate = structuredClone(base);
+    mergedDuplicate.auditEvidence.records = [
+      ...page1.items,
+      ...page2.items,
+      page2.items[0]!,
+    ];
+    (
+      mergedDuplicate.auditEvidence as unknown as Record<string, unknown>
+    ).total = 14;
+    for (const res of Object.values(runBoth(mergedDuplicate))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "duplicate-audit-access-id",
+      });
+    }
+  });
+
+  it("Round-17 Finding 3: rejects a conflicting actor_id/actorId role-binding alias and operation-level agency_id/http_status/expected_outcome/observed_at/expected_manifest_hash aliases added directly onto an already-extracted binding or operation, before extraction, projection and validation can disagree", async () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r17-f3-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const base = buildPositiveMatrix();
+
+    // A conflicting actor_id/actorId added directly onto an already-
+    // extracted exporter binding (bypassing extractDeidentifiedRoleBinding
+    // entirely) must still be rejected by inspectRoleBinding.
+    for (const key of ["actor_id", "actorId"] as const) {
+      const d = structuredClone(base);
+      (d.roleBindings.exporter as unknown as Record<string, unknown>)[key] =
+        VIEWER_BINDING.principalId;
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "invalid-exporter-role-binding",
+        });
+      }
+    }
+
+    // Deleting operations[6].agencyId and providing only the snake_case
+    // agency_id alias must still be validated against expectedAgencyId,
+    // not silently skipped as "omitted".
+    const agencyIdOmitted = structuredClone(base);
+    const op6AgencyOnly = {
+      ...agencyIdOmitted.operations[6]!,
+    } as Record<string, unknown>;
+    delete op6AgencyOnly.agencyId;
+    op6AgencyOnly.agency_id = "agency_other";
+    agencyIdOmitted.operations[6] =
+      op6AgencyOnly as unknown as (typeof agencyIdOmitted.operations)[number];
+    for (const res of Object.values(runBoth(agencyIdOmitted))) {
+      expect(res.status).toBe("fail");
+    }
+
+    // operations[6] (exporter:export_create) with a conflicting snake_case
+    // http_status/expected_outcome/observed_at alongside the correct
+    // camelCase value is rejected both directly and through projection.
+    for (const conflictingOpOverride of [
+      { http_status: 403 },
+      { expected_outcome: "denied" },
+      { observed_at: "2026-11-19T04:01:20.000Z" },
+    ]) {
+      const direct = structuredClone(base);
+      direct.operations[6] = {
+        ...direct.operations[6]!,
+        ...conflictingOpOverride,
+      };
+      for (const res of Object.values(runBoth(direct))) {
+        expect(res.status).toBe("fail");
+      }
+
+      const projected = structuredClone(base);
+      const j0 = projected.persistenceEvidence.jobs[0]!;
+      projected.operations[6] = {
+        ...projected.operations[6]!,
+        ...conflictingOpOverride,
+      };
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: projected.operations[6]!.expectedFilter,
+          operations: projected.operations.slice(4),
+        }),
+      ).toThrow();
+    }
+
+    // operations[10] (exporter:export_download) with a conflicting
+    // snake_case expected_manifest_hash alongside the correct camelCase
+    // expectedManifestHash is rejected both directly and through
+    // projection.
+    const manifestConflictDirect = structuredClone(base);
+    manifestConflictDirect.operations[10] = {
+      ...manifestConflictDirect.operations[10]!,
+      expected_manifest_hash: "f".repeat(64),
+    };
+    for (const res of Object.values(runBoth(manifestConflictDirect))) {
+      expect(res.status).toBe("fail");
+    }
+    const manifestConflictProjected = structuredClone(base);
+    const j0Manifest = manifestConflictProjected.persistenceEvidence.jobs[0]!;
+    manifestConflictProjected.operations[10] = {
+      ...manifestConflictProjected.operations[10]!,
+      expected_manifest_hash: "f".repeat(64),
+    };
+    expect(() =>
+      buildExporterExportReceipt({
+        agencyId: j0Manifest.agencyId,
+        jobId: j0Manifest.jobId,
+        scope: manifestConflictProjected.operations[10]!.expectedFilter,
+        operations: manifestConflictProjected.operations.slice(4),
+      }),
+    ).toThrow();
+
+    // Preserve the unmodified flat baseline passing.
+    expect(
+      evaluateAgencyAccessAuditEvidence(structuredClone(buildPositiveMatrix())),
+    ).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
+
+  it("Round-17 Finding 4: rejects a resourceId or exportManifestHash read back with trailing whitespace or an empty string instead of null, comparing the exact repository value rather than a trimmed/coerced one, while preserving an explicit null and the correct 64-char hash", async () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r17-f4-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const base = buildPositiveMatrix();
+    const repo = new AgencyAccessLogRepository();
+    vi.useFakeTimers();
+    try {
+      for (const { accessId, occurredAt, ...rest } of base.auditEvidence
+        .records) {
+        void accessId;
+        vi.setSystemTime(new Date(occurredAt));
+        await repo.append(rest);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+    const page = await repo.list({
+      agencyId: AGENCY_ID,
+      page: 1,
+      pageSize: 12,
+    });
+    expect(page.items).toHaveLength(12);
+    expect(page.total).toBe(12);
+
+    const recV2 = page.items.find((rec) => rec.requestId === "req-v-create")!;
+    const recE7 = page.items.find((rec) => rec.requestId === "req-e-download")!;
+    expect(recV2.resourceId).toBeNull();
+    expect(recE7.resourceId).toBe("JOB-synth-1");
+    expect(recE7.exportManifestHash).toBe(MANIFEST_HASH);
+
+    const mutations: Array<() => Record<string, unknown>> = [
+      () => ({ ...recV2, resourceId: " " }),
+      () => ({ ...recV2, exportManifestHash: "" }),
+      () => ({ ...recE7, resourceId: "JOB-synth-1 " }),
+      () => ({ ...recE7, exportManifestHash: `${MANIFEST_HASH} ` }),
+    ];
+    for (const mutate of mutations) {
+      const mutated = mutate();
+      const d = structuredClone(base);
+      const auditEvidence = d.auditEvidence as unknown as Record<
+        string,
+        unknown
+      >;
+      auditEvidence.records = page.items.map((rec) =>
+        rec.requestId === mutated.requestId ? mutated : rec,
+      );
+      auditEvidence.total = 12;
+      for (const res of Object.values(runBoth(d))) {
+        expect(res.status).not.toBe("pass");
+      }
+    }
+
+    // Preserve: the genuine repository readback (explicit nulls and the
+    // correct, exact 64-char hash) still passes.
+    const clean = structuredClone(base);
+    const cleanAuditEvidence = clean.auditEvidence as unknown as Record<
+      string,
+      unknown
+    >;
+    cleanAuditEvidence.records = page.items;
+    cleanAuditEvidence.total = 12;
+    for (const res of Object.values(runBoth(clean))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+      });
+    }
+  });
 });
