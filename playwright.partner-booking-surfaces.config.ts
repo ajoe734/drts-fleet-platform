@@ -1,4 +1,8 @@
-import { defineConfig } from "@playwright/test";
+import { defineConfig, type ReporterDescription } from "@playwright/test";
+import {
+  apiOrigin,
+  routeApiServer,
+} from "./playwright.deterministic-route-suite.config";
 
 const localPartnerBookingBaseURL = "http://localhost:3007";
 const partnerBookingBaseURL =
@@ -18,6 +22,24 @@ const healthyBaseURL = shouldStartLocalPartnerBooking
 
 // The bundled map mock lacks the card entry and uses legacy insurance and
 // travel subtypes. Localization needs a host backed by the tenant registry.
+const useRouteRegistry = process.env.PARTNER_BOOKING_ROUTE_REGISTRY === "1";
+if (useRouteRegistry && (!useLocalWebServers || !process.env.DATABASE_URL)) {
+  throw new Error(
+    "Partner route registry requires local servers and the seeded route database",
+  );
+}
+const registryBaseURL = "http://127.0.0.1:3307";
+const registryServers = useRouteRegistry
+  ? [
+      routeApiServer,
+      {
+        command: `cd apps/partner-booking-web && AUTH_MODE=test DRTS_API_URL=${apiOrigin} NEXT_PUBLIC_API_URL=/control-plane-proxy DRTS_NEXT_DIST_DIR=.next-registry pnpm exec next dev --webpack --hostname 127.0.0.1 --port 3307`,
+        url: registryBaseURL,
+        reuseExistingServer: false,
+        timeout: 300_000,
+      },
+    ]
+  : [];
 const localizationProject = {
   name: "partner-booking-localization",
   testDir: "./tests/tenant-localization",
@@ -25,10 +47,21 @@ const localizationProject = {
   grep: /partner booking localization smoke/,
   fullyParallel: false,
   use: {
-    baseURL: healthyBaseURL,
+    baseURL: useRouteRegistry ? registryBaseURL : healthyBaseURL,
     viewport: { width: 1440, height: 960 },
   },
 };
+
+const reporters: ReporterDescription[] = [
+  ["list"],
+  ["html", { open: "never" }],
+];
+if (useRouteRegistry) {
+  reporters.push([
+    "json",
+    { outputFile: ".artifacts/partner-booking-results.json" },
+  ]);
+}
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -36,7 +69,7 @@ export default defineConfig({
   fullyParallel: true,
   retries: 0,
   workers: 1,
-  reporter: [["list"], ["html", { open: "never" }]],
+  reporter: reporters,
   use: {
     baseURL: partnerBookingBaseURL,
     trace: "retain-on-failure",
@@ -55,7 +88,7 @@ export default defineConfig({
             partnerBookingBaseURL),
       },
     },
-    ...(useLocalWebServers ? [] : [localizationProject]),
+    ...(useRouteRegistry || !useLocalWebServers ? [localizationProject] : []),
   ],
   ...(useLocalWebServers
     ? {
@@ -81,6 +114,7 @@ export default defineConfig({
             reuseExistingServer: !process.env.CI,
             timeout: 120_000,
           },
+          ...registryServers,
         ],
       }
     : {}),

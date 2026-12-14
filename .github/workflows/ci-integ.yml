@@ -1954,6 +1954,9 @@ jobs:
       - name: Build API
         run: pnpm --filter @drts/api build
       - name: Run deterministic 39-route UI suite
+        env:
+          # Keep both map authorities and add a registry-backed site to the same partner run.
+          PARTNER_BOOKING_ROUTE_REGISTRY: "1"
         run: |
           PGPASSWORD=postgres psql \
             postgresql://postgres:postgres@localhost:5432/postgres \
@@ -2150,6 +2153,21 @@ jobs:
           pnpm exec playwright test -c playwright.concierge-map-booking.config.ts
           pnpm --filter @drts/passenger-app-web... build
           pnpm exec playwright test -c playwright.passenger-demo.config.ts
+      - name: Verify partner booking localization ran without skips
+        run: |
+          jq -e '
+            [.. | objects | .tests[]? | select(.projectName == "partner-booking-localization")]
+            | length >= 6 and all(.results[-1].status == "passed")
+          ' .artifacts/partner-booking-results.json
+      - name: Upload partner booking browser results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: partner-booking-browser-${{ github.run_id }}
+          path: .artifacts/partner-booking-results.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
       - name: Upload passenger demonstration browser results
         if: always()
         uses: actions/upload-artifact@v4
