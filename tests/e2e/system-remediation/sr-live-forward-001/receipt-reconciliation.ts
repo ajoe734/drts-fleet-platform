@@ -562,9 +562,11 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
           !events.at(-1)?.providerOccurredAt)
       )
         add(id, "pending", "provider_terminal_order_contract_gap");
-      if (b.activeTaskCount !== 0)
-        add(id, "rejected", "terminal_task_still_active");
     }
+    // Every scenario's final readback must show task cleanup, including local
+    // rejection and successful completion (not only cancellation/lost_race).
+    if (b.activeTaskCount !== 0)
+      add(id, "rejected", "terminal_task_still_active");
     if (c.scenario === "platform_cancel" && !b.cancellationReasonRef)
       add(id, "pending", "cancellation_reason_missing");
     if (c.scenario === "lost_race" && !b.externalWinnerRef)

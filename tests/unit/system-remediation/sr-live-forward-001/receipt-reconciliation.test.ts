@@ -250,6 +250,29 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
       ]),
     );
   });
+  it.each([
+    ["accept_complete", 0],
+    ["reject", 1],
+    ["platform_cancel", 2],
+    ["lost_race", 3],
+  ] as const)(
+    "rejects unclosed tasks after %s despite otherwise valid terminal receipts",
+    (_scenario, index) => {
+      const e = fixture();
+      e.cases[index]!.readback.activeTaskCount = 1;
+      expect(reconcile(e)).toEqual({
+        verdict: "rejected",
+        findings: [
+          {
+            caseId: `case-${index}`,
+            disposition: "rejected",
+            code: "terminal_task_still_active",
+          },
+        ],
+        liveAcceptance: false,
+      });
+    },
+  );
   it("checks wrong direction, rejected verification and active terminal tasks", () => {
     const e = fixture();
     e.receipts.find((r) => r.action === "cancel")!.direction = "egress";
