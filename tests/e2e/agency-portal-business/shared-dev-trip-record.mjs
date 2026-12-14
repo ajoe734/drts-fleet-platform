@@ -141,6 +141,7 @@ export function validateSingleFixture(fixture) {
         .slice(0, 10) === fixture.serviceDate,
     "fixture-date",
   );
+  assertNoSensitiveReceiptFields(fixture);
   return {
     agencyId: fixture.agencyId,
     recordId: fixture.recordId,

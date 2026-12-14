@@ -249,6 +249,7 @@ const {
   main: runTripRecordMain,
   readApiResponse,
   save: saveTripRecordReceipt,
+  validateSingleFixture,
 } = (await import(tripProbePath)) as {
   assertRecord: (
     row: Record<string, unknown>,
@@ -269,6 +270,9 @@ const {
     opts?: { forwardedToApi?: boolean },
   ) => Promise<Record<string, unknown>>;
   save: (name: string, value: unknown) => void;
+  validateSingleFixture: (
+    fixture: Record<string, unknown>,
+  ) => Record<string, unknown>;
 };
 
 const AGENCY_ID = "agency_1f1710fc6d5041e785f9ed529d2fcdd0";
@@ -802,6 +806,8 @@ function createExportPageStub({
   viewerCreatePayload,
   statusPayloads,
   downloadInnerOverride,
+  csvBytes = CSV_BYTES,
+  manifestHash = MANIFEST_HASH,
 }: {
   role: "viewer" | "exporter";
   jobId?: string;
@@ -810,6 +816,8 @@ function createExportPageStub({
   viewerCreatePayload?: Record<string, unknown>;
   statusPayloads?: Array<Record<string, unknown>>;
   downloadInnerOverride?: Record<string, unknown>;
+  csvBytes?: Buffer;
+  manifestHash?: string;
 }) {
   let currentUrl = new URL("https://fixture.invalid/");
   let purposeValue = "";
@@ -1027,9 +1035,9 @@ function createExportPageStub({
                   data: {
                     job_id: jobId,
                     record_count: 1,
-                    manifest_hash: MANIFEST_HASH,
+                    manifest_hash: manifestHash,
                     download: {
-                      manifest_hash: MANIFEST_HASH,
+                      manifest_hash: manifestHash,
                       download_url: downloadHref,
                       ...(downloadInnerOverride ?? {}),
                     },
@@ -1049,7 +1057,7 @@ function createExportPageStub({
             const listener = downloadListeners.shift();
             listener?.({
               failure: async () => null,
-              createReadStream: async () => Readable.from([CSV_BYTES]),
+              createReadStream: async () => Readable.from([csvBytes]),
             });
           },
         };
@@ -8705,6 +8713,744 @@ describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
         status: "pass",
         correlatedOperationCount: 12,
       });
+    }
+  });
+
+  it("Round-13 Finding 1: rejects Taiwan landline formats (concatenated, parenthesized, single/multi-separator) across filters, receipts, validateSingleFixture, exportRecord, and save() while preserving valid IDs and 64-char truncation", async () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r13-f1-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const landlineSamples = [
+      "SYNTHETIC_PASSENGER_NAME-02-23456789",
+      "03-1234567",
+      "0223456789",
+      "031234567",
+      "(02)23456789",
+      "(02) 2345-6789",
+      "NAME(02)23456789",
+      "(037) 123-456",
+      "049-2345678",
+      "(0836) 22345",
+      "886-2-23456789",
+      "00886-3-1234567",
+    ];
+    for (const marker of landlineSamples) {
+      expect(
+        findSensitiveReceiptLeaks({ expectedFilter: { orderId: marker } }),
+      ).toEqual([{ path: "expectedFilter.orderId", kind: "phone-pattern" }]);
+
+      // Success operation exact filter
+      const okMatrix = structuredClone(buildPositiveMatrix());
+      const j0 = okMatrix.persistenceEvidence.jobs[0]!;
+      okMatrix.operations[4]!.expectedFilter = { orderId: marker };
+      okMatrix.auditEvidence.records[4]!.filter = { orderId: marker };
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: okMatrix.operations[6]!.expectedFilter,
+          operations: okMatrix.operations.slice(4),
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+      for (const res of Object.values(runBoth(okMatrix))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "sensitive-field-detected-in-receipt",
+        });
+        expect(JSON.stringify(res)).not.toContain(marker);
+      }
+
+      // Error operation exact filter
+      const errMatrix = structuredClone(buildPositiveMatrix());
+      errMatrix.operations[5]!.expectedFilter = {
+        month: "2099-13",
+        orderId: marker,
+      };
+      errMatrix.auditEvidence.records[5]!.filter = {
+        month: "2099-13",
+        orderId: marker,
+      };
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: errMatrix.operations[6]!.expectedFilter,
+          operations: errMatrix.operations.slice(4),
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+      for (const res of Object.values(runBoth(errMatrix))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "sensitive-field-detected-in-receipt",
+        });
+        expect(JSON.stringify(res)).not.toContain(marker);
+      }
+
+      const originalCwd = process.cwd();
+      const saveTmp = mkdtempSync(join(tmpdir(), "r13-save-"));
+      try {
+        process.chdir(saveTmp);
+        expect(() =>
+          saveTripRecordReceipt("trip-record", {
+            checks: [{ expectedFilter: { orderId: marker } }],
+          }),
+        ).toThrow("sensitive-field-detected-in-receipt");
+      } finally {
+        process.chdir(originalCwd);
+        rmSync(saveTmp, { recursive: true, force: true });
+      }
+    }
+
+    // validateSingleFixture and both viewer/exporter exportRecord reject landline markers
+    const probeMarker = "SYNTHETIC_PASSENGER_NAME-02-23456789";
+    expect(() =>
+      validateSingleFixture({
+        agencyId: AGENCY_ID,
+        recordId: SCOPE.recordId,
+        orderId: probeMarker,
+        tripId: SCOPE.tripId,
+        serviceDate: "2026-11-19",
+      }),
+    ).toThrow("sensitive-field-detected-in-receipt");
+
+    const taintedFixture = {
+      agencyId: AGENCY_ID,
+      recordId: SCOPE.recordId,
+      orderId: probeMarker,
+      tripId: SCOPE.tripId,
+    };
+    await expect(
+      exportRecord(
+        createExportPageStub({ role: "viewer" }),
+        "viewer",
+        {
+          origin: "https://fixture.invalid",
+          runtimeSha: RUNTIME_SHA,
+          fixture: taintedFixture,
+        },
+        { record_id: SCOPE.recordId },
+        playwrightExpectMock,
+      ),
+    ).rejects.toThrow("sensitive-field-detected-in-receipt");
+
+    const taintedCsvBytes = Buffer.from(
+      "recordId,orderId,tripId,routeSource,collectedFareMinor,paymentStatus,tollMinor,retainUntil\r\n" +
+        `${SCOPE.recordId},${probeMarker},${SCOPE.tripId},driver_gps,25000,captured,0,2030-01-01T00:00:00Z\r\n`,
+      "utf8",
+    );
+    const taintedManifestHash = createHash("sha256")
+      .update(taintedCsvBytes)
+      .digest("hex");
+    await expect(
+      exportRecord(
+        createExportPageStub({
+          role: "exporter",
+          previewPayload: {
+            scope: {
+              record_id: SCOPE.recordId,
+              order_id: probeMarker,
+              trip_id: SCOPE.tripId,
+            },
+            record_count: 1,
+            format: "csv",
+            purpose_required: true,
+            previewed_at: new Date().toISOString(),
+          },
+          statusPayloads: [
+            {
+              job_id: "JOB-synth-1",
+              status: "completed",
+              scope: {
+                record_id: SCOPE.recordId,
+                order_id: probeMarker,
+                trip_id: SCOPE.tripId,
+              },
+              purpose:
+                "Authorized shared-dev synthetic same-trip R11 acceptance",
+              record_count: 1,
+              requested_by_actor_id: EXPORTER_BINDING.principalId,
+              agency_id: AGENCY_ID,
+              download_available: true,
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            },
+          ],
+          csvBytes: taintedCsvBytes,
+          manifestHash: taintedManifestHash,
+        }),
+        "exporter",
+        {
+          origin: "https://fixture.invalid",
+          runtimeSha: RUNTIME_SHA,
+          fixture: taintedFixture,
+        },
+        {
+          record_id: SCOPE.recordId,
+          order_id: probeMarker,
+          trip_id: SCOPE.tripId,
+          route: { source: "driver_gps" },
+          collected_fare_minor: 25000,
+          payment_status: "captured",
+          toll_minor: 0,
+          retain_until: "2030-01-01T00:00:00Z",
+        },
+        playwrightExpectMock,
+        EXPORTER_BINDING,
+      ),
+    ).rejects.toThrow("sensitive-field-detected-in-receipt");
+
+    // Preserves legitimate non-phone IDs and 64-char truncation
+    for (const safeId of [
+      "order_synth_01",
+      "mtr_20261119_01",
+      "req-2026-04-01-001-01",
+      "2026-04-01-00001",
+      "ABC-1234",
+    ]) {
+      expect(
+        findSensitiveReceiptLeaks({ expectedFilter: { orderId: safeId } }),
+      ).toEqual([]);
+    }
+    const valid64 = structuredClone(buildPositiveMatrix());
+    const fullScope64 = { recordId: `${"x".repeat(63)} end` };
+    valid64.operations[4]!.expectedFilter = fullScope64;
+    valid64.operations[6]!.expectedFilter = fullScope64;
+    valid64.auditEvidence.records[4]!.filter = {
+      recordId: fullScope64.recordId.slice(0, 64),
+    };
+    valid64.auditEvidence.records[6]!.filter = {
+      recordId: fullScope64.recordId.slice(0, 64),
+    };
+    valid64.persistenceEvidence.jobs[0]!.filters = fullScope64;
+    const j0 = valid64.persistenceEvidence.jobs[0]!;
+    const validRc = buildExporterExportReceipt({
+      agencyId: j0.agencyId,
+      jobId: j0.jobId,
+      scope: fullScope64,
+      operations: valid64.operations.slice(4),
+    });
+    valid64.operations.splice(
+      4,
+      8,
+      ...(validRc.operations as SyntheticOperation[]),
+    );
+    for (const res of Object.values(runBoth(valid64))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+      });
+    }
+  });
+
+  it("Round-13 Finding 2: validates and preserves snake_case runtime_sha/definition_sha in projectReceiptOperation while rejecting dual-key conflicts and preserving native/same-SHA baselines", () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r13-f2-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    // Single-key snake_case wrong SHA is preserved across receipt projection and fails both evaluators
+    for (const mismatchCase of [
+      { key: "runtime_sha", reason: "operation-runtime-sha-mismatch" },
+      { key: "definition_sha", reason: "operation-definition-sha-mismatch" },
+    ]) {
+      const d = structuredClone(buildPositiveMatrix());
+      const j0 = d.persistenceEvidence.jobs[0]!;
+      (d.operations[4] as unknown as Record<string, unknown>)[
+        mismatchCase.key
+      ] = OTHER_SHA;
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: mismatchCase.reason,
+        });
+      }
+      const rc = buildExporterExportReceipt({
+        agencyId: j0.agencyId,
+        jobId: j0.jobId,
+        scope: d.operations[6]!.expectedFilter,
+        operations: d.operations.slice(4),
+      });
+      d.operations.splice(4, 8, ...(rc.operations as SyntheticOperation[]));
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: mismatchCase.reason,
+        });
+      }
+    }
+
+    // Dual-key conflicts and invalid types are rejected at projection and evaluation time
+    for (const conflictCase of [
+      {
+        mutate: (op: Record<string, unknown>) => {
+          op.runtimeSha = RUNTIME_SHA;
+          op.runtime_sha = OTHER_SHA;
+        },
+        projErr: "invalid-operation-runtime-sha",
+        evalReason: "operation-runtime-sha-mismatch",
+      },
+      {
+        mutate: (op: Record<string, unknown>) => {
+          op.definitionSha = DEF_SHA;
+          op.definition_sha = OTHER_SHA;
+        },
+        projErr: "invalid-operation-definition-sha",
+        evalReason: "operation-definition-sha-mismatch",
+      },
+      {
+        mutate: (op: Record<string, unknown>) => {
+          op.runtime_sha = null;
+        },
+        projErr: "invalid-operation-runtime-sha",
+        evalReason: "operation-runtime-sha-mismatch",
+      },
+      {
+        mutate: (op: Record<string, unknown>) => {
+          op.definition_sha = 123;
+        },
+        projErr: "invalid-operation-definition-sha",
+        evalReason: "operation-definition-sha-mismatch",
+      },
+    ]) {
+      const d = structuredClone(buildPositiveMatrix());
+      const j0 = d.persistenceEvidence.jobs[0]!;
+      conflictCase.mutate(
+        d.operations[4] as unknown as Record<string, unknown>,
+      );
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: conflictCase.evalReason,
+        });
+      }
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: d.operations[6]!.expectedFilter,
+          operations: d.operations.slice(4),
+        }),
+      ).toThrow(conflictCase.projErr);
+    }
+
+    // Positive regressions: snake_case same-version, matching dual-key, and native without per-op SHA
+    for (const setup of [
+      (op: Record<string, unknown>) => {
+        op.runtime_sha = RUNTIME_SHA;
+        op.definition_sha = DEF_SHA;
+      },
+      (op: Record<string, unknown>) => {
+        op.runtimeSha = RUNTIME_SHA;
+        op.runtime_sha = RUNTIME_SHA;
+        op.definitionSha = DEF_SHA;
+        op.definition_sha = DEF_SHA;
+      },
+      () => {},
+    ]) {
+      const d = structuredClone(buildPositiveMatrix());
+      const j0 = d.persistenceEvidence.jobs[0]!;
+      setup(d.operations[4] as unknown as Record<string, unknown>);
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "pass",
+          correlatedOperationCount: 12,
+        });
+      }
+      const rc = buildExporterExportReceipt({
+        agencyId: j0.agencyId,
+        jobId: j0.jobId,
+        scope: d.operations[6]!.expectedFilter,
+        operations: d.operations.slice(4),
+      });
+      d.operations.splice(4, 8, ...(rc.operations as SyntheticOperation[]));
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "pass",
+          correlatedOperationCount: 12,
+        });
+      }
+    }
+  });
+
+  it("Round-13 Finding 3: rejects explicit null scope, filters, and recordCount in multiTaxiTripExport and outer job fields while preserving compact omissions and consistent metadata", () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r13-f3-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const buildFullJobMatrix = () => {
+      const d = structuredClone(buildPositiveMatrix());
+      const j = d.persistenceEvidence.jobs[0]!;
+      j.jobType = "multi_taxi_trip_records";
+      j.status = "completed";
+      j.filters = d.operations[6]!.expectedFilter;
+      j.recordCount = 1;
+      j.multiTaxiTripExport = {
+        agencyId: j.agencyId,
+        requestedByActorId: j.requestedByActorId,
+        scope: d.operations[6]!.expectedFilter,
+        recordCount: 1,
+      };
+      return d;
+    };
+
+    for (const mutateNull of [
+      (j: Record<string, unknown>) => {
+        (j.multiTaxiTripExport as Record<string, unknown>).recordCount = null;
+      },
+      (j: Record<string, unknown>) => {
+        delete (j.multiTaxiTripExport as Record<string, unknown>).recordCount;
+        (j.multiTaxiTripExport as Record<string, unknown>).record_count = null;
+      },
+      (j: Record<string, unknown>) => {
+        (j.multiTaxiTripExport as Record<string, unknown>).scope = null;
+      },
+      (j: Record<string, unknown>) => {
+        j.filters = null;
+      },
+      (j: Record<string, unknown>) => {
+        j.recordCount = null;
+      },
+    ]) {
+      const d = buildFullJobMatrix();
+      mutateNull(
+        d.persistenceEvidence.jobs[0] as unknown as Record<string, unknown>,
+      );
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "invalid-persistence-job-entry",
+          viewerNoJobCreatedPersistence: {
+            authoritativeNoJobCreatedVerified: false,
+          },
+        });
+      }
+    }
+
+    // Positive regressions: consistent full metadata, omitted inner scope/recordCount, and omitted multiTaxiTripExport
+    for (const setup of [
+      (d: ReturnType<typeof buildPositiveMatrix>) => d,
+      (d: ReturnType<typeof buildPositiveMatrix>) => {
+        const meta = d.persistenceEvidence.jobs[0]!
+          .multiTaxiTripExport as Record<string, unknown>;
+        delete meta.scope;
+        delete meta.recordCount;
+        return d;
+      },
+      () => structuredClone(buildPositiveMatrix()),
+    ]) {
+      const d = setup(buildFullJobMatrix());
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "pass",
+          correlatedOperationCount: 12,
+          viewerNoJobCreatedPersistence: {
+            authoritativeNoJobCreatedVerified: true,
+          },
+        });
+      }
+    }
+  });
+
+  it("Round-13 Finding 4: requires non-echoing forbidden-key proof for AGENCY_QUERY_PARAMETER_UNSUPPORTED and aligns export query date checks with Date.parse while preserving legalHold/q zero-echo and true 400 errors", () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r13-f4-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    // 4a: AGENCY_QUERY_PARAMETER_UNSUPPORTED without forbidden key or stripped proof must fail
+    for (const badFilter of [{ month: "2099-13" }, { month: "2026-11" }, {}]) {
+      const d = structuredClone(buildPositiveMatrix());
+      const j0 = d.persistenceEvidence.jobs[0]!;
+      d.operations[5]!.expectedReasonCode =
+        "AGENCY_QUERY_PARAMETER_UNSUPPORTED";
+      d.operations[5]!.expectedFilter = badFilter;
+      d.auditEvidence.records[5]!.reasonCode =
+        "AGENCY_QUERY_PARAMETER_UNSUPPORTED";
+      d.auditEvidence.records[5]!.filter = badFilter;
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "operation-filter-reason-code-mismatch",
+        });
+      }
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: d.operations[6]!.expectedFilter,
+          operations: d.operations.slice(4),
+        }),
+      ).toThrow("operation-filter-reason-code-mismatch");
+    }
+
+    // Bogus strippedUnsupportedFilterParameter on non-unsupported error, success, or export_status must fail
+    for (const bogusCase of [
+      {
+        idx: 5,
+        mutate: (op: Record<string, unknown>) => {
+          op.strippedUnsupportedFilterParameter = true;
+        },
+        projErr: "operation-filter-reason-code-mismatch",
+        evalReason: "operation-filter-reason-code-mismatch",
+      },
+      {
+        idx: 4,
+        mutate: (op: Record<string, unknown>) => {
+          op.strippedUnsupportedFilterParameter = true;
+        },
+        projErr: "invalid-operation-expected-filter",
+        evalReason: "invalid-operation-expected-filter",
+      },
+      {
+        idx: 8,
+        mutate: (op: Record<string, unknown>) => {
+          op.strippedUnsupportedFilterParameter = true;
+        },
+        projErr: "invalid-operation-expected-filter",
+        evalReason: "invalid-operation-expected-filter",
+      },
+    ]) {
+      const d = structuredClone(buildPositiveMatrix());
+      const j0 = d.persistenceEvidence.jobs[0]!;
+      bogusCase.mutate(
+        d.operations[bogusCase.idx] as unknown as Record<string, unknown>,
+      );
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: bogusCase.evalReason,
+        });
+      }
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: d.operations[6]!.expectedFilter,
+          operations: d.operations.slice(4),
+        }),
+      ).toThrow(bogusCase.projErr);
+    }
+
+    // 4a positive: q (including null/marker), month+q, legalHold:null/active pass with zero echo & idempotent re-projection
+    for (const okUnsupported of [
+      {
+        expectedFilter: { q: "SYNTHETIC_PASSENGER_NAME" },
+        auditFilter: {},
+        preCheck: true,
+      },
+      {
+        expectedFilter: { q: "SYNTHETIC_PASSENGER_NAME 0900000000" },
+        auditFilter: {},
+        preCheck: false,
+      },
+      {
+        expectedFilter: {
+          month: "2099-13",
+          q: "SYNTHETIC_PASSENGER_NAME 0900000000",
+        },
+        auditFilter: { month: "2099-13" },
+        preCheck: false,
+      },
+      {
+        expectedFilter: { q: null },
+        auditFilter: {},
+        preCheck: true,
+      },
+      {
+        expectedFilter: { legalHold: null },
+        auditFilter: { legalHold: null },
+        preCheck: true,
+      },
+      {
+        expectedFilter: { legalHold: "active" },
+        auditFilter: { legalHold: "active" },
+        preCheck: true,
+      },
+    ]) {
+      const d = structuredClone(buildPositiveMatrix());
+      const j0 = d.persistenceEvidence.jobs[0]!;
+      d.operations[5]!.expectedReasonCode =
+        "AGENCY_QUERY_PARAMETER_UNSUPPORTED";
+      d.operations[5]!.expectedFilter = okUnsupported.expectedFilter;
+      d.auditEvidence.records[5]!.reasonCode =
+        "AGENCY_QUERY_PARAMETER_UNSUPPORTED";
+      d.auditEvidence.records[5]!.filter = okUnsupported.auditFilter;
+      if (okUnsupported.preCheck) {
+        for (const res of Object.values(runBoth(d))) {
+          expect(res).toMatchObject({
+            status: "pass",
+            correlatedOperationCount: 12,
+          });
+        }
+      }
+      const rc1 = buildExporterExportReceipt({
+        agencyId: j0.agencyId,
+        jobId: j0.jobId,
+        scope: d.operations[6]!.expectedFilter,
+        operations: d.operations.slice(4),
+      });
+      const rcJson = JSON.stringify(rc1);
+      expect(rcJson).not.toContain("SYNTHETIC_PASSENGER_NAME");
+      expect(rcJson).not.toContain("0900000000");
+      expect(rcJson).not.toContain('"q"');
+      expect(findSensitiveReceiptLeaks(rc1)).toEqual([]);
+
+      const rc2 = buildExporterExportReceipt({
+        agencyId: j0.agencyId,
+        jobId: j0.jobId,
+        scope: d.operations[6]!.expectedFilter,
+        operations: rc1.operations as SyntheticOperation[],
+      });
+      expect(rc2).toEqual(rc1);
+
+      d.operations.splice(4, 8, ...(rc1.operations as SyntheticOperation[]));
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "pass",
+          correlatedOperationCount: 12,
+        });
+      }
+    }
+
+    // 4b: Date.parse-accepted dates like 2026-02-30 / 2026-04-31 cannot justify 400 AGENCY_QUERY_INVALID
+    for (const dateAcceptedByApi of [
+      { reservedFrom: "2026-02-30" },
+      { reservedTo: "2026-04-31" },
+    ]) {
+      const d = structuredClone(buildPositiveMatrix());
+      const j0 = d.persistenceEvidence.jobs[0]!;
+      d.operations[5]!.expectedFilter = dateAcceptedByApi;
+      d.auditEvidence.records[5]!.filter = dateAcceptedByApi;
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "operation-filter-reason-code-mismatch",
+        });
+      }
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: d.operations[6]!.expectedFilter,
+          operations: d.operations.slice(4),
+        }),
+      ).toThrow("operation-filter-reason-code-mismatch");
+    }
+
+    // 4b positive: true 400 AGENCY_QUERY_INVALID cases remain valid before and after projection
+    for (const trueInvalid of [
+      { reservedFrom: "2026-02-32" },
+      { reservedFrom: "2026-12-10", reservedTo: "2026-11-20" },
+      { month: "2099-13" },
+    ]) {
+      const d = structuredClone(buildPositiveMatrix());
+      const j0 = d.persistenceEvidence.jobs[0]!;
+      d.operations[5]!.expectedFilter = trueInvalid;
+      d.auditEvidence.records[5]!.filter = trueInvalid;
+      const rc = buildExporterExportReceipt({
+        agencyId: j0.agencyId,
+        jobId: j0.jobId,
+        scope: d.operations[6]!.expectedFilter,
+        operations: d.operations.slice(4),
+      });
+      d.operations.splice(4, 8, ...(rc.operations as SyntheticOperation[]));
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "pass",
+          correlatedOperationCount: 12,
+        });
+      }
     }
   });
 });

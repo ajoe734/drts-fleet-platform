@@ -194,6 +194,14 @@ function isValidCalendarDate(value) {
   );
 }
 
+function isApiAcceptedDateFilter(value) {
+  return (
+    typeof value === "string" &&
+    FILTER_DATE_RE.test(value) &&
+    Number.isFinite(Date.parse(`${value}T00:00:00.000Z`))
+  );
+}
+
 function isValidTripQueryValue(
   key,
   value,
@@ -483,10 +491,10 @@ const SIGNED_QUERY_RE =
   /[?&](?:signature|sig|X-Goog-Signature|X-Goog-Credential|access_token)=/i;
 const RAW_CSV_HEADER_RE = /\brecordId,orderId,tripId\b/;
 const TAIWAN_MOBILE_RE =
-  /(?<![0-9A-Za-z])(?:(?:00)?886[\s._()/-]*0?9|\(?09)(?:[\s._()/-]*\d){8}(?![0-9A-Za-z])/;
+  /(?:(?<![0-9A-Za-z])(?:(?:00)?886[\s._()/-]*0?9|09)|\(09)(?:[\s._()/-]*\d){8}(?![0-9A-Za-z])/;
 const INTL_PHONE_RE = /\+[1-9]\d{0,2}(?:[\s._()/-]*\d){7,13}(?![0-9A-Za-z])/;
 const TAIWAN_LANDLINE_RE =
-  /(?<![0-9A-Za-z])\(?0[2-8]\)?[\s._-]+\d{3,4}[\s._-]+\d{4}(?![0-9A-Za-z])/;
+  /(?:(?<![0-9A-Za-z])(?:00)?886[\s._/-]*(?:(?:\(0?[2-8]\)|0?[2-8])[\s._/-]*(?:\d{7,8}|\d{3,4}[\s._/-]+\d{4})|(?:\(0?(?:37|82|89)\)|0?(?:37|82|89))[\s._/-]*(?:\d{6}|\d{3}[\s._/-]+\d{3})|(?:\(0?49\)|0?49)[\s._/-]*(?:\d{7}|\d{3}[\s._/-]+\d{4})|(?:\(0?(?:826|836)\)|0?(?:826|836))[\s._/-]*(?:\d{5}|\d{2,3}[\s._/-]+\d{2,3}))|(?:(?:\(0[2-8]\)|(?<![0-9A-Za-z])0[2-8])[\s._/-]*(?:\d{7,8}|\d{3,4}[\s._/-]+\d{4})|(?:\(0(?:37|82|89)\)|(?<![0-9A-Za-z])0(?:37|82|89))[\s._/-]*(?:\d{6}|\d{3}[\s._/-]+\d{3})|(?:\(049\)|(?<![0-9A-Za-z])049)[\s._/-]*(?:\d{7}|\d{3}[\s._/-]+\d{4})|(?:\(0(?:826|836)\)|(?<![0-9A-Za-z])0(?:826|836))[\s._/-]*(?:\d{5}|\d{2,3}[\s._/-]+\d{2,3})))(?![0-9A-Za-z])/;
 const TAIWAN_NATIONAL_ID_RE = /(?<![0-9A-Za-z])[A-Z][12]\d{8}(?![0-9A-Za-z])/;
 const IPV4_RE =
   /(?<!\d)((?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))(?:\/(\d{1,2}))?(?!\d)/g;
@@ -1034,6 +1042,32 @@ function hasPresentForbiddenFilterKey(normalizedFilter, forbiddenKeys) {
   );
 }
 
+function hasStrippableForbiddenKeyForOperation(op) {
+  const forbiddenKeys = forbiddenFilterKeysForOperation(op);
+  if (!forbiddenKeys) return false;
+  const auditableKeys = auditableFilterKeysForResource(op.resourceType);
+  for (const key of forbiddenKeys) {
+    if (!auditableKeys || !auditableKeys.has(key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasPresentStrippableForbiddenFilterKey(normalizedFilter, op) {
+  const forbiddenKeys = forbiddenFilterKeysForOperation(op);
+  if (!forbiddenKeys || !isPlainObject(normalizedFilter)) {
+    return false;
+  }
+  const auditableKeys = auditableFilterKeysForResource(op.resourceType);
+  return Object.entries(normalizedFilter).some(
+    ([k, v]) =>
+      v !== undefined &&
+      forbiddenKeys.has(k) &&
+      (!auditableKeys || !auditableKeys.has(k)),
+  );
+}
+
 function hasInvalidExportScopeForAgencyQuery(normFilter) {
   if (!isPlainObject(normFilter)) return false;
   let reservedFrom = null;
@@ -1051,7 +1085,7 @@ function hasInvalidExportScopeForAgencyQuery(normFilter) {
     } else if (k === "reservedFrom" || k === "reservedTo") {
       if (typeof v === "string" && v.trim().length > 0) {
         const trimmed = v.trim();
-        if (!isValidCalendarDate(trimmed)) {
+        if (!isApiAcceptedDateFilter(trimmed)) {
           return true;
         }
         if (k === "reservedFrom") reservedFrom = trimmed;
@@ -1073,7 +1107,12 @@ function hasExportErrorFilterReasonMismatch(
   op,
   normFilter,
   reasonCode,
-  { allowUnvalidatedEmpty = false, ignoreNullForbidden = false } = {},
+  {
+    allowUnvalidatedEmpty = false,
+    ignoreNullForbidden = false,
+    provenUnsupportedParam = false,
+    allowUnprovenUnsupportedParam = false,
+  } = {},
 ) {
   if (
     !(
@@ -1093,20 +1132,29 @@ function hasExportErrorFilterReasonMismatch(
             (!ignoreNullForbidden || v !== null),
         )
       : false;
+  const provenForbidden =
+    hasForbidden ||
+    (provenUnsupportedParam && hasStrippableForbiddenKeyForOperation(op));
   if (
-    hasForbidden &&
+    provenForbidden &&
     reasonCode != null &&
     reasonCode !== "AGENCY_QUERY_PARAMETER_UNSUPPORTED"
   ) {
     return true;
   }
+  if (
+    !allowUnprovenUnsupportedParam &&
+    reasonCode === "AGENCY_QUERY_PARAMETER_UNSUPPORTED" &&
+    !provenForbidden
+  ) {
+    return true;
+  }
   const hasInvalidScope = hasInvalidExportScopeForAgencyQuery(normFilter);
   if (
-    !hasForbidden &&
+    !provenForbidden &&
     hasInvalidScope &&
     reasonCode != null &&
-    reasonCode !== "AGENCY_QUERY_INVALID" &&
-    reasonCode !== "AGENCY_QUERY_PARAMETER_UNSUPPORTED"
+    reasonCode !== "AGENCY_QUERY_INVALID"
   ) {
     return true;
   }
@@ -1223,13 +1271,6 @@ function auditableFilterKeysForResource(resourceType) {
 }
 
 function projectOperationExpectedFilter(op) {
-  if (op.expectedFilter === undefined || op.expectedFilter === null) {
-    return undefined;
-  }
-  const normalized = normalizeFilterObject(op.expectedFilter);
-  if (!normalized.valid) {
-    throw new Error("invalid-operation-expected-filter");
-  }
   const isGuardDenial =
     op.denialLayer === "guard" ||
     (op.expectedOutcome === "denied" &&
@@ -1239,6 +1280,28 @@ function projectOperationExpectedFilter(op) {
     op.action === "export_status" ||
     op.action === "export_download" ||
     op.action === "detail";
+  if (
+    op.strippedUnsupportedFilterParameter !== undefined &&
+    op.strippedUnsupportedFilterParameter !== null &&
+    typeof op.strippedUnsupportedFilterParameter !== "boolean"
+  ) {
+    throw new Error("invalid-operation-expected-filter");
+  }
+  if (
+    op.strippedUnsupportedFilterParameter === true &&
+    (mustHaveEmptyFilter ||
+      op.expectedOutcome !== "error" ||
+      !hasStrippableForbiddenKeyForOperation(op))
+  ) {
+    throw new Error("invalid-operation-expected-filter");
+  }
+  if (op.expectedFilter === undefined || op.expectedFilter === null) {
+    return undefined;
+  }
+  const normalized = normalizeFilterObject(op.expectedFilter);
+  if (!normalized.valid) {
+    throw new Error("invalid-operation-expected-filter");
+  }
   if (op.expectedOutcome === "success") {
     if (mustHaveEmptyFilter) {
       for (const [k, v] of Object.entries(normalized.value)) {
@@ -1313,14 +1376,29 @@ function projectOperationExpectedFilter(op) {
         op,
         normalized.value,
         op.expectedReasonCode,
+        {
+          provenUnsupportedParam:
+            op.strippedUnsupportedFilterParameter === true,
+        },
       )
     ) {
       throw new Error("operation-filter-reason-code-mismatch");
     }
     const forbiddenKeys = forbiddenFilterKeysForOperation(op);
+    const provenForbidden =
+      hasPresentForbiddenFilterKey(normalized.value, forbiddenKeys) ||
+      (op.strippedUnsupportedFilterParameter === true &&
+        hasStrippableForbiddenKeyForOperation(op));
     if (
-      hasPresentForbiddenFilterKey(normalized.value, forbiddenKeys) &&
+      provenForbidden &&
       op.expectedReasonCode !== "AGENCY_QUERY_PARAMETER_UNSUPPORTED"
+    ) {
+      throw new Error("operation-filter-reason-code-mismatch");
+    }
+    if (
+      forbiddenKeys &&
+      op.expectedReasonCode === "AGENCY_QUERY_PARAMETER_UNSUPPORTED" &&
+      !provenForbidden
     ) {
       throw new Error("operation-filter-reason-code-mismatch");
     }
@@ -1539,19 +1617,35 @@ function projectReceiptOperation(op) {
       throw new Error("invalid-operation-idempotent-replay");
     }
   }
-  if (op.runtimeSha !== undefined) {
-    if (typeof op.runtimeSha !== "string" || !SHA40_RE.test(op.runtimeSha)) {
-      throw new Error("invalid-operation-runtime-sha");
+  const resolveProjectedOperationSha = (camelKey, snakeKey, invalidCode) => {
+    const hasCamel = Object.prototype.hasOwnProperty.call(op, camelKey);
+    const hasSnake = Object.prototype.hasOwnProperty.call(op, snakeKey);
+    if (hasCamel && hasSnake && op[camelKey] !== op[snakeKey]) {
+      throw new Error(invalidCode);
     }
-  }
-  if (op.definitionSha !== undefined) {
-    if (
-      typeof op.definitionSha !== "string" ||
-      !SHA40_RE.test(op.definitionSha)
-    ) {
-      throw new Error("invalid-operation-definition-sha");
+    const rawVal = hasCamel
+      ? op[camelKey]
+      : hasSnake
+        ? op[snakeKey]
+        : undefined;
+    if (rawVal !== undefined) {
+      if (typeof rawVal !== "string" || !SHA40_RE.test(rawVal)) {
+        throw new Error(invalidCode);
+      }
+      return rawVal;
     }
-  }
+    return undefined;
+  };
+  const projectedRuntimeSha = resolveProjectedOperationSha(
+    "runtimeSha",
+    "runtime_sha",
+    "invalid-operation-runtime-sha",
+  );
+  const projectedDefinitionSha = resolveProjectedOperationSha(
+    "definitionSha",
+    "definition_sha",
+    "invalid-operation-definition-sha",
+  );
   let projectedRequestId = null;
   if (op.requestId !== undefined && op.requestId !== null) {
     if (
@@ -1565,6 +1659,17 @@ function projectReceiptOperation(op) {
     }
     projectedRequestId = op.requestId;
   }
+  const rawFilterNorm =
+    op.expectedFilter !== undefined && op.expectedFilter !== null
+      ? normalizeFilterObject(op.expectedFilter)
+      : null;
+  const preserveStrippedUnsupportedProof =
+    op.expectedOutcome === "error" &&
+    op.expectedReasonCode === "AGENCY_QUERY_PARAMETER_UNSUPPORTED" &&
+    ((rawFilterNorm?.valid &&
+      hasPresentStrippableForbiddenFilterKey(rawFilterNorm.value, op)) ||
+      (op.strippedUnsupportedFilterParameter === true &&
+        hasStrippableForbiddenKeyForOperation(op)));
   const projectedExpectedFilter = projectOperationExpectedFilter(op);
   const projected = {
     operationKey: deriveReceiptOperationLabel(op),
@@ -1573,9 +1678,11 @@ function projectReceiptOperation(op) {
     action: op.action,
     resourceType: op.resourceType,
     expectedOutcome: op.expectedOutcome,
-    ...(op.runtimeSha !== undefined ? { runtimeSha: op.runtimeSha } : {}),
-    ...(op.definitionSha !== undefined
-      ? { definitionSha: op.definitionSha }
+    ...(projectedRuntimeSha !== undefined
+      ? { runtimeSha: projectedRuntimeSha }
+      : {}),
+    ...(projectedDefinitionSha !== undefined
+      ? { definitionSha: projectedDefinitionSha }
       : {}),
     ...(op.action === "export_create" &&
     op.expectedOutcome === "success" &&
@@ -1591,6 +1698,9 @@ function projectReceiptOperation(op) {
     expectedResourceId: op.expectedResourceId ?? null,
     ...(projectedExpectedFilter !== undefined
       ? { expectedFilter: projectedExpectedFilter }
+      : {}),
+    ...(preserveStrippedUnsupportedProof
+      ? { strippedUnsupportedFilterParameter: true }
       : {}),
     ...(Number.isSafeInteger(op.expectedRowCount) ||
     op.expectedRowCount === null
@@ -2593,6 +2703,21 @@ function validateOperationExpectations(
   } else if (normalizedExpectedFilter === null) {
     return "operation-expected-filter-missing";
   }
+  if (
+    op.strippedUnsupportedFilterParameter !== undefined &&
+    op.strippedUnsupportedFilterParameter !== null &&
+    typeof op.strippedUnsupportedFilterParameter !== "boolean"
+  ) {
+    return "invalid-operation-expected-filter";
+  }
+  if (
+    op.strippedUnsupportedFilterParameter === true &&
+    (mustHaveEmptyFilter ||
+      op.expectedOutcome !== "error" ||
+      !hasStrippableForbiddenKeyForOperation(op))
+  ) {
+    return "invalid-operation-expected-filter";
+  }
 
   if (op.expectedOutcome === "success") {
     if (!mustHaveEmptyFilter) {
@@ -2701,16 +2826,32 @@ function validateOperationExpectations(
           op,
           normalizedExpectedFilter,
           op.expectedReasonCode,
+          {
+            provenUnsupportedParam:
+              op.strippedUnsupportedFilterParameter === true,
+          },
         )
       ) {
         return "operation-filter-reason-code-mismatch";
       }
       const forbiddenKeys = forbiddenFilterKeysForOperation(op);
+      const provenForbidden =
+        hasPresentForbiddenFilterKey(normalizedExpectedFilter, forbiddenKeys) ||
+        (op.strippedUnsupportedFilterParameter === true &&
+          hasStrippableForbiddenKeyForOperation(op));
       if (
         op.expectedOutcome === "error" &&
-        hasPresentForbiddenFilterKey(normalizedExpectedFilter, forbiddenKeys) &&
+        provenForbidden &&
         op.expectedReasonCode != null &&
         op.expectedReasonCode !== "AGENCY_QUERY_PARAMETER_UNSUPPORTED"
+      ) {
+        return "operation-filter-reason-code-mismatch";
+      }
+      if (
+        op.expectedOutcome === "error" &&
+        forbiddenKeys &&
+        op.expectedReasonCode === "AGENCY_QUERY_PARAMETER_UNSUPPORTED" &&
+        !provenForbidden
       ) {
         return "operation-filter-reason-code-mismatch";
       }
@@ -3047,15 +3188,27 @@ function evaluateSingleOperationAudit(
   ) {
     const forbiddenKeys = forbiddenFilterKeysForOperation(op);
     const parsedOpFilter = normalizeFilterObject(op.expectedFilter);
+    const provenOpForbidden = parsedOpFilter.valid
+      ? hasPresentForbiddenFilterKey(parsedOpFilter.value, forbiddenKeys) ||
+        (op.strippedUnsupportedFilterParameter === true &&
+          hasStrippableForbiddenKeyForOperation(op))
+      : false;
     if (
       parsedOpFilter.valid &&
       (hasExportErrorFilterReasonMismatch(
         op,
         parsedOpFilter.value,
         record.reasonCode,
+        {
+          provenUnsupportedParam:
+            op.strippedUnsupportedFilterParameter === true,
+        },
       ) ||
-        (hasPresentForbiddenFilterKey(parsedOpFilter.value, forbiddenKeys) &&
-          record.reasonCode !== "AGENCY_QUERY_PARAMETER_UNSUPPORTED"))
+        (provenOpForbidden &&
+          record.reasonCode !== "AGENCY_QUERY_PARAMETER_UNSUPPORTED") ||
+        (forbiddenKeys &&
+          record.reasonCode === "AGENCY_QUERY_PARAMETER_UNSUPPORTED" &&
+          !provenOpForbidden))
     ) {
       return "audit-filter-reason-code-mismatch";
     }
@@ -3063,6 +3216,8 @@ function evaluateSingleOperationAudit(
       hasExportErrorFilterReasonMismatch(op, record.filter, record.reasonCode, {
         allowUnvalidatedEmpty: true,
         ignoreNullForbidden: true,
+        provenUnsupportedParam: provenOpForbidden,
+        allowUnprovenUnsupportedParam: true,
       })
     ) {
       return "audit-filter-reason-code-mismatch";
@@ -3585,10 +3740,7 @@ function evaluatePersistenceEvidence({
       }
     }
     let normMetaScope = null;
-    if (
-      job.multiTaxiTripExport?.scope !== undefined &&
-      job.multiTaxiTripExport?.scope !== null
-    ) {
+    if (job.multiTaxiTripExport?.scope !== undefined) {
       const parsedMetaScope = normalizeFilterObject(
         job.multiTaxiTripExport.scope,
       );
@@ -3602,7 +3754,7 @@ function evaluatePersistenceEvidence({
       normMetaScope = parsedMetaScope.value;
     }
     let normJobFilters = null;
-    if (job.filters !== undefined && job.filters !== null) {
+    if (job.filters !== undefined) {
       const parsedJobFilters = normalizeFilterObject(job.filters);
       if (!parsedJobFilters.valid) {
         return {
@@ -3662,15 +3814,34 @@ function evaluatePersistenceEvidence({
         reason: "persistence-job-scope-mismatch",
       };
     }
-    const rawCountCandidates = [
+    const metaCountCandidates = [
       job.multiTaxiTripExport?.recordCount,
       job.multiTaxiTripExport?.record_count,
-      job.recordCount,
-      job.record_count,
     ];
+    const outerCountCandidates = [job.recordCount, job.record_count];
     const presentCounts = [];
-    for (const candidate of rawCountCandidates) {
-      if (candidate === undefined || candidate === null) continue;
+    let hasExplicitNullOuterCount = false;
+    for (const candidate of metaCountCandidates) {
+      if (candidate === undefined) continue;
+      if (
+        candidate === null ||
+        !Number.isSafeInteger(candidate) ||
+        candidate < 0
+      ) {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "invalid-persistence-job-entry",
+        };
+      }
+      presentCounts.push(candidate);
+    }
+    for (const candidate of outerCountCandidates) {
+      if (candidate === undefined) continue;
+      if (candidate === null) {
+        hasExplicitNullOuterCount = true;
+        continue;
+      }
       if (!Number.isSafeInteger(candidate) || candidate < 0) {
         return {
           status: "fail",
@@ -3697,6 +3868,13 @@ function evaluatePersistenceEvidence({
         status: "fail",
         authoritativeNoJobCreatedVerified: false,
         reason: "persistence-job-record-count-mismatch",
+      };
+    }
+    if (hasExplicitNullOuterCount) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "invalid-persistence-job-entry",
       };
     }
     if (
