@@ -1,5 +1,6 @@
 import {
   buildProviderToolCatalog,
+  VOICE_AGENT_TOOL_NAMES,
   voiceAgentToolCallSchema,
   VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
   type DurableApplicationEvent,
@@ -56,6 +57,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     (event: NativeVoiceDuplexEvent) => void
   >();
   private readonly toolCalls = new Map<string, string | null>();
+  private readonly turnToolCallIds = new Set<string>();
   private connection: Connection | null = null;
   private pendingConnect: Promise<void> | null = null;
   private connectAbort: AbortController | null = null;
@@ -122,7 +124,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     }
   }
 
-  private openConnection(headers: Readonly<Record<string, string>>): Promise<void> {
+  private openConnection(
+    headers: Readonly<Record<string, string>>,
+  ): Promise<void> {
     let transport: NativeVoiceTransportLike;
     try {
       transport = this.createTransport(this.options.url, headers);
@@ -404,12 +408,56 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
           code: "voice_tool_proposal_invalid",
           message: "Invalid Gemini Live tool call",
         });
+        if (
+          !result.success &&
+          typeof id === "string" &&
+          id &&
+          typeof call?.name === "string" &&
+          (VOICE_AGENT_TOOL_NAMES as readonly string[]).includes(call.name) &&
+          asObject(call.args ?? {}) !== null &&
+          !this.toolCalls.has(id) &&
+          this.toolCalls.size < MAX_TOOL_CALLS
+        ) {
+          this.toolCalls.set(id, null);
+          const detail =
+            result.error.issues
+              .map((issue) =>
+                issue.path.length
+                  ? `${issue.path.map(String).join(".")}: ${issue.message}`
+                  : issue.message,
+              )
+              .join("; ")
+              .slice(0, 400) || "Invalid tool arguments.";
+          try {
+            this.send({
+              toolResponse: {
+                functionResponses: [
+                  {
+                    id,
+                    name: call.name,
+                    response: {
+                      tool: call.name,
+                      outcome: "invalid_input",
+                      error_code: "INVALID_TOOL_ARGUMENTS",
+                      error_message: detail,
+                      retryable: true,
+                      data: {},
+                    },
+                  },
+                ],
+              },
+            });
+          } catch {
+            // Best-effort recovery feedback when connection drops mid-turn.
+          }
+        }
         continue;
       }
       if (this.toolCalls.has(id)) continue;
       if (this.toolCalls.size >= MAX_TOOL_CALLS)
         throw new Error("Gemini Live tool replay limit");
       this.toolCalls.set(id, result.data.name);
+      this.turnToolCallIds.add(id);
       const responseId = this.startTurn();
       if (this.connection !== connection || this.mutedTurn) return;
       const callId = `${connection.generation}:${id}`;
@@ -487,6 +535,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   private muteCurrentTurn(): void {
     if (this.mutedTurn) return;
     this.mutedTurn = true;
+    this.turnToolCallIds.clear();
     for (const id of this.toolCalls.keys()) this.toolCalls.set(id, null);
     if (this.responseId)
       this.emit({ kind: "cancelled", responseId: this.responseId });
@@ -496,8 +545,13 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     const responseId = this.responseId;
     const muted = this.mutedTurn;
     const emittedAudio = this.emittedAudio;
+    const openedThisTurn = new Set(this.turnToolCallIds);
     this.resetTurn();
-    for (const id of this.toolCalls.keys()) this.toolCalls.set(id, null);
+    for (const id of this.toolCalls.keys()) {
+      if (muted || !openedThisTurn.has(id)) {
+        this.toolCalls.set(id, null);
+      }
+    }
     if (!responseId || muted) return;
     if (emittedAudio)
       this.emit({
@@ -516,6 +570,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.emittedAudio = false;
     this.outputSum = 0;
     this.outputCount = 0;
+    this.turnToolCallIds.clear();
   }
 
   private fail(connection: Connection, message: string): void {
