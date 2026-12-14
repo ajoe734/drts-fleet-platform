@@ -620,6 +620,38 @@ export class ForwarderService implements OnModuleInit {
         ])) ?? []
       ).map((order) => [order.orderId, order]),
     );
+    if (this.isRepositoryReadbackEnabled() && this.forwarderRepository) {
+      // 1) A locally-known forwarded order can have reached a newer/terminal
+      //    state (e.g. another instance's syncNativeStatus) that never
+      //    reached this instance's in-memory `forwardedOrders`.
+      //    `refreshOrderFromRepository` re-reads canonical state and (via
+      //    `commitOrder`) updates this instance's local copy in place when
+      //    the persisted record is newer, so list reads stay in sync with
+      //    single-item reads instead of reporting a stale status/
+      //    allowedActions pair as if it were fresh.
+      const knownVisible = this.forwardedOrders.filter((order) =>
+        this.isForwardedOrderVisibleToDriver(order, driverId),
+      );
+      for (const order of knownVisible) {
+        await this.refreshOrderFromRepository(order.mirrorOrderId);
+      }
+      // 2) An order ingested/broadcast by another instance after this
+      //    instance's own onModuleInit hydration never reaches this
+      //    instance's `forwardedOrders` at all, so step (1) above cannot
+      //    find it to refresh. Adopt any such order directly from the
+      //    canonical store, mirroring onModuleInit's own hydration.
+      const knownIds = new Set(
+        this.forwardedOrders.map((order) => order.mirrorOrderId),
+      );
+      const persistedState = await this.forwarderRepository.loadState();
+      for (const persisted of persistedState.forwardedOrders) {
+        if (!knownIds.has(persisted.mirrorOrderId)) {
+          const cloned = this.cloneOrder(persisted);
+          this.commitOrder(cloned);
+          this.hydrateOrderAuditState(cloned);
+        }
+      }
+    }
     const presenceByPlatform = new Map<
       PlatformCode,
       PlatformPresenceRecord | null
@@ -726,6 +758,31 @@ export class ForwarderService implements OnModuleInit {
         forwardedOrder.platformCode,
       );
       return this.mapForwardedOrderToView(forwardedOrder, presence);
+    }
+    // Not locally known at all: another instance may have ingested/broadcast
+    // this order after our own onModuleInit hydration, so `requireOrder`-based
+    // `refreshOrderFromRepository` (keyed by platformCode+externalOrderId, which
+    // we don't have without a local copy) cannot discover it either. Look it up
+    // directly by its canonical mirrorOrderId before giving up.
+    if (
+      this.isRepositoryReadbackEnabled() &&
+      typeof this.forwarderRepository?.findOrderByMirrorId === "function"
+    ) {
+      const discovered =
+        await this.forwarderRepository.findOrderByMirrorId(taskId);
+      if (discovered) {
+        const cloned = this.cloneOrder(discovered);
+        this.commitOrder(cloned);
+        this.hydrateOrderAuditState(cloned);
+        if (!this.isForwardedOrderVisibleToDriver(cloned, driverId)) {
+          throw this.driverTaskViewNotFound(taskId);
+        }
+        const presence = await this.getDriverPlatformPresence(
+          driverId,
+          cloned.platformCode,
+        );
+        return this.mapForwardedOrderToView(cloned, presence);
+      }
     }
     throw this.driverTaskViewNotFound(taskId);
   }
@@ -897,7 +954,7 @@ export class ForwarderService implements OnModuleInit {
     this.assertNonBlank(driverId, "driverId");
 
     return this.withLock(taskId, async () => {
-      const canonical = this.isRepositoryReadbackEnabled()
+      let canonical = this.isRepositoryReadbackEnabled()
         ? await this.refreshOrderFromRepository(taskId)
         : this.requireOrder(taskId);
       if (expectedOfferEpoch !== undefined) {
@@ -940,7 +997,66 @@ export class ForwarderService implements OnModuleInit {
         throw this.driverTaskViewNotFound(taskId);
       }
 
-      const currentView = this.mapForwardedOrderToView(canonical);
+      // Resolve the driver's real platform presence before deciding whether
+      // reject is authorized: without this, `mapForwardedOrderToView` treats
+      // a bound/online driver as if they were never bound (presence
+      // undefined), which synthesizes a `blockingReason` that incorrectly
+      // disables reject alongside accept. Presence lookups can be
+      // asynchronous (a real repository read), so a newer round may land
+      // while we wait; re-read the canonical order and re-assert the offer
+      // epoch afterwards, mirroring `relayDriverAccept`'s same pattern for
+      // the accept path.
+      const presenceOrPromise = this.getDriverPlatformPresence(
+        driverId,
+        canonical.platformCode,
+      );
+      let presence: PlatformPresenceRecord | null = null;
+      if (
+        presenceOrPromise &&
+        typeof (presenceOrPromise as PromiseLike<PlatformPresenceRecord | null>)
+          .then === "function"
+      ) {
+        presence = await presenceOrPromise;
+        canonical = this.isRepositoryReadbackEnabled()
+          ? await this.refreshOrderFromRepository(taskId)
+          : this.requireOrder(taskId);
+        if (expectedOfferEpoch !== undefined) {
+          this.assertOfferEpochMatchesOrThrow(
+            canonical,
+            driverId,
+            expectedOfferEpoch,
+          );
+        }
+        if (
+          canonical.status !== "broadcasted" ||
+          !canonical.candidateDriverIds.includes(driverId)
+        ) {
+          if (!this.isForwardedOrderVisibleToDriver(canonical, driverId)) {
+            throw this.driverTaskViewNotFound(taskId);
+          }
+          if (this.isMirrorWriteAckUncertain(canonical)) {
+            throw new ApiRequestError(
+              HttpStatus.BAD_GATEWAY,
+              "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+              "Forwarded order mirror state has not been durably acknowledged; manual readback/reconciliation is required before treating this reject as complete.",
+              {
+                orderId: taskId,
+                persisted: false,
+              },
+              true,
+            );
+          }
+          return this.buildForwardedDriverActionResponse(
+            "reject",
+            this.resolveForwardedOutcomeFromStatus(canonical.status),
+            canonical,
+          );
+        }
+      } else {
+        presence = presenceOrPromise as PlatformPresenceRecord | null;
+      }
+
+      const currentView = this.mapForwardedOrderToView(canonical, presence);
       const rejectDescriptor = buildTaskAvailableActions(currentView, {
         isSuppressed: false,
         isDriverWriter: true,
@@ -1210,6 +1326,41 @@ export class ForwarderService implements OnModuleInit {
 
       if (this.isRepositoryReadbackEnabled()) {
         canonical = await this.refreshOrderFromRepository(orderId);
+        // This readback is itself an async gap: a matching suppression can
+        // become active for one of our already-filtered candidates while it
+        // is in flight. Re-check suppression state against the latest scope
+        // one more time before committing, instead of silently reusing the
+        // pre-readback candidate list.
+        const finalSuppressions =
+          this.regulatoryRegistryService.prepareMatchingSuppressions?.();
+        if (
+          finalSuppressions &&
+          typeof (finalSuppressions as PromiseLike<unknown>).then ===
+            "function"
+        ) {
+          await finalSuppressions;
+        }
+        const finalNowMs = Date.now();
+        candidateDriverIds = candidateDriverIds.filter(
+          (driverId) =>
+            !(
+              this.regulatoryRegistryService.hasActiveMatchingSuppression?.(
+                driverId,
+                finalNowMs,
+                suppressionTarget,
+              ) ?? false
+            ),
+        );
+        if (candidateDriverIds.length === 0) {
+          throw new ApiRequestError(
+            HttpStatus.BAD_REQUEST,
+            "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+            "Forwarded order broadcast requires at least one locally eligible driver.",
+            {
+              orderId,
+            },
+          );
+        }
       }
       const draft = this.cloneOrder(canonical);
       const nextOfferEpoch =

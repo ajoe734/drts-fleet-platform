@@ -510,6 +510,17 @@ export class ForwarderController {
         targetTaskId: string,
       ) => UnifiedDriverTaskView;
     };
+    // Capture the offer epoch BEFORE any async read below: `getDriverTaskViewForRead`
+    // and `resolveDriverPlatformPresence` can both await real repository/presence
+    // reads, during which a competing broadcast/re-dispatch can advance the order
+    // to a new round. Reading the epoch only after those awaits would silently
+    // bind this call to the *new* round instead of the one the caller actually
+    // observed, masking supersession: the mutating service methods below already
+    // re-validate `expectedOfferEpoch` against their own fresh canonical read and
+    // correctly throw 409 FORWARDED_OFFER_SUPERSEDED / 404 DRIVER_TASK_VIEW_NOT_FOUND
+    // on mismatch (see `assertOfferEpochMatchesOrThrow`), but only if given the
+    // epoch from *before* this request's own races, not after.
+    const offerEpoch = this.getOrderOfferEpoch(taskId);
     let currentView: UnifiedDriverTaskView | null = null;
     try {
       currentView =
@@ -524,12 +535,11 @@ export class ForwarderController {
         error instanceof ApiRequestError &&
         error.code === "DRIVER_TASK_VIEW_NOT_FOUND"
       ) {
-        return { wasBroadcasted: false, offerEpoch: this.getOrderOfferEpoch(taskId) };
+        return { wasBroadcasted: false, offerEpoch };
       }
       throw error;
     }
 
-    const offerEpoch = this.getOrderOfferEpoch(taskId);
     if (currentView && currentView.localStatus !== "broadcasted") {
       return { wasBroadcasted: false, offerEpoch };
     }

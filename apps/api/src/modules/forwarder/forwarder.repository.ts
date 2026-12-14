@@ -365,6 +365,32 @@ export class ForwarderRepository {
       : null;
   }
 
+  async findOrderByMirrorId(
+    mirrorOrderId: string,
+  ): Promise<ForwardedOrderRecord | null> {
+    if (!this.isEnabled()) {
+      return null;
+    }
+
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      `
+        SELECT record
+        FROM ops.phase1_forwarded_orders
+        WHERE mirror_order_id = $1
+        LIMIT 1
+      `,
+      [mirrorOrderId],
+    );
+
+    const row = result.rows[0];
+    return row
+      ? this.parseRecord<ForwardedOrderRecord>(
+          row.record,
+          "ops.phase1_forwarded_orders",
+        )
+      : null;
+  }
+
   reportPersistenceFailure(error: unknown, context: string) {
     const detail = error instanceof Error ? error.message : String(error);
     this.logger.warn(
