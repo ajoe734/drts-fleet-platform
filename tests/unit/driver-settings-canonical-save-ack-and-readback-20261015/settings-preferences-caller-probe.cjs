@@ -186,6 +186,16 @@ const settingsRepository = new DriverSettingsRepository({
         })),
       });
     }
+    if (sql.includes("FROM ops.phase1_driver_settings")) {
+      return Promise.resolve({
+        rows: params[0]
+          .filter((id) => settingsRecords.has(id))
+          .map((id) => ({
+            driver_id: id,
+            record: JSON.parse(settingsRecords.get(id)),
+          })),
+      });
+    }
     assert.ok(sql.includes("INSERT INTO ops.phase1_driver_settings"));
     assert.ok(sql.includes("$3::jsonb"));
     assert.equal(params.length, 3);

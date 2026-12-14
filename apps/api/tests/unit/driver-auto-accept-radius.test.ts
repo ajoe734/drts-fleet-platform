@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OpsDispatchEventsService } from "../../src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { DriverSettingsController } from "../../src/modules/driver-settings/driver-settings.controller";
+import { DriverSettingsRepository } from "../../src/modules/driver-settings/driver-settings.repository";
+import type { DatabaseService } from "../../src/common/db";
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
 import { SandboxAdapter } from "../../src/modules/forwarder/sandbox.adapter";
@@ -1295,4 +1297,88 @@ it("does not consume a valid scheduler retry when a premature timer names a diff
     failures: 0,
   });
   expect(mobility.getOrder(orderId).status).toBe("driver_accepted");
+});
+
+describe("settings readback across instances", () => {
+  async function peers() {
+    const me = {
+      realm: "driver",
+      actorId: driverId,
+    } as BootstrapRequestIdentity;
+    const records = new Map<string, string>();
+    let unavailable = false;
+    const query = vi.fn(async (sql: string, params?: unknown[]) => {
+      if (!params)
+        return { rows: [...records.values()].map((record) => ({ record })) };
+      if (sql.includes("INSERT INTO ops.phase1_driver_settings")) {
+        const [id, , record] = params as string[];
+        records.set(id!, record!);
+        return { rows: [{ record }] };
+      }
+      if (unavailable) throw new Error("settings read failed");
+      expect(sql).toContain("FROM ops.phase1_driver_settings");
+      return {
+        rows: (params[0] as string[])
+          .filter((id) => records.has(id))
+          .map((id) => ({ driver_id: id, record: records.get(id) })),
+      };
+    });
+    const peer = async () => {
+      const settings = new DriverSettingsService(
+        new AuditNotificationService(),
+        new DriverSettingsRepository({
+          isEnabled: () => true,
+          query,
+        } as unknown as DatabaseService),
+      );
+      await settings.onModuleInit();
+      return { settings, api: new DriverSettingsController(settings) };
+    };
+    const a = await peer();
+    const b = await peer();
+    return {
+      me,
+      a,
+      b,
+      failReads: () => {
+        unavailable = true;
+      },
+    };
+  }
+
+  it("returns the same consent and radius for dispatch and both driver GET routes", async () => {
+    const { me, a, b } = await peers();
+    for (const [writer, reader, owned, maxAcceptRadius] of [
+      [a, b, true, 1],
+      [b, a, false, 7],
+    ] as const) {
+      const patch = { autoAcceptByPlatform: { owned }, maxAcceptRadius };
+      const saved = (await writer.api.updateSettings(driverId, patch, me)).data;
+      expect(saved).toMatchObject(patch);
+      expect(
+        (await reader.settings.readForDispatch([driverId])).get(driverId),
+      ).toEqual(saved);
+      expect((await reader.api.getSettings(driverId, me)).data).toEqual(saved);
+      expect((await reader.api.listAll(me)).data.items).toEqual([saved]);
+    }
+  });
+
+  it("propagates failed reads instead of returning a cached opt-in or defaults", async () => {
+    const { me, a, b, failReads } = await peers();
+    await a.api.updateSettings(
+      driverId,
+      { autoAcceptByPlatform: { owned: true } },
+      me,
+    );
+    failReads();
+    for (const { api } of [a, b]) {
+      await expect(
+        Promise.resolve(api.getSettings(driverId, me)),
+      ).rejects.toThrow("settings read failed");
+      await expect(Promise.resolve(api.listAll(me))).rejects.toThrow(
+        "settings read failed",
+      );
+      expect(() => api.getSettings(firstDriver, me)).toThrow();
+    }
+  });
 });

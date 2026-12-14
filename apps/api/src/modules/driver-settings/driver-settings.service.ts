@@ -65,7 +65,19 @@ export class DriverSettingsService implements OnModuleInit {
     const existing = this.settings.find((s) => s.driverId === driverId);
     if (existing) return this.clone(existing);
 
-    // Return defaults
+    return this.defaultSettings(driverId);
+  }
+
+  // GET and dispatch share the authoritative row and owner check. An absent
+  // row means defaults. A failed read must not expose a stale cached choice.
+  readForDriver(driverId: string) {
+    if (!this.repository?.isEnabled()) return this.getSettings(driverId);
+    return this.readForDispatch([driverId]).then(
+      (records) => records.get(driverId) ?? this.defaultSettings(driverId),
+    );
+  }
+
+  private defaultSettings(driverId: string) {
     const defaults: DriverSettings = {
       driverId,
       language: "zh-TW",

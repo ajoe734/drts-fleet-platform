@@ -9,6 +9,8 @@ import { PlatformPresenceService } from "../../src/modules/platform-presence/pla
 import { DatabaseService } from "../../src/common/db";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { DriverDeviceSessionRepository } from "../../src/modules/auth/driver-device-session.repository";
+import { DriverSettingsController } from "../../src/modules/driver-settings/driver-settings.controller";
+import type { BootstrapRequestIdentity } from "../../src/common/auth";
 import { DriverSettingsRepository } from "../../src/modules/driver-settings/driver-settings.repository";
 import { DriverSettingsService } from "../../src/modules/driver-settings/driver-settings.service";
 import { lockOwnedAvailability } from "../../src/modules/driver-settings/owned-auto-accept";
@@ -52,6 +54,12 @@ describe.skipIf(!process.env.DATABASE_URL)(
           );
         const first = peer();
         const second = peer();
+        const identity = {
+          realm: "driver",
+          actorId: driverId,
+        } as BootstrapRequestIdentity;
+        const firstApi = new DriverSettingsController(first);
+        const secondApi = new DriverSettingsController(second);
         await first.updateSettings(driverId, {
           maxAcceptRadius: 5,
           autoAcceptEnabled: true,
@@ -61,10 +69,22 @@ describe.skipIf(!process.env.DATABASE_URL)(
           (await second.readForDispatch([driverId], database)).get(driverId)
             ?.autoAcceptByPlatform?.owned,
         ).toBe(true);
+        expect(
+          (await secondApi.getSettings(driverId, identity)).data,
+        ).toMatchObject({
+          autoAcceptByPlatform: { owned: true },
+          maxAcceptRadius: 5,
+        });
         await second.updateSettings(driverId, {
           maxAcceptRadius: 1,
           autoAcceptByPlatform: { owned: false },
         });
+        expect((await firstApi.listAll(identity)).data.items).toMatchObject([
+          {
+            autoAcceptByPlatform: { owned: false },
+            maxAcceptRadius: 1,
+          },
+        ]);
         const saved = await first.updateSettings(driverId, {
           notificationsEnabled: false,
         });
