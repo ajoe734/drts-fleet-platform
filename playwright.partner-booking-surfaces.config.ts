@@ -10,9 +10,25 @@ const shouldStartLocalPartnerBooking =
   partnerBookingBaseURL === "http://127.0.0.1:3007";
 const skipLocalPartnerBookingWebServer =
   process.env.PARTNER_BOOKING_SKIP_WEBSERVER === "1";
+const useLocalWebServers =
+  shouldStartLocalPartnerBooking && !skipLocalPartnerBookingWebServer;
 const healthyBaseURL = shouldStartLocalPartnerBooking
   ? "http://127.0.0.1:3007"
   : partnerBookingBaseURL;
+
+// The bundled map mock lacks the card entry and uses legacy insurance and
+// travel subtypes. Localization needs a host backed by the tenant registry.
+const localizationProject = {
+  name: "partner-booking-localization",
+  testDir: "./tests/tenant-localization",
+  testMatch: /tenant-localization\.spec\.ts$/,
+  grep: /partner booking localization smoke/,
+  fullyParallel: false,
+  use: {
+    baseURL: healthyBaseURL,
+    viewport: { width: 1440, height: 960 },
+  },
+};
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -39,19 +55,9 @@ export default defineConfig({
             partnerBookingBaseURL),
       },
     },
-    {
-      name: "partner-booking-localization",
-      testDir: "./tests/tenant-localization",
-      testMatch: /tenant-localization\.spec\.ts$/,
-      grep: /partner booking localization smoke/,
-      fullyParallel: false,
-      use: {
-        baseURL: healthyBaseURL,
-        viewport: { width: 1440, height: 960 },
-      },
-    },
+    ...(useLocalWebServers ? [] : [localizationProject]),
   ],
-  ...(shouldStartLocalPartnerBooking && !skipLocalPartnerBookingWebServer
+  ...(useLocalWebServers
     ? {
         webServer: [
           {
