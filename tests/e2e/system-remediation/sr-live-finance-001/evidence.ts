@@ -918,6 +918,17 @@ function isBoolean(value: unknown): value is boolean {
   return typeof value === "boolean";
 }
 
+function isPaxRecorderScalar(
+  value: unknown,
+): value is string | number | boolean | null {
+  return (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    (typeof value === "number" && Number.isFinite(value))
+  );
+}
+
 function isHttpStatus(value: unknown): value is number {
   return isSafeInt(value) && value >= 100 && value <= 599;
 }
@@ -2205,11 +2216,18 @@ function classifyEcpayReadbackCall(
     ? q.fields.tradeStatus
     : q.fields.TradeStatus;
   if (
-    rawTradeStatus === undefined ||
-    rawTradeStatus === null ||
-    typeof rawTradeStatus === "boolean" ||
-    String(rawTradeStatus).trim() === ""
+    typeof rawTradeStatus !== "string" &&
+    (typeof rawTradeStatus !== "number" || !Number.isFinite(rawTradeStatus))
   ) {
+    return {
+      kind: "unknown",
+      hasValidTradeStatus: false,
+      unavailableCode: false,
+      sourceAmbiguous: false,
+    };
+  }
+  const trimmedTradeStatus = String(rawTradeStatus).trim();
+  if (trimmedTradeStatus === "") {
     return {
       kind: "unknown",
       hasValidTradeStatus: false,
@@ -2226,7 +2244,6 @@ function classifyEcpayReadbackCall(
     q.rtnCode !== null &&
     q.rtnCode !== 1 &&
     ECPAY_CAPTURE_UNAVAILABLE_CODES.has(q.rtnCode);
-  const trimmedTradeStatus = String(rawTradeStatus).trim();
   const tradeStatus = Number(trimmedTradeStatus);
   if (!Number.isSafeInteger(tradeStatus)) {
     const maskedScalarAmbiguous =
@@ -2286,9 +2303,8 @@ type RefundParsedCloseState =
 
 function parseRtnValueStatus(rawStatus: unknown): RefundParsedCloseState {
   if (
-    rawStatus === undefined ||
-    rawStatus === null ||
-    typeof rawStatus === "boolean"
+    typeof rawStatus !== "string" &&
+    (typeof rawStatus !== "number" || !Number.isFinite(rawStatus))
   ) {
     return null;
   }
@@ -2327,9 +2343,8 @@ function parseRtnValueStatus(rawStatus: unknown): RefundParsedCloseState {
 
 function parseRawCloseStatus(rawCloseStatus: unknown): RefundParsedCloseState {
   if (
-    rawCloseStatus === undefined ||
-    rawCloseStatus === null ||
-    typeof rawCloseStatus === "boolean"
+    typeof rawCloseStatus !== "string" &&
+    (typeof rawCloseStatus !== "number" || !Number.isFinite(rawCloseStatus))
   ) {
     return null;
   }
@@ -2368,9 +2383,8 @@ function parseRefundCloseState(q: ParsedReceiptCall): {
     ? q.fields.status
     : q.fields.Status;
   if (
-    rawStatus !== undefined &&
-    rawStatus !== null &&
-    typeof rawStatus !== "boolean" &&
+    (typeof rawStatus === "string" ||
+      (typeof rawStatus === "number" && Number.isFinite(rawStatus))) &&
     String(rawStatus).trim() !== ""
   ) {
     hasVisibleField = true;
@@ -2384,9 +2398,8 @@ function parseRefundCloseState(q: ParsedReceiptCall): {
     ? q.fields.closeStatus
     : q.fields.CloseStatus;
   if (
-    rawClose !== undefined &&
-    rawClose !== null &&
-    typeof rawClose !== "boolean" &&
+    (typeof rawClose === "string" ||
+      (typeof rawClose === "number" && Number.isFinite(rawClose))) &&
     String(rawClose).trim() !== ""
   ) {
     return {
@@ -3043,8 +3056,167 @@ function hasSameOrderConfirmedRefundProof(
   return hasConfirmedRefundSummary || hasConfirmedStep09;
 }
 
+function extractReceiptBindingTradeDigests(receipt: {
+  steps?: unknown;
+  calls?: unknown;
+}): {
+  merchantTradeNos: string[];
+  tradeNos: string[];
+} {
+  const merchantTradeNos: string[] = [];
+  const tradeNos: string[] = [];
+  if (Array.isArray(receipt.steps)) {
+    for (const s of receipt.steps) {
+      if (
+        !isPlainObject(s) ||
+        !isNonEmptyString(s.name) ||
+        !isPlainObject(s.outcome)
+      ) {
+        continue;
+      }
+      const stepName = s.name.trim();
+      if (
+        stepName === "04_get_bind_card_pay_token" ||
+        stepName === "06_three_d_verification"
+      ) {
+        if (isValidDigest12(s.outcome.merchantTradeNo_sha12)) {
+          merchantTradeNos.push(s.outcome.merchantTradeNo_sha12);
+        }
+        if (
+          stepName === "06_three_d_verification" &&
+          isValidDigest12(s.outcome.tradeNo_sha12)
+        ) {
+          tradeNos.push(s.outcome.tradeNo_sha12);
+        }
+      }
+    }
+  }
+  if (Array.isArray(receipt.calls)) {
+    for (const c of receipt.calls) {
+      if (
+        !isPlainObject(c) ||
+        !isNonEmptyString(c.step) ||
+        !isNonEmptyString(c.endpoint) ||
+        !isPlainObject(c.fields)
+      ) {
+        continue;
+      }
+      const stepName = c.step.trim();
+      const endpoint = c.endpoint.trim();
+      const isBindPhaseCall =
+        endpoint === "/Merchant/GetTokenbyBindingCard" ||
+        endpoint === "/Merchant/CreateBindCard" ||
+        ((endpoint === "/1.0.0/Credit/DoAction" ||
+          endpoint === "/1.0.0/CreditDetail/QueryTrade") &&
+          (stepName === "04_get_bind_card_pay_token" ||
+            stepName === "05_create_bind_card" ||
+            stepName === "06_three_d_verification" ||
+            stepName === "07_bound_card_masked"));
+      if (!isBindPhaseCall) {
+        continue;
+      }
+      if (isValidDigest12(c.fields.merchantTradeNo_sha12)) {
+        merchantTradeNos.push(c.fields.merchantTradeNo_sha12);
+      }
+      if (isValidDigest12(c.fields.tradeNo_sha12)) {
+        tradeNos.push(c.fields.tradeNo_sha12);
+      }
+    }
+  }
+  return {
+    merchantTradeNos: dedupe(merchantTradeNos),
+    tradeNos: dedupe(tradeNos),
+  };
+}
+
+function extractReceiptCaptureReadbackTradeDigests(
+  receipt: {
+    paymentOutcome?: unknown;
+    steps?: unknown;
+    calls?: unknown;
+  },
+  canonicalOrderId: string | null,
+): {
+  merchantTradeNos: string[];
+  tradeNos: string[];
+} {
+  const merchantTradeNos: string[] = [];
+  const tradeNos: string[] = [];
+  if (canonicalOrderId !== null) {
+    merchantTradeNos.push(
+      digest12(deriveEcpayMerchantTradeNo(`pax:capture:${canonicalOrderId}`)),
+    );
+  }
+  if (isPlainObject(receipt.paymentOutcome)) {
+    if (isValidDigest12(receipt.paymentOutcome.merchantTradeNo_sha12)) {
+      merchantTradeNos.push(receipt.paymentOutcome.merchantTradeNo_sha12);
+    }
+    if (isValidDigest12(receipt.paymentOutcome.tradeNo_sha12)) {
+      tradeNos.push(receipt.paymentOutcome.tradeNo_sha12);
+    }
+  }
+  if (Array.isArray(receipt.steps)) {
+    for (const s of receipt.steps) {
+      if (
+        isPlainObject(s) &&
+        isNonEmptyString(s.name) &&
+        s.name.trim() === "08_capture_with_card_id" &&
+        isPlainObject(s.outcome)
+      ) {
+        if (isValidDigest12(s.outcome.merchantTradeNo_sha12)) {
+          merchantTradeNos.push(s.outcome.merchantTradeNo_sha12);
+        }
+        if (isValidDigest12(s.outcome.tradeNo_sha12)) {
+          tradeNos.push(s.outcome.tradeNo_sha12);
+        }
+      }
+    }
+  }
+  if (Array.isArray(receipt.calls)) {
+    for (const c of receipt.calls) {
+      if (
+        !isPlainObject(c) ||
+        !isNonEmptyString(c.step) ||
+        !isNonEmptyString(c.endpoint) ||
+        !isPlainObject(c.fields)
+      ) {
+        continue;
+      }
+      const stepName = c.step.trim();
+      const endpoint = c.endpoint.trim();
+      const isCaptureOrRefundCall =
+        endpoint === "/Merchant/CreatePaymentWithCardID" ||
+        endpoint === "/1.0.0/Cashier/QueryTrade" ||
+        ((endpoint === "/1.0.0/Credit/DoAction" ||
+          endpoint === "/1.0.0/CreditDetail/QueryTrade") &&
+          stepName === "09_refund_attempt");
+      if (!isCaptureOrRefundCall) {
+        continue;
+      }
+      if (isValidDigest12(c.fields.merchantTradeNo_sha12)) {
+        merchantTradeNos.push(c.fields.merchantTradeNo_sha12);
+      }
+      if (isValidDigest12(c.fields.tradeNo_sha12)) {
+        tradeNos.push(c.fields.tradeNo_sha12);
+      }
+    }
+  }
+  return {
+    merchantTradeNos: dedupe(merchantTradeNos),
+    tradeNos: dedupe(tradeNos),
+  };
+}
+
+interface PaxStepTimeWindow {
+  order: number | null;
+  startMs: number | null;
+  finishMs: number | null;
+}
+
 interface PaxReceiptStepSummary {
   refundSteps: ParsedRefundStep[];
+  stepWindows: Map<string, PaxStepTimeWindow>;
+  step04MerchantTradeNoSha12: string | null;
   step05IndicatesThreeD: boolean;
   step05ClaimsCompleted: boolean;
   step05IndicatesDirectBind: boolean;
@@ -3054,6 +3226,7 @@ interface PaxReceiptStepSummary {
   step06MerchantTradeNoSha12: string | null;
   step06TradeNoSha12: string | null;
   step06b: ParsedStep06bSummary | null;
+  step08Status: "passed" | "failed" | "skipped" | null;
   step08UnsettledBlocked409: boolean | null;
   step10: ParsedStep10Summary | null;
 }
@@ -3080,8 +3253,11 @@ function validatePaxReceiptSteps(
   hasConfirmedSameOrderRefund: boolean,
 ): PaxReceiptStepSummary {
   const refundSteps: ParsedRefundStep[] = [];
+  const stepWindows = new Map<string, PaxStepTimeWindow>();
   const emptySummary: PaxReceiptStepSummary = {
     refundSteps,
+    stepWindows,
+    step04MerchantTradeNoSha12: null,
     step05IndicatesThreeD: false,
     step05ClaimsCompleted: false,
     step05IndicatesDirectBind: false,
@@ -3091,6 +3267,7 @@ function validatePaxReceiptSteps(
     step06MerchantTradeNoSha12: null,
     step06TradeNoSha12: null,
     step06b: null,
+    step08Status: null,
     step08UnsettledBlocked409: null,
     step10: null,
   };
@@ -3109,6 +3286,10 @@ function validatePaxReceiptSteps(
   const { chargeRecord, billingPayment, electronicReceipt } =
     receipt.dualLedger;
   const canonicalMethodId = normalizeCanonicalUuid(order.paymentMethodId);
+  const expectedCaptureMerchantTradeNoSha12 =
+    canonicalOrderId !== null
+      ? digest12(deriveEcpayMerchantTradeNo(`pax:capture:${canonicalOrderId}`))
+      : null;
   const refundEligible = isReceiptRefundEligible(receipt);
   const seenSingletonSteps = new Set<string>();
   const seenCanonicalSteps: Array<{
@@ -3117,6 +3298,7 @@ function validatePaxReceiptSteps(
     finishMs: number | null;
   }> = [];
   const stepBindCardIds: string[] = [];
+  let step04MerchantTradeNoSha12: string | null = null;
   let step05Outcome: Record<string, unknown> | null = null;
   let step06Outcome: Record<string, unknown> | null = null;
   let step06NonSkipped = false;
@@ -3126,6 +3308,7 @@ function validatePaxReceiptSteps(
   let step06TradeNoSha12: string | null = null;
   let step06bSummary: ParsedStep06bSummary | null = null;
   let step07Outcome: Record<string, unknown> | null = null;
+  let step08Status: "passed" | "failed" | "skipped" | null = null;
   let step08UnsettledBlocked409: boolean | null = null;
   let step10Summary: ParsedStep10Summary | null = null;
 
@@ -3140,6 +3323,20 @@ function validatePaxReceiptSteps(
     ) {
       rejectionCodes.push("pax_source_step_mismatch");
       continue;
+    }
+
+    if (
+      Object.hasOwn(rawStep, "error") &&
+      rawStep.error !== undefined &&
+      rawStep.error !== null
+    ) {
+      if (
+        typeof rawStep.error !== "string" ||
+        rawStep.status === "passed" ||
+        rawStep.status === "skipped"
+      ) {
+        rejectionCodes.push("pax_source_step_mismatch");
+      }
     }
 
     const stepName = rawStep.name.trim();
@@ -3213,6 +3410,13 @@ function validatePaxReceiptSteps(
         }
       }
       seenCanonicalSteps.push({
+        order: canonicalStepOrder,
+        startMs,
+        finishMs,
+      });
+    }
+    if (!stepWindows.has(stepName)) {
+      stepWindows.set(stepName, {
         order: canonicalStepOrder,
         startMs,
         finishMs,
@@ -3310,10 +3514,22 @@ function validatePaxReceiptSteps(
       if (
         Object.hasOwn(stepOutcome, "merchantTradeNo_sha12") &&
         stepOutcome.merchantTradeNo_sha12 !== undefined &&
-        stepOutcome.merchantTradeNo_sha12 !== null &&
-        !isValidDigest12(stepOutcome.merchantTradeNo_sha12)
+        stepOutcome.merchantTradeNo_sha12 !== null
       ) {
-        rejectionCodes.push("pax_source_step_mismatch");
+        if (!isValidDigest12(stepOutcome.merchantTradeNo_sha12)) {
+          rejectionCodes.push("pax_source_step_mismatch");
+        } else {
+          step04MerchantTradeNoSha12 = stepOutcome.merchantTradeNo_sha12;
+          if (
+            step04MerchantTradeNoSha12 === outcome.merchantTradeNo_sha12 ||
+            (expectedCaptureMerchantTradeNoSha12 !== null &&
+              step04MerchantTradeNoSha12 ===
+                expectedCaptureMerchantTradeNoSha12)
+          ) {
+            rejectionCodes.push("merchant_trade_no_correlation_mismatch");
+            rejectionCodes.push("pax_source_step_mismatch");
+          }
+        }
       }
       continue;
     }
@@ -3816,12 +4032,6 @@ function validatePaxReceiptSteps(
       ) {
         rejectionCodes.push("pax_source_step_mismatch");
       }
-      const expectedCaptureMerchantTradeNoSha12 =
-        canonicalOrderId !== null
-          ? digest12(
-              deriveEcpayMerchantTradeNo(`pax:capture:${canonicalOrderId}`),
-            )
-          : null;
       if (
         Object.hasOwn(stepOutcome, "merchantTradeNo_sha12") &&
         stepOutcome.merchantTradeNo_sha12 !== undefined &&
@@ -4016,6 +4226,7 @@ function validatePaxReceiptSteps(
         rejectionCodes.push("invalid_psp_tokens_row_count");
       }
     } else if (stepName === "08_capture_with_card_id") {
+      step08Status = rawStep.status;
       const expectsPassedCapture =
         receipt.scenario === "success" ||
         receipt.scenario === "duplicate_callback" ||
@@ -4646,8 +4857,19 @@ function validatePaxReceiptSteps(
     }
   }
 
+  if (
+    step04MerchantTradeNoSha12 !== null &&
+    step06MerchantTradeNoSha12 !== null &&
+    step04MerchantTradeNoSha12 !== step06MerchantTradeNoSha12
+  ) {
+    rejectionCodes.push("merchant_trade_no_correlation_mismatch");
+    rejectionCodes.push("pax_source_step_mismatch");
+  }
+
   return {
     refundSteps,
+    stepWindows,
+    step04MerchantTradeNoSha12,
     step05IndicatesThreeD,
     step05ClaimsCompleted,
     step05IndicatesDirectBind,
@@ -4657,6 +4879,7 @@ function validatePaxReceiptSteps(
     step06MerchantTradeNoSha12,
     step06TradeNoSha12,
     step06b: step06bSummary,
+    step08Status,
     step08UnsettledBlocked409,
     step10: step10Summary,
   };
@@ -5323,6 +5546,10 @@ function validatePaxReceiptCalls(
 
   for (let idx = 0; idx < receipt.calls.length; idx += 1) {
     const rawCall = receipt.calls[idx];
+    const parsedCallStartMs =
+      isPlainObject(rawCall) && isNonEmptyString(rawCall.startedAt)
+        ? Date.parse(rawCall.startedAt)
+        : Number.NaN;
     if (
       !isPlainObject(rawCall) ||
       !isNonEmptyString(rawCall.step) ||
@@ -5330,6 +5557,7 @@ function validatePaxReceiptCalls(
       !rawCall.endpoint.trim().startsWith("/") ||
       !isNonEmptyString(rawCall.host) ||
       !isNonEmptyString(rawCall.startedAt) ||
+      !Number.isFinite(parsedCallStartMs) ||
       typeof rawCall.durationMs !== "number" ||
       !Number.isFinite(rawCall.durationMs) ||
       rawCall.durationMs < 0 ||
@@ -5350,6 +5578,54 @@ function validatePaxReceiptCalls(
     const endpoint = rawCall.endpoint.trim();
     const host = rawCall.host.trim().toLowerCase();
     const fields = rawCall.fields;
+    if (
+      Object.values(fields).some(
+        (v) => v !== undefined && !isPaxRecorderScalar(v),
+      )
+    ) {
+      rejectionCodes.push("pax_source_call_mismatch");
+    }
+    const ownWindow = stepSummary.stepWindows.get(step);
+    if (ownWindow !== undefined) {
+      if (
+        (ownWindow.startMs !== null && parsedCallStartMs < ownWindow.startMs) ||
+        (ownWindow.finishMs !== null && parsedCallStartMs > ownWindow.finishMs)
+      ) {
+        rejectionCodes.push("pax_source_call_mismatch");
+        rejectionCodes.push("pax_source_step_mismatch");
+      }
+    }
+    const callStepOrder = Object.hasOwn(PAX_STEP_CANONICAL_ORDER, step)
+      ? PAX_STEP_CANONICAL_ORDER[step]!
+      : null;
+    if (callStepOrder !== null) {
+      for (const [otherName, otherWin] of stepSummary.stepWindows.entries()) {
+        if (otherWin.order === null || otherName === step) {
+          continue;
+        }
+        if (otherWin.order < callStepOrder) {
+          if (
+            (otherWin.startMs !== null &&
+              parsedCallStartMs < otherWin.startMs) ||
+            (otherWin.finishMs !== null &&
+              parsedCallStartMs < otherWin.finishMs)
+          ) {
+            rejectionCodes.push("pax_source_call_mismatch");
+            rejectionCodes.push("pax_source_step_mismatch");
+          }
+        } else if (otherWin.order > callStepOrder) {
+          if (
+            (otherWin.startMs !== null &&
+              parsedCallStartMs > otherWin.startMs) ||
+            (otherWin.finishMs !== null &&
+              parsedCallStartMs > otherWin.finishMs)
+          ) {
+            rejectionCodes.push("pax_source_call_mismatch");
+            rejectionCodes.push("pax_source_step_mismatch");
+          }
+        }
+      }
+    }
     if (
       (rawCall.httpStatus === null &&
         (rawCall.transCode !== null ||
@@ -5891,6 +6167,18 @@ function validatePaxReceiptCalls(
     rejectionCodes.push("pax_source_step_mismatch");
   }
   const seenBindingMerchantTradeNos: string[] = [];
+  if (stepSummary.step04MerchantTradeNoSha12 !== null) {
+    seenBindingMerchantTradeNos.push(stepSummary.step04MerchantTradeNoSha12);
+    if (
+      stepSummary.step04MerchantTradeNoSha12 ===
+        outcome.merchantTradeNo_sha12 ||
+      (expectedMerchantTradeNoSha12 !== null &&
+        stepSummary.step04MerchantTradeNoSha12 === expectedMerchantTradeNoSha12)
+    ) {
+      rejectionCodes.push("merchant_trade_no_correlation_mismatch");
+      rejectionCodes.push("pax_source_step_mismatch");
+    }
+  }
   if (stepSummary.step06MerchantTradeNoSha12 !== null) {
     seenBindingMerchantTradeNos.push(stepSummary.step06MerchantTradeNoSha12);
     if (
@@ -5914,7 +6202,13 @@ function validatePaxReceiptCalls(
       rejectionCodes.push("pax_source_step_mismatch");
     }
   }
-  for (const bc of bindingCancelCalls) {
+  const allBindingTradeCalls = [
+    ...bindingSessionCalls,
+    ...createBindCardCalls,
+    ...directBindCancelCalls,
+    ...bindingCancelCalls,
+  ];
+  for (const bc of allBindingTradeCalls) {
     if (isValidDigest12(bc.fields.merchantTradeNo_sha12)) {
       seenBindingMerchantTradeNos.push(bc.fields.merchantTradeNo_sha12);
       if (
@@ -5939,7 +6233,12 @@ function validatePaxReceiptCalls(
   }
   const seenBindingMtnSet = new Set(seenBindingMerchantTradeNos);
   const seenBindingTradeNoSet = new Set(seenBindingTradeNos);
-  for (const cc of captureCalls) {
+  for (const cc of [
+    ...captureCalls,
+    ...readbackCalls,
+    ...refundQueryCalls,
+    ...refundDoActionCalls,
+  ]) {
     if (
       isValidDigest12(cc.fields.merchantTradeNo_sha12) &&
       seenBindingMtnSet.has(cc.fields.merchantTradeNo_sha12)
@@ -7628,19 +7927,49 @@ export function validatePaymentScenarioReceipt(
       ) {
         rejectionCodes.push("cross_order_correlation_mismatch");
       }
+      const expectedCaptureCompleted =
+        receipt.scenario === "success" ||
+        receipt.scenario === "duplicate_callback" ||
+        (receipt.scenario === "timeout" &&
+          receipt.timeoutResolution === "resolved_captured_via_readback");
       if (
         Object.hasOwn(acc, "dual_ledger_single_entry_verified") &&
-        acc.dual_ledger_single_entry_verified !== undefined &&
-        acc.dual_ledger_single_entry_verified !== true
+        acc.dual_ledger_single_entry_verified !== undefined
       ) {
-        rejectionCodes.push("pax_source_ledger_mismatch");
+        if (!isBoolean(acc.dual_ledger_single_entry_verified)) {
+          rejectionCodes.push("pax_source_ledger_mismatch");
+          rejectionCodes.push("pax_source_acceptance_mismatch");
+        } else if (expectedCaptureCompleted) {
+          if (acc.dual_ledger_single_entry_verified !== true) {
+            rejectionCodes.push("pax_source_ledger_mismatch");
+          }
+        } else if (acc.dual_ledger_single_entry_verified === true) {
+          rejectionCodes.push("pax_source_acceptance_mismatch");
+          rejectionCodes.push("pax_source_ledger_mismatch");
+        } else {
+          missingEvidence.push(
+            "stage_dual_ledger_single_entry_unverified_on_non_captured_scenario",
+          );
+        }
       }
       if (
         Object.hasOwn(acc, "capture_idempotency_verified") &&
-        acc.capture_idempotency_verified !== undefined &&
-        acc.capture_idempotency_verified !== true
+        acc.capture_idempotency_verified !== undefined
       ) {
-        rejectionCodes.push("capture_replay_extra_psp_call_detected");
+        if (!isBoolean(acc.capture_idempotency_verified)) {
+          rejectionCodes.push("capture_replay_extra_psp_call_detected");
+          rejectionCodes.push("pax_source_acceptance_mismatch");
+        } else if (expectedCaptureCompleted) {
+          if (acc.capture_idempotency_verified !== true) {
+            rejectionCodes.push("capture_replay_extra_psp_call_detected");
+          }
+        } else if (acc.capture_idempotency_verified === true) {
+          rejectionCodes.push("pax_source_acceptance_mismatch");
+        } else {
+          missingEvidence.push(
+            "stage_capture_idempotency_unverified_on_non_captured_scenario",
+          );
+        }
       }
       if (
         Object.hasOwn(acc, "electronic_receipt_verified") &&
@@ -7653,11 +7982,6 @@ export function validatePaymentScenarioReceipt(
         Object.hasOwn(acc, "capture_completed") &&
         acc.capture_completed !== undefined
       ) {
-        const expectedCaptureCompleted =
-          receipt.scenario === "success" ||
-          receipt.scenario === "duplicate_callback" ||
-          (receipt.scenario === "timeout" &&
-            receipt.timeoutResolution === "resolved_captured_via_readback");
         if (acc.capture_completed !== expectedCaptureCompleted) {
           rejectionCodes.push("pax_source_acceptance_mismatch");
         }
@@ -7755,12 +8079,20 @@ export function validatePaymentScenarioReceipt(
       rejectionCodes.push("pax_source_refund_mismatch");
       rejectionCodes.push("pax_source_acceptance_mismatch");
     }
+    const expectedCaptureCompletedForStep08 =
+      receipt.scenario === "success" ||
+      receipt.scenario === "duplicate_callback" ||
+      (receipt.scenario === "timeout" &&
+        receipt.timeoutResolution === "resolved_captured_via_readback");
     if (
-      stepSummary.step08UnsettledBlocked409 !== null &&
       Object.hasOwn(acc, "unsettled_card_delete_blocked_409") &&
       acc.unsettled_card_delete_blocked_409 !== undefined &&
-      acc.unsettled_card_delete_blocked_409 !==
-        stepSummary.step08UnsettledBlocked409
+      ((stepSummary.step08UnsettledBlocked409 !== null &&
+        acc.unsettled_card_delete_blocked_409 !==
+          stepSummary.step08UnsettledBlocked409) ||
+        ((expectedCaptureCompletedForStep08 ||
+          stepSummary.step08Status === "passed") &&
+          acc.unsettled_card_delete_blocked_409 !== true))
     ) {
       rejectionCodes.push("pax_source_acceptance_mismatch");
     }
@@ -8304,13 +8636,21 @@ export function classifyIssuerEligibilityEvidence(
       (isKnownReferenceReason ||
         record.adapterCode === REFERENCE_TOKEN_ELIGIBILITY_ADAPTER_CODE)
     ) {
+      const hasValidRefTokenHash =
+        typeof record.referenceTokenHash === "string" &&
+        SHA256_PREF_REGEX.test(record.referenceTokenHash);
+      const expectedDemoRefAuthDigest = hasValidRefTokenHash
+        ? digest12(`issuer-ref-${record.referenceTokenHash!.slice(-8)}`)
+        : null;
       demoContractValid =
         record.adapterCode === REFERENCE_TOKEN_ELIGIBILITY_ADAPTER_CODE &&
         isKnownReferenceReason &&
         record.verificationStatus ===
           referenceDemoStatusByReason[record.verificationReasonCode] &&
         record.decisionSource === "issuer_reference_lookup" &&
-        isValidDigest12(record.issuerAuthorizationRef_sha12) &&
+        hasValidRefTokenHash &&
+        expectedDemoRefAuthDigest !== null &&
+        record.issuerAuthorizationRef_sha12 === expectedDemoRefAuthDigest &&
         record.upstreamHttpStatus === 200;
     }
     if (!demoContractValid) {
@@ -8350,8 +8690,10 @@ export function classifyIssuerEligibilityEvidence(
       record.upstreamHttpStatus === null &&
       record.liveUpstreamConfirmed === false &&
       record.issuerVendorContractStatus === "undefined_in_repo" &&
-      (expectedAdapterCode !== BANK_CARD_INLINE_ELIGIBILITY_ADAPTER_CODE ||
-        record.referenceTokenHash === null);
+      (expectedAdapterCode === BANK_CARD_INLINE_ELIGIBILITY_ADAPTER_CODE
+        ? record.referenceTokenHash === null
+        : typeof record.referenceTokenHash === "string" &&
+          SHA256_PREF_REGEX.test(record.referenceTokenHash));
     if (!strictContractValid) {
       return {
         category: "rejected_invalid_issuer_receipt",
@@ -9706,6 +10048,33 @@ export function evaluateSrLiveFinanceEvidence(
       scenarioKeys: SrLiveFinancePaymentScenario[];
     }
   >();
+  const seenBindingMtns = new Map<string, Set<SrLiveFinancePaymentScenario>>();
+  const seenBindingTradeNos = new Map<
+    string,
+    Set<SrLiveFinancePaymentScenario>
+  >();
+  const seenCaptureMtns = new Map<string, Set<SrLiveFinancePaymentScenario>>();
+  const seenCaptureTradeNos = new Map<
+    string,
+    {
+      orderId: string | null;
+      scenarioKeys: SrLiveFinancePaymentScenario[];
+    }
+  >();
+  const addScenarioDigest = (
+    map: Map<string, Set<SrLiveFinancePaymentScenario>>,
+    digest: string,
+    sk: SrLiveFinancePaymentScenario | null,
+  ): void => {
+    let set = map.get(digest);
+    if (!set) {
+      set = new Set();
+      map.set(digest, set);
+    }
+    if (sk) {
+      set.add(sk);
+    }
+  };
   if (
     isPlainObject(bundle.refundRecord) &&
     isValidDigest12(bundle.refundRecord.providerRefundRef_sha12)
@@ -10093,6 +10462,85 @@ export function evaluateSrLiveFinanceEvidence(
         }
       }
     }
+    const receiptBindDigests = extractReceiptBindingTradeDigests(receipt);
+    for (const mtn of receiptBindDigests.merchantTradeNos) {
+      addScenarioDigest(seenBindingMtns, mtn, scenarioKey);
+    }
+    for (const tn of receiptBindDigests.tradeNos) {
+      addScenarioDigest(seenBindingTradeNos, tn, scenarioKey);
+    }
+    const receiptCapDigests = extractReceiptCaptureReadbackTradeDigests(
+      receipt,
+      orderId,
+    );
+    for (const mtn of receiptCapDigests.merchantTradeNos) {
+      addScenarioDigest(seenCaptureMtns, mtn, scenarioKey);
+    }
+    for (const tn of receiptCapDigests.tradeNos) {
+      const existingCapTn = seenCaptureTradeNos.get(tn);
+      if (!existingCapTn) {
+        seenCaptureTradeNos.set(tn, {
+          orderId,
+          scenarioKeys: scenarioKey ? [scenarioKey] : [],
+        });
+      } else {
+        if (
+          existingCapTn.orderId === null ||
+          orderId === null ||
+          existingCapTn.orderId !== orderId
+        ) {
+          rejectionCodes.push("cross_order_correlation_mismatch");
+          rejectionCodes.push("missing_or_invalid_trade_no_digest");
+          for (const existingSk of existingCapTn.scenarioKeys) {
+            markScenarioViolation(
+              existingSk,
+              "cross_order_correlation_mismatch",
+            );
+            markScenarioViolation(
+              existingSk,
+              "missing_or_invalid_trade_no_digest",
+            );
+          }
+          markScenarioViolation(
+            scenarioKey,
+            "cross_order_correlation_mismatch",
+          );
+          markScenarioViolation(
+            scenarioKey,
+            "missing_or_invalid_trade_no_digest",
+          );
+        }
+        if (scenarioKey && !existingCapTn.scenarioKeys.includes(scenarioKey)) {
+          existingCapTn.scenarioKeys.push(scenarioKey);
+        }
+      }
+    }
+  }
+
+  for (const [mtn, bindScenarios] of seenBindingMtns.entries()) {
+    const capScenarios = seenCaptureMtns.get(mtn);
+    if (!capScenarios) {
+      continue;
+    }
+    rejectionCodes.push("merchant_trade_no_correlation_mismatch");
+    rejectionCodes.push("cross_order_correlation_mismatch");
+    for (const sk of [...bindScenarios, ...capScenarios]) {
+      markScenarioViolation(sk, "merchant_trade_no_correlation_mismatch");
+      markScenarioViolation(sk, "cross_order_correlation_mismatch");
+    }
+  }
+
+  for (const [tn, bindScenarios] of seenBindingTradeNos.entries()) {
+    const capEntry = seenCaptureTradeNos.get(tn);
+    if (!capEntry) {
+      continue;
+    }
+    rejectionCodes.push("missing_or_invalid_trade_no_digest");
+    rejectionCodes.push("cross_order_correlation_mismatch");
+    for (const sk of [...bindScenarios, ...capEntry.scenarioKeys]) {
+      markScenarioViolation(sk, "missing_or_invalid_trade_no_digest");
+      markScenarioViolation(sk, "cross_order_correlation_mismatch");
+    }
   }
 
   for (const [refundRef, refundEntry] of seenRefundRefs.entries()) {
@@ -10183,13 +10631,101 @@ export function evaluateSrLiveFinanceEvidence(
         }
       : undefined;
 
-  const paymentRecoveryClassification = classifyPaymentRecoveryEvidence(
+  let paymentRecoveryClassification = classifyPaymentRecoveryEvidence(
     bundle.paymentRecovery,
     expectedCandidateSha,
     recoveryTargetOrderId,
     recoveryTargetPaymentId,
     recoveryOptions,
   );
+  if (
+    isPlainObject(bundle.paymentRecovery) &&
+    isValidDigest12(bundle.paymentRecovery.providerCaptureRef_sha12)
+  ) {
+    const recoveryCapRef = bundle.paymentRecovery.providerCaptureRef_sha12;
+    const recoveryOrderId = normalizeOrderId(bundle.paymentRecovery.orderId);
+    const recoverySk =
+      matchedRecoveryScenario &&
+      typeof matchedRecoveryScenario.scenario === "string" &&
+      (SR_LIVE_FINANCE_PAYMENT_SCENARIOS as readonly string[]).includes(
+        matchedRecoveryScenario.scenario,
+      )
+        ? (matchedRecoveryScenario.scenario as SrLiveFinancePaymentScenario)
+        : null;
+    const collidedCapture = seenCaptureRefs.get(recoveryCapRef);
+    const collidedRefund = seenRefundRefs.get(recoveryCapRef);
+    if (collidedCapture || collidedRefund) {
+      const extraRejectionCodes: string[] = [
+        "payment_recovery_contradictory_capture_ref",
+        "ledger_provider_ref_mismatch",
+      ];
+      if (collidedCapture) {
+        if (
+          collidedCapture.orderId === null ||
+          recoveryOrderId === null ||
+          collidedCapture.orderId !== recoveryOrderId
+        ) {
+          extraRejectionCodes.push("cross_order_capture_ref_reuse");
+        }
+        markScenarioViolation(
+          collidedCapture.scenarioKey,
+          "ledger_provider_ref_mismatch",
+        );
+        if (
+          collidedCapture.orderId === null ||
+          recoveryOrderId === null ||
+          collidedCapture.orderId !== recoveryOrderId
+        ) {
+          markScenarioViolation(
+            collidedCapture.scenarioKey,
+            "cross_order_capture_ref_reuse",
+          );
+          markScenarioViolation(recoverySk, "cross_order_capture_ref_reuse");
+        }
+      }
+      if (collidedRefund) {
+        extraRejectionCodes.push("pax_source_refund_mismatch");
+        const crossOrderRefundCollision =
+          collidedRefund.orderId === null ||
+          recoveryOrderId === null ||
+          collidedRefund.orderId !== recoveryOrderId;
+        if (crossOrderRefundCollision) {
+          extraRejectionCodes.push("cross_order_correlation_mismatch");
+        }
+        for (const sk of collidedRefund.scenarioKeys) {
+          markScenarioViolation(sk, "ledger_provider_ref_mismatch");
+          markScenarioViolation(sk, "pax_source_refund_mismatch");
+          if (crossOrderRefundCollision) {
+            markScenarioViolation(sk, "cross_order_correlation_mismatch");
+          }
+        }
+        if (crossOrderRefundCollision) {
+          markScenarioViolation(recoverySk, "cross_order_correlation_mismatch");
+        }
+      }
+      markScenarioViolation(recoverySk, "ledger_provider_ref_mismatch");
+      paymentRecoveryClassification = {
+        category: "rejected_fabricated_retry_capture",
+        canSatisfyLiveRetryCapture: false,
+        rejectionCodes: dedupe([
+          ...paymentRecoveryClassification.rejectionCodes,
+          ...extraRejectionCodes,
+        ]),
+        missingEvidence: paymentRecoveryClassification.missingEvidence,
+      };
+    }
+    if (
+      bundle.paymentRecovery.action === "retry_capture" &&
+      !seenCaptureRefs.has(recoveryCapRef)
+    ) {
+      seenCaptureRefs.set(recoveryCapRef, {
+        scenarioKey: recoverySk,
+        orderId: recoveryOrderId,
+        merchantTradeNo: null,
+        snapshot: "",
+      });
+    }
+  }
   rejectionCodes.push(...paymentRecoveryClassification.rejectionCodes);
   missingEvidence.push(...paymentRecoveryClassification.missingEvidence);
 
