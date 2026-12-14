@@ -17,6 +17,7 @@ from common import config_path, parse_iso_utc, utc_now, write_activity_log
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES as ACTIVE_RUNTIME_STATUSES
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
+DEFAULT_ARCHIVE_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def _git_capture(repo_root: Path, args: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
@@ -91,7 +92,7 @@ def worktree_cleanup_settings(config: dict[str, Any], overrides: dict[str, Any] 
     # Bound the dirty-worktree archive so it cannot grow without limit and fill
     # the disk (which would trip the disk guard and block ALL dispatch).
     settings.setdefault("archive_retention_days", 1.0)
-    settings.setdefault("archive_max_total_bytes", 2 * 1024 * 1024 * 1024)
+    settings.setdefault("archive_max_total_bytes", DEFAULT_ARCHIVE_MAX_TOTAL_BYTES)
     settings.setdefault("release_interval_seconds", 60.0)
     # `git worktree add` holds its own `locked: initializing` marker only for
     # the duration of the add, which this codebase caps at 90s. Anything still
@@ -251,6 +252,27 @@ def _worktree_archive_root(settings: dict[str, Any], *, create: bool = False) ->
     return root.resolve(strict=True)
 
 
+def _archive_retention_limit(settings: dict[str, Any]) -> int:
+    return max(0, int(settings.get("archive_max_total_bytes", DEFAULT_ARCHIVE_MAX_TOTAL_BYTES) or 0))
+
+
+def _archive_size_bytes(path: Path, *, strict: bool) -> int:
+    # Pruning tolerates old files disappearing. Before removing a worktree,
+    # a partial count cannot establish that its snapshot fits.
+    def on_error(exc: OSError) -> None:
+        if strict:
+            raise exc
+
+    total = 0
+    for dirpath, _dirs, files in os.walk(path, onerror=on_error):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, name))
+            except OSError as exc:
+                on_error(exc)
+    return total
+
+
 def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
     """Keep the dirty-worktree archive bounded.
 
@@ -269,17 +291,7 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
         # another directory. The disk guard can continue its other work.
         return {"removed": 0, "freed_bytes": 0}
     retention_days = max(0.0, float(settings.get("archive_retention_days", 1.0) or 0.0))
-    max_total_bytes = max(0, int(settings.get("archive_max_total_bytes", 2 * 1024 * 1024 * 1024) or 0))
-
-    def _dir_size(path: Path) -> int:
-        total = 0
-        for dirpath, _dirs, files in os.walk(path):
-            for name in files:
-                try:
-                    total += os.path.getsize(os.path.join(dirpath, name))
-                except OSError:
-                    pass
-        return total
+    max_total_bytes = _archive_retention_limit(settings)
 
     entries: list[tuple[Path, float, int]] = []
     for child in children:
@@ -287,7 +299,7 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
             mtime = child.stat().st_mtime
         except OSError:
             continue
-        entries.append((child, mtime, _dir_size(child)))
+        entries.append((child, mtime, _archive_size_bytes(child, strict=False)))
 
     removed = 0
     freed = 0
@@ -514,6 +526,15 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
         manifest_path.write_text(manifest_text, encoding="utf-8")
     except OSError as exc:
         return [f"manifest.json: {exc}"]
+
+    # The disk guard prunes immediately after cleanup. Count the whole
+    # snapshot, including both patches and metadata, against its own limit.
+    # Older snapshots can still be evicted to make room for this one.
+    retention_limit = _archive_retention_limit(settings)
+    if retention_limit:
+        size = _archive_size_bytes(archive_dir, strict=True)
+        if size > retention_limit:
+            return [f"snapshot size {size} exceeds archive_max_total_bytes {retention_limit}"]
 
     # Untracked files have no patch to fall back on. Verify both membership
     # and contents while the caller can still roll back this attempt.
