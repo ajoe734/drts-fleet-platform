@@ -917,12 +917,16 @@ function checkRetryTiming(
   deadlineMs: number,
   queuedMs: number,
   expiresMs: number,
+  generatedMs: number | null,
+  attemptAckMs: number | null,
   path: string,
   rejections: EvidenceRejection[],
 ): void {
   const started = parseUtcMs(attempt.attemptedAtUtc);
   const retried = parseUtcMs(next.attemptedAtUtc);
   const reclaimed = parseUtcMs(next.claimedAtUtc);
+  const minElapsed =
+    attempt.reason === "partner_notification_deadline" ? deadlineMs : 0;
   if (attempt.outcome === "unknown_db_failure") {
     const claimed = parseUtcMs(attempt.claimedAtUtc);
     const leaseEnd = parseUtcMs(attempt.leaseExpiresAtUtc);
@@ -952,6 +956,24 @@ function checkRetryTiming(
           "Unknown DB outcome requires a 120s claim lease and a fresh claim after expiry, before the next send",
       });
     }
+    if (attempt.failedAtUtc !== undefined && attempt.failedAtUtc !== null) {
+      const failed = parseUtcMs(attempt.failedAtUtc);
+      if (
+        failed === null ||
+        started === null ||
+        failed < started + minElapsed ||
+        (attemptAckMs !== null && failed < attemptAckMs) ||
+        (generatedMs !== null && failed > generatedMs)
+      ) {
+        rejections.push({
+          code: "retry_attempt_timestamp_invalid",
+          layer: "B",
+          path: `${path}.failedAtUtc`,
+          message:
+            "Unknown DB outcome failedAtUtc, when provided, must be a valid UTC timestamp at or after attempt start/deadline/ACK and not after evidence generation",
+        });
+      }
+    }
     return;
   }
 
@@ -980,12 +1002,11 @@ function checkRetryTiming(
       policy.maxBackoffSeconds,
     ) * 1000;
   const due = failed === null ? null : Math.trunc(failed + delayMs);
-  const minElapsed =
-    attempt.reason === "partner_notification_deadline" ? deadlineMs : 0;
   if (
     started === null ||
     failed === null ||
     failed < started + minElapsed ||
+    (generatedMs !== null && failed > generatedMs) ||
     scheduled === null ||
     scheduled !== due ||
     (next.claimedAtUtc != null &&
@@ -4034,6 +4055,8 @@ function evaluateLayerBInternal(
               effectiveAttemptDeadlineMs,
               tQue,
               wireEnvelope.expiresAtMs,
+              generatedMs,
+              attAckMs,
               attPath,
               rejections,
             );
@@ -4195,8 +4218,11 @@ function evaluateLayerBInternal(
                   (attRaw.httpStatus !== null &&
                     isPositiveSafeInteger(attRaw.httpStatus) &&
                     ELIGIBLE_ACK_HTTP_STATUSES.has(attRaw.httpStatus) &&
-                    isNonEmptyString(attRaw.reason) &&
-                    INVALID_ELIGIBLE_ACK_REASONS.has(attRaw.reason)));
+                    (attRaw.reason === undefined ||
+                      attRaw.reason === null ||
+                      attRaw.reason === "partner_notification_deadline" ||
+                      (isNonEmptyString(attRaw.reason) &&
+                        INVALID_ELIGIBLE_ACK_REASONS.has(attRaw.reason)))));
 
               if (
                 !(
@@ -4316,6 +4342,37 @@ function evaluateLayerBInternal(
                 message:
                   "Final attempt must match partner_accepted, claim fenceToken, HTTP status, ACK status, receipt_id, and partnerAcceptedAtUtc",
               });
+            }
+            if (
+              attRaw.failedAtUtc !== undefined &&
+              attRaw.failedAtUtc !== null
+            ) {
+              rejections.push({
+                code: "retry_attempt_evidence_invalid",
+                layer: "B",
+                path: `${attPath}.failedAtUtc`,
+                message:
+                  "Final partner_accepted attempt cannot record a failure timestamp (failedAtUtc)",
+              });
+            }
+            if (
+              attRaw.nextAttemptAtUtc !== undefined &&
+              attRaw.nextAttemptAtUtc !== null
+            ) {
+              const finalNextAttemptMs = parseUtcMs(attRaw.nextAttemptAtUtc);
+              if (
+                finalNextAttemptMs === null ||
+                tOutDel === null ||
+                finalNextAttemptMs !== tOutDel
+              ) {
+                rejections.push({
+                  code: "retry_attempt_timestamp_invalid",
+                  layer: "B",
+                  path: `${attPath}.nextAttemptAtUtc`,
+                  message:
+                    "Final partner_accepted attempt nextAttemptAtUtc, when provided, must be a valid UTC timestamp matching outbox deliveredAtUtc",
+                });
+              }
             }
             if (tOutDel !== null && attMs !== null && tOutDel < attMs) {
               rejections.push({
