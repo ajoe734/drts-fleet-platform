@@ -23,6 +23,20 @@ import { verifyNoReturnEvidence } from "./no-return-evidence.mjs";
 const hash = (data) => createHash("sha256").update(data).digest("hex");
 const candidate = "087da476a1594412a99c144c5063897f8ea428ee";
 const caller = "duplex media: timeout\n";
+// Default 64-bit POSIX libCreate() output before #3850 sets log level 0.
+const startup = [
+  "os_core_unix.c !pjlib 2.17 for POSIX initialized",
+  "sip_endpoint.c  .Creating endpoint instance...",
+  "pjlib  .select() I/O Queue created (0x55ab1234cde0)",
+  'sip_endpoint.c  .Module "mod-msg-print" registered',
+  "sip_transport.c  .Transport manager created.",
+  "pjsua_core.c  .PJSUA state changed: NULL --> CREATED",
+].map((line) => {
+  const at = line.indexOf(" ");
+  return (
+    "10:11:12.345 " + line.slice(0, at).padStart(22) + line.slice(at) + "\n"
+  );
+});
 const peer = {
   pbx_channel_sha256: hash("test-channel"),
   bridge_sha256: hash("test-bridge"),
@@ -361,6 +375,51 @@ test("rejects every other wait stage, partial matches and contradictory output",
   }
 });
 
+for (const [name, log] of [
+  ["pj_init", startup[0] + caller],
+  ["libCreate before timeout", startup.join("") + caller],
+  ["buffered libCreate after timeout", caller + startup.join("")],
+]) {
+  test(`accepts PJSUA2 2.17 ${name} and hashes the entire caller log`, (t) => {
+    const { root, write, invoke, check } = fixture(t);
+    write("caller.log", log);
+    const result = invoke();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(
+      JSON.parse(result.stdout).file_sha256["caller.log"],
+      hash(log),
+    );
+    const path = join(root, "caller.log");
+    assert.equal(readFileSync(path, "utf8"), log);
+    writeFileSync(path, caller);
+    assert.throws(check, /SHA-256 for caller.log/);
+  });
+}
+
+test("rejects unexpected caller output even beside valid initialization and timeout lines", (t) => {
+  const { write, check } = fixture(t);
+  const init = startup.join("");
+  for (const text of [
+    init,
+    init + caller.trimEnd(),
+    init + caller + caller,
+    caller + init + "cleanup: timeout\n",
+    init + "PJSUA2 call or media operation failed\n" + caller,
+    init + caller + "\n",
+    init.replace("2.17", "2.17.1") + caller,
+    init.replace("10:11", "25:61") + caller,
+    init.replace("sip_endpoint.c", "unexpected.log") + caller,
+    init.replace("0x55ab1234cde0", "error") + caller,
+    init.replace("registered", "unregistered") + caller,
+    init.replace("CREATED", "CREATED error") + caller,
+    init + startup[0] + caller,
+    init.replace(startup[1], "") + caller,
+  ]) {
+    write("caller.log", text);
+    assert.throws(check, /Wrong caller timeout/);
+  }
+});
+
 test("does not trust the receipt instead of hashing the actual files", (t) => {
   const { root, run, write, check } = fixture(t);
   for (const name of Object.keys(run.file_sha256)) {
@@ -541,6 +600,204 @@ function withReport(data, { reverse = false, fromCaller = false } = {}) {
   rows.splice(reverse ? 500 : 252, 0, packet(5010, ...ports, data));
   return rows;
 }
+
+// PJSUA2 2.17 builds one reception block even before receiving any RTP.
+// These are synthetic caller packets for SSRC 41, not a hosted capture.
+const callerSdes = "81ca0006000000290110506a54657374313233343536373839300000";
+const callerBye = "81cb000100000029";
+const callerRr = "81c9000700000029";
+const emptyBlock = "00".repeat(24);
+const initialRr = callerRr + emptyBlock + callerSdes;
+// At 5010 ms the caller has sent 248 packets, 39680 octets.
+const middleSr = "81c8000c0000002983aa7e8500000000000097e0000000f800009b00";
+// At teardown the caller has sent 350 packets, 56000 octets. If present,
+// silent reverse RTP from SSRC 42 has reached extended sequence 65879.
+const finalSr = "81c8000c0000002983aa7e85000000000000d7a00000015e0000dac0";
+const finalBlock = "0000002a0000000000010157000000000000000000000000";
+const finalTail = finalBlock + callerSdes + callerBye;
+const callerRtcp = (ms, hex) =>
+  packet(ms, 16001, 16013, Buffer.from(hex, "hex"));
+
+for (const reverse of [false, true]) {
+  test(`accepts the empty PJSUA2 startup RR before ACK (silent return: ${reverse})`, (t) => {
+    const { capture, invoke } = fixture(t);
+    const rows = trace(reverse);
+    rows.splice(3, 0, callerRtcp(45, initialRr));
+    capture(rows);
+    const result = invoke();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(
+      JSON.parse(result.stdout).trace.pbx_to_caller.packets,
+      reverse ? 350 : 0,
+    );
+  });
+}
+
+test("accepts an empty PJSUA2 SR block with no return RTP and checks its sender counts", (t) => {
+  const { capture, invoke, check } = fixture(t);
+  const data = Buffer.from(middleSr + emptyBlock + callerSdes, "hex");
+  const seal = (report) => capture(withReport(report, { fromCaller: true }));
+  seal(data);
+  const result = invoke();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).captured_packets, 357);
+  for (const n of [0, 249]) {
+    const wrong = Buffer.from(data);
+    wrong.writeUInt32BE(n, 20);
+    wrong.writeUInt32BE(n * 160, 24);
+    seal(wrong);
+    assert.throws(check, /sender counts/);
+  }
+});
+
+test("limits the empty PJSUA2 block to a caller with no return RTP and validates every member", (t) => {
+  const { capture, check } = fixture(t);
+  const seal = (hex, reverse = false) =>
+    capture(withReport(Buffer.from(hex, "hex"), { fromCaller: true, reverse }));
+  seal("80c9000100000029" + callerSdes);
+  assert.equal(check().trace.caller_to_pbx.packets, 350);
+  seal(initialRr, true);
+  assert.throws(check, /RTCP/);
+  const rows = trace();
+  rows.splice(
+    3,
+    0,
+    packet(
+      45,
+      16013,
+      16001,
+      Buffer.from("81c900070000002a" + emptyBlock, "hex"),
+    ),
+  );
+  capture(rows);
+  assert.throws(check, /RTCP/);
+  for (let i = 0; i < 24; i++) {
+    const data = Buffer.from(initialRr, "hex");
+    data[8 + i] = 1;
+    seal(data.toString("hex"));
+    assert.throws(check, /RTCP/);
+  }
+  for (const bad of [
+    initialRr.replaceAll("00000029", "0000002b"),
+    initialRr.replace("81ca000600000029", "81ca00060000002b"),
+    initialRr.slice(0, -2),
+    initialRr + "80cc000100000029",
+  ]) {
+    seal(bad);
+    assert.throws(check, /RTCP/);
+  }
+});
+
+test("accepts the PJSUA2 stop SR and destroy RR, each with SDES and BYE", (t) => {
+  const { capture, invoke, run } = fixture(t);
+  const rows = trace(true);
+  rows.splice(
+    -2,
+    0,
+    callerRtcp(7051, finalSr + finalTail),
+    callerRtcp(7052, callerRr + finalTail),
+  );
+  capture(rows);
+  assert.equal(
+    run.file_sha256[pcap],
+    "351ac7cb5fa043f9e623f0fe396b82870fbe20d6c71ff17ff6b24c72f9c59540",
+  );
+  const result = invoke();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).captured_packets, 708);
+});
+
+for (const reverse of [false, true]) {
+  test(`checks PJSUA2 from libCreate through two BYEs and SIP cleanup (silent return: ${reverse})`, (t) => {
+    const { capture, invoke, write, run } = fixture(t);
+    const block = reverse ? finalBlock : emptyBlock;
+    const tail = block + callerSdes + callerBye;
+    const middle = reverse ? block.replace("00010157", "000100f1") : emptyBlock;
+    const rows = withReport(
+      Buffer.from(middleSr + middle + callerSdes, "hex"),
+      { fromCaller: true, reverse },
+    );
+    rows.splice(3, 0, callerRtcp(45, initialRr), callerRtcp(46, initialRr));
+    rows.splice(
+      -2,
+      0,
+      callerRtcp(7051, finalSr + tail),
+      callerRtcp(7052, callerRr + tail),
+    );
+    capture(rows);
+    write("caller.log", caller + startup.join(""));
+    const result = invoke();
+    assert.equal(result.status, 0, result.stderr);
+    const report = JSON.parse(result.stdout);
+    assert.deepEqual(report.file_sha256, run.file_sha256);
+    assert.equal(report.captured_packets, rows.length);
+    assert.equal(report.trace.caller_to_pbx.packets, 350);
+    assert.equal(report.trace.pbx_to_caller.packets, reverse ? 350 : 0);
+    assert.deepEqual(report.pbx, peer);
+    assert.equal(report.hosted, "not_run");
+    assert.equal(report.live_d2_passes, 0);
+  });
+}
+
+test("rejects conflicting or incomplete PJSUA2 teardown reports and RTCP after the second BYE", (t) => {
+  const { capture, check } = fixture(t);
+  const stop = finalSr + finalTail;
+  const destroy = callerRr + finalTail;
+  const seal = (...reports) => {
+    const rows = trace(true);
+    rows.splice(-2, 0, ...reports.map((hex, i) => callerRtcp(7051 + i, hex)));
+    capture(rows);
+  };
+  for (const bad of [
+    callerBye,
+    callerRr + finalBlock,
+    destroy.slice(0, -callerBye.length),
+    callerRr + finalBlock + callerBye,
+    destroy.replace("00000029", "0000002b"),
+    destroy.replace("0000002a", "0000002b"),
+    destroy.replace("00010157", "00010156"),
+    destroy.replace("0000002a00000000", "0000002a00000001"),
+    destroy.replace("506a54", "506a55"),
+    destroy.slice(0, -2) + "2b",
+    destroy + callerBye,
+    destroy + "ff",
+    stop.replace("0000015e0000dac0", "0000015f0000db60"),
+    stop,
+  ]) {
+    seal(stop, bad);
+    assert.throws(check, /RTCP/);
+  }
+  for (const bad of [
+    [callerBye, destroy],
+    [stop + destroy],
+    [stop, destroy, destroy],
+    [stop.replace("0000015e0000dac0", "0000015d0000da20"), destroy],
+  ]) {
+    seal(...bad);
+    assert.throws(check, /RTCP/);
+  }
+});
+
+test("keeps RTP closed after either PJSUA2 BYE and forbids repeated PBX BYEs", (t) => {
+  const { capture, check } = fixture(t);
+  const end = callerRr + finalTail;
+  for (const count of [1, 2]) {
+    const rows = trace(true);
+    rows.splice(-2, 0, ...Array(count).fill(callerRtcp(7051, end)), rtp(350));
+    capture(rows);
+    assert.throws(check, /RTP after RTCP BYE/);
+  }
+  const rows = trace(true);
+  const pbxEnd = Buffer.concat([rr, Buffer.from("81cb00010000002a", "hex")]);
+  rows.splice(
+    -2,
+    0,
+    packet(7051, 16013, 16001, pbxEnd),
+    packet(7052, 16013, 16001, pbxEnd),
+  );
+  capture(rows);
+  assert.throws(check, /RTCP/);
+});
 
 test("accepts the PBX zero-loss RTCP report across caller sequence wrap", (t) => {
   const { capture, invoke } = fixture(t);
