@@ -232,7 +232,7 @@ function NativePassengerPolicyConsentOverlay({
         (result.remoteRevocation === "unconfirmed"
           ? "已清除本機登入；服務端撤銷尚未確認。"
           : "已登出，本機登入資料已清除。") + (pushMessage ?? "");
-      runtime.signedOut(
+      await runtime.signedOut(
         {
           reason: "logout",
           message: text,

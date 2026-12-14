@@ -2,9 +2,10 @@ import React from "react";
 import { act, create } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const external = vi.hoisted(() => ({
-  read: vi.fn(async () => null),
+  read: vi.fn<(key?: string) => Promise<string | null>>(async () => null),
   write: vi.fn(async () => {}),
   clear: vi.fn(async () => {}),
+  initialURL: null as string | null,
 }));
 vi.mock("react-native-safe-area-context", () => ({
   SafeAreaView: "SafeAreaView",
@@ -40,7 +41,10 @@ vi.mock("expo-secure-store", () => ({
 vi.mock("expo-web-browser", () => ({
   openAuthSessionAsync: vi.fn(async () => ({ type: "cancel" })),
 }));
-vi.mock("expo-linking", () => ({ openURL: vi.fn(async () => {}) }));
+vi.mock("expo-linking", () => ({
+  openURL: vi.fn(async () => {}),
+  getInitialURL: vi.fn(async () => external.initialURL),
+}));
 vi.mock("expo-modules-core", () => ({
   uuid: { v4: vi.fn(() => "bootstrap-platform-request") },
 }));
@@ -86,9 +90,11 @@ beforeEach(() => {
   vi.stubEnv("EXPO_PUBLIC_PASSENGER_MODE", "");
   vi.stubEnv("EXPO_PUBLIC_PASSENGER_API_BASE_URL", "");
   vi.stubEnv("EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI", "");
-  external.read.mockClear();
+  external.read.mockReset();
+  external.read.mockResolvedValue(null);
   external.write.mockClear();
   external.clear.mockClear();
+  external.initialURL = null;
 });
 afterEach(async () => {
   await act(() => {
@@ -210,5 +216,68 @@ describe("Expo bootstrap with the actual Native Application and Runtime", () => 
     expect(fetch).not.toHaveBeenCalled();
     expect(external.read).not.toHaveBeenCalled();
     expect(external.write).not.toHaveBeenCalled();
+  });
+  it("routes configured authenticated startup directly to Payment Methods once when launched from payment return URI, and falls back to login when unauthenticated", async () => {
+    vi.stubEnv("EXPO_PUBLIC_PASSENGER_MODE", "configured");
+    vi.stubEnv(
+      "EXPO_PUBLIC_PASSENGER_API_BASE_URL",
+      "https://bootstrap.example.invalid",
+    );
+    vi.stubEnv(
+      "EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI",
+      "drtspassenger://auth/callback",
+    );
+    external.initialURL =
+      "drtspassenger://payment-methods/return?ecpay_3ds=completed";
+    external.read.mockImplementation(async (key?: string) =>
+      key === "drts.passenger.session.v1"
+        ? JSON.stringify({
+            accessToken: "bootstrap-access",
+            refreshToken: "bootstrap-refresh",
+          })
+        : null,
+    );
+    const fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/passenger-app/me"))
+        return new Response(
+          JSON.stringify({
+            data: {
+              account: {
+                drtsPassengerId: "pax-bootstrap-1",
+                displayName: "測試乘客",
+                contactPhone: "+886900000001",
+                contactPhoneVerified: true,
+                feeAcknowledgementVersion: "v1",
+                status: "active",
+                createdAt: "2026-12-13T00:00:00Z",
+              },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      if (url.endsWith("/api/passenger-app/payment-methods"))
+        return new Response(JSON.stringify({ data: { methods: [] } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      return new Response(JSON.stringify({ data: { providers: [] } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetch);
+    const tree = await mount();
+    expect(present(tree, "payment-refresh")).toBe(true);
+    expect(present(tree, "payment-empty")).toBe(true);
+    expect(present(tree, "payment-success")).toBe(false);
+
+    // Unauthenticated cold payment return discards the intent and shows login.
+    await act(() => tree.unmount());
+    mounted.splice(mounted.indexOf(tree), 1);
+    external.read.mockResolvedValue(null);
+    const unauthTree = await mount();
+    expect(present(unauthTree, "app-login")).toBe(true);
+    expect(present(unauthTree, "payment-refresh")).toBe(false);
   });
 });

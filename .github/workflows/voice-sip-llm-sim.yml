@@ -1,0 +1,195 @@
+name: Voice SIP-to-LLM End-to-End Simulation
+
+on:
+  pull_request:
+    paths:
+      - "tests/e2e/voice-audio/sip-to-llm-sim/**"
+      - ".github/workflows/voice-sip-llm-sim.yml"
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: "Optional commit SHA to test (defaults to workflow HEAD)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: voice-sip-llm-sim-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
+  DEV_GCP_REGION: ${{ vars.DEV_GCP_REGION }}
+  DEV_GCP_RUNTIME_SERVICE_ACCOUNT: ${{ vars.DEV_GCP_RUNTIME_SERVICE_ACCOUNT }}
+  DEV_WIF_PROVIDER: ${{ secrets.DEV_WIF_PROVIDER }}
+  DEV_WIF_SERVICE_ACCOUNT: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+  DEV_ARTIFACT_PROJECT_ID: ${{ vars.DEV_ARTIFACT_PROJECT_ID }}
+  DEV_ARTIFACT_REGION: ${{ vars.DEV_ARTIFACT_REGION }}
+  DEV_ARTIFACT_REPOSITORY: ${{ vars.DEV_ARTIFACT_REPOSITORY }}
+
+jobs:
+  offline-sim-unit:
+    name: Offline 130-Corpus & SIP/RTP Unit Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run 130-utterance corpus, codec, SIP/RTP, and API sim gateway tests
+        run: |
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          node --test tests/e2e/voice-audio/sip-to-llm-sim/sip-to-llm-sim.test.mjs 2>&1 | tee "$report"
+          grep -q '^# fail 0$' "$report"
+          grep -q '^# skipped 0$' "$report"
+
+  hosted-sip-to-llm-live:
+    name: Hosted SIP-to-Gemini-Live Simulation (GCP Cloud Run Job)
+    needs: [offline-sim-unit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: dev
+    steps:
+      - name: Checkout candidate commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha || github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Authenticate to GCP via existing dev WIF
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.DEV_WIF_PROVIDER }}
+          service_account: ${{ env.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ env.DEV_GCP_PROJECT_ID }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.DEV_GCP_PROJECT_ID }}
+
+      - name: Configure Docker for Artifact Registry
+        run: |
+          set -euo pipefail
+          registry_host="${DEV_ARTIFACT_REGION:-${DEV_GCP_REGION}}-docker.pkg.dev"
+          gcloud auth configure-docker "$registry_host" --quiet
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push SIP-to-LLM simulation image
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: tests/e2e/voice-audio/sip-to-llm-sim/Containerfile
+          push: true
+          tags: |
+            ${{ vars.DEV_ARTIFACT_REGION || vars.DEV_GCP_REGION }}-docker.pkg.dev/${{ vars.DEV_ARTIFACT_PROJECT_ID || vars.DEV_GCP_PROJECT_ID }}/${{ vars.DEV_ARTIFACT_REPOSITORY || 'drts' }}/voice-sip-llm-sim:${{ github.sha }}-${{ github.run_id }}
+          cache-from: type=gha,scope=voice-sip-llm-sim
+          cache-to: type=gha,scope=voice-sip-llm-sim,mode=min
+
+      - name: Execute ephemeral Cloud Run Job (SIP -> ARI -> Worker -> Gemini Live)
+        id: run_job
+        run: |
+          set -euo pipefail
+          project_id="${DEV_GCP_PROJECT_ID}"
+          region="${DEV_GCP_REGION}"
+          runtime_sa="${DEV_GCP_RUNTIME_SERVICE_ACCOUNT}"
+          artifact_project="${DEV_ARTIFACT_PROJECT_ID:-$project_id}"
+          artifact_region="${DEV_ARTIFACT_REGION:-$region}"
+          artifact_repo="${DEV_ARTIFACT_REPOSITORY:-drts}"
+          image_ref="${artifact_region}-docker.pkg.dev/${artifact_project}/${artifact_repo}/voice-sip-llm-sim@${{ steps.build.outputs.digest }}"
+          job_name="voice-sip-llm-sim-${GITHUB_RUN_ID}"
+          candidate_sha="$(git rev-parse HEAD)"
+
+          {
+            echo "job_name=${job_name}"
+            echo "candidate_sha=${candidate_sha}"
+          } >> "$GITHUB_OUTPUT"
+
+          gcloud run jobs deploy "$job_name" \
+            --project "$project_id" \
+            --region "$region" \
+            --image "$image_ref" \
+            --service-account "$runtime_sa" \
+            --cpu 1 \
+            --memory 1Gi \
+            --tasks 1 \
+            --max-retries 0 \
+            --task-timeout 600 \
+            --set-env-vars "^@^NODE_ENV=production@DRTS_ENV=development@CANDIDATE_SHA=${candidate_sha}@VOICE_NATIVE_GEMINI_PROJECT=${project_id}@VOICE_NATIVE_GEMINI_LOCATION=${region}@VOICE_NATIVE_GEMINI_MODEL_ID=gemini-live-2.5-flash-native-audio" \
+            --quiet
+
+          execution="$(gcloud run jobs execute "$job_name" --project "$project_id" --region "$region" --async --format='value(metadata.name)')"
+          echo "execution=${execution}" >> "$GITHUB_OUTPUT"
+
+          status="running"
+          for _ in $(seq 1 60); do
+            status="$(gcloud run jobs executions describe "$execution" --project "$project_id" --region "$region" --format=json \
+              | node -e 'const s=(JSON.parse(require("fs").readFileSync(0,"utf8")).status)||{}; console.log((Number(s.failedCount)||0)>0?"failed":(Number(s.succeededCount)||0)>0?"succeeded":"running");')"
+            if [[ "$status" == "succeeded" || "$status" == "failed" ]]; then
+              break
+            fi
+            sleep 10
+          done
+          echo "status=${status}" >> "$GITHUB_OUTPUT"
+
+      - name: Collect simulation telemetry and assert overall pass
+        if: always() && steps.run_job.outputs.execution != ''
+        run: |
+          set -euo pipefail
+          mkdir -p .artifacts/voice-sip-llm-sim
+          job_name="${{ steps.run_job.outputs.job_name }}"
+          execution="${{ steps.run_job.outputs.execution }}"
+          project_id="${DEV_GCP_PROJECT_ID}"
+          report_file=".artifacts/voice-sip-llm-sim/report.json"
+
+          for _ in $(seq 1 12); do
+            payload="$(gcloud logging read \
+              "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${job_name}\" AND labels.\"run.googleapis.com/execution_name\"=\"${execution}\" AND jsonPayload.sim_channel=\"sip_to_llm_report\"" \
+              --project "$project_id" --limit 1 --format=json 2>/dev/null \
+              | node -e 'const e=JSON.parse(require("fs").readFileSync(0,"utf8")||"[]"); if(e[0]&&e[0].jsonPayload){process.stdout.write(JSON.stringify(e[0].jsonPayload,null,2));}' || true)"
+            if [[ -n "$payload" ]]; then
+              printf '%s\n' "$payload" > "$report_file"
+              break
+            fi
+            sleep 5
+          done
+
+          test -f "$report_file"
+          cat "$report_file"
+          node -e '
+            const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync(".artifacts/voice-sip-llm-sim/report.json", "utf8"));
+            if (r.overall_passed !== true) {
+              console.error("Simulation failed:", JSON.stringify({ worker_boot: r.worker_boot, scenarios: r.scenarios, fatal_error: r.fatal_error }, null, 2));
+              process.exit(1);
+            }
+          '
+
+      - name: Upload simulation report artifact
+        if: always() && hashFiles('.artifacts/voice-sip-llm-sim/report.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-sip-llm-sim-${{ github.run_id }}
+          path: .artifacts/voice-sip-llm-sim/report.json
+
+      - name: Delete ephemeral Cloud Run Job
+        if: always() && steps.run_job.outputs.job_name != ''
+        run: |
+          gcloud run jobs delete "${{ steps.run_job.outputs.job_name }}" \
+            --project "${DEV_GCP_PROJECT_ID}" \
+            --region "${DEV_GCP_REGION}" \
+            --quiet || true
