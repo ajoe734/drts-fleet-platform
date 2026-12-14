@@ -575,9 +575,10 @@ export class NativePassengerRuntime {
             }
           }
           if (!wrote && nextRecord.expectedId) {
-            // Neutralize any stale pre-send beforeIds-only record on disk so a crash/restart
-            // cannot fall back to confirming arbitrary unrelated cards.
-            let neutralized = false;
+            // Disarm any stale pre-send beforeIds-only auto-confirm capability on disk
+            // without deleting the pending record, so a crash/restart retains
+            // duplicate-bind protection while refusing to confirm unrelated cards.
+            let disarmed = false;
             for (let attempt = 0; attempt < 2; attempt += 1) {
               if (!isOwner() || currentVerified()?.bindId !== bindId) return;
               try {
@@ -586,29 +587,22 @@ export class NativePassengerRuntime {
                   beforeIds: nextRecord.beforeIds,
                   manualConfirmOnly: true,
                 });
-                neutralized = true;
+                disarmed = true;
                 break;
               } catch {
                 if (attempt < 1) await Promise.resolve();
               }
             }
-            if (!neutralized) {
+            if (!disarmed && store.revokeAutoConfirm) {
               for (let attempt = 0; attempt < 3; attempt += 1) {
                 if (!isOwner() || currentVerified()?.bindId !== bindId) return;
                 try {
-                  await store.clear();
-                  neutralized = true;
+                  await store.revokeAutoConfirm();
                   break;
                 } catch {
                   if (attempt < 2) await Promise.resolve();
                 }
               }
-            }
-            if (!neutralized && store.invalidate) {
-              if (!isOwner() || currentVerified()?.bindId !== bindId) return;
-              await retryStorageOp(() => store.invalidate!(), 2).catch(
-                () => {},
-              );
             }
           }
           if (isOwner() && currentVerified()?.bindId === bindId) {

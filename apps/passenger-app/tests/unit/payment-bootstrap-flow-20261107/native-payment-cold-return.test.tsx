@@ -175,6 +175,7 @@ const CALLBACK = "drtspassenger://auth/callback";
 const PAYMENT_RETURN = NATIVE_PASSENGER_PAYMENT_RETURN_URI;
 const SESSION_KEY = "drts.passenger.session.v1";
 const PENDING_BIND_KEY = "drts.passenger.payment.pending.v1";
+const PENDING_BIND_AUTO_KEY = `${PENDING_BIND_KEY}.auto`;
 const PAYMENT_3DS_URL = "https://cc-stage.ecpay.com.tw/ThreeD/ColdReturnVerify";
 const METHODS = "/api/passenger-app/payment-methods";
 const SESSION = `${METHODS}?binding_session=1`;
@@ -2248,6 +2249,7 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       // Part 2: Persistent failure of ALL setItemAsync calls on PENDING_BIND_KEY after
       // initial pre-send write (while deleteItemAsync works).
       f.state.methodsA = [];
+      const bindsBeforePart2 = f.binds().length;
       f.state.onBindPost = () =>
         jsonResponse({
           data: {
@@ -2276,6 +2278,7 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       expect(present(proc3.tree!, "payment-pending")).toBe(true);
       expect(present(proc3.tree!, "payment-error")).toBe(true);
       expect(present(proc3.tree!, "payment-success")).toBe(false);
+      expect(f.binds()).toHaveLength(bindsBeforePart2 + 1);
 
       await killProcess(proc3.tree!);
       external.onSecureStoreSet = null;
@@ -2283,12 +2286,35 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       const proc4 = await coldStartWithInitialUrl(null, f);
       await press(proc4.tree!, "app-nav-account");
       await press(proc4.tree!, "app-nav-payment");
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(true);
+      expect(present(proc4.tree!, "payment-outstanding")).toBe(true);
+      expect(present(proc4.tree!, "payment-pending")).toBe(true);
+      expect(present(proc4.tree!, "payment-dismiss-pending")).toBe(true);
+      expect(
+        proc4.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+      await press(proc4.tree!, "payment-add");
+      expect(f.binds()).toHaveLength(bindsBeforePart2 + 1);
+
       f.state.methodsA = [method("pm_r3c_allset_other", "9999")];
       await press(proc4.tree!, "payment-refresh");
       expect(present(proc4.tree!, "payment-method-pm_r3c_allset_other")).toBe(
         true,
       );
       expect(present(proc4.tree!, "payment-success")).toBe(false);
+      expect(present(proc4.tree!, "payment-pending")).toBe(true);
+      expect(
+        proc4.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(true);
+
+      await press(proc4.tree!, "payment-dismiss-pending");
+      expect(present(proc4.tree!, "payment-pending")).toBe(false);
+      expect(
+        proc4.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      expect(f.binds()).toHaveLength(bindsBeforePart2 + 1);
       await killProcess(proc4.tree!);
 
       // Part 3: Contrast control — in-process refresh after storage recovers persists
@@ -2423,6 +2449,211 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
       expect(
         procA2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
       ).toBe(true);
+      expect(f.state.unexpected).toEqual([]);
+    },
+  );
+
+  it(
+    "R3d: persistent all-key SecureStore set failure after pre-send write preserves manual-confirm pending record after kill/empty-GET, blocks duplicate POST, preserves isolation and recovery/no-ID controls",
+    { timeout: 15_000 },
+    async () => {
+      const f = httpBoundary();
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      f.state.methodsA = [];
+      f.state.methodsB = [method("pm_r3d_B_card", "4444")];
+      f.state.onBindPost = () =>
+        jsonResponse({
+          data: {
+            status: "completed",
+            method: method("pm_r3d_expected", "7777"),
+          },
+        });
+
+      // Primary negative repro: initial pre-send write succeeds, then ALL SecureStore.setItemAsync
+      // calls (across every key) throw persistently while deleteItemAsync succeeds.
+      let preSendDone = false;
+      external.onSecureStoreSet = async (_key, _value, apply) => {
+        if (preSendDone) {
+          throw new Error("persistent_all_key_set_error");
+        }
+        apply();
+        if (external.stored.has(PENDING_BIND_KEY)) {
+          preSendDone = true;
+        }
+      };
+
+      const proc1 = await coldStartWithInitialUrl(null, f);
+      const { pending: bind1Pending } = await collectAndSubmitBind(
+        proc1.tree!,
+        "sim-cold-opaque-token-r3d-1",
+      );
+      await act(async () => {
+        await bind1Pending;
+        await flush();
+      });
+
+      expect(present(proc1.tree!, "payment-pending")).toBe(true);
+      expect(present(proc1.tree!, "payment-error")).toBe(true);
+      expect(present(proc1.tree!, "payment-success")).toBe(false);
+      expect(f.binds()).toHaveLength(1);
+
+      await killProcess(proc1.tree!);
+      external.onSecureStoreSet = null;
+
+      // Cold return as same Account A with empty GET: must restore pending/outstanding,
+      // keep PENDING_BIND_KEY without auto-confirm marker, and block duplicate POST.
+      const proc2 = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(present(proc2.tree!, "payment-refresh")).toBe(true);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(true);
+      expect(external.stored.has(PENDING_BIND_AUTO_KEY)).toBe(false);
+      expect(present(proc2.tree!, "payment-outstanding")).toBe(true);
+      expect(present(proc2.tree!, "payment-pending")).toBe(true);
+      expect(present(proc2.tree!, "payment-dismiss-pending")).toBe(true);
+      expect(
+        proc2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+      await press(proc2.tree!, "payment-add");
+      expect(f.binds()).toHaveLength(1);
+
+      // Unrelated card arriving later must NOT falsely confirm payment-success.
+      f.state.methodsA = [method("pm_r3d_other", "9999")];
+      await press(proc2.tree!, "payment-refresh");
+      expect(present(proc2.tree!, "payment-method-pm_r3d_other")).toBe(true);
+      expect(present(proc2.tree!, "payment-success")).toBe(false);
+      expect(present(proc2.tree!, "payment-pending")).toBe(true);
+      expect(
+        proc2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(true);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(true);
+
+      // Manual dismissal clears pending record and re-enables payment-add.
+      await press(proc2.tree!, "payment-dismiss-pending");
+      expect(present(proc2.tree!, "payment-pending")).toBe(false);
+      expect(
+        proc2.tree!.root.findByProps({ testID: "payment-add" }).props.disabled,
+      ).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      expect(external.stored.has(PENDING_BIND_AUTO_KEY)).toBe(false);
+      expect(f.binds()).toHaveLength(1);
+      await killProcess(proc2.tree!);
+
+      // Account isolation: repeat all-key set failure + kill for A, then switch to B on cold return.
+      f.state.methodsA = [];
+      preSendDone = false;
+      external.onSecureStoreSet = async (_key, _value, apply) => {
+        if (preSendDone) {
+          throw new Error("persistent_all_key_set_error_iso");
+        }
+        apply();
+        if (external.stored.has(PENDING_BIND_KEY)) {
+          preSendDone = true;
+        }
+      };
+      const proc3 = await coldStartWithInitialUrl(null, f);
+      const { pending: bind3Pending } = await collectAndSubmitBind(
+        proc3.tree!,
+        "sim-cold-opaque-token-r3d-iso",
+      );
+      await act(async () => {
+        await bind3Pending;
+        await flush();
+      });
+      await killProcess(proc3.tree!);
+      external.onSecureStoreSet = null;
+
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_B));
+      const procB = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      expect(external.stored.has(PENDING_BIND_AUTO_KEY)).toBe(false);
+      expect(present(procB.tree!, "payment-refresh")).toBe(false);
+      expect(present(procB.tree!, "payment-pending")).toBe(false);
+      expect(present(procB.tree!, "payment-method-pm_r3d_expected")).toBe(
+        false,
+      );
+      await killProcess(procB.tree!);
+
+      // Contrast control 1: in-process storage recovery after all-key set failure persists
+      // expectedId on refresh, rejects pm_r3d_ctrl_other, and confirms only pm_r3d_ctrl_expected.
+      external.stored.set(SESSION_KEY, JSON.stringify(PAIR_A));
+      f.state.methodsA = [];
+      f.state.onBindPost = () =>
+        jsonResponse({
+          data: {
+            status: "completed",
+            method: method("pm_r3d_ctrl_expected", "7777"),
+          },
+        });
+      preSendDone = false;
+      external.onSecureStoreSet = async (_key, _value, apply) => {
+        if (preSendDone) {
+          throw new Error("temporary_all_key_set_error");
+        }
+        apply();
+        if (external.stored.has(PENDING_BIND_KEY)) {
+          preSendDone = true;
+        }
+      };
+      const proc5 = await coldStartWithInitialUrl(null, f);
+      const { pending: bind5Pending } = await collectAndSubmitBind(
+        proc5.tree!,
+        "sim-cold-opaque-token-r3d-ctrl",
+      );
+      await act(async () => {
+        await bind5Pending;
+        await flush();
+      });
+      await press(proc5.tree!, "payment-back");
+
+      external.onSecureStoreSet = null;
+      f.state.methodsA = [method("pm_r3d_ctrl_other", "3333")];
+      await press(proc5.tree!, "payment-refresh");
+      expect(present(proc5.tree!, "payment-method-pm_r3d_ctrl_other")).toBe(
+        true,
+      );
+      expect(present(proc5.tree!, "payment-success")).toBe(false);
+      expect(present(proc5.tree!, "payment-pending")).toBe(true);
+      expect(
+        JSON.parse(external.stored.get(PENDING_BIND_KEY)!).expectedId,
+      ).toBe("pm_r3d_ctrl_expected");
+
+      f.state.methodsA = [
+        { ...method("pm_r3d_ctrl_other", "3333"), is_default: false },
+        method("pm_r3d_ctrl_expected", "7777"),
+      ];
+      await press(proc5.tree!, "payment-refresh");
+      expect(present(proc5.tree!, "payment-success")).toBe(true);
+      expect(present(proc5.tree!, "payment-pending")).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      expect(external.stored.has(PENDING_BIND_AUTO_KEY)).toBe(false);
+      await killProcess(proc5.tree!);
+
+      // Contrast control 2: no-ID 3DS action_required + kill still auto-confirms on cold return
+      // and clears both PENDING_BIND_KEY and PENDING_BIND_AUTO_KEY.
+      f.state.methodsA = [];
+      f.state.onBindPost = null;
+      const proc6 = await coldStartWithInitialUrl(null, f);
+      await collectAndStartVerify(
+        proc6.tree!,
+        "sim-cold-opaque-token-r3d-noid",
+      );
+      await killProcess(proc6.tree!);
+
+      f.state.methodsA = [method("pm_r3d_noid", "5555")];
+      const proc7 = await coldStartWithInitialUrl(
+        `${PAYMENT_RETURN}?ecpay_3ds=completed`,
+        f,
+      );
+      expect(present(proc7.tree!, "payment-method-pm_r3d_noid")).toBe(true);
+      expect(present(proc7.tree!, "payment-success")).toBe(true);
+      expect(present(proc7.tree!, "payment-pending")).toBe(false);
+      expect(external.stored.has(PENDING_BIND_KEY)).toBe(false);
+      expect(external.stored.has(PENDING_BIND_AUTO_KEY)).toBe(false);
       expect(f.state.unexpected).toEqual([]);
     },
   );

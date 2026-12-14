@@ -142,10 +142,19 @@ export interface NativePassengerPendingPaymentBindStore {
   write(record: NativePassengerPendingPaymentBind): Promise<void>;
   clear(): Promise<void>;
   invalidate?(): Promise<void>;
+  revokeAutoConfirm?(): Promise<void>;
 }
 
 function nonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
+}
+
+function sameStringArray(value: unknown, expected: string[]): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length === expected.length &&
+    value.every((item, index) => item === expected[index])
+  );
 }
 
 /** Minimal owner-scoped pending-bind store; never stores card data, credentials, or URLs. */
@@ -153,6 +162,7 @@ export function createNativePassengerPendingPaymentBindStore(
   store: NativePassengerExpoModules["secureStore"],
   key = "drts.passenger.payment.pending.v1",
 ): NativePassengerPendingPaymentBindStore {
+  const autoConfirmKey = `${key}.auto`;
   return {
     async read() {
       const value = await store.getItemAsync(key);
@@ -185,7 +195,7 @@ export function createNativePassengerPendingPaymentBindStore(
           typeof record.manualConfirmOnly !== "boolean"
         )
           return null;
-        return {
+        const parsed: NativePassengerPendingPaymentBind = {
           passengerId: record.passengerId,
           beforeIds: [...record.beforeIds],
           ...(record.expectedId !== undefined
@@ -196,6 +206,42 @@ export function createNativePassengerPendingPaymentBindStore(
             ? { manualConfirmOnly: true }
             : {}),
         };
+        if (
+          parsed.expectedId !== undefined ||
+          parsed.manualConfirmOnly === true
+        ) {
+          return parsed;
+        }
+        try {
+          const markerRaw = await store.getItemAsync(autoConfirmKey);
+          if (markerRaw !== null) {
+            const marker: unknown = JSON.parse(markerRaw);
+            if (
+              marker &&
+              typeof marker === "object" &&
+              !Array.isArray(marker)
+            ) {
+              const autoRecord = marker as {
+                kind?: unknown;
+                passengerId?: unknown;
+                beforeIds?: unknown;
+              };
+              if (
+                autoRecord.kind === "payment_bind_auto_confirm" &&
+                autoRecord.passengerId === parsed.passengerId &&
+                sameStringArray(autoRecord.beforeIds, parsed.beforeIds)
+              ) {
+                return parsed;
+              }
+            }
+          }
+        } catch {
+          // Fail closed to manualConfirmOnly if the auto-confirm marker cannot be verified.
+        }
+        return {
+          ...parsed,
+          manualConfirmOnly: true,
+        };
       } catch {
         return null;
       }
@@ -204,26 +250,54 @@ export function createNativePassengerPendingPaymentBindStore(
       if (!nonEmptyString(record.passengerId))
         throw new Error("invalid_pending_payment_bind_owner");
       const beforeIds = record.beforeIds.filter((id) => nonEmptyString(id));
+      const expectedId = nonEmptyString(record.expectedId)
+        ? record.expectedId
+        : undefined;
+      const manualConfirmOnly =
+        expectedId === undefined && record.manualConfirmOnly === true;
       const payload = {
         kind: "payment_bind_pending" as const,
         passengerId: record.passengerId,
         beforeIds,
-        ...(nonEmptyString(record.expectedId)
-          ? { expectedId: record.expectedId }
-          : record.manualConfirmOnly === true
+        ...(expectedId !== undefined
+          ? { expectedId }
+          : manualConfirmOnly
             ? { manualConfirmOnly: true }
             : {}),
       };
+      if (expectedId === undefined && !manualConfirmOnly) {
+        await store.setItemAsync(
+          autoConfirmKey,
+          JSON.stringify({
+            kind: "payment_bind_auto_confirm",
+            passengerId: record.passengerId,
+            beforeIds,
+          }),
+        );
+        try {
+          await store.setItemAsync(key, JSON.stringify(payload));
+        } catch (error) {
+          await store.deleteItemAsync(autoConfirmKey).catch(() => {});
+          throw error;
+        }
+        return;
+      }
       await store.setItemAsync(key, JSON.stringify(payload));
+      await store.deleteItemAsync(autoConfirmKey).catch(() => {});
     },
     async clear() {
       await store.deleteItemAsync(key);
+      await store.deleteItemAsync(autoConfirmKey).catch(() => {});
     },
     async invalidate() {
       await store.setItemAsync(
         key,
         JSON.stringify({ kind: "payment_bind_cleared" }),
       );
+      await store.deleteItemAsync(autoConfirmKey).catch(() => {});
+    },
+    async revokeAutoConfirm() {
+      await store.deleteItemAsync(autoConfirmKey);
     },
   };
 }

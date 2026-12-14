@@ -656,6 +656,9 @@ describe("cold payment return intent and minimal pending bind store", () => {
         expectedId: "pm-2",
       }),
     );
+    expect(s.deleteItemAsync).toHaveBeenCalledWith(
+      "drts.passenger.payment.pending.v1.auto",
+    );
 
     s.getItemAsync.mockResolvedValueOnce(JSON.stringify(pair));
     expect(await store.read()).toBeNull();
@@ -678,20 +681,165 @@ describe("cold payment return intent and minimal pending bind store", () => {
       store.write({ passengerId: "", beforeIds: [] }),
     ).rejects.toThrow("invalid_pending_payment_bind_owner");
 
+    s.deleteItemAsync.mockClear();
     await store.clear();
-    expect(s.deleteItemAsync).toHaveBeenCalledExactlyOnceWith(
+    expect(s.deleteItemAsync).toHaveBeenNthCalledWith(
+      1,
       "drts.passenger.payment.pending.v1",
     );
+    expect(s.deleteItemAsync).toHaveBeenNthCalledWith(
+      2,
+      "drts.passenger.payment.pending.v1.auto",
+    );
 
+    s.deleteItemAsync.mockClear();
     await store.invalidate!();
     expect(s.setItemAsync).toHaveBeenLastCalledWith(
       "drts.passenger.payment.pending.v1",
       JSON.stringify({ kind: "payment_bind_cleared" }),
     );
+    expect(s.deleteItemAsync).toHaveBeenCalledWith(
+      "drts.passenger.payment.pending.v1.auto",
+    );
     s.getItemAsync.mockResolvedValueOnce(
       JSON.stringify({ kind: "payment_bind_cleared" }),
     );
     expect(await store.read()).toBeNull();
+
+    // Unpinned pre-send write stores auto-confirm marker and cleans it up if main write fails.
+    s.setItemAsync.mockClear();
+    s.deleteItemAsync.mockClear();
+    await store.write({ passengerId: "pax-1", beforeIds: ["pm-1"] });
+    expect(s.setItemAsync).toHaveBeenNthCalledWith(
+      1,
+      "drts.passenger.payment.pending.v1.auto",
+      JSON.stringify({
+        kind: "payment_bind_auto_confirm",
+        passengerId: "pax-1",
+        beforeIds: ["pm-1"],
+      }),
+    );
+    expect(s.setItemAsync).toHaveBeenNthCalledWith(
+      2,
+      "drts.passenger.payment.pending.v1",
+      JSON.stringify({
+        kind: "payment_bind_pending",
+        passengerId: "pax-1",
+        beforeIds: ["pm-1"],
+      }),
+    );
+
+    // Reading unpinned record requires matching auto-confirm marker; missing, mismatched, or read errors fail closed to manualConfirmOnly.
+    s.getItemAsync
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          kind: "payment_bind_pending",
+          passengerId: "pax-1",
+          beforeIds: ["pm-1"],
+        }),
+      )
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          kind: "payment_bind_auto_confirm",
+          passengerId: "pax-1",
+          beforeIds: ["pm-1"],
+        }),
+      );
+    expect(await store.read()).toEqual({
+      passengerId: "pax-1",
+      beforeIds: ["pm-1"],
+    });
+
+    s.getItemAsync
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          kind: "payment_bind_pending",
+          passengerId: "pax-1",
+          beforeIds: ["pm-1"],
+        }),
+      )
+      .mockResolvedValueOnce(null);
+    expect(await store.read()).toEqual({
+      passengerId: "pax-1",
+      beforeIds: ["pm-1"],
+      manualConfirmOnly: true,
+    });
+
+    s.getItemAsync
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          kind: "payment_bind_pending",
+          passengerId: "pax-1",
+          beforeIds: ["pm-1"],
+        }),
+      )
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          kind: "payment_bind_auto_confirm",
+          passengerId: "pax-other",
+          beforeIds: ["pm-1"],
+        }),
+      );
+    expect(await store.read()).toEqual({
+      passengerId: "pax-1",
+      beforeIds: ["pm-1"],
+      manualConfirmOnly: true,
+    });
+
+    s.getItemAsync
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          kind: "payment_bind_pending",
+          passengerId: "pax-1",
+          beforeIds: ["pm-1"],
+        }),
+      )
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          kind: "payment_bind_auto_confirm",
+          passengerId: "pax-1",
+          beforeIds: ["pm-other"],
+        }),
+      );
+    expect(await store.read()).toEqual({
+      passengerId: "pax-1",
+      beforeIds: ["pm-1"],
+      manualConfirmOnly: true,
+    });
+
+    s.getItemAsync
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          kind: "payment_bind_pending",
+          passengerId: "pax-1",
+          beforeIds: ["pm-1"],
+        }),
+      )
+      .mockRejectedValueOnce(new Error("marker read error"));
+    expect(await store.read()).toEqual({
+      passengerId: "pax-1",
+      beforeIds: ["pm-1"],
+      manualConfirmOnly: true,
+    });
+
+    // Rollback cleans up auto-confirm marker if writing main pending key throws.
+    s.setItemAsync
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("main write failed"));
+    s.deleteItemAsync.mockClear();
+    await expect(
+      store.write({ passengerId: "pax-1", beforeIds: ["pm-1"] }),
+    ).rejects.toThrow("main write failed");
+    expect(s.deleteItemAsync).toHaveBeenCalledExactlyOnceWith(
+      "drts.passenger.payment.pending.v1.auto",
+    );
+
+    // revokeAutoConfirm deletes only the auto-confirm marker while leaving the main key intact.
+    s.deleteItemAsync.mockClear();
+    await store.revokeAutoConfirm!();
+    expect(s.deleteItemAsync).toHaveBeenCalledExactlyOnceWith(
+      "drts.passenger.payment.pending.v1.auto",
+    );
 
     await store.write({
       passengerId: "pax-1",
