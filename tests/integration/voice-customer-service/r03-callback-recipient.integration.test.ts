@@ -82,45 +82,47 @@ describe.skipIf(!connectionString)(
         account_verified: false,
         masked_destination: "0912***222",
       });
-      const prepared = await run({
-        name: "prepare_callback",
-        args: {
-          contact_ref: String(grant.contact_ref),
-          callback_window: new Date(Date.now() + 3_600_000).toISOString(),
-          pending_goal: "請專員回電",
-        },
-      });
-      const proposalRef = String(prepared.proposal_ref);
-      const present = await run({
-        name: "present_confirmation",
-        args: { proposal_ref: proposalRef },
-      });
-      expect(present.authoritative_readback).toContain("0912***222");
-      expect(present.authoritative_readback).not.toContain(phoneB);
-      const confirmationId = String(present.confirmation_id);
-      const answer = await captureR03CallerEvidence(
-        voiceSessionId,
-        confirmationId,
-        (playback) =>
-          h.confirmationService.markProposalReadbackCompleted({
-            voiceSessionId,
-            confirmationId,
-            ...playback,
-          }),
-      );
-      const confirm = () =>
-        gateway.executeToolCall({
-          toolCall: {
-            name: "respond_to_confirmation",
-            args: { proposal_ref: proposalRef, decision: "confirm" },
+      async function prepareAndReadBack() {
+        const prepared = await run({
+          name: "prepare_callback",
+          args: {
+            contact_ref: String(grant.contact_ref),
+            callback_window: new Date(Date.now() + 3_600_000).toISOString(),
+            pending_goal: "請專員回電",
           },
-          trustedContext: h.makeTrustedContext(session, answer),
         });
+        const proposalRef = String(prepared.proposal_ref);
+        const present = await run({
+          name: "present_confirmation",
+          args: { proposal_ref: proposalRef },
+        });
+        expect(present.authoritative_readback).toContain("0912***222");
+        expect(present.authoritative_readback).not.toContain(phoneB);
+        const confirmationId = String(present.confirmation_id);
+        const answer = await captureR03CallerEvidence(
+          voiceSessionId,
+          confirmationId,
+          (playback) =>
+            h.confirmationService.markProposalReadbackCompleted({
+              voiceSessionId,
+              confirmationId,
+              ...playback,
+            }),
+        );
+        const confirm = () =>
+          gateway.executeToolCall({
+            toolCall: {
+              name: "respond_to_confirmation",
+              args: { proposal_ref: proposalRef, decision: "confirm" },
+            },
+            trustedContext: h.makeTrustedContext(session, answer),
+          });
+        return { confirmationId, confirm, proposalRef };
+      }
       return {
         voiceSessionId,
-        confirmationId,
-        confirm,
-        proposalRef,
+        ...(await prepareAndReadBack()),
+        prepareAndReadBack,
         grantRef: String(grant.grant_ref),
         latestRevision: initial.latestRevisionNumber,
         previousRecipient: before!.activeRevisions.callbackRecipient!.revision,
@@ -212,7 +214,55 @@ describe.skipIf(!connectionString)(
       },
     );
 
-    it.each(["contact revision", "grant revocation", "masked destination"])(
+    it("rolls back the new revision and consent when an active callback blocks insertion", async () => {
+      const first = await readBackB(false);
+      const result = await first.confirm();
+      expect(result.outcome).toBe("ok");
+      // A different operation for the same session reaches the active-task
+      // unique index after the new explicit contact has already been inserted.
+      const second = await first.prepareAndReadBack();
+      expect(second.confirmationId).not.toBe(first.confirmationId);
+      expect(await second.confirm()).toMatchObject({
+        outcome: "rejected",
+        error_code: "CAPABILITY_UNAVAILABLE",
+      });
+      const state = await h.contactService.getEffectiveContactsDurable(
+        first.voiceSessionId,
+      );
+      expect(state?.totalRevisions).toBe(first.latestRevision + 1);
+      expect(state?.callbackRecipientConsentRef).toBe(first.confirmationId);
+      expect(
+        (
+          await h.pool.query(
+            "SELECT state FROM voice.confirmation WHERE confirmation_id = $1",
+            [second.confirmationId],
+          )
+        ).rows,
+      ).toEqual([{ state: "awaiting_answer" }]);
+      expect(
+        (
+          await h.pool.query(
+            "SELECT task_id FROM voice.callback_task WHERE voice_session_id = $1",
+            [first.voiceSessionId],
+          )
+        ).rows,
+      ).toEqual([{ task_id: result.data.callback_ref }]);
+      expect(await first.confirm()).toMatchObject({
+        outcome: "ok",
+        data: {
+          callback_ref: result.data.callback_ref,
+          idempotent_replay: true,
+        },
+      });
+    });
+
+    it.each([
+      "contact revision",
+      "grant revocation",
+      "grant purpose",
+      "grant role",
+      "masked destination",
+    ])(
       "refuses a post-readback change to %s without consuming consent",
       async (change) => {
         const {
@@ -237,6 +287,16 @@ describe.skipIf(!connectionString)(
         } else if (change === "grant revocation") {
           await h.pool.query(
             "UPDATE voice.identity_grant SET revoked_at = now() WHERE grant_ref = $1",
+            [grantRef],
+          );
+        } else if (change === "grant purpose") {
+          await h.pool.query(
+            "UPDATE voice.identity_grant SET purpose = 'booking_access' WHERE grant_ref = $1",
+            [grantRef],
+          );
+        } else if (change === "grant role") {
+          await h.pool.query(
+            "UPDATE voice.identity_grant SET actor_role = 'booker' WHERE grant_ref = $1",
             [grantRef],
           );
         } else {
