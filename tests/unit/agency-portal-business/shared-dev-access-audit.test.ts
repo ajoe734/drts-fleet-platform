@@ -5785,4 +5785,461 @@ describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
     expect(JSON.stringify(receipt)).not.toContain("X-Goog-Signature");
     expect(JSON.stringify(receipt)).not.toContain("storage.invalid");
   });
+
+  it("Round-8 Finding 1: rejects persistence job requestId contradicting confirmed non-replay export_create while preserving omitted requestId, unrelated jobs, and older-job replays", () => {
+    const unrelatedReq = structuredClone(buildPositiveMatrix());
+    unrelatedReq.persistenceEvidence.jobs[0]!.requestId = "req-unrelated";
+    expect(evaluateAgencyAccessAuditEvidence(unrelatedReq)).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-request-id-contradicts-create",
+    });
+
+    const replayReqOnNewJob = structuredClone(buildPositiveMatrix());
+    const tReplay = "2026-11-20T04:02:20.000Z";
+    replayReqOnNewJob.operations.push({
+      ...structuredClone(replayReqOnNewJob.operations[6]!),
+      idempotentReplay: true,
+      requestId: "req-replay",
+      observedAt: tReplay,
+    });
+    replayReqOnNewJob.auditEvidence.records.push({
+      ...structuredClone(replayReqOnNewJob.auditEvidence.records[6]!),
+      accessId: "acc-replay",
+      requestId: "req-replay",
+      occurredAt: tReplay,
+    });
+    replayReqOnNewJob.persistenceEvidence.jobs[0]!.requestId = "req-replay";
+    expect(evaluateAgencyAccessAuditEvidence(replayReqOnNewJob)).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-request-id-contradicts-create",
+    });
+
+    const omittedReq = structuredClone(buildPositiveMatrix());
+    delete omittedReq.persistenceEvidence.jobs[0]!.requestId;
+    expect(evaluateAgencyAccessAuditEvidence(omittedReq)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+
+    const unrelatedJob = structuredClone(buildPositiveMatrix());
+    unrelatedJob.persistenceEvidence.jobs.push({
+      jobId: "JOB-unrelated",
+      agencyId: AGENCY_ID,
+      requestedByActorId: "principal-colleague",
+      requestId: "req-unrelated-job",
+    });
+    expect(evaluateAgencyAccessAuditEvidence(unrelatedJob)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+
+    const olderJobReplay = structuredClone(buildPositiveMatrix());
+    olderJobReplay.operations[6]!.idempotentReplay = true;
+    olderJobReplay.persistenceEvidence.jobs[0]!.requestId = "req-prior-create";
+    olderJobReplay.persistenceEvidence.jobs[0]!.createdAt =
+      "2026-11-20T03:00:00.000Z";
+    olderJobReplay.persistenceEvidence.window = {
+      startedAt: "2026-11-20T02:59:00.000Z",
+      finishedAt: WINDOW.finishedAt,
+    };
+    expect(evaluateAgencyAccessAuditEvidence(olderJobReplay)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
+
+  it("Round-8 Finding 2: enforces causal timing between idempotent replay export_create and confirmed non-replay creation even when job.createdAt is omitted", () => {
+    const earlyReplay = structuredClone(buildPositiveMatrix());
+    const tEarly = "2026-11-20T04:00:20.000Z";
+    delete earlyReplay.persistenceEvidence.jobs[0]!.createdAt;
+    earlyReplay.operations.push({
+      ...structuredClone(earlyReplay.operations[6]!),
+      idempotentReplay: true,
+      requestId: "req-replay",
+      observedAt: tEarly,
+    });
+    earlyReplay.auditEvidence.records.push({
+      ...structuredClone(earlyReplay.auditEvidence.records[6]!),
+      accessId: "acc-replay",
+      requestId: "req-replay",
+      occurredAt: tEarly,
+    });
+    expect(evaluateAgencyAccessAuditEvidence(earlyReplay)).toMatchObject({
+      status: "fail",
+      reason: "operation-job-usage-before-create",
+    });
+
+    const earlyAuditReplay = structuredClone(buildPositiveMatrix());
+    delete earlyAuditReplay.persistenceEvidence.jobs[0]!.createdAt;
+    const replayOpWithoutObserved = {
+      ...structuredClone(earlyAuditReplay.operations[6]!),
+      idempotentReplay: true,
+      requestId: "req-replay",
+    };
+    delete replayOpWithoutObserved.observedAt;
+    earlyAuditReplay.operations.push(replayOpWithoutObserved);
+    earlyAuditReplay.auditEvidence.records.push({
+      ...structuredClone(earlyAuditReplay.auditEvidence.records[6]!),
+      accessId: "acc-replay",
+      requestId: "req-replay",
+      occurredAt: tEarly,
+    });
+    expect(evaluateAgencyAccessAuditEvidence(earlyAuditReplay)).toMatchObject({
+      status: "fail",
+      reason: "audit-job-usage-before-create",
+    });
+
+    const validReplayAfter = structuredClone(buildPositiveMatrix());
+    const tAfter = "2026-11-20T04:02:20.000Z";
+    validReplayAfter.operations.push({
+      ...structuredClone(validReplayAfter.operations[6]!),
+      idempotentReplay: true,
+      requestId: "req-replay",
+      observedAt: tAfter,
+    });
+    validReplayAfter.auditEvidence.records.push({
+      ...structuredClone(validReplayAfter.auditEvidence.records[6]!),
+      accessId: "acc-replay",
+      requestId: "req-replay",
+      occurredAt: tAfter,
+    });
+    expect(evaluateAgencyAccessAuditEvidence(validReplayAfter)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 13,
+    });
+
+    const replayOnlyEarlier = structuredClone(buildPositiveMatrix());
+    replayOnlyEarlier.operations[6]!.idempotentReplay = true;
+    replayOnlyEarlier.persistenceEvidence.jobs[0]!.createdAt =
+      "2026-11-20T03:00:00.000Z";
+    replayOnlyEarlier.persistenceEvidence.window = {
+      startedAt: "2026-11-20T02:59:00.000Z",
+      finishedAt: WINDOW.finishedAt,
+    };
+    expect(evaluateAgencyAccessAuditEvidence(replayOnlyEarlier)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
+
+  it("Round-8 Finding 3: enforces ownership and post-creation causality for 409 download errors while preserving owner NOT_READY and 503 read failures", () => {
+    for (const code of [
+      "MULTI_TAXI_EXPORT_NOT_READY",
+      "CONTROLLED_DOWNLOAD_CONTENT_MISMATCH",
+    ] as const) {
+      const beforeCreateWithJobTimestamp = structuredClone(
+        buildPositiveMatrix(),
+      );
+      beforeCreateWithJobTimestamp.persistenceEvidence.jobs[0]!.createdAt =
+        "2026-11-20T04:01:19.000Z";
+      beforeCreateWithJobTimestamp.operations[11]!.operationKey =
+        "exporter:export_download_error";
+      delete beforeCreateWithJobTimestamp.operations[11]!.denialLayer;
+      beforeCreateWithJobTimestamp.operations[11]!.httpStatus = 409;
+      beforeCreateWithJobTimestamp.operations[11]!.expectedOutcome = "error";
+      beforeCreateWithJobTimestamp.operations[11]!.expectedReasonCode = code;
+      beforeCreateWithJobTimestamp.operations[11]!.expectedResourceId =
+        beforeCreateWithJobTimestamp.persistenceEvidence.jobs[0]!.jobId;
+      beforeCreateWithJobTimestamp.operations[11]!.observedAt =
+        "2026-11-20T04:00:30.000Z";
+      beforeCreateWithJobTimestamp.auditEvidence.records[11]!.outcome = "error";
+      beforeCreateWithJobTimestamp.auditEvidence.records[11]!.reasonCode = code;
+      beforeCreateWithJobTimestamp.auditEvidence.records[11]!.resourceId =
+        beforeCreateWithJobTimestamp.persistenceEvidence.jobs[0]!.jobId;
+      beforeCreateWithJobTimestamp.auditEvidence.records[11]!.occurredAt =
+        "2026-11-20T04:00:30.000Z";
+      expect(
+        evaluateAgencyAccessAuditEvidence(beforeCreateWithJobTimestamp),
+      ).toMatchObject({
+        status: "fail",
+        reason: "operation-job-usage-before-create",
+      });
+
+      const beforeCreateWithoutJobTimestamp = structuredClone(
+        beforeCreateWithJobTimestamp,
+      );
+      delete beforeCreateWithoutJobTimestamp.persistenceEvidence.jobs[0]!
+        .createdAt;
+      expect(
+        evaluateAgencyAccessAuditEvidence(beforeCreateWithoutJobTimestamp),
+      ).toMatchObject({
+        status: "fail",
+        reason: "operation-job-usage-before-create",
+      });
+
+      const colleagueJob = structuredClone(buildPositiveMatrix());
+      colleagueJob.operations[11]!.operationKey =
+        "exporter:export_download_error";
+      delete colleagueJob.operations[11]!.denialLayer;
+      colleagueJob.operations[11]!.httpStatus = 409;
+      colleagueJob.operations[11]!.expectedOutcome = "error";
+      colleagueJob.operations[11]!.expectedReasonCode = code;
+      colleagueJob.operations[11]!.expectedResourceId = "JOB-other";
+      colleagueJob.operations[11]!.observedAt = "2026-11-20T04:03:00.000Z";
+      colleagueJob.auditEvidence.records[11]!.outcome = "error";
+      colleagueJob.auditEvidence.records[11]!.reasonCode = code;
+      colleagueJob.auditEvidence.records[11]!.resourceId = "JOB-other";
+      colleagueJob.auditEvidence.records[11]!.occurredAt =
+        "2026-11-20T04:03:00.000Z";
+      colleagueJob.persistenceEvidence.jobs.push({
+        jobId: "JOB-other",
+        agencyId: AGENCY_ID,
+        requestedByActorId: "principal-colleague",
+        createdAt: "2026-11-20T04:00:40.000Z",
+      });
+      expect(evaluateAgencyAccessAuditEvidence(colleagueJob)).toMatchObject({
+        status: "fail",
+        reason: "persistence-exporter-job-principal-mismatch",
+      });
+    }
+
+    const ownerNotReady = structuredClone(buildPositiveMatrix());
+    ownerNotReady.persistenceEvidence.jobs[0]!.createdAt =
+      "2026-11-20T04:01:19.000Z";
+    ownerNotReady.operations[11]!.operationKey =
+      "exporter:export_download_error";
+    delete ownerNotReady.operations[11]!.denialLayer;
+    ownerNotReady.operations[11]!.httpStatus = 409;
+    ownerNotReady.operations[11]!.expectedOutcome = "error";
+    ownerNotReady.operations[11]!.expectedReasonCode =
+      "MULTI_TAXI_EXPORT_NOT_READY";
+    ownerNotReady.operations[11]!.expectedResourceId =
+      ownerNotReady.persistenceEvidence.jobs[0]!.jobId;
+    ownerNotReady.operations[11]!.observedAt = "2026-11-20T04:01:25.000Z";
+    ownerNotReady.auditEvidence.records[11]!.outcome = "error";
+    ownerNotReady.auditEvidence.records[11]!.reasonCode =
+      "MULTI_TAXI_EXPORT_NOT_READY";
+    ownerNotReady.auditEvidence.records[11]!.resourceId =
+      ownerNotReady.persistenceEvidence.jobs[0]!.jobId;
+    ownerNotReady.auditEvidence.records[11]!.occurredAt =
+      "2026-11-20T04:01:25.000Z";
+    expect(evaluateAgencyAccessAuditEvidence(ownerNotReady)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+
+    const readFailed503 = structuredClone(buildPositiveMatrix());
+    readFailed503.operations[11]!.operationKey =
+      "exporter:export_download_error";
+    delete readFailed503.operations[11]!.denialLayer;
+    readFailed503.operations[11]!.httpStatus = 503;
+    readFailed503.operations[11]!.expectedOutcome = "error";
+    readFailed503.operations[11]!.expectedReasonCode = "REPORT_READ_FAILED";
+    readFailed503.operations[11]!.expectedResourceId = "JOB-other";
+    readFailed503.operations[11]!.observedAt = "2026-11-20T04:00:30.000Z";
+    readFailed503.auditEvidence.records[11]!.outcome = "error";
+    readFailed503.auditEvidence.records[11]!.reasonCode = "REPORT_READ_FAILED";
+    readFailed503.auditEvidence.records[11]!.resourceId = "JOB-other";
+    readFailed503.auditEvidence.records[11]!.occurredAt =
+      "2026-11-20T04:00:30.000Z";
+    readFailed503.persistenceEvidence.jobs.push({
+      jobId: "JOB-other",
+      agencyId: AGENCY_ID,
+      requestedByActorId: "principal-colleague",
+      createdAt: "2026-11-20T04:00:40.000Z",
+    });
+    expect(evaluateAgencyAccessAuditEvidence(readFailed503)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
+
+  it("Round-8 Finding 4: rejects forbidden null filter keys on successful operations while allowing 64-char audit truncation trailing spaces, legitimate audit null fields, and 400 forbidden-key errors", () => {
+    for (const forbidden of [
+      { q: null },
+      { legalHold: null },
+      { legal_hold: null },
+    ]) {
+      const badExportSuccess = structuredClone(buildPositiveMatrix());
+      badExportSuccess.operations[6]!.expectedFilter = forbidden;
+      badExportSuccess.auditEvidence.records[6]!.filter = {};
+      expect(evaluateAgencyAccessAuditEvidence(badExportSuccess)).toMatchObject(
+        {
+          status: "fail",
+          reason: "invalid-operation-expected-filter",
+        },
+      );
+    }
+
+    const badTripListSuccess = structuredClone(buildPositiveMatrix());
+    badTripListSuccess.operations[4]!.action = "list";
+    badTripListSuccess.operations[4]!.resourceType = "trip_record";
+    badTripListSuccess.operations[4]!.operationKey = "exporter:list";
+    badTripListSuccess.operations[4]!.httpStatus = 200;
+    badTripListSuccess.operations[4]!.expectedRowCount = 1;
+    badTripListSuccess.operations[4]!.expectedFilter = { q: null };
+    badTripListSuccess.auditEvidence.records[4]!.action = "list";
+    badTripListSuccess.auditEvidence.records[4]!.resourceType = "trip_record";
+    badTripListSuccess.auditEvidence.records[4]!.routeKey =
+      "agency:trip-records:list";
+    badTripListSuccess.auditEvidence.records[4]!.rowCount = 1;
+    badTripListSuccess.auditEvidence.records[4]!.filter = {};
+    expect(evaluateAgencyAccessAuditEvidence(badTripListSuccess)).toMatchObject(
+      {
+        status: "fail",
+        reason: "invalid-operation-expected-filter",
+      },
+    );
+
+    const trailingSpaceAt64 = structuredClone(buildPositiveMatrix());
+    const fullScopeWithSpace = { recordId: `${"x".repeat(63)} end` };
+    trailingSpaceAt64.operations[6]!.expectedFilter = fullScopeWithSpace;
+    trailingSpaceAt64.persistenceEvidence.jobs[0]!.filters = fullScopeWithSpace;
+    trailingSpaceAt64.auditEvidence.records[6]!.filter = {
+      month: null,
+      reservedFrom: null,
+      reservedTo: null,
+      plateNo: null,
+      orderNo: null,
+      orderId: null,
+      tripId: null,
+      recordId: fullScopeWithSpace.recordId.slice(0, 64),
+      legalHold: null,
+      page: null,
+      pageSize: null,
+    };
+    expect(evaluateAgencyAccessAuditEvidence(trailingSpaceAt64)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+
+    const leadingSpaceAudit = structuredClone(trailingSpaceAt64);
+    leadingSpaceAudit.auditEvidence.records[6]!.filter = {
+      recordId: ` ${"x".repeat(63)}`,
+    };
+    expect(evaluateAgencyAccessAuditEvidence(leadingSpaceAudit)).toMatchObject({
+      status: "fail",
+      reason: "audit-filter-mismatch",
+    });
+
+    const shortTrailingSpaceAudit = structuredClone(buildPositiveMatrix());
+    shortTrailingSpaceAudit.auditEvidence.records[6]!.filter = {
+      recordId: "abc ",
+    };
+    expect(
+      evaluateAgencyAccessAuditEvidence(shortTrailingSpaceAudit),
+    ).toMatchObject({
+      status: "fail",
+      reason: "audit-filter-mismatch",
+    });
+
+    for (const forbidden of [{ q: null }, { legalHold: null }]) {
+      const errReq = structuredClone(buildPositiveMatrix());
+      errReq.operations[5]!.expectedReasonCode =
+        "AGENCY_QUERY_PARAMETER_UNSUPPORTED";
+      errReq.operations[5]!.expectedFilter = forbidden;
+      errReq.auditEvidence.records[5]!.reasonCode =
+        "AGENCY_QUERY_PARAMETER_UNSUPPORTED";
+      errReq.auditEvidence.records[5]!.filter = {};
+      expect(evaluateAgencyAccessAuditEvidence(errReq)).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+      });
+    }
+  });
+
+  it("Round-8 Finding 5: enforces sha256 userAgentHash format with zero echo while preserving null and snake_case hashes", () => {
+    const mutateUserAgent = (
+      matrix: ReturnType<typeof buildPositiveMatrix>,
+      key: "userAgentHash" | "user_agent_hash",
+      value: unknown,
+    ) => {
+      const rec = matrix.auditEvidence.records[0] as unknown as Record<
+        string,
+        unknown
+      >;
+      delete rec.userAgentHash;
+      delete rec.user_agent_hash;
+      rec[key] = value;
+      return matrix;
+    };
+
+    const rawUaBaseline = mutateUserAgent(
+      structuredClone(buildPositiveMatrix()),
+      "userAgentHash",
+      "Mozilla/5.0 (SYNTHETIC_MARKER)",
+    );
+    const resBaseline = evaluateAgencyAccessAuditEvidence(rawUaBaseline);
+    expect(resBaseline).toMatchObject({
+      status: "fail",
+      reason: "invalid-user-agent-hash",
+    });
+    expect(JSON.stringify(resBaseline)).not.toContain("SYNTHETIC_MARKER");
+    expect(JSON.stringify(resBaseline)).not.toContain("Mozilla");
+
+    const rawUaPending = mutateUserAgent(
+      structuredClone(buildPositiveMatrix()),
+      "userAgentHash",
+      "Mozilla/5.0 (SYNTHETIC_MARKER)",
+    );
+    rawUaPending.persistenceEvidence = null as never;
+    const resPending = evaluateAgencyAccessAuditEvidence(rawUaPending);
+    expect(resPending).toMatchObject({
+      status: "fail",
+      reason: "invalid-user-agent-hash",
+    });
+    expect(JSON.stringify(resPending)).not.toContain("SYNTHETIC_MARKER");
+
+    const rawUaError = mutateUserAgent(
+      structuredClone(buildPositiveMatrix()),
+      "user_agent_hash",
+      "Mozilla/5.0 (SYNTHETIC_MARKER)",
+    );
+    rawUaError.auditEvidence.records[0]!.outcome = "error";
+    const resError = evaluateAgencyAccessAuditEvidence(rawUaError);
+    expect(resError).toMatchObject({
+      status: "fail",
+      reason: "invalid-user-agent-hash",
+    });
+    expect(JSON.stringify(resError)).not.toContain("SYNTHETIC_MARKER");
+
+    for (const invalidUa of [
+      "",
+      "   ",
+      `sha256:${"A".repeat(64)}`,
+      "a".repeat(64),
+      `sha256:${"a".repeat(63)}`,
+      ` sha256:${"a".repeat(64)}`,
+    ]) {
+      const bad = mutateUserAgent(
+        structuredClone(buildPositiveMatrix()),
+        "userAgentHash",
+        invalidUa,
+      );
+      expect(evaluateAgencyAccessAuditEvidence(bad)).toMatchObject({
+        status: "fail",
+        reason: "invalid-user-agent-hash",
+      });
+    }
+
+    expect(
+      evaluateAgencyAccessAuditEvidence(
+        mutateUserAgent(
+          structuredClone(buildPositiveMatrix()),
+          "userAgentHash",
+          null,
+        ),
+      ),
+    ).toMatchObject({ status: "pass", correlatedOperationCount: 12 });
+
+    expect(
+      evaluateAgencyAccessAuditEvidence(
+        mutateUserAgent(
+          structuredClone(buildPositiveMatrix()),
+          "user_agent_hash",
+          null,
+        ),
+      ),
+    ).toMatchObject({ status: "pass", correlatedOperationCount: 12 });
+
+    expect(
+      evaluateAgencyAccessAuditEvidence(
+        mutateUserAgent(
+          structuredClone(buildPositiveMatrix()),
+          "user_agent_hash",
+          `sha256:${"a".repeat(64)}`,
+        ),
+      ),
+    ).toMatchObject({ status: "pass", correlatedOperationCount: 12 });
+  });
 });
