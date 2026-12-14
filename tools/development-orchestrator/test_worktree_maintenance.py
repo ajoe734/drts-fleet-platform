@@ -543,6 +543,57 @@ class DiskGuardTests(unittest.TestCase):
                 self.assertEqual((result["failed"], result["removed"], result["archived"]), (1, 1, 0), result)
                 self.assertFalse(other.exists())
 
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued names and symbolic links")
+    def test_disk_guard_prunes_individual_snapshots_in_nested_archive_root(self) -> None:
+        name = os.fsdecode(b"local-\xff")
+        for policy, depth, link in product(("size", "age"), (1, 2), (False, True)):
+            with (self.subTest(policy=policy, depth=depth, link=link),
+                  tempfile.TemporaryDirectory() as tmpdir):
+                tmp = Path(tmpdir)
+                config, dirty, clean, prior = self._archive_tick_fixture(tmp)
+                _git(tmp / "repo", "config", "core.quotePath", "false")
+                outer = prior.parent
+                inner = outer / "disk" if depth == 1 else outer / "disk" / "snapshots"
+                (dirty / name).write_bytes(b"older")
+                older, warnings = worktree_maintenance._archive_dirty_worktree(
+                    dirty, {"archive_root": str(inner)},
+                )
+                self.assertEqual(warnings, [])
+                alias = outer / "alias"
+                if link:
+                    alias.symlink_to(inner)
+                config["supervisor"]["disk_guard"]["archive_root"] = str(alias if link else inner)
+                settings = config["supervisor"]["worker_workspace_cleanup"]
+                old_size = sum(p.stat().st_size for p in older.rglob("*") if p.is_file())
+                if policy == "size":
+                    # Only one snapshot fits. The new one has the same name and length.
+                    settings["archive_max_total_bytes"] = old_size
+                    earlier = time.time() - 60
+                    os.utime(prior, (earlier, earlier))
+                    os.utime(older, (earlier, earlier))
+                else:
+                    os.utime(older, (1, 1))
+                    os.utime(outer / "disk", (1, 1))
+
+                (dirty / name).write_bytes(b"local")
+                guard = self._run_disk_guard_tick(config)
+                result = guard["last_cleanup"]
+                self.assertFalse(clean.exists())
+                self.assertFalse(dirty.exists())
+                self.assertEqual((result["failed"], result["archived"]), (0, 1), result)
+                self.assertTrue(inner.is_dir(), guard)
+                current, = inner.iterdir()
+                self.assertEqual((current / "files" / name).read_bytes(), b"local")
+                self.assertFalse(older.exists())
+                if link:
+                    self.assertTrue(alias.samefile(inner))
+                if policy == "size":
+                    self.assertFalse(prior.exists())
+                    self.assertEqual(guard["last_archive_prune"]["removed"], 2)
+                else:
+                    self.assertEqual((prior / "files" / "a").read_bytes(), b"prior")
+                    self.assertEqual(guard["last_archive_prune"], {"removed": 1, "freed_bytes": old_size})
+
     @unittest.skipUnless(os.name == "posix", "requires byte-valued filenames")
     def test_disk_guard_checks_entire_snapshot_before_removing_source(self) -> None:
         name = os.fsdecode(b"local-\xff")
