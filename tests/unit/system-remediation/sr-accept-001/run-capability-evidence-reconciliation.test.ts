@@ -1042,10 +1042,14 @@ describe("F4 regression: authority key trimming at projection decides the contra
     taskId: string;
     key: "live_candidate_sha" | "live_acceptance_candidate_sha";
     wrongEvidenceRef: string;
-    trailingSpace: boolean;
+    /** The literal decorated key written to the board authority, the
+     * snapshot's own required_acceptance, and its acceptance_evidence key --
+     * synchronized identically across all three, as a real board author
+     * renaming a key would do. Defaults to a plain trailing space. */
+    keyName?: string;
   }): boolean {
     const statusDir = makeTmpDir();
-    const keyName = opts.trailingSpace ? `${opts.key} ` : opts.key;
+    const keyName = opts.keyName ?? `${opts.key} `;
     const boardTasks = referencedIds.map((id) => ({
       id,
       ...authority[id]!,
@@ -1078,7 +1082,7 @@ describe("F4 regression: authority key trimming at projection decides the contra
         taskId: "SR-LIVE-PUSH-001",
         key: "live_candidate_sha",
         wrongEvidenceRef: taskVersion,
-        trailingSpace: false,
+        keyName: "live_candidate_sha",
       }),
     ).toBe(false);
   });
@@ -1089,7 +1093,7 @@ describe("F4 regression: authority key trimming at projection decides the contra
         taskId: "SR-LIVE-PUSH-001",
         key: "live_candidate_sha",
         wrongEvidenceRef: taskVersion,
-        trailingSpace: true,
+        keyName: "live_candidate_sha ",
       }),
     ).toBe(false);
   });
@@ -1100,7 +1104,7 @@ describe("F4 regression: authority key trimming at projection decides the contra
         taskId: "UV-EXEC-028",
         key: "live_acceptance_candidate_sha",
         wrongEvidenceRef: version,
-        trailingSpace: false,
+        keyName: "live_acceptance_candidate_sha",
       }),
     ).toBe(false);
   });
@@ -1111,8 +1115,120 @@ describe("F4 regression: authority key trimming at projection decides the contra
         taskId: "UV-EXEC-028",
         key: "live_acceptance_candidate_sha",
         wrongEvidenceRef: version,
-        trailingSpace: true,
+        keyName: "live_acceptance_candidate_sha ",
       }),
     ).toBe(false);
+  });
+
+  // Codex2's 2026-12-14 re-review of c40bdb880 found that the fix in that
+  // candidate normalized with JS's `String.prototype.trim()`, which strips a
+  // different whitespace set than Python's bare `str.strip()` (used by
+  // tools/development-orchestrator/bin/ai_status.py :617-621,2940 to decide
+  // the board's canonical required_acceptance key names). Five characters
+  // Python's strip removes but JS's trim does not -- U+0085 (NEL) and
+  // U+001C-U+001F (the file/group/record/unit separators) -- synchronized as
+  // a trailing decoration across the board authority, the snapshot's
+  // required_acceptance, and its acceptance_evidence key, let a
+  // wrong-version evidence_ref for live_candidate_sha/
+  // live_acceptance_candidate_sha pass (10/10 reproduced false positives).
+  const PYTHON_ONLY_TRAILING_WHITESPACE = [
+    ["U+0085 (NEL)", "\u0085"],
+    ["U+001C (FS)", "\u001c"],
+    ["U+001D (GS)", "\u001d"],
+    ["U+001E (RS)", "\u001e"],
+    ["U+001F (US)", "\u001f"],
+  ] as const;
+
+  it.each(PYTHON_ONLY_TRAILING_WHITESPACE)(
+    "rejects SR-LIVE-PUSH-001's live_candidate_sha wrong-version bypass even with a trailing %s synchronized across all three locations",
+    (_label, char) => {
+      expect(
+        runWithKeyVariant({
+          taskId: "SR-LIVE-PUSH-001",
+          key: "live_candidate_sha",
+          wrongEvidenceRef: taskVersion,
+          keyName: `live_candidate_sha${char}`,
+        }),
+      ).toBe(false);
+    },
+  );
+
+  it.each(PYTHON_ONLY_TRAILING_WHITESPACE)(
+    "rejects UV-EXEC-028's live_acceptance_candidate_sha wrong-version bypass even with a trailing %s synchronized across all three locations",
+    (_label, char) => {
+      expect(
+        runWithKeyVariant({
+          taskId: "UV-EXEC-028",
+          key: "live_acceptance_candidate_sha",
+          wrongEvidenceRef: version,
+          keyName: `live_acceptance_candidate_sha${char}`,
+        }),
+      ).toBe(false);
+    },
+  );
+
+  it("rejects SR-LIVE-PUSH-001's live_candidate_sha wrong-version bypass even with a trailing U+00A0 (NBSP, whitespace to both JS and Python) synchronized across all three locations", () => {
+    expect(
+      runWithKeyVariant({
+        taskId: "SR-LIVE-PUSH-001",
+        key: "live_candidate_sha",
+        wrongEvidenceRef: taskVersion,
+        keyName: "live_candidate_sha ",
+      }),
+    ).toBe(false);
+  });
+
+  // Reverse direction: only the board authority's key gains a leading
+  // U+FEFF (BOM/zero-width no-break space) -- the snapshot's own
+  // required_acceptance and acceptance_evidence keys are left exactly
+  // canonical, unmodified. JS's trim() (unlike Python's strip()) treats
+  // U+FEFF as whitespace, so normalizing with JS's trim would collapse the
+  // board's decorated key down to the real canonical name -- colliding with
+  // the snapshot's untouched key and letting the wrong-version evidence_ref
+  // pass. Python's board-writing code never strips U+FEFF, so the real board
+  // would never treat these two keys as the same contract item; the
+  // projection must not disagree.
+  it("rejects SR-LIVE-PUSH-001's live_candidate_sha wrong-version bypass when only the board authority key gains a leading U+FEFF (snapshot keys stay canonical)", () => {
+    const statusDir = makeTmpDir();
+    const decorated = "﻿" + "live_candidate_sha";
+    const boardTasks = referencedIds.map((id) => ({ id, ...authority[id]! }));
+    const boardTarget = boardTasks.find((t) => t.id === "SR-LIVE-PUSH-001")!;
+    boardTarget.required_acceptance = boardTarget.required_acceptance.map(
+      (k) => (k === "live_candidate_sha" ? decorated : k),
+    );
+    writeStatus(statusDir, boardTasks);
+    writeArchive(statusDir, []);
+    // Snapshot's own required_acceptance and acceptance_evidence key are
+    // left exactly canonical -- only the board authority is decorated.
+    const inputs = buildCompleteInputs(sources);
+    const task = inputs.tasks.find((t) => t.id === "SR-LIVE-PUSH-001")!;
+    task.acceptance_evidence!["live_candidate_sha"]!.evidence_ref = taskVersion;
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, JSON.stringify(inputs));
+    const report = runReconciliation({ statusRoot: statusDir, inputsPath });
+    expect(report.passed).toBe(false);
+  });
+
+  it("fails closed, rather than silently picking one, when the board offers both the canonical key and a Python-whitespace-decorated variant of the same key with two different evidence entries", () => {
+    const statusDir = makeTmpDir();
+    const boardTasks = referencedIds.map((id) => ({ id, ...authority[id]! }));
+    const boardTarget = boardTasks.find((t) => t.id === "SR-LIVE-PUSH-001")!;
+    const decorated = "\u0085live_candidate_sha";
+    boardTarget.required_acceptance = [
+      ...boardTarget.required_acceptance,
+      decorated,
+    ];
+    writeStatus(statusDir, boardTasks);
+    writeArchive(statusDir, []);
+    const inputs = buildCompleteInputs(sources);
+    const task = inputs.tasks.find((t) => t.id === "SR-LIVE-PUSH-001")!;
+    task.required_acceptance = [...(task.required_acceptance ?? []), decorated];
+    task.acceptance_evidence![decorated] = {
+      ...task.acceptance_evidence!["live_candidate_sha"]!,
+    };
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, JSON.stringify(inputs));
+    const report = runReconciliation({ statusRoot: statusDir, inputsPath });
+    expect(report.passed).toBe(false);
   });
 });

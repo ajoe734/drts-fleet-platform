@@ -124,6 +124,47 @@ export type AuthorityProjectionResult = {
   invalidIds: string[];
 };
 
+// tools/development-orchestrator/bin/ai_status.py (:617-621,2940) normalizes
+// required_acceptance keys with Python's bare `str(value).strip()`, not
+// JS's `String.prototype.trim()` -- the two strip different character sets.
+// Python's default strip additionally removes U+001C-U+001F (the file/group/
+// record/unit separator control characters) and U+0085 (NEL), none of which
+// JS's trim treats as whitespace; conversely JS's trim also removes U+FEFF
+// (BOM/zero-width no-break space), which Python's strip leaves untouched.
+// Using JS's trim() here would let a required_acceptance key decorated with
+// one of those five Python-only whitespace characters keep its decoration
+// after projection, so it would never collapse to the canonical key name
+// ("live_candidate_sha" / "live_acceptance_candidate_sha") that DEV-3's
+// taskMissing (capability-evidence-reconciliation.ts) compares by exact,
+// literal string equality to pick which version field a key's evidence_ref
+// must match -- silently skipping that key-specific check. And it would let
+// a key decorated only with a leading U+FEFF collapse to the canonical name
+// when the real board (which never strips U+FEFF) would not, making an
+// otherwise-rejected decorated key collide with the real one. This strips
+// exactly the character set Python's str.strip() strips (and nothing else),
+// so the authority projection never disagrees with the board about which
+// literal key name is canonical.
+// Built from numeric code points, not literal regex/string escapes: two of
+// Python's whitespace code points (U+2028, U+2029) are themselves ECMAScript
+// line terminators, which a literal source-embedded copy of them would end
+// the enclosing statement at, rather than passing through as data.
+const PYTHON_WHITESPACE_CODEPOINTS = [
+  0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x85, 0xa0,
+  0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
+  0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000,
+];
+const PYTHON_WHITESPACE = new Set(
+  PYTHON_WHITESPACE_CODEPOINTS.map((cp) => String.fromCharCode(cp)),
+);
+
+const pythonStrip = (value: string): string => {
+  let start = 0;
+  let end = value.length;
+  while (start < end && PYTHON_WHITESPACE.has(value[start]!)) start++;
+  while (end > start && PYTHON_WHITESPACE.has(value[end - 1]!)) end--;
+  return value.slice(start, end);
+};
+
 const sameAuthority = (a: TaskAuthority, b: TaskAuthority): boolean =>
   a.mutates_canonical === b.mutates_canonical &&
   a.required_acceptance.length === b.required_acceptance.length &&
@@ -150,19 +191,18 @@ export function projectTaskAuthority(
     for (const record of records) {
       const required = record.required_acceptance;
       const mutates = record.mutates_canonical;
-      // tools/development-orchestrator/bin/ai_status.py (:617-621,2940) trims
-      // required_acceptance keys when it writes the board; project the same
-      // normalization here, before uniqueness is checked, so a key that
-      // differs from its canonical form only by leading/trailing whitespace
-      // can never be stored as -- and later treated by DEV-3's taskMissing as
-      // -- a distinct acceptance item from the one acceptance_evidence is
-      // actually keyed by. Two keys that only differ by such whitespace now
-      // collide and fail closed as a duplicate, rather than silently letting
-      // whichever one happens to be in the as-supplied snapshot decide the
-      // contract.
+      // See pythonStrip above: normalize with the same whitespace set
+      // ai_status.py's `str.strip()` uses, before uniqueness is checked, so a
+      // key that differs from its canonical form only by leading/trailing
+      // whitespace (by Python's definition, not JS's) can never be stored as
+      // -- and later treated by DEV-3's taskMissing as -- a distinct
+      // acceptance item from the one acceptance_evidence is actually keyed
+      // by. Two keys that only differ by such whitespace now collide and
+      // fail closed as a duplicate, rather than silently letting whichever
+      // one happens to be in the as-supplied snapshot decide the contract.
       const requiredStrings =
         Array.isArray(required) && required.every(isNonEmptyString)
-          ? required.map((key) => key.trim())
+          ? required.map((key) => pythonStrip(key))
           : undefined;
       const valid =
         requiredStrings !== undefined &&
