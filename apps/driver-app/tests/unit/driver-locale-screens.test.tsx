@@ -1481,7 +1481,7 @@ describe("normal Driver committed bilingual presentation", () => {
             },
           ],
       refresh: {
-        generatedAt: "2026-12-14T02:00:00.000Z",
+        generatedAt: new Date().toISOString(),
         staleAfterMs: 5000,
         dataFreshness: "fresh",
         source: "live",
@@ -1522,18 +1522,20 @@ describe("normal Driver committed bilingual presentation", () => {
       };
     });
 
-    const renderer = await mount(Trip);
-    press(renderer, "婉拒平台訂單");
+    const renderer1 = await mount(Trip);
+    press(renderer1, "婉拒平台訂單");
+    await flush();
+    press(renderer1, "確認婉拒");
     await flush();
 
-    const afterReject = visible(renderer);
+    const afterReject = visible(renderer1);
     expect(afterReject).not.toContain("找不到所選任務");
     expect(afterReject).toContain("aud-fwd-rej-1");
     expect(afterReject).toContain("已婉拒這筆訂單");
     expect(afterReject).not.toContain("來源平台已取消訂單，請勿繼續接送");
     expect(afterReject).not.toContain("來源平台已取消");
     expect(afterReject).not.toContain("平台已取消");
-    const offerButtons = renderer.root.findAll(
+    const offerButtons = renderer1.root.findAll(
       (node) =>
         (node.type === "TouchableOpacity" || node.type === "Pressable") &&
         (buttonText(node).includes("接受平台訂單") ||
@@ -1544,12 +1546,12 @@ describe("normal Driver committed bilingual presentation", () => {
     // Switching to an actually nonexistent task clears preserved state and shows genuine not-found
     ports.params = { taskId: "FWD-missing-999" };
     await act(async () => {
-      (renderer as unknown as { update: (el: React.ReactElement) => void }).update(
+      (renderer1 as unknown as { update: (el: React.ReactElement) => void }).update(
         <Trip />,
       );
     });
     await flush();
-    const afterSwitch = visible(renderer);
+    const afterSwitch = visible(renderer1);
     expect(afterSwitch).not.toContain("aud-fwd-rej-1");
     expect(afterSwitch).toContain("找不到所選任務");
 
@@ -1557,14 +1559,16 @@ describe("normal Driver committed bilingual presentation", () => {
     rejectedDone = false;
     ports.params = { taskId: "FWD-rej-001" };
     await act(async () => {
-      (renderer as unknown as { update: (el: React.ReactElement) => void }).update(
+      (renderer1 as unknown as { update: (el: React.ReactElement) => void }).update(
         <Trip />,
       );
     });
     await flush();
-    press(renderer, "婉拒平台訂單");
+    press(renderer1, "婉拒平台訂單");
     await flush();
-    expect(visible(renderer)).toContain("aud-fwd-rej-1");
+    press(renderer1, "確認婉拒");
+    await flush();
+    expect(visible(renderer1)).toContain("aud-fwd-rej-1");
 
     await act(async () => {
       for (const handler of [...ports.cacheClearHandlers]) {
@@ -1572,7 +1576,7 @@ describe("normal Driver committed bilingual presentation", () => {
       }
     });
     await flush();
-    expect(visible(renderer)).not.toContain("aud-fwd-rej-1");
+    expect(visible(renderer1)).not.toContain("aud-fwd-rej-1");
   });
 
   it("recovers live broadcasted offer on +15s poll after same-ID re-dispatch and keeps reject receipt during post-reject owned list transient failure (R3-C)", async () => {
@@ -1704,6 +1708,8 @@ describe("normal Driver committed bilingual presentation", () => {
 
     const renderer = await mount(Trip);
     press(renderer, "婉拒平台訂單");
+    await flush();
+    press(renderer, "確認婉拒");
     await flush();
 
     // Post-reject load where listDriverTasksWithMeta throws TypeError:
@@ -2367,5 +2373,235 @@ describe("normal Driver committed bilingual presentation", () => {
     expect(presenceText).toContain("解除綁定");
     expect(presenceText).toContain("確認");
     expect(unbindSpy).not.toHaveBeenCalled();
+  });
+
+  it("never downgrades an owned trip to forwarded when listDriverTasks fails initially or on +15s poll while listUnifiedDriverTasks returns orderDomain=owned, sourcePlatform=drts (R4-D)", async () => {
+    vi.useFakeTimers();
+    const { task, order } = routeFixture("on_trip");
+    const ownedUnifiedView = {
+      taskId: task.taskId,
+      orderId: order.orderId,
+      orderDomain: "owned",
+      sourcePlatform: "drts",
+      platformDisplayName: "DRTS 自營",
+      externalOrderId: null,
+      nativeStatus: null,
+      localStatus: "on_trip",
+      driverActionState: "in_progress",
+      allowedActions: ["complete"],
+      availableActions: [{ action: "complete", enabled: true, riskLevel: "medium" }],
+      routeLocked: false,
+      fareAuthority: "drts",
+      settlementAuthority: "drts",
+      driverPayoutAuthority: "drts",
+      requiresManualFallback: false,
+      requiresReauth: false,
+      syncIssueSummary: null,
+      blockingReason: null,
+      pickupSummary: order.pickup.address,
+      dropoffSummary: order.dropoff.address,
+      updatedAt: "2026-12-14T04:20:00.000Z",
+    };
+
+    // 1. Initial load when listDriverTasks throws TypeError("Network request failed")
+    ports.overrides.set("listDriverTasksWithMeta", async () => {
+      throw new TypeError("Network request failed");
+    });
+    ports.overrides.set("listUnifiedDriverTasksWithMeta", async () => ({
+      items: [ownedUnifiedView],
+      refresh: {
+        generatedAt: new Date().toISOString(),
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+      opsInstructions: [],
+      matchingSuppressions: [],
+    }));
+    const initialFailRenderer = await mount(Trip);
+    expect(visible(initialFailRenderer)).not.toContain("平台已確認");
+
+    // 2. Normal initial load -> fill proof draft -> +15s listDriverTasks fails while unified still returns owned/drts -> recover on next +15s poll
+    let failOwnedList = false;
+    ports.overrides.set("listDriverTasksWithMeta", async () => {
+      if (failOwnedList) {
+        throw new TypeError("Network request failed");
+      }
+      return {
+        items: [structuredClone(task)],
+        refresh: {
+          generatedAt: new Date().toISOString(),
+          staleAfterMs: 5000,
+          dataFreshness: "fresh",
+          source: "live",
+        },
+        opsInstructions: [],
+        matchingSuppressions: [],
+      };
+    });
+    ports.overrides.set("getDriverTaskOrder", async () => structuredClone(order));
+
+    const renderer = await mount(Trip);
+    expect(visible(renderer)).toContain("台北舊上車地址");
+    expect(visible(renderer)).toContain("真實中途站");
+    const input = renderer.root
+      .findAllByType("TextInput" as React.ElementType)
+      .find((node) => typeof node.props.onChangeText === "function");
+    expect(input).toBeDefined();
+    act(() => {
+      input!.props.onChangeText("owned-proof-draft-keep");
+    });
+
+    // +15s poll: only listDriverTasks fails
+    failOwnedList = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    await flush();
+
+    const duringFailText = visible(renderer);
+    expect(duringFailText).not.toContain("平台已確認");
+    expect(duringFailText).toContain("台北舊上車地址");
+    expect(duringFailText).toContain("真實中途站");
+    expect(
+      renderer.root
+        .findAllByType("TextInput" as React.ElementType)
+        .some((node) => node.props.value === "owned-proof-draft-keep"),
+    ).toBe(true);
+
+    // +15s recovery poll: listDriverTasks + getDriverTaskOrder succeed
+    failOwnedList = false;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    await flush();
+
+    const afterRecoverText = visible(renderer);
+    expect(afterRecoverText).not.toContain("平台已確認");
+    expect(afterRecoverText).toContain("台北舊上車地址");
+    expect(afterRecoverText).toContain("真實中途站");
+    expect(
+      renderer.root
+        .findAllByType("TextInput" as React.ElementType)
+        .some((node) => node.props.value === "owned-proof-draft-keep"),
+    ).toBe(true);
+  });
+
+  it("applies platformCode and serviceBucket suppression scoping on Trip without letting grab_taiwan or charter hold block drts point_to_point accept (R4-G)", async () => {
+    const { task, order } = routeFixture("pending_acceptance");
+    const ownedOrder = { ...order, serviceBucket: "point_to_point" };
+    const acceptTaskSpy = vi.fn(async () => ({ ...task, status: "accepted" }));
+    ports.overrides.set("acceptTask", acceptTaskSpy);
+    ports.overrides.set("getDriverTaskOrder", async () => ownedOrder);
+    ports.overrides.set("listDriverTasksWithMeta", async () => ({
+      items: [task],
+      refresh: {
+        generatedAt: new Date().toISOString(),
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+      opsInstructions: [],
+      matchingSuppressions: [],
+    }));
+    ports.overrides.set("listUnifiedDriverTasksWithMeta", async () => ({
+      items: [
+        {
+          taskId: task.taskId,
+          orderId: order.orderId,
+          orderDomain: "owned",
+          sourcePlatform: "drts",
+          localStatus: "pending_acceptance",
+          driverActionState: "action_required",
+          allowedActions: ["accept", "reject"],
+          availableActions: [
+            { action: "accept", enabled: true, riskLevel: "low" },
+            { action: "reject", enabled: true, riskLevel: "medium", requiresReason: true },
+          ],
+          routeLocked: false,
+          requiresManualFallback: false,
+          requiresReauth: false,
+          syncIssueSummary: null,
+          blockingReason: null,
+        },
+      ],
+      refresh: {
+        generatedAt: new Date().toISOString(),
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+      opsInstructions: [],
+      matchingSuppressions: [],
+    }));
+    let activeHold: Record<string, unknown> = {
+      suppressionId: "suppression:EXT-GRAB-1",
+      driverId: ports.settings.driverId,
+      platformCode: "grab_taiwan",
+      serviceBucket: null,
+      reason: "external_platform_suspension",
+      reasonMessage: "Grab Taiwan hold",
+      status: "active",
+      createdAt: "2026-12-14T00:00:00.000Z",
+      releasedAt: null,
+      createdByActorId: "ops-1",
+      expiresAt: "2099-12-15T00:00:00.000Z",
+      releaseAction: null,
+      auditId: "aud-grab-1",
+    };
+    ports.overrides.set("getPlatformPresence", async () => ({
+      driverId: ports.settings.driverId,
+      presences: [],
+      adapterStatuses: [],
+      matchingSuppressions: [activeHold],
+      opsInstructions: [],
+      refresh: {
+        generatedAt: new Date().toISOString(),
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+    }));
+
+    // 1. grab_taiwan suppression does NOT block drts owned accept
+    const renderer1 = await mount(Trip);
+    press(renderer1, "接受任務");
+    await flush();
+    expect(acceptTaskSpy).toHaveBeenCalledTimes(1);
+
+    // 2. charter-scoped suppression does NOT block point_to_point
+    activeHold = {
+      ...activeHold,
+      suppressionId: "ops:CHARTER-1",
+      platformCode: null,
+      serviceBucket: "charter",
+      reason: "manual_ops_hold",
+      reasonMessage: "Charter bucket hold",
+    };
+    const renderer2 = await mount(Trip);
+    press(renderer2, "接受任務");
+    await flush();
+    expect(acceptTaskSpy).toHaveBeenCalledTimes(2);
+
+    // 3. point_to_point-scoped suppression DOES block point_to_point accept
+    activeHold = {
+      ...activeHold,
+      suppressionId: "ops:P2P-1",
+      platformCode: null,
+      serviceBucket: "point_to_point",
+      reason: "manual_ops_hold",
+      reasonMessage: "Point to point hold",
+    };
+    const renderer3 = await mount(Trip);
+    const acceptButtons = renderer3.root.findAll(
+      (node) =>
+        (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+        buttonText(node).includes("接受任務"),
+    );
+    expect(acceptButtons.length).toBeGreaterThan(0);
+    for (const btn of acceptButtons) {
+      expect(btn.props.disabled).toBe(true);
+    }
+    expect(acceptTaskSpy).toHaveBeenCalledTimes(2);
   });
 });

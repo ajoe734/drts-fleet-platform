@@ -84,10 +84,12 @@ import {
 
 import { ApiRequestError } from "../../common/api-envelope";
 import {
+  doesMatchingSuppressionApply,
   isPersistedSuppressionActive,
   isPersistedSuppressionNotYetEffective,
   mapPersistedSuppressionToPublic,
   parsePersistedSuppressionRow,
+  type MatchingSuppressionScopeTarget,
   type PersistedDriverMatchingSuppression,
   type PersistedSuppressionRowInput,
 } from "../incident/driver-ops-instruction";
@@ -1069,9 +1071,15 @@ export class RegulatoryRegistryService
     }
   }
 
-  hasActiveMatchingSuppression(driverId: string, at = Date.now()) {
-    return (this.matchingSuppressions.get(driverId) ?? []).some((hold) =>
-      isPersistedSuppressionActive(hold, at),
+  hasActiveMatchingSuppression(
+    driverId: string,
+    at = Date.now(),
+    target?: MatchingSuppressionScopeTarget,
+  ) {
+    return (this.matchingSuppressions.get(driverId) ?? []).some(
+      (hold) =>
+        isPersistedSuppressionActive(hold, at) &&
+        doesMatchingSuppressionApply(hold, target),
     );
   }
 
@@ -1093,9 +1101,10 @@ export class RegulatoryRegistryService
   assertCurrentMatchingSuppressionClear(
     driverId: string,
     executor?: Pick<import("../../common/db").DatabaseService, "query">,
+    target?: MatchingSuppressionScopeTarget,
   ) {
     const assertClear = () => {
-      if (this.hasActiveMatchingSuppression(driverId))
+      if (this.hasActiveMatchingSuppression(driverId, Date.now(), target))
         throw new ApiRequestError(
           HttpStatus.CONFLICT,
           "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT",
@@ -4361,6 +4370,7 @@ export class RegulatoryRegistryService
     operatorContext?: {
       requestingOperatorId?: string | null;
       operatingAuthorizationId?: string | null;
+      platformCode?: string | null;
       auditRefusal?: boolean;
       requestId?: string;
     },
@@ -4373,6 +4383,7 @@ export class RegulatoryRegistryService
       this.normalizeNullableText(operatorContext?.requestingOperatorId) ||
       this.normalizeNullableText(operatorContext?.operatingAuthorizationId),
     );
+    const nowMs = Date.now();
     return this.supplyPairs
       .map((pair) => {
         const vehicle = this.vehicles.find(
@@ -4390,7 +4401,11 @@ export class RegulatoryRegistryService
           vehicle.supportedServiceBuckets.includes(serviceBucket);
         const eligibleDriver =
           decoratedDriver.dispatchEligible &&
-          decoratedDriver.supportedServiceBuckets.includes(serviceBucket);
+          decoratedDriver.supportedServiceBuckets.includes(serviceBucket) &&
+          !this.hasActiveMatchingSuppression(driver.driverId, nowMs, {
+            platformCode: operatorContext?.platformCode ?? null,
+            serviceBucket,
+          });
         if (!eligibleVehicle || !eligibleDriver) {
           return null;
         }

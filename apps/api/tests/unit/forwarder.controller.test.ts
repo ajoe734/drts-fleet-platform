@@ -942,4 +942,214 @@ describe("ForwarderController", () => {
       ]),
     );
   });
+
+  it("scopes platform-specific suppression (grab_taiwan) without blocking forwarder_sandbox accept or broadcast, while enforcing same-platform, serviceBucket, and global incident_hold (R4-G)", async () => {
+    const driverId = "drv-demo-001";
+    const futureExpiry = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    let currentSuppressionRows: Array<Record<string, unknown>> = [
+      {
+        source_incident_id: "EXT-GRAB-SUSP-1",
+        driver_id: driverId,
+        active: true,
+        reason_code: "external_platform_suspension",
+        expires_at: futureExpiry,
+        lifted_at: null,
+        updated_at: "2026-12-14T00:00:00.000Z",
+        record: {
+          sourceIncidentId: "EXT-GRAB-SUSP-1",
+          driverId,
+          active: true,
+          reasonCode: "external_platform_suspension",
+          platformCode: "grab_taiwan",
+          reasonMessage: "Grab Taiwan temporary suspension",
+          expiresAt: futureExpiry,
+          liftedAt: null,
+          auditId: "22222222-2222-4222-8222-222222222222",
+        },
+      },
+    ];
+    const repoStub = {
+      isEnabled: () => true,
+      loadDriverMatchingSuppressions: async (targetDriverId?: string) =>
+        targetDriverId
+          ? currentSuppressionRows.filter((row) => row.driver_id === targetDriverId)
+          : currentSuppressionRows,
+    };
+
+    const auditNotificationService = new AuditNotificationService();
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+      repoStub as never,
+    );
+    const sandboxAdapter = new SandboxAdapter();
+    const grabAdapter = new SandboxAdapter();
+    Object.defineProperty(grabAdapter, "platformCode", { value: "grab_taiwan" });
+    const forwarderService = new ForwarderService(
+      regulatoryRegistryService,
+      auditNotificationService,
+      [sandboxAdapter, grabAdapter],
+    );
+    await forwarderService.onModuleInit();
+
+    const controller = new ForwarderController(
+      forwarderService,
+      auditNotificationService,
+      regulatoryRegistryService,
+    );
+
+    // 1. forwarder_sandbox order: broadcast + view accept.enabled=true + acceptForwardedOrder must ALL succeed under grab_taiwan suppression
+    const sbxOrder1 = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r4g-sbx-1`,
+      },
+      "req-r4g-ingest-1",
+    );
+    const sbxBroadcast1 = await controller.broadcastOrder(
+      sbxOrder1.mirrorOrderId,
+      { candidateDriverIds: [driverId] },
+      "req-r4g-bcast-1",
+    );
+    expect(sbxBroadcast1.data.candidateDriverIds).toEqual([driverId]);
+
+    const viewsEnv = await controller.listDriverTaskViews(
+      driverIdentity(driverId),
+      undefined,
+      "req-r4g-views-1",
+    );
+    const sbxView = viewsEnv.data.items.find(
+      (item) => item.taskId === sbxOrder1.mirrorOrderId,
+    );
+    expect(
+      sbxView?.availableActions?.find((item) => item.action === "accept"),
+    ).toMatchObject({ action: "accept", enabled: true });
+
+    const sbxAccepted = await controller.acceptForwardedOrder(
+      sbxOrder1.mirrorOrderId,
+      driverIdentity(driverId),
+      {},
+      "req-r4g-acc-sbx",
+    );
+    expect(sbxAccepted.data.outcome).not.toBe("rejected");
+
+    // 2. Same-platform (grab_taiwan) control: broadcast blocked (NO_ELIGIBLE_FORWARDER_CANDIDATES) and pre-broadcasted view accept disabled + MATCHING_SUPPRESSED
+    const grabOrder1 = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        platformCode: "grab_taiwan",
+        externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r4g-grab-1`,
+      },
+      "req-r4g-ingest-grab-1",
+    );
+    await expect(
+      controller.broadcastOrder(
+        grabOrder1.mirrorOrderId,
+        { candidateDriverIds: [driverId] },
+        "req-r4g-bcast-grab-1",
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+    });
+
+    // Broadcast grab order while clear, then re-apply grab_taiwan suppression -> accept is disabled & MATCHING_SUPPRESSED
+    currentSuppressionRows = [];
+    const grabOrder2 = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        platformCode: "grab_taiwan",
+        externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r4g-grab-2`,
+      },
+      "req-r4g-ingest-grab-2",
+    );
+    await controller.broadcastOrder(
+      grabOrder2.mirrorOrderId,
+      { candidateDriverIds: [driverId] },
+      "req-r4g-bcast-grab-2",
+    );
+    currentSuppressionRows = [
+      {
+        source_incident_id: "EXT-GRAB-SUSP-1",
+        driver_id: driverId,
+        active: true,
+        reason_code: "external_platform_suspension",
+        expires_at: futureExpiry,
+        lifted_at: null,
+        updated_at: "2026-12-14T00:00:00.000Z",
+        record: {
+          sourceIncidentId: "EXT-GRAB-SUSP-1",
+          driverId,
+          active: true,
+          reasonCode: "external_platform_suspension",
+          platformCode: "grab_taiwan",
+          expiresAt: futureExpiry,
+          liftedAt: null,
+        },
+      },
+    ];
+    const grabView = await controller.getDriverTaskView(
+      grabOrder2.mirrorOrderId,
+      driverIdentity(driverId),
+      undefined,
+      "req-r4g-view-grab-2",
+    );
+    expect(
+      grabView.data.availableActions?.find((item) => item.action === "accept"),
+    ).toMatchObject({
+      action: "accept",
+      enabled: false,
+      disabledReasonCode: "MATCHING_SUPPRESSED",
+    });
+    await expect(
+      controller.acceptForwardedOrder(
+        grabOrder2.mirrorOrderId,
+        driverIdentity(driverId),
+        {},
+        "req-r4g-acc-grab-2",
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "MATCHING_SUPPRESSED",
+    });
+
+    // 3. Global incident_hold (platformCode: null) blocks forwarder_sandbox as well
+    currentSuppressionRows = [
+      {
+        source_incident_id: "INC-GLOBAL-R4G",
+        driver_id: driverId,
+        active: true,
+        reason_code: "incident",
+        expires_at: futureExpiry,
+        lifted_at: null,
+        updated_at: "2026-12-14T00:00:00.000Z",
+        record: {
+          sourceIncidentId: "INC-GLOBAL-R4G",
+          driverId,
+          active: true,
+          reasonCode: "incident",
+          expiresAt: futureExpiry,
+          liftedAt: null,
+        },
+      },
+    ];
+    const sbxOrder2 = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r4g-sbx-2`,
+      },
+      "req-r4g-ingest-2",
+    );
+    await expect(
+      controller.broadcastOrder(
+        sbxOrder2.mirrorOrderId,
+        { candidateDriverIds: [driverId] },
+        "req-r4g-bcast-2",
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+    });
+  });
 });

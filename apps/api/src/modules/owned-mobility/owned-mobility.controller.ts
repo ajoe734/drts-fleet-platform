@@ -83,6 +83,7 @@ import { AuditNotificationService } from "../audit-notification/audit-notificati
 import {
   buildOwnedTaskRecordAvailableActions,
   deriveDriverOpsInstructions,
+  hasApplicableActiveMatchingSuppression,
   resolveAuditLogActorType,
 } from "../incident/driver-ops-instruction";
 import { PlatformPresenceService } from "../platform-presence/platform-presence.service";
@@ -1462,8 +1463,18 @@ export class OwnedMobilityController {
       [task],
       identity,
     );
-    const isSuppressed = context.matchingSuppressions.some(
-      (item) => item.status === "active",
+    const order =
+      typeof this.ownedMobilityService.getOrderForRead === "function"
+        ? await this.ownedMobilityService
+            .getOrderForRead(task.orderId)
+            .catch(() => null)
+        : null;
+    const isSuppressed = hasApplicableActiveMatchingSuppression(
+      context.matchingSuppressions,
+      {
+        platformCode: task.sourcePlatform ?? "drts",
+        serviceBucket: order?.serviceBucket ?? null,
+      },
     );
     const availableActions = buildOwnedTaskRecordAvailableActions(task, {
       isSuppressed,
@@ -1527,8 +1538,18 @@ export class OwnedMobilityController {
         [currentTask],
         identity,
       );
-      const isSuppressed = context.matchingSuppressions.some(
-        (item) => item.status === "active",
+      const order =
+        typeof this.ownedMobilityService.getOrderForRead === "function"
+          ? await this.ownedMobilityService
+              .getOrderForRead(currentTask.orderId)
+              .catch(() => null)
+          : null;
+      const isSuppressed = hasApplicableActiveMatchingSuppression(
+        context.matchingSuppressions,
+        {
+          platformCode: currentTask.sourcePlatform ?? "drts",
+          serviceBucket: order?.serviceBucket ?? null,
+        },
       );
       const availableActions = buildOwnedTaskRecordAvailableActions(
         currentTask,

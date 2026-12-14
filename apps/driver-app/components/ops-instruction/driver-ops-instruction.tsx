@@ -98,6 +98,48 @@ export function resolveEffectiveRefreshMetadata(
   };
 }
 
+export function isUiRefreshStaleOrCached(
+  refresh: UiRefreshMetadata | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!refresh) {
+    return false;
+  }
+  if (refresh.source === "cache") {
+    return true;
+  }
+  const effective = resolveEffectiveRefreshMetadata(refresh, null, nowMs);
+  return (
+    effective.dataFreshness === "stale" ||
+    effective.dataFreshness === "degraded"
+  );
+}
+
+export function getUiRefreshRemainingFreshMs(
+  refresh: UiRefreshMetadata | null | undefined,
+  nowMs: number = Date.now(),
+): number | null {
+  if (!refresh || refresh.source === "cache") {
+    return null;
+  }
+  const freshness = refresh.dataFreshness ?? "unknown";
+  if (freshness !== "fresh") {
+    return null;
+  }
+  const staleAfterMs = refresh.staleAfterMs;
+  const generatedMs = Date.parse(refresh.generatedAt);
+  if (
+    typeof staleAfterMs !== "number" ||
+    !Number.isFinite(staleAfterMs) ||
+    staleAfterMs <= 0 ||
+    !Number.isFinite(generatedMs)
+  ) {
+    return null;
+  }
+  const remaining = generatedMs + staleAfterMs - nowMs + 1;
+  return remaining > 0 ? remaining : 0;
+}
+
 function getFreshnessLabel(
   freshness: UiRefreshMetadata["dataFreshness"],
 ): string {

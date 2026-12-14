@@ -491,6 +491,589 @@ type SosSessionGuard = {
   allowSessionEndedKeep?: boolean;
 };
 
+type SosScopedReceipt = {
+  clientEventId: string;
+  driverId: string | null;
+  sessionEpoch: number;
+  receipt: ActionReceipt;
+};
+
+type SosScopedRefresh = {
+  clientEventId: string;
+  driverId: string | null;
+  sessionEpoch: number;
+  refresh: UiRefreshMetadata;
+};
+
+type SosInFlightSend = {
+  token: number;
+  clientEventId: string;
+  driverId: string;
+  sessionEpoch: number;
+  logoutGeneration: number;
+};
+
+// Module-level coordinator so SOS submission, 201 receipt persistence, failure
+// outbox persistence, and logout cancellation outlive Sos screen unmount/remount
+// without duplicating in-flight POSTs.
+let sosCoordinatorCase: DriverSosActiveCase | null = null;
+let sosCoordinatorScope: {
+  driverId: string | null;
+  sessionEpoch: number;
+  logoutGeneration: number;
+} | null = null;
+let sosSendTokenSeq = 0;
+let sosInFlightSend: SosInFlightSend | null = null;
+let sosSubmitting = false;
+let sosSyncQueued = false;
+let sosUiNotice: string | (() => string) | null = null;
+let sosScreenError: string | (() => string) | null = null;
+let sosScopedActionReceipt: SosScopedReceipt | null = null;
+let sosScopedReadbackRefresh: SosScopedRefresh | null = null;
+let sosSessionLostWithSos = false;
+let sosCurrentSessionLoss: {
+  clientEventId: string;
+  sessionLostAt: string;
+} | null = null;
+const sosProtectedClearUnregisters: Array<() => void> = [];
+
+let sosScreenInstanceSeq = 0;
+let activeSosScreenInstanceId: number | null = null;
+const sosMountedSubscribers = new Set<() => void>();
+const sosLogoutResetSubscribers = new Set<() => void>();
+
+function notifySosSubscribers() {
+  for (const listener of Array.from(sosMountedSubscribers)) {
+    listener();
+  }
+}
+
+function clearCoordinatorSessionLoss() {
+  sosCurrentSessionLoss = null;
+  sosSessionLostWithSos = false;
+}
+
+function latestCoordinatorCopyOf(
+  fallback: DriverSosActiveCase,
+): DriverSosActiveCase {
+  return sosCoordinatorCase &&
+    sosCoordinatorCase.clientEventId === fallback.clientEventId
+    ? sosCoordinatorCase
+    : fallback;
+}
+
+function cleanupIdleSosCoordinator() {
+  if (sosInFlightSend !== null) {
+    return;
+  }
+  while (sosProtectedClearUnregisters.length > 0) {
+    const fn = sosProtectedClearUnregisters.pop();
+    fn?.();
+  }
+  if (sosMountedSubscribers.size > 0) {
+    return;
+  }
+  sosCoordinatorCase = null;
+  sosCoordinatorScope = null;
+  sosSubmitting = false;
+  sosSyncQueued = false;
+  sosUiNotice = null;
+  sosScreenError = null;
+  sosScopedActionReceipt = null;
+  sosScopedReadbackRefresh = null;
+  clearCoordinatorSessionLoss();
+}
+
+function resetSosCoordinatorForFreshMount() {
+  if (sosInFlightSend !== null) {
+    return;
+  }
+  sosCoordinatorCase = null;
+  sosCoordinatorScope = null;
+  sosSubmitting = false;
+  sosSyncQueued = false;
+  sosUiNotice = null;
+  sosScreenError = null;
+  sosScopedActionReceipt = null;
+  sosScopedReadbackRefresh = null;
+  clearCoordinatorSessionLoss();
+}
+
+async function persistCoordinatorCase(
+  nextCase: DriverSosActiveCase | null,
+  guard?: SosSessionGuard | number,
+): Promise<boolean> {
+  const resolvedGuard: SosSessionGuard =
+    typeof guard === "number" ? { logoutGeneration: guard } : (guard ?? {});
+  if (
+    resolvedGuard.logoutGeneration !== undefined &&
+    resolvedGuard.logoutGeneration !== getDriverSosLogoutGeneration()
+  ) {
+    return false;
+  }
+  if (
+    !resolvedGuard.allowSessionEndedKeep &&
+    resolvedGuard.sessionEpoch !== undefined &&
+    resolvedGuard.sessionEpoch !== currentSessionEpoch()
+  ) {
+    return false;
+  }
+  if (resolvedGuard.driverId !== undefined) {
+    if (resolvedGuard.allowSessionEndedKeep) {
+      if (
+        isDriverIdentityProvisioned() &&
+        currentDriverId() !== resolvedGuard.driverId
+      ) {
+        return false;
+      }
+    } else if (
+      !isDriverIdentityProvisioned() ||
+      currentDriverId() !== resolvedGuard.driverId
+    ) {
+      return false;
+    }
+  }
+  if (
+    !resolvedGuard.allowSessionEndedKeep &&
+    nextCase !== null &&
+    !isOwnedBy(nextCase, resolvedGuard.driverId ?? currentDriverId())
+  ) {
+    return false;
+  }
+  sosCoordinatorCase = nextCase;
+  if (nextCase === null) {
+    sosCoordinatorScope = null;
+    sosScopedActionReceipt = null;
+    sosScopedReadbackRefresh = null;
+  } else {
+    sosCoordinatorScope = {
+      driverId:
+        resolvedGuard.driverId ??
+        nextCase.ownerDriverId ??
+        currentDriverId(),
+      sessionEpoch: resolvedGuard.sessionEpoch ?? currentSessionEpoch(),
+      logoutGeneration:
+        resolvedGuard.logoutGeneration ?? getDriverSosLogoutGeneration(),
+    };
+  }
+  notifySosSubscribers();
+  try {
+    await saveDriverSosActiveCase(nextCase);
+  } catch (error) {
+    console.warn(
+      "Driver SOS case could not be saved on this device",
+      formatDriverError(error, driverMessage("m1622")),
+    );
+  }
+  return true;
+}
+
+function keepCoordinatorThroughSignOut(
+  baseCase: DriverSosActiveCase,
+  guard?: SosSessionGuard | number,
+) {
+  const sameLoss =
+    sosCurrentSessionLoss?.clientEventId === baseCase.clientEventId;
+  const sessionLostAt = sameLoss
+    ? sosCurrentSessionLoss!.sessionLostAt
+    : new Date().toISOString();
+  const kept: DriverSosActiveCase = { ...baseCase, sessionLostAt };
+  const resolvedGuard: SosSessionGuard =
+    typeof guard === "number"
+      ? { logoutGeneration: guard, allowSessionEndedKeep: true }
+      : { ...(guard ?? {}), allowSessionEndedKeep: true };
+  void persistCoordinatorCase(kept, resolvedGuard);
+  noteDriverSosSessionCleared({
+    explicitLogout: false,
+    keptUndeliveredSos: true,
+  });
+  sosSessionLostWithSos = true;
+  if (!sameLoss) {
+    sosCurrentSessionLoss = {
+      clientEventId: baseCase.clientEventId,
+      sessionLostAt,
+    };
+    if (sosMountedSubscribers.size > 0) {
+      Alert.alert(getSessionLostSosTitle(), getSessionLostSosBody());
+    }
+  }
+  notifySosSubscribers();
+}
+
+function handleSosProtectedCacheClear(event?: { reason?: string }) {
+  sosUiNotice = null;
+  sosScreenError = null;
+  sosScopedActionReceipt = null;
+  sosScopedReadbackRefresh = null;
+  sosSubmitting = false;
+  sosInFlightSend = null;
+  sosSyncQueued = false;
+
+  const latest = sosCoordinatorCase;
+  if (event?.reason === "session_ended" && latest && isUndelivered(latest)) {
+    keepCoordinatorThroughSignOut(latest, {
+      logoutGeneration: getDriverSosLogoutGeneration(),
+      driverId: latest.ownerDriverId ?? currentDriverId(),
+      allowSessionEndedKeep: true,
+    });
+    for (const reset of Array.from(sosLogoutResetSubscribers)) {
+      reset();
+    }
+    return;
+  }
+
+  clearCoordinatorSessionLoss();
+  sosCoordinatorCase = null;
+  sosCoordinatorScope = null;
+  for (const reset of Array.from(sosLogoutResetSubscribers)) {
+    reset();
+  }
+  notifySosSubscribers();
+}
+
+async function syncCoordinatorCase(
+  targetCase: DriverSosActiveCase,
+  manualRetry: boolean,
+  options: { queueIfBusy?: boolean; claimedSendToken?: number } = {},
+) {
+  const claimedToken = options.claimedSendToken;
+  const releaseClaimedIfEarlyReturn = () => {
+    if (claimedToken !== undefined && sosInFlightSend?.token === claimedToken) {
+      sosInFlightSend = null;
+      sosSubmitting = false;
+      notifySosSubscribers();
+      cleanupIdleSosCoordinator();
+    }
+  };
+
+  if (targetCase.falseAlarm.dismissed) {
+    releaseClaimedIfEarlyReturn();
+    return;
+  }
+  const requestDriverId = currentDriverId();
+  if (!isDriverIdentityProvisioned() || !isOwnedBy(targetCase, requestDriverId)) {
+    if (sosCoordinatorCase?.clientEventId === targetCase.clientEventId) {
+      sosCoordinatorCase = null;
+      sosCoordinatorScope = null;
+      notifySosSubscribers();
+    }
+    releaseClaimedIfEarlyReturn();
+    return;
+  }
+  if (
+    sosInFlightSend !== null &&
+    (claimedToken === undefined || sosInFlightSend.token !== claimedToken)
+  ) {
+    if (options.queueIfBusy) {
+      sosSyncQueued = true;
+    }
+    return;
+  }
+
+  const logoutGeneration = getDriverSosLogoutGeneration();
+  const requestSessionEpoch = currentSessionEpoch();
+  const sendToken = claimedToken ?? ++sosSendTokenSeq;
+  sosInFlightSend = {
+    token: sendToken,
+    clientEventId: targetCase.clientEventId,
+    driverId: requestDriverId!,
+    sessionEpoch: requestSessionEpoch,
+    logoutGeneration,
+  };
+  const targetClientEventId = targetCase.clientEventId;
+  const sessionGuard: SosSessionGuard = {
+    logoutGeneration,
+    sessionEpoch: requestSessionEpoch,
+    driverId: requestDriverId,
+  };
+  const isCurrentSendContext = (requireLatestMatch = true) =>
+    logoutGeneration === getDriverSosLogoutGeneration() &&
+    requestSessionEpoch === currentSessionEpoch() &&
+    isDriverIdentityProvisioned() &&
+    currentDriverId() === requestDriverId &&
+    isOwnedBy(targetCase, requestDriverId) &&
+    (!requireLatestMatch ||
+      sosCoordinatorCase?.clientEventId === targetClientEventId);
+  const canFinishAfterAutomaticSignOut = () =>
+    logoutGeneration === getDriverSosLogoutGeneration() &&
+    !isDriverIdentityProvisioned() &&
+    isOwnedBy(targetCase, requestDriverId) &&
+    sosCoordinatorCase?.clientEventId === targetClientEventId;
+  const save = (
+    nextCase: DriverSosActiveCase,
+    allowAfterAutomaticSignOut = false,
+  ) =>
+    persistCoordinatorCase(
+      nextCase,
+      allowAfterAutomaticSignOut
+        ? {
+            logoutGeneration,
+            driverId: requestDriverId,
+            allowSessionEndedKeep: true,
+          }
+        : sessionGuard,
+    );
+  let sendingCase = targetCase;
+
+  try {
+    sendingCase = markDriverSosCaseSending(
+      manualRetry ? { ...targetCase, autoResendBlocked: false } : targetCase,
+    );
+    sosSubmitting = true;
+    sosScreenError = null;
+    sosUiNotice = () =>
+      manualRetry ? driverMessage("m1930") : driverMessage("m1931");
+    notifySosSubscribers();
+
+    const savedSending = await save(sendingCase);
+    if (!savedSending || !isCurrentSendContext()) {
+      return;
+    }
+
+    const result = await getDriverClient().submitDriverSosEvent(
+      buildDriverSosSubmitCommand(sendingCase),
+      {
+        headers: {
+          "Idempotency-Key": sendingCase.clientEventId,
+          "X-Request-Id": sendingCase.clientEventId,
+        },
+      },
+    );
+    const stillSignedIn = isCurrentSendContext();
+    const landedAfterAutoSignOut =
+      !stillSignedIn && canFinishAfterAutomaticSignOut();
+    if (
+      (!stillSignedIn && !landedAfterAutoSignOut) ||
+      (result.event?.driverId && result.event.driverId !== requestDriverId)
+    ) {
+      return;
+    }
+    const submittedCase: DriverSosActiveCase = {
+      ...markDriverSosCaseSubmitted(latestCoordinatorCopyOf(sendingCase), result),
+      sessionLostAt: null,
+      autoResendBlocked: false,
+    };
+    const savedSubmitted = await save(submittedCase, landedAfterAutoSignOut);
+    if (!savedSubmitted) {
+      return;
+    }
+    noteDriverSosDelivered();
+    clearCoordinatorSessionLoss();
+    if (!isCurrentSendContext()) {
+      notifySosSubscribers();
+      return;
+    }
+    if (result.actionReceipt) {
+      sosScopedActionReceipt = {
+        clientEventId: submittedCase.clientEventId,
+        driverId: requestDriverId,
+        sessionEpoch: requestSessionEpoch,
+        receipt: result.actionReceipt,
+      };
+    }
+    const attachments = [
+      ...submittedCase.attachments,
+      ...submittedCase.supplements.flatMap(
+        (supplement) => supplement.attachments,
+      ),
+    ];
+    if (attachments.length === 0) {
+      sosUiNotice = () => driverMessage("m1701", [result.receipt.eventNo]);
+      notifySosSubscribers();
+      return;
+    }
+
+    const client = getDriverClient();
+    const assertSendStillValid = () => {
+      if (!isCurrentSendContext()) {
+        throw new StaleSosContextError();
+      }
+    };
+    const attachmentSync = await syncDriverSosAttachments({
+      sosEventId: result.receipt.sosEventId,
+      attachments,
+      transport: {
+        async prepare(attachment) {
+          assertSendStillValid();
+          return withTimeout(ATTACHMENT_READ_TIMEOUT_MS, async (signal) => {
+            const response = await fetch(attachment.uri, { signal });
+            const body = await response.blob();
+            const contentType =
+              attachment.mimeType?.trim().toLowerCase() ||
+              body.type?.trim().toLowerCase() ||
+              "image/jpeg";
+            const fileSize = attachment.fileSize ?? body.size;
+            if (!Number.isSafeInteger(fileSize) || fileSize <= 0) {
+              throw new Error(driverMessage("m1304"));
+            }
+            return { body, contentType, fileSize };
+          });
+        },
+        createUploadIntent(sosEventId, command) {
+          assertSendStillValid();
+          return client.post<CreateDriverSosAttachmentUploadIntentResult>(
+            `/api/driver/sos-events/${encodeURIComponent(sosEventId)}/attachments/upload-intents`,
+            { body: command },
+          );
+        },
+        async upload(intent, prepared) {
+          assertSendStillValid();
+          await withTimeout(ATTACHMENT_UPLOAD_TIMEOUT_MS, async (signal) => {
+            const response = await fetch(intent.uploadUrl, {
+              method: intent.method,
+              headers: intent.headers,
+              body: prepared.body,
+              signal,
+            });
+            if (!response.ok) {
+              throw new Error(driverMessage("m0924", [response.status]));
+            }
+          });
+        },
+        async confirm(sosEventId, objectKey) {
+          assertSendStillValid();
+          const confirmed = await client.post<
+            ConfirmDriverSosAttachmentUploadResult & {
+              actionReceipt?: ActionReceipt;
+            }
+          >(
+            `/api/driver/sos-events/${encodeURIComponent(sosEventId)}/attachments/confirm`,
+            { body: { objectKey } },
+          );
+          assertSendStillValid();
+          if ("actionReceipt" in confirmed && confirmed.actionReceipt) {
+            sosScopedActionReceipt = {
+              clientEventId: submittedCase.clientEventId,
+              driverId: requestDriverId,
+              sessionEpoch: requestSessionEpoch,
+              receipt: confirmed.actionReceipt,
+            };
+            notifySosSubscribers();
+          }
+          return confirmed;
+        },
+        retryScan(sosEventId, attachmentId) {
+          assertSendStillValid();
+          return client.post<DriverSosAttachmentRecord>(
+            `/api/driver/sos-events/${encodeURIComponent(sosEventId)}/attachments/${encodeURIComponent(attachmentId)}/retry-scan`,
+          );
+        },
+      },
+    });
+    if (!isCurrentSendContext()) {
+      return;
+    }
+    const completedCase = keepPendingSupplementsVisible(
+      applyDriverSosAttachmentSyncResult(
+        latestCoordinatorCopyOf(submittedCase),
+        attachmentSync.attachments,
+      ),
+    );
+    const savedCompleted = await save(completedCase);
+    if (!savedCompleted || !isCurrentSendContext()) {
+      return;
+    }
+    const savedHere = sosSavedHereLabel();
+    sosUiNotice = () =>
+      attachmentSync.unavailableCount + attachmentSync.failedCount > 0
+        ? driverMessage("m1932", [
+            result.receipt.eventNo,
+            localizeDriverText(savedHere),
+          ])
+        : driverMessage("m1933", [result.receipt.eventNo]);
+    notifySosSubscribers();
+  } catch (error) {
+    if (error instanceof StaleSosContextError) {
+      return;
+    }
+    if (
+      logoutGeneration !== getDriverSosLogoutGeneration() ||
+      (isDriverIdentityProvisioned() &&
+        (currentDriverId() !== requestDriverId ||
+          requestSessionEpoch !== currentSessionEpoch()))
+    ) {
+      return;
+    }
+    let sessionEnded = false;
+    try {
+      sessionEnded = await recoverDriverSessionFromApiError(error);
+    } catch {
+      // Clearing the session failed; treat it as an ordinary failed send.
+    }
+    if (
+      logoutGeneration !== getDriverSosLogoutGeneration() ||
+      (isDriverIdentityProvisioned() && currentDriverId() !== requestDriverId)
+    ) {
+      return;
+    }
+    if (sessionEnded) {
+      const keptCase: DriverSosActiveCase = {
+        ...markSendFailed(
+          latestCoordinatorCopyOf(sendingCase),
+          driverMessage("m1934"),
+          {
+            timelineDetail: driverMessage("m1935"),
+          },
+        ),
+        nextAttemptAt: new Date().toISOString(),
+      };
+      if (keptCase.receipt) {
+        if (isDriverIdentityProvisioned()) {
+          await save(keptCase);
+        }
+      } else if (!isDriverIdentityProvisioned()) {
+        keepCoordinatorThroughSignOut(keptCase, {
+          logoutGeneration,
+          driverId: requestDriverId,
+          allowSessionEndedKeep: true,
+        });
+      }
+      sosUiNotice = null;
+      notifySosSubscribers();
+      return;
+    }
+    if (!isCurrentSendContext()) {
+      return;
+    }
+    const sanitizedError = formatDriverError(error, driverMessage("m1708"));
+    const failedCase = markSendFailed(
+      latestCoordinatorCopyOf(sendingCase),
+      sanitizedError,
+      { blocked: !isRetryableSendFailure(httpStatusOf(error)) },
+    );
+    const savedFailed = await save(failedCase);
+    if (!savedFailed || !isCurrentSendContext()) {
+      return;
+    }
+    const savedHere = sosSavedHereLabel();
+    sosUiNotice = failedCase.receipt
+      ? () => driverMessage("m1936", [localizeDriverText(savedHere)])
+      : null;
+    notifySosSubscribers();
+  } finally {
+    if (sosInFlightSend?.token === sendToken) {
+      sosInFlightSend = null;
+      sosSubmitting = false;
+      notifySosSubscribers();
+    }
+    if (sosSyncQueued) {
+      sosSyncQueued = false;
+      const latest = sosCoordinatorCase;
+      if (
+        latest?.receipt &&
+        logoutGeneration === getDriverSosLogoutGeneration() &&
+        requestSessionEpoch === currentSessionEpoch() &&
+        isDriverIdentityProvisioned() &&
+        currentDriverId() === requestDriverId &&
+        isOwnedBy(latest, requestDriverId)
+      ) {
+        void syncCoordinatorCase(latest, false);
+      }
+    }
+    cleanupIdleSosCoordinator();
+  }
+}
+
 /** Taiwan local clock time, e.g. "14:32:05", for the next automatic resend. */
 function formatClock(value: string | null) {
   const parsed = value ? Date.parse(value) : Number.NaN;
@@ -886,25 +1469,23 @@ export default function DriverSosScreen() {
   // At most one SOS send per active session may be in flight. A ref token
   // ensures a stale request from a prior session/driver cannot block or clear
   // a newer session's active send.
+  const hasLiveInFlightForCurrentDriver =
+    sosInFlightSend !== null &&
+    sosInFlightSend.driverId === currentDriverId() &&
+    sosInFlightSend.sessionEpoch === currentSessionEpoch() &&
+    sosInFlightSend.logoutGeneration === getDriverSosLogoutGeneration();
   const sosMountedRef = useRef(true);
-  const sendTokenRef = useRef(0);
-  const sendInFlightTokenRef = useRef<number | null>(null);
-  // A supplement queued while a send is running: re-sync once it finishes.
-  const syncQueuedRef = useRef(false);
-  // The newest in-memory case, so a send that started earlier applies its
-  // result on top of what happened meanwhile (a queued supplement, a duty
-  // readback) instead of overwriting it with its own older snapshot.
-  const latestCaseRef = useRef<DriverSosActiveCase | null>(null);
-  // Set when the session ended while an SOS was undelivered (see the catch
-  // in syncActiveCase); the screen then explains that instead of redirecting.
-  const [sessionLostWithSos, setSessionLostWithSos] = useState(false);
-  // The session loss the screen is currently showing: one alert per SOS and
-  // per loss (clientEventId + sessionLostAt). Cleared on re-login, logout,
-  // 誤觸 / 不用了, delivery and a new SOS, so the next loss alerts again.
-  const currentSessionLossRef = useRef<{
-    clientEventId: string;
-    sessionLostAt: string;
-  } | null>(null);
+  const screenInstanceIdRef = useRef<number | null>(null);
+  if (screenInstanceIdRef.current === null) {
+    screenInstanceIdRef.current = ++sosScreenInstanceSeq;
+  }
+  // Snapshot of the coordinator case for local component callbacks/effects.
+  const latestCaseRef = useRef<DriverSosActiveCase | null>(
+    hasLiveInFlightForCurrentDriver ? sosCoordinatorCase : null,
+  );
+  const [sessionLostWithSos, setSessionLostWithSos] = useState(() =>
+    hasLiveInFlightForCurrentDriver ? sosSessionLostWithSos : false,
+  );
   // Re-renders when a waiting resend turns out to be too old to send.
   const [, setStaleCheckTick] = useState(0);
   // Bumped when the app returns to the foreground so a resend that came due
@@ -928,8 +1509,12 @@ export default function DriverSosScreen() {
   });
   const [context, setContext] = useState<SosTaskContext | null>(null);
   const [loadingContext, setLoadingContext] = useState(true);
-  const [activeCase, setActiveCase] = useState<DriverSosActiveCase | null>(
-    null,
+  const [activeCase, setActiveCase] = useState<DriverSosActiveCase | null>(() =>
+    hasLiveInFlightForCurrentDriver &&
+    sosCoordinatorCase &&
+    isOwnedBy(sosCoordinatorCase, currentDriverId())
+      ? sosCoordinatorCase
+      : null,
   );
   const [loadingCase, setLoadingCase] = useState(true);
   const [selectedSituation, setSelectedSituation] =
@@ -943,65 +1528,144 @@ export default function DriverSosScreen() {
   >([]);
   const [falseAlarmNote, setFalseAlarmNote] = useState("");
   const [holdProgress, setHoldProgress] = useState(0);
-  const [submitting, setSubmitting] = useState(false);
+  const [submitting, setSubmitting] = useState(() =>
+    Boolean(sosSubmitting && hasLiveInFlightForCurrentDriver),
+  );
   const [screenError, setScreenError] = useState<
     string | (() => string) | null
-  >(null);
+  >(() => (hasLiveInFlightForCurrentDriver ? sosScreenError : null));
   const [uiNotice, setUiNotice] = useState<string | (() => string) | null>(
-    null,
+    () => (hasLiveInFlightForCurrentDriver ? sosUiNotice : null),
   );
-  const [actionReceipt, setActionReceipt] = useState<ActionReceipt | null>(
-    null,
-  );
-  const [readbackRefresh, setReadbackRefresh] =
-    useState<UiRefreshMetadata | null>(null);
+  const [scopedActionReceipt, setScopedActionReceipt] =
+    useState<SosScopedReceipt | null>(() =>
+      hasLiveInFlightForCurrentDriver ? sosScopedActionReceipt : null,
+    );
+  const [scopedReadbackRefresh, setScopedReadbackRefresh] =
+    useState<SosScopedRefresh | null>(() =>
+      hasLiveInFlightForCurrentDriver ? sosScopedReadbackRefresh : null,
+    );
 
   const isProvisioned = isDriverIdentityProvisioned();
   const activeDriverId = isProvisioned ? currentDriverId() : null;
   const activeSessionEpoch = currentSessionEpoch();
+  const lastIdentityKeyRef = useRef<string>(
+    `${activeDriverId ?? ""}:${activeSessionEpoch}`,
+  );
 
   useEffect(() => {
+    const instanceId = screenInstanceIdRef.current!;
+    activeSosScreenInstanceId = instanceId;
     sosMountedRef.current = true;
+    resetSosCoordinatorForFreshMount();
+    const syncFromCoordinator = () => {
+      if (!sosMountedRef.current || activeSosScreenInstanceId !== instanceId) {
+        return;
+      }
+      const driverId = currentDriverId();
+      const epoch = currentSessionEpoch();
+      const logoutGen = getDriverSosLogoutGeneration();
+      const matchesScope =
+        sosCoordinatorScope === null ||
+        ((sosCoordinatorScope.driverId === driverId ||
+          sosSessionLostWithSos) &&
+          (sosCoordinatorScope.sessionEpoch === epoch || sosSessionLostWithSos) &&
+          sosCoordinatorScope.logoutGeneration === logoutGen);
+      const nextCase =
+        matchesScope &&
+        sosCoordinatorCase &&
+        isOwnedBy(sosCoordinatorCase, driverId)
+          ? sosCoordinatorCase
+          : null;
+      latestCaseRef.current = nextCase;
+      setActiveCase(nextCase);
+      const sendMatchesScope =
+        sosInFlightSend !== null &&
+        sosInFlightSend.driverId === driverId &&
+        sosInFlightSend.sessionEpoch === epoch &&
+        sosInFlightSend.logoutGeneration === logoutGen;
+      setSubmitting(sosSubmitting && sendMatchesScope);
+      if (!sosSubmitting || !sendMatchesScope) {
+        resetHoldProgress();
+      }
+      setUiNotice(() => (matchesScope ? sosUiNotice : null));
+      setScreenError(() => (matchesScope ? sosScreenError : null));
+      setScopedActionReceipt(
+        matchesScope &&
+          sosScopedActionReceipt &&
+          sosScopedActionReceipt.driverId === driverId &&
+          sosScopedActionReceipt.sessionEpoch === epoch
+          ? sosScopedActionReceipt
+          : null,
+      );
+      setScopedReadbackRefresh(
+        matchesScope &&
+          sosScopedReadbackRefresh &&
+          sosScopedReadbackRefresh.driverId === driverId &&
+          sosScopedReadbackRefresh.sessionEpoch === epoch
+          ? sosScopedReadbackRefresh
+          : null,
+      );
+      setSessionLostWithSos(sosSessionLostWithSos);
+    };
+    const resetLocalDrafts = () => {
+      if (!sosMountedRef.current || activeSosScreenInstanceId !== instanceId) {
+        return;
+      }
+      setContext(null);
+      setSelectedSituation("passenger_conflict");
+      setDetails("");
+      setFalseAlarmNote("");
+      setDraftAttachments([]);
+      setSupplementAttachments([]);
+      setScopedActionReceipt(null);
+      setScopedReadbackRefresh(null);
+      setUiNotice(null);
+      setScreenError(null);
+      setSubmitting(false);
+      resetHoldProgress();
+    };
+    sosMountedSubscribers.add(syncFromCoordinator);
+    sosLogoutResetSubscribers.add(resetLocalDrafts);
+    const unregister =
+      typeof registerProtectedCacheClearHandler === "function"
+        ? registerProtectedCacheClearHandler(handleSosProtectedCacheClear)
+        : () => {};
+    if (sosInFlightSend !== null) {
+      syncFromCoordinator();
+    }
     return () => {
       sosMountedRef.current = false;
+      if (activeSosScreenInstanceId === instanceId) {
+        activeSosScreenInstanceId = null;
+      }
+      sosMountedSubscribers.delete(syncFromCoordinator);
+      sosLogoutResetSubscribers.delete(resetLocalDrafts);
+      if (sosInFlightSend !== null) {
+        sosProtectedClearUnregisters.push(unregister);
+      } else {
+        unregister();
+      }
+      cleanupIdleSosCoordinator();
     };
   }, []);
 
   useEffect(() => {
-    const unregister = registerProtectedCacheClearHandler((event) => {
-      setContext(null);
+    const identityKey = `${activeDriverId ?? ""}:${activeSessionEpoch}`;
+    if (lastIdentityKeyRef.current !== identityKey) {
+      lastIdentityKeyRef.current = identityKey;
+      setSelectedSituation("passenger_conflict");
+      setDetails("");
+      setFalseAlarmNote("");
       setDraftAttachments([]);
       setSupplementAttachments([]);
-      setActionReceipt(null);
-      setReadbackRefresh(null);
+      setScopedActionReceipt(null);
+      setScopedReadbackRefresh(null);
       setUiNotice(null);
       setScreenError(null);
-      setSubmitting(false);
-      sendInFlightTokenRef.current = null;
-      syncQueuedRef.current = false;
-      const latest = latestCaseRef.current;
-      // Any automatic sign-out (this send's 401, the location queue, a
-      // failed token refresh) keeps an undelivered SOS and warns the driver.
-      if (
-        event?.reason === "session_ended" &&
-        latest &&
-        isUndelivered(latest)
-      ) {
-        keepThroughSignOut(latest, {
-          logoutGeneration: getDriverSosLogoutGeneration(),
-          driverId: latest.ownerDriverId ?? currentDriverId(),
-          allowSessionEndedKeep: true,
-        });
-        return;
-      }
-      clearSessionLoss();
-      latestCaseRef.current = null;
-      setActiveCase(null);
-    });
-    return () => unregister();
-  }, []);
+      setContext(null);
+    }
 
-  useEffect(() => {
     if (!isProvisioned) {
       setLoadingCase(false);
       setLoadingContext(false);
@@ -1020,13 +1684,23 @@ export default function DriverSosScreen() {
       currentDriverId() === requestDriverId;
 
     if (
-      latestCaseRef.current &&
-      !isOwnedBy(latestCaseRef.current, requestDriverId)
+      sosCoordinatorCase &&
+      (!isOwnedBy(sosCoordinatorCase, requestDriverId) ||
+        (sosCoordinatorScope &&
+          (sosCoordinatorScope.logoutGeneration !== logoutGeneration ||
+            (sosCoordinatorScope.sessionEpoch !== requestSessionEpoch &&
+              !sosCoordinatorCase.sessionLostAt))))
     ) {
+      sosCoordinatorCase = null;
+      sosCoordinatorScope = null;
+      sosScopedActionReceipt = null;
+      sosScopedReadbackRefresh = null;
+      sosUiNotice = null;
+      sosScreenError = null;
       latestCaseRef.current = null;
       setActiveCase(null);
-      setActionReceipt(null);
-      setReadbackRefresh(null);
+      setScopedActionReceipt(null);
+      setScopedReadbackRefresh(null);
       setUiNotice(null);
     }
 
@@ -1106,7 +1780,11 @@ export default function DriverSosScreen() {
   // once the case's backoff (`nextAttemptAt`, set by markDriverSosCaseFailed)
   // is due; before that it waits on a single timer. 重新送出 skips the wait.
   useEffect(() => {
-    if (!activeCase || !isProvisioned) {
+    if (
+      activeSosScreenInstanceId !== screenInstanceIdRef.current ||
+      !activeCase ||
+      !isProvisioned
+    ) {
       return;
     }
     if (browserOnline === false) {
@@ -1192,7 +1870,14 @@ export default function DriverSosScreen() {
           return;
         }
         if (readback.refresh) {
-          setReadbackRefresh(readback.refresh);
+          const nextRefresh: SosScopedRefresh = {
+            clientEventId: current.clientEventId,
+            driverId: requestDriverId,
+            sessionEpoch: requestSessionEpoch,
+            refresh: readback.refresh,
+          };
+          sosScopedReadbackRefresh = nextRefresh;
+          setScopedReadbackRefresh(nextRefresh);
         }
         await persistActiveCase(
           applyDriverSosDutyReadback(current, readback.event),
@@ -1249,54 +1934,7 @@ export default function DriverSosScreen() {
     nextCase: DriverSosActiveCase | null,
     guard?: SosSessionGuard | number,
   ): Promise<boolean> {
-    const resolvedGuard: SosSessionGuard =
-      typeof guard === "number" ? { logoutGeneration: guard } : (guard ?? {});
-    if (
-      resolvedGuard.logoutGeneration !== undefined &&
-      resolvedGuard.logoutGeneration !== getDriverSosLogoutGeneration()
-    ) {
-      return false;
-    }
-    if (
-      !resolvedGuard.allowSessionEndedKeep &&
-      resolvedGuard.sessionEpoch !== undefined &&
-      resolvedGuard.sessionEpoch !== currentSessionEpoch()
-    ) {
-      return false;
-    }
-    if (resolvedGuard.driverId !== undefined) {
-      if (resolvedGuard.allowSessionEndedKeep) {
-        if (
-          isDriverIdentityProvisioned() &&
-          currentDriverId() !== resolvedGuard.driverId
-        ) {
-          return false;
-        }
-      } else if (
-        !isDriverIdentityProvisioned() ||
-        currentDriverId() !== resolvedGuard.driverId
-      ) {
-        return false;
-      }
-    }
-    if (
-      !resolvedGuard.allowSessionEndedKeep &&
-      nextCase !== null &&
-      !isOwnedBy(nextCase, resolvedGuard.driverId ?? currentDriverId())
-    ) {
-      return false;
-    }
-    latestCaseRef.current = nextCase;
-    setActiveCase(nextCase);
-    try {
-      await saveDriverSosActiveCase(nextCase);
-    } catch (error) {
-      console.warn(
-        "Driver SOS case could not be saved on this device",
-        formatDriverError(error, driverMessage("m1622")),
-      );
-    }
-    return true;
+    return persistCoordinatorCase(nextCase, guard);
   }
 
   /**
@@ -1306,11 +1944,16 @@ export default function DriverSosScreen() {
    */
   function adoptStoredCase(storedCase: DriverSosActiveCase | null) {
     const driverId = currentDriverId();
-    const latest = latestCaseRef.current;
+    const latest = sosCoordinatorCase ?? latestCaseRef.current;
     if (latest) {
       if (!isOwnedBy(latest, driverId)) {
+        sosCoordinatorCase = null;
+        sosCoordinatorScope = null;
         latestCaseRef.current = null;
         setActiveCase(null);
+      } else {
+        latestCaseRef.current = latest;
+        setActiveCase(latest);
       }
       return;
     }
@@ -1327,53 +1970,25 @@ export default function DriverSosScreen() {
       ...storedCase,
       ownerDriverId: storedCase.ownerDriverId ?? driverId,
     });
+    sosCoordinatorCase = restored;
+    sosCoordinatorScope = {
+      driverId,
+      sessionEpoch: currentSessionEpoch(),
+      logoutGeneration: getDriverSosLogoutGeneration(),
+    };
     latestCaseRef.current = restored;
     setActiveCase(restored);
   }
 
-  /**
-   * The session ended while this SOS was undelivered: keep it (flagged, so
-   * the screen keeps warning, also after signing back in) and tell the driver
-   * once, before anything moves them to sign-in.
-   */
-  function keepThroughSignOut(
-    baseCase: DriverSosActiveCase,
-    guard?: SosSessionGuard | number,
-  ) {
-    const ongoingLoss = currentSessionLossRef.current;
-    const sameLoss = ongoingLoss?.clientEventId === baseCase.clientEventId;
-    const sessionLostAt = sameLoss
-      ? ongoingLoss!.sessionLostAt
-      : new Date().toISOString();
-    const kept: DriverSosActiveCase = { ...baseCase, sessionLostAt };
-    const resolvedGuard: SosSessionGuard =
-      typeof guard === "number"
-        ? { logoutGeneration: guard, allowSessionEndedKeep: true }
-        : { ...(guard ?? {}), allowSessionEndedKeep: true };
-    void persistActiveCase(kept, resolvedGuard);
-    noteDriverSosSessionCleared({
-      explicitLogout: false,
-      keptUndeliveredSos: true,
-    });
-    setSessionLostWithSos(true);
-    if (!sameLoss) {
-      currentSessionLossRef.current = {
-        clientEventId: baseCase.clientEventId,
-        sessionLostAt,
-      };
-      Alert.alert(getSessionLostSosTitle(), getSessionLostSosBody());
-    }
-  }
-
   /** The screen no longer stands for a lost session (see the ref above). */
   function clearSessionLoss() {
-    currentSessionLossRef.current = null;
+    clearCoordinatorSessionLoss();
     setSessionLostWithSos(false);
   }
 
   /** The newest in-memory copy of this same SOS, or `fallback`. */
   function latestCopyOf(fallback: DriverSosActiveCase): DriverSosActiveCase {
-    const latest = latestCaseRef.current;
+    const latest = sosCoordinatorCase ?? latestCaseRef.current;
     return latest && latest.clientEventId === fallback.clientEventId
       ? latest
       : fallback;
@@ -1384,315 +1999,24 @@ export default function DriverSosScreen() {
     manualRetry: boolean,
     options: { queueIfBusy?: boolean } = {},
   ) {
-    if (targetCase.falseAlarm.dismissed) {
-      // Marked 誤觸 or 不用了: never sent again.
-      return;
-    }
-    const requestDriverId = currentDriverId();
-    if (!isDriverIdentityProvisioned() || !isOwnedBy(targetCase, requestDriverId)) {
-      // Raised by a different driver: never send it with this sign-in.
-      if (latestCaseRef.current?.clientEventId === targetCase.clientEventId) {
-        latestCaseRef.current = null;
-        setActiveCase(null);
-      }
-      return;
-    }
-    if (sendInFlightTokenRef.current !== null) {
-      if (options.queueIfBusy) {
-        syncQueuedRef.current = true;
-      }
-      return;
-    }
-    const sendToken = ++sendTokenRef.current;
-    sendInFlightTokenRef.current = sendToken;
-    const logoutGeneration = getDriverSosLogoutGeneration();
-    const requestSessionEpoch = currentSessionEpoch();
-    const targetClientEventId = targetCase.clientEventId;
-    const sessionGuard: SosSessionGuard = {
-      logoutGeneration,
-      sessionEpoch: requestSessionEpoch,
-      driverId: requestDriverId,
-    };
-    const isCurrentSendContext = (requireLatestMatch = true) =>
-      sosMountedRef.current &&
-      logoutGeneration === getDriverSosLogoutGeneration() &&
-      requestSessionEpoch === currentSessionEpoch() &&
-      isDriverIdentityProvisioned() &&
-      currentDriverId() === requestDriverId &&
-      isOwnedBy(targetCase, requestDriverId) &&
-      (!requireLatestMatch ||
-        latestCaseRef.current?.clientEventId === targetClientEventId);
-    const canFinishAfterAutomaticSignOut = () =>
-      sosMountedRef.current &&
-      logoutGeneration === getDriverSosLogoutGeneration() &&
-      !isDriverIdentityProvisioned() &&
-      isOwnedBy(targetCase, requestDriverId) &&
-      latestCaseRef.current?.clientEventId === targetClientEventId;
-    const save = (
-      nextCase: DriverSosActiveCase,
-      allowAfterAutomaticSignOut = false,
-    ) =>
-      persistActiveCase(
-        nextCase,
-        allowAfterAutomaticSignOut
-          ? {
-              logoutGeneration,
-              driverId: requestDriverId,
-              allowSessionEndedKeep: true,
-            }
-          : sessionGuard,
-      );
-    let sendingCase = targetCase;
-
-    try {
-      sendingCase = markDriverSosCaseSending(
-        manualRetry ? { ...targetCase, autoResendBlocked: false } : targetCase,
-      );
-      setSubmitting(true);
-      setScreenError(null);
-      setUiNotice(() =>
-        manualRetry ? driverMessage("m1930") : driverMessage("m1931"),
-      );
-      const savedSending = await save(sendingCase);
-      if (!savedSending || !isCurrentSendContext()) {
-        return;
-      }
-
-      const result = await getDriverClient().submitDriverSosEvent(
-        buildDriverSosSubmitCommand(sendingCase),
-        {
-          headers: {
-            "Idempotency-Key": sendingCase.clientEventId,
-            "X-Request-Id": sendingCase.clientEventId,
-          },
-        },
-      );
-      const stillSignedIn = isCurrentSendContext();
-      const landedAfterAutoSignOut =
-        !stillSignedIn && canFinishAfterAutomaticSignOut();
-      if (
-        (!stillSignedIn && !landedAfterAutoSignOut) ||
-        (result.event?.driverId && result.event.driverId !== requestDriverId)
-      ) {
-        return;
-      }
-      const submittedCase: DriverSosActiveCase = {
-        ...markDriverSosCaseSubmitted(latestCopyOf(sendingCase), result),
-        sessionLostAt: null,
-        autoResendBlocked: false,
-      };
-      const savedSubmitted = await save(submittedCase, landedAfterAutoSignOut);
-      if (!savedSubmitted) {
-        return;
-      }
-      noteDriverSosDelivered();
-      clearSessionLoss();
-      if (!isCurrentSendContext()) {
-        return;
-      }
-      if (result.actionReceipt) {
-        setActionReceipt(result.actionReceipt);
-      }
-      const attachments = [
-        ...submittedCase.attachments,
-        ...submittedCase.supplements.flatMap(
-          (supplement) => supplement.attachments,
-        ),
-      ];
-      if (attachments.length === 0) {
-        setUiNotice(() => driverMessage("m1701", [result.receipt.eventNo]));
-        return;
-      }
-
-      const client = getDriverClient();
-      const assertSendStillValid = () => {
-        if (!isCurrentSendContext()) {
-          throw new StaleSosContextError();
-        }
-      };
-      const attachmentSync = await syncDriverSosAttachments({
-        sosEventId: result.receipt.sosEventId,
-        attachments,
-        transport: {
-          async prepare(attachment) {
-            assertSendStillValid();
-            return withTimeout(ATTACHMENT_READ_TIMEOUT_MS, async (signal) => {
-              const response = await fetch(attachment.uri, { signal });
-              const body = await response.blob();
-              const contentType =
-                attachment.mimeType?.trim().toLowerCase() ||
-                body.type?.trim().toLowerCase() ||
-                "image/jpeg";
-              const fileSize = attachment.fileSize ?? body.size;
-              if (!Number.isSafeInteger(fileSize) || fileSize <= 0) {
-                throw new Error(driverMessage("m1304"));
-              }
-              return { body, contentType, fileSize };
-            });
-          },
-          createUploadIntent(sosEventId, command) {
-            assertSendStillValid();
-            return client.post<CreateDriverSosAttachmentUploadIntentResult>(
-              `/api/driver/sos-events/${encodeURIComponent(sosEventId)}/attachments/upload-intents`,
-              { body: command },
-            );
-          },
-          async upload(intent, prepared) {
-            assertSendStillValid();
-            await withTimeout(ATTACHMENT_UPLOAD_TIMEOUT_MS, async (signal) => {
-              const response = await fetch(intent.uploadUrl, {
-                method: intent.method,
-                headers: intent.headers,
-                body: prepared.body,
-                signal,
-              });
-              if (!response.ok) {
-                throw new Error(driverMessage("m0924", [response.status]));
-              }
-            });
-          },
-          async confirm(sosEventId, objectKey) {
-            assertSendStillValid();
-            const confirmed = await client.post<
-              ConfirmDriverSosAttachmentUploadResult & {
-                actionReceipt?: ActionReceipt;
-              }
-            >(
-              `/api/driver/sos-events/${encodeURIComponent(sosEventId)}/attachments/confirm`,
-              { body: { objectKey } },
-            );
-            assertSendStillValid();
-            if ("actionReceipt" in confirmed && confirmed.actionReceipt) {
-              setActionReceipt(confirmed.actionReceipt);
-            }
-            return confirmed;
-          },
-          retryScan(sosEventId, attachmentId) {
-            assertSendStillValid();
-            return client.post<DriverSosAttachmentRecord>(
-              `/api/driver/sos-events/${encodeURIComponent(sosEventId)}/attachments/${encodeURIComponent(attachmentId)}/retry-scan`,
-            );
-          },
-        },
-      });
-      if (!isCurrentSendContext()) {
-        return;
-      }
-      const completedCase = keepPendingSupplementsVisible(
-        applyDriverSosAttachmentSyncResult(
-          latestCopyOf(submittedCase),
-          attachmentSync.attachments,
-        ),
-      );
-      const savedCompleted = await save(completedCase);
-      if (!savedCompleted || !isCurrentSendContext()) {
-        return;
-      }
-      const savedHere = sosSavedHereLabel();
-      setUiNotice(() =>
-        attachmentSync.unavailableCount + attachmentSync.failedCount > 0
-          ? driverMessage("m1932", [
-              result.receipt.eventNo,
-              localizeDriverText(savedHere),
-            ])
-          : driverMessage("m1933", [result.receipt.eventNo]),
-      );
-    } catch (error) {
-      if (error instanceof StaleSosContextError) {
-        return;
-      }
-      if (
-        !sosMountedRef.current ||
-        logoutGeneration !== getDriverSosLogoutGeneration() ||
-        (isDriverIdentityProvisioned() &&
-          (currentDriverId() !== requestDriverId ||
-            requestSessionEpoch !== currentSessionEpoch()))
-      ) {
-        return;
-      }
-      let sessionEnded = false;
-      try {
-        sessionEnded = await recoverDriverSessionFromApiError(error);
-      } catch {
-        // Clearing the session failed; treat it as an ordinary failed send.
-      }
-      if (
-        !sosMountedRef.current ||
-        logoutGeneration !== getDriverSosLogoutGeneration() ||
-        (isDriverIdentityProvisioned() && currentDriverId() !== requestDriverId)
-      ) {
-        return;
-      }
-      if (sessionEnded) {
-        // The session ended (expired or revoked) before this SOS reached the
-        // server. Keep it on the device, due at once, so it is resent with
-        // the same idempotency key when this driver signs back in, and tell
-        // the driver plainly to call for help now.
-        const keptCase: DriverSosActiveCase = {
-          ...markSendFailed(
-            latestCopyOf(sendingCase),
-            driverMessage("m1934"),
-            {
-              timelineDetail: driverMessage("m1935"),
-            },
-          ),
-          nextAttemptAt: new Date().toISOString(),
-        };
-        if (keptCase.receipt) {
-          if (isDriverIdentityProvisioned()) {
-            await save(keptCase);
-          }
-        } else if (!isDriverIdentityProvisioned()) {
-          keepThroughSignOut(keptCase, {
-            logoutGeneration,
-            driverId: requestDriverId,
-            allowSessionEndedKeep: true,
-          });
-        }
-        setUiNotice(null);
-        return;
-      }
-      if (!isCurrentSendContext()) {
-        return;
-      }
-      const sanitizedError = formatDriverError(error, driverMessage("m1708"));
-      const failedCase = markSendFailed(
-        latestCopyOf(sendingCase),
-        sanitizedError,
-        { blocked: !isRetryableSendFailure(httpStatusOf(error)) },
-      );
-      const savedFailed = await save(failedCase);
-      if (!savedFailed || !isCurrentSendContext()) {
-        return;
-      }
-      // An undelivered SOS gets the "SOS 尚未送達" banner (call-now advice,
-      // retry status); the reason stays in the progress list.
-      const savedHere = sosSavedHereLabel();
-      setUiNotice(
-        failedCase.receipt
-          ? () => driverMessage("m1936", [localizeDriverText(savedHere)])
-          : null,
-      );
-    } finally {
-      if (sendInFlightTokenRef.current === sendToken) {
-        sendInFlightTokenRef.current = null;
-        setSubmitting(false);
-        resetHoldProgress();
-      }
-      if (syncQueuedRef.current) {
-        syncQueuedRef.current = false;
-        const latest = latestCaseRef.current;
-        if (latest?.receipt && isCurrentSendContext()) {
-          void syncActiveCase(latest, false);
-        }
-      }
-    }
+    await syncCoordinatorCase(targetCase, manualRetry, options);
   }
 
   async function pickAttachments(
     target: "initial" | "supplement",
     existing: DriverSosAttachmentDraft[],
   ) {
+    const pickDriverId = currentDriverId();
+    const pickSessionEpoch = currentSessionEpoch();
+    const pickLogoutGeneration = getDriverSosLogoutGeneration();
+    const pickCaseClientEventId =
+      target === "supplement"
+        ? (latestCaseRef.current ?? activeCase)?.clientEventId ?? null
+        : null;
+    if (!isDriverIdentityProvisioned() || !pickDriverId) {
+      return;
+    }
+
     const committedAttachmentCount =
       target === "supplement" && activeCase
         ? activeCase.attachments.length +
@@ -1718,8 +2042,26 @@ export default function DriverSosScreen() {
       selectionLimit: remaining,
     });
 
-    if (result.canceled) {
+    if (
+      result.canceled ||
+      !sosMountedRef.current ||
+      !isDriverIdentityProvisioned() ||
+      currentDriverId() !== pickDriverId ||
+      currentSessionEpoch() !== pickSessionEpoch ||
+      getDriverSosLogoutGeneration() !== pickLogoutGeneration
+    ) {
       return;
+    }
+    if (target === "supplement") {
+      const currentCase = sosCoordinatorCase ?? latestCaseRef.current;
+      if (
+        !currentCase ||
+        currentCase.clientEventId !== pickCaseClientEventId ||
+        currentCase.falseAlarm.dismissed ||
+        !isOwnedBy(currentCase, pickDriverId)
+      ) {
+        return;
+      }
     }
 
     const nextAttachments = result.assets
@@ -1735,11 +2077,11 @@ export default function DriverSosScreen() {
   }
 
   async function handleSubmitSos() {
-    if (submitting) {
+    if (submitting || sosInFlightSend !== null) {
       return;
     }
 
-    const existingCase = latestCaseRef.current ?? activeCase;
+    const existingCase = sosCoordinatorCase ?? latestCaseRef.current ?? activeCase;
     if (existingCase && !existingCase.falseAlarm.dismissed) {
       setScreenError(() => driverMessage("m0450"));
       resetHoldProgress();
@@ -1781,10 +2123,29 @@ export default function DriverSosScreen() {
       taskId: context?.taskId ?? null,
       ownerDriverId: requestDriverId,
     });
-    clearSessionLoss();
-    // UI resets first: the auto-resend effect may start sending this case
-    // while it is being saved, and its notices/errors must not be overwritten.
+    const claimedToken = !isOffline ? ++sosSendTokenSeq : undefined;
+    if (claimedToken !== undefined) {
+      sosInFlightSend = {
+        token: claimedToken,
+        clientEventId: nextCase.clientEventId,
+        driverId: requestDriverId,
+        sessionEpoch: requestSessionEpoch,
+        logoutGeneration,
+      };
+    }
+    clearCoordinatorSessionLoss();
+    setSessionLostWithSos(false);
+    // Clear previous event receipt & refresh immediately when starting a new SOS.
+    sosScopedActionReceipt = null;
+    sosScopedReadbackRefresh = null;
+    sosScreenError = null;
     const savedHere = sosSavedHereLabel();
+    sosUiNotice = isOffline
+      ? () => driverMessage("m1937", [localizeDriverText(savedHere)])
+      : () => driverMessage("m1931");
+    sosSubmitting = Boolean(!isOffline);
+    setScopedActionReceipt(null);
+    setScopedReadbackRefresh(null);
     setUiNotice(() =>
       isOffline
         ? driverMessage("m1937", [localizeDriverText(savedHere)])
@@ -1792,8 +2153,9 @@ export default function DriverSosScreen() {
     );
     setDraftAttachments([]);
     setDetails("");
+    setFalseAlarmNote("");
     setScreenError(null);
-    const saved = await persistActiveCase(nextCase, {
+    const saved = await persistCoordinatorCase(nextCase, {
       logoutGeneration,
       sessionEpoch: requestSessionEpoch,
       driverId: requestDriverId,
@@ -1802,17 +2164,26 @@ export default function DriverSosScreen() {
     if (
       !saved ||
       isOffline ||
-      !sosMountedRef.current ||
       logoutGeneration !== getDriverSosLogoutGeneration() ||
       requestSessionEpoch !== currentSessionEpoch() ||
       !isDriverIdentityProvisioned() ||
       currentDriverId() !== requestDriverId
     ) {
-      resetHoldProgress();
+      if (claimedToken !== undefined && sosInFlightSend?.token === claimedToken) {
+        sosInFlightSend = null;
+        sosSubmitting = false;
+        notifySosSubscribers();
+        cleanupIdleSosCoordinator();
+      }
+      if (sosMountedRef.current) {
+        resetHoldProgress();
+      }
       return;
     }
 
-    await syncActiveCase(nextCase, false);
+    await syncCoordinatorCase(nextCase, false, {
+      claimedSendToken: claimedToken,
+    });
   }
 
   async function handleRetry() {
@@ -1918,10 +2289,11 @@ export default function DriverSosScreen() {
     if (!activeCase) {
       return;
     }
-    const guard: SosSessionGuard = {
+    const guard = {
       logoutGeneration: getDriverSosLogoutGeneration(),
       sessionEpoch: currentSessionEpoch(),
       driverId: currentDriverId(),
+      clientEventId: activeCase.clientEventId,
     };
 
     Alert.alert(driverMessage("m0079"), driverMessage("m1944"), [
@@ -1931,8 +2303,19 @@ export default function DriverSosScreen() {
         style: "destructive",
         onPress: () => {
           void (async () => {
+            const currentCase = sosCoordinatorCase ?? latestCaseRef.current;
+            if (
+              !currentCase ||
+              currentCase.clientEventId !== guard.clientEventId ||
+              guard.logoutGeneration !== getDriverSosLogoutGeneration() ||
+              guard.sessionEpoch !== currentSessionEpoch() ||
+              !isDriverIdentityProvisioned() ||
+              currentDriverId() !== guard.driverId
+            ) {
+              return;
+            }
             const nextCase = markDriverSosFalseAlarm(
-              latestCopyOf(activeCase),
+              latestCopyOf(currentCase),
               falseAlarmNote,
             );
             clearSessionLoss();
@@ -2026,6 +2409,23 @@ export default function DriverSosScreen() {
   );
   const resolvedUiNotice = localizeDriverText(uiNotice, locale);
   const resolvedScreenError = localizeDriverText(screenError, locale);
+  const visibleReadbackRefresh =
+    activeCase &&
+    activeCase.receipt &&
+    scopedReadbackRefresh &&
+    scopedReadbackRefresh.clientEventId === activeCase.clientEventId &&
+    scopedReadbackRefresh.driverId === activeDriverId &&
+    scopedReadbackRefresh.sessionEpoch === activeSessionEpoch
+      ? scopedReadbackRefresh.refresh
+      : null;
+  const visibleActionReceipt =
+    activeCase &&
+    scopedActionReceipt &&
+    scopedActionReceipt.clientEventId === activeCase.clientEventId &&
+    scopedActionReceipt.driverId === activeDriverId &&
+    scopedActionReceipt.sessionEpoch === activeSessionEpoch
+      ? scopedActionReceipt.receipt
+      : null;
 
   if (!isProvisioned) {
     if (sessionLostWithSos || hasUndeliveredSosKeptThroughSignOut()) {
@@ -2118,11 +2518,14 @@ export default function DriverSosScreen() {
 
       <StatusChip activeCase={activeCase} browserOnline={browserOnline} />
 
-      <DriverRefreshMetadataBar refresh={readbackRefresh} />
+      <DriverRefreshMetadataBar refresh={visibleReadbackRefresh} />
 
       <DriverActionReceiptBanner
-        receipt={actionReceipt}
-        onDismiss={() => setActionReceipt(null)}
+        receipt={visibleActionReceipt}
+        onDismiss={() => {
+          sosScopedActionReceipt = null;
+          setScopedActionReceipt(null);
+        }}
       />
 
       {undeliveredAdvice ? (

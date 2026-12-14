@@ -44,7 +44,9 @@ import {
   DriverMatchingSuppressionBanner,
   DriverOpsInstructionList,
   DriverRefreshMetadataBar,
+  getUiRefreshRemainingFreshMs,
   isForwardedTaskActionAuthorized,
+  isUiRefreshStaleOrCached,
 } from "@/components/ops-instruction/driver-ops-instruction";
 import { AuthorityBanner, PlatformBadge } from "@/components/ui";
 import {
@@ -1233,6 +1235,15 @@ function DenseTaskRow({
   const deadlineLabel = formatRelativeDeadline(task.deadlineAt);
   const shortReference = formatShortReference(task.orderId);
 
+  const actionableRef = useRef(actionable);
+  actionableRef.current = actionable;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const onAcceptRef = useRef(onAccept);
+  onAcceptRef.current = onAccept;
+  const onRejectRef = useRef(onReject);
+  onRejectRef.current = onReject;
+
   const resetSwipe = () => {
     Animated.spring(translateX, {
       toValue: 0,
@@ -1255,13 +1266,13 @@ function DenseTaskRow({
         useNativeDriver: true,
       }),
     ]).start(({ finished }) => {
-      if (!finished) {
+      if (!finished || !actionableRef.current || busyRef.current) {
         return;
       }
       if (direction === "accept") {
-        onAccept();
+        onAcceptRef.current();
       } else {
-        onReject();
+        onRejectRef.current();
       }
     });
   };
@@ -1269,8 +1280,8 @@ function DenseTaskRow({
   const panResponder = useRef(
     PanResponder.create({
       onMoveShouldSetPanResponder: (_, gestureState) =>
-        actionable &&
-        !busy &&
+        actionableRef.current &&
+        !busyRef.current &&
         Math.abs(gestureState.dx) > 6 &&
         Math.abs(gestureState.dx) > Math.abs(gestureState.dy),
       onPanResponderGrant: () => {
@@ -1284,6 +1295,10 @@ function DenseTaskRow({
         translateX.setValue(clamped);
       },
       onPanResponderRelease: (_, gestureState) => {
+        if (!actionableRef.current || busyRef.current) {
+          resetSwipe();
+          return;
+        }
         if (gestureState.dx >= SWIPE_TRIGGER) {
           triggerAction("accept");
           return;
@@ -1419,10 +1434,29 @@ export default function JobsScreen() {
   const [selectedFilter, setSelectedFilter] = useState<TaskFilterValue>("all");
   const [layoutVariant, setLayoutVariant] = useState<LayoutVariant>("A");
   const [activeNotice, setActiveNotice] = useState<InlineNotice | null>(null);
-  const [submittingTaskId, setSubmittingTaskId] = useState<string | null>(null);
+  const [submittingTaskId, setSubmittingTaskIdState] = useState<string | null>(
+    null,
+  );
+  const submittingTaskIdRef = useRef<string | null>(null);
+  function setSubmittingTaskId(next: string | null) {
+    submittingTaskIdRef.current = next;
+    setSubmittingTaskIdState(next);
+  }
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
-  const [refreshMetadata, setRefreshMetadata] =
+  const [refreshMetadata, setRefreshMetadataState] =
     useState<UiRefreshMetadata | null>(null);
+  const refreshMetadataRef = useRef<UiRefreshMetadata | null>(null);
+  function setRefreshMetadata(
+    next:
+      | UiRefreshMetadata
+      | null
+      | ((current: UiRefreshMetadata | null) => UiRefreshMetadata | null),
+  ) {
+    const resolved =
+      typeof next === "function" ? next(refreshMetadataRef.current) : next;
+    refreshMetadataRef.current = resolved;
+    setRefreshMetadataState(resolved);
+  }
   const [opsInstructions, setOpsInstructions] = useState<
     DriverOpsInstruction[]
   >([]);
@@ -1432,7 +1466,29 @@ export default function JobsScreen() {
   const [actionReceipt, setActionReceipt] = useState<ActionReceipt | null>(
     null,
   );
-  const [usingCachedSnapshot, setUsingCachedSnapshot] = useState(false);
+  const [usingCachedSnapshot, setUsingCachedSnapshotState] = useState(false);
+  const usingCachedSnapshotRef = useRef(false);
+  function setUsingCachedSnapshot(next: boolean) {
+    usingCachedSnapshotRef.current = next;
+    setUsingCachedSnapshotState(next);
+  }
+  const [jobsRefreshOfflineLocked, setJobsRefreshOfflineLockedState] =
+    useState(false);
+  const jobsRefreshOfflineLockedRef = useRef(false);
+  function setJobsRefreshOfflineLocked(locked: boolean) {
+    jobsRefreshOfflineLockedRef.current = locked;
+    setJobsRefreshOfflineLockedState(locked);
+  }
+  const [, setRefreshFreshnessTick] = useState(0);
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
+  const [pendingForwardedReject, setPendingForwardedReject] = useState<{
+    taskId: string;
+    ownerDriverId: string | null;
+    sessionEpoch: number;
+    platformLabel: string;
+    externalOrderId: string | null;
+  } | null>(null);
   const [queuedCompletionTaskId, setQueuedCompletionTaskId] = useState<
     string | null
   >(null);
@@ -1481,6 +1537,8 @@ export default function JobsScreen() {
       setActiveNotice(null);
       setLastSyncedAt(null);
       setUsingCachedSnapshot(false);
+      setJobsRefreshOfflineLocked(false);
+      setPendingForwardedReject(null);
       setQueuedCompletionTaskId(null);
       setSubmittingTaskId(null);
       clearDriverJobsSnapshot({ advanceEpoch: true });
@@ -1612,6 +1670,9 @@ export default function JobsScreen() {
       const fetchedAt = new Date().toISOString();
       setLastSyncedAt(fetchedAt);
       setUsingCachedSnapshot(false);
+      setJobsRefreshOfflineLocked(
+        degraded || isUiRefreshStaleOrCached(nextRefresh, Date.now()),
+      );
       saveDriverJobsSnapshot(fetchedTasks, nextOrderMap, fetchedAt, {
         refresh: nextRefresh,
         opsInstructions: nextInstructions,
@@ -1632,6 +1693,7 @@ export default function JobsScreen() {
         setError(null);
         setLastSyncedAt(cached.fetchedAt);
         setUsingCachedSnapshot(true);
+        setJobsRefreshOfflineLocked(true);
         return;
       }
 
@@ -1642,6 +1704,7 @@ export default function JobsScreen() {
       setMatchingSuppressions([]);
       setFallbackMode(false);
       setUsingCachedSnapshot(false);
+      setJobsRefreshOfflineLocked(false);
       setError(() => () => getErrorMessage(nextError) || driverMessage("m0563"));
     }
   };
@@ -1712,17 +1775,137 @@ export default function JobsScreen() {
     usingCachedSnapshot && lastSyncedAt
       ? isDriverJobsSnapshotStale(lastSyncedAt)
       : false;
-  const offlineActionLocked = usingCachedSnapshot;
+  function isJobsActionLocked(
+    task?: UnifiedDriverTaskView | null,
+    nowMs: number = Date.now(),
+  ): boolean {
+    return (
+      usingCachedSnapshotRef.current ||
+      jobsRefreshOfflineLockedRef.current ||
+      isUiRefreshStaleOrCached(refreshMetadataRef.current, nowMs) ||
+      isUiRefreshStaleOrCached(task?.refresh, nowMs)
+    );
+  }
+  const nowForRenderMs = Date.now();
+  const baseRefreshLocked =
+    usingCachedSnapshot ||
+    jobsRefreshOfflineLocked ||
+    isUiRefreshStaleOrCached(refreshMetadata, nowForRenderMs);
+  const isTaskActionLocked = (task: UnifiedDriverTaskView) =>
+    baseRefreshLocked || isUiRefreshStaleOrCached(task.refresh, nowForRenderMs);
+
+  useEffect(() => {
+    const candidates: Array<UiRefreshMetadata | null | undefined> = [
+      refreshMetadata,
+      ...tasks.map((task) => task.refresh),
+    ];
+    let soonestMs: number | null = null;
+    const nowMs = Date.now();
+    for (const candidate of candidates) {
+      const remaining = getUiRefreshRemainingFreshMs(candidate, nowMs);
+      if (remaining !== null && (soonestMs === null || remaining < soonestMs)) {
+        soonestMs = remaining;
+      }
+    }
+    if (soonestMs === null) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setRefreshFreshnessTick((tick) => tick + 1);
+    }, soonestMs);
+    return () => clearTimeout(timer);
+  }, [refreshMetadata, tasks]);
+
+  useEffect(() => {
+    if (!pendingForwardedReject) {
+      return;
+    }
+    const target = tasks.find(
+      (task) => task.taskId === pendingForwardedReject.taskId,
+    );
+    const scope = getDriverJobsCacheScope();
+    if (
+      !target ||
+      scope.ownerDriverId !== pendingForwardedReject.ownerDriverId ||
+      scope.sessionEpoch !== pendingForwardedReject.sessionEpoch ||
+      isTaskActionLocked(target) ||
+      !isForwardedTaskActionAuthorized(target, "reject")
+    ) {
+      setPendingForwardedReject(null);
+    }
+  }, [
+    pendingForwardedReject,
+    tasks,
+    usingCachedSnapshot,
+    jobsRefreshOfflineLocked,
+    refreshMetadata,
+  ]);
+
+  function isTemporaryJobsActionError(actionError: unknown): boolean {
+    if (actionError instanceof TypeError) {
+      return true;
+    }
+    if (actionError instanceof Error && actionError.name === "AbortError") {
+      return true;
+    }
+    if (actionError && typeof actionError === "object") {
+      const status = (actionError as { statusCode?: unknown }).statusCode;
+      if (typeof status === "number") {
+        return status === 429 || status >= 500;
+      }
+    }
+    return false;
+  }
+
+  function requestForwardedReject(task: UnifiedDriverTaskView) {
+    if (
+      submittingTaskIdRef.current !== null ||
+      isJobsActionLocked(task, Date.now()) ||
+      !isForwardedTaskActionAuthorized(task, "reject")
+    ) {
+      return;
+    }
+    const scope = getDriverJobsCacheScope();
+    setPendingForwardedReject({
+      taskId: task.taskId,
+      ownerDriverId: scope.ownerDriverId,
+      sessionEpoch: scope.sessionEpoch,
+      platformLabel: getTaskPlatformName(task),
+      externalOrderId: task.externalOrderId ?? null,
+    });
+  }
+
+  async function confirmForwardedReject() {
+    if (!pendingForwardedReject || submittingTaskIdRef.current !== null) {
+      return;
+    }
+    const currentScope = getDriverJobsCacheScope();
+    const latestTask = tasksRef.current.find(
+      (item) => item.taskId === pendingForwardedReject.taskId,
+    );
+    if (
+      !latestTask ||
+      currentScope.ownerDriverId !== pendingForwardedReject.ownerDriverId ||
+      currentScope.sessionEpoch !== pendingForwardedReject.sessionEpoch ||
+      isJobsActionLocked(latestTask, Date.now()) ||
+      !isForwardedTaskActionAuthorized(latestTask, "reject")
+    ) {
+      setPendingForwardedReject(null);
+      return;
+    }
+    setPendingForwardedReject(null);
+    await handleSwipeAction(latestTask, "reject");
+  }
 
   async function handleSwipeAction(
     task: UnifiedDriverTaskView,
     action: SwipeActionDirection,
   ) {
-    if (submittingTaskId) {
+    if (submittingTaskIdRef.current !== null) {
       return;
     }
 
-    if (offlineActionLocked) {
+    if (isJobsActionLocked(task, Date.now())) {
       setActiveNotice({
         tone: "warn",
         title: cacheStale ? driverMessage("m2020") : driverMessage("m2017"),
@@ -1781,6 +1964,12 @@ export default function JobsScreen() {
       }
       if (!isCurrentAction()) return;
 
+      if (isTemporaryJobsActionError(actionError)) {
+        setJobsRefreshOfflineLocked(true);
+        setRefreshMetadata((current) =>
+          current ? { ...current, dataFreshness: "stale" } : current,
+        );
+      }
       setActiveNotice({
         tone: "danger",
         title: driverMessage("m0335"),
@@ -1789,6 +1978,8 @@ export default function JobsScreen() {
     } finally {
       if (jobsMountedRef.current) {
         setSubmittingTaskId(null);
+      } else {
+        submittingTaskIdRef.current = null;
       }
     }
   }
@@ -2012,7 +2203,7 @@ export default function JobsScreen() {
                   task={task}
                   order={orderMap[task.orderId] ?? null}
                   accepting={submittingTaskId === task.taskId}
-                  offlineLocked={offlineActionLocked}
+                  offlineLocked={isTaskActionLocked(task)}
                   onAccept={() => void handleSwipeAction(task, "accept")}
                   onOpen={() => openTripWorkspace(task.taskId)}
                 />
@@ -2051,10 +2242,10 @@ export default function JobsScreen() {
                 task={task}
                 order={orderMap[task.orderId] ?? null}
                 busy={submittingTaskId === task.taskId}
-                offlineLocked={offlineActionLocked}
+                offlineLocked={isTaskActionLocked(task)}
                 onOpen={() => openTripWorkspace(task.taskId)}
                 onAccept={() => void handleSwipeAction(task, "accept")}
-                onReject={() => void handleSwipeAction(task, "reject")}
+                onReject={() => requestForwardedReject(task)}
               />
             ))
           )}
@@ -2098,6 +2289,30 @@ export default function JobsScreen() {
         receipt={actionReceipt}
         onDismiss={() => setActionReceipt(null)}
       />
+      {pendingForwardedReject ? (
+        <Card title={driverMessage("m2093")}>
+          <Text style={styles.emptyBody}>{driverMessage("m2094")}</Text>
+          <View style={[styles.emptyActionRow, { gap: 8 }]}>
+            <Btn
+              variant="secondary"
+              size="sm"
+              disabled={submittingTaskId !== null}
+              onPress={() => setPendingForwardedReject(null)}
+            >
+              {driverMessage("m0839")}
+            </Btn>
+            <Btn
+              variant="primary"
+              size="sm"
+              danger
+              disabled={submittingTaskId !== null}
+              onPress={() => void confirmForwardedReject()}
+            >
+              {driverMessage("m2095")}
+            </Btn>
+          </View>
+        </Card>
+      ) : null}
       <DriverMatchingSuppressionBanner suppressions={matchingSuppressions} />
       <DriverOpsInstructionList
         instructions={opsInstructions}

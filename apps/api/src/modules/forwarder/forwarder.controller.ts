@@ -43,6 +43,8 @@ import { AuditNotificationService } from "../audit-notification/audit-notificati
 import {
   buildTaskAvailableActions,
   deriveDriverOpsInstructions,
+  doesMatchingSuppressionApply,
+  hasApplicableActiveMatchingSuppression,
   resolveAuditLogActorType,
 } from "../incident/driver-ops-instruction";
 import { RegulatoryRegistryService } from "../regulatory-registry/regulatory-registry.service";
@@ -96,13 +98,63 @@ export class ForwarderController {
     );
   }
 
+  private resolveOrderSuppressionScope(
+    orderId: string,
+    view?: UnifiedDriverTaskView | null,
+  ): { platformCode: string | null; serviceBucket: string | null } {
+    let order:
+      | {
+          platformCode?: string;
+          payload?: Record<string, unknown>;
+          authoritativeSnapshot?: Record<string, unknown>;
+        }
+      | null = null;
+    const serviceReads = this.forwarderService as unknown as {
+      getOrder?: (id: string) => {
+        platformCode?: string;
+        payload?: Record<string, unknown>;
+        authoritativeSnapshot?: Record<string, unknown>;
+      };
+    };
+    if (typeof serviceReads.getOrder === "function") {
+      try {
+        order = serviceReads.getOrder(orderId);
+      } catch {
+        order = null;
+      }
+    }
+    const rawBucket =
+      view?.orderSummary?.serviceBucket ??
+      (order?.payload?.serviceBucket as string | undefined) ??
+      (order?.authoritativeSnapshot?.serviceBucket as string | undefined) ??
+      null;
+    const serviceBucket =
+      view?.orderSummary?.serviceBucket ??
+      (rawBucket === "business_dispatch"
+        ? "business_dispatch"
+        : order
+          ? "standard_taxi"
+          : null);
+    return {
+      platformCode: view?.sourcePlatform ?? order?.platformCode ?? null,
+      serviceBucket,
+    };
+  }
+
   private enrichTaskView(
     view: UnifiedDriverTaskView,
     driverId: string,
     suppressions: readonly DriverMatchingSuppression[],
     identity: BootstrapRequestIdentity | null,
   ): UnifiedDriverTaskView {
-    const isSuppressed = suppressions.some((item) => item.status === "active");
+    const scopeTarget = this.resolveOrderSuppressionScope(view.taskId, view);
+    const isSuppressed = hasApplicableActiveMatchingSuppression(
+      suppressions,
+      scopeTarget,
+    );
+    const applicableSuppressions = suppressions.filter((item) =>
+      doesMatchingSuppressionApply(item, scopeTarget),
+    );
     const isDriverWriter = this.hasDriverWriteScope(identity);
     const availableActions = buildTaskAvailableActions(view, {
       isSuppressed,
@@ -110,7 +162,7 @@ export class ForwarderController {
     });
     const opsInstructions = deriveDriverOpsInstructions({
       driverId,
-      suppressions,
+      suppressions: applicableSuppressions,
       tasks: [view],
       audience: "driver",
     }).filter((inst) => !inst.taskId || inst.taskId === view.taskId);
@@ -247,8 +299,10 @@ export class ForwarderController {
       return { wasBroadcasted: false };
     }
 
-    const isSuppressed = matchingSuppressions.some(
-      (item) => item.status === "active",
+    const scopeTarget = this.resolveOrderSuppressionScope(taskId, currentView);
+    const isSuppressed = hasApplicableActiveMatchingSuppression(
+      matchingSuppressions,
+      scopeTarget,
     );
     const isDriverWriter = this.hasDriverWriteScope(identity);
     const availableActions = buildTaskAvailableActions(
@@ -542,8 +596,69 @@ export class ForwarderController {
     @Headers("x-request-id") requestId?: string,
   ) {
     await this.regulatoryRegistryService?.prepareMatchingSuppressions?.();
+    let effectiveCommand = command;
+    if (
+      this.regulatoryRegistryService &&
+      typeof this.regulatoryRegistryService.hasActiveMatchingSuppression ===
+        "function"
+    ) {
+      const scopeTarget = this.resolveOrderSuppressionScope(orderId);
+      if (scopeTarget.platformCode) {
+        const nowMs = Date.now();
+        if (command.candidateDriverIds.length > 0) {
+          const filteredCandidates = command.candidateDriverIds.filter(
+            (candidateDriverId) =>
+              !this.regulatoryRegistryService!.hasActiveMatchingSuppression(
+                candidateDriverId,
+                nowMs,
+                scopeTarget,
+              ),
+          );
+          if (filteredCandidates.length === 0) {
+            throw new ApiRequestError(
+              HttpStatus.BAD_REQUEST,
+              "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+              "Forwarded order broadcast requires at least one locally eligible driver.",
+              { orderId },
+            );
+          }
+          effectiveCommand = {
+            ...command,
+            candidateDriverIds: filteredCandidates,
+          };
+        } else if (
+          typeof this.regulatoryRegistryService.getEligibleCandidates ===
+          "function"
+        ) {
+          const eligibleForPlatform = this.regulatoryRegistryService
+            .getEligibleCandidates(
+              (scopeTarget.serviceBucket as "standard_taxi" | "business_dispatch") ??
+                "standard_taxi",
+              null,
+              { platformCode: scopeTarget.platformCode },
+            )
+            .map((candidate) => candidate.driverId);
+          if (eligibleForPlatform.length === 0) {
+            throw new ApiRequestError(
+              HttpStatus.BAD_REQUEST,
+              "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+              "Forwarded order broadcast requires at least one locally eligible driver.",
+              { orderId },
+            );
+          }
+          effectiveCommand = {
+            ...command,
+            candidateDriverIds: eligibleForPlatform,
+          };
+        }
+      }
+    }
     return toApiSuccessEnvelope(
-      await this.forwarderService.broadcastOrder(orderId, command, requestId),
+      await this.forwarderService.broadcastOrder(
+        orderId,
+        effectiveCommand,
+        requestId,
+      ),
       requestId,
     );
   }

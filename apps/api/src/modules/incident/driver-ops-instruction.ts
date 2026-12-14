@@ -114,6 +114,74 @@ function parseJsonRecord(raw: unknown): Record<string, unknown> | null {
   return null;
 }
 
+export interface MatchingSuppressionScopeTarget {
+  platformCode?: string | null;
+  serviceBucket?: string | null;
+}
+
+function normalizeSuppressionScopeValue(
+  value: string | null | undefined,
+): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed ? trimmed : null;
+}
+
+/**
+ * Evaluates whether a suppression's `(platformCode, serviceBucket)` scope
+ * applies to a dispatch/action target. Unscoped (`null`) dimensions apply
+ * globally (e.g., `incident_hold` / `DRIVER_ON_LEAVE`). Scoped dimensions
+ * apply only when the target matches that exact platform or serviceBucket.
+ */
+export function doesMatchingSuppressionApply(
+  suppression: {
+    platformCode?: string | null;
+    serviceBucket?: string | null;
+  },
+  target?: MatchingSuppressionScopeTarget,
+): boolean {
+  const suppressionPlatform = normalizeSuppressionScopeValue(
+    suppression.platformCode,
+  );
+  const targetPlatform = normalizeSuppressionScopeValue(target?.platformCode);
+  if (suppressionPlatform !== null) {
+    if (targetPlatform === null || targetPlatform !== suppressionPlatform) {
+      return false;
+    }
+  }
+
+  const suppressionBucket = normalizeSuppressionScopeValue(
+    suppression.serviceBucket,
+  );
+  const targetBucket = normalizeSuppressionScopeValue(target?.serviceBucket);
+  if (suppressionBucket !== null) {
+    if (targetBucket === null || targetBucket !== suppressionBucket) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export function hasApplicableActiveMatchingSuppression(
+  suppressions: readonly DriverMatchingSuppression[],
+  target?: MatchingSuppressionScopeTarget,
+  nowMs: number = Date.now(),
+): boolean {
+  return suppressions.some((item) => {
+    if (item.status !== "active") {
+      return false;
+    }
+    if (item.expiresAt) {
+      const expiresMs = Date.parse(item.expiresAt);
+      if (!Number.isNaN(expiresMs) && expiresMs <= nowMs) {
+        return false;
+      }
+    }
+    return doesMatchingSuppressionApply(item, target);
+  });
+}
+
 export function isPersistedSuppressionNotYetEffective(
   row: Pick<
     PersistedDriverMatchingSuppression,

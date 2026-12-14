@@ -1164,5 +1164,181 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
       expect(afterDriver.dispatchEligible).toBe(true);
       expect(afterDriver.matchingSuppression).toBeUndefined();
     });
+
+    it("does not block DRTS owned task accept or global driver eligibility on single-platform (grab_taiwan) suppression, while enforcing serviceBucket and global incident_hold (R4-G)", async () => {
+      const future = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      let dbRows: Array<Record<string, unknown>> = [
+        {
+          source_incident_id: "EXT-GRAB-1",
+          driver_id: "drv-owned-r4g",
+          active: true,
+          reason_code: "external_platform_suspension",
+          expires_at: future,
+          lifted_at: null,
+          updated_at: "2026-12-14T00:00:00.000Z",
+          record: {
+            sourceIncidentId: "EXT-GRAB-1",
+            driverId: "drv-owned-r4g",
+            active: true,
+            reasonCode: "external_platform_suspension",
+            platformCode: "grab_taiwan",
+            expiresAt: future,
+            liftedAt: null,
+          },
+        },
+      ];
+      const registryRepoStub = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async (driverId?: string) =>
+          !driverId || driverId === "drv-owned-r4g" ? dbRows : [],
+      };
+      const auditService = new AuditNotificationService();
+      const registry = new RegulatoryRegistryService(
+        undefined,
+        auditService,
+        new DriverProfileService(auditService),
+        registryRepoStub as never,
+      );
+      await registry.prepareMatchingSuppressions("drv-owned-r4g");
+
+      expect(
+        registry.hasActiveMatchingSuppression("drv-owned-r4g", Date.now()),
+      ).toBe(false);
+      expect(
+        registry.hasActiveMatchingSuppression("drv-owned-r4g", Date.now(), {
+          platformCode: "grab_taiwan",
+        }),
+      ).toBe(true);
+      expect(
+        registry.hasActiveMatchingSuppression("drv-owned-r4g", Date.now(), {
+          platformCode: "drts",
+        }),
+      ).toBe(false);
+
+      const sampleOwnedTask = {
+        taskId: "task-r4g-1",
+        orderId: "ord-r4g-1",
+        dispatchJobId: "job-r4g-1",
+        assignmentId: "asn-r4g-1",
+        driverId: "drv-owned-r4g",
+        vehicleId: "veh-1",
+        sourcePlatform: null,
+        routeProvided: false,
+        waypoints: [],
+        status: "pending_acceptance",
+        acceptedAt: null,
+        departedAt: null,
+        arrivedPickupAt: null,
+        startedAt: null,
+        completedAt: null,
+        actualDistanceKm: null,
+        actualDurationSec: null,
+        fare: null,
+        proof: null,
+        updatedAt: "2026-12-14T00:00:00.000Z",
+      };
+      const ownedServiceStub = {
+        prepareOrderAction: vi.fn().mockResolvedValue(undefined),
+        getDriverTask: () => sampleOwnedTask,
+        getDriverTaskForRead: async () => sampleOwnedTask,
+        getOrderForRead: async () => ({
+          orderId: "ord-r4g-1",
+          serviceBucket: "point_to_point",
+        }),
+        acceptDriverTask: async () => ({
+          taskId: "task-r4g-1",
+          orderId: "ord-r4g-1",
+          driverId: "drv-owned-r4g",
+          status: "accepted",
+          updatedAt: "2026-12-14T00:00:01.000Z",
+        }),
+      };
+      const ownedController = new OwnedMobilityController(
+        ownedServiceStub as never,
+        {} as never,
+        undefined,
+        auditService,
+        undefined,
+        registry,
+      );
+
+      const taskEnvelope = await ownedController.getDriverTask(
+        "task-r4g-1",
+        makeDriverIdentity("drv-owned-r4g"),
+        "req-r4g-owned-get",
+      );
+      expect(
+        taskEnvelope.data.availableActions?.find((a) => a.action === "accept"),
+      ).toMatchObject({ action: "accept", enabled: true });
+
+      const acceptedOwned = await ownedController.acceptDriverTask(
+        "task-r4g-1",
+        {},
+        makeDriverIdentity("drv-owned-r4g"),
+        "req-r4g-owned-acc",
+      );
+      expect(acceptedOwned.data.status).toBe("accepted");
+
+      // Matching serviceBucket suppression (drts + point_to_point) MUST block; non-matching bucket MUST NOT
+      dbRows = [
+        {
+          source_incident_id: "BUCKET-HOLD-1",
+          driver_id: "drv-owned-r4g",
+          active: true,
+          reason_code: "manual_ops_hold",
+          expires_at: future,
+          lifted_at: null,
+          updated_at: "2026-12-14T00:00:00.000Z",
+          record: {
+            sourceIncidentId: "BUCKET-HOLD-1",
+            driverId: "drv-owned-r4g",
+            active: true,
+            reasonCode: "manual_ops_hold",
+            serviceBucket: "charter",
+            expiresAt: future,
+            liftedAt: null,
+          },
+        },
+      ];
+      const allowedOtherBucket = await ownedController.acceptDriverTask(
+        "task-r4g-1",
+        {},
+        makeDriverIdentity("drv-owned-r4g"),
+        "req-r4g-owned-other-bucket",
+      );
+      expect(allowedOtherBucket.data.status).toBe("accepted");
+
+      dbRows = [
+        {
+          source_incident_id: "BUCKET-HOLD-2",
+          driver_id: "drv-owned-r4g",
+          active: true,
+          reason_code: "manual_ops_hold",
+          expires_at: future,
+          lifted_at: null,
+          updated_at: "2026-12-14T00:00:00.000Z",
+          record: {
+            sourceIncidentId: "BUCKET-HOLD-2",
+            driverId: "drv-owned-r4g",
+            active: true,
+            reasonCode: "manual_ops_hold",
+            serviceBucket: "point_to_point",
+            expiresAt: future,
+            liftedAt: null,
+          },
+        },
+      ];
+      await expect(
+        ownedController.acceptDriverTask(
+          "task-r4g-1",
+          {},
+          makeDriverIdentity("drv-owned-r4g"),
+          "req-r4g-owned-same-bucket",
+        ),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "MATCHING_SUPPRESSED",
+      });
+    });
   });
 });

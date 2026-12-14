@@ -8367,6 +8367,18 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "關閉",
     en: "Dismiss",
   },
+  m2093: {
+    zhTW: "確認婉拒平台訂單",
+    en: "Confirm declining platform order",
+  },
+  m2094: {
+    zhTW: "確認要婉拒這筆外部平台訂單嗎？婉拒後將無法再接受此筆派單。",
+    en: "Decline this external platform offer? Once declined, it will no longer be available to accept.",
+  },
+  m2095: {
+    zhTW: "確認婉拒",
+    en: "Confirm decline",
+  },
 } as const;
 
 export type DriverMessageKey = keyof typeof DRIVER_UI_MESSAGES;
