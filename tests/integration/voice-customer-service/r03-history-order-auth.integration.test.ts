@@ -101,6 +101,7 @@ const MIGRATIONS = [
   "V0121__voice_callback_create_receipt.sql",
   "V0122__voice_contact_role_revision.sql",
   "V0125__voice_recording_continuation_event.sql",
+  "V0136__callcenter_ai_assist.sql",
   "V0146__voice_pbx_admission_stop.sql",
   "V0147__voice_continuous_llm_multi_task.sql",
 ] as const;
