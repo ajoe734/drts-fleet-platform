@@ -470,6 +470,23 @@ class DiskGuardTests(unittest.TestCase):
                 self.assertEqual((dirty / "a").read_bytes(), b"local")
 
     @unittest.skipUnless(os.name == "posix", "requires symbolic links")
+    def test_symlink_target_must_survive_in_saved_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, dirty, clean, previous = self._archive_tick_fixture(Path(tmpdir))
+            (dirty / "link").symlink_to("first")
+            write_text = Path.write_text
+
+            def corrupt_target(path, data, **kwargs):
+                if path.name == "manifest.json":
+                    data = data.replace('"target": "first"', '"target": "wrong"')
+                return write_text(path, data, **kwargs)
+
+            with mock.patch.object(Path, "write_text", corrupt_target):
+                error = self._assert_archive_failure_isolated(config, dirty, clean, previous)
+            self.assertIn("manifest.json", error)
+            self.assertEqual(os.readlink(dirty / "link"), "first")
+
+    @unittest.skipUnless(os.name == "posix", "requires symbolic links")
     def test_archive_root_loop_does_not_stop_dispatch_or_prune_prior_archive(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             config, dirty, clean, previous = self._archive_tick_fixture(Path(tmpdir))
@@ -487,6 +504,28 @@ class DiskGuardTests(unittest.TestCase):
             self.assertEqual((dirty / "a").read_bytes(), b"local")
             self.assertEqual((previous / "files" / "a").read_bytes(), b"prior")
             self.assertEqual(os.readlink(loop), "loop")
+
+    @unittest.skipUnless(os.name == "posix", "requires symbolic links")
+    def test_archive_root_cannot_normalize_a_loop_away_and_prune_its_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, dirty, clean, previous = self._archive_tick_fixture(Path(tmpdir))
+            (dirty / "a").write_bytes(b"local")
+            unrelated = Path(tmpdir) / "unrelated"
+            old = unrelated / "old"
+            old.mkdir(parents=True)
+            (old / "data").write_bytes(b"keep")
+            os.utime(old, (1, 1))
+            loop = unrelated / "loop"
+            loop.symlink_to("loop")
+            settings = config["supervisor"]["worker_workspace_cleanup"]
+            settings["archive_root"] = str(loop / "..")
+            with self.subTest(operation="cleanup"):
+                self._assert_archive_failure_isolated(config, dirty, clean, previous)
+            with self.subTest(operation="prune"):
+                self.assertEqual(worktree_maintenance._prune_worktree_archive(settings),
+                                 {"removed": 0, "freed_bytes": 0})
+                self.assertEqual((old / "data").read_bytes(), b"keep")
+                self.assertEqual(set(unrelated.iterdir()), {old, loop})
 
     @unittest.skipUnless(os.name == "posix", "requires symbolic links")
     def test_valid_archive_root_symlink_supports_cleanup_and_pruning(self) -> None:
