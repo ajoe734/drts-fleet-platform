@@ -1,6 +1,10 @@
 import { muLawToPcm16 } from "./audio-codec";
 
 const FRAME = 160; // 20 ms of mono G.711 μ-law at 8 kHz
+const MIN_INPUT = FRAME / 2;
+// Extra samples inserted between responses in #append, including the
+// duplicate tail used to check the contiguous transition.
+const RESPONSE_BOUNDARY = 4 * FRAME;
 const MAX_SAMPLES = 30 * 8_000;
 // Keep a short, fixed suffix of actual output before each prompt. This
 // includes earlier renderings, even if no ordinary response followed them.
@@ -33,6 +37,121 @@ function explainedEnergy(
   if (residualPower <= 0) return first;
   const residualDot = zy - (xz * xy) / xx;
   return first + (residualDot * residualDot) / residualPower;
+}
+
+// Two of three comparable independent paths explain roughly 2/3 of the
+// energy. Allow some cancellation when screening for a third path. This is
+// a search threshold only, never sufficient to declare an echo.
+const PAIR_SCREEN = 0.75 ** 2;
+
+// Keep the fast pair scan intact so a definite replay takes precedence
+// over an earlier ambiguous fit. Only unresolved pairs need a third path.
+class ReflectionCandidates {
+  #pairs: [number, number][] = [];
+  #uncertain = false;
+
+  constructor(private readonly clippedHead: number) {}
+
+  consider(a: number, b: number, fit: number, variance: number) {
+    if (this.#uncertain || fit < PAIR_SCREEN * variance) return;
+    // A ring eviction is not a silence boundary. Do not build additional
+    // paths out of zero padding before an incomplete history fragment (or
+    // its contiguous tail copy). Definite matches were checked above and
+    // the original short-delay uncertainty check still applies.
+    const head = a >= RESPONSE_BOUNDARY ? RESPONSE_BOUNDARY + FRAME : FRAME;
+    if (this.clippedHead && a < head && b < head + this.clippedHead) {
+      if (b - a <= MAX_REFLECTION_DELAY && fit >= AMBIGUOUS_SQUARED * variance)
+        this.#uncertain = true;
+      return;
+    }
+    if (fit >= AMBIGUOUS_SQUARED * variance) {
+      this.#uncertain = true;
+      return;
+    }
+    if (a === b) return;
+    // Bound storage independently of the number of periodic matches.
+    if (this.#pairs.length >= 128) {
+      this.#uncertain = true;
+      return;
+    }
+    this.#pairs.push([a, b]);
+  }
+
+  resolve(
+    pcm: Int16Array,
+    length: number,
+    input: Int16Array,
+    sum: number,
+    variance: number,
+    remaining: number,
+  ): boolean | undefined {
+    if (this.#uncertain) return undefined;
+    const n = input.length;
+    for (const [a, b] of this.#pairs) {
+      // All three paths come from a single interval of at most 30 ms.
+      // The third copy can precede, follow, or lie between the other two.
+      const first = Math.max(FRAME - n + 1, b - MAX_EXTENDED_REFLECTION_DELAY);
+      const last = Math.min(
+        FRAME + length - 1,
+        a + MAX_EXTENDED_REFLECTION_DELAY,
+      );
+      // Five products per sample for the pair, four per trial copy.
+      const trials = last - first + 1 - 2; // exclude a and b
+      remaining -= n * (5 + 4 * trials);
+      if (remaining < 0) return undefined;
+      let sx = 0,
+        sz = 0,
+        xx = 0,
+        zz = 0,
+        xy = 0,
+        zy = 0,
+        xz = 0;
+      for (let i = 0; i < n; i++) {
+        const x = pcm[a + i]!,
+          z = pcm[b + i]!;
+        sx += x;
+        sz += z;
+        xx += x * x;
+        zz += z * z;
+        xy += x * input[i]!;
+        zy += z * input[i]!;
+        xz += x * z;
+      }
+      xx -= (sx * sx) / n;
+      if (xx <= 0) continue;
+      xy -= (sx * sum) / n;
+      xz -= (sx * sz) / n;
+      // Remove x from y, z and each trial w. The remaining two-column
+      // least-squares fit then gives the additional energy explained by z,w.
+      const base = (xy * xy) / xx;
+      zz -= (sz * sz) / n + (xz * xz) / xx;
+      zy -= (sz * sum) / n + (xz * xy) / xx;
+      for (let c = first; c <= last; c++) {
+        if (c === a || c === b) continue;
+        let sw = 0,
+          ww = 0,
+          wx = 0,
+          wz = 0,
+          wy = 0;
+        for (let i = 0; i < n; i++) {
+          const w = pcm[c + i]!;
+          sw += w;
+          ww += w * w;
+          wx += w * pcm[a + i]!;
+          wz += w * pcm[b + i]!;
+          wy += w * input[i]!;
+        }
+        wx -= (sw * sx) / n;
+        ww -= (sw * sw) / n + (wx * wx) / xx;
+        wy -= (sw * sum) / n + (wx * xy) / xx;
+        wz -= (sw * sz) / n + (wx * xz) / xx;
+        const fit = base + explainedEnergy(zz, zy, ww, wy, wz);
+        if (fit >= MATCH_SQUARED * variance) return true;
+        if (fit >= AMBIGUOUS_SQUARED * variance) return undefined;
+      }
+    }
+    return false;
+  }
 }
 
 // Use the sums of adjacent pairs to screen long 20 ms frames. The squared
@@ -134,7 +253,9 @@ export class RecentCarrierAudio {
   }
 
   beginReadback(): ConfirmationEchoReference {
-    return new ConfirmationEchoReference(this.#responses());
+    const clipped =
+      this.#length === HISTORY_SAMPLES && !this.#starts[this.#next];
+    return new ConfirmationEchoReference(this.#responses(), clipped);
   }
 
   *#responses(): Generator<Uint8Array> {
@@ -181,9 +302,12 @@ export class ConfirmationEchoReference {
   #disposed = false;
   #lastResponseId: string | symbol | undefined;
   #responseStart = 0;
+  #clippedHead = 0;
 
-  constructor(previousResponses: Iterable<Uint8Array> = []) {
+  constructor(previousResponses: Iterable<Uint8Array> = [], clipped = false) {
     for (const response of previousResponses) {
+      if (!this.#length && clipped && response.length < MIN_INPUT)
+        this.#clippedHead = response.length;
       if (!this.#append(Symbol(), response)) break;
     }
     // Only recordSent on this playback can set #audible. The prefix has
@@ -233,7 +357,7 @@ export class ConfirmationEchoReference {
     // padded edges and the contiguous transition in the same bounded scan:
     //   ... tail | silence | head | silence | tail | full new response
     const boundary = this.#length > 0 && responseId !== this.#lastResponseId;
-    const extra = boundary ? 4 * FRAME : 0;
+    const extra = boundary ? RESPONSE_BOUNDARY : 0;
     if (
       this.#disposed ||
       !(chunk instanceof Uint8Array) ||
@@ -272,7 +396,7 @@ export class ConfirmationEchoReference {
       this.#disposed ||
       !this.#audible ||
       !(input instanceof Int16Array) ||
-      input.length < 80 ||
+      input.length < MIN_INPUT ||
       input.length > FRAME
     )
       return undefined;
@@ -314,8 +438,7 @@ export class ConfirmationEchoReference {
       middleSum = sum;
       middleVariance = variance;
     }
-    const minExplained = middleVariance - (1 - AMBIGUOUS_SQUARED) * variance;
-    const matchExplained = middleVariance - (1 - MATCH_SQUARED) * variance;
+    const minExplained = middleVariance - (1 - PAIR_SCREEN) * variance;
 
     const reference = this.#samples;
     const last = FRAME + this.#length - 1;
@@ -336,7 +459,7 @@ export class ConfirmationEchoReference {
     let refPower = 0;
     let lastNonzero = Infinity;
     let remaining = MAX_SAMPLE_PRODUCTS;
-    let ambiguous = false;
+    const candidates = new ReflectionCandidates(this.#clippedHead);
     for (let start = last; start > FRAME - n; start--) {
       const left = start + trim;
       const right = left + middle;
@@ -369,7 +492,6 @@ export class ConfirmationEchoReference {
       const inversePower = xx > 0 ? 1 / xx : 0;
       const slope = xy * inversePower;
       const needed = minExplained - slope * xy;
-      const extendedNeeded = matchExplained - slope * xy;
       remaining -= limit;
       if (remaining < 0) return undefined;
       const edge = (start % middle) * size;
@@ -388,16 +510,15 @@ export class ConfirmationEchoReference {
         const xz = product - mean * sums[other]!;
         const residualPower = variances[other]! - xz * xz * inversePower;
         const residualDot = covariances[other]! - slope * xz;
-        const dNeeded = d <= MAX_REFLECTION_DELAY ? needed : extendedNeeded;
         if (
-          dNeeded <= 0 ||
+          needed <= 0 ||
           (residualPower > 0 &&
-            residualDot * residualDot >= dNeeded * residualPower)
+            residualDot * residualDot >= needed * residualPower)
         ) {
           matchedDelays[matchCount++] = d;
         }
       }
-      if (needed > 0 && extendedNeeded > 0 && matchCount === 0) continue;
+      if (needed > 0 && matchCount === 0) continue;
       for (let m = needed <= 0 ? -1 : 0; m < matchCount; m++) {
         const d = m < 0 ? 0 : matchedDelays[m]!;
         const other = index + d;
@@ -432,11 +553,17 @@ export class ConfirmationEchoReference {
           mix - (sx * sz) / n,
         );
         if (fit >= MATCH_SQUARED * variance) return true;
-        if (d <= MAX_REFLECTION_DELAY && fit >= AMBIGUOUS_SQUARED * variance)
-          ambiguous = true;
+        candidates.consider(start, start + d, fit, variance);
       }
     }
-    return ambiguous ? undefined : false;
+    return candidates.resolve(
+      this.#samples,
+      this.#length,
+      input,
+      sum,
+      variance,
+      remaining,
+    );
   }
 
   // Full frames on long readbacks use a projection to exclude impossible
@@ -456,9 +583,8 @@ export class ConfirmationEchoReference {
       power += sample * sample;
     }
     const projected = power - (sum * sum) / HALF;
-    const near = projected - 2 * (1 - AMBIGUOUS_SQUARED) * variance;
-    const far = projected - 2 * (1 - MATCH_SQUARED) * variance;
-    if (near <= 0) return undefined;
+    const minExplained = projected - 2 * (1 - PAIR_SCREEN) * variance;
+    if (minExplained <= 0) return undefined;
     const strengths = new Float64Array(count);
     const maxima = new Float64Array(Math.ceil(count / BLOCK) + 1);
     const sums = new Float64Array(count);
@@ -467,7 +593,7 @@ export class ConfirmationEchoReference {
     const edges = new Float64Array(FRAME * MAX_REFLECTION_DELAY);
     const cross = new Float64Array(2 * MAX_REFLECTION_DELAY);
     let remaining = MAX_SAMPLE_PRODUCTS;
-    let ambiguous = false;
+    const candidates = new ReflectionCandidates(this.#clippedHead);
     const verify = (end: number, d: number) => {
       remaining -= FRAME * 5;
       if (remaining < 0) return undefined;
@@ -497,8 +623,7 @@ export class ConfirmationEchoReference {
         mix - (sx * sz) / FRAME,
       );
       if (fit >= MATCH_SQUARED * variance) return true;
-      if (d <= MAX_REFLECTION_DELAY && fit >= AMBIGUOUS_SQUARED * variance)
-        ambiguous = true;
+      candidates.consider(end + 1 - d, end + 1, fit, variance);
       return false;
     };
     // Scan from the end. A short replay at the trailing edge can still be
@@ -524,11 +649,11 @@ export class ConfirmationEchoReference {
           xy += (pcm[first + 2 * i]! + pcm[first + 2 * i + 1]!) * y[i]!;
         xy -= (sx * sum) / HALF;
         dots[end] = xy;
-        const strength = Math.abs(xy) / Math.sqrt(xx * far);
+        const strength = Math.abs(xy) / Math.sqrt(xx * minExplained);
         strengths[end] = strength;
         const index = Math.floor(end / BLOCK);
         maxima[index] = Math.max(maxima[index]!, strength);
-        if (xy * xy >= near * xx) {
+        if (xy * xy >= minExplained * xx) {
           const result = verify(end, 0);
           if (result !== false) return result;
         }
@@ -553,7 +678,7 @@ export class ConfirmationEchoReference {
         if (xx === 0 || energies[j] === 0) continue;
         const xz = mix - (sx * sums[j]!) / HALF;
         const fit = explainedEnergy(xx, xy, energies[j]!, dots[j]!, xz);
-        if (fit >= near) {
+        if (fit >= minExplained) {
           const result = verify(j, d);
           if (result !== false) return result;
         }
@@ -618,7 +743,7 @@ export class ConfirmationEchoReference {
             Math.max((xy * xy) / xx, (zy * zy) / zz) >= PEAK_MIN_R2 * projected;
           if (
             (significant && xz * xz >= (1 - 1e-10) * xx * zz) ||
-            explainedEnergy(xx, xy, zz, zy, xz) >= far
+            explainedEnergy(xx, xy, zz, zy, xz) >= minExplained
           ) {
             const result = verify(end, d);
             if (result !== false) return result;
@@ -626,7 +751,14 @@ export class ConfirmationEchoReference {
         }
       }
     }
-    return ambiguous ? undefined : false;
+    return candidates.resolve(
+      this.#samples,
+      this.#length,
+      input,
+      sum,
+      variance,
+      remaining,
+    );
   }
 
   /** Retirement is permanent, including for late onTransmitted callbacks. */

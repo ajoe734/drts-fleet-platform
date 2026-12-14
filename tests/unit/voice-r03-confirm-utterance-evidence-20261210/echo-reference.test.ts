@@ -74,6 +74,32 @@ describe("per-playback G.711 confirmation echo reference", () => {
     next.dispose();
   });
 
+  it("keeps definite echoes of a clipped history tail and screens the entire new readback", () => {
+    const history = new RecentCarrierAudio();
+    history.recordSent("old", prompt.subarray(0, frame));
+    history.recordSent("silence", new Uint8Array(3 * 8000 - 63).fill(0xff));
+    const ref = history.beginReadback();
+    const current = readFileSync(
+      "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+    ).subarray(0, 4800);
+    try {
+      for (let i = 0; i < current.length; i += frame)
+        ref.recordSent(current.subarray(i, i + frame));
+      const clipped = new Int16Array(frame);
+      clipped.set(sent.subarray(frame - 63, frame), 32);
+      expect(ref.isLikelyEcho(clipped)).toBe(true);
+      for (const packet of threePathEcho([current], current.length)) {
+        expect(ref.isLikelyEcho(muLawToPcm16(packet))).not.toBe(false);
+      }
+      expect(ref.isLikelyEcho(muLawToPcm16(makeSpeechMuLawFrame(329)))).toBe(
+        false,
+      );
+    } finally {
+      ref.dispose();
+      history.clear();
+    }
+  });
+
   it("preserves reflected and contiguous echoes across prior output and the new prompt", () => {
     const history = new RecentCarrierAudio();
     const earlier = prompt.slice();
@@ -133,6 +159,39 @@ describe("per-playback G.711 confirmation echo reference", () => {
     }
     expect(ref.isLikelyEcho(caller)).toBe(false);
     ref.dispose();
+  });
+
+  it("fits three delayed broadband copies even when a pair alone is below the ambiguity threshold", () => {
+    let seed = 13;
+    const audio = pcm16ToMuLaw(
+      Int16Array.from({ length: 1600 }, () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed >>> 18) - 8192;
+      }),
+    );
+    const played = muLawToPcm16(audio);
+    const ref = referenceFor(audio);
+    try {
+      for (const [start, first, second, gain] of [
+        [301, 32, 138, -1],
+        [606, 67, 223, 1],
+        [1094, 75, 239, 1],
+      ] as const) {
+        const echo = pcm16ToMuLaw(
+          Int16Array.from({ length: frame }, (_, i) => {
+            const k = start + i;
+            return Math.round(
+              0.4 *
+                (played[k]! + gain * played[k - first]! + played[k - second]!),
+            );
+          }),
+        );
+        expect(ref.isLikelyEcho(muLawToPcm16(echo))).toBe(true);
+      }
+      expect(ref.isLikelyEcho(caller)).toBe(false);
+    } finally {
+      ref.dispose();
+    }
   });
 
   it("covers adjacent responses with or without a silent boundary, even when the first delta is short", () => {
