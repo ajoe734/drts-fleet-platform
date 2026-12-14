@@ -2022,12 +2022,14 @@ describe("ForwarderService", () => {
       registry,
       auditNotificationService,
     );
+    const listEligibleSupplySpy = vi.spyOn(
+      vehicleEligibilityService,
+      "listEligibleSupply",
+    );
     const service = new ForwarderService(
       registry,
       auditNotificationService,
       [new GrabTaiwanAdapter()],
-      undefined,
-      undefined,
       undefined,
       undefined,
       vehicleEligibilityService,
@@ -2044,6 +2046,7 @@ describe("ForwarderService", () => {
       { candidateDriverIds: [] },
     );
     expect(allowedBroadcast.candidateDriverIds).toContain("drv-demo-001");
+    expect(listEligibleSupplySpy).toHaveBeenCalledTimes(1);
 
     // Switching the suppression to grab_taiwan blocks broadcast for drv-demo-001
     dbRows = [
@@ -2077,5 +2080,35 @@ describe("ForwarderService", () => {
         }),
       }),
     });
+    expect(listEligibleSupplySpy).toHaveBeenCalledTimes(2);
+
+    // Fallback path without VehicleEligibilityService calls RegulatoryRegistryService.getEligibleCandidates
+    const getEligibleCandidatesSpy = vi.spyOn(
+      registry,
+      "getEligibleCandidates",
+    );
+    const fallbackService = new ForwarderService(
+      registry,
+      auditNotificationService,
+      [new GrabTaiwanAdapter()],
+    );
+    await fallbackService.onModuleInit();
+    const fallbackOrder = await fallbackService.ingestExternalOrder({
+      platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+      externalOrderId: "grab-r6i-fallback",
+      payload: { serviceBucket: "standard_taxi" },
+    });
+    await expect(
+      fallbackService.broadcastOrder(fallbackOrder.mirrorOrderId, {
+        candidateDriverIds: ["drv-demo-001"],
+      }),
+    ).rejects.toMatchObject({
+      response: expect.objectContaining({
+        error: expect.objectContaining({
+          code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+        }),
+      }),
+    });
+    expect(getEligibleCandidatesSpy).toHaveBeenCalledTimes(1);
   });
 });

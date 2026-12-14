@@ -892,14 +892,14 @@ describe("driver-sos-outbox", () => {
           {
             id: "att-1",
             uri: "file:///tmp/photo.jpg",
-            name: "photo.jpg",
+            fileName: "photo.jpg",
             mimeType: "image/jpeg",
-            sizeBytes: 123,
-            uploadState: "pending" as const,
-            objectKey: null,
-            attachmentId: null,
+            fileSize: 123,
+            addedAt: "2026-07-20T09:00:00.000Z",
+            uploadState: "local" as const,
+            serverAttachmentId: null,
             scanStatus: null,
-            error: null,
+            lastError: null,
           },
         ],
       };
@@ -950,6 +950,117 @@ describe("driver-sos-outbox", () => {
         "ops-duty-1",
       );
       expect(finalStored.attachments).toHaveLength(1);
+    });
+
+    it("monotonically preserves confirmed attachment serverAttachmentId/scanStatus and duty ack in reverse write order (R6-D)", async () => {
+      const createDeferred = <T,>() => {
+        let resolve!: (value: T | PromiseLike<T>) => void;
+        const promise = new Promise<T>((res) => {
+          resolve = res;
+        });
+        return { promise, resolve };
+      };
+      const store = new Map<string, string>();
+      const delayedDutyWrite = createDeferred<void>();
+      const dutyWriteReached = createDeferred<void>();
+      let pauseFirstDuty = true;
+
+      vi.mocked(SecureStore.getItemAsync).mockImplementation(
+        async (key) => store.get(key) ?? null,
+      );
+      vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
+        store.delete(key);
+      });
+      vi.mocked(SecureStore.setItemAsync).mockImplementation(
+        async (key, value) => {
+          if (pauseFirstDuty && value.includes("ops-duty-r6d")) {
+            pauseFirstDuty = false;
+            dutyWriteReached.resolve();
+            await delayedDutyWrite.promise;
+          }
+          store.set(key, value);
+        },
+      );
+
+      setDriverSosOutboxSession("drv-same", {
+        sessionEpoch: 1,
+        resetEpoch: true,
+      });
+
+      const baseCase = {
+        ...deliveredCopyOf(newCase()),
+        ownerDriverId: "drv-same",
+        attachments: [
+          {
+            id: "att-1",
+            uri: "file:///tmp/photo.jpg",
+            fileName: "photo.jpg",
+            mimeType: "image/jpeg",
+            fileSize: 123,
+            addedAt: "2026-07-20T09:00:00.000Z",
+            uploadState: "local" as const,
+            serverAttachmentId: null,
+            scanStatus: null,
+            lastError: null,
+          },
+        ],
+      };
+
+      // Stale duty write starts first while attachment is still "local" and pauses at SecureStore.setItemAsync
+      const staleDutyCase = {
+        ...baseCase,
+        status: "acknowledged" as const,
+        dutyAcknowledgement: {
+          acknowledgedAt: "2026-07-20T09:05:00.000Z",
+          acknowledgedByActorId: "ops-duty-r6d",
+        },
+      };
+      const dutySavePromise = saveDriverSosActiveCase(staleDutyCase, {
+        ownerDriverId: "drv-same",
+        sessionEpoch: 1,
+        logoutGeneration: 0,
+      });
+      await dutyWriteReached.promise;
+
+      // Attachment confirm finishes while duty write is paused
+      const confirmedCase = {
+        ...baseCase,
+        attachments: [
+          {
+            ...baseCase.attachments[0]!,
+            uploadState: "confirmed" as const,
+            serverAttachmentId: "att-r6d-1",
+            scanStatus: "pending" as const,
+            lastError: null,
+          },
+        ],
+      };
+      await expect(
+        saveDriverSosActiveCase(confirmedCase, {
+          ownerDriverId: "drv-same",
+          sessionEpoch: 1,
+          logoutGeneration: 0,
+        }),
+      ).resolves.toBe(true);
+
+      // Release delayed stale duty write -> must NOT regress attachments[0] back to local/null
+      delayedDutyWrite.resolve();
+      await expect(dutySavePromise).resolves.toBe(true);
+
+      const finalStored = JSON.parse(
+        store.get("drts.driver.sos.activeCase")!,
+      ) as ReturnType<typeof deliveredCopyOf>;
+      expect(finalStored.status).toBe("acknowledged");
+      expect(finalStored.dutyAcknowledgement.acknowledgedByActorId).toBe(
+        "ops-duty-r6d",
+      );
+      expect(finalStored.attachments[0]).toMatchObject({
+        id: "att-1",
+        uploadState: "confirmed",
+        serverAttachmentId: "att-r6d-1",
+        scanStatus: "pending",
+        lastError: null,
+      });
     });
   });
 });

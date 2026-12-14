@@ -1498,6 +1498,7 @@ export default function JobsScreen() {
     () => !readNavigatorOnline(),
   );
   const networkOfflineRef = useRef(!readNavigatorOnline());
+  const networkEpochRef = useRef(0);
   function setNetworkOffline(offline: boolean) {
     networkOfflineRef.current = offline;
     setNetworkOfflineState(offline);
@@ -1535,9 +1536,11 @@ export default function JobsScreen() {
     const offlineInit = !readNavigatorOnline();
     setNetworkOffline(offlineInit);
     if (offlineInit) {
+      networkEpochRef.current += 1;
       setJobsRefreshOfflineLocked(true);
     }
     const onOffline = () => {
+      networkEpochRef.current += 1;
       setNetworkOffline(true);
       setJobsRefreshOfflineLocked(true);
       setPendingForwardedReject(null);
@@ -1606,6 +1609,9 @@ export default function JobsScreen() {
 
   const loadTasks = async () => {
     const generation = ++jobsLoadGenerationRef.current;
+    const startNetworkEpoch = networkEpochRef.current;
+    const startedOnline =
+      readNavigatorOnline() && !networkOfflineRef.current;
     if (!isDriverIdentityProvisioned()) {
       setTasks([]);
       setOrderMap({});
@@ -1717,8 +1723,18 @@ export default function JobsScreen() {
       );
       if (!isCurrentLoad()) return;
 
+      const completedWithoutDisconnect =
+        startedOnline &&
+        networkEpochRef.current === startNetworkEpoch &&
+        readNavigatorOnline() &&
+        !networkOfflineRef.current;
+      const effectiveRefresh =
+        !completedWithoutDisconnect && nextRefresh
+          ? { ...nextRefresh, dataFreshness: "stale" as const }
+          : nextRefresh;
+
       setTasks(fetchedTasks);
-      setRefreshMetadata(nextRefresh);
+      setRefreshMetadata(effectiveRefresh);
       setOpsInstructions(nextInstructions);
       setMatchingSuppressions(nextSuppressions);
       setFallbackMode(degraded);
@@ -1728,14 +1744,13 @@ export default function JobsScreen() {
       const fetchedAt = new Date().toISOString();
       setLastSyncedAt(fetchedAt);
       setUsingCachedSnapshot(false);
-      const offlineNow = !readNavigatorOnline() || networkOfflineRef.current;
       setJobsRefreshOfflineLocked(
-        offlineNow ||
+        !completedWithoutDisconnect ||
           degraded ||
-          isUiRefreshStaleOrCached(nextRefresh, Date.now()),
+          isUiRefreshStaleOrCached(effectiveRefresh, Date.now()),
       );
       saveDriverJobsSnapshot(fetchedTasks, nextOrderMap, fetchedAt, {
-        refresh: nextRefresh,
+        refresh: effectiveRefresh,
         opsInstructions: nextInstructions,
         matchingSuppressions: nextSuppressions,
         ownerDriverId: requestScope.ownerDriverId,

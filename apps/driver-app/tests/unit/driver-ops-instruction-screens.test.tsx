@@ -167,6 +167,25 @@ import {
 } from "../../lib/driver-jobs-cache";
 import { syncDriverLocationHeartbeat } from "../../lib/driver-location-heartbeat";
 import { resetDriverLocale, setDriverLocaleOwner } from "../../lib/driver-locale";
+import { deriveDriverOpsInstructions } from "../../../api/src/modules/incident/driver-ops-instruction";
+
+type ScreenTestNode = {
+  type: unknown;
+  props: Record<string, any>;
+  children?: unknown[];
+  findAllByType(type: unknown): ScreenTestNode[];
+  findAll(predicate: (node: ScreenTestNode) => boolean): ScreenTestNode[];
+};
+
+type ScreenTestRenderer = {
+  root: ScreenTestNode;
+  toJSON(): unknown;
+  unmount(): void;
+};
+
+function createScreen(element: React.ReactElement): ScreenTestRenderer {
+  return create(element) as unknown as ScreenTestRenderer;
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -281,9 +300,9 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
     expect("listUnifiedDriverTasksWithMeta" in client).toBe(true);
     expect(typeof client.listUnifiedDriverTasksWithMeta).toBe("function");
 
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Jobs />);
+      renderer = createScreen(<Jobs />);
     });
     await flush();
 
@@ -401,9 +420,9 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
     await initializeDriverIdentity();
     expect(getDriverId()).toBe("drv-proxy-001");
 
-    let rendererA!: ReturnType<typeof create>;
+    let rendererA!: ScreenTestRenderer;
     await act(async () => {
-      rendererA = create(<Jobs />);
+      rendererA = createScreen(<Jobs />);
     });
     await flush();
     expect(JSON.stringify(rendererA.toJSON())).toContain("Proxy metadata hold active");
@@ -412,9 +431,9 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
     // Same-session offline read-only remains preserved before logout/switch
     tasksOffline = true;
     act(() => rendererA.unmount());
-    let rendererASameSessionOffline!: ReturnType<typeof create>;
+    let rendererASameSessionOffline!: ScreenTestRenderer;
     await act(async () => {
-      rendererASameSessionOffline = create(<Jobs />);
+      rendererASameSessionOffline = createScreen(<Jobs />);
     });
     await flush();
     const sameSessionText = JSON.stringify(rendererASameSessionOffline.toJSON());
@@ -428,9 +447,9 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
     await registerDriverDevice("123456", "0912345678");
     expect(getDriverId()).toBe("drv-proxy-002");
 
-    let rendererB!: ReturnType<typeof create>;
+    let rendererB!: ScreenTestRenderer;
     await act(async () => {
-      rendererB = create(<Jobs />);
+      rendererB = createScreen(<Jobs />);
     });
     await flush();
 
@@ -464,9 +483,9 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Jobs />);
+      renderer = createScreen(<Jobs />);
     });
     await flush();
 
@@ -605,9 +624,9 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Jobs />);
+      renderer = createScreen(<Jobs />);
     });
     await flush();
 
@@ -627,9 +646,9 @@ describe("Driver App real getDriverClient Proxy + Jobs metadata & offline cache"
     // Subsequent offline readback under the same session keeps degraded metadata
     tasksOffline = true;
     act(() => renderer.unmount());
-    let offlineRenderer!: ReturnType<typeof create>;
+    let offlineRenderer!: ScreenTestRenderer;
     await act(async () => {
-      offlineRenderer = create(<Jobs />);
+      offlineRenderer = createScreen(<Jobs />);
     });
     await flush();
     const offlineText = JSON.stringify(offlineRenderer.toJSON());
@@ -657,7 +676,7 @@ function collectNodeText(node: unknown): string {
   return "";
 }
 
-function visibleScreenText(renderer: ReturnType<typeof create>): string {
+function visibleScreenText(renderer: ScreenTestRenderer): string {
   return collectNodeText(renderer.toJSON());
 }
 
@@ -755,7 +774,7 @@ function makeSosSubmitResponse(options: {
   );
 }
 
-function findLongPressSosButton(renderer: ReturnType<typeof create>) {
+function findLongPressSosButton(renderer: ScreenTestRenderer) {
   const buttons = renderer.root.findAll(
     (node: { type: unknown; props: Record<string, unknown> }) =>
       node.type === "Pressable" &&
@@ -768,7 +787,7 @@ function findLongPressSosButton(renderer: ReturnType<typeof create>) {
 }
 
 function findButtonByText(
-  renderer: ReturnType<typeof create>,
+  renderer: ScreenTestRenderer,
   label: string,
   options?: { includeDisabled?: boolean },
 ) {
@@ -874,9 +893,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     useImmediateForControl = true;
     await initializeDriverIdentity();
     expect(getDriverId()).toBe("drv-first");
-    let controlRenderer!: ReturnType<typeof create>;
+    let controlRenderer!: ScreenTestRenderer;
     await act(async () => {
-      controlRenderer = create(<Sos />);
+      controlRenderer = createScreen(<Sos />);
     });
     await flush();
     await act(async () => {
@@ -902,9 +921,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     );
     await initializeDriverIdentity();
 
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Sos />);
+      renderer = createScreen(<Sos />);
     });
     await flush();
 
@@ -964,9 +983,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Sos />);
+      renderer = createScreen(<Sos />);
     });
     await flush();
 
@@ -1094,9 +1113,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Sos />);
+      renderer = createScreen(<Sos />);
     });
     await flush();
 
@@ -1243,9 +1262,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Sos />);
+      renderer = createScreen(<Sos />);
     });
     await flush();
 
@@ -1314,9 +1333,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     vi.stubGlobal("fetch", fetchMock1);
 
     await initializeDriverIdentity();
-    let renderer1!: ReturnType<typeof create>;
+    let renderer1!: ScreenTestRenderer;
     await act(async () => {
-      renderer1 = create(<Sos />);
+      renderer1 = createScreen(<Sos />);
     });
     await flush();
 
@@ -1396,9 +1415,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     });
     vi.stubGlobal("fetch", fetchMock2);
 
-    let renderer2!: ReturnType<typeof create>;
+    let renderer2!: ScreenTestRenderer;
     await act(async () => {
-      renderer2 = create(<Sos />);
+      renderer2 = createScreen(<Sos />);
     });
     await flush();
     await act(async () => {
@@ -1409,9 +1428,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
 
     // Unmount while POST is in flight, remount while still in flight -> must not resend
     act(() => renderer2.unmount());
-    let renderer2Reopened!: ReturnType<typeof create>;
+    let renderer2Reopened!: ScreenTestRenderer;
     await act(async () => {
-      renderer2Reopened = create(<Sos />);
+      renderer2Reopened = createScreen(<Sos />);
     });
     await flush();
     expect(postCount2).toBe(1);
@@ -1435,9 +1454,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     expect(storedAfter2?.syncState).not.toBe("sending");
 
     // Reopen after delivery -> renders delivered case, zero extra POSTs
-    let renderer2After!: ReturnType<typeof create>;
+    let renderer2After!: ScreenTestRenderer;
     await act(async () => {
-      renderer2After = create(<Sos />);
+      renderer2After = createScreen(<Sos />);
     });
     await flush();
     expect(postCount2).toBe(1);
@@ -1466,9 +1485,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     });
     vi.stubGlobal("fetch", fetchMock3);
 
-    let renderer3!: ReturnType<typeof create>;
+    let renderer3!: ScreenTestRenderer;
     await act(async () => {
-      renderer3 = create(<Sos />);
+      renderer3 = createScreen(<Sos />);
     });
     await flush();
     await act(async () => {
@@ -1515,9 +1534,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
       }),
     );
 
-    let renderer4!: ReturnType<typeof create>;
+    let renderer4!: ScreenTestRenderer;
     await act(async () => {
-      renderer4 = create(<Sos />);
+      renderer4 = createScreen(<Sos />);
     });
     await flush();
     await act(async () => {
@@ -1578,9 +1597,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Sos />);
+      renderer = createScreen(<Sos />);
     });
     await flush();
 
@@ -1723,9 +1742,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Sos />);
+      renderer = createScreen(<Sos />);
     });
     await flush();
 
@@ -1885,9 +1904,9 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Sos />);
+      renderer = createScreen(<Sos />);
     });
     await flush();
 
@@ -2101,9 +2120,9 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
       vi.stubGlobal("fetch", fetchMock);
 
       await initializeDriverIdentity();
-      let renderer!: ReturnType<typeof create>;
+      let renderer!: ScreenTestRenderer;
       await act(async () => {
-        renderer = create(<Trip />);
+        renderer = createScreen(<Trip />);
       });
       await flushFake();
 
@@ -2270,9 +2289,9 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Trip />);
+      renderer = createScreen(<Trip />);
     });
     await flushFake();
 
@@ -2425,9 +2444,9 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Trip />);
+      renderer = createScreen(<Trip />);
     });
     try {
       await flushFake();
@@ -2597,9 +2616,9 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Trip />);
+      renderer = createScreen(<Trip />);
     });
     try {
       await flushFake();
@@ -2635,6 +2654,211 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
       await flushFake();
       expect(rejectPosts).toHaveLength(1);
       expect(visibleScreenText(renderer)).toContain("aud-r4h-trip");
+    } finally {
+      act(() => renderer.unmount());
+    }
+  });
+
+  it("clears pending modal, alerts, and locks Trip forwarded actions until live online reload when /reject fails with network TypeError or API error (R6-A)", async () => {
+    const rejectPosts: string[] = [];
+    let rejectMode: "network_error" | "api_error" | "succeed" = "network_error";
+    let rejected = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const nowIso = new Date().toISOString();
+      if (url.includes("/api/driver/tasks")) {
+        return new Response(JSON.stringify({ data: { items: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/driver/task-views")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: rejected
+                ? []
+                : [
+                    makeForwardedBroadcastView("FWD-rej-001", {
+                      refresh: {
+                        generatedAt: nowIso,
+                        staleAfterMs: 5000,
+                        dataFreshness: "fresh",
+                        source: "live",
+                      },
+                    }),
+                  ],
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs: 5000,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+              opsInstructions: [],
+              matchingSuppressions: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/platform-presence")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              driverId: "drv-trip-001",
+              presences: [
+                {
+                  platformCode: "forwarder_sandbox",
+                  driverId: "drv-trip-001",
+                  status: "online",
+                  bindingState: "bound_online",
+                  accountId: "acc-1",
+                  eligibility: "eligible",
+                  reauthRequired: false,
+                  updatedAt: nowIso,
+                  availableActions: [],
+                },
+              ],
+              adapterStatuses: [],
+              matchingSuppressions: [],
+              opsInstructions: [],
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs: 5000,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/forwarded-orders/FWD-rej-001/reject")) {
+        rejectPosts.push(url);
+        if (rejectMode === "network_error") {
+          throw new TypeError("Network request failed");
+        }
+        if (rejectMode === "api_error") {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "FORWARDED_ORDER_REJECT_CONFLICT",
+                message: "Reject blocked until live refresh",
+              },
+            }),
+            { status: 409, headers: { "content-type": "application/json" } },
+          );
+        }
+        rejected = true;
+        return new Response(
+          JSON.stringify({
+            data: {
+              action: "reject",
+              outcome: "rejected",
+              driverMessage: "已婉拒",
+              taskView: null,
+              actionReceipt: {
+                actionId: "act-r6a-trip",
+                auditId: "aud-r6a-trip",
+                resourceType: "forwarded_order",
+                resourceId: "FWD-rej-001",
+                status: "completed",
+                message: "已婉拒",
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await initializeDriverIdentity();
+    let renderer!: ScreenTestRenderer;
+    await act(async () => {
+      renderer = createScreen(<Trip />);
+    });
+    try {
+      await flushFake();
+
+      // 1) Network TypeError on /reject -> no ReferenceError, clears modal, alerts, locks until reload
+      await act(async () => {
+        findButtonByText(renderer, "婉拒平台訂單")!.props.onPress();
+      });
+      await flushFake();
+      await act(async () => {
+        findButtonByText(renderer, "確認婉拒")!.props.onPress();
+      });
+      await flushFake();
+
+      expect(rejectPosts).toHaveLength(1);
+      expect(renderer.root.findAllByType("Modal")).toHaveLength(0);
+      expect(screenMocks.alerts).toHaveBeenCalledWith(
+        "錯誤",
+        expect.stringContaining("Network request failed"),
+      );
+      expect(
+        findButtonByText(renderer, "接受平台訂單", { includeDisabled: true })?.props
+          .disabled,
+      ).toBe(true);
+      expect(
+        findButtonByText(renderer, "婉拒平台訂單", { includeDisabled: true })?.props
+          .disabled,
+      ).toBe(true);
+
+      // 2) Live online reload unlocks -> API 409 error on /reject also clears modal, alerts, and locks until reload
+      screenMocks.alerts.mockClear();
+      rejectMode = "api_error";
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await flushFake();
+
+      await act(async () => {
+        findButtonByText(renderer, "婉拒平台訂單")!.props.onPress();
+      });
+      await flushFake();
+      await act(async () => {
+        findButtonByText(renderer, "確認婉拒")!.props.onPress();
+      });
+      await flushFake();
+
+      expect(rejectPosts).toHaveLength(2);
+      expect(renderer.root.findAllByType("Modal")).toHaveLength(0);
+      expect(screenMocks.alerts).toHaveBeenCalledWith(
+        "錯誤",
+        expect.stringContaining("Reject blocked until live refresh"),
+      );
+      expect(
+        findButtonByText(renderer, "接受平台訂單", { includeDisabled: true })?.props
+          .disabled,
+      ).toBe(true);
+      expect(
+        findButtonByText(renderer, "婉拒平台訂單", { includeDisabled: true })?.props
+          .disabled,
+      ).toBe(true);
+
+      // 3) Live online reload unlocks -> confirm succeeds
+      rejectMode = "succeed";
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await flushFake();
+      await act(async () => {
+        findButtonByText(renderer, "婉拒平台訂單")!.props.onPress();
+      });
+      await flushFake();
+      await act(async () => {
+        findButtonByText(renderer, "確認婉拒")!.props.onPress();
+      });
+      await flushFake();
+      expect(rejectPosts).toHaveLength(3);
+      expect(visibleScreenText(renderer)).toContain("aud-r6a-trip");
     } finally {
       act(() => renderer.unmount());
     }
@@ -2764,9 +2988,9 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Jobs />);
+      renderer = createScreen(<Jobs />);
     });
     try {
       await flushFake();
@@ -3033,9 +3257,9 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
     screenMocks.params = { taskId: "FWD-term-001" };
 
     // 1. Trip cancelled_by_platform read-only
-    let tripCancelled!: ReturnType<typeof create>;
+    let tripCancelled!: ScreenTestRenderer;
     await act(async () => {
-      tripCancelled = create(<Trip />);
+      tripCancelled = createScreen(<Trip />);
     });
     await flushFake();
     const cancelText = visibleScreenText(tripCancelled);
@@ -3048,9 +3272,9 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
     // 2. Jobs lost_race read-only
     phase = "lost_race";
     screenMocks.params = {};
-    let jobsLost!: ReturnType<typeof create>;
+    let jobsLost!: ScreenTestRenderer;
     await act(async () => {
-      jobsLost = create(<Jobs />);
+      jobsLost = createScreen(<Jobs />);
     });
     await flushFake();
     const jobsLostText = visibleScreenText(jobsLost);
@@ -3062,9 +3286,9 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
     // 3. Trip orderSummary.serviceBucket suppression: standard_taxi allowed vs business_dispatch blocked
     phase = "bucket_std";
     screenMocks.params = { taskId: "FWD-bucket-001" };
-    let tripStd!: ReturnType<typeof create>;
+    let tripStd!: ScreenTestRenderer;
     await act(async () => {
-      tripStd = create(<Trip />);
+      tripStd = createScreen(<Trip />);
     });
     await flushFake();
     const stdAccept = findButtonByText(tripStd, "接受平台訂單");
@@ -3073,9 +3297,9 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
     act(() => tripStd.unmount());
 
     phase = "bucket_biz";
-    let tripBiz!: ReturnType<typeof create>;
+    let tripBiz!: ScreenTestRenderer;
     await act(async () => {
-      tripBiz = create(<Trip />);
+      tripBiz = createScreen(<Trip />);
     });
     await flushFake();
     const bizAccept = findButtonByText(tripBiz, "接受平台訂單", {
@@ -3252,9 +3476,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Sos />);
+      renderer = createScreen(<Sos />);
     });
     await flush();
 
@@ -3307,9 +3531,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
       storage.set(key, value);
     };
     storage.delete("drts.driver.sos.activeCase");
-    let switchRenderer!: ReturnType<typeof create>;
+    let switchRenderer!: ScreenTestRenderer;
     await act(async () => {
-      switchRenderer = create(<Sos />);
+      switchRenderer = createScreen(<Sos />);
     });
     await flush();
     const switchLongPress = act(async () => {
@@ -3330,6 +3554,264 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     await switchLongPress;
     await flush();
     expect(storage.get("drts.driver.sos.activeCase")).toBeUndefined();
+  });
+
+  it("preserves confirmed serverAttachmentId, scanStatus, duty ack, and receipt in reverse race when duty write finishes after confirm, without re-uploading on reload or leaking across driver switch (R6-D)", async () => {
+    const delayedDutyWrite = deferred<void>();
+    const dutyWriteReached = deferred<void>();
+    let pausedDutyOnce = false;
+    let putCount = 0;
+
+    screenMocks.setItemImpl = async (key, value) => {
+      if (
+        key === "drts.driver.sos.activeCase" &&
+        !pausedDutyOnce &&
+        value.includes("ops-duty-r5c")
+      ) {
+        pausedDutyOnce = true;
+        dutyWriteReached.resolve();
+        await delayedDutyWrite.promise;
+      }
+      storage.set(key, value);
+    };
+
+    screenMocks.pickImages.mockResolvedValue({
+      canceled: false,
+      assets: [
+        {
+          uri: "file:///tmp/sos-photo-r6d.jpg",
+          fileName: "sos-photo-r6d.jpg",
+          mimeType: "image/jpeg",
+          fileSize: 1024,
+        },
+      ],
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "file:///tmp/sos-photo-r6d.jpg") {
+        return new Response(new Blob(["abc"], { type: "image/jpeg" }), {
+          status: 200,
+        });
+      }
+      if (url.includes("/api/auth/driver/device/register")) {
+        return makeRegisterSessionResponse("drv-next-r6d", "dev-next-r6d");
+      }
+      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
+        return new Response(JSON.stringify({ data: { items: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/driver/sos-events")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          clientEventId?: string;
+        };
+        return new Response(
+          JSON.stringify({
+            data: {
+              event: {
+                sosEventId: "sos-r6d-1",
+                incidentId: "INC-sos-r6d-1",
+                eventNo: "SOS-R6D-1",
+                clientEventId: body.clientEventId ?? "cli-r6d",
+                driverId: "drv-first",
+                status: "submitted",
+                dutyAcknowledgement: {
+                  acknowledgedAt: null,
+                  acknowledgedByActorId: null,
+                },
+                createdAt: "2026-12-14T04:10:00.000Z",
+                updatedAt: "2026-12-14T04:10:00.000Z",
+              },
+              receipt: {
+                sosEventId: "sos-r6d-1",
+                incidentId: "INC-sos-r6d-1",
+                eventNo: "SOS-R6D-1",
+                clientEventId: body.clientEventId ?? "cli-r6d",
+                fleetReportConfirmedAt: "2026-12-14T04:10:00.000Z",
+                duplicate: false,
+                serverReceivedAt: "2026-12-14T04:10:00.000Z",
+              },
+              actionReceipt: {
+                actionId: "act-sos-r6d",
+                auditId: "aud-sos-init-r6d",
+                resourceType: "sos_event",
+                resourceId: "sos-r6d-1",
+                status: "completed",
+                message: "SOS SOS-R6D-1 recorded.",
+              },
+            },
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/sos-events/sos-r6d-1/attachments/upload-intents")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              objectKey: "sos/sos-r6d-1/photo.jpg",
+              uploadUrl: "https://upload.example.test/r6d-photo.jpg",
+              method: "PUT",
+              headers: {},
+            },
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url === "https://upload.example.test/r6d-photo.jpg") {
+        // Wait for the concurrent duty write to start before PUT proceeds
+        await dutyWriteReached.promise;
+        if ((init?.method ?? "GET").toUpperCase() === "PUT") {
+          putCount += 1;
+        }
+        return new Response(null, { status: 200 });
+      }
+      if (url.includes("/api/driver/sos-events/sos-r6d-1/attachments/confirm")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              attachment: {
+                attachmentId: "att-r5c-1",
+                sosEventId: "sos-r6d-1",
+                objectKey: "sos/sos-r6d-1/photo.jpg",
+                attachmentType: "photo",
+                originalFileName: "sos-photo-r6d.jpg",
+                mimeType: "image/jpeg",
+                fileSize: 1024,
+                scanStatus: "pending",
+                uploadedAt: "2026-12-14T04:10:02.000Z",
+                createdAt: "2026-12-14T04:10:02.000Z",
+                updatedAt: "2026-12-14T04:10:02.000Z",
+              },
+              actionReceipt: {
+                actionId: "act-sos-att-r5c",
+                auditId: "aud-sos-att-r5c",
+                resourceType: "sos_attachment",
+                resourceId: "att-r5c-1",
+                status: "completed",
+                message: "Attachment confirmed.",
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/sos-events/sos-r6d-1")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              event: {
+                status: "acknowledged",
+                dutyAcknowledgement: {
+                  acknowledgedByActorId: "ops-duty-r5c",
+                  acknowledgedAt: "2026-12-14T04:10:01.000Z",
+                  channel: "console",
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await initializeDriverIdentity();
+    let renderer!: ScreenTestRenderer;
+    await act(async () => {
+      renderer = createScreen(<Sos />);
+    });
+    await flush();
+
+    await act(async () => {
+      findButtonByText(renderer, "加入附件")!.props.onPress();
+    });
+    await flush();
+
+    let longPressPromise!: Promise<void>;
+    await act(async () => {
+      longPressPromise = Promise.resolve(
+        findLongPressSosButton(renderer).props.onLongPress(),
+      );
+    });
+    for (let i = 0; i < 40; i++) {
+      await flush();
+      if (pausedDutyOnce) {
+        break;
+      }
+    }
+    await dutyWriteReached.promise;
+
+    // Wait until confirm attachment write lands in storage while duty write is still paused
+    for (let i = 0; i < 40; i++) {
+      await flush();
+      const raw = storage.get("drts.driver.sos.activeCase");
+      if (raw && raw.includes('"att-r5c-1"')) {
+        break;
+      }
+    }
+    expect(storage.get("drts.driver.sos.activeCase")).toContain('"att-r5c-1"');
+
+    // Release delayed stale duty write AFTER confirm already landed
+    delayedDutyWrite.resolve();
+    await act(async () => {
+      await longPressPromise;
+    });
+    await flush();
+
+    expect(putCount).toBe(1);
+    expect(visibleScreenText(renderer)).toContain("aud-sos-att-r5c");
+    const finalStored = JSON.parse(storage.get("drts.driver.sos.activeCase")!) as {
+      status: string | null;
+      receipt: { eventNo: string } | null;
+      dutyAcknowledgement: { acknowledgedByActorId: string | null };
+      attachments: Array<{
+        uploadState: string;
+        serverAttachmentId: string | null;
+        scanStatus: string | null;
+      }>;
+    };
+    expect(finalStored.status).toBe("acknowledged");
+    expect(finalStored.dutyAcknowledgement.acknowledgedByActorId).toBe(
+      "ops-duty-r5c",
+    );
+    expect(finalStored.receipt?.eventNo).toBe("SOS-R6D-1");
+    expect(finalStored.attachments[0]).toMatchObject({
+      uploadState: "confirmed",
+      serverAttachmentId: "att-r5c-1",
+      scanStatus: "pending",
+    });
+
+    // Reload / remount -> does NOT re-upload attachment
+    act(() => renderer.unmount());
+    let reloadedRenderer!: ScreenTestRenderer;
+    await act(async () => {
+      reloadedRenderer = createScreen(<Sos />);
+    });
+    await flush();
+    expect(putCount).toBe(1);
+    expect(visibleScreenText(reloadedRenderer)).toContain("SOS-R6D-1");
+    act(() => reloadedRenderer.unmount());
+
+    // Switch driver -> isolated (no drv-first case or receipt visible)
+    await act(async () => {
+      await clearDriverProvisioning();
+      await registerDriverDevice("654321", "0988777666");
+    });
+    let nextDriverRenderer!: ScreenTestRenderer;
+    await act(async () => {
+      nextDriverRenderer = createScreen(<Sos />);
+    });
+    await flush();
+    const nextText = visibleScreenText(nextDriverRenderer);
+    expect(nextText).not.toContain("SOS-R6D-1");
+    expect(nextText).not.toContain("aud-sos-att-r5c");
+    act(() => nextDriverRenderer.unmount());
   });
 
   it("blocks delayed Earnings summary & error from leaking across driver switch and same-driver re-login (R5-D)", async () => {
@@ -3431,9 +3913,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     vi.stubGlobal("fetch", fetchMock);
 
     await initializeDriverIdentity();
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Earnings />);
+      renderer = createScreen(<Earnings />);
     });
     await flush();
 
@@ -3670,9 +4152,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
 
     // 1) Trip: +1s navigator.onLine = false + offline event -> 0 POSTs even within 5s window
     screenMocks.params = { taskId: "FWD-rej-001" };
-    let tripRenderer!: ReturnType<typeof create>;
+    let tripRenderer!: ScreenTestRenderer;
     await act(async () => {
-      tripRenderer = create(<Trip />);
+      tripRenderer = createScreen(<Trip />);
     });
     await flushFake();
 
@@ -3697,9 +4179,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     // 2) Jobs: +1s navigator.onLine = false + offline event -> 0 POSTs
     onlineFlag = true;
     screenMocks.params = {};
-    let jobsRenderer!: ReturnType<typeof create>;
+    let jobsRenderer!: ScreenTestRenderer;
     await act(async () => {
-      jobsRenderer = create(<Jobs />);
+      jobsRenderer = createScreen(<Jobs />);
     });
     await flushFake();
 
@@ -3746,9 +4228,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     onlineFlag = true;
     topLevelStale = true;
     screenMocks.params = { taskId: "FWD-rej-001" };
-    let staleTopRenderer!: ReturnType<typeof create>;
+    let staleTopRenderer!: ScreenTestRenderer;
     await act(async () => {
-      staleTopRenderer = create(<Trip />);
+      staleTopRenderer = createScreen(<Trip />);
     });
     await flushFake();
     const staleTopAccept = findButtonByText(staleTopRenderer, "接受平台訂單", {
@@ -3765,9 +4247,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     // 4) Trip: presence read throws TypeError -> locked, 0 POSTs
     topLevelStale = false;
     failPresence = true;
-    let presenceFailRenderer!: ReturnType<typeof create>;
+    let presenceFailRenderer!: ScreenTestRenderer;
     await act(async () => {
-      presenceFailRenderer = create(<Trip />);
+      presenceFailRenderer = createScreen(<Trip />);
     });
     await flushFake();
     const presenceFailAccept = findButtonByText(
@@ -3785,9 +4267,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
 
     // 5) R5-G Client: two synchronous onPress() triggers inside one act() -> 1 POST
     failPresence = false;
-    let doubleTapRenderer!: ReturnType<typeof create>;
+    let doubleTapRenderer!: ScreenTestRenderer;
     await act(async () => {
-      doubleTapRenderer = create(<Trip />);
+      doubleTapRenderer = createScreen(<Trip />);
     });
     await flushFake();
     const liveAccept = findButtonByText(doubleTapRenderer, "接受平台訂單");
@@ -3801,8 +4283,294 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     act(() => doubleTapRenderer.unmount());
   });
 
-  it("keeps completion draft and avoids success alert when completeTask returns proof_pending / accepted ActionReceipt (R5-F app)", async () => {
+  it("invalidates pre-offline /task-views reads after offline->online reconnect without reload, and enforces Trip earliest top-level staleAfterMs across accept, reject, and swipe (R6-E)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-14T04:10:00.000Z"));
+    let onlineFlag = true;
+    const listeners = new Map<string, Set<() => void>>();
+    vi.stubGlobal("navigator", {
+      get onLine() {
+        return onlineFlag;
+      },
+    });
+    vi.stubGlobal("window", {
+      addEventListener: (event: string, handler: () => void) => {
+        const set = listeners.get(event) ?? new Set();
+        set.add(handler);
+        listeners.set(event, set);
+      },
+      removeEventListener: (event: string, handler: () => void) => {
+        listeners.get(event)?.delete(handler);
+      },
+      dispatchEvent: (event: { type: string }) => {
+        for (const handler of listeners.get(event.type) ?? []) {
+          handler();
+        }
+        return true;
+      },
+    });
+
+    const postCalls: string[] = [];
+    let pauseFirstTaskViews = false;
+    let taskViewsGate: ReturnType<typeof deferred<void>> | null = null;
+    let taskViewsStarted: ReturnType<typeof deferred<void>> | null = null;
+    let topLevelStaleAfterMs = 5000;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const nowIso = new Date().toISOString();
+      if (url.includes("/api/admin/flags/")) {
+        return new Response(
+          JSON.stringify({ data: { key: "driver-app.tasks", enabled: true } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/platform-presence")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              presences: [
+                {
+                  driverId: "drv-first",
+                  platformCode: "forwarder_sandbox",
+                  status: "online",
+                  updatedAt: nowIso,
+                },
+              ],
+              matchingSuppressions: [],
+              opsInstructions: [],
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs: 5000,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/tasks")) {
+        return new Response(JSON.stringify({ data: { items: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/driver/task-views")) {
+        if (pauseFirstTaskViews) {
+          pauseFirstTaskViews = false;
+          taskViewsStarted?.resolve();
+          await taskViewsGate?.promise;
+        }
+        const item = makeForwardedBroadcastView("FWD-rej-001", {
+          refresh: {
+            generatedAt: nowIso,
+            staleAfterMs: 5000,
+            dataFreshness: "fresh",
+            source: "live",
+          },
+        });
+        return new Response(
+          JSON.stringify({
+            data: url.includes("/api/driver/task-views/FWD-rej-001")
+              ? item
+              : {
+                  items: [item],
+                  refresh: {
+                    generatedAt: nowIso,
+                    staleAfterMs: topLevelStaleAfterMs,
+                    dataFreshness: "fresh",
+                    source: "live",
+                  },
+                  opsInstructions: [],
+                  matchingSuppressions: [],
+                },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/forwarded-orders/FWD-rej-001/")) {
+        postCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            data: {
+              action: url.endsWith("/accept") ? "accept" : "reject",
+              outcome: url.endsWith("/accept") ? "accept_pending" : "rejected",
+              driverMessage: "已送出。",
+              taskView: makeForwardedBroadcastView("FWD-rej-001", {
+                localStatus: url.endsWith("/accept")
+                  ? "accept_pending"
+                  : "rejected",
+                driverActionState: "awaiting_platform",
+                allowedActions: [],
+                availableActions: [],
+              }),
+              actionReceipt: {
+                actionId: "act-r6e-1",
+                auditId: "aud-r6e-1",
+                resourceType: "forwarded_order",
+                resourceId: "FWD-rej-001",
+                status: "accepted",
+                message: "已受理。",
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await initializeDriverIdentity();
+    const flushFake = async () => {
+      await act(async () => {
+        for (let index = 0; index < 15; index++) await Promise.resolve();
+      });
+    };
+    const dispatchWin = (type: "offline" | "online") => {
+      (
+        globalThis as unknown as {
+          window: { dispatchEvent: (e: { type: string }) => void };
+        }
+      ).window.dispatchEvent({ type });
+    };
+
+    // 1) Trip: pause /task-views after nowIso captured -> offline -> +1s -> online -> resolve original 5s fresh/live
+    pauseFirstTaskViews = true;
+    taskViewsStarted = deferred<void>();
+    taskViewsGate = deferred<void>();
+    screenMocks.params = { taskId: "FWD-rej-001" };
+    let tripRenderer!: ScreenTestRenderer;
+    await act(async () => {
+      tripRenderer = createScreen(<Trip />);
+    });
+    await taskViewsStarted.promise;
+
+    await act(async () => {
+      onlineFlag = false;
+      dispatchWin("offline");
+      await vi.advanceTimersByTimeAsync(1000);
+      onlineFlag = true;
+      dispatchWin("online");
+    });
+    taskViewsGate.resolve();
+    await flushFake();
+
+    const tripAcceptPreOffline = findButtonByText(tripRenderer, "接受平台訂單", {
+      includeDisabled: true,
+    });
+    const tripRejectPreOffline = findButtonByText(tripRenderer, "婉拒平台訂單", {
+      includeDisabled: true,
+    });
+    expect(tripAcceptPreOffline?.props.disabled).toBe(true);
+    expect(tripRejectPreOffline?.props.disabled).toBe(true);
+    await act(async () => {
+      tripAcceptPreOffline?.props.onPress?.();
+      tripRejectPreOffline?.props.onPress?.();
+    });
+    await flushFake();
+    expect(postCalls).toEqual([]);
+
+    // Online reload unlocks Trip
+    await act(async () => {
+      findButtonByText(tripRenderer, "重新整理")!.props.onPress();
+    });
+    await flushFake();
+    expect(
+      findButtonByText(tripRenderer, "接受平台訂單")?.props.disabled,
+    ).toBe(false);
+    act(() => tripRenderer.unmount());
+
+    // 2) Jobs: pause /task-views after nowIso captured -> offline -> +1s -> online -> resolve original 5s fresh/live
+    pauseFirstTaskViews = true;
+    taskViewsStarted = deferred<void>();
+    taskViewsGate = deferred<void>();
+    screenMocks.params = {};
+    let jobsRenderer!: ScreenTestRenderer;
+    await act(async () => {
+      jobsRenderer = createScreen(<Jobs />);
+    });
+    await taskViewsStarted.promise;
+
+    await act(async () => {
+      onlineFlag = false;
+      dispatchWin("offline");
+      await vi.advanceTimersByTimeAsync(1000);
+      onlineFlag = true;
+      dispatchWin("online");
+    });
+    taskViewsGate.resolve();
+    await flushFake();
+
+    expect(
+      findButtonByText(jobsRenderer, "接受平台訂單", { includeDisabled: true }),
+    ).toBeUndefined();
+    // Switch to Variant B and verify swipe is also locked
+    await act(async () => {
+      findButtonByText(jobsRenderer, "清單檢視")!.props.onPress();
+    });
+    await flushFake();
+    const lockedSwipeTargets = jobsRenderer.root.findAll(
+      (node: { props: Record<string, unknown> }) =>
+        typeof node.props.onPanResponderRelease === "function",
+    );
+    expect(lockedSwipeTargets).toHaveLength(0);
+    expect(postCalls).toEqual([]);
+
+    // Online reload unlocks Jobs
+    await act(async () => {
+      findButtonByText(jobsRenderer, "同步")!.props.onPress();
+    });
+    await flushFake();
+    const unlockedSwipe = jobsRenderer.root.findAll(
+      (node: { props: Record<string, unknown> }) =>
+        typeof node.props.onPanResponderRelease === "function",
+    );
+    expect(unlockedSwipe.length).toBeGreaterThan(0);
+    act(() => jobsRenderer.unmount());
+
+    // 3) Trip: top-level staleAfterMs=500 while item staleAfterMs=5000 -> +1s locks accept & reject (0 POSTs)
+    topLevelStaleAfterMs = 500;
+    screenMocks.params = { taskId: "FWD-rej-001" };
+    let earliestTripRenderer!: ScreenTestRenderer;
+    await act(async () => {
+      earliestTripRenderer = createScreen(<Trip />);
+    });
+    await flushFake();
+    expect(
+      findButtonByText(earliestTripRenderer, "接受平台訂單")?.props.disabled,
+    ).toBe(false);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    await flushFake();
+
+    const expiredAccept = findButtonByText(earliestTripRenderer, "接受平台訂單", {
+      includeDisabled: true,
+    });
+    const expiredReject = findButtonByText(earliestTripRenderer, "婉拒平台訂單", {
+      includeDisabled: true,
+    });
+    expect(expiredAccept?.props.disabled).toBe(true);
+    expect(expiredReject?.props.disabled).toBe(true);
+    expect(visibleScreenText(earliestTripRenderer)).toContain("已過期");
+    await act(async () => {
+      expiredAccept?.props.onPress?.();
+      expiredReject?.props.onPress?.();
+    });
+    await flushFake();
+    expect(postCalls).toEqual([]);
+    act(() => earliestTripRenderer.unmount());
+  });
+
+  it("keeps completion draft, routes both bottom & proof_required instruction complete through confirmation Modal, and displays receipt on pending completion replay (R5-F & R6-F)", async () => {
     let completePhase: "pending" | "done" = "pending";
+    const completePosts: string[] = [];
     const nowIso = new Date().toISOString();
     const taskRecord = {
       taskId: "task-r5f-1",
@@ -3814,14 +4582,14 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
       sourcePlatform: null,
       routeProvided: false,
       waypoints: [],
-      status: "on_trip",
+      status: "on_trip" as "on_trip" | "proof_pending" | "completed",
       acceptedAt: nowIso,
       departedAt: nowIso,
       arrivedPickupAt: nowIso,
       startedAt: nowIso,
-      completedAt: null,
-      actualDistanceKm: null,
-      actualDurationSec: null,
+      completedAt: null as string | null,
+      actualDistanceKm: null as number | null,
+      actualDurationSec: null as number | null,
       fare: null,
       proof: null,
       updatedAt: nowIso,
@@ -3854,6 +4622,7 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
         );
       }
       if (url.includes("/api/driver/tasks/task-r5f-1/complete")) {
+        completePosts.push(url);
         if (completePhase === "pending") {
           taskRecord.status = "proof_pending";
           return new Response(
@@ -3875,6 +4644,7 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
           );
         }
         taskRecord.status = "completed";
+        taskRecord.completedAt = nowIso;
         return new Response(
           JSON.stringify({
             data: {
@@ -3900,6 +4670,10 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
         });
       }
       if (url.includes("/api/driver/tasks")) {
+        const opsInstructions = deriveDriverOpsInstructions({
+          driverId: "drv-first",
+          ownedTasks: [taskRecord as never],
+        });
         return new Response(
           JSON.stringify({
             data: {
@@ -3910,7 +4684,7 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
                 dataFreshness: "fresh",
                 source: "live",
               },
-              opsInstructions: [],
+              opsInstructions,
               matchingSuppressions: [],
             },
           }),
@@ -3967,9 +4741,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
       latestUpdate: null,
     } as never);
     screenMocks.params = { taskId: "task-r5f-1" };
-    let renderer!: ReturnType<typeof create>;
+    let renderer!: ScreenTestRenderer;
     await act(async () => {
-      renderer = create(<Trip />);
+      renderer = createScreen(<Trip />);
     });
     await flush();
 
@@ -3982,13 +4756,33 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
       signoffInput!.props.onChangeText("DRAFT-SIG-KEEP");
     });
 
+    // 1) Bottom complete button opens Modal -> Cancel sends 0 POSTs -> Confirm sends 1st POST (proof_pending)
     const completeBtn = findButtonByText(renderer, "完成行程");
     expect(completeBtn).toBeDefined();
     await act(async () => {
       completeBtn!.props.onPress();
     });
     await flush();
+    expect(renderer.root.findAllByType("Modal")).toHaveLength(1);
+    expect(completePosts).toHaveLength(0);
 
+    await act(async () => {
+      findButtonByText(renderer, "取消")!.props.onPress();
+    });
+    await flush();
+    expect(renderer.root.findAllByType("Modal")).toHaveLength(0);
+    expect(completePosts).toHaveLength(0);
+
+    await act(async () => {
+      findButtonByText(renderer, "完成行程")!.props.onPress();
+    });
+    await flush();
+    await act(async () => {
+      findButtonByText(renderer, "確認完成")!.props.onPress();
+    });
+    await flush();
+
+    expect(completePosts).toHaveLength(1);
     expect(screenMocks.alerts).toHaveBeenCalledWith(
       "尚未完成行程",
       "Task task-r5f-1 awaiting completion proof.",
@@ -4004,12 +4798,47 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
         .find((node) => node.props.autoCapitalize === "characters")?.props.value,
     ).toBe("DRAFT-SIG-KEEP");
 
+    // 2) proof_required instruction's `complete` button MUST open the same Modal (0 extra POSTs before confirm)
     completePhase = "done";
-    const completeBtn2 = findButtonByText(renderer, "完成行程");
+    const instructionCompleteButtons = renderer.root.findAll(
+      (node) =>
+        node.type === "Pressable" &&
+        typeof node.props.onPress === "function" &&
+        collectNodeText(node).trim() === "complete",
+    );
+    expect(instructionCompleteButtons.length).toBeGreaterThan(0);
     await act(async () => {
-      completeBtn2!.props.onPress();
+      instructionCompleteButtons[0]!.props.onPress();
     });
     await flush();
+    expect(renderer.root.findAllByType("Modal")).toHaveLength(1);
+    expect(completePosts).toHaveLength(1);
+
+    // Cancel keeps 1 POST
+    await act(async () => {
+      findButtonByText(renderer, "取消")!.props.onPress();
+    });
+    await flush();
+    expect(renderer.root.findAllByType("Modal")).toHaveLength(0);
+    expect(completePosts).toHaveLength(1);
+
+    // Confirm instruction complete -> 2nd POST completes and clears draft
+    const instructionCompleteButtons2 = renderer.root.findAll(
+      (node) =>
+        node.type === "Pressable" &&
+        typeof node.props.onPress === "function" &&
+        collectNodeText(node).trim() === "complete",
+    );
+    await act(async () => {
+      instructionCompleteButtons2[0]!.props.onPress();
+    });
+    await flush();
+    await act(async () => {
+      findButtonByText(renderer, "確認完成")!.props.onPress();
+    });
+    await flush();
+
+    expect(completePosts).toHaveLength(2);
     expect(screenMocks.alerts).toHaveBeenCalledWith(
       "成功",
       "已完成操作：完成行程",
@@ -4022,6 +4851,49 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
         "",
     ).toBe("");
     act(() => renderer.unmount());
+
+    // 3) Pre-stored drts.driver.pendingTaskCompletion auto-replay shows aud-proof-done & clears storage, scoped to driver/task
+    completePosts.length = 0;
+    taskRecord.status = "proof_pending";
+    taskRecord.completedAt = null;
+    storage.set(
+      "drts.driver.pendingTaskCompletion",
+      JSON.stringify({
+        taskId: "task-r5f-1",
+        requestId: "req-proof-002",
+        updatedAt: nowIso,
+        command: {
+          completedAt: nowIso,
+          actualDistanceKm: 1.5,
+          actualDurationSec: 120,
+          proof: {
+            signatureId: "SIG-R6F-REPLAY",
+          },
+        },
+      }),
+    );
+
+    let replayRenderer!: ScreenTestRenderer;
+    await act(async () => {
+      replayRenderer = createScreen(<Trip />);
+    });
+    await flush();
+    await flush();
+
+    expect(completePosts).toHaveLength(1);
+    expect(storage.get("drts.driver.pendingTaskCompletion")).toBeUndefined();
+    expect(visibleScreenText(replayRenderer)).toContain("aud-proof-done");
+
+    // Different task or driver must not display task-r5f-1's receipt
+    screenMocks.params = { taskId: "task-other-r6f" };
+    act(() => replayRenderer.unmount());
+    let otherTaskRenderer!: ScreenTestRenderer;
+    await act(async () => {
+      otherTaskRenderer = createScreen(<Trip />);
+    });
+    await flush();
+    expect(visibleScreenText(otherTaskRenderer)).not.toContain("aud-proof-done");
+    act(() => otherTaskRenderer.unmount());
   });
 
   it("renders identifiable Modal confirmation in Jobs (blocking second-swipe hijack) and routes Trip ops-instruction reject through Modal (R5-H)", async () => {
@@ -4157,9 +5029,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
 
     await initializeDriverIdentity();
     // 1) Jobs: switch to Variant B, swipe FWD-jobs-002, then swipe FWD-jobs-001 -> Modal locks EXT-ORD-002
-    let jobsRenderer!: ReturnType<typeof create>;
+    let jobsRenderer!: ScreenTestRenderer;
     await act(async () => {
-      jobsRenderer = create(<Jobs />);
+      jobsRenderer = createScreen(<Jobs />);
     });
     await flush();
 
@@ -4215,9 +5087,9 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     // 2) Trip: DriverOpsInstructionList reject opens Modal with EXT-ORD-002 instead of posting immediately
     postCalls.length = 0;
     screenMocks.params = { taskId: "FWD-jobs-002" };
-    let tripRenderer!: ReturnType<typeof create>;
+    let tripRenderer!: ScreenTestRenderer;
     await act(async () => {
-      tripRenderer = create(<Trip />);
+      tripRenderer = createScreen(<Trip />);
     });
     await flush();
 

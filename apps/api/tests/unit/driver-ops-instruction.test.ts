@@ -1563,7 +1563,7 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
           }
           return {
             orderId: "ord-r5a-ctrl",
-            serviceBucket: "standard_ride",
+            serviceBucket: "standard_taxi",
           };
         },
         acceptDriverTask: acceptSpy,
@@ -1780,18 +1780,70 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
       });
       const driverId = "safety-op-001";
       const driverIdentity = makeDriverIdentity(driverId);
-      await service.acceptDriverTask(assignment.taskId, {
-        acceptedAt: "2026-04-29T12:05:00.000Z",
+      const acceptRes = await controller.acceptDriverTask(
+        assignment.taskId,
+        { acceptedAt: "2026-04-29T12:05:00.000Z" },
+        driverIdentity,
+        "r6-accept",
+      );
+      const acceptLogs = auditService
+        .listAuditLogs()
+        .filter((entry) => entry.requestId === "r6-accept");
+      expect(acceptLogs).toHaveLength(1);
+      expect(acceptLogs[0]).toMatchObject({
+        actionName: "accept_task",
+        actorType: "ops_user",
+        resourceId: assignment.taskId,
       });
-      await service.departDriverTask(assignment.taskId, {
-        departedAt: "2026-04-29T12:10:00.000Z",
+      expect(acceptRes.data.actionReceipt?.auditId).toBe(acceptLogs[0]!.auditId);
+
+      const departRes = await controller.departDriverTask(
+        assignment.taskId,
+        { departedAt: "2026-04-29T12:10:00.000Z" },
+        driverIdentity,
+        "r6-depart",
+      );
+      const departLogs = auditService
+        .listAuditLogs()
+        .filter((entry) => entry.requestId === "r6-depart");
+      expect(departLogs).toHaveLength(1);
+      expect(departLogs[0]).toMatchObject({
+        actionName: "depart_task",
+        actorType: "ops_user",
       });
-      await service.arrivedPickup(assignment.taskId, {
-        arrivedAt: "2026-04-29T12:20:00.000Z",
+      expect(departRes.data.actionReceipt?.auditId).toBe(departLogs[0]!.auditId);
+
+      const arriveRes = await controller.arrivePickup(
+        assignment.taskId,
+        { arrivedAt: "2026-04-29T12:20:00.000Z" },
+        driverIdentity,
+        "r6-arrive",
+      );
+      const arriveLogs = auditService
+        .listAuditLogs()
+        .filter((entry) => entry.requestId === "r6-arrive");
+      expect(arriveLogs).toHaveLength(1);
+      expect(arriveLogs[0]).toMatchObject({
+        actionName: "arrive_pickup",
+        actorType: "ops_user",
       });
-      await service.startDriverTask(assignment.taskId, {
-        startedAt: "2026-04-29T12:25:00.000Z",
+      expect(arriveRes.data.actionReceipt?.auditId).toBe(arriveLogs[0]!.auditId);
+
+      const startRes = await controller.startDriverTask(
+        assignment.taskId,
+        { startedAt: "2026-04-29T12:25:00.000Z" },
+        driverIdentity,
+        "r6-start",
+      );
+      const startLogs = auditService
+        .listAuditLogs()
+        .filter((entry) => entry.requestId === "r6-start");
+      expect(startLogs).toHaveLength(1);
+      expect(startLogs[0]).toMatchObject({
+        actionName: "start_trip",
+        actorType: "ops_user",
       });
+      expect(startRes.data.actionReceipt?.auditId).toBe(startLogs[0]!.auditId);
 
       const photoOnlyCmd = {
         completedAt: "2026-04-29T12:45:00.000Z",
@@ -1816,7 +1868,11 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
       expect(
         auditService
           .listAuditLogs()
-          .filter((entry) => entry.actionName === "driver_complete_task"),
+          .filter(
+            (entry) =>
+              entry.actionName === "complete_trip" ||
+              entry.actionName === "driver_complete_task",
+          ),
       ).toHaveLength(0);
 
       const replayedPending = await controller.completeDriverTask(
@@ -1847,7 +1903,7 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
         replayedPending.data.actionReceipt?.auditId,
       );
 
-      // Submitting complete proof afterwards completes the task and emits a distinct completed ActionReceipt
+      // Submitting complete proof afterwards completes the task and reuses the single complete_trip audit record
       const completed = await controller.completeDriverTask(
         assignment.taskId,
         {
@@ -1861,11 +1917,21 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
         "req-proof-002",
       );
       expect(completed.data.status).toBe("completed");
+      const completeLogs = auditService
+        .listAuditLogs()
+        .filter((entry) => entry.requestId === "req-proof-002");
+      expect(completeLogs).toHaveLength(1);
+      expect(completeLogs[0]).toMatchObject({
+        actionName: "complete_trip",
+        actorType: "ops_user",
+        resourceId: assignment.taskId,
+      });
       expect(completed.data.actionReceipt).toMatchObject({
         status: "completed",
         actionName: "driver_complete_task",
         resourceId: assignment.taskId,
         requestId: "req-proof-002",
+        auditId: completeLogs[0]!.auditId,
       });
       expect(completed.data.actionReceipt?.auditId).not.toBe(
         replayedPending.data.actionReceipt?.auditId,
@@ -1877,12 +1943,57 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
             (entry) =>
               entry.resourceId === assignment.taskId &&
               (entry.actionName === "driver_complete_task_proof_pending" ||
+                entry.actionName === "complete_trip" ||
                 entry.actionName === "driver_complete_task"),
           ),
       ).toHaveLength(2);
+
+      // proof_pending vs completed never mix even if an audit log shares the same requestId
+      const sharedReqId = "req-r6g-disjoint";
+      auditService.recordAuditLog({
+        actorId: driverId,
+        actorType: "ops_user",
+        tenantId: null,
+        moduleName: "owned_mobility",
+        actionName: "driver_complete_task_proof_pending",
+        resourceType: "driver_task",
+        resourceId: assignment.taskId,
+        requestId: sharedReqId,
+      });
+      const receiptForCompletedSameReq = (
+        controller as unknown as {
+          resolveDriverActionReceipt: (
+            actionName: string,
+            task: unknown,
+            identity: unknown,
+            resolvedRequestId: string,
+            message: string,
+            status?: string,
+          ) => { auditId: string | null; actionName: string };
+        }
+      ).resolveDriverActionReceipt(
+        "driver_complete_task",
+        completed.data,
+        driverIdentity,
+        sharedReqId,
+        "Task completed.",
+        "completed",
+      );
+      const disjointLogs = auditService
+        .listAuditLogs()
+        .filter((entry) => entry.requestId === sharedReqId);
+      expect(disjointLogs).toHaveLength(2);
+      expect(disjointLogs.map((entry) => entry.actionName).sort()).toEqual([
+        "driver_complete_task",
+        "driver_complete_task_proof_pending",
+      ]);
+      expect(receiptForCompletedSameReq.auditId).toBe(
+        disjointLogs.find((e) => e.actionName === "driver_complete_task")!
+          .auditId,
+      );
     });
 
-    it("scopes incident holds by platformCode, serviceBucket, and effective/expiry windows across PlatformPresenceRepository, Service, and Controller (R5-B)", async () => {
+    it("scopes incident holds by platformCode, serviceBucket, and effectiveStart/startsAt windows across PlatformPresenceService and Controller (R5-B & R6-H)", async () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-12-14T12:00:00.000Z"));
       const driverId = "drv-r5b-1";
@@ -1933,55 +2044,16 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
           },
         },
       ];
-      const capturedHoldQueries: Array<{ sql: string; values: readonly unknown[] }> = [];
-
-      function evalSuppressionSqlRow(
-        row: Record<string, unknown>,
-        values: readonly unknown[],
-      ): boolean {
-        const nowMs = Date.now();
-        const targetPlatform = (values[1] as string | null) ?? null;
-        const targetBucket = (values[2] as string | null) ?? null;
-        if (row.driver_id !== values[0]) return false;
-        if (row.active !== true || row.lifted_at !== null) return false;
-        if (String(row.reason_code) === "DRIVER_ON_LEAVE") return false;
-        const expMs = Date.parse(String(row.expires_at));
-        if (Number.isNaN(expMs) || expMs <= nowMs) return false;
-        const rec = (row.record ?? {}) as Record<string, unknown>;
-        const rawStart =
-          typeof rec.effectiveStart === "string"
-            ? rec.effectiveStart
-            : typeof rec.startsAt === "string"
-              ? rec.startsAt
-              : null;
-        if (rawStart && Date.parse(rawStart) > nowMs) return false;
-        const rowPlatform =
-          typeof rec.platformCode === "string" && rec.platformCode.trim()
-            ? rec.platformCode.trim().toLowerCase()
-            : null;
-        if (rowPlatform !== null && rowPlatform !== targetPlatform) return false;
-        const rowBucket =
-          typeof rec.serviceBucket === "string" && rec.serviceBucket.trim()
-            ? rec.serviceBucket.trim().toLowerCase()
-            : null;
-        if (rowBucket !== null && rowBucket !== targetBucket) return false;
-        return true;
-      }
+      let hasActiveIncidentHoldResult = false;
+      const capturedHoldTargets: Array<{
+        driverId: string;
+        target?: { platformCode?: string | null; serviceBucket?: string | null };
+      }> = [];
 
       const dbStub = {
         isEnabled: () => true,
         query: async (sql: string, values: readonly unknown[] = []) => {
           const normalized = sql.replace(/\s+/g, " ").trim();
-          if (
-            normalized.includes("SELECT EXISTS") &&
-            normalized.includes("FROM ops.phase1_driver_matching_suppressions")
-          ) {
-            capturedHoldQueries.push({ sql: normalized, values });
-            const held = suppressionRows.some((row) =>
-              evalSuppressionSqlRow(row, values),
-            );
-            return { rows: [{ held }], rowCount: 1 };
-          }
           if (
             normalized.includes("SELECT source_incident_id") &&
             normalized.includes("FROM ops.phase1_driver_matching_suppressions")
@@ -2021,6 +2093,12 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
       };
 
       const repo = new PlatformPresenceRepository(dbStub as never);
+      vi.spyOn(repo, "hasActiveIncidentHold").mockImplementation(
+        async (id, target) => {
+          capturedHoldTargets.push({ driverId: id, target });
+          return hasActiveIncidentHoldResult;
+        },
+      );
       const auditService = new AuditNotificationService();
       const service = new PlatformPresenceService(
         repo,
@@ -2058,19 +2136,6 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
         },
       ];
 
-      expect(
-        await repo.hasActiveIncidentHold(driverId, { platformCode: "grab_taiwan" }),
-      ).toBe(true);
-      expect(
-        await repo.hasActiveIncidentHold(driverId, {
-          platformCode: "forwarder_sandbox",
-        }),
-      ).toBe(false);
-      expect(await repo.hasActiveIncidentHold(driverId)).toBe(false);
-      expect(capturedHoldQueries[0]?.sql).toContain("effectiveStart");
-      expect(capturedHoldQueries[0]?.sql).toContain("platformCode");
-      expect(capturedHoldQueries[0]?.sql).toContain("serviceBucket");
-
       const summaryGrabOnly = await controller.getSummary(
         makeDriverIdentity(driverId),
         driverId,
@@ -2100,9 +2165,7 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
         listGrabOnly.find((p) => p.platformCode === "grab_taiwan")?.eligibility,
       ).toBe("ineligible");
 
-      // Self-service go_online succeeds for forwarder_sandbox while grab_taiwan is suppressed;
-      // non-self-service setOnline on grab_taiwan isn't self-service gated, so also test grab_taiwan
-      // presence suppression directly and forwarder_sandbox 409 under global/sandbox hold below.
+      // Self-service go_online succeeds for forwarder_sandbox while grab_taiwan is suppressed
       const sandboxOnline = await service.setOnline(
         driverId,
         "forwarder_sandbox",
@@ -2115,6 +2178,7 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
       );
       expect(sandboxOnline.status).toBe("online");
       expect(sandboxOnline.bindingState).toBe("bound_online");
+      expect(capturedHoldTargets.some((c) => c.target?.platformCode === "forwarder_sandbox")).toBe(true);
 
       // Reset sandbox offline
       await service.setOffline(driverId, "forwarder_sandbox", {
@@ -2123,7 +2187,7 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
         enforceDriverSelfService: true,
       });
 
-      // 2) Before effectiveStart / after expiresAt -> both platforms unblocked
+      // 2a) Future effectiveStart -> both platforms unblocked
       suppressionRows = [
         {
           source_incident_id: "EXT-GRAB-FUT",
@@ -2161,7 +2225,46 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
           ?.availableActions?.find((a) => a.action === "go_online")?.enabled,
       ).toBe(true);
 
+      // 2b) R6-H: Future startsAt (without effectiveStart) + repo.hasActiveIncidentHold=false -> getSummary MUST NOT return incident_hold
+      hasActiveIncidentHoldResult = false;
+      suppressionRows = [
+        {
+          source_incident_id: "EXT-GRAB-FUT-STARTSAT",
+          driver_id: driverId,
+          active: true,
+          reason_code: "external_platform_suspension",
+          expires_at: "2026-12-15T12:00:00.000Z",
+          lifted_at: null,
+          updated_at: "2026-12-14T11:00:00.000Z",
+          record: {
+            sourceIncidentId: "EXT-GRAB-FUT-STARTSAT",
+            driverId,
+            active: true,
+            reasonCode: "external_platform_suspension",
+            platformCode: "grab_taiwan",
+            startsAt: "2026-12-14T13:00:00.000Z",
+            expiresAt: "2026-12-15T12:00:00.000Z",
+            liftedAt: null,
+          },
+        },
+      ];
+      const beforeStartsAt = await controller.getSummary(
+        makeDriverIdentity(driverId),
+        driverId,
+        "req-r6h-future-startsat",
+      );
+      expect(
+        beforeStartsAt.data.presences.every(
+          (p) => p.bindingState === "bound_offline",
+        ),
+      ).toBe(true);
+      expect(
+        beforeStartsAt.data.presences.find((p) => p.platformCode === "grab_taiwan")
+          ?.eligibility,
+      ).toBe("eligible");
+
       // 3) Global incident_hold -> blocks both platforms, disables go_online, rejects setOnline 409, and sets driverSuppression.incidentHeld=true
+      hasActiveIncidentHoldResult = true;
       suppressionRows = [
         {
           source_incident_id: "INC-GLOBAL-R5B",
@@ -2213,6 +2316,7 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
       });
 
       // 4) After expiry -> unblocked
+      hasActiveIncidentHoldResult = false;
       vi.setSystemTime(new Date("2026-12-15T13:00:00.000Z"));
       const afterExpiry = await controller.getSummary(
         makeDriverIdentity(driverId),

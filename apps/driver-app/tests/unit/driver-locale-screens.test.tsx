@@ -2449,7 +2449,9 @@ describe("normal Driver committed bilingual presentation", () => {
       .find((node) => typeof node.props.onChangeText === "function");
     expect(input).toBeDefined();
     act(() => {
-      input!.props.onChangeText("owned-proof-draft-keep");
+      (input!.props.onChangeText as (value: string) => void)(
+        "owned-proof-draft-keep",
+      );
     });
 
     // +15s poll: only listDriverTasks fails

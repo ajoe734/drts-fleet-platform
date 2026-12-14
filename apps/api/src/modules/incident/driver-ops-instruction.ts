@@ -328,15 +328,17 @@ export function parsePersistedSuppressionRow(
           ? false
           : true;
 
+  const effectiveStart =
+    toIsoStringOrNull(raw?.effectiveStart) ??
+    toIsoStringOrNull(raw?.startsAt);
+
   const updatedAt =
     toIsoStringOrNull(input.updated_at) ??
     toIsoStringOrNull(raw?.updatedAt) ??
     toIsoStringOrNull(raw?.createdAt) ??
-    toIsoStringOrNull(raw?.effectiveStart) ??
+    effectiveStart ??
     liftedAt ??
     expiresAt;
-
-  const effectiveStart = toIsoStringOrNull(raw?.effectiveStart);
 
   const createdAt =
     toIsoStringOrNull(raw?.createdAt) ??

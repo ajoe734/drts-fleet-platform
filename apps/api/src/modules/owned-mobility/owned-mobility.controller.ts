@@ -169,6 +169,23 @@ export class OwnedMobilityController {
     return { matchingSuppressions, opsInstructions };
   }
 
+  private static readonly OWNED_TASK_AUDIT_ACTION_NAMES: Record<
+    string,
+    readonly string[]
+  > = {
+    driver_accept_task: ["accept_task", "driver_accept_task"],
+    driver_reject_task: ["reject_task", "driver_reject_task"],
+    driver_depart_task: ["depart_task", "depart_waypoint", "driver_depart_task"],
+    driver_arrived_pickup: [
+      "arrive_pickup",
+      "arrive_waypoint",
+      "driver_arrived_pickup",
+    ],
+    driver_start_task: ["start_trip", "driver_start_task"],
+    driver_complete_task: ["complete_trip", "driver_complete_task"],
+    driver_complete_task_proof_pending: ["driver_complete_task_proof_pending"],
+  };
+
   private resolveDriverActionReceipt(
     actionName: string,
     task: DriverTaskRecord,
@@ -180,13 +197,17 @@ export class OwnedMobilityController {
     if (!this.auditNotificationService) {
       return undefined;
     }
+    const matchingActionNames =
+      OwnedMobilityController.OWNED_TASK_AUDIT_ACTION_NAMES[actionName] ?? [
+        actionName,
+      ];
     const existing = this.auditNotificationService
       .getAuditLogsSnapshot?.()
       ?.find(
         (entry) =>
           entry.requestId === resolvedRequestId &&
           entry.resourceId === task.taskId &&
-          entry.actionName === actionName,
+          matchingActionNames.includes(entry.actionName),
       );
     const actorType = resolveAuditLogActorType(identity?.actorType);
     const auditLog =

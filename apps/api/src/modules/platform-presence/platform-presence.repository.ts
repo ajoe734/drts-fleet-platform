@@ -557,8 +557,14 @@ export class PlatformPresenceRepository {
            AND expires_at > NOW()
            AND reason_code <> 'DRIVER_ON_LEAVE'
            AND (
-             NULLIF(BTRIM(COALESCE(record->>'effectiveStart', record->>'startsAt', '')), '') IS NULL
-             OR NULLIF(BTRIM(COALESCE(record->>'effectiveStart', record->>'startsAt', '')), '')::timestamptz <= NOW()
+             COALESCE(
+               NULLIF(BTRIM(record->>'effectiveStart'), ''),
+               NULLIF(BTRIM(record->>'startsAt'), '')
+             ) IS NULL
+             OR COALESCE(
+               NULLIF(BTRIM(record->>'effectiveStart'), ''),
+               NULLIF(BTRIM(record->>'startsAt'), '')
+             )::timestamptz <= NOW()
            )
            AND (
              NULLIF(BTRIM(COALESCE(record->>'platformCode', '')), '') IS NULL

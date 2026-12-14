@@ -8407,6 +8407,18 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "固定設定",
     en: "Static",
   },
+  m2103: {
+    zhTW: "確認完成行程",
+    en: "Confirm trip completion",
+  },
+  m2104: {
+    zhTW: "確認送出這趟行程的完成資訊嗎？",
+    en: "Confirm submitting completion details for this trip?",
+  },
+  m2105: {
+    zhTW: "確認完成",
+    en: "Confirm completion",
+  },
 } as const;
 
 export type DriverMessageKey = keyof typeof DRIVER_UI_MESSAGES;

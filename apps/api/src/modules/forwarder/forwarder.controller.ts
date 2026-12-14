@@ -209,10 +209,21 @@ export class ForwarderController {
     if (!this.auditNotificationService) {
       return undefined;
     }
+    const allowedAuditActionNames =
+      actionName === "driver_accept_forwarded_order"
+        ? new Set([
+            actionName,
+            "relay_driver_accept",
+            "mark_forwarder_sync_failed",
+          ])
+        : actionName === "driver_reject_forwarded_order"
+          ? new Set([actionName, "reject_forwarded_order"])
+          : new Set([actionName]);
     const existing = this.auditNotificationService
       .getAuditLogsSnapshot?.()
       ?.find(
         (entry) =>
+          allowedAuditActionNames.has(entry.actionName) &&
           (entry.requestId === resolvedRequestId ||
             (Boolean(canonicalRequestId) &&
               entry.requestId === canonicalRequestId)) &&

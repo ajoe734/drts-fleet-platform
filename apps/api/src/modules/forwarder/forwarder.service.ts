@@ -25,6 +25,7 @@ import type {
   ForwardedDriverActionOutcome,
   ForwardedDriverActionResponse,
   ForwardedOrderRecord,
+  ForwardedOrderStatus,
   ForwardedOrderFinanceContext,
   ForwarderSyncErrorRecord,
   IngestExternalOrderCommand,
@@ -594,9 +595,17 @@ export class ForwarderService implements OnModuleInit {
     }
 
     if (forwardedOrder.status === "broadcasted") {
+      const initialOfferEpoch = this.orderOfferEpochs.get(taskId) ?? 0;
       try {
         await this.relayDriverAccept(taskId, { driverId }, requestId);
       } catch (error) {
+        if (
+          (error instanceof ApiRequestError &&
+            error.code === "FORWARDED_OFFER_SUPERSEDED") ||
+          (this.orderOfferEpochs.get(taskId) ?? 0) !== initialOfferEpoch
+        ) {
+          throw error;
+        }
         forwardedOrder = this.requireOrder(taskId);
         if (
           forwardedOrder.status === "sync_failed" &&
@@ -1015,6 +1024,20 @@ export class ForwarderService implements OnModuleInit {
               acceptedDriverId: fresh.acceptedDriverId,
             };
           }
+          const latestOfferEpoch = this.orderOfferEpochs.get(orderId) ?? 0;
+          if (latestOfferEpoch !== currentOfferEpoch) {
+            throw new ApiRequestError(
+              HttpStatus.CONFLICT,
+              "FORWARDED_OFFER_SUPERSEDED",
+              "Forwarded offer was re-dispatched while local accept relay was in flight.",
+              {
+                orderId,
+                driverId: command.driverId,
+                offerEpoch: currentOfferEpoch,
+                currentOfferEpoch: latestOfferEpoch,
+              },
+            );
+          }
           const draft = this.cloneOrder(fresh);
           const { order: failedOrder, persisted } = await this.markSyncFailed(
             draft,
@@ -1029,6 +1052,11 @@ export class ForwarderService implements OnModuleInit {
             effectiveRequestId,
             command.driverId,
           );
+          this.orderAcceptRequestIds.set(orderId, {
+            offerEpoch: currentOfferEpoch,
+            driverId: command.driverId,
+            requestId: effectiveRequestId,
+          });
           throw new ApiRequestError(
             HttpStatus.SERVICE_UNAVAILABLE,
             "FORWARDER_ADAPTER_UNAVAILABLE",
@@ -1082,6 +1110,20 @@ export class ForwarderService implements OnModuleInit {
               acceptedDriverId: fresh.acceptedDriverId,
             };
           }
+          const latestOfferEpoch = this.orderOfferEpochs.get(orderId) ?? 0;
+          if (latestOfferEpoch !== currentOfferEpoch) {
+            throw new ApiRequestError(
+              HttpStatus.CONFLICT,
+              "FORWARDED_OFFER_SUPERSEDED",
+              "Forwarded offer was re-dispatched while local accept relay was in flight.",
+              {
+                orderId,
+                driverId: command.driverId,
+                offerEpoch: currentOfferEpoch,
+                currentOfferEpoch: latestOfferEpoch,
+              },
+            );
+          }
 
           const errorMessage =
             adapterError instanceof Error
@@ -1100,6 +1142,11 @@ export class ForwarderService implements OnModuleInit {
             effectiveRequestId,
             command.driverId,
           );
+          this.orderAcceptRequestIds.set(orderId, {
+            offerEpoch: currentOfferEpoch,
+            driverId: command.driverId,
+            requestId: effectiveRequestId,
+          });
           throw new ApiRequestError(
             HttpStatus.BAD_GATEWAY,
             "FORWARDER_ACCEPT_RELAY_FAILED",
@@ -1126,6 +1173,20 @@ export class ForwarderService implements OnModuleInit {
             status: fresh.status,
             acceptedDriverId: fresh.acceptedDriverId,
           };
+        }
+        const latestOfferEpoch = this.orderOfferEpochs.get(orderId) ?? 0;
+        if (latestOfferEpoch !== currentOfferEpoch) {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "FORWARDED_OFFER_SUPERSEDED",
+            "Forwarded offer was re-dispatched while local accept relay was in flight.",
+            {
+              orderId,
+              driverId: command.driverId,
+              offerEpoch: currentOfferEpoch,
+              currentOfferEpoch: latestOfferEpoch,
+            },
+          );
         }
 
         const draft = this.cloneOrder(fresh);

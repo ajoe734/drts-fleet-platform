@@ -989,11 +989,116 @@ export function wouldRegressDeliveredSos(
   );
 }
 
+const SOS_ATTACHMENT_UPLOAD_RANK: Record<
+  DriverSosAttachmentDraft["uploadState"],
+  number
+> = {
+  local: 0,
+  failed_retryable: 1,
+  unavailable: 1,
+  uploading: 2,
+  confirmed: 3,
+};
+
+const SOS_SUPPLEMENT_STATE_RANK: Record<
+  DriverSosSupplementDraft["state"],
+  number
+> = {
+  attachment_pending: 0,
+  failed_retryable: 1,
+  complete: 2,
+};
+
+function getSosScanStatusRank(
+  status: DriverSosAttachmentScanStatus | null,
+): number {
+  if (!status) return 0;
+  if (status === "pending") return 1;
+  return 2;
+}
+
+function mergeSosAttachmentDraft(
+  base: DriverSosAttachmentDraft,
+  incoming: DriverSosAttachmentDraft,
+): DriverSosAttachmentDraft {
+  const baseConfirmed = base.uploadState === "confirmed";
+  const incomingConfirmed = incoming.uploadState === "confirmed";
+  const baseHasServerId = Boolean(base.serverAttachmentId);
+  const incomingHasServerId = Boolean(incoming.serverAttachmentId);
+  const baseRank = SOS_ATTACHMENT_UPLOAD_RANK[base.uploadState] ?? 0;
+  const incomingRank = SOS_ATTACHMENT_UPLOAD_RANK[incoming.uploadState] ?? 0;
+
+  let primary: DriverSosAttachmentDraft;
+  let secondary: DriverSosAttachmentDraft;
+  if (baseConfirmed !== incomingConfirmed) {
+    primary = baseConfirmed ? base : incoming;
+    secondary = baseConfirmed ? incoming : base;
+  } else if (baseHasServerId !== incomingHasServerId) {
+    primary = baseHasServerId ? base : incoming;
+    secondary = baseHasServerId ? incoming : base;
+  } else if (baseRank !== incomingRank) {
+    primary = baseRank > incomingRank ? base : incoming;
+    secondary = baseRank > incomingRank ? incoming : base;
+  } else {
+    primary = incoming;
+    secondary = base;
+  }
+
+  const scanStatus =
+    getSosScanStatusRank(base.scanStatus) >
+    getSosScanStatusRank(incoming.scanStatus)
+      ? base.scanStatus
+      : incoming.scanStatus;
+
+  return {
+    ...primary,
+    serverAttachmentId:
+      primary.serverAttachmentId ?? secondary.serverAttachmentId,
+    scanStatus,
+    lastError: primary.uploadState === "confirmed" ? null : primary.lastError,
+  };
+}
+
+function mergeSosAttachmentList(
+  baseList: readonly DriverSosAttachmentDraft[] | undefined,
+  incomingList: readonly DriverSosAttachmentDraft[] | undefined,
+): DriverSosAttachmentDraft[] {
+  const baseItems = baseList ?? [];
+  const incomingItems = incomingList ?? [];
+  const baseById = new Map(baseItems.map((item) => [item.id, item]));
+  const seenIds = new Set<string>();
+  const merged = incomingItems.map((item) => {
+    seenIds.add(item.id);
+    const existing = baseById.get(item.id);
+    return existing ? mergeSosAttachmentDraft(existing, item) : item;
+  });
+  for (const item of baseItems) {
+    if (!seenIds.has(item.id)) {
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+function mergeSosSupplementDraft(
+  base: DriverSosSupplementDraft,
+  incoming: DriverSosSupplementDraft,
+): DriverSosSupplementDraft {
+  const baseRank = SOS_SUPPLEMENT_STATE_RANK[base.state] ?? 0;
+  const incomingRank = SOS_SUPPLEMENT_STATE_RANK[incoming.state] ?? 0;
+  const primary = baseRank > incomingRank ? base : incoming;
+  return {
+    ...primary,
+    attachments: mergeSosAttachmentList(base.attachments, incoming.attachments),
+    lastError: primary.state === "complete" ? null : primary.lastError,
+  };
+}
+
 /**
  * Photos are never removed from an SOS once queued, so a write of the same
- * SOS keeps any attachment or supplement the stored copy has and `next` lacks
- * (for example photos added on a reopened screen while an older screen was
- * still finishing its send).
+ * SOS keeps any attachment or supplement the stored copy has and `next` lacks,
+ * and monotonically merges matching attachment/supplement IDs so a stale write
+ * never regresses a confirmed serverAttachmentId or scanStatus back to local/null.
  */
 export function mergeStoredSosAttachments(
   stored: DriverSosActiveCase | null,
@@ -1002,21 +1107,25 @@ export function mergeStoredSosAttachments(
   if (!stored || stored.clientEventId !== next.clientEventId) {
     return next;
   }
-  const attachmentIds = new Set(next.attachments.map((item) => item.id));
-  const supplementIds = new Set(next.supplements.map((item) => item.id));
-  const missingAttachments = (stored.attachments ?? []).filter(
-    (item) => !attachmentIds.has(item.id),
+  const mergedAttachments = mergeSosAttachmentList(
+    stored.attachments,
+    next.attachments,
   );
-  const missingSupplements = (stored.supplements ?? []).filter(
-    (item) => !supplementIds.has(item.id),
+  const storedSupplements = stored.supplements ?? [];
+  const nextSupplements = next.supplements ?? [];
+  const storedSupById = new Map(storedSupplements.map((s) => [s.id, s]));
+  const nextSupIds = new Set(nextSupplements.map((s) => s.id));
+  const missingSupplements = storedSupplements.filter(
+    (s) => !nextSupIds.has(s.id),
   );
-  if (missingAttachments.length === 0 && missingSupplements.length === 0) {
-    return next;
-  }
+  const updatedNextSupplements = nextSupplements.map((s) => {
+    const existing = storedSupById.get(s.id);
+    return existing ? mergeSosSupplementDraft(existing, s) : s;
+  });
   return {
     ...next,
-    attachments: [...next.attachments, ...missingAttachments],
-    supplements: [...missingSupplements, ...next.supplements],
+    attachments: mergedAttachments,
+    supplements: [...missingSupplements, ...updatedNextSupplements],
   };
 }
 
@@ -1038,17 +1147,55 @@ export function mergeSameDriverSosCases(
       lastError: null,
     };
   }
-  if (base.status === "false_alarm_dismissed" || base.falseAlarm?.dismissed) {
+  const mergedDutyAcknowledgement = {
+    acknowledgedAt:
+      merged.dutyAcknowledgement.acknowledgedAt ??
+      base.dutyAcknowledgement.acknowledgedAt ??
+      null,
+    acknowledgedByActorId:
+      merged.dutyAcknowledgement.acknowledgedByActorId ??
+      base.dutyAcknowledgement.acknowledgedByActorId ??
+      null,
+  };
+  if (
+    merged.dutyAcknowledgement.acknowledgedAt !==
+      mergedDutyAcknowledgement.acknowledgedAt ||
+    merged.dutyAcknowledgement.acknowledgedByActorId !==
+      mergedDutyAcknowledgement.acknowledgedByActorId
+  ) {
+    merged = {
+      ...merged,
+      dutyAcknowledgement: mergedDutyAcknowledgement,
+    };
+  }
+  if (
+    base.status === "false_alarm_dismissed" ||
+    base.falseAlarm?.dismissed
+  ) {
     merged = {
       ...merged,
       status: "false_alarm_dismissed",
       falseAlarm: base.falseAlarm,
     };
-  } else if (base.status !== null) {
+  } else if (
+    merged.status !== "false_alarm_dismissed" &&
+    !merged.falseAlarm?.dismissed &&
+    base.status !== null
+  ) {
     merged = applyDriverSosDutyReadback(merged, {
       status: base.status,
-      dutyAcknowledgement: base.dutyAcknowledgement,
+      dutyAcknowledgement: mergedDutyAcknowledgement,
     });
+  }
+  const seenTimelineIds = new Set(merged.timeline.map((item) => item.id));
+  const extraTimeline = (base.timeline ?? []).filter(
+    (item) => !seenTimelineIds.has(item.id),
+  );
+  if (extraTimeline.length > 0) {
+    merged = {
+      ...merged,
+      timeline: [...extraTimeline, ...merged.timeline],
+    };
   }
   return merged;
 }

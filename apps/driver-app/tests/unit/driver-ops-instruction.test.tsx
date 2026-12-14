@@ -6,6 +6,7 @@ import type {
   ActionReceipt,
   DriverMatchingSuppression,
   DriverOpsInstruction,
+  UiRefreshMetadata,
   UnifiedDriverTaskView,
 } from "@drts/contracts";
 
@@ -313,7 +314,7 @@ describe("Driver App Ops Instruction, Suppression, ActionReceipt & Refresh Metad
       "每 15 秒自動更新",
     ];
 
-    await commitDriverLocale("zh-TW");
+    await commitDriverLocale("zh-TW", "drv-r5i-test");
     for (const [source, label] of expectedZh) {
       let renderer!: ReturnType<typeof create>;
       await act(async () => {
@@ -336,7 +337,7 @@ describe("Driver App Ops Instruction, Suppression, ActionReceipt & Refresh Metad
       act(() => renderer.unmount());
     }
 
-    await commitDriverLocale("en");
+    await commitDriverLocale("en", "drv-r5i-test");
     for (const [source, label] of expectedEn) {
       let renderer!: ReturnType<typeof create>;
       await act(async () => {
@@ -356,7 +357,7 @@ describe("Driver App Ops Instruction, Suppression, ActionReceipt & Refresh Metad
       act(() => renderer.unmount());
     }
 
-    await commitDriverLocale("zh-TW");
+    await commitDriverLocale("zh-TW", "drv-r5i-test");
     let expiryRenderer!: ReturnType<typeof create>;
     await act(async () => {
       expiryRenderer = create(
