@@ -58,6 +58,7 @@ from control_plane.domain.chair_policy import (  # noqa: E402
     candidate_ci_blockers_recoverable,
     open_task_blockers,
     candidate_ci_recovery_identity,
+    retained_ci_retry,
     open_blocker_fingerprint,
 )
 
@@ -1722,12 +1723,16 @@ def write_current_work(state: dict[str, Any], logs: list[dict[str, Any]]) -> Non
         lines.append("| _(none)_ | - | - | - | - | - |")
 
     lines.extend(["", "## Latest Checkpoints", ""])
-    if current_logs:
-        for entry in current_logs:
-            task_id = f" `{entry['task_id']}`" if entry.get("task_id") else ""
-            lines.append(f"- {entry['ts']} {entry['agent']}:{task_id} {entry['message']}")
-    else:
-        lines.append("- No checkpoints yet.")
+    checkpoint_lines: list[str] = []
+    for entry in current_logs:
+        description = str(entry.get("message") or "").strip() or str(entry.get("type") or "").strip()
+        if not description:
+            continue
+        task_id = f" `{entry['task_id']}`" if entry.get("task_id") else ""
+        ts = entry.get("ts") or "-"
+        agent = entry.get("agent") or "-"
+        checkpoint_lines.append(f"- {ts} {agent}:{task_id} {description}")
+    lines.extend(checkpoint_lines or ["- No checkpoints yet."])
 
     atomic_write_text(CURRENT_WORK_FILE, "\n".join(lines) + "\n")
 
@@ -2737,6 +2742,15 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     # a replacement handoff even if the owner used the same SHA again.
     observed_generation = os.environ.get("OBSERVED_CANDIDATE_GENERATION")
     if observed_generation and task.get("candidate_generation") != observed_generation:
+        return
+    retry = os.environ.get("OBSERVED_RETRY_SNAPSHOT")
+    if retry and (
+        retry != claim_snapshot(task) or not retained_ci_retry(state, task)
+        or observed_generation != task.get("candidate_generation") or head_sha != candidate_sha
+        or os.environ.get("CANDIDATE_BRANCH") != task["candidate_branch"]
+        or os.environ.get("PR_URL") != task["pr_url"]
+        or ci_status != "success" or merge_sha or not os.environ.get("CI_RUN_URL")
+    ):
         return
     observed_blocked = os.environ.get("OBSERVED_BLOCKED_CI") == "1"
     if observed_blocked and task.get("status") != "blocked":

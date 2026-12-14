@@ -8087,6 +8087,214 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "無法取得裝置定位（權限被拒絕），請手動輸入目前位置。",
     en: "Couldn't get your device location (permission denied) — please enter your current location manually.",
   },
+  m2023: {
+    zhTW: "綁定帳號",
+    en: "Bind account",
+  },
+  m2024: {
+    zhTW: "解除綁定",
+    en: "Unbind",
+  },
+  m2025: {
+    zhTW: "處理中…",
+    en: "Working…",
+  },
+  m2026: {
+    zhTW: "綁定失敗：{0}",
+    en: "Binding failed: {0}",
+  },
+  m2027: {
+    zhTW: "解除綁定失敗：{0}",
+    en: "Unbinding failed: {0}",
+  },
+  m2028: {
+    zhTW: "尚未綁定",
+    en: "Not bound",
+  },
+  m2029: {
+    zhTW: "已綁定．離線",
+    en: "Bound · Offline",
+  },
+  m2030: {
+    zhTW: "已綁定．上線",
+    en: "Bound · Online",
+  },
+  m2031: {
+    zhTW: "暫停派單中",
+    en: "Dispatch paused",
+  },
+  m2032: {
+    zhTW: "事故暫停中",
+    en: "Incident hold",
+  },
+  m2033: {
+    zhTW: "平台連線不穩定",
+    en: "Platform connection degraded",
+  },
+  m2034: {
+    zhTW: "目前僅支援在 App 內綁定測試平台，其他外部平台尚無法於 App 內綁定。車隊派單不用綁定，上班打卡後就能接單。",
+    en: "Only supported test platforms can be bound in the app right now; other external platforms cannot be bound in-app yet. Fleet dispatch needs no binding—clock in to accept tasks.",
+  },
+  m2035: {
+    zhTW: "新的派單暫時不會送達。目前僅支援在 App 內綁定測試平台，其他外部平台尚無法於 App 內綁定。",
+    en: "New dispatches will not arrive right now. Only supported test platforms can be bound in the app right now; other external platforms cannot be bound in-app yet.",
+  },
+  m2036: {
+    zhTW: "其他外部平台目前無法在 App 內綁定，僅提供狀態檢視。車隊派單不用綁定，上班打卡後就能接單。",
+    en: "Other external platforms cannot be bound in the app yet and are view-only here. Fleet dispatch needs no binding—clock in to accept tasks.",
+  },
+  m2037: {
+    zhTW: "目前因事故暫停配對與車隊派單，待解除後恢復。",
+    en: "Matching and fleet dispatch are paused due to an active incident hold until it is lifted.",
+  },
+  m2038: {
+    zhTW: "上班中 · 事故暫停中",
+    en: "On shift · Incident hold",
+  },
+  m2039: {
+    zhTW: "您目前在其他外部平台載客中，車隊派單暫停指派。",
+    en: "You are on a trip on another platform; fleet dispatch is paused.",
+  },
+  m2040: {
+    zhTW: "上班中 · 外部平台載客中",
+    en: "On shift · Busy on external platform",
+  },
+  m2041: {
+    zhTW: "您已上班，車隊派單資格以後端即時判定為準。",
+    en: "You are on shift; fleet dispatch eligibility is determined live by the backend.",
+  },
+  m2042: {
+    zhTW: "上班中 · 派單狀態以後端為準",
+    en: "On shift · Dispatch status determined by backend",
+  },
+  m2043: {
+    zhTW: "目前僅支援在 App 內綁定測試平台，其他外部平台尚無法於 App 內綁定。車隊派單資格以後端即時判定為準。",
+    en: "Only supported test platforms can be bound in the app right now; other external platforms cannot be bound in-app yet. Fleet dispatch eligibility is determined live by the backend.",
+  },
+  m2044: {
+    zhTW: "目前無法在 App 內綁定外部平台。車隊派單資格以後端即時判定為準。",
+    en: "External platforms cannot be bound in the app yet. Fleet dispatch eligibility is determined live by the backend.",
+  },
+  m2045: {
+    zhTW: "目前請假中，暫停上班打卡與車隊派單，待休假結束後恢復。",
+    en: "You are currently on leave; clocking in and fleet dispatch are paused until leave ends.",
+  },
+  m2046: {
+    zhTW: "車隊派單資格以後端即時判定為準。",
+    en: "Fleet dispatch eligibility is determined live by the backend.",
+  },
+  m2047: {
+    zhTW: "新的派單暫時不會送達。其他外部平台目前無法在 App 內綁定，僅提供狀態檢視。",
+    en: "New dispatches will not arrive right now. Other external platforms cannot be bound in the app yet and are view-only here.",
+  },
+  m2048: {
+    zhTW: "帳號識別",
+    en: "Account ID",
+  },
+  m2049: {
+    zhTW: "帳號：{0}",
+    en: "Account: {0}",
+  },
+  m2050: {
+    zhTW: "確認綁定平台帳號",
+    en: "Confirm platform account binding",
+  },
+  m2051: {
+    zhTW: "即將綁定「{0}」平台帳號，確認後將建立綁定並保持離線待命狀態。",
+    en: "You are about to bind your {0} platform account. Once confirmed, it will be bound in an offline state.",
+  },
+  m2052: {
+    zhTW: "確認綁定",
+    en: "Confirm bind",
+  },
+  m2053: {
+    zhTW: "確認解除綁定",
+    en: "Confirm unbind",
+  },
+  m2054: {
+    zhTW: "即將解除「{0}」（{1}）帳號綁定。解除後將同步下線且無法接收該平台派單，請填寫解除原因。",
+    en: "You are about to unbind {0} ({1}). This takes the platform offline and stops dispatches from it. Please enter a reason.",
+  },
+  m2055: {
+    zhTW: "解除綁定原因（必填）",
+    en: "Reason for unbinding (required)",
+  },
+  m2056: {
+    zhTW: "請輸入解除綁定原因，例如：更換帳號或暫停使用",
+    en: "Enter unbinding reason, e.g. switching account or pausing use",
+  },
+  m2057: {
+    zhTW: "請先填寫解除綁定原因，再送出確認。",
+    en: "Please enter a reason before confirming unbind.",
+  },
+  m2058: {
+    zhTW: "確認切換平台上線",
+    en: "Confirm going online",
+  },
+  m2059: {
+    zhTW: "確定要讓「{0}」（{1}）切換為上線接單狀態嗎？",
+    en: "Are you sure you want to take {0} ({1}) online?",
+  },
+  m2060: {
+    zhTW: "確認切換平台下線",
+    en: "Confirm going offline",
+  },
+  m2061: {
+    zhTW: "確定要讓「{0}」（{1}）切換為離線嗎？帳號綁定將會保留。",
+    en: "Are you sure you want to take {0} ({1}) offline? Your account binding will be kept.",
+  },
+  m2062: {
+    zhTW: "切換上線失敗：{0}",
+    en: "Failed to go online: {0}",
+  },
+  m2063: {
+    zhTW: "切換下線失敗：{0}",
+    en: "Failed to go offline: {0}",
+  },
+  m2064: {
+    zhTW: "平台綁定帳號已於其他畫面變更，已重新載入最新帳號，請確認後再操作。",
+    en: "The bound platform account changed in another session. Latest account details were reloaded—please review and confirm again.",
+  },
+  m2065: {
+    zhTW: "目前裝置離線或資料為快取狀態，依規定無法變更平台綁定或上下線。",
+    en: "Device is offline or viewing cached data; platform binding and online/offline changes are disabled.",
+  },
+  m2066: {
+    zhTW: "目前為唯讀檢視模式（後端未開放自助操作）。",
+    en: "View-only mode (self-service controls are disabled by the backend).",
+  },
+  m2067: {
+    zhTW: "目前因事故暫停中，暫時無法切換上線。",
+    en: "Cannot go online while an incident hold is active.",
+  },
+  m2068: {
+    zhTW: "目前請假暫停派單中，暫時無法切換上線。",
+    en: "Cannot go online while on leave.",
+  },
+  m2069: {
+    zhTW: "目前不符合接單資格，無法切換上線。",
+    en: "Cannot go online while driver eligibility is blocked.",
+  },
+  m2070: {
+    zhTW: "請先完成平台重新授權，再切換上線。",
+    en: "Re-authenticate this platform before going online.",
+  },
+  m2071: {
+    zhTW: "平台轉接服務異常，暫時無法切換上線。",
+    en: "Cannot go online while the platform adapter is unavailable.",
+  },
+  m2072: {
+    zhTW: "目前外部平台行程進行中，暫時無法切換下線。",
+    en: "Cannot go offline while an active trip is in progress on this platform.",
+  },
+  m2073: {
+    zhTW: "目前後端暫時不允許此操作。",
+    en: "This action is currently disabled by the backend.",
+  },
+  m2074: {
+    zhTW: "目前外部平台行程進行中，暫時無法解除綁定。",
+    en: "Cannot unbind while an active trip is in progress on this platform.",
+  },
 } as const;
 
 export type DriverMessageKey = keyof typeof DRIVER_UI_MESSAGES;
