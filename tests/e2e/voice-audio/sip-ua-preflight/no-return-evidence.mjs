@@ -22,6 +22,9 @@ const samples = 160;
 const rate = 8000;
 const minMarkers = 6;
 const minFrameEnergy = samples * 500 ** 2;
+// run-hosted.sh starts both process deadlines before the first INVITE.
+const callerLimitUs = 23e6;
+const peerLimitUs = 32e6;
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 
 function requireEvidence(condition, reason) {
@@ -277,7 +280,7 @@ function signal(dialog, { src, dst, data, time }) {
   );
   if (method === "INVITE" && status?.startsWith("1")) {
     requireEvidence(
-      dialog.step === 1 && number === dialog.invite,
+      dialog.step === 1 && number === dialog.inviteSeq,
       "Unexpected provisional response",
     );
     return;
@@ -297,8 +300,10 @@ function signal(dialog, { src, dst, data, time }) {
           audio[1] === "16000",
         "Unexpected SIP target or caller port",
       );
-      dialog.invite = number;
+      dialog.inviteSeq = number;
+      dialog.times.invite = time;
     } else {
+      dialog.times.answer = time;
       dialog.port = Number(audio[1]);
       requireEvidence(
         dialog.port >= 16010 && dialog.port <= 16019,
@@ -306,14 +311,18 @@ function signal(dialog, { src, dst, data, time }) {
       );
     }
   }
-  if (method === "ACK") dialog.ack = time;
+  if (method === "ACK") dialog.times.ack = time;
+  if (method === "BYE" && status) dialog.times.byeOk = time;
   if (method === "BYE" && !status) {
-    requireEvidence(Number(number) > Number(dialog.invite), "Invalid BYE CSeq");
-    dialog.bye = time;
-    dialog.disconnect = number;
+    requireEvidence(
+      Number(number) > Number(dialog.inviteSeq),
+      "Invalid BYE CSeq",
+    );
+    dialog.times.bye = time;
+    dialog.byeSeq = number;
   }
   requireEvidence(
-    number === (method === "BYE" ? dialog.disconnect : dialog.invite),
+    number === (method === "BYE" ? dialog.byeSeq : dialog.inviteSeq),
     "SIP CSeq mismatch",
   );
   dialog.step++;
@@ -443,8 +452,27 @@ function rtcp(data, sender, peer) {
   }
 }
 
+function verifyTiming({ invite, answer, ack, bye, byeOk }, sent) {
+  // caller.wait polls libHandleEvents(20). Allow 500 ms for scheduling and
+  // setup between stages, without extending the outer process deadlines.
+  const slackUs = 500_000;
+  requireEvidence(byeOk - invite < callerLimitUs, "Exceeded caller timeout");
+  requireEvidence(ack - invite <= 8e6 + slackUs, "Late SIP answer");
+  requireEvidence(ack - answer <= slackUs, "Late SIP ACK");
+  // The no-return wait must expire. noVad keeps the caller clock running
+  // after the 30-frame clip until the finally block sends BYE.
+  requireEvidence(bye - ack <= 7e6 + slackUs, "Excessive duplex wait");
+  requireEvidence(
+    bye - ack >= 7e6 &&
+      sent.packets >= 350 &&
+      sent.lastTime - sent.firstTime >= 6.9e6,
+    "Incomplete duplex wait",
+  );
+  requireEvidence(byeOk - bye <= 2e6 + slackUs, "Late SIP cleanup");
+}
+
 function verifyTrace(pcap, count) {
-  const dialog = { step: 0 };
+  const dialog = { step: 0, times: {} };
   const sent = { packets: 0, first: 0, jitter: 0 };
   const returned = { packets: 0, jitter: 0 };
   const caller = { rtp: sent };
@@ -464,6 +492,12 @@ function verifyTrace(pcap, count) {
       (src === 16001 && dst === port + 1) ||
       (src === port + 1 && dst === 16001)
     ) {
+      // RTCP can outlast the SIP dialog, but not the sender or capture.
+      const limit = src === 16001 ? callerLimitUs : peerLimitUs;
+      requireEvidence(
+        time - dialog.times.invite < limit,
+        "RTCP beyond process timeout",
+      );
       if (src === 16001) rtcp(data, caller, pbx);
       else rtcp(data, pbx, caller);
       continue;
@@ -471,7 +505,7 @@ function verifyTrace(pcap, count) {
     const outgoing = src === 16000 && dst === port;
     requireEvidence(
       dialog.step === 3 &&
-        time > dialog.ack &&
+        time > dialog.times.ack &&
         (outgoing || (src === port && dst === 16000)),
       "Unexpected RTP flow or call window",
     );
@@ -497,18 +531,10 @@ function verifyTrace(pcap, count) {
     sent.ssrc !== (pbx.ssrc ?? returned.ssrc),
     "Ambiguous RTP/RTCP SSRC",
   );
-  // caller.wait(..., "duplex media", 7) runs between ACK and cleanup BYE.
-  // noVad keeps the caller clock running after the 30-frame first clip.
-  const duration = dialog.bye - dialog.ack;
-  requireEvidence(
-    duration >= 7e6 &&
-      duration < 23e6 &&
-      sent.packets >= 350 &&
-      sent.lastTime - sent.firstTime >= 6.9e6,
-    "Incomplete duplex wait",
-  );
+  verifyTiming(dialog.times, sent);
   return {
     call_id_sha256: dialog.id,
+    sip_times_us: dialog.times,
     caller_to_pbx: sent,
     pbx_to_caller: returned,
   };

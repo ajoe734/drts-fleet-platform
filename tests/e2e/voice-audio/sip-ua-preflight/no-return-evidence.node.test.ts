@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { expect, test } from "vitest";
 
-const expectedTests = 29;
+const expectedTests = 43;
 
 test(
   `runs all ${expectedTests} offline SIP no-return evidence checks`,

@@ -793,6 +793,31 @@ test("allows delayed answer, event scheduling and cleanup on a nonzero PCAP cloc
   capture(rows);
   const result = invoke();
   assert.equal(result.status, 0, result.stderr);
+  const start = 1700000000 * 1e6;
+  assert.deepEqual(JSON.parse(result.stdout).trace.sip_times_us, {
+    invite: start,
+    answer: start + 7040000,
+    ack: start + 7050000,
+    bye: start + 14250000,
+    byeOk: start + 16050000,
+  });
+});
+
+test("keeps the seven-second minimum and bounds media and cleanup scheduling slack", (t) => {
+  const { capture, check } = fixture(t);
+  const rows = trace();
+  for (const [bye, end, reason] of [
+    [7049, 7080, /Incomplete duplex wait/],
+    [7050, 7080],
+    [7550, 10050],
+    [7551, 10050, /Excessive duplex wait/],
+    [7550, 10051, /cleanup/],
+  ]) {
+    rows.splice(-2, 2, sip(bye, "BYE"), sip(end, "BYE", "200 OK"));
+    capture(rows);
+    if (reason) assert.throws(check, reason);
+    else assert.equal(check().trace.caller_to_pbx.packets, 350);
+  }
 });
 
 test("the command uses the same verifier and fails closed without leaking file content", (t) => {
