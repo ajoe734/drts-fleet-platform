@@ -162,7 +162,7 @@ describe("R03 F13 formal conversational bridge with real Google mapping", () => 
     ]);
   });
 
-  it("retains named verified features but does not invent mobility access for an entrance", async () => {
+  it("keeps the Google entrance and passenger wheelchair note distinct without claiming verified access", async () => {
     const destinations = {
       destinations: [
         {
@@ -177,7 +177,7 @@ describe("R03 F13 formal conversational bridge with real Google mapping", () => 
         },
       ],
     };
-    const { port } = harness(destinations);
+    const { port, repository } = harness(destinations);
     const found = await port.resolveLocation(
       {
         mode: "search",
@@ -208,9 +208,31 @@ describe("R03 F13 formal conversational bridge with real Google mapping", () => 
       },
       context(),
     );
-    expect(selected.outcome).toBe("needs_input");
-    expect(selected.data.unresolved_constraints).toEqual([
-      "mobility_access_unverified",
-    ]);
+    expect(selected).toMatchObject({
+      outcome: "ok",
+      data: { operational_status: "eligible", unresolved_constraints: [] },
+    });
+    expect(options[0]).not.toHaveProperty("accessible");
+    const saved = await repository.findLocationTaskByRef(
+      String(found.data.location_task_ref),
+    );
+    expect(saved?.candidates[0]).toMatchObject({
+      verified_features: ["南門"],
+      accessiblePickup: null,
+    });
+    expect(saved?.pickupPlan).toMatchObject({
+      pickupPointRef: options[0]!.pickup_point_ref,
+      descriptionSource: "passenger_statement",
+      mobilityConstraints: ["wheelchair"],
+      requiresDriverAssessment: true,
+    });
+    expect(saved?.resolvedLocation).toMatchObject({
+      entranceId: options[0]!.entrance_id,
+      address: {
+        address: expect.stringContaining("乘客描述：南門、wheelchair"),
+        addressName: expect.stringContaining("乘客描述：南門、wheelchair"),
+        normalizedAddress: expect.not.stringContaining("wheelchair"),
+      },
+    });
   });
 });
