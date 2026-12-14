@@ -21,6 +21,7 @@ import {
   extractDeidentifiedRoleBinding,
   extractProvenRequestId,
   findSensitiveReceiptLeaks,
+  parseStrictIsoTimestampMs,
 } from "./shared-dev-access-audit.mjs";
 
 export const OUT = ".artifacts/agency-shared";
@@ -568,15 +569,12 @@ export function assertRecord(row, fixture) {
     "record-collected-fare-minor-invalid",
   );
   check(
-    row.pickup_at === null ||
-      (typeof row.pickup_at === "string" &&
-        Number.isFinite(Date.parse(row.pickup_at))),
+    row.pickup_at === null || parseStrictIsoTimestampMs(row.pickup_at) !== null,
     "record-pickup-at-invalid",
   );
   check(
     row.dropoff_at === null ||
-      (typeof row.dropoff_at === "string" &&
-        Number.isFinite(Date.parse(row.dropoff_at))),
+      parseStrictIsoTimestampMs(row.dropoff_at) !== null,
     "record-dropoff-at-invalid",
   );
   check(
@@ -585,13 +583,11 @@ export function assertRecord(row, fixture) {
       !Array.isArray(row.route) &&
       typeof row.route.source === "string" &&
       typeof row.payment_status === "string" &&
-      typeof row.retain_until === "string" &&
-      Number.isFinite(Date.parse(row.retain_until)),
+      parseStrictIsoTimestampMs(row.retain_until) !== null,
     "record-provenance-payment-retention-required",
   );
   check(
-    typeof row.reserved_at === "string" &&
-      Number.isFinite(Date.parse(row.reserved_at)),
+    parseStrictIsoTimestampMs(row.reserved_at) !== null,
     "record-reserved-at-invalid",
   );
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -905,8 +901,7 @@ export async function exportRecord(
     "export-preview-purpose-required-invalid",
   );
   check(
-    typeof previewData.previewed_at === "string" &&
-      Number.isFinite(Date.parse(previewData.previewed_at)),
+    parseStrictIsoTimestampMs(previewData.previewed_at) !== null,
     "export-preview-timestamp-invalid",
   );
   await page
@@ -914,6 +909,7 @@ export async function exportRecord(
     .fill(
       "Authorized shared-dev synthetic same-trip R11 acceptance; no customer data changes.",
     );
+  const createStartedMs = Date.now();
   const createRes = await readApiResponse(
     await clickResponse(page, "trip-records/export-jobs", "POST", () =>
       page
@@ -923,6 +919,7 @@ export async function exportRecord(
     201,
     { forwardedToApi },
   );
+  const createObservedMs = parseStrictIsoTimestampMs(createRes.observedAt);
   const created = createRes.data;
   check(
     Boolean(created) && typeof created === "object" && !Array.isArray(created),
@@ -1004,26 +1001,37 @@ export async function exportRecord(
             "export-job-download-available-expected-true",
           );
         }
-        const createdAtMs =
-          typeof job.created_at === "string" ? Date.parse(job.created_at) : NaN;
-        check(Number.isFinite(createdAtMs), "export-job-created-at-invalid");
-        const updatedAtMs =
-          typeof job.updated_at === "string" ? Date.parse(job.updated_at) : NaN;
-        check(Number.isFinite(updatedAtMs), "export-job-updated-at-invalid");
+        const createdAtMs = parseStrictIsoTimestampMs(job.created_at);
+        check(createdAtMs !== null, "export-job-created-at-invalid");
+        const updatedAtMs = parseStrictIsoTimestampMs(job.updated_at);
+        check(updatedAtMs !== null, "export-job-updated-at-invalid");
         check(
           updatedAtMs >= createdAtMs,
           "export-job-updated-at-before-created-at",
         );
-        const statusObservedMs = Date.parse(statusRes.observedAt);
+        const statusObservedMs = parseStrictIsoTimestampMs(
+          statusRes.observedAt,
+        );
         check(
-          Number.isFinite(statusObservedMs) &&
+          statusObservedMs !== null &&
             createdAtMs <= statusObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
           "export-job-created-at-after-observed-at",
+        );
+        check(
+          createObservedMs !== null &&
+            createdAtMs <= createObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
+          "export-job-created-at-after-create-observed-at",
         );
         check(
           updatedAtMs <= statusObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
           "export-job-updated-at-after-observed-at",
         );
+        if (!created.idempotent_replay) {
+          check(
+            createdAtMs >= createStartedMs - EXPORT_POLL_CLOCK_SKEW_MS,
+            "export-job-created-at-before-create-request",
+          );
+        }
         if (statusResponses.length > 0) {
           const firstPoll = statusResponses[0];
           const prevPoll = statusResponses[statusResponses.length - 1];
@@ -1058,9 +1066,9 @@ export async function exportRecord(
     { forwardedToApi },
   );
   const lastPoll = statusResponses[statusResponses.length - 1];
-  const downloadObservedMs = Date.parse(downloadRes.observedAt);
+  const downloadObservedMs = parseStrictIsoTimestampMs(downloadRes.observedAt);
   check(
-    Number.isFinite(downloadObservedMs) &&
+    downloadObservedMs !== null &&
       lastPoll.createdAtMs <= downloadObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
     "export-job-created-at-after-download",
   );
@@ -1070,8 +1078,39 @@ export async function exportRecord(
   );
   const metadata = downloadRes.data;
   check(
+    Boolean(metadata) &&
+      typeof metadata === "object" &&
+      !Array.isArray(metadata),
+    "download-metadata-required",
+  );
+  check(
     metadata.record_count === 1 && metadata.job_id === created.job_id,
     "download-same-job",
+  );
+  check(
+    Boolean(metadata.download) &&
+      typeof metadata.download === "object" &&
+      !Array.isArray(metadata.download),
+    "download-controlled-metadata-required",
+  );
+  check(
+    typeof metadata.manifest_hash === "string" &&
+      /^[a-f0-9]{64}$/.test(metadata.manifest_hash),
+    "download-manifest-hash-invalid",
+  );
+  check(
+    typeof metadata.download.manifest_hash === "string" &&
+      /^[a-f0-9]{64}$/.test(metadata.download.manifest_hash),
+    "download-inner-manifest-hash-invalid",
+  );
+  check(
+    metadata.download.manifest_hash === metadata.manifest_hash,
+    "download-manifest-hash-mismatch",
+  );
+  check(
+    typeof metadata.download.download_url === "string" &&
+      metadata.download.download_url.length > 0,
+    "download-url-required",
   );
   const link = page.getByRole("link", {
     name: "Download (while signed link is valid)",
@@ -1181,10 +1220,24 @@ export async function exportRecord(
 
 export async function dailyDispatch(page, cfg, row) {
   const { expect } = await import("@playwright/test");
-  const validTime = (value) =>
-    typeof value === "string" &&
-    value.trim().length > 0 &&
-    Number.isFinite(Date.parse(value));
+  const validTime = (value) => {
+    if (typeof value !== "string") return false;
+    const m =
+      /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(
+        value,
+      );
+    if (!m) return false;
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    const utc = new Date(Date.UTC(y, mo - 1, d));
+    return (
+      utc.getUTCFullYear() === y &&
+      utc.getUTCMonth() === mo - 1 &&
+      utc.getUTCDate() === d &&
+      Number.isFinite(Date.parse(value))
+    );
+  };
   const formatTaipei = (value) =>
     new Intl.DateTimeFormat("en-US", {
       timeZone: "Asia/Taipei",

@@ -207,6 +207,7 @@ const {
   extractProvenRequestId,
   findSensitiveReceiptLeaks,
   normalizeAccessLogRecord,
+  parseStrictIsoTimestampMs,
 } = (await import(auditModulePath)) as {
   AUDIT_EVIDENCE_ENV_VAR: string;
   assertNoSensitiveReceiptFields: (value: unknown) => void;
@@ -239,6 +240,7 @@ const {
     reason?: string;
     record?: AgencyAccessLogRecord;
   };
+  parseStrictIsoTimestampMs: (value: unknown) => number | null;
 };
 
 const {
@@ -795,6 +797,7 @@ function createExportPageStub({
   createPayload,
   viewerCreatePayload,
   statusPayloads,
+  downloadInnerOverride,
 }: {
   role: "viewer" | "exporter";
   jobId?: string;
@@ -802,6 +805,7 @@ function createExportPageStub({
   createPayload?: Record<string, unknown>;
   viewerCreatePayload?: Record<string, unknown>;
   statusPayloads?: Array<Record<string, unknown>>;
+  downloadInnerOverride?: Record<string, unknown>;
 }) {
   let currentUrl = new URL("https://fixture.invalid/");
   let purposeValue = "";
@@ -809,6 +813,7 @@ function createExportPageStub({
   let codeCount = 0;
   let downloadHref: string | null = null;
   let statusCallCount = 0;
+  let createClickedMs: number | null = null;
   const resolvers: Array<{
     predicate: (res: {
       url: () => string;
@@ -917,7 +922,7 @@ function createExportPageStub({
                       record_count: 1,
                       format: "csv",
                       purpose_required: true,
-                      previewed_at: "2026-11-20T04:01:00.000Z",
+                      previewed_at: new Date().toISOString(),
                     },
                     meta: { request_id: "random-bff-preview" },
                   },
@@ -945,6 +950,7 @@ function createExportPageStub({
                   },
                 );
               } else {
+                createClickedMs = Date.now();
                 emitResponse(
                   "/api/agency/trip-records/export-jobs",
                   "POST",
@@ -965,6 +971,9 @@ function createExportPageStub({
         if (opts?.name === "Refresh Status") {
           return {
             click: async () => {
+              const nowMs = Date.now();
+              const createdMs = createClickedMs ?? nowMs;
+              const updatedMs = Math.max(nowMs, createdMs);
               const fallback = {
                 job_id: jobId,
                 status: "completed",
@@ -979,8 +988,8 @@ function createExportPageStub({
                 requested_by_actor_id: EXPORTER_BINDING.principalId,
                 agency_id: AGENCY_ID,
                 download_available: true,
-                created_at: "2026-11-20T04:01:20.000Z",
-                updated_at: "2026-11-20T04:01:40.000Z",
+                created_at: new Date(createdMs).toISOString(),
+                updated_at: new Date(updatedMs).toISOString(),
               };
               const data =
                 statusPayloads && statusPayloads.length > 0
@@ -1015,7 +1024,11 @@ function createExportPageStub({
                     job_id: jobId,
                     record_count: 1,
                     manifest_hash: MANIFEST_HASH,
-                    download: { download_url: downloadHref },
+                    download: {
+                      manifest_hash: MANIFEST_HASH,
+                      download_url: downloadHref,
+                      ...(downloadInnerOverride ?? {}),
+                    },
                   },
                   meta: { request_id: "random-bff-download" },
                 },
@@ -2248,6 +2261,7 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
       tripRowOverride?: Record<string, unknown>;
       detailRowOverride?: Record<string, unknown>;
       statusPayloadOverride?: Record<string, unknown>;
+      downloadInnerOverride?: Record<string, unknown>;
     },
   ) {
     const originalCwd = process.cwd();
@@ -2354,6 +2368,7 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
       let purposeValue = "";
       let alertText: string | null = null;
       let downloadHref: string | null = null;
+      let createClickedMs: number | null = null;
       const resolvers: Array<{
         predicate: (res: {
           url: () => string;
@@ -2614,7 +2629,7 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
                         record_count: 1,
                         format: "csv",
                         purpose_required: true,
-                        previewed_at: "2026-11-20T04:01:00.000Z",
+                        previewed_at: new Date().toISOString(),
                       },
                     },
                   );
@@ -2636,6 +2651,7 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
                     },
                   );
                 } else {
+                  createClickedMs = Date.now();
                   emit("/api/agency/trip-records/export-jobs", "POST", 201, {
                     data: options?.exporterCreatePayload ?? {
                       job_id: "JOB-synth-1",
@@ -2650,6 +2666,9 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
           if (r === "button" && opts?.name === "Refresh Status") {
             return {
               click: async () => {
+                const nowMs = Date.now();
+                const createdMs = createClickedMs ?? nowMs;
+                const updatedMs = Math.max(nowMs, createdMs);
                 emit(
                   "/api/agency/trip-records/export-jobs/JOB-synth-1",
                   "GET",
@@ -2669,8 +2688,8 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
                       requested_by_actor_id: EXPORTER_BINDING.principalId,
                       agency_id: AGENCY_ID,
                       download_available: true,
-                      created_at: "2026-11-20T04:01:20.000Z",
-                      updated_at: "2026-11-20T04:01:40.000Z",
+                      created_at: new Date(createdMs).toISOString(),
+                      updated_at: new Date(updatedMs).toISOString(),
                       ...(options?.statusPayloadOverride ?? {}),
                     },
                   },
@@ -2692,7 +2711,11 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
                       job_id: "JOB-synth-1",
                       record_count: 1,
                       manifest_hash: sandboxManifestHash,
-                      download: { download_url: downloadHref },
+                      download: {
+                        manifest_hash: sandboxManifestHash,
+                        download_url: downloadHref,
+                        ...(options?.downloadInnerOverride ?? {}),
+                      },
                     },
                   },
                 );
@@ -2984,6 +3007,123 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
     ).toMatchObject({
       status: "fail",
       reason: "export-job-created-at-invalid",
+    });
+  });
+
+  it("Round-7 Findings 2, 3 & 6 (trip-record.mjs main()): rejects dirty pickup_at with zero echo, numeric/pre-request status timestamps on non-replay, and mismatched inner download.manifest_hash", async () => {
+    const dirtyPickupOnly = await runWithTripRecordSandbox(null, {
+      detailRowOverride: {
+        pickup_at: "SYNTHETIC_MARKER 2026-11-19 21:01:33Z",
+      },
+    }).run();
+    expect(dirtyPickupOnly.caughtError?.message).toBe(
+      "probe-has-failed-checks",
+    );
+    expect(dirtyPickupOnly.parsed.status).toBe("fail");
+    expect(dirtyPickupOnly.raw).not.toContain("SYNTHETIC_MARKER");
+    expect(
+      dirtyPickupOnly.parsed.checks.find(
+        (c) => c.check === "viewer:R11-detail-refresh",
+      ),
+    ).toMatchObject({
+      status: "fail",
+      reason: "record-pickup-at-invalid",
+    });
+
+    const dirtyPickupWithFlatRefusal = await runWithTripRecordSandbox(null, {
+      detailRowOverride: {
+        pickup_at: "SYNTHETIC_MARKER 2026-11-19 21:01:33Z",
+      },
+      viewerCreatePayload: { error: "AUTH_SCOPE_DENIED" },
+    }).run();
+    expect(dirtyPickupWithFlatRefusal.caughtError?.message).toBe(
+      "probe-has-failed-checks",
+    );
+    expect(dirtyPickupWithFlatRefusal.parsed.status).toBe("fail");
+    expect(dirtyPickupWithFlatRefusal.raw).not.toContain("SYNTHETIC_MARKER");
+
+    const numericStatusTimestamps = await runWithTripRecordSandbox(null, {
+      statusPayloadOverride: { created_at: "1", updated_at: "2" },
+    }).run();
+    expect(numericStatusTimestamps.caughtError?.message).toBe(
+      "probe-has-failed-checks",
+    );
+    expect(
+      numericStatusTimestamps.parsed.checks.find(
+        (c) => c.check === "exporter:R11-controlled-export",
+      ),
+    ).toMatchObject({
+      status: "fail",
+      reason: "export-job-created-at-invalid",
+    });
+
+    const preRequestNonReplay = await runWithTripRecordSandbox(null, {
+      statusPayloadOverride: {
+        created_at: "2000-01-01T00:00:00.000Z",
+        updated_at: "2000-01-01T00:00:01.000Z",
+      },
+    }).run();
+    expect(preRequestNonReplay.caughtError?.message).toBe(
+      "probe-has-failed-checks",
+    );
+    expect(
+      preRequestNonReplay.parsed.checks.find(
+        (c) => c.check === "exporter:R11-controlled-export",
+      ),
+    ).toMatchObject({
+      status: "fail",
+      reason: "export-job-created-at-before-create-request",
+    });
+
+    const preRequestTrueReplay = await runWithTripRecordSandbox(null, {
+      exporterCreatePayload: {
+        job_id: "JOB-synth-1",
+        status: "completed",
+        idempotent_replay: true,
+      },
+      statusPayloadOverride: {
+        created_at: "2000-01-01T00:00:00.000Z",
+        updated_at: "2000-01-01T00:00:01.000Z",
+      },
+    }).run();
+    expect(preRequestTrueReplay.caughtError).toBeNull();
+    expect(
+      preRequestTrueReplay.parsed.checks.find(
+        (c) => c.check === "exporter:R11-controlled-export",
+      ),
+    ).toMatchObject({
+      status: "pass",
+      idempotentReplay: true,
+    });
+
+    const mismatchedInnerHash = await runWithTripRecordSandbox(null, {
+      downloadInnerOverride: { manifest_hash: "d".repeat(64) },
+    }).run();
+    expect(mismatchedInnerHash.caughtError?.message).toBe(
+      "probe-has-failed-checks",
+    );
+    expect(
+      mismatchedInnerHash.parsed.checks.find(
+        (c) => c.check === "exporter:R11-controlled-export",
+      ),
+    ).toMatchObject({
+      status: "fail",
+      reason: "download-manifest-hash-mismatch",
+    });
+
+    const missingInnerHash = await runWithTripRecordSandbox(null, {
+      downloadInnerOverride: { manifest_hash: undefined },
+    }).run();
+    expect(missingInnerHash.caughtError?.message).toBe(
+      "probe-has-failed-checks",
+    );
+    expect(
+      missingInnerHash.parsed.checks.find(
+        (c) => c.check === "exporter:R11-controlled-export",
+      ),
+    ).toMatchObject({
+      status: "fail",
+      reason: "download-inner-manifest-hash-invalid",
     });
   });
 
@@ -3387,6 +3527,7 @@ describe("PR #3942 Codex2 round-2 Findings 1-6 regressions", () => {
       ),
     ).rejects.toThrow("export-job-scope-mismatch");
 
+    const multiPollNow = Date.now();
     const multiPollPage = createExportPageStub({
       role: "exporter",
       statusPayloads: [
@@ -3402,8 +3543,8 @@ describe("PR #3942 Codex2 round-2 Findings 1-6 regressions", () => {
           requested_by_actor_id: EXPORTER_BINDING.principalId,
           agency_id: AGENCY_ID,
           download_available: false,
-          created_at: "2026-11-20T04:01:20.000Z",
-          updated_at: "2026-11-20T04:01:30.000Z",
+          created_at: new Date(multiPollNow).toISOString(),
+          updated_at: new Date(multiPollNow + 50).toISOString(),
         },
         {
           job_id: "JOB-synth-1",
@@ -3417,8 +3558,8 @@ describe("PR #3942 Codex2 round-2 Findings 1-6 regressions", () => {
           requested_by_actor_id: EXPORTER_BINDING.principalId,
           agency_id: AGENCY_ID,
           download_available: true,
-          created_at: "2026-11-20T04:01:20.000Z",
-          updated_at: "2026-11-20T04:01:40.000Z",
+          created_at: new Date(multiPollNow).toISOString(),
+          updated_at: new Date(multiPollNow + 100).toISOString(),
         },
       ],
     });
@@ -5132,6 +5273,7 @@ describe("Codex PR #3950 Round-6 findings 1-6 regressions", () => {
       fixture: { agencyId: AGENCY_ID, ...SCOPE },
     };
 
+    const pollNow = Date.now();
     const changedCreatedPage = createExportPageStub({
       role: "exporter",
       statusPayloads: [
@@ -5147,8 +5289,8 @@ describe("Codex PR #3950 Round-6 findings 1-6 regressions", () => {
           requested_by_actor_id: EXPORTER_BINDING.principalId,
           agency_id: AGENCY_ID,
           download_available: false,
-          created_at: "2026-11-20T04:01:20.000Z",
-          updated_at: "2026-11-20T04:01:25.000Z",
+          created_at: new Date(pollNow).toISOString(),
+          updated_at: new Date(pollNow + 50).toISOString(),
         },
         {
           job_id: "JOB-synth-1",
@@ -5162,8 +5304,8 @@ describe("Codex PR #3950 Round-6 findings 1-6 regressions", () => {
           requested_by_actor_id: EXPORTER_BINDING.principalId,
           agency_id: AGENCY_ID,
           download_available: true,
-          created_at: "2026-11-20T04:01:21.000Z",
-          updated_at: "2026-11-20T04:01:40.000Z",
+          created_at: new Date(pollNow + 1000).toISOString(),
+          updated_at: new Date(pollNow + 1500).toISOString(),
         },
       ],
     });
@@ -5193,8 +5335,8 @@ describe("Codex PR #3950 Round-6 findings 1-6 regressions", () => {
           requested_by_actor_id: EXPORTER_BINDING.principalId,
           agency_id: AGENCY_ID,
           download_available: false,
-          created_at: "2026-11-20T04:01:20.000Z",
-          updated_at: "2026-11-20T04:01:35.000Z",
+          created_at: new Date(pollNow).toISOString(),
+          updated_at: new Date(pollNow + 1000).toISOString(),
         },
         {
           job_id: "JOB-synth-1",
@@ -5208,8 +5350,8 @@ describe("Codex PR #3950 Round-6 findings 1-6 regressions", () => {
           requested_by_actor_id: EXPORTER_BINDING.principalId,
           agency_id: AGENCY_ID,
           download_available: true,
-          created_at: "2026-11-20T04:01:20.000Z",
-          updated_at: "2026-11-20T04:01:30.000Z",
+          created_at: new Date(pollNow).toISOString(),
+          updated_at: new Date(pollNow + 500).toISOString(),
         },
       ],
     });
@@ -5304,5 +5446,343 @@ describe("Codex PR #3950 Round-6 findings 1-6 regressions", () => {
       status: "fail",
       reason: "operation-http-status-mismatch",
     });
+  });
+});
+
+describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
+  it("Round-7 Finding 1: rejects double-colon and letter-suffixed IPv6 across pass/pending/fail and requestId/jobId with zero echo, preserving /64 and ::ffff:198.51.100.0/24", () => {
+    for (const badId of [
+      "req-2001:db8:12:34::42::1",
+      "req-2001:db8:12:34::42Z",
+      "req-2001:db8:12:34::42fffff",
+    ]) {
+      const passVariant = structuredClone(buildPositiveMatrix());
+      passVariant.auditEvidence.records[0]!.accessId = badId;
+      const passRes = evaluateAgencyAccessAuditEvidence(passVariant);
+      expect(passRes).toMatchObject({
+        status: "fail",
+        reason: "sensitive-field-detected-in-receipt",
+      });
+      expect(JSON.stringify(passRes)).not.toContain(badId);
+      expect(JSON.stringify(passRes)).not.toContain("2001:db8:12:34");
+
+      const pendingVariant = structuredClone(buildPositiveMatrix());
+      pendingVariant.auditEvidence.records[0]!.accessId = badId;
+      (pendingVariant as Record<string, unknown>).persistenceEvidence = null;
+      const pendingRes = evaluateAgencyAccessAuditEvidence(pendingVariant);
+      expect(pendingRes).toMatchObject({
+        status: "fail",
+        reason: "sensitive-field-detected-in-receipt",
+      });
+      expect(JSON.stringify(pendingRes)).not.toContain(badId);
+
+      const failVariant = structuredClone(buildPositiveMatrix());
+      failVariant.auditEvidence.records[0]!.accessId = badId;
+      failVariant.auditEvidence.records[0]!.outcome = "error";
+      const failRes = evaluateAgencyAccessAuditEvidence(failVariant);
+      expect(failRes).toMatchObject({
+        status: "fail",
+        reason: "sensitive-field-detected-in-receipt",
+      });
+      expect(JSON.stringify(failRes)).not.toContain(badId);
+    }
+
+    const reqIdVariant = structuredClone(buildPositiveMatrix());
+    reqIdVariant.operations[0]!.requestId = "req-2001:db8:12:34::42Z";
+    reqIdVariant.auditEvidence.records[0]!.requestId =
+      "req-2001:db8:12:34::42Z";
+    const reqIdRes = evaluateAgencyAccessAuditEvidence(reqIdVariant);
+    expect(reqIdRes).toMatchObject({
+      status: "fail",
+      reason: "sensitive-field-detected-in-receipt",
+    });
+    expect(JSON.stringify(reqIdRes)).not.toContain("2001:db8:12:34");
+
+    const jobIdVariant = structuredClone(buildPositiveMatrix());
+    jobIdVariant.persistenceEvidence.jobs[0]!.jobId =
+      "JOB-2001:db8:12:34::42::1";
+    const jobIdRes = evaluateAgencyAccessAuditEvidence(jobIdVariant);
+    expect(jobIdRes).toMatchObject({
+      status: "fail",
+      reason: "sensitive-field-detected-in-receipt",
+    });
+    expect(JSON.stringify(jobIdRes)).not.toContain("2001:db8:12:34");
+
+    const colonOnlyId = structuredClone(buildPositiveMatrix());
+    colonOnlyId.auditEvidence.records[0]!.accessId = "acc:colon:1";
+    expect(evaluateAgencyAccessAuditEvidence(colonOnlyId)).toMatchObject({
+      status: "fail",
+      reason: "invalid-access-log-contract",
+    });
+
+    const preserved = structuredClone(buildPositiveMatrix());
+    preserved.auditEvidence.records[0]!.sourceIpPrefix = "2001:db8:12:34::/64";
+    preserved.auditEvidence.records[1]!.sourceIpPrefix =
+      "::ffff:198.51.100.0/24";
+    expect(evaluateAgencyAccessAuditEvidence(preserved)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
+
+  it("Round-7 Finding 2: enforces strict ISO timestamps with valid timezone/nullable fields and rejects injected markers", () => {
+    expect(parseStrictIsoTimestampMs("2026-11-20T05:01:00+08:00")).toBe(
+      Date.parse("2026-11-19T21:01:00.000Z"),
+    );
+    expect(
+      parseStrictIsoTimestampMs("SYNTHETIC_MARKER 2026-11-19 21:01:33Z"),
+    ).toBeNull();
+    expect(parseStrictIsoTimestampMs("2026-02-30T00:00:00Z")).toBeNull();
+    expect(parseStrictIsoTimestampMs("1")).toBeNull();
+
+    const baseRow = {
+      record_id: SCOPE.recordId,
+      order_id: SCOPE.orderId,
+      trip_id: SCOPE.tripId,
+      reserved_at: "2026-11-20T05:01:00+08:00",
+      pickup_at: null,
+      dropoff_at: "2026-11-20T05:03:21.123+08:00",
+      route: { source: "driver_gps" },
+      collected_fare_minor: 25000,
+      payment_status: "captured",
+      toll_minor: 0,
+      retain_until: "2030-01-01T00:00:00+08:00",
+    };
+    const fixture = {
+      ...SCOPE,
+      agencyId: AGENCY_ID,
+      serviceDate: "2026-11-20",
+    };
+    expect(() => assertRecord(baseRow, fixture)).not.toThrow();
+    expect(() =>
+      assertRecord(
+        {
+          ...baseRow,
+          pickup_at: "SYNTHETIC_MARKER 2026-11-19 21:01:33Z",
+        },
+        fixture,
+      ),
+    ).toThrow("record-pickup-at-invalid");
+  });
+
+  it("Round-7 Finding 3: enforces non-replay create causality and probe-window lower bound while preserving true replays", () => {
+    const downloadBeforeCreate = structuredClone(buildPositiveMatrix());
+    downloadBeforeCreate.operations[6]!.idempotentReplay = false;
+    downloadBeforeCreate.operations[10]!.observedAt =
+      "2026-11-20T04:00:50.000Z";
+    downloadBeforeCreate.auditEvidence.records[10]!.occurredAt =
+      "2026-11-20T04:00:49.800Z";
+    expect(
+      evaluateAgencyAccessAuditEvidence(downloadBeforeCreate),
+    ).toMatchObject({
+      status: "fail",
+      reason: "operation-job-usage-before-create",
+    });
+
+    const auditOnlyDownloadBeforeCreate = structuredClone(
+      buildPositiveMatrix(),
+    );
+    auditOnlyDownloadBeforeCreate.operations[6]!.idempotentReplay = false;
+    delete auditOnlyDownloadBeforeCreate.operations[10]!.observedAt;
+    auditOnlyDownloadBeforeCreate.auditEvidence.records[10]!.occurredAt =
+      "2026-11-20T04:00:49.800Z";
+    expect(
+      evaluateAgencyAccessAuditEvidence(auditOnlyDownloadBeforeCreate),
+    ).toMatchObject({
+      status: "fail",
+      reason: "audit-job-usage-before-create",
+    });
+
+    const preProbeNonReplay = structuredClone(buildPositiveMatrix());
+    preProbeNonReplay.operations[6]!.idempotentReplay = false;
+    preProbeNonReplay.persistenceEvidence.window = {
+      ...preProbeNonReplay.window,
+      startedAt: "2026-11-20T02:30:00.000Z",
+    };
+    preProbeNonReplay.persistenceEvidence.jobs[0]!.createdAt =
+      "2026-11-20T03:00:00.000Z";
+    preProbeNonReplay.persistenceEvidence.jobs[0]!.updatedAt =
+      "2026-11-20T03:00:10.000Z";
+    preProbeNonReplay.persistenceEvidence.jobs[0]!.status = "completed";
+    expect(evaluateAgencyAccessAuditEvidence(preProbeNonReplay)).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-created-before-probe-window",
+    });
+
+    const preProbeTrueReplay = structuredClone(preProbeNonReplay);
+    preProbeTrueReplay.operations[6]!.idempotentReplay = true;
+    expect(evaluateAgencyAccessAuditEvidence(preProbeTrueReplay)).toMatchObject(
+      {
+        status: "pass",
+        correlatedOperationCount: 12,
+      },
+    );
+  });
+
+  it("Round-7 Finding 4: enforces export scope grammar/length/type equality on success & persistence while keeping error projection and 65/120-char positives", () => {
+    const invalidMonth = structuredClone(buildPositiveMatrix());
+    invalidMonth.operations[6]!.expectedFilter = { month: "2099-13" };
+    invalidMonth.auditEvidence.records[6]!.filter = { month: "2099-13" };
+    invalidMonth.persistenceEvidence.jobs[0]!.filters = { month: "2099-13" };
+    expect(evaluateAgencyAccessAuditEvidence(invalidMonth)).toMatchObject({
+      status: "fail",
+      reason: "invalid-operation-expected-filter",
+    });
+
+    const unsupportedQ = structuredClone(buildPositiveMatrix());
+    unsupportedQ.operations[6]!.expectedFilter = { q: "synth" };
+    unsupportedQ.auditEvidence.records[6]!.filter = { q: "synth" };
+    unsupportedQ.persistenceEvidence.jobs[0]!.filters = { q: "synth" };
+    expect(evaluateAgencyAccessAuditEvidence(unsupportedQ)).toMatchObject({
+      status: "fail",
+      reason: "invalid-operation-expected-filter",
+    });
+
+    const overLong121 = structuredClone(buildPositiveMatrix());
+    const id121 = "r".repeat(121);
+    overLong121.operations[6]!.expectedFilter = { recordId: id121 };
+    overLong121.auditEvidence.records[6]!.filter = {
+      recordId: id121.slice(0, 64),
+    };
+    overLong121.persistenceEvidence.jobs[0]!.filters = { recordId: id121 };
+    expect(evaluateAgencyAccessAuditEvidence(overLong121)).toMatchObject({
+      status: "fail",
+      reason: "invalid-operation-expected-filter",
+    });
+
+    const numericOrderId = structuredClone(buildPositiveMatrix());
+    numericOrderId.operations[6]!.expectedFilter = { orderId: "1234" };
+    numericOrderId.auditEvidence.records[6]!.filter = { orderId: "1234" };
+    numericOrderId.persistenceEvidence.jobs[0]!.filters = { orderId: 1234 };
+    expect(evaluateAgencyAccessAuditEvidence(numericOrderId)).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-scope-mismatch",
+    });
+
+    const errorUnsupportedQ = structuredClone(buildPositiveMatrix());
+    errorUnsupportedQ.operations[5]!.expectedReasonCode =
+      "AGENCY_QUERY_PARAMETER_UNSUPPORTED";
+    errorUnsupportedQ.operations[5]!.expectedFilter = { q: "synth" };
+    errorUnsupportedQ.auditEvidence.records[5]!.reasonCode =
+      "AGENCY_QUERY_PARAMETER_UNSUPPORTED";
+    errorUnsupportedQ.auditEvidence.records[5]!.filter = {};
+    expect(evaluateAgencyAccessAuditEvidence(errorUnsupportedQ)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
+
+  it("Round-7 Finding 5: rejects conflicting/duplicate persistence job requestIds and same-owner post-download NOT_FOUND contradictions while preserving unrelated jobs and cross-owner 404s", () => {
+    const conflictReqId = structuredClone(buildPositiveMatrix());
+    conflictReqId.persistenceEvidence.jobs[0]!.requestId =
+      conflictReqId.operations[7]!.requestId;
+    expect(evaluateAgencyAccessAuditEvidence(conflictReqId)).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-request-id-contradicts-operation",
+    });
+
+    const dupCreateReqId = structuredClone(buildPositiveMatrix());
+    dupCreateReqId.persistenceEvidence.jobs.push({
+      ...structuredClone(dupCreateReqId.persistenceEvidence.jobs[0]!),
+      jobId: "JOB-other",
+    });
+    expect(evaluateAgencyAccessAuditEvidence(dupCreateReqId)).toMatchObject({
+      status: "fail",
+      reason: "duplicate-persistence-job-request-id",
+    });
+
+    const ownedJobNotFound = structuredClone(buildPositiveMatrix());
+    ownedJobNotFound.operations[11]!.expectedResourceId =
+      ownedJobNotFound.operations[6]!.expectedResourceId;
+    ownedJobNotFound.auditEvidence.records[11]!.resourceId =
+      ownedJobNotFound.operations[6]!.expectedResourceId;
+    ownedJobNotFound.operations[11]!.observedAt = "2026-11-20T04:03:00.000Z";
+    ownedJobNotFound.auditEvidence.records[11]!.occurredAt =
+      "2026-11-20T04:02:59.800Z";
+    expect(evaluateAgencyAccessAuditEvidence(ownedJobNotFound)).toMatchObject({
+      status: "fail",
+      reason: "operation-owned-job-not-found-contradiction",
+    });
+
+    const withoutReqIdAndUnrelated = structuredClone(buildPositiveMatrix());
+    delete withoutReqIdAndUnrelated.persistenceEvidence.jobs[0]!.requestId;
+    withoutReqIdAndUnrelated.persistenceEvidence.jobs.push({
+      jobId: "JOB-unrelated",
+      agencyId: AGENCY_ID,
+      requestedByActorId: "principal-colleague",
+    });
+    expect(
+      evaluateAgencyAccessAuditEvidence(withoutReqIdAndUnrelated),
+    ).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
+
+  it("Round-7 Finding 6: exportRecord validates inner download.manifest_hash alongside outer manifest_hash and CSV bytes with zero signed-URL echo", async () => {
+    const expectImpl = (() => {
+      const matcher = (target: Record<string, unknown>) => ({
+        toHaveText: async (expected: string) => {
+          const actual = (
+            target.__text as (() => string | null) | undefined
+          )?.();
+          expect(actual).toBe(expected);
+        },
+        toHaveCount: async (expected: number) => {
+          const actual = (target.__count as (() => number) | undefined)?.();
+          expect(actual).toBe(expected);
+        },
+        toHaveAttribute: async () => {},
+      });
+      return Object.assign(matcher, {
+        poll: playwrightExpectMock.poll,
+      });
+    })();
+    const row = {
+      record_id: SCOPE.recordId,
+      order_id: SCOPE.orderId,
+      trip_id: SCOPE.tripId,
+      route: { source: "driver_gps" },
+      collected_fare_minor: 25000,
+      payment_status: "captured",
+      toll_minor: 0,
+      retain_until: "2030-01-01T00:00:00Z",
+    };
+    const cfg = {
+      origin: "https://fixture.invalid",
+      runtimeSha: RUNTIME_SHA,
+      fixture: { agencyId: AGENCY_ID, ...SCOPE },
+    };
+
+    const mismatchPage = createExportPageStub({
+      role: "exporter",
+      downloadInnerOverride: { manifest_hash: "d".repeat(64) },
+    });
+    await expect(
+      exportRecord(
+        mismatchPage,
+        "exporter",
+        cfg,
+        row,
+        expectImpl,
+        EXPORTER_BINDING,
+      ),
+    ).rejects.toThrow("download-manifest-hash-mismatch");
+
+    const matchingPage = createExportPageStub({ role: "exporter" });
+    const receipt = await exportRecord(
+      matchingPage,
+      "exporter",
+      cfg,
+      row,
+      expectImpl,
+      EXPORTER_BINDING,
+    );
+    expect(receipt).toMatchObject({
+      jobId: "JOB-synth-1",
+      manifestHash: MANIFEST_HASH,
+    });
+    expect(JSON.stringify(receipt)).not.toContain("X-Goog-Signature");
+    expect(JSON.stringify(receipt)).not.toContain("storage.invalid");
   });
 });
