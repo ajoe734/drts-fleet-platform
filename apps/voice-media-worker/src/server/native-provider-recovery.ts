@@ -4,6 +4,7 @@ import {
   voiceDialogueSnapshotContentSchema,
   voiceToolExecutionResultSchema,
   type VoiceAgentToolCall,
+  type VoiceDialogueSnapshotContent,
   type VoiceToolExecutionResult,
 } from "@drts/contracts";
 import type {
@@ -51,6 +52,7 @@ function validRef(value: unknown): value is string {
 function verifySession(binding: Session, session: Session) {
   requireValid(
     session.voiceSessionId === binding.voiceSessionId &&
+      validRef(session.callId) &&
       session.callId === binding.callId &&
       session.providerCallId === binding.providerCallId &&
       session.providerAccountId === binding.providerAccountId &&
@@ -63,6 +65,7 @@ function verifySession(binding: Session, session: Session) {
       session.leaseEpoch >= 0 &&
       session.leaseEpoch === binding.leaseEpoch &&
       Number.isSafeInteger(session.sessionVersion) &&
+      session.sessionVersion > 0 &&
       session.sessionVersion >= binding.sessionVersion &&
       session.controlOwner === "ai" &&
       session.mediaState === "active" &&
@@ -98,11 +101,17 @@ export class RestoredTasks {
     this.protectedTasks.set(taskRef, operationRef);
   }
 
-  record(result: VoiceToolExecutionResult) {
+  record(
+    call: VoiceAgentToolCall,
+    callId: string,
+    result: VoiceToolExecutionResult,
+  ) {
     const ref = result.data.proposal_ref;
     if (
       result.outcome === "ok" &&
-      VOICE_AGENT_TOOL_REGISTRY[result.tool]?.executionMode === "prepare" &&
+      result.tool === call.name &&
+      result.correlation_ref === `exec_${callId}` &&
+      VOICE_AGENT_TOOL_REGISTRY[call.name].executionMode === "prepare" &&
       validRef(ref) &&
       !this.retired.has(ref)
     )
@@ -226,8 +235,7 @@ export class NativeProviderRecovery {
 
   private async run(attempt: Attempt, previous: number) {
     const { api } = this.options;
-    const { voiceSessionId, resourceScopeId, routeProfileVersion, leaseEpoch } =
-      this.binding;
+    const { voiceSessionId } = this.binding;
     const signal = attempt.cancel.signal;
     let generation = 0;
     const check = () => {
@@ -265,6 +273,43 @@ export class NativeProviderRecovery {
     requireValid(Number.isSafeInteger(generation) && generation > previous);
     check();
 
+    const { session, expiresAt, restored, publicProjection } =
+      await this.restore(before, generation, signal, check);
+    check();
+    const { session: final } = await api.getSession(voiceSessionId, signal);
+    check();
+    verifySession(session, final);
+    requireValid(
+      final.sessionVersion === session.sessionVersion &&
+        final.inputEpoch === session.inputEpoch &&
+        final.lastAppliedControlSequence ===
+          session.lastAppliedControlSequence &&
+        expiresAt > Date.now(),
+    );
+    requireValid(this.duplex.appendApplicationEvent);
+    this.duplex.setApplicationEventsPaused?.(false);
+    this.duplex.appendApplicationEvent({
+      event_ref: `restore_${randomUUID()}`,
+      event_sequence: 0,
+      session_ref: voiceSessionId,
+      event_type: "dialogue_restored",
+      occurred_at: new Date().toISOString(),
+      public_projection: publicProjection,
+    });
+    check();
+    this.cancel();
+    this.resume(generation, restored);
+  }
+
+  private async restore(
+    before: Session,
+    generation: number,
+    signal: AbortSignal,
+    check: () => void,
+  ) {
+    const { api } = this.options;
+    const { voiceSessionId, resourceScopeId, routeProfileVersion, leaseEpoch } =
+      this.binding;
     const binding = {
       voiceSessionId,
       resourceScopeId,
@@ -287,6 +332,13 @@ export class NativeProviderRecovery {
       snapshot &&
         snapshot.voiceSessionId === voiceSessionId &&
         validRef(snapshot.snapshotId) &&
+        validRef(snapshot.turnId) &&
+        Number.isSafeInteger(session.inputEpoch) &&
+        session.inputEpoch >= 0 &&
+        Number.isSafeInteger(session.lastAppliedControlSequence) &&
+        session.lastAppliedControlSequence >= 0 &&
+        Number.isSafeInteger(snapshot.mediaEpoch) &&
+        snapshot.mediaEpoch >= 0 &&
         Number.isSafeInteger(snapshot.sessionVersion) &&
         snapshot.sessionVersion > 0 &&
         snapshot.sessionVersion <= session.sessionVersion &&
@@ -362,36 +414,11 @@ export class NativeProviderRecovery {
         ),
       );
       check();
-      const { status, resource_ref } = result.data;
-      requireValid(
-        result.tool === "get_operation_status" &&
-          result.outcome === "ok" &&
-          result.correlation_ref === trustedContext.executionRef &&
-          result.data.operation_ref === operationRef &&
-          result.data.task_ref === taskRef &&
-          typeof status === "string" &&
-          (resource_ref == null || validRef(resource_ref)),
+      const { status, resource_ref, draft } = checkOperation(
+        task,
+        trustedContext.executionRef,
+        result,
       );
-      const draft = [
-        "drafting",
-        "collecting",
-        "qualified",
-        "prepared",
-        "awaiting_confirmation",
-      ].includes(status);
-      requireValid(
-        draft ||
-          [
-            "accepted",
-            "pending",
-            "succeeded",
-            "rejected",
-            "failed",
-            "unknown",
-            "abandoned",
-          ].includes(status),
-      );
-      requireValid(task.status !== "succeeded" || status === "succeeded");
       if (!draft) restored.protect(taskRef, operationRef);
       projection.push({
         ...details,
@@ -402,30 +429,68 @@ export class NativeProviderRecovery {
       });
     }
 
-    const { session: final } = await api.getSession(voiceSessionId, signal);
-    check();
-    verifySession(session, final);
-    requireValid(
-      final.sessionVersion === session.sessionVersion &&
-        Date.parse(snapshot.retentionExpiresAt) > Date.now(),
-    );
-    requireValid(this.duplex.appendApplicationEvent);
-    this.duplex.setApplicationEventsPaused?.(false);
-    this.duplex.appendApplicationEvent({
-      event_ref: `restore_${randomUUID()}`,
-      event_sequence: 0,
-      session_ref: voiceSessionId,
-      event_type: "dialogue_restored",
-      occurred_at: new Date().toISOString(),
-      public_projection: {
+    // Deliberate allowlist. Never pass through slots, caller history,
+    // old proposal IDs, readback content or arbitrary tool result data.
+    return {
+      session,
+      expiresAt: Date.parse(snapshot.retentionExpiresAt),
+      restored,
+      publicProjection: {
         active_task_ref: content.activeTaskRef,
         tasks: projection,
         confirmation_armed: false,
         connection_generation: generation,
       },
-    });
-    check();
-    this.cancel();
-    this.resume(generation, restored);
+    };
   }
+}
+
+function checkOperation(
+  task: NonNullable<VoiceDialogueSnapshotContent["tasks"]>[number],
+  executionRef: string,
+  result: VoiceToolExecutionResult,
+) {
+  const { status, resource_ref } = result.data;
+  requireValid(
+    result.tool === "get_operation_status" &&
+      result.outcome === "ok" &&
+      result.correlation_ref === executionRef &&
+      result.data.operation_ref === task.operationRef &&
+      result.data.task_ref === task.taskRef &&
+      typeof status === "string" &&
+      (resource_ref == null || validRef(resource_ref)),
+  );
+  const draft = [
+    "drafting",
+    "collecting",
+    "qualified",
+    "prepared",
+    "awaiting_confirmation",
+  ].includes(status);
+  requireValid(
+    draft ||
+      [
+        "accepted",
+        "pending",
+        "succeeded",
+        "rejected",
+        "failed",
+        "unknown",
+        "abandoned",
+      ].includes(status),
+  );
+  // A newer receipt may advance a task. Never authorize a fresh
+  // prepare for work that has already crossed the acceptance boundary.
+  if (draft)
+    requireValid(
+      ["collecting", "prepared", "awaiting_confirmation"].includes(task.status),
+    );
+  if (task.status === "succeeded") {
+    requireValid(status === "succeeded");
+    if (task.kind === "booking" && task.resourceRefs?.length)
+      requireValid(
+        validRef(resource_ref) && task.resourceRefs.includes(resource_ref),
+      );
+  }
+  return { status, resource_ref, draft };
 }

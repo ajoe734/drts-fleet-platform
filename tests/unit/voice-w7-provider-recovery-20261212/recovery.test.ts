@@ -923,3 +923,27 @@ it("wires recovery through main with the HTTP server, PBX and external IO replac
     );
   }
 });
+
+it.each(["accepted", "pending"])(
+  "does not downgrade work with status %s to a draft",
+  async (status) => {
+    const f = await setup();
+    f.snapshot.content.tasks[1]!.status = status;
+    const next = await drop(f);
+    next.ready();
+    await tick();
+    expect(f.calls).toHaveLength(2);
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(next.sent).toHaveLength(1);
+  },
+);
+
+it("refuses a succeeded booking bound to another resource even with matching task and operation IDs", async () => {
+  const f = await setup();
+  f.statusOverride.resource_ref = "other-order";
+  const next = await drop(f);
+  next.ready();
+  await tick();
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(next.sent).toHaveLength(1);
+});

@@ -1471,7 +1471,7 @@ export class NativeVoiceCallRoute {
         result.outcome !== "pending"
       )
         return;
-      this.restoredTasks?.record(result);
+      this.restoredTasks?.record(event.proposal, callId, result);
       try {
         this.duplexSession.submitToolResult?.(callId, result);
       } catch {

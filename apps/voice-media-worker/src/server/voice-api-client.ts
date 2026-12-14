@@ -336,11 +336,6 @@ export type ResolveDialogueSnapshotOutcomeResult =
 
 export interface DialogueSnapshotRestorationResult {
   session: GetSessionResult["session"] & {
-    voiceSessionId: string;
-    sessionVersion: number;
-    resourceScopeId: string;
-    routeProfileVersion: number;
-    leaseEpoch: number;
     inputEpoch: number;
     pendingInput: boolean;
     /** SD §5.4's ordered control-event watermark (`VoiceSessionRecord.
