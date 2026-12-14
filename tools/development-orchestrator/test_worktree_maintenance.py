@@ -230,7 +230,11 @@ class DiskGuardTests(unittest.TestCase):
             _git(root, "worktree", "add", "--detach", str(dirty), "dev")
             (dirty / "README.md").unlink()
             (dirty / "new").write_bytes(b"staged data")
-            _git(dirty, "add", "new")
+            (dirty / "gone").mkdir()
+            (dirty / "gone/file").write_bytes(b"staged then deleted")
+            _git(dirty, "add", "new", "gone/file")
+            (dirty / "gone/file").unlink()
+            (dirty / "gone").rmdir()
             result = worktree_maintenance._cleanup_registered_worktree(
                 root, dirty, {"archive_root": str(Path(tmpdir) / "archive"), "max_copied_file_bytes": 1}
             )
@@ -239,10 +243,11 @@ class DiskGuardTests(unittest.TestCase):
             restored = root / "restore"
             _git(root, "worktree", "add", "--detach", str(restored), "dev")
             _git(restored, "apply", "--whitespace=nowarn", "--index", str(archive / "git-diff-cached.patch"))
+            self.assertEqual((restored / "gone/file").read_bytes(), b"staged then deleted")
             _git(restored, "apply", "--whitespace=nowarn", str(archive / "git-diff.patch"))
+            self.assertFalse((restored / "gone/file").exists())
             self.assertFalse((restored / "README.md").exists())
             self.assertEqual((restored / "new").read_bytes(), b"staged data")
-
 
     def test_untracked_replacement_takes_priority_over_optional_tracked_copy(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -415,6 +420,7 @@ class DiskGuardTests(unittest.TestCase):
 
             error = self._assert_archive_failure_isolated(config, dirty, clean, previous)
             self.assertIn("archive:", error)
+            self.assertIn("中文", error)
             self.assertEqual(os.readlink(parent), "中文")
             self.assertEqual(_git(dirty, "show", ":中文/file").stdout, "index")
 
@@ -434,13 +440,15 @@ class DiskGuardTests(unittest.TestCase):
             (dirty / "scratch").write_bytes(b"local-only")
             run = subprocess.run
 
-            def fail_git_command(*args, skip=0):
+            def fail_git_command(*args, skip=0, partial=None):
                 def run_git(command, **kwargs):
                     nonlocal skip
                     if command == ["git", *args]:
                         if skip:
                             skip -= 1
                             return run(command, **kwargs)
+                        if partial is not None:
+                            return subprocess.CompletedProcess(command, 0, *partial)
                         if kwargs.get("check"):
                             raise subprocess.CalledProcessError(1, command)
                         return subprocess.CompletedProcess(command, 1, "", "failed")
@@ -448,6 +456,7 @@ class DiskGuardTests(unittest.TestCase):
 
                 return mock.patch.object(subprocess, "run", side_effect=run_git)
 
+            untracked = ("ls-files", "--others", "--exclude-standard", "-z")
             for error, failure in (
                 ("git-diff-cached.patch", fail_git_command("diff", "--cached", "--binary", "--full-index")),
                 ("--name-only", fail_git_command("diff", "--name-only", "-z")),
@@ -456,7 +465,9 @@ class DiskGuardTests(unittest.TestCase):
                 )),
                 ("manifest failed", mock.patch.object(Path, "write_text", side_effect=OSError("manifest failed"))),
                 ("encode", mock.patch.object(Path, "write_text", side_effect=UnicodeError("encode failed"))),
-                ("ls-files", fail_git_command("ls-files", "--others", "--exclude-standard", "-z", skip=1)),
+                ("ls-files", fail_git_command(*untracked, skip=1)),
+                ("incomplete", fail_git_command(*untracked, skip=1, partial=(b"scratch", b""))),
+                ("unreadable", fail_git_command(*untracked, skip=1, partial=(b"scratch\0", b"warning: unreadable"))),
             ):
                 with self.subTest(error=error), failure:
                     outcome = worktree_maintenance._cleanup_registered_worktree(root, dirty, settings)

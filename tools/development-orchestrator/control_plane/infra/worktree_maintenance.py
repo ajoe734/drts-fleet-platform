@@ -336,6 +336,15 @@ def _worktree_changed_paths_for_archive(worktree: Path) -> dict[str, bool]:
     return paths
 
 
+def _resolve_archive_path(path: Path) -> Path:
+    # Strict resolution reports link loops even on versions of pathlib that
+    # otherwise return an unresolved path. Older versions raise RuntimeError.
+    try:
+        return path.resolve(strict=True)
+    except RuntimeError as exc:
+        raise OSError(str(exc)) from exc
+
+
 def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[Path | None, list[str]]:
     archive_root = _worktree_archive_root(settings)
     try:
@@ -400,10 +409,18 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
     }
     files_root = archive_dir / "files"
 
+    worktree_root = _resolve_archive_path(worktree)
     paths = _worktree_changed_paths_for_archive(worktree)
     for rel_path in paths:
         source = worktree / rel_path
-        if not _path_is_within(source.parent, worktree):
+        # Check the parent first so a leaf symlink is archived as a link.
+        try:
+            parent = _resolve_archive_path(source.parent)
+        except (FileNotFoundError, NotADirectoryError):
+            # A tracked deletion can remove the entire directory.
+            manifest["skipped_files"].append({"path": rel_path, "reason": "missing"})
+            continue
+        if not parent.is_relative_to(worktree_root):
             manifest["skipped_files"].append({"path": rel_path, "reason": "outside_worktree"})
             continue
         if source.is_symlink():
@@ -420,8 +437,7 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
         if not source.is_file():
             manifest["skipped_files"].append({"path": rel_path, "reason": "not_regular_file"})
             continue
-        resolved = source.resolve()
-        if not _path_is_within(resolved, worktree):
+        if not _resolve_archive_path(source).is_relative_to(worktree_root):
             manifest["skipped_files"].append({"path": rel_path, "reason": "outside_worktree"})
             continue
         if max_files and copied_entries >= max_files:
