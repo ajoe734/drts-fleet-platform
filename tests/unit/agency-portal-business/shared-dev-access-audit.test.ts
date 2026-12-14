@@ -198,6 +198,7 @@ type AuditEvalResult = {
 const {
   AUDIT_EVIDENCE_ENV_VAR,
   assertNoSensitiveReceiptFields,
+  buildExporterExportReceipt,
   buildViewerExportRefusalReceipt,
   evaluateAgencyAccessAuditEvidence,
   evaluatePlatformAdminAuditCheck,
@@ -208,6 +209,9 @@ const {
 } = (await import(auditModulePath)) as {
   AUDIT_EVIDENCE_ENV_VAR: string;
   assertNoSensitiveReceiptFields: (value: unknown) => void;
+  buildExporterExportReceipt: (
+    args: Record<string, unknown>,
+  ) => Record<string, unknown>;
   buildViewerExportRefusalReceipt: (
     args: Record<string, unknown>,
   ) => Record<string, unknown>;
@@ -247,6 +251,7 @@ const {
     cfg: Record<string, unknown>,
     row: Record<string, unknown>,
     expectImpl?: unknown,
+    roleBinding?: RoleBinding | null,
   ) => Promise<Record<string, unknown>>;
   main: () => Promise<void>;
   readApiResponse: (
@@ -715,15 +720,18 @@ function buildPositiveMatrix() {
 function createExportPageStub({
   role,
   jobId = "JOB-synth-1",
+  statusPayloads,
 }: {
   role: "viewer" | "exporter";
   jobId?: string;
+  statusPayloads?: Array<Record<string, unknown>>;
 }) {
   let currentUrl = new URL("https://fixture.invalid/");
   let purposeValue = "";
   let alertText: string | null = null;
   let codeCount = 0;
   let downloadHref: string | null = null;
+  let statusCallCount = 0;
   const resolvers: Array<{
     predicate: (res: {
       url: () => string;
@@ -866,18 +874,37 @@ function createExportPageStub({
         if (opts?.name === "Refresh Status") {
           return {
             click: async () => {
+              const fallback = {
+                job_id: jobId,
+                status: "completed",
+                scope: {
+                  record_id: SCOPE.recordId,
+                  order_id: SCOPE.orderId,
+                  trip_id: SCOPE.tripId,
+                },
+                purpose:
+                  "Authorized shared-dev synthetic same-trip R11 acceptance",
+                record_count: 1,
+                requested_by_actor_id: EXPORTER_BINDING.principalId,
+                agency_id: AGENCY_ID,
+                download_available: true,
+                created_at: "2026-11-20T04:01:20.000Z",
+                updated_at: "2026-11-20T04:01:40.000Z",
+              };
+              const data =
+                statusPayloads && statusPayloads.length > 0
+                  ? (statusPayloads[
+                      Math.min(statusCallCount, statusPayloads.length - 1)
+                    ] ?? fallback)
+                  : fallback;
+              statusCallCount += 1;
               emitResponse(
                 `/api/agency/trip-records/export-jobs/${jobId}`,
                 "GET",
                 200,
                 {
-                  data: {
-                    job_id: jobId,
-                    agency_id: AGENCY_ID,
-                    record_count: 1,
-                    status: "completed",
-                  },
-                  meta: { request_id: "random-bff-status" },
+                  data,
+                  meta: { request_id: `random-bff-status-${statusCallCount}` },
                 },
               );
             },
@@ -1146,6 +1173,7 @@ describe("exportRecord() viewer refusal separation & exporter download safety", 
       },
       row,
       playwrightExpectMock,
+      EXPORTER_BINDING,
     );
     expect(receipt).toMatchObject({
       role: "exporter",
@@ -2491,9 +2519,20 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
                   {
                     data: {
                       job_id: "JOB-synth-1",
-                      agency_id: AGENCY_ID,
-                      record_count: 1,
                       status: "completed",
+                      scope: {
+                        record_id: SCOPE.recordId,
+                        order_id: SCOPE.orderId,
+                        trip_id: SCOPE.tripId,
+                      },
+                      purpose:
+                        "Authorized shared-dev synthetic same-trip R11 acceptance",
+                      record_count: 1,
+                      requested_by_actor_id: EXPORTER_BINDING.principalId,
+                      agency_id: AGENCY_ID,
+                      download_available: true,
+                      created_at: "2026-11-20T04:01:20.000Z",
+                      updated_at: "2026-11-20T04:01:40.000Z",
                     },
                   },
                 );
@@ -2684,5 +2723,566 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
       status: "fail",
       reason: "audit-evidence-bundle-unreadable",
     });
+  });
+});
+
+describe("PR #3942 Codex2 round-2 Findings 1-6 regressions", () => {
+  it("Round-2 Finding 1: rejects fabricated 403 owner-mismatch and invalid HTTP/reason combinations while preserving 404/400/409 positives", () => {
+    const ownerMismatch403 = buildPositiveMatrix();
+    ownerMismatch403.operations[11] = {
+      ...ownerMismatch403.operations[11]!,
+      httpStatus: 403,
+      expectedReasonCode: "MULTI_TAXI_EXPORT_OWNER_MISMATCH",
+    };
+    ownerMismatch403.auditEvidence.records[11] = {
+      ...ownerMismatch403.auditEvidence.records[11]!,
+      reasonCode: "MULTI_TAXI_EXPORT_OWNER_MISMATCH",
+    };
+    expect(evaluateAgencyAccessAuditEvidence(ownerMismatch403)).toMatchObject({
+      status: "fail",
+      reason: "unsupported-operation-reason-code",
+    });
+
+    const queryInvalid500 = buildPositiveMatrix();
+    queryInvalid500.operations[5] = {
+      ...queryInvalid500.operations[5]!,
+      httpStatus: 500,
+    };
+    expect(evaluateAgencyAccessAuditEvidence(queryInvalid500)).toMatchObject({
+      status: "fail",
+      reason: "operation-http-status-mismatch",
+    });
+
+    const conflict400 = buildPositiveMatrix();
+    conflict400.operations[7] = {
+      ...conflict400.operations[7]!,
+      httpStatus: 400,
+    };
+    expect(evaluateAgencyAccessAuditEvidence(conflict400)).toMatchObject({
+      status: "fail",
+      reason: "operation-http-status-mismatch",
+    });
+
+    // Cross-ownership 404 MULTI_TAXI_EXPORT_JOB_NOT_FOUND, 400 AGENCY_QUERY_INVALID, 409 conflict stay passing.
+    expect(
+      evaluateAgencyAccessAuditEvidence(buildPositiveMatrix()),
+    ).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
+
+  it("Round-2 Finding 2: enforces queryScope status coverage, boolean truncated/complete types, and job attribution matching", () => {
+    const partialStatus = buildPositiveMatrix();
+    partialStatus.persistenceEvidence = {
+      ...partialStatus.persistenceEvidence,
+      queryScope: {
+        ...partialStatus.persistenceEvidence.queryScope,
+        status: "completed",
+      },
+      jobs: [],
+    };
+    const partialRes = evaluateAgencyAccessAuditEvidence(partialStatus);
+    expect(partialRes.status).toBe("pending");
+    expect(partialRes.reason).toBe(
+      "persistence-readback-status-scope-incomplete",
+    );
+    expect(
+      partialRes.viewerNoJobCreatedPersistence
+        .authoritativeNoJobCreatedVerified,
+    ).toBe(false);
+
+    const strTruncated = buildPositiveMatrix();
+    strTruncated.persistenceEvidence = {
+      ...strTruncated.persistenceEvidence,
+      queryScope: {
+        ...strTruncated.persistenceEvidence.queryScope,
+        truncated: "true",
+      },
+      jobs: [],
+    };
+    const strTruncRes = evaluateAgencyAccessAuditEvidence(strTruncated);
+    expect(strTruncRes.status).toBe("fail");
+    expect(strTruncRes.reason).toBe("invalid-persistence-query-scope");
+    expect(
+      strTruncRes.viewerNoJobCreatedPersistence
+        .authoritativeNoJobCreatedVerified,
+    ).toBe(false);
+
+    const viewerScopedWithExporterJob = buildPositiveMatrix();
+    viewerScopedWithExporterJob.persistenceEvidence = {
+      ...viewerScopedWithExporterJob.persistenceEvidence,
+      queryScope: {
+        source: "admin.phase1_report_jobs",
+        jobType: "multi_taxi_trip_records",
+        agencyId: AGENCY_ID,
+        requestedByActorId: VIEWER_BINDING.principalId,
+      },
+    };
+    expect(
+      evaluateAgencyAccessAuditEvidence(viewerScopedWithExporterJob),
+    ).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-outside-query-scope",
+    });
+
+    const viewerZeroAllStatuses = buildPositiveMatrix();
+    viewerZeroAllStatuses.persistenceEvidence = {
+      ...viewerZeroAllStatuses.persistenceEvidence,
+      queryScope: {
+        source: "admin.phase1_report_jobs",
+        jobType: "multi_taxi_trip_records",
+        agencyId: AGENCY_ID,
+        requestedByActorId: VIEWER_BINDING.principalId,
+        statuses: ["pending", "running", "completed", "failed"],
+      },
+      jobs: [],
+    };
+    expect(
+      evaluateAgencyAccessAuditEvidence(viewerZeroAllStatuses),
+    ).toMatchObject({
+      status: "pass",
+      viewerNoJobCreatedPersistence: {
+        status: "verified",
+        authoritativeNoJobCreatedVerified: true,
+      },
+    });
+  });
+
+  it("Round-2 Finding 3: distinguishes missing fields from explicit null, rejects pre-record collectedAt, and keeps all-null-requestId sample pending", () => {
+    const auditBeforeRecord = buildPositiveMatrix();
+    auditBeforeRecord.auditEvidence = {
+      ...auditBeforeRecord.auditEvidence,
+      collectedAt: auditBeforeRecord.window.startedAt,
+    };
+    expect(evaluateAgencyAccessAuditEvidence(auditBeforeRecord)).toMatchObject({
+      status: "fail",
+      reason: "audit-collected-at-before-record",
+    });
+
+    const persBeforeRefusalAudit = buildPositiveMatrix();
+    persBeforeRefusalAudit.auditEvidence.records[1] = {
+      ...persBeforeRefusalAudit.auditEvidence.records[1]!,
+      occurredAt: "2026-11-20T04:02:00.000Z",
+    };
+    persBeforeRefusalAudit.persistenceEvidence = {
+      ...persBeforeRefusalAudit.persistenceEvidence,
+      collectedAt: "2026-11-20T04:00:30.000Z",
+      jobs: [],
+    };
+    const persBeforeRes = evaluateAgencyAccessAuditEvidence(
+      persBeforeRefusalAudit,
+    );
+    expect(persBeforeRes.status).toBe("fail");
+    expect(persBeforeRes.reason).toBe(
+      "persistence-collected-at-before-refusal",
+    );
+    expect(
+      persBeforeRes.viewerNoJobCreatedPersistence
+        .authoritativeNoJobCreatedVerified,
+    ).toBe(false);
+
+    const omittedFields = buildPositiveMatrix();
+    const rec1 = { ...omittedFields.auditEvidence.records[1]! } as Record<
+      string,
+      unknown
+    >;
+    delete rec1.resourceId;
+    delete rec1.rowCount;
+    delete rec1.totalCount;
+    delete rec1.exportManifestHash;
+    omittedFields.auditEvidence.records[1] =
+      rec1 as unknown as AgencyAccessLogRecord;
+    expect(evaluateAgencyAccessAuditEvidence(omittedFields)).toMatchObject({
+      status: "fail",
+      reason: "invalid-access-log-contract",
+    });
+
+    const allNullReqIds = buildPositiveMatrix();
+    allNullReqIds.auditEvidence.records =
+      allNullReqIds.auditEvidence.records.map((rec) => ({
+        ...rec,
+        requestId: null,
+      }));
+    expect(evaluateAgencyAccessAuditEvidence(allNullReqIds)).toMatchObject({
+      status: "pending",
+      reason: "audit-records-missing-correlatable-request-id",
+    });
+
+    const allNullAgencyMismatch = buildPositiveMatrix();
+    allNullAgencyMismatch.auditEvidence.records =
+      allNullAgencyMismatch.auditEvidence.records.map((rec, idx) => ({
+        ...rec,
+        requestId: null,
+        ...(idx === 0 ? { agencyId: "agency_other" } : {}),
+      }));
+    expect(
+      evaluateAgencyAccessAuditEvidence(allNullAgencyMismatch),
+    ).toMatchObject({
+      status: "fail",
+      reason: "audit-agency-mismatch",
+    });
+  });
+
+  it("Round-2 Finding 4: rejects shared membershipId or non-null sessionId across distinct principals while allowing nullable sessionId", () => {
+    const sharedMembership = buildPositiveMatrix();
+    sharedMembership.roleBindings = {
+      viewer: {
+        ...VIEWER_BINDING,
+        membershipId: EXPORTER_BINDING.membershipId,
+      },
+      exporter: EXPORTER_BINDING,
+    };
+    for (let i = 0; i < 4; i++) {
+      sharedMembership.auditEvidence.records[i] = {
+        ...sharedMembership.auditEvidence.records[i]!,
+        membershipId: EXPORTER_BINDING.membershipId!,
+      };
+    }
+    expect(evaluateAgencyAccessAuditEvidence(sharedMembership)).toMatchObject({
+      status: "fail",
+      reason: "duplicate-role-membership-binding",
+    });
+
+    const sharedSession = buildPositiveMatrix();
+    sharedSession.roleBindings = {
+      viewer: {
+        ...VIEWER_BINDING,
+        sessionId: EXPORTER_BINDING.sessionId,
+      },
+      exporter: EXPORTER_BINDING,
+    };
+    for (let i = 0; i < 4; i++) {
+      sharedSession.auditEvidence.records[i] = {
+        ...sharedSession.auditEvidence.records[i]!,
+        sessionId: EXPORTER_BINDING.sessionId!,
+      };
+    }
+    expect(evaluateAgencyAccessAuditEvidence(sharedSession)).toMatchObject({
+      status: "fail",
+      reason: "duplicate-role-session-binding",
+    });
+
+    const bothNullSession = buildPositiveMatrix();
+    bothNullSession.roleBindings = {
+      viewer: { ...VIEWER_BINDING, sessionId: null },
+      exporter: { ...EXPORTER_BINDING, sessionId: null },
+    };
+    bothNullSession.auditEvidence.records =
+      bothNullSession.auditEvidence.records.map((rec) => ({
+        ...rec,
+        sessionId: null,
+      }));
+    expect(evaluateAgencyAccessAuditEvidence(bothNullSession)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
+
+  it("Round-2 Finding 5: exportRecord checks status job_id/actor/scope and records multi-poll status ops; buildViewerExportRefusalReceipt refuses empty synthesis", async () => {
+    const row = {
+      record_id: SCOPE.recordId,
+      order_id: SCOPE.orderId,
+      trip_id: SCOPE.tripId,
+      route: { source: "driver_gps" },
+      collected_fare_minor: 25000,
+      payment_status: "captured",
+      toll_minor: 0,
+      retain_until: "2030-01-01T00:00:00Z",
+    };
+    const cfg = {
+      origin: "https://fixture.invalid",
+      runtimeSha: RUNTIME_SHA,
+      fixture: { agencyId: AGENCY_ID, ...SCOPE },
+    };
+
+    const badJobIdPage = createExportPageStub({
+      role: "exporter",
+      statusPayloads: [
+        {
+          job_id: "JOB-other",
+          status: "completed",
+          scope: {
+            record_id: SCOPE.recordId,
+            order_id: SCOPE.orderId,
+            trip_id: SCOPE.tripId,
+          },
+          record_count: 1,
+          requested_by_actor_id: EXPORTER_BINDING.principalId,
+          agency_id: AGENCY_ID,
+          download_available: true,
+        },
+      ],
+    });
+    await expect(
+      exportRecord(
+        badJobIdPage,
+        "exporter",
+        cfg,
+        row,
+        playwrightExpectMock,
+        EXPORTER_BINDING,
+      ),
+    ).rejects.toThrow("export-job-id-mismatch");
+
+    const badActorPage = createExportPageStub({
+      role: "exporter",
+      statusPayloads: [
+        {
+          job_id: "JOB-synth-1",
+          status: "completed",
+          scope: {
+            record_id: SCOPE.recordId,
+            order_id: SCOPE.orderId,
+            trip_id: SCOPE.tripId,
+          },
+          record_count: 1,
+          requested_by_actor_id: VIEWER_BINDING.principalId,
+          agency_id: AGENCY_ID,
+          download_available: true,
+        },
+      ],
+    });
+    await expect(
+      exportRecord(
+        badActorPage,
+        "exporter",
+        cfg,
+        row,
+        playwrightExpectMock,
+        EXPORTER_BINDING,
+      ),
+    ).rejects.toThrow("export-job-actor-mismatch");
+
+    const badScopePage = createExportPageStub({
+      role: "exporter",
+      statusPayloads: [
+        {
+          job_id: "JOB-synth-1",
+          status: "completed",
+          scope: {
+            record_id: "mtr_other",
+            order_id: SCOPE.orderId,
+            trip_id: SCOPE.tripId,
+          },
+          record_count: 1,
+          requested_by_actor_id: EXPORTER_BINDING.principalId,
+          agency_id: AGENCY_ID,
+          download_available: true,
+        },
+      ],
+    });
+    await expect(
+      exportRecord(
+        badScopePage,
+        "exporter",
+        cfg,
+        row,
+        playwrightExpectMock,
+        EXPORTER_BINDING,
+      ),
+    ).rejects.toThrow("export-job-scope-mismatch");
+
+    const multiPollPage = createExportPageStub({
+      role: "exporter",
+      statusPayloads: [
+        {
+          job_id: "JOB-synth-1",
+          status: "pending",
+          scope: {
+            record_id: SCOPE.recordId,
+            order_id: SCOPE.orderId,
+            trip_id: SCOPE.tripId,
+          },
+          record_count: 1,
+          requested_by_actor_id: EXPORTER_BINDING.principalId,
+          agency_id: AGENCY_ID,
+          download_available: false,
+        },
+        {
+          job_id: "JOB-synth-1",
+          status: "completed",
+          scope: {
+            record_id: SCOPE.recordId,
+            order_id: SCOPE.orderId,
+            trip_id: SCOPE.tripId,
+          },
+          record_count: 1,
+          requested_by_actor_id: EXPORTER_BINDING.principalId,
+          agency_id: AGENCY_ID,
+          download_available: true,
+        },
+      ],
+    });
+    const multiPollReceipt = await exportRecord(
+      multiPollPage,
+      "exporter",
+      cfg,
+      row,
+      playwrightExpectMock,
+      EXPORTER_BINDING,
+    );
+    expect(
+      (multiPollReceipt.operations as Array<Record<string, unknown>>).map(
+        (op) => op.operationKey,
+      ),
+    ).toEqual([
+      "exporter:export_preview",
+      "exporter:export_create",
+      "exporter:export_status:1",
+      "exporter:export_status:2",
+      "exporter:export_download",
+    ]);
+
+    expect(() =>
+      buildViewerExportRefusalReceipt({ agencyId: AGENCY_ID }),
+    ).toThrow("observed-viewer-refusal-required");
+
+    const missingCodeRefusal = buildViewerExportRefusalReceipt({
+      agencyId: AGENCY_ID,
+      scope: SCOPE,
+      preview: {
+        status: 403,
+        errorCode: null,
+        requestIdInfo: {
+          requestId: null,
+          provenance: "unavailable-bff-proxy-strips-x-request-id",
+        },
+        observedAt: "2026-11-20T04:00:00.000Z",
+      },
+      create: {
+        status: 403,
+        errorCode: null,
+        requestIdInfo: {
+          requestId: null,
+          provenance: "unavailable-bff-proxy-strips-x-request-id",
+        },
+        observedAt: "2026-11-20T04:00:01.000Z",
+      },
+    });
+    expect(missingCodeRefusal.status).toBe("pending");
+    expect(
+      (missingCodeRefusal.observedRefusal as Record<string, unknown>).status,
+    ).toBe("pending");
+  });
+
+  it("Round-2 Finding 6: rejects/strips synthetic IPv6 and driverLicenseNumber without echoing on pass, pending, or fail receipts", () => {
+    for (const variant of [
+      "positive",
+      "nullAudit",
+      "agencyMismatch",
+    ] as const) {
+      const m = buildPositiveMatrix();
+      m.operations[0] = {
+        ...m.operations[0]!,
+        operationKey: "viewer:export_preview:2001:db8::1",
+      };
+      if (variant === "nullAudit") {
+        (m as Record<string, unknown>).auditEvidence = null;
+      } else if (variant === "agencyMismatch") {
+        m.auditEvidence.records[0] = {
+          ...m.auditEvidence.records[0]!,
+          agencyId: "other",
+        };
+      }
+      const res = evaluateAgencyAccessAuditEvidence(m);
+      expect(res.status).toBe("fail");
+      expect(res.reason).toBe("sensitive-field-detected-in-receipt");
+      expect(JSON.stringify(res)).not.toContain("2001:db8::1");
+    }
+
+    for (const variant of [
+      "positive",
+      "nullAudit",
+      "agencyMismatch",
+    ] as const) {
+      const m = buildPositiveMatrix();
+      m.operations[0] = {
+        ...m.operations[0]!,
+        operationKey: "viewer:export_preview:ARBITRARY_LABEL_MARKER",
+      };
+      if (variant === "nullAudit") {
+        (m as Record<string, unknown>).auditEvidence = null;
+      } else if (variant === "agencyMismatch") {
+        m.auditEvidence.records[0] = {
+          ...m.auditEvidence.records[0]!,
+          agencyId: "other",
+        };
+      }
+      const res = evaluateAgencyAccessAuditEvidence(m);
+      expect(res.status).toBe("fail");
+      expect(res.reason).toBe("invalid-operation-key");
+      expect(JSON.stringify(res)).not.toContain("ARBITRARY_LABEL_MARKER");
+    }
+
+    expect(() =>
+      buildViewerExportRefusalReceipt({
+        agencyId: AGENCY_ID,
+        scope: {
+          ...SCOPE,
+          driverLicenseNumber: "SYNTHETIC_LICENSE_MARKER",
+        } as unknown as Record<string, unknown>,
+        preview: {
+          status: 403,
+          errorCode: "AUTH_SCOPE_DENIED",
+          requestIdInfo: {
+            requestId: "req-v-1",
+            provenance: "confirmed-x-request-id",
+          },
+          observedAt: "2026-11-20T04:00:00.000Z",
+        },
+        create: {
+          status: 403,
+          errorCode: "AUTH_SCOPE_DENIED",
+          requestIdInfo: {
+            requestId: "req-v-2",
+            provenance: "confirmed-x-request-id",
+          },
+          observedAt: "2026-11-20T04:00:01.000Z",
+        },
+      }),
+    ).toThrow("sensitive-field-detected-in-receipt");
+
+    expect(() =>
+      buildExporterExportReceipt({
+        agencyId: AGENCY_ID,
+        jobId: "JOB-synth-1",
+        scope: {
+          ...SCOPE,
+          driverLicenseNumber: "SYNTHETIC_LICENSE_MARKER",
+        },
+        operations: [
+          {
+            role: "exporter",
+            action: "export_preview",
+            resourceType: "trip_record_export",
+            expectedOutcome: "success",
+            agencyId: AGENCY_ID,
+            driverLicenseNumber: "SYNTHETIC_LICENSE_MARKER",
+          },
+        ],
+      }),
+    ).toThrow("sensitive-field-detected-in-receipt");
+
+    const strippedExtra = buildExporterExportReceipt({
+      agencyId: AGENCY_ID,
+      jobId: "JOB-synth-1",
+      scope: {
+        ...SCOPE,
+        arbitraryExtraField: "SHOULD_NOT_ECHO",
+      },
+      operations: [
+        {
+          role: "exporter",
+          action: "export_preview",
+          resourceType: "trip_record_export",
+          expectedOutcome: "success",
+          agencyId: AGENCY_ID,
+          arbitraryExtraField: "SHOULD_NOT_ECHO",
+        },
+      ],
+    });
+    expect(JSON.stringify(strippedExtra)).not.toContain("SHOULD_NOT_ECHO");
+    expect(JSON.stringify(strippedExtra)).not.toContain("arbitraryExtraField");
   });
 });

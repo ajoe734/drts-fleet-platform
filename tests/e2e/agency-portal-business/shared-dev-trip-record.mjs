@@ -675,7 +675,14 @@ export function assertCsv(bytes, manifestHash, row) {
   };
 }
 
-export async function exportRecord(page, role, cfg, row, expectImpl) {
+export async function exportRecord(
+  page,
+  role,
+  cfg,
+  row,
+  expectImpl,
+  roleBinding = null,
+) {
   const expect = expectImpl ?? (await import("@playwright/test")).expect;
   const forwardedToApi = cfg?.apiRequestIdForwarded === true;
   const scope = {
@@ -715,10 +722,35 @@ export async function exportRecord(page, role, cfg, row, expectImpl) {
     return buildViewerExportRefusalReceipt({
       agencyId: cfg.fixture.agencyId,
       scope,
-      preview: previewRes,
-      create: createRes,
+      preview: { ...previewRes, forbiddenAlertVerified: true },
+      create: { ...createRes, uiJobIdDisplayed: false },
     });
   }
+  let expectedActorId =
+    roleBinding?.principalId ??
+    cfg?.roleBinding?.principalId ??
+    cfg?.roleBindings?.[role]?.principalId ??
+    null;
+  if (!expectedActorId && typeof page?.context === "function") {
+    const ctxReq = page.context()?.request;
+    if (typeof ctxReq?.get === "function") {
+      const session = await body(
+        await ctxReq.get(`${cfg.origin}/api/auth/session`, {
+          headers: cloudHeaders(),
+        }),
+      );
+      expectedActorId =
+        session?.identity?.principal_id ??
+        session?.identity?.principalId ??
+        session?.identity?.actor_id ??
+        session?.identity?.actorId ??
+        null;
+    }
+  }
+  check(
+    typeof expectedActorId === "string" && expectedActorId.trim().length > 0,
+    "exporter-role-binding-required",
+  );
   const previewRes = await readApiResponse(preview, 201, { forwardedToApi });
   check(previewRes.data.record_count === 1, "export-preview-one-record");
   await page
@@ -742,7 +774,7 @@ export async function exportRecord(page, role, cfg, row, expectImpl) {
     "export-job-id",
   );
   const path = `trip-records/export-jobs/${created.job_id}`;
-  let lastStatusRes = null;
+  const statusResponses = [];
   await expect
     .poll(
       async () => {
@@ -757,15 +789,75 @@ export async function exportRecord(page, role, cfg, row, expectImpl) {
         );
         const job = statusRes.data;
         check(
+          Boolean(job) && typeof job === "object" && !Array.isArray(job),
+          "export-job-view-required",
+        );
+        check(job.job_id === created.job_id, "export-job-id-mismatch");
+        check(
           job.agency_id === cfg.fixture.agencyId && job.record_count === 1,
           "export-job-owner-and-count",
         );
-        lastStatusRes = statusRes;
+        check(
+          typeof job.requested_by_actor_id === "string" &&
+            job.requested_by_actor_id === expectedActorId,
+          "export-job-actor-mismatch",
+        );
+        check(
+          Boolean(job.scope) &&
+            typeof job.scope === "object" &&
+            !Array.isArray(job.scope),
+          "export-job-scope-required",
+        );
+        const scopeMap = {
+          recordId: ["record_id", "recordId"],
+          orderId: ["order_id", "orderId"],
+          tripId: ["trip_id", "tripId"],
+        };
+        const allowedScopeWireKeys = new Set(Object.values(scopeMap).flat());
+        for (const [k, v] of Object.entries(job.scope)) {
+          if (v !== undefined && v !== null) {
+            check(allowedScopeWireKeys.has(k), "export-job-scope-mismatch");
+          }
+        }
+        for (const [scopeKey, wireKeys] of Object.entries(scopeMap)) {
+          const present = wireKeys.filter((wk) => job.scope[wk] !== undefined);
+          check(present.length > 0, "export-job-scope-mismatch");
+          for (const wk of present) {
+            check(
+              job.scope[wk] === scope[scopeKey],
+              "export-job-scope-mismatch",
+            );
+          }
+        }
+        check(
+          ["pending", "running", "completed", "failed"].includes(job.status),
+          "export-job-status-invalid",
+        );
+        check(job.status !== "failed", "export-job-failed");
+        if (job.download_available !== undefined) {
+          check(
+            typeof job.download_available === "boolean",
+            "export-job-download-available-invalid",
+          );
+          if (job.status !== "completed") {
+            check(
+              job.download_available === false,
+              "export-job-download-available-before-completed",
+            );
+          } else {
+            check(
+              job.download_available === true,
+              "export-job-download-available-expected-true",
+            );
+          }
+        }
+        statusResponses.push({ statusRes, jobId: job.job_id });
         return job.status;
       },
       { timeout: 60000 },
     )
     .toBe("completed");
+  check(statusResponses.length > 0, "export-job-status-poll-required");
   const downloadRes = await readApiResponse(
     await clickResponse(page, `${path}/download`, "GET", () =>
       page
@@ -799,6 +891,27 @@ export async function exportRecord(page, role, cfg, row, expectImpl) {
     metadata.manifest_hash,
     row,
   );
+  const statusOperations = statusResponses.map((entry, idx) => ({
+    operationKey:
+      statusResponses.length === 1
+        ? "exporter:export_status"
+        : `exporter:export_status:${idx + 1}`,
+    ...(statusResponses.length > 1 ? { pollIndex: idx + 1 } : {}),
+    role: "exporter",
+    agencyId: cfg.fixture.agencyId,
+    action: "export_status",
+    resourceType: "trip_record_export",
+    expectedOutcome: "success",
+    expectedResourceId: entry.jobId,
+    expectedFilter: {},
+    expectedRowCount: 0,
+    expectedTotalCount: 1,
+    expectedManifestHash: null,
+    httpStatus: 200,
+    requestId: entry.statusRes.requestIdInfo.requestId,
+    requestIdProvenance: entry.statusRes.requestIdInfo.provenance,
+    observedAt: entry.statusRes.observedAt,
+  }));
   return buildExporterExportReceipt({
     agencyId: cfg.fixture.agencyId,
     jobId: created.job_id,
@@ -840,23 +953,7 @@ export async function exportRecord(page, role, cfg, row, expectImpl) {
         requestIdProvenance: createRes.requestIdInfo.provenance,
         observedAt: createRes.observedAt,
       },
-      {
-        operationKey: "exporter:export_status",
-        role: "exporter",
-        agencyId: cfg.fixture.agencyId,
-        action: "export_status",
-        resourceType: "trip_record_export",
-        expectedOutcome: "success",
-        expectedResourceId: created.job_id,
-        expectedFilter: {},
-        expectedRowCount: 0,
-        expectedTotalCount: 1,
-        expectedManifestHash: null,
-        httpStatus: 200,
-        requestId: lastStatusRes.requestIdInfo.requestId,
-        requestIdProvenance: lastStatusRes.requestIdInfo.provenance,
-        observedAt: lastStatusRes.observedAt,
-      },
+      ...statusOperations,
       {
         operationKey: "exporter:export_download",
         role: "exporter",
@@ -1181,7 +1278,14 @@ export async function main() {
           `${role}:R11-controlled-export`,
           async () => {
             check(row, "detail-prerequisite");
-            return exportRecord(opened.page, role, cfg, row);
+            return exportRecord(
+              opened.page,
+              role,
+              cfg,
+              row,
+              undefined,
+              opened.roleBinding,
+            );
           },
         );
         if (Array.isArray(exportFacts?.operations)) {
@@ -1550,6 +1654,10 @@ export async function selfTest() {
       observedAt: "2026-11-20T04:00:01.000Z",
     },
   });
+  assert.throws(
+    () => buildViewerExportRefusalReceipt({ agencyId: AGENCY }),
+    /observed-viewer-refusal-required/,
+  );
   assert.equal("jobCreated" in refusalReceipt, false);
   assert.equal(refusalReceipt.status, "pending");
   assert.equal(refusalReceipt.observedRefusal.status, "verified");
@@ -1703,6 +1811,31 @@ export async function selfTest() {
     completeZeroJobsRes.viewerNoJobCreatedPersistence
       .authoritativeNoJobCreatedVerified,
     true,
+  );
+  assert.equal(
+    evaluateAgencyAccessAuditEvidence({
+      expectedRuntimeSha: runtimeSha,
+      expectedAgencyId: AGENCY,
+      window,
+      roleBindings: { viewer: viewerBinding },
+      operations: [
+        {
+          ...viewerCreateOp,
+          expectedReasonCode: "MULTI_TAXI_EXPORT_OWNER_MISMATCH",
+        },
+      ],
+      auditEvidence: {
+        ...validAuditEvidence,
+        records: [
+          {
+            ...viewerAuditRow,
+            reason_code: "MULTI_TAXI_EXPORT_OWNER_MISMATCH",
+          },
+        ],
+      },
+      persistenceEvidence: null,
+    }).status,
+    "fail",
   );
   console.log(
     "PASS: socket-free fixture, runtime, RFC4180, CSV bytes/hash/readback, masked collision, pagination and null/zero controls",

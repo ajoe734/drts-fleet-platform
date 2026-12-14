@@ -1,18 +1,23 @@
 // Normal shared portal UI only; no mocked data, seeded accounts or DOM edits.
 /* global document, getComputedStyle, innerWidth */
 import { pathToFileURL } from "node:url";
-import { evaluatePlatformAdminAuditCheck } from "./shared-dev-access-audit.mjs";
+import {
+  classifyViewerRefusalErrorCode,
+  evaluatePlatformAdminAuditCheck,
+} from "./shared-dev-access-audit.mjs";
 import {
   api,
   assertRecord,
   body,
   check,
+  clickResponse,
   cloudHeaders,
   detailCell,
   openContext,
   openRole,
   pageAlerts,
   probe,
+  readApiResponse,
   readDetail,
   switchLanguage,
   taipeiTime,
@@ -24,7 +29,6 @@ import {
   MISSING_RECORD_ID,
   authenticatedNarrowShellViewports,
   crossTabLocalePersistence,
-  exportForbiddenForViewer,
   illegalLocaleCookieFallback,
   inviteTokenPreservedAcrossLocale,
   loginRedirectUriPreservedAcrossLocale,
@@ -465,6 +469,50 @@ async function rejection(page, cfg, kind, locale) {
   };
 }
 
+export async function verifyViewerTripExportsForbidden(
+  page,
+  cfg,
+  locale,
+  expectImpl,
+) {
+  const expect = expectImpl ?? (await import("@playwright/test")).expect;
+  const forwardedToApi = cfg?.apiRequestIdForwarded === true;
+  await visit(page, "/trip-records/exports", cfg);
+  await language(page, locale, MATRIX_COPY[locale].tripExports, expect);
+  const response = await clickResponse(
+    page,
+    "trip-records/export-jobs/preview",
+    "POST",
+    () =>
+      page
+        .getByRole("button", {
+          name: MATRIX_COPY[locale].previewBtn,
+          exact: true,
+        })
+        .click(),
+  );
+  const res = await readApiResponse(response, 403, { forwardedToApi });
+  await expect(pageAlerts(page)).toHaveText(
+    MATRIX_COPY[locale].tripExportsForbidden,
+  );
+  const verdict = classifyViewerRefusalErrorCode(res.errorCode);
+  return {
+    path: "/trip-records/exports",
+    locale,
+    routeState: "permission",
+    status: verdict.status,
+    ...(verdict.reason ? { reason: verdict.reason } : {}),
+    role: "viewer",
+    httpStatus: 403,
+    errorCode: res.errorCode,
+    observedAt: res.observedAt,
+    requestId: res.requestIdInfo.requestId,
+    requestIdProvenance: res.requestIdInfo.provenance,
+    visibleText: MATRIX_COPY[locale].tripExportsForbidden,
+    unauthenticatedCoveredBy: "matrix:redirect-uri-bounce:tripExports",
+  };
+}
+
 export async function main() {
   await probe("locale", async (browser, cfg, record) => {
     const windowStartedAt = new Date().toISOString();
@@ -649,7 +697,12 @@ export async function main() {
               `viewer:matrix:tripExports-forbidden:${locale}`,
               async () => {
                 const { expect } = await import("@playwright/test");
-                return exportForbiddenForViewer(page, cfg, locale, expect);
+                return verifyViewerTripExportsForbidden(
+                  page,
+                  cfg,
+                  locale,
+                  expect,
+                );
               },
             );
             if (forbiddenFacts && forbiddenFacts.status !== "fail") {
@@ -660,22 +713,29 @@ export async function main() {
                   : null;
               operations.push({
                 operationKey: `viewer:tripExports-forbidden:${locale}`,
+                locale,
                 role: "viewer",
                 agencyId: cfg.fixture.agencyId,
                 action: "export_preview",
                 resourceType: "trip_record_export",
                 expectedOutcome: "denied",
                 expectedReasonCode: observedReasonCode,
+                ...(observedReasonCode === "AUTH_SCOPE_DENIED" ||
+                observedReasonCode === "AUTH_REALM_DENIED"
+                  ? { denialLayer: "guard" }
+                  : {}),
                 expectedResourceId: null,
                 expectedFilter: {},
                 expectedRowCount: null,
                 expectedTotalCount: null,
                 expectedManifestHash: null,
                 httpStatus: forbiddenFacts.httpStatus ?? 403,
-                requestId: null,
+                requestId: forbiddenFacts.requestId ?? null,
                 requestIdProvenance:
+                  forbiddenFacts.requestIdProvenance ??
                   "unavailable-bff-proxy-strips-x-request-id",
-                observedAt: new Date().toISOString(),
+                observedAt:
+                  forbiddenFacts.observedAt ?? new Date().toISOString(),
               });
             }
           }
@@ -698,6 +758,7 @@ export async function main() {
             if (emptyState?.status === "verified") {
               operations.push({
                 operationKey: `exporter:tripExports-empty:${locale}`,
+                locale,
                 role: "exporter",
                 agencyId: cfg.fixture.agencyId,
                 action: "export_preview",
@@ -723,6 +784,7 @@ export async function main() {
             if (errorState?.status === "verified") {
               operations.push({
                 operationKey: `exporter:tripExports-error:${locale}`,
+                locale,
                 role: "exporter",
                 agencyId: cfg.fixture.agencyId,
                 action: "export_preview",

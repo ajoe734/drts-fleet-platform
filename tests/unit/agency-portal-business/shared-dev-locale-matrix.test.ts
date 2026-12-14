@@ -367,9 +367,16 @@ const {
   tripRecordDetailRouteStateReceipt: TripRecordDetailRouteStateReceipt;
 };
 
-const { main: runLocaleProbeMain } = (await import(localeProbePath)) as {
-  main: () => Promise<void>;
-};
+const { main: runLocaleProbeMain, verifyViewerTripExportsForbidden } =
+  (await import(localeProbePath)) as {
+    main: () => Promise<void>;
+    verifyViewerTripExportsForbidden: (
+      page: unknown,
+      cfg: Record<string, unknown>,
+      locale: Locale,
+      expectImpl?: unknown,
+    ) => Promise<Record<string, unknown>>;
+  };
 
 const { probe, cloudHeaders } = (await import(tripRecordProbePath)) as {
   probe: RealProbe;
@@ -4732,8 +4739,8 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
                 focus: async () => {},
                 evaluate: async () => ({
                   focused: true,
-                  visible: true,
-                  inViewport: true,
+                  outlineVisible: true,
+                  inBounds: true,
                 }),
               };
             }
@@ -4881,5 +4888,535 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
       "exporter:tripExports-empty:en",
       "exporter:tripExports-error:en",
     ]);
+  });
+
+  it("Round-2 Finding 5: verifyViewerTripExportsForbidden and shared-dev-locale.mjs main() reject BFF CSRF_TOKEN_INVALID and keep missing-code 403 pending", async () => {
+    const runDirectForbidden = async (
+      payload: Record<string, unknown>,
+      locale: Locale = "en",
+    ) => {
+      const { page } = createShellPageStub({
+        headings: {
+          "/trip-records/exports": {
+            zh: MATRIX_COPY.zh.tripExports,
+            en: MATRIX_COPY.en.tripExports,
+          },
+        },
+        previewButtonBehavior: () => ({
+          kind: "setAlert",
+          text: MATRIX_COPY[locale].tripExportsForbidden,
+          httpStatus: 403,
+          body: payload,
+        }),
+      });
+      return verifyViewerTripExportsForbidden(
+        page,
+        CFG,
+        locale,
+        createExpectImpl(),
+      );
+    };
+
+    const apiDenied = await runDirectForbidden({
+      error: { code: "AUTH_SCOPE_DENIED" },
+    });
+    expect(apiDenied).toMatchObject({
+      status: "verified",
+      httpStatus: 403,
+      errorCode: "AUTH_SCOPE_DENIED",
+    });
+
+    const csrfDenied = await runDirectForbidden({
+      error: "CSRF_TOKEN_INVALID",
+    });
+    expect(csrfDenied).toMatchObject({
+      status: "fail",
+      reason: "bff-proxy-denial-not-api-scope-refusal",
+      httpStatus: 403,
+      errorCode: "CSRF_TOKEN_INVALID",
+    });
+
+    const missingCodeDenied = await runDirectForbidden({});
+    expect(missingCodeDenied).toMatchObject({
+      status: "pending",
+      reason: "viewer-refusal-error-code-missing",
+      httpStatus: 403,
+      errorCode: null,
+    });
+
+    const runMainWithViewerPreviewPayload = async (
+      viewerPreviewPayload: Record<string, unknown>,
+    ) => {
+      const originalCwd = process.cwd();
+      const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+        encoding: "utf8",
+      }).trim();
+      const gitDir = resolve(
+        originalCwd,
+        execFileSync("git", ["rev-parse", "--git-dir"], {
+          encoding: "utf8",
+        }).trim(),
+      );
+      const tmpDir = mkdtempSync(join(tmpdir(), "agency-locale-f5-"));
+      const savedEnv: Record<string, string | undefined> = {};
+      const fixture = {
+        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+        recordId: "mtr_fixture_f5",
+        orderId: "order_fixture_f5",
+        tripId: "trip_fixture_f5",
+        serviceDate: "2026-11-20",
+      };
+      const tripRow = {
+        record_id: fixture.recordId,
+        order_id: fixture.orderId,
+        trip_id: fixture.tripId,
+        order_no_masked: "ORD...01",
+        plate_no_masked: "TDA...08",
+        reserved_at: "2026-11-19T21:01:00.000Z",
+        pickup_at: "2026-11-19T21:01:33.000Z",
+        dropoff_at: "2026-11-19T21:03:21.000Z",
+        route: { source: "driver_gps" },
+        collected_fare_minor: 25000,
+        currency: "TWD",
+        payment_status: "captured",
+        toll_minor: 0,
+        retain_until: "2030-01-01T00:00:00Z",
+      };
+      const nextEnv: Record<string, string | undefined> = {
+        GITHUB_ACTIONS: "true",
+        GITHUB_SHA: headSha,
+        EXPECTED_DEFINITION_SHA: headSha,
+        EXPECTED_RUNTIME_SHA: headSha,
+        DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
+        DEV_GCP_REGION: "us-central1",
+        AGENCY_SHARED_FIXTURE: JSON.stringify(fixture),
+        GITHUB_RUN_ID: "9990006",
+        GITHUB_RUN_ATTEMPT: "1",
+        GIT_DIR: gitDir,
+        OPS_DEV_TEST_INVITEE_EMAIL: "agency-ops@example.invalid",
+        OPS_DEV_AGENCY_VIEWER_PASSWORD: "synth-viewer-password",
+        OPS_DEV_AGENCY_EXPORTER_PASSWORD: "synth-exporter-password",
+        AGENCY_ID_TOKEN: undefined,
+        AGENCY_ACCESS_AUDIT_EVIDENCE_PATH: undefined,
+      };
+      mkdirSync(join(tmpDir, ".artifacts", "agency-shared"), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(tmpDir, ".artifacts", "agency-shared", "runtime-before.json"),
+        JSON.stringify({
+          definitionSha: headSha,
+          runtimeSha: headSha,
+          services: { agency: { origin: CFG.origin } },
+        }),
+      );
+      for (const [k, v] of Object.entries(nextEnv)) {
+        savedEnv[k] = process.env[k];
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+
+      const createRoleContext = () => {
+        let activeRole: "viewer" | "exporter" = "viewer";
+        let currentUrl = new URL(CFG.origin);
+        let activeLocale: Locale = "zh";
+        let alertText: string | null = null;
+        let previewZeroVisible = false;
+        const resolvers: Array<{
+          predicate: (res: {
+            url: () => string;
+            request: () => { method: () => string };
+          }) => boolean;
+          resolve: (res: unknown) => void;
+        }> = [];
+        const emit = (
+          pathname: string,
+          method: string,
+          status: number,
+          payload: Record<string, unknown>,
+        ) => {
+          const res = {
+            url: () => `${CFG.origin}${pathname}`,
+            status: () => status,
+            headers: () => ({}),
+            request: () => ({ method: () => method, headers: () => ({}) }),
+            json: async () => payload,
+          };
+          const idx = resolvers.findIndex((r) => r.predicate(res));
+          if (idx >= 0) {
+            const [entry] = resolvers.splice(idx, 1);
+            entry!.resolve(res);
+          }
+        };
+        const headingForPath = (pathname: string, loc: Locale): string => {
+          if (pathname === "/login") return MATRIX_COPY[loc].loginTitle;
+          if (pathname === "/invite") return MATRIX_COPY[loc].inviteTitle;
+          if (pathname === "/") return MATRIX_COPY[loc].home;
+          if (pathname === "/trip-records") return MATRIX_COPY[loc].tripRecords;
+          if (pathname === "/trip-records/exports")
+            return MATRIX_COPY[loc].tripExports;
+          if (pathname.startsWith("/trip-records/"))
+            return loc === "zh" ? "行程紀錄詳情" : "Trip Record Detail";
+          if (pathname === "/reports/operations")
+            return MATRIX_COPY[loc].operations;
+          if (pathname === "/reports/daily-dispatch")
+            return MATRIX_COPY[loc].dailyDispatch;
+          if (pathname === "/reports/complaints")
+            return MATRIX_COPY[loc].complaints;
+          if (pathname === "/qualifications/vehicles")
+            return MATRIX_COPY[loc].vehicles;
+          if (pathname === "/qualifications/drivers")
+            return MATRIX_COPY[loc].drivers;
+          return MATRIX_COPY[loc].home;
+        };
+        const page = {
+          url: () => currentUrl.toString(),
+          goto: async (target: string) => {
+            currentUrl = new URL(target);
+            alertText = null;
+            previewZeroVisible = false;
+            return {
+              status: () => 200,
+              headers: () => ({ "x-drts-candidate-sha": headSha }),
+            };
+          },
+          reload: async () => ({
+            status: () => 200,
+            headers: () => ({ "x-drts-candidate-sha": headSha }),
+          }),
+          waitForURL: async (cond: string | ((u: URL) => boolean)) => {
+            if (typeof cond === "string") currentUrl = new URL(cond);
+          },
+          waitForResponse: (
+            predicate: (res: {
+              url: () => string;
+              request: () => { method: () => string };
+            }) => boolean,
+          ) =>
+            new Promise((resolveFn) => {
+              resolvers.push({ predicate, resolve: resolveFn });
+            }),
+          waitForTimeout: async () => {},
+          keyboard: { press: async () => {} },
+          evaluate: async () => true,
+          setViewportSize: async () => {},
+          context: () => ({ addCookies: async () => {} }),
+          request: {
+            get: async (target: string) => {
+              const requested = new URL(target);
+              if (
+                requested.pathname === "/api/agency/trip-records" ||
+                requested.pathname === "/api/agency/reports/operations-summary"
+              ) {
+                return {
+                  status: () => 200,
+                  json: async () => ({ data: { total: 1, items: [tripRow] } }),
+                };
+              }
+              if (
+                requested.pathname ===
+                `/api/agency/trip-records/${fixture.recordId}`
+              ) {
+                return {
+                  status: () => 200,
+                  json: async () => ({ data: tripRow }),
+                };
+              }
+              if (
+                requested.pathname !== "/login" &&
+                requested.pathname !== "/invite" &&
+                !requested.pathname.startsWith("/api/")
+              ) {
+                return {
+                  status: () => 307,
+                  headers: () => ({
+                    location: `/login?redirect_uri=${encodeURIComponent(requested.pathname)}`,
+                  }),
+                };
+              }
+              return {
+                status: () => 200,
+                headers: () => ({}),
+                json: async () => ({ data: { items: [], total: 0 } }),
+              };
+            },
+          },
+          locator: (selector: string) => {
+            if (selector === "html") {
+              return {
+                __attr: () => toHtmlLang(activeLocale),
+                getAttribute: async (attr: string) =>
+                  attr === "lang" ? toHtmlLang(activeLocale) : null,
+              };
+            }
+            if (selector === 'input[type="email"]') {
+              return {
+                fill: async (email: string) => {
+                  activeRole = email.includes("+exporter@")
+                    ? "exporter"
+                    : "viewer";
+                },
+              };
+            }
+            if (selector === 'button[type="submit"]') {
+              return {
+                click: async () => {
+                  if (currentUrl.pathname === "/login") {
+                    currentUrl = new URL(`${CFG.origin}/`);
+                    emit("/api/auth/agency/password-login", "POST", 200, {
+                      data: { ok: true },
+                    });
+                  } else if (currentUrl.pathname === "/trip-records") {
+                    currentUrl.searchParams.set("recordId", fixture.recordId);
+                  }
+                },
+              };
+            }
+            if (selector.startsWith("main a[href=")) {
+              return {
+                click: async () => {
+                  currentUrl = new URL(
+                    `${CFG.origin}/trip-records/${fixture.recordId}`,
+                  );
+                },
+              };
+            }
+            if (selector === "main tbody tr") return { __count: () => 1 };
+            if (selector === "main dt") {
+              return {
+                filter: (opts: { hasText: RegExp }) => ({
+                  locator: () => {
+                    const re = opts.hasText;
+                    let text = "";
+                    if (re.test("Record ID")) text = fixture.recordId;
+                    else if (re.test("Order ID / Trip ID"))
+                      text = `${fixture.orderId} / ${fixture.tripId}`;
+                    else if (re.test("Route Source (Provenance)"))
+                      text = "Driver GPS trajectory";
+                    else if (re.test("Collected Fare") || re.test("實收車資"))
+                      text =
+                        activeLocale === "zh"
+                          ? "250 TWD (已請款)"
+                          : "250 TWD (Captured (collected))";
+                    else if (re.test("Toll") || re.test("通行費"))
+                      text = "0 TWD";
+                    else if (re.test("Reserved Time") || re.test("預約時間"))
+                      text =
+                        activeLocale === "zh"
+                          ? "2026/11/20 05:01:00"
+                          : "11/20/2026, 05:01:00";
+                    else if (re.test("Generated At / Retained Until"))
+                      text = "01/01/2030, 08:00:00";
+                    return { __text: () => text };
+                  },
+                }),
+              };
+            }
+            if (selector === "main") {
+              return {
+                getByRole: (r: string) =>
+                  r === "alert"
+                    ? {
+                        __text: () => alertText,
+                        __count: () => (alertText ? 1 : 0),
+                      }
+                    : { __count: () => 0 },
+                getByText: (txt: string) => ({
+                  __count: () =>
+                    previewZeroVisible &&
+                    txt === MATRIX_COPY[activeLocale].previewCountZero
+                      ? 1
+                      : 0,
+                }),
+              };
+            }
+            return { fill: async () => {}, click: async () => {} };
+          },
+          getByRole: (
+            r: string,
+            opts?: { name?: string | RegExp; exact?: boolean },
+          ) => {
+            const name = opts?.name;
+            if (r === "button") {
+              if (
+                name === "切換語言至 English" ||
+                name === "Switch language to Traditional Chinese"
+              ) {
+                return {
+                  click: async () => {
+                    activeLocale = name === "切換語言至 English" ? "en" : "zh";
+                  },
+                };
+              }
+              if (
+                name === MATRIX_COPY.zh.previewBtn ||
+                name === MATRIX_COPY.en.previewBtn
+              ) {
+                return {
+                  click: async () => {
+                    if (activeRole === "viewer") {
+                      alertText =
+                        MATRIX_COPY[activeLocale].tripExportsForbidden;
+                      emit(
+                        "/api/agency/trip-records/export-jobs/preview",
+                        "POST",
+                        403,
+                        viewerPreviewPayload,
+                      );
+                    } else if (
+                      currentUrl.searchParams.get("month") === "2099-13"
+                    ) {
+                      alertText = "month must use YYYY-MM.";
+                      emit(
+                        "/api/agency/trip-records/export-jobs/preview",
+                        "POST",
+                        400,
+                        { error: { code: "AGENCY_QUERY_INVALID" } },
+                      );
+                    } else {
+                      previewZeroVisible = true;
+                      emit(
+                        "/api/agency/trip-records/export-jobs/preview",
+                        "POST",
+                        201,
+                        { data: { record_count: 0 } },
+                      );
+                    }
+                  },
+                };
+              }
+              return {
+                focus: async () => {},
+                evaluate: async () => ({
+                  focused: true,
+                  outlineVisible: true,
+                  inBounds: true,
+                }),
+              };
+            }
+            if (r === "heading") {
+              return {
+                __matches:
+                  name === headingForPath(currentUrl.pathname, activeLocale),
+                waitFor: async () => {},
+              };
+            }
+            if (r === "link") {
+              return { getAttribute: async () => "/api/auth/agency/login" };
+            }
+            return {};
+          },
+        };
+        return {
+          setDefaultTimeout: () => {},
+          setDefaultNavigationTimeout: () => {},
+          newPage: async () => page,
+          request: {
+            get: async () => ({
+              status: () => 200,
+              json: async () => ({
+                data: {
+                  active: true,
+                  identity: {
+                    realm: "agency",
+                    actor_type: "agency_user",
+                    agency_id: fixture.agencyId,
+                    principal_id: activeRole === "viewer" ? "p-v-f5" : "p-e-f5",
+                    membership_id:
+                      activeRole === "viewer" ? "m-v-f5" : "m-e-f5",
+                    session_id: activeRole === "viewer" ? "s-v-f5" : "s-e-f5",
+                    roles: [
+                      activeRole === "viewer"
+                        ? "agency_viewer"
+                        : "agency_exporter",
+                    ],
+                  },
+                },
+              }),
+            }),
+          },
+          close: async () => {},
+        };
+      };
+
+      launchMock.mockImplementationOnce(async () => ({
+        newContext: async () => createRoleContext(),
+        close: async () => {},
+      }));
+
+      try {
+        process.chdir(tmpDir);
+        let caughtError: Error | null = null;
+        try {
+          await runLocaleProbeMain();
+        } catch (err) {
+          caughtError = err as Error;
+        }
+        const serialized = JSON.parse(
+          readFileSync(
+            join(tmpDir, ".artifacts", "agency-shared", "locale.json"),
+            "utf8",
+          ),
+        ) as {
+          status: string;
+          checks: Array<Record<string, unknown>>;
+        };
+        return { caughtError, serialized };
+      } finally {
+        process.chdir(originalCwd);
+        for (const [k, v] of Object.entries(savedEnv)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const csrfMain = await runMainWithViewerPreviewPayload({
+      error: "CSRF_TOKEN_INVALID",
+    });
+    expect(csrfMain.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(csrfMain.serialized.status).toBe("fail");
+    const csrfCheck = csrfMain.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+    );
+    expect(csrfCheck).toMatchObject({
+      status: "fail",
+      reason: "bff-proxy-denial-not-api-scope-refusal",
+      errorCode: "CSRF_TOKEN_INVALID",
+    });
+    const csrfRouteState = csrfMain.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:route-state:tripExports:en",
+    );
+    expect(csrfRouteState?.status).toBe("fail");
+
+    const missingCodeMain = await runMainWithViewerPreviewPayload({});
+    const missingCheck = missingCodeMain.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+    );
+    expect(missingCheck).toMatchObject({
+      status: "pending",
+      reason: "viewer-refusal-error-code-missing",
+      errorCode: null,
+    });
+    const missingRouteState = missingCodeMain.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:route-state:tripExports:en",
+    );
+    expect(missingRouteState?.status).toBe("pending");
+
+    const scopeDeniedMain = await runMainWithViewerPreviewPayload({
+      error: { code: "AUTH_SCOPE_DENIED" },
+    });
+    const scopeDeniedCheck = scopeDeniedMain.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+    );
+    expect(scopeDeniedCheck).toMatchObject({
+      status: "pass",
+      errorCode: "AUTH_SCOPE_DENIED",
+    });
+    const scopeDeniedRouteState = scopeDeniedMain.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:route-state:tripExports:en",
+    );
+    expect(scopeDeniedRouteState?.status).toBe("pass");
   });
 });
