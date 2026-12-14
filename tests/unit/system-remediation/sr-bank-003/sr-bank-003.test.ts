@@ -1,9 +1,9 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { generateKeyPairSync, verify, constants } from "node:crypto";
-import { writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 
 import {
   computePayloadDigest,
@@ -413,6 +413,90 @@ describe("SR-BANK-003: Bank Evidence Artifact Digest & Cryptographic Signature V
         rmSync(sigBinFile, { force: true });
         rmSync(pubKeyFile, { force: true });
       }
+    });
+
+    it("verifies a binary PDF with an explicit v1 manifest and an external RSA public key", () => {
+      const bytes = Buffer.from(
+        "%PDF-1.7\r\n%\xff\x00\xfe\n%%EOF\r\n",
+        "latin1",
+      );
+      const signature = signPayloadBytes(bytes, {
+        privateKeyPem: testRsaKeyPair.privateKey,
+        keyId: "pdf-offline",
+      });
+      const manifest = {
+        version: "1",
+        sha256: computePayloadDigest(bytes).hex,
+        ...signature,
+      };
+      const dir = mkdtempSync(join(tmpdir(), "bank-pdf-"));
+      const file = join(dir, "statement.pdf");
+      const metadata = join(dir, "manifest.json");
+      const key = join(dir, "trusted.pem");
+      const verifyPdf = (withManifest = true) =>
+        spawnSync(
+          "python3",
+          [
+            join(__dirname, "verify_artifact.py"),
+            file,
+            "--public-key",
+            key,
+            ...(withManifest ? ["--pdf-manifest", metadata] : []),
+          ],
+          { encoding: "utf-8", timeout: 5000 },
+        );
+      try {
+        writeFileSync(file, bytes);
+        writeFileSync(key, testRsaKeyPair.publicKey);
+        writeFileSync(metadata, JSON.stringify(manifest));
+        const valid = verifyPdf();
+        expect(valid.status, valid.stderr).toBe(0);
+        expect(valid.stdout).toContain("Verified OK");
+        expect(verifyPdf(false).status).toBe(1);
+
+        // A document that starts with %PDF- must never fall back to a
+        // correctly signed embedded text manifest.
+        writeFileSync(
+          file,
+          buildArtifactText("%PDF-1.7\ntext", {
+            signingConfig: { privateKeyPem: testRsaKeyPair.privateKey },
+          }),
+        );
+        expect(verifyPdf(false).status).toBe(1);
+        writeFileSync(
+          file,
+          buildArtifactText("signed text", {
+            signingConfig: { privateKeyPem: testRsaKeyPair.privateKey },
+          }),
+        );
+        expect(verifyPdf().status).toBe(1);
+        writeFileSync(file, bytes);
+        for (const invalid of [
+          { ...manifest, version: "2" },
+          { ...manifest, algorithm: "NONE" },
+          { ...manifest, keyId: "NONE" },
+          { ...manifest, signature: signature.signature + "!" },
+          { ...manifest, status: "UNSIGNED" },
+          { ...manifest, publicKey: testRsaKeyPair.publicKey },
+          null,
+        ]) {
+          writeFileSync(metadata, JSON.stringify(invalid));
+          expect(verifyPdf().status).toBe(1);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("does not label a non-RSA key as an RSA signature", () => {
+      const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+      expect(
+        signPayloadBytes(Buffer.from("%PDF-1.7"), {
+          privateKeyPem: privateKey
+            .export({ type: "pkcs8", format: "pem" })
+            .toString(),
+        }).status,
+      ).toBe("UNSIGNED");
     });
 
     it("verifies artifacts using the independent Python verification CLI tool", () => {

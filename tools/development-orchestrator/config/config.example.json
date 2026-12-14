@@ -453,7 +453,9 @@
     "dependency_done_statuses": ["done"],
     "helper_claim": {
       "enabled": true,
-      "task_statuses": ["todo"],
+      "task_statuses": ["todo", "review", "acceptance"],
+      "acceptance_fallbacks": {"Gemini2": ["Gemini"]},
+      "target_load_by_lane": {},
       "availability_first": true,
       "allow_any_idle_lane": true,
       "prefer_assigned_when_idle": true,

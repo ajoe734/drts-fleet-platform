@@ -120,23 +120,29 @@ class TaskBoardCommandExecutor:
                     "request-acceptance-review": "progress", "decline-acceptance-review": "advanced",
                     "progress": "progress", "blocker": "blocked", "system-block": "blocked"}
         run_id = os.environ.get("ORCH_RUN_ID", "")
-        if not run_id or command not in outcomes or not args:
+        if not run_id or not args:
             return
         task = next((t for t in state.get("tasks", []) if t.get("id") == args[0]), None)
         if task is None:
+            return
+        outcome = outcomes.get(command)
+        if command == "record-acceptance":
+            # The handler has already merged the evidence and evaluated the remaining gates.
+            outcome = {"done": "advanced", "acceptance": "progress"}.get(task.get("status"))
+        if outcome is None:
             return
         receipts = task.setdefault("worker_outcomes", {})
         previous = receipts.get(run_id) or {}
         if previous.get("outcome") == "advanced":
             return
-        receipts[run_id] = {"outcome": outcomes[command], "command": command,
+        receipts[run_id] = {"outcome": outcome, "command": command,
                             "agent": os.environ.get("ORCH_DISPATCH_AGENT") or os.environ.get("AI_NAME", ""),
                             "role": os.environ.get("ORCH_DISPATCH_ROLE", ""),
                             "candidate_sha": task.get("candidate_sha"),
                             "candidate_generation": task.get("candidate_generation"),
-                            "summary": str(args[1] if command in {"progress", "blocker"} else args[-1]),
+                            "summary": str(args[1] if command in {"progress", "blocker", "record-acceptance"} else args[-1]),
                             "at": task.get("last_update")}
-        if outcomes[command] == "progress":
+        if outcome == "progress":
             # Snapshot the committed wait, before another transaction can
             # grant a scope or finish a dependency while the worker exits.
             tasks = {row["id"]: row for row in state.get("tasks", [])}

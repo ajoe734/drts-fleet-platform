@@ -79,6 +79,26 @@ def _task(value: TaskRecord | Mapping[str, Any]) -> TaskRecord:
     return value if isinstance(value, TaskRecord) else TaskRecord.from_mapping(value)
 
 
+def claim_snapshot(task: Mapping[str, Any]) -> str:
+    """Guard the comparatively rare board transfers against stale decisions."""
+    return hashlib.sha256(json.dumps(task, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def immediate_unlock_counts(tasks: Mapping[str, Mapping[str, Any]], done: frozenset[str]) -> dict[str, int]:
+    """Count only children whose last outstanding dependency would be cleared."""
+    counts: dict[str, int] = {}
+    for child in tasks.values():
+        if child.get("status") not in {"backlog", "todo"} or child.get("external_gate"):
+            continue
+        remaining = {dep for dep in child.get("depends_on") or []
+                     if isinstance(dep, str) and tasks.get(dep, {}).get("status") not in done}
+        if len(remaining) == 1:
+            parent = next(iter(remaining))
+            if parent != child.get("id") and parent in tasks:
+                counts[parent] = counts.get(parent, 0) + 1
+    return counts
+
+
 def acceptance_review_snapshot(task: Mapping[str, Any]) -> dict[str, str] | None:
     """Only a frozen, same-SHA reviewed/green/merged source can be requested."""
     if task.get("status") != "acceptance" or task.get("mutates_canonical") is False:
@@ -95,6 +115,20 @@ def acceptance_review_snapshot(task: Mapping[str, Any]) -> dict[str, str] | None
     if task.get("ci_status") != "success":
         return None
     return {"task_id": task["id"], **{key: task[key] for key in fields}}
+
+
+def transferable_acceptance(task: Mapping[str, Any]) -> bool:
+    """Only the evidence collection step may move after a protected merge."""
+    gates = task.get("required_acceptance")
+    proofs = task.get("acceptance_evidence") or {}
+    return bool(
+        acceptance_review_snapshot(task)
+        and task.get("task_class", "implementation") == "implementation"
+        and not task.get("external_gate") and not task.get("waiting_for")
+        and task.get("acceptance_review_request") is None
+        and isinstance(gates, list) and isinstance(proofs, dict)
+        and any(isinstance(key, str) and key.strip() and not proofs.get(key) for key in gates)
+    )
 
 
 def pending_acceptance_review(task: Mapping[str, Any]) -> Mapping[str, Any] | None:

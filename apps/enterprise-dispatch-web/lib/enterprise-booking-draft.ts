@@ -1060,7 +1060,7 @@ export function isEnterpriseDraftComplete(
 }
 
 export function getVehicleLabelFromDraft(
-  draft: EnterpriseBookingDraftForm,
+  draft: Pick<EnterpriseBookingDraftForm, "vehicle">,
   locale: Locale,
 ) {
   if (draft.vehicle === "sedan") {

@@ -26,6 +26,7 @@ Owner、reviewer 與 Supervisor 都必須遵守 `AI_COLLABORATION_GUIDE.md` §0.
 - 執行狀態命令時若 `AI_NAME` 沒有自動設定，請顯式加上 `AI_NAME={{target_agent}}`。
 - owner 收到 `backlog` / `todo` / `in_progress` 任務後，先用 `AI_NAME={{target_agent}} {{status_cli}} start {{task_id}} "<你正在做什麼>"` 或 `progress` 落盤。
 - `done` 由同一 candidate 的 review、CI、merge 及 task 所需 acceptance evidence 自動推導。不要嘗試直接 `done`，也不要以 branch-only 或文字宣告取代 merge/acceptance 證據。
+- 實作 owner 若唯一阻礙是需要額外一個既有檔案，先保存進度及證據，再使用 `{{status_cli}} blocker {{task_id}} "<原因與證據>" <等待對象> --scope <相對檔案路徑>`。只有事先獲准且沒有衝突的路徑才能自動恢復。不得自行變更範圍。
 - 如果你無法完成，請用 `progress` 或 `blocker` 說清楚卡點；不要安靜退出，否則會被 supervisor 視為 failure。
 {{review_guardrails}}
 
