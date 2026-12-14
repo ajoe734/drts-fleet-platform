@@ -1297,6 +1297,11 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
             return write
 
         poll().assert_not_called()
+        # An old board could have borrowed the link of an always-green sibling.
+        # Even a newer replacement of that sibling proves nothing about failure.
+        observation["workflowRuns"].append(self.run_record(1, workflow_id=8, run_attempt=1))
+        poll().assert_not_called()
+        observation["workflowRuns"].pop()
         observation["workflowRuns"].append(self.run_record(1, conclusion="failure"))
         poll().assert_not_called()
         # A newer successful run in the same workflow context is valid.

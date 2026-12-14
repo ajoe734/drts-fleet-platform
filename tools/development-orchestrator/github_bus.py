@@ -21,8 +21,8 @@ from common import (
     config_path,
     load_config,
     load_json,
-    normalize_agent_id,
     load_status,
+    normalize_agent_id,
     relpath,
     render_template,
     run_command,
@@ -989,6 +989,7 @@ def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list
 
 
 IN_FLIGHT_WORKFLOW_STATUSES = frozenset({"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"})
+FAILED_WORKFLOW_CONCLUSIONS = frozenset({"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"})
 
 
 def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
@@ -1029,14 +1030,12 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
         status = str(check.get("status") or "").upper()
         check_url = str(check.get("detailsUrl") or "")
         details_url = details_url or check_url
-        if conclusion in {"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}:
-            failures.setdefault(action_run_id(check), check_url)
-        if conclusion == "CANCELLED":
+        if conclusion in FAILED_WORKFLOW_CONCLUSIONS:
             run_id = action_run_id(check)
             # Before GitHub publishes a replacement run or final workflow
             # conclusion, a completed CANCELLED job within an exact matched
             # workflow still queued/in progress is incomplete CI.
-            if run_id is not None and _is_inflight_workflow_run(runs_by_id.get(run_id)):
+            if conclusion == "CANCELLED" and _is_inflight_workflow_run(runs_by_id.get(run_id)):
                 pending = True
                 continue
             failures.setdefault(run_id, check_url)
@@ -1044,7 +1043,7 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
             pending = True
     for run in workflow_runs:
         conclusion = str(run.get("conclusion") or "").upper()
-        if conclusion in {"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}:
+        if conclusion in FAILED_WORKFLOW_CONCLUSIONS:
             url = str(run.get("html_url") or "")
             failures.setdefault(run["id"], url if github_actions_run_id(url) == run["id"] else "")
         # New dependent jobs may not have check rows yet. The workflow itself
@@ -1083,6 +1082,15 @@ def candidate_ci_recovery_observation_succeeded(
     failed_context = None
     if failed_run_id is not None:
         failed = next(run for run in observation["workflowRuns"] if run["id"] == failed_run_id)
+        # Even a superseded URL may have been inherited from a green sibling.
+        # Require an actual failed run or evidence that it was rerun.
+        attempt = failed.get("run_attempt")
+        conclusion = str(failed.get("conclusion") or "").upper()
+        if str(failed.get("status") or "").upper() != "COMPLETED" or not (
+            conclusion in FAILED_WORKFLOW_CONCLUSIONS
+            or (conclusion == "SUCCESS" and isinstance(attempt, int) and attempt >= 2)
+        ):
+            return False, ""
         failed_context = _workflow_context(failed)
     successful_jobs: dict[int, str] = {}
     for row in latest_check_runs(checks, separate_runs=True):
@@ -1104,11 +1112,6 @@ def candidate_ci_recovery_observation_succeeded(
             return False, ""
         if failed_context is not None and _workflow_context(run) != failed_context:
             continue
-        if run["id"] == failed_run_id:
-            # A green first attempt cannot be a rerun of the recorded failure.
-            attempt = run.get("run_attempt")
-            if not isinstance(attempt, int) or attempt < 2:
-                return False, ""
         if not recovery_url and any(pr["number"] == pr_number for pr in run["pull_requests"]):
             recovery_url = job_url
     return bool(recovery_url), recovery_url

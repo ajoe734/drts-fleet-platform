@@ -107,6 +107,10 @@ def _acceptance_review_blocks_retry(task: Mapping[str, Any], identity: dict[str,
             or request.get("reviewed_sha") != request["candidate_sha"]
             or request.get("resolved_by") != request["reviewer"]):
         return True
+    if request["requested_by"] not in {identity["owner"], request["reviewer"], "Supervisor"}:
+        previous_owners = task.get("previous_owners")
+        if not isinstance(previous_owners, list) or request["requested_by"] not in previous_owners:
+            return True
     try:
         requested = datetime.fromisoformat(request["requested_at"].replace("Z", "+00:00"))
         resolved = datetime.fromisoformat(request["resolved_at"].replace("Z", "+00:00"))

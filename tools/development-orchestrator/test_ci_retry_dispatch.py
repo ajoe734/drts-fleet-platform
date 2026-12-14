@@ -241,6 +241,20 @@ class RetryDispatchTest(unittest.TestCase):
         (workspace / "pending-fix").write_text("unfinished")
         self.assertFalse(self.poll())
 
+    def test_old_generation_and_reviewer_worktrees_do_not_block_clean_retry(self):
+        self.successor_worktree()
+        workspace = self.root / "old"
+        self.git("worktree", "add", "-q", "-b", "previous", str(workspace))
+        (workspace / "pending-fix").write_text("unrelated")
+        workers = self.runtime["workers"]
+        workers["old"] = dict(workers["successor"], task_branch="previous", workspace_root=str(workspace),
+                              request_snapshot=dict(metadata=dict(dispatch_role="owner",
+                                                                  dispatch_candidate_generation="previous")))
+        workers["review"] = dict(workers["old"], agent_id="codex2",
+                                 request_snapshot=dict(metadata=dict(dispatch_role="reviewer")))
+        self.assertTrue(self.poll())
+        self.assertEqual(self.read()["status"], "integrating")
+
     def retry_after_acceptance_review(self, *, decline=False):
         old = self.reviewed_candidate_on_disk(required_acceptance=["hosted"])
         sha = old["candidate_sha"]
@@ -304,6 +318,7 @@ class RetryDispatchTest(unittest.TestCase):
             dict(candidate_generation="generation"), dict(state="declined", candidate_generation="generation"),
             dict(candidate_generation="generation", candidate_sha="c" * 40, reviewed_sha="c" * 40),
             dict(reviewed_sha="d" * 40), dict(resolved_by="Codex"), dict(resolved_at="invalid"),
+            dict(requested_by="unrelated"), dict(resolved_at="2025-01-01T00:00:00Z"),
             *({key: None} for key in history),
         ]:
             with self.subTest(changes=changes), mock.patch.dict(history, changes):
