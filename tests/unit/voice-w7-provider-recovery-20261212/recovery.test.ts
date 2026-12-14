@@ -1477,3 +1477,51 @@ it("VA-R06 E stops if a later snapshot omits a protected operation", async () =>
   expect(f.adapter.isTerminated()).toBe(true);
   expect(f.wires[2]!.sent).toHaveLength(1);
 });
+
+it("keeps the permitted handoff-wait callback flow separate from active recovery", async () => {
+  const f = await setup();
+  const next = await drop(f);
+  next.ready();
+  await tick();
+  f.session.conversation_mode = "handoff_wait";
+  f.store.execute = async ({ trustedContext, toolCall }) => ({
+    tool: toolCall.name,
+    outcome: "ok",
+    correlation_ref: trustedContext.executionRef,
+    data: {
+      proposal_ref: "callback-proposal",
+      task_ref: "callback",
+      operation_ref: "callback-op",
+      effect: "schedule_callback",
+    },
+  });
+  next.start("waiting");
+  next.propose("waiting", "callback", "prepare_callback", {
+    contact_ref: "verified",
+    callback_window: "later",
+    pending_goal: "ride",
+    replace_handoff_ref: "handoff",
+  });
+  await tick();
+  expect(next.outputs()).toEqual([["callback", "ok"]]);
+  expect(f.store.writes).toHaveLength(0);
+  next.close();
+  await tick(1000);
+  expect(f.wires).toHaveLength(2);
+  expect(f.adapter.isTerminated()).toBe(true);
+});
+
+it("never mints a tool capability against a replacement lease after resumption", async () => {
+  const f = await setup();
+  const next = await drop(f);
+  next.ready();
+  await tick();
+  const before = f.scopes.length;
+  f.session.lease_epoch++;
+  next.start("resumed");
+  next.propose("resumed", "late", "prepare_booking", booking("next"));
+  await tick();
+  expect(f.scopes).toHaveLength(before);
+  expect(f.calls).toHaveLength(2);
+  expect(f.adapter.isTerminated()).toBe(true);
+});
