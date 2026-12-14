@@ -2058,6 +2058,7 @@ export class ForwarderService implements OnModuleInit {
             effectiveRequestId,
             command.driverId,
             currentOfferEpoch,
+            true,
           );
           this.recordAcceptRequestId(
             orderId,
@@ -2137,6 +2138,7 @@ export class ForwarderService implements OnModuleInit {
             effectiveRequestId,
             command.driverId,
             currentOfferEpoch,
+            true,
           );
           this.recordAcceptRequestId(
             orderId,
@@ -2809,6 +2811,7 @@ export class ForwarderService implements OnModuleInit {
     requestId?: string,
     acceptedDriverId?: string,
     offerEpoch?: number,
+    preserveManualFallbackQueuedJob = false,
   ): Promise<{ order: ForwardedOrderRecord; persisted: boolean }> {
     const failedAt = this.nextMonotonicUpdatedAt(draft);
     let lastSyncError: ForwarderSyncErrorRecord = {
@@ -2832,7 +2835,12 @@ export class ForwarderService implements OnModuleInit {
         notes: null,
       };
     }
-    if (draft.reconciliationJob?.status !== "queued") {
+    if (
+      !(
+        preserveManualFallbackQueuedJob &&
+        draft.reconciliationJob?.status === "queued"
+      )
+    ) {
       draft.reconciliationJob = this.createReconciliationJob(
         draft,
         "sync_failed",

@@ -371,6 +371,7 @@ function isOwnedTaskActionAuthorized(
     }
     if (
       Array.isArray(taskView.allowedActions) &&
+      (action === "reject" || taskView.allowedActions.length === 0) &&
       !taskView.allowedActions.includes(action)
     ) {
       return false;

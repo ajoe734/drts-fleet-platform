@@ -4757,6 +4757,23 @@ describe("ForwarderController", () => {
       ) {
         return false;
       }
+      const existingHasNumericEpoch =
+        typeof existing.offerEpoch === "number" &&
+        Number.isInteger(existing.offerEpoch) &&
+        existing.offerEpoch >= 0;
+      const incomingHasNumericEpoch =
+        typeof incomingRecord.offerEpoch === "number" &&
+        Number.isInteger(incomingRecord.offerEpoch) &&
+        incomingRecord.offerEpoch >= 0;
+      if (existingHasNumericEpoch && !incomingHasNumericEpoch) {
+        return false;
+      }
+      if (
+        incomingHasNumericEpoch &&
+        (incomingRecord.offerEpoch as number) < resolveEffectiveEpoch(existing)
+      ) {
+        return false;
+      }
       const existingAudits: ForwardedOrderDriverActionAuditBinding[] =
         Array.isArray(existing.driverActionAudits)
           ? existing.driverActionAudits
@@ -5052,6 +5069,26 @@ describe("ForwarderController", () => {
       coalR1.data.actionReceipt?.auditId,
     );
     expect(coalR2.data.actionReceipt?.requestId).toBe("req-r11c-coal-1");
+
+    // Explicit offerEpoch regression (2 -> 1) MUST be rejected even when driverActionAudits still carries epoch-2 audit
+    const round4Stored = JSON.parse(
+      storedOrders.get(ingested.mirrorOrderId)!.raw,
+    ) as ForwardedOrderRecord;
+    await expect(
+      forwarderRepository.persistChanges({
+        forwardedOrders: [
+          {
+            ...round4Stored,
+            offerEpoch: 1,
+            updatedAt: "2099-01-01T00:00:00.000Z",
+          },
+        ],
+      }),
+    ).rejects.toThrow(/did not apply/);
+    const afterExplicitRegression = JSON.parse(
+      storedOrders.get(ingested.mirrorOrderId)!.raw,
+    ) as ForwardedOrderRecord;
+    expect(afterExplicitRegression.offerEpoch).toBe(round4Stored.offerEpoch);
   });
 
   it("emits SQL monotonicity guards in ForwarderRepository and fails honestly on zero-row concurrent epoch races across sync, broadcast, reject, and accept (R11-C)", async () => {
@@ -5103,6 +5140,7 @@ describe("ForwarderController", () => {
     expect(insertSql).toBeDefined();
     expect(insertSql).toContain("EXCLUDED.updated_at >= ops.phase1_forwarded_orders.updated_at");
     expect(insertSql).toContain("offerEpoch");
+    expect(insertSql).toContain("(EXCLUDED.record->>'offerEpoch')::bigint >= GREATEST");
     expect(insertSql).toContain("driverActionAudits");
     expect(insertSql).toContain("IS DISTINCT FROM");
 

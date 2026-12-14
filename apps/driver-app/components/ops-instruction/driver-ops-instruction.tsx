@@ -16,11 +16,11 @@ import {
   Pill,
   driverCanvasTheme,
 } from "@/components/canvas-primitives";
-import { useDriverLocale } from "@/lib/driver-locale-context";
+import { useDriverLocale } from "../../lib/driver-locale-context";
 import {
   driverMessage,
   formatDriverDate,
-} from "@/lib/locale-presentation";
+} from "../../lib/locale-presentation";
 
 export function getAuthorizedTaskActionDescriptor(
   task:

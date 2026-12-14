@@ -151,6 +151,47 @@ export class ForwarderRepository {
                 ),
                 CASE WHEN ops.phase1_forwarded_orders.status <> 'received' THEN 1 ELSE 0 END
               )
+              AND (
+                NOT (
+                  jsonb_typeof(ops.phase1_forwarded_orders.record->'offerEpoch') = 'number'
+                  AND (ops.phase1_forwarded_orders.record->>'offerEpoch') ~ '^[0-9]+$'
+                )
+                OR (
+                  jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
+                  AND (EXCLUDED.record->>'offerEpoch') ~ '^[0-9]+$'
+                )
+              )
+              AND (
+                NOT (
+                  jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
+                  AND (EXCLUDED.record->>'offerEpoch') ~ '^[0-9]+$'
+                )
+                OR (EXCLUDED.record->>'offerEpoch')::bigint >= GREATEST(
+                  CASE
+                    WHEN jsonb_typeof(ops.phase1_forwarded_orders.record->'offerEpoch') = 'number'
+                      AND (ops.phase1_forwarded_orders.record->>'offerEpoch') ~ '^[0-9]+$'
+                    THEN (ops.phase1_forwarded_orders.record->>'offerEpoch')::bigint
+                    ELSE 0
+                  END,
+                  COALESCE(
+                    (
+                      SELECT MAX((audit_entry->>'offerEpoch')::bigint)
+                      FROM jsonb_array_elements(
+                        CASE
+                          WHEN jsonb_typeof(ops.phase1_forwarded_orders.record->'driverActionAudits') = 'array'
+                          THEN ops.phase1_forwarded_orders.record->'driverActionAudits'
+                          ELSE '[]'::jsonb
+                        END
+                      ) AS audit_entry
+                      WHERE jsonb_typeof(audit_entry) = 'object'
+                        AND jsonb_typeof(audit_entry->'offerEpoch') = 'number'
+                        AND (audit_entry->>'offerEpoch') ~ '^[0-9]+$'
+                    ),
+                    0
+                  ),
+                  CASE WHEN ops.phase1_forwarded_orders.status <> 'received' THEN 1 ELSE 0 END
+                )
+              )
               AND NOT EXISTS (
                 SELECT 1
                 FROM jsonb_array_elements(

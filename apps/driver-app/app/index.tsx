@@ -54,7 +54,7 @@ import {
   DriverMatchingSuppressionBanner,
   DriverOpsInstructionList,
   DriverRefreshMetadataBar,
-} from "@/components/ops-instruction/driver-ops-instruction";
+} from "../components/ops-instruction/driver-ops-instruction";
 import {
   buildFallbackUnifiedDriverTaskView,
   hasUnifiedTaskSyncIssue,
@@ -744,8 +744,17 @@ async function loadWorkspaceData(): Promise<WorkspaceLoadResult> {
       };
       if (typeof clientWithMeta.listUnifiedDriverTasksWithMeta === "function") {
         const metaResult = await clientWithMeta.listUnifiedDriverTasksWithMeta();
+        if (Array.isArray(metaResult)) {
+          return {
+            tasks: metaResult,
+            refresh: null,
+            opsInstructions: [],
+            matchingSuppressions: [],
+            fallbackMode: false,
+          };
+        }
         return {
-          tasks: metaResult.items,
+          tasks: metaResult.items ?? [],
           refresh: metaResult.refresh ?? null,
           opsInstructions: metaResult.opsInstructions ?? [],
           matchingSuppressions: metaResult.matchingSuppressions ?? [],

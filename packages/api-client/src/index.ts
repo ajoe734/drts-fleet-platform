@@ -1665,7 +1665,10 @@ export class ApiClient {
     const query = filters?.orderId
       ? `?orderId=${encodeURIComponent(filters.orderId)}`
       : "";
-    return this.get<DriverTaskListResponse>(`/api/driver/tasks${query}`);
+    const payload = await this.get<DriverTaskListResponse | DriverTaskRecord[]>(
+      `/api/driver/tasks${query}`,
+    );
+    return Array.isArray(payload) ? { items: payload } : payload;
   }
 
   async listUnifiedDriverTasks(filters?: {
@@ -1689,7 +1692,10 @@ export class ApiClient {
     const url = query
       ? `/api/driver/task-views?${query}`
       : "/api/driver/task-views";
-    return this.get<UnifiedDriverTaskListResponse>(url);
+    const payload = await this.get<
+      UnifiedDriverTaskListResponse | UnifiedDriverTaskView[]
+    >(url);
+    return Array.isArray(payload) ? { items: payload } : payload;
   }
 
   async getDriverTask(taskId: string): Promise<DriverTaskRecord> {
