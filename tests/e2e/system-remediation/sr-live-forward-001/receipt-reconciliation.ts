@@ -1,0 +1,218 @@
+/**
+ * SR-LIVE-FORWARD-001-DEV-4: OFFLINE index reconciliation, NOT a signature
+ * verifier, provider client, PG read, or live acceptance. Only controlled,
+ * pseudonymous references belong in this JSON; never include payloads, keys,
+ * headers, signatures, driver identities or raw provider responses.
+ *
+ * Entry (Node >=22): node --experimental-strip-types tests/e2e/system-remediation/sr-live-forward-001/receipt-reconciliation.ts <evidence.json>
+ * Exit 0 means ready_for_external_review ONLY. Exit 1 means pending or rejected.
+ * The original SR-LIVE-FORWARD-001 retains all four live gates; Claude must
+ * retrieve the referenced receipts and independently verify their provenance.
+ */
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+// Canonical eight statuses: packages/contracts/src/index.ts FORWARDED_ORDER_STATUSES;
+// completed -> completed_synced: ForwarderService.FORWARDER_SYNC_STATUS_MAP.
+// Deliberately no runtime package import: the evidence CLI must run offline.
+const forwardedStatuses = new Set([
+  "received", "broadcasted", "accept_pending", "confirmed_by_platform",
+  "completed_synced", "lost_race", "cancelled_by_platform", "sync_failed",
+]);
+
+type Scenario = "accept_complete" | "reject" | "platform_cancel" | "lost_race";
+type Action = "inbound" | "accept" | "confirm" | "complete" | "reject" | "cancel" | "lost_race";
+type Direction = "ingress" | "egress";
+type Finding = { caseId: string; disposition: "pending" | "rejected"; code: string };
+type Receipt = {
+  index: string; caseId: string; orderRef: string; platformRef: string;
+  contractVersion: string; action: Action; direction: Direction;
+  observedAt: string; verificationIndex: string;
+  /** Only populate when the approved provider contract defines comparable order. */
+  providerSequence?: number;
+  providerEventRef?: string;
+};
+type Verification = {
+  index: string; receiptIndex: string; result: "verified" | "rejected" | "unavailable";
+  verifierRecordRef: string; checkedAt: string;
+};
+type Readback = {
+  orderRef: string; platformRef: string; contractVersion: string;
+  nativeStatus: string; mirrorStatus: string; persistedStatus: string;
+  acceptedLocally: boolean; ownedTripCount: number;
+  activeTaskCount: number; candidateRetained: boolean;
+  /** Controlled references to provider authority, not provider payloads. */
+  authorityRef: string; persistenceRef: string; taskReadRef: string;
+  cancellationReasonRef?: string; externalWinnerRef?: string;
+};
+type Case = {
+  caseId: string; scenario: Scenario; orderRef: string; platformRef: string;
+  resourceRef: string; contractVersion: string; receiptIndexes: string[]; readback: Readback;
+};
+export type ReconciliationEvidence = {
+  baselineSha: string; candidateSha: string; deployedSha: string;
+  authorizedResourceRef: string; authorizationRecordRef: string;
+  contractVersion: string; adapterProductionStatus: "production_ready" | "configuration_required" | "stub";
+  /** Controlled index to approved provider's action/event/sequence contract. */
+  providerContractRef?: string;
+  cases: Case[]; receipts: Receipt[]; verifications: Verification[];
+};
+export type ReconciliationResult = {
+  verdict: "ready_for_external_review" | "pending" | "rejected";
+  findings: Finding[];
+  liveAcceptance: false;
+};
+
+const sha = /^[a-f0-9]{40}$/;
+const ref = /^[A-Za-z0-9_.:-]{3,128}$/;
+const timestamp = (s: string) => !Number.isNaN(Date.parse(s)) && /Z$/.test(s);
+const scenarios: Scenario[] = ["accept_complete", "reject", "platform_cancel", "lost_race"];
+const actions: Action[] = ["inbound", "accept", "confirm", "complete", "reject", "cancel", "lost_race"];
+const expected: Record<Scenario, Action[]> = {
+  accept_complete: ["inbound", "accept", "confirm", "complete"],
+  reject: ["inbound", "reject"],
+  platform_cancel: ["inbound", "cancel"],
+  lost_race: ["inbound", "accept", "lost_race"],
+};
+const direction: Record<Action, Direction> = {
+  inbound: "ingress", accept: "egress", confirm: "ingress", complete: "egress",
+  reject: "egress", cancel: "ingress", lost_race: "ingress",
+};
+const terminal: Record<Scenario, [string, string]> = {
+  accept_complete: ["completed", "completed_synced"],
+  reject: ["broadcasted", "broadcasted"],
+  platform_cancel: ["cancelled_by_platform", "cancelled_by_platform"],
+  lost_race: ["lost_race", "lost_race"],
+};
+
+// Reject unknown keys everywhere: prevents accidentally persisting raw headers,
+// signatures or PII alongside an otherwise valid controlled-reference index.
+function object(value: unknown, keys: string[], required: string[], label: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label}: expected object`);
+  const v = value as Record<string, unknown>;
+  if (Object.keys(v).some((key) => !keys.includes(key)) || required.some((key) => !(key in v)))
+    throw new Error(`${label}: unexpected or missing field`);
+  return v;
+}
+function string(v: unknown, label: string, pattern = ref): void {
+  if (typeof v !== "string" || !pattern.test(v)) throw new Error(`${label}: invalid controlled reference`);
+}
+function list(v: unknown, label: string): unknown[] {
+  if (!Array.isArray(v)) throw new Error(`${label}: expected array`);
+  return v;
+}
+function fields(v: Record<string, unknown>, names: string[], label: string, pattern = ref) {
+  for (const name of names) string(v[name], `${label}.${name}`, pattern);
+}
+/** Reject malformed evidence before any comparisons; do not echo input on errors. */
+export function parseReconciliationEvidence(input: unknown): ReconciliationEvidence {
+  const root = object(input,
+    ["baselineSha", "candidateSha", "deployedSha", "authorizedResourceRef", "authorizationRecordRef", "contractVersion", "adapterProductionStatus", "providerContractRef", "cases", "receipts", "verifications"],
+    ["baselineSha", "candidateSha", "deployedSha", "authorizedResourceRef", "authorizationRecordRef", "contractVersion", "adapterProductionStatus", "cases", "receipts", "verifications"], "evidence");
+  fields(root, ["baselineSha", "candidateSha", "deployedSha"], "evidence", sha);
+  fields(root, ["authorizedResourceRef", "authorizationRecordRef", "contractVersion"], "evidence");
+  if (root.providerContractRef !== undefined) string(root.providerContractRef, "providerContractRef");
+  if (!["production_ready", "configuration_required", "stub"].includes(root.adapterProductionStatus as string)) throw new Error("invalid adapter production status");
+  for (const [i, item] of list(root.receipts, "receipts").entries()) {
+    const r = object(item, ["index", "caseId", "orderRef", "platformRef", "contractVersion", "action", "direction", "observedAt", "verificationIndex", "providerSequence", "providerEventRef"], ["index", "caseId", "orderRef", "platformRef", "contractVersion", "action", "direction", "observedAt", "verificationIndex"], `receipt ${i}`);
+    fields(r, ["index", "caseId", "orderRef", "platformRef", "contractVersion", "verificationIndex"], `receipt ${i}`);
+    string(r.observedAt, "observedAt", /.+/); if (!timestamp(r.observedAt as string)) throw new Error("invalid receipt time");
+    if (!actions.includes(r.action as Action) || !["ingress", "egress"].includes(r.direction as string)) throw new Error("invalid receipt action/direction");
+    if (r.providerSequence !== undefined && (!Number.isSafeInteger(r.providerSequence) || (r.providerSequence as number) < 0)) throw new Error("invalid provider sequence");
+    if (r.providerEventRef !== undefined) string(r.providerEventRef, "providerEventRef");
+  }
+  for (const [i, item] of list(root.verifications, "verifications").entries()) {
+    const v = object(item, ["index", "receiptIndex", "result", "verifierRecordRef", "checkedAt"], ["index", "receiptIndex", "result", "verifierRecordRef", "checkedAt"], `verification ${i}`);
+    fields(v, ["index", "receiptIndex", "verifierRecordRef"], `verification ${i}`);
+    if (!["verified", "rejected", "unavailable"].includes(v.result as string) || typeof v.checkedAt !== "string" || !timestamp(v.checkedAt)) throw new Error("invalid verification");
+  }
+  for (const [i, item] of list(root.cases, "cases").entries()) {
+    const c = object(item, ["caseId", "scenario", "orderRef", "platformRef", "resourceRef", "contractVersion", "receiptIndexes", "readback"], ["caseId", "scenario", "orderRef", "platformRef", "resourceRef", "contractVersion", "receiptIndexes", "readback"], `case ${i}`);
+    fields(c, ["caseId", "orderRef", "platformRef", "resourceRef", "contractVersion"], `case ${i}`);
+    if (!scenarios.includes(c.scenario as Scenario)) throw new Error("invalid scenario");
+    list(c.receiptIndexes, "receiptIndexes").forEach((r) => string(r, "receiptIndex"));
+    const b = object(c.readback, ["orderRef", "platformRef", "contractVersion", "nativeStatus", "mirrorStatus", "persistedStatus", "acceptedLocally", "ownedTripCount", "activeTaskCount", "candidateRetained", "authorityRef", "persistenceRef", "taskReadRef", "cancellationReasonRef", "externalWinnerRef"], ["orderRef", "platformRef", "contractVersion", "nativeStatus", "mirrorStatus", "persistedStatus", "acceptedLocally", "ownedTripCount", "activeTaskCount", "candidateRetained", "authorityRef", "persistenceRef", "taskReadRef"], `readback ${i}`);
+    fields(b, ["orderRef", "platformRef", "contractVersion", "nativeStatus", "mirrorStatus", "persistedStatus", "authorityRef", "persistenceRef", "taskReadRef"], `readback ${i}`);
+    for (const key of ["cancellationReasonRef", "externalWinnerRef"]) if (b[key] !== undefined) string(b[key], key);
+    for (const key of ["acceptedLocally", "candidateRetained"]) if (typeof b[key] !== "boolean") throw new Error(`invalid ${key}`);
+    for (const key of ["ownedTripCount", "activeTaskCount"]) if (!Number.isSafeInteger(b[key]) || (b[key] as number) < 0) throw new Error(`invalid ${key}`);
+  }
+  return root as ReconciliationEvidence;
+}
+
+export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
+  const findings: Finding[] = [];
+  const add = (caseId: string, disposition: Finding["disposition"], code: string) => findings.push({ caseId, disposition, code });
+  const global = "manifest";
+  if (e.baselineSha === e.candidateSha || e.deployedSha !== e.candidateSha) add(global, "rejected", "sha_lineage_mismatch");
+  if (e.adapterProductionStatus !== "production_ready") add(global, "pending", "adapter_not_authorized_for_live");
+  if (!e.providerContractRef) add(global, "pending", "provider_contract_reference_missing");
+  if (e.cases.length !== scenarios.length || scenarios.some((s) => e.cases.filter((c) => c.scenario === s).length !== 1)) add(global, "pending", "scenario_set_incomplete");
+  for (const [name, ids] of [["case", e.cases.map((c) => c.caseId)], ["order", e.cases.map((c) => `${c.platformRef}:${c.orderRef}`)], ["receipt", e.receipts.map((r) => r.index)], ["verification", e.verifications.map((v) => v.index)], ["verifier_record", e.verifications.map((v) => v.verifierRecordRef)], ["provider_event", e.receipts.filter((r) => r.providerEventRef).map((r) => `${r.platformRef}:${r.providerEventRef}`)]] as const) {
+    if (new Set(ids).size !== ids.length) add(global, "rejected", `duplicate_${name}_index`);
+  }
+  const receipts = new Map(e.receipts.map((r) => [r.index, r]));
+  const verifications = new Map(e.verifications.map((v) => [v.index, v]));
+  const used = new Set<string>();
+  const checked = new Set<string>();
+  for (const c of e.cases) {
+    const id = c.caseId;
+    if (c.contractVersion !== e.contractVersion) add(id, "rejected", "case_contract_version_mismatch");
+    if (c.resourceRef !== e.authorizedResourceRef) add(id, "rejected", "unauthorized_resource");
+    const b = c.readback;
+    if (b.orderRef !== c.orderRef || b.platformRef !== c.platformRef || b.contractVersion !== c.contractVersion) add(id, "rejected", "readback_identity_mismatch");
+    const events = c.receiptIndexes.map((index) => {
+      used.add(index);
+      const r = receipts.get(index);
+      if (!r) add(id, "pending", "receipt_missing");
+      else {
+        if (r.caseId !== id || r.orderRef !== c.orderRef || r.platformRef !== c.platformRef) add(id, "rejected", "receipt_wrong_order");
+        if (r.contractVersion !== e.contractVersion || r.contractVersion !== c.contractVersion) add(id, "rejected", "receipt_contract_version_mismatch");
+        const v = verifications.get(r.verificationIndex);
+        if (!v) add(id, "pending", "verification_index_missing");
+        else {
+          checked.add(v.index);
+          if (v.receiptIndex !== r.index || Date.parse(v.checkedAt) < Date.parse(r.observedAt)) add(id, "rejected", "verification_binding_mismatch");
+          if (v.result === "rejected") add(id, "rejected", "verification_rejected");
+          if (v.result === "unavailable") add(id, "pending", "verification_unavailable");
+        }
+        if (r.direction !== direction[r.action]) add(id, "rejected", "receipt_wrong_direction");
+      }
+      return r;
+    }).filter((r): r is Receipt => !!r);
+    if (new Set(c.receiptIndexes).size !== c.receiptIndexes.length) add(id, "rejected", "duplicate_case_receipt");
+    const required = expected[c.scenario];
+    if (required.some((action, i) => events[i]?.action !== action)) add(id, "pending", "required_receipt_chain_missing_or_out_of_order");
+    if (events.length > required.length || events.some((r) => !required.includes(r.action))) add(id, "rejected", "unexpected_receipt_event");
+    if (events.some((r, i) => i > 0 && Date.parse(events[i - 1]!.observedAt) >= Date.parse(r.observedAt))) add(id, "rejected", "observed_event_order_invalid");
+    const sequenced = events.filter((r) => r.providerSequence !== undefined);
+    if (sequenced.length && (sequenced.length !== events.length || sequenced.some((r, i) => i > 0 && r.providerSequence! <= sequenced[i - 1]!.providerSequence!))) add(id, "rejected", "provider_event_order_invalid");
+    if (c.scenario === "platform_cancel" || c.scenario === "lost_race") {
+      if (!events.at(-1)?.providerEventRef || events.at(-1)?.providerSequence === undefined) add(id, "pending", "provider_terminal_order_contract_gap");
+      if (b.activeTaskCount !== 0) add(id, "rejected", "terminal_task_still_active");
+    }
+    if (c.scenario === "platform_cancel" && !b.cancellationReasonRef) add(id, "pending", "cancellation_reason_missing");
+    if (c.scenario === "lost_race" && !b.externalWinnerRef) add(id, "pending", "winner_reference_missing");
+    if (c.scenario === "accept_complete" && (events[1]?.action !== "accept" || events[2]?.action !== "confirm")) add(id, "pending", "pending_is_not_platform_confirmation");
+    if (c.scenario === "reject" && b.candidateRetained) add(id, "rejected", "local_reject_candidate_not_removed");
+    if (c.scenario === "reject" && b.acceptedLocally) add(id, "rejected", "local_reject_misidentified_as_accept");
+    if ((c.scenario === "platform_cancel" || c.scenario === "lost_race") && b.acceptedLocally) add(id, "rejected", "terminal_misidentified_as_local_success");
+    if (b.ownedTripCount !== 0) add(id, "rejected", "owned_trip_created");
+    const [native, mirror] = terminal[c.scenario];
+    if (b.nativeStatus !== native || b.mirrorStatus !== mirror || b.persistedStatus !== mirror || !forwardedStatuses.has(b.mirrorStatus)) add(id, "rejected", "authority_or_persistence_mismatch");
+  }
+  for (const r of e.receipts) if (!used.has(r.index)) add(r.caseId, "rejected", "unbound_receipt");
+  for (const v of e.verifications) if (!checked.has(v.index)) add(global, "rejected", "unbound_verification");
+  return { verdict: findings.some((f) => f.disposition === "rejected") ? "rejected" : findings.length ? "pending" : "ready_for_external_review", findings, liveAcceptance: false };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    if (process.argv.length !== 3) throw new Error("usage: one local JSON evidence path required");
+    const result = reconcile(parseReconciliationEvidence(JSON.parse(readFileSync(process.argv[2]!, "utf8"))));
+    console.log(JSON.stringify(result)); // only codes, never the source evidence
+    if (result.verdict !== "ready_for_external_review") process.exitCode = 1;
+  } catch {
+    console.error("Invalid controlled-reference evidence (schema/JSON); no input echoed.");
+    process.exitCode = 1;
+  }
+}
