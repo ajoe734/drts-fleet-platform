@@ -13,6 +13,7 @@ import type { BootstrapRequestIdentity } from "../../src/common/auth";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
 import { SandboxAdapter } from "../../src/modules/forwarder/sandbox.adapter";
 import { PlatformPresenceService } from "../../src/modules/platform-presence/platform-presence.service";
+import { ShiftAttendanceRepository } from "../../src/modules/shift-attendance/shift-attendance.repository";
 import { ShiftAttendanceService } from "../../src/modules/shift-attendance/shift-attendance.service";
 import { CallcenterService } from "../../src/modules/callcenter/callcenter.service";
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
@@ -1096,6 +1097,79 @@ describe("competing relay and owned acceptance", () => {
   });
 });
 
+function expectUnacceptedOffer(f: Awaited<ReturnType<typeof pendingOffer>>) {
+  expect(f.mobility.getDriverTask(f.taskId).status).toBe("pending_acceptance");
+  expect(f.executor.getInMemReservations().map((row) => row.status)).toEqual([
+    "held",
+    "held",
+  ]);
+  expect(
+    f.audit
+      .listAuditLogs()
+      .filter((log) => log.actionName === "auto_accept_task"),
+  ).toEqual([]);
+}
+
+describe("qualification during last shift read", () => {
+  it("reads only the current driver's active shift synchronously without a database", async () => {
+    const shifts = new ShiftAttendanceService(new AuditNotificationService());
+    const active = await shifts.clockIn({ driverId, vehicleId: "vehicle-a" });
+    const snapshot = shifts.getActiveShiftInMemory(driverId);
+    expect(snapshot).toEqual(active);
+    expect(shifts.getActiveShiftInMemory(firstDriver)).toBeNull();
+    snapshot!.vehicleId = "other";
+    expect(shifts.getActiveShiftInMemory(driverId)).toEqual(active);
+    await shifts.clockOut({ driverId });
+    expect(shifts.getActiveShiftInMemory(driverId)).toBeNull();
+  });
+
+  it("never authorizes from a cached shift when the database is enabled", async () => {
+    const audit = new AuditNotificationService();
+    const active = await new ShiftAttendanceService(audit).clockIn({
+      driverId,
+    });
+    const db = {
+      isEnabled: () => true,
+      query: async (sql: string) => ({
+        rows: sql.includes("phase1_driver_shifts") ? [{ record: active }] : [],
+      }),
+    } as unknown as DatabaseService;
+    const shifts = new ShiftAttendanceService(
+      audit,
+      new ShiftAttendanceRepository(db),
+    );
+    await shifts.onModuleInit();
+    expect(await shifts.listShifts(driverId)).toEqual([active]);
+    expect(shifts.getActiveShiftInMemory(driverId)).toBeNull();
+  });
+
+  it.each(["clockOut", "setBusy"] as const)(
+    "keeps the offer pending if %s completes after reading the active shift",
+    async (action) => {
+      const f = await pendingOffer();
+      const list = f.shifts.listShifts.bind(f.shifts);
+      vi.spyOn(f.shifts, "listShifts").mockImplementationOnce(async (id) => {
+        const snapshot = await list(id);
+        expect(snapshot).toMatchObject([{ driverId, status: "active" }]);
+        if (action === "clockOut") await f.shifts.clockOut({ driverId });
+        else await f.presence.setBusy(driverId, "grab");
+        return snapshot;
+      });
+      await f.finish();
+      if (action === "clockOut") {
+        expect(await list(driverId)).toMatchObject([
+          { driverId, status: "completed" },
+        ]);
+      } else {
+        expect(
+          await f.presence.findDispatchBlockingPresence(driverId),
+        ).toMatchObject({ reason: "busy" });
+      }
+      expectUnacceptedOffer(f);
+    },
+  );
+});
+
 describe("qualification during final presence read", () => {
   it.each([
     "offline",
@@ -1129,17 +1203,7 @@ describe("qualification during final presence read", () => {
       });
       await f.finish();
       checked();
-      expect(f.mobility.getDriverTask(f.taskId).status).toBe(
-        "pending_acceptance",
-      );
-      expect(
-        f.executor.getInMemReservations().map((row) => row.status),
-      ).toEqual(["held", "held"]);
-      expect(
-        f.audit
-          .listAuditLogs()
-          .filter((log) => log.actionName === "auto_accept_task"),
-      ).toEqual([]);
+      expectUnacceptedOffer(f);
     },
   );
 });

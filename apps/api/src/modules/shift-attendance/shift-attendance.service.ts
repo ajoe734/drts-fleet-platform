@@ -137,9 +137,7 @@ export class ShiftAttendanceService implements OnModuleInit {
     }
 
     // In-memory path (DB not enabled / direct unit tests)
-    const activeShift = this.shifts.find(
-      (s) => s.driverId === command.driverId && s.status === "active",
-    );
+    const activeShift = this.getActiveShiftInMemory(command.driverId);
     if (activeShift) {
       throw new ApiRequestError(
         HttpStatus.CONFLICT,
@@ -250,9 +248,7 @@ export class ShiftAttendanceService implements OnModuleInit {
       };
     }
 
-    const activeShift = this.shifts.find(
-      (s) => s.driverId === command.driverId && s.status === "active",
-    );
+    const activeShift = this.getActiveShiftInMemory(command.driverId);
     if (!activeShift) {
       throw new ApiRequestError(
         HttpStatus.NOT_FOUND,
@@ -288,6 +284,16 @@ export class ShiftAttendanceService implements OnModuleInit {
       shift: this.cloneShift(updated),
       attendance: this.cloneAttendance(attendance),
     };
+  }
+
+  // Only the no-DB path can make a synchronous decision from this state.
+  // A database-backed service must never authorize from its startup cache.
+  getActiveShiftInMemory(driverId: string): ShiftRecord | null {
+    if (this.repository?.isEnabled()) return null;
+    const active = this.shifts.find(
+      (shift) => shift.driverId === driverId && shift.status === "active",
+    );
+    return active ? this.cloneShift(active) : null;
   }
 
   /**
