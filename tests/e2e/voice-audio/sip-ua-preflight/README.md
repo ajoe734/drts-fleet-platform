@@ -342,3 +342,11 @@ SHA-256 `04b2eb1f0f01aa0ad1945b167171843448a51aa6b7c3e806496d434f13a112b7` 與 [
 `timeout 80s bash "$E/pj-probe.sh"` 重放 #3850 第 78–88 行的原判斷與兩版 CLI，另用 tcpdump 4.99.4 唯讀解碼合成 PCAP，退出 0，見 `pj-probe.txt`。
 合成封包未填 IP 校驗和，僅用來驗證控制組的 UDP 內容。原判斷只有兩份日誌仍可退出 0。
 `timeout 90s bash "$E/../f106a0ce8d06-repair/interop.sh"` 重跑前輪 #3850 原 Python 音訊對照，退出 0，見 `interop.txt`。
+
+本輪使用 Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4、TypeScript 5.9.3。共用依賴的 `@drts/passenger-client` 連結失效，沿用上方鎖檔離線安裝方式隔離檢查。
+首次在跨版比對期間執行專測，達 30 秒上限，退出 124，見 `checks.txt`。分開執行後，專測和回歸均通過。ESLint 指出五處連續空格，退出 1，見 `serial/checks.txt`。
+`17cb5d49651aa2109e9b0e83416f6e836e3b53be` 將兩個空格寫成明確的正規表示式次數，日誌專測 8/8，見 `log-format.tap`。再跑 `pj-probe.sh` 退出 0，除版本外，`verified/pj-probe.txt` 和原紀錄相同。
+
+- `verified/checks.txt` 記錄上方限時命令。專測 71/71、語音 263/263、根層單入口 1/1、雙入口 2/2、六檔合跑 338/338，均退出 0，零跳過。列檔 1257，語音 7，本入口 1。hosted PG 只列檔。
+- 兩入口及根層型別、ESLint、Prettier、差異、提交格式和文件一致性檢查均退出 0。`verified/dependencies.before`、`verified/dependencies.after` 與首次檢查前的原依賴連結一致。交接候選僅再補本文件，另見 `candidate-checks.txt`。
+- 同版獨審交 Codex2，CI 與 dev 合併待 GitHub bus 收錄。未修改 #3850，`VOICE-E2E-SIP-UA-SPIKE-001` 接回時仍須替換 `run-hosted.sh` 第 80–88 行，保留 baseline 和 ingress 核對，獨審確認舊捷徑消失。隔離 runner、私有擷取、三種 UA 比較、選型凍結及實際媒體驗收留原卡。未執行 hosted，live D2 0。
