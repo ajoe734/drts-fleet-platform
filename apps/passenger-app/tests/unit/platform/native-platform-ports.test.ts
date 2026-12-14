@@ -692,5 +692,59 @@ describe("cold payment return intent and minimal pending bind store", () => {
       JSON.stringify({ kind: "payment_bind_cleared" }),
     );
     expect(await store.read()).toBeNull();
+
+    await store.write({
+      passengerId: "pax-1",
+      beforeIds: ["pm-1"],
+      manualConfirmOnly: true,
+    });
+    expect(s.setItemAsync).toHaveBeenLastCalledWith(
+      "drts.passenger.payment.pending.v1",
+      JSON.stringify({
+        kind: "payment_bind_pending",
+        passengerId: "pax-1",
+        beforeIds: ["pm-1"],
+        manualConfirmOnly: true,
+      }),
+    );
+    s.getItemAsync.mockResolvedValueOnce(
+      JSON.stringify({
+        kind: "payment_bind_pending",
+        passengerId: "pax-1",
+        beforeIds: ["pm-1"],
+        manualConfirmOnly: true,
+      }),
+    );
+    expect(await store.read()).toEqual({
+      passengerId: "pax-1",
+      beforeIds: ["pm-1"],
+      manualConfirmOnly: true,
+    });
+
+    await store.write({
+      passengerId: "pax-1",
+      beforeIds: ["pm-1"],
+      expectedId: "pm-2",
+      manualConfirmOnly: true,
+    });
+    expect(s.setItemAsync).toHaveBeenLastCalledWith(
+      "drts.passenger.payment.pending.v1",
+      JSON.stringify({
+        kind: "payment_bind_pending",
+        passengerId: "pax-1",
+        beforeIds: ["pm-1"],
+        expectedId: "pm-2",
+      }),
+    );
+
+    s.getItemAsync.mockResolvedValueOnce(
+      JSON.stringify({
+        kind: "payment_bind_pending",
+        passengerId: "pax-1",
+        beforeIds: ["pm-1"],
+        manualConfirmOnly: "yes",
+      }),
+    );
+    expect(await store.read()).toBeNull();
   });
 });

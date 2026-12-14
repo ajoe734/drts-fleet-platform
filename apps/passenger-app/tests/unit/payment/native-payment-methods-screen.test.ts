@@ -1052,4 +1052,33 @@ describe("Native payment methods actual SDK and rendered actions with external b
       bindId: "bind-restored",
     });
   });
+
+  it("keeps manualConfirmOnly pending state unresolved on unrelated cards until explicitly dismissed", async () => {
+    const pendingManual = {
+      read: vi.fn(async () => ({
+        beforeIds: [],
+        manualConfirmOnly: true,
+        bindId: "bind-manual",
+      })),
+      write: vi.fn(async () => "bind-new"),
+      clear: vi.fn(async () => {}),
+    };
+    const f = fixture([]);
+    const { r } = await mount(f, { pendingBind: pendingManual });
+    expect(exists(r, "payment-pending")).toBe(true);
+    expect(exists(r, "payment-dismiss-pending")).toBe(true);
+    expect(button(r, "payment-add").disabled).toBe(true);
+
+    f.state.methods = [method("CARD-OTHER", true)];
+    await press(r, "payment-refresh");
+    expect(exists(r, "payment-method-CARD-OTHER")).toBe(true);
+    expect(exists(r, "payment-success")).toBe(false);
+    expect(exists(r, "payment-pending")).toBe(true);
+    expect(pendingManual.clear).not.toHaveBeenCalled();
+
+    await press(r, "payment-dismiss-pending");
+    expect(pendingManual.clear).toHaveBeenCalledWith({ bindId: "bind-manual" });
+    expect(exists(r, "payment-pending")).toBe(false);
+    expect(button(r, "payment-add").disabled).toBe(false);
+  });
 });

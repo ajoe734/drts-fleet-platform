@@ -33,6 +33,7 @@ export type NativePaymentBrowserAvailability =
 export interface NativePaymentPendingBindIntent {
   beforeIds: string[];
   expectedId?: string;
+  manualConfirmOnly?: boolean;
   bindId?: string;
 }
 export interface NativePaymentPendingBindPort {
@@ -40,10 +41,15 @@ export interface NativePaymentPendingBindPort {
   write(intent: {
     beforeIds: string[];
     expectedId?: string;
+    manualConfirmOnly?: boolean;
   }): Promise<string | void>;
   update?(
     bindId: string,
-    intent: { beforeIds: string[]; expectedId?: string },
+    intent: {
+      beforeIds: string[];
+      expectedId?: string;
+      manualConfirmOnly?: boolean;
+    },
   ): Promise<void>;
   clear(options?: {
     bindId?: string;
@@ -61,7 +67,13 @@ export interface NativePaymentMethodsScreenProps {
   onSupport(): void | Promise<void>;
 }
 type Intent =
-  | { kind: "bind"; beforeIds: string[]; expectedId?: string; bindId?: string }
+  | {
+      kind: "bind";
+      beforeIds: string[];
+      expectedId?: string;
+      manualConfirmOnly?: boolean;
+      bindId?: string;
+    }
   | { kind: "default" | "remove"; targetId: string };
 interface Outstanding {
   intent: Intent;
@@ -139,12 +151,16 @@ function failureMessage(reason: unknown): string {
   return "付款操作未完成，請重新查詢狀態或聯絡客服。";
 }
 function resolved(intent: Intent, methods: PassengerPaymentMethod[]): boolean {
-  if (intent.kind === "bind")
-    return intent.expectedId
-      ? methods.some((method) => method.paymentMethodId === intent.expectedId)
-      : methods.some(
-          (method) => !intent.beforeIds.includes(method.paymentMethodId),
-        );
+  if (intent.kind === "bind") {
+    if (intent.expectedId)
+      return methods.some(
+        (method) => method.paymentMethodId === intent.expectedId,
+      );
+    if (intent.manualConfirmOnly) return false;
+    return methods.some(
+      (method) => !intent.beforeIds.includes(method.paymentMethodId),
+    );
+  }
   if (intent.kind === "remove")
     return !methods.some(
       (method) => method.paymentMethodId === intent.targetId,
@@ -299,6 +315,9 @@ export function NativePaymentMethodsScreen({
         kind: "bind",
         beforeIds: recovered.beforeIds,
         ...(recovered.expectedId ? { expectedId: recovered.expectedId } : {}),
+        ...(recovered.manualConfirmOnly && !recovered.expectedId
+          ? { manualConfirmOnly: true }
+          : {}),
         ...(recovered.bindId !== undefined ? { bindId: recovered.bindId } : {}),
       };
       if (!current) {
@@ -340,6 +359,9 @@ export function NativePaymentMethodsScreen({
           kind: "bind",
           beforeIds: latest.beforeIds,
           ...(latest.expectedId ? { expectedId: latest.expectedId } : {}),
+          ...(latest.manualConfirmOnly && !latest.expectedId
+            ? { manualConfirmOnly: true }
+            : {}),
           ...(latest.bindId !== undefined ? { bindId: latest.bindId } : {}),
         };
         current = { ...current, intent: syncedIntent };

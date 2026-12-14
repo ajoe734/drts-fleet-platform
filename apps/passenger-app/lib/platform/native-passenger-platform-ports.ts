@@ -134,6 +134,7 @@ export interface NativePassengerPendingPaymentBind {
   passengerId: string;
   beforeIds: string[];
   expectedId?: string;
+  manualConfirmOnly?: boolean;
 }
 
 export interface NativePassengerPendingPaymentBindStore {
@@ -165,6 +166,7 @@ export function createNativePassengerPendingPaymentBindStore(
           passengerId?: unknown;
           beforeIds?: unknown;
           expectedId?: unknown;
+          manualConfirmOnly?: unknown;
         };
         if (
           record.kind !== "payment_bind_pending" ||
@@ -178,11 +180,20 @@ export function createNativePassengerPendingPaymentBindStore(
           !nonEmptyString(record.expectedId)
         )
           return null;
+        if (
+          record.manualConfirmOnly !== undefined &&
+          typeof record.manualConfirmOnly !== "boolean"
+        )
+          return null;
         return {
           passengerId: record.passengerId,
           beforeIds: [...record.beforeIds],
           ...(record.expectedId !== undefined
             ? { expectedId: record.expectedId }
+            : {}),
+          ...(record.manualConfirmOnly === true &&
+          record.expectedId === undefined
+            ? { manualConfirmOnly: true }
             : {}),
         };
       } catch {
@@ -199,7 +210,9 @@ export function createNativePassengerPendingPaymentBindStore(
         beforeIds,
         ...(nonEmptyString(record.expectedId)
           ? { expectedId: record.expectedId }
-          : {}),
+          : record.manualConfirmOnly === true
+            ? { manualConfirmOnly: true }
+            : {}),
       };
       await store.setItemAsync(key, JSON.stringify(payload));
     },
