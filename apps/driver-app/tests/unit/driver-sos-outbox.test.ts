@@ -9,19 +9,26 @@ vi.mock("expo-secure-store", () => ({
 import * as SecureStore from "expo-secure-store";
 
 import {
+  __resetDriverSosOutboxForTests,
   buildDriverSosSubmitCommand,
   applyDriverSosAttachmentSyncResult,
   applyDriverSosDutyReadback,
+  clearStoredDriverSosActiveCase,
+  clearStoredDriverSosActiveCaseOfOtherDriver,
   createDriverSosActiveCase,
   formatSosDescription,
+  getDriverSosLogoutGeneration,
   getSituationLabel,
   isDriverSosStatusTerminal,
   mapSituationToDriverSosEventType,
   markDriverSosCaseFailed,
   markDriverSosCaseSubmitted,
+  markStoredDriverSosSessionLost,
+  noteDriverSosSessionCleared,
   queueDriverSosSupplement,
   loadDriverSosActiveCase,
   saveDriverSosActiveCase,
+  setDriverSosOutboxSession,
   type DriverSosAttachmentDraft,
 } from "@/lib/driver-sos-outbox";
 
@@ -32,6 +39,7 @@ describe("driver-sos-outbox", () => {
   });
 
   afterEach(() => {
+    __resetDriverSosOutboxForTests();
     vi.useRealTimers();
   });
 
@@ -643,6 +651,213 @@ describe("driver-sos-outbox", () => {
       } finally {
         vi.unstubAllGlobals();
       }
+    });
+  });
+
+  describe("R4-B2 outbox write/clear session coordination", () => {
+    function newCase() {
+      return createDriverSosActiveCase({
+        situation: "passenger_conflict",
+        description: "乘客衝突",
+        offlineAtTrigger: false,
+        location: null,
+        orderId: null,
+        taskId: null,
+      });
+    }
+
+    function deliveredCopyOf(activeCase: ReturnType<typeof newCase>) {
+      return markDriverSosCaseSubmitted(activeCase, {
+        event: {
+          status: "submitted",
+          dutyAcknowledgement: {
+            acknowledgedAt: null,
+            acknowledgedByActorId: null,
+          },
+        } as any,
+        receipt: {
+          sosEventId: "sos-1",
+          incidentId: "INC-1",
+          clientEventId: activeCase.clientEventId,
+          eventNo: "SOS-20261126-001",
+          duplicate: false,
+          serverReceivedAt: "2026-07-20T09:00:00.000Z",
+          fleetReportConfirmedAt: "2026-07-20T09:00:00.000Z",
+        },
+      });
+    }
+
+    function deferredPromise<T>() {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    }
+
+    it("prevents delayed saveDriverSosActiveCase from overwriting next driver's case or resurrecting cleared storage after logout", async () => {
+      const store = new Map<string, string>();
+      const delayedWrite = deferredPromise<void>();
+      let pauseFirstReceipt = true;
+
+      vi.mocked(SecureStore.getItemAsync).mockImplementation(
+        async (key) => store.get(key) ?? null,
+      );
+      vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
+        store.delete(key);
+      });
+      vi.mocked(SecureStore.setItemAsync).mockImplementation(
+        async (key, value) => {
+          if (pauseFirstReceipt && value.includes("SOS-A")) {
+            pauseFirstReceipt = false;
+            await delayedWrite.promise;
+          }
+          store.set(key, value);
+        },
+      );
+
+      setDriverSosOutboxSession("drv-a", { sessionEpoch: 1, resetEpoch: true });
+      const caseA = deliveredCopyOf({
+        ...newCase(),
+        ownerDriverId: "drv-a",
+        eventNo: "SOS-A",
+      });
+      caseA.receipt = {
+        ...caseA.receipt!,
+        eventNo: "SOS-A",
+      };
+
+      const writeAPromise = saveDriverSosActiveCase(caseA, {
+        ownerDriverId: "drv-a",
+        sessionEpoch: 1,
+        logoutGeneration: 0,
+      });
+      // Let readStoredCase finish so writeAPromise is paused inside setItemAsync
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Explicit logout + driver B sign-in + driver B save
+      setDriverSosOutboxSession(null, { sessionEpoch: 2, resetEpoch: true });
+      noteDriverSosSessionCleared({
+        explicitLogout: true,
+        keptUndeliveredSos: false,
+      });
+      await clearStoredDriverSosActiveCase();
+      setDriverSosOutboxSession("drv-b", { sessionEpoch: 3, resetEpoch: true });
+      const caseB = {
+        ...newCase(),
+        ownerDriverId: "drv-b",
+        eventNo: "SOS-B",
+      };
+      await expect(
+        saveDriverSosActiveCase(caseB, {
+          ownerDriverId: "drv-b",
+          sessionEpoch: 3,
+          logoutGeneration: 1,
+        }),
+      ).resolves.toBe(true);
+      expect(store.get("drts.driver.sos.activeCase")).toContain("SOS-B");
+
+      // Release suspended A write -> must reconcile back to B and return false
+      delayedWrite.resolve();
+      await expect(writeAPromise).resolves.toBe(false);
+      expect(store.get("drts.driver.sos.activeCase")).toContain("SOS-B");
+      expect(store.get("drts.driver.sos.activeCase")).not.toContain("SOS-A");
+
+      // Also test logout without subsequent driver B: storage stays deleted
+      const delayedWrite2 = deferredPromise<void>();
+      vi.mocked(SecureStore.setItemAsync).mockImplementation(
+        async (key, value) => {
+          if (value.includes("SOS-B2")) {
+            await delayedWrite2.promise;
+          }
+          store.set(key, value);
+        },
+      );
+      const caseB2 = {
+        ...newCase(),
+        ownerDriverId: "drv-b",
+        eventNo: "SOS-B2",
+      };
+      const writeB2Promise = saveDriverSosActiveCase(caseB2, {
+        ownerDriverId: "drv-b",
+        sessionEpoch: 3,
+        logoutGeneration: 1,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      setDriverSosOutboxSession(null, { sessionEpoch: 4, resetEpoch: true });
+      noteDriverSosSessionCleared({
+        explicitLogout: true,
+        keptUndeliveredSos: false,
+      });
+      await clearStoredDriverSosActiveCase();
+      delayedWrite2.resolve();
+      await expect(writeB2Promise).resolves.toBe(false);
+      expect(store.get("drts.driver.sos.activeCase")).toBeUndefined();
+    });
+
+    it("prevents delayed markStoredDriverSosSessionLost and getItemAsync from overwriting after logout/switch", async () => {
+      const store = new Map<string, string>();
+      const delayedMark = deferredPromise<void>();
+      const delayedRead = deferredPromise<string | null>();
+
+      setDriverSosOutboxSession("drv-a", { sessionEpoch: 1, resetEpoch: true });
+      const pendingA = { ...newCase(), ownerDriverId: "drv-a" };
+      store.set("drts.driver.sos.activeCase", JSON.stringify(pendingA));
+
+      vi.mocked(SecureStore.getItemAsync).mockImplementation(
+        async (key) => store.get(key) ?? null,
+      );
+      vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
+        store.delete(key);
+      });
+      vi.mocked(SecureStore.setItemAsync).mockImplementation(
+        async (key, value) => {
+          if (value.includes("sessionLostAt")) {
+            await delayedMark.promise;
+          }
+          store.set(key, value);
+        },
+      );
+
+      const markPromise = markStoredDriverSosSessionLost(
+        "2026-12-14T05:00:00.000Z",
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      noteDriverSosSessionCleared({
+        explicitLogout: true,
+        keptUndeliveredSos: false,
+      });
+      await clearStoredDriverSosActiveCase();
+
+      delayedMark.resolve();
+      await markPromise;
+      expect(store.get("drts.driver.sos.activeCase")).toBeUndefined();
+
+      // Delayed getItemAsync during saveDriverSosActiveCase across switch never calls setItemAsync
+      vi.mocked(SecureStore.getItemAsync).mockImplementationOnce(
+        () => delayedRead.promise,
+      );
+      vi.mocked(SecureStore.setItemAsync).mockClear();
+      setDriverSosOutboxSession("drv-a", { sessionEpoch: 5, resetEpoch: true });
+      const pendingSave = saveDriverSosActiveCase(
+        { ...newCase(), ownerDriverId: "drv-a" },
+        {
+          ownerDriverId: "drv-a",
+          sessionEpoch: 5,
+          logoutGeneration: getDriverSosLogoutGeneration(),
+        },
+      );
+      await Promise.resolve();
+      setDriverSosOutboxSession("drv-b", { sessionEpoch: 6, resetEpoch: true });
+      await clearStoredDriverSosActiveCaseOfOtherDriver("drv-b");
+      delayedRead.resolve(null);
+      await expect(pendingSave).resolves.toBe(false);
+      expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
     });
   });
 });

@@ -60,6 +60,8 @@ import {
   applyDriverSosAttachmentSyncResult,
   applyDriverSosDutyReadback,
   buildDriverSosSubmitCommand,
+  clearStoredDriverSosActiveCase,
+  clearStoredDriverSosActiveCaseOfOtherDriver,
   createDriverSosActiveCase,
   createDriverSosAttachmentDraft,
   formatSosDescription,
@@ -658,7 +660,19 @@ async function persistCoordinatorCase(
   }
   notifySosSubscribers();
   try {
-    await saveDriverSosActiveCase(nextCase);
+    const committed = await saveDriverSosActiveCase(nextCase, {
+      ownerDriverId:
+        resolvedGuard.driverId ??
+        nextCase?.ownerDriverId ??
+        currentDriverId(),
+      sessionEpoch: resolvedGuard.sessionEpoch ?? currentSessionEpoch(),
+      logoutGeneration:
+        resolvedGuard.logoutGeneration ?? getDriverSosLogoutGeneration(),
+      allowSessionEndedKeep: resolvedGuard.allowSessionEndedKeep,
+    });
+    if (!committed) {
+      return false;
+    }
   } catch (error) {
     console.warn(
       "Driver SOS case could not be saved on this device",
@@ -1963,7 +1977,13 @@ export default function DriverSosScreen() {
     if (!isOwnedBy(storedCase, driverId)) {
       // Another driver's SOS (a late save after logout, a failed delete):
       // never send it with this driver's sign-in.
-      void saveDriverSosActiveCase(null).catch(() => undefined);
+      if (driverId) {
+        void clearStoredDriverSosActiveCaseOfOtherDriver(driverId).catch(
+          () => undefined,
+        );
+      } else {
+        void clearStoredDriverSosActiveCase().catch(() => undefined);
+      }
       return;
     }
     const restored = normalizeLoadedCase({

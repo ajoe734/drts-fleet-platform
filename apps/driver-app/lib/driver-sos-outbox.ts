@@ -33,10 +33,66 @@ export function sosSavedHereLabel(): string {
   return isWebStorage() ? "已暫存在這個瀏覽器分頁" : "已存在手機";
 }
 
-// Session events that the SOS screen must react to even when it is not
-// mounted. lib/api-client reports them; the screen reads them synchronously.
+// Session and storage coordination shared across lib/api-client, app/sos, and
+// driver-sos-outbox so a delayed SecureStore write from an old login/driver can
+// never overwrite a logout delete or a subsequent driver's SOS case.
 let explicitLogoutGeneration = 0;
 let undeliveredSosKeptThroughSignOut = false;
+let sessionAuthorityActive = false;
+let activeSosOwnerDriverId: string | null = null;
+let activeSosSessionEpoch = 0;
+let sosStorageEpoch = 0;
+let sosWriteSequence = 0;
+
+type AuthoritativeSosStorageState =
+  | { kind: "case"; serialized: string; seq: number; storageEpoch: number }
+  | { kind: "deleted"; seq: number; storageEpoch: number };
+
+let latestAuthoritativeStorageState: AuthoritativeSosStorageState | null = null;
+
+export interface DriverSosWriteScope {
+  ownerDriverId?: string | null;
+  sessionEpoch?: number;
+  logoutGeneration?: number;
+  allowSessionEndedKeep?: boolean;
+}
+
+function normalizeOwnerDriverId(
+  ownerDriverId?: string | null,
+): string | null {
+  const trimmed = ownerDriverId?.trim();
+  return trimmed ? trimmed : null;
+}
+
+/** Called by lib/api-client whenever the active driver session or epoch changes. */
+export function setDriverSosOutboxSession(
+  ownerDriverId: string | null,
+  options?: { sessionEpoch?: number; resetEpoch?: boolean },
+): void {
+  sessionAuthorityActive = true;
+  const normalized = normalizeOwnerDriverId(ownerDriverId);
+  const changedOwner = normalized !== activeSosOwnerDriverId;
+  activeSosOwnerDriverId = normalized;
+  if (options?.sessionEpoch !== undefined) {
+    activeSosSessionEpoch = options.sessionEpoch;
+  } else if (changedOwner || normalized === null || options?.resetEpoch) {
+    activeSosSessionEpoch += 1;
+  }
+}
+
+export function getDriverSosOutboxScope(): {
+  ownerDriverId: string | null;
+  sessionEpoch: number;
+  logoutGeneration: number;
+  storageEpoch: number;
+} {
+  return {
+    ownerDriverId: activeSosOwnerDriverId,
+    sessionEpoch: activeSosSessionEpoch,
+    logoutGeneration: explicitLogoutGeneration,
+    storageEpoch: sosStorageEpoch,
+  };
+}
 
 /** Called by lib/api-client whenever the stored session is cleared. */
 export function noteDriverSosSessionCleared(event: {
@@ -45,6 +101,13 @@ export function noteDriverSosSessionCleared(event: {
 }): void {
   if (event.explicitLogout) {
     explicitLogoutGeneration += 1;
+    sosStorageEpoch += 1;
+    const seq = ++sosWriteSequence;
+    latestAuthoritativeStorageState = {
+      kind: "deleted",
+      seq,
+      storageEpoch: sosStorageEpoch,
+    };
     undeliveredSosKeptThroughSignOut = false;
     return;
   }
@@ -957,6 +1020,116 @@ async function readStoredCase(): Promise<DriverSosActiveCase | null> {
   }
 }
 
+async function reconcileStoredSosCase(): Promise<void> {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const target = latestAuthoritativeStorageState;
+    if (!target) {
+      return;
+    }
+    if (target.kind === "deleted") {
+      await sosStorage.deleteItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY);
+    } else {
+      await sosStorage.setItemAsync(
+        DRIVER_SOS_ACTIVE_CASE_KEY,
+        target.serialized,
+      );
+    }
+    if (latestAuthoritativeStorageState?.seq === target.seq) {
+      return;
+    }
+  }
+}
+
+function isSosWriteScopeValid(
+  activeCase: DriverSosActiveCase | null,
+  scope?: DriverSosWriteScope,
+): boolean {
+  if (
+    scope?.logoutGeneration !== undefined &&
+    scope.logoutGeneration !== explicitLogoutGeneration
+  ) {
+    return false;
+  }
+  if (!sessionAuthorityActive) {
+    return true;
+  }
+  const expectedOwner = normalizeOwnerDriverId(
+    scope && "ownerDriverId" in scope
+      ? scope.ownerDriverId
+      : (activeCase?.ownerDriverId ?? activeCase?.driverId),
+  );
+  if (!scope?.allowSessionEndedKeep) {
+    if (
+      scope?.sessionEpoch !== undefined &&
+      scope.sessionEpoch !== activeSosSessionEpoch
+    ) {
+      return false;
+    }
+    if (activeSosOwnerDriverId === null) {
+      return false;
+    }
+    if (expectedOwner !== null && expectedOwner !== activeSosOwnerDriverId) {
+      return false;
+    }
+    return true;
+  }
+  if (
+    activeSosOwnerDriverId !== null &&
+    expectedOwner !== null &&
+    activeSosOwnerDriverId !== expectedOwner
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export async function clearStoredDriverSosActiveCase(): Promise<void> {
+  sosStorageEpoch += 1;
+  const mySeq = ++sosWriteSequence;
+  latestAuthoritativeStorageState = {
+    kind: "deleted",
+    seq: mySeq,
+    storageEpoch: sosStorageEpoch,
+  };
+  await sosStorage.deleteItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY);
+  if (mySeq !== sosWriteSequence) {
+    await reconcileStoredSosCase();
+  }
+}
+
+export async function clearStoredDriverSosActiveCaseOfOtherDriver(
+  driverId: string,
+): Promise<void> {
+  const normalizedDriverId = normalizeOwnerDriverId(driverId);
+  if (!normalizedDriverId) {
+    return;
+  }
+  try {
+    const startStorageEpoch = sosStorageEpoch;
+    const startLogoutGen = explicitLogoutGeneration;
+    const stored = await readStoredCase();
+    if (
+      sosStorageEpoch !== startStorageEpoch ||
+      explicitLogoutGeneration !== startLogoutGen
+    ) {
+      return;
+    }
+    if (
+      sessionAuthorityActive &&
+      activeSosOwnerDriverId !== null &&
+      activeSosOwnerDriverId !== normalizedDriverId
+    ) {
+      return;
+    }
+    const storedOwner = normalizeOwnerDriverId(stored?.ownerDriverId);
+    if (stored && storedOwner !== normalizedDriverId) {
+      await clearStoredDriverSosActiveCase();
+    }
+  } catch {
+    // Best effort; the SOS screen only resends a case it can load.
+  }
+}
+
 /**
  * Called by lib/api-client when an automatic sign-out keeps an unsent SOS
  * while the SOS screen is not open to flag it itself: sets `sessionLostAt` on
@@ -969,8 +1142,14 @@ export async function markStoredDriverSosSessionLost(
   lostAt: string = new Date().toISOString(),
 ): Promise<void> {
   try {
+    const startStorageEpoch = sosStorageEpoch;
+    const startLogoutGen = explicitLogoutGeneration;
     const raw = await sosStorage.getItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY);
-    if (!raw) {
+    if (
+      !raw ||
+      sosStorageEpoch !== startStorageEpoch ||
+      explicitLogoutGeneration !== startLogoutGen
+    ) {
       return;
     }
     const stored = JSON.parse(raw) as Partial<DriverSosActiveCase> | null;
@@ -983,14 +1162,39 @@ export async function markStoredDriverSosSessionLost(
     ) {
       return;
     }
-    const latest = await sosStorage.getItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY);
-    if (latest !== raw) {
+    const storedOwner = normalizeOwnerDriverId(stored.ownerDriverId);
+    if (
+      sessionAuthorityActive &&
+      activeSosOwnerDriverId !== null &&
+      storedOwner !== null &&
+      storedOwner !== activeSosOwnerDriverId
+    ) {
       return;
     }
-    await sosStorage.setItemAsync(
-      DRIVER_SOS_ACTIVE_CASE_KEY,
-      JSON.stringify({ ...stored, sessionLostAt: lostAt }),
-    );
+    const latest = await sosStorage.getItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY);
+    if (
+      latest !== raw ||
+      sosStorageEpoch !== startStorageEpoch ||
+      explicitLogoutGeneration !== startLogoutGen
+    ) {
+      return;
+    }
+    const serialized = JSON.stringify({ ...stored, sessionLostAt: lostAt });
+    const mySeq = ++sosWriteSequence;
+    latestAuthoritativeStorageState = {
+      kind: "case",
+      serialized,
+      seq: mySeq,
+      storageEpoch: sosStorageEpoch,
+    };
+    await sosStorage.setItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY, serialized);
+    if (
+      mySeq !== sosWriteSequence ||
+      sosStorageEpoch !== startStorageEpoch ||
+      explicitLogoutGeneration !== startLogoutGen
+    ) {
+      await reconcileStoredSosCase();
+    }
   } catch {
     // Best effort: the in-memory note still warns until the app restarts.
   }
@@ -998,19 +1202,90 @@ export async function markStoredDriverSosSessionLost(
 
 export async function saveDriverSosActiveCase(
   activeCase: DriverSosActiveCase | null,
-): Promise<void> {
+  scope?: DriverSosWriteScope,
+): Promise<boolean> {
+  if (!isSosWriteScopeValid(activeCase, scope)) {
+    return false;
+  }
+
+  const startStorageEpoch = sosStorageEpoch;
+  const startLogoutGen = explicitLogoutGeneration;
+  const startSessionEpoch = activeSosSessionEpoch;
+
   if (!activeCase) {
+    sosStorageEpoch += 1;
+    const mySeq = ++sosWriteSequence;
+    latestAuthoritativeStorageState = {
+      kind: "deleted",
+      seq: mySeq,
+      storageEpoch: sosStorageEpoch,
+    };
     await sosStorage.deleteItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY);
-    return;
+    if (mySeq !== sosWriteSequence) {
+      await reconcileStoredSosCase();
+    }
+    return true;
   }
 
   const stored = await readStoredCase();
-  if (!activeCase.receipt && wouldRegressDeliveredSos(stored, activeCase)) {
-    return;
+  if (
+    !isSosWriteScopeValid(activeCase, scope) ||
+    sosStorageEpoch !== startStorageEpoch ||
+    explicitLogoutGeneration !== startLogoutGen ||
+    (!scope?.allowSessionEndedKeep &&
+      activeSosSessionEpoch !== startSessionEpoch)
+  ) {
+    return false;
   }
 
-  await sosStorage.setItemAsync(
-    DRIVER_SOS_ACTIVE_CASE_KEY,
-    JSON.stringify(mergeStoredSosAttachments(stored, activeCase)),
+  const nextOwner = normalizeOwnerDriverId(
+    activeCase.ownerDriverId ?? activeCase.driverId,
   );
+  const storedOwner = normalizeOwnerDriverId(stored?.ownerDriverId);
+  const compatibleStored =
+    stored &&
+    (storedOwner === null || nextOwner === null || storedOwner === nextOwner)
+      ? stored
+      : null;
+
+  if (
+    !activeCase.receipt &&
+    wouldRegressDeliveredSos(compatibleStored, activeCase)
+  ) {
+    return false;
+  }
+
+  const serialized = JSON.stringify(
+    mergeStoredSosAttachments(compatibleStored, activeCase),
+  );
+  const mySeq = ++sosWriteSequence;
+  latestAuthoritativeStorageState = {
+    kind: "case",
+    serialized,
+    seq: mySeq,
+    storageEpoch: sosStorageEpoch,
+  };
+  await sosStorage.setItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY, serialized);
+  if (
+    mySeq !== sosWriteSequence ||
+    sosStorageEpoch !== startStorageEpoch ||
+    explicitLogoutGeneration !== startLogoutGen ||
+    (!scope?.allowSessionEndedKeep &&
+      activeSosSessionEpoch !== startSessionEpoch)
+  ) {
+    await reconcileStoredSosCase();
+    return false;
+  }
+  return true;
+}
+
+export function __resetDriverSosOutboxForTests(): void {
+  explicitLogoutGeneration = 0;
+  undeliveredSosKeptThroughSignOut = false;
+  sessionAuthorityActive = false;
+  activeSosOwnerDriverId = null;
+  activeSosSessionEpoch = 0;
+  sosStorageEpoch = 0;
+  sosWriteSequence = 0;
+  latestAuthoritativeStorageState = null;
 }

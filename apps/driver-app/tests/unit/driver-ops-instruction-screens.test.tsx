@@ -1836,6 +1836,96 @@ describe("Driver App R3-A SOS session/driver/event isolation with real ApiClient
 
     act(() => renderer.unmount());
   });
+
+  it("prevents delayed receipt SecureStore write from overwriting next driver's SOS activeCase across logout + driver switch (R4-B2)", async () => {
+    const delayedFirstReceiptWrite = deferred<void>();
+    let currentSessionDriver = "drv-first";
+
+    screenMocks.setItemImpl = async (key: string, value: string) => {
+      if (
+        key === "drts.driver.sos.activeCase" &&
+        value.includes("SOS-drv-first") &&
+        value.includes('"receipt":{')
+      ) {
+        await delayedFirstReceiptWrite.promise;
+      }
+      storage.set(key, value);
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/auth/driver/device/register")) {
+        currentSessionDriver = "drv-next";
+        return makeRegisterSessionResponse("drv-next", "dev-next");
+      }
+      if (url.includes("/api/driver/task-views") || url.includes("/api/driver/tasks")) {
+        return new Response(JSON.stringify({ data: { items: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/driver/sos-events")) {
+        const headers = new Headers(init?.headers);
+        const key = headers.get("idempotency-key") ?? `cli-${currentSessionDriver}`;
+        return makeSosSubmitResponse({
+          driverId: currentSessionDriver,
+          sosEventId: `sos-${currentSessionDriver}`,
+          eventNo: `SOS-${currentSessionDriver}`,
+          auditId: `aud-${currentSessionDriver}`,
+          clientEventId: key,
+        });
+      }
+      return new Response(JSON.stringify({ data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await initializeDriverIdentity();
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => {
+      renderer = create(<Sos />);
+    });
+    await flush();
+
+    // Driver A triggers SOS -> POST succeeds -> receipt SecureStore write pauses on delayedFirstReceiptWrite
+    await act(async () => {
+      findLongPressSosButton(renderer).props.onLongPress();
+    });
+    await flush();
+
+    // Logout A & register B while A's receipt write is suspended
+    await act(async () => {
+      await clearDriverProvisioning();
+      await registerDriverDevice("123456", "0912345678");
+    });
+    expect(getDriverId()).toBe("drv-next");
+    await flush();
+
+    // Driver B triggers SOS -> stores SOS-drv-next
+    await act(async () => {
+      findLongPressSosButton(renderer).props.onLongPress();
+    });
+    await flush();
+
+    const storedBeforeRelease = storage.get("drts.driver.sos.activeCase") ?? "";
+    expect(storedBeforeRelease).toContain("SOS-drv-next");
+    expect(storedBeforeRelease).not.toContain("SOS-drv-first");
+
+    // Release A's delayed receipt SecureStore write
+    delayedFirstReceiptWrite.resolve();
+    await flush();
+    await flush();
+
+    const storedAfterRelease = storage.get("drts.driver.sos.activeCase") ?? "";
+    expect(storedAfterRelease).toContain("SOS-drv-next");
+    expect(storedAfterRelease).not.toContain("SOS-drv-first");
+    expect(visibleScreenText(renderer)).toContain("SOS-drv-next");
+    expect(visibleScreenText(renderer)).not.toContain("SOS-drv-first");
+
+    act(() => renderer.unmount());
+  });
 });
 
 function makeForwardedBroadcastView(
@@ -2767,5 +2857,229 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
     } finally {
       act(() => renderer.unmount());
     }
+  });
+
+  it("renders read-only terminal cancelled_by_platform / lost_race instructions on Trip and Jobs without missing-task error, and applies forwarded orderSummary.serviceBucket suppression on Trip (R4-F & R4-G)", async () => {
+    let phase: "cancelled" | "lost_race" | "bucket_std" | "bucket_biz" = "cancelled";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/admin/flags/")) {
+        return new Response(
+          JSON.stringify({ data: { key: "driver-app.tasks", enabled: true } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/platform-presence")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              presences: [
+                {
+                  driverId: "drv-jobs-r4e",
+                  platformCode: "forwarder_sandbox",
+                  status: "online",
+                  updatedAt: "2026-12-14T04:10:00.000Z",
+                },
+              ],
+              matchingSuppressions: [],
+              opsInstructions: [],
+              refresh: {
+                generatedAt: new Date().toISOString(),
+                staleAfterMs: 5000,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/tasks")) {
+        return new Response(JSON.stringify({ data: { items: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/driver/task-views")) {
+        const nowIso = new Date().toISOString();
+        if (phase === "cancelled" || phase === "lost_race") {
+          const isCancelled = phase === "cancelled";
+          const instruction = {
+            instructionId: `inst:task:FWD-term-001:${phase}`,
+            kind: phase,
+            severity: isCancelled ? "warning" : "info",
+            title: isCancelled
+              ? "Cancelled by external platform"
+              : "Offer assigned to another driver",
+            message: isCancelled
+              ? "外部平台已取消此訂單。"
+              : "平台已指派給其他司機。",
+            driverId: "drv-jobs-r4e",
+            platformCode: "forwarder_sandbox",
+            taskId: "FWD-term-001",
+            orderId: "FWD-term-001",
+            effectiveAt: nowIso,
+            availableActions: [],
+          };
+          const view = makeForwardedBroadcastView("FWD-term-001", {
+            localStatus: phase,
+            driverActionState: "read_only",
+            allowedActions: [],
+            availableActions: [],
+            blockingReason: instruction.message,
+            opsInstructions: [instruction],
+            orderSummary: {
+              orderId: "FWD-term-001",
+              serviceBucket: "standard_taxi",
+              serviceProductCode: null,
+              businessDispatchSubtype: null,
+              dispatchSemantics: "forwarder_broadcast",
+              fixedPrice: false,
+              quotedFare: null,
+            },
+            refresh: {
+              generatedAt: nowIso,
+              staleAfterMs: 5000,
+              dataFreshness: "fresh",
+              source: "live",
+            },
+          });
+          return new Response(
+            JSON.stringify({
+              data: url.includes("/api/driver/task-views/FWD-term-001")
+                ? view
+                : {
+                    items: [view],
+                    opsInstructions: [instruction],
+                    matchingSuppressions: [],
+                    refresh: {
+                      generatedAt: nowIso,
+                      staleAfterMs: 5000,
+                      dataFreshness: "fresh",
+                      source: "live",
+                    },
+                  },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        const bucket =
+          phase === "bucket_biz" ? "business_dispatch" : "standard_taxi";
+        const supp = [
+          {
+            suppressionId: "compliance:EXT-BUCKET-APP-1",
+            driverId: "drv-jobs-r4e",
+            platformCode: null,
+            serviceBucket: "business_dispatch",
+            reason: "compliance_block",
+            reasonMessage: "Business dispatch hold",
+            status: "active",
+            createdAt: "2026-12-14T04:00:00.000Z",
+            releasedAt: null,
+            createdByActorId: "ops-1",
+            expiresAt: "2026-12-15T00:00:00.000Z",
+            releaseAction: null,
+            auditId: "aud-bucket-app-1",
+          },
+        ];
+        const view = makeForwardedBroadcastView("FWD-bucket-001", {
+          orderSummary: {
+            orderId: "FWD-bucket-001",
+            serviceBucket: bucket,
+            serviceProductCode: null,
+            businessDispatchSubtype: null,
+            dispatchSemantics: "forwarder_broadcast",
+            fixedPrice: false,
+            quotedFare: null,
+          },
+          matchingSuppressions: supp,
+          refresh: {
+            generatedAt: nowIso,
+            staleAfterMs: 5000,
+            dataFreshness: "fresh",
+            source: "live",
+          },
+        });
+        return new Response(
+          JSON.stringify({
+            data: url.includes("/api/driver/task-views/FWD-bucket-001")
+              ? view
+              : {
+                  items: [view],
+                  opsInstructions: [],
+                  matchingSuppressions: supp,
+                  refresh: {
+                    generatedAt: nowIso,
+                    staleAfterMs: 5000,
+                    dataFreshness: "fresh",
+                    source: "live",
+                  },
+                },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await initializeDriverIdentity();
+    screenMocks.params = { taskId: "FWD-term-001" };
+
+    // 1. Trip cancelled_by_platform read-only
+    let tripCancelled!: ReturnType<typeof create>;
+    await act(async () => {
+      tripCancelled = create(<Trip />);
+    });
+    await flushFake();
+    const cancelText = visibleScreenText(tripCancelled);
+    expect(cancelText).toContain("外部平台已取消此訂單。");
+    expect(cancelText).not.toContain("找不到所選任務");
+    expect(findButtonByText(tripCancelled, "接受平台訂單")).toBeUndefined();
+    expect(findButtonByText(tripCancelled, "婉拒平台訂單")).toBeUndefined();
+    act(() => tripCancelled.unmount());
+
+    // 2. Jobs lost_race read-only
+    phase = "lost_race";
+    screenMocks.params = {};
+    let jobsLost!: ReturnType<typeof create>;
+    await act(async () => {
+      jobsLost = create(<Jobs />);
+    });
+    await flushFake();
+    const jobsLostText = visibleScreenText(jobsLost);
+    expect(jobsLostText).toContain("平台已指派給其他司機。");
+    expect(findButtonByText(jobsLost, "接受平台訂單")).toBeUndefined();
+    expect(findButtonByText(jobsLost, "婉拒平台訂單")).toBeUndefined();
+    act(() => jobsLost.unmount());
+
+    // 3. Trip orderSummary.serviceBucket suppression: standard_taxi allowed vs business_dispatch blocked
+    phase = "bucket_std";
+    screenMocks.params = { taskId: "FWD-bucket-001" };
+    let tripStd!: ReturnType<typeof create>;
+    await act(async () => {
+      tripStd = create(<Trip />);
+    });
+    await flushFake();
+    const stdAccept = findButtonByText(tripStd, "接受平台訂單");
+    expect(stdAccept).toBeDefined();
+    expect(stdAccept?.props.disabled).toBe(false);
+    act(() => tripStd.unmount());
+
+    phase = "bucket_biz";
+    let tripBiz!: ReturnType<typeof create>;
+    await act(async () => {
+      tripBiz = create(<Trip />);
+    });
+    await flushFake();
+    const bizAccept = findButtonByText(tripBiz, "接受平台訂單", {
+      includeDisabled: true,
+    });
+    expect(bizAccept?.props.disabled).toBe(true);
+    act(() => tripBiz.unmount());
   });
 });

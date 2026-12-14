@@ -543,11 +543,14 @@ export class ForwarderService implements OnModuleInit {
         return false;
       case "broadcasted":
         return order.candidateDriverIds.includes(driverId);
+      case "lost_race":
+      case "cancelled_by_platform":
+        return order.acceptedDriverId !== null
+          ? order.acceptedDriverId === driverId
+          : order.candidateDriverIds.includes(driverId);
       case "accept_pending":
       case "confirmed_by_platform":
       case "completed_synced":
-      case "lost_race":
-      case "cancelled_by_platform":
       case "sync_failed":
         return order.acceptedDriverId === driverId;
       default:
@@ -720,12 +723,25 @@ export class ForwarderService implements OnModuleInit {
         canonical.payload,
         canonical.authoritativeSnapshot,
       );
+      const prepareSuppressions =
+        this.regulatoryRegistryService.prepareMatchingSuppressions?.();
+      if (
+        prepareSuppressions &&
+        typeof (prepareSuppressions as PromiseLike<unknown>).then === "function"
+      ) {
+        await prepareSuppressions;
+      }
       const operatorContext = this.extractForwardedOperatorContext(canonical);
       if (operatorContext.operatingAuthorizationId) {
         await this.regulatoryRegistryService.prepareOperatingAuthorizationOperator?.(
           operatorContext.operatingAuthorizationId,
         );
       }
+      const nowMs = Date.now();
+      const suppressionTarget = {
+        platformCode: canonical.platformCode,
+        serviceBucket,
+      };
       const eligibleDrivers = new Set(
         (this.vehicleEligibilityService
           ? this.vehicleEligibilityService.listEligibleSupply(
@@ -749,6 +765,7 @@ export class ForwarderService implements OnModuleInit {
                 serviceBucket,
                 null,
                 {
+                  platformCode: canonical.platformCode,
                   requestingOperatorId: operatorContext.requestingOperatorId,
                   operatingAuthorizationId:
                     operatorContext.operatingAuthorizationId,
@@ -759,14 +776,33 @@ export class ForwarderService implements OnModuleInit {
             : this.regulatoryRegistryService.getEligibleCandidates(
                 serviceBucket,
               )
-        ).map((candidate) => candidate.driverId),
+        )
+          .map((candidate) => candidate.driverId)
+          .filter(
+            (driverId) =>
+              !(
+                this.regulatoryRegistryService.hasActiveMatchingSuppression?.(
+                  driverId,
+                  nowMs,
+                  suppressionTarget,
+                ) ?? false
+              ),
+          ),
       );
       const requestedDrivers =
         command.candidateDriverIds.length > 0
           ? command.candidateDriverIds
           : [...eligibleDrivers];
-      const candidateDriverIds = requestedDrivers.filter((driverId) =>
-        eligibleDrivers.has(driverId),
+      const candidateDriverIds = requestedDrivers.filter(
+        (driverId) =>
+          eligibleDrivers.has(driverId) &&
+          !(
+            this.regulatoryRegistryService.hasActiveMatchingSuppression?.(
+              driverId,
+              nowMs,
+              suppressionTarget,
+            ) ?? false
+          ),
       );
       if (candidateDriverIds.length === 0) {
         throw new ApiRequestError(
@@ -781,6 +817,7 @@ export class ForwarderService implements OnModuleInit {
 
       const draft = this.cloneOrder(canonical);
       draft.status = "broadcasted";
+      draft.acceptedDriverId = null;
       draft.candidateDriverIds = [...candidateDriverIds];
       draft.updatedAt = new Date().toISOString();
       const adapterHealth = this.updateAdapterHealth(
@@ -2284,6 +2321,10 @@ export class ForwarderService implements OnModuleInit {
   private mapForwardedOrderToView(
     order: ForwardedOrderRecord,
   ): UnifiedDriverTaskView {
+    const serviceBucket = this.resolveServiceBucket(
+      order.payload,
+      order.authoritativeSnapshot,
+    );
     const syncIssueSummary = this.resolveForwardedSyncIssueSummary(order);
     const requiresReauth = this.resolveForwardedRequiresReauth(order);
     const blockingReason =
@@ -2319,6 +2360,15 @@ export class ForwarderService implements OnModuleInit {
         "dropoffAddress",
         "dropoff.address",
       ]),
+      orderSummary: {
+        orderId: order.mirrorOrderId,
+        serviceBucket,
+        serviceProductCode: null,
+        businessDispatchSubtype: null,
+        dispatchSemantics: order.dispatchSemantics,
+        fixedPrice: false,
+        quotedFare: null,
+      },
       deadlineAt: order.reconciliationJob?.createdAt ?? null,
       updatedAt: order.updatedAt,
     };

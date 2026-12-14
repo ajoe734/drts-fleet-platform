@@ -27,10 +27,13 @@ import type {
 } from "@drts/contracts";
 
 import {
+  clearStoredDriverSosActiveCase,
+  clearStoredDriverSosActiveCaseOfOtherDriver,
   hasUndeliveredSosKeptThroughSignOut,
   markStoredDriverSosSessionLost,
   noteDriverSosSessionCleared,
   noteDriverSosSignedIn,
+  setDriverSosOutboxSession,
 } from "./driver-sos-outbox";
 
 type DriverExpoExtra = {
@@ -162,6 +165,10 @@ function applySession(
       : null;
   setDriverLocaleOwner(nextDriverId);
   setDriverJobsCacheSession(nextDriverId, options);
+  setDriverSosOutboxSession(nextDriverId, {
+    sessionEpoch: driverSessionEpoch,
+    resetEpoch: options?.resetEpoch,
+  });
 }
 
 function setDriverIdentityIssue(message: string | null) {
@@ -576,14 +583,7 @@ async function shouldKeepUndeliveredSosCase(): Promise<boolean> {
 // After a sign-in: an SOS kept through an automatic sign-out belongs to the
 // driver who raised it. Discard it when someone else signs in on this device.
 async function discardSosCaseOfOtherDriver(driverId: string): Promise<void> {
-  try {
-    const stored = await readStoredSosCaseOwnership();
-    if (stored && stored.ownerDriverId !== driverId) {
-      await driverStorage.deleteItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY);
-    }
-  } catch {
-    // Best effort; the SOS screen only resends a case it can load.
-  }
+  await clearStoredDriverSosActiveCaseOfOtherDriver(driverId);
 }
 
 /**
@@ -607,7 +607,7 @@ async function clearProtectedCachedData(
     // after the app restarts (the in-memory note does not survive that).
     keepSosCase
       ? markStoredDriverSosSessionLost()
-      : driverStorage.deleteItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY),
+      : clearStoredDriverSosActiveCase(),
     driverStorage.deleteItemAsync("drts.safetyOperator.queue"),
     driverStorage.deleteItemAsync("drts.driver.trackingSessionMarker"),
   ]);

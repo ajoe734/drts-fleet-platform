@@ -1151,5 +1151,287 @@ describe("ForwarderController", () => {
       status: 400,
       code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
     });
+
+    // 4. serviceBucket-scoped suppression via controller + service parity: blocks business_dispatch, allows standard_taxi
+    currentSuppressionRows = [
+      {
+        source_incident_id: "EXT-BUCKET-CTL-1",
+        driver_id: driverId,
+        active: true,
+        reason_code: "compliance_block",
+        expires_at: futureExpiry,
+        lifted_at: null,
+        updated_at: "2026-12-14T00:00:00.000Z",
+        record: {
+          sourceIncidentId: "EXT-BUCKET-CTL-1",
+          driverId,
+          active: true,
+          reasonCode: "compliance_block",
+          serviceBucket: "business_dispatch",
+          expiresAt: futureExpiry,
+          liftedAt: null,
+        },
+      },
+    ];
+    const stdOrder = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r4g-std-1`,
+        payload: {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+          serviceBucket: "standard_taxi",
+        },
+      },
+      "req-r4g-ingest-std-1",
+    );
+    await expect(
+      controller.broadcastOrder(
+        stdOrder.mirrorOrderId,
+        { candidateDriverIds: [driverId] },
+        "req-r4g-bcast-std-1",
+      ),
+    ).resolves.toMatchObject({
+      data: { candidateDriverIds: [driverId] },
+    });
+    const stdView = await controller.getDriverTaskView(
+      stdOrder.mirrorOrderId,
+      driverIdentity(driverId),
+      undefined,
+      "req-r4g-view-std-1",
+    );
+    expect(stdView.data.orderSummary?.serviceBucket).toBe("standard_taxi");
+    expect(
+      stdView.data.availableActions?.find((item) => item.action === "accept"),
+    ).toMatchObject({ action: "accept", enabled: true });
+
+    const bizOrder = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r4g-biz-1`,
+        payload: {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+          serviceBucket: "business_dispatch",
+        },
+      },
+      "req-r4g-ingest-biz-1",
+    );
+    await expect(
+      controller.broadcastOrder(
+        bizOrder.mirrorOrderId,
+        { candidateDriverIds: [driverId] },
+        "req-r4g-bcast-biz-1",
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+    });
+  });
+
+  it("exposes read-only terminal task views and opsInstructions on cancelled_by_platform / lost_race before acceptance, excludes active reject & unrelated drivers, and clears on re-dispatch (R4-F)", async () => {
+    const candidateDriver = "drv-demo-001";
+    const rejectingDriver = "drv-demo-004";
+    const unrelatedDriver = "drv-unrelated-003";
+    const nextDriver = "safety-op-001";
+    const auditNotificationService = new AuditNotificationService();
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+    );
+    const sandboxAdapter = new SandboxAdapter();
+    const acceptSpy = vi.spyOn(sandboxAdapter, "accept");
+    const forwarderService = new ForwarderService(
+      regulatoryRegistryService,
+      auditNotificationService,
+      [sandboxAdapter],
+    );
+    await forwarderService.onModuleInit();
+
+    const controller = new ForwarderController(
+      forwarderService,
+      auditNotificationService,
+      regulatoryRegistryService,
+    );
+
+    const cancelledOrder = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r4f-cancel`,
+        payload: {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+          serviceBucket: "business_dispatch",
+        },
+      },
+      "req-r4f-ingest-cancel",
+    );
+    await forwarderService.broadcastOrder(
+      cancelledOrder.mirrorOrderId,
+      { candidateDriverIds: [candidateDriver, rejectingDriver] },
+      "req-r4f-bcast-cancel",
+    );
+    await controller.rejectForwardedOrder(
+      cancelledOrder.mirrorOrderId,
+      driverIdentity(rejectingDriver),
+      { reason: "busy" },
+      "req-r4f-reject-2",
+    );
+    await forwarderService.syncNativeStatus(
+      cancelledOrder.mirrorOrderId,
+      { nativeStatus: "cancelled_by_platform" },
+      "req-r4f-sync-cancel",
+    );
+
+    const candList = await controller.listDriverTaskViews(
+      driverIdentity(candidateDriver),
+      undefined,
+      "req-r4f-list-cand",
+    );
+    expect(candList.data.items).toEqual([
+      expect.objectContaining({
+        taskId: cancelledOrder.mirrorOrderId,
+        localStatus: "cancelled_by_platform",
+        driverActionState: "read_only",
+        availableActions: [],
+        opsInstructions: [
+          expect.objectContaining({
+            kind: "cancelled_by_platform",
+            taskId: cancelledOrder.mirrorOrderId,
+            availableActions: [],
+          }),
+        ],
+      }),
+    ]);
+    expect(candList.data.opsInstructions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "cancelled_by_platform",
+          taskId: cancelledOrder.mirrorOrderId,
+          availableActions: [],
+        }),
+      ]),
+    );
+
+    const candDetail = await controller.getDriverTaskView(
+      cancelledOrder.mirrorOrderId,
+      driverIdentity(candidateDriver),
+      undefined,
+      "req-r4f-detail-cand",
+    );
+    expect(candDetail.data).toMatchObject({
+      taskId: cancelledOrder.mirrorOrderId,
+      localStatus: "cancelled_by_platform",
+      driverActionState: "read_only",
+      availableActions: [],
+      opsInstructions: [
+        expect.objectContaining({
+          kind: "cancelled_by_platform",
+          taskId: cancelledOrder.mirrorOrderId,
+        }),
+      ],
+    });
+
+    // Rejecting and unrelated drivers must not see the terminal offer
+    for (const excluded of [rejectingDriver, unrelatedDriver]) {
+      const excludedList = await controller.listDriverTaskViews(
+        driverIdentity(excluded),
+        undefined,
+        `req-r4f-list-${excluded}`,
+      );
+      expect(excludedList.data.items).toEqual([]);
+      expect(excludedList.data.opsInstructions).toEqual([]);
+      await expect(
+        controller.getDriverTaskView(
+          cancelledOrder.mirrorOrderId,
+          driverIdentity(excluded),
+          undefined,
+          `req-r4f-detail-${excluded}`,
+        ),
+      ).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
+    }
+
+    // Attempting accept or reject on unaccepted terminal offer must stay blocked without side effects
+    await expect(
+      controller.acceptForwardedOrder(
+        cancelledOrder.mirrorOrderId,
+        driverIdentity(candidateDriver),
+        {},
+        "req-r4f-try-acc",
+      ),
+    ).rejects.toMatchObject({ status: 404, code: "DRIVER_TASK_VIEW_NOT_FOUND" });
+    const tryRejectReadback = await controller.rejectForwardedOrder(
+      cancelledOrder.mirrorOrderId,
+      driverIdentity(candidateDriver),
+      {},
+      "req-r4f-try-rej",
+    );
+    expect(tryRejectReadback.data).toMatchObject({
+      action: "reject",
+      outcome: "cancelled_by_platform",
+    });
+    expect(tryRejectReadback.data.actionReceipt).toBeUndefined();
+    expect(acceptSpy).not.toHaveBeenCalled();
+    expect(
+      auditNotificationService
+        .listAuditLogs()
+        .filter((entry) => entry.requestId === "req-r4f-try-rej"),
+    ).toEqual([]);
+
+    // lost_race before acceptance also yields read-only terminal view & instruction
+    const lostOrder = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r4f-lost`,
+      },
+      "req-r4f-ingest-lost",
+    );
+    await forwarderService.broadcastOrder(
+      lostOrder.mirrorOrderId,
+      { candidateDriverIds: [candidateDriver] },
+      "req-r4f-bcast-lost",
+    );
+    await forwarderService.syncNativeStatus(
+      lostOrder.mirrorOrderId,
+      { nativeStatus: "lost_race" },
+      "req-r4f-sync-lost",
+    );
+    const lostDetail = await controller.getDriverTaskView(
+      lostOrder.mirrorOrderId,
+      driverIdentity(candidateDriver),
+      undefined,
+      "req-r4f-detail-lost",
+    );
+    expect(lostDetail.data).toMatchObject({
+      taskId: lostOrder.mirrorOrderId,
+      localStatus: "lost_race",
+      driverActionState: "read_only",
+      availableActions: [],
+      opsInstructions: [
+        expect.objectContaining({
+          kind: "lost_race",
+          taskId: lostOrder.mirrorOrderId,
+        }),
+      ],
+    });
+
+    // Re-dispatching cancelledOrder to nextDriver clears candidateDriver's old terminal visibility
+    await forwarderService.broadcastOrder(
+      cancelledOrder.mirrorOrderId,
+      { candidateDriverIds: [nextDriver] },
+      "req-r4f-rebcast",
+    );
+    await expect(
+      controller.getDriverTaskView(
+        cancelledOrder.mirrorOrderId,
+        driverIdentity(candidateDriver),
+        undefined,
+        "req-r4f-detail-after-rebcast",
+      ),
+    ).rejects.toMatchObject({
+      status: 404,
+      code: "DRIVER_TASK_VIEW_NOT_FOUND",
+    });
   });
 });

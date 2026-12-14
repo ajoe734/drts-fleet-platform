@@ -595,70 +595,16 @@ export class ForwarderController {
     @Body() command: BroadcastForwardedOrderCommand,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.regulatoryRegistryService?.prepareMatchingSuppressions?.();
-    let effectiveCommand = command;
+    const prepareSuppressions =
+      this.regulatoryRegistryService?.prepareMatchingSuppressions?.();
     if (
-      this.regulatoryRegistryService &&
-      typeof this.regulatoryRegistryService.hasActiveMatchingSuppression ===
-        "function"
+      prepareSuppressions &&
+      typeof (prepareSuppressions as PromiseLike<unknown>).then === "function"
     ) {
-      const scopeTarget = this.resolveOrderSuppressionScope(orderId);
-      if (scopeTarget.platformCode) {
-        const nowMs = Date.now();
-        if (command.candidateDriverIds.length > 0) {
-          const filteredCandidates = command.candidateDriverIds.filter(
-            (candidateDriverId) =>
-              !this.regulatoryRegistryService!.hasActiveMatchingSuppression(
-                candidateDriverId,
-                nowMs,
-                scopeTarget,
-              ),
-          );
-          if (filteredCandidates.length === 0) {
-            throw new ApiRequestError(
-              HttpStatus.BAD_REQUEST,
-              "NO_ELIGIBLE_FORWARDER_CANDIDATES",
-              "Forwarded order broadcast requires at least one locally eligible driver.",
-              { orderId },
-            );
-          }
-          effectiveCommand = {
-            ...command,
-            candidateDriverIds: filteredCandidates,
-          };
-        } else if (
-          typeof this.regulatoryRegistryService.getEligibleCandidates ===
-          "function"
-        ) {
-          const eligibleForPlatform = this.regulatoryRegistryService
-            .getEligibleCandidates(
-              (scopeTarget.serviceBucket as "standard_taxi" | "business_dispatch") ??
-                "standard_taxi",
-              null,
-              { platformCode: scopeTarget.platformCode },
-            )
-            .map((candidate) => candidate.driverId);
-          if (eligibleForPlatform.length === 0) {
-            throw new ApiRequestError(
-              HttpStatus.BAD_REQUEST,
-              "NO_ELIGIBLE_FORWARDER_CANDIDATES",
-              "Forwarded order broadcast requires at least one locally eligible driver.",
-              { orderId },
-            );
-          }
-          effectiveCommand = {
-            ...command,
-            candidateDriverIds: eligibleForPlatform,
-          };
-        }
-      }
+      await prepareSuppressions;
     }
     return toApiSuccessEnvelope(
-      await this.forwarderService.broadcastOrder(
-        orderId,
-        effectiveCommand,
-        requestId,
-      ),
+      await this.forwarderService.broadcastOrder(orderId, command, requestId),
       requestId,
     );
   }

@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
+import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
 import {
   GRAB_TAIWAN_PLATFORM_CODE,
@@ -11,6 +13,7 @@ import {
   FORWARDER_SANDBOX_PLATFORM_CODE,
 } from "../../src/modules/forwarder/sandbox.fixtures";
 import { SandboxAdapter } from "../../src/modules/forwarder/sandbox.adapter";
+import { RegulatoryRegistryService } from "../../src/modules/regulatory-registry/regulatory-registry.service";
 import { VehicleEligibilityService } from "../../src/modules/vehicle-eligibility/vehicle-eligibility.service";
 
 const DEFAULT_VEHICLE_LICENSE_TYPES: Record<string, string> = {
@@ -1631,5 +1634,268 @@ describe("ForwarderService", () => {
         credentialStatus: "expired",
       }),
     ]);
+  });
+
+  it("keeps read-only terminal view for unaccepted candidates on cancelled_by_platform / lost_race, excludes rejecting and unrelated drivers, and clears on re-dispatch (R4-F)", async () => {
+    const { service } = createService({
+      eligibleDriverIds: ["drv-cand-1", "drv-reject-2", "drv-new-4"],
+    });
+
+    const cancelledOrder = await service.ingestExternalOrder({
+      platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+      externalOrderId: "grab-r4f-cancelled-001",
+      payload: { serviceBucket: "standard_taxi" },
+    });
+    await service.broadcastOrder(cancelledOrder.mirrorOrderId, {
+      candidateDriverIds: ["drv-cand-1", "drv-reject-2"],
+    });
+    await service.rejectForwardedOrder(
+      cancelledOrder.mirrorOrderId,
+      "drv-reject-2",
+      "busy",
+    );
+    await service.syncNativeStatus(cancelledOrder.mirrorOrderId, {
+      nativeStatus: "cancelled_by_platform",
+    });
+
+    expect(service.listDriverTaskViews("drv-cand-1")).toEqual([
+      expect.objectContaining({
+        taskId: cancelledOrder.mirrorOrderId,
+        localStatus: "cancelled_by_platform",
+        driverActionState: "read_only",
+        allowedActions: [],
+        orderSummary: expect.objectContaining({
+          serviceBucket: "standard_taxi",
+        }),
+      }),
+    ]);
+    expect(
+      service.getDriverTaskView("drv-cand-1", cancelledOrder.mirrorOrderId),
+    ).toMatchObject({
+      taskId: cancelledOrder.mirrorOrderId,
+      localStatus: "cancelled_by_platform",
+      driverActionState: "read_only",
+      allowedActions: [],
+    });
+    expect(service.listDriverTaskViews("drv-reject-2")).toEqual([]);
+    expect(() =>
+      service.getDriverTaskView("drv-reject-2", cancelledOrder.mirrorOrderId),
+    ).toThrow(
+      expect.objectContaining({
+        response: expect.objectContaining({
+          error: expect.objectContaining({ code: "DRIVER_TASK_VIEW_NOT_FOUND" }),
+        }),
+      }),
+    );
+    expect(service.listDriverTaskViews("drv-other-3")).toEqual([]);
+    expect(() =>
+      service.getDriverTaskView("drv-other-3", cancelledOrder.mirrorOrderId),
+    ).toThrow(
+      expect.objectContaining({
+        response: expect.objectContaining({
+          error: expect.objectContaining({ code: "DRIVER_TASK_VIEW_NOT_FOUND" }),
+        }),
+      }),
+    );
+
+    // lost_race before acceptance also stays read-only for unrejected candidate
+    const lostOrder = await service.ingestExternalOrder({
+      platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+      externalOrderId: "grab-r4f-lost-001",
+      payload: { serviceBucket: "business_dispatch" },
+    });
+    await service.broadcastOrder(lostOrder.mirrorOrderId, {
+      candidateDriverIds: ["drv-cand-1", "drv-reject-2"],
+    });
+    await service.syncNativeStatus(lostOrder.mirrorOrderId, {
+      nativeStatus: "lost_race",
+    });
+    expect(
+      service.getDriverTaskView("drv-cand-1", lostOrder.mirrorOrderId),
+    ).toMatchObject({
+      taskId: lostOrder.mirrorOrderId,
+      localStatus: "lost_race",
+      driverActionState: "read_only",
+      allowedActions: [],
+      orderSummary: expect.objectContaining({
+        serviceBucket: "business_dispatch",
+      }),
+    });
+
+    // Re-dispatching cancelledOrder to a new candidate clears old candidate visibility
+    await service.broadcastOrder(cancelledOrder.mirrorOrderId, {
+      candidateDriverIds: ["drv-new-4"],
+    });
+    expect(
+      service
+        .listDriverTaskViews("drv-cand-1")
+        .map((item) => item.taskId),
+    ).toEqual([lostOrder.mirrorOrderId]);
+    expect(() =>
+      service.getDriverTaskView("drv-cand-1", cancelledOrder.mirrorOrderId),
+    ).toThrow(
+      expect.objectContaining({
+        response: expect.objectContaining({
+          error: expect.objectContaining({ code: "DRIVER_TASK_VIEW_NOT_FOUND" }),
+        }),
+      }),
+    );
+    expect(
+      service.getDriverTaskView("drv-new-4", cancelledOrder.mirrorOrderId),
+    ).toMatchObject({
+      taskId: cancelledOrder.mirrorOrderId,
+      localStatus: "broadcasted",
+      allowedActions: ["accept", "reject"],
+    });
+  });
+
+  it("scopes suppression by platformCode and serviceBucket in direct ForwarderService.broadcastOrder and exposes orderSummary.serviceBucket (R4-G)", async () => {
+    const driverId = "drv-demo-001";
+    const futureExpiry = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    let suppressionRows: Array<Record<string, unknown>> = [
+      {
+        source_incident_id: "EXT-GRAB-SVC-1",
+        driver_id: driverId,
+        active: true,
+        reason_code: "external_platform_suspension",
+        expires_at: futureExpiry,
+        lifted_at: null,
+        updated_at: "2026-12-14T00:00:00.000Z",
+        record: {
+          sourceIncidentId: "EXT-GRAB-SVC-1",
+          driverId,
+          active: true,
+          reasonCode: "external_platform_suspension",
+          platformCode: "grab_taiwan",
+          expiresAt: futureExpiry,
+          liftedAt: null,
+        },
+      },
+    ];
+    const repoStub = {
+      isEnabled: () => true,
+      loadDriverMatchingSuppressions: async (targetDriverId?: string) =>
+        targetDriverId
+          ? suppressionRows.filter((row) => row.driver_id === targetDriverId)
+          : suppressionRows,
+    };
+    const auditNotificationService = new AuditNotificationService();
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+      repoStub as never,
+    );
+    const vehicleEligibilityService = new VehicleEligibilityService(
+      regulatoryRegistryService,
+    );
+    const sandboxAdapter = new SandboxAdapter();
+    const grabAdapter = new SandboxAdapter();
+    Object.defineProperty(grabAdapter, "platformCode", { value: "grab_taiwan" });
+
+    for (const withEligibility of [false, true]) {
+      const service = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter, grabAdapter],
+        undefined,
+        undefined,
+        withEligibility ? vehicleEligibilityService : undefined,
+      );
+      await service.onModuleInit();
+
+      // grab_taiwan suppression must block direct grab_taiwan broadcastOrder, not forwarder_sandbox
+      const grabOrder = await service.ingestExternalOrder({
+        platformCode: "grab_taiwan",
+        externalOrderId: `grab-r4g-svc-${String(withEligibility)}`,
+        payload: { serviceBucket: "standard_taxi" },
+      });
+      await expect(
+        service.broadcastOrder(grabOrder.mirrorOrderId, {
+          candidateDriverIds: [driverId],
+        }),
+      ).rejects.toMatchObject({
+        response: expect.objectContaining({
+          error: expect.objectContaining({
+            code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+          }),
+        }),
+      });
+
+      const sbxOrder = await service.ingestExternalOrder({
+        platformCode: FORWARDER_SANDBOX_PLATFORM_CODE,
+        externalOrderId: `sbx-r4g-svc-${String(withEligibility)}`,
+        payload: { serviceBucket: "business_dispatch" },
+      });
+      const sbxBroadcast = await service.broadcastOrder(sbxOrder.mirrorOrderId, {
+        candidateDriverIds: [driverId],
+      });
+      expect(sbxBroadcast.candidateDriverIds).toEqual([driverId]);
+      expect(
+        service.getDriverTaskView(driverId, sbxOrder.mirrorOrderId).orderSummary,
+      ).toMatchObject({
+        orderId: sbxOrder.mirrorOrderId,
+        serviceBucket: "business_dispatch",
+        dispatchSemantics: "forwarder_broadcast",
+      });
+    }
+
+    // serviceBucket-scoped suppression: blocks business_dispatch, allows standard_taxi
+    suppressionRows = [
+      {
+        source_incident_id: "EXT-BUCKET-SVC-1",
+        driver_id: driverId,
+        active: true,
+        reason_code: "compliance_block",
+        expires_at: futureExpiry,
+        lifted_at: null,
+        updated_at: "2026-12-14T00:00:00.000Z",
+        record: {
+          sourceIncidentId: "EXT-BUCKET-SVC-1",
+          driverId,
+          active: true,
+          reasonCode: "compliance_block",
+          serviceBucket: "business_dispatch",
+          expiresAt: futureExpiry,
+          liftedAt: null,
+        },
+      },
+    ];
+    const bucketService = new ForwarderService(
+      regulatoryRegistryService,
+      auditNotificationService,
+      [sandboxAdapter, grabAdapter],
+      undefined,
+      undefined,
+      vehicleEligibilityService,
+    );
+    await bucketService.onModuleInit();
+
+    const bizOrder = await bucketService.ingestExternalOrder({
+      platformCode: FORWARDER_SANDBOX_PLATFORM_CODE,
+      externalOrderId: "sbx-r4g-biz-blocked",
+      payload: { serviceBucket: "business_dispatch" },
+    });
+    await expect(
+      bucketService.broadcastOrder(bizOrder.mirrorOrderId, {
+        candidateDriverIds: [driverId],
+      }),
+    ).rejects.toMatchObject({
+      response: expect.objectContaining({
+        error: expect.objectContaining({
+          code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+        }),
+      }),
+    });
+
+    const stdOrder = await bucketService.ingestExternalOrder({
+      platformCode: FORWARDER_SANDBOX_PLATFORM_CODE,
+      externalOrderId: "sbx-r4g-std-allowed",
+      payload: { serviceBucket: "standard_taxi" },
+    });
+    const stdBroadcast = await bucketService.broadcastOrder(stdOrder.mirrorOrderId, {
+      candidateDriverIds: [driverId],
+    });
+    expect(stdBroadcast.candidateDriverIds).toEqual([driverId]);
   });
 });
