@@ -438,6 +438,111 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025: Fleet & Platform Ren
     expect(navMocks.refresh).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    "insurance_update",
+    "contract_update",
+    "profile_correction",
+  ] as const)(
+    "posts the edited %s draft once for the selected target and opens the returned submission",
+    async (submissionType) => {
+      const isDriver = submissionType === "profile_correction";
+      const targets: FleetSupplyRenewalTargetsResponse = {
+        ...sampleTargets,
+        drivers: [
+          ...sampleTargets.drivers,
+          { ...sampleTargets.drivers[0]!, driverId: "drv-2", name: "陳續期" },
+        ],
+        vehicles: [
+          ...sampleTargets.vehicles,
+          {
+            ...sampleTargets.vehicles[0]!,
+            vehicleId: "veh-2",
+            plateNo: "TPE-9002",
+          },
+        ],
+      };
+      const submissionId = `sub-edited-${submissionType}`;
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          Response.json({
+            data: {
+              submission: { submissionId, submissionType, status: "draft" },
+            },
+          }),
+        );
+      vi.stubGlobal("fetch", fetcher);
+      const { container } = render(
+        <FleetLanguageProvider defaultLocale="zh">
+          <NewSupplyRenewalForm
+            draftScope="fleet-ui-001:actor-1"
+            initialTargets={targets}
+            initialSubmissionType={submissionType}
+          />
+        </FleetLanguageProvider>,
+      );
+      function change(id: string, value: string) {
+        const input = container.querySelector(`#form-new-renewal-${id}`)!;
+        expect(input.matches(":disabled, [readonly]")).toBe(false);
+        fireEvent.change(input, { target: { value } });
+      }
+      if (isDriver) {
+        change("subjectDriverId", "drv-2");
+        change("driver-licenseNo", "PDL-UI-009");
+        change("driver-licenseExpiry", "2030-06-15");
+        change("driver-registrationNo", "REG-UI-009");
+        change("driver-registrationArea", "台南市");
+        change("driver-registrationExpiry", "2031-03-20");
+      } else {
+        change("subjectVehicleId", "veh-2");
+        expect(
+          screen.getByDisplayValue("TPE-9002").hasAttribute("readonly"),
+        ).toBe(true);
+        change("vehicle-brand", "Toyota-A");
+        change("vehicle-model", "Camry-B");
+      }
+
+      expect(fetcher).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: /建立草稿/ }));
+      await waitFor(() => expect(navMocks.refresh).toHaveBeenCalledTimes(1));
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      const [url, request] = fetcher.mock.calls[0]!;
+      expect(url).toBe(
+        "/control-plane-proxy/fleet-partner/supply-submissions/renewals",
+      );
+      expect(request?.method).toBe("POST");
+      expect(new Headers(request?.headers).get("idempotency-key")).toBeTruthy();
+      expect(JSON.parse(String(request?.body))).toEqual(
+        isDriver
+          ? {
+              submissionType,
+              subjectDriverId: "drv-2",
+              driverDraft: expect.objectContaining({
+                name: "陳續期",
+                professionalDriverLicenseNo: "PDL-UI-009",
+                professionalDriverLicenseExpiry: "2030-06-15",
+                taxiDriverRegistrationNo: "REG-UI-009",
+                taxiDriverRegistrationArea: "台南市",
+                taxiDriverRegistrationExpiry: "2031-03-20",
+              }),
+            }
+          : {
+              submissionType,
+              subjectVehicleId: "veh-2",
+              vehicleDraft: expect.objectContaining({
+                plateNo: "TPE-9002",
+                brand: "Toyota-A",
+                model: "Camry-B",
+              }),
+            },
+      );
+      expect(navMocks.push).toHaveBeenCalledTimes(1);
+      expect(navMocks.push).toHaveBeenCalledWith(
+        `/supply/submissions/${submissionId}`,
+      );
+    },
+  );
+
   it("recovers original renewal submission from NewSupplyRenewalForm when create ACK is lost and retry receives 409 ACTIVE_RENEWAL_SUBMISSION_EXISTS", async () => {
     const fetcher = vi
       .fn()
