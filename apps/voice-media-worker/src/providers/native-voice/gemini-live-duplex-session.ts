@@ -64,6 +64,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   private connectAbort: AbortController | null = null;
   private terminated = false;
   private reconnects = 0;
+  private pendingReconnect: number | undefined;
   private nextConnection = 0;
   private nextResponse = 0;
   private sequence = 0;
@@ -183,10 +184,12 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (this.terminated) throw new Error("Gemini Live session ended");
     this.disconnect();
     const attempt = ++this.reconnects;
-    const ready = this.connect();
-    await ready;
-    if (this.connection?.ready === ready)
-      this.emit({ kind: "reconnected", attempt });
+    this.pendingReconnect = attempt;
+    try {
+      await this.connect();
+    } finally {
+      if (this.pendingReconnect === attempt) this.pendingReconnect = undefined;
+    }
   }
 
   isConnected(): boolean {
@@ -500,6 +503,12 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         connection.sessionReady = true;
         clearTimeout(connection.deadline);
         connection.resolveReady();
+        // Retire the old scheduler before new frames can be dispatched.
+        // Token refresh wraps connection.ready in a different promise.
+        if (this.pendingReconnect !== undefined) {
+          this.emit({ kind: "reconnected", attempt: this.pendingReconnect });
+          if (this.connection !== connection) return;
+        }
         this.emit({
           kind: "session_ready",
           sessionId:

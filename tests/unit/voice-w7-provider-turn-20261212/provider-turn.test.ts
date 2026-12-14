@@ -107,7 +107,7 @@ function deferred() {
   return { ready, release };
 }
 
-function setup(gemini = false) {
+function setup(gemini = false, getAccessToken?: () => Promise<string>) {
   const sockets: Transport[] = [];
   const factory = () => {
     const socket = new Transport(sockets.length + 1);
@@ -118,6 +118,7 @@ function setup(gemini = false) {
     ? new GeminiLiveDuplexSession(factory, {
         url: "wss://example.invalid",
         headers: {},
+        ...(getAccessToken ? { getAccessToken } : {}),
         model: "models/fixture",
         voice: "Aoede",
       })
@@ -172,13 +173,23 @@ function setup(gemini = false) {
     },
   });
   onTestFinished(() => route.close());
-  const socket = sockets[0]!;
   async function finish(call: string) {
     expect(waiting.has(call)).toBe(true);
     waiting.get(call)!.release();
     await tick();
   }
-  return { adapter, route, socket, sockets, api, contexts, metadata, finish };
+  return {
+    adapter,
+    route,
+    get socket() {
+      return sockets[0]!;
+    },
+    sockets,
+    api,
+    contexts,
+    metadata,
+    finish,
+  };
 }
 
 it("keeps one real response and two original call IDs through reverse completion and a single scheduler trigger", async () => {
@@ -411,6 +422,51 @@ it("uses Gemini's live connection generation without promoting its local respons
   adapter.terminate();
   expect(adapter.getConnectionGeneration()).toBeUndefined();
 });
+
+it.each(["static", "refresh"])(
+  "retires Gemini calls before the first new frame after %s setup",
+  async (mode) => {
+    const fixture = setup(
+      true,
+      mode === "refresh" ? async () => "fixture" : undefined,
+    );
+    const { adapter, contexts, sockets, finish, api } = fixture;
+    const execute = vi.spyOn(api, "executeToolCall");
+    const reconnects: number[] = [];
+    adapter.onEvent((event) => {
+      if (event.kind === "reconnected") reconnects.push(event.attempt);
+    });
+    const begin = (transport: Transport) => {
+      transport.open();
+      transport.receive({ setupComplete: {} });
+      transport.receive({
+        toolCall: {
+          functionCalls: [{ id: "read", name: "list_bookings", args: {} }],
+        },
+      });
+    };
+    await tick();
+    begin(fixture.socket);
+    await tick();
+    expect(contexts.map((c) => c.providerCallId)).toEqual(["1:read"]);
+    const previous = execute.mock.calls[0]![3]!;
+    const connected = adapter.reconnect();
+    await tick();
+    const fresh = sockets[1]!;
+    begin(fresh);
+    await connected;
+    await tick();
+    expect(reconnects).toEqual([1]);
+    expect(previous.aborted).toBe(true);
+    expect(contexts.map((c) => c.providerCallId)).toEqual(["1:read", "2:read"]);
+    await finish("1:read");
+    expect(fresh.sent).toHaveLength(1);
+    await finish("2:read");
+    expect(
+      JSON.parse(fresh.sent[1]!).toolResponse.functionResponses[0].id,
+    ).toBe("read");
+  },
+);
 
 it("checks the live generation again if reconnect starts during capability acquisition", async () => {
   const { adapter, socket, sockets, api, contexts } = setup();

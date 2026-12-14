@@ -1239,17 +1239,22 @@ export class NativeVoiceCallRoute {
       responseId.length > 0 &&
       responseId.length <= 160 &&
       responseId.trim() === responseId;
-    const isConnectionCurrent = () =>
-      !this.closed &&
-      !connection.aborted &&
-      this.duplexSession.isConnected() &&
-      providerConnectionGeneration === this.providerGeneration();
     this.submittedToolCallIds.add(callId);
 
     const decision = this.claimConfirmation(event);
     const confirming =
       event.proposal.name === "respond_to_confirmation" &&
       event.proposal.args.decision === "confirm";
+    // A session without a transport generation can still have a local
+    // confirmation pending. Preserve its decision signal so revocation
+    // returns a rejection before admission or pending during execution.
+    const localDecision =
+      confirming && !!decision && !this.duplexSession.getConnectionGeneration;
+    const isConnectionCurrent = () =>
+      !this.closed &&
+      (localDecision || !connection.aborted) &&
+      this.duplexSession.isConnected() &&
+      providerConnectionGeneration === this.providerGeneration();
     const isConfirmationCurrent = (leaseEpoch: number) => {
       this.expireStaleReadback();
       return (
@@ -1269,7 +1274,10 @@ export class NativeVoiceCallRoute {
 
     const runOne = async () => {
       if (!isConnectionCurrent()) return;
-      const signal = AbortSignal.any([connection, AbortSignal.timeout(10_000)]);
+      const timeout = AbortSignal.timeout(10_000);
+      const signal = localDecision
+        ? timeout
+        : AbortSignal.any([connection, timeout]);
       const evidence =
         confirming &&
         decision &&
@@ -1352,6 +1360,12 @@ export class NativeVoiceCallRoute {
         }
       }
       if (!isConnectionCurrent()) return;
+      if (
+        connection.aborted &&
+        result.outcome !== "rejected" &&
+        result.outcome !== "pending"
+      )
+        return;
       try {
         this.duplexSession.submitToolResult?.(callId, result);
       } catch {
@@ -1496,7 +1510,7 @@ export class NativeVoiceCallRoute {
 
     const settle = (task: Promise<void>) =>
       task.finally(() => {
-        if (!isConnectionCurrent()) return;
+        if (connection.aborted || !isConnectionCurrent()) return;
         this.activeToolExecutions = Math.max(0, this.activeToolExecutions - 1);
         if (
           this.activeToolExecutions === 0 &&
