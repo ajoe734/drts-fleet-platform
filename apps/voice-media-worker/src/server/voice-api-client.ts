@@ -71,6 +71,7 @@ export function scopeForVoiceTool(
       return "knowledge_search";
     case "list_bookings":
     case "get_booking":
+    case "get_operation_status":
       return "order_read_bound";
     case "request_handoff":
     case "get_handoff_status":
@@ -185,6 +186,9 @@ export interface GetSessionResult {
   session: {
     voiceSessionId: string;
     resourceScopeId: string;
+    callId?: string;
+    providerCallId?: string;
+    conversationMode?: string;
     providerAccountId?: string;
     routeProfileVersion: number;
     leaseEpoch: number;
@@ -331,7 +335,7 @@ export type ResolveDialogueSnapshotOutcomeResult =
     };
 
 export interface DialogueSnapshotRestorationResult {
-  session: {
+  session: GetSessionResult["session"] & {
     voiceSessionId: string;
     sessionVersion: number;
     resourceScopeId: string;

@@ -129,8 +129,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     } finally {
       if (this.connectAbort === abortController) {
         this.connectAbort = null;
-      }
-      if (this.pendingConnect) {
         this.pendingConnect = null;
       }
     }
