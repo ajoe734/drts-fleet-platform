@@ -275,13 +275,21 @@ const FAILURE_REASON_CONTRACTS = {
     httpStatuses: [400],
     actions: ["export_preview"],
   },
-  AGENCY_ACCESS_ERROR: {
+  INTERNAL_SERVER_ERROR: {
     outcome: "error",
     denialLayer: null,
     httpStatuses: [500],
     actions: AGENCY_ACCESS_LOG_ACTIONS,
+    auditReasonCode: "AGENCY_ACCESS_ERROR",
   },
 };
+
+const AUDIT_FAILURE_REASON_CONTRACTS = Object.fromEntries(
+  Object.entries(FAILURE_REASON_CONTRACTS).map(([opCode, contract]) => [
+    contract.auditReasonCode ?? opCode,
+    { ...contract, operationReasonCode: opCode },
+  ]),
+);
 
 const SAFE_SENSITIVE_LIKE_KEYS = new Set(["sourceipprefix", "useragenthash"]);
 const FORBIDDEN_KEY_SUBSTRINGS = [
@@ -370,9 +378,9 @@ const SIGNED_QUERY_RE =
   /[?&](?:signature|sig|X-Goog-Signature|X-Goog-Credential|access_token)=/i;
 const RAW_CSV_HEADER_RE = /\brecordId,orderId,tripId\b/;
 const IPV4_RE =
-  /(?<![\d.])((?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))(?:\/(\d{1,2}))?(?![\d.])/g;
+  /(?<!\d)((?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))(?:\/(\d{1,2}))?(?!\d)/g;
 const IPV6_TOKEN_RE =
-  /(?<![A-Za-z0-9])[0-9A-Fa-f:]+(?:(?:\.[0-9]{1,3}){3})?(?:\/\d{1,3})?(?![A-Za-z0-9])/g;
+  /(?<![A-Za-z0-9])[0-9A-Fa-f:]+(?:\.[0-9]{1,3}){0,4}(?:\/\d{1,3})?(?![A-Za-z0-9])/g;
 
 function normalizeKey(key) {
   return String(key)
@@ -428,6 +436,12 @@ function hasUnmaskedIpv4(text) {
 }
 
 function isMaskedIpv6Prefix(addr, cidr) {
+  const ipv4MappedMatch = addr.match(
+    /^(::ffff:|0{1,4}:0{1,4}:0{1,4}:0{1,4}:0{1,4}:ffff:)((?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.0)$/i,
+  );
+  if (ipv4MappedMatch && (cidr === "24" || cidr === "120") && isIPv6(addr)) {
+    return true;
+  }
   if (cidr !== "64" || addr.includes(".")) return false;
   if (!isIPv6(addr)) return false;
   const parts = addr.split("::");
@@ -480,24 +494,34 @@ function hasUnmaskedIpv6(text) {
     const rawAddr = slashIdx >= 0 ? token.slice(0, slashIdx) : token;
     const cidr = slashIdx >= 0 ? token.slice(slashIdx + 1) : undefined;
     const addr = trimOuterSingleColons(rawAddr);
-    if (isUnmaskedIpv6Candidate(rawAddr, cidr)) {
-      return true;
-    }
+    if ((addr.match(/:/g)?.length ?? 0) < 2) continue;
     if (isIPv6(addr) && isMaskedIpv6Prefix(addr, cidr)) {
       continue;
     }
+    if (isUnmaskedIpv6Candidate(rawAddr, cidr)) {
+      return true;
+    }
+    const singleColons = [];
     for (let i = 0; i < addr.length; i++) {
       if (addr[i] !== ":") continue;
       const prevIsColon = i > 0 && addr[i - 1] === ":";
       const nextIsColon = i + 1 < addr.length && addr[i + 1] === ":";
-      if (prevIsColon || nextIsColon) continue;
-      const suffix = addr.slice(i + 1);
-      if ((suffix.match(/:/g)?.length ?? 0) < 2) break;
-      if (isUnmaskedIpv6Candidate(suffix, cidr)) {
-        return true;
-      }
-      if (isIPv6(suffix) && isMaskedIpv6Prefix(suffix, cidr)) {
-        break;
+      if (!prevIsColon && !nextIsColon) singleColons.push(i);
+    }
+    const allStarts = [0, ...singleColons.map((i) => i + 1)];
+    const allEnds = [...singleColons, addr.length];
+    const starts = singleColons.length > 16 ? allStarts.slice(0, 6) : allStarts;
+    const ends = singleColons.length > 16 ? allEnds.slice(-6) : allEnds;
+    for (const start of starts) {
+      for (const end of ends) {
+        if (end <= start) continue;
+        if (start === 0 && end === addr.length) continue;
+        const slice = addr.slice(start, end);
+        if ((slice.match(/:/g)?.length ?? 0) < 2) continue;
+        const sliceCidr = end === addr.length ? cidr : undefined;
+        if (isUnmaskedIpv6Candidate(slice, sliceCidr)) {
+          return true;
+        }
       }
     }
   }
@@ -865,12 +889,14 @@ function projectReceiptOperation(op) {
   ) {
     throw new Error("invalid-operation-key");
   }
-  if (
-    op.idempotentReplay !== undefined &&
-    op.idempotentReplay !== null &&
-    (op.action !== "export_create" || typeof op.idempotentReplay !== "boolean")
-  ) {
-    throw new Error("invalid-operation-idempotent-replay");
+  if (op.idempotentReplay !== undefined && op.idempotentReplay !== null) {
+    if (
+      op.action !== "export_create" ||
+      op.expectedOutcome !== "success" ||
+      typeof op.idempotentReplay !== "boolean"
+    ) {
+      throw new Error("invalid-operation-idempotent-replay");
+    }
   }
   let projectedRequestId = null;
   if (op.requestId !== undefined && op.requestId !== null) {
@@ -892,7 +918,9 @@ function projectReceiptOperation(op) {
     action: op.action,
     resourceType: op.resourceType,
     expectedOutcome: op.expectedOutcome,
-    ...(typeof op.idempotentReplay === "boolean"
+    ...(op.action === "export_create" &&
+    op.expectedOutcome === "success" &&
+    typeof op.idempotentReplay === "boolean"
       ? { idempotentReplay: op.idempotentReplay }
       : {}),
     ...(op.expectedReasonCode !== undefined
@@ -1500,20 +1528,46 @@ function checkVersionPair(
   return null;
 }
 
-function parseWindowBounds(win) {
-  if (!isPlainObject(win)) return null;
-  const startKey = win.startedAt !== undefined ? "startedAt" : "from";
-  const endKey = win.finishedAt !== undefined ? "finishedAt" : "to";
-  const startMs = parseIsoMs(win[startKey]);
-  const endMs = parseIsoMs(win[endKey]);
-  if (startMs === null || endMs === null || startMs > endMs) return null;
-  return { startMs, endMs };
-}
+const WINDOW_START_KEYS = ["startedAt", "started_at", "from"];
+const WINDOW_END_KEYS = ["finishedAt", "finished_at", "to"];
+const ALLOWED_WINDOW_KEYS = new Set([...WINDOW_START_KEYS, ...WINDOW_END_KEYS]);
 
-function windowCovers(outerWindow, innerStartMs, innerEndMs) {
-  const bounds = parseWindowBounds(outerWindow);
-  if (!bounds) return false;
-  return bounds.startMs <= innerStartMs && bounds.endMs >= innerEndMs;
+function parseWindowBounds(win) {
+  if (!isPlainObject(win)) return { valid: false, reason: "invalid" };
+  for (const [key, value] of Object.entries(win)) {
+    if (value !== undefined && !ALLOWED_WINDOW_KEYS.has(key)) {
+      return { valid: false, reason: "invalid" };
+    }
+  }
+  const startTimes = [];
+  for (const key of WINDOW_START_KEYS) {
+    if (win[key] === undefined) continue;
+    const ms = parseIsoMs(win[key]);
+    if (ms === null) return { valid: false, reason: "invalid" };
+    startTimes.push(ms);
+  }
+  const endTimes = [];
+  for (const key of WINDOW_END_KEYS) {
+    if (win[key] === undefined) continue;
+    const ms = parseIsoMs(win[key]);
+    if (ms === null) return { valid: false, reason: "invalid" };
+    endTimes.push(ms);
+  }
+  if (startTimes.length === 0 || endTimes.length === 0) {
+    return { valid: false, reason: "invalid" };
+  }
+  const startMs = startTimes[0];
+  if (startTimes.some((ms) => ms !== startMs)) {
+    return { valid: false, reason: "conflict" };
+  }
+  const endMs = endTimes[0];
+  if (endTimes.some((ms) => ms !== endMs)) {
+    return { valid: false, reason: "conflict" };
+  }
+  if (startMs > endMs) {
+    return { valid: false, reason: "invalid" };
+  }
+  return { valid: true, startMs, endMs };
 }
 
 function inspectRoleBinding(roleName, binding, expectedAgencyId) {
@@ -1716,13 +1770,18 @@ function validateOperationExpectations(
       return "invalid-operation-reason-code";
     }
   }
-  if (op.idempotentReplay !== undefined && op.idempotentReplay !== null) {
-    if (
-      op.action !== "export_create" ||
-      typeof op.idempotentReplay !== "boolean"
-    ) {
+  if (op.action === "export_create" && op.expectedOutcome === "success") {
+    if (op.idempotentReplay === undefined || op.idempotentReplay === null) {
+      return "operation-idempotent-replay-missing";
+    }
+    if (typeof op.idempotentReplay !== "boolean") {
       return "invalid-operation-idempotent-replay";
     }
+  } else if (
+    op.idempotentReplay !== undefined &&
+    op.idempotentReplay !== null
+  ) {
+    return "invalid-operation-idempotent-replay";
   }
   if (op.httpStatus === undefined || op.httpStatus === null) {
     return "operation-http-status-missing";
@@ -2006,25 +2065,50 @@ function expectedRouteKeysForOperation(op) {
   return [entry.service];
 }
 
-function filtersMatch(actualFilter, expectedFilter, requireEmpty) {
-  const actualEntries = Object.entries(actualFilter).filter(
+function scopesEqualExact(leftScope, rightScope) {
+  const leftNorm = normalizeFilterObject(leftScope);
+  const rightNorm = normalizeFilterObject(rightScope);
+  if (!leftNorm.valid || !rightNorm.valid) return false;
+  const leftEntries = Object.entries(leftNorm.value).filter(
+    ([, v]) => v !== null && v !== undefined,
+  );
+  const rightEntries = Object.entries(rightNorm.value).filter(
+    ([, v]) => v !== null && v !== undefined,
+  );
+  if (leftEntries.length !== rightEntries.length) return false;
+  const leftMap = new Map(leftEntries.map(([k, v]) => [k, String(v)]));
+  for (const [k, v] of rightEntries) {
+    if (!leftMap.has(k) || leftMap.get(k) !== String(v)) return false;
+  }
+  return true;
+}
+
+function auditFilterMatchesScope(
+  actualAuditFilter,
+  expectedFullScope,
+  requireEmpty,
+) {
+  const actualEntries = Object.entries(actualAuditFilter).filter(
     ([, v]) => v !== null && v !== undefined,
   );
   if (requireEmpty) {
     return actualEntries.length === 0;
   }
-  if (expectedFilter == null) return true;
-  const expectedNorm = normalizeFilterObject(expectedFilter);
+  if (expectedFullScope == null) return true;
+  const expectedNorm = normalizeFilterObject(expectedFullScope);
   if (!expectedNorm.valid) return false;
-  const expectedEntries = Object.entries(expectedNorm.value).filter(
-    ([, v]) => v !== null && v !== undefined,
-  );
+  const expectedEntries = [];
+  for (const [k, v] of Object.entries(expectedNorm.value)) {
+    if (v === null || v === undefined) continue;
+    const projectedStr =
+      typeof v === "string" ? v.trim().slice(0, 64) : String(v).slice(0, 64);
+    if (!projectedStr) continue;
+    expectedEntries.push([k, projectedStr]);
+  }
   const actualMap = new Map(actualEntries.map(([k, v]) => [k, String(v)]));
   if (actualMap.size !== expectedEntries.length) return false;
-  for (const [k, v] of expectedEntries) {
-    const expectedStr =
-      typeof v === "string" && v.length > 64 ? v.slice(0, 64) : String(v);
-    if (actualMap.get(k) !== expectedStr) return false;
+  for (const [k, projectedStr] of expectedEntries) {
+    if (actualMap.get(k) !== projectedStr) return false;
   }
   return true;
 }
@@ -2039,6 +2123,7 @@ function evaluateSingleOperationAudit(
     endMs,
     skewMs,
     auditCollectedMs = null,
+    auditWindowBounds = null,
   },
 ) {
   if (record.agencyId !== expectedAgencyId) {
@@ -2060,6 +2145,13 @@ function evaluateSingleOperationAudit(
     occurredMs > endMs + skewMs
   ) {
     return "audit-occurred-at-outside-window";
+  }
+  if (
+    auditWindowBounds !== null &&
+    (occurredMs < auditWindowBounds.startMs ||
+      occurredMs > auditWindowBounds.endMs)
+  ) {
+    return "audit-window-does-not-cover-record";
   }
   if (auditCollectedMs !== null && auditCollectedMs < occurredMs) {
     return "audit-collected-at-before-record";
@@ -2117,7 +2209,7 @@ function evaluateSingleOperationAudit(
     if (!record.reasonCode) {
       return "audit-reason-code-mismatch";
     }
-    const recContract = FAILURE_REASON_CONTRACTS[record.reasonCode];
+    const recContract = AUDIT_FAILURE_REASON_CONTRACTS[record.reasonCode];
     if (!recContract) {
       return "audit-unsupported-reason-code";
     }
@@ -2146,12 +2238,13 @@ function evaluateSingleOperationAudit(
     ) {
       return "audit-route-key-mismatch";
     }
-    if (
-      op.expectedReasonCode !== undefined &&
-      op.expectedReasonCode !== null &&
-      record.reasonCode !== op.expectedReasonCode
-    ) {
-      return "audit-reason-code-mismatch";
+    if (op.expectedReasonCode !== undefined && op.expectedReasonCode !== null) {
+      const opContract = FAILURE_REASON_CONTRACTS[op.expectedReasonCode];
+      const expectedAuditReasonCode =
+        opContract?.auditReasonCode ?? op.expectedReasonCode;
+      if (record.reasonCode !== expectedAuditReasonCode) {
+        return "audit-reason-code-mismatch";
+      }
     }
   }
 
@@ -2170,7 +2263,13 @@ function evaluateSingleOperationAudit(
   if (!mustHaveEmptyFilter && !isPlainObject(op.expectedFilter)) {
     return "audit-filter-mismatch";
   }
-  if (!filtersMatch(record.filter, op.expectedFilter, mustHaveEmptyFilter)) {
+  if (
+    !auditFilterMatchesScope(
+      record.filter,
+      op.expectedFilter,
+      mustHaveEmptyFilter,
+    )
+  ) {
     return "audit-filter-mismatch";
   }
 
@@ -2240,6 +2339,7 @@ function evaluatePersistenceEvidence({
   correlatedViewerSuccessfulCreateAuditRecords = [],
   expectedJobRecordCounts = new Map(),
   expectedJobScopes = new Map(),
+  expectedJobAuditScopes = new Map(),
   expectedJobOwners = new Map(),
   expectedJobEarliestMs = new Map(),
   downloadedJobIds = new Set(),
@@ -2338,14 +2438,28 @@ function evaluatePersistenceEvidence({
     persistenceEvidence.window !== undefined &&
     persistenceEvidence.window !== null
   ) {
-    if (!windowCovers(persistenceEvidence.window, startMs, endMs)) {
+    const parsedWin = parseWindowBounds(persistenceEvidence.window);
+    if (!parsedWin.valid) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason:
+          parsedWin.reason === "conflict"
+            ? "invalid-persistence-window"
+            : "persistence-window-does-not-cover-probe",
+      };
+    }
+    if (parsedWin.startMs > startMs || parsedWin.endMs < endMs) {
       return {
         status: "fail",
         authoritativeNoJobCreatedVerified: false,
         reason: "persistence-window-does-not-cover-probe",
       };
     }
-    persistenceWindowBounds = parseWindowBounds(persistenceEvidence.window);
+    persistenceWindowBounds = {
+      startMs: parsedWin.startMs,
+      endMs: parsedWin.endMs,
+    };
   }
   if (!Array.isArray(persistenceEvidence.jobs)) {
     return {
@@ -2533,7 +2647,7 @@ function evaluatePersistenceEvidence({
     if (
       normMetaScope !== null &&
       normJobFilters !== null &&
-      !filtersMatch(normMetaScope, normJobFilters, false)
+      !scopesEqualExact(normMetaScope, normJobFilters)
     ) {
       return {
         status: "fail",
@@ -2545,7 +2659,22 @@ function evaluatePersistenceEvidence({
     if (
       jobScope !== null &&
       expectedJobScopes.has(job.jobId) &&
-      !filtersMatch(jobScope, expectedJobScopes.get(job.jobId), false)
+      !scopesEqualExact(jobScope, expectedJobScopes.get(job.jobId))
+    ) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "persistence-job-scope-mismatch",
+      };
+    }
+    if (
+      jobScope !== null &&
+      expectedJobAuditScopes.has(job.jobId) &&
+      !auditFilterMatchesScope(
+        expectedJobAuditScopes.get(job.jobId),
+        jobScope,
+        false,
+      )
     ) {
       return {
         status: "fail",
@@ -3189,11 +3318,15 @@ export function evaluateAgencyAccessAuditEvidence({
   ) {
     return buildFail("invalid-expected-agency-id");
   }
-  const startMs = parseIsoMs(window?.startedAt);
-  const endMs = parseIsoMs(window?.finishedAt);
-  if (startMs === null || endMs === null || startMs > endMs) {
+  const parsedProbeWindow = parseWindowBounds(window);
+  if (
+    !parsedProbeWindow.valid ||
+    window?.startedAt === undefined ||
+    window?.finishedAt === undefined
+  ) {
     return buildFail("invalid-probe-window");
   }
+  const { startMs, endMs } = parsedProbeWindow;
   const skewMs =
     Number.isFinite(clockSkewMs) && clockSkewMs >= 0
       ? clockSkewMs
@@ -3322,10 +3455,9 @@ export function evaluateAgencyAccessAuditEvidence({
         }
         if (opJobScopes.has(op.expectedResourceId)) {
           if (
-            !filtersMatch(
+            !scopesEqualExact(
               normOpScope.value,
               opJobScopes.get(op.expectedResourceId),
-              false,
             )
           ) {
             return buildFail("operation-same-job-scope-mismatch");
@@ -3400,6 +3532,7 @@ export function evaluateAgencyAccessAuditEvidence({
   let correlatedViewerSuccessfulCreateAuditRecords = [];
   const expectedJobRecordCounts = new Map(opJobCounts);
   const expectedJobScopes = new Map(opJobScopes);
+  const expectedJobAuditScopes = new Map();
 
   if (auditEvidence == null) {
     if (operations.length === 0) {
@@ -3449,11 +3582,23 @@ export function evaluateAgencyAccessAuditEvidence({
         return buildFail("audit-collected-at-before-probe");
       }
     }
-    if (
-      auditEvidence.window !== undefined &&
-      !windowCovers(auditEvidence.window, startMs, endMs)
-    ) {
-      return buildFail("audit-window-does-not-cover-probe");
+    let auditWindowBounds = null;
+    if (auditEvidence.window !== undefined) {
+      const parsedAuditWin = parseWindowBounds(auditEvidence.window);
+      if (!parsedAuditWin.valid) {
+        return buildFail(
+          parsedAuditWin.reason === "conflict"
+            ? "invalid-audit-window"
+            : "audit-window-does-not-cover-probe",
+        );
+      }
+      if (parsedAuditWin.startMs > startMs || parsedAuditWin.endMs < endMs) {
+        return buildFail("audit-window-does-not-cover-probe");
+      }
+      auditWindowBounds = {
+        startMs: parsedAuditWin.startMs,
+        endMs: parsedAuditWin.endMs,
+      };
     }
     if (!Array.isArray(auditEvidence.records)) {
       return buildFail("invalid-audit-records-array");
@@ -3565,10 +3710,9 @@ export function evaluateAgencyAccessAuditEvidence({
           }
           if (recordScopes.has(rec.resourceId)) {
             if (
-              !filtersMatch(
+              !scopesEqualExact(
                 normRecFilter.value,
                 recordScopes.get(rec.resourceId),
-                false,
               )
             ) {
               return "audit-same-job-scope-mismatch";
@@ -3579,7 +3723,7 @@ export function evaluateAgencyAccessAuditEvidence({
           if (
             rec.agencyId === expectedAgencyId &&
             opJobScopes.has(rec.resourceId) &&
-            !filtersMatch(
+            !auditFilterMatchesScope(
               normRecFilter.value,
               opJobScopes.get(rec.resourceId),
               false,
@@ -3589,9 +3733,9 @@ export function evaluateAgencyAccessAuditEvidence({
           }
           if (
             rec.agencyId === expectedAgencyId &&
-            !expectedJobScopes.has(rec.resourceId)
+            !expectedJobAuditScopes.has(rec.resourceId)
           ) {
-            expectedJobScopes.set(rec.resourceId, normRecFilter.value);
+            expectedJobAuditScopes.set(rec.resourceId, normRecFilter.value);
           }
           if (
             !(rec.requestId && nonReplayCreateRequestIds.has(rec.requestId))
@@ -3726,6 +3870,19 @@ export function evaluateAgencyAccessAuditEvidence({
       ) {
         return buildFail("audit-collected-at-before-record");
       }
+      if (
+        auditWindowBounds !== null &&
+        normalizedRecords.some((rec) => {
+          const ms = parseIsoMs(rec.occurredAt);
+          return (
+            ms === null ||
+            ms < auditWindowBounds.startMs ||
+            ms > auditWindowBounds.endMs
+          );
+        })
+      ) {
+        return buildFail("audit-window-does-not-cover-record");
+      }
       const sameJobConflict = findSameJobAuditConflict();
       if (sameJobConflict) {
         return buildFail(sameJobConflict);
@@ -3819,6 +3976,7 @@ export function evaluateAgencyAccessAuditEvidence({
                 endMs,
                 skewMs,
                 auditCollectedMs,
+                auditWindowBounds,
               }),
             }));
             const compatible = candidateResults.find(
@@ -3898,6 +4056,7 @@ export function evaluateAgencyAccessAuditEvidence({
           endMs,
           skewMs,
           auditCollectedMs,
+          auditWindowBounds,
         });
         if (mismatchReason) {
           anyFailed = true;
@@ -3966,6 +4125,19 @@ export function evaluateAgencyAccessAuditEvidence({
             }
           }
         }
+        if (
+          auditWindowBounds !== null &&
+          normalizedRecords.some((rec) => {
+            const ms = parseIsoMs(rec.occurredAt);
+            return (
+              ms === null ||
+              ms < auditWindowBounds.startMs ||
+              ms > auditWindowBounds.endMs
+            );
+          })
+        ) {
+          return buildFail("audit-window-does-not-cover-record");
+        }
         const sameJobConflict = findSameJobAuditConflict();
         if (sameJobConflict) {
           return buildFail(sameJobConflict);
@@ -4004,6 +4176,7 @@ export function evaluateAgencyAccessAuditEvidence({
     correlatedViewerSuccessfulCreateAuditRecords,
     expectedJobRecordCounts,
     expectedJobScopes,
+    expectedJobAuditScopes,
     expectedJobOwners,
     expectedJobEarliestMs,
     downloadedJobIds,

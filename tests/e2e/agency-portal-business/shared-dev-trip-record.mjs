@@ -20,7 +20,7 @@ import {
   evaluatePlatformAdminAuditCheck,
   extractDeidentifiedRoleBinding,
   extractProvenRequestId,
-  hasSensitiveStringPattern,
+  findSensitiveReceiptLeaks,
 } from "./shared-dev-access-audit.mjs";
 
 export const OUT = ".artifacts/agency-shared";
@@ -33,7 +33,31 @@ export const check = (condition, code) => {
 };
 export const sha256 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
+const LOCALE_MATRIX_SAFE_KEYS = new Set([
+  "cookievalue",
+  "nosessioncookie",
+  "token",
+]);
+
+function hasDisallowedReceiptLeaks(name, value) {
+  const leaks = findSensitiveReceiptLeaks(value);
+  if (name === "trip-record") return leaks.length > 0;
+  return leaks.some((leak) => {
+    if (leak.kind !== "forbidden-key") return true;
+    const leaf =
+      String(leak.path ?? "")
+        .split(".")
+        .pop()
+        ?.replace(/\[\d+\]$/, "") ?? "";
+    const normalizedLeaf = leaf.toLowerCase().replace(/[^a-z0-9]/g, "");
+    return !LOCALE_MATRIX_SAFE_KEYS.has(normalizedLeaf);
+  });
+}
+
 export const save = (name, value) => {
+  if (hasDisallowedReceiptLeaks(name, value)) {
+    throw new Error("sensitive-field-detected-in-receipt");
+  }
   mkdirSync(OUT, { recursive: true });
   writeFileSync(`${OUT}/${name}.json`, `${JSON.stringify(value, null, 2)}\n`);
 };
@@ -515,6 +539,14 @@ export async function api(page, path) {
 }
 
 export function assertRecord(row, fixture) {
+  check(
+    Boolean(row) && typeof row === "object" && !Array.isArray(row),
+    "record-object-required",
+  );
+  check(
+    findSensitiveReceiptLeaks(row).length === 0,
+    "sensitive-field-detected-in-receipt",
+  );
   for (const [wire, key] of [
     ["record_id", "recordId"],
     ["order_id", "orderId"],
@@ -522,11 +554,45 @@ export function assertRecord(row, fixture) {
   ])
     check(row[wire] === fixture[key], `same-${key}-required`);
   check(
-    row.route &&
+    row.toll_minor === null ||
+      (typeof row.toll_minor === "number" &&
+        Number.isSafeInteger(row.toll_minor) &&
+        row.toll_minor >= 0),
+    "record-toll-minor-invalid",
+  );
+  check(
+    row.collected_fare_minor === null ||
+      (typeof row.collected_fare_minor === "number" &&
+        Number.isSafeInteger(row.collected_fare_minor) &&
+        row.collected_fare_minor >= 0),
+    "record-collected-fare-minor-invalid",
+  );
+  check(
+    row.pickup_at === null ||
+      (typeof row.pickup_at === "string" &&
+        Number.isFinite(Date.parse(row.pickup_at))),
+    "record-pickup-at-invalid",
+  );
+  check(
+    row.dropoff_at === null ||
+      (typeof row.dropoff_at === "string" &&
+        Number.isFinite(Date.parse(row.dropoff_at))),
+    "record-dropoff-at-invalid",
+  );
+  check(
+    Boolean(row.route) &&
+      typeof row.route === "object" &&
+      !Array.isArray(row.route) &&
       typeof row.route.source === "string" &&
       typeof row.payment_status === "string" &&
+      typeof row.retain_until === "string" &&
       Number.isFinite(Date.parse(row.retain_until)),
     "record-provenance-payment-retention-required",
+  );
+  check(
+    typeof row.reserved_at === "string" &&
+      Number.isFinite(Date.parse(row.reserved_at)),
+    "record-reserved-at-invalid",
   );
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Taipei",
@@ -882,6 +948,7 @@ export async function exportRecord(
       "export-create-status-expected-pending",
     );
   }
+  const EXPORT_POLL_CLOCK_SKEW_MS = 5_000;
   const path = `trip-records/export-jobs/${created.job_id}`;
   const statusResponses = [];
   await expect
@@ -937,7 +1004,44 @@ export async function exportRecord(
             "export-job-download-available-expected-true",
           );
         }
-        statusResponses.push({ statusRes, jobId: job.job_id });
+        const createdAtMs =
+          typeof job.created_at === "string" ? Date.parse(job.created_at) : NaN;
+        check(Number.isFinite(createdAtMs), "export-job-created-at-invalid");
+        const updatedAtMs =
+          typeof job.updated_at === "string" ? Date.parse(job.updated_at) : NaN;
+        check(Number.isFinite(updatedAtMs), "export-job-updated-at-invalid");
+        check(
+          updatedAtMs >= createdAtMs,
+          "export-job-updated-at-before-created-at",
+        );
+        const statusObservedMs = Date.parse(statusRes.observedAt);
+        check(
+          Number.isFinite(statusObservedMs) &&
+            createdAtMs <= statusObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
+          "export-job-created-at-after-observed-at",
+        );
+        check(
+          updatedAtMs <= statusObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
+          "export-job-updated-at-after-observed-at",
+        );
+        if (statusResponses.length > 0) {
+          const firstPoll = statusResponses[0];
+          const prevPoll = statusResponses[statusResponses.length - 1];
+          check(
+            createdAtMs === firstPoll.createdAtMs,
+            "export-job-created-at-changed-across-polls",
+          );
+          check(
+            updatedAtMs >= prevPoll.updatedAtMs,
+            "export-job-updated-at-regressed-across-polls",
+          );
+        }
+        statusResponses.push({
+          statusRes,
+          jobId: job.job_id,
+          createdAtMs,
+          updatedAtMs,
+        });
         return job.status;
       },
       { timeout: 60000 },
@@ -952,6 +1056,17 @@ export async function exportRecord(
     ),
     200,
     { forwardedToApi },
+  );
+  const lastPoll = statusResponses[statusResponses.length - 1];
+  const downloadObservedMs = Date.parse(downloadRes.observedAt);
+  check(
+    Number.isFinite(downloadObservedMs) &&
+      lastPoll.createdAtMs <= downloadObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
+    "export-job-created-at-after-download",
+  );
+  check(
+    lastPoll.updatedAtMs <= downloadObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
+    "export-job-updated-at-after-download",
   );
   const metadata = downloadRes.data;
   check(
@@ -1260,7 +1375,7 @@ export async function probe(name, operation) {
   const record = async (label, action) => {
     try {
       const facts = await action();
-      if (facts != null && hasSensitiveStringPattern(facts)) {
+      if (facts != null && hasDisallowedReceiptLeaks(name, facts)) {
         result.checks.push({
           check: label,
           status: "fail",
