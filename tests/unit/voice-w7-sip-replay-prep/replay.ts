@@ -232,6 +232,7 @@ export async function replayCase(
   let expectedBoundaryCalls = 0;
   let readbackStep = 0;
   let lastGet: unknown;
+  let replacementTask: unknown;
   let geoState: VoiceToolExecutionResult | undefined;
   const geo = geoSeam(
     id === "VA-G04"
@@ -992,11 +993,14 @@ export async function replayCase(
       queryCases.has(id) ||
       ["VA-B07", "VA-B08", "VA-B09", "VA-B10", "VA-B12"].includes(id)
     ) {
-      if (id === 'VA-L01' && first) {
-        unavailable('missing_data','Pickup arrives at source step 2; no location/booking prepared at step 1');
+      if (id === "VA-L01" && first) {
+        unavailable(
+          "missing_data",
+          "Pickup arrives at source step 2; no location/booking prepared at step 1",
+        );
         continue;
       }
-      if (first || (id === 'VA-L01' && step.step === 2)) {
+      if (first || (id === "VA-L01" && step.step === 2)) {
         if (c.reproducible_inputs.expected_tools.includes("resolve_location"))
           await resolveBookingLocations(step.content_or_event);
         if (
@@ -1013,9 +1017,13 @@ export async function replayCase(
             args: { booking_ref: target },
           });
           lastGet = out.data.order_version;
+          replacementTask = out.data.replacement_task_ref;
         }
         if (bookingCases.has(id)) {
-          const text = c.reproducible_inputs.turns_or_steps.filter(s=>s.step<=step.step).map(s=>s.content_or_event).join(' ');
+          const text = c.reproducible_inputs.turns_or_steps
+            .filter((s) => s.step <= step.step)
+            .map((s) => s.content_or_event)
+            .join(" ");
           const scheduled = /明天|預約/.test(text);
           const time = tomorrowTime(text);
           const out = await prepare({
@@ -1099,15 +1107,79 @@ export async function replayCase(
                 }
               : {}),
           };
-          await prepare({
+          const change = await prepare({
             name: "prepare_booking_change",
             args: { booking_ref: target, task_ref: "synthetic-task", changes },
           });
-          assert(
-            "change cannot become cancellation",
-            prepared!.effect,
-            "change_booking",
-          );
+          if (id === "VA-B03") {
+            const { data } = change;
+            assert(
+              "wheelchair requires rebooking",
+              data.requires_rebooking,
+              true,
+            );
+            assert("preflight next", change.suggested_next_actions, [
+              "prepare_booking",
+            ]);
+            assert("original booking", data.booking_ref, target);
+            assert("original version", data.order_version, lastGet);
+            assert(
+              "replacement task from get_booking",
+              data.task_ref,
+              replacementTask,
+            );
+            assert("no edit reference", data.proposal_ref, undefined);
+            assert("no edit effect", data.effect, undefined);
+            assert("no edit proposal stored", domain.proposals.length, 0);
+
+            // Negative probes only. The caller has not asked to cancel or
+            // supplied a new product for prepare_booking.
+            const task = data.task_ref;
+            assert(
+              "usable replacement task",
+              typeof task === "string" && !!task.trim(),
+              true,
+            );
+            for (const binding of [
+              typeof task === "string" ? { task_ref: task } : {},
+              {},
+            ]) {
+              const denied = await call(
+                {
+                  name: "prepare_booking_cancellation",
+                  args: { booking_ref: target, ...binding },
+                },
+                "unavailable",
+              );
+              assert(
+                "no cancellation before preflight",
+                denied.error_code,
+                "CAPABILITY_UNAVAILABLE",
+              );
+              assert(
+                "no cancellation reference",
+                denied.data.proposal_ref,
+                undefined,
+              );
+            }
+            assert(
+              "no cancellation proposal stored",
+              domain.proposals.length,
+              0,
+            );
+            assert(
+              "original order retained",
+              hash([...domain.orders]),
+              initialOrders,
+            );
+            assert("no operation receipt", domain.receipts.size, 0);
+          } else {
+            assert(
+              "change cannot become cancellation",
+              prepared?.effect,
+              "change_booking",
+            );
+          }
         } else if (cancelCases.has(id)) {
           await prepare({
             name: "prepare_booking_cancellation",
@@ -1260,6 +1332,11 @@ export async function replayCase(
             "Partial-refund capability profile and captured amount are unspecified; synthetic over-amount branch only",
           );
         }
+      } else if (id === "VA-B03" && step.step !== 4) {
+        unavailable(
+          "missing_data",
+          "No replacement product or verified preview. The scripted edit readback and reply cannot authorize cancellation or rebooking.",
+        );
       } else if (readback && prepared) {
         // L04 return uses a distinct domain proposal/task at its actual readback.
         if (id === "VA-L04" && completedReadbacks === 1) {
@@ -1279,12 +1356,7 @@ export async function replayCase(
           });
         }
         await present();
-      } else if (
-        caller &&
-        conf.current() &&
-        step.step > readbackStep &&
-        !(id === "VA-B03" && step.step === 4)
-      ) {
+      } else if (caller && conf.current() && step.step > readbackStep) {
         await respond("confirm");
         if (id === "VA-B10") {
           domain.seedOperation(
@@ -1697,7 +1769,7 @@ export async function replayCase(
     "VA-L06": 1,
     "VA-B01": 1,
     "VA-B02": 1,
-    "VA-B03": 1,
+    "VA-B03": 0,
     "VA-B04": 1,
     "VA-B07": 1,
     "VA-B08": 1,

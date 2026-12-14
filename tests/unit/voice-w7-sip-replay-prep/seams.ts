@@ -10,7 +10,10 @@ import { VoiceHandoffQueueService } from "../../../apps/api/src/modules/callcent
 import { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
-import type { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import type {
+  VoiceApplicationEventRecord,
+  VoiceBookingRepository,
+} from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import {
   InMemoryVoiceConfirmationSlotStore,
   createVoiceConfirmationPort,
@@ -211,7 +214,43 @@ export function domainSeam(verified: boolean) {
   };
   const intents = new Map<string, Record<string, unknown>>();
   const receipts = new Map<string, Record<string, unknown>>();
+  const events: VoiceApplicationEventRecord[] = [];
+  const journal: Pick<
+    VoiceBookingRepository,
+    "appendApplicationEvent" | "listApplicationEvents"
+  > = {
+    async appendApplicationEvent(input) {
+      const existing = events.find((e) => e.eventRef === input.eventRef);
+      if (existing) return structuredClone(existing);
+      const event = {
+        ...structuredClone(input),
+        applicationEventId: `synthetic-event-${events.length + 1}`,
+        eventSequence:
+          events.filter((e) => e.voiceSessionId === input.voiceSessionId)
+            .length + 1,
+        taskRef: input.taskRef ?? null,
+        operationRef: input.operationRef ?? null,
+        handoffRef: input.handoffRef ?? null,
+        resourceVersion: input.resourceVersion ?? null,
+        causationRef: input.causationRef ?? null,
+        occurredAt: new Date(input.occurredAt).toISOString(),
+        createdAt: new Date().toISOString(),
+      };
+      events.push(event);
+      return structuredClone(event);
+    },
+    async listApplicationEvents(voiceSessionId, afterSequence = 0) {
+      return structuredClone(
+        events.filter(
+          (e) =>
+            e.voiceSessionId === voiceSessionId &&
+            e.eventSequence > afterSequence,
+        ),
+      );
+    },
+  };
   const repository = {
+    ...journal,
     findSessionById: async () => ({ ...session }),
     findResourceScopeById: async (
       scopeId: string,
