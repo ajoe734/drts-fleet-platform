@@ -47,6 +47,7 @@ type Locale = "en" | "zh";
 type DriverRegistryListItem = DriverRegistryRecord & {
   phone?: string | null;
   matchingSuppression?: DriverMatchingSuppression | null;
+  matchingSuppressions?: DriverMatchingSuppression[];
   availableActions?: ResourceActionDescriptor[];
 };
 
@@ -80,6 +81,7 @@ type DriverRowModel = {
   presenceLoadFailed: boolean;
   activeForwardedOrders: ForwardedOrderRecord[];
   matchingSuppression: DriverMatchingSuppression | null;
+  matchingSuppressions: DriverMatchingSuppression[];
   suppressionActive: boolean;
   availableActions: ResourceActionDescriptor[];
 };
@@ -695,6 +697,67 @@ function renderEmptyState(model: EmptyStateModel, locale: Locale) {
   );
 }
 
+function isSuppressionActiveAt(
+  suppression: DriverMatchingSuppression,
+  nowMs: number,
+): boolean {
+  if (suppression.status !== "active" || suppression.releasedAt) {
+    return false;
+  }
+  if (suppression.expiresAt) {
+    const expiresMs = Date.parse(suppression.expiresAt);
+    if (!Number.isNaN(expiresMs) && expiresMs <= nowMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolveActiveDriverSuppressions(
+  driver: DriverRegistryListItem,
+  presenceSummary: PlatformPresenceSummary | null | undefined,
+  nowMs: number = Date.now(),
+): DriverMatchingSuppression[] {
+  const candidates: DriverMatchingSuppression[] = [
+    ...(driver.matchingSuppression ? [driver.matchingSuppression] : []),
+    ...(driver.matchingSuppressions ?? []),
+    ...(presenceSummary?.matchingSuppressions ?? []),
+  ];
+  const byId = new Map<string, DriverMatchingSuppression>();
+  const releasedIds = new Set<string>();
+  for (const item of candidates) {
+    if (!item || item.driverId !== driver.driverId || !item.suppressionId) {
+      continue;
+    }
+    if (item.status === "released" || item.releasedAt) {
+      releasedIds.add(item.suppressionId);
+      byId.delete(item.suppressionId);
+      continue;
+    }
+    if (releasedIds.has(item.suppressionId)) {
+      continue;
+    }
+    byId.set(item.suppressionId, item);
+  }
+  return Array.from(byId.values())
+    .filter((item) => isSuppressionActiveAt(item, nowMs))
+    .sort((left, right) => {
+      if (
+        left.reason === "incident_hold" &&
+        right.reason !== "incident_hold"
+      ) {
+        return -1;
+      }
+      if (
+        left.reason !== "incident_hold" &&
+        right.reason === "incident_hold"
+      ) {
+        return 1;
+      }
+      return right.createdAt.localeCompare(left.createdAt);
+    });
+}
+
 export default async function DriversPage({ searchParams }: DriversPageProps) {
   const resolvedSearchParams = await (searchParams ?? Promise.resolve({}));
   const filters = resolveFilters(resolvedSearchParams);
@@ -759,9 +822,16 @@ export default async function DriversPage({ searchParams }: DriversPageProps) {
     "sync_failed",
   ]);
 
+  const generatedAtMs = Date.parse(generatedAt);
+
   const rows = drivers.map<DriverRowModel>((driver) => {
     const presenceResult = presenceByDriver.get(driver.driverId);
     const presences = presenceResult?.data?.presences ?? [];
+    const activeSuppressions = resolveActiveDriverSuppressions(
+      driver,
+      presenceResult?.data ?? null,
+      Number.isNaN(generatedAtMs) ? Date.now() : generatedAtMs,
+    );
     return {
       driver,
       location: locationByDriver.get(driver.driverId),
@@ -776,8 +846,9 @@ export default async function DriversPage({ searchParams }: DriversPageProps) {
           order.acceptedDriverId === driver.driverId &&
           activeForwardedStatuses.has(order.status),
       ),
-      matchingSuppression: driver.matchingSuppression ?? null,
-      suppressionActive: driver.matchingSuppression?.status === "active",
+      matchingSuppression: activeSuppressions[0] ?? null,
+      matchingSuppressions: activeSuppressions,
+      suppressionActive: activeSuppressions.length > 0,
       availableActions: driver.availableActions ?? [],
     };
   });

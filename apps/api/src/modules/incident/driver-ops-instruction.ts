@@ -508,6 +508,27 @@ export function deriveDriverOpsInstructions(
   for (const task of input.tasks ?? []) {
     const platformCode =
       task.sourcePlatform === "drts" ? null : task.sourcePlatform;
+    if (task.requiresReauth) {
+      const instructionId = `inst:task:${task.taskId}:reauth_required`;
+      const reauthPlatform = platformCode ?? task.sourcePlatform;
+      byId.set(instructionId, {
+        instructionId,
+        kind: "reauth_required",
+        severity: "warning",
+        title: `Re-authentication required (${reauthPlatform})`,
+        message:
+          task.blockingReason?.trim() ||
+          `Platform ${reauthPlatform} requires re-authentication before accepting orders.`,
+        driverId,
+        platformCode,
+        taskId: task.taskId,
+        orderId: task.orderId,
+        effectiveAt: task.updatedAt || nowIso,
+        expiresAt: task.deadlineAt,
+        availableActions: [],
+      });
+    }
+
     if (task.requiresManualFallback) {
       const instructionId = `inst:task:${task.taskId}:manual_fallback_pending`;
       byId.set(instructionId, {

@@ -1189,8 +1189,9 @@ describe("normal Driver committed bilingual presentation", () => {
     for (const btn of acceptButtons) {
       expect(btn.props.disabled).toBe(true);
       if (typeof btn.props.onPress === "function") {
+        const handler = btn.props.onPress as () => unknown;
         await act(async () => {
-          void btn.props.onPress();
+          void handler();
         });
         await flush();
       }
@@ -1529,6 +1530,9 @@ describe("normal Driver committed bilingual presentation", () => {
     expect(afterReject).not.toContain("找不到所選任務");
     expect(afterReject).toContain("aud-fwd-rej-1");
     expect(afterReject).toContain("已婉拒這筆訂單");
+    expect(afterReject).not.toContain("來源平台已取消訂單，請勿繼續接送");
+    expect(afterReject).not.toContain("來源平台已取消");
+    expect(afterReject).not.toContain("平台已取消");
     const offerButtons = renderer.root.findAll(
       (node) =>
         (node.type === "TouchableOpacity" || node.type === "Pressable") &&
@@ -1569,6 +1573,173 @@ describe("normal Driver committed bilingual presentation", () => {
     });
     await flush();
     expect(visible(renderer)).not.toContain("aud-fwd-rej-1");
+  });
+
+  it("recovers live broadcasted offer on +15s poll after same-ID re-dispatch and keeps reject receipt during post-reject owned list transient failure (R3-C)", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+    });
+    vi.setSystemTime(new Date("2026-12-14T02:00:00.000Z"));
+    ports.params = { taskId: "FWD-rej-001" };
+
+    let failOwnedList = false;
+    let offerPhase: "initial" | "empty_after_reject" | "redispatched" = "initial";
+    ports.overrides.set("listDriverTasksWithMeta", async () => {
+      if (failOwnedList) {
+        throw new TypeError("Network request failed");
+      }
+      return {
+        items: [],
+        refresh: {
+          generatedAt: "2026-12-14T02:00:00.000Z",
+          staleAfterMs: 5000,
+          dataFreshness: "fresh",
+          source: "live",
+        },
+      };
+    });
+    const makeBroadcastItem = (generatedAt: string) => ({
+      taskId: "FWD-rej-001",
+      orderId: "FWD-rej-001",
+      orderDomain: "forwarded",
+      sourcePlatform: "forwarder_sandbox",
+      platformDisplayName: "Forwarder Sandbox",
+      externalOrderId: "SBX-REJ-1",
+      localStatus: "broadcasted",
+      driverActionState: "action_required",
+      allowedActions: ["accept", "reject"],
+      availableActions: [
+        { action: "accept", enabled: true, riskLevel: "low" },
+        {
+          action: "reject",
+          enabled: true,
+          riskLevel: "medium",
+          requiresReason: false,
+        },
+      ],
+      routeLocked: true,
+      requiresManualFallback: false,
+      requiresReauth: false,
+      syncIssueSummary: null,
+      blockingReason: null,
+      pickupSummary: "台北車站",
+      dropoffSummary: "松山機場",
+      refresh: {
+        generatedAt,
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+    });
+    ports.overrides.set("listUnifiedDriverTasksWithMeta", async () => ({
+      items:
+        offerPhase === "initial"
+          ? [makeBroadcastItem("2026-12-14T02:00:00.000Z")]
+          : offerPhase === "redispatched"
+            ? [makeBroadcastItem("2026-12-14T02:00:15.000Z")]
+            : [],
+      refresh: {
+        generatedAt:
+          offerPhase === "redispatched"
+            ? "2026-12-14T02:00:15.000Z"
+            : "2026-12-14T02:00:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+      opsInstructions: [],
+      matchingSuppressions: [],
+    }));
+    ports.overrides.set("getUnifiedDriverTask", async () => {
+      throw new ApiClientError({
+        statusCode: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+        message: "Not found",
+        retryable: false,
+        rawBody: JSON.stringify({
+          error: { code: "DRIVER_TASK_VIEW_NOT_FOUND", message: "Not found" },
+        }),
+      });
+    });
+    ports.forwardedReject.mockImplementation(async () => {
+      offerPhase = "empty_after_reject";
+      failOwnedList = true;
+      return {
+        action: "reject",
+        outcome: "rejected",
+        driverMessage: "已婉拒這筆訂單。",
+        taskView: null,
+        actionReceipt: {
+          actionId: "act-fwd-rej-1",
+          auditId: "aud-fwd-rej-1",
+          resourceType: "forwarded_order",
+          resourceId: "FWD-rej-001",
+          status: "completed",
+          message: "已婉拒這筆訂單。",
+        },
+        managementCorrelationIds: {
+          mirrorOrderId: "FWD-rej-001",
+          reconciliationJobId: null,
+        },
+      };
+    });
+    ports.forwardedAccept.mockResolvedValue({
+      action: "accept",
+      outcome: "accept_pending",
+      driverMessage: "已送出接單請求。",
+      taskView: null,
+      actionReceipt: {
+        actionId: "act-fwd-acc-2",
+        auditId: "aud-fwd-acc-2",
+        resourceType: "forwarded_order",
+        resourceId: "FWD-rej-001",
+        status: "accepted",
+        message: "已送出接單請求。",
+      },
+      managementCorrelationIds: {
+        mirrorOrderId: "FWD-rej-001",
+        reconciliationJobId: null,
+      },
+    });
+
+    const renderer = await mount(Trip);
+    press(renderer, "婉拒平台訂單");
+    await flush();
+
+    // Post-reject load where listDriverTasksWithMeta throws TypeError:
+    // must keep details & aud-fwd-rej-1 visible, not report platform cancelled, and keep old offer actions locked/hidden
+    const afterRejectWithOwnedError = visible(renderer);
+    expect(afterRejectWithOwnedError).toContain("台北車站");
+    expect(afterRejectWithOwnedError).toContain("aud-fwd-rej-1");
+    expect(afterRejectWithOwnedError).toContain("已婉拒");
+    expect(afterRejectWithOwnedError).not.toContain("來源平台已取消");
+    expect(afterRejectWithOwnedError).not.toContain("平台已取消");
+    expect(
+      renderer.root.findAll(
+        (node) =>
+          (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+          buttonText(node).includes("接受平台訂單"),
+      ),
+    ).toHaveLength(0);
+
+    // Next +15s poll succeeds and backend re-dispatches the same FWD-rej-001 as broadcasted
+    failOwnedList = false;
+    offerPhase = "redispatched";
+    await act(async () => {
+      vi.advanceTimersByTime(15_000);
+    });
+    await flush();
+
+    const afterRedispatch = visible(renderer);
+    expect(afterRedispatch).toContain("接受平台訂單");
+    expect(afterRedispatch).toContain("婉拒平台訂單");
+    expect(afterRedispatch).not.toContain("aud-fwd-rej-1");
+    expect(afterRedispatch).not.toContain("已婉拒這筆訂單");
+
+    press(renderer, "接受平台訂單");
+    await flush();
+    expect(ports.forwardedAccept).toHaveBeenCalledWith("FWD-rej-001");
+    expect(visible(renderer)).toContain("aud-fwd-acc-2");
   });
 
   it("lets newly active suppression from getPlatformPresence override earlier enabled accept descriptor on Trip while preserving reject and accepted progression (R2-E)", async () => {
@@ -1677,8 +1848,9 @@ describe("normal Driver committed bilingual presentation", () => {
     for (const btn of acceptButtons) {
       expect(btn.props.disabled).toBe(true);
       if (typeof btn.props.onPress === "function") {
+        const handler = btn.props.onPress as () => unknown;
         await act(async () => {
-          void btn.props.onPress();
+          void handler();
         });
         await flush();
       }
@@ -1733,8 +1905,9 @@ describe("normal Driver committed bilingual presentation", () => {
     expect(acceptBtn).toBeDefined();
 
     // Start accepting A, then switch to B before A resolves
+    const acceptHandlerA1 = acceptBtn.props.onPress as () => unknown;
     await act(async () => {
-      void acceptBtn.props.onPress();
+      void acceptHandlerA1();
     });
     ports.params = { taskId: "task-B" };
     // Trigger rerender of the SAME mounted Trip instance with new params
@@ -1788,8 +1961,9 @@ describe("normal Driver committed bilingual presentation", () => {
         typeof node.props.onPress === "function" &&
         buttonText(node).includes("接受任務"),
     )[0]!;
+    const acceptHandlerA2 = acceptBtnA.props.onPress as () => unknown;
     await act(async () => {
-      void acceptBtnA.props.onPress();
+      void acceptHandlerA2();
     });
     await flush();
     expect(visible(renderer)).toContain("aud-task-A-visible");
@@ -1882,14 +2056,43 @@ describe("normal Driver committed bilingual presentation", () => {
       },
     }));
     ports.overrides.set("submitDriverSosEvent", async () => ({
-      receipt: {
+      event: {
         sosEventId: "sos-clear-1",
+        incidentId: "INC-SOS-CLR-1",
         driverId: ports.settings.driverId,
+        orderId: null,
+        taskId: null,
+        clientEventId: "client-sos-clear-1",
+        eventNo: "SOS-CLEAR-1",
         eventType: "panic_button",
         severity: "critical",
-        status: "recorded",
-        triggeredAt: "2026-12-14T02:00:00.000Z",
+        status: "submitted",
+        description: "SOS triggered",
+        location: null,
+        originalTriggeredAt: "2026-12-14T02:00:00.000Z",
+        serverReceivedAt: "2026-12-14T02:00:01.000Z",
+        fleetReportConfirmedAt: "2026-12-14T02:00:01.000Z",
+        dutyAcknowledgement: {
+          acknowledgedByActorId: null,
+          acknowledgedAt: null,
+          channel: null,
+        },
+        falseAlarm: {
+          dismissed: false,
+          dismissedAt: null,
+          note: null,
+        },
+        createdAt: "2026-12-14T02:00:01.000Z",
+        updatedAt: "2026-12-14T02:00:01.000Z",
+      },
+      receipt: {
+        sosEventId: "sos-clear-1",
         incidentId: "INC-SOS-CLR-1",
+        clientEventId: "client-sos-clear-1",
+        eventNo: "SOS-CLEAR-1",
+        duplicate: false,
+        serverReceivedAt: "2026-12-14T02:00:01.000Z",
+        fleetReportConfirmedAt: "2026-12-14T02:00:01.000Z",
       },
       actionReceipt: {
         actionId: "act-sos-1",
@@ -1904,22 +2107,25 @@ describe("normal Driver committed bilingual presentation", () => {
     const sosBtn = sosRenderer.root.findAll(
       (node) =>
         (node.type === "TouchableOpacity" || node.type === "Pressable") &&
-        typeof node.props.onPress === "function" &&
-        buttonText(node).includes("SOS"),
+        typeof node.props.onLongPress === "function" &&
+        (node.props.accessibilityLabel === "長按確認求援" ||
+          buttonText(node).includes("求援")),
     )[0];
-    if (sosBtn) {
-      await act(async () => {
-        void sosBtn.props.onPress();
-      });
-      await flush();
-      expect(visible(sosRenderer)).toContain("aud-sos-clear-1");
-      await act(async () => {
-        for (const handler of [...ports.cacheClearHandlers]) {
-          handler({ reason: "session_ended" });
-        }
-      });
-      expect(visible(sosRenderer)).not.toContain("aud-sos-clear-1");
-    }
+    expect(sosBtn).toBeDefined();
+    const longPressSos = sosBtn!.props.onLongPress as () => unknown;
+    await act(async () => {
+      void longPressSos();
+    });
+    await flush();
+    expect(visible(sosRenderer)).toContain("SOS-CLEAR-1");
+    expect(visible(sosRenderer)).toContain("aud-sos-clear-1");
+    await act(async () => {
+      for (const handler of [...ports.cacheClearHandlers]) {
+        handler({ reason: "session_ended" });
+      }
+    });
+    expect(visible(sosRenderer)).not.toContain("aud-sos-clear-1");
+    expect(visible(sosRenderer)).not.toContain("SOS-CLEAR-1");
   });
 
   it("preserves matchingSuppressions, opsInstructions, and refresh on Cockpit when task-views degrades to listDriverTasksWithMeta (R2-F)", async () => {
@@ -1977,5 +2183,189 @@ describe("normal Driver committed bilingual presentation", () => {
     expect(text).toContain(
       new Date("2026-12-14T04:15:00.000Z").toLocaleString("zh-TW"),
     );
+  });
+
+  it("renders task reauth_required on Jobs/Trip, hides unsupported instruction buttons, routes Trip platform actions to /platform-presence confirmation, and opens confirmation on Presence (R3-D)", async () => {
+    const taskViewReauth = {
+      taskId: "FWD-reauth-001",
+      orderId: "FWD-reauth-001",
+      orderDomain: "forwarded" as const,
+      sourcePlatform: "forwarder_sandbox" as const,
+      platformDisplayName: "Forwarder Sandbox",
+      externalOrderId: "SBX-REAUTH-1",
+      localStatus: "broadcasted",
+      driverActionState: "blocked" as const,
+      allowedActions: [],
+      availableActions: [
+        {
+          action: "accept",
+          enabled: false,
+          riskLevel: "low" as const,
+          disabledReasonCode: "PLATFORM_REAUTH_REQUIRED",
+        },
+        {
+          action: "reject",
+          enabled: false,
+          riskLevel: "medium" as const,
+          disabledReasonCode: "PLATFORM_REAUTH_REQUIRED",
+        },
+      ],
+      routeLocked: true,
+      requiresManualFallback: false,
+      requiresReauth: true,
+      syncIssueSummary: null,
+      blockingReason: "Forwarder sandbox token expired",
+      pickupSummary: "台北車站",
+      dropoffSummary: "松山機場",
+      opsInstructions: [
+        {
+          instructionId: "inst:task:FWD-reauth-001:reauth_required",
+          kind: "reauth_required" as const,
+          severity: "warning" as const,
+          title: "Re-authentication required (forwarder_sandbox)",
+          message: "Forwarder sandbox token expired",
+          driverId: ports.settings.driverId,
+          platformCode: "forwarder_sandbox",
+          taskId: "FWD-reauth-001",
+          orderId: "FWD-reauth-001",
+          effectiveAt: "2026-12-14T04:20:00.000Z",
+          expiresAt: null,
+          availableActions: [],
+        },
+      ],
+    };
+    const presenceReauthInstructions = [
+      {
+        instructionId: `inst:platform:${ports.settings.driverId}:forwarder_sandbox:reauth_required`,
+        kind: "reauth_required" as const,
+        severity: "warning" as const,
+        title: "Re-authentication required (forwarder_sandbox)",
+        message:
+          "Platform forwarder_sandbox requires re-authentication before accepting orders.",
+        driverId: ports.settings.driverId,
+        platformCode: "forwarder_sandbox",
+        effectiveAt: "2026-12-14T04:20:00.000Z",
+        expiresAt: null,
+        availableActions: [
+          {
+            action: "go_offline",
+            enabled: true,
+            riskLevel: "low" as const,
+            requiresConfirmation: true,
+          },
+          {
+            action: "unbind",
+            enabled: true,
+            riskLevel: "high" as const,
+            requiresConfirmation: true,
+            requiresReason: true,
+          },
+          {
+            action: "unsupported_noop",
+            enabled: true,
+            riskLevel: "low" as const,
+          },
+        ],
+      },
+    ];
+    const presenceRecord = {
+      platformCode: "forwarder_sandbox",
+      driverId: ports.settings.driverId,
+      status: "online",
+      bindingState: "reauth_required",
+      accountId: "acc-sandbox-1",
+      bindingEpoch: "ep-1",
+      eligibility: "reauth_required",
+      reauthRequired: true,
+      updatedAt: "2026-12-14T04:20:00.000Z",
+      availableActions: [
+        {
+          action: "go_offline",
+          enabled: true,
+          riskLevel: "low",
+          requiresConfirmation: true,
+        },
+        {
+          action: "unbind",
+          enabled: true,
+          riskLevel: "high",
+          requiresConfirmation: true,
+          requiresReason: true,
+        },
+      ],
+    };
+
+    ports.overrides.set("listDriverTasksWithMeta", async () => ({
+      items: [],
+      refresh: {
+        generatedAt: "2026-12-14T04:20:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+      matchingSuppressions: [],
+      opsInstructions: [],
+    }));
+    ports.overrides.set("listUnifiedDriverTasksWithMeta", async () => ({
+      items: [taskViewReauth],
+      refresh: {
+        generatedAt: "2026-12-14T04:20:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+      matchingSuppressions: [],
+      opsInstructions: taskViewReauth.opsInstructions,
+    }));
+    ports.overrides.set("getPlatformPresence", async () => ({
+      driverId: ports.settings.driverId,
+      presences: [presenceRecord],
+      adapterStatuses: [],
+      matchingSuppressions: [],
+      opsInstructions: presenceReauthInstructions,
+      refresh: {
+        generatedAt: "2026-12-14T04:20:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+    }));
+
+    // 1. Jobs renders task-level reauth_required instruction
+    const jobsRenderer = await mount(Jobs);
+    expect(visible(jobsRenderer)).toContain("Forwarder sandbox token expired");
+
+    // 2. Trip renders task + platform reauth_required, filters unsupported_noop, and routes go_offline/unbind to /platform-presence
+    ports.params = { taskId: "FWD-reauth-001" };
+    const tripRenderer = await mount(Trip);
+    const tripText = visible(tripRenderer);
+    expect(tripText).toContain("Forwarder sandbox token expired");
+    expect(tripText).toContain("go_offline");
+    expect(tripText).toContain("unbind");
+    expect(tripText).not.toContain("unsupported_noop");
+
+    press(tripRenderer, "go_offline");
+    await flush();
+    expect(ports.router.push).toHaveBeenCalledWith({
+      pathname: "/platform-presence",
+      params: { platformCode: "forwarder_sandbox", action: "go_offline" },
+    });
+
+    press(tripRenderer, "unbind");
+    await flush();
+    expect(ports.router.push).toHaveBeenCalledWith({
+      pathname: "/platform-presence",
+      params: { platformCode: "forwarder_sandbox", action: "unbind" },
+    });
+
+    // 3. Opening PlatformPresence with { platformCode, action: "unbind" } opens confirmation dialog without auto-submitting
+    const unbindSpy = vi.fn(async () => presenceRecord);
+    ports.overrides.set("post", unbindSpy);
+    ports.params = { platformCode: "forwarder_sandbox", action: "unbind" };
+    const presenceRenderer = await mount(Presence);
+    const presenceText = visible(presenceRenderer);
+    expect(presenceText).toContain("解除綁定");
+    expect(presenceText).toContain("確認");
+    expect(unbindSpy).not.toHaveBeenCalled();
   });
 });

@@ -214,6 +214,7 @@ export function DriverMatchingSuppressionBanner({
 export function DriverOpsInstructionList({
   instructions,
   onActionPress,
+  canHandleAction,
   testID = "driver-ops-instruction-list",
 }: {
   instructions: readonly DriverOpsInstruction[] | null | undefined;
@@ -221,6 +222,10 @@ export function DriverOpsInstructionList({
     instruction: DriverOpsInstruction,
     action: ResourceActionDescriptor,
   ) => void;
+  canHandleAction?: (
+    instruction: DriverOpsInstruction,
+    action: ResourceActionDescriptor,
+  ) => boolean;
   testID?: string;
 }) {
   useDriverLocale();
@@ -244,6 +249,11 @@ export function DriverOpsInstructionList({
               : item.severity === "warning"
                 ? "warn"
                 : "info";
+          const renderedActions = onActionPress
+            ? item.availableActions.filter((descriptor) =>
+                canHandleAction ? canHandleAction(item, descriptor) : true,
+              )
+            : [];
           return (
             <Banner
               key={item.instructionId}
@@ -273,9 +283,9 @@ export function DriverOpsInstructionList({
                 </View>
               }
               actions={
-                item.availableActions.length > 0 && onActionPress ? (
+                renderedActions.length > 0 && onActionPress ? (
                   <View style={styles.actionRow}>
-                    {item.availableActions.map((descriptor) => (
+                    {renderedActions.map((descriptor) => (
                       <Btn
                         key={`${item.instructionId}-${descriptor.action}`}
                         theme={driverCanvasTheme}

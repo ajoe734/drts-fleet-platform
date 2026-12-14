@@ -34,6 +34,7 @@ import { PlatformEarningsController } from "../../src/modules/platform-earnings/
 import { PlatformEarningsService } from "../../src/modules/platform-earnings/platform-earnings.service";
 import { PlatformPresenceController } from "../../src/modules/platform-presence/platform-presence.controller";
 import { PlatformPresenceService } from "../../src/modules/platform-presence/platform-presence.service";
+import { RegulatoryRegistryController } from "../../src/modules/regulatory-registry/regulatory-registry.controller";
 import { RegulatoryRegistryService } from "../../src/modules/regulatory-registry/regulatory-registry.service";
 
 function makeDriverIdentity(driverId: string): BootstrapRequestIdentity {
@@ -1010,6 +1011,158 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
       persistedRows = [];
       const withEmptyRows = await service.summary("drv-pres-truth-1");
       expect(withEmptyRows.matchingSuppressions).toEqual([]);
+    });
+
+    it("attaches active matchingSuppression and matchingSuppressions on RegulatoryRegistryController.listDrivers across leave windows and multiple suppressions (R3-E)", async () => {
+      vi.useFakeTimers();
+      const nowIso = "2026-12-14T00:00:00.000Z";
+      const tomorrowIso = "2026-12-15T00:00:00.000Z";
+      const dayAfterTomorrowIso = "2026-12-16T00:00:00.000Z";
+      vi.setSystemTime(new Date(nowIso));
+
+      const capturedQueries: Array<{ text: string; values?: readonly unknown[] }> =
+        [];
+      const leaveDbStub = {
+        isEnabled: () => true,
+        query: vi.fn(async (text: string, values?: readonly unknown[]) => {
+          capturedQueries.push({ text, values });
+          return { rows: [] };
+        }),
+      };
+      const leaveRepo = new DriverLeaveRepository(leaveDbStub as never);
+      await leaveRepo.upsertMatchingSuppression(
+        "safety-op-001",
+        "LV-FUT-001",
+        tomorrowIso,
+        dayAfterTomorrowIso,
+      );
+      const upsert = capturedQueries.find((q) =>
+        q.text.includes("INSERT INTO ops.phase1_driver_matching_suppressions"),
+      )!;
+      const values = upsert.values!;
+      const leaveDbRow = {
+        source_incident_id: String(values[0]),
+        driver_id: String(values[1]),
+        active: true,
+        reason_code: "DRIVER_ON_LEAVE",
+        expires_at: String(values[2]),
+        lifted_at: null,
+        updated_at: nowIso,
+        record: JSON.parse(String(values[3])),
+      };
+      const incidentDbRow = {
+        source_incident_id: "INC-MULTI-1",
+        driver_id: "safety-op-001",
+        active: true,
+        reason_code: "incident_hold",
+        expires_at: "2026-12-20T00:00:00.000Z",
+        lifted_at: null,
+        updated_at: "2026-12-15T06:00:00.000Z",
+        record: {
+          reasonMessage: "Incident hold active",
+          createdAt: "2026-12-15T06:00:00.000Z",
+          createdByActorId: "ops-1",
+          auditId: "aud-inc-multi-1",
+        },
+      };
+      const releasedDbRow = {
+        source_incident_id: "INC-OLD-1",
+        driver_id: "safety-op-001",
+        active: false,
+        reason_code: "incident_hold",
+        expires_at: "2026-12-20T00:00:00.000Z",
+        lifted_at: "2026-12-14T12:00:00.000Z",
+        updated_at: "2026-12-14T12:00:00.000Z",
+        record: {
+          reasonMessage: "Released old hold",
+          createdAt: "2026-12-14T10:00:00.000Z",
+          createdByActorId: "ops-1",
+        },
+      };
+
+      let dbRows: Array<Record<string, unknown>> = [leaveDbRow];
+      const registryRepoStub = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async (driverId?: string) =>
+          !driverId || driverId === "safety-op-001" ? dbRows : [],
+      };
+      const auditService = new AuditNotificationService();
+      const registry = new RegulatoryRegistryService(
+        undefined,
+        auditService,
+        new DriverProfileService(auditService),
+        registryRepoStub as never,
+      );
+      const controller = new RegulatoryRegistryController(registry);
+      const presenceService = new PlatformPresenceService(
+        {
+          isEnabled: () => true,
+          listByDriver: async () => [],
+          hasActiveIncidentHold: async () => false,
+          listDriverMatchingSuppressions: async () =>
+            dbRows
+              .map((row) => parsePersistedSuppressionRow(row as never))
+              .filter((row): row is NonNullable<typeof row> => Boolean(row)),
+        } as never,
+        undefined,
+        { isDriverOnLeave: async () => false } as never,
+      );
+
+      // Before effectiveStart: eligible, no active matchingSuppression
+      const before = await controller.listDrivers();
+      const beforeDriver = before.data.items.find(
+        (d) => d.driverId === "safety-op-001",
+      )!;
+      expect(beforeDriver.dispatchEligible).toBe(true);
+      expect(beforeDriver.matchingSuppression).toBeUndefined();
+
+      // During active leave window (2026-12-15T12:00Z): ineligible + active leave:LV-FUT-001
+      vi.setSystemTime(new Date("2026-12-15T12:00:00.000Z"));
+      const during = await controller.listDrivers();
+      const duringDriver = during.data.items.find(
+        (d) => d.driverId === "safety-op-001",
+      )!;
+      expect(duringDriver.dispatchEligible).toBe(false);
+      expect(duringDriver.matchingSuppression).toMatchObject({
+        suppressionId: "leave:LV-FUT-001",
+        driverId: "safety-op-001",
+        status: "active",
+      });
+      const presenceDuring =
+        await presenceService.summaryForNonDriver("safety-op-001");
+      expect(presenceDuring.matchingSuppressions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            suppressionId: "leave:LV-FUT-001",
+            status: "active",
+          }),
+        ]),
+      );
+
+      // Multiple suppressions (1 released + 2 active): only active ones on matchingSuppressions
+      dbRows = [releasedDbRow, leaveDbRow, incidentDbRow];
+      const multi = await controller.listDrivers();
+      const multiDriver = multi.data.items.find(
+        (d) => d.driverId === "safety-op-001",
+      )!;
+      expect(multiDriver.matchingSuppression).toMatchObject({
+        suppressionId: "incident:INC-MULTI-1",
+        status: "active",
+      });
+      expect(multiDriver.matchingSuppressions).toHaveLength(2);
+      expect(
+        multiDriver.matchingSuppressions?.map((s) => s.suppressionId),
+      ).toEqual(["incident:INC-MULTI-1", "leave:LV-FUT-001"]);
+
+      // After expiry and without incident: eligible again, no active suppression
+      dbRows = [leaveDbRow];
+      vi.setSystemTime(new Date("2026-12-16T01:00:00.000Z"));
+      const after = await controller.listDrivers();
+      const afterDriver = after.data.items.find(
+        (d) => d.driverId === "safety-op-001",
+      )!;
+      expect(afterDriver.dispatchEligible).toBe(true);
+      expect(afterDriver.matchingSuppression).toBeUndefined();
     });
   });
 });

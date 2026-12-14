@@ -4678,6 +4678,8 @@ export interface DriverRegistryRecord {
   retiredAt: string | null;
   profileUpdatedAt: string | null;
   deviceBindings: DriverDeviceBindingSummary[];
+  matchingSuppression?: DriverMatchingSuppression | null;
+  matchingSuppressions?: DriverMatchingSuppression[];
 }
 
 export interface UpdateVehicleComplianceCommand {

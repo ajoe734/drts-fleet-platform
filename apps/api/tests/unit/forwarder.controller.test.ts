@@ -782,6 +782,43 @@ describe("ForwarderController", () => {
           }),
         ]),
       );
+      expect(taskView.data.requiresReauth).toBe(true);
+      expect(taskView.data.opsInstructions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "reauth_required",
+            driverId,
+            platformCode: "forwarder_sandbox",
+            taskId: ingested.mirrorOrderId,
+          }),
+        ]),
+      );
+      const taskViewsList = await controller.listDriverTaskViews(
+        driverIdentity(driverId),
+        undefined,
+        `req-r3d-list-${suffix}`,
+      );
+      expect(taskViewsList.data.opsInstructions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "reauth_required",
+            taskId: ingested.mirrorOrderId,
+            platformCode: "forwarder_sandbox",
+          }),
+        ]),
+      );
+      const listedItem = taskViewsList.data.items.find(
+        (item) => item.taskId === ingested.mirrorOrderId,
+      );
+      expect(listedItem?.opsInstructions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "reauth_required",
+            taskId: ingested.mirrorOrderId,
+            platformCode: "forwarder_sandbox",
+          }),
+        ]),
+      );
       return ingested.mirrorOrderId;
     };
 
@@ -842,5 +879,67 @@ describe("ForwarderController", () => {
         .listAuditLogs()
         .filter((entry) => entry.requestId === "req-r2b-try-reject"),
     ).toEqual([]);
+  });
+
+  it("allows same-ID forwarded order re-dispatch after rejectForwardedOrder via broadcastOrder (R3-C)", async () => {
+    const driverId = "drv-demo-001";
+    const auditNotificationService = new AuditNotificationService();
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+    );
+    const sandboxAdapter = new SandboxAdapter();
+    const forwarderService = new ForwarderService(
+      regulatoryRegistryService,
+      auditNotificationService,
+      [sandboxAdapter],
+    );
+    await forwarderService.onModuleInit();
+
+    const controller = new ForwarderController(
+      forwarderService,
+      auditNotificationService,
+      regulatoryRegistryService,
+    );
+
+    const ingested = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r3c-redispatch`,
+      },
+      "req-r3c-ingest",
+    );
+    await forwarderService.broadcastOrder(
+      ingested.mirrorOrderId,
+      { candidateDriverIds: [driverId] },
+      "req-r3c-bcast-1",
+    );
+    const rejected = await controller.rejectForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverId),
+      { reason: "busy" },
+      "req-r3c-reject",
+    );
+    expect(rejected.data.outcome).toBe("rejected");
+
+    await controller.broadcastOrder(
+      ingested.mirrorOrderId,
+      { candidateDriverIds: [driverId] },
+      "req-r3c-bcast-2",
+    );
+    const view = await controller.getDriverTaskView(
+      ingested.mirrorOrderId,
+      driverIdentity(driverId),
+      undefined,
+      "req-r3c-view-2",
+    );
+    expect(view.data.localStatus).toBe("broadcasted");
+    expect(view.data.availableActions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ action: "accept", enabled: true }),
+        expect.objectContaining({ action: "reject", enabled: true }),
+      ]),
+    );
   });
 });

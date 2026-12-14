@@ -2101,8 +2101,32 @@ export default function JobsScreen() {
       <DriverMatchingSuppressionBanner suppressions={matchingSuppressions} />
       <DriverOpsInstructionList
         instructions={opsInstructions}
-        onActionPress={(instruction) => {
-          if (instruction.taskId) {
+        canHandleAction={(instruction, descriptor) =>
+          (Boolean(instruction.platformCode) &&
+            (descriptor.action === "reauth" ||
+              descriptor.action === "go_offline" ||
+              descriptor.action === "go_online" ||
+              descriptor.action === "bind" ||
+              descriptor.action === "unbind")) ||
+          Boolean(instruction.taskId || instruction.platformCode)
+        }
+        onActionPress={(instruction, descriptor) => {
+          if (
+            instruction.platformCode &&
+            (descriptor.action === "reauth" ||
+              descriptor.action === "go_offline" ||
+              descriptor.action === "go_online" ||
+              descriptor.action === "bind" ||
+              descriptor.action === "unbind")
+          ) {
+            router.push({
+              pathname: "/platform-presence",
+              params: {
+                platformCode: instruction.platformCode,
+                action: descriptor.action,
+              },
+            });
+          } else if (instruction.taskId) {
             openTripWorkspace(instruction.taskId);
           } else if (instruction.platformCode) {
             router.push("/platform-presence");

@@ -571,6 +571,30 @@ function getOptionalFocusEffect(): (effect: () => void | (() => void)) => void {
 
 const useOptionalFocusEffect = getOptionalFocusEffect();
 
+function useOptionalLocalSearchParams(): {
+  platformCode?: string | string[];
+  action?: string | string[];
+} {
+  try {
+    const candidate = (ExpoRouter as Record<string, unknown>)[
+      "useLocalSearchParams"
+    ];
+    if (typeof candidate === "function") {
+      return (
+        (
+          candidate as () => {
+            platformCode?: string | string[];
+            action?: string | string[];
+          }
+        )() ?? {}
+      );
+    }
+  } catch {
+    // Tests that mock expo-router without useLocalSearchParams fall back cleanly.
+  }
+  return {};
+}
+
 function getDataSourceLabel(source: string): string | null {
   switch (source) {
     case "live":
@@ -2634,6 +2658,58 @@ export default function PlatformPresenceScreen() {
 
   const handleGoOffline = (item: EnrichedPresence) =>
     openActionConfirmation(item, "go_offline", false);
+
+  const routeParams = useOptionalLocalSearchParams();
+  const requestedPlatformCode = Array.isArray(routeParams.platformCode)
+    ? routeParams.platformCode[0]
+    : routeParams.platformCode;
+  const requestedPlatformAction = Array.isArray(routeParams.action)
+    ? routeParams.action[0]
+    : routeParams.action;
+  const handledRouteActionRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const normalizedPlatform = requestedPlatformCode?.trim();
+    const normalizedAction = requestedPlatformAction?.trim();
+    if (!normalizedPlatform || !normalizedAction) {
+      handledRouteActionRef.current = null;
+      return;
+    }
+    const routeActionKey = `${normalizedPlatform}:${normalizedAction}`;
+    if (handledRouteActionRef.current === routeActionKey) {
+      return;
+    }
+    const targetItem = enrichedPresences.find(
+      (item) => item.record.platformCode === normalizedPlatform,
+    );
+    if (!targetItem) {
+      return;
+    }
+    if (normalizedAction === "reauth") {
+      const reauthAction = getRecordAction(targetItem.record, "reauth");
+      if (reauthAction?.enabled && targetItem.reauthUrl) {
+        handledRouteActionRef.current = routeActionKey;
+        void handleReauth(targetItem);
+      }
+      return;
+    }
+    if (
+      normalizedAction === "bind" ||
+      normalizedAction === "unbind" ||
+      normalizedAction === "go_online" ||
+      normalizedAction === "go_offline"
+    ) {
+      const liveAction = getRecordAction(targetItem.record, normalizedAction);
+      if (liveAction?.enabled) {
+        handledRouteActionRef.current = routeActionKey;
+        openActionConfirmation(
+          targetItem,
+          normalizedAction,
+          Boolean(liveAction.requiresReason),
+        );
+      }
+    }
+  }, [enrichedPresences, requestedPlatformCode, requestedPlatformAction]);
 
   if (!isProvisioned) {
     return <Redirect href="/onboarding" />;

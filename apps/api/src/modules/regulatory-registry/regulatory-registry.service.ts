@@ -5419,6 +5419,20 @@ export class RegulatoryRegistryService
       supportedServiceBuckets: [...driver.supportedServiceBuckets],
       eligibilityBlockedReasons: [...driver.eligibilityBlockedReasons],
       deviceBindings: driver.deviceBindings.map((binding) => ({ ...binding })),
+      ...(driver.matchingSuppression !== undefined
+        ? {
+            matchingSuppression: driver.matchingSuppression
+              ? { ...driver.matchingSuppression }
+              : null,
+          }
+        : {}),
+      ...(driver.matchingSuppressions !== undefined
+        ? {
+            matchingSuppressions: driver.matchingSuppressions.map((item) => ({
+              ...item,
+            })),
+          }
+        : {}),
     };
   }
 
@@ -5440,6 +5454,27 @@ export class RegulatoryRegistryService
       this.computeDriverEligibilityBlockedReasons(candidate);
     if (this.hasActiveMatchingSuppression(driver.driverId, referenceDateMs))
       eligibilityBlockedReasons.push("incident_matching_suppression");
+    const activeSuppressions = this.getPublicMatchingSuppressions(
+      driver.driverId,
+      "ops",
+      referenceDateMs,
+    )
+      .filter((item) => item.status === "active")
+      .sort((left, right) => {
+        if (
+          left.reason === "incident_hold" &&
+          right.reason !== "incident_hold"
+        ) {
+          return -1;
+        }
+        if (
+          left.reason !== "incident_hold" &&
+          right.reason === "incident_hold"
+        ) {
+          return 1;
+        }
+        return right.createdAt.localeCompare(left.createdAt);
+      });
 
     return {
       ...candidate,
@@ -5450,6 +5485,12 @@ export class RegulatoryRegistryService
       deviceBindings: profile
         ? profile.deviceBindings.map((binding) => ({ ...binding }))
         : [],
+      ...(activeSuppressions.length > 0
+        ? {
+            matchingSuppression: activeSuppressions[0]!,
+            matchingSuppressions: activeSuppressions,
+          }
+        : {}),
     };
   }
 

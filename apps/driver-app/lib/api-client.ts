@@ -102,6 +102,11 @@ let hydrationPromise: Promise<void> | null = null;
 let refreshPromise: Promise<DriverDeviceProvisioningSession> | null = null;
 let provisionedSession: DriverDeviceProvisioningSession | null = null;
 let driverIdentityIssue: string | null = null;
+let driverSessionEpoch = 0;
+
+export function getDriverSessionEpoch(): number {
+  return driverSessionEpoch;
+}
 
 /**
  * `session_ended`: the session expired or was revoked (automatic sign-out);
@@ -143,15 +148,20 @@ function applySession(
   session: DriverDeviceProvisioningSession | null,
   options?: { resetEpoch?: boolean },
 ) {
+  const previousDriverId =
+    provisionedSession?.driverId ?? DEV_DRIVER_ID ?? null;
+  const nextDriverId = session?.driverId ?? DEV_DRIVER_ID ?? null;
+  if (options?.resetEpoch || nextDriverId !== previousDriverId) {
+    driverSessionEpoch += 1;
+  }
   provisionedSession = session;
   client = session
     ? createDriverBearerClient(API_URL, session.accessToken)
     : DEV_DRIVER_ID
       ? createDriverClient(API_URL, DEV_DRIVER_ID)
       : null;
-  const driverId = session?.driverId ?? DEV_DRIVER_ID ?? null;
-  setDriverLocaleOwner(driverId);
-  setDriverJobsCacheSession(driverId, options);
+  setDriverLocaleOwner(nextDriverId);
+  setDriverJobsCacheSession(nextDriverId, options);
 }
 
 function setDriverIdentityIssue(message: string | null) {

@@ -867,17 +867,43 @@ export default async function DriverDetailPage({
     openDriverIncidents.find((incident) => incident.severity === "critical") ??
     null;
   const sosActive = Boolean(sosIncident);
+  const nowMs = Date.now();
+  const isDriverSuppressionActive = (
+    suppression: DriverMatchingSuppression | null | undefined,
+  ): suppression is DriverMatchingSuppression => {
+    if (
+      !suppression ||
+      suppression.driverId !== driverId ||
+      suppression.status !== "active" ||
+      suppression.releasedAt
+    ) {
+      return false;
+    }
+    if (suppression.expiresAt) {
+      const expiresMs = Date.parse(suppression.expiresAt);
+      if (!Number.isNaN(expiresMs) && expiresMs <= nowMs) {
+        return false;
+      }
+    }
+    return true;
+  };
   const suppressionIncident =
-    driverIncidents.find(
-      (incident) => readSuppression(incident)?.status === "active",
+    driverIncidents.find((incident) =>
+      isDriverSuppressionActive(readSuppression(incident)),
     ) ?? null;
   const presenceActiveSuppression =
-    presenceSummary?.matchingSuppressions?.find(
-      (suppression) => suppression.status === "active",
-    ) ?? null;
+    presenceSummary?.matchingSuppressions?.find(isDriverSuppressionActive) ??
+    null;
+  const registryActiveSuppression =
+    (driver.matchingSuppressions?.find(isDriverSuppressionActive) ??
+      (isDriverSuppressionActive(driver.matchingSuppression)
+        ? driver.matchingSuppression
+        : null)) ||
+    null;
   const activeSuppression: DriverMatchingSuppression | null =
     (suppressionIncident ? readSuppression(suppressionIncident) : null) ??
-    presenceActiveSuppression;
+    presenceActiveSuppression ??
+    registryActiveSuppression;
   const suppressionIncidentId =
     (activeSuppression?.suppressionId.startsWith("incident:")
       ? activeSuppression.suppressionId.slice("incident:".length)
