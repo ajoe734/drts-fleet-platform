@@ -2,10 +2,12 @@ import { spawnSync } from "node:child_process";
 import { expect, test } from "vitest";
 
 const expectedTests = 43;
+// Match the standalone suite deadline, including all isolated CLI invocations.
+const suiteTimeoutMs = 30_000;
 
 test(
   `runs all ${expectedTests} offline SIP no-return evidence checks`,
-  { timeout: 20_000 },
+  { timeout: suiteTimeoutMs + 5_000 },
   () => {
     // Keep the suite in the bounded process so a timeout leaves no test worker.
     const result = spawnSync(
@@ -20,7 +22,7 @@ test(
         cwd: new URL(".", import.meta.url),
         env: {},
         encoding: "utf8",
-        timeout: 15_000,
+        timeout: suiteTimeoutMs,
         killSignal: "SIGKILL",
       },
     );
