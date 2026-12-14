@@ -36,14 +36,16 @@ function events() {
 // Substitute the browser and HTTP boundary only. The real helper, response
 // predicate, Playwright matchers and order/job assertions run in Vitest.
 function workspace(...reads: (ReturnType<typeof reply> | Error)[]) {
-  const get = vi.fn(
-    async (url: string, _options: Parameters<Page["request"]["get"]>[1]) => {
-      const read = reads.shift();
-      if (!read) throw new Error("Unexpected GET " + url);
-      if (read instanceof Error) throw read;
-      return read;
-    },
-  );
+  const get = vi.fn<
+    (
+      ...args: Parameters<Page["request"]["get"]>
+    ) => Promise<ReturnType<typeof reply>>
+  >(async (url) => {
+    const read = reads.shift();
+    if (!read) throw new Error("Unexpected GET " + url);
+    if (read instanceof Error) throw read;
+    return read;
+  });
   const post = {
     url: () => `${origin}/control-plane-proxy/orders/${orderId}/dispatch`,
     status: () => 201,
@@ -89,7 +91,8 @@ function workspace(...reads: (ReturnType<typeof reply> | Error)[]) {
 }
 
 it("records each GET and the same-order result after one create click", async () => {
-  const w = workspace(reply(order), tasks, reply(order));
+  const list = reply({ items: [{ ...job, order_id: "other-order" }, job] });
+  const w = workspace(reply(order), list, reply(order));
   await expect(w.run()).resolves.toMatchObject({
     orderId,
     dispatchJobId: job.dispatch_job_id,
@@ -107,7 +110,7 @@ it("records each GET and the same-order result after one create click", async ()
       maxRetries: 0,
       headers: { connection: "close", "x-request-id": expect.any(String) },
     });
-    return options!.headers!["x-request-id"];
+    return options?.headers?.["x-request-id"];
   });
   expect(new Set(ids).size).toBe(3);
   const reads = events();
@@ -153,23 +156,22 @@ it("attributes socket reuse to the matching GET even when parallel reads reset",
         throw reset();
       });
   }
-  const failures = await Promise.all(
-    [a, b].map((w) => w.run().catch((error: Error) => error)),
+  await Promise.all(
+    [a, b].map(async (w) => {
+      const failure = await w.run().catch((error: Error) => error);
+      if (!(failure instanceof Error))
+        throw new Error("expected readback failure");
+      expect(JSON.parse(failure.message)).toMatchObject({
+        stage: "dispatch-tasks",
+        status: null,
+        code: "ECONNRESET",
+        reusedSocket: w === a,
+        sincePreviousReadMs: expect.any(Number),
+      });
+      expect(w.click).toHaveBeenCalledTimes(1);
+      expect(w.get).toHaveBeenCalledTimes(2);
+    }),
   );
-  for (const [i, w] of [a, b].entries()) {
-    const failure = failures[i];
-    if (!(failure instanceof Error))
-      throw new Error("expected readback failure");
-    expect(JSON.parse(failure.message)).toMatchObject({
-      stage: "dispatch-tasks",
-      status: null,
-      code: "ECONNRESET",
-      reusedSocket: i === 0,
-      sincePreviousReadMs: expect.any(Number),
-    });
-    expect(w.click).toHaveBeenCalledTimes(1);
-    expect(w.get).toHaveBeenCalledTimes(2);
-  }
   expect(new Set(ids).size).toBe(2);
   expect(starts.hasSubscribers).toBe(subscribedBefore);
   const output = JSON.stringify(events());
@@ -283,6 +285,7 @@ it("does not replay a failed create click or read any post-dispatch data", async
 
 it.each([
   [reply({ items: [] }), reply(order)],
+  [reply({ items: [{ ...job, order_id: "other-order" }] }), reply(order)],
   [reply({ items: [job, job] }), reply(order)],
   [tasks, reply({ ...order, order_id: "different" })],
   [tasks, reply({ ...order, order_no: "changed" })],
