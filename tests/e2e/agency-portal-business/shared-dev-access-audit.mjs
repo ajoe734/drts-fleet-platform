@@ -136,6 +136,10 @@ const PERSISTENCE_REPORT_JOB_STATUSES = [
   "failed",
   "expired",
 ];
+// ReportJobRecord.format (packages/contracts/src/index.ts:6323-6332) is
+// required on the real record; a multi-taxi trip export job is always
+// rendered as csv (reporting-filing.service.ts hardcodes it on creation).
+const PERSISTENCE_MULTI_TAXI_JOB_FORMAT = "csv";
 const ALLOWED_PERSISTENCE_EVIDENCE_KEYS = new Set([
   "runtimeSha",
   "runtime_sha",
@@ -175,6 +179,7 @@ const ALLOWED_PERSISTENCE_JOB_KEYS = new Set([
   "jobType",
   "job_type",
   "status",
+  "format",
   "createdAt",
   "created_at",
   "updatedAt",
@@ -549,16 +554,18 @@ const PHONE_EXT_SUFFIX =
   "(?:[\\s._/-]*(?:\\([\\s._/-]*(?:ext\\.?|x|#|分機|轉)[\\s.:_/-]*\\d{1,8}[\\s._/-]*\\)|(?:ext\\.?|x|#|分機|轉)[\\s.:_/-]*\\d{1,8}))?";
 const PHONE_END_BOUNDARY = `${PHONE_EXT_SUFFIX}(?![0-9A-Za-z])`;
 // Excludes a date token from phone-digit masking when it is immediately
-// preceded by what looks like a landline area code + separator (e.g. the
-// "02-" in "02-2026-11-20"): that shape is a plausible real landline number
-// whose trailing 8 digits happen to parse as a calendar date, so it must stay
-// intact for TAIWAN_LANDLINE_RE to still see all of its digits. A bare date
-// with no such lead-in (e.g. "2026-04-01-00001") is still masked.
+// preceded by what looks like a landline area code + separator, in either
+// local form (the "02-" in "02-2026-11-20") or international form (the
+// "886-2-" in "886-2-2026-11-20"): both shapes are plausible real landline
+// numbers whose trailing 8 digits happen to parse as a calendar date, so
+// they must stay intact for TAIWAN_LANDLINE_RE to still see all of its
+// digits. A bare date with no such lead-in (e.g. "2026-04-01-00001") is
+// still masked.
 const ISO_DATE_TOKEN_RE =
-  /(?<![0-9])(?<!0[2-8][\s._()/-]{0,4})(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![0-9])/g;
+  /(?<![0-9])(?<!0[2-8][\s._()/-]{0,4})(?<!(?:00)?886[\s._()/-]{0,4}0?[2-8][\s._()/-]{0,4})(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![0-9])/g;
 const PHONE_START_BOUNDARY = "(?:(?<![0-9A-Za-z])|(?<=[Tt][Ee][Ll][.:]?))";
 const TAIWAN_MOBILE_RE = new RegExp(
-  `(?:(?<![0-9A-Za-z])(?:(?:00)?886${PHONE_SEP_OR_PAREN}0?9|09)|\\(09)(?:${PHONE_SEP_OR_PAREN}\\d){8}${PHONE_END_BOUNDARY}`,
+  `(?:${PHONE_START_BOUNDARY}(?:(?:00)?886${PHONE_SEP_OR_PAREN}0?9|09)|\\(09)(?:${PHONE_SEP_OR_PAREN}\\d){8}${PHONE_END_BOUNDARY}`,
   "i",
 );
 const INTL_PHONE_RE = new RegExp(
@@ -589,6 +596,26 @@ function snakeToCamel(key) {
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+// Resolves a single logical field from a set of candidate alias keys
+// (snake_case, camelCase, or other recognized names), rejecting the field
+// outright when two or more present keys disagree rather than silently
+// preferring whichever alias happens to be checked first.
+function resolveConflictFreeAlias(identity, keys) {
+  let value = null;
+  let sawKey = false;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(identity, key)) continue;
+    const candidate = readOptionalString(identity[key]);
+    if (candidate === null) continue;
+    if (sawKey && candidate !== value) {
+      return { conflict: true, value: null };
+    }
+    value = candidate;
+    sawKey = true;
+  }
+  return { conflict: false, value };
 }
 
 function readOptionalString(value) {
@@ -974,28 +1001,39 @@ export function extractProvenRequestId({
 
 export function extractDeidentifiedRoleBinding(role, identity) {
   if (!isPlainObject(identity)) return null;
-  const agencyId = readOptionalString(identity.agency_id ?? identity.agencyId);
-  const principalId = readOptionalString(
-    identity.principal_id ??
-      identity.principalId ??
-      identity.actor_id ??
-      identity.actorId,
+  const agencyIdRes = readDualField(identity, "agencyId", "agency_id");
+  const membershipIdRes = readDualField(
+    identity,
+    "membershipId",
+    "membership_id",
   );
-  const membershipId = readOptionalString(
-    identity.membership_id ?? identity.membershipId,
-  );
-  const sessionId = readOptionalString(
-    identity.session_id ?? identity.sessionId,
-  );
+  const sessionIdRes = readDualField(identity, "sessionId", "session_id");
+  // principalId additionally accepts actor_id/actorId (RequestIdentity
+  // shape), so a plain dual-field check cannot see a conflict between e.g.
+  // principal_id and actorId; resolve all four aliases together instead.
+  const principalIdResolved = resolveConflictFreeAlias(identity, [
+    "principal_id",
+    "principalId",
+    "actor_id",
+    "actorId",
+  ]);
+  if (
+    agencyIdRes.conflict ||
+    membershipIdRes.conflict ||
+    sessionIdRes.conflict ||
+    principalIdResolved.conflict
+  ) {
+    return null;
+  }
   const roles = (Array.isArray(identity.roles) ? identity.roles : []).filter(
     (entry) => typeof entry === "string" && /^agency_[a-z0-9_]+$/.test(entry),
   );
   const binding = {
     role,
-    agencyId,
-    principalId,
-    membershipId,
-    sessionId,
+    agencyId: readOptionalString(agencyIdRes.value),
+    principalId: principalIdResolved.value,
+    membershipId: readOptionalString(membershipIdRes.value),
+    sessionId: readOptionalString(sessionIdRes.value),
     roles,
   };
   assertNoSensitiveReceiptFields(binding);
@@ -1580,6 +1618,9 @@ function projectReceiptOperation(op) {
   if (typeof op.agencyId !== "string" || !SAFE_ID_RE.test(op.agencyId)) {
     throw new Error("invalid-agency-id");
   }
+  if (readDualField(op, "agencyId", "agency_id").conflict) {
+    throw new Error("invalid-agency-id");
+  }
   if (!AGENCY_ACCESS_LOG_ACTIONS.includes(op.action)) {
     throw new Error("invalid-operation-action");
   }
@@ -1656,6 +1697,11 @@ function projectReceiptOperation(op) {
     ) {
       throw new Error("invalid-operation-request-id-provenance");
     }
+  }
+  if (
+    readDualField(op, "requestIdProvenance", "request_id_provenance").conflict
+  ) {
+    throw new Error("invalid-operation-request-id-provenance");
   }
   if (op.observedAt !== undefined && op.observedAt !== null) {
     if (parseIsoMs(op.observedAt) === null) {
@@ -2540,15 +2586,19 @@ function inspectRoleBinding(roleName, binding, expectedAgencyId) {
     }
   }
 
-  if (
-    Object.prototype.hasOwnProperty.call(binding, "principal_id") &&
-    binding.principal_id !== binding.principalId
-  ) {
-    return {
-      state: "invalid",
-      reason: `invalid-${roleName}-role-binding`,
-      binding: null,
-    };
+  for (const [camelKey, snakeKey] of [
+    ["agencyId", "agency_id"],
+    ["principalId", "principal_id"],
+    ["membershipId", "membership_id"],
+    ["sessionId", "session_id"],
+  ]) {
+    if (readDualField(binding, camelKey, snakeKey).conflict) {
+      return {
+        state: "invalid",
+        reason: `invalid-${roleName}-role-binding`,
+        binding: null,
+      };
+    }
   }
   const principalId = readOptionalString(binding.principalId);
   const membershipId = readOptionalString(binding.membershipId);
@@ -2630,6 +2680,9 @@ function validateOperationExpectations(
     ) {
       return "operation-agency-mismatch";
     }
+  }
+  if (readDualField(op, "agencyId", "agency_id").conflict) {
+    return "operation-agency-mismatch";
   }
   if (!AGENCY_ACCESS_LOG_ACTIONS.includes(op.action)) {
     return "invalid-operation-action";
@@ -3004,6 +3057,11 @@ function validateOperationExpectations(
     if (INVALID_REQUEST_ID_PROVENANCES.has(op.requestIdProvenance)) {
       return "operation-request-id-provenance-invalid";
     }
+  }
+  if (
+    readDualField(op, "requestIdProvenance", "request_id_provenance").conflict
+  ) {
+    return "invalid-operation-request-id-provenance";
   }
 
   if (
@@ -3751,6 +3809,16 @@ function evaluatePersistenceEvidence({
       job.status !== undefined &&
       (typeof job.status !== "string" ||
         !PERSISTENCE_REPORT_JOB_STATUSES.includes(job.status))
+    ) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "invalid-persistence-job-entry",
+      };
+    }
+    if (
+      job.format !== undefined &&
+      job.format !== PERSISTENCE_MULTI_TAXI_JOB_FORMAT
     ) {
       return {
         status: "fail",
@@ -5782,6 +5850,14 @@ export function evaluateAgencyAccessAuditEvidence({
     ) {
       return buildFail("invalid-audit-evidence-contract");
     }
+    // `total` is the page's pre-pagination count; it can never be lower than
+    // the number of records this same page actually returned.
+    if (
+      typeof auditEvidence.total === "number" &&
+      auditEvidence.total < auditEvidence.records.length
+    ) {
+      return buildFail("invalid-audit-evidence-contract");
+    }
     const isAuditReadbackIncomplete =
       auditEvidence.truncated === true ||
       auditEvidence.complete === false ||
@@ -6441,6 +6517,21 @@ export function evaluateAgencyAccessAuditEvidence({
               });
               continue;
             }
+          }
+          // A page short of `total` (or explicitly marked truncated/
+          // incomplete) cannot prove this request-id's record is absent: it
+          // may simply be on a page this readback did not include.
+          if (isAuditReadbackIncomplete) {
+            anyPending = true;
+            firstPendingReason ??= "audit-log-readback-truncated";
+            operationResults.push({
+              operationKey: opKey,
+              role: op.role,
+              action: op.action,
+              status: "pending",
+              reason: "audit-log-readback-truncated",
+            });
+            continue;
           }
           anyFailed = true;
           firstFailReason ??= "missing-audit-record-for-request-id";

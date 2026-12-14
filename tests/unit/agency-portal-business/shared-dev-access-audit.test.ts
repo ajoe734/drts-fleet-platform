@@ -25,6 +25,7 @@ import {
 } from "../../../apps/api/src/modules/agency-access/agency-access-audit.service";
 import { AgencyAccessLogRepository } from "../../../apps/api/src/modules/agency-access/agency-access-log.repository";
 import { toMeta } from "../../../apps/api/src/modules/agency-access/agency-portal.controller";
+import { ReportingFilingRepository } from "../../../apps/api/src/modules/reporting-filing/reporting-filing.repository";
 
 const { launchMock, playwrightExpectMock } = vi.hoisted(() => {
   const expectFn = vi.fn((target: Record<string, unknown>) => ({
@@ -10521,6 +10522,632 @@ describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
       expect(
         findSensitiveReceiptLeaks({ expectedFilter: { orderId: safeId } }),
       ).toEqual([]);
+    }
+  });
+
+  it("Round-16 Finding 1: rejects a TEL-labelled mobile number and an international-country-code date-tail-shaped landline across leaks/receipts/fixtures/exportRecord/save while preserving safe date-prefixed IDs", async () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r16-f1-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const telMobileOrIntlDateTailMarkers = [
+      "SYNTHETIC_PASSENGER_NAME-TEL0912-345-678",
+      "SYNTHETIC_PASSENGER_NAME-886-2-2026-11-20",
+    ];
+    for (const marker of telMobileOrIntlDateTailMarkers) {
+      expect(
+        findSensitiveReceiptLeaks({ expectedFilter: { orderId: marker } }),
+      ).toEqual([{ path: "expectedFilter.orderId", kind: "phone-pattern" }]);
+
+      const okMatrix = structuredClone(buildPositiveMatrix());
+      const j0 = okMatrix.persistenceEvidence.jobs[0]!;
+      okMatrix.operations[4]!.expectedFilter = { orderId: marker };
+      okMatrix.auditEvidence.records[4]!.filter = { orderId: marker };
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: okMatrix.operations[6]!.expectedFilter,
+          operations: okMatrix.operations.slice(4),
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+      for (const res of Object.values(runBoth(okMatrix))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "sensitive-field-detected-in-receipt",
+        });
+        expect(JSON.stringify(res)).not.toContain(marker);
+      }
+
+      const errMatrix = structuredClone(buildPositiveMatrix());
+      errMatrix.operations[5]!.expectedFilter = {
+        month: "2099-13",
+        orderId: marker,
+      };
+      errMatrix.auditEvidence.records[5]!.filter = {
+        month: "2099-13",
+        orderId: marker,
+      };
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: errMatrix.operations[6]!.expectedFilter,
+          operations: errMatrix.operations.slice(4),
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+      for (const res of Object.values(runBoth(errMatrix))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "sensitive-field-detected-in-receipt",
+        });
+        expect(JSON.stringify(res)).not.toContain(marker);
+      }
+
+      expect(() =>
+        validateSingleFixture({
+          agencyId: AGENCY_ID,
+          recordId: SCOPE.recordId,
+          orderId: marker,
+          tripId: SCOPE.tripId,
+          serviceDate: "2026-11-19",
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+
+      const originalCwd = process.cwd();
+      const saveTmp = mkdtempSync(join(tmpdir(), "r16-save-"));
+      try {
+        process.chdir(saveTmp);
+        expect(() =>
+          saveTripRecordReceipt("trip-record", {
+            checks: [{ expectedFilter: { orderId: marker } }],
+          }),
+        ).toThrow("sensitive-field-detected-in-receipt");
+      } finally {
+        process.chdir(originalCwd);
+        rmSync(saveTmp, { recursive: true, force: true });
+      }
+    }
+
+    for (const probeMarker of telMobileOrIntlDateTailMarkers) {
+      const taintedFixture = {
+        agencyId: AGENCY_ID,
+        recordId: SCOPE.recordId,
+        orderId: probeMarker,
+        tripId: SCOPE.tripId,
+      };
+      await expect(
+        exportRecord(
+          createExportPageStub({ role: "viewer" }),
+          "viewer",
+          {
+            origin: "https://fixture.invalid",
+            runtimeSha: RUNTIME_SHA,
+            fixture: taintedFixture,
+          },
+          { record_id: SCOPE.recordId },
+          playwrightExpectMock,
+        ),
+      ).rejects.toThrow("sensitive-field-detected-in-receipt");
+
+      const taintedCsvBytes = Buffer.from(
+        "recordId,orderId,tripId,routeSource,collectedFareMinor,paymentStatus,tollMinor,retainUntil\r\n" +
+          `${SCOPE.recordId},${probeMarker},${SCOPE.tripId},driver_gps,25000,captured,0,2030-01-01T00:00:00Z\r\n`,
+        "utf8",
+      );
+      const taintedManifestHash = createHash("sha256")
+        .update(taintedCsvBytes)
+        .digest("hex");
+      await expect(
+        exportRecord(
+          createExportPageStub({
+            role: "exporter",
+            previewPayload: {
+              scope: {
+                record_id: SCOPE.recordId,
+                order_id: probeMarker,
+                trip_id: SCOPE.tripId,
+              },
+              record_count: 1,
+              format: "csv",
+              purpose_required: true,
+              previewed_at: new Date().toISOString(),
+            },
+            statusPayloads: [
+              {
+                job_id: "JOB-synth-1",
+                status: "completed",
+                scope: {
+                  record_id: SCOPE.recordId,
+                  order_id: probeMarker,
+                  trip_id: SCOPE.tripId,
+                },
+                purpose:
+                  "Authorized shared-dev synthetic same-trip R11 acceptance",
+                record_count: 1,
+                requested_by_actor_id: EXPORTER_BINDING.principalId,
+                agency_id: AGENCY_ID,
+                download_available: true,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+            ],
+            csvBytes: taintedCsvBytes,
+            manifestHash: taintedManifestHash,
+          }),
+          "exporter",
+          {
+            origin: "https://fixture.invalid",
+            runtimeSha: RUNTIME_SHA,
+            fixture: taintedFixture,
+          },
+          {
+            record_id: SCOPE.recordId,
+            order_id: probeMarker,
+            trip_id: SCOPE.tripId,
+            route: { source: "driver_gps" },
+            collected_fare_minor: 25000,
+            payment_status: "captured",
+            toll_minor: 0,
+            retain_until: "2030-01-01T00:00:00Z",
+          },
+          playwrightExpectMock,
+          EXPORTER_BINDING,
+        ),
+      ).rejects.toThrow("sensitive-field-detected-in-receipt");
+    }
+
+    // Preserve safe date-prefixed IDs with no phone or intl-country-code lead-in
+    for (const safeId of [
+      "order_synth_01",
+      "req-2026-04-01-001-01",
+      "2026-04-01-00001",
+      "req-2026-04-15-00001",
+    ]) {
+      expect(
+        findSensitiveReceiptLeaks({ expectedFilter: { orderId: safeId } }),
+      ).toEqual([]);
+    }
+  });
+
+  it("Round-16 Finding 2: treats a request-id missing from a short page of the real AgencyAccessLogRepository readback as pending, not a definite missing record, while still rejecting a total below the records actually read", async () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r16-f2-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const base = buildPositiveMatrix();
+    const originalRecords = base.auditEvidence.records;
+    const repo = new AgencyAccessLogRepository();
+    vi.useFakeTimers();
+    try {
+      for (const { accessId, occurredAt, ...rest } of originalRecords) {
+        void accessId;
+        vi.setSystemTime(new Date(occurredAt));
+        await repo.append(rest);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Page 1 of 2 (pageSize 11 of 12 total) omits only the oldest record
+    // (req-v-preview); page 2 holds it exclusively.
+    const page1 = await repo.list({
+      agencyId: AGENCY_ID,
+      page: 1,
+      pageSize: 11,
+    });
+    const page2 = await repo.list({
+      agencyId: AGENCY_ID,
+      page: 2,
+      pageSize: 11,
+    });
+    expect(page1.items).toHaveLength(11);
+    expect(page2.items).toHaveLength(1);
+    expect(page1.total).toBe(12);
+    expect(page2.items[0]?.requestId).toBe("req-v-preview");
+    expect(page1.items.some((rec) => rec.requestId === "req-v-preview")).toBe(
+      false,
+    );
+
+    for (const shortPageAuditEvidence of [
+      { records: page1.items, total: page1.total },
+      { records: page1.items, total: page1.total, truncated: true },
+      { records: page1.items, total: page1.total, complete: false },
+    ]) {
+      const d = structuredClone(base);
+      const auditEvidence = d.auditEvidence as unknown as Record<
+        string,
+        unknown
+      >;
+      auditEvidence.records = shortPageAuditEvidence.records;
+      auditEvidence.total = shortPageAuditEvidence.total;
+      if (shortPageAuditEvidence.truncated !== undefined) {
+        auditEvidence.truncated = shortPageAuditEvidence.truncated;
+      }
+      if (shortPageAuditEvidence.complete !== undefined) {
+        auditEvidence.complete = shortPageAuditEvidence.complete;
+      }
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "pending",
+          reason: "audit-log-readback-truncated",
+        });
+      }
+    }
+
+    // Merging both pages recovers the full, correlatable 12 records.
+    const merged = structuredClone(base);
+    merged.auditEvidence.records = [...page1.items, ...page2.items];
+    (merged.auditEvidence as unknown as Record<string, unknown>).total = 12;
+    for (const res of Object.values(runBoth(merged))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+      });
+    }
+
+    // A merge that duplicates an access id is still rejected.
+    const mergedDuplicate = structuredClone(base);
+    mergedDuplicate.auditEvidence.records = [
+      ...page1.items,
+      ...page2.items,
+      page2.items[0]!,
+    ];
+    (
+      mergedDuplicate.auditEvidence as unknown as Record<string, unknown>
+    ).total = 13;
+    for (const res of Object.values(runBoth(mergedDuplicate))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "duplicate-audit-access-id",
+      });
+    }
+
+    // A declared total below the records actually read is a contract
+    // violation, not a pass: `total` can never undercount this same page.
+    const underclaimedTotal = structuredClone(base);
+    underclaimedTotal.auditEvidence.records = [...page1.items, ...page2.items];
+    (
+      underclaimedTotal.auditEvidence as unknown as Record<string, unknown>
+    ).total = 0;
+    for (const res of Object.values(runBoth(underclaimedTotal))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "invalid-audit-evidence-contract",
+      });
+    }
+  });
+
+  it("Round-16 Finding 3: rejects a conflicting snake_case/camelCase role-identity alias before extraction and before projection, while preserving legitimate single-sourced identities and a nullable session", async () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r16-f3-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const base = buildPositiveMatrix();
+    const exporterIdentity = {
+      realm: "agency",
+      actor_type: "agency_user",
+      agency_id: AGENCY_ID,
+      principal_id: EXPORTER_BINDING.principalId,
+      membership_id: EXPORTER_BINDING.membershipId,
+      session_id: EXPORTER_BINDING.sessionId,
+      roles: EXPORTER_BINDING.roles,
+    };
+
+    // A legitimate, single-sourced identity still extracts cleanly.
+    expect(
+      extractDeidentifiedRoleBinding("exporter", exporterIdentity),
+    ).toEqual({
+      role: "exporter",
+      agencyId: AGENCY_ID,
+      principalId: EXPORTER_BINDING.principalId,
+      membershipId: EXPORTER_BINDING.membershipId,
+      sessionId: EXPORTER_BINDING.sessionId,
+      roles: EXPORTER_BINDING.roles,
+    });
+
+    // A nullable/absent session is preserved as null, not rejected.
+    const { session_id: omittedSessionId, ...identityWithoutSession } =
+      exporterIdentity;
+    void omittedSessionId;
+    expect(
+      extractDeidentifiedRoleBinding("exporter", identityWithoutSession),
+    ).toMatchObject({ sessionId: null });
+
+    // A single conflicting camelCase alias added alongside the correct
+    // snake_case identity field must not silently vanish during extraction.
+    for (const conflictingIdentity of [
+      { ...exporterIdentity, principalId: VIEWER_BINDING.principalId },
+      { ...exporterIdentity, membershipId: VIEWER_BINDING.membershipId },
+      { ...exporterIdentity, sessionId: VIEWER_BINDING.sessionId },
+      { ...exporterIdentity, agencyId: "agency_other" },
+    ]) {
+      expect(
+        extractDeidentifiedRoleBinding("exporter", conflictingIdentity),
+      ).toBeNull();
+
+      const d = structuredClone(base);
+      d.roleBindings.exporter = extractDeidentifiedRoleBinding(
+        "exporter",
+        conflictingIdentity,
+      ) as unknown as (typeof d.roleBindings)["exporter"];
+      for (const res of Object.values(runBoth(d))) {
+        expect(res.status).not.toBe("pass");
+      }
+    }
+
+    // A conflicting snake_case alias added directly onto an already-
+    // extracted (camelCase) binding object must not vanish before the
+    // role-binding is inspected/projected either.
+    for (const conflictingBindingOverride of [
+      { principal_id: VIEWER_BINDING.principalId },
+      { membership_id: VIEWER_BINDING.membershipId },
+      { session_id: VIEWER_BINDING.sessionId },
+      { agency_id: "agency_other" },
+    ]) {
+      const d = structuredClone(base);
+      d.roleBindings.exporter = {
+        ...d.roleBindings.exporter,
+        ...conflictingBindingOverride,
+      };
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "invalid-exporter-role-binding",
+        });
+      }
+    }
+
+    // operations[6] (exporter:export_create) with a conflicting snake_case
+    // alias is rejected both directly and through receipt projection.
+    for (const conflictingOpOverride of [
+      { agency_id: "agency_other" },
+      {
+        request_id_provenance: "unavailable-bff-proxy-strips-x-request-id",
+      },
+    ]) {
+      const direct = structuredClone(base);
+      direct.operations[6] = {
+        ...direct.operations[6]!,
+        ...conflictingOpOverride,
+      };
+      for (const res of Object.values(runBoth(direct))) {
+        expect(res.status).toBe("fail");
+      }
+
+      const projected = structuredClone(base);
+      const j0 = projected.persistenceEvidence.jobs[0]!;
+      projected.operations[6] = {
+        ...projected.operations[6]!,
+        ...conflictingOpOverride,
+      };
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: projected.operations[6]!.expectedFilter,
+          operations: projected.operations.slice(4),
+        }),
+      ).toThrow();
+    }
+  });
+
+  it("Round-16 Finding 4: allows a completed job's real-repository-readback csv format and compact omission while rejecting a wrong format, raw rows, and sensitive multiTaxiTripExport fields", async () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r16-f4-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const base = buildPositiveMatrix();
+    const j0 = base.persistenceEvidence.jobs[0]!;
+    const scope = structuredClone(base.operations[6]!.expectedFilter);
+
+    // The real repository persists the full StoredReportJobRecord shape,
+    // including purpose/idempotencyKey/rows that must never reach the
+    // de-identified evaluator input.
+    const storedDbRecord = {
+      jobId: j0.jobId,
+      jobType: "multi_taxi_trip_records",
+      format: "csv",
+      status: "completed",
+      createdAt: "2026-11-20T04:01:19.500Z",
+      updatedAt: "2026-11-20T04:01:24.000Z",
+      filters: scope,
+      rows: [],
+      artifact: { artifactId: "ART-synthetic" },
+      multiTaxiTripExport: {
+        agencyId: j0.agencyId,
+        purpose: "Authorized shared-dev synthetic same-trip R11 acceptance",
+        idempotencyKey: "idem-synth-1",
+        requestedByActorId: j0.requestedByActorId,
+        scope,
+        recordCount: 1,
+      },
+    };
+    const query = vi.fn(async () => ({ rows: [{ record: storedDbRecord }] }));
+    const database = { isEnabled: () => true, query };
+    const repo = new ReportingFilingRepository(database as never);
+    const loaded = (await repo.loadReportJob(j0.jobId)) as unknown as Record<
+      string,
+      unknown
+    >;
+    expect(loaded.format).toBe("csv");
+
+    const buildDeidentifiedJob = (raw: Record<string, unknown>) => ({
+      jobId: raw.jobId,
+      jobType: raw.jobType,
+      ...(raw.format !== undefined ? { format: raw.format } : {}),
+      status: raw.status,
+      createdAt: raw.createdAt,
+      updatedAt: raw.updatedAt,
+      filters: raw.filters,
+      artifact: raw.artifact,
+      multiTaxiTripExport: {
+        agencyId: (raw.multiTaxiTripExport as Record<string, unknown>).agencyId,
+        requestedByActorId: (raw.multiTaxiTripExport as Record<string, unknown>)
+          .requestedByActorId,
+        scope: (raw.multiTaxiTripExport as Record<string, unknown>).scope,
+        recordCount: (raw.multiTaxiTripExport as Record<string, unknown>)
+          .recordCount,
+      },
+    });
+
+    // Positive: the correct csv format (as the real repository returns it)
+    // must pass, not be rejected as an unmodeled/invalid job key.
+    const withFormat = structuredClone(base);
+    withFormat.persistenceEvidence.jobs = [
+      buildDeidentifiedJob(
+        loaded,
+      ) as unknown as (typeof base.persistenceEvidence.jobs)[number],
+    ];
+    for (const res of Object.values(runBoth(withFormat))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: true,
+        },
+      });
+    }
+
+    // Positive: compact omission of format is still tolerated.
+    const { format: omittedFormat, ...deidentifiedWithoutFormat } =
+      buildDeidentifiedJob(loaded);
+    void omittedFormat;
+    const withoutFormat = structuredClone(base);
+    withoutFormat.persistenceEvidence.jobs = [
+      deidentifiedWithoutFormat as unknown as (typeof base.persistenceEvidence.jobs)[number],
+    ];
+    for (const res of Object.values(runBoth(withoutFormat))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: true,
+        },
+      });
+    }
+
+    // Negative: a wrong format value is still rejected.
+    for (const wrongFormat of ["pdf", "xlsx", "zip", "", 1, null]) {
+      const wrong = structuredClone(base);
+      wrong.persistenceEvidence.jobs = [
+        {
+          ...buildDeidentifiedJob(loaded),
+          format: wrongFormat,
+        } as unknown as (typeof base.persistenceEvidence.jobs)[number],
+      ];
+      for (const res of Object.values(runBoth(wrong))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "invalid-persistence-job-entry",
+        });
+      }
+    }
+
+    // Negative: the raw stored record (undeidentified: rows, purpose,
+    // idempotencyKey) must still be rejected outright, not tolerated.
+    const rawLeak = structuredClone(base);
+    rawLeak.persistenceEvidence.jobs = [
+      loaded as unknown as (typeof base.persistenceEvidence.jobs)[number],
+    ];
+    for (const res of Object.values(runBoth(rawLeak))) {
+      expect(res.status).toBe("fail");
+      expect([
+        "invalid-persistence-job-entry",
+        "sensitive-field-detected-in-receipt",
+      ]).toContain(res.reason);
     }
   });
 
