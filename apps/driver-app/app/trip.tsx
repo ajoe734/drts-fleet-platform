@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Alert,
   Image,
+  Modal,
   StyleSheet,
   Text,
   View,
@@ -12,11 +13,18 @@ import { Redirect, useLocalSearchParams, useRouter } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
 import { ApiClientError } from "@drts/api-client";
 import type {
+  ActionReceipt,
+  DriverMatchingSuppression,
+  DriverOpsInstruction,
+  DriverTaskAction,
+  DriverTaskListResponse,
   DriverTaskRecord,
   ForwardedDriverActionOutcome,
   ForwardedDriverActionResponse,
   OwnedOrderRecord,
   PlatformPresenceSummary,
+  UiRefreshMetadata,
+  UnifiedDriverTaskListResponse,
   UnifiedDriverTaskView,
 } from "@drts/contracts";
 import type { CanvasTone } from "@drts/ui-web/canvas-tokens";
@@ -33,6 +41,16 @@ import {
   Shell,
   driverCanvasTheme,
 } from "@/components/canvas-primitives";
+import {
+  DriverActionReceiptBanner,
+  DriverMatchingSuppressionBanner,
+  DriverOpsInstructionList,
+  DriverRefreshMetadataBar,
+  getUiRefreshRemainingFreshMs,
+  isForwardedTaskActionAuthorized,
+  isUiRefreshConfirmedFresh,
+  isUiRefreshStaleOrCached,
+} from "@/components/ops-instruction/driver-ops-instruction";
 import DriverTripMap, {
   type DriverTripMapLocation,
 } from "@/components/driver-trip-map";
@@ -252,8 +270,197 @@ function RouteLockedBadge() {
   );
 }
 
-function isForwardedTask(task: DriverTaskRecord | null): boolean {
-  return task?.sourcePlatform != null;
+const TRIP_PLATFORM_INSTRUCTION_ACTIONS = new Set([
+  "reauth",
+  "go_offline",
+  "go_online",
+  "bind",
+  "unbind",
+]);
+
+function isForwardedTask(
+  task: DriverTaskRecord | null,
+  view?: UnifiedDriverTaskView | null,
+): boolean {
+  if (view) {
+    return view.orderDomain === "forwarded";
+  }
+  return Boolean(task?.sourcePlatform && task.sourcePlatform !== "drts");
+}
+
+function normalizeSuppressionScope(
+  value: string | null | undefined,
+): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed ? trimmed : null;
+}
+
+function hasApplicableActiveSuppression(
+  suppressions: readonly DriverMatchingSuppression[],
+  options?: {
+    platformCode?: string | null;
+    serviceBucket?: string | null;
+    nowMs?: number;
+  },
+): boolean {
+  const nowMs = options?.nowMs ?? Date.now();
+  const taskPlatformCode = normalizeSuppressionScope(options?.platformCode);
+  const taskServiceBucket = normalizeSuppressionScope(options?.serviceBucket);
+  return suppressions.some((item) => {
+    if (item.status !== "active") {
+      return false;
+    }
+    if (item.expiresAt) {
+      const expiresMs = Date.parse(item.expiresAt);
+      if (!Number.isNaN(expiresMs) && expiresMs <= nowMs) {
+        return false;
+      }
+    }
+    const suppressionPlatform = normalizeSuppressionScope(item.platformCode);
+    if (
+      suppressionPlatform !== null &&
+      (taskPlatformCode === null || suppressionPlatform !== taskPlatformCode)
+    ) {
+      return false;
+    }
+    const suppressionBucket = normalizeSuppressionScope(item.serviceBucket);
+    if (
+      suppressionBucket !== null &&
+      (taskServiceBucket === null || suppressionBucket !== taskServiceBucket)
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function isOwnedTaskActionAuthorized(
+  task: DriverTaskRecord | null,
+  taskView: UnifiedDriverTaskView | null,
+  action: DriverTaskAction,
+  suppressions: readonly DriverMatchingSuppression[],
+  serviceBucket?: string | null,
+): boolean {
+  if (
+    action === "accept" &&
+    hasApplicableActiveSuppression(suppressions, {
+      platformCode: task?.sourcePlatform ?? taskView?.sourcePlatform ?? "drts",
+      serviceBucket:
+        serviceBucket ?? taskView?.orderSummary?.serviceBucket ?? null,
+    })
+  ) {
+    return false;
+  }
+  if (Array.isArray(task?.availableActions)) {
+    const taskDescriptor = task.availableActions.find(
+      (item) => item.action === action,
+    );
+    if (!taskDescriptor || !taskDescriptor.enabled) {
+      return false;
+    }
+  }
+  if (taskView) {
+    if (Array.isArray(taskView.availableActions)) {
+      const viewDescriptor = taskView.availableActions.find(
+        (item) => item.action === action,
+      );
+      if (!viewDescriptor || !viewDescriptor.enabled) {
+        return false;
+      }
+    }
+    if (
+      Array.isArray(taskView.allowedActions) &&
+      (action === "reject" || taskView.allowedActions.length === 0) &&
+      !taskView.allowedActions.includes(action)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function mapOwnedPrimaryActionToTaskAction(
+  action: TripPrimaryActionKey,
+  taskStatus: DriverTaskRecord["status"] | undefined,
+): DriverTaskAction {
+  if (taskStatus === "on_trip" && (action === "arrived" || action === "depart")) {
+    return "complete";
+  }
+  if (action === "arrived") {
+    return "arrived_pickup";
+  }
+  return action;
+}
+
+function mapUnifiedStatusToTaskRecordStatus(
+  localStatus: string,
+): DriverTaskRecord["status"] {
+  switch (localStatus) {
+    case "accepted":
+    case "confirmed_by_platform":
+    case "accept_pending":
+      return "accepted";
+    case "enroute_pickup":
+      return "enroute_pickup";
+    case "arrived_pickup":
+      return "arrived_pickup";
+    case "on_trip":
+      return "on_trip";
+    case "proof_pending":
+      return "proof_pending";
+    case "completed":
+    case "completed_synced":
+      return "completed";
+    case "rejected":
+      return "rejected";
+    case "cancelled":
+    case "cancelled_by_platform":
+    case "lost_race":
+      return "cancelled";
+    case "broadcasted":
+    case "pending_acceptance":
+    default:
+      return "pending_acceptance";
+  }
+}
+
+function buildTaskRecordFromUnifiedView(
+  view: UnifiedDriverTaskView,
+  fallbackDriverId: string | null,
+): DriverTaskRecord {
+  const timestamp = view.updatedAt ?? new Date().toISOString();
+  return {
+    taskId: view.taskId,
+    orderId: view.orderId,
+    dispatchJobId: view.taskId,
+    assignmentId: view.taskId,
+    driverId: fallbackDriverId ?? "",
+    vehicleId: "",
+    sourcePlatform:
+      view.orderDomain === "forwarded"
+        ? (view.sourcePlatform ?? "external")
+        : null,
+    routeProvided: false,
+    waypoints: [],
+    status: mapUnifiedStatusToTaskRecordStatus(view.localStatus),
+    acceptedAt: null,
+    departedAt: null,
+    arrivedPickupAt: null,
+    startedAt: null,
+    completedAt: null,
+    actualDistanceKm: null,
+    actualDurationSec: null,
+    fare: null,
+    proof: null,
+    ...(view.availableActions ? { availableActions: view.availableActions } : {}),
+    ...(view.opsInstructions ? { opsInstructions: view.opsInstructions } : {}),
+    ...(view.matchingSuppressions
+      ? { matchingSuppressions: view.matchingSuppressions }
+      : {}),
+    ...(view.refresh ? { refresh: view.refresh } : {}),
+    updatedAt: timestamp,
+  } as DriverTaskRecord;
 }
 
 const HEARTBEAT_TRACKED_TASK_STATUSES = new Set([
@@ -614,30 +821,44 @@ function shouldShowTripMetrics(task: DriverTaskRecord | null): boolean {
 }
 
 type StatusTone = "success" | "warning" | "danger" | "neutral";
+type TripScreenExperienceState = TripExperienceState | "forwarded_rejected";
 
 function applyForwardedActionExperienceState(
   baseState: TripExperienceState | null,
   forwardedActionResult: ForwardedDriverActionResponse | null,
-): TripExperienceState | null {
-  if (!forwardedActionResult || baseState === "owned_active" || !baseState) {
+  task?: DriverTaskRecord | null,
+  taskView?: UnifiedDriverTaskView | null,
+): TripScreenExperienceState | null {
+  if (!baseState) {
     return baseState;
   }
-
-  switch (forwardedActionResult.outcome) {
-    case "accept_pending":
-      return "forwarded_pending";
-    case "confirmed_by_platform":
-      return "forwarded_confirmed";
-    case "completed_synced":
-      return "forwarded_completed";
-    case "lost_race":
-      return "forwarded_lost";
-    case "cancelled_by_platform":
-      return "forwarded_cancelled";
-    case "sync_failed":
-      return "sync_failed";
-    case "rejected":
-      return "forwarded_cancelled";
+  if (baseState === "owned_active") {
+    return baseState;
+  }
+  if (forwardedActionResult) {
+    switch (forwardedActionResult.outcome) {
+      case "accept_pending":
+        return "forwarded_pending";
+      case "confirmed_by_platform":
+        return "forwarded_confirmed";
+      case "completed_synced":
+        return "forwarded_completed";
+      case "lost_race":
+        return "forwarded_lost";
+      case "cancelled_by_platform":
+        return "forwarded_cancelled";
+      case "sync_failed":
+        return "sync_failed";
+      case "rejected":
+        return "forwarded_rejected";
+    }
+  }
+  if (
+    baseState === "forwarded_cancelled" &&
+    (taskView?.localStatus === "rejected" || task?.status === "rejected") &&
+    taskView?.nativeStatus !== "cancelled_by_platform"
+  ) {
+    return "forwarded_rejected";
   }
 
   return baseState;
@@ -672,7 +893,7 @@ function describeForwardedActionOutcome(
 }
 
 function getTripStatusPresentation(
-  state: TripExperienceState | null,
+  state: TripScreenExperienceState | null,
   task: DriverTaskRecord | null,
   locationTrackingState: LocationTrackingState,
   locationTrackingMessage: string | null,
@@ -712,6 +933,12 @@ function getTripStatusPresentation(
         label: driverMessage("m0833"),
         tone: "neutral",
         detail: driverMessage("m1988"),
+      };
+    case "forwarded_rejected":
+      return {
+        label: driverMessage("m0165"),
+        tone: "neutral",
+        detail: driverMessage("m0154"),
       };
     case "forwarded_cancelled":
       return {
@@ -799,7 +1026,7 @@ function getTripStatusPresentation(
   }
 }
 
-function getTripLockBody(state: TripExperienceState | null): {
+function getTripLockBody(state: TripScreenExperienceState | null): {
   icon: keyof typeof Ionicons.glyphMap;
   title: string;
   detail: string;
@@ -823,6 +1050,12 @@ function getTripLockBody(state: TripExperienceState | null): {
         title: driverMessage("m0388"),
         detail: driverMessage("m1992"),
       };
+    case "forwarded_rejected":
+      return {
+        icon: "close-circle-outline",
+        title: driverMessage("m0165"),
+        detail: driverMessage("m0154"),
+      };
     case "forwarded_cancelled":
       return {
         icon: "ban-outline",
@@ -840,7 +1073,7 @@ function getTripLockBody(state: TripExperienceState | null): {
   }
 }
 
-function getIdleBottomActionLabel(state: TripExperienceState | null) {
+function getIdleBottomActionLabel(state: TripScreenExperienceState | null) {
   switch (state) {
     case "forwarded_pending":
       return driverMessage("m1317");
@@ -850,6 +1083,8 @@ function getIdleBottomActionLabel(state: TripExperienceState | null) {
       return driverMessage("m0791");
     case "forwarded_lost":
       return driverMessage("m0308");
+    case "forwarded_rejected":
+      return driverMessage("m0165");
     case "forwarded_cancelled":
       return driverMessage("m0794");
     case "sync_failed":
@@ -870,7 +1105,7 @@ type TripAuthorityBannerDescriptor = {
 
 function getTripAuthorityBannerProps(
   task: DriverTaskRecord | null,
-  state: TripExperienceState | null,
+  state: TripScreenExperienceState | null,
 ): TripAuthorityBannerDescriptor {
   if (!task || !isForwardedTask(task)) {
     if (task && ["cancelled", "rejected", "completed"].includes(task.status)) {
@@ -939,6 +1174,14 @@ function getTripAuthorityBannerProps(
         tone: "warn",
         icon: "close-circle-outline",
       };
+    case "forwarded_rejected":
+      return {
+        title: driverMessage("m0165"),
+        authorityLabel: platformAuthorityLabel,
+        description: driverMessage("m0154"),
+        tone: "info",
+        icon: "close-circle-outline",
+      };
     case "forwarded_cancelled":
       return {
         title: driverMessage("m0794"),
@@ -975,6 +1218,48 @@ function isTemporaryTripRefreshError(error: unknown): boolean {
     (error instanceof Error &&
       ["AbortError", "TimeoutError"].includes(error.name))
   );
+}
+
+function pickEarliestExpiringRefresh(
+  candidates: ReadonlyArray<UiRefreshMetadata | null | undefined>,
+  nowMs: number,
+): UiRefreshMetadata | null {
+  const valid = candidates.filter((c): c is UiRefreshMetadata => Boolean(c));
+  if (valid.length === 0) {
+    return null;
+  }
+  const alreadyStale = valid.find((c) => isUiRefreshStaleOrCached(c, nowMs));
+  if (alreadyStale) {
+    return alreadyStale;
+  }
+  let earliest = valid[0]!;
+  let earliestRemaining = getUiRefreshRemainingFreshMs(earliest, nowMs);
+  for (let i = 1; i < valid.length; i += 1) {
+    const candidate = valid[i]!;
+    const remaining = getUiRefreshRemainingFreshMs(candidate, nowMs);
+    if (
+      remaining !== null &&
+      (earliestRemaining === null || remaining < earliestRemaining)
+    ) {
+      earliest = candidate;
+      earliestRemaining = remaining;
+    }
+  }
+  return earliest;
+}
+
+function readNavigatorOnline(): boolean {
+  try {
+    if (
+      typeof navigator !== "undefined" &&
+      typeof navigator.onLine === "boolean"
+    ) {
+      return navigator.onLine;
+    }
+  } catch {
+    // Ignore environments without navigator.
+  }
+  return true;
 }
 
 function hasTripRouteVersion(
@@ -1059,12 +1344,111 @@ export default function TripScreen() {
     string | (() => string) | null
   >(null);
   const ownedRejectionInFlight = useRef(false);
+  type PendingForwardedRejectTarget = {
+    taskId: string;
+    driverId: string | null;
+    platformLabel: string;
+    externalOrderId: string | null;
+  };
+  const [pendingForwardedReject, setPendingForwardedRejectState] =
+    useState<PendingForwardedRejectTarget | null>(null);
+  const pendingForwardedRejectRef =
+    useRef<PendingForwardedRejectTarget | null>(null);
+  function setPendingForwardedReject(next: PendingForwardedRejectTarget | null) {
+    pendingForwardedRejectRef.current = next;
+    setPendingForwardedRejectState(next);
+  }
+  type PendingOwnedCompleteTarget = {
+    taskId: string;
+    driverId: string | null;
+  };
+  const [pendingOwnedComplete, setPendingOwnedCompleteState] =
+    useState<PendingOwnedCompleteTarget | null>(null);
+  const pendingOwnedCompleteRef =
+    useRef<PendingOwnedCompleteTarget | null>(null);
+  function setPendingOwnedComplete(next: PendingOwnedCompleteTarget | null) {
+    pendingOwnedCompleteRef.current = next;
+    setPendingOwnedCompleteState(next);
+  }
+  const forwardedAcceptInFlightRef = useRef(false);
+  const forwardedRejectInFlightRef = useRef(false);
   const [forwardedActionResult, setForwardedActionResult] =
     useState<ForwardedDriverActionResponse | null>(null);
+  type CompletedForwardedRejectState = {
+    driverId: string | null;
+    taskId: string;
+    taskSnapshot: DriverTaskRecord;
+    taskViewSnapshot: UnifiedDriverTaskView | null;
+    result: ForwardedDriverActionResponse;
+  };
+  const [completedForwardedReject, setCompletedForwardedReject] =
+    useState<CompletedForwardedRejectState | null>(null);
+  const completedForwardedRejectRef = useRef(completedForwardedReject);
+  completedForwardedRejectRef.current = completedForwardedReject;
   const [taskViewDetail, setTaskViewDetail] =
     useState<UnifiedDriverTaskView | null>(null);
+  const taskViewDetailRef = useRef(taskViewDetail);
+  taskViewDetailRef.current = taskViewDetail;
+  const claimedPendingCompletionRef = useRef<{
+    taskId: string;
+    requestId: string;
+    driverId: string | null;
+  } | null>(null);
   const [platformPresenceSummary, setPlatformPresenceSummary] =
     useState<PlatformPresenceSummary | null>(null);
+  const [tripRefresh, setTripRefresh] = useState<UiRefreshMetadata | null>(
+    null,
+  );
+  const tripRefreshRef = useRef(tripRefresh);
+  tripRefreshRef.current = tripRefresh;
+  const [, setRefreshFreshnessTick] = useState(0);
+  const [tripOpsInstructions, setTripOpsInstructions] = useState<
+    DriverOpsInstruction[]
+  >([]);
+  const [tripSuppressions, setTripSuppressions] = useState<
+    DriverMatchingSuppression[]
+  >([]);
+  const tripSuppressionsRef = useRef(tripSuppressions);
+  tripSuppressionsRef.current = tripSuppressions;
+  const [tripRefreshOfflineLocked, setTripRefreshOfflineLockedState] =
+    useState(false);
+  const tripRefreshOfflineLockedRef = useRef(false);
+  const requiresConfirmedFreshTaskUnlockRef = useRef(false);
+  function setTripRefreshOfflineLocked(locked: boolean) {
+    tripRefreshOfflineLockedRef.current = locked;
+    setTripRefreshOfflineLockedState(locked);
+  }
+  const [networkOffline, setNetworkOfflineState] = useState(
+    () => !readNavigatorOnline(),
+  );
+  const networkOfflineRef = useRef(!readNavigatorOnline());
+  const networkEpochRef = useRef(0);
+  function setNetworkOffline(offline: boolean) {
+    networkOfflineRef.current = offline;
+    setNetworkOfflineState(offline);
+  }
+  const [scopedActionReceipt, setScopedActionReceipt] = useState<{
+    driverId: string | null;
+    taskId: string;
+    receipt: ActionReceipt;
+  } | null>(null);
+  const currentDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
+  const matchingCompletedForwardedReject =
+    completedForwardedReject &&
+    taskDetail &&
+    completedForwardedReject.taskId === taskDetail.taskId &&
+    completedForwardedReject.driverId === currentDriverId
+      ? completedForwardedReject
+      : null;
+  const visibleForwardedActionResult =
+    matchingCompletedForwardedReject?.result ?? forwardedActionResult;
+  const visibleActionReceipt =
+    scopedActionReceipt &&
+    taskDetail &&
+    scopedActionReceipt.taskId === taskDetail.taskId &&
+    scopedActionReceipt.driverId === currentDriverId
+      ? scopedActionReceipt.receipt
+      : null;
   const [queuedCompletionTaskId, setQueuedCompletionTaskId] = useState<
     string | null
   >(null);
@@ -1122,16 +1506,15 @@ export default function TripScreen() {
     : requiresCompletionFare && !actualFareInput.command.fare
       ? actualFareHint
       : null;
+  const isForwardedTrip = isForwardedTask(taskDetail, taskViewDetail);
   const proofRequirements = getCompletionProofRequirements(completionOrder);
-  const proofRequirementsUnavailable = Boolean(
-    taskDetail?.orderId && !completionOrder,
-  );
+  const proofRequirementsUnavailable =
+    !isForwardedTrip && Boolean(taskDetail?.orderId && !completionOrder);
   const remainingSlots = MAX_COMPLETION_PROOF_PHOTOS - proofPhotos.length;
   const missingRequiredPhotos = Math.max(
     proofRequirements.minPhotoCount - proofPhotos.length,
     0,
   );
-  const isForwardedTrip = isForwardedTask(taskDetail);
   const shouldTrackTripHeartbeat =
     !isForwardedTrip &&
     HEARTBEAT_TRACKED_TASK_STATUSES.has(taskDetail?.status ?? "");
@@ -1167,11 +1550,17 @@ export default function TripScreen() {
   );
   const tripExperienceState = applyForwardedActionExperienceState(
     baseTripExperienceState,
-    forwardedActionResult,
+    visibleForwardedActionResult,
+    taskDetail,
+    taskViewDetail,
   );
+  const workflowTripExperienceState: TripExperienceState | null =
+    tripExperienceState === "forwarded_rejected"
+      ? "forwarded_cancelled"
+      : tripExperienceState;
   const basePrimaryTripAction = getPrimaryTripAction(
     taskDetail,
-    tripExperienceState,
+    workflowTripExperienceState,
   );
   const nextWaypointVisit = waypointProgress.next;
   const primaryTripAction =
@@ -1208,7 +1597,7 @@ export default function TripScreen() {
   const tripLockBody = getTripLockBody(tripExperienceState);
   const showCompletionProofCard = shouldShowTripCompletionProof(
     taskDetail,
-    tripExperienceState,
+    workflowTripExperienceState,
   );
   const completionSubmitBlocker = getCompletionSubmitBlocker({
     proofRequirementsUnavailable,
@@ -1224,10 +1613,10 @@ export default function TripScreen() {
   );
   // Task and order IDs are internal; tests find the trip by testID instead.
   const headerSubtitle = taskDetail ? undefined : driverStrings.trip.subtitle;
-  const forwardedOutcomeSummary = forwardedActionResult
+  const forwardedOutcomeSummary = visibleForwardedActionResult
     ? describeForwardedActionOutcome(
-        forwardedActionResult.outcome,
-        forwardedActionResult.action,
+        visibleForwardedActionResult.outcome,
+        visibleForwardedActionResult.action,
       )
     : null;
   const forwardedOutcomeTone = forwardedOutcomeSummary
@@ -1237,17 +1626,26 @@ export default function TripScreen() {
   // platform. DRTS mirror/reconciliation IDs are internal and never shown.
   const externalPlatformOrderNo =
     (
-      forwardedActionResult?.taskView?.externalOrderId ??
+      visibleForwardedActionResult?.taskView?.externalOrderId ??
       taskViewDetail?.externalOrderId
     )?.trim() || null;
-  const pickupAddress = orderDetail?.pickup.address ?? driverMessage("m0968");
-  const dropoffAddress = orderDetail?.dropoff.address ?? driverMessage("m0969");
+  const forwardedOrderSummary = isForwardedTrip
+    ? (taskViewDetail?.orderSummary ?? null)
+    : null;
+  const pickupAddress =
+    orderDetail?.pickup.address ??
+    taskViewDetail?.pickupSummary ??
+    driverMessage("m0968");
+  const dropoffAddress =
+    orderDetail?.dropoff.address ??
+    taskViewDetail?.dropoffSummary ??
+    driverMessage("m0969");
   const pickupTimeLabel = formatPickupStopTime(orderDetail);
   const dropoffTimeLabel = formatDropoffStopTime(orderDetail);
   const platformLabel = getPlatformDisplayLabel(taskDetail?.sourcePlatform);
   const activePresenceRecord =
     taskDetail?.sourcePlatform && platformPresenceSummary
-      ? (platformPresenceSummary.presences.find(
+      ? (platformPresenceSummary.presences?.find(
           (record) => record.platformCode === taskDetail.sourcePlatform,
         ) ?? null)
       : null;
@@ -1255,6 +1653,13 @@ export default function TripScreen() {
   const queuedCompletionForActiveTask =
     queuedCompletionTaskId === taskDetail?.taskId;
   const isForwardedOffer = tripExperienceState === "forwarded_offered";
+  const forwardedOfferRefreshLocked =
+    isForwardedOffer &&
+    (networkOffline ||
+      !readNavigatorOnline() ||
+      tripRefreshOfflineLocked ||
+      isUiRefreshStaleOrCached(tripRefresh, Date.now()) ||
+      isUiRefreshStaleOrCached(taskViewDetail?.refresh, Date.now()));
   // The platform reported a sync problem or handed the order to dispatch.
   const platformSyncIssue = Boolean(
     taskViewDetail?.blockingReason?.trim() ||
@@ -1267,16 +1672,84 @@ export default function TripScreen() {
     platformSyncIssue &&
     (tripExperienceState === "forwarded_confirmed" ||
       tripExperienceState === "forwarded_pending");
+  const taskServiceBucket =
+    orderDetail?.serviceBucket ??
+    taskViewDetail?.orderSummary?.serviceBucket ??
+    null;
   const forwardedAcceptAllowed =
     isForwardedOffer &&
-    (taskViewDetail?.allowedActions.includes("accept") ?? true);
+    !forwardedOfferRefreshLocked &&
+    !hasApplicableActiveSuppression(tripSuppressions, {
+      platformCode:
+        taskDetail?.sourcePlatform ?? taskViewDetail?.sourcePlatform ?? null,
+      serviceBucket: taskServiceBucket,
+    }) &&
+    isForwardedTaskActionAuthorized(taskViewDetail, "accept");
   const forwardedRejectAllowed =
     isForwardedOffer &&
-    (taskViewDetail?.allowedActions.includes("reject") ?? true);
+    !forwardedOfferRefreshLocked &&
+    isForwardedTaskActionAuthorized(taskViewDetail, "reject");
+  const ownedAcceptAllowed =
+    !isForwardedTrip &&
+    taskDetail?.status === "pending_acceptance" &&
+    isOwnedTaskActionAuthorized(
+      taskDetail,
+      taskViewDetail,
+      "accept",
+      tripSuppressions,
+      taskServiceBucket,
+    );
   const ownedRejectAllowed =
     !isForwardedTrip &&
     taskDetail?.status === "pending_acceptance" &&
-    (taskViewDetail?.allowedActions.includes("reject") ?? true);
+    isOwnedTaskActionAuthorized(
+      taskDetail,
+      taskViewDetail,
+      "reject",
+      tripSuppressions,
+      taskServiceBucket,
+    );
+  const ownedDepartAllowed =
+    !isForwardedTrip &&
+    taskDetail?.status === "accepted" &&
+    isOwnedTaskActionAuthorized(
+      taskDetail,
+      taskViewDetail,
+      "depart",
+      tripSuppressions,
+      taskServiceBucket,
+    );
+  const ownedArrivedPickupAllowed =
+    !isForwardedTrip &&
+    taskDetail?.status === "enroute_pickup" &&
+    isOwnedTaskActionAuthorized(
+      taskDetail,
+      taskViewDetail,
+      "arrived_pickup",
+      tripSuppressions,
+      taskServiceBucket,
+    );
+  const ownedStartAllowed =
+    !isForwardedTrip &&
+    taskDetail?.status === "arrived_pickup" &&
+    isOwnedTaskActionAuthorized(
+      taskDetail,
+      taskViewDetail,
+      "start",
+      tripSuppressions,
+      taskServiceBucket,
+    );
+  const ownedCompleteAllowed =
+    !isForwardedTrip &&
+    (taskDetail?.status === "on_trip" ||
+      taskDetail?.status === "proof_pending") &&
+    isOwnedTaskActionAuthorized(
+      taskDetail,
+      taskViewDetail,
+      "complete",
+      tripSuppressions,
+      taskServiceBucket,
+    );
   const forwardedOfferOfflineBlocked =
     isForwardedOffer && sourcePlatformOffline;
   // These explain a blocked platform offer only. Other trips (including every
@@ -1285,20 +1758,24 @@ export default function TripScreen() {
     ? null
     : forwardedOfferOfflineBlocked
       ? driverMessage("m2001")
-      : !forwardedAcceptAllowed
-        ? platformSyncIssue
-          ? getPlatformSyncProblemCopy()
-          : driverMessage("m2002")
-        : null;
+      : forwardedOfferRefreshLocked
+        ? driverMessage("m0692")
+        : !forwardedAcceptAllowed
+          ? platformSyncIssue
+            ? getPlatformSyncProblemCopy()
+            : driverMessage("m2002")
+          : null;
   const disabledForwardedRejectReason = !isForwardedOffer
     ? null
     : forwardedOfferOfflineBlocked
       ? driverMessage("m2003")
-      : !forwardedRejectAllowed
-        ? platformSyncIssue
-          ? getPlatformSyncProblemCopy()
-          : driverMessage("m2004")
-        : null;
+      : forwardedOfferRefreshLocked
+        ? driverMessage("m0692")
+        : !forwardedRejectAllowed
+          ? platformSyncIssue
+            ? getPlatformSyncProblemCopy()
+            : driverMessage("m2004")
+          : null;
   const queuedCompletionSavedAt = formatTimestamp(queuedCompletionUpdatedAt);
   const offlineBannerBody = queuedCompletionForActiveTask
     ? driverMessage("m2005", [
@@ -1350,16 +1827,30 @@ export default function TripScreen() {
         : driverMessage("m1353");
   const routeMetricFare = taskDetail?.fare
     ? formatMoney(taskDetail.fare)
-    : orderDetail?.quotedFare
-      ? formatMoney(orderDetail.quotedFare)
-      : orderDetail?.fixedPrice
+    : (orderDetail?.quotedFare ?? forwardedOrderSummary?.quotedFare)
+      ? formatMoney(
+          (orderDetail?.quotedFare ?? forwardedOrderSummary?.quotedFare)!,
+        )
+      : (orderDetail?.fixedPrice ?? forwardedOrderSummary?.fixedPrice)
         ? driverMessage("m0841")
         : driverMessage("m0919");
   const serviceProductLabel = formatDriverServiceProductLabel({
-    serviceProductCode: readDriverServiceProductCode(orderDetail),
-    serviceBucket: orderDetail?.serviceBucket ?? null,
-    businessDispatchSubtype: orderDetail?.businessDispatchSubtype ?? null,
-    dispatchSemantics: orderDetail?.dispatchSemantics ?? null,
+    serviceProductCode:
+      readDriverServiceProductCode(orderDetail) ??
+      forwardedOrderSummary?.serviceProductCode ??
+      null,
+    serviceBucket:
+      orderDetail?.serviceBucket ??
+      forwardedOrderSummary?.serviceBucket ??
+      null,
+    businessDispatchSubtype:
+      orderDetail?.businessDispatchSubtype ??
+      forwardedOrderSummary?.businessDispatchSubtype ??
+      null,
+    dispatchSemantics:
+      orderDetail?.dispatchSemantics ??
+      forwardedOrderSummary?.dispatchSemantics ??
+      null,
   });
   const localizedTrackingMessage = localizeDriverText(
     locationTrackingMessage,
@@ -1386,9 +1877,13 @@ export default function TripScreen() {
                   ? disabledForwardedAcceptReason
                   : disabledForwardedRejectReason
                     ? disabledForwardedRejectReason
-                    : forwardedOutcomeSummary
+                    : !isForwardedTrip &&
+                        primaryTripAction?.action === "accept" &&
+                        !ownedAcceptAllowed
+                      ? driverMessage("m2090")
+                      : forwardedOutcomeSummary
                       ? (formatForwardedDriverActionMessage(
-                          forwardedActionResult,
+                          visibleForwardedActionResult,
                         ) ?? forwardedOutcomeSummary.title)
                       : tripExperienceState === "forwarded_offered"
                         ? tripAuthorityBanner.description
@@ -1397,7 +1892,8 @@ export default function TripScreen() {
                           : tripStatusPresentation.detail);
   const completeActionDisabled =
     primaryTripAction?.action === "complete"
-      ? (waypointProgress.required && !waypointProgress.complete) ||
+      ? !ownedCompleteAllowed ||
+        (waypointProgress.required && !waypointProgress.complete) ||
         Boolean(actualFareError) ||
         shouldDisableCompleteTripAction({
           submittingAction,
@@ -1409,6 +1905,19 @@ export default function TripScreen() {
           completionBlockedByTracking,
         })
       : false;
+  const primaryOwnedActionAuthorized =
+    !isForwardedTrip && primaryTripAction
+      ? isOwnedTaskActionAuthorized(
+          taskDetail,
+          taskViewDetail,
+          mapOwnedPrimaryActionToTaskAction(
+            primaryTripAction.action,
+            taskDetail?.status,
+          ),
+          tripSuppressions,
+          taskServiceBucket,
+        )
+      : true;
   const bottomPrimaryAction = primaryTripAction
     ? {
         title:
@@ -1416,17 +1925,22 @@ export default function TripScreen() {
           primaryTripAction.action === "complete"
             ? driverMessage("m0714")
             : primaryTripAction.label,
-        onPress: () => void handleAction(primaryTripAction.action),
+        onPress: () =>
+          primaryTripAction.action === "complete"
+            ? requestOwnedComplete()
+            : void handleAction(primaryTripAction.action),
         loading:
           submittingAction === primaryTripAction.action &&
           primaryTripAction.action !== "complete",
         disabled:
           primaryTripAction.action === "complete"
             ? completeActionDisabled
-            : submittingAction !== null || ownedRejectionOpen,
+            : submittingAction !== null ||
+              ownedRejectionOpen ||
+              (!isForwardedTrip && !primaryOwnedActionAuthorized),
       }
     : tripExperienceState === "forwarded_offered" &&
-        forwardedActionResult === null
+        visibleForwardedActionResult === null
       ? {
           title: driverMessage("m1170"),
           onPress: () => void handleForwardedAccept(),
@@ -1434,6 +1948,7 @@ export default function TripScreen() {
           disabled:
             submittingAction !== null ||
             forwardedOfferOfflineBlocked ||
+            forwardedOfferRefreshLocked ||
             !forwardedAcceptAllowed,
         }
       : undefined;
@@ -1448,16 +1963,17 @@ export default function TripScreen() {
         disabled: submittingAction !== null,
       }
     : tripExperienceState === "forwarded_offered" &&
-        forwardedActionResult === null &&
-        forwardedRejectAllowed
+        visibleForwardedActionResult === null &&
+        isForwardedTaskActionAuthorized(taskViewDetail, "reject")
       ? {
           title: driverMessage("m1145"),
-          onPress: () => void handleForwardedReject(),
+          onPress: () => requestForwardedReject(),
           variant: "secondary" as const,
           loading: submittingAction === "forwarded_reject",
           disabled:
             submittingAction !== null ||
             forwardedOfferOfflineBlocked ||
+            forwardedOfferRefreshLocked ||
             !forwardedRejectAllowed,
         }
       : undefined;
@@ -1578,23 +2094,87 @@ export default function TripScreen() {
 
   useEffect(() => {
     tripMountedRef.current = true;
+    const syncNetworkSignal = () => {
+      const offline = !readNavigatorOnline();
+      setNetworkOffline(offline);
+      if (offline) {
+        networkEpochRef.current += 1;
+        setTripRefreshOfflineLocked(true);
+        setPendingForwardedReject(null);
+      }
+    };
+    const onOffline = () => {
+      networkEpochRef.current += 1;
+      setNetworkOffline(true);
+      setTripRefreshOfflineLocked(true);
+      setPendingForwardedReject(null);
+    };
+    const onOnline = () => {
+      setNetworkOffline(!readNavigatorOnline());
+    };
+    syncNetworkSignal();
+    if (
+      typeof window !== "undefined" &&
+      typeof window.addEventListener === "function"
+    ) {
+      window.addEventListener("offline", onOffline);
+      window.addEventListener("online", onOnline);
+    }
     return () => {
       tripMountedRef.current = false;
       tripLoadGenerationRef.current += 1;
       tripLoadPendingRef.current = false;
       clearTripRefreshTimer();
+      if (
+        typeof window !== "undefined" &&
+        typeof window.removeEventListener === "function"
+      ) {
+        window.removeEventListener("offline", onOffline);
+        window.removeEventListener("online", onOnline);
+      }
     };
   }, []);
+
+  useEffect(() => {
+    setTripRefreshOfflineLocked(!readNavigatorOnline());
+    setPendingForwardedReject(null);
+    setPendingOwnedComplete(null);
+    setScopedActionReceipt((current) =>
+      current && selectedTaskId && current.taskId === selectedTaskId
+        ? current
+        : null,
+    );
+    setCompletedForwardedReject((current) => {
+      const next =
+        current && selectedTaskId && current.taskId === selectedTaskId
+          ? current
+          : null;
+      completedForwardedRejectRef.current = next;
+      return next;
+    });
+  }, [selectedTaskId]);
 
   useEffect(() => {
     const unregister = registerProtectedCacheClearHandler(() => {
       tripLoadGenerationRef.current += 1;
       tripLoadPendingRef.current = false;
       clearTripRefreshTimer();
+      setTripRefreshOfflineLocked(!readNavigatorOnline());
+      requiresConfirmedFreshTaskUnlockRef.current = false;
+      claimedPendingCompletionRef.current = null;
+      setPendingForwardedReject(null);
+      setPendingOwnedComplete(null);
+      completedForwardedRejectRef.current = null;
+      setCompletedForwardedReject(null);
       setTaskDetail(null);
       setTaskViewDetail(null);
       setOrderDetail(null);
       setPlatformPresenceSummary(null);
+      setTripRefresh(null);
+      setTripOpsInstructions([]);
+      setTripSuppressions([]);
+      setScopedActionReceipt(null);
+      setForwardedActionResult(null);
     });
     return () => unregister();
   }, []);
@@ -1611,6 +2191,9 @@ export default function TripScreen() {
     )
       return;
     const generation = ++tripLoadGenerationRef.current;
+    const startNetworkEpoch = networkEpochRef.current;
+    const startedOnline =
+      readNavigatorOnline() && !networkOfflineRef.current;
     const driverId = isDriverIdentityProvisioned() ? getDriverId() : null;
     const isCurrentRequest = () =>
       tripMountedRef.current &&
@@ -1630,61 +2213,356 @@ export default function TripScreen() {
       setTaskViewDetail(null);
       setOrderDetail(null);
       setPlatformPresenceSummary(null);
+      setTripRefresh(null);
+      setTripOpsInstructions([]);
+      setTripSuppressions([]);
+      setScopedActionReceipt(null);
       if (showSpinner) setLoading(false);
       return;
     }
     tripLoadPendingRef.current = true;
     if (showSpinner) setLoading(true);
     const client = getDriverClient();
+    const clientWithMeta = client as typeof client & {
+      listDriverTasksWithMeta?: () => Promise<DriverTaskListResponse>;
+      getDriverTask?: (id: string) => Promise<DriverTaskRecord>;
+      listUnifiedDriverTasksWithMeta?: () => Promise<UnifiedDriverTaskListResponse>;
+      getUnifiedDriverTask?: (id: string) => Promise<UnifiedDriverTaskView>;
+    };
     try {
       if (!background) setError(null);
-      const tasks = await client.listDriverTasks();
+      let ownedMeta: DriverTaskListResponse | null = null;
+      let tasks: DriverTaskRecord[] = [];
+      let ownedReadError: unknown = null;
+      try {
+        if (typeof clientWithMeta.listDriverTasksWithMeta === "function") {
+          const res = await clientWithMeta.listDriverTasksWithMeta();
+          if (
+            res &&
+            typeof res === "object" &&
+            !Array.isArray(res) &&
+            Array.isArray(res.items)
+          ) {
+            ownedMeta = res;
+            tasks = res.items;
+          } else {
+            tasks = await client.listDriverTasks();
+          }
+        } else {
+          tasks = await client.listDriverTasks();
+        }
+      } catch (ownedErr) {
+        if (!isTemporaryTripRefreshError(ownedErr)) {
+          throw ownedErr;
+        }
+        ownedReadError = ownedErr;
+      }
       if (!isCurrentSelection()) return;
-      const firstTask = selectedTaskId
+
+      let unifiedMeta: UnifiedDriverTaskListResponse | null = null;
+      const readUnifiedTasks = async (): Promise<UnifiedDriverTaskView[]> => {
+        if (
+          typeof clientWithMeta.listUnifiedDriverTasksWithMeta === "function"
+        ) {
+          const res = await clientWithMeta.listUnifiedDriverTasksWithMeta();
+          if (
+            res &&
+            typeof res === "object" &&
+            !Array.isArray(res) &&
+            Array.isArray(res.items)
+          ) {
+            unifiedMeta = res;
+            return res.items;
+          }
+        }
+        return await client.listUnifiedDriverTasks();
+      };
+
+      const selectedOwnedTask = selectedTaskId
         ? (tasks.find((task) => task.taskId === selectedTaskId) ?? null)
         : (tasks[0] ?? null);
-      if (selectedTaskId && !firstTask) {
+
+      let unifiedReadError: unknown = null;
+      const [pendingCompletion, unifiedTasks] = await Promise.all([
+        getPendingDriverTaskCompletion(),
+        readUnifiedTasks().catch((err) => {
+          unifiedReadError = err;
+          return null;
+        }),
+      ]);
+      if (!isCurrentSelection()) return;
+
+      let matchedView: UnifiedDriverTaskView | null = null;
+      if (selectedTaskId) {
+        matchedView =
+          unifiedTasks?.find((task) => task.taskId === selectedTaskId) ?? null;
+        if (
+          !selectedOwnedTask &&
+          !matchedView &&
+          typeof clientWithMeta.getUnifiedDriverTask === "function"
+        ) {
+          const singleView = await clientWithMeta
+            .getUnifiedDriverTask(selectedTaskId)
+            .catch((err) => {
+              if (!unifiedReadError) unifiedReadError = err;
+              return null;
+            });
+          if (!isCurrentSelection()) return;
+          if (
+            singleView &&
+            typeof singleView === "object" &&
+            "taskId" in singleView
+          ) {
+            matchedView = singleView;
+            unifiedReadError = null;
+          }
+        }
+      } else if (selectedOwnedTask) {
+        matchedView =
+          unifiedTasks?.find(
+            (task) => task.taskId === selectedOwnedTask.taskId,
+          ) ?? null;
+      } else {
+        matchedView = unifiedTasks?.[0] ?? null;
+      }
+
+      let resolvedOwnedTask = selectedOwnedTask;
+      if (
+        resolvedOwnedTask &&
+        (!matchedView || unifiedReadError !== null) &&
+        !Array.isArray(resolvedOwnedTask.availableActions) &&
+        !Array.isArray(matchedView?.availableActions)
+      ) {
+        let detailedTask: DriverTaskRecord | null = null;
+        if (typeof clientWithMeta.getDriverTask === "function") {
+          detailedTask = await clientWithMeta
+            .getDriverTask(resolvedOwnedTask.taskId)
+            .catch(() => null);
+          if (!isCurrentSelection()) return;
+        }
+        if (
+          detailedTask &&
+          typeof detailedTask === "object" &&
+          detailedTask.taskId === resolvedOwnedTask.taskId &&
+          Array.isArray(detailedTask.availableActions)
+        ) {
+          resolvedOwnedTask = { ...resolvedOwnedTask, ...detailedTask };
+        } else if (unifiedReadError !== null) {
+          resolvedOwnedTask = { ...resolvedOwnedTask, availableActions: [] };
+        }
+      }
+
+      const firstTask =
+        resolvedOwnedTask ??
+        (matchedView && matchedView.orderDomain === "forwarded"
+          ? buildTaskRecordFromUnifiedView(matchedView, driverId)
+          : null);
+      const activeCompletedReject = completedForwardedRejectRef.current;
+      const matchingCompletedReject =
+        activeCompletedReject &&
+        activeCompletedReject.driverId === driverId &&
+        (selectedTaskId
+          ? activeCompletedReject.taskId === selectedTaskId
+          : taskDetailRef.current?.taskId === activeCompletedReject.taskId)
+          ? activeCompletedReject
+          : null;
+      const transientReadFailure =
+        unifiedReadError ?? (firstTask ? null : ownedReadError);
+      if (
+        !firstTask &&
+        !matchingCompletedReject &&
+        transientReadFailure &&
+        isTemporaryTripRefreshError(transientReadFailure)
+      ) {
+        throw transientReadFailure;
+      }
+      if (selectedTaskId && !firstTask && !matchingCompletedReject) {
         throw new Error(driverMessage("m0735"));
       }
-      const [pendingCompletion, unifiedTasks, presenceSummary] =
-        await Promise.all([
-          getPendingDriverTaskCompletion(),
-          client.listUnifiedDriverTasks().catch(() => null),
-          firstTask?.driverId
-            ? client
-                .getPlatformPresence({ driverId: firstTask.driverId })
-                .catch(() => null)
-            : Promise.resolve(null),
-        ]);
+      const resolvedTask =
+        firstTask ?? matchingCompletedReject?.taskSnapshot ?? null;
+      const resolvedView = firstTask
+        ? matchedView
+        : (matchingCompletedReject?.taskViewSnapshot ?? null);
+      const preservingCompletedReject =
+        !firstTask && Boolean(matchingCompletedReject);
+      const presenceDriverId = resolvedTask?.driverId || driverId;
+      let presenceReadError: unknown = null;
+      const presenceSummary = presenceDriverId
+        ? await client
+            .getPlatformPresence({ driverId: presenceDriverId })
+            .catch((err) => {
+              presenceReadError = err;
+              return null;
+            })
+        : null;
       if (!isCurrentSelection()) return;
+      const presenceTransientFailure =
+        presenceReadError !== null &&
+        isTemporaryTripRefreshError(presenceReadError);
+
       const commitTask = () => {
-        setTaskDetail(firstTask);
-        setForwardedActionResult(null);
+        taskDetailRef.current = resolvedTask;
+        taskViewDetailRef.current = resolvedView;
+        setTaskDetail(resolvedTask);
+        if (preservingCompletedReject && matchingCompletedReject) {
+          setForwardedActionResult(matchingCompletedReject.result);
+        } else {
+          const isAuthoritativeNonRejectUpdate =
+            !resolvedTask ||
+            (resolvedView?.localStatus !== "rejected" &&
+              resolvedTask.status !== "rejected");
+          if (
+            isAuthoritativeNonRejectUpdate ||
+            resolvedTask?.taskId !== completedForwardedRejectRef.current?.taskId
+          ) {
+            const prevRejectActionId =
+              completedForwardedRejectRef.current?.result.actionReceipt
+                ?.actionId ?? null;
+            const prevRejectTaskId =
+              completedForwardedRejectRef.current?.taskId ?? null;
+            completedForwardedRejectRef.current = null;
+            setCompletedForwardedReject(null);
+            if (
+              prevRejectActionId &&
+              resolvedTask &&
+              resolvedTask.taskId === prevRejectTaskId
+            ) {
+              setScopedActionReceipt((current) =>
+                current &&
+                current.taskId === resolvedTask.taskId &&
+                current.receipt.actionId === prevRejectActionId
+                  ? null
+                  : current,
+              );
+            }
+          }
+          setForwardedActionResult(null);
+        }
         setQueuedCompletionTaskId(pendingCompletion?.taskId ?? null);
         setQueuedCompletionUpdatedAt(pendingCompletion?.updatedAt ?? null);
         setPlatformPresenceSummary(presenceSummary);
-        setTaskViewDetail(
-          unifiedTasks?.find((task) => task.taskId === firstTask?.taskId) ??
-            null,
+        taskViewDetailRef.current = resolvedView;
+        setTaskViewDetail(resolvedView);
+        const nowForCommitMs = Date.now();
+        const forwardedTask = isForwardedTask(resolvedTask, resolvedView);
+        const unifiedListCoversTask = Boolean(
+          resolvedTask &&
+            unifiedTasks?.some((item) => item.taskId === resolvedTask.taskId),
         );
+        const ownedListCoversTask = Boolean(
+          resolvedOwnedTask &&
+            resolvedTask &&
+            resolvedOwnedTask.taskId === resolvedTask.taskId,
+        );
+        const relevantRefreshes = forwardedTask
+          ? [
+              ...(unifiedListCoversTask ? [unifiedMeta?.refresh] : []),
+              resolvedView?.refresh,
+            ]
+          : [
+              ...(ownedListCoversTask ? [ownedMeta?.refresh] : []),
+              resolvedTask?.refresh,
+              resolvedView?.refresh,
+              ...(unifiedListCoversTask ? [unifiedMeta?.refresh] : []),
+            ];
+        const taskEffectiveRefresh = pickEarliestExpiringRefresh(
+          relevantRefreshes,
+          nowForCommitMs,
+        );
+        const baseEffectiveRefresh =
+          taskEffectiveRefresh ?? presenceSummary?.refresh ?? null;
+        const completedWithoutDisconnect =
+          startedOnline &&
+          networkEpochRef.current === startNetworkEpoch &&
+          readNavigatorOnline() &&
+          !networkOfflineRef.current;
+        const effectiveRefresh =
+          !completedWithoutDisconnect && baseEffectiveRefresh
+            ? { ...baseEffectiveRefresh, dataFreshness: "stale" as const }
+            : baseEffectiveRefresh;
+        setTripRefresh(effectiveRefresh);
+        const effectiveTaskRefresh =
+          !completedWithoutDisconnect && taskEffectiveRefresh
+            ? { ...taskEffectiveRefresh, dataFreshness: "stale" as const }
+            : taskEffectiveRefresh;
+        const taskRefreshConfirmedFresh =
+          isUiRefreshConfirmedFresh(effectiveTaskRefresh, nowForCommitMs) &&
+          !isUiRefreshStaleOrCached(resolvedView?.refresh, nowForCommitMs) &&
+          !isUiRefreshStaleOrCached(resolvedTask?.refresh, nowForCommitMs) &&
+          !(
+            unifiedListCoversTask &&
+            isUiRefreshStaleOrCached(unifiedMeta?.refresh, nowForCommitMs)
+          );
+        const authoritativeLiveRead =
+          Boolean(firstTask) &&
+          !transientReadFailure &&
+          !presenceTransientFailure &&
+          completedWithoutDisconnect &&
+          !isUiRefreshStaleOrCached(effectiveRefresh, nowForCommitMs) &&
+          !isUiRefreshStaleOrCached(resolvedView?.refresh, nowForCommitMs) &&
+          !isUiRefreshStaleOrCached(resolvedTask?.refresh, nowForCommitMs) &&
+          (!requiresConfirmedFreshTaskUnlockRef.current ||
+            taskRefreshConfirmedFresh);
+        if (authoritativeLiveRead) {
+          requiresConfirmedFreshTaskUnlockRef.current = false;
+        }
+        setTripRefreshOfflineLocked(!authoritativeLiveRead);
+        const mergedSuppressions = Array.from(
+          new Map(
+            [
+              ...(ownedMeta?.matchingSuppressions ?? []),
+              ...(resolvedTask?.matchingSuppressions ?? []),
+              ...(unifiedMeta?.matchingSuppressions ?? []),
+              ...(resolvedView?.matchingSuppressions ?? []),
+              ...(presenceSummary?.matchingSuppressions ?? []),
+            ].map((item) => [item.suppressionId, item]),
+          ).values(),
+        );
+        const mergedInstructions = Array.from(
+          new Map(
+            [
+              ...(ownedMeta?.opsInstructions ?? []),
+              ...(resolvedTask?.opsInstructions ?? []),
+              ...(unifiedMeta?.opsInstructions ?? []),
+              ...(resolvedView?.opsInstructions ?? []),
+              ...(presenceSummary?.opsInstructions ?? []),
+            ]
+              .filter(
+                (item) => !item.taskId || item.taskId === resolvedTask?.taskId,
+              )
+              .map((item) => [item.instructionId, item]),
+          ).values(),
+        );
+        tripSuppressionsRef.current = mergedSuppressions;
+        setTripSuppressions(mergedSuppressions);
+        setTripOpsInstructions(mergedInstructions);
       };
-      if (!firstTask?.orderId) {
+      const forwarded = isForwardedTask(resolvedTask, resolvedView);
+      if (!resolvedTask?.orderId || forwarded) {
         commitTask();
+        orderDetailRef.current = null;
         setOrderDetail(null);
-        setError(null);
+        setError(
+          preservingCompletedReject && transientReadFailure
+            ? () => () => getErrorMessage(transientReadFailure)
+            : null,
+        );
         return;
       }
-      const forwarded = isForwardedTask(firstTask);
       const previousTask = taskDetailRef.current;
       const previousOrder = orderDetailRef.current;
       const hasPreviousPair =
-        previousTask?.taskId === firstTask.taskId &&
-        previousTask.orderId === firstTask.orderId &&
-        previousOrder?.orderId === firstTask.orderId;
+        previousTask?.taskId === resolvedTask.taskId &&
+        previousTask.orderId === resolvedTask.orderId &&
+        previousOrder?.orderId === resolvedTask.orderId;
       const previousRevision = hasPreviousPair
         ? previousTask.routeRevision
         : undefined;
       const clearTripPair = () => {
+        taskDetailRef.current = null;
+        taskViewDetailRef.current = null;
+        orderDetailRef.current = null;
         setTaskDetail(null);
         setTaskViewDetail(null);
         setPlatformPresenceSummary(null);
@@ -1695,18 +2573,14 @@ export default function TripScreen() {
         setError(() => () => driverMessage("m0692"));
       };
       try {
-        const order = forwarded
-          ? await client.getOrder(firstTask.orderId)
-          : await client.getDriverTaskOrder(firstTask.taskId);
+        const order = await client.getDriverTaskOrder(resolvedTask.taskId);
         if (!isCurrentSelection()) return;
-        if (
-          !forwarded &&
-          !acceptsOwnedTripRoutePair(firstTask, order, previousRevision)
-        ) {
+        if (!acceptsOwnedTripRoutePair(resolvedTask, order, previousRevision)) {
           waitForTripPair();
           return;
         }
         commitTask();
+        orderDetailRef.current = order;
         setOrderDetail(order);
         setError(null);
       } catch (orderError) {
@@ -1724,8 +2598,8 @@ export default function TripScreen() {
           return;
         }
         if (
-          !forwarded &&
-          (hasTripRouteVersion(firstTask) || previousRevision !== undefined)
+          hasTripRouteVersion(resolvedTask) ||
+          previousRevision !== undefined
         ) {
           if (isTemporaryTripRefreshError(orderError)) {
             waitForTripPair();
@@ -1737,7 +2611,7 @@ export default function TripScreen() {
         }
         commitTask();
         setOrderDetail((current) =>
-          temporaryFailure && current?.orderId === firstTask.orderId
+          temporaryFailure && current?.orderId === resolvedTask.orderId
             ? current
             : null,
         );
@@ -1748,7 +2622,19 @@ export default function TripScreen() {
     } catch (loadError) {
       if (!isCurrentSelection()) return;
       setError(() => () => getErrorMessage(loadError));
-      if (!background || !isTemporaryTripRefreshError(loadError)) {
+      if (
+        isTemporaryTripRefreshError(loadError) &&
+        (background ||
+          (taskDetailRef.current &&
+            (!selectedTaskId ||
+              taskDetailRef.current.taskId === selectedTaskId)))
+      ) {
+        setTripRefreshOfflineLocked(true);
+        setTripRefresh((current) =>
+          current ? { ...current, dataFreshness: "stale" } : current,
+        );
+      } else {
+        setTripRefreshOfflineLocked(false);
         setTaskDetail(null);
         setTaskViewDetail(null);
         setPlatformPresenceSummary(null);
@@ -1799,7 +2685,73 @@ export default function TripScreen() {
   useEffect(() => {
     setOwnedRejectionOpen(false);
     setOwnedRejectionError(null);
+    setPendingForwardedReject(null);
+    setPendingOwnedComplete(null);
   }, [taskDetail?.taskId, taskDetail?.status]);
+
+  useEffect(() => {
+    if (
+      pendingForwardedReject &&
+      (!isForwardedOffer ||
+        visibleForwardedActionResult !== null ||
+        !forwardedRejectAllowed ||
+        forwardedOfferRefreshLocked ||
+        forwardedOfferOfflineBlocked)
+    ) {
+      setPendingForwardedReject(null);
+    }
+  }, [
+    pendingForwardedReject,
+    isForwardedOffer,
+    visibleForwardedActionResult,
+    forwardedRejectAllowed,
+    forwardedOfferRefreshLocked,
+    forwardedOfferOfflineBlocked,
+  ]);
+
+  useEffect(() => {
+    if (
+      pendingOwnedComplete &&
+      (isForwardedTrip || !ownedCompleteAllowed || completeActionDisabled)
+    ) {
+      setPendingOwnedComplete(null);
+    }
+  }, [
+    pendingOwnedComplete,
+    isForwardedTrip,
+    ownedCompleteAllowed,
+    completeActionDisabled,
+  ]);
+
+  useEffect(() => {
+    if (ownedRejectionOpen && !ownedRejectAllowed) {
+      setOwnedRejectionOpen(false);
+    }
+  }, [ownedRejectionOpen, ownedRejectAllowed]);
+
+  useEffect(() => {
+    const candidates = [
+      tripRefresh,
+      taskViewDetail?.refresh,
+      taskDetail?.refresh,
+    ];
+    let soonestMs: number | null = null;
+    const nowMs = Date.now();
+    for (const candidate of candidates) {
+      const remaining = getUiRefreshRemainingFreshMs(candidate, nowMs);
+      if (remaining !== null && (soonestMs === null || remaining < soonestMs)) {
+        soonestMs = remaining;
+      }
+    }
+    if (soonestMs === null) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setPendingForwardedReject(null);
+      setRefreshFreshnessTick((tick) => tick + 1);
+    }, soonestMs);
+    return () => clearTimeout(timer);
+  }, [tripRefresh, taskViewDetail?.refresh, taskDetail?.refresh]);
 
   useEffect(() => {
     syncTripMetricsFromTask(taskDetail);
@@ -1955,14 +2907,126 @@ export default function TripScreen() {
     });
   }, [isTripInProgress, taskDetail?.taskId]);
 
+  const currentReplayDriverId = isDriverIdentityProvisioned()
+    ? getDriverId()
+    : null;
+  const replayEligibleTaskId =
+    taskDetail?.taskId &&
+    ownedCompleteAllowed &&
+    Boolean(currentReplayDriverId) &&
+    (!taskDetail.driverId || taskDetail.driverId === currentReplayDriverId)
+      ? taskDetail.taskId
+      : null;
+
+  function isCurrentTaskEligibleForCompletionReplay(
+    targetTaskId: string | null,
+  ): boolean {
+    if (!targetTaskId || !isDriverIdentityProvisioned()) {
+      return false;
+    }
+    const activeDriver = getDriverId();
+    const currentTask = taskDetailRef.current;
+    const currentView = taskViewDetailRef.current;
+    if (
+      !currentTask ||
+      currentTask.taskId !== targetTaskId ||
+      (currentTask.driverId && currentTask.driverId !== activeDriver) ||
+      isForwardedTask(currentTask, currentView) ||
+      (currentTask.status !== "on_trip" &&
+        currentTask.status !== "proof_pending")
+    ) {
+      return false;
+    }
+    const currentBucket =
+      orderDetailRef.current?.serviceBucket ??
+      currentView?.orderSummary?.serviceBucket ??
+      null;
+    return isOwnedTaskActionAuthorized(
+      currentTask,
+      currentView,
+      "complete",
+      tripSuppressionsRef.current,
+      currentBucket,
+    );
+  }
+
   usePendingCompletionReplay({
-    activeTaskId: taskDetail?.taskId ?? null,
+    activeTaskId: replayEligibleTaskId,
     submittingAction,
     setSubmittingAction,
-    getPendingCompletion: getPendingDriverTaskCompletion,
-    replayPendingCompletion: replayPendingDriverTaskCompletion,
+    getPendingCompletion: async () => {
+      const pending = await getPendingDriverTaskCompletion();
+      claimedPendingCompletionRef.current = pending
+        ? {
+            taskId: pending.taskId,
+            requestId: pending.requestId,
+            driverId: isDriverIdentityProvisioned() ? getDriverId() : null,
+          }
+        : null;
+      return pending;
+    },
+    replayPendingCompletion: async () => {
+      const expectedTaskId = replayEligibleTaskId;
+      const expectedDriverId = isDriverIdentityProvisioned()
+        ? getDriverId()
+        : null;
+      const expectedPending = claimedPendingCompletionRef.current;
+      if (!isCurrentTaskEligibleForCompletionReplay(expectedTaskId)) {
+        return null;
+      }
+      return replayPendingDriverTaskCompletion({
+        canSend: (pending) => {
+          if (!tripMountedRef.current) {
+            return false;
+          }
+          if (!expectedDriverId || !isDriverIdentityProvisioned()) {
+            return false;
+          }
+          const currentDriverId = getDriverId();
+          if (currentDriverId !== expectedDriverId) {
+            return false;
+          }
+          if (
+            !expectedTaskId ||
+            pending.taskId !== expectedTaskId ||
+            (selectedTaskIdRef.current &&
+              selectedTaskIdRef.current !== pending.taskId)
+          ) {
+            return false;
+          }
+          if (
+            expectedPending &&
+            (pending.requestId !== expectedPending.requestId ||
+              pending.taskId !== expectedPending.taskId ||
+              (expectedPending.driverId &&
+                expectedPending.driverId !== currentDriverId))
+          ) {
+            return false;
+          }
+          return isCurrentTaskEligibleForCompletionReplay(pending.taskId);
+        },
+      });
+    },
     getIdentityIssue: getDriverIdentityIssue,
     onReplayCompleted: async (replayedTask) => {
+      if (!tripMountedRef.current) {
+        return;
+      }
+      const replayDriverId = isDriverIdentityProvisioned()
+        ? getDriverId()
+        : null;
+      if (
+        replayedTask.actionReceipt &&
+        (!replayedTask.driverId ||
+          !replayDriverId ||
+          replayedTask.driverId === replayDriverId)
+      ) {
+        setScopedActionReceipt({
+          driverId: replayDriverId,
+          taskId: replayedTask.taskId,
+          receipt: replayedTask.actionReceipt,
+        });
+      }
       if (replayedTask.status === "completed") {
         await stopDriverLocationHeartbeat();
         clearDurationTicker();
@@ -2058,6 +3122,122 @@ export default function TripScreen() {
     );
   }
 
+  function alertCompleteValidationBlockerIfAny(): boolean {
+    if (waypointProgress.required && !waypointProgress.complete) {
+      Alert.alert(
+        driverStrings.trip.waypointVisits.title,
+        driverStrings.trip.waypointVisits.completionBlocked,
+      );
+      return true;
+    }
+    if (completionSubmitBlocker === "proof_requirements_unavailable") {
+      Alert.alert(driverMessage("m0693"), driverMessage("m0516"));
+      return true;
+    }
+    if (completionSubmitBlocker === "expense_amount_invalid") {
+      Alert.alert(driverMessage("m1343"), driverMessage("m1572"));
+      return true;
+    }
+    if (completionSubmitBlocker === "tracking_unavailable") {
+      Alert.alert(
+        driverMessage("m2009"),
+        localizedTrackingMessage ??
+          (locationTrackingState === "requesting_permission"
+            ? driverMessage("m0844")
+            : driverMessage("m1567")),
+      );
+      return true;
+    }
+    if (actualFareInput.issue) {
+      Alert.alert(
+        driverStrings.trip.actualFare.invalidTitle,
+        actualFareError ?? "",
+      );
+      return true;
+    }
+    return false;
+  }
+
+  function requestOwnedComplete() {
+    if (
+      pendingOwnedCompleteRef.current !== null ||
+      submittingActionRef.current !== null ||
+      waypointActionInFlightRef.current !== null ||
+      ownedRejectionInFlight.current
+    ) {
+      return;
+    }
+    const currentTask = taskDetailRef.current ?? taskDetail;
+    const currentView = taskViewDetailRef.current ?? taskViewDetail;
+    const currentOrderBucket =
+      orderDetailRef.current?.serviceBucket ??
+      currentView?.orderSummary?.serviceBucket ??
+      null;
+    if (
+      !currentTask?.taskId ||
+      isForwardedTask(currentTask, currentView) ||
+      (currentTask.status !== "on_trip" &&
+        currentTask.status !== "proof_pending") ||
+      completeActionDisabled ||
+      !isOwnedTaskActionAuthorized(
+        currentTask,
+        currentView,
+        "complete",
+        tripSuppressionsRef.current,
+        currentOrderBucket,
+      )
+    ) {
+      return;
+    }
+    if (alertCompleteValidationBlockerIfAny()) {
+      return;
+    }
+    setPendingOwnedComplete({
+      taskId: currentTask.taskId,
+      driverId: isDriverIdentityProvisioned() ? getDriverId() : null,
+    });
+  }
+
+  async function confirmOwnedComplete() {
+    const target = pendingOwnedCompleteRef.current;
+    if (
+      !target ||
+      submittingActionRef.current !== null ||
+      waypointActionInFlightRef.current !== null ||
+      ownedRejectionInFlight.current
+    ) {
+      return;
+    }
+    const currentTask = taskDetailRef.current ?? taskDetail;
+    const currentView = taskViewDetailRef.current ?? taskViewDetail;
+    const activeDriver = isDriverIdentityProvisioned() ? getDriverId() : null;
+    const currentOrderBucket =
+      orderDetailRef.current?.serviceBucket ??
+      currentView?.orderSummary?.serviceBucket ??
+      null;
+    if (
+      !currentTask?.taskId ||
+      currentTask.taskId !== target.taskId ||
+      activeDriver !== target.driverId ||
+      isForwardedTask(currentTask, currentView) ||
+      (currentTask.status !== "on_trip" &&
+        currentTask.status !== "proof_pending") ||
+      completeActionDisabled ||
+      !isOwnedTaskActionAuthorized(
+        currentTask,
+        currentView,
+        "complete",
+        tripSuppressionsRef.current,
+        currentOrderBucket,
+      )
+    ) {
+      setPendingOwnedComplete(null);
+      return;
+    }
+    setPendingOwnedComplete(null);
+    await handleAction("complete");
+  }
+
   async function handleAction(action: TripPrimaryActionKey) {
     if (
       !taskDetail?.taskId ||
@@ -2092,94 +3272,142 @@ export default function TripScreen() {
     const client = getDriverClient();
     const now = new Date().toISOString();
     const actionTaskId = taskDetail.taskId;
+    const actionDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
     const isCurrentTask = () =>
       tripMountedRef.current &&
       selectedTaskIdRef.current === selectedTaskId &&
-      taskDetailRef.current?.taskId === actionTaskId;
+      taskDetailRef.current?.taskId === actionTaskId &&
+      isDriverIdentityProvisioned() &&
+      getDriverId() === actionDriverId;
 
     if (!isCurrentTask()) return;
+
+    if (isForwardedTrip) {
+      const descriptorAction =
+        action === "arrived" ? "arrived_pickup" : action;
+      if (
+        (descriptorAction === "accept" &&
+          hasApplicableActiveSuppression(tripSuppressions, {
+            platformCode:
+              taskDetail.sourcePlatform ??
+              taskViewDetail?.sourcePlatform ??
+              null,
+            serviceBucket:
+              orderDetail?.serviceBucket ??
+              taskViewDetail?.orderSummary?.serviceBucket ??
+              null,
+          })) ||
+        !isForwardedTaskActionAuthorized(taskViewDetail, descriptorAction)
+      ) {
+        Alert.alert(driverMessage("m1618"), driverMessage("m2090"));
+        return;
+      }
+    } else if (
+      !isOwnedTaskActionAuthorized(
+        taskDetail,
+        taskViewDetail,
+        mapOwnedPrimaryActionToTaskAction(action, taskDetail.status),
+        tripSuppressions,
+        orderDetail?.serviceBucket ??
+          taskViewDetail?.orderSummary?.serviceBucket ??
+          null,
+      )
+    ) {
+      Alert.alert(driverMessage("m1618"), driverMessage("m2090"));
+      return;
+    }
 
     try {
       waypointActionInFlightRef.current = actionTaskId;
       setSubmittingAction(action);
 
+      let updatedTaskReceipt: ActionReceipt | undefined;
+      let completedTaskResultStatus: DriverTaskRecord["status"] | undefined;
       switch (action) {
-        case "accept":
-          await client.acceptTask(taskDetail.taskId, { acceptedAt: now });
+        case "accept": {
+          const accepted = await client.acceptTask(taskDetail.taskId, {
+            acceptedAt: now,
+          });
+          updatedTaskReceipt = accepted.actionReceipt;
           break;
-        case "depart":
-          await client.departTask(taskDetail.taskId, {
+        }
+        case "depart": {
+          const departed = await client.departTask(taskDetail.taskId, {
             departedAt: now,
             ...(waypointVisit
               ? { waypointSequence: waypointVisit.sequence }
               : {}),
           });
+          updatedTaskReceipt = departed.actionReceipt;
           break;
-        case "arrived":
-          await client.arrivedPickupTask(taskDetail.taskId, {
+        }
+        case "arrived": {
+          const arrived = await client.arrivedPickupTask(taskDetail.taskId, {
             arrivedAt: now,
             ...(waypointVisit
               ? { waypointSequence: waypointVisit.sequence }
               : {}),
           });
+          updatedTaskReceipt = arrived.actionReceipt;
           break;
-        case "start":
-          await client.startTask(taskDetail.taskId, { startedAt: now });
-          break;
-        case "complete":
-          if (completionSubmitBlocker === "proof_requirements_unavailable") {
-            Alert.alert(driverMessage("m0693"), driverMessage("m0516"));
-            return;
-          }
-
-          if (completionSubmitBlocker === "expense_amount_invalid") {
-            Alert.alert(driverMessage("m1343"), driverMessage("m1572"));
-            return;
-          }
-
-          if (completionSubmitBlocker === "tracking_unavailable") {
-            Alert.alert(
-              driverMessage("m2009"),
-              localizedTrackingMessage ??
-                (locationTrackingState === "requesting_permission"
-                  ? driverMessage("m0844")
-                  : driverMessage("m1567")),
-            );
-            return;
-          }
-
-          if (actualFareInput.issue) {
-            Alert.alert(
-              driverStrings.trip.actualFare.invalidTitle,
-              actualFareError ?? "",
-            );
-            return;
-          }
-
-          await submitDriverTaskCompletion(taskDetail.taskId, {
-            ...actualFareInput.command,
-            completedAt: now,
-            actualDistanceKm: roundTripDistanceKm(liveDistanceKm),
-            actualDurationSec: calculateTripDurationSec(
-              tripStartTimeRef.current,
-            ),
-            proof: proofBundleHasEvidence
-              ? {
-                  photos: proofPhotos.map((photo) => photo.base64),
-                  signatureId:
-                    normalizeCompletionProofText(signoffReference) ?? undefined,
-                  expenseItems: expenseItem ? [expenseItem] : undefined,
-                }
-              : undefined,
+        }
+        case "start": {
+          const started = await client.startTask(taskDetail.taskId, {
+            startedAt: now,
           });
+          updatedTaskReceipt = started.actionReceipt;
+          break;
+        }
+        case "complete":
+          if (alertCompleteValidationBlockerIfAny() || actualFareInput.issue) {
+            return;
+          }
+
+          {
+            const completed = await submitDriverTaskCompletion(
+              taskDetail.taskId,
+              {
+                ...actualFareInput.command,
+                completedAt: now,
+                actualDistanceKm: roundTripDistanceKm(liveDistanceKm),
+                actualDurationSec: calculateTripDurationSec(
+                  tripStartTimeRef.current,
+                ),
+                proof: proofBundleHasEvidence
+                  ? {
+                      photos: proofPhotos.map((photo) => photo.base64),
+                      signatureId:
+                        normalizeCompletionProofText(signoffReference) ??
+                        undefined,
+                      expenseItems: expenseItem ? [expenseItem] : undefined,
+                    }
+                  : undefined,
+              },
+            );
+            updatedTaskReceipt = completed.actionReceipt;
+            completedTaskResultStatus = completed.status;
+          }
           break;
         default:
           return;
       }
 
       if (!isCurrentTask()) return;
+      if (updatedTaskReceipt) {
+        setScopedActionReceipt({
+          driverId: actionDriverId,
+          taskId: actionTaskId,
+          receipt: updatedTaskReceipt,
+        });
+      }
 
-      if (action === "complete") {
+      const completionProofPending =
+        action === "complete" &&
+        (completedTaskResultStatus === "proof_pending" ||
+          (updatedTaskReceipt !== undefined &&
+            updatedTaskReceipt.status !== "completed"));
+
+      if (action === "complete" && !completionProofPending) {
         await stopDriverLocationHeartbeat();
         if (!isCurrentTask()) return;
         clearDurationTicker();
@@ -2190,14 +3418,21 @@ export default function TripScreen() {
         lastTrackedCoordinateRef.current = null;
       }
 
-      Alert.alert(
-        driverMessage("m0615"),
-        driverMessage("m0134", [
-          waypointVisit
-            ? primaryTripAction?.label
-            : formatTripActionSuccessLabel(action),
-        ]),
-      );
+      if (completionProofPending) {
+        Alert.alert(
+          driverMessage("m2096"),
+          updatedTaskReceipt?.message || driverMessage("m2097"),
+        );
+      } else {
+        Alert.alert(
+          driverMessage("m0615"),
+          driverMessage("m0134", [
+            waypointVisit
+              ? primaryTripAction?.label
+              : formatTripActionSuccessLabel(action),
+          ]),
+        );
+      }
       await loadTrip(false);
     } catch (actionError) {
       const actionErrorMessage = getErrorMessage(actionError);
@@ -2238,14 +3473,30 @@ export default function TripScreen() {
     ) {
       return;
     }
+    const actionTaskId = taskDetail.taskId;
+    const actionDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
+    const isCurrentAction = () =>
+      tripMountedRef.current &&
+      selectedTaskIdRef.current === selectedTaskId &&
+      taskDetailRef.current?.taskId === actionTaskId &&
+      isDriverIdentityProvisioned() &&
+      getDriverId() === actionDriverId;
     ownedRejectionInFlight.current = true;
     setSubmittingAction("owned_reject");
     setOwnedRejectionError(null);
     try {
-      await getDriverClient().rejectTask(taskDetail.taskId, {
+      const rejected = await getDriverClient().rejectTask(actionTaskId, {
         reasonCode: "driver_rejected",
         ...(reasonNote ? { reasonNote } : {}),
       });
+      if (!isCurrentAction()) return;
+      if (rejected.actionReceipt) {
+        setScopedActionReceipt({
+          driverId: actionDriverId,
+          taskId: actionTaskId,
+          receipt: rejected.actionReceipt,
+        });
+      }
       setOwnedRejectionOpen(false);
       await loadTrip(false);
       Alert.alert(driverMessage("m1144"), driverMessage("m0565"));
@@ -2254,6 +3505,7 @@ export default function TripScreen() {
         await routeToOnboardingAfterSessionFailure();
         return;
       }
+      if (!isCurrentAction()) return;
       setOwnedRejectionError(() => () => getErrorMessage(actionError));
       await loadTrip(false);
     } finally {
@@ -2264,17 +3516,60 @@ export default function TripScreen() {
 
   async function handleForwardedAccept() {
     if (
-      !taskDetail?.taskId ||
-      forwardedOfferOfflineBlocked ||
-      !forwardedAcceptAllowed
+      forwardedAcceptInFlightRef.current ||
+      forwardedRejectInFlightRef.current ||
+      submittingActionRef.current !== null
     ) {
       return;
     }
+    const currentView = taskViewDetailRef.current ?? taskViewDetail;
+    const currentRefresh = tripRefreshRef.current ?? tripRefresh;
+    const nowMs = Date.now();
+    const offlineNow = !readNavigatorOnline() || networkOfflineRef.current;
+    const refreshStale =
+      offlineNow ||
+      isUiRefreshStaleOrCached(currentRefresh, nowMs) ||
+      isUiRefreshStaleOrCached(currentView?.refresh, nowMs);
+    if (
+      !taskDetail?.taskId ||
+      offlineNow ||
+      forwardedOfferOfflineBlocked ||
+      forwardedOfferRefreshLocked ||
+      tripRefreshOfflineLockedRef.current ||
+      refreshStale ||
+      !forwardedAcceptAllowed ||
+      !isForwardedTaskActionAuthorized(currentView, "accept")
+    ) {
+      if (offlineNow) {
+        setNetworkOffline(true);
+      }
+      if (refreshStale) {
+        setTripRefreshOfflineLocked(true);
+      }
+      return;
+    }
+    const actionTaskId = taskDetail.taskId;
+    const actionDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
+    const isCurrentAction = () =>
+      tripMountedRef.current &&
+      selectedTaskIdRef.current === selectedTaskId &&
+      taskDetailRef.current?.taskId === actionTaskId &&
+      isDriverIdentityProvisioned() &&
+      getDriverId() === actionDriverId;
 
     try {
+      forwardedAcceptInFlightRef.current = true;
       setSubmittingAction("forwarded_accept");
-      const result = await acceptForwardedDriverOffer(taskDetail.taskId);
+      const result = await acceptForwardedDriverOffer(actionTaskId);
+      if (!isCurrentAction()) return;
       setForwardedActionResult(result);
+      if (result.actionReceipt) {
+        setScopedActionReceipt({
+          driverId: actionDriverId,
+          taskId: actionTaskId,
+          receipt: result.actionReceipt,
+        });
+      }
       const summary = describeForwardedActionOutcome(result.outcome, "accept");
       Alert.alert(
         summary.title,
@@ -2286,29 +3581,208 @@ export default function TripScreen() {
         await routeToOnboardingAfterSessionFailure();
         return;
       }
+      if (!isCurrentAction()) return;
 
+      invalidateTripReadAndLockRefresh();
       Alert.alert(driverMessage("m1618"), getErrorMessage(acceptError));
     } finally {
+      forwardedAcceptInFlightRef.current = false;
       setSubmittingAction(null);
     }
   }
 
-  async function handleForwardedReject() {
+  function invalidateTripReadAndLockRefresh() {
+    tripLoadGenerationRef.current += 1;
+    tripLoadPendingRef.current = false;
+    requiresConfirmedFreshTaskUnlockRef.current = true;
+    setPendingForwardedReject(null);
+    setTripRefreshOfflineLocked(true);
+    setTripRefresh((current) =>
+      current ? { ...current, dataFreshness: "stale" } : current,
+    );
+    setTaskViewDetail((current) =>
+      current?.refresh
+        ? {
+            ...current,
+            refresh: { ...current.refresh, dataFreshness: "stale" },
+          }
+        : current,
+    );
+  }
+
+  function requestForwardedReject() {
     if (
-      !taskDetail?.taskId ||
-      forwardedOfferOfflineBlocked ||
-      !forwardedRejectAllowed
+      pendingForwardedRejectRef.current !== null ||
+      forwardedAcceptInFlightRef.current ||
+      forwardedRejectInFlightRef.current ||
+      submittingActionRef.current !== null
     ) {
       return;
     }
+    const currentTask = taskDetailRef.current ?? taskDetail;
+    const currentView = taskViewDetailRef.current ?? taskViewDetail;
+    const currentRefresh = tripRefreshRef.current ?? tripRefresh;
+    const nowMs = Date.now();
+    const offlineNow = !readNavigatorOnline() || networkOfflineRef.current;
+    const refreshStale =
+      offlineNow ||
+      isUiRefreshStaleOrCached(currentRefresh, nowMs) ||
+      isUiRefreshStaleOrCached(currentView?.refresh, nowMs);
+    if (
+      !currentTask?.taskId ||
+      offlineNow ||
+      forwardedOfferOfflineBlocked ||
+      forwardedOfferRefreshLocked ||
+      tripRefreshOfflineLockedRef.current ||
+      refreshStale ||
+      !forwardedRejectAllowed ||
+      !isForwardedTaskActionAuthorized(currentView, "reject")
+    ) {
+      if (offlineNow) setNetworkOffline(true);
+      if (refreshStale) setTripRefreshOfflineLocked(true);
+      return;
+    }
+    setPendingForwardedReject({
+      taskId: currentTask.taskId,
+      driverId: isDriverIdentityProvisioned() ? getDriverId() : null,
+      platformLabel: getPlatformDisplayLabel(
+        currentView?.sourcePlatform ?? currentTask.sourcePlatform,
+      ),
+      externalOrderId: currentView?.externalOrderId ?? null,
+    });
+  }
+
+  async function confirmForwardedReject() {
+    const target = pendingForwardedRejectRef.current;
+    if (
+      !target ||
+      forwardedAcceptInFlightRef.current ||
+      forwardedRejectInFlightRef.current ||
+      submittingActionRef.current !== null
+    ) {
+      return;
+    }
+    const currentTask = taskDetailRef.current ?? taskDetail;
+    const currentView = taskViewDetailRef.current ?? taskViewDetail;
+    const currentRefresh = tripRefreshRef.current ?? tripRefresh;
+    const nowMs = Date.now();
+    const offlineNow = !readNavigatorOnline() || networkOfflineRef.current;
+    const refreshStale =
+      offlineNow ||
+      isUiRefreshStaleOrCached(currentRefresh, nowMs) ||
+      isUiRefreshStaleOrCached(currentView?.refresh, nowMs);
+    const activeDriver = isDriverIdentityProvisioned() ? getDriverId() : null;
+    if (
+      !currentTask?.taskId ||
+      currentTask.taskId !== target.taskId ||
+      activeDriver !== target.driverId ||
+      offlineNow ||
+      forwardedOfferOfflineBlocked ||
+      forwardedOfferRefreshLocked ||
+      tripRefreshOfflineLockedRef.current ||
+      refreshStale ||
+      !forwardedRejectAllowed ||
+      !isForwardedTaskActionAuthorized(currentView, "reject")
+    ) {
+      setPendingForwardedReject(null);
+      if (offlineNow) setNetworkOffline(true);
+      if (refreshStale) setTripRefreshOfflineLocked(true);
+      return;
+    }
+    setPendingForwardedReject(null);
+    await handleForwardedReject();
+  }
+
+  async function handleForwardedReject() {
+    if (
+      forwardedAcceptInFlightRef.current ||
+      forwardedRejectInFlightRef.current ||
+      submittingActionRef.current !== null
+    ) {
+      return;
+    }
+    const currentView = taskViewDetailRef.current ?? taskViewDetail;
+    const currentRefresh = tripRefreshRef.current ?? tripRefresh;
+    const nowMs = Date.now();
+    const offlineNow = !readNavigatorOnline() || networkOfflineRef.current;
+    const refreshStale =
+      offlineNow ||
+      isUiRefreshStaleOrCached(currentRefresh, nowMs) ||
+      isUiRefreshStaleOrCached(currentView?.refresh, nowMs);
+    if (
+      !taskDetail?.taskId ||
+      offlineNow ||
+      forwardedOfferOfflineBlocked ||
+      forwardedOfferRefreshLocked ||
+      tripRefreshOfflineLockedRef.current ||
+      refreshStale ||
+      !forwardedRejectAllowed ||
+      !isForwardedTaskActionAuthorized(currentView, "reject")
+    ) {
+      setPendingForwardedReject(null);
+      if (offlineNow) {
+        setNetworkOffline(true);
+      }
+      if (refreshStale) {
+        setTripRefreshOfflineLocked(true);
+      }
+      return;
+    }
+    const actionTaskId = taskDetail.taskId;
+    const actionTaskSnapshot = taskDetail;
+    const actionTaskViewSnapshot = currentView;
+    const actionDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
+    const isCurrentAction = () =>
+      tripMountedRef.current &&
+      selectedTaskIdRef.current === selectedTaskId &&
+      taskDetailRef.current?.taskId === actionTaskId &&
+      isDriverIdentityProvisioned() &&
+      getDriverId() === actionDriverId;
 
     try {
+      forwardedRejectInFlightRef.current = true;
       setSubmittingAction("forwarded_reject");
       const result = await rejectForwardedDriverOffer(
-        taskDetail.taskId,
+        actionTaskId,
         "driver_declined_forwarded_offer",
       );
+      if (!isCurrentAction()) return;
+      setPendingForwardedReject(null);
+      if (result.outcome === "rejected") {
+        const preservedState: CompletedForwardedRejectState = {
+          driverId: actionDriverId,
+          taskId: actionTaskId,
+          taskSnapshot: {
+            ...actionTaskSnapshot,
+            status: "rejected",
+            availableActions: [],
+          },
+          taskViewSnapshot:
+            result.taskView ??
+            (actionTaskViewSnapshot
+              ? {
+                  ...actionTaskViewSnapshot,
+                  localStatus: "rejected",
+                  driverActionState: "blocked",
+                  allowedActions: [],
+                  availableActions: [],
+                }
+              : null),
+          result,
+        };
+        completedForwardedRejectRef.current = preservedState;
+        setCompletedForwardedReject(preservedState);
+        setTaskDetail(preservedState.taskSnapshot);
+        setTaskViewDetail(preservedState.taskViewSnapshot);
+      }
       setForwardedActionResult(result);
+      if (result.actionReceipt) {
+        setScopedActionReceipt({
+          driverId: actionDriverId,
+          taskId: actionTaskId,
+          receipt: result.actionReceipt,
+        });
+      }
       const summary = describeForwardedActionOutcome(result.outcome, "reject");
       Alert.alert(
         summary.title,
@@ -2320,9 +3794,12 @@ export default function TripScreen() {
         await routeToOnboardingAfterSessionFailure();
         return;
       }
+      if (!isCurrentAction()) return;
 
+      invalidateTripReadAndLockRefresh();
       Alert.alert(driverMessage("m1618"), getErrorMessage(rejectError));
     } finally {
+      forwardedRejectInFlightRef.current = false;
       setSubmittingAction(null);
     }
   }
@@ -2408,6 +3885,98 @@ export default function TripScreen() {
         onCancel={() => setOwnedRejectionOpen(false)}
         onConfirm={(reasonNote) => void handleOwnedReject(reasonNote)}
       />
+      {pendingForwardedReject &&
+      isForwardedOffer &&
+      visibleForwardedActionResult === null &&
+      forwardedRejectAllowed &&
+      !forwardedOfferRefreshLocked &&
+      !forwardedOfferOfflineBlocked ? (
+        <Modal
+          transparent
+          animationType="fade"
+          visible
+          onRequestClose={() => {
+            if (submittingAction === null) setPendingForwardedReject(null);
+          }}
+        >
+          <View style={styles.modalOverlay}>
+            <View style={styles.modalDialog} accessibilityViewIsModal>
+              <Card theme={driverCanvasTheme} title={driverMessage("m2093")}>
+                <Text style={styles.emptyBody}>
+                  {driverMessage("m2098", [
+                    pendingForwardedReject.platformLabel,
+                    pendingForwardedReject.externalOrderId ??
+                      pendingForwardedReject.taskId,
+                  ])}
+                </Text>
+                <View style={styles.inlineActionRow}>
+                  <Btn
+                    theme={driverCanvasTheme}
+                    variant="secondary"
+                    size="sm"
+                    disabled={submittingAction !== null}
+                    onPress={() => setPendingForwardedReject(null)}
+                  >
+                    {driverMessage("m0839")}
+                  </Btn>
+                  <Btn
+                    theme={driverCanvasTheme}
+                    variant="primary"
+                    size="sm"
+                    danger
+                    disabled={submittingAction !== null}
+                    onPress={() => void confirmForwardedReject()}
+                  >
+                    {driverMessage("m2095")}
+                  </Btn>
+                </View>
+              </Card>
+            </View>
+          </View>
+        </Modal>
+      ) : null}
+      {pendingOwnedComplete &&
+      !isForwardedTrip &&
+      (taskDetail?.status === "on_trip" ||
+        taskDetail?.status === "proof_pending") &&
+      !completeActionDisabled ? (
+        <Modal
+          transparent
+          animationType="fade"
+          visible
+          onRequestClose={() => {
+            if (submittingAction === null) setPendingOwnedComplete(null);
+          }}
+        >
+          <View style={styles.modalOverlay}>
+            <View style={styles.modalDialog} accessibilityViewIsModal>
+              <Card theme={driverCanvasTheme} title={driverMessage("m2103")}>
+                <Text style={styles.emptyBody}>{driverMessage("m2104")}</Text>
+                <View style={styles.inlineActionRow}>
+                  <Btn
+                    theme={driverCanvasTheme}
+                    variant="secondary"
+                    size="sm"
+                    disabled={submittingAction !== null}
+                    onPress={() => setPendingOwnedComplete(null)}
+                  >
+                    {driverMessage("m0839")}
+                  </Btn>
+                  <Btn
+                    theme={driverCanvasTheme}
+                    variant="primary"
+                    size="sm"
+                    disabled={submittingAction !== null}
+                    onPress={() => void confirmOwnedComplete()}
+                  >
+                    {driverMessage("m2105")}
+                  </Btn>
+                </View>
+              </Card>
+            </View>
+          </View>
+        </Modal>
+      ) : null}
       <PageHeader
         title={
           !isForwardedTrip &&
@@ -2506,6 +4075,92 @@ export default function TripScreen() {
 
       {taskDetail ? (
         <>
+          <DriverRefreshMetadataBar refresh={tripRefresh} />
+
+          <DriverActionReceiptBanner
+            receipt={visibleActionReceipt}
+            onDismiss={() => setScopedActionReceipt(null)}
+          />
+
+          <DriverMatchingSuppressionBanner suppressions={tripSuppressions} />
+
+          <DriverOpsInstructionList
+            instructions={tripOpsInstructions}
+            canHandleAction={(instruction, descriptor) => {
+              if (
+                TRIP_PLATFORM_INSTRUCTION_ACTIONS.has(descriptor.action) &&
+                Boolean(instruction.platformCode)
+              ) {
+                return true;
+              }
+              if (!descriptor.enabled) {
+                return false;
+              }
+              if (descriptor.action === "accept") {
+                return isForwardedOffer
+                  ? forwardedAcceptAllowed
+                  : !isForwardedTrip && ownedAcceptAllowed;
+              }
+              if (descriptor.action === "reject") {
+                return isForwardedOffer ? forwardedRejectAllowed : false;
+              }
+              if (isForwardedTrip) {
+                return false;
+              }
+              if (descriptor.action === "depart") {
+                return ownedDepartAllowed;
+              }
+              if (descriptor.action === "arrived_pickup") {
+                return ownedArrivedPickupAllowed;
+              }
+              if (descriptor.action === "start") {
+                return ownedStartAllowed;
+              }
+              if (descriptor.action === "complete") {
+                return ownedCompleteAllowed && !completeActionDisabled;
+              }
+              return false;
+            }}
+            onActionPress={(instruction, descriptor) => {
+              if (!descriptor.enabled) {
+                return;
+              }
+              if (
+                TRIP_PLATFORM_INSTRUCTION_ACTIONS.has(descriptor.action) &&
+                instruction.platformCode
+              ) {
+                router.push({
+                  pathname: "/platform-presence",
+                  params: {
+                    platformCode: instruction.platformCode,
+                    action: descriptor.action,
+                  },
+                });
+              } else if (descriptor.action === "accept" && isForwardedOffer) {
+                void handleForwardedAccept();
+              } else if (descriptor.action === "reject" && isForwardedOffer) {
+                requestForwardedReject();
+              } else if (
+                !isForwardedTrip &&
+                descriptor.action === "complete"
+              ) {
+                requestOwnedComplete();
+              } else if (
+                !isForwardedTrip &&
+                (descriptor.action === "accept" ||
+                  descriptor.action === "depart" ||
+                  descriptor.action === "start")
+              ) {
+                void handleAction(descriptor.action);
+              } else if (
+                !isForwardedTrip &&
+                descriptor.action === "arrived_pickup"
+              ) {
+                void handleAction("arrived");
+              }
+            }}
+          />
+
           <Banner
             theme={driverCanvasTheme}
             tone={tripAuthorityBanner.tone}
@@ -2529,8 +4184,11 @@ export default function TripScreen() {
                     {tripAuthorityBanner.authorityLabel}
                   </Pill>
                 ) : null}
-                {(taskDetail.serviceSelection ?? orderDetail?.serviceSelection)
-                  ?.accessible ? (
+                {(
+                  taskDetail.serviceSelection ??
+                  orderDetail?.serviceSelection ??
+                  forwardedOrderSummary?.serviceSelection
+                )?.accessible ? (
                   <Pill theme={driverCanvasTheme} tone="info">
                     {driverMessage("m1600")}
                   </Pill>
@@ -2725,8 +4383,8 @@ export default function TripScreen() {
                 <View style={styles.bannerBodyStack}>
                   <Text style={styles.bannerBodyText}>
                     {formatForwardedDriverActionMessage(
-                      forwardedActionResult,
-                    ) ?? forwardedActionResult?.driverMessage}
+                      visibleForwardedActionResult,
+                    ) ?? visibleForwardedActionResult?.driverMessage}
                   </Text>
                   {externalPlatformOrderNo ? (
                     <Text selectable style={styles.bannerMetaText}>
@@ -3338,5 +4996,16 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     color: driverCanvasTheme.textMuted,
     fontFamily: driverCanvasTheme.fontFamily,
+  },
+  modalOverlay: {
+    flex: 1,
+    padding: 20,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(0,0,0,0.5)",
+  },
+  modalDialog: {
+    width: "100%",
+    maxWidth: 480,
   },
 });

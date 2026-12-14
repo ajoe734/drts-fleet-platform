@@ -1257,14 +1257,21 @@ async function finish(
           .getByRole("textbox");
         await field.fill(value);
       }
+      await driver
+        .getByRole("button", { name: "完成行程", exact: true })
+        .click();
+      const confirmComplete = driver.getByRole("button", {
+        name: "確認完成",
+        exact: true,
+      });
+      await expect(confirmComplete).toBeVisible();
+      await expect(confirmComplete).toBeEnabled();
       const complete = driver.waitForResponse(
         (r) =>
           /\/driver\/tasks\/[^/]+\/complete$/.test(r.url()) &&
           r.request().method() === "POST",
       );
-      await driver
-        .getByRole("button", { name: "完成行程", exact: true })
-        .click();
+      await confirmComplete.click();
       const completed = await complete;
       expect(completed.status()).toBeLessThan(300);
       await expect

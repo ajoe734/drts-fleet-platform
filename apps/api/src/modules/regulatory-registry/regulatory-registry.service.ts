@@ -44,6 +44,7 @@ import type {
   DriverLocationHeartbeatCommand,
   DriverLocationFreshness,
   DriverLocationSnapshot,
+  DriverMatchingSuppression,
   DriverTrackingStatus,
   DriverMasterLifecycleStatus,
   DriverRegistryRecord,
@@ -82,6 +83,16 @@ import {
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
+import {
+  doesMatchingSuppressionApply,
+  isPersistedSuppressionActive,
+  isPersistedSuppressionNotYetEffective,
+  mapPersistedSuppressionToPublic,
+  parsePersistedSuppressionRow,
+  type MatchingSuppressionScopeTarget,
+  type PersistedDriverMatchingSuppression,
+  type PersistedSuppressionRowInput,
+} from "../incident/driver-ops-instruction";
 import {
   LIVE_MAP_FIXTURE_DRIVER_ID,
   isIsolatedLiveMapFixture,
@@ -1035,7 +1046,7 @@ export class RegulatoryRegistryService
 
   private matchingSuppressions = new Map<
     string,
-    import("@drts/contracts").DriverMatchingSuppression[]
+    PersistedDriverMatchingSuppression[]
   >();
 
   prepareMatchingSuppressions(driverId?: string) {
@@ -1046,36 +1057,61 @@ export class RegulatoryRegistryService
   }
 
   private applyMatchingSuppressions(
-    rows: {
-      driver_id: string;
-      record: import("@drts/contracts").DriverMatchingSuppression;
-    }[],
+    rows: readonly PersistedSuppressionRowInput[],
     driverId?: string,
   ) {
     if (driverId) this.matchingSuppressions.delete(driverId);
     else this.matchingSuppressions.clear();
     for (const row of rows) {
-      const list = this.matchingSuppressions.get(row.driver_id) ?? [];
-      list.push({ ...row.record });
-      this.matchingSuppressions.set(row.driver_id, list);
+      const parsed = parsePersistedSuppressionRow(row);
+      if (!parsed) continue;
+      const list = this.matchingSuppressions.get(parsed.driverId) ?? [];
+      list.push(parsed);
+      this.matchingSuppressions.set(parsed.driverId, list);
     }
   }
 
-  hasActiveMatchingSuppression(driverId: string, at = Date.now()) {
+  hasActiveMatchingSuppression(
+    driverId: string,
+    at = Date.now(),
+    target?: MatchingSuppressionScopeTarget,
+  ) {
     return (this.matchingSuppressions.get(driverId) ?? []).some(
       (hold) =>
-        hold.active &&
-        hold.liftedAt === null &&
-        Date.parse(hold.expiresAt) > at,
+        isPersistedSuppressionActive(hold, at) &&
+        doesMatchingSuppressionApply(hold, target),
     );
+  }
+
+  getPublicMatchingSuppressions(
+    driverId: string,
+    audience: "driver" | "ops" = "driver",
+    at = Date.now(),
+  ): DriverMatchingSuppression[] {
+    return (this.matchingSuppressions.get(driverId) ?? [])
+      .filter((hold) => !isPersistedSuppressionNotYetEffective(hold, at))
+      .map((hold) =>
+        mapPersistedSuppressionToPublic(hold, {
+          nowMs: at,
+          audience,
+        }),
+      );
   }
 
   assertCurrentMatchingSuppressionClear(
     driverId: string,
     executor?: Pick<import("../../common/db").DatabaseService, "query">,
+    target?: MatchingSuppressionScopeTarget,
   ) {
+    const resolvedTarget: MatchingSuppressionScopeTarget = {
+      platformCode: target?.platformCode ?? null,
+      serviceBucket: target?.serviceBucket ?? null,
+      failClosedOnUnknownScope: target?.failClosedOnUnknownScope ?? true,
+    };
     const assertClear = () => {
-      if (this.hasActiveMatchingSuppression(driverId))
+      if (
+        this.hasActiveMatchingSuppression(driverId, Date.now(), resolvedTarget)
+      )
         throw new ApiRequestError(
           HttpStatus.CONFLICT,
           "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT",
@@ -4341,6 +4377,8 @@ export class RegulatoryRegistryService
     operatorContext?: {
       requestingOperatorId?: string | null;
       operatingAuthorizationId?: string | null;
+      platformCode?: string | null;
+      failClosedOnUnknownScope?: boolean;
       auditRefusal?: boolean;
       requestId?: string;
     },
@@ -4353,6 +4391,17 @@ export class RegulatoryRegistryService
       this.normalizeNullableText(operatorContext?.requestingOperatorId) ||
       this.normalizeNullableText(operatorContext?.operatingAuthorizationId),
     );
+    const platformCode =
+      operatorContext && "platformCode" in operatorContext
+        ? operatorContext.platformCode
+        : "drts";
+    const failClosedOnUnknownScope =
+      operatorContext?.failClosedOnUnknownScope ?? true;
+    const normalizedServiceBucket =
+      typeof serviceBucket === "string" && serviceBucket.trim()
+        ? serviceBucket.trim()
+        : null;
+    const nowMs = Date.now();
     return this.supplyPairs
       .map((pair) => {
         const vehicle = this.vehicles.find(
@@ -4370,7 +4419,12 @@ export class RegulatoryRegistryService
           vehicle.supportedServiceBuckets.includes(serviceBucket);
         const eligibleDriver =
           decoratedDriver.dispatchEligible &&
-          decoratedDriver.supportedServiceBuckets.includes(serviceBucket);
+          decoratedDriver.supportedServiceBuckets.includes(serviceBucket) &&
+          !this.hasActiveMatchingSuppression(driver.driverId, nowMs, {
+            platformCode,
+            serviceBucket: normalizedServiceBucket,
+            failClosedOnUnknownScope,
+          });
         if (!eligibleVehicle || !eligibleDriver) {
           return null;
         }
@@ -4451,11 +4505,30 @@ export class RegulatoryRegistryService
     return true;
   }
 
-  getDriverAvailability(driverId: string, serviceBucket: Phase1ServiceBucket) {
+  getDriverAvailability(
+    driverId: string,
+    serviceBucket: Phase1ServiceBucket,
+    target?: {
+      platformCode?: string | null;
+      failClosedOnUnknownScope?: boolean;
+    },
+  ) {
     const driver = this.decorateDriver(this.requireDriver(driverId));
+    const platformCode =
+      target && "platformCode" in target ? target.platformCode : "drts";
+    const normalizedServiceBucket =
+      typeof serviceBucket === "string" && serviceBucket.trim()
+        ? serviceBucket.trim()
+        : null;
+    const failClosedOnUnknownScope = target?.failClosedOnUnknownScope ?? true;
     return (
       driver.dispatchEligible &&
-      driver.supportedServiceBuckets.includes(serviceBucket)
+      driver.supportedServiceBuckets.includes(serviceBucket) &&
+      !this.hasActiveMatchingSuppression(driverId, Date.now(), {
+        platformCode,
+        serviceBucket: normalizedServiceBucket,
+        failClosedOnUnknownScope,
+      })
     );
   }
 
@@ -5399,6 +5472,20 @@ export class RegulatoryRegistryService
       supportedServiceBuckets: [...driver.supportedServiceBuckets],
       eligibilityBlockedReasons: [...driver.eligibilityBlockedReasons],
       deviceBindings: driver.deviceBindings.map((binding) => ({ ...binding })),
+      ...(driver.matchingSuppression !== undefined
+        ? {
+            matchingSuppression: driver.matchingSuppression
+              ? { ...driver.matchingSuppression }
+              : null,
+          }
+        : {}),
+      ...(driver.matchingSuppressions !== undefined
+        ? {
+            matchingSuppressions: driver.matchingSuppressions.map((item) => ({
+              ...item,
+            })),
+          }
+        : {}),
     };
   }
 
@@ -5420,6 +5507,27 @@ export class RegulatoryRegistryService
       this.computeDriverEligibilityBlockedReasons(candidate);
     if (this.hasActiveMatchingSuppression(driver.driverId, referenceDateMs))
       eligibilityBlockedReasons.push("incident_matching_suppression");
+    const activeSuppressions = this.getPublicMatchingSuppressions(
+      driver.driverId,
+      "ops",
+      referenceDateMs,
+    )
+      .filter((item) => item.status === "active")
+      .sort((left, right) => {
+        if (
+          left.reason === "incident_hold" &&
+          right.reason !== "incident_hold"
+        ) {
+          return -1;
+        }
+        if (
+          left.reason !== "incident_hold" &&
+          right.reason === "incident_hold"
+        ) {
+          return 1;
+        }
+        return right.createdAt.localeCompare(left.createdAt);
+      });
 
     return {
       ...candidate,
@@ -5430,6 +5538,12 @@ export class RegulatoryRegistryService
       deviceBindings: profile
         ? profile.deviceBindings.map((binding) => ({ ...binding }))
         : [],
+      ...(activeSuppressions.length > 0
+        ? {
+            matchingSuppression: activeSuppressions[0]!,
+            matchingSuppressions: activeSuppressions,
+          }
+        : {}),
     };
   }
 

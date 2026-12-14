@@ -28,6 +28,7 @@ import type {
 } from "@drts/contracts";
 
 import { DatabaseService } from "../../common/db";
+import type { PersistedSuppressionRowInput } from "../incident/driver-ops-instruction";
 import { ensureLiveMapFixture, resetLiveMapFixture } from "./live-map-fixture";
 
 type JsonRecordRow = {
@@ -671,12 +672,9 @@ export class RegulatoryRegistryRepository {
   async loadDriverMatchingSuppressions(
     driverId?: string,
     executor: Pick<DatabaseService, "query"> = this.databaseService!,
-  ) {
-    const result = await executor.query<{
-      driver_id: string;
-      record: import("@drts/contracts").DriverMatchingSuppression;
-    }>(
-      `SELECT driver_id, record FROM ops.phase1_driver_matching_suppressions${driverId ? " WHERE driver_id = $1" : ""}`,
+  ): Promise<PersistedSuppressionRowInput[]> {
+    const result = await executor.query<PersistedSuppressionRowInput>(
+      `SELECT source_incident_id, driver_id, active, reason_code, expires_at, lifted_at, updated_at, record FROM ops.phase1_driver_matching_suppressions${driverId ? " WHERE driver_id = $1" : ""}`,
       driverId ? [driverId] : [],
     );
     return result.rows;

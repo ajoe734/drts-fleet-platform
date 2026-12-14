@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Animated,
+  Modal,
   PanResponder,
   Pressable,
   ScrollView,
@@ -14,11 +15,17 @@ import { Ionicons } from "@expo/vector-icons";
 import { Redirect, useRouter } from "expo-router";
 import {
   PLATFORM_CODE_REGISTRY,
+  type ActionReceipt,
+  type DriverMatchingSuppression,
+  type DriverOpsInstruction,
   type DriverTaskAction,
+  type DriverTaskListResponse,
   type DriverTaskRecord,
   type DriverTaskOrderSummary,
   type ForwardedDriverActionResponse,
   type PlatformCode,
+  type UiRefreshMetadata,
+  type UnifiedDriverTaskListResponse,
   type UnifiedDriverTaskView,
 } from "@drts/contracts";
 
@@ -33,6 +40,16 @@ import {
   Shell,
   driverCanvasTheme,
 } from "@/components/canvas-primitives";
+import {
+  DriverActionReceiptBanner,
+  DriverMatchingSuppressionBanner,
+  DriverOpsInstructionList,
+  DriverRefreshMetadataBar,
+  getUiRefreshRemainingFreshMs,
+  isForwardedTaskActionAuthorized,
+  isUiRefreshConfirmedFresh,
+  isUiRefreshStaleOrCached,
+} from "@/components/ops-instruction/driver-ops-instruction";
 import { AuthorityBanner, PlatformBadge } from "@/components/ui";
 import {
   acceptForwardedDriverOffer,
@@ -55,7 +72,9 @@ import {
 } from "@/lib/operational-labels";
 import { getDriverLocale } from "@/lib/driver-locale";
 import {
+  buildCachedJobsRefreshMetadata,
   clearDriverJobsSnapshot,
+  getDriverJobsCacheScope,
   getDriverJobsSnapshot,
   isDriverJobsSnapshotStale,
   saveDriverJobsSnapshot,
@@ -384,7 +403,17 @@ function buildFallbackUnifiedTaskView(
             : forwarded
               ? "read_only"
               : "blocked",
-    allowedActions: getAllowedActionsFromTask(task, forwarded),
+    allowedActions: forwarded ? [] : getAllowedActionsFromTask(task, false),
+    ...(forwarded
+      ? { availableActions: [] }
+      : task.availableActions
+        ? { availableActions: task.availableActions }
+        : {}),
+    ...(task.opsInstructions ? { opsInstructions: task.opsInstructions } : {}),
+    ...(task.matchingSuppressions
+      ? { matchingSuppressions: task.matchingSuppressions }
+      : {}),
+    ...(task.refresh ? { refresh: task.refresh } : {}),
     routeLocked: forwarded || !task.routeProvided,
     fareAuthority: forwarded ? "external_platform" : "drts",
     settlementAuthority: forwarded ? "external_platform" : "drts",
@@ -494,7 +523,8 @@ function canAcceptForwardedTask(
     !isOwnedTask(task) &&
     !hasSyncIssue(task) &&
     task.driverActionState === "action_required" &&
-    task.allowedActions.includes("accept")
+    task.allowedActions.includes("accept") &&
+    isForwardedTaskActionAuthorized(task, "accept")
   );
 }
 
@@ -507,7 +537,8 @@ function canRejectForwardedTask(
     !isOwnedTask(task) &&
     !hasSyncIssue(task) &&
     task.driverActionState === "action_required" &&
-    task.allowedActions.includes("reject")
+    task.allowedActions.includes("reject") &&
+    isForwardedTaskActionAuthorized(task, "reject")
   );
 }
 
@@ -1206,6 +1237,15 @@ function DenseTaskRow({
   const deadlineLabel = formatRelativeDeadline(task.deadlineAt);
   const shortReference = formatShortReference(task.orderId);
 
+  const actionableRef = useRef(actionable);
+  actionableRef.current = actionable;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const onAcceptRef = useRef(onAccept);
+  onAcceptRef.current = onAccept;
+  const onRejectRef = useRef(onReject);
+  onRejectRef.current = onReject;
+
   const resetSwipe = () => {
     Animated.spring(translateX, {
       toValue: 0,
@@ -1228,13 +1268,13 @@ function DenseTaskRow({
         useNativeDriver: true,
       }),
     ]).start(({ finished }) => {
-      if (!finished) {
+      if (!finished || !actionableRef.current || busyRef.current) {
         return;
       }
       if (direction === "accept") {
-        onAccept();
+        onAcceptRef.current();
       } else {
-        onReject();
+        onRejectRef.current();
       }
     });
   };
@@ -1242,8 +1282,8 @@ function DenseTaskRow({
   const panResponder = useRef(
     PanResponder.create({
       onMoveShouldSetPanResponder: (_, gestureState) =>
-        actionable &&
-        !busy &&
+        actionableRef.current &&
+        !busyRef.current &&
         Math.abs(gestureState.dx) > 6 &&
         Math.abs(gestureState.dx) > Math.abs(gestureState.dy),
       onPanResponderGrant: () => {
@@ -1257,6 +1297,10 @@ function DenseTaskRow({
         translateX.setValue(clamped);
       },
       onPanResponderRelease: (_, gestureState) => {
+        if (!actionableRef.current || busyRef.current) {
+          resetSwipe();
+          return;
+        }
         if (gestureState.dx >= SWIPE_TRIGGER) {
           triggerAction("accept");
           return;
@@ -1377,6 +1421,20 @@ function DenseTaskRow({
   );
 }
 
+function readNavigatorOnline(): boolean {
+  try {
+    if (
+      typeof navigator !== "undefined" &&
+      typeof navigator.onLine === "boolean"
+    ) {
+      return navigator.onLine;
+    }
+  } catch {
+    // Ignore environments without navigator.
+  }
+  return true;
+}
+
 export default function JobsScreen() {
   useDriverLocale();
   const { driverJobFilterOptions, driverStrings } = useDriverStringResources();
@@ -1392,16 +1450,126 @@ export default function JobsScreen() {
   const [selectedFilter, setSelectedFilter] = useState<TaskFilterValue>("all");
   const [layoutVariant, setLayoutVariant] = useState<LayoutVariant>("A");
   const [activeNotice, setActiveNotice] = useState<InlineNotice | null>(null);
-  const [submittingTaskId, setSubmittingTaskId] = useState<string | null>(null);
+  const [submittingTaskId, setSubmittingTaskIdState] = useState<string | null>(
+    null,
+  );
+  const submittingTaskIdRef = useRef<string | null>(null);
+  function setSubmittingTaskId(next: string | null) {
+    submittingTaskIdRef.current = next;
+    setSubmittingTaskIdState(next);
+  }
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
-  const [usingCachedSnapshot, setUsingCachedSnapshot] = useState(false);
+  const [refreshMetadata, setRefreshMetadataState] =
+    useState<UiRefreshMetadata | null>(null);
+  const refreshMetadataRef = useRef<UiRefreshMetadata | null>(null);
+  function setRefreshMetadata(
+    next:
+      | UiRefreshMetadata
+      | null
+      | ((current: UiRefreshMetadata | null) => UiRefreshMetadata | null),
+  ) {
+    const resolved =
+      typeof next === "function" ? next(refreshMetadataRef.current) : next;
+    refreshMetadataRef.current = resolved;
+    setRefreshMetadataState(resolved);
+  }
+  const [opsInstructions, setOpsInstructions] = useState<
+    DriverOpsInstruction[]
+  >([]);
+  const [matchingSuppressions, setMatchingSuppressions] = useState<
+    DriverMatchingSuppression[]
+  >([]);
+  const [actionReceipt, setActionReceipt] = useState<ActionReceipt | null>(
+    null,
+  );
+  const [usingCachedSnapshot, setUsingCachedSnapshotState] = useState(false);
+  const usingCachedSnapshotRef = useRef(false);
+  function setUsingCachedSnapshot(next: boolean) {
+    usingCachedSnapshotRef.current = next;
+    setUsingCachedSnapshotState(next);
+  }
+  const [jobsRefreshOfflineLocked, setJobsRefreshOfflineLockedState] =
+    useState(false);
+  const jobsRefreshOfflineLockedRef = useRef(false);
+  const requiresConfirmedFreshTaskUnlockRef = useRef(false);
+  function setJobsRefreshOfflineLocked(locked: boolean) {
+    jobsRefreshOfflineLockedRef.current = locked;
+    setJobsRefreshOfflineLockedState(locked);
+  }
+  const [networkOffline, setNetworkOfflineState] = useState(
+    () => !readNavigatorOnline(),
+  );
+  const networkOfflineRef = useRef(!readNavigatorOnline());
+  const networkEpochRef = useRef(0);
+  function setNetworkOffline(offline: boolean) {
+    networkOfflineRef.current = offline;
+    setNetworkOfflineState(offline);
+  }
+  const [refreshFreshnessTick, setRefreshFreshnessTick] = useState(0);
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
+  type PendingForwardedRejectTarget = {
+    taskId: string;
+    ownerDriverId: string | null;
+    sessionEpoch: number;
+    platformLabel: string;
+    externalOrderId: string | null;
+  };
+  const [pendingForwardedReject, setPendingForwardedRejectState] =
+    useState<PendingForwardedRejectTarget | null>(null);
+  const pendingForwardedRejectRef =
+    useRef<PendingForwardedRejectTarget | null>(null);
+  function setPendingForwardedReject(next: PendingForwardedRejectTarget | null) {
+    pendingForwardedRejectRef.current = next;
+    setPendingForwardedRejectState(next);
+  }
   const [queuedCompletionTaskId, setQueuedCompletionTaskId] = useState<
     string | null
   >(null);
   const router = useRouter();
+  const jobsMountedRef = useRef(true);
+  const jobsLoadGenerationRef = useRef(0);
+  const jobsRefreshSeqRef = useRef(0);
 
   const [identityReady, setIdentityReady] = useState(isDriverIdentityHydrated);
   const isProvisioned = identityReady && isDriverIdentityProvisioned();
+
+  useEffect(() => {
+    jobsMountedRef.current = true;
+    const offlineInit = !readNavigatorOnline();
+    setNetworkOffline(offlineInit);
+    if (offlineInit) {
+      networkEpochRef.current += 1;
+      setJobsRefreshOfflineLocked(true);
+    }
+    const onOffline = () => {
+      networkEpochRef.current += 1;
+      setNetworkOffline(true);
+      setJobsRefreshOfflineLocked(true);
+      setPendingForwardedReject(null);
+    };
+    const onOnline = () => {
+      setNetworkOffline(!readNavigatorOnline());
+    };
+    if (
+      typeof window !== "undefined" &&
+      typeof window.addEventListener === "function"
+    ) {
+      window.addEventListener("offline", onOffline);
+      window.addEventListener("online", onOnline);
+    }
+    return () => {
+      jobsMountedRef.current = false;
+      jobsLoadGenerationRef.current += 1;
+      if (
+        typeof window !== "undefined" &&
+        typeof window.removeEventListener === "function"
+      ) {
+        window.removeEventListener("offline", onOffline);
+        window.removeEventListener("online", onOnline);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (identityReady) return;
@@ -1423,69 +1591,223 @@ export default function JobsScreen() {
 
   useEffect(() => {
     const unregister = registerProtectedCacheClearHandler(() => {
+      jobsLoadGenerationRef.current += 1;
+      jobsRefreshSeqRef.current += 1;
+      setRefreshing(false);
       setTasks([]);
       setOrderMap({});
+      setRefreshMetadata(null);
+      setOpsInstructions([]);
+      setMatchingSuppressions([]);
+      setActionReceipt(null);
+      setActiveNotice(null);
+      setLastSyncedAt(null);
       setUsingCachedSnapshot(false);
-      clearDriverJobsSnapshot();
+      requiresConfirmedFreshTaskUnlockRef.current = false;
+      setJobsRefreshOfflineLocked(!readNavigatorOnline());
+      setPendingForwardedReject(null);
+      setQueuedCompletionTaskId(null);
+      setSubmittingTaskId(null);
+      clearDriverJobsSnapshot({ advanceEpoch: true });
     });
     return () => unregister();
   }, []);
 
   const loadTasks = async () => {
+    const generation = ++jobsLoadGenerationRef.current;
+    const startNetworkEpoch = networkEpochRef.current;
+    const startedOnline =
+      readNavigatorOnline() && !networkOfflineRef.current;
     if (!isDriverIdentityProvisioned()) {
       setTasks([]);
       setOrderMap({});
+      setRefreshMetadata(null);
+      setOpsInstructions([]);
+      setMatchingSuppressions([]);
+      setActionReceipt(null);
+      setLastSyncedAt(null);
+      setUsingCachedSnapshot(false);
       return;
     }
+
+    const requestScope = getDriverJobsCacheScope();
+    const isCurrentLoad = () => {
+      if (
+        !jobsMountedRef.current ||
+        jobsLoadGenerationRef.current !== generation ||
+        !isDriverIdentityProvisioned()
+      ) {
+        return false;
+      }
+      const currentScope = getDriverJobsCacheScope();
+      return (
+        currentScope.sessionEpoch === requestScope.sessionEpoch &&
+        currentScope.ownerDriverId === requestScope.ownerDriverId
+      );
+    };
 
     const client = getDriverClient();
 
     try {
       let fetchedTasks: UnifiedDriverTaskView[] = [];
+      let nextRefresh: UiRefreshMetadata | null = null;
+      let nextInstructions: DriverOpsInstruction[] = [];
+      let nextSuppressions: DriverMatchingSuppression[] = [];
       let degraded = false;
       const pendingCompletionPromise = getPendingDriverTaskCompletion().catch(
         () => null,
       );
 
       try {
-        fetchedTasks = await client.listUnifiedDriverTasks();
+        const clientWithMeta = client as typeof client & {
+          listUnifiedDriverTasksWithMeta?: () => Promise<UnifiedDriverTaskListResponse>;
+          listDriverTasksWithMeta?: () => Promise<DriverTaskListResponse>;
+        };
+        if (
+          typeof clientWithMeta.listUnifiedDriverTasksWithMeta === "function"
+        ) {
+          const metaResponse =
+            await clientWithMeta.listUnifiedDriverTasksWithMeta();
+          if (!isCurrentLoad()) return;
+          if (
+            metaResponse &&
+            typeof metaResponse === "object" &&
+            !Array.isArray(metaResponse) &&
+            Array.isArray(metaResponse.items)
+          ) {
+            fetchedTasks = metaResponse.items;
+            nextRefresh = metaResponse.refresh ?? null;
+            nextInstructions = metaResponse.opsInstructions ?? [];
+            nextSuppressions = metaResponse.matchingSuppressions ?? [];
+          } else {
+            fetchedTasks = await client.listUnifiedDriverTasks();
+            if (!isCurrentLoad()) return;
+          }
+        } else {
+          fetchedTasks = await client.listUnifiedDriverTasks();
+          if (!isCurrentLoad()) return;
+        }
       } catch {
-        const legacyTasks = await client.listDriverTasks();
+        if (!isCurrentLoad()) return;
+        const clientWithLegacyMeta = client as typeof client & {
+          listDriverTasksWithMeta?: () => Promise<DriverTaskListResponse>;
+        };
+        let legacyTasks: DriverTaskRecord[];
+        if (typeof clientWithLegacyMeta.listDriverTasksWithMeta === "function") {
+          const legacyResponse =
+            await clientWithLegacyMeta.listDriverTasksWithMeta();
+          if (!isCurrentLoad()) return;
+          if (
+            legacyResponse &&
+            typeof legacyResponse === "object" &&
+            !Array.isArray(legacyResponse) &&
+            Array.isArray(legacyResponse.items)
+          ) {
+            legacyTasks = legacyResponse.items;
+            nextRefresh = legacyResponse.refresh ?? null;
+            nextInstructions = legacyResponse.opsInstructions ?? [];
+            nextSuppressions = legacyResponse.matchingSuppressions ?? [];
+          } else {
+            legacyTasks = await client.listDriverTasks();
+            if (!isCurrentLoad()) return;
+          }
+        } else {
+          legacyTasks = await client.listDriverTasks();
+          if (!isCurrentLoad()) return;
+        }
         fetchedTasks = legacyTasks.map(buildFallbackUnifiedTaskView);
         degraded = true;
       }
 
-      setTasks(fetchedTasks);
-      setFallbackMode(degraded);
+      if (!isCurrentLoad()) return;
       const pendingCompletion = await pendingCompletionPromise;
-      setQueuedCompletionTaskId(pendingCompletion?.taskId ?? null);
+      if (!isCurrentLoad()) return;
 
       const nextOrderMap = await loadDriverOrderSummaries(
         client,
         fetchedTasks,
       );
+      if (!isCurrentLoad()) return;
+
+      const completedWithoutDisconnect =
+        startedOnline &&
+        networkEpochRef.current === startNetworkEpoch &&
+        readNavigatorOnline() &&
+        !networkOfflineRef.current;
+      const effectiveRefresh =
+        !completedWithoutDisconnect && nextRefresh
+          ? { ...nextRefresh, dataFreshness: "stale" as const }
+          : nextRefresh;
+
+      setTasks(fetchedTasks);
+      setRefreshMetadata(effectiveRefresh);
+      setOpsInstructions(nextInstructions);
+      setMatchingSuppressions(nextSuppressions);
+      setFallbackMode(degraded);
+      setQueuedCompletionTaskId(pendingCompletion?.taskId ?? null);
       setOrderMap(nextOrderMap);
       setError(null);
       const fetchedAt = new Date().toISOString();
       setLastSyncedAt(fetchedAt);
       setUsingCachedSnapshot(false);
-      saveDriverJobsSnapshot(fetchedTasks, nextOrderMap, fetchedAt);
+      const nowForLockMs = Date.now();
+      const anyTaskRefreshStale = fetchedTasks.some((item) =>
+        isUiRefreshStaleOrCached(item.refresh, nowForLockMs),
+      );
+      const listRefreshConfirmedFresh = isUiRefreshConfirmedFresh(
+        effectiveRefresh,
+        nowForLockMs,
+      );
+      const allTasksRefreshConfirmedFresh =
+        fetchedTasks.length > 0 &&
+        fetchedTasks.every((item) =>
+          isUiRefreshConfirmedFresh(item.refresh, nowForLockMs),
+        );
+      const taskRefreshConfirmedFresh =
+        !anyTaskRefreshStale &&
+        (listRefreshConfirmedFresh || allTasksRefreshConfirmedFresh);
+      const shouldLock =
+        !completedWithoutDisconnect ||
+        degraded ||
+        isUiRefreshStaleOrCached(effectiveRefresh, nowForLockMs) ||
+        (requiresConfirmedFreshTaskUnlockRef.current &&
+          !taskRefreshConfirmedFresh);
+      if (!shouldLock) {
+        requiresConfirmedFreshTaskUnlockRef.current = false;
+      }
+      setJobsRefreshOfflineLocked(shouldLock);
+      saveDriverJobsSnapshot(fetchedTasks, nextOrderMap, fetchedAt, {
+        refresh: effectiveRefresh,
+        opsInstructions: nextInstructions,
+        matchingSuppressions: nextSuppressions,
+        ownerDriverId: requestScope.ownerDriverId,
+        sessionEpoch: requestScope.sessionEpoch,
+      });
     } catch (nextError: unknown) {
-      const cached = getDriverJobsSnapshot();
+      if (!isCurrentLoad()) return;
+      const cached = getDriverJobsSnapshot(requestScope);
       if (cached) {
         setTasks(cached.tasks);
         setOrderMap(cached.orderMap);
+        setRefreshMetadata(buildCachedJobsRefreshMetadata(cached));
+        setOpsInstructions(cached.opsInstructions ?? []);
+        setMatchingSuppressions(cached.matchingSuppressions ?? []);
         setFallbackMode(false);
         setError(null);
         setLastSyncedAt(cached.fetchedAt);
         setUsingCachedSnapshot(true);
+        setJobsRefreshOfflineLocked(true);
         return;
       }
 
       setTasks([]);
       setOrderMap({});
+      setRefreshMetadata(null);
+      setOpsInstructions([]);
+      setMatchingSuppressions([]);
       setFallbackMode(false);
       setUsingCachedSnapshot(false);
+      setJobsRefreshOfflineLocked(false);
       setError(() => () => getErrorMessage(nextError) || driverMessage("m0563"));
     }
   };
@@ -1497,25 +1819,58 @@ export default function JobsScreen() {
       return;
     }
 
+    let cancelled = false;
+    const effectScope = getDriverJobsCacheScope();
+    const isCurrentEffect = () => {
+      if (
+        cancelled ||
+        !jobsMountedRef.current ||
+        !isDriverIdentityProvisioned()
+      ) {
+        return false;
+      }
+      const currentScope = getDriverJobsCacheScope();
+      return (
+        currentScope.sessionEpoch === effectScope.sessionEpoch &&
+        currentScope.ownerDriverId === effectScope.ownerDriverId
+      );
+    };
+
     const client = getDriverClient();
 
     client
       .isFeatureEnabled("driver-app.tasks")
       .then((enabled) => {
+        if (!isCurrentEffect()) return undefined;
         setTasksEnabled(enabled);
         if (enabled) {
           return loadTasks();
         }
         return undefined;
       })
-      .catch(() => loadTasks())
-      .finally(() => setLoading(false));
+      .catch(() => {
+        if (!isCurrentEffect()) return undefined;
+        return loadTasks();
+      })
+      .finally(() => {
+        if (!cancelled && jobsMountedRef.current) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [identityReady, isProvisioned]);
 
   const onRefresh = async () => {
+    const refreshSeq = ++jobsRefreshSeqRef.current;
     setRefreshing(true);
-    await loadTasks();
-    setRefreshing(false);
+    try {
+      await loadTasks();
+    } finally {
+      if (jobsMountedRef.current && jobsRefreshSeqRef.current === refreshSeq) {
+        setRefreshing(false);
+      }
+    }
   };
 
   const assignedCount = tasks.length;
@@ -1529,19 +1884,156 @@ export default function JobsScreen() {
     usingCachedSnapshot && lastSyncedAt
       ? isDriverJobsSnapshotStale(lastSyncedAt)
       : false;
+  function isJobsActionLocked(
+    task?: UnifiedDriverTaskView | null,
+    nowMs: number = Date.now(),
+  ): boolean {
+    return (
+      !readNavigatorOnline() ||
+      networkOfflineRef.current ||
+      usingCachedSnapshotRef.current ||
+      jobsRefreshOfflineLockedRef.current ||
+      isUiRefreshStaleOrCached(refreshMetadataRef.current, nowMs) ||
+      isUiRefreshStaleOrCached(task?.refresh, nowMs)
+    );
+  }
+  const nowForRenderMs = Date.now();
+  const baseRefreshLocked =
+    networkOffline ||
+    !readNavigatorOnline() ||
+    usingCachedSnapshot ||
+    jobsRefreshOfflineLocked ||
+    isUiRefreshStaleOrCached(refreshMetadata, nowForRenderMs);
+  const isTaskActionLocked = (task: UnifiedDriverTaskView) =>
+    baseRefreshLocked || isUiRefreshStaleOrCached(task.refresh, nowForRenderMs);
+
+  useEffect(() => {
+    const candidates: Array<UiRefreshMetadata | null | undefined> = [
+      refreshMetadata,
+      ...tasks.map((task) => task.refresh),
+    ];
+    let soonestMs: number | null = null;
+    const nowMs = Date.now();
+    for (const candidate of candidates) {
+      const remaining = getUiRefreshRemainingFreshMs(candidate, nowMs);
+      if (remaining !== null && (soonestMs === null || remaining < soonestMs)) {
+        soonestMs = remaining;
+      }
+    }
+    if (soonestMs === null) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setPendingForwardedReject(null);
+      setRefreshFreshnessTick((tick) => tick + 1);
+    }, soonestMs);
+    return () => clearTimeout(timer);
+  }, [refreshMetadata, tasks]);
+
+  useEffect(() => {
+    if (!pendingForwardedReject) {
+      return;
+    }
+    const target = tasks.find(
+      (task) => task.taskId === pendingForwardedReject.taskId,
+    );
+    const scope = getDriverJobsCacheScope();
+    if (
+      !target ||
+      scope.ownerDriverId !== pendingForwardedReject.ownerDriverId ||
+      scope.sessionEpoch !== pendingForwardedReject.sessionEpoch ||
+      isTaskActionLocked(target) ||
+      !isForwardedTaskActionAuthorized(target, "reject")
+    ) {
+      setPendingForwardedReject(null);
+    }
+  }, [
+    pendingForwardedReject,
+    tasks,
+    usingCachedSnapshot,
+    jobsRefreshOfflineLocked,
+    refreshMetadata,
+    refreshFreshnessTick,
+    networkOffline,
+  ]);
+
+  function requestForwardedReject(task: UnifiedDriverTaskView) {
+    if (
+      pendingForwardedRejectRef.current !== null ||
+      submittingTaskIdRef.current !== null ||
+      isJobsActionLocked(task, Date.now()) ||
+      !isForwardedTaskActionAuthorized(task, "reject")
+    ) {
+      return;
+    }
+    const scope = getDriverJobsCacheScope();
+    setPendingForwardedReject({
+      taskId: task.taskId,
+      ownerDriverId: scope.ownerDriverId,
+      sessionEpoch: scope.sessionEpoch,
+      platformLabel: getTaskPlatformName(task),
+      externalOrderId: task.externalOrderId ?? null,
+    });
+  }
+
+  async function confirmForwardedReject() {
+    const target = pendingForwardedRejectRef.current;
+    if (!target || submittingTaskIdRef.current !== null) {
+      return;
+    }
+    const currentScope = getDriverJobsCacheScope();
+    const latestTask = tasksRef.current.find(
+      (item) => item.taskId === target.taskId,
+    );
+    if (
+      !latestTask ||
+      currentScope.ownerDriverId !== target.ownerDriverId ||
+      currentScope.sessionEpoch !== target.sessionEpoch ||
+      isJobsActionLocked(latestTask, Date.now()) ||
+      !isForwardedTaskActionAuthorized(latestTask, "reject")
+    ) {
+      setPendingForwardedReject(null);
+      return;
+    }
+    setPendingForwardedReject(null);
+    await handleSwipeAction(latestTask, "reject");
+  }
 
   async function handleSwipeAction(
     task: UnifiedDriverTaskView,
     action: SwipeActionDirection,
   ) {
-    if (submittingTaskId) {
+    if (submittingTaskIdRef.current !== null) {
       return;
     }
 
-    if (cacheStale) {
-      setActiveNotice({ tone: "warn", title: driverMessage("m2020") });
+    if (isJobsActionLocked(task, Date.now())) {
+      setActiveNotice({
+        tone: "warn",
+        title: cacheStale ? driverMessage("m2020") : driverMessage("m2017"),
+      });
       return;
     }
+
+    if (!isForwardedTaskActionAuthorized(task, action)) {
+      setActiveNotice({
+        tone: "warn",
+        title: driverMessage("m2090"),
+      });
+      return;
+    }
+
+    const actionScope = getDriverJobsCacheScope();
+    const isCurrentAction = () => {
+      if (!jobsMountedRef.current || !isDriverIdentityProvisioned()) {
+        return false;
+      }
+      const currentScope = getDriverJobsCacheScope();
+      return (
+        currentScope.sessionEpoch === actionScope.sessionEpoch &&
+        currentScope.ownerDriverId === actionScope.ownerDriverId
+      );
+    };
 
     try {
       setSubmittingTaskId(task.taskId);
@@ -1553,6 +2045,10 @@ export default function JobsScreen() {
               task.taskId,
               "driver_declined_forwarded_offer",
             );
+      if (!isCurrentAction()) return;
+      if (result.actionReceipt) {
+        setActionReceipt(result.actionReceipt);
+      }
       const summary = describeForwardedActionOutcome(result.outcome, action);
       setActiveNotice({
         tone: summary.tone,
@@ -1563,17 +2059,43 @@ export default function JobsScreen() {
       await loadTasks();
     } catch (actionError) {
       if (getDriverIdentityIssue()) {
-        router.replace("/onboarding");
+        if (jobsMountedRef.current) {
+          router.replace("/onboarding");
+        }
         return;
       }
+      if (!isCurrentAction()) return;
 
+      jobsLoadGenerationRef.current += 1;
+      jobsRefreshSeqRef.current += 1;
+      requiresConfirmedFreshTaskUnlockRef.current = true;
+      setRefreshing(false);
+      setPendingForwardedReject(null);
+      setJobsRefreshOfflineLocked(true);
+      setRefreshMetadata((current) =>
+        current ? { ...current, dataFreshness: "stale" } : current,
+      );
+      setTasks((current) =>
+        current.map((item) =>
+          item.taskId === task.taskId && item.refresh
+            ? {
+                ...item,
+                refresh: { ...item.refresh, dataFreshness: "stale" },
+              }
+            : item,
+        ),
+      );
       setActiveNotice({
         tone: "danger",
         title: driverMessage("m0335"),
         body: () => getErrorMessage(actionError),
       });
     } finally {
-      setSubmittingTaskId(null);
+      if (jobsMountedRef.current) {
+        setSubmittingTaskId(null);
+      } else {
+        submittingTaskIdRef.current = null;
+      }
     }
   }
 
@@ -1796,7 +2318,7 @@ export default function JobsScreen() {
                   task={task}
                   order={orderMap[task.orderId] ?? null}
                   accepting={submittingTaskId === task.taskId}
-                  offlineLocked={cacheStale}
+                  offlineLocked={isTaskActionLocked(task)}
                   onAccept={() => void handleSwipeAction(task, "accept")}
                   onOpen={() => openTripWorkspace(task.taskId)}
                 />
@@ -1835,10 +2357,10 @@ export default function JobsScreen() {
                 task={task}
                 order={orderMap[task.orderId] ?? null}
                 busy={submittingTaskId === task.taskId}
-                offlineLocked={cacheStale}
+                offlineLocked={isTaskActionLocked(task)}
                 onOpen={() => openTripWorkspace(task.taskId)}
                 onAccept={() => void handleSwipeAction(task, "accept")}
-                onReject={() => void handleSwipeAction(task, "reject")}
+                onReject={() => requestForwardedReject(task)}
               />
             ))
           )}
@@ -1874,6 +2396,92 @@ export default function JobsScreen() {
       />
 
       {renderNoticeBanner()}
+      <DriverRefreshMetadataBar
+        refresh={refreshMetadata}
+        fallbackGeneratedAt={usingCachedSnapshot ? lastSyncedAt : undefined}
+      />
+      <DriverActionReceiptBanner
+        receipt={actionReceipt}
+        onDismiss={() => setActionReceipt(null)}
+      />
+      {pendingForwardedReject ? (
+        <Modal
+          transparent
+          animationType="fade"
+          visible
+          onRequestClose={() => {
+            if (submittingTaskId === null) setPendingForwardedReject(null);
+          }}
+        >
+          <View style={styles.modalOverlay}>
+            <View style={styles.modalDialog} accessibilityViewIsModal>
+              <Card title={driverMessage("m2093")}>
+                <Text style={styles.emptyBody}>
+                  {driverMessage("m2098", [
+                    pendingForwardedReject.platformLabel,
+                    pendingForwardedReject.externalOrderId ??
+                      pendingForwardedReject.taskId,
+                  ])}
+                </Text>
+                <View style={[styles.emptyActionRow, { gap: 8 }]}>
+                  <Btn
+                    variant="secondary"
+                    size="sm"
+                    disabled={submittingTaskId !== null}
+                    onPress={() => setPendingForwardedReject(null)}
+                  >
+                    {driverMessage("m0839")}
+                  </Btn>
+                  <Btn
+                    variant="primary"
+                    size="sm"
+                    danger
+                    disabled={submittingTaskId !== null}
+                    onPress={() => void confirmForwardedReject()}
+                  >
+                    {driverMessage("m2095")}
+                  </Btn>
+                </View>
+              </Card>
+            </View>
+          </View>
+        </Modal>
+      ) : null}
+      <DriverMatchingSuppressionBanner suppressions={matchingSuppressions} />
+      <DriverOpsInstructionList
+        instructions={opsInstructions}
+        canHandleAction={(instruction, descriptor) =>
+          (Boolean(instruction.platformCode) &&
+            (descriptor.action === "reauth" ||
+              descriptor.action === "go_offline" ||
+              descriptor.action === "go_online" ||
+              descriptor.action === "bind" ||
+              descriptor.action === "unbind")) ||
+          Boolean(instruction.taskId || instruction.platformCode)
+        }
+        onActionPress={(instruction, descriptor) => {
+          if (
+            instruction.platformCode &&
+            (descriptor.action === "reauth" ||
+              descriptor.action === "go_offline" ||
+              descriptor.action === "go_online" ||
+              descriptor.action === "bind" ||
+              descriptor.action === "unbind")
+          ) {
+            router.push({
+              pathname: "/platform-presence",
+              params: {
+                platformCode: instruction.platformCode,
+                action: descriptor.action,
+              },
+            });
+          } else if (instruction.taskId) {
+            openTripWorkspace(instruction.taskId);
+          } else if (instruction.platformCode) {
+            router.push("/platform-presence");
+          }
+        }}
+      />
       {renderContent()}
 
       {layoutVariant === "B" && selectedFilter !== "all" && tasks.length > 0 ? (
@@ -2245,5 +2853,16 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     lineHeight: 16,
     color: THEME.textDim,
+  },
+  modalOverlay: {
+    flex: 1,
+    padding: 20,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(0,0,0,0.5)",
+  },
+  modalDialog: {
+    width: "100%",
+    maxWidth: 480,
   },
 });

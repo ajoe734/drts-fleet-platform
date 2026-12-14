@@ -27,6 +27,7 @@ type Locale = "en" | "zh";
 type DriverRegistryListItem = DriverRegistryRecord & {
   phone?: string | null;
   matchingSuppression?: DriverMatchingSuppression | null;
+  matchingSuppressions?: DriverMatchingSuppression[];
   availableActions?: ResourceActionDescriptor[];
 };
 
@@ -38,6 +39,7 @@ type DriverRowModel = {
   presenceLoadFailed: boolean;
   activeForwardedOrders: ForwardedOrderRecord[];
   matchingSuppression: DriverMatchingSuppression | null;
+  matchingSuppressions?: DriverMatchingSuppression[];
   suppressionActive: boolean;
   availableActions: ResourceActionDescriptor[];
 };
@@ -307,9 +309,21 @@ function buildColumns(
                   : t("common.invalid", locale)}
               </Pill>
               {row.suppressionActive ? (
-                <Pill theme={theme} tone="danger">
-                  {t("drivers.list.suppressionActive", locale)}
-                </Pill>
+                <span
+                  title={(
+                    row.matchingSuppressions ??
+                    (row.matchingSuppression ? [row.matchingSuppression] : [])
+                  )
+                    .map((s) => `${s.suppressionId}: ${s.reasonMessage}`)
+                    .join("; ")}
+                >
+                  <Pill theme={theme} tone="danger">
+                    {t("drivers.list.suppressionActive", locale)}
+                    {(row.matchingSuppressions?.length ?? 0) > 1
+                      ? ` (${row.matchingSuppressions!.length})`
+                      : ""}
+                  </Pill>
+                </span>
               ) : null}
             </div>
           </div>
