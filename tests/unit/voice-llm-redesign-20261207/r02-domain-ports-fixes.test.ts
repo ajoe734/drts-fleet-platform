@@ -1046,15 +1046,26 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
     const cancelSpy = vi.spyOn(h.handoffService, "cancelHandoff");
     const durableSpy = vi.spyOn(h.callbacks, "createCallbackDurable");
     const mutateSpy = vi.spyOn(h.queue, "mutateItemWith");
+    const bind = vi.spyOn(h.contacts, "bindConfirmedCallbackRecipient");
     const query = vi.spyOn(h.db, "query");
     const connect = vi.spyOn(h.db, "connect");
     const commit = await confirm();
     expect(commit.outcome).toBe("ok");
     expect(h.tasks).toHaveLength(1);
     expect(commit.data.callback_ref).toBe(h.tasks[0]!.task_id);
-    // Only the real confirmation transaction may acquire a connection.
-    expect(connect).toHaveBeenCalledTimes(1);
+    // The completed application event starts a separate transaction AFTER
+    // confirmation commits. No second connection while the session is locked.
+    const statements = query.mock.calls.map(([sql]) => sql);
+    const committed = statements.indexOf("COMMIT");
+    expect(committed).toBeGreaterThan(0);
+    const beforeCommit = query.mock.invocationCallOrder[committed]!;
+    expect(
+      connect.mock.invocationCallOrder.filter((n) => n < beforeCommit),
+    ).toHaveLength(1);
     const outerTx = await connect.mock.results[0]!.value;
+    expect(bind.mock.calls[0]?.[4]).toBe(outerTx);
+    expect(cancelSpy.mock.calls[0]?.[0].executor).toBe(outerTx);
+    expect(durableSpy.mock.calls[0]?.[1]).toBe(outerTx);
     expect(cancelSpy).toHaveBeenCalledWith(
       expect.objectContaining({ executor: outerTx }),
     );
@@ -1071,7 +1082,7 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       }),
       outerTx,
     );
-    expect(query.mock.calls.map(([sql]) => sql)).toEqual(
+    expect(statements.slice(0, committed)).toEqual(
       expect.arrayContaining([
         "SAVEPOINT voice_callback_create",
         "RELEASE SAVEPOINT voice_callback_create",
