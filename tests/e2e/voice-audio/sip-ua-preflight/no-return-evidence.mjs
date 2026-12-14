@@ -127,17 +127,65 @@ function captureCount(log) {
   return Number.parseInt(counts[0], 10);
 }
 
+function basis(hz) {
+  const phase = (i) => (2 * Math.PI * hz * i) / rate;
+  return {
+    cos: Float64Array.from({ length: samples }, (_, i) => Math.cos(phase(i))),
+    sin: Float64Array.from({ length: samples }, (_, i) => Math.sin(phase(i))),
+  };
+}
+const firstTone = basis(450);
+const interruptTone = basis(700);
+const returnTone = basis(950);
+
 // At these exact 20 ms bins a real tone splits its energy equally between
 // positive and negative frequencies. audio.has_tone requires a 70% share.
-function hasTone(frame, hz, referenceEnergy) {
+function hasTone(frame, { cos, sin }, referenceEnergy) {
   let real = 0,
     imag = 0;
   for (const [i, value] of frame.entries()) {
-    const phase = (2 * Math.PI * hz * i) / rate;
-    real += value * Math.cos(phase);
-    imag += value * Math.sin(phase);
+    real += value * cos[i];
+    imag += value * sin[i];
   }
   return real ** 2 + imag ** 2 >= 0.35 * samples * referenceEnergy;
+}
+
+// The 30-frame first clip can start or end anywhere in a packet. A partial
+// 450 Hz tone is no longer orthogonal to the forbidden tones. Fit its phase
+// and gain on each prefix and suffix, keeping the least squared error.
+function withoutFirstTone(frame) {
+  const { cos, sin } = firstTone;
+  let best = { energy: 0, start: 0, end: 0 };
+  for (const fromEnd of [false, true]) {
+    let cc = 0,
+      ss = 0,
+      cs = 0,
+      xc = 0,
+      xs = 0;
+    for (let n = 1; n <= samples; n++) {
+      const i = fromEnd ? samples - n : n - 1;
+      cc += cos[i] ** 2;
+      ss += sin[i] ** 2;
+      cs += cos[i] * sin[i];
+      xc += frame[i] * cos[i];
+      xs += frame[i] * sin[i];
+      // Solve the two normal equations incrementally. A single sample
+      // cannot determine both coefficients.
+      if (n < 2) continue;
+      const determinant = cc * ss - cs * cs;
+      const a = (xc * ss - xs * cs) / determinant;
+      const b = (xs * cc - xc * cs) / determinant;
+      const energy = a * xc + b * xs;
+      if (energy > best.energy) {
+        const start = fromEnd ? samples - n : 0;
+        best = { energy, start, end: start + n, a, b };
+      }
+    }
+  }
+  const residual = Float64Array.from(frame);
+  for (let i = best.start; i < best.end; i++)
+    residual[i] -= best.a * cos[i] + best.b * sin[i];
+  return residual;
 }
 
 function firstMarker(frame) {
@@ -151,15 +199,16 @@ function firstMarker(frame) {
   // A forbidden tone need only reach the weakest qualifying marker power.
   // Other tones in a mix must not raise that threshold. Only the positive
   // first-marker count requires dominance over the entire frame.
+  const residual = withoutFirstTone(frame);
   requireEvidence(
-    !hasTone(frame, 700, minFrameEnergy),
+    !hasTone(residual, interruptTone, minFrameEnergy),
     "Unexpected second caller WAV",
   );
   requireEvidence(
-    !hasTone(frame, 950, minFrameEnergy),
+    !hasTone(residual, returnTone, minFrameEnergy),
     "Unexpected return marker",
   );
-  return Number(hasTone(frame, 450, energy));
+  return Number(hasTone(frame, firstTone, energy));
 }
 
 function verifyIngress(wav) {
