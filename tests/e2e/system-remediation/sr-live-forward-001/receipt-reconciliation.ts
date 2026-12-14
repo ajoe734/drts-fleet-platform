@@ -701,7 +701,8 @@ export function reconcile(input: unknown): ReconciliationResult {
       if (b.activeTaskVisible && !events.some((r) => r.action === "confirm"))
         add(id, "rejected", "active_task_confirmation_missing");
       else if (
-        (b.activeTaskVisible !== undefined || b.activeTaskReadRef !== undefined) &&
+        (b.activeTaskVisible !== undefined ||
+          b.activeTaskReadRef !== undefined) &&
         (!b.activeTaskReadRef || b.activeTaskVisible === undefined)
       )
         add(id, "pending", "active_task_readback_incomplete");
@@ -839,7 +840,9 @@ if (
   try {
     if (process.argv.length !== 3)
       throw new Error("usage: one local JSON evidence path required");
-    const result = reconcile(JSON.parse(readFileSync(process.argv[2]!, "utf8")));
+    const result = reconcile(
+      JSON.parse(readFileSync(process.argv[2]!, "utf8")),
+    );
     console.log(JSON.stringify(result)); // only codes, never the source evidence
     if (result.verdict !== "ready_for_external_review") process.exitCode = 1;
   } catch {
