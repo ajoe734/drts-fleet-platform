@@ -658,6 +658,158 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
       e.cases[0]!.readback.ownedAssignmentReadRef!;
     expect(codes(e)).toContain("duplicate_owned_assignment_read_index");
   });
+  it.each([0, 1, 3] as const)(
+    "does not accept cancellation readback on non-cancellation scenario %i",
+    (index) => {
+      const e = fixture();
+      Object.assign(e.cases[index]!.readback, {
+        cancellationTaskReadRef: `cancel-task-${index}`,
+        cancellationVisible: true,
+        cancellationTaskState: "read_only",
+        cancellationTaskStatus: "cancelled_by_platform",
+      });
+      expect(codes(e)).toContain("cancellation_readback_scenario_mismatch");
+      expect(reconcile(e).verdict).toBe("rejected");
+      expect(reconcile(fixture()).verdict).toBe("ready_for_external_review");
+    },
+  );
+  it.each([0, 1, 3] as const)(
+    "checks cross-scenario policy, active task and incomplete cancellation evidence %i",
+    (index) => {
+      const policy = fixture();
+      policy.cases[index]!.readback.ownedCancellationPolicyApplied = true;
+      policy.cases[index]!.readback.ownedCancellationPolicyReadRef =
+        `policy-${index}`;
+      expect(codes(policy)).toContain("owned_cancellation_policy_applied");
+      const active = fixture();
+      active.cases[index]!.readback.activeTaskVisible = true;
+      active.cases[index]!.readback.activeTaskReadRef = `active-${index}`;
+      if (index !== 0)
+        expect(codes(active)).toContain("active_task_confirmation_missing");
+      const incomplete = fixture();
+      incomplete.cases[index]!.readback.cancellationVisible = true;
+      expect(reconcile(incomplete).verdict).toBe("pending");
+      expect(codes(incomplete)).toContain("cancellation_readback_unattributed");
+    },
+  );
+  it("validates the public verdict entry identically to CLI, including malformed input", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sr-forward-entries-"));
+    const file = join(dir, "synthetic.json");
+    const cli = resolve(
+      "tests/e2e/system-remediation/sr-live-forward-001/receipt-reconciliation.ts",
+    );
+    try {
+      const variants: Array<[string, (e: ReconciliationEvidence) => void]> = [
+        [
+          "empty authorization",
+          (e) => {
+            e.authorizationRecordRef = "";
+          },
+        ],
+        [
+          "short SHA",
+          (e) => {
+            e.candidateSha = e.deployedSha = "short";
+          },
+        ],
+        [
+          "zero baseline",
+          (e) => {
+            e.baselineSha = "0".repeat(40);
+          },
+        ],
+        [
+          "partial UTC",
+          (e) => {
+            for (const i of [6, 8]) {
+              delete e.receipts[i]!.providerSequence;
+              e.receipts[i]!.providerOccurredAt = i === 6 ? "1Z" : "2Z";
+            }
+          },
+        ],
+      ];
+      for (const [label, mutate] of variants) {
+        const e = fixture();
+        mutate(e);
+        expect(() => reconcile(e), label).toThrow();
+        writeFileSync(file, JSON.stringify(e));
+        const result = spawnSync(
+          process.execPath,
+          ["--experimental-strip-types", cli, file],
+          { encoding: "utf8", timeout: 10_000 },
+        );
+        expect(result.status, label).toBe(1);
+        expect(result.stdout + result.stderr).not.toContain("short");
+      }
+      const semantic: Array<[string, (e: ReconciliationEvidence) => void]> = [
+        [
+          "cancel on completed",
+          (e) => {
+            e.cases[0]!.readback.cancellationTaskStatus =
+              "cancelled_by_platform";
+          },
+        ],
+        [
+          "cancel on reject",
+          (e) => {
+            e.cases[1]!.readback.cancellationTaskStatus =
+              "cancelled_by_platform";
+          },
+        ],
+        [
+          "cancel on lost race",
+          (e) => {
+            e.cases[3]!.readback.cancellationTaskStatus =
+              "cancelled_by_platform";
+          },
+        ],
+        [
+          "own policy on lost race",
+          (e) => {
+            e.cases[3]!.readback.ownedCancellationPolicyApplied = true;
+          },
+        ],
+        [
+          "unconfirmed active task",
+          (e) => {
+            e.cases[3]!.readback.activeTaskVisible = true;
+          },
+        ],
+        [
+          "unattributed cancellation",
+          (e) => {
+            e.cases[1]!.readback.cancellationTaskReadRef = "cancel-task-1";
+          },
+        ],
+      ];
+      for (const [label, mutate] of semantic) {
+        const e = fixture();
+        mutate(e);
+        const direct = reconcile(e);
+        writeFileSync(file, JSON.stringify(e));
+        const result = spawnSync(
+          process.execPath,
+          ["--experimental-strip-types", cli, file],
+          { encoding: "utf8", timeout: 10_000 },
+        );
+        expect(result.status, label).toBe(1);
+        expect(JSON.parse(result.stdout), label).toEqual(direct);
+        expect(direct.liveAcceptance).toBe(false);
+      }
+      const valid = fixture();
+      expect(reconcile(valid).verdict).toBe("ready_for_external_review");
+      writeFileSync(file, JSON.stringify(valid));
+      const ready = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", cli, file],
+        { encoding: "utf8", timeout: 10_000 },
+      );
+      expect(ready.status).toBe(0);
+      expect(JSON.parse(ready.stdout)).toEqual(reconcile(valid));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
   it("rejects reused local-action and persistence references across different cases", () => {
     const sharedAction = fixture();
     sharedAction.cases[1]!.localActionRef =
