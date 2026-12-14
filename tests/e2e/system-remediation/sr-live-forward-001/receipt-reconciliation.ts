@@ -520,7 +520,10 @@ export function parseReconciliationEvidence(
   return root as ReconciliationEvidence;
 }
 
-export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
+// The sole public verdict entry validates even programmatic callers. Parsing
+// alone remains public for callers that only need to inspect a controlled index.
+export function reconcile(input: unknown): ReconciliationResult {
+  const e = parseReconciliationEvidence(input);
   const findings: Finding[] = [];
   const add = (
     caseId: string,
@@ -682,6 +685,27 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
           add(id, "rejected", "cancellation_driver_readback_mismatch");
       }
     }
+    if (c.scenario !== "platform_cancel") {
+      // A driver-visible cancellation cannot belong to a completed, rejected
+      // or lost-race outcome. Partial references alone cannot establish which
+      // order's terminal readback they describe.
+      if (b.cancellationTaskStatus !== undefined)
+        add(id, "rejected", "cancellation_readback_scenario_mismatch");
+      else if (
+        b.cancellationTaskReadRef !== undefined ||
+        b.cancellationVisible !== undefined ||
+        b.cancellationTaskState !== undefined ||
+        b.cancellationReasonRef !== undefined
+      )
+        add(id, "pending", "cancellation_readback_unattributed");
+      if (b.activeTaskVisible && !events.some((r) => r.action === "confirm"))
+        add(id, "rejected", "active_task_confirmation_missing");
+      else if (
+        (b.activeTaskVisible !== undefined || b.activeTaskReadRef !== undefined) &&
+        (!b.activeTaskReadRef || b.activeTaskVisible === undefined)
+      )
+        add(id, "pending", "active_task_readback_incomplete");
+    }
     const required =
       expected[c.scenario].find((chain) => chain.length === events.length) ??
       expected[c.scenario][0]!;
@@ -764,14 +788,18 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
       add(id, "pending", "owned_assignment_readback_missing");
     else if (b.ownedAssignmentCount !== 0)
       add(id, "rejected", "owned_assignment_created");
-    if (c.scenario === "platform_cancel") {
+    if (b.ownedCancellationPolicyApplied === true)
+      add(id, "rejected", "owned_cancellation_policy_applied");
+    if (
+      c.scenario === "platform_cancel" ||
+      b.ownedCancellationPolicyReadRef !== undefined ||
+      b.ownedCancellationPolicyApplied !== undefined
+    ) {
       if (
         !b.ownedCancellationPolicyReadRef ||
         b.ownedCancellationPolicyApplied === undefined
       )
         add(id, "pending", "owned_cancellation_policy_readback_missing");
-      else if (b.ownedCancellationPolicyApplied)
-        add(id, "rejected", "owned_cancellation_policy_applied");
     }
     const [native, mirror] = terminal[c.scenario];
     if (
@@ -811,11 +839,7 @@ if (
   try {
     if (process.argv.length !== 3)
       throw new Error("usage: one local JSON evidence path required");
-    const result = reconcile(
-      parseReconciliationEvidence(
-        JSON.parse(readFileSync(process.argv[2]!, "utf8")),
-      ),
-    );
+    const result = reconcile(JSON.parse(readFileSync(process.argv[2]!, "utf8")));
     console.log(JSON.stringify(result)); // only codes, never the source evidence
     if (result.verdict !== "ready_for_external_review") process.exitCode = 1;
   } catch {
