@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { VoiceDialogueState } from "../dialogue/dialogue-state";
 import {
   voiceDialogueSnapshotContentSchema,
   voiceToolExecutionResultSchema,
@@ -40,6 +42,8 @@ export interface NativeProviderRecoveryOptions {
     | "getSession"
     | "issueCapability"
     | "getDialogueSnapshotRestoration"
+    | "resolveInput"
+    | "persistDialogueSnapshot"
     | "executeToolCall"
   >;
   signal: AbortSignal;
@@ -223,6 +227,35 @@ class NativeTasks {
     return task;
   }
 
+  merge(content: VoiceDialogueSnapshotContent, changed: Task) {
+    const tasks = (content.tasks ?? []).map((stored) => {
+      const current = this.known.get(stored.taskRef);
+      if (!current) return stored;
+      requireValid(
+        current.kind === stored.kind &&
+          (!stored.operationRef ||
+            stored.operationRef === current.operationRef) &&
+          (canPrepare(stored) || !canPrepare(current)) &&
+          (stored.status !== "succeeded" || current.status === "succeeded"),
+      );
+      if (current === changed && current.activeProposalRef)
+        requireValid(stored.activeProposalRef !== current.activeProposalRef);
+      // Carry forward late receipts, including those observed by a read
+      // which must not itself resolve an input or invalidate a live slot.
+      return current === changed || !canPrepare(current)
+        ? { ...stored, ...current }
+        : stored;
+    });
+    if (!tasks.some((t) => t.taskRef === changed.taskRef)) tasks.push(changed);
+    return voiceDialogueSnapshotContentSchema.parse({
+      ...content,
+      tasks,
+      activeTaskRef: changed.taskRef,
+      activeConfirmationSlot: null,
+      confirmationId: null,
+    });
+  }
+
   rejection(
     call: VoiceAgentToolCall,
     callId: string,
@@ -274,6 +307,8 @@ interface Attempt {
  * the API owns call authority and receipts. Neither schedules a second retry. */
 export class NativeProviderRecovery {
   readonly tasks = new NativeTasks();
+  private persisting = false;
+  private snapshotVersion = 0;
   private attempts = 0;
   private current: Attempt | undefined;
 
@@ -317,7 +352,10 @@ export class NativeProviderRecovery {
   schedule(previous: number) {
     if (this.current) return;
     const delay = BACKOFF_MS[this.attempts++];
-    if (!previous || delay === undefined || !this.live()) return this.stop();
+    // A write with no acknowledgement could still land. Never race it
+    // with a restore that would expose a stale snapshot.
+    if (this.persisting || !previous || delay === undefined || !this.live())
+      return this.stop();
     this.duplex.setApplicationEventsPaused?.(true);
     const attempt: Attempt = {
       cancel: new AbortController(),
@@ -460,11 +498,7 @@ export class NativeProviderRecovery {
     this.resume(generation);
   }
 
-  private async restore(
-    generation: number,
-    signal: AbortSignal,
-    check: () => void,
-  ) {
+  private async readSnapshot(signal: AbortSignal, check: () => void) {
     const { api } = this.options;
     const { voiceSessionId, resourceScopeId, routeProfileVersion, leaseEpoch } =
       this.binding;
@@ -487,18 +521,24 @@ export class NativeProviderRecovery {
     check();
     this.verifySession(session);
     requireValid(
-      snapshot &&
-        snapshot.voiceSessionId === voiceSessionId &&
-        validRef(snapshot.snapshotId) &&
-        validRef(snapshot.turnId) &&
-        Number.isSafeInteger(session.inputEpoch) &&
+      Number.isSafeInteger(session.inputEpoch) &&
         session.inputEpoch >= 0 &&
         Number.isSafeInteger(session.lastAppliedControlSequence) &&
-        session.lastAppliedControlSequence >= 0 &&
+        session.lastAppliedControlSequence >= 0,
+    );
+    if (snapshot === null) {
+      requireValid(this.snapshotVersion === 0);
+      return { session, binding, capability, snapshot, content: null };
+    }
+    requireValid(
+      snapshot.voiceSessionId === voiceSessionId &&
+        validRef(snapshot.snapshotId) &&
+        validRef(snapshot.turnId) &&
         Number.isSafeInteger(snapshot.mediaEpoch) &&
         snapshot.mediaEpoch >= 0 &&
         Number.isSafeInteger(snapshot.sessionVersion) &&
         snapshot.sessionVersion > 0 &&
+        snapshot.sessionVersion >= this.snapshotVersion &&
         snapshot.sessionVersion <= session.sessionVersion &&
         Number.isSafeInteger(snapshot.inputEpoch) &&
         snapshot.inputEpoch >= 0 &&
@@ -506,25 +546,115 @@ export class NativeProviderRecovery {
         Date.parse(snapshot.retentionExpiresAt) > Date.now(),
     );
     const content = voiceDialogueSnapshotContentSchema.parse(snapshot.content);
-    const tasks = content.tasks;
     requireValid(
       !content.handoff &&
         (!content.conversationMode || content.conversationMode === "active") &&
-        tasks?.length &&
         (!content.activeTaskRef ||
-          tasks.some((task) => task.taskRef === content.activeTaskRef)),
+          content.tasks?.some((t) => t.taskRef === content.activeTaskRef)),
     );
+    validateTaskRefs(content.tasks ?? []);
+    this.snapshotVersion = snapshot.sessionVersion;
+    return { session, binding, capability, snapshot, content };
+  }
+
+  /** Only the serial mutation queue writes. Resolve the native turn and
+   * append under its new CAS version with the same capability (V0106).
+   * Never acknowledge a proposal if either step is uncertain. */
+  async persistTask(task: Task, signal: AbortSignal) {
+    const { api } = this.options;
+    const check = () => {
+      signal.throwIfAborted();
+      requireValid(this.live() && !this.pending && this.duplex.isConnected());
+    };
+    check();
+    requireValid(!this.persisting);
+    this.persisting = true;
+    try {
+      const { session, capability, snapshot, content } =
+        await this.readSnapshot(signal, check);
+      check();
+      const { voiceSessionId, inputEpoch, sessionVersion } = session;
+      requireValid(
+        !session.pendingInput &&
+          session.commitStatus !== "pending" &&
+          session.confirmationState !== "accepted",
+      );
+      const next = this.tasks.merge(
+        content ?? new VoiceDialogueState().toSnapshotContent(),
+        task,
+      );
+      validateTaskRefs(next.tasks ?? []);
+      const { session: admitted } = await api.resolveInput(
+        voiceSessionId,
+        capability.token,
+        {
+          expectedSessionVersion: sessionVersion,
+          inputEpoch,
+          resolution: "relevant",
+        },
+        signal,
+      );
+      check();
+      this.verifySession(admitted);
+      requireValid(
+        admitted.sessionVersion === sessionVersion + 1 &&
+          admitted.inputEpoch === inputEpoch &&
+          admitted.pendingInput === false &&
+          admitted.lastAppliedControlSequence ===
+            session.lastAppliedControlSequence,
+      );
+      const turnId = `native_${randomUUID()}`;
+      const mediaEpoch = snapshot?.mediaEpoch ?? 0;
+      const { snapshot: saved } = await api.persistDialogueSnapshot(
+        voiceSessionId,
+        capability.token,
+        {
+          expectedSessionVersion: admitted.sessionVersion,
+          inputEpoch,
+          mediaEpoch,
+          turnId,
+          content: next,
+        },
+        signal,
+      );
+      check();
+      requireValid(
+        saved.voiceSessionId === voiceSessionId &&
+          saved.sessionVersion === admitted.sessionVersion &&
+          saved.inputEpoch === inputEpoch &&
+          saved.mediaEpoch === mediaEpoch &&
+          saved.turnId === turnId &&
+          validRef(saved.snapshotId) &&
+          Date.parse(saved.retentionExpiresAt) > Date.now() &&
+          isDeepStrictEqual(saved.content, next),
+      );
+      this.snapshotVersion = saved.sessionVersion;
+    } finally {
+      this.persisting = false;
+    }
+  }
+
+  private async restore(
+    generation: number,
+    signal: AbortSignal,
+    check: () => void,
+  ) {
+    const { api } = this.options;
+    const { session, binding, snapshot, content } = await this.readSnapshot(
+      signal,
+      check,
+    );
+    check();
+    const { voiceSessionId } = binding;
+    requireValid(snapshot && content?.tasks?.length);
+    const tasks = content.tasks;
     this.tasks.beginRecovery();
     if (content.activeConfirmationSlot)
       this.tasks.retire(content.activeConfirmationSlot.proposalRef);
-    const seenTasks = new Set<string>();
-    const seenOperations = new Set<string>();
     const projection = [];
     let readToken: string | undefined;
     for (const task of tasks) {
       const { taskRef, kind, operationRef } = task;
-      requireValid(validRef(taskRef) && !seenTasks.has(taskRef));
-      seenTasks.add(taskRef);
       if (task.activeProposalRef) this.tasks.retire(task.activeProposalRef);
       const details = {
         task_ref: taskRef,
@@ -538,8 +668,6 @@ export class NativeProviderRecovery {
         projection.push({ ...details, status: task.status });
         continue;
       }
-      requireValid(validRef(operationRef) && !seenOperations.has(operationRef));
-      seenOperations.add(operationRef);
       if (!readToken) {
         readToken = (
           await api.issueCapability(
@@ -598,6 +726,19 @@ export class NativeProviderRecovery {
         connection_generation: generation,
       },
     };
+  }
+}
+
+function validateTaskRefs(tasks: readonly Task[]) {
+  const seenTasks = new Set<string>();
+  const seenOperations = new Set<string>();
+  for (const { taskRef, operationRef } of tasks) {
+    requireValid(validRef(taskRef) && !seenTasks.has(taskRef));
+    seenTasks.add(taskRef);
+    if (operationRef != null) {
+      requireValid(validRef(operationRef) && !seenOperations.has(operationRef));
+      seenOperations.add(operationRef);
+    }
   }
 }
 

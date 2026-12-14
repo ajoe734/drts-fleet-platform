@@ -1186,19 +1186,9 @@ it("VA-R06 B revalidates on the same domain intent with a different proposal and
   first.propose("initial", "one", "prepare_booking", booking("next"));
   await tick();
   expect(first.outputs()).toEqual([["one", "ok"]]);
-  // Isolate operation identity from the original missing-writer defect.
-  if (!f.store.snapshot) {
-    f.snapshot.content.tasks = [
-      {
-        task_ref: "next",
-        kind: "booking",
-        status: "prepared",
-        operation_ref: intents[0]!.operationRef,
-        active_proposal_ref: proposals[0]!,
-      },
-    ];
-    f.store.snapshot = f.snapshot;
-  }
+  expect(f.store.writes[0]?.content.tasks?.[0]?.operationRef).toBe(
+    intents[0]!.operationRef,
+  );
   first.close();
   await tick(250);
   const second = f.wires[1]!;

@@ -1470,7 +1470,15 @@ export class NativeVoiceCallRoute {
         return;
       if (this.recovery) {
         try {
-          this.recovery.tasks.record(event.proposal, callId, result);
+          const changed = this.recovery.tasks.record(
+            event.proposal,
+            callId,
+            result,
+          );
+          if (changed && changed.status !== "pending") {
+            await this.recovery.persistTask(changed, signal);
+            if (!isConnectionCurrent()) return;
+          }
         } catch {
           this.close();
           return;

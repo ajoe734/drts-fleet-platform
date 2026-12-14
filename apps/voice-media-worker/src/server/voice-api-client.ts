@@ -221,12 +221,7 @@ export interface ResolveInputResult {
    * that happens to carry the right `voiceSessionId`/`inputEpoch`/
    * `sessionVersion+1` but a foreign scope/route/lease could still be
    * silently accepted. */
-  session: {
-    voiceSessionId: string;
-    sessionVersion: number;
-    resourceScopeId: string;
-    routeProfileVersion: number;
-    leaseEpoch: number;
+  session: GetSessionResult["session"] & {
     inputEpoch: number;
     pendingInput: boolean;
   };
