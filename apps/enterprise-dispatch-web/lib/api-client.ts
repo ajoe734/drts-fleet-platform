@@ -163,11 +163,22 @@ export class EnterpriseDispatchTenantClient {
 
   async getBookingPolicyPreview(
     { command, costCenterCode }: EnterpriseBookingPreviewRequest,
-    options?: RequestOptions,
+    {
+      throwOnError = false,
+      ...options
+    }: RequestOptions & {
+      throwOnError?: boolean;
+    } = {},
   ): Promise<EnterpriseBookingPolicyPreview> {
+    // S1 renders partial previews. S2 must handle an upstream refusal
+    // before offering a booking action.
+    function unavailable(error: unknown) {
+      if (throwOnError) throw error;
+      return null;
+    }
     const [quota, quote] = await Promise.all([
       costCenterCode
-        ? this.getCostCenterQuota(costCenterCode, options).catch(() => null)
+        ? this.getCostCenterQuota(costCenterCode, options).catch(unavailable)
         : null,
       command
         ? this.client
@@ -178,7 +189,7 @@ export class EnterpriseDispatchTenantClient {
               ...options,
               body: command,
             })
-            .catch(() => null)
+            .catch(unavailable)
         : null,
     ]);
     const fare = quote?.quotedFare ?? null;
@@ -198,7 +209,7 @@ export class EnterpriseDispatchTenantClient {
         ...options,
         body: query,
       })
-      .catch(() => null);
+      .catch(unavailable);
     if (!impact) return { quota, fare, impact: null, decision: null };
 
     const evaluation: EvaluateTenantApprovalRuleCommand = {
@@ -216,7 +227,7 @@ export class EnterpriseDispatchTenantClient {
         "/api/tenant/approval-rules/evaluate",
         { ...options, body: evaluation },
       )
-      .catch(() => null);
+      .catch(unavailable);
     return {
       quota,
       fare,

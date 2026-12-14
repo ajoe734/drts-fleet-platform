@@ -5,8 +5,13 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { PoolClient } from "pg";
+import { GeoService } from "../../../../apps/api/src/modules/geo/geo.service";
+import { MockGeoProvider } from "../../../../apps/api/src/modules/geo/mock-geo.provider";
+import { VoiceLocationService } from "../../../../apps/api/src/modules/geo/voice-location.service";
 import { ServiceAreaService } from "../../../../apps/api/src/modules/service-area/service-area.service";
+import { ServiceProductService } from "../../../../apps/api/src/modules/service-product/service-product.service";
 import type { DatabaseService } from "../../../../apps/api/src/common/db";
+import { VoiceBookingDraftService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceBookingCommandService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
@@ -184,10 +189,38 @@ export function createJourneyHarness(shared?: {
     {} as never,
     {} as never,
   );
+  // Both immediate bookings and changes to a reservation go through the
+  // ordinary taxi policy. The journey supplies its own resolved stops.
+  const runtimeMapping = {
+    runtimeProfileCode: "ordinary_taxi",
+    serviceProductCode: "taxi_realtime",
+  } as const;
+  const products = new ServiceProductService(auditService);
+  for (const code of ["taxi_realtime", "taxi_reservation"] as const) {
+    products.createServiceProduct({
+      serviceProductType: code,
+      displayName: code,
+      timing: code === "taxi_realtime" ? "realtime" : "reservation",
+      active: true,
+      defaultBillingMode: "meter",
+    });
+    products.upsertRuntimeProfilePolicy({
+      runtimeProfileCode: runtimeMapping.runtimeProfileCode,
+      serviceProductCode: code,
+      active: true,
+      effectiveFrom: "2026-01-01T00:00:00.000Z",
+    });
+  }
+  const drafts = new VoiceBookingDraftService(
+    repository,
+    new VoiceLocationService(new GeoService(new MockGeoProvider())),
+    new ServiceAreaService(),
+    products,
+  );
   const confirmation = new VoiceConfirmationService(
     repository,
     {} as never,
-    {} as never,
+    drafts,
   );
   const ports = new VoiceDomainToolPorts(
     new VoiceHandoffToolPorts(repository, {} as never),
@@ -198,8 +231,7 @@ export function createJourneyHarness(shared?: {
       sessionRepository,
       contacts: {} as never,
       repository,
-      // Production evaluator with built-in synthetic areas. No live geography claim.
-      drafts: { areas: new ServiceAreaService() } as never,
+      drafts,
       confirmation,
       credential: "test-cred",
       commands,
@@ -273,9 +305,9 @@ export function createJourneyHarness(shared?: {
       [callId, JSON.stringify({ callId, callerPhone: "0912345678" })],
     );
     await pool.query(
-      `INSERT INTO voice.resource_scope (scope_id,brand_id,granted_by,runtime_mapping)
-         VALUES ($1,$2,'test','{}'::jsonb)`,
-      [scopeId, brandId],
+      `INSERT INTO voice.resource_scope (scope_id,brand_id,granted_by,version,runtime_mapping)
+         VALUES ($1,$2,'test',7,$3::jsonb)`,
+      [scopeId, brandId, JSON.stringify(runtimeMapping)],
     );
     await pool.query(
       `INSERT INTO voice.line_binding (line_binding_id,provider_account_id,dnis,brand_id,operating_profile_id)
@@ -328,7 +360,7 @@ export function createJourneyHarness(shared?: {
       authorizedOrderIds: [] as string[],
       verifiedCallScope: {
         lineBindingId: "line_1",
-        resourceScope: { brandId: session.brandId, runtimeMapping: {} },
+        resourceScope: { brandId: session.brandId, runtimeMapping },
       },
       signal: new AbortController().signal,
     };

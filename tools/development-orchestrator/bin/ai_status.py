@@ -58,6 +58,7 @@ from control_plane.domain.chair_policy import (  # noqa: E402
     candidate_ci_blockers_recoverable,
     open_task_blockers,
     candidate_ci_recovery_identity,
+    retained_ci_retry,
     open_blocker_fingerprint,
 )
 
@@ -1722,12 +1723,16 @@ def write_current_work(state: dict[str, Any], logs: list[dict[str, Any]]) -> Non
         lines.append("| _(none)_ | - | - | - | - | - |")
 
     lines.extend(["", "## Latest Checkpoints", ""])
-    if current_logs:
-        for entry in current_logs:
-            task_id = f" `{entry['task_id']}`" if entry.get("task_id") else ""
-            lines.append(f"- {entry['ts']} {entry['agent']}:{task_id} {entry['message']}")
-    else:
-        lines.append("- No checkpoints yet.")
+    checkpoint_lines: list[str] = []
+    for entry in current_logs:
+        description = str(entry.get("message") or "").strip() or str(entry.get("type") or "").strip()
+        if not description:
+            continue
+        task_id = f" `{entry['task_id']}`" if entry.get("task_id") else ""
+        ts = entry.get("ts") or "-"
+        agent = entry.get("agent") or "-"
+        checkpoint_lines.append(f"- {ts} {agent}:{task_id} {description}")
+    lines.extend(checkpoint_lines or ["- No checkpoints yet."])
 
     atomic_write_text(CURRENT_WORK_FILE, "\n".join(lines) + "\n")
 
@@ -1797,10 +1802,9 @@ def sync_all(state: dict[str, Any]) -> None:
 
 
 def mark_blockers_resolved(state: dict[str, Any], task_id: str) -> None:
-    for blocker in state.get("blockers", []):
-        if blocker["task_id"] == task_id and blocker["status"] == "open":
-            blocker["status"] = "resolved"
-            blocker["resolved_at"] = iso_now()
+    for blocker in open_task_blockers(state.get("blockers"), task_id):
+        blocker["status"] = "resolved"
+        blocker["resolved_at"] = iso_now()
 
 
 def mark_handoffs_done(state: dict[str, Any], task_id: str) -> None:
@@ -2078,8 +2082,7 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
     resolved_open_blockers = [
         {key: row.get(key) for key in ("created_at", "owner", "waiting_for")}
         | {"message": str(row.get("message") or "")[:300]}
-        for row in state.get("blockers", [])
-        if isinstance(row, dict) and row.get("task_id") == task_id and row.get("status") == "open"
+        for row in open_task_blockers(state.get("blockers"), task_id)
     ]
     # For candidate CI recovery this resolves exactly the fingerprinted set,
     # re-read under the same lock above.
@@ -2221,6 +2224,10 @@ def validate_candidate_ci_resume(
         )
     if os.environ.get("TASK_RESUME_BLOCKER_FINGERPRINT", "").strip() != fingerprint:
         raise SystemExit("Open blockers changed after the Chair observation")
+    # A note or operational hold can supersede the decision without changing
+    # the candidate identity or the set of open blockers.
+    if os.environ.get("TASK_CLAIM_SNAPSHOT") != claim_snapshot(task):
+        raise SystemExit("Task changed before candidate CI recovery")
     if (
         os.environ.get("CANDIDATE_HEAD_SHA", "").strip() != identity["candidate_sha"]
         or os.environ.get("CANDIDATE_BRANCH", "").strip() != identity["candidate_branch"]
@@ -2567,9 +2574,15 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
         require_dispatched_candidate(task)
     timestamp = iso_now()
     task["status"] = "blocked"
-    task["waiting_for"] = waiting_for
+    # A delayed CI report adds evidence, but cannot replace an independent
+    # hold's instructions or redirect the task to the reviewer.
+    if not ci_identity or all(
+        row.get("kind") == "candidate_ci" and row.get("candidate_ci_identity") == ci_identity
+        for row in open_task_blockers(state.get("blockers"), task_id)
+    ):
+        task["waiting_for"] = waiting_for
+        task["next"] = message
     task["last_update"] = timestamp
-    task["next"] = message
     mark_handoffs_done_for_actor(state, task_id, actor)
     state.setdefault("blockers", []).append(
         {
@@ -2596,6 +2609,14 @@ def command_system_block(state: dict[str, Any], args: list[str]) -> None:
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
     timestamp = iso_now()
+    # The owner may still be reporting the first CI wait for this handoff.
+    # The hold must participate in the fingerprint in either write order.
+    if candidate_ci_recovery_identity(task):
+        state.setdefault("blockers", []).append({
+            "task_id": task_id, "owner": task["owner"],
+            "waiting_for": task.get("waiting_for") or task["owner"],
+            "message": message, "status": "open", "kind": "general", "created_at": timestamp,
+        })
     task["status"] = "blocked"
     task["next"] = message
     task["last_update"] = timestamp
@@ -2721,6 +2742,15 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     # a replacement handoff even if the owner used the same SHA again.
     observed_generation = os.environ.get("OBSERVED_CANDIDATE_GENERATION")
     if observed_generation and task.get("candidate_generation") != observed_generation:
+        return
+    retry = os.environ.get("OBSERVED_RETRY_SNAPSHOT")
+    if retry and (
+        retry != claim_snapshot(task) or not retained_ci_retry(state, task)
+        or observed_generation != task.get("candidate_generation") or head_sha != candidate_sha
+        or os.environ.get("CANDIDATE_BRANCH") != task["candidate_branch"]
+        or os.environ.get("PR_URL") != task["pr_url"]
+        or ci_status != "success" or merge_sha or not os.environ.get("CI_RUN_URL")
+    ):
         return
     observed_blocked = os.environ.get("OBSERVED_BLOCKED_CI") == "1"
     if observed_blocked and task.get("status") != "blocked":

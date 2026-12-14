@@ -1,0 +1,146 @@
+"""Detached board, worker state and GitHub evidence for owner CI retry routing."""
+import copy
+import importlib.util
+import os
+from pathlib import Path
+import unittest
+from unittest import mock
+
+import github_bus as bus
+from control_plane.domain.worker_lifecycle import redispatch_is_deferred
+
+_spec = importlib.util.spec_from_file_location("ai_status", Path(__file__).parent / "bin/ai_status.py")
+ai_status = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ai_status)
+
+REPO = "org/project"
+URL = f"https://github.com/{REPO}/pull/7"
+SHA = "a" * 40
+NOW = "2026-01-01T00:20:00Z"
+
+
+class RetryDispatchTest(unittest.TestCase):
+    def setUp(self):
+        handoff = dict(owner="Codex", reviewer="Gemini", candidate_sha=SHA,
+                       candidate_branch="feature", candidate_generation="generation")
+        self.task = dict(handoff, id="T", status="in_progress", ci_status="failure",
+                         ci_sha=SHA, pr_url=URL, candidate_review_handoff=handoff)
+        self.board = dict(tasks=[self.task], blockers=[])
+        self.runtime = dict(workers={})
+        self.check = dict(workflowName="CI", name="build", status="COMPLETED", conclusion="SUCCESS",
+                          detailsUrl=f"https://github.com/{REPO}/actions/runs/10/job/20")
+        self.run = dict(id=10, workflow_id=3, run_attempt=2, event="pull_request", head_branch="feature",
+                        head_sha=SHA, status="completed", conclusion="success", pull_requests=[dict(number=7)],
+                        created_at="2026-01-01T00:01:00Z", updated_at="2026-01-01T00:15:00Z")
+        self.observation = dict(number=7, state="OPEN", isDraft=False, url=URL, headRefName="feature",
+                                headRefOid=SHA, statusCheckRollup=[self.check], workflowRuns=[self.run])
+
+    def reconcile(self):
+        with mock.patch.object(bus, "candidate_pr_observation", return_value=self.observation), \
+                mock.patch.object(bus, "run_ai_status") as write:
+            bus.reconcile_candidate_lifecycle({}, {}, self.board, REPO, runtime_state=self.runtime)
+        return write
+
+    def apply(self, write):
+        write.assert_called_once()
+        self.assertEqual(write.call_args.args[1], "reconcile-candidate")
+        env = write.call_args.kwargs["extra_env"]
+        self.assertFalse(env["MERGE_SHA"])
+        self.assertTrue(env["OBSERVED_RETRY_SNAPSHOT"])
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(ai_status, "append_log"):
+            ai_status.command_reconcile_candidate(self.board, list(write.call_args.args[2:]))
+
+    def test_reviewed_retry_restores_integration_only(self):
+        self.task["reviewed_sha"] = SHA
+        self.apply(self.reconcile())
+        self.assertEqual(self.task["status"], "integrating")
+        self.assertEqual(self.task["ci_status"], "success")
+        self.assertEqual(self.task["ci_run_url"], self.check["detailsUrl"])
+        self.assertEqual(self.task["reviewed_sha"], SHA)
+        self.assertFalse(self.task.get("merge_sha"))
+
+    def test_unreviewed_retry_requires_independent_review(self):
+        self.apply(self.reconcile())
+        self.assertEqual(self.task["status"], "review")
+        self.assertFalse(self.task.get("reviewed_sha"))
+
+    def test_unsafe_or_missing_evidence_never_promotes(self):
+        for changes in [dict(state="MERGED"), dict(isDraft=True), dict(mergeCommit={"oid": SHA}),
+                        dict(headRefOid="b" * 40), dict(headRefName="another"), dict(number=9),
+                        dict(url=URL+"0"), dict(workflowRuns=[]), dict(statusCheckRollup=[]),
+                        dict(workflowRunLookupFailed=True), dict(mergeStateStatus="DIRTY")]:
+            with self.subTest(changes=changes), mock.patch.dict(self.observation, changes):
+                self.reconcile().assert_not_called()
+        with mock.patch.dict(self.check, detailsUrl="https://github.com/other/repo/actions/runs/10/job/20"):
+            self.reconcile().assert_not_called()
+        for changes in [dict(status="in_progress"), dict(conclusion="failure"), dict(conclusion="skipped"),
+                        dict(pull_requests=[dict(number=8)]), dict(head_sha="b" * 40)]:
+            with self.subTest(changes=changes), mock.patch.dict(self.run, changes):
+                self.reconcile().assert_not_called()
+
+    def test_no_handoff_or_independent_hold_or_active_attempt(self):
+        for changes in [dict(external_gate=True), dict(waiting_for="owner"), dict(depends_on=["unknown"]),
+                        dict(candidate_review_handoff=None), dict(candidate_generation="replaced"),
+                        dict(reviewed_sha="b" * 40), dict(ci_sha="b" * 40), dict(acceptance_review_request=True),
+                        dict(dispatch_hold_reason="manual"), dict(pr_url=URL.replace(REPO, "other/repo"))]:
+            with self.subTest(changes=changes), mock.patch.dict(self.task, changes):
+                self.reconcile().assert_not_called()
+        with mock.patch.dict(self.runtime["workers"], w=dict(task_id="T", status="running")):
+            self.reconcile().assert_not_called()
+        self.board["blockers"].append(dict(task_id="T", status="open"))
+        self.reconcile().assert_not_called()
+
+    def test_rechecks_snapshot_dependencies_and_blockers_under_lock(self):
+        self.task["depends_on"] = ["D"]
+        dependency = dict(id="D", status="done")
+        self.board["tasks"].append(dependency)
+        observed = self.reconcile()
+        for target, changes in [(self.task, dict(next="Owner update")), (self.task, dict(status="blocked")),
+                                (dependency, dict(status="in_progress")),
+                                (self.board, dict(blockers=[dict(task_id="T", status="open")]))]:
+            with self.subTest(changes=changes), mock.patch.dict(target, changes):
+                before = copy.deepcopy(self.board)
+                self.apply(observed)
+                self.assertEqual(self.board, before)
+
+    def progress(self):
+        self.task = dict(id="T", owner="Codex", status="in_progress", next=f"CI for {SHA}")
+        self.board["tasks"] = [self.task]
+        self.worker = dict(task_id="T", agent_id="codex", status="completed", terminal_outcome="progress",
+                           completed_at="2026-01-01T00:10:00Z", redispatch_after="2026-01-01T01:10:00Z",
+                           pr_url=URL, task_branch="feature", request_snapshot=dict(metadata=dict(dispatch_role="owner")))
+        self.worker["progress_fingerprint"] = bus.material_task_fingerprint(self.task, {"T": self.task})
+        self.runtime["workers"]["owner"] = self.worker
+
+    def wake(self):
+        with mock.patch.object(bus, "_iso_now_dt", return_value=bus._parse_iso(NOW)), \
+                mock.patch.object(bus, "candidate_pr_observation", return_value=self.observation):
+            return bus.wake_progress_on_ci(self.runtime, self.board, REPO)
+
+    def deferred(self):
+        return redispatch_is_deferred(self.runtime["workers"], "T", "Codex", now=NOW)
+
+    def test_new_ci_expires_only_owner_progress_delay_once(self):
+        self.progress()
+        before = copy.deepcopy(self.board)
+        self.assertTrue(self.deferred())
+        self.assertTrue(self.wake())
+        self.assertFalse(self.deferred())
+        self.assertEqual(self.worker["progress_ci_wakeup"]["run_id"], 10)
+        self.assertEqual(before, self.board)
+        self.assertFalse(self.wake())
+
+    def test_unchanged_or_unbound_ci_does_not_wake(self):
+        self.progress()
+        for target, changes in [
+            (self.run, dict(updated_at=self.worker["completed_at"])), (self.run, dict(status="in_progress")),
+            (self.run, dict(pull_requests=[dict(number=8)])), (self.run, dict(head_sha="c"*40)),
+            (self.task, dict(next="No pinned commit")), (self.task, dict(status="blocked")),
+            (self.task, dict(external_gate=True)), (self.worker, dict(task_branch="other")),
+            (self.worker, dict(progress_fingerprint="earlier generation")),
+            (self.worker, dict(request_snapshot=dict(metadata=dict(dispatch_role="reviewer")))),
+            (self.runtime["workers"], dict(active=dict(task_id="T", status="waiting_approval"))),
+        ]:
+            with self.subTest(changes=changes), mock.patch.dict(target, changes):
+                self.assertFalse(self.wake())
+                self.assertTrue(self.deferred())

@@ -12,6 +12,44 @@ const camel = (value: any): any =>
         )
       : value;
 
+// Concurrent journeys share a reporter. Correlate their GETs within the worker
+// without logging an order, session, URL or Playwright's request call log.
+let dispatchSequence = 0;
+
+function readErrorCode(error: unknown) {
+  const native = error as NodeJS.ErrnoException | null;
+  const code =
+    native?.code ?? (native?.cause as NodeJS.ErrnoException | undefined)?.code;
+  const message = error instanceof Error ? error.message : "";
+  const title = message.split("\n", 1)[0]?.trim();
+  for (const known of [
+    "ECONNRESET",
+    "ECONNREFUSED",
+    "ETIMEDOUT",
+    "ENOTFOUND",
+    "EPIPE",
+  ]) {
+    if (
+      code === known ||
+      title === `apiRequestContext.get: read ${known}` ||
+      title?.startsWith(`apiRequestContext.get: connect ${known} `)
+    )
+      return known;
+  }
+  if (
+    title === "apiRequestContext.get: Request context disposed." ||
+    title ===
+      "apiRequestContext.get: Target page, context or browser has been closed"
+  )
+    return "CONTEXT_CLOSED";
+  if (
+    native?.name === "TimeoutError" ||
+    title?.startsWith("apiRequestContext.get: Request timed out")
+  )
+    return "ETIMEDOUT";
+  return "TRANSPORT_ERROR";
+}
+
 /** Operate the ordinary workspace with the original Ops page/identity so the
  * existing cross-role response journal observes the real create command.
  */
@@ -21,16 +59,46 @@ export async function createDispatchInOrdinaryWorkspace(
   orderId: string,
   info: TestInfo,
 ) {
-  const readOrder = async () => {
-    const response = await ops.request.get(
-      `${origin}/control-plane-proxy/orders/${orderId}`,
-    );
-    expect(response.status()).toBe(200);
-    const order = camel(await response.json()).data;
+  const dispatch = ++dispatchSequence;
+  const read = async (
+    stage: "order-before" | "dispatch-tasks" | "order-after",
+  ) => {
+    const path =
+      stage === "dispatch-tasks" ? "dispatch/tasks" : `orders/${orderId}`;
+    const started = performance.now();
+    const record = (status: number | null, code: string | null) => {
+      const summary = JSON.stringify({
+        dispatch,
+        stage,
+        attempt: 1,
+        elapsedMs: Math.round(performance.now() - started),
+        status,
+        code,
+      });
+      console.log("[ordinary-ops-readback]", summary);
+      return summary;
+    };
+    // A reset alone does not establish recovery. Keep the first failure fatal.
+    const response = await ops.request
+      .get(`${origin}/control-plane-proxy/${path}`, { maxRetries: 0 })
+      .catch((error: unknown) => {
+        throw new Error(record(null, readErrorCode(error)));
+      });
+    const status = response.status();
+    if (status !== 200) record(status, `HTTP_${status}`);
+    expect(status).toBe(200);
+    const body = await response.json().catch(() => {
+      throw new Error(record(status, "INVALID_JSON"));
+    });
+    record(status, null);
+    return camel(body).data;
+  };
+  const readOrder = async (stage: "order-before" | "order-after") => {
+    const order = await read(stage);
     expect(order.orderId).toBe(orderId);
     return order;
   };
-  const before = await readOrder();
+  const before = await readOrder("order-before");
   const navigation = await ops.goto(`${origin}/dispatch/${orderId}`);
   expect(navigation?.status()).toBe(200);
   await expect(ops.locator(`[data-ops-order-id="${orderId}"]`)).toBeVisible();
@@ -61,13 +129,8 @@ export async function createDispatchInOrdinaryWorkspace(
     requestHeaders["idempotency-key"],
   );
   await expect(create).toHaveCount(0);
-  const list = await ops.request.get(
-    `${origin}/control-plane-proxy/dispatch/tasks`,
-  );
-  expect(list.status()).toBe(200);
-  const jobs = camel(await list.json()).data.items.filter(
-    (job: any) => job.orderId === orderId,
-  );
+  const list = await read("dispatch-tasks");
+  const jobs = list.items.filter((job: any) => job.orderId === orderId);
   expect(jobs).toHaveLength(1);
   const job = jobs[0];
   expect(job.dispatchJobId).toMatch(/^[0-9a-f-]{36}$/);
@@ -77,7 +140,7 @@ export async function createDispatchInOrdinaryWorkspace(
   await expect(
     ops.locator('[data-drt-operation="ops-dispatch-assign"]'),
   ).toBeVisible();
-  const after = await readOrder();
+  const after = await readOrder("order-after");
   expect(after.orderId).toBe(before.orderId);
   expect(after.orderNo).toBe(before.orderNo);
   await info.attach("A-ordinary-Ops-created-dispatch-ops", {
