@@ -202,6 +202,9 @@ function isValidTripQueryValue(
   if (typeof value !== "string" || !value) {
     return false;
   }
+  if (stringHasSensitivePattern(value) !== null) {
+    return false;
+  }
   if (allowAuditTruncation && TRIP_EXACT_FILTER_KEYS.has(key)) {
     if (value.trimStart() !== value) return false;
     if (value.length > 64) return false;
@@ -365,30 +368,6 @@ const FAILURE_REASON_CONTRACTS = {
     httpStatuses: [409],
     actions: ["export_download"],
   },
-  MULTI_TAXI_EXPORT_MONTH_INVALID: {
-    outcome: "error",
-    denialLayer: null,
-    httpStatuses: [400],
-    actions: ["export_preview", "export_create"],
-  },
-  MULTI_TAXI_EXPORT_DATE_INVALID: {
-    outcome: "error",
-    denialLayer: null,
-    httpStatuses: [400],
-    actions: ["export_preview", "export_create"],
-  },
-  MULTI_TAXI_EXPORT_DATE_RANGE_INVALID: {
-    outcome: "error",
-    denialLayer: null,
-    httpStatuses: [400],
-    actions: ["export_preview", "export_create"],
-  },
-  MULTI_TAXI_EXPORT_QUERY_TOO_LONG: {
-    outcome: "error",
-    denialLayer: null,
-    httpStatuses: [400],
-    actions: ["export_preview", "export_create"],
-  },
   MULTI_TAXI_EXPORT_FIELD_REQUIRED: {
     outcome: "error",
     denialLayer: null,
@@ -400,12 +379,6 @@ const FAILURE_REASON_CONTRACTS = {
     denialLayer: null,
     httpStatuses: [400],
     actions: ["export_create"],
-  },
-  MULTI_TAXI_EXPORT_RECORD_COUNT_INVALID: {
-    outcome: "error",
-    denialLayer: null,
-    httpStatuses: [400],
-    actions: ["export_preview"],
   },
   INTERNAL_SERVER_ERROR: {
     outcome: "error",
@@ -510,7 +483,11 @@ const SIGNED_QUERY_RE =
   /[?&](?:signature|sig|X-Goog-Signature|X-Goog-Credential|access_token)=/i;
 const RAW_CSV_HEADER_RE = /\brecordId,orderId,tripId\b/;
 const TAIWAN_MOBILE_RE =
-  /(?<![0-9A-Za-z])09\d{2}(?:[- ]?\d{3}){2}(?![0-9A-Za-z])/;
+  /(?<![0-9A-Za-z])(?:(?:00)?886[\s._()/-]*0?9|\(?09)(?:[\s._()/-]*\d){8}(?![0-9A-Za-z])/;
+const INTL_PHONE_RE = /\+[1-9]\d{0,2}(?:[\s._()/-]*\d){7,13}(?![0-9A-Za-z])/;
+const TAIWAN_LANDLINE_RE =
+  /(?<![0-9A-Za-z])\(?0[2-8]\)?[\s._-]+\d{3,4}[\s._-]+\d{4}(?![0-9A-Za-z])/;
+const TAIWAN_NATIONAL_ID_RE = /(?<![0-9A-Za-z])[A-Z][12]\d{8}(?![0-9A-Za-z])/;
 const IPV4_RE =
   /(?<!\d)((?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))(?:\/(\d{1,2}))?(?!\d)/g;
 const IPV6_TOKEN_RE =
@@ -752,7 +729,16 @@ function stringHasSensitivePattern(text) {
   if (JWT_RE.test(text)) return "jwt-pattern";
   if (SIGNED_QUERY_RE.test(text)) return "signed-url-pattern";
   if (RAW_CSV_HEADER_RE.test(text)) return "raw-csv-pattern";
-  if (TAIWAN_MOBILE_RE.test(text)) return "phone-pattern";
+  if (
+    TAIWAN_MOBILE_RE.test(text) ||
+    INTL_PHONE_RE.test(text) ||
+    TAIWAN_LANDLINE_RE.test(text)
+  ) {
+    return "phone-pattern";
+  }
+  if (TAIWAN_NATIONAL_ID_RE.test(text)) {
+    return "national-id-pattern";
+  }
   if (hasUnmaskedIpv4(text)) return "unmasked-ipv4-pattern";
   if (hasUnmaskedIpv6(text)) return "unmasked-ipv6-pattern";
   return null;
@@ -968,8 +954,16 @@ function projectExportScope(scope) {
     if (FORBIDDEN_EXPORT_SCOPE_KEYS.has(k)) {
       throw new Error("invalid-export-scope");
     }
-    if (!ALLOWED_EXPORT_SCOPE_KEYS.has(k)) continue;
+    if (!ALLOWED_EXPORT_SCOPE_KEYS.has(k)) {
+      if (TRIP_AUDIT_FILTER_KEYS.has(k) && v !== null) {
+        throw new Error("invalid-export-scope");
+      }
+      continue;
+    }
     if (v !== null) {
+      if (typeof v === "string" && stringHasSensitivePattern(v) !== null) {
+        throw new Error("sensitive-field-detected-in-receipt");
+      }
       if (!isValidTripQueryValue(k, v)) {
         throw new Error("invalid-export-scope");
       }
@@ -1038,6 +1032,92 @@ function hasPresentForbiddenFilterKey(normalizedFilter, forbiddenKeys) {
   return Object.entries(normalizedFilter).some(
     ([k, v]) => v !== undefined && forbiddenKeys.has(k),
   );
+}
+
+function hasInvalidExportScopeForAgencyQuery(normFilter) {
+  if (!isPlainObject(normFilter)) return false;
+  let reservedFrom = null;
+  let reservedTo = null;
+  for (const [k, v] of Object.entries(normFilter)) {
+    if (v === undefined || v === null) continue;
+    if (k === "month") {
+      if (
+        typeof v === "string" &&
+        v.trim().length > 0 &&
+        !FILTER_MONTH_RE.test(v.trim())
+      ) {
+        return true;
+      }
+    } else if (k === "reservedFrom" || k === "reservedTo") {
+      if (typeof v === "string" && v.trim().length > 0) {
+        const trimmed = v.trim();
+        if (!isValidCalendarDate(trimmed)) {
+          return true;
+        }
+        if (k === "reservedFrom") reservedFrom = trimmed;
+        if (k === "reservedTo") reservedTo = trimmed;
+      }
+    } else if (TRIP_EXACT_FILTER_KEYS.has(k)) {
+      if (typeof v === "string" && v.trim().length > 120) {
+        return true;
+      }
+    }
+  }
+  if (reservedFrom && reservedTo && reservedFrom > reservedTo) {
+    return true;
+  }
+  return false;
+}
+
+function hasExportErrorFilterReasonMismatch(
+  op,
+  normFilter,
+  reasonCode,
+  { allowUnvalidatedEmpty = false, ignoreNullForbidden = false } = {},
+) {
+  if (
+    !(
+      (op.action === "export_preview" || op.action === "export_create") &&
+      op.resourceType === "trip_record_export"
+    )
+  ) {
+    return false;
+  }
+  const forbiddenKeys = forbiddenFilterKeysForOperation(op);
+  const hasForbidden =
+    forbiddenKeys && isPlainObject(normFilter)
+      ? Object.entries(normFilter).some(
+          ([k, v]) =>
+            v !== undefined &&
+            forbiddenKeys.has(k) &&
+            (!ignoreNullForbidden || v !== null),
+        )
+      : false;
+  if (
+    hasForbidden &&
+    reasonCode != null &&
+    reasonCode !== "AGENCY_QUERY_PARAMETER_UNSUPPORTED"
+  ) {
+    return true;
+  }
+  const hasInvalidScope = hasInvalidExportScopeForAgencyQuery(normFilter);
+  if (
+    !hasForbidden &&
+    hasInvalidScope &&
+    reasonCode != null &&
+    reasonCode !== "AGENCY_QUERY_INVALID" &&
+    reasonCode !== "AGENCY_QUERY_PARAMETER_UNSUPPORTED"
+  ) {
+    return true;
+  }
+  if (
+    !allowUnvalidatedEmpty &&
+    reasonCode === "AGENCY_QUERY_INVALID" &&
+    !hasInvalidScope
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function isSafeAuditableErrorFilterValue(key, value) {
@@ -1175,7 +1255,13 @@ function projectOperationExpectedFilter(op) {
     ) {
       try {
         return projectExportScope(normalized.value);
-      } catch {
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          err.message === "sensitive-field-detected-in-receipt"
+        ) {
+          throw err;
+        }
         throw new Error("invalid-operation-expected-filter");
       }
     }
@@ -1222,6 +1308,15 @@ function projectOperationExpectedFilter(op) {
     return {};
   }
   if (op.expectedOutcome === "error") {
+    if (
+      hasExportErrorFilterReasonMismatch(
+        op,
+        normalized.value,
+        op.expectedReasonCode,
+      )
+    ) {
+      throw new Error("operation-filter-reason-code-mismatch");
+    }
     const forbiddenKeys = forbiddenFilterKeysForOperation(op);
     if (
       hasPresentForbiddenFilterKey(normalized.value, forbiddenKeys) &&
@@ -1354,13 +1449,62 @@ function projectReceiptOperation(op) {
   ) {
     throw new Error("invalid-operation-poll-index");
   }
-  if (
-    op.expectedReasonCode !== undefined &&
-    op.expectedReasonCode !== null &&
-    (typeof op.expectedReasonCode !== "string" ||
-      !SAFE_REASON_CODE_RE.test(op.expectedReasonCode))
-  ) {
-    throw new Error("invalid-error-code");
+  if (op.expectedReasonCode !== undefined && op.expectedReasonCode !== null) {
+    if (
+      typeof op.expectedReasonCode !== "string" ||
+      !SAFE_REASON_CODE_RE.test(op.expectedReasonCode)
+    ) {
+      throw new Error("invalid-error-code");
+    }
+    if (op.expectedOutcome === "success") {
+      throw new Error("invalid-operation-reason-code");
+    }
+    if (!FAILURE_REASON_CONTRACTS[op.expectedReasonCode]) {
+      throw new Error("unsupported-operation-reason-code");
+    }
+  }
+  if (op.expectedResourceId !== undefined && op.expectedResourceId !== null) {
+    if (
+      typeof op.expectedResourceId !== "string" ||
+      !SAFE_TOKEN_ID_RE.test(op.expectedResourceId)
+    ) {
+      throw new Error("invalid-operation-expected-resource-id");
+    }
+  }
+  if (op.expectedRowCount !== undefined && op.expectedRowCount !== null) {
+    if (!Number.isSafeInteger(op.expectedRowCount) || op.expectedRowCount < 0) {
+      throw new Error("invalid-operation-expected-counts");
+    }
+  }
+  if (op.expectedTotalCount !== undefined && op.expectedTotalCount !== null) {
+    if (
+      !Number.isSafeInteger(op.expectedTotalCount) ||
+      op.expectedTotalCount < 0
+    ) {
+      throw new Error("invalid-operation-expected-counts");
+    }
+  }
+  if (op.httpStatus !== undefined && op.httpStatus !== null) {
+    if (
+      !Number.isSafeInteger(op.httpStatus) ||
+      op.httpStatus < 100 ||
+      op.httpStatus > 599
+    ) {
+      throw new Error("invalid-operation-http-status");
+    }
+  }
+  if (op.requestIdProvenance !== undefined && op.requestIdProvenance !== null) {
+    if (
+      typeof op.requestIdProvenance !== "string" ||
+      !ALL_REQUEST_ID_PROVENANCES.has(op.requestIdProvenance)
+    ) {
+      throw new Error("invalid-operation-request-id-provenance");
+    }
+  }
+  if (op.observedAt !== undefined && op.observedAt !== null) {
+    if (parseIsoMs(op.observedAt) === null) {
+      throw new Error("invalid-observed-at");
+    }
   }
   if (
     op.denialLayer !== undefined &&
@@ -1444,11 +1588,7 @@ function projectReceiptOperation(op) {
     ...(op.denialLayer !== undefined && op.denialLayer !== null
       ? { denialLayer: op.denialLayer }
       : {}),
-    expectedResourceId:
-      typeof op.expectedResourceId === "string" &&
-      SAFE_TOKEN_ID_RE.test(op.expectedResourceId)
-        ? op.expectedResourceId
-        : null,
+    expectedResourceId: op.expectedResourceId ?? null,
     ...(projectedExpectedFilter !== undefined
       ? { expectedFilter: projectedExpectedFilter }
       : {}),
@@ -2038,18 +2178,29 @@ function checkVersionPair(
   prefix,
   { requireRuntimeSha = false } = {},
 ) {
-  if (requireRuntimeSha || container.runtimeSha !== undefined) {
+  const runtimeRes = readDualField(container, "runtimeSha", "runtime_sha");
+  if (runtimeRes.conflict) {
+    return `${prefix}-runtime-sha-mismatch`;
+  }
+  if (
+    requireRuntimeSha ||
+    (runtimeRes.present && runtimeRes.value !== undefined)
+  ) {
     if (
-      typeof container.runtimeSha !== "string" ||
-      container.runtimeSha !== expectedRuntimeSha
+      typeof runtimeRes.value !== "string" ||
+      runtimeRes.value !== expectedRuntimeSha
     ) {
       return `${prefix}-runtime-sha-mismatch`;
     }
   }
-  if (expectedDefinitionSha && container.definitionSha !== undefined) {
+  const defRes = readDualField(container, "definitionSha", "definition_sha");
+  if (defRes.conflict) {
+    return `${prefix}-definition-sha-mismatch`;
+  }
+  if (expectedDefinitionSha && defRes.present && defRes.value !== undefined) {
     if (
-      typeof container.definitionSha !== "string" ||
-      container.definitionSha !== expectedDefinitionSha
+      typeof defRes.value !== "string" ||
+      defRes.value !== expectedDefinitionSha
     ) {
       return `${prefix}-definition-sha-mismatch`;
     }
@@ -2544,6 +2695,16 @@ function validateOperationExpectations(
     }
   } else {
     if (!mustHaveEmptyFilter) {
+      if (
+        op.expectedOutcome === "error" &&
+        hasExportErrorFilterReasonMismatch(
+          op,
+          normalizedExpectedFilter,
+          op.expectedReasonCode,
+        )
+      ) {
+        return "operation-filter-reason-code-mismatch";
+      }
       const forbiddenKeys = forbiddenFilterKeysForOperation(op);
       if (
         op.expectedOutcome === "error" &&
@@ -2888,8 +3049,21 @@ function evaluateSingleOperationAudit(
     const parsedOpFilter = normalizeFilterObject(op.expectedFilter);
     if (
       parsedOpFilter.valid &&
-      hasPresentForbiddenFilterKey(parsedOpFilter.value, forbiddenKeys) &&
-      record.reasonCode !== "AGENCY_QUERY_PARAMETER_UNSUPPORTED"
+      (hasExportErrorFilterReasonMismatch(
+        op,
+        parsedOpFilter.value,
+        record.reasonCode,
+      ) ||
+        (hasPresentForbiddenFilterKey(parsedOpFilter.value, forbiddenKeys) &&
+          record.reasonCode !== "AGENCY_QUERY_PARAMETER_UNSUPPORTED"))
+    ) {
+      return "audit-filter-reason-code-mismatch";
+    }
+    if (
+      hasExportErrorFilterReasonMismatch(op, record.filter, record.reasonCode, {
+        allowUnvalidatedEmpty: true,
+        ignoreNullForbidden: true,
+      })
     ) {
       return "audit-filter-reason-code-mismatch";
     }
@@ -3151,12 +3325,31 @@ function evaluatePersistenceEvidence({
   const seenJobIds = new Set();
   const seenJobRequestIds = new Map();
 
+  const effectivePersistenceDefinitionSha =
+    expectedDefinitionSha ??
+    readOptionalString(
+      persistenceEvidence.definitionSha ?? persistenceEvidence.definition_sha,
+    );
+
   for (const job of persistenceEvidence.jobs) {
     if (!isPlainObject(job)) {
       return {
         status: "fail",
         authoritativeNoJobCreatedVerified: false,
         reason: "invalid-persistence-job-entry",
+      };
+    }
+    const jobVersionErr = checkVersionPair(
+      job,
+      expectedRuntimeSha,
+      effectivePersistenceDefinitionSha,
+      "persistence-job",
+    );
+    if (jobVersionErr) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: jobVersionErr,
       };
     }
     if (typeof job.jobId !== "string" || !SAFE_TOKEN_ID_RE.test(job.jobId)) {
@@ -3368,7 +3561,6 @@ function evaluatePersistenceEvidence({
     }
     if (
       job.multiTaxiTripExport !== undefined &&
-      job.multiTaxiTripExport !== null &&
       !isPlainObject(job.multiTaxiTripExport)
     ) {
       return {
@@ -3376,6 +3568,21 @@ function evaluatePersistenceEvidence({
         authoritativeNoJobCreatedVerified: false,
         reason: "invalid-persistence-job-entry",
       };
+    }
+    if (isPlainObject(job.multiTaxiTripExport)) {
+      const metaVersionErr = checkVersionPair(
+        job.multiTaxiTripExport,
+        expectedRuntimeSha,
+        effectivePersistenceDefinitionSha,
+        "persistence-job",
+      );
+      if (metaVersionErr) {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: metaVersionErr,
+        };
+      }
     }
     let normMetaScope = null;
     if (
@@ -3585,14 +3792,28 @@ function evaluatePersistenceEvidence({
         };
       }
     }
-    const agencyValues = [
+    const rawAgencyCandidates = [
       job.agencyId,
       job.multiTaxiTripExport?.agencyId,
-    ].filter((v) => v !== undefined && v !== null);
-    if (
-      agencyValues.length === 0 ||
-      agencyValues.some((v) => v !== expectedAgencyId)
-    ) {
+      job.multiTaxiTripExport?.agency_id,
+    ];
+    let presentAgencyCount = 0;
+    for (const agencyVal of rawAgencyCandidates) {
+      if (agencyVal === undefined) continue;
+      presentAgencyCount++;
+      if (
+        agencyVal === null ||
+        typeof agencyVal !== "string" ||
+        agencyVal !== expectedAgencyId
+      ) {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "persistence-evidence-agency-mismatch",
+        };
+      }
+    }
+    if (presentAgencyCount === 0) {
       return {
         status: "fail",
         authoritativeNoJobCreatedVerified: false,
@@ -3601,6 +3822,7 @@ function evaluatePersistenceEvidence({
     }
     const rawPrincipalCandidates = [
       job.multiTaxiTripExport?.requestedByActorId,
+      job.multiTaxiTripExport?.requested_by_actor_id,
       job.requestedByActorId,
       job.requestedByPrincipalId,
       job.actorId,
@@ -3608,16 +3830,29 @@ function evaluatePersistenceEvidence({
     ];
     const presentPrincipals = [];
     for (const candidate of rawPrincipalCandidates) {
-      if (candidate === undefined || candidate === null) continue;
-      const normalized = readOptionalString(candidate);
-      if (!normalized) {
+      if (candidate === undefined) continue;
+      if (candidate === null) {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "persistence-job-attribution-conflict",
+        };
+      }
+      if (typeof candidate !== "string" || candidate.length === 0) {
         return {
           status: "fail",
           authoritativeNoJobCreatedVerified: false,
           reason: "invalid-persistence-job-entry",
         };
       }
-      presentPrincipals.push(normalized);
+      if (candidate.trim() !== candidate) {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "persistence-job-attribution-conflict",
+        };
+      }
+      presentPrincipals.push(candidate);
     }
     const uniquePrincipals = [...new Set(presentPrincipals)];
     if (uniquePrincipals.length === 0) {
@@ -4876,10 +5111,25 @@ export function evaluateAgencyAccessAuditEvidence({
     const seenAccessIds = new Set();
     const byRequestId = new Map();
 
+    const effectiveAuditDefinitionSha =
+      expectedDefinitionSha ??
+      readOptionalString(
+        auditEvidence.definitionSha ?? auditEvidence.definition_sha,
+      );
+
     for (const rawRecord of auditEvidence.records) {
       const normalized = normalizeAccessLogRecord(rawRecord);
       if (!normalized.valid) {
         return buildFail(normalized.reason);
+      }
+      const recordVersionErr = checkVersionPair(
+        rawRecord,
+        expectedRuntimeSha,
+        effectiveAuditDefinitionSha,
+        "audit-record",
+      );
+      if (recordVersionErr) {
+        return buildFail(recordVersionErr);
       }
       const rec = normalized.record;
       if (seenAccessIds.has(rec.accessId)) {

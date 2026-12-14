@@ -380,9 +380,14 @@ const { main: runLocaleProbeMain, verifyViewerTripExportsForbidden } =
     ) => Promise<Record<string, unknown>>;
   };
 
-const { probe, cloudHeaders } = (await import(tripRecordProbePath)) as {
+const {
+  probe,
+  cloudHeaders,
+  save: saveLocaleProbeReceipt,
+} = (await import(tripRecordProbePath)) as {
   probe: RealProbe;
   cloudHeaders: () => Record<string, string>;
+  save: (name: string, value: unknown) => void;
 };
 
 const { findSensitiveReceiptLeaks, hasSensitiveStringPattern } = (await import(
@@ -5508,5 +5513,109 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
       reason: "bff-proxy-denial-not-api-scope-refusal",
       errorCode: null,
     });
+  });
+
+  it("Round-12 Finding 1B: scopes locale save() sensitive-key exceptions strictly to the three safe matrix entries and blocks arbitrary token/cookieValue/noSessionCookie leaks", () => {
+    const originalCwd = process.cwd();
+    const tmpDir = mkdtempSync(join(tmpdir(), "r12-f1b-"));
+    try {
+      process.chdir(tmpDir);
+      for (const forbiddenField of [
+        "token",
+        "cookieValue",
+        "noSessionCookie",
+      ]) {
+        expect(() =>
+          saveLocaleProbeReceipt("locale", {
+            checks: [
+              {
+                check: "matrix:platform-admin-audit-chain",
+                nested: { [forbiddenField]: "SYNTHETIC_PRIVATE_VALUE" },
+              },
+            ],
+          }),
+        ).toThrow("sensitive-field-detected-in-receipt");
+
+        expect(() =>
+          saveLocaleProbeReceipt("trip-record", {
+            checks: [
+              {
+                check: "matrix:invite-token-preserved-across-locale",
+                [forbiddenField]:
+                  forbiddenField === "token"
+                    ? "matrix-harness-placeholder-token"
+                    : forbiddenField === "cookieValue"
+                      ? "fr"
+                      : true,
+                syntheticPlaceholderToken: true,
+              },
+            ],
+          }),
+        ).toThrow("sensitive-field-detected-in-receipt");
+      }
+
+      // Wrong value or missing syntheticPlaceholderToken on matching check label still fails
+      expect(() =>
+        saveLocaleProbeReceipt("locale", {
+          checks: [
+            {
+              check: "matrix:invite-token-preserved-across-locale",
+              token: "SYNTHETIC_PRIVATE_VALUE",
+              syntheticPlaceholderToken: true,
+            },
+          ],
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+
+      expect(() =>
+        saveLocaleProbeReceipt("locale", {
+          checks: [
+            {
+              check: "matrix:illegal-locale-cookie-fallback",
+              cookieValue: "en",
+            },
+          ],
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+
+      // Preserves the three legitimate locale-matrix entries
+      expect(() =>
+        saveLocaleProbeReceipt("locale", {
+          checks: [
+            {
+              check: "matrix:illegal-locale-cookie-fallback",
+              path: "/login",
+              cookieValue: "fr",
+              fellBackTo: "zh-Hant",
+              httpStatus: 200,
+            },
+            {
+              check: "matrix:redirect-uri-bounce:tripExports",
+              path: "/trip-records/exports",
+              redirectedTo: "/login?redirect_uri=%2Ftrip-records%2Fexports",
+              noSessionCookie: true,
+            },
+            {
+              check: "matrix:invite-token-preserved-across-locale",
+              token: "matrix-harness-placeholder-token",
+              syntheticPlaceholderToken: true,
+              loginAttempted: false,
+              status: "verified",
+            },
+          ],
+        }),
+      ).not.toThrow();
+
+      const written = JSON.parse(
+        readFileSync(
+          join(tmpDir, ".artifacts", "agency-shared", "locale.json"),
+          "utf8",
+        ),
+      ) as { checks: Array<Record<string, unknown>> };
+      expect(written.checks).toHaveLength(3);
+    } finally {
+      process.chdir(originalCwd);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

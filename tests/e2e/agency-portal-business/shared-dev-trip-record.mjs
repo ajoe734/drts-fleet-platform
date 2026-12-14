@@ -34,24 +34,65 @@ export const check = (condition, code) => {
 };
 export const sha256 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
-const LOCALE_MATRIX_SAFE_KEYS = new Set([
-  "cookievalue",
-  "nosessioncookie",
-  "token",
-]);
+const LOCALE_REDIRECT_BOUNCE_CHECK_RE =
+  /^matrix:redirect-uri-bounce:[A-Za-z0-9_-]+$/;
+const LOCALE_SAFE_CHECK_PATH_RE =
+  /^checks\[(\d+)\]\.(cookieValue|noSessionCookie|token)$/;
 
-function hasDisallowedReceiptLeaks(name, value) {
+function isLocaleProbeName(name) {
+  return (
+    name === "locale" ||
+    (typeof name === "string" && /^locale-[a-z0-9-]+$/.test(name))
+  );
+}
+
+function isSafeLocaleMatrixCheckField(label, field, entry) {
+  if (!entry || typeof entry !== "object") return false;
+  if (field === "cookieValue") {
+    return (
+      label === "matrix:illegal-locale-cookie-fallback" &&
+      entry.cookieValue === "fr"
+    );
+  }
+  if (field === "noSessionCookie") {
+    return (
+      typeof label === "string" &&
+      LOCALE_REDIRECT_BOUNCE_CHECK_RE.test(label) &&
+      entry.noSessionCookie === true
+    );
+  }
+  if (field === "token") {
+    return (
+      label === "matrix:invite-token-preserved-across-locale" &&
+      entry.token === "matrix-harness-placeholder-token" &&
+      entry.syntheticPlaceholderToken === true
+    );
+  }
+  return false;
+}
+
+function hasDisallowedReceiptLeaks(name, value, { checkLabel } = {}) {
   const leaks = findSensitiveReceiptLeaks(value);
-  if (name === "trip-record") return leaks.length > 0;
+  if (!isLocaleProbeName(name)) return leaks.length > 0;
   return leaks.some((leak) => {
     if (leak.kind !== "forbidden-key") return true;
-    const leaf =
-      String(leak.path ?? "")
-        .split(".")
-        .pop()
-        ?.replace(/\[\d+\]$/, "") ?? "";
-    const normalizedLeaf = leaf.toLowerCase().replace(/[^a-z0-9]/g, "");
-    return !LOCALE_MATRIX_SAFE_KEYS.has(normalizedLeaf);
+    const path = String(leak.path ?? "");
+    if (typeof checkLabel === "string") {
+      if (
+        path !== "cookieValue" &&
+        path !== "noSessionCookie" &&
+        path !== "token"
+      ) {
+        return true;
+      }
+      return !isSafeLocaleMatrixCheckField(checkLabel, path, value);
+    }
+    const match = LOCALE_SAFE_CHECK_PATH_RE.exec(path);
+    if (!match) return true;
+    const idx = Number(match[1]);
+    const field = match[2];
+    const entry = Array.isArray(value?.checks) ? value.checks[idx] : null;
+    return !isSafeLocaleMatrixCheckField(entry?.check, field, entry);
   });
 }
 
@@ -1449,7 +1490,10 @@ export async function probe(name, operation) {
   const record = async (label, action) => {
     try {
       const facts = await action();
-      if (facts != null && hasDisallowedReceiptLeaks(name, facts)) {
+      if (
+        facts != null &&
+        hasDisallowedReceiptLeaks(name, facts, { checkLabel: label })
+      ) {
         result.checks.push({
           check: label,
           status: "fail",
