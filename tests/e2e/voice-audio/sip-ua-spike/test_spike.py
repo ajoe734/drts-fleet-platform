@@ -775,6 +775,66 @@ class TraceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "no sustained duplex"):
                     validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
 
+    def test_arrival_jitter_across_an_isolated_tone_frame_does_not_create_overlap(self):
+        # Ten isolated single-frame interruption pulses (.70, .76, .82, ... each followed by
+        # one real silent RTP packet, then a second isolated pulse ~40 ms later), with zero
+        # true duplex overlap against the return leg. Capturing one pulse per pair 11 ms
+        # early (still within the old 10-30 ms adjacency window) must not let the pre-fix,
+        # arrival-time-gap-based segmenter bridge the real silent packet between the two
+        # pulses into one fake continuously-audible segment.
+        sig = [row for row in self._late_return_trace(0.74) if row["sip.Call-ID"]]
+        tx = stream(0.10, 16000, 16012, [FIRST_HZ] * 30 + [INTERRUPT_HZ, 0, INTERRUPT_HZ] * 10)
+        rx = stream(0.22, 16012, 16000, [RETURN_HZ] * 10 + [0] * 15 + [RETURN_HZ, 0, 0] * 10)
+        for index in range(32, 60, 3):
+            tx[index]["frame.time_relative"] = "%.6f" % (float(tx[index]["frame.time_relative"]) - 0.011)
+        rows = sorted(sig + tx + rx, key=lambda record: float(record["frame.time_relative"]))
+        for require_return_triggered in (True, False):
+            with self.subTest(require_return_triggered=require_return_triggered):
+                with self.assertRaisesRegex(ValueError, "no sustained duplex"):
+                    validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
+
+    def test_jitter_shifted_tone_frame_next_to_a_real_silent_frame_is_not_counted(self):
+        # A single interruption frame (tx[36]) captured 11 ms early, landing between a real
+        # silent frame (.80s) and the next tone frame's true start (.809s < .82s original).
+        # The true count of return packets actually overlapping audible interruption tone is
+        # 5 (the .805s return packet lands in the genuine silent gap); MIN_MARKERS=6 must
+        # still reject this, not let the shifted frame's arrival bridge the silence.
+        sig = [row for row in self._late_return_trace(0.74) if row["sip.Call-ID"]]
+        tx = stream(0.10, 16000, 16012, [FIRST_HZ] * 30 + [INTERRUPT_HZ] * 5 + [0] + [INTERRUPT_HZ] * 24)
+        rx = stream(0.225, 16012, 16000, [RETURN_HZ] * 30)
+        tx[36]["frame.time_relative"] = ".809"
+        rows = sorted(sig + tx + rx, key=lambda record: float(record["frame.time_relative"]))
+        for require_return_triggered in (True, False):
+            with self.subTest(require_return_triggered=require_return_triggered):
+                with self.assertRaisesRegex(ValueError, "no sustained duplex"):
+                    validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
+
+    def test_jitter_shifted_tone_frame_within_a_continuous_run_still_overlaps(self):
+        # A continuous 30-frame interruption run (.70-1.28s, no real silent packet inside it)
+        # with one frame (tx[36]) captured late (.82s -> .832s). The run is still genuinely
+        # one unbroken tone segment; the arrival-time-gap-based segmenter used to split it in
+        # two there, pre-fix, and lose the return packet landing in the original frame's own
+        # 20 ms window (.805s), undercounting 6 genuine overlapping packets as 5.
+        sig = [row for row in self._late_return_trace(0.74) if row["sip.Call-ID"]]
+        tx = stream(0.10, 16000, 16012, [FIRST_HZ] * 30 + [INTERRUPT_HZ] * 30)
+        rx = stream(0.225, 16012, 16000, [RETURN_HZ] * 30)
+        tx[36]["frame.time_relative"] = ".832"
+        rows = sorted(sig + tx + rx, key=lambda record: float(record["frame.time_relative"]))
+        for require_return_triggered in (True, False):
+            with self.subTest(require_return_triggered=require_return_triggered):
+                _, _, report = validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
+                self.assertGreaterEqual(report["overlapping_return_packets"], 6)
+
+    def test_last_tone_frames_full_20ms_window_counts_toward_overlap(self):
+        # No arrival jitter at all: the interruption run's last frame starts at 1.28s (so it
+        # is audible through 1.30s); a return packet arriving at 1.285s is still within that
+        # final frame's window. The pre-fix segment end (the last marker's own timestamp,
+        # 1.28s with no +20 ms) dropped this packet and undercounted 6 genuine overlapping
+        # packets as 5.
+        rows = self._late_return_trace(1.185, 12)
+        _, _, report = validate_trace(rows, CALL_ID, require_return_triggered=False)
+        self.assertGreaterEqual(report["overlapping_return_packets"], 6)
+
     def test_wire_evidence_also_requires_pbx_ingress_wav(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             path = Path(directory)

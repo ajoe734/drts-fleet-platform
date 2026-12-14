@@ -319,34 +319,44 @@ def rtp_stream(packets):
     return bytes(pcm), {"packets": len(packets), "arrival_jitter_ms": round(jitter * 1000 / RATE, 3)}
 
 
+def _tone_mask(packets, hz):
+    return [
+        bool(count_tone(ulaw_to_pcm(bytes.fromhex(row["rtp.payload"].replace(":", ""))), hz))
+        for row in packets
+    ]
+
+
 def marker_times(packets, hz):
     return [
-        float(row["frame.time_relative"]) for row in packets
-        if count_tone(ulaw_to_pcm(bytes.fromhex(row["rtp.payload"].replace(":", ""))), hz)
+        float(row["frame.time_relative"])
+        for row, is_tone in zip(packets, _tone_mask(packets, hz)) if is_tone
     ]
 
 
 FRAME_SECONDS = SAMPLES / RATE
 
 
-def _tone_segments(times):
-    """Group sorted marker timestamps into maximal runs of consecutive 20 ms frames.
+def _tone_segments(packets, hz):
+    """Group one direction's packets into maximal runs of consecutive frames carrying ``hz``.
 
-    A gap larger than one frame step between two marker timestamps means the tone fell
-    silent in between (even though it resumes later), so that gap must not be treated as
-    part of one continuously audible segment.
+    Adjacency is taken from each packet's position in ``packets`` (already proven gapless and
+    in order by ``rtp_stream``'s sequence/timestamp-step check), not from arrival-time gaps:
+    capture jitter on a frame's arrival must not merge a run across an intervening silent RTP
+    packet, nor split a genuinely back-to-back run. A segment's end covers its last frame's
+    full 20 ms window, so a return packet arriving anywhere during that frame still counts.
     """
     segments = []
-    start = previous = None
-    for timestamp in times:
-        if previous is not None and abs(timestamp - previous - FRAME_SECONDS) < FRAME_SECONDS / 2:
-            previous = timestamp
-        else:
-            if previous is not None:
-                segments.append((start, previous))
-            start = previous = timestamp
-    if previous is not None:
-        segments.append((start, previous))
+    start = end = None
+    for row, is_tone in zip(packets, _tone_mask(packets, hz)):
+        if is_tone:
+            arrival = float(row["frame.time_relative"])
+            start = arrival if start is None else start
+            end = arrival
+        elif start is not None:
+            segments.append((start, end + FRAME_SECONDS))
+            start = end = None
+    if start is not None:
+        segments.append((start, end + FRAME_SECONDS))
     return segments
 
 
@@ -390,9 +400,12 @@ def validate_trace(rows, call_id, *, require_return_triggered=True):
     # consecutive 20 ms frames), not just the span between its first and last marker: a
     # caller interruption segment that falls silent partway through and resumes later must
     # not let return packets arriving during that silent gap count as real duplex overlap.
-    interrupt_segments = _tone_segments(interrupt)
+    interrupt_segments = _tone_segments(outgoing, INTERRUPT_HZ)
+    # Each segment's end is the instant the next (non-tone) frame starts, so the upper bound
+    # is exclusive: a return packet landing exactly there belongs to that next frame, not to
+    # the tone frame that just ended.
     overlap = sum(
-        any(segment_start <= timestamp <= segment_end for segment_start, segment_end in interrupt_segments)
+        any(segment_start <= timestamp < segment_end for segment_start, segment_end in interrupt_segments)
         for timestamp in returned
     )
     require(overlap >= MIN_MARKERS, "no sustained duplex RTP during caller interruption")
