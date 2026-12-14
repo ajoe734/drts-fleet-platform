@@ -26,7 +26,6 @@ import type { GetSessionResult, VoiceApiClient } from "./voice-api-client";
 import {
   NativeProviderRecovery,
   type NativeProviderRecoveryOptions,
-  type RestoredTasks,
 } from "./native-provider-recovery";
 
 /**
@@ -271,7 +270,6 @@ export class NativeVoiceCallRoute {
   private readonly vad: VoiceVadEchoGate;
   private readonly unsubscribe: () => void;
   private readonly recovery: NativeProviderRecovery | undefined;
-  private restoredTasks: RestoredTasks | undefined;
   private readonly revoke = () => this.close();
   private activeResponseId: string | null = null;
   private activeItemId: string | null = null;
@@ -456,10 +454,9 @@ export class NativeVoiceCallRoute {
           !this.closed &&
           this.fence.getOutputEpoch() === epoch &&
           this.fence.issueAccess(options.principalId)?.owner === "ai",
-        (generation, tasks) => {
+        (generation) => {
           this.toolConnection = new AbortController();
           this.readyConnectionGeneration = generation;
-          this.restoredTasks = tasks;
         },
         this.revoke,
       );
@@ -1426,7 +1423,7 @@ export class NativeVoiceCallRoute {
       let result: VoiceToolExecutionResult;
       try {
         result =
-          this.restoredTasks?.rejection(event.proposal, callId) ??
+          this.recovery?.tasks.rejection(event.proposal, callId) ??
           (await executeFn(event.proposal, callId, signal, toolMeta));
       } catch (err) {
         if (
@@ -1471,7 +1468,14 @@ export class NativeVoiceCallRoute {
         result.outcome !== "pending"
       )
         return;
-      this.restoredTasks?.record(event.proposal, callId, result);
+      if (this.recovery) {
+        try {
+          this.recovery.tasks.record(event.proposal, callId, result);
+        } catch {
+          this.close();
+          return;
+        }
+      }
       try {
         this.duplexSession.submitToolResult?.(callId, result);
       } catch {

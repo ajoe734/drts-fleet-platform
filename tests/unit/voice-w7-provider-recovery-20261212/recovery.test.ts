@@ -1,3 +1,4 @@
+import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { EventEmitter } from "node:events";
 import { afterEach, expect, it, vi } from "vitest";
 import {
@@ -1130,8 +1131,6 @@ it.each(["active", "connecting"])(
 );
 
 it("VA-R06 B revalidates on the same domain intent with a different proposal and reconciles it again", async () => {
-  const { VoiceDomainToolPorts } =
-    await import("../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports");
   const f = await setup();
   f.store.snapshot = null;
   type Intent = {
@@ -1191,7 +1190,9 @@ it("VA-R06 B revalidates on the same domain intent with a different proposal and
   if (!f.store.snapshot) {
     f.snapshot.content.tasks = [
       {
-        ...f.snapshot.content.tasks[1]!,
+        task_ref: "next",
+        kind: "booking",
+        status: "prepared",
         operation_ref: intents[0]!.operationRef,
         active_proposal_ref: proposals[0]!,
       },
@@ -1305,3 +1306,54 @@ it.each([undefined, null, "unrecognized"])(
     expect(next.sent).toHaveLength(1);
   },
 );
+
+it("VA-R06 D refuses to reopen a late success as a draft on the next disconnect", async () => {
+  const f = await setup();
+  const second = await drop(f);
+  second.ready();
+  await tick();
+  Object.assign(f.statusOverride, {
+    status: "succeeded",
+    resource_ref: "order2",
+  });
+  second.start("resumed");
+  second.propose("resumed", "observed", "get_operation_status", {
+    operation_ref: "op2",
+  });
+  await tick();
+  expect(second.outputs()).toEqual([["observed", "ok"]]);
+  delete f.statusOverride.status;
+  delete f.statusOverride.resource_ref;
+  second.close();
+  await tick(500);
+  f.wires[2]!.ready();
+  await tick();
+  expect(f.wires[2]!.sent).toHaveLength(1);
+  expect(f.adapter.isTerminated()).toBe(true);
+});
+
+it("VA-R06 D retires a new proposal on receipt and permits a distinct task", async () => {
+  const f = await setup();
+  const next = await drop(f);
+  next.ready();
+  await tick();
+  next.start("new");
+  next.propose("new", "fresh", "prepare_booking", booking("next"));
+  await tick();
+  Object.assign(f.statusOverride, { status: "pending" });
+  next.propose("new", "late", "get_operation_status", { operation_ref: "op2" });
+  next.propose("new", "present", "present_confirmation", {
+    proposal_ref: "new-proposal",
+  });
+  next.propose("new", "retry", "prepare_booking", booking("next"));
+  next.propose("new", "another", "prepare_booking", booking("another"));
+  await tick();
+  expect(next.outputs()).toEqual([
+    ["fresh", "ok"],
+    ["late", "ok"],
+    ["present", "rejected"],
+    ["retry", "rejected"],
+    ["another", "ok"],
+  ]);
+  expect(f.playReadback).not.toHaveBeenCalled();
+});

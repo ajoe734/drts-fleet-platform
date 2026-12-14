@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import {
-  VOICE_AGENT_TOOL_REGISTRY,
   voiceDialogueSnapshotContentSchema,
   voiceToolExecutionResultSchema,
   type VoiceAgentToolCall,
@@ -65,36 +64,163 @@ function validRef(value: unknown): value is string {
   );
 }
 
-/** The replacement conversation has no valid confirmation evidence.
- * Re-admit only proposals returned by a fresh prepare on this connection. */
-export class RestoredTasks {
-  private readonly fresh = new Set<string>();
+const prepareKinds: Partial<Record<VoiceAgentToolCall["name"], Task["kind"]>> =
+  {
+    prepare_booking: "booking",
+    prepare_booking_change: "booking_change",
+    prepare_booking_cancellation: "booking_cancel",
+    prepare_customer_case: "customer_case",
+    prepare_refund: "refund",
+    prepare_callback: "callback",
+  };
+
+function canPrepare(task: Task) {
+  return ["collecting", "prepared", "awaiting_confirmation"].includes(
+    task.status,
+  );
+}
+
+/** Receipt protection lasts for the call. Only confirmation eligibility
+ * is discarded when replacing a provider connection. */
+class NativeTasks {
+  private readonly fresh = new Map<string, Task>();
   private readonly retired = new Set<string>();
-  private readonly protectedTasks = new Map<string, string>();
+  private readonly known = new Map<string, Task>();
+  private readonly effects = new Map<string, string>();
+  private recovered = false;
+
+  beginRecovery() {
+    this.recovered = true;
+    for (const ref of this.fresh.keys()) this.retire(ref);
+  }
 
   retire(proposalRef: string) {
+    this.fresh.delete(proposalRef);
     this.retired.add(proposalRef);
   }
 
-  protect(taskRef: string, operationRef: string) {
-    this.protectedTasks.set(taskRef, operationRef);
+  private bind(task: Task, effect: unknown) {
+    const previous = this.known.get(task.taskRef);
+    const previousEffect = this.effects.get(task.taskRef);
+    requireValid(
+      matchesEffect(task.kind, effect) &&
+        (!previousEffect || previousEffect === effect) &&
+        (!previous ||
+          (previous.kind === task.kind &&
+            previous.operationRef === task.operationRef)) &&
+        ![...this.known.values()].some(
+          (other) =>
+            other.taskRef !== task.taskRef &&
+            other.operationRef === task.operationRef,
+        ),
+    );
+    this.effects.set(task.taskRef, effect);
+    this.known.set(task.taskRef, task);
+  }
+
+  reconcile(
+    task: Task,
+    executionRef: string,
+    result: VoiceToolExecutionResult,
+  ) {
+    const receipt = checkOperation(task, executionRef, result);
+    const previous = this.known.get(task.taskRef);
+    if (previous && previous !== task)
+      checkOperation(previous, executionRef, result);
+    this.bind(task, result.data.effect);
+    if (!receipt.draft) {
+      const { status, resource_ref } = receipt;
+      task.status =
+        status === "succeeded"
+          ? "succeeded"
+          : status === "abandoned"
+            ? "abandoned"
+            : status === "failed" || status === "rejected"
+              ? "failed"
+              : status === "accepted"
+                ? "accepted"
+                : "pending";
+      if (validRef(resource_ref)) task.resourceRefs = [resource_ref];
+      if (task.activeProposalRef) this.retire(task.activeProposalRef);
+      task.activeProposalRef = null;
+    }
+    return receipt;
   }
 
   record(
     call: VoiceAgentToolCall,
     callId: string,
     result: VoiceToolExecutionResult,
-  ) {
-    const ref = result.data.proposal_ref;
+  ): Task | undefined {
+    const executionRef = `exec_${callId}`;
+    const { operation_ref, task_ref, proposal_ref, effect } = result.data;
     if (
-      result.outcome === "ok" &&
+      call.name === "respond_to_confirmation" &&
+      call.args.decision === "confirm"
+    ) {
+      const task = this.fresh.get(call.args.proposal_ref);
+      if (!task) return;
+      if (
+        result.outcome === "pending" ||
+        result.error_code === "OPERATION_PENDING"
+      ) {
+        task.status = "pending";
+      } else if (result.outcome === "ok") {
+        requireValid(
+          result.tool === call.name &&
+            result.correlation_ref === executionRef &&
+            operation_ref === task.operationRef &&
+            (task_ref == null || task_ref === task.taskRef) &&
+            effect === this.effects.get(task.taskRef),
+        );
+        task.status =
+          result.data.receipt_status === "succeeded" ? "succeeded" : "pending";
+        const resource =
+          result.data.booking_ref ??
+          result.data.case_ref ??
+          result.data.refund_ref ??
+          result.data.callback_ref;
+        if (validRef(resource)) task.resourceRefs = [resource];
+      } else return;
+      this.retire(call.args.proposal_ref);
+      task.activeProposalRef = null;
+      return task;
+    }
+    if (result.outcome !== "ok") return;
+    if (call.name === "get_operation_status") {
+      const task = [...this.known.values()].find(
+        (t) => t.operationRef === call.args.operation_ref,
+      );
+      if (task) this.reconcile(task, executionRef, result);
+      return;
+    }
+    const kind = prepareKinds[call.name];
+    if (!kind) return;
+    requireValid(
       result.tool === call.name &&
-      result.correlation_ref === `exec_${callId}` &&
-      VOICE_AGENT_TOOL_REGISTRY[call.name].executionMode === "prepare" &&
-      validRef(ref) &&
-      !this.retired.has(ref)
-    )
-      this.fresh.add(ref);
+        result.correlation_ref === executionRef &&
+        validRef(task_ref) &&
+        validRef(operation_ref) &&
+        validRef(proposal_ref) &&
+        (!("task_ref" in call.args) ||
+          !call.args.task_ref ||
+          call.args.task_ref === task_ref) &&
+        !this.retired.has(proposal_ref) &&
+        !this.fresh.has(proposal_ref),
+    );
+    const previous = this.known.get(task_ref);
+    requireValid(!previous || canPrepare(previous));
+    if (previous?.activeProposalRef) this.retire(previous.activeProposalRef);
+    const task: Task = {
+      taskRef: task_ref,
+      kind,
+      status: "prepared",
+      operationRef: operation_ref,
+      activeProposalRef: proposal_ref,
+    };
+    this.bind(task, effect);
+    this.fresh.set(proposal_ref, task);
+    return task;
   }
 
   rejection(
@@ -104,7 +230,8 @@ export class RestoredTasks {
     if (
       (call.name === "present_confirmation" ||
         call.name === "respond_to_confirmation") &&
-      !this.fresh.has(call.args.proposal_ref)
+      (this.retired.has(call.args.proposal_ref) ||
+        (this.recovered && !this.fresh.has(call.args.proposal_ref)))
     ) {
       return {
         tool: call.name,
@@ -116,24 +243,23 @@ export class RestoredTasks {
         correlation_ref: callId,
       };
     }
-    if (
-      VOICE_AGENT_TOOL_REGISTRY[call.name].executionMode === "prepare" &&
-      "task_ref" in call.args &&
-      call.args.task_ref
-    ) {
-      const operation = this.protectedTasks.get(call.args.task_ref);
-      if (operation)
-        return {
-          tool: call.name,
-          outcome: "rejected",
-          error_code: "RESOURCE_NOT_ACCESSIBLE",
-          error_message:
-            "Reconcile the existing operation. Do not prepare it again.",
-          suggested_next_actions: ["get_operation_status"],
-          data: { operation_ref: operation },
-          correlation_ref: callId,
-        };
-    }
+    const kind = prepareKinds[call.name];
+    if (!kind) return;
+    const ref = "task_ref" in call.args ? call.args.task_ref : undefined;
+    const task = ref
+      ? this.known.get(ref)
+      : [...this.known.values()].find((t) => t.kind === kind);
+    if (task && (!ref || task.kind !== kind || !canPrepare(task)))
+      return {
+        tool: call.name,
+        outcome: "rejected",
+        error_code: "RESOURCE_NOT_ACCESSIBLE",
+        error_message:
+          "Reconcile the existing operation. Use a distinct task reference for new work.",
+        suggested_next_actions: ["get_operation_status"],
+        data: { operation_ref: task.operationRef },
+        correlation_ref: callId,
+      };
   }
 }
 
@@ -147,6 +273,7 @@ interface Attempt {
 /** Owned by a single main PBX route. The duplex session owns socket identity,
  * the API owns call authority and receipts. Neither schedules a second retry. */
 export class NativeProviderRecovery {
+  readonly tasks = new NativeTasks();
   private attempts = 0;
   private current: Attempt | undefined;
 
@@ -155,7 +282,7 @@ export class NativeProviderRecovery {
     private binding: Session,
     private readonly duplex: NativeAudioDuplexSession,
     private readonly ownsMedia: () => boolean,
-    private readonly resume: (generation: number, tasks: RestoredTasks) => void,
+    private readonly resume: (generation: number) => void,
     private readonly stop: () => void,
   ) {}
 
@@ -302,8 +429,11 @@ export class NativeProviderRecovery {
     requireValid(Number.isSafeInteger(generation) && generation > previous);
     check();
 
-    const { session, expiresAt, restored, publicProjection } =
-      await this.restore(generation, signal, check);
+    const { session, expiresAt, publicProjection } = await this.restore(
+      generation,
+      signal,
+      check,
+    );
     check();
     const { session: final } = await api.getSession(voiceSessionId, signal);
     check();
@@ -327,7 +457,7 @@ export class NativeProviderRecovery {
     });
     check();
     this.cancel();
-    this.resume(generation, restored);
+    this.resume(generation);
   }
 
   private async restore(
@@ -384,9 +514,9 @@ export class NativeProviderRecovery {
         (!content.activeTaskRef ||
           tasks.some((task) => task.taskRef === content.activeTaskRef)),
     );
-    const restored = new RestoredTasks();
+    this.tasks.beginRecovery();
     if (content.activeConfirmationSlot)
-      restored.retire(content.activeConfirmationSlot.proposalRef);
+      this.tasks.retire(content.activeConfirmationSlot.proposalRef);
     const seenTasks = new Set<string>();
     const seenOperations = new Set<string>();
     const projection = [];
@@ -395,7 +525,7 @@ export class NativeProviderRecovery {
       const { taskRef, kind, operationRef } = task;
       requireValid(validRef(taskRef) && !seenTasks.has(taskRef));
       seenTasks.add(taskRef);
-      if (task.activeProposalRef) restored.retire(task.activeProposalRef);
+      if (task.activeProposalRef) this.tasks.retire(task.activeProposalRef);
       const details = {
         task_ref: taskRef,
         kind,
@@ -442,12 +572,11 @@ export class NativeProviderRecovery {
         ),
       );
       check();
-      const { status, resource_ref, draft } = checkOperation(
+      const { status, resource_ref, draft } = this.tasks.reconcile(
         task,
         trustedContext.executionRef,
         result,
       );
-      if (!draft) restored.protect(taskRef, operationRef);
       projection.push({
         ...details,
         operation_ref: operationRef,
@@ -462,7 +591,6 @@ export class NativeProviderRecovery {
     return {
       session,
       expiresAt: Date.parse(snapshot.retentionExpiresAt),
-      restored,
       publicProjection: {
         active_task_ref: content.activeTaskRef,
         tasks: projection,
@@ -510,10 +638,7 @@ function checkOperation(
   );
   // A newer receipt may advance a task. Never authorize a fresh
   // prepare for work that has already crossed the acceptance boundary.
-  if (draft)
-    requireValid(
-      ["collecting", "prepared", "awaiting_confirmation"].includes(task.status),
-    );
+  if (draft) requireValid(canPrepare(task));
   if (task.status === "succeeded") {
     requireValid(status === "succeeded");
     if (task.kind === "booking" && task.resourceRefs?.length)
