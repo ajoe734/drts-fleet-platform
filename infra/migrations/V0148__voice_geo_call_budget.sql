@@ -48,3 +48,15 @@ AFTER INSERT OR UPDATE OF dialog_state, media_state, conversation_mode ON voice.
 FOR EACH ROW WHEN (NEW.dialog_state = 'closed' OR NEW.media_state = 'ended'
                    OR NEW.conversation_mode IN ('closing', 'closed'))
 EXECUTE FUNCTION voice.end_geo_call_budget();
+
+-- A pre-migration close can also leave an active CRM snapshot. Seal it
+-- before the closed session is cleaned up. Only the new ceiling changes.
+UPDATE crm.phase1_call_sessions c
+   SET voice_destinations_limit = 0
+ WHERE c.status = 'active' AND c.voice_destinations_limit > 0
+   AND EXISTS (
+     SELECT 1 FROM voice.session s
+      WHERE s.call_id = c.call_id
+        AND (s.dialog_state = 'closed' OR s.media_state = 'ended'
+             OR s.conversation_mode IN ('closing', 'closed'))
+   );

@@ -35,7 +35,7 @@ const migration = (name: string) =>
   );
 
 // Same base dependencies and ordered voice migrations as dbqa-v0147.
-async function migrate(pool: ConnectionPool) {
+async function migrateThroughV0147(pool: ConnectionPool) {
   await pool.query(`CREATE SCHEMA ops; CREATE SCHEMA crm; CREATE SCHEMA admin;
     CREATE FUNCTION admin.touch_updated_at() RETURNS trigger LANGUAGE plpgsql AS
     $$ BEGIN NEW.updated_at = now(); RETURN NEW; END $$;`);
@@ -65,7 +65,6 @@ async function migrate(pool: ConnectionPool) {
     "V0125__voice_recording_continuation_event.sql",
     "V0146__voice_pbx_admission_stop.sql",
     "V0147__voice_continuous_llm_multi_task.sql",
-    "V0148__voice_geo_call_budget.sql",
   ])
     await pool.query(migration(name));
 }
@@ -78,6 +77,7 @@ describe.skipIf(!connectionString)(
     let created = false;
     let first: ConnectionPool;
     let second: ConnectionPool;
+    let legacy: { callId: string; id: string; ended: string };
     const scopeId = randomUUID();
     const lineId = randomUUID();
     const profileId = randomUUID();
@@ -91,7 +91,7 @@ describe.skipIf(!connectionString)(
       url.pathname = `/${name}`;
       first = new Pool({ connectionString: url.toString(), max: 1 });
       second = new Pool({ connectionString: url.toString(), max: 1 });
-      await migrate(first);
+      await migrateThroughV0147(first);
       const pids = await Promise.all(
         [first, second].map(
           async (pool) =>
@@ -113,6 +113,12 @@ describe.skipIf(!connectionString)(
         "INSERT INTO voice.route_profile (profile_id,version,models,languages) VALUES ($1,1,'{}','[]')",
         [profileId],
       );
+      const call = await seedCall();
+      legacy = { ...call, ended: await addSession(call.callId) };
+      await sessions(first).casUpdateSessionControl(legacy.ended, 1, {
+        dialogState: "closed",
+      });
+      await first.query(migration("V0148__voice_geo_call_budget.sql"));
     }, 60000);
 
     afterAll(async () => {
@@ -230,6 +236,16 @@ describe.skipIf(!connectionString)(
       return result.rows[0];
     }
 
+    it("preserves a V0147 close after the terminal session is cleaned up", async () => {
+      const removed = await first.query(
+        "DELETE FROM voice.session WHERE voice_session_id=$1 AND dialog_state='closed'",
+        [legacy.ended],
+      );
+      expect(removed.rowCount).toBe(1);
+      expect(await reserve(second, await contextFor(legacy.id))).toBe(0);
+      expect(await usage(legacy.callId)).toEqual({ used: 0, cap: 0 });
+    });
+
     it("serializes partial grants across connections and sibling sessions without charging a different call on the same line", async () => {
       const a = await seedCall();
       const sibling = await addSession(a.callId);
@@ -242,8 +258,30 @@ describe.skipIf(!connectionString)(
       ]);
       expect(grants.sort()).toEqual([1, 2]);
       expect(await usage(a.callId)).toEqual({ used: 3, cap: 3 });
-      expect(await reserve(second, await contextFor(a.id))).toBe(0);
+      // Stray identifiers from a tool request cannot redirect a reservation.
+      const extra = {
+        ...(await contextFor(a.id)),
+        args: { voiceSessionId: b.id, callId: b.callId },
+      };
+      expect(await reserve(second, extra)).toBe(0);
       expect(await reserve(first, await contextFor(b.id), 3)).toBe(3);
+    });
+
+    it("fails closed on a busy call without blocking another call or leaving a late charge", async () => {
+      const a = await seedCall();
+      const b = await seedCall();
+      const one = await contextFor(a.id);
+      const two = await contextFor(b.id);
+      await sessions(first).withTransaction(async (tx) => {
+        await tx.query(
+          "SELECT call_id FROM crm.phase1_call_sessions WHERE call_id=$1 FOR UPDATE",
+          [a.callId],
+        );
+        expect(await reserve(second, two)).toBe(1);
+        expect(await reserve(second, one)).toBe(0);
+      });
+      expect(await usage(a.callId)).toEqual({ used: 0, cap: 3 });
+      expect(await reserve(second, one, 3)).toBe(3);
     });
 
     it("survives reconnect, a new lease, reverse-link replacement and a higher worker limit", async () => {

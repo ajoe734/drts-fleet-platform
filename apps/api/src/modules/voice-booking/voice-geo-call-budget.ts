@@ -11,6 +11,8 @@ type GatewayContext = Pick<
  * Bind only after VoiceToolGatewayService.assertCurrent. Pass this budget to
  * GeoCallScope even when the repository is unavailable: an unbound scope
  * would silently start a new local allowance on every tool execution.
+ * Wrap the resolve handler outside any ambient booking transaction so
+ * withTransaction commits the charge before Google receives a request.
  */
 export class VoiceGeoCallBudget implements GoogleDestinationsBudget {
   private readonly binding;
@@ -47,12 +49,13 @@ export class VoiceGeoCallBudget implements GoogleDestinationsBudget {
       requested <= 0 ||
       !Number.isSafeInteger(callLimit) ||
       callLimit <= 0
-    )
+    ) {
       return 0;
+    }
 
     try {
       return await this.sessions.withTransaction(async (tx) => {
-        // Keep lock waits within the provider's 1500 ms enrichment deadline.
+        // Bound each lock wait below the provider's maximum 1500 ms deadline.
         await tx.query("SET LOCAL lock_timeout = '1s'");
         // Revalidate gateway ownership at spend time. The V0086 forward FK
         // identifies the call. V0088's optional reverse link can identify a
@@ -70,9 +73,10 @@ export class VoiceGeoCallBudget implements GoogleDestinationsBudget {
            WHERE s.voice_session_id = $1 AND s.resource_scope_id = $2
              AND s.lease_epoch = $3 AND s.route_profile_version = $4
              AND s.line_binding_id = $5 AND r.brand_id = $6 AND r.status = 'active'
-             AND s.control_owner = 'ai' AND s.dialog_state <> 'closed'
+             AND s.control_owner = 'ai' AND s.dialog_state NOT IN ('closed', 'human_controlled', 'connecting')
              AND s.media_state <> 'ended' AND s.conversation_mode IN ('active', 'handoff_wait')
-             AND c.status = 'active' AND c.record->>'endedAt' IS NULL
+             AND c.status = 'active' AND c.voice_destinations_limit > 0
+             AND c.record->>'endedAt' IS NULL
              AND COALESCE(c.record->>'status', 'active') = 'active'
              AND COALESCE(c.record->>'callId', c.call_id) = c.call_id
              AND (c.voice_session_id IS NULL OR EXISTS (
@@ -80,12 +84,6 @@ export class VoiceGeoCallBudget implements GoogleDestinationsBudget {
                WHERE linked.voice_session_id = c.voice_session_id AND linked.call_id = c.call_id
                  AND linked.resource_scope_id = s.resource_scope_id
              ))
-             -- Also cover terminal sessions that predate V0148.
-             AND NOT EXISTS (
-               SELECT 1 FROM voice.session ended WHERE ended.call_id = c.call_id
-                 AND (ended.dialog_state = 'closed' OR ended.media_state = 'ended'
-                      OR ended.conversation_mode IN ('closing', 'closed'))
-             )
            FOR SHARE OF s, r FOR NO KEY UPDATE OF c`,
           [
             binding.sessionId,
@@ -97,8 +95,9 @@ export class VoiceGeoCallBudget implements GoogleDestinationsBudget {
           ],
         );
         const call = rows[0];
-        if (!call || !call.call_id.trim() || binding.expiresAt <= Date.now())
+        if (!call || !call.call_id.trim() || binding.expiresAt <= Date.now()) {
           return 0;
+        }
         const limit = Math.min(callLimit, call.voice_destinations_limit);
         const granted = Math.max(
           0,
