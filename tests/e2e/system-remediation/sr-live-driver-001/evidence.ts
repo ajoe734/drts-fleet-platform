@@ -13414,8 +13414,12 @@ function validateStructuredEnvelopeLayers(
             (ctx.scenario !== "offline_sos_recovery_and_settlement" ||
               "event" in v ||
               "timeline" in v ||
-              "sosEventId" in v ||
-              "sos_event_id" in v),
+              (("sosEventId" in v || "sos_event_id" in v) &&
+                ("status" in v ||
+                  "dutyAcknowledgement" in v ||
+                  "duty_acknowledgement" in v ||
+                  "updatedAt" in v ||
+                  "updated_at" in v))),
         });
       }
     }
