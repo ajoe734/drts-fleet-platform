@@ -182,6 +182,7 @@ export function fixture() {
   const tx = { query };
   const access = {
     active: true,
+    grantRef: "grant1",
     revokeAtTransaction: false,
     reads: [] as boolean[],
     links: [] as Record<string, unknown>[],
@@ -270,8 +271,8 @@ export function fixture() {
             {
               voiceSessionId: sessionId,
               purpose,
-              grantRef: "grant1",
-              allowedResourceRefs: ["original"],
+              grantRef: access.grantRef,
+              allowedResourceRefs: ["original", "other"],
               revokedAt: null,
               expiresAt: new Date(Date.now() + 600_000).toISOString(),
             },

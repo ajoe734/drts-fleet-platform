@@ -230,6 +230,67 @@ describe("Codex review of 8ddf5b137", () => {
     },
   );
 
+  it.each(["cancel", "create"])(
+    "does not substitute a different booking grant at %s confirmation",
+    async (step) => {
+      const h = fixture();
+      const { oldRef, newRef } = await h.pair();
+      await h.arm(oldRef);
+      if (step === "create") {
+        expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
+        await h.arm(newRef);
+      }
+      h.access.grantRef = "replacement-grant";
+      const result =
+        step === "cancel"
+          ? await h.confirm(oldRef)
+          : await h.confirm(newRef, "yes-create");
+      expect(result.outcome).toBe("rejected");
+      expect(h.cancel).toHaveBeenCalledTimes(step === "create" ? 1 : 0);
+      expect(h.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["grant_bound_operation", "backfill_call_session", "change receipt"])(
+    "does not treat a historical %s as permission to rebook after revocation",
+    async (source) => {
+      const h = fixture();
+      const { oldRef, newRef } = await h.pair();
+      await h.arm(oldRef);
+      expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
+      await h.arm(newRef);
+      h.access.active = false;
+      if (source === "change receipt") {
+        const intent = h.intents.get(h.proposals.get(oldRef)!.intentId)!;
+        h.intents.set("prior", {
+          ...intent,
+          action: "change_booking",
+          intentId: "prior",
+          operationRef: "prior-change",
+        });
+        h.access.receipt = {
+          intentId: "prior",
+          brandId: h.scope.brandId,
+          callId: h.session.callId,
+          action: "change_booking",
+          status: "succeeded",
+          orderId: "original",
+        };
+      } else {
+        Object.assign(
+          h.access.links.find((l) => l.resourceRef === "original")!,
+          {
+            ownershipSource: source,
+            intentId: "prior",
+          },
+        );
+      }
+      // Keep the gateway snapshot authorized to exercise the transaction check.
+      expect((await h.confirm(newRef, "yes-create")).outcome).toBe("rejected");
+      expect(h.create).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(["link", "receipt", "foreign link", "foreign receipt"])(
     "rechecks independent order access via %s",
     async (via) => {
