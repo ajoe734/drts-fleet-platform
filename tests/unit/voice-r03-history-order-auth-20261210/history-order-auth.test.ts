@@ -14,10 +14,12 @@ import {
   normalizePhoneForOwnershipMatch,
 } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import {
+  CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION,
   VoiceBookingAuthorizationService,
   isOrderWithinVoiceScope,
   resolveOrderOwnershipRoleForPhone,
 } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
@@ -1145,8 +1147,10 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
         },
       );
       expect(complete.outcome).toBe("ok");
-      expect(dbRepo.withTransaction).toHaveBeenCalledTimes(1);
+      expect(dbRepo.withTransaction).toHaveBeenCalledTimes(2);
       expect(txQueries[0]).toContain("FROM ops.phase1_owned_orders");
+      expect(txQueries[1]).toContain("FROM voice.session");
+      expect(txQueries[1]).toContain("FOR UPDATE");
       expect(grants[0]?.allowedResourceRefs).toEqual(["ord_sql_1"]);
     });
   });
@@ -1697,6 +1701,893 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
     expect(mixed.orderIdsByRole).toEqual({
       passenger: ["ord_self_role"],
       booker: ["ord_proxy_role"],
+    });
+  });
+
+  function makeQualifiedOrder(
+    orderId: string,
+    phone: string,
+    overrides: Partial<OwnedOrderRecord> = {},
+  ): OwnedOrderRecord {
+    const base = makeOrder({
+      orderId,
+      brandId: BRAND_ID,
+      resourceScopeId: SCOPE_ID,
+      passenger: { name: "測試乘客", phone },
+    });
+    const validUntil = new Date(Date.now() + 600_000).toISOString();
+    const now = base.createdAt;
+    return {
+      ...base,
+      bookingRequirements: {
+        ...base.bookingRequirements!,
+        bookerContact: { name: "測試乘客", phone },
+        passengerContact: { name: "測試乘客", phone },
+      },
+      bookingQualification: {
+        ...base.bookingQualification!,
+        pickup: {
+          ...base.bookingQualification!.pickup,
+          address: {
+            ...base.bookingQualification!.pickup.address,
+            normalizedAddress: "台北市信義區市府路1號",
+            resolvedAt: now,
+            coordinateSource: "provider_candidate",
+            geocodeConfidence: "exact",
+          },
+          validUntil,
+        },
+        dropoff: {
+          ...base.bookingQualification!.dropoff,
+          address: {
+            ...base.bookingQualification!.dropoff.address,
+            normalizedAddress: "台北車站東三門",
+            resolvedAt: now,
+            coordinateSource: "provider_candidate",
+            geocodeConfidence: "exact",
+          },
+          validUntil,
+        },
+        serviceArea: {
+          ...base.bookingQualification!.serviceArea,
+          stops: [
+            {
+              kind: "pickup",
+              location: { lat: 25.0375, lng: 121.5637 },
+              serviceAreaCodes: ["taipei-metro"],
+              policyCodes: [],
+              geometryVersionRefs: ["v1"],
+              decision: "serviceable",
+              reasonCodes: [],
+              reasonMessages: [],
+            },
+            {
+              kind: "dropoff",
+              location: { lat: 25.0478, lng: 121.5191 },
+              serviceAreaCodes: ["taipei-metro"],
+              policyCodes: [],
+              geometryVersionRefs: ["v1"],
+              decision: "serviceable",
+              reasonCodes: [],
+              reasonMessages: [],
+            },
+          ],
+        },
+        validUntil,
+      },
+      ...overrides,
+    } as OwnedOrderRecord;
+  }
+
+  function createConfirmLifecycleHarness(options: {
+    orders: OwnedOrderRecord[];
+    initialIntents?: Array<Record<string, unknown>>;
+    initialReceipts?: Array<Record<string, unknown>>;
+    initialLinks?: Array<Record<string, unknown>>;
+  }) {
+    const orderMap = new Map(options.orders.map((o) => [o.orderId, o]));
+    const grants: Array<Record<string, unknown>> = [];
+    const intents = new Map<string, Record<string, unknown>>(
+      (options.initialIntents ?? []).map((i) => [String(i.operationRef ?? i.intentId), i]),
+    );
+    const receipts = [...(options.initialReceipts ?? [])];
+    const opReceipts = new Map<string, Record<string, unknown>>();
+    const callResourceLinks = [...(options.initialLinks ?? [])];
+    const proposals = new Map<string, Record<string, unknown>>();
+    const confirmations = new Map<string, Record<string, unknown>>();
+    const events: Array<Record<string, unknown>> = [];
+    const sessionState = {
+      voiceSessionId: SESSION_ID,
+      callId: "call_confirm_lifecycle",
+      resourceScopeId: SCOPE_ID,
+      lineBindingId: "line_1",
+      routeProfileId: "route_1",
+      routeProfileVersion: 1,
+      dialogState: "collecting",
+      mediaState: "active",
+      controlOwner: "ai",
+      leaseEpoch: 1,
+      conversationMode: "active",
+      inputEpoch: 1,
+      pendingInput: false,
+    };
+
+    const repo = {
+      isEnabled: () => false,
+      findSessionById: vi.fn(async (sid: string) =>
+        sid === SESSION_ID ? { ...sessionState } : null,
+      ),
+      findResourceScopeById: vi.fn(async (scopeId: string) =>
+        scopeId === SCOPE_ID
+          ? {
+              scopeId: SCOPE_ID,
+              brandId: BRAND_ID,
+              operatingUnitId: null,
+              runtimeMapping: {
+                runtimeProfileCode: "ordinary_taxi",
+                serviceProductCode: "taxi_realtime",
+              },
+              grantedBy: "test",
+              status: "active",
+              version: 1,
+            }
+          : null,
+      ),
+      listSessionIntents: vi.fn(async () => [...intents.values()] as never),
+      findIntentByOperationRef: vi.fn(
+        async (_sid: string, opRef: string) =>
+          (intents.get(opRef) ?? null) as never,
+      ),
+      findReceiptByActionKey: vi.fn(
+        async (bId: string, cId: string, intentId: string, action: string) =>
+          (receipts.find(
+            (r) =>
+              r.brandId === bId &&
+              r.callId === cId &&
+              r.intentId === intentId &&
+              r.action === action,
+          ) ?? null) as never,
+      ),
+      findOperationReceiptByExecutionRef: vi.fn(
+        async (_sid: string, opRef: string) =>
+          (opReceipts.get(opRef) ?? null) as never,
+      ),
+      listCallResourceLinks: vi.fn(
+        async (_sid: string, resourceType?: string) =>
+          callResourceLinks.filter(
+            (l) => !resourceType || l.resourceType === resourceType,
+          ) as never,
+      ),
+      upsertCallResourceLink: vi.fn(async (input: Record<string, unknown>) => {
+        const existing = callResourceLinks.find(
+          (l) =>
+            l.voiceSessionId === input.voiceSessionId &&
+            l.resourceType === input.resourceType &&
+            l.resourceRef === input.resourceRef,
+        );
+        if (existing) {
+          existing.intentId = existing.intentId ?? input.intentId ?? null;
+          return existing;
+        }
+        const stored = {
+          linkId: randomUUID(),
+          ownershipSource: input.ownershipSource ?? "receipt_bound",
+          createdAt: new Date().toISOString(),
+          ...input,
+        };
+        callResourceLinks.push(stored);
+        return stored;
+      }),
+      createIdentityGrant: vi.fn(async (input: Record<string, unknown>) => {
+        const stored = {
+          grantId: randomUUID(),
+          revokedAt: null,
+          createdAt: new Date().toISOString(),
+          ...input,
+        };
+        grants.unshift(stored);
+        return stored;
+      }),
+      listActiveIdentityGrants: vi.fn(
+        async (sid: string, purpose?: string) =>
+          grants.filter(
+            (g) =>
+              g.voiceSessionId === sid &&
+              (!purpose || g.purpose === purpose) &&
+              g.revokedAt === null &&
+              Date.parse(String(g.expiresAt)) > Date.now(),
+          ) as never,
+      ),
+      appendApplicationEvent: vi.fn(async (ev: Record<string, unknown>) => {
+        events.push(ev);
+        return ev;
+      }),
+      listApplicationEvents: vi.fn(async () => events as never),
+      createOrGetTaskIntent: vi.fn(async (input: Record<string, unknown>) => {
+        const key = String(input.operationRef);
+        if (!intents.has(key)) {
+          intents.set(key, {
+            intentId: `int_${intents.size + 1}`,
+            status: "collecting",
+            ...input,
+          });
+        }
+        return intents.get(key)!;
+      }),
+      bindIntentResource: vi.fn(async (input: Record<string, unknown>) => {
+        for (const intent of intents.values()) {
+          if (intent.intentId === input.intentId) {
+            Object.assign(intent, input);
+          }
+        }
+      }),
+      createProposal: vi.fn(async (input: Record<string, unknown>) => {
+        const stored = {
+          proposalId: `pid_${proposals.size + 1}`,
+          status: "prepared",
+          ...input,
+        };
+        proposals.set(String(input.proposalRef), stored);
+        return stored;
+      }),
+      findProposalByRef: vi.fn(
+        async (ref: string) => (proposals.get(ref) ?? null) as never,
+      ),
+    };
+
+    const confirmation = {
+      presentProposalConfirmation: vi.fn(
+        async ({ proposalRef }: { proposalRef: string }) => {
+          const p = proposals.get(proposalRef);
+          if (!p) {
+            return {
+              ok: false as const,
+              errorCode: "RESOURCE_NOT_ACCESSIBLE" as const,
+              message: "Proposal not found",
+            };
+          }
+          const confirmationId = `conf_${proposalRef}`;
+          p.status = "awaiting_confirmation";
+          confirmations.set(proposalRef, {
+            confirmationId,
+            state: "readback_playing",
+          });
+          return {
+            ok: true as const,
+            confirmationId,
+            readbackPlaybackId: `pb_${proposalRef}`,
+            proposal: p,
+          };
+        },
+      ),
+      markReadbackCompleted(proposalRef: string) {
+        const slot = confirmations.get(proposalRef);
+        if (slot) slot.state = "awaiting_answer";
+      },
+      respondToProposalConfirmation: vi.fn(
+        async (input: {
+          proposalRef: string;
+          decision: string;
+          onConfirmed?: (
+            tx: unknown,
+            p: Record<string, unknown>,
+            cid: string,
+          ) => Promise<{ resourceVersion?: string; data?: Record<string, unknown> }>;
+        }) => {
+          const p = proposals.get(input.proposalRef);
+          if (!p) {
+            return {
+              ok: false as const,
+              errorCode: "RESOURCE_NOT_ACCESSIBLE" as const,
+              message: "Proposal not found",
+            };
+          }
+          if (p.status === "consumed" || p.status === "executed") {
+            const recoveredReceipt = opReceipts.get(String(p.operationRef));
+            if (recoveredReceipt) {
+              return {
+                ok: true as const,
+                status: "accepted" as const,
+                confirmationId: `conf_${input.proposalRef}`,
+                proposal: p,
+                idempotentReplay: true,
+                recoveredReceipt,
+              };
+            }
+          }
+          const slot = confirmations.get(input.proposalRef);
+          if (!slot || slot.state !== "awaiting_answer") {
+            return {
+              ok: false as const,
+              errorCode: "CONFIRMATION_NOT_ARMED" as const,
+              message: "Confirmation slot not armed",
+            };
+          }
+          const confirmationId = String(slot.confirmationId);
+          const out = input.onConfirmed
+            ? await input.onConfirmed(
+                { query: vi.fn(async () => ({ rows: [] })) },
+                p,
+                confirmationId,
+              )
+            : undefined;
+          slot.state = "consumed";
+          p.status = "consumed";
+          opReceipts.set(String(p.operationRef), {
+            operationRef: String(p.operationRef),
+            taskRef: String(p.taskRef),
+            effect: String(p.effect),
+            state: "succeeded",
+            resourceRef: String((p.payload as Record<string, unknown>).bookingRef ?? ""),
+            resourceVersion: out?.resourceVersion ?? "2",
+          });
+          return {
+            ok: true as const,
+            status: "accepted" as const,
+            confirmationId,
+            proposal: p,
+            executionResult: out,
+          };
+        },
+      ),
+    };
+
+    const drafts = new VoiceBookingDraftService(
+      repo as never,
+      { resolve: vi.fn() } as never,
+      {
+        evaluate: vi.fn((cmd: { serviceProductType: string }) => ({
+          decision: "serviceable" as const,
+          serviceProductType: cmd.serviceProductType,
+          evaluatedAt: new Date().toISOString(),
+          stops: [
+            {
+              kind: "pickup" as const,
+              location: { lat: 25.0375, lng: 121.5637 },
+              serviceAreaCodes: ["taipei-metro"],
+              policyCodes: [],
+              geometryVersionRefs: ["v1"],
+              decision: "serviceable" as const,
+              reasonCodes: [],
+              reasonMessages: [],
+            },
+            {
+              kind: "dropoff" as const,
+              location: { lat: 25.0478, lng: 121.5191 },
+              serviceAreaCodes: ["taipei-metro"],
+              policyCodes: [],
+              geometryVersionRefs: ["v1"],
+              decision: "serviceable" as const,
+              reasonCodes: [],
+              reasonMessages: [],
+            },
+          ],
+          serviceAreaCodes: ["taipei-metro"],
+          geometryVersionRefs: ["v1"],
+          reasonCodes: [],
+          reasonMessages: [],
+        })),
+      } as never,
+      {
+        prepareRuntimeProfileServiceProduct: vi.fn(async () => undefined),
+        getRuntimeServiceProductByType: vi.fn(() => ({
+          active: true,
+          timing: "realtime",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        })),
+        assertRuntimeProfileServiceProductActive: vi.fn(() => ({
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        })),
+      } as never,
+    );
+
+    const commitVoiceOrderMutation = vi.fn(
+      async (
+        id: string,
+        _actor: string,
+        mutator: (
+          cur: OwnedOrderRecord,
+          ver: number,
+        ) => { order: OwnedOrderRecord; result: OwnedOrderRecord },
+      ) => {
+        const cur = orderMap.get(id)!;
+        const { order } = mutator(cur, cur.aggregateVersion ?? 1);
+        const next = {
+          ...order,
+          aggregateVersion: (cur.aggregateVersion ?? 1) + 1,
+        };
+        orderMap.set(id, next);
+        return next;
+      },
+    );
+    const cancelOwnedOrder = vi.fn(async (id: string) => {
+      const cur = orderMap.get(id)!;
+      const next = {
+        ...cur,
+        status: "cancelled" as const,
+        aggregateVersion: (cur.aggregateVersion ?? 1) + 1,
+      };
+      orderMap.set(id, next);
+      return next;
+    });
+
+    const authorization = new VoiceBookingAuthorizationService(repo as never);
+    const domainPorts = new VoiceDomainToolPorts(
+      new VoiceHandoffToolPorts(repo as never, {} as never),
+      undefined,
+      undefined,
+      {
+        sessions: {} as never,
+        repository: repo as never,
+        contacts: {} as never,
+        drafts,
+        confirmation: confirmation as never,
+        credential: "cred",
+      },
+      undefined,
+      undefined,
+      {
+        ownedMobility: {
+          getOrderForRead: vi.fn(async (id: string) => orderMap.get(id) ?? null),
+          listOrdersForRead: vi.fn(async () => [...orderMap.values()]),
+          commitVoiceOrderMutation,
+          cancelOwnedOrder,
+        } as never,
+        otp: {
+          request: vi.fn(async () => ({ success: true, challenge: "chal-token" })),
+          verify: vi.fn(async () => ({ result: "logged_in" })),
+        } as never,
+      },
+    );
+    const guard = {
+      authenticate: vi.fn(async () => makeClaims(SESSION_ID, SCOPE_ID)),
+    } as unknown as VoiceCapabilityGuard;
+    const gateway = new VoiceToolGatewayService(
+      guard,
+      repo as never,
+      authorization,
+      domainPorts,
+      {
+        headers: { authorization: "Bearer test-token" },
+        deadline: Date.now() + 10_000,
+        signal: new AbortController().signal,
+      },
+    );
+    const runTool = async (
+      name: VoiceAgentToolCall["name"],
+      args: Record<string, unknown>,
+      execRef: string,
+    ) =>
+      gateway.executeToolCall({
+        toolCall: voiceAgentToolCallSchema.parse({ name, args }),
+        trustedContext: makeTrustedContext(execRef, SESSION_ID, SCOPE_ID),
+      });
+
+    return {
+      repo,
+      authorization,
+      sessionState,
+      orderMap,
+      grants,
+      proposals,
+      callResourceLinks,
+      confirmation,
+      commitVoiceOrderMutation,
+      cancelOwnedOrder,
+      runTool,
+    };
+  }
+
+  it("11. revalidates historical order grant inside confirmation commit transaction, preserving same-call orders and accepted replays (Codex2 Re-review #1)", async () => {
+    await withEncryptionEnv(async () => {
+      const phone = "0912345678";
+      const ordHist1 = makeQualifiedOrder("ord_reval_1", phone);
+      const ordHist2 = makeQualifiedOrder("ord_reval_2", phone);
+      const ordHist3 = makeQualifiedOrder("ord_reval_3", phone);
+      const ordSameCall = makeQualifiedOrder("ord_same_call_reval", "0988777666", {
+        callId: "call_confirm_lifecycle",
+      });
+
+      const h = createConfirmLifecycleHarness({
+        orders: [ordHist1, ordHist2, ordHist3, ordSameCall],
+        initialIntents: [
+          {
+            intentId: "int_sc_1",
+            voiceSessionId: SESSION_ID,
+            action: "create_owned_order",
+            boundOrderId: ordSameCall.orderId,
+            operationRef: "op_sc_1",
+          },
+        ],
+        initialReceipts: [
+          {
+            brandId: BRAND_ID,
+            callId: "call_confirm_lifecycle",
+            intentId: "int_sc_1",
+            action: "create_owned_order",
+            status: "succeeded",
+            orderId: ordSameCall.orderId,
+          },
+        ],
+        initialLinks: [
+          {
+            voiceSessionId: SESSION_ID,
+            resourceType: "order",
+            resourceRef: ordSameCall.orderId,
+            ownershipSource: "receipt_bound",
+          },
+        ],
+      });
+
+      // Verify OTP -> obtains booking_access grant for ordHist1..3
+      const bOtp = await h.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone },
+        },
+        "r11_otp_b",
+      );
+      expect(bOtp.outcome).toBe("ok");
+      const cOtp = await h.runTool(
+        "complete_identity_verification",
+        { challenge_ref: String(bOtp.data.challenge_ref), code: "123456" },
+        "r11_otp_c",
+      );
+      expect(cOtp.outcome).toBe("ok");
+      const grantRef = String(cOtp.data.grant_ref);
+
+      // Prepare change on ordHist1 -> binds identityGrantRef
+      const prepChg = await h.runTool(
+        "prepare_booking_change",
+        {
+          booking_ref: ordHist1.orderId,
+          changes: { passenger_instructions: "late revoke change" },
+        },
+        "r11_prep_chg",
+      );
+      expect(prepChg.outcome).toBe("ok");
+      const chgPropRef = String(prepChg.data.proposal_ref);
+      expect(h.proposals.get(chgPropRef)?.identityGrantRef).toBe(grantRef);
+      const presChg = await h.runTool(
+        "present_confirmation",
+        { proposal_ref: chgPropRef },
+        "r11_pres_chg",
+      );
+      expect(presChg.outcome).toBe("ok");
+      h.confirmation.markReadbackCompleted(chgPropRef);
+
+      // Prepare cancellation on ordHist2 -> binds identityGrantRef
+      const prepCan = await h.runTool(
+        "prepare_booking_cancellation",
+        { booking_ref: ordHist2.orderId, reason: "late expiry cancel" },
+        "r11_prep_can",
+      );
+      expect(prepCan.outcome).toBe("ok");
+      const canPropRef = String(prepCan.data.proposal_ref);
+      expect(h.proposals.get(canPropRef)?.identityGrantRef).toBe(grantRef);
+      const presCan = await h.runTool(
+        "present_confirmation",
+        { proposal_ref: canPropRef },
+        "r11_pres_can",
+      );
+      expect(presCan.outcome).toBe("ok");
+      h.confirmation.markReadbackCompleted(canPropRef);
+
+      // Revoke the sole grant after readback completion -> confirm change MUST reject!
+      h.grants[0]!.revokedAt = new Date().toISOString();
+      const confChgRevoked = await h.runTool(
+        "respond_to_confirmation",
+        { proposal_ref: chgPropRef, decision: "confirm" },
+        "r11_conf_chg_revoked",
+      );
+      expect(confChgRevoked.outcome).toBe("rejected");
+      expect(confChgRevoked.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+      expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
+      expect(
+        h.callResourceLinks.some((l) => l.resourceRef === ordHist1.orderId),
+      ).toBe(false);
+
+      // Restore grant then expire it -> confirm cancellation MUST reject!
+      h.grants[0]!.revokedAt = null;
+      h.grants[0]!.expiresAt = new Date(Date.now() - 60_000).toISOString();
+      const confCanExpired = await h.runTool(
+        "respond_to_confirmation",
+        { proposal_ref: canPropRef, decision: "confirm" },
+        "r11_conf_can_expired",
+      );
+      expect(confCanExpired.outcome).toBe("rejected");
+      expect(confCanExpired.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+      expect(h.cancelOwnedOrder).not.toHaveBeenCalled();
+      expect(
+        h.callResourceLinks.some((l) => l.resourceRef === ordHist2.orderId),
+      ).toBe(false);
+
+      // Same-call bound order still succeeds even with no active grant!
+      const prepSc = await h.runTool(
+        "prepare_booking_change",
+        {
+          booking_ref: ordSameCall.orderId,
+          changes: { passenger_instructions: "same call update" },
+        },
+        "r11_prep_sc",
+      );
+      expect(prepSc.outcome).toBe("ok");
+      const scPropRef = String(prepSc.data.proposal_ref);
+      expect(h.proposals.get(scPropRef)?.identityGrantRef).toBeNull();
+      await h.runTool(
+        "present_confirmation",
+        { proposal_ref: scPropRef },
+        "r11_pres_sc",
+      );
+      h.confirmation.markReadbackCompleted(scPropRef);
+      const confSc = await h.runTool(
+        "respond_to_confirmation",
+        { proposal_ref: scPropRef, decision: "confirm" },
+        "r11_conf_sc",
+      );
+      expect(confSc.outcome).toBe("ok");
+      expect(h.orderMap.get(ordSameCall.orderId)?.notes).toBe("same call update");
+
+      // Valid grant succeeds on change_booking & preserves idempotent replay after subsequent revocation
+      h.grants[0]!.expiresAt = new Date(Date.now() + 600_000).toISOString();
+      const prepValid = await h.runTool(
+        "prepare_booking_change",
+        {
+          booking_ref: ordHist3.orderId,
+          changes: { passenger_instructions: "valid grant change" },
+        },
+        "r11_prep_valid",
+      );
+      expect(prepValid.outcome).toBe("ok");
+      const validPropRef = String(prepValid.data.proposal_ref);
+      await h.runTool(
+        "present_confirmation",
+        { proposal_ref: validPropRef },
+        "r11_pres_valid",
+      );
+      h.confirmation.markReadbackCompleted(validPropRef);
+      const confValid = await h.runTool(
+        "respond_to_confirmation",
+        { proposal_ref: validPropRef, decision: "confirm" },
+        "r11_conf_valid",
+      );
+      expect(confValid.outcome).toBe("ok");
+      expect(h.orderMap.get(ordHist3.orderId)?.notes).toBe("valid grant change");
+
+      h.grants[0]!.revokedAt = new Date().toISOString();
+      const replayValid = await h.runTool(
+        "respond_to_confirmation",
+        { proposal_ref: validPropRef, decision: "confirm" },
+        "r11_replay_valid",
+      );
+      expect(replayValid.outcome).toBe("ok");
+      expect(replayValid.data.receipt_status).toBe("succeeded");
+    });
+  });
+
+  it("12. distinguishes grant_bound_operation links from same-call links so revoking/expiring grant revokes historical order access (Codex2 Re-review #2)", async () => {
+    await withEncryptionEnv(async () => {
+      const phone = "0922334455";
+      const ordHist = makeQualifiedOrder("ord_hist_link_iso", phone);
+      const ordSameCall = makeQualifiedOrder("ord_sc_link_iso", "0999888777", {
+        callId: "call_confirm_lifecycle",
+      });
+      const h = createConfirmLifecycleHarness({
+        orders: [ordHist, ordSameCall],
+        initialIntents: [
+          {
+            intentId: "int_sc_2",
+            voiceSessionId: SESSION_ID,
+            action: "create_owned_order",
+            boundOrderId: ordSameCall.orderId,
+            operationRef: "op_sc_2",
+          },
+        ],
+        initialReceipts: [
+          {
+            brandId: BRAND_ID,
+            callId: "call_confirm_lifecycle",
+            intentId: "int_sc_2",
+            action: "create_owned_order",
+            status: "succeeded",
+            orderId: ordSameCall.orderId,
+          },
+        ],
+        initialLinks: [
+          {
+            voiceSessionId: SESSION_ID,
+            resourceType: "order",
+            resourceRef: ordSameCall.orderId,
+            ownershipSource: "receipt_bound",
+          },
+        ],
+      });
+
+      const bOtp = await h.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone },
+        },
+        "r12_otp_b",
+      );
+      await h.runTool(
+        "complete_identity_verification",
+        { challenge_ref: String(bOtp.data.challenge_ref), code: "123456" },
+        "r12_otp_c",
+      );
+
+      // Mutate historical order while grant is active
+      const prepChg = await h.runTool(
+        "prepare_booking_change",
+        {
+          booking_ref: ordHist.orderId,
+          changes: { passenger_instructions: "grant bound edit" },
+        },
+        "r12_prep",
+      );
+      expect(prepChg.outcome).toBe("ok");
+      const propRef = String(prepChg.data.proposal_ref);
+      await h.runTool(
+        "present_confirmation",
+        { proposal_ref: propRef },
+        "r12_pres",
+      );
+      h.confirmation.markReadbackCompleted(propRef);
+      const confChg = await h.runTool(
+        "respond_to_confirmation",
+        { proposal_ref: propRef, decision: "confirm" },
+        "r12_conf",
+      );
+      expect(confChg.outcome).toBe("ok");
+
+      const histLink = h.callResourceLinks.find(
+        (l) => l.resourceRef === ordHist.orderId,
+      );
+      expect(histLink?.ownershipSource).toBe(
+        CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION,
+      );
+
+      // Revoke sole booking_access grant -> historical order disappears from list/get/prepare, while audit link and same-call order remain
+      h.grants[0]!.revokedAt = new Date().toISOString();
+
+      const listRevoked = await h.runTool("list_bookings", {}, "r12_list_rev");
+      expect(listRevoked.outcome).toBe("ok");
+      const listedIds = (
+        listRevoked.data.bookings as Array<{ booking_ref: string }>
+      ).map((b) => b.booking_ref);
+      expect(listedIds).toEqual([ordSameCall.orderId]);
+
+      const getHistRevoked = await h.runTool(
+        "get_booking",
+        { booking_ref: ordHist.orderId },
+        "r12_get_rev",
+      );
+      expect(getHistRevoked.outcome).toBe("rejected");
+      expect(getHistRevoked.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      const cancelHistRevoked = await h.runTool(
+        "prepare_booking_cancellation",
+        { booking_ref: ordHist.orderId },
+        "r12_can_rev",
+      );
+      expect(cancelHistRevoked.outcome).toBe("rejected");
+      expect(cancelHistRevoked.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      const getSameCall = await h.runTool(
+        "get_booking",
+        { booking_ref: ordSameCall.orderId },
+        "r12_get_sc",
+      );
+      expect(getSameCall.outcome).toBe("ok");
+
+      const opStatus = await h.runTool(
+        "get_operation_status",
+        { operation_ref: String(prepChg.data.operation_ref) },
+        "r12_op",
+      );
+      expect(opStatus.outcome).toBe("ok");
+      expect(opStatus.data.status).toBe("succeeded");
+    });
+  });
+
+  it("13. blocks completing non-callback verification after entering handoff_wait while preserving callback_contact (Codex2 Re-review #3)", async () => {
+    await withEncryptionEnv(async () => {
+      const phone = "0933445566";
+      const ordHist = makeQualifiedOrder("ord_handoff_auth_1", phone);
+      const h = createConfirmLifecycleHarness({ orders: [ordHist] });
+
+      // Begin booking_access & refund_access OTP while session is active
+      const beginBook = await h.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone },
+        },
+        "r13_begin_book",
+      );
+      expect(beginBook.outcome).toBe("ok");
+
+      const beginRefund = await h.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "refund_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone },
+        },
+        "r13_begin_ref",
+      );
+      expect(beginRefund.outcome).toBe("ok");
+
+      // Session enters handoff_wait before OTP completion
+      h.sessionState.conversationMode = "handoff_wait";
+      h.sessionState.dialogState = "handoff_wait";
+
+      const compBook = await h.runTool(
+        "complete_identity_verification",
+        {
+          challenge_ref: String(beginBook.data.challenge_ref),
+          code: "123456",
+        },
+        "r13_comp_book",
+      );
+      expect(compBook.outcome).toBe("rejected");
+      expect(compBook.error_code).toBe("HANDOFF_WAIT_ACTIVE");
+
+      const compRefund = await h.runTool(
+        "complete_identity_verification",
+        {
+          challenge_ref: String(beginRefund.data.challenge_ref),
+          code: "123456",
+        },
+        "r13_comp_ref",
+      );
+      expect(compRefund.outcome).toBe("rejected");
+      expect(compRefund.error_code).toBe("HANDOFF_WAIT_ACTIVE");
+      expect(h.grants).toHaveLength(0);
+
+      // Authorization resolver also fails closed in handoff_wait
+      const resolvedInHandoffWait =
+        await h.authorization.resolveAuthorizedHistoricalOrdersForVerifiedPhone({
+          voiceSessionId: SESSION_ID,
+          resourceScopeId: SCOPE_ID,
+          verifiedPhone: phone,
+          purpose: "booking_access",
+          fallbackOrders: [ordHist],
+        });
+      expect(resolvedInHandoffWait.orderIds).toEqual([]);
+
+      // callback_contact remains permitted in handoff_wait and never unlocks bookings
+      const beginCb = await h.runTool(
+        "begin_identity_verification",
+        {
+          purpose: "callback_contact",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone },
+        },
+        "r13_begin_cb",
+      );
+      expect(beginCb.outcome).toBe("ok");
+      const compCb = await h.runTool(
+        "complete_identity_verification",
+        {
+          challenge_ref: String(beginCb.data.challenge_ref),
+          code: "123456",
+        },
+        "r13_comp_cb",
+      );
+      expect(compCb.outcome).toBe("ok");
+      expect(compCb.data.purpose).toBe("callback_contact");
+      expect(compCb.data.actor_role).toBe("callback_recipient");
+      expect(h.grants).toHaveLength(1);
+      expect(h.grants[0]?.allowedResourceRefs).toEqual([]);
+
+      const listInWait = await h.runTool("list_bookings", {}, "r13_list_wait");
+      expect(listInWait.outcome).toBe("needs_identity");
     });
   });
 });

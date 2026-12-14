@@ -16,7 +16,50 @@ import {
   normalizePhoneForOwnershipMatch,
   type HistoricalOrderWithScopeMeta,
 } from "../owned-mobility/owned-mobility.repository";
-import { VoiceBookingRepository } from "./voice-booking.repository";
+import {
+  VoiceBookingRepository,
+  type VoiceCallResourceLinkRecord,
+  type VoiceQueryExecutor,
+} from "./voice-booking.repository";
+
+export const CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION =
+  "grant_bound_operation";
+
+/**
+ * Distinguishes orders created/bound within this voice session from audit links
+ * recorded when mutating a grant-authorized historical order. Only session-origin
+ * links confer baseline call-level authorization; `grant_bound_operation` links
+ * (and legacy `backfill_call_session`) remain strictly audit/receipt records so
+ * revoking or expiring the underlying `identity_grant` revokes access.
+ */
+export function isSessionOriginOrderLink(
+  link: Pick<Partial<VoiceCallResourceLinkRecord>, "ownershipSource">,
+): boolean {
+  return (
+    link.ownershipSource !== CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION &&
+    link.ownershipSource !== "backfill_call_session"
+  );
+}
+
+/**
+ * Resolves the authoritative conversation mode from `voice.session`, falling
+ * back to `dialogState` when `conversationMode` is omitted in older rows/mocks.
+ */
+export function resolveSessionConversationMode(session: {
+  conversationMode?: string | null;
+  dialogState?: string | null;
+}): string {
+  return (
+    session.conversationMode ??
+    (session.dialogState === "handoff_wait"
+      ? "handoff_wait"
+      : session.dialogState === "human_controlled"
+        ? "human"
+        : session.dialogState === "connecting"
+          ? "connecting"
+          : "active")
+  );
+}
 
 export interface VoiceHistoricalOrderScope {
   resourceScopeId: string;
@@ -263,15 +306,20 @@ export class VoiceBookingAuthorizationService {
   }
 
   /**
-   * Lists order IDs directly bound to this voice session via succeeded call
-   * receipts and `voice.call_resource_link`. Never reads `voice.identity_grant`
-   * and never trusts `crm.phase1_call_sessions.linked_order_id` or ANI alone.
+   * Lists order IDs directly bound to this voice session via succeeded same-call
+   * order-creation receipts and session-origin `voice.call_resource_link` rows
+   * (excluding `grant_bound_operation` historical mutation audit links). Never
+   * reads `voice.identity_grant`, `crm.phase1_call_sessions.linked_order_id`,
+   * or ANI alone.
    */
   async listSessionBoundOrderIds(
     voiceSessionId: string,
     resourceScopeId: string,
+    executor?: VoiceQueryExecutor,
   ): Promise<string[]> {
-    const session = await this.repository.findSessionById(voiceSessionId);
+    const session = executor
+      ? await this.repository.findSessionById(voiceSessionId, executor)
+      : await this.repository.findSessionById(voiceSessionId);
     if (!session) {
       throw new ApiRequestError(
         403,
@@ -286,8 +334,9 @@ export class VoiceBookingAuthorizationService {
         "Session does not belong to the authorized resource scope.",
       );
     }
-    const resourceScope =
-      await this.repository.findResourceScopeById(resourceScopeId);
+    const resourceScope = executor
+      ? await this.repository.findResourceScopeById(resourceScopeId, executor)
+      : await this.repository.findResourceScopeById(resourceScopeId);
     if (!resourceScope) {
       throw new ApiRequestError(
         403,
@@ -304,30 +353,58 @@ export class VoiceBookingAuthorizationService {
     }
 
     const orderIds = new Set<string>();
-    const intents = await this.repository.listSessionIntents(voiceSessionId);
-    for (const intent of intents) {
-      if (!intent.boundOrderId) continue;
-      const receipt = await this.repository.findReceiptByActionKey(
-        resourceScope.brandId,
-        session.callId,
-        intent.intentId,
-        intent.action,
-      );
-      if (
-        receipt &&
-        receipt.status === "succeeded" &&
-        receipt.orderId === intent.boundOrderId
-      ) {
-        orderIds.add(receipt.orderId);
+    if (
+      typeof this.repository.listSessionIntents === "function" &&
+      typeof this.repository.findReceiptByActionKey === "function"
+    ) {
+      const intents = executor
+        ? await this.repository.listSessionIntents(voiceSessionId, executor)
+        : await this.repository.listSessionIntents(voiceSessionId);
+      for (const intent of intents) {
+        if (!intent.boundOrderId) continue;
+        if (
+          intent.action &&
+          intent.action !== "create_owned_order" &&
+          intent.action !== "create_booking"
+        ) {
+          continue;
+        }
+        const receipt = executor
+          ? await this.repository.findReceiptByActionKey(
+              resourceScope.brandId,
+              session.callId,
+              intent.intentId,
+              intent.action,
+              executor,
+            )
+          : await this.repository.findReceiptByActionKey(
+              resourceScope.brandId,
+              session.callId,
+              intent.intentId,
+              intent.action,
+            );
+        if (
+          receipt &&
+          receipt.status === "succeeded" &&
+          receipt.orderId === intent.boundOrderId
+        ) {
+          orderIds.add(receipt.orderId);
+        }
       }
     }
 
     if (typeof this.repository.listCallResourceLinks === "function") {
-      const links = await this.repository.listCallResourceLinks(
-        voiceSessionId,
-        "order",
-      );
+      const links = executor
+        ? await this.repository.listCallResourceLinks(
+            voiceSessionId,
+            "order",
+            executor,
+          )
+        : await this.repository.listCallResourceLinks(voiceSessionId, "order");
       for (const link of links) {
+        if (!isSessionOriginOrderLink(link)) {
+          continue;
+        }
         orderIds.add(link.resourceRef);
       }
     }
@@ -337,23 +414,34 @@ export class VoiceBookingAuthorizationService {
 
   /**
    * Lists all order IDs legitimately accessible in this voice session:
-   * (1) orders bound via succeeded call receipts / call links, plus
+   * (1) orders bound via succeeded same-call receipts / session-origin links, plus
    * (2) order refs explicitly covered by an active `booking_access` identity grant.
    * Never trusts `crm.phase1_call_sessions.linked_order_id` or ANI alone.
    */
   async listAuthorizedOrderIds(
     voiceSessionId: string,
     resourceScopeId: string,
+    executor?: VoiceQueryExecutor,
   ): Promise<string[]> {
     const orderIds = new Set<string>(
-      await this.listSessionBoundOrderIds(voiceSessionId, resourceScopeId),
+      await this.listSessionBoundOrderIds(
+        voiceSessionId,
+        resourceScopeId,
+        executor,
+      ),
     );
 
     if (typeof this.repository.listActiveIdentityGrants === "function") {
-      const grants = await this.repository.listActiveIdentityGrants(
-        voiceSessionId,
-        "booking_access",
-      );
+      const grants = executor
+        ? await this.repository.listActiveIdentityGrants(
+            voiceSessionId,
+            "booking_access",
+            executor,
+          )
+        : await this.repository.listActiveIdentityGrants(
+            voiceSessionId,
+            "booking_access",
+          );
       const nowMs = Date.now();
       for (const grant of grants) {
         if (grant.purpose && grant.purpose !== "booking_access") {
@@ -382,6 +470,99 @@ export class VoiceBookingAuthorizationService {
     }
 
     return [...orderIds];
+  }
+
+  /**
+   * Authorizes a booking mutation (`change_booking` / `cancel_booking`) at
+   * prepare or inside the confirmation commit transaction. Same-call bound
+   * orders stay authorized; historical orders require an active, unrevoked,
+   * unexpired `booking_access` grant covering `orderId` (and matching
+   * `expectedGrantRef` when bound on the proposal).
+   */
+  async resolveOrderMutationAuthorization(input: {
+    voiceSessionId: string;
+    resourceScopeId: string;
+    orderId: string;
+    expectedGrantRef?: string | null;
+    executor?: VoiceQueryExecutor;
+  }): Promise<
+    | { authorized: true; source: "same_call_bound"; grantRef: null }
+    | { authorized: true; source: "grant_bound"; grantRef: string }
+    | { authorized: false; reason: string }
+  > {
+    let sessionBoundOrderIds: string[];
+    try {
+      sessionBoundOrderIds = await this.listSessionBoundOrderIds(
+        input.voiceSessionId,
+        input.resourceScopeId,
+        input.executor,
+      );
+    } catch (err) {
+      return {
+        authorized: false,
+        reason:
+          err instanceof Error
+            ? err.message
+            : "Session scope authorization failed.",
+      };
+    }
+    if (sessionBoundOrderIds.includes(input.orderId)) {
+      return {
+        authorized: true,
+        source: "same_call_bound",
+        grantRef: null,
+      };
+    }
+
+    if (typeof this.repository.listActiveIdentityGrants === "function") {
+      const grants = input.executor
+        ? await this.repository.listActiveIdentityGrants(
+            input.voiceSessionId,
+            "booking_access",
+            input.executor,
+          )
+        : await this.repository.listActiveIdentityGrants(
+            input.voiceSessionId,
+            "booking_access",
+          );
+      const nowMs = Date.now();
+      for (const grant of grants) {
+        if (grant.purpose && grant.purpose !== "booking_access") {
+          continue;
+        }
+        if (grant.revokedAt) {
+          continue;
+        }
+        if (grant.expiresAt !== undefined) {
+          const expiresMs = Date.parse(grant.expiresAt);
+          if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
+            continue;
+          }
+        }
+        if (
+          !Array.isArray(grant.allowedResourceRefs) ||
+          !grant.allowedResourceRefs.includes(input.orderId)
+        ) {
+          continue;
+        }
+        if (
+          input.expectedGrantRef &&
+          grant.grantRef !== input.expectedGrantRef
+        ) {
+          continue;
+        }
+        return {
+          authorized: true,
+          source: "grant_bound",
+          grantRef: grant.grantRef,
+        };
+      }
+    }
+
+    return {
+      authorized: false,
+      reason: "Order authorization is missing, revoked, or expired.",
+    };
   }
 
   /**
@@ -427,12 +608,27 @@ export class VoiceBookingAuthorizationService {
       const session = await this.repository.findSessionById(
         input.voiceSessionId,
       );
-      if (
-        session &&
-        session.resourceScopeId &&
-        session.resourceScopeId !== input.resourceScopeId
-      ) {
-        return emptyResult();
+      if (session) {
+        if (
+          session.resourceScopeId &&
+          session.resourceScopeId !== input.resourceScopeId
+        ) {
+          return emptyResult();
+        }
+        if (
+          session.dialogState === "closed" ||
+          (session.controlOwner && session.controlOwner !== "ai")
+        ) {
+          return emptyResult();
+        }
+        const mode = resolveSessionConversationMode(session);
+        if (
+          mode === "handoff_wait" ||
+          mode === "connecting" ||
+          mode === "human"
+        ) {
+          return emptyResult();
+        }
       }
     }
 

@@ -35,6 +35,11 @@ import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispatch-events.service";
 import { AuditLogRepository } from "../../../apps/api/src/modules/audit-notification/audit-log.repository";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { VoiceHandoffQueueRepository } from "../../../apps/api/src/modules/callcenter/voice-handoff-queue.repository";
+import { VoiceHandoffQueueService } from "../../../apps/api/src/modules/callcenter/voice-handoff-queue.service";
+import { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
+import { MockGeoProvider } from "../../../apps/api/src/modules/geo/mock-geo.provider";
+import { VoiceLocationService } from "../../../apps/api/src/modules/geo/voice-location.service";
 import {
   OwnedMobilityRepository,
   normalizePhoneForOwnershipMatch,
@@ -47,11 +52,20 @@ import type {
   OtpStore,
 } from "../../../apps/api/src/modules/passenger-app/otp/passenger-otp.port";
 import { PassengerOtpService } from "../../../apps/api/src/modules/passenger-app/otp/passenger-otp.service";
-import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
+import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
+import {
+  CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION,
+  VoiceBookingAuthorizationService,
+} from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
+import { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
+import { VoiceSessionService } from "../../../apps/api/src/modules/voice-booking/voice-session.service";
 import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 
 const require = createRequire(
@@ -195,7 +209,7 @@ describe.skipIf(!connectionString)(
     const emitter = new EventEmitter2();
     const audit = new AuditNotificationService(new AuditLogRepository());
     const owned = new OwnedMobilityService(
-      { listVehicles: () => [] } as never,
+      { listVehicles: () => [], getEligibleCandidates: () => [] } as never,
       audit,
       {
         registerRecordingAttachmentListener: () => undefined,
@@ -208,6 +222,40 @@ describe.skipIf(!connectionString)(
       undefined,
       undefined,
       emitter,
+    );
+    const products = new ServiceProductService(audit);
+    products.createServiceProduct({
+      serviceProductType: "taxi_realtime",
+      displayName: "即時叫車",
+      timing: "realtime",
+      active: true,
+      defaultBillingMode: "meter",
+    });
+    products.upsertRuntimeProfilePolicy({
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_realtime",
+      active: true,
+      effectiveFrom: "2026-01-01T00:00:00.000Z",
+    });
+    const drafts = new VoiceBookingDraftService(
+      repository,
+      new VoiceLocationService(new GeoService(new MockGeoProvider())),
+      new ServiceAreaService(),
+      products,
+    );
+    const confirmationService = new VoiceConfirmationService(
+      repository,
+      {} as never,
+      drafts,
+    );
+    const handoffQueueService = new VoiceHandoffQueueService(
+      new VoiceHandoffQueueRepository(database),
+    );
+    const handoffService = new VoiceHandoffService(
+      sessionRepository,
+      new VoiceSessionService(sessionRepository),
+      repository,
+      handoffQueueService,
     );
     const capabilityService = new VoiceCapabilityService();
     const capabilityGuard = new VoiceCapabilityGuard(
@@ -248,7 +296,7 @@ describe.skipIf(!connectionString)(
     // so historical resolution uses `VoiceBookingRepository.withTransaction` +
     // `OwnedMobilityRepository.listHistoricalOrdersWithScopeByContactPhone`.
     const domainPorts = new VoiceDomainToolPorts(
-      new VoiceHandoffToolPorts(repository, {} as never),
+      new VoiceHandoffToolPorts(repository, handoffService),
       undefined,
       undefined,
       {
@@ -256,8 +304,8 @@ describe.skipIf(!connectionString)(
         sessionRepository,
         contacts: {} as never,
         repository,
-        drafts: {} as never,
-        confirmation: {} as never,
+        drafts,
+        confirmation: confirmationService,
         credential: "r03-history-order-auth",
       },
       undefined,
@@ -265,6 +313,7 @@ describe.skipIf(!connectionString)(
       {
         ownedMobility: owned,
         otp: otpService,
+        handoffService,
       },
     );
 
@@ -1644,6 +1693,664 @@ describe.skipIf(!connectionString)(
       );
       expect(cancelNonBook.outcome).toBe("rejected");
       expect(cancelNonBook.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+    });
+
+    it("revalidates historical order grant inside confirmation commit tx in PostgreSQL, preserving same-call orders and accepted replays (Codex2 Re-review #1)", async () => {
+      const brand = "brand_r03_reval_pg";
+      const scope = await createScope({ brandId: brand });
+      const phone = "+886955111222";
+
+      const ordRevokeChange = await seedHistoricalOrder({
+        orderId: `ord_reval_chg_${randomUUID().slice(0, 8)}`,
+        scopeId: scope,
+        brandId: brand,
+        passengerPhone: phone,
+      });
+      const ordExpireCancel = await seedHistoricalOrder({
+        orderId: `ord_reval_can_${randomUUID().slice(0, 8)}`,
+        scopeId: scope,
+        brandId: brand,
+        passengerPhone: phone,
+      });
+      const ordValidChange = await seedHistoricalOrder({
+        orderId: `ord_reval_ok_chg_${randomUUID().slice(0, 8)}`,
+        scopeId: scope,
+        brandId: brand,
+        passengerPhone: phone,
+      });
+      const ordValidCancel = await seedHistoricalOrder({
+        orderId: `ord_reval_ok_can_${randomUUID().slice(0, 8)}`,
+        scopeId: scope,
+        brandId: brand,
+        passengerPhone: phone,
+      });
+
+      // 1. Revoke grant after readback completion -> change_booking confirmation MUST reject and leave order/link untouched
+      const sRevoke = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const otpRev = await completeOtpViaGateway(
+        sRevoke,
+        phone,
+        "booking_access",
+        "reval_rev_otp",
+      );
+      const revGrantRef = String(otpRev.data.grant_ref);
+
+      const prepChg = await runGatewayTool(
+        sRevoke,
+        "prepare_booking_change",
+        {
+          booking_ref: ordRevokeChange.orderId,
+          changes: { passenger_instructions: "不應寫入的修改" },
+        },
+        "reval_rev_prep",
+      );
+      expect(prepChg.outcome).toBe("ok");
+      const chgPropRef = String(prepChg.data.proposal_ref);
+      const chgPropDb = await pool.query<{ identity_grant_ref: string | null }>(
+        "SELECT identity_grant_ref FROM voice.proposal WHERE proposal_ref = $1",
+        [chgPropRef],
+      );
+      expect(chgPropDb.rows[0]?.identity_grant_ref).toBe(revGrantRef);
+
+      const presChg = await runGatewayTool(
+        sRevoke,
+        "present_confirmation",
+        { proposal_ref: chgPropRef },
+        "reval_rev_pres",
+      );
+      expect(presChg.outcome).toBe("ok");
+      expect(
+        await confirmationService.markProposalReadbackCompleted({
+          voiceSessionId: sRevoke.voiceSessionId,
+          confirmationId: String(presChg.data.confirmation_id),
+          playbackSequence: 1,
+          playbackGeneration: 1,
+        }),
+      ).toBe(true);
+
+      await pool.query(
+        "UPDATE voice.identity_grant SET revoked_at = now() WHERE grant_ref = $1",
+        [revGrantRef],
+      );
+
+      const confRevoked = await runGatewayTool(
+        sRevoke,
+        "respond_to_confirmation",
+        { proposal_ref: chgPropRef, decision: "confirm" },
+        "reval_rev_conf",
+      );
+      expect(confRevoked.outcome).toBe("rejected");
+      expect(confRevoked.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      const unchangedAfterRevoke = await pool.query<{
+        aggregate_version: number;
+        record: { notes?: string | null };
+      }>(
+        "SELECT aggregate_version, record FROM ops.phase1_owned_orders WHERE order_id = $1",
+        [ordRevokeChange.orderId],
+      );
+      expect(unchangedAfterRevoke.rows[0]?.aggregate_version).toBe(1);
+      expect(unchangedAfterRevoke.rows[0]?.record.notes ?? null).toBeNull();
+      const revokeLinks = await pool.query<{ count: string }>(
+        "SELECT count(*)::text AS count FROM voice.call_resource_link WHERE voice_session_id = $1 AND resource_ref = $2",
+        [sRevoke.voiceSessionId, ordRevokeChange.orderId],
+      );
+      expect(Number(revokeLinks.rows[0]?.count)).toBe(0);
+
+      // 2. Expire grant after readback completion -> cancel_booking confirmation MUST reject and leave order/link untouched
+      const sExpire = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const otpExp = await completeOtpViaGateway(
+        sExpire,
+        phone,
+        "booking_access",
+        "reval_exp_otp",
+      );
+      const expGrantRef = String(otpExp.data.grant_ref);
+
+      const prepCan = await runGatewayTool(
+        sExpire,
+        "prepare_booking_cancellation",
+        { booking_ref: ordExpireCancel.orderId, reason: "到期後不應取消" },
+        "reval_exp_prep",
+      );
+      expect(prepCan.outcome).toBe("ok");
+      const canPropRef = String(prepCan.data.proposal_ref);
+      const canPropDb = await pool.query<{ identity_grant_ref: string | null }>(
+        "SELECT identity_grant_ref FROM voice.proposal WHERE proposal_ref = $1",
+        [canPropRef],
+      );
+      expect(canPropDb.rows[0]?.identity_grant_ref).toBe(expGrantRef);
+
+      const presCan = await runGatewayTool(
+        sExpire,
+        "present_confirmation",
+        { proposal_ref: canPropRef },
+        "reval_exp_pres",
+      );
+      expect(presCan.outcome).toBe("ok");
+      expect(
+        await confirmationService.markProposalReadbackCompleted({
+          voiceSessionId: sExpire.voiceSessionId,
+          confirmationId: String(presCan.data.confirmation_id),
+          playbackSequence: 1,
+          playbackGeneration: 1,
+        }),
+      ).toBe(true);
+
+      await pool.query(
+        "UPDATE voice.identity_grant SET expires_at = now() - interval '1 minute' WHERE grant_ref = $1",
+        [expGrantRef],
+      );
+
+      const confExpired = await runGatewayTool(
+        sExpire,
+        "respond_to_confirmation",
+        { proposal_ref: canPropRef, decision: "confirm" },
+        "reval_exp_conf",
+      );
+      expect(confExpired.outcome).toBe("rejected");
+      expect(confExpired.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      const unchangedAfterExpire = await pool.query<{
+        status: string;
+        aggregate_version: number;
+      }>(
+        "SELECT status, aggregate_version FROM ops.phase1_owned_orders WHERE order_id = $1",
+        [ordExpireCancel.orderId],
+      );
+      expect(unchangedAfterExpire.rows[0]?.status).toBe("created");
+      expect(unchangedAfterExpire.rows[0]?.aggregate_version).toBe(1);
+      const expireLinks = await pool.query<{ count: string }>(
+        "SELECT count(*)::text AS count FROM voice.call_resource_link WHERE voice_session_id = $1 AND resource_ref = $2",
+        [sExpire.voiceSessionId, ordExpireCancel.orderId],
+      );
+      expect(Number(expireLinks.rows[0]?.count)).toBe(0);
+
+      // 3. Positive change_booking & cancel_booking with active grant succeed, and accepted replay survives later revocation
+      const sValid = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const otpValid = await completeOtpViaGateway(
+        sValid,
+        phone,
+        "booking_access",
+        "reval_ok_otp",
+      );
+      const validGrantRef = String(otpValid.data.grant_ref);
+
+      const prepOkChg = await runGatewayTool(
+        sValid,
+        "prepare_booking_change",
+        {
+          booking_ref: ordValidChange.orderId,
+          changes: { passenger_instructions: "請在東三門等候" },
+        },
+        "reval_ok_chg_prep",
+      );
+      expect(prepOkChg.outcome).toBe("ok");
+      const okChgPropRef = String(prepOkChg.data.proposal_ref);
+      const presOkChg = await runGatewayTool(
+        sValid,
+        "present_confirmation",
+        { proposal_ref: okChgPropRef },
+        "reval_ok_chg_pres",
+      );
+      expect(presOkChg.outcome).toBe("ok");
+      expect(
+        await confirmationService.markProposalReadbackCompleted({
+          voiceSessionId: sValid.voiceSessionId,
+          confirmationId: String(presOkChg.data.confirmation_id),
+          playbackSequence: 1,
+          playbackGeneration: 1,
+        }),
+      ).toBe(true);
+      const confOkChg = await runGatewayTool(
+        sValid,
+        "respond_to_confirmation",
+        { proposal_ref: okChgPropRef, decision: "confirm" },
+        "reval_ok_chg_conf",
+      );
+      expect(confOkChg.outcome).toBe("ok");
+      expect(confOkChg.data.receipt_status).toBe("succeeded");
+
+      const changedRow = await pool.query<{
+        aggregate_version: number;
+        record: { notes?: string | null };
+      }>(
+        "SELECT aggregate_version, record FROM ops.phase1_owned_orders WHERE order_id = $1",
+        [ordValidChange.orderId],
+      );
+      expect(changedRow.rows[0]?.aggregate_version).toBe(2);
+      expect(changedRow.rows[0]?.record.notes).toBe("請在東三門等候");
+
+      const prepOkCan = await runGatewayTool(
+        sValid,
+        "prepare_booking_cancellation",
+        { booking_ref: ordValidCancel.orderId, reason: "合法取消" },
+        "reval_ok_can_prep",
+      );
+      expect(prepOkCan.outcome).toBe("ok");
+      const okCanPropRef = String(prepOkCan.data.proposal_ref);
+      const presOkCan = await runGatewayTool(
+        sValid,
+        "present_confirmation",
+        { proposal_ref: okCanPropRef },
+        "reval_ok_can_pres",
+      );
+      expect(presOkCan.outcome).toBe("ok");
+      expect(
+        await confirmationService.markProposalReadbackCompleted({
+          voiceSessionId: sValid.voiceSessionId,
+          confirmationId: String(presOkCan.data.confirmation_id),
+          playbackSequence: 2,
+          playbackGeneration: 1,
+        }),
+      ).toBe(true);
+      const confOkCan = await runGatewayTool(
+        sValid,
+        "respond_to_confirmation",
+        { proposal_ref: okCanPropRef, decision: "confirm" },
+        "reval_ok_can_conf",
+      );
+      expect(confOkCan.outcome).toBe("ok");
+      expect(confOkCan.data.status).toBe("cancelled");
+
+      const cancelledRow = await pool.query<{ status: string }>(
+        "SELECT status FROM ops.phase1_owned_orders WHERE order_id = $1",
+        [ordValidCancel.orderId],
+      );
+      expect(cancelledRow.rows[0]?.status).toBe("cancelled");
+
+      // Accepted receipt replay stays idempotently successful even after grant revocation
+      await pool.query(
+        "UPDATE voice.identity_grant SET revoked_at = now() WHERE grant_ref = $1",
+        [validGrantRef],
+      );
+      const replayAccepted = await runGatewayTool(
+        sValid,
+        "respond_to_confirmation",
+        { proposal_ref: okChgPropRef, decision: "confirm" },
+        "reval_ok_replay",
+      );
+      expect(replayAccepted.outcome).toBe("ok");
+      expect(replayAccepted.data.receipt_status).toBe("succeeded");
+    });
+
+    it("isolates grant_bound_operation links from same-call links after grant revocation and expiry in PostgreSQL (Codex2 Re-review #2)", async () => {
+      const brand = "brand_r03_link_iso_pg";
+      const scope = await createScope({ brandId: brand });
+      const histPhone = "+886966111222";
+      const sameCallPhone = "+886966999888";
+
+      const ordHist = await seedHistoricalOrder({
+        orderId: `ord_link_hist_${randomUUID().slice(0, 8)}`,
+        scopeId: scope,
+        brandId: brand,
+        passengerPhone: histPhone,
+      });
+
+      const session = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const ordSameCall = await seedSameCallBoundOrder({
+        session,
+        brandId: brand,
+        orderId: `ord_link_sc_${randomUUID().slice(0, 8)}`,
+        passengerPhone: sameCallPhone,
+      });
+
+      const otp = await completeOtpViaGateway(
+        session,
+        histPhone,
+        "booking_access",
+        "link_iso_otp",
+      );
+      const grantRef = String(otp.data.grant_ref);
+
+      const prepHist = await runGatewayTool(
+        session,
+        "prepare_booking_change",
+        {
+          booking_ref: ordHist.orderId,
+          changes: { passenger_instructions: "歷史單核准修改" },
+        },
+        "link_iso_prep",
+      );
+      expect(prepHist.outcome).toBe("ok");
+      const histPropRef = String(prepHist.data.proposal_ref);
+      const histOpRef = String(prepHist.data.operation_ref);
+      const presHist = await runGatewayTool(
+        session,
+        "present_confirmation",
+        { proposal_ref: histPropRef },
+        "link_iso_pres",
+      );
+      expect(presHist.outcome).toBe("ok");
+      expect(
+        await confirmationService.markProposalReadbackCompleted({
+          voiceSessionId: session.voiceSessionId,
+          confirmationId: String(presHist.data.confirmation_id),
+          playbackSequence: 1,
+          playbackGeneration: 1,
+        }),
+      ).toBe(true);
+      const confHist = await runGatewayTool(
+        session,
+        "respond_to_confirmation",
+        { proposal_ref: histPropRef, decision: "confirm" },
+        "link_iso_conf",
+      );
+      expect(confHist.outcome).toBe("ok");
+
+      const linkRows = await pool.query<{
+        resource_ref: string;
+        ownership_source: string;
+      }>(
+        `SELECT resource_ref, ownership_source
+         FROM voice.call_resource_link
+         WHERE voice_session_id = $1 AND resource_type = 'order'`,
+        [session.voiceSessionId],
+      );
+      const histLink = linkRows.rows.find((r) => r.resource_ref === ordHist.orderId);
+      const scLink = linkRows.rows.find((r) => r.resource_ref === ordSameCall.orderId);
+      expect(histLink?.ownership_source).toBe(
+        CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION,
+      );
+      expect(scLink?.ownership_source).toBe("receipt_bound");
+
+      // Revoke the sole booking_access grant -> historical order disappears, same-call order & audit link/receipt remain
+      await pool.query(
+        "UPDATE voice.identity_grant SET revoked_at = now() WHERE grant_ref = $1",
+        [grantRef],
+      );
+
+      const listAfterRevoke = await runGatewayTool(
+        session,
+        "list_bookings",
+        {},
+        "link_iso_list",
+      );
+      expect(listAfterRevoke.outcome).toBe("ok");
+      expect(
+        (listAfterRevoke.data.bookings as Array<{ booking_ref: string }>).map(
+          (b) => b.booking_ref,
+        ),
+      ).toEqual([ordSameCall.orderId]);
+
+      const getHistRevoked = await runGatewayTool(
+        session,
+        "get_booking",
+        { booking_ref: ordHist.orderId },
+        "link_iso_get_hist",
+      );
+      expect(getHistRevoked.outcome).toBe("rejected");
+      expect(getHistRevoked.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      const prepChgRevoked = await runGatewayTool(
+        session,
+        "prepare_booking_change",
+        {
+          booking_ref: ordHist.orderId,
+          changes: { passenger_instructions: "撤銷後不應再改" },
+        },
+        "link_iso_prep_chg_rev",
+      );
+      expect(prepChgRevoked.outcome).toBe("rejected");
+      expect(prepChgRevoked.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      const prepCanRevoked = await runGatewayTool(
+        session,
+        "prepare_booking_cancellation",
+        { booking_ref: ordHist.orderId },
+        "link_iso_prep_can_rev",
+      );
+      expect(prepCanRevoked.outcome).toBe("rejected");
+      expect(prepCanRevoked.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      const getSc = await runGatewayTool(
+        session,
+        "get_booking",
+        { booking_ref: ordSameCall.orderId },
+        "link_iso_get_sc",
+      );
+      expect(getSc.outcome).toBe("ok");
+      const prepSc = await runGatewayTool(
+        session,
+        "prepare_booking_change",
+        {
+          booking_ref: ordSameCall.orderId,
+          changes: { passenger_instructions: "本通新單仍可改" },
+        },
+        "link_iso_prep_sc",
+      );
+      expect(prepSc.outcome).toBe("ok");
+
+      const opStatus = await runGatewayTool(
+        session,
+        "get_operation_status",
+        { operation_ref: histOpRef },
+        "link_iso_op",
+      );
+      expect(opStatus.outcome).toBe("ok");
+      expect(opStatus.data.status).toBe("succeeded");
+
+      // Expiry variant in a session without same-call orders -> list_bookings returns needs_identity after grant expiry
+      const ordHistExp = await seedHistoricalOrder({
+        orderId: `ord_link_exp_${randomUUID().slice(0, 8)}`,
+        scopeId: scope,
+        brandId: brand,
+        passengerPhone: histPhone,
+      });
+      const sessionExp = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const otpExp = await completeOtpViaGateway(
+        sessionExp,
+        histPhone,
+        "booking_access",
+        "link_iso_exp_otp",
+      );
+      const expPrep = await runGatewayTool(
+        sessionExp,
+        "prepare_booking_change",
+        {
+          booking_ref: ordHistExp.orderId,
+          changes: { passenger_instructions: "到期前修改" },
+        },
+        "link_iso_exp_prep",
+      );
+      expect(expPrep.outcome).toBe("ok");
+      const expPropRef = String(expPrep.data.proposal_ref);
+      const expPres = await runGatewayTool(
+        sessionExp,
+        "present_confirmation",
+        { proposal_ref: expPropRef },
+        "link_iso_exp_pres",
+      );
+      expect(expPres.outcome).toBe("ok");
+      expect(
+        await confirmationService.markProposalReadbackCompleted({
+          voiceSessionId: sessionExp.voiceSessionId,
+          confirmationId: String(expPres.data.confirmation_id),
+          playbackSequence: 1,
+          playbackGeneration: 1,
+        }),
+      ).toBe(true);
+      const expConf = await runGatewayTool(
+        sessionExp,
+        "respond_to_confirmation",
+        { proposal_ref: expPropRef, decision: "confirm" },
+        "link_iso_exp_conf",
+      );
+      expect(expConf.outcome).toBe("ok");
+
+      await pool.query(
+        "UPDATE voice.identity_grant SET expires_at = now() - interval '1 minute' WHERE grant_ref = $1",
+        [String(otpExp.data.grant_ref)],
+      );
+      const listAfterExpire = await runGatewayTool(
+        sessionExp,
+        "list_bookings",
+        {},
+        "link_iso_exp_list",
+      );
+      expect(listAfterExpire.outcome).toBe("needs_identity");
+      const getAfterExpire = await runGatewayTool(
+        sessionExp,
+        "get_booking",
+        { booking_ref: ordHistExp.orderId },
+        "link_iso_exp_get",
+      );
+      expect(getAfterExpire.outcome).toBe("rejected");
+      expect(getAfterExpire.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+    });
+
+    it("blocks completing active-started non-callback OTP after entering handoff_wait while allowing callback_contact in PostgreSQL (Codex2 Re-review #3)", async () => {
+      const brand = "brand_r03_handoff_auth_pg";
+      const scope = await createScope({ brandId: brand });
+      const phone = "+886977111222";
+
+      const ordHist = await seedHistoricalOrder({
+        orderId: `ord_ho_hist_${randomUUID().slice(0, 8)}`,
+        scopeId: scope,
+        brandId: brand,
+        passengerPhone: phone,
+      });
+      const session = await createVoiceSession({ scopeId: scope, brandId: brand });
+
+      // Start booking_access and refund_access OTP while session is active
+      const beginBook = await runGatewayTool(
+        session,
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone },
+        },
+        "ho_begin_book",
+      );
+      expect(beginBook.outcome).toBe("ok");
+      const bookCode = sentOtpByPhone.get(normalizePhoneForOwnershipMatch(phone))!;
+
+      const beginRefund = await runGatewayTool(
+        session,
+        "begin_identity_verification",
+        {
+          purpose: "refund_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone },
+        },
+        "ho_begin_refund",
+      );
+      expect(beginRefund.outcome).toBe("ok");
+      const refundCode = sentOtpByPhone.get(normalizePhoneForOwnershipMatch(phone))!;
+
+      // Transition into handoff_wait via formal request_handoff tool
+      const handoffRes = await runGatewayTool(
+        session,
+        "request_handoff",
+        {
+          initiated_by: "customer_request",
+          reason_summary: "乘客要求轉專員同時等待回撥",
+          customer_goal: "查詢或處理訂單",
+        },
+        "ho_request",
+      );
+      expect(handoffRes.outcome).toBe("ok");
+      expect(handoffRes.data.conversation_mode).toBe("handoff_wait");
+
+      const sessionDb = await pool.query<{
+        conversation_mode: string;
+        control_owner: string;
+      }>(
+        "SELECT conversation_mode, control_owner FROM voice.session WHERE voice_session_id = $1",
+        [session.voiceSessionId],
+      );
+      expect(sessionDb.rows[0]).toEqual({
+        conversation_mode: "handoff_wait",
+        control_owner: "ai",
+      });
+
+      // Completing non-callback OTP in handoff_wait MUST be rejected with 0 grants inserted
+      const compBook = await runGatewayTool(
+        session,
+        "complete_identity_verification",
+        {
+          challenge_ref: String(beginBook.data.challenge_ref),
+          code: bookCode,
+        },
+        "ho_comp_book",
+      );
+      expect(compBook.outcome).toBe("rejected");
+      expect(compBook.error_code).toBe("HANDOFF_WAIT_ACTIVE");
+
+      const compRefund = await runGatewayTool(
+        session,
+        "complete_identity_verification",
+        {
+          challenge_ref: String(beginRefund.data.challenge_ref),
+          code: refundCode,
+        },
+        "ho_comp_refund",
+      );
+      expect(compRefund.outcome).toBe("rejected");
+      expect(compRefund.error_code).toBe("HANDOFF_WAIT_ACTIVE");
+
+      const grantsBeforeCb = await pool.query<{ count: string }>(
+        "SELECT count(*)::text AS count FROM voice.identity_grant WHERE voice_session_id = $1",
+        [session.voiceSessionId],
+      );
+      expect(Number(grantsBeforeCb.rows[0]?.count)).toBe(0);
+
+      const listBlocked = await runGatewayTool(
+        session,
+        "list_bookings",
+        {},
+        "ho_list_blocked",
+      );
+      expect(listBlocked.outcome).toBe("needs_identity");
+
+      const getBlocked = await runGatewayTool(
+        session,
+        "get_booking",
+        { booking_ref: ordHist.orderId },
+        "ho_get_blocked",
+      );
+      expect(getBlocked.outcome).toBe("rejected");
+      expect(getBlocked.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+
+      // callback_contact remains permitted in handoff_wait without unlocking historical bookings
+      const cbComp = await completeOtpViaGateway(
+        session,
+        phone,
+        "callback_contact",
+        "ho_cb",
+      );
+      expect(cbComp.outcome).toBe("ok");
+      expect(cbComp.data.purpose).toBe("callback_contact");
+      expect(cbComp.data.actor_role).toBe("callback_recipient");
+
+      const grantsAfterCb = await pool.query<{
+        purpose: string;
+        actor_role: string;
+        account_verified: boolean;
+        allowed_resource_refs: string[];
+      }>(
+        `SELECT purpose, actor_role, account_verified, allowed_resource_refs
+         FROM voice.identity_grant
+         WHERE voice_session_id = $1`,
+        [session.voiceSessionId],
+      );
+      expect(grantsAfterCb.rows).toEqual([
+        {
+          purpose: "callback_contact",
+          actor_role: "callback_recipient",
+          account_verified: false,
+          allowed_resource_refs: [],
+        },
+      ]);
+
+      const listAfterCb = await runGatewayTool(
+        session,
+        "list_bookings",
+        {},
+        "ho_list_after_cb",
+      );
+      expect(listAfterCb.outcome).toBe("needs_identity");
     });
   },
 );
