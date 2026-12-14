@@ -142,7 +142,9 @@ timeout 15s node "$d/no-return-evidence.mjs" "$run_dir" "$VOICE_SPIKE_CANDIDATE_
 - `caller.log` 只能是 `duplex media: timeout` 和一個換行。這是 `caller.run` 在七秒等待失敗後走 `finally` 的路徑。此時沒有成功路徑的 `ua.json`、`ua-return.wav` 或 baseline 的 `summary.json`，混入即拒絕。Call-ID 雜湊來自單一 SIP dialog，無法由這些資料另證 UA 內部 RX callback 的內容。
 - `peer.ready` 和 `peer.log` 應為空檔。`peer.json` 來自 `pbx_peer.run` 在 StasisEnd、DELETE 與 GET 清場及 ingress 驗證後寫出的 `cleanup: verified` 與三個相異的 `pbx_channel_sha256`、`bridge_sha256`、`external_media_sha256`。全場 PBX 停機與殘留資源仍由 runner 查核。
 - `caller-first.wav`、`caller-interrupt.wav` 比對 `audio.make_inputs` 的原始 SHA-256。兩個輸入檔都要有，第二段不得送出。`pbx-ingress.wav` 依 Python wave 的 8 kHz 單聲道 PCM16LE、20 ms 完整影格檢查。ingress 和 caller RTP 各需至少六幀 450 Hz，兩者都拒絕任何 700 Hz 或 950 Hz 標記。
-- Caller RTP 解碼與 ingress WAV 共用 `firstMarker`。任一取樣絕對值達 32000 即拒絕。完整且未削波的幀若 RMS 不超過 500，按 `audio.has_tone` 計為零。其餘幀中，450 Hz 仍須占全幀能量至少 70% 才計入第一段。700、950 Hz 則分別與固定門檻比較，單一頻率能量達 `0.7 × 160 × 500²` 即拒絕。這是原判定在最低有效幀能量時的門檻，混入其他聲音不會提高它。
+- Caller RTP 解碼與 ingress WAV 各自建立 `markerDetector`，互不共用取樣。任一取樣絕對值達 32000 即拒絕。第一段計數沿用 `audio.has_tone`，只計原始 160 取樣幀中 RMS 大於 500 且 450 Hz 占能量至少 70% 的幀。
+- [原 peer 的 `collect_media`](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/pbx_peer.py#L51-L64) 要求完整 PCMU 幀，音調可以在幀內開始或結束。`withoutFirstTone` 分別從幀首、幀尾逐步擴大範圍，以最小平方法估計 450 Hz 的相位和振幅。只在最佳擬合的能量超過 `160 × 500²` 時，從該範圍扣除擬合的訊號，保留其餘取樣。
+- `hasForbiddenTone` 檢查原幀及相鄰非靜音幀之間逐取樣移動的 160 取樣窗。原訊號 RMS 大於 500 時，剩餘訊號中的 700 或 950 Hz 單頻能量達 `0.7 × 160 × 500²` 即拒絕。滑動視窗只用來找禁用音，不會增加第一段計數。這是固定合成音的離線檢查，不能排除低於門檻的訊號。
 - `capture.log` 需記錄 lo、零 kernel drops，captured 數量須與 `sip-rtp.pcap` 相同。直接讀取 tcpdump 的 classic PCAP（上限 50 MiB，小端微秒、Ethernet、IPv4 loopback UDP）。依 `verify_capture.dialog` 的順序、方向、CSeq、目標、SDP 埠和同一 Call-ID 核對 INVITE、200、ACK、BYE、200。僅支援此受控格式，遇到其他封裝或不明流量即拒絕。
 - `trace.sip_times_us` 記錄 PCAP 中的 `invite`、`answer`、`ack`、`bye`、`byeOk` 微秒時間戳。依 [caller.run](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/caller.py#L159-L181)，接聽、媒體及清場分別等待 8、7、2 秒。考量 20 ms 事件輪詢、排程和階段切換，離線檢查為各階段上限預留 500 ms。INVITE 到 ACK 最多 8.5 秒，接聽 200 到 ACK 最多 0.5 秒，ACK 到 BYE 須在 7 至 7.5 秒內，BYE 到最後 200 最多 2.5 秒。
 - [run-hosted.sh](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/run-hosted.sh#L56-L77) 在 INVITE 前啟動兩個外層計時器。從 INVITE 算起，最後 200 和 caller RTCP 均須早於 23 秒，PBX RTCP 須早於 32 秒。這只能排除與外限矛盾的紀錄，實際程序時長及退出仍須由 runner 核對。
@@ -151,9 +153,9 @@ timeout 15s node "$d/no-return-evidence.mjs" "$run_dir" "$VOICE_SPIKE_CANDIDATE_
 
 ### DEV-3 離線重跑
 
-下列 [43 項 Node 單測](./no-return-evidence.test.mjs) 只在臨時目錄合成封包、WAV、日誌與 runner 數值，
+下列 [56 項 Node 單測](./no-return-evidence.test.mjs) 只在臨時目錄合成封包、WAV、日誌與 runner 數值，
 實際呼叫驗證函式與 CLI。套件欄位在此是測試資料，沒有解包或載入。
-[根層入口](./no-return-evidence.node.test.ts) 逐項核對 TAP，要求 43 項全過，拒絕缺項、取消、跳過與待辦。
+[根層入口](./no-return-evidence.node.test.ts) 逐項核對 TAP，要求 56 項全過，拒絕缺項、取消、跳過與待辦。
 單次 CLI 測試限 3 秒，整組 Node 子程序限 30 秒，外層 Vitest 案例限 35 秒。
 
 ```bash
@@ -201,7 +203,7 @@ timeout 30s python3 tools/ci/git/check_canonical_consistency.py --ci --base orig
 
 [#3930](https://github.com/ajoe734/drts-fleet-platform/pull/3930) 首輪候選 `80ddb7a1851c107e9fc4c770bd5c42e6cf6ca2b7`，審查 generation `299523bd92c6453bb1f7f3bd5a35390c`。
 固定重現測試為 `d974485a4`。只換驗證器，同一組 25 項在舊版有 6 項失敗，退出 1，修正後 25 項全過，退出 0。
-從根目錄執行以下指令，分別用兩輪的固定測試比對退修版與目前版本。反例重算變更檔案的 SHA-256，封包改動一併重算擷取計數，再將 runner 紀錄交給正式 CLI。
+從根目錄執行以下指令，分別用各輪固定測試比對退修版或中間提交與目前版本。反例重算變更檔案的 SHA-256，封包改動一併重算擷取計數，再將 runner 紀錄交給驗證函式或正式 CLI。
 
 ```bash
 (
@@ -211,7 +213,9 @@ timeout 30s python3 tools/ci/git/check_canonical_consistency.py --ci --base orig
   trap 'unlink "$probe/no-return-evidence.test.mjs"; unlink "$probe/no-return-evidence.mjs"; rmdir "$probe"' EXIT
   for pair in \
     "d974485a4bbf21bd998b0636df96d9e4269443ee 80ddb7a1851c107e9fc4c770bd5c42e6cf6ca2b7" \
-    "6998857324bb555bda2e7868f52e207f4d04dfa7 fdede8f595e40c6156d49653f94ddaa03cd3983d"; do
+    "6998857324bb555bda2e7868f52e207f4d04dfa7 fdede8f595e40c6156d49653f94ddaa03cd3983d" \
+    "6ae969fab9c939ed9ad2ea838f5c24e9643ce4d3 f106a0ce8d06984c31c0cc0fc13c4673a1512f15" \
+    "7760ee1703c7f5843b94371c59e7974a6411ef73 26b5d2c994665f592a9e55e0f9c58053f9995465"; do
     read -r suite previous <<<"$pair"
     git show "$suite:$d/no-return-evidence.test.mjs" >"$probe/no-return-evidence.test.mjs"
     for ref in "$previous" HEAD; do
@@ -244,7 +248,7 @@ timeout 30s python3 tools/ci/git/check_canonical_consistency.py --ci --base orig
 
 [#3930](https://github.com/ajoe734/drts-fleet-platform/pull/3930) 退修版 `fdede8f595e40c6156d49653f94ddaa03cd3983d`，審查 generation `4facf4ccf4ad4937930c5eb541f57ee6`。
 上方第二組固定測試 `699885732` 在退修版有 12 項失敗，均為 CLI 應退出 1 卻退出 0，整組退出 1。
-在 `a8904b4e5c18f02676d040cb4639505e935b1ee7` 重跑為 42/42，退出 0。現行測試另核對時間戳輸出，並新增一項時限邊界測試，共 43 項。
+在 `a8904b4e5c18f02676d040cb4639505e935b1ee7` 重跑為 42/42，退出 0。該輪另核對時間戳輸出，並新增一項時限邊界測試，共 43 項。
 
 | 觸發情境或驗收項            | 原始碼與修復結果                                                                                                                                                                                 | 對照及限制                                                                                                                                                          |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -267,3 +271,37 @@ timeout 30s python3 tools/ci/git/check_canonical_consistency.py --ci --base orig
 在 `f4863665e9f564def4c3098b5bb4b92d40080a24` 以相同鎖檔和兩個 worker 重跑六檔，338/338、零跳過。
 專測 43/43、語音 235/235、根層入口 1/1 與 2/2、列檔 1257/7/1、兩入口及根層型別、ESLint、Prettier、差異和提交檢查均退出 0。
 完整指令及結果見 `locked-rerun/checks.txt`，檢查後已比對並還原原有依賴連結。此版本到交接候選僅更新本段重驗紀錄。
+
+#### Codex2 複審後的幀內起訖與疊音對照
+
+[#3930](https://github.com/ajoe734/drts-fleet-platform/pull/3930) 退修版 `f106a0ce8d06984c31c0cc0fc13c4673a1512f15`，審查 generation `7c2d876de7254cd1a6e34cd6e01c8d35`。
+固定測試 `6ae969fab` 在退修版為 44/52，退出 1。八項失敗包含下表兩個樣本各三種替換及兩個單側疊音測試。
+修正及測試版本為 `a151e0ac0e84dd507baacc5ba753b0c3c55a1990`，同組 52/52，退出 0。交接另記含文件的候選 SHA。
+
+`shiftedClip` 用 350 幀靜音承載 30 幀 450 Hz，先在 PCM16 上疊音再編成 PCMU。
+單改出向時只替換 RTP payload，單改 ingress 時只寫入 PCMU 解碼後的 WAV，另測兩側一起換。
+每次重封變動檔案的 SHA-256，PCAP 同步重算擷取計數。兩份 WAV 的雜湊均由測試鎖定。
+另以 Python 3.12.3 執行 #3850 原 `audio.py` 和 `pbx_peer.py` 中的 `collect_media`，只用合成非同步訊息來源每次提供 160 bytes，
+經 `verify_ingress(..., suppress_return=True)` 與 `write_wav` 產生相同樣本，交給兩版正式 CLI。
+
+| 觸發情境或驗收項     | 呼叫路徑與實測結果                                                                                                                                                                                                                                   | 佐證及限制                                                                                                                                                                                |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 尾端抵消第二段       | 第一段偏移 21 個取樣，在第 30 幀（從零算）疊入十分之一振幅的 700 Hz。整幀投影振幅從 559.57 降為 436.35，差值訊號的振幅為 994.74。`verifyIngress` 與 `verifyTrace → rtp` 均改由 `withoutFirstTone` 扣除部分第一段。三種替換的 CLI 退出碼都由 0 變 1。 | WAV SHA-256 為 `8fadcfd539cd83a33ec9a664eb6c206ccce052159af1858cf41f97aabfb3dfac`。移到第 0、29、31 幀或換成 950 Hz，兩側獨立測試仍拒絕。                                                 |
+| 乾淨第一段誤報       | 第一段偏移 48 個取樣，無第二段及回程音。`firstMarker` 保留原幀計數，禁用音改測剩餘訊號。三種替換的 CLI 都由退出 1 變 0，變更側讀到 29 幀，與原 peer 一致。                                                                                           | WAV SHA-256 為 `d0545d9f589b0ffffc652b1699156c83ac26f2769f32c1517bb63443345b0bd1`。偏移 0、16、21、80、160 的乾淨對照均通過。                                                             |
+| 跨包單音及近門檻混音 | 初修 `26b5d2c99` 漏判緊接第一段、跨兩幀的 20 ms 弱音，也會從振幅各約 600 的 700 + 950 Hz 混音扣除過多訊號。`hasForbiddenTone` 改為逐取樣移動檢查窗，並保留擬合能量不足時的原訊號。                                                                   | 固定 `7760ee170` 測試在初修版 52/56，退出 1。出向與 ingress 四項新增負例修正後均拒絕，56/56，退出 0。                                                                                     |
+| 原始產物與既有回歸   | #3850 兩日誌舊判斷仍退出 0。新入口核對九份原檔、版本、套件、指定逾時與清場，拒絕缺件、錯誤退出、雜湊不符、混音、削波、回程洩入、丟包、矛盾 RTCP 或超時。上方首兩組固定測試為 25/25 和 42/42。                                                        | 只用合成資料，沒有啟動 UA、PBX、擷取服務或 hosted 測試，live D2 0。                                                                                                                       |
+| 根層收集             | 以上限時指令的 Node 專測 56/56、語音 248/248、Vitest 單入口 1/1、雙入口 2/2、六檔 338/338 均退出 0，零跳過。                                                                                                                                         | 列檔 1257，語音 7，本入口 1。hosted PG 只列檔。                                                                                                                                           |
+| 同版交付             | 交 Codex2 獨審。同版 CI 與 dev 合併由 GitHub bus 收錄。                                                                                                                                                                                              | `VOICE-E2E-SIP-UA-SPIKE-001` 接回時仍須替換 #3850 `run-hosted.sh` 第 80–88 行的成功捷徑，保留 baseline 和 ingress 核對。隔離 runner、私有 capture、三種 UA 比較、選型與實際驗收留在原卡。 |
+
+本輪使用 Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4、TypeScript 5.9.3。
+本機證據根目錄 `E` 為儲存庫主工作樹下的 `.local/voice-e2e-sip-ua-spike-001-dev-3/f106a0ce8d06-repair/`。
+初次產生合成 WAV 時只配置一幀，測試資料寫入失敗，未計入重現。改按取樣總數配置後，`repro.tap`、`additional.tap` 分別記錄退修版與初修版的失敗。
+`edges-2.tap` 記錄音訊專測 25/25。`final/compare.tap` 是上方四組固定測試的兩版結果。
+從儲存庫根目錄執行 `timeout 90s bash "$E/interop.sh"` 重跑原 Python 產物及 CLI 對照，見 `final/interop.txt`。
+`timeout 50s bash "$E/sweep.sh"` 掃過所有 160 個偏移，出向和 ingress 各自通過 320 個乾淨首尾幀，另在 ingress 檢查五種相位與兩種振幅的 6400 組疊音，均拒絕。
+`timeout 50s bash "$E/cross.sh"` 另測 1600 組在第一段前後、頭尾及跨尾端的單幀標記，均拒絕。
+以上探針退出 0，結果見 `final/sweep.txt` 與 `final/cross.txt`，未計入 56 項。
+共用依賴的 `@nestjs/common` 與 `@drts/passenger-client` 連結失效，沿用上方鎖檔離線安裝方式在本任務工作樹隔離依賴。
+根層收集、單測及靜態檢查的命令與退出碼見 `final/checks.txt`，含文件的交接版本另見 `final/candidate-checks.txt`。
+兩入口與根層型別、ESLint、Prettier、差異、提交格式及文件一致性檢查均退出 0。檢查後還原並比對原有依賴連結，`final/dependencies.before` 與 `final/dependencies.after` 相同。
+從 `a151e0ac0` 到交接候選僅更新本文件。
