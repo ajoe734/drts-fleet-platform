@@ -168,7 +168,7 @@ import {
 } from "../../lib/driver-jobs-cache";
 import { syncDriverLocationHeartbeat } from "../../lib/driver-location-heartbeat";
 import { resetDriverLocale, setDriverLocaleOwner } from "../../lib/driver-locale";
-import { deriveDriverOpsInstructions } from "../../../api/src/modules/incident/driver-ops-instruction";
+import type { DriverOpsInstruction } from "@drts/contracts";
 
 type ScreenTestNode = {
   type: unknown;
@@ -7910,10 +7910,32 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
         });
       }
       if (url.includes("/api/driver/tasks")) {
-        const opsInstructions = deriveDriverOpsInstructions({
-          driverId: "drv-first",
-          ownedTasks: [taskRecord as never],
-        });
+        const opsInstructions: DriverOpsInstruction[] =
+          taskRecord.status === "proof_pending"
+            ? [
+                {
+                  instructionId: `inst:task:${taskRecord.taskId}:proof_required`,
+                  kind: "proof_required",
+                  severity: "warning",
+                  title: "Completion proof required",
+                  message:
+                    "Upload the required completion proof before finalizing this trip.",
+                  driverId: "drv-first",
+                  platformCode: taskRecord.sourcePlatform,
+                  taskId: taskRecord.taskId,
+                  orderId: taskRecord.orderId,
+                  effectiveAt:
+                    taskRecord.startedAt ?? taskRecord.acceptedAt ?? nowIso,
+                  availableActions: [
+                    {
+                      action: "complete",
+                      enabled: true,
+                      riskLevel: "medium",
+                    },
+                  ],
+                },
+              ]
+            : [];
         return new Response(
           JSON.stringify({
             data: {

@@ -1441,15 +1441,17 @@ export class ForwarderService implements OnModuleInit {
     existing: readonly ForwardedOrderDriverActionAuditBinding[] | undefined,
     next: ForwardedOrderDriverActionAuditBinding,
   ): ForwardedOrderDriverActionAuditBinding[] {
-    const filtered = (existing ?? []).filter(
+    const existingList = existing ?? [];
+    const alreadyBound = existingList.find(
       (entry) =>
-        !(
-          entry.offerEpoch === next.offerEpoch &&
-          entry.driverId === next.driverId &&
-          entry.action === next.action
-        ),
+        entry.offerEpoch === next.offerEpoch &&
+        entry.driverId === next.driverId &&
+        entry.action === next.action,
     );
-    return [...filtered, { ...next }];
+    if (alreadyBound) {
+      return existingList.map((entry) => ({ ...entry }));
+    }
+    return [...existingList.map((entry) => ({ ...entry })), { ...next }];
   }
 
   private isDriverAcceptMatchingSuppressedNow(
@@ -1554,6 +1556,20 @@ export class ForwarderService implements OnModuleInit {
       local.driverActionAudits,
       persisted.driverActionAudits,
     );
+    const localAuditKeys = new Set(
+      (local.driverActionAudits ?? []).map(
+        (entry) =>
+          `${entry.offerEpoch}::${entry.driverId}::${entry.action}::${entry.auditId}::${entry.requestId}::${entry.actionName}`,
+      ),
+    );
+    const hasPersistedAuditDifference = (
+      persisted.driverActionAudits ?? []
+    ).some(
+      (entry) =>
+        !localAuditKeys.has(
+          `${entry.offerEpoch}::${entry.driverId}::${entry.action}::${entry.auditId}::${entry.requestId}::${entry.actionName}`,
+        ),
+    );
     const persistedAuditCount = persisted.driverActionAudits?.length ?? 0;
     const localAuditCount = local.driverActionAudits?.length ?? 0;
 
@@ -1562,6 +1578,7 @@ export class ForwarderService implements OnModuleInit {
       (persistedEpoch > localEpoch ||
         (persistedEpoch === localEpoch &&
           (persistedAuditCount > localAuditCount ||
+            hasPersistedAuditDifference ||
             persisted.updatedAt > local.updatedAt ||
             (persisted.updatedAt >= local.updatedAt &&
               (persisted.status !== local.status ||

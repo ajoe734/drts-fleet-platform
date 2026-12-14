@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
-import type { DriverMatchingSuppression } from "@drts/contracts";
+import type {
+  DriverMatchingSuppression,
+  ForwardedOrderDriverActionAuditBinding,
+  ForwardedOrderRecord,
+} from "@drts/contracts";
 
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
@@ -4700,6 +4704,90 @@ describe("ForwarderController", () => {
     >();
     const storedHealth = new Map<string, string>();
 
+    const resolveEffectiveEpoch = (record: Partial<ForwardedOrderRecord>) => {
+      const explicit =
+        typeof record.offerEpoch === "number" &&
+        Number.isInteger(record.offerEpoch) &&
+        record.offerEpoch >= 0
+          ? record.offerEpoch
+          : 0;
+      const maxAudit = (record.driverActionAudits ?? []).reduce((max, entry) => {
+        if (
+          entry &&
+          typeof entry.offerEpoch === "number" &&
+          Number.isInteger(entry.offerEpoch) &&
+          entry.offerEpoch >= 0
+        ) {
+          return Math.max(max, entry.offerEpoch);
+        }
+        return max;
+      }, 0);
+      const statusFloor = record.status !== "received" ? 1 : 0;
+      return Math.max(explicit, maxAudit, statusFloor);
+    };
+
+    const canApplyMonotonicUpsert = (
+      existingRaw: string | undefined,
+      incomingUpdatedAt: string,
+      incomingRecord: Partial<ForwardedOrderRecord>,
+    ) => {
+      if (!existingRaw) return true;
+      const existing = JSON.parse(existingRaw) as Partial<ForwardedOrderRecord>;
+      if (!(incomingUpdatedAt >= String(existing.updatedAt ?? ""))) {
+        return false;
+      }
+      if (
+        resolveEffectiveEpoch(incomingRecord) <
+        resolveEffectiveEpoch(existing)
+      ) {
+        return false;
+      }
+      const existingAudits: ForwardedOrderDriverActionAuditBinding[] =
+        Array.isArray(existing.driverActionAudits)
+          ? existing.driverActionAudits
+          : [];
+      const incomingAudits: ForwardedOrderDriverActionAuditBinding[] =
+        Array.isArray(incomingRecord.driverActionAudits)
+          ? incomingRecord.driverActionAudits
+          : [];
+      for (const ex of existingAudits) {
+        if (
+          !ex ||
+          typeof ex.offerEpoch !== "number" ||
+          !Number.isInteger(ex.offerEpoch) ||
+          ex.offerEpoch < 0 ||
+          !ex.driverId ||
+          !ex.action
+        ) {
+          continue;
+        }
+        const hasExactMatch = incomingAudits.some(
+          (inc) =>
+            inc &&
+            inc.offerEpoch === ex.offerEpoch &&
+            inc.driverId === ex.driverId &&
+            inc.action === ex.action &&
+            inc.auditId === ex.auditId &&
+            inc.requestId === ex.requestId &&
+            inc.actionName === ex.actionName,
+        );
+        const hasConflict = incomingAudits.some(
+          (inc) =>
+            inc &&
+            inc.offerEpoch === ex.offerEpoch &&
+            inc.driverId === ex.driverId &&
+            inc.action === ex.action &&
+            (inc.auditId !== ex.auditId ||
+              inc.requestId !== ex.requestId ||
+              inc.actionName !== ex.actionName),
+        );
+        if (!hasExactMatch || hasConflict) {
+          return false;
+        }
+      }
+      return true;
+    };
+
     const dbStub = {
       isEnabled: () => true,
       query: vi.fn(async (sql: string, params?: unknown[]) => {
@@ -4707,9 +4795,12 @@ describe("ForwarderController", () => {
           const mirrorOrderId = String(params?.[0]);
           const updatedAt = String(params?.[5]);
           const jsonRecord = String(params?.[6]);
+          const incomingRecord = JSON.parse(
+            jsonRecord,
+          ) as Partial<ForwardedOrderRecord>;
           const existing = storedOrders.get(mirrorOrderId);
-          // Simulate ForwarderRepository's current WHERE EXCLUDED.updated_at >= existing.updated_at
-          if (existing && !(updatedAt >= existing.updatedAt)) {
+          // Mirror ForwarderRepository's 3-part monotonicity SQL guard
+          if (!canApplyMonotonicUpsert(existing?.raw, updatedAt, incomingRecord)) {
             return { rows: [], rowCount: 0 };
           }
           storedOrders.set(mirrorOrderId, { updatedAt, raw: jsonRecord });
@@ -4946,5 +5037,165 @@ describe("ForwarderController", () => {
       coalR1.data.actionReceipt?.auditId,
     );
     expect(coalR2.data.actionReceipt?.requestId).toBe("req-r11c-coal-1");
+  });
+
+  it("emits SQL monotonicity guards in ForwarderRepository and fails honestly on zero-row concurrent epoch races across sync, broadcast, reject, and accept (R11-C)", async () => {
+    const capturedSqls: string[] = [];
+    const zeroRowAfterFirst = { enabled: false };
+    const dbMock = {
+      isEnabled: () => true,
+      query: vi.fn(async (sql: string) => {
+        capturedSqls.push(sql);
+        if (
+          sql.includes("INSERT INTO ops.phase1_forwarded_orders") &&
+          zeroRowAfterFirst.enabled
+        ) {
+          return { rows: [], rowCount: 0 };
+        }
+        return { rows: [], rowCount: 1 };
+      }),
+    };
+    const repo = new ForwarderRepository(dbMock as never);
+    const audit = new AuditNotificationService();
+    const registry = new RegulatoryRegistryService(
+      undefined,
+      audit,
+      new DriverProfileService(audit),
+    );
+    const svc = new ForwarderService(registry, audit, [new SandboxAdapter()], repo);
+    await svc.onModuleInit();
+
+    const order = await svc.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: "r11c-sql-guard-001",
+        payload: {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+          serviceBucket: "business_dispatch",
+        },
+      },
+      "req-r11c-sql-ing",
+    );
+    await svc.broadcastOrder(
+      order.mirrorOrderId,
+      { candidateDriverIds: ["drv-demo-001"] },
+      "req-r11c-sql-bcast",
+    );
+
+    const insertSql = capturedSqls.find((sql) =>
+      sql.includes("INSERT INTO ops.phase1_forwarded_orders"),
+    );
+    expect(insertSql).toBeDefined();
+    expect(insertSql).toContain("EXCLUDED.updated_at >= ops.phase1_forwarded_orders.updated_at");
+    expect(insertSql).toContain("offerEpoch");
+    expect(insertSql).toContain("driverActionAudits");
+    expect(insertSql).toContain("IS DISTINCT FROM");
+
+    zeroRowAfterFirst.enabled = true;
+
+    await expect(
+      svc.syncNativeStatus(
+        order.mirrorOrderId,
+        { nativeStatus: "lost_race" },
+        "req-r11c-sql-race-sync",
+      ),
+    ).rejects.toMatchObject({
+      status: 502,
+      code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+      response: { error: { details: { persisted: false } } },
+    });
+
+    // Clear uncertain marker in memory by simulating a non-uncertain broadcasted draft write rejection
+    const svc2 = new ForwarderService(registry, audit, [new SandboxAdapter()], repo);
+    await svc2.onModuleInit();
+    zeroRowAfterFirst.enabled = false;
+    const order2 = await svc2.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: "r11c-sql-guard-002",
+        payload: {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+          serviceBucket: "business_dispatch",
+        },
+      },
+      "req-r11c-sql-ing-2",
+    );
+    zeroRowAfterFirst.enabled = true;
+    await expect(
+      svc2.broadcastOrder(
+        order2.mirrorOrderId,
+        { candidateDriverIds: ["drv-demo-001"] },
+        "req-r11c-sql-race-bcast",
+      ),
+    ).rejects.toMatchObject({
+      status: 502,
+      code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+      response: { error: { details: { persisted: false } } },
+    });
+
+    const svc3 = new ForwarderService(registry, audit, [new SandboxAdapter()], repo);
+    await svc3.onModuleInit();
+    zeroRowAfterFirst.enabled = false;
+    const order3 = await svc3.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: "r11c-sql-guard-003",
+        payload: {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+          serviceBucket: "business_dispatch",
+        },
+      },
+      "req-r11c-sql-ing-3",
+    );
+    await svc3.broadcastOrder(
+      order3.mirrorOrderId,
+      { candidateDriverIds: ["drv-demo-001"] },
+      "req-r11c-sql-bcast-3",
+    );
+    zeroRowAfterFirst.enabled = true;
+    await expect(
+      svc3.rejectForwardedOrder(
+        order3.mirrorOrderId,
+        "drv-demo-001",
+        "busy",
+        "req-r11c-sql-race-rej",
+      ),
+    ).rejects.toMatchObject({
+      status: 502,
+      code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+      response: { error: { details: { persisted: false } } },
+    });
+
+    const svc4 = new ForwarderService(registry, audit, [new SandboxAdapter()], repo);
+    await svc4.onModuleInit();
+    zeroRowAfterFirst.enabled = false;
+    const order4 = await svc4.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: "r11c-sql-guard-004",
+        payload: {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+          serviceBucket: "business_dispatch",
+        },
+      },
+      "req-r11c-sql-ing-4",
+    );
+    await svc4.broadcastOrder(
+      order4.mirrorOrderId,
+      { candidateDriverIds: ["drv-demo-001"] },
+      "req-r11c-sql-bcast-4",
+    );
+    zeroRowAfterFirst.enabled = true;
+    await expect(
+      svc4.acceptForwardedOrder(
+        order4.mirrorOrderId,
+        "drv-demo-001",
+        "req-r11c-sql-race-acc",
+      ),
+    ).rejects.toMatchObject({
+      status: 502,
+      code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+      response: { error: { details: { persisted: false } } },
+    });
   });
 });

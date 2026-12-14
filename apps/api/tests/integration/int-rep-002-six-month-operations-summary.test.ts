@@ -148,22 +148,22 @@ describe("INT-REP-002 six-month summary aggregates snapshots", () => {
     const januaryTask = ownedMobilityService
       .getReportingSnapshot()
       .driverTasks.find((task) => task.orderId === januaryOrder.orderId);
-    ownedMobilityService.acceptDriverTask(
+    await ownedMobilityService.acceptDriverTask(
       januaryTask!.taskId,
       { acceptedAt: "2026-01-10T01:02:00.000Z" },
       "req-int-rep-jan-accept-001",
     );
-    ownedMobilityService.arrivedPickup(
+    await ownedMobilityService.arrivedPickup(
       januaryTask!.taskId,
       { arrivedAt: "2026-01-10T01:04:00.000Z" },
       "req-int-rep-jan-arrive-001",
     );
-    ownedMobilityService.startDriverTask(
+    await ownedMobilityService.startDriverTask(
       januaryTask!.taskId,
       { startedAt: "2026-01-10T01:05:00.000Z" },
       "req-int-rep-jan-start-001",
     );
-    ownedMobilityService.completeDriverTask(
+    await ownedMobilityService.completeDriverTask(
       januaryTask!.taskId,
       {
         completedAt: "2026-01-10T01:25:00.000Z",
@@ -403,22 +403,22 @@ describe("INT-REP-002 six-month summary aggregates snapshots", () => {
     const mayTask = ownedMobilityService
       .getReportingSnapshot()
       .driverTasks.find((task) => task.orderId === mayOrder.orderId)!;
-    ownedMobilityService.acceptDriverTask(
+    await ownedMobilityService.acceptDriverTask(
       mayTask.taskId,
       { acceptedAt: "2026-05-10T01:02:00.000Z" },
       "req-int-rep-may-accept-001",
     );
-    ownedMobilityService.arrivedPickup(
+    await ownedMobilityService.arrivedPickup(
       mayTask.taskId,
       { arrivedAt: "2026-05-10T01:04:00.000Z" },
       "req-int-rep-may-arrive-001",
     );
-    ownedMobilityService.startDriverTask(
+    await ownedMobilityService.startDriverTask(
       mayTask.taskId,
       { startedAt: "2026-05-10T01:05:00.000Z" },
       "req-int-rep-may-start-001",
     );
-    ownedMobilityService.completeDriverTask(
+    await ownedMobilityService.completeDriverTask(
       mayTask.taskId,
       {
         completedAt: "2026-05-10T01:25:00.000Z",
@@ -572,7 +572,6 @@ describe("INT-REP-002 six-month summary aggregates snapshots", () => {
   it("computes the SA §7.4 six-month weighted snapshot average from the raw snapshot sum (1/12 -> 0.08, not 0.17*6/12 -> 0.09) and preserves single-batch source/snapshot reads", async () => {
     const {
       ownedMobilityService,
-      reportingService,
       regulatoryRegistryService,
       cleanup,
     } = createHarness();

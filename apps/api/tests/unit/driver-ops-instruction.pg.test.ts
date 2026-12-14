@@ -111,7 +111,11 @@ describe.skipIf(!process.env.DATABASE_URL)(
       const controller = new PlatformPresenceController(service, auditService);
 
       const driverId = trackDriver(freshId("drv_pg_r6h"));
-      await service.bindAccount(driverId, "forwarder_sandbox", null);
+      const boundSandbox = await service.bindAccount(
+        driverId,
+        "forwarder_sandbox",
+        null,
+      );
       await repo.upsert({
         driverId,
         platformCode: "grab_taiwan",
@@ -240,12 +244,22 @@ describe.skipIf(!process.env.DATABASE_URL)(
         driverId,
         "forwarder_sandbox",
         undefined,
-        { enforceDriverSelfService: true },
+        {
+          expectedAccountId: boundSandbox.accountId,
+          expectedBindingEpoch: boundSandbox.bindingEpoch ?? null,
+          enforceDriverSelfService: true,
+        },
       );
       expect(sandboxOnline.bindingState).toBe("bound_online");
-      await service.setOffline(driverId, "forwarder_sandbox", {
-        enforceDriverSelfService: true,
-      });
+      const sandboxOffline = await service.setOffline(
+        driverId,
+        "forwarder_sandbox",
+        {
+          expectedAccountId: sandboxOnline.accountId,
+          expectedBindingEpoch: sandboxOnline.bindingEpoch ?? null,
+          enforceDriverSelfService: true,
+        },
+      );
 
       // 3) serviceBucket scoping
       const bucketId = freshId("inc_pg_bucket");
@@ -338,6 +352,8 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(await repo.hasActiveIncidentHold(driverId)).toBe(true);
       await expect(
         service.setOnline(driverId, "forwarder_sandbox", undefined, {
+          expectedAccountId: sandboxOffline.accountId,
+          expectedBindingEpoch: sandboxOffline.bindingEpoch ?? null,
           enforceDriverSelfService: true,
         }),
       ).rejects.toMatchObject({
