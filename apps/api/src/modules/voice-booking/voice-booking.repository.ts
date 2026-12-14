@@ -1511,6 +1511,8 @@ export class VoiceBookingRepository {
     voiceSessionId: string,
     resourceType?: VoiceCallResourceLinkRecord["resourceType"],
     executor?: VoiceQueryExecutor,
+    // A caller can also supply a read-only snapshot for recording readback.
+    forShare = false,
   ): Promise<VoiceCallResourceLinkRecord[]> {
     if (!this.isEnabled()) {
       return [];
@@ -1520,13 +1522,13 @@ export class VoiceBookingRepository {
       ? await db.query<QueryResultRow>(
           `SELECT * FROM voice.call_resource_link
            WHERE voice_session_id = $1 AND resource_type = $2
-           ORDER BY created_at DESC${executor ? " FOR SHARE" : ""}`,
+           ORDER BY created_at DESC${forShare ? " FOR SHARE" : ""}`,
           [voiceSessionId, resourceType],
         )
       : await db.query<QueryResultRow>(
           `SELECT * FROM voice.call_resource_link
            WHERE voice_session_id = $1
-           ORDER BY created_at DESC${executor ? " FOR SHARE" : ""}`,
+           ORDER BY created_at DESC${forShare ? " FOR SHARE" : ""}`,
           [voiceSessionId],
         );
     return res.rows.map((row) => ({

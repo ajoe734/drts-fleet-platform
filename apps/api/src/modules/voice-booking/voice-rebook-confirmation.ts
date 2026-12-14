@@ -144,7 +144,7 @@ export async function hasRebookAccess(
   const intents = await repo.listSessionIntents(sid, tx);
   const cancelOp = rebookRefs(binding.attemptRef).cancelOp;
   const cancellation = intents.find((i) => i.operationRef === cancelOp);
-  const links = await repo.listCallResourceLinks(sid, "order", tx);
+  const links = await repo.listCallResourceLinks(sid, "order", tx, true);
   if (
     links.some(
       (l) =>
