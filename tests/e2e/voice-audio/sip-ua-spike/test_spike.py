@@ -2346,7 +2346,7 @@ class ComparisonResultsTests(unittest.TestCase):
     def test_wrong_call_is_rejected(self):
         with self._short_tmpdir() as directory:
             out, manifest = self._bundle_and_manifest(directory)
-            captures = self._captures(directory, manifest, sipp_call_id="unrelated hash")
+            captures = self._captures(directory, manifest, sipp_call_id=sha256(b"unrelated-call"))
             with self.assertRaisesRegex(EvidenceError, "Call-ID"):
                 comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
 
@@ -2611,3 +2611,119 @@ class ComparisonResultsTests(unittest.TestCase):
             self.assertGreaterEqual(baresip_section["trace"]["overlapping_return_packets"], 6)
             self.assertEqual(baresip_section["dynamic_barge_in_status"], "not_run")
             self.assertEqual(baresip_section["fault_injection_status"], "not_run")
+
+    def _retamper_file(self, out, tampered, key, old, new):
+        """Rewrite one pinned UA config/scenario file's actual bytes in-place and recompute
+        only that one files[] entry's bytes/sha256, leaving every other manifest field
+        (including the other UA's files) untouched -- as a report self-declaring a hash
+        that merely agrees with its own rewritten file would.
+        """
+        path = out / tampered["files"][key]["path"]
+        text = path.read_text(encoding="utf-8")
+        self.assertEqual(text.count(old), 1, f"expected exactly one occurrence of {old!r} in {key}")
+        path.write_text(text.replace(old, new, 1), encoding="utf-8")
+        tampered["files"][key]["bytes"] = path.stat().st_size
+        tampered["files"][key]["sha256"] = file_sha256(path)
+
+    def test_tampered_ua_source_wiring_despite_self_consistent_file_hash_is_rejected(self):
+        # Each mutation rewrites one pinned file's actual bytes (and only that one
+        # files[] entry's bytes/sha256, recomputed to match) while every other manifest
+        # field -- including sipp.media_schedule and the unrelated audio/ulaw files --
+        # stays exactly as comparison_inputs.py generated it. The files map's own
+        # self-reported hash passes every check in _load_manifest that only re-derives
+        # tone content from the two *shared* caller WAV/mu-law files; none of those checks
+        # ever parse sipp_xml or re-render baresip's config/control-sequence to confirm the
+        # UA is actually wired to the pinned schedule, audio sources, or return path.
+        mutations = {
+            "sipp_pause_ms_tampered_to_200": lambda out, data: self._retamper_file(
+                out, data, "sipp_xml", 'milliseconds="600"', 'milliseconds="200"',
+            ),
+            "sipp_interrupt_segment_repointed_at_first_ulaw": lambda out, data: self._retamper_file(
+                out, data, "sipp_xml", "sipp/caller-interrupt.ulaw", "sipp/caller-first.ulaw",
+            ),
+            "baresip_control_ausrc_repointed_at_first_wav": lambda out, data: self._retamper_file(
+                out, data, "baresip_control_sequence", "audio/caller-interrupt.wav", "audio/caller-first.wav",
+            ),
+            "baresip_config_return_path_repointed_at_ua_other_wav": lambda out, data: self._retamper_file(
+                out, data, "baresip_config", "baresip/capture/ua-return.wav", "baresip/capture/ua-other.wav",
+            ),
+            "baresip_config_audio_source_repointed_at_interrupt_wav": lambda out, data: self._retamper_file(
+                out, data, "baresip_config", "audio/caller-first.wav", "audio/caller-interrupt.wav",
+            ),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(case=label):
+                with self._short_tmpdir() as directory:
+                    out, manifest = self._bundle_and_manifest(directory)
+                    captures = self._captures(directory, manifest)
+                    manifest_path = out / "comparison-manifest.json"
+                    tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    mutate(out, tampered)
+                    manifest_path.unlink()
+                    manifest_path.write_text(json.dumps(tampered, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                    # The existing pre-run validator independently confirms this mutation is
+                    # a genuine source-wiring violation, not a quirk of the post-run-specific
+                    # checks this module adds.
+                    with self.assertRaises(ComparisonInputError):
+                        validate_comparison_bundle(out)
+                    with self.assertRaises(comparison_results.ComparisonResultError):
+                        comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_identical_reconstructed_wav_across_uas_with_distinct_pcap_is_accepted(self):
+        # sipp's and baresip's default fixture rows carry the same RTP payload content
+        # (only their SIP signaling Call-IDs differ), so their reconstructed caller/return
+        # WAV tracks legitimately hash identically. A reused-capture check that compared
+        # reconstructed WAV digests instead of the actual Call-ID/PCAP identifiers would
+        # wrongly reject this; compare_results must not do that.
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            captures = self._captures(directory, manifest)
+            self.assertNotEqual(captures["sipp"]["pcap_sha256"], captures["baresip"]["pcap_sha256"])
+            result = comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+            self.assertEqual(
+                result["sipp"]["reconstructed_wav_sha256"]["caller-rtp.wav"],
+                result["baresip"]["reconstructed_wav_sha256"]["caller-rtp.wav"],
+            )
+            self.assertEqual(
+                result["sipp"]["reconstructed_wav_sha256"]["return-rtp.wav"],
+                result["baresip"]["reconstructed_wav_sha256"]["return-rtp.wav"],
+            )
+
+    def test_pcap_identifier_case_variant_reuse_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            captures = self._captures(directory, manifest, baresip_pcap_sha256=SIPP_PCAP_SHA256.upper())
+            captures["baresip"]["report"]["pcap_sha256"] = SIPP_PCAP_SHA256.upper()
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "pcap_sha256"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_null_capture_identifier_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            captures = self._captures(directory, manifest)
+            captures["sipp"]["pcap_sha256"] = None
+            captures["sipp"]["report"]["pcap_sha256"] = None
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "pcap_sha256"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_second_ua_report_failure_leaves_no_partial_reconstructed_wav_for_retry(self):
+        # Before the fix, sipp's reconstructed WAV tracks were written to disk as soon as
+        # sipp's own capture validated, even though baresip's capture (validated second)
+        # went on to fail. Retrying the same bundle/capture directories after fixing just
+        # baresip's report would then hit write_wav's exclusive-create FileExistsError on
+        # sipp's already-written tracks. Both UAs must validate before either one writes.
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            bad_baresip_report = self._valid_report(manifest, "baresip") | {"version": "4.13.0"}
+            captures = self._captures(directory, manifest, baresip_report=bad_baresip_report)
+            sipp_directory = captures["sipp"]["directory"]
+            with self.assertRaises(comparison_results.ComparisonResultError):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+            self.assertEqual(list(Path(sipp_directory).iterdir()), [])
+
+            # Fix just baresip's report and retry against the exact same capture
+            # directories; write_wav's exclusive "xb" create must not already have claimed
+            # sipp's caller-rtp.wav/return-rtp.wav from the first, failed attempt.
+            captures["baresip"]["report"] = self._valid_report(manifest, "baresip")
+            result = comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+            self.assertEqual(result["sipp"]["ua"], "sipp")

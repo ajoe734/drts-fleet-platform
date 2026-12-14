@@ -60,7 +60,11 @@ from comparison_inputs import (
     _check_ulaw_matches_wav,
     _check_wav_segment,
     _expected_media_schedule,
+    _parse_baresip_main_config,
+    _render_baresip_files,
     _strict_equal_json,
+    _validate_baresip_module_path,
+    parse_and_validate_sipp_xml,
 )
 from verify_capture import EvidenceError, trace_rows, validate_trace, write_reconstructed_tracks
 
@@ -82,6 +86,11 @@ RUN_REPORT_MANIFEST_FIELDS = (
 )
 RUN_REPORT_FIELDS = RUN_REPORT_IDENTITY_FIELDS + RUN_REPORT_MANIFEST_FIELDS
 CANDIDATE_SHA_RE = re.compile(r"[a-f0-9]{40}")
+# Call-ID and PCAP identifiers must already be in the same (lowercase hex SHA-256) form
+# every producer in this module emits (``audio.sha256``/``audio.file_sha256``), so a
+# same-digest-different-case pair (e.g. one upper-cased) is rejected outright here rather
+# than silently surviving the reused-capture ``!=`` comparison below.
+HEX_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 # The official_spike_driver block comparison_inputs.py pins into comparison-manifest.json;
 # re-checked here (rather than written through unverified) since the manifest file is
@@ -144,6 +153,19 @@ def require(condition: bool, reason: str) -> None:
         raise ComparisonResultError(reason)
 
 
+def _require_identity_hash(value: Any, label: str) -> str:
+    """Require ``value`` to be a well-formed lowercase hex SHA-256 digest, reusing one
+    canonical (lowercase) representation so a same-digest-different-case pair cannot be
+    treated as two distinct identifiers, and so ``None``/malformed values cannot stand in
+    as a vacuously-matching "identifier" for an uncaptured PCAP or Call-ID.
+    """
+    require(
+        isinstance(value, str) and HEX_SHA256_RE.fullmatch(value) is not None,
+        f"{label} must be a 64-character lowercase hex SHA-256 digest, got {value!r}",
+    )
+    return value
+
+
 def _load_manifest(bundle_dir: Path) -> dict[str, Any]:
     """Load comparison-manifest.json and defensively re-check every field this module trusts.
 
@@ -165,6 +187,7 @@ def _load_manifest(bundle_dir: Path) -> dict[str, Any]:
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ComparisonResultError(f"invalid comparison-manifest.json: {error}") from error
     require(isinstance(manifest, dict), "comparison-manifest.json must be a JSON object")
+    target = ComparisonTarget()
 
     require(
         manifest.get("official_spike_driver") == EXPECTED_OFFICIAL_SPIKE_DRIVER,
@@ -273,6 +296,60 @@ def _load_manifest(bundle_dir: Path) -> dict[str, Any]:
         manifest["baresip"]["return_capture"].get("ua_rx_dump") == expected_rx_dump,
         f"comparison-manifest.json baresip.return_capture.ua_rx_dump must equal {expected_rx_dump}",
     )
+
+    # The checks above only confirm each pinned file's own bytes/hash are internally
+    # consistent with the manifest and that the two shared caller WAV/mu-law pairs carry
+    # the right tones; they never confirm sipp_xml/baresip's config, accounts, contacts,
+    # and control-sequence files actually *reference* those pinned files, or that the
+    # scheduled pacing embedded in sipp_xml is the pinned one. A rewritten sipp_xml or
+    # baresip config/control file (with only that one files[] entry's bytes/sha256
+    # recomputed to match) would otherwise pass every check above. Reuse
+    # comparison_inputs.py's own canonical parse (SIPp) and canonical re-render (baresip)
+    # to catch this, without invoking comparison_inputs.py's pre-run gates (which require
+    # an empty baresip capture dir / absent sipp-messages.log that no longer hold post-run).
+    try:
+        sipp_report = parse_and_validate_sipp_xml(
+            resolved_files["sipp_xml"],
+            expected_first_ulaw=resolved_files["first_ulaw"],
+            expected_interrupt_ulaw=resolved_files["interrupt_ulaw"],
+        )
+    except ComparisonInputError as error:
+        raise ComparisonResultError(str(error)) from error
+    require(
+        _strict_equal_json(manifest["sipp"].get("media_schedule"), sipp_report["media_schedule"]),
+        "comparison-manifest.json sipp.media_schedule disagrees with the pinned SIPp XML's actual pacing/source",
+    )
+
+    baresip_capture_dir = resolved_root / "baresip" / "capture"
+    try:
+        settings, _modules, _module_apps = _parse_baresip_main_config(resolved_files["baresip_config"])
+        # module_path is the one host-specific value a legitimate run may pin to something
+        # other than the generator's default; everything else must match the canonical
+        # render byte-for-byte, so the actual config is re-rendered with the *reported*
+        # module_path rather than a hardcoded one.
+        module_path = _validate_baresip_module_path(settings.get("module_path", ""))
+        rendered_baresip = _render_baresip_files(
+            resolved_files["first_wav"], resolved_files["interrupt_wav"], baresip_capture_dir,
+            target, module_path,
+        )
+    except ComparisonInputError as error:
+        raise ComparisonResultError(str(error)) from error
+    for key, rendered_key in (
+        ("baresip_config", "config"),
+        ("baresip_accounts", "accounts"),
+        ("baresip_contacts", "contacts"),
+        ("baresip_control_sequence", "control_sequence"),
+    ):
+        try:
+            actual_text = resolved_files[key].read_text(encoding="utf-8")
+        except UnicodeDecodeError as error:
+            raise ComparisonResultError(f"invalid files.{key} encoding: {error}") from error
+        require(
+            actual_text == rendered_baresip[rendered_key],
+            f"comparison-manifest.json files.{key} target deviates from the canonical isolated "
+            "baresip configuration (module_path aside); the UA is not actually wired to the "
+            "pinned audio sources, return capture path, or isolation settings",
+        )
     return manifest
 
 
@@ -341,6 +418,32 @@ def validate_run_report(
     return dict(report)
 
 
+def _validate_ua_capture(
+    ua_key: str,
+    rows: list[dict[str, str]],
+    call_id_sha256: str,
+    pcap_sha256: str,
+    candidate_sha: str,
+    manifest_section: dict[str, Any],
+    report: Any,
+) -> tuple[dict[str, Any], bytes, bytes, dict[str, Any]]:
+    """Validate one UA's run report and SIP dialog/duplex RTP without writing any evidence files.
+
+    SIPp's ``<pause>`` schedule and baresip's fixed-delay ``/ausrc`` switch the caller's
+    segment on a timer, not in response to the return leg, so this calls the shared
+    ``validate_trace`` with ``require_return_triggered=False``; the two-segment caller
+    ordering and the sustained duplex-overlap requirement still apply unchanged. Kept
+    write-free (unlike ``summarize_ua_capture``) so ``compare_results`` can validate both
+    UAs' captures before either one's reconstructed WAV tracks are written to disk.
+    """
+    validated_report = validate_run_report(
+        ua_key, manifest_section, report,
+        candidate_sha=candidate_sha, call_id_sha256=call_id_sha256, pcap_sha256=pcap_sha256,
+    )
+    sent, received, trace = validate_trace(rows, call_id_sha256, require_return_triggered=False)
+    return validated_report, sent, received, trace
+
+
 def summarize_ua_capture(
     ua_key: str,
     directory: Path,
@@ -351,18 +454,12 @@ def summarize_ua_capture(
     manifest_section: dict[str, Any],
     report: Any,
 ) -> dict[str, Any]:
-    """Validate one UA's SIP dialog, duplex RTP, and run report via the shared formal parsing path.
-
-    SIPp's ``<pause>`` schedule and baresip's fixed-delay ``/ausrc`` switch the caller's
-    segment on a timer, not in response to the return leg, so this calls the shared
-    ``validate_trace`` with ``require_return_triggered=False``; the two-segment caller
-    ordering and the sustained duplex-overlap requirement still apply unchanged.
+    """Validate one UA's SIP dialog, duplex RTP, and run report, then write its reconstructed
+    WAV tracks via the shared formal parsing path (see ``_validate_ua_capture``).
     """
-    validated_report = validate_run_report(
-        ua_key, manifest_section, report,
-        candidate_sha=candidate_sha, call_id_sha256=call_id_sha256, pcap_sha256=pcap_sha256,
+    validated_report, sent, received, trace = _validate_ua_capture(
+        ua_key, rows, call_id_sha256, pcap_sha256, candidate_sha, manifest_section, report,
     )
-    sent, received, trace = validate_trace(rows, call_id_sha256, require_return_triggered=False)
     reconstructed_wav_sha256 = write_reconstructed_tracks(Path(directory), sent, received)
     return {
         "ua": ua_key,
@@ -393,19 +490,32 @@ def compare_results(
     """
     require(CANDIDATE_SHA_RE.fullmatch(candidate_sha) is not None, "candidate_sha must be the full 40-character hex commit SHA")
     require(set(captures.keys()) == set(UA_KEYS), "comparison results require both sipp and baresip captures")
+    call_id_sha256 = {}
+    pcap_sha256 = {}
+    for ua_key in UA_KEYS:
+        call_id_sha256[ua_key] = _require_identity_hash(
+            captures[ua_key]["call_id_sha256"], f"{ua_key} capture call_id_sha256",
+        ).lower()
+        pcap_sha256[ua_key] = _require_identity_hash(
+            captures[ua_key]["pcap_sha256"], f"{ua_key} capture pcap_sha256",
+        ).lower()
     require(
-        captures["sipp"]["call_id_sha256"] != captures["baresip"]["call_id_sha256"],
+        call_id_sha256["sipp"] != call_id_sha256["baresip"],
         "sipp and baresip captures must not share the same Call-ID (reused capture)",
     )
     require(
-        captures["sipp"]["pcap_sha256"] != captures["baresip"]["pcap_sha256"],
+        pcap_sha256["sipp"] != pcap_sha256["baresip"],
         "sipp and baresip captures must not share the same PCAP (reused capture)",
     )
     manifest = _load_manifest(bundle_dir)
-    summaries = {
-        ua_key: summarize_ua_capture(
+    # Validate both UAs' run reports and SIP/RTP traces before writing either one's
+    # reconstructed WAV tracks: a UA whose own capture validates fine must not already have
+    # its tracks written to disk by the time an invalid sibling capture is fixed and the
+    # same bundle directories are retried, since write_reconstructed_tracks refuses to
+    # overwrite an existing file.
+    validated = {
+        ua_key: _validate_ua_capture(
             ua_key,
-            data["directory"],
             data["rows"],
             data["call_id_sha256"],
             data["pcap_sha256"],
@@ -415,6 +525,16 @@ def compare_results(
         )
         for ua_key, data in captures.items()
     }
+    summaries = {}
+    for ua_key, data in captures.items():
+        validated_report, sent, received, trace = validated[ua_key]
+        reconstructed_wav_sha256 = write_reconstructed_tracks(Path(data["directory"]), sent, received)
+        summaries[ua_key] = {
+            "ua": ua_key,
+            "trace": trace,
+            "reconstructed_wav_sha256": reconstructed_wav_sha256,
+            **validated_report,
+        }
     return {
         "evidence_class": "sip_ua_comparison_result",
         "candidate_sha": candidate_sha,
