@@ -3,9 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime
 from typing import Any, Iterable, Mapping
 
-from .unblock_resolution import MERGED_RUNTIME_ACCEPTANCE_READY
+from .unblock_resolution import MERGED_RUNTIME_ACCEPTANCE_READY, acceptance_review_request_blocks_resume
 
 
 # Explicit Chair-only resume basis: the original review candidate's own CI has
@@ -89,6 +90,31 @@ def github_actions_run_id(url: Any, *, pr_url: str | None = None) -> int | None:
     return int(match[2])
 
 
+def _acceptance_review_blocks_retry(task: Mapping[str, Any], identity: dict[str, str]) -> bool:
+    request = task.get("acceptance_review_request")
+    if request is None:
+        return False
+    if acceptance_review_request_blocks_resume(request, identity):
+        return True
+    # This handoff is unmerged. Its missing merge SHA cannot by itself
+    # distinguish a historical resolution from a conflict in this generation.
+    fields = ("candidate_generation", "candidate_sha", "merge_sha", "reviewer", "request_id",
+              "requested_at", "requested_by", "reason", "evidence_ref", "resolved_at", "resolution")
+    if any(not isinstance(request.get(key), str) or not request[key].strip() for key in fields):
+        return True
+    if (request.get("task_id") != task["id"] or request["candidate_generation"] == identity["candidate_generation"]
+            or not _FULL_SHA.fullmatch(request["candidate_sha"]) or not _FULL_SHA.fullmatch(request["merge_sha"])
+            or request.get("reviewed_sha") != request["candidate_sha"]
+            or request.get("resolved_by") != request["reviewer"]):
+        return True
+    try:
+        requested = datetime.fromisoformat(request["requested_at"].replace("Z", "+00:00"))
+        resolved = datetime.fromisoformat(request["resolved_at"].replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    return requested.tzinfo is None or resolved.tzinfo is None or resolved < requested
+
+
 def retained_ci_retry(state: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
     """Only a failed, unmodified owner handoff awaiting CI, never an independent hold."""
     if task.get("status") != "in_progress" or task.get("ci_status") != "failure":
@@ -98,9 +124,11 @@ def retained_ci_retry(state: Mapping[str, Any], task: Mapping[str, Any]) -> bool
         return False
     if task.get("reviewed_sha") and task["reviewed_sha"] != identity["candidate_sha"]:
         return False
-    if task.get("mutates_canonical") is False or any(task.get(k) for k in (
+    if task.get("mutates_canonical") is False or _acceptance_review_blocks_retry(task, identity):
+        return False
+    if any(task.get(k) for k in (
         "external_gate", "waiting_for", "non_dispatchable", "dispatch_hold_reason",
-        "acceptance_review_request", "pending_review_decision", "review_decision_intent",
+        "pending_review_decision", "review_decision_intent",
     )) or open_task_blockers(state.get("blockers"), task["id"]):
         return False
     index = {row["id"]: row for row in state["tasks"]}

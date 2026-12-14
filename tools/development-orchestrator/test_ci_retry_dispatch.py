@@ -241,6 +241,80 @@ class RetryDispatchTest(unittest.TestCase):
         (workspace / "pending-fix").write_text("unfinished")
         self.assertFalse(self.poll())
 
+    def retry_after_acceptance_review(self, *, decline=False):
+        old = self.reviewed_candidate_on_disk(required_acceptance=["hosted"])
+        sha = old["candidate_sha"]
+        self.execute("reconcile-candidate", "Merged", CANDIDATE_HEAD_SHA=sha,
+                     CANDIDATE_CI_STATUS="success", MERGE_SHA=sha)
+        self.assertEqual(self.read()["status"], "acceptance")
+        snapshot = json.dumps(ai_status.acceptance_review_snapshot(self.read()))
+        self.execute("request-acceptance-review", "Verify finding", "report.txt", actor="Codex",
+                     run_id="request", ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot)
+        request_id = self.read()["acceptance_review_request"]["request_id"]
+        if decline:
+            self.execute("decline-acceptance-review", request_id, "No repair for this finding",
+                         actor="Codex2", run_id="decline", ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot)
+        self.execute("reopen", "Repair needed", actor="Codex2", run_id="reopen",
+                     ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot, ACCEPTANCE_REVIEW_REQUEST_ID=request_id)
+        history = self.read()["acceptance_review_request"]
+        self.assertEqual(history["state"], "declined" if decline else "reopened")
+        self.assertEqual(history["candidate_generation"], old["candidate_generation"])
+        owner = str(self.root / "owner")
+        self.git("-C", owner, "-c", "user.name=Owner", "-c", "user.email=owner@example.org",
+                 "commit", "-q", "--allow-empty", "-m", "New candidate")
+        new_sha = self.git("-C", owner, "rev-parse", "HEAD")
+        self.observation["headRefOid"] = self.run["head_sha"] = new_sha
+        self.execute("handoff", "Codex2", "Repair", actor="Codex", run_id="repair",
+                     CANDIDATE_SHA=new_sha, CANDIDATE_BRANCH="feature", PR_URL=URL)
+        handoff = self.read()["candidate_review_handoff"]
+        self.assertNotEqual(handoff["candidate_generation"], history["candidate_generation"])
+        self.execute("approve", "Reviewed repair", actor="Codex2", run_id="review-repair", REVIEWED_SHA=new_sha)
+        with mock.patch.dict(self.run, run_attempt=1, conclusion="failure"), \
+                mock.patch.dict(self.check, conclusion="FAILURE"):
+            self.assertTrue(self.poll())
+        self.assertEqual((self.read()["status"], self.read()["ci_status"]), ("in_progress", "failure"))
+        self.execute("start", "Check retry", actor="Codex", run_id="watch")
+        self.assertEqual(self.read()["candidate_review_handoff"], handoff)
+        self.assertTrue(self.poll())
+        task = self.read()
+        self.assertEqual((task["status"], task["ci_status"], task["reviewed_sha"]), ("integrating", "success", new_sha))
+        self.assertEqual(task["candidate_review_handoff"], handoff)
+        self.assertEqual(task["acceptance_review_request"], history)
+        self.assertNotIn("merge_sha", task)
+        self.assertNotIn("acceptance_evidence", task)
+
+    def test_earlier_reopened_acceptance_review_survives_as_history_only(self):
+        self.retry_after_acceptance_review()
+
+    def test_earlier_declined_acceptance_review_survives_as_history_only(self):
+        self.retry_after_acceptance_review(decline=True)
+
+    def test_pending_incomplete_or_current_acceptance_review_still_blocks(self):
+        self.task["reviewed_sha"] = SHA
+        history = dict(task_id="T", state="reopened", candidate_sha=SHA, reviewed_sha=SHA,
+                       candidate_generation="earlier", merge_sha="b" * 40, reviewer="Gemini",
+                       request_id="request", requested_at=NOW, requested_by="Codex", reason="Finding",
+                       evidence_ref="report", resolved_by="Gemini", resolved_at=NOW, resolution="Repair")
+        self.task["acceptance_review_request"] = history
+        # Even a same-SHA replacement has its own handoff generation.
+        write = self.reconcile()
+        write.assert_called_once()
+        for changes in [
+            dict(state="pending"), dict(state="unknown"), dict(task_id="OTHER"), dict(merge_sha="bad"),
+            dict(candidate_generation="generation"), dict(state="declined", candidate_generation="generation"),
+            dict(candidate_generation="generation", candidate_sha="c" * 40, reviewed_sha="c" * 40),
+            dict(reviewed_sha="d" * 40), dict(resolved_by="Codex"), dict(resolved_at="invalid"),
+            *({key: None} for key in history),
+        ]:
+            with self.subTest(changes=changes), mock.patch.dict(history, changes):
+                self.reconcile().assert_not_called()
+                write.call_args.kwargs["extra_env"]["OBSERVED_RETRY_SNAPSHOT"] = bus.claim_snapshot(self.task)
+                before = copy.deepcopy(self.board)
+                self.apply(write)
+                self.assertEqual(self.board, before)
+        with mock.patch.dict(self.task, candidate_review_handoff=None):
+            self.reconcile().assert_not_called()
+
     def test_unreviewed_retry_requires_independent_review(self):
         self.apply(self.reconcile())
         self.assertEqual(self.task["status"], "review")
