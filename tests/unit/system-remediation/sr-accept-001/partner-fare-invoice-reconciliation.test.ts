@@ -4,6 +4,8 @@ import { OpsDispatchEventsService } from "../../../../apps/api/src/common/ops-di
 import { InMemoryDocumentArtifactStore } from "../../../../apps/api/src/common/document-artifacts";
 import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { BillingSettlementService } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.service";
+import { MultiTaxiRepository } from "../../../../apps/api/src/modules/multi-taxi/multi-taxi.repository";
+import { OwnedMobilityRepository } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { OwnedMobilityTaskEventsService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
 import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { ServiceProductService } from "../../../../apps/api/src/modules/service-product/service-product.service";
@@ -21,11 +23,34 @@ import {
 // Evidence for SR-ACCEPT-001 hand-back (base 00e8c4d9c, PRs #3537/#3741
 // merged): createTenantBooking/completeDriverTask -> three actual orderId keys,
 // 110000 + 110000 + 0 = 220000 TWD minor; partner travel group is billed at
-// zero, invoice stays issued (not paid). Negative paths reject forged fare and
-// unavailable tariff. Regression: timed root vitest for this file + prior
-// same-order + apps/api owned-mobility: 3/3 files pass; root typecheck and
-// scoped eslint pass. Not tested: production PG join, payments, live acceptance,
+// zero, invoice stays issued; a successful empty ledger read is not_recorded,
+// not captured. Negative paths reject forged fare and unavailable tariff.
+// F1 (Codex2 review 27672583fa7c477eb9e98e96111ba61df23936f6):
+// old command had only groupCode; adding the planFareBasis readback assertion
+// alone failed (Vitest 4.1.4, 1 failed / 1 passed, line 304). The corrected
+// command carries the selected included_in_tour declaration. An unconfigured
+// payment dependency repro returned unavailable (1 failed/1 passed), not the
+// required not_recorded. Receipt now uses the real service and repositories
+// with only synthetic DB reads at the boundary.
+// Not tested: production PG join, payment transactions, live acceptance,
 // external geo/tariff, or hosted CI (candidate handoff triggers CI tracking).
+// Acceptance / review evidence (F1 review of #3936, 27672583f -> this candidate):
+// - F1/travel: buildPartnerTravelBookingDetails (partner-booking-form.ts) and
+//   PartnerBookingDetails (contracts/index.ts) use planFareBasis=included_in_tour;
+//   the createTenantBooking command/readback below fails without it (old red
+//   1/2), then preserves it with zero and null quote source/rule version.
+// - F1/payment: getPartnerOrderReceipt -> readOwnedOrderReceipt ->
+//   MultiTaxiRepository.findPassengerPayment. Missing dependency returned
+//   unavailable (old probe red 1/2); configured empty synthetic DB ledger
+//   returns not_recorded/null/null (new green); no payment write is simulated.
+// - Fare/authority: real createTenantBooking + completeDriverTask yield two
+//   110000 TWD fares, PRICING_AUTHORITY_FORBIDDEN and FARE_QUOTE_UNAVAILABLE.
+// - Per-order invoice: generateTenantInvoice from completed task/order join,
+//   exactly the three orderId keys once, amounts 110000+110000+0=220000.
+// - Local checks: timed Vitest 4.1.4 root 3 files/49 tests, API 4 files/248
+//   tests; TS 5.9.3 root/API, scoped ESLint/Prettier, diff --check.
+//   API TS required building missing local contracts/control-plane-auth dist.
+//   Not claimed: real PG/payment capture, hosted CI, external acceptance.
 const TENANT = "tenant-demo-001";
 // Asia/Taipei 11:00, outside the tariff's night surcharge window.
 const START = "2026-09-15T03:00:00.000Z";
@@ -212,6 +237,7 @@ function command(
             subtype: "travel_agency_transfer",
             groupCode: "synthetic-package",
             groupSize: 1,
+            planFareBasis: "included_in_tour" as const,
             itineraryLink: "https://example.test/package",
             rosterPassengers: ["Synthetic rider"],
             meetingPoint: "Synthetic pickup",
@@ -264,6 +290,65 @@ async function complete(
   return task;
 }
 
+// Attach actual read repositories only after creation/completion: the DB stub
+// simulates a persisted snapshot of those same live records and an empty
+// payment table, not a payment capture or a replacement receipt projection.
+async function readEmptyLedgerReceipt(
+  mobility: OwnedMobilityService,
+  orderId: string,
+) {
+  const order = mobility.getOrder(orderId);
+  const tasks = mobility.getDriverTasksForOrder(orderId);
+  const reads: string[] = [];
+  const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+    expect(values).toEqual([orderId]);
+    const rows = (data: unknown[]) => ({
+      rows: structuredClone(data),
+      rowCount: data.length,
+    });
+    if (
+      sql.replace(/\s+/g, " ").trim().startsWith("SELECT jsonb_build_object(")
+    ) {
+      reads.push("context");
+      return rows([
+        {
+          record: {
+            orders: [order],
+            dispatchJobs: tasks.map((task) =>
+              mobility.getDispatchJob(task.dispatchJobId),
+            ),
+            dispatchAssignments:
+              mobility.getDispatchAssignmentsForOrder(orderId),
+            driverTasks: tasks,
+            dispatchAttempts: [],
+            dispatchTraceLogs: [],
+            passengerDisclosureSnapshots: [],
+          },
+        },
+      ]);
+    }
+    if (sql.includes("FROM ops.phase1_owned_orders")) {
+      reads.push("order");
+      return rows([{ record: order }]);
+    }
+    if (sql.includes("FROM billing.multi_taxi_passenger_payments")) {
+      reads.push("payment");
+      return rows([]);
+    }
+    throw new Error(`Unexpected synthetic receipt DB read: ${sql}`);
+  });
+  const database = { isEnabled: () => true, query } as never;
+  const payments = new MultiTaxiRepository(database);
+  Reflect.set(
+    mobility,
+    "ownedMobilityRepository",
+    new OwnedMobilityRepository(database, payments),
+  );
+  Reflect.set(mobility, "multiTaxiRepository", payments);
+  const receipt = await mobility.getPartnerOrderReceipt(orderId);
+  return { receipt, reads };
+}
+
 afterEach(() => vi.useRealTimers());
 
 describe("SR-ACCEPT-001 synthetic fixed fare / partner settlement invoice reconciliation", () => {
@@ -300,8 +385,11 @@ describe("SR-ACCEPT-001 synthetic fixed fare / partner settlement invoice reconc
       if (subtype === "travel_agency_transfer") {
         expect(order.quotedFare).toMatchObject({ amountMinor: 0 });
         expect(order.quotedFareSource).toBeNull();
+        expect(order.quotedFareRuleVersion).toBeNull();
         expect(order.partnerBookingDetails).toMatchObject({
+          subtype: "travel_agency_transfer",
           groupCode: "synthetic-package",
+          planFareBasis: "included_in_tour",
         });
       } else {
         expect(order.quotedFare).toMatchObject({
@@ -348,11 +436,34 @@ describe("SR-ACCEPT-001 synthetic fixed fare / partner settlement invoice reconc
       currency: "TWD",
       amountMinor: records.reduce((sum, r) => sum + r.amountMinor, 0),
     });
-    expect(invoice.status).toBe("issued"); // not paid, even for the zero-value partner-paid line
+    expect(invoice.status).toBe("issued"); // invoice issuance is not payment evidence
+    const travelOrderId = records[2]!.orderId;
     expect(
-      invoice.lines.find((l) => l.orderId === records[2]!.orderId)?.amount
+      invoice.lines.find((l) => l.orderId === travelOrderId)?.amount
         .amountMinor,
     ).toBe(0);
+    // The formal read-only receipt separates zero quote/actual fare from an
+    // absent payment row. The configured repository must read the empty ledger;
+    // an unconfigured repository would return unavailable, not not_recorded.
+    const { receipt, reads } = await readEmptyLedgerReceipt(
+      mobility,
+      travelOrderId,
+    );
+    expect(receipt).toMatchObject({
+      orderId: travelOrderId,
+      orderStatus: "completed",
+      quotedFare: { currency: "TWD", amountMinor: 0 },
+      completion: {
+        taskId: mobility.getDriverTasksForOrder(travelOrderId)[0]!.taskId,
+        actualFare: { currency: "TWD", amountMinor: 0 },
+      },
+    });
+    expect(receipt.payment).toEqual({
+      availability: "not_recorded",
+      status: null,
+      amount: null,
+    });
+    expect(reads).toEqual(["order", "context", "payment"]);
   });
 
   it("rejects tenant-supplied price and unavailable published tariff on the real creation path", async () => {
