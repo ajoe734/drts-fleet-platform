@@ -104,7 +104,13 @@ export function createNativeToolCallExecutor(
       };
     }
 
+    const requireCurrentConnection = () => {
+      signal.throwIfAborted();
+      if (meta?.isConnectionCurrent?.() === false)
+        throw new Error("Provider connection changed during tool admission.");
+    };
     const { session } = await voiceApiClient.getSession(sessionId, signal);
+    requireCurrentConnection();
     const scopes: VoiceCapabilityScope[] = [
       "session_execute",
       scopeForVoiceTool(toolCall.name),
@@ -119,6 +125,10 @@ export function createNativeToolCallExecutor(
       },
       signal,
     );
+    requireCurrentConnection();
+    // Zero marks an unknown transport generation. Playback has its own fence.
+    const generation = meta?.providerConnectionGeneration ?? 0;
+    const hasGeneration = Number.isSafeInteger(generation) && generation > 0;
     // A new onset or ownership change during either await invalidates the
     // queued decision. Let the API reject the unproven call without consuming.
     const evidence =
@@ -126,6 +136,11 @@ export function createNativeToolCallExecutor(
       !meta?.confirmationSignal?.aborted
         ? meta.confirmationUtterance
         : undefined;
+    // A checked single-input confirmation keeps its own request binding,
+    // including Gemini's isolated decision on a separate socket.
+    const providerResponseId =
+      evidence?.providerResponseId ??
+      (hasGeneration ? meta?.providerResponseId : undefined);
     const confirmingWithEvidence = Boolean(
       evidence && meta?.confirmationSignal,
     );
@@ -151,10 +166,8 @@ export function createNativeToolCallExecutor(
                 ? []
                 : [...(meta?.sourceUtteranceRefs ?? [])],
             confirmationUtterance: evidence,
-            ...(evidence
-              ? { providerResponseId: evidence.providerResponseId }
-              : {}),
-            providerConnectionGeneration: meta?.playbackGeneration ?? 1,
+            ...(providerResponseId ? { providerResponseId } : {}),
+            providerConnectionGeneration: hasGeneration ? generation : 0,
             providerCallId: callId,
           }),
         },

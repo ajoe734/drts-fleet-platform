@@ -11,9 +11,11 @@ import {
   type VoiceResolvedLocation,
   type VoiceToolErrorCode,
   type VoiceToolExecutionResult,
+  verificationTargetSchema,
   voiceToolErrorCodeSchema,
 } from "@drts/contracts";
 import { ApiRequestError } from "../../common/api-envelope";
+import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import { GeoService } from "../geo/geo.service";
 import {
   VoiceLocationService,
@@ -698,14 +700,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const targetContactRef = args.target.contact_ref;
       const grants = await repo.listActiveIdentityGrants(sid);
       const matched = grants.find((g) => g.contactRef === targetContactRef);
-      const resolvedPhone = matched
+      const verifiedContact = matched
         ? await this.resolveVerifiedContactDestination(
             repo,
             sid,
             targetContactRef,
           )
         : null;
-      if (!matched || !resolvedPhone) {
+      if (!matched || !verifiedContact) {
         return this.rejected(
           "begin_identity_verification",
           "RESOURCE_NOT_ACCESSIBLE",
@@ -724,7 +726,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           corr,
         );
       }
-      destination = resolvedPhone;
+      destination = verifiedContact.phone;
     }
 
     const dbBacked =
@@ -953,7 +955,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           ? await this.domain.ownedMobility
               .listOrdersForRead(undefined, {
                 createdSince: new Date(
-                  Date.now() - DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS * 86_400_000,
+                  Date.now() -
+                    DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS * 86_400_000,
                 ),
               })
               .catch(() => [])
@@ -964,7 +967,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           resourceScopeId: context.claims.resourceScopeId,
           verifiedPhone: challenge.destination,
           purpose: challenge.purpose,
-          verifiedScopeFallback: context.verifiedCallScope?.resourceScope ?? null,
+          verifiedScopeFallback:
+            context.verifiedCallScope?.resourceScope ?? null,
           ...(this.domain?.ownedMobilityRepository
             ? { ownedMobilityRepository: this.domain.ownedMobilityRepository }
             : {}),
@@ -1234,13 +1238,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     repo: VoiceBookingRepository,
     sid: string,
     contactRef: string,
-  ): Promise<string | null> {
+    tx?: VoiceQueryExecutor,
+  ): Promise<{ phone: string; eventRef: string | null } | null> {
     const encryptionKey = resolveDialogueSnapshotEncryptionKey();
     const repoAny = repo as unknown as {
       listApplicationEvents?: VoiceBookingRepository["listApplicationEvents"];
     };
     if (encryptionKey && typeof repoAny.listApplicationEvents === "function") {
-      const events = await repoAny.listApplicationEvents(sid, 0);
+      const events = await repoAny.listApplicationEvents(sid, 0, tx);
       const matched = [...events]
         .reverse()
         .find(
@@ -1251,7 +1256,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const sealed = parseSealedEventPayload(
         matched?.publicProjection?.sealed_payload,
       );
-      if (sealed) {
+      if (matched && sealed) {
         try {
           const decrypted = decryptDialogueSnapshotContent(
             {
@@ -1263,16 +1268,21 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             (version) =>
               version === encryptionKey.version ? encryptionKey.key : null,
             `${sid}:${contactRef}`,
-          ) as { phone?: unknown };
-          if (typeof decrypted?.phone === "string" && decrypted.phone.trim()) {
-            return decrypted.phone;
+          ) as { contactRef?: unknown; phone?: unknown };
+          if (
+            decrypted?.contactRef === contactRef &&
+            typeof decrypted.phone === "string" &&
+            decrypted.phone.trim()
+          ) {
+            return { phone: decrypted.phone, eventRef: matched.eventRef };
           }
         } catch {
           return null;
         }
       }
     }
-    return getRepoVerifiedContactMap(repo).get(`${sid}:${contactRef}`) ?? null;
+    const phone = getRepoVerifiedContactMap(repo).get(`${sid}:${contactRef}`);
+    return phone ? { phone, eventRef: null } : null;
   }
 
   private async handleListBookings(
@@ -2227,6 +2237,49 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     );
   }
 
+  private async verifiedCallbackDestination(
+    repo: VoiceBookingRepository,
+    sid: string,
+    contactRef: string,
+    tx?: VoiceQueryExecutor,
+  ) {
+    const grants = await repo.listActiveIdentityGrants(
+      sid,
+      "callback_contact",
+      tx,
+    );
+    const grant = grants.find(
+      (g) =>
+        g.voiceSessionId === sid &&
+        g.purpose === "callback_contact" &&
+        g.actorRole === "callback_recipient" &&
+        g.contactRef === contactRef &&
+        !g.revokedAt &&
+        Date.parse(g.expiresAt) > Date.now(),
+    );
+    if (!grant?.maskedDestination) return null;
+    const destination = await this.resolveVerifiedContactDestination(
+      repo,
+      sid,
+      contactRef,
+      tx,
+    );
+    if (!destination?.eventRef) return null;
+    const { phone, eventRef } = destination;
+    if (
+      !verificationTargetSchema.safeParse({ kind: "claimed_contact", phone })
+        .success ||
+      maskPhone(phone) !== grant.maskedDestination
+    )
+      return null;
+    return {
+      phone,
+      eventRef,
+      grantRef: grant.grantRef,
+      maskedDestination: grant.maskedDestination,
+    };
+  }
+
   private async handlePrepareCallback(
     args: Extract<VoiceAgentToolCall, { name: "prepare_callback" }>["args"],
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
@@ -2240,11 +2293,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
-    const grants = await repo.listActiveIdentityGrants(
-      context.claims.voiceSessionId,
+    const sid = context.claims.voiceSessionId;
+    const destination = await this.verifiedCallbackDestination(
+      repo,
+      sid,
+      args.contact_ref,
     );
-    const contactGrant = grants.find((g) => g.contactRef === args.contact_ref);
-    if (!contactGrant) {
+    const contactVersion = destination
+      ? await this.booking!.contacts.getCallbackContactVersion(sid)
+      : null;
+    if (!destination || contactVersion === null) {
       return this.rejected(
         "prepare_callback",
         "IDENTITY_REQUIRED",
@@ -2275,10 +2333,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const replaceNote = args.replace_handoff_ref
       ? "並取消目前專員排隊等候"
       : "";
-    const authoritativeReadback = `請確認安排回撥至 ${contactGrant.maskedDestination ?? "已驗證聯絡方式"}，時段 ${args.callback_window}${replaceNote ? `，${replaceNote}` : ""}。確認後才會建立回撥工作。`;
+    const authoritativeReadback = `請確認安排回撥至 ${destination.maskedDestination}，時段 ${args.callback_window}${replaceNote ? `，${replaceNote}` : ""}。確認後才會建立回撥工作。`;
     const payload = {
       contactRef: args.contact_ref,
-      maskedDestination: contactGrant.maskedDestination,
+      // Pin the append-only verification event, even for numbers sharing a mask.
+      verificationEventRef: destination.eventRef,
+      contactVersion,
+      maskedDestination: destination.maskedDestination,
       callbackWindow: args.callback_window,
       pendingGoal: args.pending_goal,
       replaceHandoffRef: args.replace_handoff_ref ?? null,
@@ -2302,10 +2363,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       effect: "schedule_callback",
       resourceRefs: args.replace_handoff_ref ? [args.replace_handoff_ref] : [],
       payload,
-      payloadHash: hashPayload(payload),
+      payloadHash: computePayloadHash(payload),
       resourceVersions: {},
       policyVersion: "callback-v1",
-      identityGrantRef: contactGrant.grantRef,
+      identityGrantRef: destination.grantRef,
       locationEvidenceRefs: [],
       authoritativeReadback,
       readbackVersion: "v1",
@@ -2566,11 +2627,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   > {
     const repo = this.booking!.repository;
     const sid = context.claims.voiceSessionId;
-    const assertedCallerPhone =
-      (await this.booking?.sessionRepository
-        ?.findAssertedCallerPhone(sid)
-        .catch(() => null)) ?? null;
-
     if (proposal.effect === "create_booking") {
       if (!this.domain?.ownedMobility) {
         return {
@@ -2586,6 +2642,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           message: "Booking qualification service unavailable.",
         };
       }
+      const assertedCallerPhone =
+        (await this.booking?.sessionRepository
+          ?.findAssertedCallerPhone(sid)
+          .catch(() => null)) ?? null;
       if (!assertedCallerPhone) {
         return {
           ok: false,
@@ -3747,92 +3807,47 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       };
     }
 
-    // schedule_callback
-    if (!this.domain?.callbacks) {
+    // schedule_callback runs under the confirmation's voice.session lock.
+    const callbacks = this.domain?.callbacks;
+    if (!callbacks || !tx || proposal.effect !== "schedule_callback") {
       return {
         ok: false,
         errorCode: "CAPABILITY_UNAVAILABLE",
-        message: "VoiceCallbackService unavailable.",
+        message: "Transactional callback creation unavailable.",
       };
     }
-    const resolvedContactPhone = proposal.payload.contactRef
-      ? await this.resolveVerifiedContactDestination(
-          repo,
-          sid,
-          String(proposal.payload.contactRef),
-        )
-      : null;
-    const dialablePhone =
-      resolvedContactPhone ??
-      assertedCallerPhone ??
-      (proposal.payload.contactPhone
-        ? String(proposal.payload.contactPhone)
-        : null);
-    if (!dialablePhone) {
+    const {
+      contactRef,
+      contactVersion,
+      maskedDestination,
+      verificationEventRef,
+    } = proposal.payload;
+    const destination =
+      typeof contactRef === "string"
+        ? await this.verifiedCallbackDestination(repo, sid, contactRef, tx)
+        : null;
+    if (
+      !destination ||
+      proposal.confirmationPurpose !== "schedule_callback" ||
+      destination.grantRef !== proposal.identityGrantRef ||
+      destination.eventRef !== verificationEventRef ||
+      maskPhone(destination.phone) !== maskedDestination ||
+      typeof contactVersion !== "number" ||
+      computePayloadHash(proposal.payload) !== proposal.payloadHash
+    ) {
       return {
         ok: false,
         errorCode: "IDENTITY_REQUIRED",
-        message: "Dialable verified callback phone number is unavailable.",
+        message:
+          "Verify the callback destination and prepare a new confirmation.",
       };
     }
     const replaceHandoffRef = proposal.payload.replaceHandoffRef
       ? String(proposal.payload.replaceHandoffRef)
       : null;
-    if (replaceHandoffRef && this.domain?.handoffService) {
-      const cancelled = await this.domain.handoffService.cancelHandoff({
-        voiceSessionId: sid,
-        handoffRef: replaceHandoffRef,
-        expectedLeaseEpoch: context.claims.leaseEpoch,
-        ...(tx !== undefined ? { executor: tx as never } : {}),
-      });
-      if (!cancelled.ok) {
-        return {
-          ok: false,
-          errorCode: cancelled.errorCode,
-          message: cancelled.message,
-        };
-      }
-    }
-    const contactsAny = this.booking?.contacts as unknown as
-      | {
-          getEffectiveContactsDurable?: VoiceContactService["getEffectiveContactsDurable"];
-        }
-      | undefined;
-    const effectiveContacts =
-      typeof contactsAny?.getEffectiveContactsDurable === "function"
-        ? await contactsAny
-            .getEffectiveContactsDurable(sid, tx as never)
-            .catch(() => null)
-        : null;
-    const contactBindingFields =
-      effectiveContacts &&
-      effectiveContacts.callbackRecipientRevisionNumber != null &&
-      effectiveContacts.callbackRecipientConsentRef
-        ? {
-            contactRevisionNumber:
-              effectiveContacts.callbackRecipientRevisionNumber,
-            consentRef: effectiveContacts.callbackRecipientConsentRef,
-          }
-        : {
-            consentRef: confirmationId,
-          };
     const parsedSchedule = parseCallbackWindowSchedule(
       proposal.payload.callbackWindow,
     );
-    const callbacksAny = this.domain.callbacks as unknown as {
-      isDbBacked?: () => boolean;
-      databaseService?: { isEnabled?: () => boolean };
-      createCallbackDurable?: (
-        input: Parameters<VoiceCallbackService["createCallbackDurable"]>[0],
-        executor?: Parameters<VoiceCallbackService["createCallbackDurable"]>[1],
-      ) => ReturnType<VoiceCallbackService["createCallbackDurable"]>;
-      createCallback?: VoiceCallbackService["createCallback"];
-    };
-    const canUseDurable =
-      typeof callbacksAny.createCallbackDurable === "function" &&
-      (callbacksAny.isDbBacked?.() === true ||
-        callbacksAny.databaseService?.isEnabled?.() === true ||
-        typeof callbacksAny.createCallback !== "function");
     const callbackReason = proposal.payload.callbackWindow
       ? `${String(proposal.payload.pendingGoal ?? "voice_callback")} (${String(proposal.payload.callbackWindow)})`
       : String(proposal.payload.pendingGoal ?? "voice_callback");
@@ -3840,35 +3855,50 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       task: { taskId: string };
     };
     try {
-      createdCallback = canUseDurable
-        ? await callbacksAny.createCallbackDurable!(
-            {
-              voiceSessionId: sid,
-              resourceScopeId: context.claims.resourceScopeId,
-              actionKey: `${sid}:create_callback:${proposal.operationRef}`,
-              ...contactBindingFields,
-              consentSnapshotHash: hashPayload(proposal.payload),
-              contactPhoneEncrypted: dialablePhone,
-              reason: callbackReason,
-              scheduledAt: parsedSchedule.scheduledAt,
-              dueAt: parsedSchedule.dueAt,
-            },
-            tx !== undefined ? (tx as never) : undefined,
-          )
-        : await this.domain.callbacks.createCallback({
-            voiceSessionId: sid,
-            resourceScopeId: context.claims.resourceScopeId,
-            brandId,
-            callId,
-            contactPhone: dialablePhone,
-            consentRef: contactBindingFields.consentRef,
-            reason: callbackReason,
-            actionSuffix: proposal.operationRef,
-            ...(parsedSchedule.scheduledAt
-              ? { scheduledAt: parsedSchedule.scheduledAt }
-              : {}),
-            ...(parsedSchedule.dueAt ? { dueAt: parsedSchedule.dueAt } : {}),
-          });
+      const binding =
+        await this.booking!.contacts.bindConfirmedCallbackRecipient(
+          sid,
+          contactVersion,
+          destination.phone,
+          confirmationId,
+          tx,
+        );
+      if (replaceHandoffRef) {
+        if (!this.domain?.handoffService) {
+          return {
+            ok: false,
+            errorCode: "CAPABILITY_UNAVAILABLE",
+            message: "Handoff replacement unavailable.",
+          };
+        }
+        const cancelled = await this.domain.handoffService.cancelHandoff({
+          voiceSessionId: sid,
+          handoffRef: replaceHandoffRef,
+          expectedLeaseEpoch: context.claims.leaseEpoch,
+          executor: tx,
+        });
+        if (!cancelled.ok) {
+          return {
+            ok: false,
+            errorCode: cancelled.errorCode,
+            message: cancelled.message,
+          };
+        }
+      }
+      createdCallback = await callbacks.createCallbackDurable(
+        {
+          voiceSessionId: sid,
+          resourceScopeId: context.claims.resourceScopeId,
+          actionKey: `${sid}:create_callback:${proposal.operationRef}`,
+          ...binding,
+          verifiedContactPhone: destination.phone,
+          consentSnapshotHash: proposal.payloadHash,
+          reason: callbackReason,
+          scheduledAt: parsedSchedule.scheduledAt,
+          dueAt: parsedSchedule.dueAt,
+        },
+        tx,
+      );
     } catch (err) {
       if (err instanceof ApiRequestError) {
         return {

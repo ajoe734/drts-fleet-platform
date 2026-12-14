@@ -1,3 +1,4 @@
+import { createCallbackFixture } from "../voice-r03-callback-recipient-20261210/callback-fixture";
 import { captureR03CallerEvidence } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import { randomBytes } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
@@ -7,10 +8,8 @@ import type {
   VoiceCapabilityTokenClaims,
 } from "@drts/contracts";
 import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
-import { VoiceCallbackService } from "../../../apps/api/src/modules/voice-booking/voice-callback.service";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
-import { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 
 const SID = "11111111-1111-4111-8111-111111111111";
@@ -1027,235 +1026,67 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
   });
 
   it("F08: forwards outer transaction executor through cancelHandoff and createCallbackDurable to avoid nested session lock timeout", async () => {
-    const outerClientQueries: string[] = [];
-    const callbackRow = (params?: unknown[]) => ({
-      task_id: "cb_shared_tx_1",
-      voice_session_id: SID,
-      resource_scope_id: SCOPE_ID,
-      contact_phone_encrypted: "0912345678",
-      contact_phone_lookup_token: null,
-      consent_snapshot_hash: "hash",
-      reason: "callback",
-      priority: "normal",
-      scheduled_at: null,
-      due_at: new Date(Date.now() + 3_600_000),
-      status: "pending",
-      owner_claim_lease: null,
-      assigned_operator_id: null,
-      claim_expires_at: null,
-      version: 1,
-      attempt_count: 0,
-      max_attempts: 3,
-      last_outcome: null,
-      create_action_key: params?.[10] ?? "act",
-      create_command_id: "cmd_1",
-      create_payload_hash: "ph",
-      created_at: new Date(),
-      updated_at: new Date(),
-      closed_at: null,
+    const h = await createCallbackFixture({
+      claims: makeClaims(),
+      callId: CALL_ID,
     });
-    const outerTx = {
-      query: vi.fn(async (sql: string, params?: unknown[]) => {
-        outerClientQueries.push(sql);
-        if (sql.includes("WHERE create_action_key =")) {
-          return { rows: [] };
-        }
-        if (
-          sql.includes("INSERT INTO voice.callback_task") ||
-          sql.includes("WHERE t.task_id =")
-        ) {
-          return { rows: [callbackRow(params)] };
-        }
-        if (sql.includes("FROM voice.session s")) {
-          return {
-            rows: [
-              {
-                call_id: CALL_ID,
-                brand_id: "brand_1",
-                bound_order_id: null,
-                resource_type: null,
-                resource_ref: null,
-              },
-            ],
-          };
-        }
-        return { rows: [] };
-      }),
-    };
-    const dbConnect = vi.fn(async () => {
-      throw new Error(
-        "Should not acquire a second connection when outer tx is provided",
-      );
+    const handoffRef = await h.requestHandoff();
+    const contactRef = await h.verify();
+    const prep = await h.execute({
+      name: "prepare_callback",
+      args: {
+        contact_ref: contactRef,
+        callback_window: "2026-12-10T10:00:00+08:00",
+        pending_goal: "專員回撥",
+        replace_handoff_ref: handoffRef,
+      },
     });
-    const fakeDb = {
-      isEnabled: () => true,
-      connect: dbConnect,
-      query: outerTx.query,
-    };
-    const fakeSessionRepo = {
-      findSessionById: vi.fn(async (_sid: string, exec?: unknown) => ({
-        voiceSessionId: SID,
-        callId: CALL_ID,
-        resourceScopeId: SCOPE_ID,
-        leaseEpoch: 1,
-        sessionVersion: 1,
-        executorUsed: exec === outerTx,
-      })),
-      casUpdateSessionControl: vi.fn(async () => ({
-        voiceSessionId: SID,
-        sessionVersion: 2,
-      })),
-      getLatestCallbackTaskContactBinding: vi.fn(async () => null),
-    };
-    const queueService = {
-      getHandoffItem: vi.fn(async () => ({
-        handoffId: "ho_1",
-        voiceSessionId: SID,
-        status: "queued",
-        handoffStatus: "queued",
-      })),
-      mutateItemWith: vi.fn(
-        async (
-          _id: string,
-          fn: (
-            item: Record<string, unknown>,
-            exec?: unknown,
-          ) => Promise<{ result: unknown }>,
-          executor?: unknown,
-        ) => {
-          expect(executor).toBe(outerTx);
-          const out = await fn(
-            {
-              handoffId: "ho_1",
-              voiceSessionId: SID,
-              status: "queued",
-              handoffStatus: "queued",
-            },
-            executor,
-          );
-          return out.result;
-        },
-      ),
-    };
-    const handoffService = new VoiceHandoffService(
-      fakeSessionRepo as never,
-      {} as never,
-      {} as never,
-      queueService as never,
-    );
-    const callbackService = new VoiceCallbackService(
-      fakeSessionRepo as never,
-      fakeDb as never,
-    );
-
-    const cancelSpy = vi.spyOn(handoffService, "cancelHandoff");
-    const durableSpy = vi.spyOn(callbackService, "createCallbackDurable");
-
-    const proposals = new Map<string, Record<string, unknown>>();
-    const repo = {
-      findSessionById: vi.fn(async () => ({
-        voiceSessionId: SID,
-        callId: CALL_ID,
-      })),
-      createOrGetTaskIntent: vi.fn(async () => ({ intentId: "int_cb_1" })),
-      createProposal: vi.fn(async (input: Record<string, unknown>) => {
-        const p = { proposalId: "pid_cb_1", status: "prepared", ...input };
-        proposals.set(String(input.proposalRef), p);
-        return p;
-      }),
-      listActiveIdentityGrants: vi.fn(async () => [
-        {
-          grantRef: "grant_cb",
-          purpose: "callback_contact",
-          contactRef: "cref_1",
-          maskedDestination: "0912***678",
-        },
-      ]),
-      bindIntentResource: vi.fn(async () => undefined),
-      upsertCallResourceLink: vi.fn(
-        async (input: Record<string, unknown>) => input,
-      ),
-      appendApplicationEvent: vi.fn(async (ev: Record<string, unknown>) => ev),
-    };
-
-    const ports = new VoiceDomainToolPorts(
-      new VoiceHandoffToolPorts(repo as never, handoffService),
-      undefined,
-      undefined,
-      {
-        sessions: {} as never,
-        sessionRepository: {
-          findAssertedCallerPhone: vi.fn(async () => "0912345678"),
-        } as never,
-        contacts: {} as never,
-        repository: repo as never,
-        drafts: {} as never,
-        confirmation: {
-          respondToProposalConfirmation: vi.fn(async (input) => {
-            const p = proposals.get(input.proposalRef)!;
-            const out = await input.onConfirmed?.(outerTx, p, "conf_cb_1");
-            return {
-              ok: true as const,
-              status: "accepted" as const,
-              confirmationId: "conf_cb_1",
-              proposal: p,
-              executionResult: out,
-            };
-          }),
-        } as never,
-        credential: "cred",
-      },
-      undefined,
-      undefined,
-      {
-        callbacks: callbackService,
-        handoffService,
-      },
-    );
-
-    const prep = await ports.executeToolCall(
-      {
-        name: "prepare_callback",
-        args: {
-          contact_ref: "cref_1",
-          callback_window: "2026-12-10T10:00:00+08:00",
-          pending_goal: "專員回撥",
-          replace_handoff_ref: "ho_1",
-        },
-      },
-      makeCtx("f08_prep"),
-    );
     expect(prep.outcome).toBe("ok");
-
-    const commit = await ports.executeToolCall(
-      {
-        name: "respond_to_confirmation",
-        args: {
-          proposal_ref: String(prep.data.proposal_ref),
-          decision: "confirm",
-        },
-      },
-      makeCtx("f08_commit"),
-    );
+    const confirm = await h.present(String(prep.data.proposal_ref));
+    const cancelSpy = vi.spyOn(h.handoffService, "cancelHandoff");
+    const durableSpy = vi.spyOn(h.callbacks, "createCallbackDurable");
+    const mutateSpy = vi.spyOn(h.queue, "mutateItemWith");
+    const bind = vi.spyOn(h.contacts, "bindConfirmedCallbackRecipient");
+    const query = vi.spyOn(h.db, "query");
+    const connect = vi.spyOn(h.db, "connect");
+    const commit = await confirm();
     expect(commit.outcome).toBe("ok");
-    expect(commit.data.callback_ref).toBe("cb_shared_tx_1");
-    expect(dbConnect).not.toHaveBeenCalled();
+    expect(h.tasks).toHaveLength(1);
+    expect(commit.data.callback_ref).toBe(h.tasks[0]!.task_id);
+    // The completed application event starts a separate transaction AFTER
+    // confirmation commits. No second connection while the session is locked.
+    const statements = query.mock.calls.map(([sql]) => sql);
+    const committed = statements.indexOf("COMMIT");
+    expect(committed).toBeGreaterThan(0);
+    const beforeCommit = query.mock.invocationCallOrder[committed]!;
+    expect(
+      connect.mock.invocationCallOrder.filter((n) => n < beforeCommit),
+    ).toHaveLength(1);
+    const outerTx = await connect.mock.results[0]!.value;
+    expect(bind.mock.calls[0]?.[4]).toBe(outerTx);
+    expect(cancelSpy.mock.calls[0]?.[0].executor).toBe(outerTx);
+    expect(durableSpy.mock.calls[0]?.[1]).toBe(outerTx);
     expect(cancelSpy).toHaveBeenCalledWith(
       expect.objectContaining({ executor: outerTx }),
     );
-    expect(durableSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ voiceSessionId: SID }),
+    expect(mutateSpy).toHaveBeenCalledWith(
+      handoffRef,
+      expect.any(Function),
       outerTx,
     );
-    expect(
-      outerClientQueries.some((q) =>
-        q.includes("SAVEPOINT voice_callback_create"),
-      ),
-    ).toBe(true);
-    expect(
-      outerClientQueries.some((q) =>
-        q.includes("RELEASE SAVEPOINT voice_callback_create"),
-      ),
-    ).toBe(true);
+    expect(durableSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        voiceSessionId: SID,
+        verifiedContactPhone: "0912345678",
+        consentRef: h.getConfirmations()[0]!.confirmationId,
+      }),
+      outerTx,
+    );
+    expect(statements.slice(0, committed)).toEqual(
+      expect.arrayContaining([
+        "SAVEPOINT voice_callback_create",
+        "RELEASE SAVEPOINT voice_callback_create",
+      ]),
+    );
   });
 });
