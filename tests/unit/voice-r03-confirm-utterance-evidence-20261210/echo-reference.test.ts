@@ -482,7 +482,7 @@ describe("per-playback G.711 confirmation echo reference", () => {
     next.set(prompt);
     next.set(prompt, next.length - prompt.length);
     const previous = next.slice();
-    const changed = followUpAudio().slice(0, frame);
+    const changed = signal(frame, 881, 1499);
     previous.set(changed, 12000);
     const ref = new ConfirmationEchoReference([previous]);
     try {
