@@ -236,7 +236,7 @@ def _release_dead_initializing_lock(
     return True, f"released dead initializing lock after {age / 3600.0:.1f}h"
 
 
-def _worktree_archive_root(settings: dict[str, Any]) -> Path:
+def _worktree_archive_root(settings: dict[str, Any], *, create: bool = False) -> Path:
     raw_value = settings.get("archive_root")
     if raw_value:
         root = Path(str(raw_value)).expanduser()
@@ -244,7 +244,11 @@ def _worktree_archive_root(settings: dict[str, Any]) -> Path:
         root = Path(tempfile.gettempdir()) / f"{REPO_ROOT.name}-worktree-archive"
     if not root.is_absolute():
         root = Path(tempfile.gettempdir()) / root
-    return root.resolve()
+    # Non-strict resolution can silently collapse "loop/.." to an unrelated
+    # parent. Only the writer may create a missing root, before resolving it.
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
+    return root.resolve(strict=True)
 
 
 def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
@@ -348,8 +352,7 @@ def _resolve_archive_path(path: Path) -> Path:
 
 def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[Path | None, list[str]]:
     try:
-        archive_root = _worktree_archive_root(settings)
-        archive_root.mkdir(parents=True, exist_ok=True)
+        archive_root = _worktree_archive_root(settings, create=True)
     except (OSError, RuntimeError, ValueError) as exc:
         return None, [f"archive root unavailable: {exc}"]
 
@@ -492,11 +495,10 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
         return [f"{len(missed)} untracked paths not archived ({missed[0]['reason']})"]
 
     manifest["copied_bytes"] = copied_bytes
+    manifest_path = archive_dir / "manifest.json"
+    manifest_text = json.dumps(manifest, ensure_ascii=True, indent=2) + "\n"
     try:
-        (archive_dir / "manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=True, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        manifest_path.write_text(manifest_text, encoding="utf-8")
     except OSError as exc:
         return [f"manifest.json: {exc}"]
 
@@ -511,6 +513,9 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
                 return [f"untracked path differs from archive: {name!r}"]
         except OSError as exc:
             return [f"cannot verify untracked path {name!r}: {exc}"]
+    # Symlink targets are recoverable only from this file.
+    if manifest_path.read_text(encoding="utf-8") != manifest_text:
+        return ["manifest.json differs from the recorded archive"]
     return warnings
 
 
