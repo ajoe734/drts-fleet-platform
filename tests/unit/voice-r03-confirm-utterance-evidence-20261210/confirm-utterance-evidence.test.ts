@@ -2648,7 +2648,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
 
     function createControllerLifecycleFixture(options?: {
       player?: Parameters<typeof createR03Bridge>[2];
-      onLock?: () => Promise<void>;
+      onLock?: (sql: string) => Promise<void>;
       onRespondCommitted?: (controls: {
         req: ReturnType<typeof createHttpMocks>["req"];
         res: ReturnType<typeof createHttpMocks>["res"];
@@ -2680,6 +2680,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         }
       ).repository;
       let committedCallbackId: string | null = null;
+      let transaction: Promise<unknown> | undefined;
       const origWithTx = baseRepo.withTransaction.bind(baseRepo);
       const repoRecord = baseRepo as unknown as Record<string, unknown>;
       repoRecord.withTransaction = async <T>(
@@ -2688,8 +2689,13 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         origWithTx(async (tx) => {
           const wrappedTx = {
             query: async (sql: string, params?: unknown[]) => {
-              if (sql.includes("FOR UPDATE") && options?.onLock) {
-                await options.onLock();
+              // A write also has to acquire the row lock if no locking read
+              // preceded it. Block the first attempt, as PostgreSQL would.
+              if (
+                sql.includes("FOR UPDATE") ||
+                sql.includes("SET state = 'consumed'")
+              ) {
+                await options?.onLock?.(sql);
               }
               if (
                 sql.includes("FROM voice.confirmation") &&
@@ -2735,7 +2741,8 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
               return tx.query(sql, params);
             },
           };
-          return fn(wrappedTx as never);
+          transaction = fn(wrappedTx as never);
+          return transaction;
         }) as Promise<T>;
       repoRecord.findResourceScopeById = async (scopeId: string) =>
         scopeId === SCOPE_ID
@@ -2881,6 +2888,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         controller,
         bridge,
         trackedControls,
+        transaction: () => transaction,
         callbackCount: () => callbackTasks.size,
         listenerTotal: () =>
           trackedControls.reduce(
@@ -3032,9 +3040,14 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       }
     });
 
-    it.each(["onset", "provider_onset", "ended"] as const)(
-      "revokes in-flight confirmation waiting on SELECT ... FOR UPDATE when %s aborts HTTP lifecycle, with zero mutations and clean listeners",
-      async (trigger) => {
+    it.each(
+      ["onset", "provider_onset", "ended"].flatMap((trigger) => [
+        [trigger, "session"],
+        [trigger, "confirmation"],
+      ]),
+    )(
+      "revokes in-flight confirmation waiting on SELECT ... FOR UPDATE when %s aborts HTTP lifecycle, with zero mutations and clean listeners (voice.%s)",
+      async (trigger, target) => {
         let lockActive = false;
         let lockEntered!: () => void;
         const enteredLock = new Promise<void>((resolve) => {
@@ -3044,28 +3057,20 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         const lockGate = new Promise<void>((resolve) => {
           releaseLock = resolve;
         });
-        let backgroundTxSettled: Promise<void> | undefined;
-
+        let blockedSql = "";
+        let httpSignal: AbortSignal | undefined;
         const f = createControllerLifecycleFixture({
-          onLock: async () => {
-            if (lockActive) {
+          onLock: async (sql) => {
+            if (lockActive && sql.includes(`voice.${target}`)) {
+              blockedSql = sql;
               lockEntered();
               await lockGate;
             }
           },
-          fetchHandler: async ({ rawReq, deliver }) => {
+          fetchHandler: async ({ rawReq, signal, deliver }) => {
             const parsed = voiceToolExecutionRequestSchema.parse(rawReq);
-            if (
-              parsed.toolCall.name === "respond_to_confirmation" &&
-              lockActive
-            ) {
-              const p = deliver();
-              backgroundTxSettled = p.then(
-                () => undefined,
-                () => undefined,
-              );
-              return Response.json(await p);
-            }
+            if (parsed.toolCall.name === "respond_to_confirmation")
+              httpSignal = signal;
             return Response.json(await deliver());
           },
         });
@@ -3085,6 +3090,12 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
             args: { proposal_ref: "prop_r03_1", decision: "confirm" },
           });
           await enteredLock;
+          const transaction = f.transaction();
+          expect(f.stack.getConfirmations()[0]?.state).toBe("awaiting_answer");
+          expect(f.stack.getProposal("prop_r03_1")?.status).toBe(
+            "awaiting_confirmation",
+          );
+          expect(f.callbackCount()).toBe(0);
 
           if (trigger === "onset") {
             f.bridge.speech(329);
@@ -3107,9 +3118,17 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
             error_code: "OPERATION_PENDING",
           });
 
+          expect(f.bridge.requests[0]?.signal.aborted).toBe(true);
+          expect(httpSignal?.aborted).toBe(true);
           lockActive = false;
           releaseLock();
-          await backgroundTxSettled;
+          // The gateway may have already returned voice_aborted. Await the
+          // service transaction itself before inspecting the side effects.
+          expect(await transaction).toMatchObject({
+            ok: false,
+            errorCode: "NEWER_INPUT_PENDING",
+          });
+          expect(blockedSql).toContain("FOR UPDATE");
 
           expect(f.stack.getConfirmations()[0]?.state).toBe("awaiting_answer");
           expect(f.stack.getProposal("prop_r03_1")?.status).toBe(

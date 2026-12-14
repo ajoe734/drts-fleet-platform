@@ -1442,56 +1442,66 @@ describe.skipIf(!connectionString)(
       expect(f.listenerTotal()).toBe(0);
     });
 
-    it.each(["onset", "provider_onset", "ended"] as const)(
-      "revokes confirmation blocked on real PG SELECT ... FOR UPDATE when %s disconnects HTTP lifecycle, with zero mutations",
-      async (trigger) => {
-        let holdLock = false;
-        let deliverySettled: Promise<void> | undefined;
-        const f = await controllerFixture(async ({ reqBody, deliver }) => {
-          if (reqBody.toolCall.name === "respond_to_confirmation" && holdLock) {
-            const p = deliver();
-            deliverySettled = p.then(
-              () => undefined,
-              () => undefined,
-            );
-            return Response.json(await p);
-          }
-          return Response.json(await deliver());
-        });
+    it.each(
+      ["onset", "provider_onset", "ended"].flatMap((trigger) => [
+        [trigger, "session"],
+        [trigger, "confirmation"],
+      ]),
+    )(
+      "revokes confirmation blocked on real PG SELECT ... FOR UPDATE when %s disconnects HTTP lifecycle, with zero mutations (voice.%s)",
+      async (trigger, target) => {
+        let httpSignal: AbortSignal | undefined;
+        const f = await controllerFixture(
+          async ({ reqBody, signal, deliver }) => {
+            if (reqBody.toolCall.name === "respond_to_confirmation")
+              httpSignal = signal;
+            return Response.json(await deliver());
+          },
+        );
         await f.present();
         f.bridge.speech();
         f.bridge.silence();
 
         const lockClient = await pool.connect();
         let rolledBack = false;
+        let waiter: { pid: number; query: string; started: string } | undefined;
         try {
           await lockClient.query("BEGIN");
-          await lockClient.query(
-            "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+          const locked = await lockClient.query<{ holder: number }>(
+            target === "session"
+              ? "SELECT pg_backend_pid() AS holder FROM voice.session WHERE voice_session_id = $1 FOR UPDATE"
+              : "SELECT pg_backend_pid() AS holder FROM voice.confirmation WHERE voice_session_id = $1 AND state = 'awaiting_answer' FOR UPDATE",
             [f.sid],
           );
-
-          holdLock = true;
+          expect(locked.rowCount).toBe(1);
           const pendingRespond = f.respond();
 
-          let sawLockWait = false;
-          const deadline = Date.now() + 5_000;
+          const deadline = Date.now() + 4_000;
           while (Date.now() < deadline) {
-            const waiting = await pool.query<{ count: string }>(
-              `SELECT count(*)::text AS count
-               FROM pg_stat_activity
+            const waiting = await pool.query<{
+              pid: number;
+              query: string;
+              started: string;
+            }>(
+              `SELECT pid, query, xact_start::text AS started FROM pg_stat_activity
                WHERE datname = current_database()
-                 AND pid <> pg_backend_pid()
                  AND wait_event_type = 'Lock'
-                 AND query LIKE '%voice.session%'`,
+                 AND $1::int = ANY(pg_blocking_pids(pid))
+                 AND query LIKE $2`,
+              [locked.rows[0]!.holder, `%voice.${target}%`],
             );
-            if (Number(waiting.rows[0]?.count ?? 0) > 0) {
-              sawLockWait = true;
-              break;
-            }
+            waiter = waiting.rows[0];
+            if (waiter) break;
             await new Promise((r) => setTimeout(r, 25));
           }
-          expect(sawLockWait).toBe(true);
+          expect(waiter).toBeDefined();
+          expect(
+            (await repository.findActiveSessionConfirmation(f.sid))?.state,
+          ).toBe("awaiting_answer");
+          expect(
+            (await repository.findProposalByRef(f.p.proposalRef))?.status,
+          ).toBe("awaiting_confirmation");
+          expect(await f.count()).toBe(0);
 
           if (trigger === "onset") {
             f.bridge.speech(329);
@@ -1514,22 +1524,30 @@ describe.skipIf(!connectionString)(
             error_code: "OPERATION_PENDING",
           });
 
-          holdLock = false;
+          expect(f.bridge.requests[0]?.signal.aborted).toBe(true);
+          expect(httpSignal?.aborted).toBe(true);
           await lockClient.query("ROLLBACK");
           rolledBack = true;
         } finally {
-          holdLock = false;
           if (!rolledBack) {
             await lockClient.query("ROLLBACK").catch(() => undefined);
           }
           lockClient.release();
         }
 
-        await deliverySettled;
-        await pool.query(
-          "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
-          [f.sid],
-        );
+        // HTTP may settle before the service releases its locks. Observe
+        // this exact transaction from another connection through completion.
+        const deadline = Date.now() + 5_000;
+        while (true) {
+          const active = await pool.query(
+            "SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND xact_start = $2::timestamptz",
+            [waiter!.pid, waiter!.started],
+          );
+          if (!active.rowCount) break;
+          expect(Date.now()).toBeLessThan(deadline);
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        expect(waiter!.query).toContain("FOR UPDATE");
 
         expect(
           (await repository.findActiveSessionConfirmation(f.sid))?.state,
