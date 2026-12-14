@@ -76,19 +76,25 @@
  * its own to surface a problem.
  *
  * `createNativeToolEvidenceCollector` (and `createNativeToolEvidenceConnection`,
- * which is built on it) closes over this: every call into
- * `projectNativeToolEvidenceEvent` happens inside its own `try/catch`,
- * *inside* this module's own callback, before the exception can reach
- * either of those two outer, unrelated catch clauses. A failure here is
- * recorded in the returned `failures` array (the full de-identified
- * `NativeProviderObservation` that failed, plus the `Error`) instead of
- * being thrown past this module's boundary or dropped. A caller that reads
- * `events` without also checking `failures.length === 0` has not seen the
- * whole stream: `events.length` alone cannot distinguish "this connection
- * emitted no further tool activity" from "N observations silently failed
- * to project." COMPOSE (or any consumer assembling a full
- * `observed.provider.events` timeline from this output) must treat a
- * non-empty `failures` as incomplete evidence, never as a partial pass.
+ * which is built on it) closes over this: calling `clock()` and calling
+ * `projectNativeToolEvidenceEvent` each happen inside their own `try/catch`,
+ * *inside* this module's own callback, before either exception can reach
+ * either of those two outer, unrelated catch clauses -- and neither `catch`
+ * reads, converts, or retains whatever was thrown (a clock can throw any
+ * value, including one that cannot even be converted to a string, or an
+ * `Error` carrying caller-supplied extra fields this module has no business
+ * repeating into evidence). A failure here is recorded in the returned
+ * `failures` array as the full de-identified `NativeProviderObservation`
+ * that failed, plus a fixed `reason` classification (see
+ * `NativeToolEvidenceCollectionFailureReason`) -- never the thrown value
+ * itself -- instead of being thrown past this module's boundary or dropped.
+ * A caller that reads `events` without also checking `failures.length ===
+ * 0` has not seen the whole stream: `events.length` alone cannot
+ * distinguish "this connection emitted no further tool activity" from "N
+ * observations silently failed to project." COMPOSE (or any consumer
+ * assembling a full `observed.provider.events` timeline from this output)
+ * must treat a non-empty `failures` as incomplete evidence, never as a
+ * partial pass.
  *
  * The same mechanism also catches a second, independent anomaly: a wire
  * `tool_result_sent` whose own observed tool name (Gemini only -- the
@@ -103,9 +109,10 @@
  * `projectNativeToolEvidenceEvent` as `expectedToolName`. On a mismatch,
  * that function throws `NativeToolEvidenceConflictError` instead of
  * silently emitting a `tool_output` under either name; the throw is caught
- * by the same `try/catch` described above and lands in `failures`,
- * carrying the original (already de-identified) observation for
- * traceability. This module never deletes the conflicting observation,
+ * by the same `try/catch` described above and lands in `failures` as
+ * reason `"tool_name_conflict"`, carrying the original (already
+ * de-identified) observation for traceability. This module never deletes
+ * the conflicting observation,
  * never writes the wire-carried name onto the emitted `tool_output` event
  * (that event's shape still never carries `toolName`, unchanged from the
  * section above), and never keeps a second ledger for this case --
@@ -169,10 +176,11 @@
  *
  * `clock` is passed as the function itself, not called at the subscription
  * callback's call site -- `observe` calls it exactly once, inside its own
- * try/catch, so a clock that itself throws is caught the same way an
- * invalid `atMs` is (see "Collection failures" below); calling `clock()`
- * before passing its result in would put that call back outside this
- * module's protection. It must read the same elapsed-ms clock the rest of
+ * try/catch, so a clock that itself throws is caught (and recorded as
+ * reason `"run_clock_threw"`) before it can escape this module's boundary
+ * (see "Collection failures" above); calling `clock()` before passing its
+ * result in would put that call back outside this module's protection. It
+ * must read the same elapsed-ms clock the rest of
  * that run's `observed.provider.events` timeline uses; this module reads
  * no system clock itself and performs no I/O. `subscribeNativeProviderObservation` is a
  * single, process-wide subscription that can deliver observations from more
@@ -207,16 +215,33 @@ export interface NativeToolEvidenceEvent {
   readonly toolName?: VoiceAgentToolName;
 }
 
-/** One observation that could not be projected into v2 evidence: either the
- * caller's run clock rejected (or threw for) this event's `atMs`, or a
- * `tool_result_sent`'s wire-carried tool name contradicted the name this
+/** Why one observation could not be projected into v2 evidence.
+ * `"run_clock_threw"`: the caller's `clock` itself threw (any thrown value,
+ * including one that cannot be converted to a string or an `Error` carrying
+ * caller-supplied extra fields). `"invalid_run_clock_timestamp"`: `clock()`
+ * returned, but the resulting `atMs` failed `checkAtMs`. `"tool_name_conflict"`:
+ * a `tool_result_sent`'s wire-carried tool name contradicted the name this
  * connection's own `arguments_complete` already recorded for the same
- * `toolCallIdHash`. `observation` is the original (already de-identified)
+ * `toolCallIdHash`. This is a fixed, de-identified classification only --
+ * never the thrown value's message or any of its own properties, which may
+ * themselves carry caller-supplied content this module must not let into
+ * evidence (see "Collection failures" above). */
+export type NativeToolEvidenceCollectionFailureReason =
+  | "run_clock_threw"
+  | "invalid_run_clock_timestamp"
+  | "tool_name_conflict";
+
+/** One observation that could not be projected into v2 evidence.
+ * `observation` is the original (already de-identified)
  * `NativeProviderObservation` that failed, preserved for traceability --
- * never the raw wire frame, which this module never sees. */
+ * never the raw wire frame, which this module never sees. `reason` is a
+ * fixed classification, never the thrown value itself: this module never
+ * reads, converts, or retains whatever the caller's `clock` (or anything
+ * else) threw, since that value is not this module's own de-identified
+ * output and may carry arbitrary caller content. */
 export interface NativeToolEvidenceCollectionFailure {
   readonly observation: NativeProviderObservation;
-  readonly error: Error;
+  readonly reason: NativeToolEvidenceCollectionFailureReason;
 }
 
 /** Thrown by `projectNativeToolEvidenceEvent` when a `tool_result_sent`'s
@@ -297,10 +322,13 @@ export function projectNativeToolEvidenceEvent(
  * Stateful collector that turns a stream of already-correlated
  * `NativeProviderObservation`s (in arrival order, from one or more
  * connections) into de-identified evidence events, catching every
- * collection failure -- an invalid/throwing `atMs`, or a tool-name conflict
- * -- inside its own callback boundary instead of letting it escape to be
- * silently swallowed elsewhere (see the module doc's "Collection failures"
- * section). `observe` never throws.
+ * collection failure -- a throwing `clock`, an invalid `atMs`, or a
+ * tool-name conflict -- inside its own callback boundary instead of
+ * letting it escape to be silently swallowed elsewhere (see the module
+ * doc's "Collection failures" section). Each failure is recorded as a
+ * fixed, de-identified `reason`, never as whatever was actually thrown --
+ * `observe` never reads, converts, or retains a thrown value, and never
+ * throws itself.
  *
  * Safe to share across every connection one process observes:
  * `(sessionIdHash, toolCallIdHash)` is the cross-check key, so two
@@ -328,51 +356,71 @@ export function createNativeToolEvidenceCollector(): {
   const recordedToolNames = new Map<string, VoiceAgentToolName | null>();
 
   // `clock` is the function, not a pre-fetched number: calling it here,
-  // inside this same try, is what keeps a throwing clock from ever
-  // escaping this module's own callback boundary (see the module doc's
-  // "Collection failures" section). Evaluating `clock()` at the call site
-  // -- before entering this function -- would put that call back outside
-  // this try, exactly the bug this module exists to avoid.
+  // inside its own try, is what keeps a throwing clock from ever escaping
+  // this module's own callback boundary (see the module doc's "Collection
+  // failures" section). Evaluating `clock()` at the call site -- before
+  // entering this function -- would put that call back outside this try,
+  // exactly the bug this module exists to avoid. It is a *separate* try
+  // from the one around `projectNativeToolEvidenceEvent` below so a
+  // throwing clock is always classified "run_clock_threw" regardless of
+  // what it threw (even a value `String()` itself cannot convert, such as
+  // `Object.create(null)`): nothing thrown here is read, converted, or
+  // retained, only recorded as that fixed reason.
   function observe(
     observation: NativeProviderObservation,
     clock: () => number,
   ) {
+    let expectedToolName: VoiceAgentToolName | undefined;
+    if (
+      observation.event_type === "tool_result_sent" &&
+      observation.call_id_sha256
+    ) {
+      const recorded = recordedToolNames.get(
+        `${observation.connection_sha256}:${observation.call_id_sha256}`,
+      );
+      if (recorded) expectedToolName = recorded;
+    }
+
+    let atMs: number;
     try {
-      let expectedToolName: VoiceAgentToolName | undefined;
-      if (
-        observation.event_type === "tool_result_sent" &&
-        observation.call_id_sha256
-      ) {
-        const recorded = recordedToolNames.get(
-          `${observation.connection_sha256}:${observation.call_id_sha256}`,
-        );
-        if (recorded) expectedToolName = recorded;
-      }
-      const projected = projectNativeToolEvidenceEvent(
+      atMs = clock();
+    } catch {
+      failures.push(Object.freeze({ observation, reason: "run_clock_threw" }));
+      return;
+    }
+
+    let projected: NativeToolEvidenceEvent | null;
+    try {
+      projected = projectNativeToolEvidenceEvent(
         observation,
-        clock(),
+        atMs,
         expectedToolName,
       );
-      if (projected) {
-        events.push(projected);
-        if (projected.kind === "tool_call" && projected.toolName) {
-          const key = `${projected.sessionIdHash}:${projected.toolCallIdHash}`;
-          const prior = recordedToolNames.get(key);
-          recordedToolNames.set(
-            key,
-            prior === undefined || prior === projected.toolName
-              ? projected.toolName
-              : null,
-          );
-        }
-      }
     } catch (error) {
       failures.push(
         Object.freeze({
           observation,
-          error: error instanceof Error ? error : new Error(String(error)),
+          reason:
+            error instanceof NativeToolEvidenceConflictError
+              ? "tool_name_conflict"
+              : "invalid_run_clock_timestamp",
         }),
       );
+      return;
+    }
+
+    if (projected) {
+      events.push(projected);
+      if (projected.kind === "tool_call" && projected.toolName) {
+        const key = `${projected.sessionIdHash}:${projected.toolCallIdHash}`;
+        const prior = recordedToolNames.get(key);
+        recordedToolNames.set(
+          key,
+          prior === undefined || prior === projected.toolName
+            ? projected.toolName
+            : null,
+        );
+      }
     }
   }
 

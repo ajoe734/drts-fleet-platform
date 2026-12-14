@@ -94,6 +94,25 @@ function clockThrowingOnCall(nth: number, start = 0): () => number {
   };
 }
 
+/** Like `clockThrowingOnCall`, but throws the caller-supplied `value`
+ * verbatim on the `nth` call, so a test can simulate a run clock throwing
+ * something other than a well-behaved `Error` -- e.g. a value `String()`
+ * itself cannot convert, or an `Error` carrying extra caller-supplied
+ * fields that must not leak into evidence. */
+function clockThrowingValueOnCall(
+  nth: number,
+  value: unknown,
+  start = 0,
+): () => number {
+  let atMs = start;
+  let call = 0;
+  return () => {
+    call += 1;
+    if (call === nth) throw value;
+    return (atMs += 1);
+  };
+}
+
 // --- Pure `projectNativeToolEvidenceEvent` coverage ------------------------
 
 describe("projectNativeToolEvidenceEvent", () => {
@@ -630,8 +649,11 @@ describe("createNativeToolEvidenceConnection (Gemini, real correlation engine)",
     const toolCalls = conn.events.filter((e) => e.kind === "tool_call");
     expect(toolCalls).toHaveLength(1);
     expect(conn.failures).toHaveLength(1);
-    expect(conn.failures[0]?.error).toBeInstanceOf(RangeError);
+    expect(conn.failures[0]?.reason).toBe("invalid_run_clock_timestamp");
     expect(conn.failures[0]?.observation.event_type).toBe("arguments_complete");
+    // The failure record carries only the fixed reason and the original
+    // (already de-identified) observation -- never the thrown value itself.
+    expect(conn.failures[0]).not.toHaveProperty("error");
   });
 
   it("records a collection failure instead of silently losing a duplicate arguments_complete when the run clock itself throws", () => {
@@ -647,7 +669,65 @@ describe("createNativeToolEvidenceConnection (Gemini, real correlation engine)",
     const toolCalls = conn.events.filter((e) => e.kind === "tool_call");
     expect(toolCalls).toHaveLength(1);
     expect(conn.failures).toHaveLength(1);
-    expect(conn.failures[0]?.error.message).toContain("run clock failure");
+    expect(conn.failures[0]?.reason).toBe("run_clock_threw");
+  });
+
+  it("records a collection failure instead of crashing past its own boundary when the run clock throws a value String() itself cannot convert", () => {
+    // Exact minimal reproduction from the second review round's R1 finding:
+    // the prior fix's own catch did `error instanceof Error ? error : new
+    // Error(String(error))`, and `String(Object.create(null))` itself
+    // throws TypeError (no `Symbol.toPrimitive`/`valueOf`/`toString` on a
+    // null-prototype object) -- so that catch block threw a *second*,
+    // unrelated exception, which escaped this module's own callback
+    // boundary and was silently absorbed by one of the two outer,
+    // unrelated try/catch layers this module's own doc describes
+    // (native-provider-observation.ts's inbound-frame handler, or
+    // hosted-native-websocket.ts's observeConnection). Same 5-observation
+    // sequence as the two regressions above (open, duplicate toolCall x2,
+    // toolResultSent, close); the run clock throws on its 3rd call.
+    const conn = geminiConnection(
+      clockThrowingValueOnCall(3, Object.create(null)),
+    );
+    expect(() => {
+      conn.toolCall("wire", "get_booking");
+      conn.toolCall("wire", "get_booking");
+      conn.toolResultSent("wire", "get_booking");
+      conn.close();
+    }).not.toThrow();
+
+    const toolCalls = conn.events.filter((e) => e.kind === "tool_call");
+    expect(toolCalls).toHaveLength(1);
+    expect(conn.failures).toHaveLength(1);
+    expect(conn.failures[0]?.reason).toBe("run_clock_threw");
+    expect(conn.failures[0]?.observation.event_type).toBe("arguments_complete");
+  });
+
+  it("never repeats a thrown Error's own message or extra fields into failures, even when it carries caller-supplied content", () => {
+    // R3 (acceptance 4): a buggy or hostile run clock could throw an Error
+    // carrying arbitrary extra properties -- e.g. a transcript fragment
+    // attached by whatever upstream code constructed it. Storing that Error
+    // verbatim (as the second review round's fix did) would let
+    // `JSON.stringify(collector.failures)` leak it straight into evidence,
+    // even though `observation` itself stays de-identified. The fixed
+    // `reason` classification must never repeat any of that content.
+    const conn = geminiConnection(
+      clockThrowingValueOnCall(
+        3,
+        Object.assign(new Error("SYNTHETIC_DIAGNOSTIC_MARKER"), {
+          transcript: "SYNTHETIC_TRANSCRIPT_MARKER",
+        }),
+      ),
+    );
+    conn.toolCall("wire", "get_booking");
+    conn.toolCall("wire", "get_booking");
+    conn.toolResultSent("wire", "get_booking");
+    conn.close();
+
+    expect(conn.failures).toHaveLength(1);
+    expect(conn.failures[0]?.reason).toBe("run_clock_threw");
+    const serialized = JSON.stringify(conn.failures);
+    expect(serialized).not.toContain("SYNTHETIC_DIAGNOSTIC_MARKER");
+    expect(serialized).not.toContain("SYNTHETIC_TRANSCRIPT_MARKER");
   });
 
   it("records a collection failure instead of writing a conflicting wire tool name onto tool_output", () => {
@@ -673,9 +753,7 @@ describe("createNativeToolEvidenceConnection (Gemini, real correlation engine)",
     // Never deleted: the conflicting observation is preserved in failures,
     // not silently skipped and not merged into a second ledger.
     expect(conn.failures).toHaveLength(1);
-    expect(conn.failures[0]?.error).toBeInstanceOf(
-      NativeToolEvidenceConflictError,
-    );
+    expect(conn.failures[0]?.reason).toBe("tool_name_conflict");
     expect(conn.failures[0]?.observation.event_type).toBe("tool_result_sent");
     expect(conn.failures[0]?.observation.call_id_sha256).toBe(sha256("wire"));
   });
