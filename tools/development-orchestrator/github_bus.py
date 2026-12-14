@@ -771,7 +771,8 @@ def run_ai_status(
     env: dict[str, str] = {}
     if actor:
         env["AI_NAME"] = actor
-    env.update({key: value for key, value in (extra_env or {}).items() if value})
+    # An explicit empty observation must mask any inherited CI or merge evidence.
+    env.update(extra_env or {})
     result = run_task_board_command(
         config,
         command,
@@ -1010,6 +1011,7 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
     if not isinstance(checks, list) or not checks:
         return "queued", ""
     details_url = ""
+    failures: dict[int | None, str] = {}
     pending = False
     try:
         checks, workflow_runs = latest_workflow_checks(observation)
@@ -1026,7 +1028,7 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
         check_url = str(check.get("detailsUrl") or "")
         details_url = details_url or check_url
         if conclusion in {"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}:
-            return "failure", check_url or details_url
+            failures.setdefault(action_run_id(check), check_url)
         if conclusion == "CANCELLED":
             run_id = action_run_id(check)
             # Before GitHub publishes a replacement run or final workflow
@@ -1035,17 +1037,22 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
             if run_id is not None and _is_inflight_workflow_run(runs_by_id.get(run_id)):
                 pending = True
                 continue
-            return "failure", check_url or details_url
+            failures.setdefault(run_id, check_url)
         if status != "COMPLETED" or not conclusion:
             pending = True
     for run in workflow_runs:
         conclusion = str(run.get("conclusion") or "").upper()
         if conclusion in {"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}:
-            return "failure", str(run.get("html_url") or details_url)
+            url = str(run.get("html_url") or "")
+            failures.setdefault(run["id"], url if github_actions_run_id(url) == run["id"] else "")
         # New dependent jobs may not have check rows yet. The workflow itself
         # must finish before its partial set of successful jobs can prove CI.
         if str(run.get("status") or "").upper() != "COMPLETED" or conclusion not in {"SUCCESS", "SKIPPED", "NEUTRAL"}:
             pending = True
+    if failures:
+        # The board stores one run. Never attribute an unlinked failure or
+        # failures from distinct workflows to an arbitrary visible job.
+        return "failure", next(iter(failures.values())) if len(failures) == 1 else ""
     return ("running" if pending else "success"), details_url
 
 
@@ -1095,6 +1102,11 @@ def candidate_ci_recovery_observation_succeeded(
             return False, ""
         if failed_context is not None and _workflow_context(run) != failed_context:
             continue
+        if run["id"] == failed_run_id:
+            # A green first attempt cannot be a rerun of the recorded failure.
+            attempt = run.get("run_attempt")
+            if not isinstance(attempt, int) or attempt < 2:
+                return False, ""
         if not recovery_url and any(pr["number"] == pr_number for pr in run["pull_requests"]):
             recovery_url = job_url
     return bool(recovery_url), recovery_url
@@ -1188,6 +1200,9 @@ def reconcile_candidate_lifecycle(
             if (not re.fullmatch(rf"https://github\.com/{re.escape(repo)}/pull/[1-9][0-9]*", task["pr_url"])
                     or _has_active_worker(runtime_state, task["id"])):
                 continue
+            failed_run_id = github_actions_run_id(task.get("ci_run_url"), pr_url=task["pr_url"])
+            if not failed_run_id:
+                continue
             retry_snapshot = claim_snapshot(task)
         elif blocked:
             # Refresh eligible waits outside the Chair window as well. The
@@ -1214,10 +1229,6 @@ def reconcile_candidate_lifecycle(
                     or observation.get("headRefName") != task["candidate_branch"]
                     or observation.get("number") != number or observation.get("isDraft") is not False
                     or observation.get("mergeCommit")):
-                continue
-            failed_url = task.get("ci_run_url")
-            failed_run_id = github_actions_run_id(failed_url, pr_url=task["pr_url"])
-            if failed_url and not failed_run_id:
                 continue
             recovered, recovery_url = candidate_ci_recovery_observation_succeeded(
                 observation, failed_run_id=failed_run_id)
@@ -1296,8 +1307,7 @@ def reconcile_candidate_lifecycle(
             env["OBSERVED_CI_RECOVERY_SUCCESS"] = "1" if recovered else "0"
             if recovered:
                 env["CI_RUN_URL"] = recovery_url
-        # Compare the fields the board transaction can persist. An empty URL
-        # leaves prior evidence intact, and a task in review cannot record a merge.
+        # A fresh failure supersedes the previous URL even when it has no link.
         observed_fields = {
             "ci_sha": head_sha,
             "ci_status": ci_status,
@@ -1306,7 +1316,7 @@ def reconcile_candidate_lifecycle(
             observed_fields["ci_recovery_generation"] = task["candidate_generation"] if recovered else ""
         for env_name, field in (("CANDIDATE_BRANCH", "candidate_branch"), ("PR_URL", "pr_url"),
                                 ("CI_RUN_URL", "ci_run_url")):
-            if env[env_name]:
+            if env[env_name] or (field == "ci_run_url" and ci_status == "failure"):
                 observed_fields[field] = env[env_name]
         if task.get("status") == "integrating" and merge_sha:
             observed_fields["merge_sha"] = merge_sha

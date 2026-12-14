@@ -115,7 +115,8 @@ class RetryDispatchTest(unittest.TestCase):
     def test_unlinked_failure_cannot_recover_on_lint_alone(self):
         self.reviewed_candidate_on_disk()
         read, execute, poll = self.read, self.execute, self.poll
-        with mock.patch.dict(self.check, workflowName="integration", conclusion="FAILURE", detailsUrl=None):
+        with mock.patch.dict(os.environ, CI_RUN_URL=self.check["detailsUrl"]), \
+                mock.patch.dict(self.check, workflowName="integration", conclusion="FAILURE", detailsUrl=None):
             self.assertTrue(poll())
         self.assertEqual((read()["status"], read()["ci_status"]), ("in_progress", "failure"))
         self.assertFalse(read().get("ci_run_url"))

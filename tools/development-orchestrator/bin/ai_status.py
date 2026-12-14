@@ -2767,6 +2767,7 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         or os.environ.get("CANDIDATE_BRANCH") != task["candidate_branch"]
         or os.environ.get("PR_URL") != task["pr_url"]
         or ci_status != "success" or merge_sha
+        or not github_actions_run_id(task.get("ci_run_url"), pr_url=task["pr_url"])
         or not github_actions_run_id(os.environ.get("CI_RUN_URL"), pr_url=task["pr_url"])
     ):
         return
@@ -2829,6 +2830,8 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         value = os.environ.get(env_name, "").strip()
         if value:
             task[key] = value
+        elif key == "ci_run_url" and ci_status == "failure":
+            task.pop(key, None)
     if ci_status:
         task["ci_status"] = ci_status
         task["ci_sha"] = candidate_sha

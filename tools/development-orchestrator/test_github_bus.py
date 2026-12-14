@@ -1270,6 +1270,12 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         observation["statusCheckRollup"].pop()
         observation["workflowRuns"].append(self.run_record(2, workflow_id=8, conclusion="failure", html_url=None))
         self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", ""))
+        observation["workflowRuns"][1]["html_url"] = self.run_record(1)["html_url"]
+        self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", ""))
+        observation["workflowRuns"][1]["html_url"] = self.run_record(2)["html_url"]
+        self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", self.run_record(2)["html_url"]))
+        observation["statusCheckRollup"][0]["conclusion"] = "FAILURE"
+        self.assertEqual(github_bus.candidate_ci_status(observation), ("failure", ""))
 
     def test_green_sibling_workflow_cannot_replace_missing_failed_workflow(self):
         url = "https://github.com/example/repo/pull/1916"
