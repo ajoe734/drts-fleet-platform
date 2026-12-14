@@ -1,9 +1,10 @@
-# SIP UA 選型前的私有 PBX 配置預檢
+# SIP UA 選型前的私有 PBX 配置預檢與 no-return 證據核對
 
 `VOICE-E2E-SIP-UA-SPIKE-001-DEV-2` 從 `dev` 的 `4972ccf94f07f496cea3c44b588a5c050bf757f8` 開始。
 依據為[固定套件預檢](../../../../docs/04-uat/evidence/voice-sip-ua-preflight.md)和
 [#3850 的私有 staging 約定](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/README.md?plain=1#L74-L130)。
-本目錄獨立於原 spike。只產生記憶體內的配置，離線檢查設定與解包後的檔案結構。
+本目錄獨立於原 spike。配置預檢只產生記憶體內的配置，離線檢查設定與解包後的檔案結構。
+通話後的產物核對見下方 [no-return 控制組](#no-return-控制組的離線核對)。
 
 ## 接回原卡
 
@@ -48,7 +49,7 @@ timeout 40s pnpm exec vitest list --filesOnly \
   --exclude tests/integration/unattended-voice-postgres.integration.test.ts \
   --exclude 'tests/integration/system-remediation/sr-leave-be-001/**' \
   --exclude tests/e2e/system-remediation/sr-host-fe-001/host-api-sql-acceptance.test.ts \
-  | awk '/^tests\/e2e\/voice-audio\// {print; v++} /\/sip-ua-preflight\// {s++} END {print NR, v+0, s+0; exit (s != 1)}'
+  | awk '/^tests\/e2e\/voice-audio\// {print; v++} /\/sip-ua-preflight\/config\.node\.test\.ts$/ {s++} END {print NR, v+0, s+0; exit (s != 1)}'
 timeout 35s pnpm exec eslint "$d" --max-warnings=0
 timeout 25s pnpm exec prettier --check "$d"
 ```
@@ -62,7 +63,7 @@ timeout 25s pnpm exec prettier --check "$d"
 | SIP、ARI、Stasis、RTP 隔離 | `config.test.mjs` 驗模板正例，變更位址、網段、埠、codec、路由、參數、回程設定及 RTP 界限皆拒絕。                                                                                                                                                                  | 實際綁定與通話留給 hosted。             |
 | 模組、目錄與一致性         | 逐一移除 41 個模組，測試多餘模組、空檔、硬連結、符號連結、目錄逸出與指令注入。`9a97df04c` 的 `node --test --test-name-pattern refuses` 兩例失敗（退出 1）。補查不可執行 daemon 與未列函式庫後兩例通過。                                                           | runner 維持獨占，負責寫入時的檔案保護。 |
 | 憑證介面                   | 測試核對 `runnerOnly`、`0600`、模板無密碼、拒絕合成注入且錯誤訊息不回顯。                                                                                                                                                                                         | 未接觸真實憑證。                        |
-| 測試收集                   | `1e5c2db4292ba04468a41a923f640b7b9d17e600` 套用 CI 排除條件後列出 1250 檔，voice-audio 5，本目錄 0。加入入口後分別為 1251、6、1。兩版列檔皆退出 0，以上命令另要求本目錄正好一檔。                                                                                 | 檔數隨 checkout 改變。                  |
+| 測試收集                   | `1e5c2db4292ba04468a41a923f640b7b9d17e600` 套用 CI 排除條件後列出 1250 檔，voice-audio 5，本目錄 0。加入入口後分別為 1251、6、1。兩版列檔皆退出 0，以上命令要求配置入口正好一檔。                                                                                 | 檔數隨 checkout 改變。                  |
 | 離線執行                   | 兩個 Node 命令分別通過 14/14、192/192。根層 `test:unit` 單跑入口通過 1/1，合跑 5 個離線檔通過 337/337，均零跳過、退出 0。                                                                                                                                         | 未選取 hosted PG 測試。                 |
 | 入口誤判                   | 暫存目錄保留入口原碼，只替換子程序的測試檔。14 項成功的對照組通過。失敗、取消、跳過、待辦、逾時、異常退出、訊號、空輸出、13 或 15 項，以及缺 TAP 計畫、單筆結果、總數或待辦統計的 14 組負例均被拒絕。                                                             | 獨立探針退出 0，未計入配置測試。        |
 | 同版交付                   | 交給 Codex2 獨審，由 GitHub bus 核對同一 SHA 的 CI 與獨立 dev 合併紀錄。                                                                                                                                                                                          | 待審查、CI 及合併。                     |
@@ -92,13 +93,95 @@ timeout 25s pnpm exec prettier --check "$d"
 這只重現腳本的判斷缺口。原 peer 的 `verify_ingress` 另有獨立檢查。
 
 ```bash
-set -eo pipefail
-old=087da476a1594412a99c144c5063897f8ea428ee
-run_dir=$(mktemp -d)
-trap 'unlink "$run_dir/caller.log"; unlink "$run_dir/capture.log"; rmdir "$run_dir"' EXIT
-printf '%s\n' '0 packets dropped by kernel' >"$run_dir/capture.log"
-printf '%s\n' 'duplex media: timeout' >"$run_dir/caller.log"
-git show "$old:tests/e2e/voice-audio/sip-ua-spike/run-hosted.sh" |
-  sed -n '78,88p' |
-  env run_dir="$run_dir" mode=no-return caller_status=1 peer_status=0 timeout 5s bash -euo pipefail
+(
+  set -eo pipefail
+  old=087da476a1594412a99c144c5063897f8ea428ee
+  run_dir=$(mktemp -d)
+  trap 'unlink "$run_dir/caller.log"; unlink "$run_dir/capture.log"; rmdir "$run_dir"' EXIT
+  printf '%s\n' '0 packets dropped by kernel' >"$run_dir/capture.log"
+  printf '%s\n' 'duplex media: timeout' >"$run_dir/caller.log"
+  git show "$old:tests/e2e/voice-audio/sip-ua-spike/run-hosted.sh" |
+    sed -n '78,88p' |
+    env run_dir="$run_dir" mode=no-return caller_status=1 peer_status=0 timeout 5s bash -euo pipefail
+)
 ```
+
+### 原卡接回位置
+
+只讀 [#3850 的五個來源檔](https://github.com/ajoe734/drts-fleet-platform/tree/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike)。
+原分支接回時，在 `run-hosted.sh` 等待 caller、peer、tcpdump 結束並核對 kernel drops 後，
+用下列入口**取代第 80–88 行整個 no-return 分支的判斷**。接回時在該分支直接傳遞驗證器的退出碼。
+保留事前的乾淨 checkout、固定包預檢、peer 的 `verify_ingress` 及第 90–95 行的 baseline 退出碼與
+`verify_capture.py` 檢查。獨審須確認舊的 grep 成功捷徑已消失，用上節缺件輸入驗證不能提前成功。
+這些接線動作由 `VOICE-E2E-SIP-UA-SPIKE-001` 在原分支完成。本卡沒有修改原候選或專用工作區的 README 原稿。
+
+```bash
+d=tests/e2e/voice-audio/sip-ua-preflight
+timeout 15s node "$d/no-return-evidence.mjs" "$run_dir" "$VOICE_SPIKE_CANDIDATE_SHA" "$runner_record"
+```
+
+此命令只重讀已封存的私有檔案，成功將 JSON 摘要寫到 stdout，缺件或不一致退出 1。
+同一入口可匯入為 [`verifyNoReturnEvidence(directory, candidate, run)`](./no-return-evidence.mjs)。
+使用 Node 22.18+。由 runner 獨占原始目錄，給不含連結的絕對路徑。封存期間不得更換檔案。
+不要把 stdout 寫回來源檔案。原始 PCAP、WAV、日誌與 runner 紀錄留在私有位置，對外交雜湊、受控 URI 與去識別摘要。
+
+### 既有產物與缺件
+
+`candidate` 取自獨立授權的完整 SHA。`runner_record` 是 runner 另存的受控 JSON 檔，解析後即 `run`。
+只記以下欄位，字串與鍵使用無空白的 ASCII 文字，雜湊用小寫十六進位。
+原腳本沒有持久化這份紀錄，**只有舊 run 目錄不能通過**。須在該次執行時留存以下觀測值，不能從待驗檔案回填期望值。
+
+| JSON 欄位                                                             | 來源與判定                                                                                                                                                                                             |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `candidate_sha`、`ua_version`                                         | 實際乾淨 checkout 的 `head` 須與授權的 40 碼 SHA 相同。runner 保留實際 PJSUA2 版本，與 `caller.configure` 的 `2.17` 相符。                                                                             |
+| `pbx_package_sha256`、`pbx_package_manifest_sha256`、`timerfd_sha256` | runner 在 staging 前分別量測原包、manifest 和 timerfd ELF。三者須符合[固定套件預檢 #3866](../../../../docs/04-uat/evidence/voice-sip-ua-preflight.md#固定套件與拒絕條件)。離線比對紀錄不證明實際載入。 |
+| `mode`、`peer_options`                                                | 實際模式為 `no-return`，peer 參數為 `["--no-return"]`。這是 `pbx_peer.py` 令 `collect_media` 抑制回送的精確條件。                                                                                      |
+| `caller_status`、`peer_status`、`capture_status`                      | 保留 shell 取得的數字 1、0、0。外層 timeout、訊號或其他失敗均拒絕。                                                                                                                                    |
+| `file_sha256`                                                         | 由 runner 在產物關閉時獨立封存以下九個原始檔的檔名到 SHA-256 對照，重跑時逐一比對檔案內容。                                                                                                            |
+
+- `caller.log` 只能是 `duplex media: timeout` 和一個換行。這是 `caller.run` 在七秒等待失敗後走 `finally` 的路徑。此時沒有成功路徑的 `ua.json`、`ua-return.wav` 或 baseline 的 `summary.json`，混入即拒絕。Call-ID 雜湊來自單一 SIP dialog，無法由這些資料另證 UA 內部 RX callback 的內容。
+- `peer.ready` 和 `peer.log` 應為空檔。`peer.json` 來自 `pbx_peer.run` 在 StasisEnd、DELETE 與 GET 清場及 ingress 驗證後寫出的 `cleanup: verified` 與三個相異的 `pbx_channel_sha256`、`bridge_sha256`、`external_media_sha256`。全場 PBX 停機與殘留資源仍由 runner 查核。
+- `caller-first.wav`、`caller-interrupt.wav` 比對 `audio.make_inputs` 的原始 SHA-256。兩個輸入檔都要有，第二段不得送出。`pbx-ingress.wav` 依 Python wave 的 8 kHz 單聲道 PCM16LE、20 ms 完整影格及 `audio.has_tone` 檢查。ingress 和 caller RTP 各需至少六幀 450 Hz，兩者都拒絕任何 700 Hz 或 950 Hz 標記。
+- `capture.log` 需記錄 lo、零 kernel drops，captured 數量須與 `sip-rtp.pcap` 相同。直接讀取 tcpdump 的 classic PCAP（上限 50 MiB，小端微秒、Ethernet、IPv4 loopback UDP）。依 `verify_capture.dialog` 的順序、方向、CSeq、目標、SDP 埠和同一 Call-ID 核對 INVITE、200、ACK、BYE、200。僅支援此受控格式，遇到其他封裝或不明流量即拒絕。
+- ACK 至 BYE 需涵蓋七秒等待，短於外層 23 秒。依 `caller.configure` 的 noVad 和 20 ms 送音時鐘，本離線檢查要求至少 350 包且首尾跨度至少 6.9 秒。各向 RTP 只接受單一 SSRC、PT 0、160 bytes、無擴充標頭，序號連續且時間戳步距 160，允許回繞。回程可無 RTP，若有則每個 PCMU 樣本解碼後須為零。序號核對能發現串流內缺包，無法單憑封包缺席證明對端的發送意圖，故同時要求 runner 保留實際參數。
+
+### DEV-3 離線重跑
+
+下列 [18 項 Node 單測](./no-return-evidence.test.mjs) 只在臨時目錄合成封包、WAV、日誌與 runner 數值，
+實際呼叫驗證函式與 CLI。套件欄位在此是測試資料，沒有解包或載入。
+[根層入口](./no-return-evidence.node.test.ts) 沿用配置測試的限時及 TAP 逐項核對，要求 18 項全過，拒絕缺項、取消、跳過與待辦。
+
+```bash
+set -eo pipefail
+d=tests/e2e/voice-audio/sip-ua-preflight
+timeout 30s node --test "$d/no-return-evidence.test.mjs"
+timeout 55s node --test tests/e2e/voice-audio/*/*.test.mjs tests/fixtures/voice-audio-e2e/*.test.mjs
+timeout 45s pnpm run test:unit "$d/no-return-evidence.node.test.ts" --reporter=verbose
+timeout 90s pnpm run test:unit tests/e2e/voice-audio/api-db/{dispatch,handoff,postgres-run,readback}.test.ts "$d/"*.node.test.ts --maxWorkers=2
+timeout 40s pnpm exec vitest list --filesOnly \
+  --exclude tests/integration/unattended-voice-postgres.integration.test.ts \
+  --exclude 'tests/integration/system-remediation/sr-leave-be-001/**' \
+  --exclude tests/e2e/system-remediation/sr-host-fe-001/host-api-sql-acceptance.test.ts \
+  | awk '/^tests\/e2e\/voice-audio\// {print; v++} /\/sip-ua-preflight\/no-return-evidence\.node\.test\.ts$/ {s++} END {print NR, v+0, s+0; exit (s != 1)}'
+NODE_OPTIONS=--max-old-space-size=8192 timeout 240s pnpm run typecheck:root --incremental false
+timeout 35s pnpm exec eslint "$d" --max-warnings=0
+timeout 25s pnpm exec prettier --check "$d"
+git diff --check origin/dev...HEAD
+```
+
+驗證程式和測試版本為 `d9adf0b90227a98f8a68da52929df9728dd096bb`，Node 22.23.2、Vitest 4.1.4、TypeScript 5.9.3。
+本節保留離線證據，交接另記含文件的候選 SHA。
+
+| 驗收或觸發情境        | 原始依據與結果                                                                                                                                                                                                          | 限制                                                                                         |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| 退出與文字誤判        | 上方 `087da476a` 探針退出 0。新入口拒絕同一對日誌及空檔、缺件、錯誤退出碼、其他等待階段或混入成功產物。正例重跑兩次，九檔雜湊與清單不變。                                                                               | 舊分支尚未接線。                                                                             |
+| 版本、雜湊與清場      | `checkRunner`、`cleanupEvidence` 拒絕錯版、三項套件雜湊錯誤、缺抑制參數或清場紀錄。以新增的矛盾退出碼、peer 錯誤與逐檔缺件案例測 `014bd7a14`，18 項有 5 項失敗，退出 1。補查 ready、日誌、全部原檔雜湊與重複鍵後全過。  | 依賴 runner 獨立保存實測值。                                                                 |
+| 媒體、丟包與 teardown | `verifyIngress`、`verifyTrace` 接受無回程或純靜音及序號、時間戳回繞。改檔並重算測試雜湊，仍拒絕第一段不足、第二段或回程洩入、錯碼、缺包、跳號、錯流、短擷取、kernel drops 或漏 BYE 200。                                | 合成證據僅供 D1，`media_only_deterministic`、`hosted: not_run`、`live_d2_passes: 0`。        |
+| 原音訊格式            | 另以 Python 3.12 的 #3850 `audio.make_inputs`、`ulaw_to_pcm(pcm_to_ulaw(tone(FIRST_HZ)))` 重複 30 幀加 320 幀靜音，經 `verify_ingress(..., suppress_return=True)` 與 `write_wav` 交給新入口。兩側均讀到 30 幀，退出 0。 | 合成 ingress SHA-256 為 `585611ee899b93985919e19feb94276d53a0943081633405ea73a29ad572b6e9`。 |
+| 根層收集及回歸        | 以上列檔為 1257 檔，voice-audio 7，新入口 1。Node 分別 18/18、210/210，Vitest 單跑 1/1、合跑 6 檔 338/338，退出 0，零跳過。                                                                                             | 只列出 hosted PG 測試，沒有選跑。                                                            |
+| 同版交付              | 交 Codex2 獨審，待 GitHub bus 核對相同候選的 CI 與 dev 合併紀錄再交回原卡。                                                                                                                                             | 隔離 runner、私有 capture、三種 UA 實測比較、選型與契約凍結及實際媒體驗收均留在原卡。        |
+
+本輪首次合跑因共享依賴連結失效，四個 API 測試檔缺 `@nestjs/common`，退出 1。首次根層型別檢查達到 Node 預設 heap 上限，退出 134。
+以本機快取、同一鎖檔及 `pnpm install --offline --frozen-lockfile --ignore-scripts --package-import-method=hardlink` 在隔離目錄準備依賴後重驗，
+上表的根層合跑及提高 heap 上限的型別檢查均退出 0。原依賴連結已還原。ESLint、Prettier 及差異檢查均退出 0。
+本輪機器紀錄在任務工作樹的 `.local/voice-sip-no-return/`，包含 `no-return.tap`、`voice.tap`、`discovery.txt`、`interop.txt`、`locked-root-unit.txt` 及 `locked-typecheck.txt`。
