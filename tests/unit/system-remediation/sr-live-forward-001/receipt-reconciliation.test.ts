@@ -23,7 +23,7 @@ function fixture(): ReconciliationEvidence {
       "completed",
       "completed_synced",
     ],
-    ["reject", ["inbound", "reject"], "provider-reject-state", "broadcasted"],
+    ["reject", ["inbound", "reject"], "received", "broadcasted"],
     [
       "platform_cancel",
       // Default case models the "task already active" UAT row: a verified
@@ -45,9 +45,7 @@ function fixture(): ReconciliationEvidence {
       platformRef,
       resourceRef: "resource-controlled",
       contractVersion: "contract-v1",
-      ...(scenario === "platform_cancel"
-        ? {}
-        : { localActionRef: `local-action-${n}` }),
+      localActionRef: `local-action-${n}`,
       receiptIndexes: actions.map((_, i) => `receipt-${n}-${i}`),
       readback: {
         orderRef,
@@ -166,6 +164,45 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
       );
       expect(blocked.status).toBe(1);
       expect(blocked.stdout + blocked.stderr).not.toContain("never-print-this");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("CLI returns nonzero on semantic gaps, not just invalid JSON", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sr-forward-semantic-"));
+    const file = join(dir, "synthetic.json");
+    const cli = resolve(
+      "tests/e2e/system-remediation/sr-live-forward-001/receipt-reconciliation.ts",
+    );
+    try {
+      const invalid = fixture();
+      invalid.cases[1]!.readback.nativeStatus = "confirmed_by_platform";
+      writeFileSync(file, JSON.stringify(invalid));
+      const result = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", cli, file],
+        { encoding: "utf8", timeout: 10_000 },
+      );
+      expect(result.status).toBe(1);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        verdict: "rejected",
+        liveAcceptance: false,
+      });
+      const missing = fixture();
+      missing.cases[2]!.receiptIndexes.splice(1, 1);
+      missing.receipts.splice(7, 1);
+      missing.verifications.splice(7, 1);
+      writeFileSync(file, JSON.stringify(missing));
+      const pending = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", cli, file],
+        { encoding: "utf8", timeout: 10_000 },
+      );
+      expect(pending.status).toBe(1);
+      expect(JSON.parse(pending.stdout)).toMatchObject({
+        verdict: "pending",
+        liveAcceptance: false,
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -370,7 +407,19 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
     const completed = fixture();
     completed.cases[1]!.readback.nativeStatus = "completed";
     expect(codes(completed)).toContain("authority_or_persistence_mismatch");
-    // An uncontracted vendor value is still left unchecked, not rejected.
+    const confirmed = fixture();
+    confirmed.cases[1]!.readback.nativeStatus = "confirmed_by_platform";
+    expect(codes(confirmed)).toContain("authority_or_persistence_mismatch");
+    const unknown = fixture();
+    unknown.cases[1]!.readback.nativeStatus = "unrecognized-state";
+    expect(reconcile(unknown).verdict).toBe("pending");
+    expect(codes(unknown)).toContain("native_status_contract_gap");
+    unknown.cases[1]!.readback.nativeStatus = "provider-reject-state";
+    expect(codes(unknown)).toContain("native_status_contract_gap");
+    // Received and a local broadcast are valid while other candidates remain.
+    const broadcast = fixture();
+    broadcast.cases[1]!.readback.nativeStatus = "broadcasted";
+    expect(reconcile(broadcast).verdict).toBe("ready_for_external_review");
     expect(reconcile(fixture()).verdict).toBe("ready_for_external_review");
   });
   it("rejects an accept_complete readback that denies local fulfillment despite confirm/complete receipts", () => {
@@ -378,20 +427,65 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
     e.cases[0]!.readback.acceptedLocally = false;
     expect(codes(e)).toContain("accept_complete_missing_local_acceptance");
   });
-  it("accepts a platform cancellation whether or not it had a prior verified local accept", () => {
+  it("requires same-order local action for a verified accept on platform cancellation", () => {
     const withAccept = fixture();
+    delete withAccept.cases[2]!.localActionRef;
+    expect(codes(withAccept)).toContain("local_action_index_missing");
+    withAccept.cases[2]!.localActionRef = "local-action-2";
     expect(reconcile(withAccept).verdict).toBe("ready_for_external_review");
+  });
+  it("leaves a cancellation without outbound evidence pending, not inferred never sent", () => {
     const withoutAccept = fixture();
+    delete withoutAccept.cases[2]!.localActionRef;
+    withoutAccept.cases[1]!.readback.nativeStatus = "received";
     const acceptIndex = "receipt-2-1";
-    withoutAccept.cases[2]!.receiptIndexes =
-      withoutAccept.cases[2]!.receiptIndexes.filter((i) => i !== acceptIndex);
+    withoutAccept.cases[2]!.receiptIndexes.splice(1, 1);
     withoutAccept.receipts = withoutAccept.receipts.filter(
       (r) => r.index !== acceptIndex,
     );
     withoutAccept.verifications = withoutAccept.verifications.filter(
       (v) => v.receiptIndex !== acceptIndex,
     );
-    expect(reconcile(withoutAccept).verdict).toBe("ready_for_external_review");
+    expect(reconcile(withoutAccept).verdict).toBe("pending");
+    expect(codes(withoutAccept)).toContain("cancel_egress_or_contract_gap");
+    withoutAccept.cases[2]!.localActionRef = "local-action-2";
+    expect(reconcile(withoutAccept).verdict).toBe("pending");
+    expect(codes(withoutAccept)).toContain("local_action_receipt_missing");
+  });
+  it("allows a verified confirm before cancel only with active visibility and final closure readbacks", () => {
+    const e = fixture();
+    e.cases[2]!.localActionRef = "local-action-2";
+    const cancel = e.receipts.find((r) => r.action === "cancel")!;
+    const confirm = {
+      ...cancel,
+      action: "confirm" as const,
+      index: "confirm-2",
+      verificationIndex: "vc2",
+      providerEventRef: "event-2-confirm",
+    };
+    cancel.providerSequence = 4;
+    cancel.observedAt = "2026-01-01T00:00:04.000Z";
+    e.receipts.push(confirm);
+    e.verifications.push({
+      ...e.verifications.find((v) => v.receiptIndex === cancel.index)!,
+      index: "vc2",
+      receiptIndex: confirm.index,
+      verifierRecordRef: "verifier-c2",
+    });
+    e.cases[2]!.receiptIndexes.splice(2, 0, confirm.index);
+    expect(codes(e)).not.toContain("unexpected_receipt_event");
+    expect(codes(e)).toContain("active_task_visibility_missing");
+    e.cases[2]!.readback.activeTaskReadRef = "active-task-2";
+    e.cases[2]!.readback.activeTaskVisible = true;
+    expect(reconcile(e).verdict).toBe("ready_for_external_review");
+    e.cases[2]!.readback.activeTaskCount = 1;
+    expect(codes(e)).toContain("terminal_task_still_active");
+    e.cases[2]!.readback.activeTaskCount = 0;
+    e.cases[2]!.readback.activeTaskVisible = false;
+    expect(codes(e)).toContain("active_task_visibility_mismatch");
+    e.cases[2]!.readback.activeTaskVisible = true;
+    e.cases[2]!.readback.activeTaskReadRef = e.cases[2]!.readback.taskReadRef;
+    expect(codes(e)).toContain("duplicate_task_read_index");
   });
   it("rejects a platform-cancel accept leg borrowed from a different order instead of fabricating a cancel-egress protocol", () => {
     const e = fixture();
@@ -400,6 +494,35 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
     )!;
     e.cases[2]!.receiptIndexes[1] = borrowed.index;
     expect(codes(e)).toContain("receipt_wrong_order");
+  });
+  it("does not allow a same-order confirm after cancellation or completion to pass as an active cancel chain", () => {
+    const e = fixture();
+    const cancel = e.receipts.find((r) => r.action === "cancel")!;
+    const confirm = {
+      ...cancel,
+      action: "confirm" as const,
+      index: "late-confirm-2",
+      verificationIndex: "late-vc2",
+      providerEventRef: "late-event-2",
+      observedAt: "2026-01-01T00:00:04.000Z",
+      providerSequence: 4,
+    };
+    e.receipts.push(confirm);
+    e.verifications.push({
+      ...e.verifications.find((v) => v.receiptIndex === cancel.index)!,
+      index: "late-vc2",
+      receiptIndex: confirm.index,
+      verifierRecordRef: "late-verifier-c2",
+    });
+    e.cases[2]!.receiptIndexes.push(confirm.index);
+    expect(codes(e)).toContain(
+      "required_receipt_chain_missing_or_out_of_order",
+    );
+    expect(reconcile(e).verdict).toBe("pending");
+    e.cases[2]!.receiptIndexes.pop();
+    const complete = e.receipts.find((r) => r.action === "complete")!;
+    e.cases[2]!.receiptIndexes.push(complete.index);
+    expect(codes(e)).toContain("unexpected_receipt_event");
   });
   it("rejects reused local-action and persistence references across different cases", () => {
     const sharedAction = fixture();

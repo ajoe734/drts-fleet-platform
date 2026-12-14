@@ -79,6 +79,9 @@ type Readback = {
   authorityRef: string;
   persistenceRef: string;
   taskReadRef: string;
+  /** Controlled pre-cancel task visibility readback; final closure is activeTaskCount. */
+  activeTaskReadRef?: string;
+  activeTaskVisible?: boolean;
   cancellationReasonRef?: string;
   externalWinnerRef?: string;
 };
@@ -136,15 +139,17 @@ const actions: Action[] = [
   "lost_race",
 ];
 // Each scenario's contractually valid receipt chain(s). Platform cancellation
-// may arrive before any local accept, or after one (UAT: "若任務已活躍，核對
-// 司機可見性及任務關閉"); both chains reuse the existing "accept" egress
-// action rather than inventing an uncontracted cancellation-ack protocol.
+// may arrive before a local accept, after an accept still awaiting platform,
+// or after confirmation (UAT: "若任務已活躍，核對司機可見性及任務關閉").
+// The short ingress-only chain is structurally valid but not sufficient to
+// prove no outbound action occurred: reconcile leaves it pending below.
 const expected: Record<Scenario, Action[][]> = {
   accept_complete: [["inbound", "accept", "confirm", "complete"]],
   reject: [["inbound", "reject"]],
   platform_cancel: [
     ["inbound", "cancel"],
     ["inbound", "accept", "cancel"],
+    ["inbound", "accept", "confirm", "cancel"],
   ],
   lost_race: [["inbound", "accept", "lost_race"]],
 };
@@ -165,15 +170,18 @@ const terminal: Record<Scenario, [string | null, string]> = {
   platform_cancel: ["cancelled_by_platform", "cancelled_by_platform"],
   lost_race: ["lost_race", "lost_race"],
 };
-// Native-side terminal values that ARE defined by the adapter contract for
-// some other scenario. A local reject never reaches platform acceptance, so
-// any of these appearing as its nativeStatus is a known-mapping contradiction,
-// not an uncontracted vendor value (those remain unchecked, same as today).
-const knownNativeAuthorityStatuses = new Set(
-  Object.values(terminal)
-    .map(([native]) => native)
-    .filter((native): native is string => native !== null),
-);
+// Explicit ForwarderService.FORWARDER_SYNC_STATUS_MAP (including the
+// non-terminal confirmation omitted by scenario-derived terminal mappings).
+// Ingest sets native "received"; broadcast is a local transition. A local
+// reject may retain either while other drivers remain eligible. All other
+// native values need a provider contract/readback interpretation, not a pass.
+const mappedNativeAuthorityStatuses = new Set([
+  "confirmed_by_platform",
+  "completed",
+  "lost_race",
+  "cancelled_by_platform",
+]);
+const rejectCompatibleNativeStatuses = new Set(["received", "broadcasted"]);
 
 // Reject unknown keys everywhere: prevents accidentally persisting raw headers,
 // signatures or PII alongside an otherwise valid controlled-reference index.
@@ -394,6 +402,8 @@ export function parseReconciliationEvidence(
         "authorityRef",
         "persistenceRef",
         "taskReadRef",
+        "activeTaskReadRef",
+        "activeTaskVisible",
         "cancellationReasonRef",
         "externalWinnerRef",
       ],
@@ -429,8 +439,17 @@ export function parseReconciliationEvidence(
       ],
       `readback ${i}`,
     );
-    for (const key of ["cancellationReasonRef", "externalWinnerRef"])
+    for (const key of [
+      "cancellationReasonRef",
+      "externalWinnerRef",
+      "activeTaskReadRef",
+    ])
       if (b[key] !== undefined) string(b[key], key);
+    if (
+      b.activeTaskVisible !== undefined &&
+      typeof b.activeTaskVisible !== "boolean"
+    )
+      throw new Error("invalid activeTaskVisible");
     for (const key of ["acceptedLocally", "candidateRetained"])
       if (typeof b[key] !== "boolean") throw new Error(`invalid ${key}`);
     for (const key of ["ownedTripCount", "activeTaskCount"])
@@ -479,7 +498,13 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
     ],
     ["authority", e.cases.map((c) => c.readback.authorityRef)],
     ["persistence", e.cases.map((c) => c.readback.persistenceRef)],
-    ["task_read", e.cases.map((c) => c.readback.taskReadRef)],
+    [
+      "task_read",
+      e.cases.flatMap((c) => [
+        c.readback.taskReadRef,
+        ...(c.readback.activeTaskReadRef ? [c.readback.activeTaskReadRef] : []),
+      ]),
+    ],
   ] as const) {
     if (new Set(ids).size !== ids.length)
       add(global, "rejected", `duplicate_${name}_index`);
@@ -542,6 +567,24 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
       .filter((r): r is Receipt => !!r);
     if (new Set(c.receiptIndexes).size !== c.receiptIndexes.length)
       add(id, "rejected", "duplicate_case_receipt");
+    if (c.scenario === "platform_cancel") {
+      const hasAccept = events.some((r) => r.action === "accept");
+      if (hasAccept && !c.localActionRef)
+        add(id, "pending", "local_action_index_missing");
+      if (!hasAccept) {
+        // A short chain alone cannot establish that no local attempt or
+        // outbound receipt was omitted, even with an otherwise valid cancel.
+        add(id, "pending", "cancel_egress_or_contract_gap");
+        if (c.localActionRef)
+          add(id, "pending", "local_action_receipt_missing");
+      }
+      if (events.some((r) => r.action === "confirm")) {
+        if (!b.activeTaskReadRef || b.activeTaskVisible === undefined)
+          add(id, "pending", "active_task_visibility_missing");
+        else if (!b.activeTaskVisible)
+          add(id, "rejected", "active_task_visibility_mismatch");
+      }
+    }
     const required =
       expected[c.scenario].find((chain) => chain.length === events.length) ??
       expected[c.scenario][0]!;
@@ -624,12 +667,18 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
     const [native, mirror] = terminal[c.scenario];
     if (
       (native !== null && b.nativeStatus !== native) ||
-      (native === null && knownNativeAuthorityStatuses.has(b.nativeStatus)) ||
+      (native === null && mappedNativeAuthorityStatuses.has(b.nativeStatus)) ||
       b.mirrorStatus !== mirror ||
       b.persistedStatus !== mirror ||
       !forwardedStatuses.has(b.mirrorStatus)
     )
       add(id, "rejected", "authority_or_persistence_mismatch");
+    if (
+      native === null &&
+      !mappedNativeAuthorityStatuses.has(b.nativeStatus) &&
+      !rejectCompatibleNativeStatuses.has(b.nativeStatus)
+    )
+      add(id, "pending", "native_status_contract_gap");
   }
   for (const r of e.receipts)
     if (!used.has(r.index)) add(r.caseId, "rejected", "unbound_receipt");
