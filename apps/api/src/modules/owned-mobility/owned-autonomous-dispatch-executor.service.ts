@@ -246,12 +246,14 @@ export class OwnedAutonomousDispatchExecutorService {
       }
     }
 
+    const guard = this.ownedMobilityService.dispatchGuard(order, job);
     // List and filter candidates
     const allCandidates = ["no_supply", "failed", "queued"].includes(job.status)
       ? []
       : await this.ownedMobilityService.listEligibleDispatchCandidatesForOrder(
           orderId,
         );
+    guard();
     const excluded = new Set(options?.excludedDriverIds ?? []);
     const availableCandidates = allCandidates.filter(
       (c) => !excluded.has(c.driverId),

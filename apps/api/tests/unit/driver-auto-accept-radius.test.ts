@@ -930,3 +930,52 @@ describe("driver consent and revocation", () => {
     expect(mobility.getDriverTask(taskId).status).toBe("rejected");
   });
 });
+
+describe("cancellation while matching", () => {
+  it.each([1, 2, 3, 4, "no supply"] as const)(
+    "keeps cancellation committed at settings read %s",
+    async (stage) => {
+      const { mobility, audit, orderId, settings } =
+        stage === "no supply" ? await fixture(2) : await readyDriver();
+      if (stage === "no supply")
+        await settings.updateSettings(driverId, { maxAcceptRadius: 1 });
+      const executor = mobility.getAutonomousDispatchExecutor();
+      const read = settings.readForDispatch.bind(settings);
+      let count = 0;
+      vi.spyOn(settings, "readForDispatch").mockImplementation(
+        async (...args) => {
+          const records = await read(...args);
+          if (++count === (stage === "no supply" ? 1 : stage)) {
+            await mobility.cancelOwnedOrder(orderId, {
+              reason: "changed plans",
+            });
+            expect(mobility.getOrder(orderId).status).toBe("cancelled");
+          }
+          return records;
+        },
+      );
+      const dispatch = executor.requestDispatch(orderId);
+      if (stage === 4) await dispatch;
+      else
+        await expect
+          .soft(dispatch)
+          .rejects.toMatchObject({ code: "DISPATCH_ROUND_SUPERSEDED" });
+      expect(mobility.getOrder(orderId)).toMatchObject({
+        status: "cancelled",
+        cancelReason: "changed plans",
+      });
+      expect(
+        mobility.getDriverTasksForOrder(orderId).map((t) => t.status),
+      ).toEqual(stage === 4 ? ["cancelled"] : []);
+      expect(executor.getOutboxRecords()).toHaveLength(stage === 4 ? 1 : 0);
+      expect(
+        executor.getInMemReservations().filter((r) => r.status !== "released"),
+      ).toEqual([]);
+      expect(
+        audit
+          .listAuditLogs()
+          .filter((log) => log.actionName === "auto_accept_task"),
+      ).toEqual([]);
+    },
+  );
+});

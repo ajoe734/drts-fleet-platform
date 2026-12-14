@@ -6142,33 +6142,96 @@ export class OwnedMobilityService
     return result.data;
   }
 
+  // Capture scalar values before any asynchronous shortlist or radius read.
+  // In memory, cancellation can replace objects and timeout mutates them.
+  // In PostgreSQL check the same snapshot under cancellation's lock order.
+  dispatchGuard(order: OwnedOrderRecord, job?: DispatchJobRecord) {
+    const { orderId, status, updatedAt, aggregateVersion } = order;
+    const jobId = job?.dispatchJobId;
+    const jobStatus = job?.status;
+    const jobUpdatedAt = job?.updatedAt;
+    return (locked?: {
+      order: OwnedOrderRecord;
+      dispatchJobs: DispatchJobRecord[];
+      assignment: DispatchAssignmentRecord | null;
+    }) => {
+      const current = locked?.order ?? this.requireOrder(orderId);
+      const jobs = locked?.dispatchJobs ?? this.dispatchJobs;
+      const target = jobId && jobs.find((j) => j.dispatchJobId === jobId);
+      if (
+        ["cancelled", "completed"].includes(current.status) ||
+        current.status !== status ||
+        current.updatedAt !== updatedAt ||
+        (current.aggregateVersion ?? 1) !== (aggregateVersion ?? 1) ||
+        (locked
+          ? locked.assignment
+          : this.getActiveDispatchAssignmentForOrder(orderId)) ||
+        (jobId &&
+          (!target ||
+            target.status !== jobStatus ||
+            target.updatedAt !== jobUpdatedAt)) ||
+        jobs.some(
+          (j) =>
+            j.orderId === orderId &&
+            j.dispatchJobId !== jobId &&
+            ["matching", "reserved", "assigned"].includes(j.status),
+        )
+      ) {
+        throw new ApiRequestError(
+          409,
+          "DISPATCH_ROUND_SUPERSEDED",
+          "The order or dispatch round changed during matching.",
+          { orderId, dispatchJobId: jobId },
+        );
+      }
+    };
+  }
+
   private _executeDispatchOrder(
     orderId: string,
     command: DispatchOrderCommand,
     requestId?: string,
     options?: DispatchOrderOptions,
   ) {
+    const original = this.requireOrder(orderId);
+    const guard = this.dispatchGuard(original);
+    const repository = this.ownedMobilityRepository;
     return this.afterMaybePromise(
       this.prepareDispatchOrder(
-        this.cloneOrder(this.requireOrder(orderId)),
+        this.cloneOrder(original),
         command,
         requestId,
         options?.autonomous ? "automatic" : "open_job",
       ),
       (prepared) => {
-        const pending = this.persistChanges(
-          {
-            ...prepared.changes,
-            orders: prepared.shouldPersistOrder ? prepared.changes.orders : [],
-          },
-          "dispatch_order",
-        );
-        // HTTP dispatch must acknowledge its own job/attempt writes before another
-        // instance can consume the returned ID. Internal synchronous callers retain
-        // their original contract; unrelated workflow writes are not awaited here.
-        if (options?.required && pending)
-          return pending.then(() => prepared.apply());
-        return prepared.apply();
+        guard();
+        if (!repository?.isEnabled()) return prepared.apply();
+        return Promise.all([...this.pendingWorkflowWrites])
+          .then(() =>
+            repository.withTransaction(async (tx) => {
+              const locked = await repository.loadOrderCancellationForUpdate(
+                tx,
+                orderId,
+              );
+              guard(locked);
+              if (prepared.shouldPersistOrder) {
+                const next = prepared.changes.orders[0]!;
+                next.aggregateVersion = await repository.updateOrderWithCas(
+                  tx,
+                  next,
+                  locked.aggregateVersion,
+                );
+              }
+              await repository.persistOrderWorkflow(tx, {
+                ...prepared.changes,
+                orders: [],
+              });
+            }),
+          )
+          .then(() => {
+            guard();
+            return prepared.apply();
+          });
       },
     );
   }
@@ -6371,6 +6434,10 @@ export class OwnedMobilityService
     reasonCode: "no_eligible_candidate" | "reservation_conflicts_exhausted",
     requestId?: string,
   ): Promise<void> {
+    const guard = this.dispatchGuard(
+      this.requireOrder(orderId),
+      this.requireDispatchJob(dispatchJobId),
+    );
     if (this.ownedMobilityRepository?.isEnabled()) {
       await Promise.all([...this.pendingWorkflowWrites]);
     }
@@ -6382,6 +6449,7 @@ export class OwnedMobilityService
             orderId,
           )
         : null;
+      guard(current ?? undefined);
       const order = this.cloneOrder(
         current?.order ?? this.requireOrder(orderId),
       );
@@ -6437,6 +6505,7 @@ export class OwnedMobilityService
         await this.ownedMobilityRepository!.persistOrderWorkflow(tx, changes);
       else await this.persistChangesRequired(changes, "autonomous_no_supply");
       afterCommit.push(() => {
+        guard();
         this.applyAuthoritativeOrder(order);
         this.dispatchJobs = [
           dispatchJob,
@@ -7934,6 +8003,11 @@ export class OwnedMobilityService
     requestId?: string,
     options?: CreateDispatchAssignmentOptions,
   ): MaybePromise<DispatchAssignmentResult> {
+    const guard =
+      options?.dispatchAttemptSequence && !options.previousAssignmentId
+        ? this.dispatchGuard(order, dispatchJob)
+        : undefined;
+    guard?.();
     if (this.ownedMobilityRepository?.isEnabled()) {
       // Legacy creation/matching entry points return before their writes finish.
       // Drain those writes before taking locks so they cannot race this snapshot.
@@ -7946,6 +8020,7 @@ export class OwnedMobilityService
               tx,
               order.orderId,
             );
+          guard?.(current);
           if (
             (current.assignment?.assignmentId ?? null) !==
             (options?.previousAssignmentId ?? null)
@@ -8152,6 +8227,7 @@ export class OwnedMobilityService
           return bundle;
         }).then(async (bundle) => {
           await this.resolveSuccessfulFareQuoteAnomalies(bundle);
+          guard?.();
           return this.applyDispatchAssignmentBundle(bundle, requestId, false);
         }),
       );
@@ -8197,9 +8273,10 @@ export class OwnedMobilityService
             this.afterMaybePromise(
               this.resolveSuccessfulFareQuoteAnomalies(bundle),
               () =>
-                this.afterMaybePromise(this.recheckOfferRadius(bundle), () =>
-                  this.applyDispatchAssignmentBundle(bundle, requestId),
-                ),
+                this.afterMaybePromise(this.recheckOfferRadius(bundle), () => {
+                  guard?.();
+                  return this.applyDispatchAssignmentBundle(bundle, requestId);
+                }),
             ),
         ),
       );
@@ -12889,12 +12966,10 @@ export class OwnedMobilityService
       prepared.apply();
       return true;
     }
+    const guard = this.dispatchGuard(this.requireOrder(orderId));
     const prepared = await prepare(this.requireOrder(orderId));
     if (!prepared) return false;
-    await this.persistChangesRequired(
-      prepared.changes,
-      "reservation_hold_escalation",
-    );
+    guard();
     prepared.apply();
     return true;
   }
