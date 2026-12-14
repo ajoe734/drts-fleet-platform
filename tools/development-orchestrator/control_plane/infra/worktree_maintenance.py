@@ -310,23 +310,29 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
     return {"removed": removed, "freed_bytes": freed}
 
 
+_UNTRACKED_ARGS = ("ls-files", "--others", "--exclude-standard")
+
+
+def _git_archive_paths(worktree: Path, args: tuple[str, ...]) -> list[str]:
+    result = subprocess.run(
+        ["git", *args, "-z"], cwd=worktree, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=30.0, check=True,
+    )
+    # Git can warn about unreadable directories and still exit successfully.
+    if args == _UNTRACKED_ARGS and result.stderr:
+        raise OSError(f"git ls-files: {os.fsdecode(result.stderr).strip()}")
+    if result.stdout and not result.stdout.endswith(b"\0"):
+        raise OSError(f"incomplete git {args[0]} -z output")
+    return [os.fsdecode(name) for name in result.stdout.split(b"\0") if name]
+
+
 def _worktree_changed_paths_for_archive(worktree: Path) -> dict[str, bool]:
     # Spend the copy budget on untracked files first. Git patches cannot
     # restore them, even when a staged deletion also lists the same path.
-    commands = (
-        (["ls-files", "--others", "--exclude-standard"], True),
-        (["diff", "--name-only"], False),
-        (["diff", "--cached", "--name-only"], False),
-    )
-    paths: dict[str, bool] = {}
-    for args, untracked in commands:
-        result = subprocess.run(
-            ["git", *args, "-z"], cwd=worktree, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, timeout=30.0, check=True,
-        )
-        for name in result.stdout.split(b"\0"):
-            if name:
-                paths.setdefault(os.fsdecode(name), untracked)
+    paths = dict.fromkeys(_git_archive_paths(worktree, _UNTRACKED_ARGS), True)
+    for args in (("diff", "--name-only"), ("diff", "--cached", "--name-only")):
+        for name in _git_archive_paths(worktree, args):
+            paths.setdefault(name, False)
     return paths
 
 
@@ -365,7 +371,7 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
         (["status", "--short", "--branch", "--untracked-files=all"], "git-status.txt"),
         (["diff", "--binary", "--full-index"], "git-diff.patch"),
         (["diff", "--cached", "--binary", "--full-index"], "git-diff-cached.patch"),
-        (["ls-files", "--others", "--exclude-standard"], "untracked.txt"),
+        (_UNTRACKED_ARGS, "untracked.txt"),
     )
     for args, filename in snapshots:
         # A Git text hunk may contain arbitrary bytes and CRLF. Route the
@@ -453,6 +459,14 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
         )
     except OSError as exc:
         return [f"manifest.json: {exc}"]
+
+    # Files created during the copy never reached skipped_files. Check the
+    # live list against successful copies and recorded links before committing
+    # this archive, while the caller can still roll back this attempt.
+    archived = {entry["path"] for entry in manifest["copied_files"]}
+    missing = set(_git_archive_paths(worktree, _UNTRACKED_ARGS)) - archived
+    if missing:
+        return [f"{len(missing)} untracked paths not archived (worktree changed during archive)"]
     return warnings
 
 
