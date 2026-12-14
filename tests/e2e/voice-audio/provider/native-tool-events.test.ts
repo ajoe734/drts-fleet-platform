@@ -725,6 +725,15 @@ describe("createNativeToolEvidenceConnection (Gemini, real correlation engine)",
 
     expect(conn.failures).toHaveLength(1);
     expect(conn.failures[0]?.reason).toBe("run_clock_threw");
+    expect(conn.failures[0]?.observation.event_type).toBe("arguments_complete");
+    // `Error.message` is non-enumerable by default, so JSON.stringify of a
+    // retained Error would not surface it regardless of whether the failure
+    // record still carried one -- the JSON check below only proves the
+    // `transcript` field (own, enumerable, attached via Object.assign) isn't
+    // leaked. Only a direct property assertion proves no `error` field (and
+    // therefore no in-memory reference to the thrown Error, message or not)
+    // survives into the failure record at all.
+    expect(conn.failures[0]).not.toHaveProperty("error");
     const serialized = JSON.stringify(conn.failures);
     expect(serialized).not.toContain("SYNTHETIC_DIAGNOSTIC_MARKER");
     expect(serialized).not.toContain("SYNTHETIC_TRANSCRIPT_MARKER");
