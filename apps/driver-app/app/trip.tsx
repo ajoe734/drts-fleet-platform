@@ -15,12 +15,15 @@ import type {
   ActionReceipt,
   DriverMatchingSuppression,
   DriverOpsInstruction,
+  DriverTaskAction,
+  DriverTaskListResponse,
   DriverTaskRecord,
   ForwardedDriverActionOutcome,
   ForwardedDriverActionResponse,
   OwnedOrderRecord,
   PlatformPresenceSummary,
   UiRefreshMetadata,
+  UnifiedDriverTaskListResponse,
   UnifiedDriverTaskView,
 } from "@drts/contracts";
 import type { CanvasTone } from "@drts/ui-web/canvas-tokens";
@@ -265,6 +268,102 @@ function RouteLockedBadge() {
 
 function isForwardedTask(task: DriverTaskRecord | null): boolean {
   return task?.sourcePlatform != null;
+}
+
+function isOwnedTaskActionAuthorized(
+  task: DriverTaskRecord | null,
+  taskView: UnifiedDriverTaskView | null,
+  action: DriverTaskAction,
+  suppressions: readonly DriverMatchingSuppression[],
+): boolean {
+  const taskDescriptor = task?.availableActions?.find(
+    (item) => item.action === action,
+  );
+  if (taskDescriptor) {
+    return taskDescriptor.enabled;
+  }
+  const viewDescriptor = taskView?.availableActions?.find(
+    (item) => item.action === action,
+  );
+  if (viewDescriptor) {
+    return viewDescriptor.enabled;
+  }
+  if (
+    action === "accept" &&
+    suppressions.some((item) => item.status === "active")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function mapUnifiedStatusToTaskRecordStatus(
+  localStatus: string,
+): DriverTaskRecord["status"] {
+  switch (localStatus) {
+    case "accepted":
+    case "confirmed_by_platform":
+    case "accept_pending":
+      return "accepted";
+    case "enroute_pickup":
+      return "enroute_pickup";
+    case "arrived_pickup":
+      return "arrived_pickup";
+    case "on_trip":
+      return "on_trip";
+    case "proof_pending":
+      return "proof_pending";
+    case "completed":
+    case "completed_synced":
+      return "completed";
+    case "rejected":
+      return "rejected";
+    case "cancelled":
+    case "cancelled_by_platform":
+    case "lost_race":
+      return "cancelled";
+    case "broadcasted":
+    case "pending_acceptance":
+    default:
+      return "pending_acceptance";
+  }
+}
+
+function buildTaskRecordFromUnifiedView(
+  view: UnifiedDriverTaskView,
+  fallbackDriverId: string | null,
+): DriverTaskRecord {
+  const timestamp = view.updatedAt ?? new Date().toISOString();
+  return {
+    taskId: view.taskId,
+    orderId: view.orderId,
+    dispatchJobId: view.taskId,
+    assignmentId: view.taskId,
+    driverId: fallbackDriverId ?? "",
+    vehicleId: "",
+    sourcePlatform:
+      view.sourcePlatform ??
+      (view.orderDomain === "forwarded" ? "external" : null),
+    routeProvided: false,
+    waypoints: [],
+    status: mapUnifiedStatusToTaskRecordStatus(view.localStatus),
+    acceptedAt: null,
+    departedAt: null,
+    arrivedPickupAt: null,
+    startedAt: null,
+    completedAt: null,
+    actualDistanceKm: null,
+    actualDurationSec: null,
+    fare: null,
+    proof: null,
+    ...(view.availableActions ? { availableActions: view.availableActions } : {}),
+    ...(view.opsInstructions ? { opsInstructions: view.opsInstructions } : {}),
+    ...(view.matchingSuppressions
+      ? { matchingSuppressions: view.matchingSuppressions }
+      : {}),
+    ...(view.refresh ? { refresh: view.refresh } : {}),
+    updatedAt: timestamp,
+  } as DriverTaskRecord;
 }
 
 const HEARTBEAT_TRACKED_TASK_STATUSES = new Set([
@@ -1085,8 +1184,19 @@ export default function TripScreen() {
   const [tripSuppressions, setTripSuppressions] = useState<
     DriverMatchingSuppression[]
   >([]);
-  const [lastActionReceipt, setLastActionReceipt] =
-    useState<ActionReceipt | null>(null);
+  const [scopedActionReceipt, setScopedActionReceipt] = useState<{
+    driverId: string | null;
+    taskId: string;
+    receipt: ActionReceipt;
+  } | null>(null);
+  const currentDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
+  const visibleActionReceipt =
+    scopedActionReceipt &&
+    taskDetail &&
+    scopedActionReceipt.taskId === taskDetail.taskId &&
+    scopedActionReceipt.driverId === currentDriverId
+      ? scopedActionReceipt.receipt
+      : null;
   const [queuedCompletionTaskId, setQueuedCompletionTaskId] = useState<
     string | null
   >(null);
@@ -1295,6 +1405,15 @@ export default function TripScreen() {
   const forwardedRejectAllowed =
     isForwardedOffer &&
     isForwardedTaskActionAuthorized(taskViewDetail, "reject");
+  const ownedAcceptAllowed =
+    !isForwardedTrip &&
+    taskDetail?.status === "pending_acceptance" &&
+    isOwnedTaskActionAuthorized(
+      taskDetail,
+      taskViewDetail,
+      "accept",
+      tripSuppressions,
+    );
   const ownedRejectAllowed =
     !isForwardedTrip &&
     taskDetail?.status === "pending_acceptance" &&
@@ -1408,7 +1527,11 @@ export default function TripScreen() {
                   ? disabledForwardedAcceptReason
                   : disabledForwardedRejectReason
                     ? disabledForwardedRejectReason
-                    : forwardedOutcomeSummary
+                    : !isForwardedTrip &&
+                        primaryTripAction?.action === "accept" &&
+                        !ownedAcceptAllowed
+                      ? driverMessage("m2090")
+                      : forwardedOutcomeSummary
                       ? (formatForwardedDriverActionMessage(
                           forwardedActionResult,
                         ) ?? forwardedOutcomeSummary.title)
@@ -1445,7 +1568,11 @@ export default function TripScreen() {
         disabled:
           primaryTripAction.action === "complete"
             ? completeActionDisabled
-            : submittingAction !== null || ownedRejectionOpen,
+            : submittingAction !== null ||
+              ownedRejectionOpen ||
+              (!isForwardedTrip &&
+                primaryTripAction.action === "accept" &&
+                !ownedAcceptAllowed),
       }
     : tripExperienceState === "forwarded_offered" &&
         forwardedActionResult === null
@@ -1609,6 +1736,14 @@ export default function TripScreen() {
   }, []);
 
   useEffect(() => {
+    setScopedActionReceipt((current) =>
+      current && selectedTaskId && current.taskId === selectedTaskId
+        ? current
+        : null,
+    );
+  }, [selectedTaskId]);
+
+  useEffect(() => {
     const unregister = registerProtectedCacheClearHandler(() => {
       tripLoadGenerationRef.current += 1;
       tripLoadPendingRef.current = false;
@@ -1617,6 +1752,11 @@ export default function TripScreen() {
       setTaskViewDetail(null);
       setOrderDetail(null);
       setPlatformPresenceSummary(null);
+      setTripRefresh(null);
+      setTripOpsInstructions([]);
+      setTripSuppressions([]);
+      setScopedActionReceipt(null);
+      setForwardedActionResult(null);
     });
     return () => unregister();
   }, []);
@@ -1652,53 +1792,141 @@ export default function TripScreen() {
       setTaskViewDetail(null);
       setOrderDetail(null);
       setPlatformPresenceSummary(null);
+      setTripRefresh(null);
+      setTripOpsInstructions([]);
+      setTripSuppressions([]);
+      setScopedActionReceipt(null);
       if (showSpinner) setLoading(false);
       return;
     }
     tripLoadPendingRef.current = true;
     if (showSpinner) setLoading(true);
     const client = getDriverClient();
+    const clientWithMeta = client as typeof client & {
+      listDriverTasksWithMeta?: () => Promise<DriverTaskListResponse>;
+      listUnifiedDriverTasksWithMeta?: () => Promise<UnifiedDriverTaskListResponse>;
+      getUnifiedDriverTask?: (id: string) => Promise<UnifiedDriverTaskView>;
+    };
     try {
       if (!background) setError(null);
-      const tasks = await client.listDriverTasks();
+      let ownedMeta: DriverTaskListResponse | null = null;
+      let tasks: DriverTaskRecord[] = [];
+      if (typeof clientWithMeta.listDriverTasksWithMeta === "function") {
+        const res = await clientWithMeta.listDriverTasksWithMeta();
+        if (
+          res &&
+          typeof res === "object" &&
+          !Array.isArray(res) &&
+          Array.isArray(res.items)
+        ) {
+          ownedMeta = res;
+          tasks = res.items;
+        } else {
+          tasks = await client.listDriverTasks();
+        }
+      } else {
+        tasks = await client.listDriverTasks();
+      }
       if (!isCurrentSelection()) return;
-      const firstTask = selectedTaskId
+
+      let unifiedMeta: UnifiedDriverTaskListResponse | null = null;
+      const readUnifiedTasks = async (): Promise<UnifiedDriverTaskView[]> => {
+        if (
+          typeof clientWithMeta.listUnifiedDriverTasksWithMeta === "function"
+        ) {
+          const res = await clientWithMeta.listUnifiedDriverTasksWithMeta();
+          if (
+            res &&
+            typeof res === "object" &&
+            !Array.isArray(res) &&
+            Array.isArray(res.items)
+          ) {
+            unifiedMeta = res;
+            return res.items;
+          }
+        }
+        return await client.listUnifiedDriverTasks();
+      };
+
+      const selectedOwnedTask = selectedTaskId
         ? (tasks.find((task) => task.taskId === selectedTaskId) ?? null)
         : (tasks[0] ?? null);
+
+      const [pendingCompletion, unifiedTasks] = await Promise.all([
+        getPendingDriverTaskCompletion(),
+        readUnifiedTasks().catch(() => null),
+      ]);
+      if (!isCurrentSelection()) return;
+
+      let matchedView: UnifiedDriverTaskView | null = null;
+      if (selectedTaskId) {
+        matchedView =
+          unifiedTasks?.find((task) => task.taskId === selectedTaskId) ?? null;
+        if (
+          !selectedOwnedTask &&
+          !matchedView &&
+          typeof clientWithMeta.getUnifiedDriverTask === "function"
+        ) {
+          const singleView = await clientWithMeta
+            .getUnifiedDriverTask(selectedTaskId)
+            .catch(() => null);
+          if (!isCurrentSelection()) return;
+          if (
+            singleView &&
+            typeof singleView === "object" &&
+            "taskId" in singleView
+          ) {
+            matchedView = singleView;
+          }
+        }
+      } else if (selectedOwnedTask) {
+        matchedView =
+          unifiedTasks?.find(
+            (task) => task.taskId === selectedOwnedTask.taskId,
+          ) ?? null;
+      } else {
+        matchedView = unifiedTasks?.[0] ?? null;
+      }
+
+      const firstTask =
+        selectedOwnedTask ??
+        (matchedView
+          ? buildTaskRecordFromUnifiedView(matchedView, driverId)
+          : null);
       if (selectedTaskId && !firstTask) {
         throw new Error(driverMessage("m0735"));
       }
-      const [pendingCompletion, unifiedTasks, presenceSummary] =
-        await Promise.all([
-          getPendingDriverTaskCompletion(),
-          client.listUnifiedDriverTasks().catch(() => null),
-          firstTask?.driverId
-            ? client
-                .getPlatformPresence({ driverId: firstTask.driverId })
-                .catch(() => null)
-            : Promise.resolve(null),
-        ]);
+      const presenceDriverId = firstTask?.driverId || driverId;
+      const presenceSummary = presenceDriverId
+        ? await client
+            .getPlatformPresence({ driverId: presenceDriverId })
+            .catch(() => null)
+        : null;
       if (!isCurrentSelection()) return;
+
       const commitTask = () => {
         setTaskDetail(firstTask);
         setForwardedActionResult(null);
         setQueuedCompletionTaskId(pendingCompletion?.taskId ?? null);
         setQueuedCompletionUpdatedAt(pendingCompletion?.updatedAt ?? null);
         setPlatformPresenceSummary(presenceSummary);
-        const matchedView =
-          unifiedTasks?.find((task) => task.taskId === firstTask?.taskId) ??
-          null;
         setTaskViewDetail(matchedView);
-        setTripRefresh(
-          matchedView?.refresh ??
+        const taskLevelRefresh = isForwardedTask(firstTask)
+          ? (matchedView?.refresh ??
+            unifiedMeta?.refresh ??
             firstTask?.refresh ??
-            presenceSummary?.refresh ??
-            null,
-        );
+            ownedMeta?.refresh)
+          : (matchedView?.refresh ??
+            firstTask?.refresh ??
+            ownedMeta?.refresh ??
+            unifiedMeta?.refresh);
+        setTripRefresh(taskLevelRefresh ?? presenceSummary?.refresh ?? null);
         const mergedSuppressions = Array.from(
           new Map(
             [
               ...(presenceSummary?.matchingSuppressions ?? []),
+              ...(unifiedMeta?.matchingSuppressions ?? []),
+              ...(ownedMeta?.matchingSuppressions ?? []),
               ...(matchedView?.matchingSuppressions ?? []),
               ...(firstTask?.matchingSuppressions ?? []),
             ].map((item) => [item.suppressionId, item]),
@@ -1708,9 +1936,13 @@ export default function TripScreen() {
           new Map(
             [
               ...(presenceSummary?.opsInstructions ?? []),
+              ...(unifiedMeta?.opsInstructions ?? []),
+              ...(ownedMeta?.opsInstructions ?? []),
               ...(matchedView?.opsInstructions ?? []),
               ...(firstTask?.opsInstructions ?? []),
-            ].map((item) => [item.instructionId, item]),
+            ]
+              .filter((item) => !item.taskId || item.taskId === firstTask?.taskId)
+              .map((item) => [item.instructionId, item]),
           ).values(),
         );
         setTripSuppressions(mergedSuppressions);
@@ -2140,10 +2372,13 @@ export default function TripScreen() {
     const client = getDriverClient();
     const now = new Date().toISOString();
     const actionTaskId = taskDetail.taskId;
+    const actionDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
     const isCurrentTask = () =>
       tripMountedRef.current &&
       selectedTaskIdRef.current === selectedTaskId &&
-      taskDetailRef.current?.taskId === actionTaskId;
+      taskDetailRef.current?.taskId === actionTaskId &&
+      isDriverIdentityProvisioned() &&
+      getDriverId() === actionDriverId;
 
     if (!isCurrentTask()) return;
 
@@ -2154,6 +2389,17 @@ export default function TripScreen() {
         Alert.alert(driverMessage("m1618"), driverMessage("m2090"));
         return;
       }
+    } else if (
+      action === "accept" &&
+      !isOwnedTaskActionAuthorized(
+        taskDetail,
+        taskViewDetail,
+        "accept",
+        tripSuppressions,
+      )
+    ) {
+      Alert.alert(driverMessage("m1618"), driverMessage("m2090"));
+      return;
     }
 
     try {
@@ -2256,7 +2502,11 @@ export default function TripScreen() {
 
       if (!isCurrentTask()) return;
       if (updatedTaskReceipt) {
-        setLastActionReceipt(updatedTaskReceipt);
+        setScopedActionReceipt({
+          driverId: actionDriverId,
+          taskId: actionTaskId,
+          receipt: updatedTaskReceipt,
+        });
       }
 
       if (action === "complete") {
@@ -2318,16 +2568,29 @@ export default function TripScreen() {
     ) {
       return;
     }
+    const actionTaskId = taskDetail.taskId;
+    const actionDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
+    const isCurrentAction = () =>
+      tripMountedRef.current &&
+      selectedTaskIdRef.current === selectedTaskId &&
+      taskDetailRef.current?.taskId === actionTaskId &&
+      isDriverIdentityProvisioned() &&
+      getDriverId() === actionDriverId;
     ownedRejectionInFlight.current = true;
     setSubmittingAction("owned_reject");
     setOwnedRejectionError(null);
     try {
-      const rejected = await getDriverClient().rejectTask(taskDetail.taskId, {
+      const rejected = await getDriverClient().rejectTask(actionTaskId, {
         reasonCode: "driver_rejected",
         ...(reasonNote ? { reasonNote } : {}),
       });
+      if (!isCurrentAction()) return;
       if (rejected.actionReceipt) {
-        setLastActionReceipt(rejected.actionReceipt);
+        setScopedActionReceipt({
+          driverId: actionDriverId,
+          taskId: actionTaskId,
+          receipt: rejected.actionReceipt,
+        });
       }
       setOwnedRejectionOpen(false);
       await loadTrip(false);
@@ -2337,6 +2600,7 @@ export default function TripScreen() {
         await routeToOnboardingAfterSessionFailure();
         return;
       }
+      if (!isCurrentAction()) return;
       setOwnedRejectionError(() => () => getErrorMessage(actionError));
       await loadTrip(false);
     } finally {
@@ -2353,13 +2617,26 @@ export default function TripScreen() {
     ) {
       return;
     }
+    const actionTaskId = taskDetail.taskId;
+    const actionDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
+    const isCurrentAction = () =>
+      tripMountedRef.current &&
+      selectedTaskIdRef.current === selectedTaskId &&
+      taskDetailRef.current?.taskId === actionTaskId &&
+      isDriverIdentityProvisioned() &&
+      getDriverId() === actionDriverId;
 
     try {
       setSubmittingAction("forwarded_accept");
-      const result = await acceptForwardedDriverOffer(taskDetail.taskId);
+      const result = await acceptForwardedDriverOffer(actionTaskId);
+      if (!isCurrentAction()) return;
       setForwardedActionResult(result);
       if (result.actionReceipt) {
-        setLastActionReceipt(result.actionReceipt);
+        setScopedActionReceipt({
+          driverId: actionDriverId,
+          taskId: actionTaskId,
+          receipt: result.actionReceipt,
+        });
       }
       const summary = describeForwardedActionOutcome(result.outcome, "accept");
       Alert.alert(
@@ -2372,6 +2649,7 @@ export default function TripScreen() {
         await routeToOnboardingAfterSessionFailure();
         return;
       }
+      if (!isCurrentAction()) return;
 
       Alert.alert(driverMessage("m1618"), getErrorMessage(acceptError));
     } finally {
@@ -2387,16 +2665,29 @@ export default function TripScreen() {
     ) {
       return;
     }
+    const actionTaskId = taskDetail.taskId;
+    const actionDriverId = isDriverIdentityProvisioned() ? getDriverId() : null;
+    const isCurrentAction = () =>
+      tripMountedRef.current &&
+      selectedTaskIdRef.current === selectedTaskId &&
+      taskDetailRef.current?.taskId === actionTaskId &&
+      isDriverIdentityProvisioned() &&
+      getDriverId() === actionDriverId;
 
     try {
       setSubmittingAction("forwarded_reject");
       const result = await rejectForwardedDriverOffer(
-        taskDetail.taskId,
+        actionTaskId,
         "driver_declined_forwarded_offer",
       );
+      if (!isCurrentAction()) return;
       setForwardedActionResult(result);
       if (result.actionReceipt) {
-        setLastActionReceipt(result.actionReceipt);
+        setScopedActionReceipt({
+          driverId: actionDriverId,
+          taskId: actionTaskId,
+          receipt: result.actionReceipt,
+        });
       }
       const summary = describeForwardedActionOutcome(result.outcome, "reject");
       Alert.alert(
@@ -2409,6 +2700,7 @@ export default function TripScreen() {
         await routeToOnboardingAfterSessionFailure();
         return;
       }
+      if (!isCurrentAction()) return;
 
       Alert.alert(driverMessage("m1618"), getErrorMessage(rejectError));
     } finally {
@@ -2598,8 +2890,8 @@ export default function TripScreen() {
           <DriverRefreshMetadataBar refresh={tripRefresh} />
 
           <DriverActionReceiptBanner
-            receipt={lastActionReceipt}
-            onDismiss={() => setLastActionReceipt(null)}
+            receipt={visibleActionReceipt}
+            onDismiss={() => setScopedActionReceipt(null)}
           />
 
           <DriverMatchingSuppressionBanner suppressions={tripSuppressions} />

@@ -1029,6 +1029,9 @@ export async function submitDriverTaskCompletion(
 
 function createDriverClientProxy(): ApiClient {
   return new Proxy({} as ApiClient, {
+    has(_target, prop) {
+      return Boolean(client && prop in client);
+    },
     get(_target, prop) {
       if (!client) {
         throw new Error(

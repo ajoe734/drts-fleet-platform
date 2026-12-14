@@ -67,6 +67,7 @@ const ports = vi.hoisted(() => {
   );
   const router = { push: vi.fn(), replace: vi.fn(), canDismiss: () => false };
   const storage = new Map<string, string>();
+  const cacheClearHandlers: Array<(event?: { reason?: string }) => void> = [];
   return {
     requests,
     settings,
@@ -75,6 +76,7 @@ const ports = vi.hoisted(() => {
     client,
     router,
     storage,
+    cacheClearHandlers,
     alerts: vi.fn(),
     location: vi.fn(),
     params: {} as Record<string, string>,
@@ -225,7 +227,15 @@ vi.mock("@/lib/api-client", () => ({
   hasDriverDevOverride: () => false,
   hasUndeliveredSosOfSignedInDriver: async () => false,
   getSignedInDriverSosState: async () => "none",
-  registerProtectedCacheClearHandler: () => () => {},
+  registerProtectedCacheClearHandler: (
+    handler: (event?: { reason?: string }) => void,
+  ) => {
+    ports.cacheClearHandlers.push(handler);
+    return () => {
+      const index = ports.cacheClearHandlers.indexOf(handler);
+      if (index >= 0) ports.cacheClearHandlers.splice(index, 1);
+    };
+  },
   recoverDriverSessionFromApiError: async () => false,
   formatDriverError: (error: unknown, fallback: string) =>
     error instanceof Error ? error.message : fallback,
@@ -474,6 +484,7 @@ beforeEach(() => {
   ports.settings.language = "zh-TW";
   ports.provisioned = true;
   ports.params = {};
+  ports.cacheClearHandlers.length = 0;
   resetDriverLocale();
   setDriverLocaleOwner(ports.settings.driverId);
 });
@@ -1105,5 +1116,427 @@ describe("normal Driver committed bilingual presentation", () => {
     expect(JSON.stringify(ports.requests)).toBe(calls);
     expect(ports.location.mock.calls).toHaveLength(heartbeatCalls);
     expect(vi.getTimerCount()).toBe(timerCount);
+  });
+
+  it("disables and blocks owned pending_acceptance accept when backend descriptor is disabled or hold is active, while keeping reject enabled (Finding 2)", async () => {
+    const { task, order } = routeFixture("pending_acceptance");
+    const acceptTaskSpy = vi.fn(async () => ({ ...task, status: "accepted" }));
+    const rejectTaskSpy = vi.fn(async () => ({ ...task, status: "rejected" }));
+    ports.overrides.set("acceptTask", acceptTaskSpy);
+    ports.overrides.set("rejectTask", rejectTaskSpy);
+    ports.overrides.set("listDriverTasks", async () => [
+      {
+        ...task,
+        acceptedAt: null,
+        availableActions: [
+          {
+            action: "accept",
+            enabled: false,
+            riskLevel: "low",
+            disabledReasonCode: "MATCHING_SUPPRESSED",
+          },
+          {
+            action: "reject",
+            enabled: true,
+            riskLevel: "medium",
+            requiresReason: true,
+          },
+        ],
+      },
+    ]);
+    ports.overrides.set("getPlatformPresence", async () => ({
+      driverId: ports.settings.driverId,
+      presences: [],
+      adapterStatuses: [],
+      matchingSuppressions: [
+        {
+          suppressionId: "incident:INC-OWNED-TRIP-1",
+          driverId: ports.settings.driverId,
+          platformCode: null,
+          reason: "incident_hold",
+          reasonMessage: "Active incident hold",
+          status: "active",
+          createdAt: "2026-12-14T00:00:00.000Z",
+          releasedAt: null,
+          createdByActorId: "ops-1",
+          expiresAt: "2026-12-15T00:00:00.000Z",
+          releaseAction: null,
+          auditId: "aud-owned-hold-1",
+        },
+      ],
+      opsInstructions: [],
+      refresh: {
+        generatedAt: "2026-12-14T00:00:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+    }));
+    ports.overrides.set("getDriverTaskOrder", async () => order);
+
+    const renderer = await mount(Trip);
+    expect(visible(renderer)).toContain("Active incident hold");
+
+    const acceptButtons = renderer.root.findAll(
+      (node) =>
+        (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+        buttonText(node).includes("接受任務"),
+    );
+    expect(acceptButtons.length).toBeGreaterThan(0);
+    for (const btn of acceptButtons) {
+      expect(btn.props.disabled).toBe(true);
+      if (typeof btn.props.onPress === "function") {
+        await act(async () => {
+          void btn.props.onPress();
+        });
+        await flush();
+      }
+    }
+    expect(acceptTaskSpy).not.toHaveBeenCalled();
+
+    const rejectButtons = renderer.root.findAll(
+      (node) =>
+        (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+        buttonText(node).includes("婉拒"),
+    );
+    expect(rejectButtons.some((btn) => btn.props.disabled !== true)).toBe(true);
+  });
+
+  it("opens forwarded-only selectedTaskId on Trip from unified task views and prioritizes task refresh metadata over presence refresh (Finding 5)", async () => {
+    ports.params = { taskId: "FWD-only-001" };
+    ports.overrides.set("listDriverTasks", async () => []);
+    ports.overrides.set("listDriverTasksWithMeta", async () => ({
+      items: [],
+      refresh: {
+        generatedAt: "2026-12-14T00:10:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+    }));
+    ports.overrides.set("listUnifiedDriverTasks", async () => [
+      {
+        taskId: "FWD-only-001",
+        orderId: "FWD-only-001",
+        orderDomain: "forwarded",
+        sourcePlatform: "forwarder_sandbox",
+        platformDisplayName: "Forwarder Sandbox",
+        externalOrderId: "SBX-ONLY-1",
+        localStatus: "lost_race",
+        driverActionState: "blocked",
+        allowedActions: [],
+        availableActions: [],
+        routeLocked: true,
+        requiresManualFallback: false,
+        requiresReauth: false,
+        syncIssueSummary: null,
+        blockingReason: null,
+        opsInstructions: [
+          {
+            instructionId: "inst:task:FWD-only-001:lost_race",
+            kind: "lost_race",
+            severity: "info",
+            title: "Forwarded offer assigned elsewhere",
+            message: "Offer FWD-only-001 was won by another driver.",
+            driverId: ports.settings.driverId,
+            taskId: "FWD-only-001",
+            effectiveAt: "2026-12-14T01:00:00.000Z",
+            availableActions: [],
+          },
+        ],
+      },
+    ]);
+    ports.overrides.set("listUnifiedDriverTasksWithMeta", async () => ({
+      items: [
+        {
+          taskId: "FWD-only-001",
+          orderId: "FWD-only-001",
+          orderDomain: "forwarded",
+          sourcePlatform: "forwarder_sandbox",
+          platformDisplayName: "Forwarder Sandbox",
+          externalOrderId: "SBX-ONLY-1",
+          localStatus: "lost_race",
+          driverActionState: "blocked",
+          allowedActions: [],
+          availableActions: [],
+          routeLocked: true,
+          requiresManualFallback: false,
+          requiresReauth: false,
+          syncIssueSummary: null,
+          blockingReason: null,
+          opsInstructions: [
+            {
+              instructionId: "inst:task:FWD-only-001:lost_race",
+              kind: "lost_race",
+              severity: "info",
+              title: "Forwarded offer assigned elsewhere",
+              message: "Offer FWD-only-001 was won by another driver.",
+              driverId: ports.settings.driverId,
+              taskId: "FWD-only-001",
+              effectiveAt: "2026-12-14T01:00:00.000Z",
+              availableActions: [],
+            },
+          ],
+        },
+      ],
+      refresh: {
+        generatedAt: "2026-12-14T01:00:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+      opsInstructions: [],
+      matchingSuppressions: [],
+    }));
+    ports.overrides.set("getPlatformPresence", async () => ({
+      driverId: ports.settings.driverId,
+      presences: [],
+      adapterStatuses: [],
+      matchingSuppressions: [],
+      opsInstructions: [],
+      refresh: {
+        generatedAt: "2026-12-14T00:05:00.000Z",
+        staleAfterMs: 30_000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+    }));
+    ports.overrides.set("getOrder", async () => ({
+      orderId: "FWD-only-001",
+      orderDomain: "forwarded",
+      pickup: { address: "台北車站", lat: 25.04, lng: 121.51 },
+      dropoff: { address: "松山機場", lat: 25.06, lng: 121.55 },
+      serviceBucket: "standard_taxi",
+      proofRequirements: {
+        minPhotoCount: 0,
+        signoffRequired: false,
+        expenseProofRequired: false,
+      },
+    }));
+
+    const renderer = await mount(Trip);
+    const text = visible(renderer);
+    expect(text).not.toContain("找不到所選任務");
+    expect(text).toContain("Offer FWD-only-001 was won by another driver.");
+    expect(text).toContain(
+      new Date("2026-12-14T01:00:00.000Z").toLocaleString("zh-TW"),
+    );
+    expect(text).not.toContain(
+      new Date("2026-12-14T00:05:00.000Z").toLocaleString("zh-TW"),
+    );
+  });
+
+  it("scopes Trip ActionReceipt to selected task & identity, ignores late A responses after switching to B, and clears receipts/refresh on protected cache clear (Finding 6)", async () => {
+    const fixtureA = routeFixture("pending_acceptance");
+    const taskA = { ...fixtureA.task, taskId: "task-A", orderId: "order-A", acceptedAt: null };
+    const orderA = { ...fixtureA.order, orderId: "order-A" };
+    const taskB = { ...fixtureA.task, taskId: "task-B", orderId: "order-B", status: "accepted" };
+    const orderB = { ...fixtureA.order, orderId: "order-B" };
+
+    ports.params = { taskId: "task-A" };
+    ports.overrides.set("listDriverTasks", async () => [taskA, taskB]);
+    ports.overrides.set("getDriverTaskOrder", async (id: unknown) =>
+      id === "task-B" ? orderB : orderA,
+    );
+    const acceptDeferred = deferred<unknown>();
+    ports.overrides.set("acceptTask", async () => acceptDeferred.promise);
+
+    const renderer = await mount(Trip);
+    const acceptBtn = renderer.root.findAll(
+      (node) =>
+        (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+        typeof node.props.onPress === "function" &&
+        buttonText(node).includes("接受任務"),
+    )[0]!;
+    expect(acceptBtn).toBeDefined();
+
+    // Start accepting A, then switch to B before A resolves
+    await act(async () => {
+      void acceptBtn.props.onPress();
+    });
+    ports.params = { taskId: "task-B" };
+    // Trigger rerender of the SAME mounted Trip instance with new params
+    await act(async () => {
+      // ReactTestRenderer.update keeps the same component instance mounted
+      (renderer as unknown as { update: (el: React.ReactElement) => void }).update(
+        <Trip />,
+      );
+    });
+    await flush();
+
+    // Now settle delayed A accept response
+    acceptDeferred.resolve({
+      ...taskA,
+      status: "accepted",
+      actionReceipt: {
+        actionId: "act-A",
+        auditId: "aud-task-A-only",
+        resourceType: "driver_task",
+        resourceId: "task-A",
+        status: "completed",
+        message: "Task task-A accepted.",
+      },
+    });
+    await flush();
+    expect(visible(renderer)).not.toContain("aud-task-A-only");
+
+    // Verify immediate A accept shows on A, then disappears upon switch to B
+    ports.params = { taskId: "task-A" };
+    ports.overrides.set("acceptTask", async () => ({
+      ...taskA,
+      status: "accepted",
+      actionReceipt: {
+        actionId: "act-A2",
+        auditId: "aud-task-A-visible",
+        resourceType: "driver_task",
+        resourceId: "task-A",
+        status: "completed",
+        message: "Task task-A accepted.",
+      },
+    }));
+    await act(async () => {
+      (renderer as unknown as { update: (el: React.ReactElement) => void }).update(
+        <Trip />,
+      );
+    });
+    await flush();
+    const acceptBtnA = renderer.root.findAll(
+      (node) =>
+        (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+        typeof node.props.onPress === "function" &&
+        buttonText(node).includes("接受任務"),
+    )[0]!;
+    await act(async () => {
+      void acceptBtnA.props.onPress();
+    });
+    await flush();
+    expect(visible(renderer)).toContain("aud-task-A-visible");
+
+    // Switch to B -> receipt for A must disappear
+    ports.params = { taskId: "task-B" };
+    await act(async () => {
+      (renderer as unknown as { update: (el: React.ReactElement) => void }).update(
+        <Trip />,
+      );
+    });
+    await flush();
+    expect(visible(renderer)).not.toContain("aud-task-A-visible");
+
+    // Protected cache clear clears Presence and Sos receipts/refresh metadata
+    ports.overrides.set("getPlatformPresence", async () => ({
+      driverId: ports.settings.driverId,
+      presences: [
+        {
+          driverId: ports.settings.driverId,
+          platformCode: "uber",
+          accountId: "uber-1",
+          status: "offline",
+          eligibility: "eligible",
+          tokenExpiresAt: null,
+          reauthRequired: false,
+          lastOnlineAt: null,
+          lastOfflineAt: null,
+          lastHeartbeatAt: null,
+          updatedAt: "2026-12-14T00:00:00.000Z",
+          bindingState: "bound_offline",
+          availableActions: [{ action: "go_online", enabled: true, riskLevel: "low" }],
+        },
+      ],
+      adapterStatuses: [],
+      matchingSuppressions: [],
+      opsInstructions: [],
+      refresh: {
+        generatedAt: "2026-12-14T01:00:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+    }));
+    ports.overrides.set("setPlatformOnline", async () => ({
+      driverId: ports.settings.driverId,
+      platformCode: "uber",
+      accountId: "uber-1",
+      status: "online",
+      eligibility: "eligible",
+      tokenExpiresAt: null,
+      reauthRequired: false,
+      lastOnlineAt: "2026-12-14T01:01:00.000Z",
+      lastOfflineAt: null,
+      lastHeartbeatAt: null,
+      updatedAt: "2026-12-14T01:01:00.000Z",
+      actionReceipt: {
+        actionId: "act-pres-1",
+        auditId: "aud-pres-clear-1",
+        resourceType: "platform_presence",
+        resourceId: "uber",
+        status: "completed",
+        message: "Uber online.",
+      },
+    }));
+    const presenceRenderer = await mount(Presence);
+    press(presenceRenderer, "上線");
+    await flush();
+    press(presenceRenderer, "確認切換平台上線");
+    await flush();
+    expect(visible(presenceRenderer)).toContain("aud-pres-clear-1");
+    await act(async () => {
+      for (const handler of [...ports.cacheClearHandlers]) {
+        handler({ reason: "session_ended" });
+      }
+    });
+    expect(visible(presenceRenderer)).not.toContain("aud-pres-clear-1");
+
+    // Sos protected cache clear must clear receipt and readbackRefresh even when undelivered SOS exists
+    ports.overrides.set("getDriverSosContext", async () => ({
+      driverId: ports.settings.driverId,
+      activeTask: null,
+      activeOrder: null,
+      recentEvents: [],
+      refresh: {
+        generatedAt: "2026-12-14T02:00:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+    }));
+    ports.overrides.set("submitDriverSosEvent", async () => ({
+      receipt: {
+        sosEventId: "sos-clear-1",
+        driverId: ports.settings.driverId,
+        eventType: "panic_button",
+        severity: "critical",
+        status: "recorded",
+        triggeredAt: "2026-12-14T02:00:00.000Z",
+        incidentId: "INC-SOS-CLR-1",
+      },
+      actionReceipt: {
+        actionId: "act-sos-1",
+        auditId: "aud-sos-clear-1",
+        resourceType: "sos_event",
+        resourceId: "sos-clear-1",
+        status: "completed",
+        message: "SOS recorded.",
+      },
+    }));
+    const sosRenderer = await mount(Sos);
+    const sosBtn = sosRenderer.root.findAll(
+      (node) =>
+        (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+        typeof node.props.onPress === "function" &&
+        buttonText(node).includes("SOS"),
+    )[0];
+    if (sosBtn) {
+      await act(async () => {
+        void sosBtn.props.onPress();
+      });
+      await flush();
+      expect(visible(sosRenderer)).toContain("aud-sos-clear-1");
+      await act(async () => {
+        for (const handler of [...ports.cacheClearHandlers]) {
+          handler({ reason: "session_ended" });
+        }
+      });
+      expect(visible(sosRenderer)).not.toContain("aud-sos-clear-1");
+    }
   });
 });

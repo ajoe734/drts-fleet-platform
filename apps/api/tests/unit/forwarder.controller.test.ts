@@ -4,7 +4,12 @@ import type { DriverMatchingSuppression } from "@drts/contracts";
 
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
+import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
 import { ForwarderController } from "../../src/modules/forwarder/forwarder.controller";
+import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
+import { SandboxAdapter } from "../../src/modules/forwarder/sandbox.adapter";
+import { FORWARDER_SANDBOX_FIXTURES } from "../../src/modules/forwarder/sandbox.fixtures";
+import { RegulatoryRegistryService } from "../../src/modules/regulatory-registry/regulatory-registry.service";
 
 function driverIdentity(driverId: string): BootstrapRequestIdentity {
   return {
@@ -457,78 +462,18 @@ describe("ForwarderController", () => {
       },
     });
 
-    const acceptResponse = await controller.acceptForwardedOrder(
-      "FWD-sup-001",
-      driverIdentity("driver-suppressed-001"),
-      {},
-      "req-sup-accept-001",
-    );
-    expect(acceptResponse).toEqual({
-      data: {
-        action: "accept",
-        outcome: "accept_pending",
-        driverMessage: "已送出接單，平台確認前請先不要出發。",
-        taskView: {
-          taskId: "FWD-sup-001",
-          orderDomain: "forwarded",
-          localStatus: "broadcasted",
-          allowedActions: ["accept", "reject"],
-          requiresManualFallback: false,
-          requiresReauth: false,
-          blockingReason: null,
-          availableActions: [
-            {
-              action: "accept",
-              enabled: false,
-              riskLevel: "low",
-              disabledReasonCode: "MATCHING_SUPPRESSED",
-            },
-            {
-              action: "reject",
-              enabled: true,
-              riskLevel: "medium",
-              requiresReason: false,
-            },
-          ],
-          opsInstructions: [
-            {
-              instructionId: "inst:suppression:incident:INC-FWD-001",
-              kind: "incident_hold",
-              severity: "critical",
-              title: "Incident matching hold active",
-              message: "Active incident hold",
-              driverId: "driver-suppressed-001",
-              platformCode: null,
-              effectiveAt: "2026-12-14T00:00:00.000Z",
-              expiresAt: "2026-12-15T00:00:00.000Z",
-              availableActions: [],
-            },
-          ],
-        },
-        managementCorrelationIds: {
-          mirrorOrderId: "FWD-sup-001",
-          reconciliationJobId: null,
-        },
-        actionReceipt: {
-          actionId: "req-sup-accept-001",
-          auditId: expect.any(String),
-          status: "accepted",
-          resourceType: "forwarded_order",
-          resourceId: "FWD-sup-001",
-          message: "已送出接單，平台確認前請先不要出發。",
-          requestId: "req-sup-accept-001",
-          actorId: "driver-suppressed-001",
-          actorType: "system",
-          tenantId: null,
-          actionName: "driver_accept_forwarded_order",
-          createdAt: expect.any(String),
-        },
-      },
-      meta: {
-        requestId: "req-sup-accept-001",
-        timestamp: expect.any(String),
-      },
+    await expect(
+      controller.acceptForwardedOrder(
+        "FWD-sup-001",
+        driverIdentity("driver-suppressed-001"),
+        {},
+        "req-sup-accept-001",
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "MATCHING_SUPPRESSED",
     });
+    expect(forwarderService.acceptForwardedOrder).not.toHaveBeenCalled();
 
     const rejectResponse = await controller.rejectForwardedOrder(
       "FWD-sup-001",
@@ -573,10 +518,202 @@ describe("ForwarderController", () => {
         .map((entry) => entry.auditId),
     );
     expect(
-      recordedAuditIds.has(acceptResponse.data.actionReceipt!.auditId),
-    ).toBe(true);
-    expect(
       recordedAuditIds.has(rejectResponse.data.actionReceipt!.auditId),
     ).toBe(true);
+  });
+
+  it("blocks suppressed acceptForwardedOrder & relayDriverAccept before adapter.accept with real ForwarderService + SandboxAdapter, preserves reject and completed readback, and never fakes reject receipt on confirmed orders", async () => {
+    const driverId = "drv-demo-001";
+    const futureExpiry = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    let currentSuppressionRows: Array<Record<string, unknown>> = [];
+    const repoStub = {
+      isEnabled: () => true,
+      loadDriverMatchingSuppressions: async (targetDriverId?: string) =>
+        targetDriverId
+          ? currentSuppressionRows.filter((row) => row.driver_id === targetDriverId)
+          : currentSuppressionRows,
+    };
+
+    const auditNotificationService = new AuditNotificationService();
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+      repoStub as never,
+    );
+    const sandboxAdapter = new SandboxAdapter();
+    const adapterAcceptSpy = vi.spyOn(sandboxAdapter, "accept");
+    const forwarderService = new ForwarderService(
+      regulatoryRegistryService,
+      auditNotificationService,
+      [sandboxAdapter],
+    );
+    await forwarderService.onModuleInit();
+
+    const controller = new ForwarderController(
+      forwarderService,
+      auditNotificationService,
+      regulatoryRegistryService,
+    );
+
+    const ingested = await forwarderService.ingestExternalOrder(
+      FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+      "req-f2-ingest-1",
+    );
+    await forwarderService.broadcastOrder(
+      ingested.mirrorOrderId,
+      { candidateDriverIds: [driverId] },
+      "req-f2-bcast-1",
+    );
+
+    const ingestedReject = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-reject`,
+      },
+      "req-f2-ingest-2",
+    );
+    await forwarderService.broadcastOrder(
+      ingestedReject.mirrorOrderId,
+      { candidateDriverIds: [driverId] },
+      "req-f2-bcast-2",
+    );
+
+    // Driver becomes suppressed after broadcast
+    currentSuppressionRows = [
+      {
+        source_incident_id: "INC-F2-001",
+        driver_id: driverId,
+        active: true,
+        reason_code: "incident",
+        expires_at: futureExpiry,
+        lifted_at: null,
+        updated_at: "2026-12-14T00:00:00.000Z",
+        record: {
+          sourceIncidentId: "INC-F2-001",
+          driverId,
+          active: true,
+          reasonCode: "incident",
+          expiresAt: futureExpiry,
+          liftedAt: null,
+          auditId: "11111111-1111-4111-8111-111111111111",
+        },
+      },
+    ];
+
+    const viewsEnvelope = await controller.listDriverTaskViews(
+      driverIdentity(driverId),
+      undefined,
+      "req-f2-views-1",
+    );
+    const viewAccept = viewsEnvelope.data.items[0]?.availableActions?.find(
+      (item) => item.action === "accept",
+    );
+    expect(viewAccept).toMatchObject({
+      action: "accept",
+      enabled: false,
+      disabledReasonCode: "MATCHING_SUPPRESSED",
+    });
+
+    // Suppressed acceptForwardedOrder must fail BEFORE calling adapter.accept
+    await expect(
+      controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverId),
+        {},
+        "req-f2-suppressed-accept",
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "MATCHING_SUPPRESSED",
+    });
+    expect(adapterAcceptSpy).not.toHaveBeenCalled();
+
+    // Suppressed relayDriverAccept must also fail BEFORE calling adapter.accept
+    await expect(
+      controller.relayDriverAccept(
+        ingested.mirrorOrderId,
+        { driverId },
+        "req-f2-suppressed-relay",
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "MATCHING_SUPPRESSED",
+    });
+    expect(adapterAcceptSpy).not.toHaveBeenCalled();
+
+    // Rejecting a broadcasted order remains allowed while suppressed
+    const rejectedEnvelope = await controller.rejectForwardedOrder(
+      ingestedReject.mirrorOrderId,
+      driverIdentity(driverId),
+      { reason: "Suppressed" },
+      "req-f2-reject-allowed",
+    );
+    expect(rejectedEnvelope.data.outcome).toBe("rejected");
+    expect(rejectedEnvelope.data.actionReceipt).toMatchObject({
+      actionName: "driver_reject_forwarded_order",
+      status: "completed",
+    });
+
+    // Lift suppression -> normal accept succeeds once -> sync confirmed_by_platform -> readback works, and rejectForwardedOrder on confirmed order NEVER emits a fake reject receipt/audit!
+    currentSuppressionRows = [];
+    const acceptedEnvelope = await controller.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverId),
+      {},
+      "req-f2-accept-ok",
+    );
+    expect(acceptedEnvelope.data.outcome).toBe("accept_pending");
+    expect(acceptedEnvelope.data.actionReceipt).toMatchObject({
+      actionName: "driver_accept_forwarded_order",
+      status: "accepted",
+    });
+    expect(adapterAcceptSpy).toHaveBeenCalledTimes(1);
+
+    await forwarderService.syncNativeStatus(ingested.mirrorOrderId, {
+      nativeStatus: "confirmed_by_platform",
+    });
+
+    // Even if suppressed later, already-accepted order readback succeeds without calling adapter.accept again
+    currentSuppressionRows = [
+      {
+        source_incident_id: "INC-F2-002",
+        driver_id: driverId,
+        active: true,
+        reason_code: "incident",
+        expires_at: futureExpiry,
+        lifted_at: null,
+        updated_at: "2026-12-14T00:05:00.000Z",
+        record: {},
+      },
+    ];
+    const readbackAccept = await controller.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverId),
+      {},
+      "req-f2-accept-readback",
+    );
+    expect(readbackAccept.data.outcome).toBe("confirmed_by_platform");
+    expect(adapterAcceptSpy).toHaveBeenCalledTimes(1);
+    expect(
+      auditNotificationService
+        .listAuditLogs()
+        .filter((entry) => entry.requestId === "req-f2-accept-readback"),
+    ).toEqual([]);
+
+    // Finding 3: rejectForwardedOrder after confirmed_by_platform must NOT emit completed reject receipt or audit log
+    const confirmedRejectResponse = await controller.rejectForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverId),
+      { reason: "Too late" },
+      "req-f3-false-reject",
+    );
+    expect(confirmedRejectResponse.data.outcome).toBe("confirmed_by_platform");
+    expect(confirmedRejectResponse.data.actionReceipt).toBeUndefined();
+    expect(
+      auditNotificationService
+        .listAuditLogs()
+        .filter((entry) => entry.requestId === "req-f3-false-reject"),
+    ).toEqual([]);
   });
 });

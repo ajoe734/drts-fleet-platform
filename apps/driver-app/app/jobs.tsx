@@ -1489,17 +1489,23 @@ export default function JobsScreen() {
           listUnifiedDriverTasksWithMeta?: () => Promise<UnifiedDriverTaskListResponse>;
         };
         if (
-          "listUnifiedDriverTasksWithMeta" in client &&
           typeof clientWithMeta.listUnifiedDriverTasksWithMeta === "function"
         ) {
           const metaResponse =
             await clientWithMeta.listUnifiedDriverTasksWithMeta();
-          fetchedTasks = Array.isArray(metaResponse?.items)
-            ? metaResponse.items
-            : [];
-          nextRefresh = metaResponse?.refresh ?? null;
-          nextInstructions = metaResponse?.opsInstructions ?? [];
-          nextSuppressions = metaResponse?.matchingSuppressions ?? [];
+          if (
+            metaResponse &&
+            typeof metaResponse === "object" &&
+            !Array.isArray(metaResponse) &&
+            Array.isArray(metaResponse.items)
+          ) {
+            fetchedTasks = metaResponse.items;
+            nextRefresh = metaResponse.refresh ?? null;
+            nextInstructions = metaResponse.opsInstructions ?? [];
+            nextSuppressions = metaResponse.matchingSuppressions ?? [];
+          } else {
+            fetchedTasks = await client.listUnifiedDriverTasks();
+          }
         } else {
           fetchedTasks = await client.listUnifiedDriverTasks();
         }
@@ -1596,6 +1602,7 @@ export default function JobsScreen() {
     usingCachedSnapshot && lastSyncedAt
       ? isDriverJobsSnapshotStale(lastSyncedAt)
       : false;
+  const offlineActionLocked = usingCachedSnapshot;
 
   async function handleSwipeAction(
     task: UnifiedDriverTaskView,
@@ -1605,8 +1612,11 @@ export default function JobsScreen() {
       return;
     }
 
-    if (cacheStale) {
-      setActiveNotice({ tone: "warn", title: driverMessage("m2020") });
+    if (offlineActionLocked) {
+      setActiveNotice({
+        tone: "warn",
+        title: cacheStale ? driverMessage("m2020") : driverMessage("m2017"),
+      });
       return;
     }
 
@@ -1874,7 +1884,7 @@ export default function JobsScreen() {
                   task={task}
                   order={orderMap[task.orderId] ?? null}
                   accepting={submittingTaskId === task.taskId}
-                  offlineLocked={cacheStale}
+                  offlineLocked={offlineActionLocked}
                   onAccept={() => void handleSwipeAction(task, "accept")}
                   onOpen={() => openTripWorkspace(task.taskId)}
                 />
@@ -1913,7 +1923,7 @@ export default function JobsScreen() {
                 task={task}
                 order={orderMap[task.orderId] ?? null}
                 busy={submittingTaskId === task.taskId}
-                offlineLocked={cacheStale}
+                offlineLocked={offlineActionLocked}
                 onOpen={() => openTripWorkspace(task.taskId)}
                 onAccept={() => void handleSwipeAction(task, "accept")}
                 onReject={() => void handleSwipeAction(task, "reject")}

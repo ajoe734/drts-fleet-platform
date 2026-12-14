@@ -17,6 +17,7 @@ import { ApiRequestError } from "../../common/api-envelope";
 import { buildUiRefreshMetadata } from "../../common/ui-read-model";
 import {
   deriveDriverOpsInstructions,
+  isPersistedSuppressionNotYetEffective,
   mapPersistedSuppressionToPublic,
   type PersistedDriverMatchingSuppression,
 } from "../incident/driver-ops-instruction";
@@ -1708,58 +1709,20 @@ export class PlatformPresenceService {
   }
 
   private buildMatchingSuppressions(
-    driverId: string,
     persisted: readonly PersistedDriverMatchingSuppression[],
-    context: { onLeave: boolean; incidentHeld: boolean },
     audience: "driver" | "ops",
     nowIso: string,
   ): DriverMatchingSuppression[] {
-    const mapped = persisted.map((row) =>
-      mapPersistedSuppressionToPublic(row, { audience }),
-    );
-    if (
-      context.incidentHeld &&
-      !mapped.some(
-        (item) => item.status === "active" && item.reason === "incident_hold",
-      )
-    ) {
-      mapped.push({
-        suppressionId: `incident:${driverId}`,
-        driverId,
-        platformCode: null,
-        reason: "incident_hold",
-        reasonMessage:
-          "Driver matching is suspended due to an active operational incident hold.",
-        status: "active",
-        createdAt: nowIso,
-        releasedAt: null,
-        createdByActorId: null,
-        releaseAction: null,
-        auditId: null,
-      });
-    }
-    if (
-      context.onLeave &&
-      !mapped.some(
-        (item) => item.status === "active" && item.reason === "shift_offline",
-      )
-    ) {
-      mapped.push({
-        suppressionId: `leave:${driverId}`,
-        driverId,
-        platformCode: null,
-        reason: "shift_offline",
-        reasonMessage:
-          "Driver matching is paused while approved leave is active.",
-        status: "active",
-        createdAt: nowIso,
-        releasedAt: null,
-        createdByActorId: null,
-        releaseAction: null,
-        auditId: null,
-      });
-    }
-    return mapped;
+    const nowMs = Date.parse(nowIso);
+    const effectiveNowMs = Number.isNaN(nowMs) ? Date.now() : nowMs;
+    return persisted
+      .filter((row) => !isPersistedSuppressionNotYetEffective(row, effectiveNowMs))
+      .map((row) =>
+        mapPersistedSuppressionToPublic(row, {
+          audience,
+          nowMs: effectiveNowMs,
+        }),
+      );
   }
 
   private buildPresenceRefreshMetadata(
@@ -1814,9 +1777,7 @@ export class PlatformPresenceService {
       ),
     );
     const matchingSuppressions = this.buildMatchingSuppressions(
-      driverId,
       persistedSuppressions,
-      context,
       audience,
       nowIso,
     );

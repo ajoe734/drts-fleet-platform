@@ -292,9 +292,19 @@ describe("driver jobs screen keeps the last list while offline", () => {
     expect(visible(renderer)).toContain("目前離線");
     expect(visible(renderer)).toContain("2026-12-09 00:00");
 
-    const acceptButton = findButton(renderer, "接受平台訂單");
-    expect(acceptButton).toBeDefined();
-    expect(acceptButton!.props.disabled).not.toBe(true);
+    // Binding §6 & Amendment §3.4: cached snapshot (<5 min included) is read-only;
+    // accept/reject remain paused until a fresh online authorization succeeds.
+    expect(findButton(renderer, "接受平台訂單")).toBeUndefined();
+    expect(ports.forwardedAccept).not.toHaveBeenCalled();
+
+    ports.overrides.set("listUnifiedDriverTasks", async () => [
+      structuredClone(FORWARDED_TASK),
+    ]);
+    await press(renderer, "同步");
+    expect(visible(renderer)).not.toContain("目前離線");
+    const restoredAccept = findButton(renderer, "接受平台訂單");
+    expect(restoredAccept).toBeDefined();
+    expect(restoredAccept!.props.disabled).not.toBe(true);
   });
 
   it("blocks accepting/rejecting a forwarded offer once the cached list is older than 5 minutes, and resumes once a fresh read succeeds", async () => {

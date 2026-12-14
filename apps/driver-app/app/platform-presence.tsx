@@ -1726,6 +1726,7 @@ export default function PlatformPresenceScreen() {
       setConfirmValidationError(null);
       setActionError(null);
       setError(null);
+      setActionReceipt(null);
       setLoading(false);
       setRefreshing(false);
       setLastLoadedAt(null);

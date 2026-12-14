@@ -1,6 +1,6 @@
 import "reflect-metadata";
 import { NestFactory } from "@nestjs/core";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppModule } from "../../src/app.module";
 
 import type {
@@ -12,6 +12,7 @@ import type {
 import { ApiRequestError } from "../../src/common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
+import { DriverLeaveRepository } from "../../src/modules/driver-leave/driver-leave.repository";
 import { DriverProfileController } from "../../src/modules/driver-profile/driver-profile.controller";
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
 import { DriverSosController } from "../../src/modules/driver-sos/driver-sos.controller";
@@ -64,6 +65,9 @@ function makeOpsManagerIdentity(): BootstrapRequestIdentity {
 }
 
 describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
   describe("D1: Storage separation & unique public DriverMatchingSuppression mapping", () => {
     it("maps PG incident rows and DRIVER_ON_LEAVE rows without inventing incidents or leaking legacy fields", () => {
       const now = Date.parse("2026-12-14T02:00:00.000Z");
@@ -754,6 +758,258 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
       } finally {
         await app.close();
       }
+    });
+
+    it("blocks suppressed OwnedMobilityController.acceptDriverTask before service side effect while allowing rejectDriverTask and in-progress departDriverTask", async () => {
+      const auditService = new AuditNotificationService();
+      const driver = makeDriverIdentity("drv-owned-sup-1");
+      const future = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      const repoStub = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async (driverId?: string) =>
+          !driverId || driverId === "drv-owned-sup-1"
+            ? [
+                {
+                  source_incident_id: "INC-OWNED-SUP-1",
+                  driver_id: "drv-owned-sup-1",
+                  active: true,
+                  reason_code: "incident",
+                  expires_at: future,
+                  lifted_at: null,
+                  updated_at: "2026-12-14T00:00:00.000Z",
+                  record: {},
+                },
+              ]
+            : [],
+      };
+      const registry = new RegulatoryRegistryService(
+        undefined,
+        auditService,
+        undefined,
+        repoStub as never,
+      );
+
+      const pendingTask: DriverTaskRecord = {
+        taskId: "task-pending-sup-1",
+        orderId: "ord-pending-sup-1",
+        dispatchJobId: "dj-sup-1",
+        assignmentId: "asg-sup-1",
+        driverId: "drv-owned-sup-1",
+        vehicleId: "veh-1",
+        sourcePlatform: null,
+        routeProvided: true,
+        waypoints: [],
+        status: "pending_acceptance",
+        acceptedAt: null,
+        departedAt: null,
+        arrivedPickupAt: null,
+        startedAt: null,
+        completedAt: null,
+        actualDistanceKm: null,
+        actualDurationSec: null,
+        fare: null,
+        proof: null,
+      };
+      const acceptedTask: DriverTaskRecord = {
+        ...pendingTask,
+        taskId: "task-accepted-sup-1",
+        status: "accepted",
+        acceptedAt: "2026-12-14T00:01:00.000Z",
+      };
+
+      const ownedServiceStub = {
+        prepareOrderAction: vi.fn().mockResolvedValue(undefined),
+        getDriverTask: vi.fn((id: string) =>
+          id === acceptedTask.taskId ? acceptedTask : pendingTask,
+        ),
+        acceptDriverTask: vi.fn().mockResolvedValue({
+          ...pendingTask,
+          status: "accepted",
+        }),
+        rejectDriverTask: vi.fn().mockResolvedValue({
+          ...pendingTask,
+          status: "rejected",
+        }),
+        departDriverTask: vi.fn().mockResolvedValue({
+          ...acceptedTask,
+          status: "enroute_pickup",
+        }),
+      } as unknown as OwnedMobilityService;
+
+      const controller = new OwnedMobilityController(
+        ownedServiceStub,
+        {} as never,
+        undefined,
+        auditService,
+        undefined,
+        registry,
+      );
+
+      await expect(
+        controller.acceptDriverTask(
+          pendingTask.taskId,
+          { acceptedAt: "2026-12-14T00:02:00.000Z" },
+          driver,
+          "req-owned-sup-accept",
+        ),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "MATCHING_SUPPRESSED",
+      });
+      expect(ownedServiceStub.acceptDriverTask).not.toHaveBeenCalled();
+
+      const rejected = await controller.rejectDriverTask(
+        pendingTask.taskId,
+        { reasonCode: "driver_rejected" },
+        driver,
+        "req-owned-sup-reject",
+      );
+      expect(rejected.data.status).toBe("rejected");
+      expect(ownedServiceStub.rejectDriverTask).toHaveBeenCalledTimes(1);
+
+      const departed = await controller.departDriverTask(
+        acceptedTask.taskId,
+        { departedAt: "2026-12-14T00:03:00.000Z" },
+        driver,
+        "req-owned-sup-depart",
+      );
+      expect(departed.data.status).toBe("enroute_pickup");
+      expect(ownedServiceStub.departDriverTask).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not enforce future approved leave suppression before effectiveStart and activates/releases across the leave window (Finding 7)", async () => {
+      vi.useFakeTimers();
+      const nowIso = "2026-12-14T00:00:00.000Z";
+      const tomorrowIso = "2026-12-15T00:00:00.000Z";
+      const dayAfterTomorrowIso = "2026-12-16T00:00:00.000Z";
+      vi.setSystemTime(new Date(nowIso));
+
+      const capturedQueries: Array<{ text: string; values?: readonly unknown[] }> =
+        [];
+      const leaveDbStub = {
+        isEnabled: () => true,
+        query: vi.fn(async (text: string, values?: readonly unknown[]) => {
+          capturedQueries.push({ text, values });
+          return { rows: [] };
+        }),
+      };
+      const leaveRepo = new DriverLeaveRepository(leaveDbStub as never);
+      await leaveRepo.upsertMatchingSuppression(
+        "safety-op-001",
+        "LV-FUT-001",
+        tomorrowIso,
+        dayAfterTomorrowIso,
+      );
+
+      const upsert = capturedQueries.find((q) =>
+        q.text.includes("INSERT INTO ops.phase1_driver_matching_suppressions"),
+      );
+      expect(upsert).toBeDefined();
+      const values = upsert!.values!;
+      const dbRow = {
+        source_incident_id: String(values[0]),
+        driver_id: String(values[1]),
+        active: true,
+        reason_code: "DRIVER_ON_LEAVE",
+        expires_at: String(values[2]),
+        lifted_at: null,
+        updated_at: nowIso,
+        record: JSON.parse(String(values[3])),
+      };
+
+      const registryRepoStub = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async (driverId?: string) =>
+          !driverId || driverId === "safety-op-001" ? [dbRow] : [],
+      };
+      const registry = new RegulatoryRegistryService(
+        undefined,
+        new AuditNotificationService(),
+        new DriverProfileService(new AuditNotificationService()),
+        registryRepoStub as never,
+      );
+
+      await registry.prepareMatchingSuppressions("safety-op-001");
+      // Before effectiveStart: driver remains eligible and no public active suppression is shown
+      expect(registry.hasActiveMatchingSuppression("safety-op-001")).toBe(false);
+      expect(
+        registry.getDriverAvailability("safety-op-001", "business_dispatch"),
+      ).toBe(true);
+      expect(
+        registry.getPublicMatchingSuppressions("safety-op-001", "driver"),
+      ).toEqual([]);
+
+      // During [effectiveStart, endTime): suppression activates
+      vi.setSystemTime(new Date("2026-12-15T12:00:00.000Z"));
+      expect(registry.hasActiveMatchingSuppression("safety-op-001")).toBe(true);
+      expect(
+        registry.getDriverAvailability("safety-op-001", "business_dispatch"),
+      ).toBe(false);
+      expect(
+        registry.getPublicMatchingSuppressions("safety-op-001", "driver"),
+      ).toMatchObject([
+        {
+          suppressionId: "leave:LV-FUT-001",
+          reason: "shift_offline",
+          status: "active",
+        },
+      ]);
+
+      // After endTime: suppression expires cleanly
+      vi.setSystemTime(new Date("2026-12-16T01:00:00.000Z"));
+      expect(registry.hasActiveMatchingSuppression("safety-op-001")).toBe(false);
+      expect(
+        registry.getDriverAvailability("safety-op-001", "business_dispatch"),
+      ).toBe(true);
+      expect(
+        registry.getPublicMatchingSuppressions("safety-op-001", "driver"),
+      ).toMatchObject([
+        {
+          suppressionId: "leave:LV-FUT-001",
+          reason: "shift_offline",
+          status: "released",
+        },
+      ]);
+    });
+
+    it("never fabricates synthetic incident or leave suppressions from booleans in PlatformPresenceService.summary (Finding 7)", async () => {
+      const futureIso = "2026-12-15T00:00:00.000Z";
+      const complianceRow = parsePersistedSuppressionRow({
+        source_incident_id: "COMP-001",
+        driver_id: "drv-pres-truth-1",
+        active: true,
+        reason_code: "compliance_hold",
+        expires_at: futureIso,
+        lifted_at: null,
+        updated_at: "2026-12-14T00:00:00.000Z",
+        record: {},
+      })!;
+      let persistedRows = [complianceRow];
+
+      const repoStub = {
+        isEnabled: () => true,
+        listByDriver: async () => [],
+        hasActiveIncidentHold: async () => true,
+        listDriverMatchingSuppressions: async () => persistedRows,
+      };
+      const leaveServiceStub = {
+        isDriverOnLeave: async () => true,
+      };
+      const service = new PlatformPresenceService(
+        repoStub as never,
+        undefined,
+        leaveServiceStub as never,
+      );
+
+      const withCompliance = await service.summary("drv-pres-truth-1");
+      expect(withCompliance.matchingSuppressions).toHaveLength(1);
+      expect(withCompliance.matchingSuppressions?.[0]?.reason).toBe(
+        "compliance_hold",
+      );
+
+      persistedRows = [];
+      const withEmptyRows = await service.summary("drv-pres-truth-1");
+      expect(withEmptyRows.matchingSuppressions).toEqual([]);
     });
   });
 });

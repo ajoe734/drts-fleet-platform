@@ -1047,3 +1047,143 @@ it("the same canonical assignment resumes after the last overlapping hold lifts 
   expect(db.rows.raw.get("ops.phase1_dispatch_assignments")).toHaveLength(1);
   expect(db.heldLocks).toBe(0);
 });
+
+describe("Codex Finding 1: cross-instance suppression truth, expiry readback, and durable auditId", () => {
+  const managerIdentity = {
+    actorType: "ops_user",
+    actorId: "ops-manager-001",
+    realm: "ops",
+    roles: ["ops_manager"],
+    roleFamilies: ["ops"],
+    scopes: ["incidents:write"],
+    tenantId: null,
+    authMode: "bootstrap_headers",
+  } as unknown as import("../../../apps/api/src/common/auth").BootstrapRequestIdentity;
+
+  it("rejects extendMatchingSuppression after another replica resolves the incident and preserves released state on general updates", async () => {
+    const db = new SqlTransport();
+    const replicaA = setup(db);
+    const replicaB = setup(db);
+
+    const created = (
+      await replicaA.controller.createIncident(command, "req-f1-create")
+    ).data;
+    expect(created.matchingSuppression?.status).toBe("active");
+    expect(created.actionReceipt?.auditId).toBeTruthy();
+
+    await replicaA.registry.prepareMatchingSuppressions(command.relatedDriverId);
+    const afterCreatePublic =
+      replicaA.registry.getPublicMatchingSuppressions(command.relatedDriverId);
+    expect(afterCreatePublic).toHaveLength(1);
+    expect(afterCreatePublic[0]?.status).toBe("active");
+    expect(afterCreatePublic[0]?.auditId).toBe(created.actionReceipt?.auditId);
+
+    const resolved = (
+      await replicaB.controller.updateIncident(
+        created.incidentId,
+        { status: "resolved", resolutionNote: "resolved on B" },
+        "req-f1-resolve",
+        managerIdentity,
+      )
+    ).data;
+    expect(resolved.status).toBe("resolved");
+    expect(resolved.matchingSuppression?.status).toBe("released");
+
+    await replicaB.registry.prepareMatchingSuppressions(command.relatedDriverId);
+    const afterResolvePublic =
+      replicaB.registry.getPublicMatchingSuppressions(command.relatedDriverId);
+    expect(afterResolvePublic[0]?.status).toBe("released");
+    expect(afterResolvePublic[0]?.auditId).toBe(resolved.actionReceipt?.auditId);
+
+    // Instance A has stale in-memory this.suppressions; extend must use locked current and fail 409.
+    await expect(
+      Promise.resolve().then(() =>
+        replicaA.controller.extendMatchingSuppression(
+          created.incidentId,
+          { extendByHours: 6, reason: "stale replica extend attempt" },
+          "req-f1-stale-extend",
+          managerIdentity,
+        ),
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "MATCHING_SUPPRESSION_NOT_ACTIVE",
+    });
+
+    await replicaA.registry.prepareMatchingSuppressions(command.relatedDriverId);
+    expect(
+      replicaA.registry.getDriverAvailability(
+        command.relatedDriverId,
+        "business_dispatch",
+      ),
+    ).toBe(true);
+    expect(
+      db.rows.suppressions.get(created.incidentId)?.active,
+    ).toBe(false);
+    expect(db.rows.incidents.get(created.incidentId)?.status).toBe("resolved");
+
+    // General update on replica A must also preserve released suppression from locked current.
+    const noted = (
+      await replicaA.controller.updateIncident(
+        created.incidentId,
+        { resolutionNote: "post-resolution note on A" },
+        "req-f1-general-update",
+        managerIdentity,
+      )
+    ).data;
+    expect(noted.status).toBe("resolved");
+    expect(noted.matchingSuppression?.status).toBe("released");
+    expect(
+      db.rows.suppressions.get(created.incidentId)?.active,
+    ).toBe(false);
+  });
+
+  it("persists extend auditId durably and clears opsInstructions after expiry readback", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-14T00:00:00.000Z"));
+
+    const db = new SqlTransport();
+    const replicaA = setup(db);
+    const replicaB = setup(db);
+
+    const created = (
+      await replicaA.controller.createIncident(command, "req-f1-ext-create")
+    ).data;
+    const extended = (
+      await replicaB.controller.extendMatchingSuppression(
+        created.incidentId,
+        { extendByHours: 6, reason: "extended by B" },
+        "req-f1-ext-b",
+        managerIdentity,
+      )
+    ).data;
+
+    expect(extended.actionReceipt?.auditId).toBeTruthy();
+    expect(extended.actionReceipt?.auditId).not.toBe(
+      created.actionReceipt?.auditId,
+    );
+    expect(extended.matchingSuppression?.auditId).toBe(
+      extended.actionReceipt?.auditId,
+    );
+
+    await replicaA.registry.prepareMatchingSuppressions(command.relatedDriverId);
+    const afterExtendPublic =
+      replicaA.registry.getPublicMatchingSuppressions(command.relatedDriverId);
+    expect(afterExtendPublic[0]?.status).toBe("active");
+    expect(afterExtendPublic[0]?.auditId).toBe(extended.actionReceipt?.auditId);
+    expect(afterExtendPublic[0]?.expiresAt).toBe(
+      extended.matchingSuppression?.expiresAt,
+    );
+
+    // Advance past extended expiry -> readback must return released and clear old opsInstructions.
+    vi.setSystemTime(
+      new Date(Date.parse(extended.matchingSuppression!.expiresAt!) + 60_000),
+    );
+    const readback = await replicaA.incident.getIncidentForReadback(
+      created.incidentId,
+      managerIdentity,
+    );
+    expect(readback.matchingSuppression?.status).toBe("released");
+    expect(readback.opsInstructions).toBeUndefined();
+  });
+});

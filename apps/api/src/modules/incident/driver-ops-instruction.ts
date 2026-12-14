@@ -49,6 +49,7 @@ export interface PersistedDriverMatchingSuppression {
   expiresAt: string;
   liftedAt: string | null;
   updatedAt: string;
+  effectiveStart?: string | null;
   createdAt?: string | null;
   createdByActorId?: string | null;
   auditId?: string | null;
@@ -113,11 +114,34 @@ function parseJsonRecord(raw: unknown): Record<string, unknown> | null {
   return null;
 }
 
+export function isPersistedSuppressionNotYetEffective(
+  row: Pick<
+    PersistedDriverMatchingSuppression,
+    "active" | "liftedAt" | "effectiveStart"
+  >,
+  atMs: number = Date.now(),
+): boolean {
+  if (!row.active || row.liftedAt !== null || !row.effectiveStart) {
+    return false;
+  }
+  const startMs = Date.parse(row.effectiveStart);
+  if (Number.isNaN(startMs)) {
+    return false;
+  }
+  return atMs < startMs;
+}
+
 export function isPersistedSuppressionActive(
-  row: Pick<PersistedDriverMatchingSuppression, "active" | "liftedAt" | "expiresAt">,
+  row: Pick<
+    PersistedDriverMatchingSuppression,
+    "active" | "liftedAt" | "expiresAt" | "effectiveStart"
+  >,
   atMs: number = Date.now(),
 ): boolean {
   if (!row.active || row.liftedAt !== null) {
+    return false;
+  }
+  if (isPersistedSuppressionNotYetEffective(row, atMs)) {
     return false;
   }
   const expiresMs = Date.parse(row.expiresAt);
@@ -144,6 +168,7 @@ export function toPersistedSuppressionJsonb(
     expiresAt: row.expiresAt,
     liftedAt: row.liftedAt,
     updatedAt: row.updatedAt,
+    ...(row.effectiveStart ? { effectiveStart: row.effectiveStart } : {}),
     ...(row.createdAt ? { createdAt: row.createdAt } : {}),
     ...(row.createdByActorId !== undefined
       ? { createdByActorId: row.createdByActorId }
@@ -232,9 +257,11 @@ export function parsePersistedSuppressionRow(
     liftedAt ??
     expiresAt;
 
+  const effectiveStart = toIsoStringOrNull(raw?.effectiveStart);
+
   const createdAt =
     toIsoStringOrNull(raw?.createdAt) ??
-    toIsoStringOrNull(raw?.effectiveStart) ??
+    effectiveStart ??
     updatedAt;
 
   return {
@@ -245,6 +272,7 @@ export function parsePersistedSuppressionRow(
     expiresAt,
     liftedAt,
     updatedAt,
+    ...(effectiveStart ? { effectiveStart } : {}),
     createdAt,
     createdByActorId: readNonBlankString(raw?.createdByActorId),
     auditId: readNonBlankString(raw?.auditId),

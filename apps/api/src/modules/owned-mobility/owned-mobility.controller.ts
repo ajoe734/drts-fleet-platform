@@ -1516,7 +1516,41 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.assertDriverTaskAccess(taskId, identity, true);
+    const currentTask = await this.assertDriverTaskAccess(
+      taskId,
+      identity,
+      true,
+    );
+    if (currentTask.status === "pending_acceptance") {
+      const context = await this.resolveDriverOpsContext(
+        currentTask.driverId,
+        [currentTask],
+        identity,
+      );
+      const isSuppressed = context.matchingSuppressions.some(
+        (item) => item.status === "active",
+      );
+      const availableActions = buildOwnedTaskRecordAvailableActions(
+        currentTask,
+        { isSuppressed },
+      );
+      const acceptDescriptor = availableActions.find(
+        (item) => item.action === "accept",
+      );
+      if (isSuppressed || (acceptDescriptor && !acceptDescriptor.enabled)) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "MATCHING_SUPPRESSED",
+          "Driver has an active matching suppression and cannot accept this task.",
+          {
+            driverId: currentTask.driverId,
+            taskId,
+            disabledReasonCode:
+              acceptDescriptor?.disabledReasonCode ?? "MATCHING_SUPPRESSED",
+          },
+        );
+      }
+    }
     const resolvedRequestId = requestId?.trim() || randomUUID();
     const task = await this.ownedMobilityService.acceptDriverTask(
       taskId,

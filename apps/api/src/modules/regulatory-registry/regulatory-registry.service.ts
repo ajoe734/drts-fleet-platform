@@ -85,6 +85,7 @@ import {
 import { ApiRequestError } from "../../common/api-envelope";
 import {
   isPersistedSuppressionActive,
+  isPersistedSuppressionNotYetEffective,
   mapPersistedSuppressionToPublic,
   parsePersistedSuppressionRow,
   type PersistedDriverMatchingSuppression,
@@ -1079,12 +1080,14 @@ export class RegulatoryRegistryService
     audience: "driver" | "ops" = "driver",
     at = Date.now(),
   ): DriverMatchingSuppression[] {
-    return (this.matchingSuppressions.get(driverId) ?? []).map((hold) =>
-      mapPersistedSuppressionToPublic(hold, {
-        nowMs: at,
-        audience,
-      }),
-    );
+    return (this.matchingSuppressions.get(driverId) ?? [])
+      .filter((hold) => !isPersistedSuppressionNotYetEffective(hold, at))
+      .map((hold) =>
+        mapPersistedSuppressionToPublic(hold, {
+          nowMs: at,
+          audience,
+        }),
+      );
   }
 
   assertCurrentMatchingSuppressionClear(

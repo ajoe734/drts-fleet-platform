@@ -936,6 +936,8 @@ export default function DriverSosScreen() {
       setContext(null);
       setDraftAttachments([]);
       setSupplementAttachments([]);
+      setActionReceipt(null);
+      setReadbackRefresh(null);
       const latest = latestCaseRef.current;
       // Any automatic sign-out (this send's 401, the location queue, a
       // failed token refresh) keeps an undelivered SOS and warns the driver.

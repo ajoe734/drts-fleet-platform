@@ -373,34 +373,8 @@ function getTenantLabel(order: OwnedOrderRecord | null) {
 
 function inferSuppression(
   incident: IncidentRuntimeRecord,
-  driver: DriverRegistryRecord | null,
 ): DriverMatchingSuppression | null {
-  if (incident.matchingSuppression) {
-    return incident.matchingSuppression;
-  }
-
-  if (
-    driver?.eligibilityBlockedReasons.includes("work_state_incident_hold") &&
-    incident.relatedDriverId
-  ) {
-    return {
-      suppressionId: `incident:${incident.incidentId}`,
-      driverId: incident.relatedDriverId,
-      platformCode: null,
-      reason: "incident_hold",
-      reasonMessage:
-        "Driver matching is suspended due to an active operational incident.",
-      status: "active",
-      createdAt: incident.createdAt,
-      releasedAt: null,
-      createdByActorId: incident.reportedBy ?? null,
-      expiresAt: incident.updatedAt,
-      releaseAction: null,
-      auditId: null,
-    };
-  }
-
-  return null;
+  return incident.matchingSuppression ?? null;
 }
 
 function inferEmptyReason(
@@ -832,7 +806,7 @@ export default async function IncidentDetailPage({
         driver.driverId === incident.relatedDriverId,
     ) ?? null;
   const tenantLabel = getTenantLabel(relatedOrder);
-  const suppression = inferSuppression(incident, relatedDriver);
+  const suppression = inferSuppression(incident);
   const refreshMetadata = incident.refreshMetadata ?? null;
   const availableActions = incident.availableActions ?? [];
   const serviceRecoveryAction =
