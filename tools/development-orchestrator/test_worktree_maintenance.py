@@ -454,6 +454,7 @@ class DiskGuardTests(unittest.TestCase):
         config["supervisor"]["disk_guard"].update(
             worktree_retention_days=0, block_dispatch_usage_percent=101, min_free_gb=0,
         )
+        before = json.dumps(config, sort_keys=True)
         calls = []
         ports = replace(recording_ports(calls, focus_mode="execution"),
                         maintain_disk_guard=supervisor.maintain_disk_guard)
@@ -463,6 +464,7 @@ class DiskGuardTests(unittest.TestCase):
               mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0})):
             tick = SupervisorTickRunner(ports).run(config, SupervisorTickOptions(watch=False, manage_pid_file=False))
         self.assertTrue(tick.saved)
+        self.assertEqual(json.dumps(config, sort_keys=True), before)
         self.assertFalse(state["disk_guard"]["dispatch_blocked"])
         self.assertEqual(calls.count("dispatch_ready"), 1)
         self.assertLess(calls.index("dispatch_ready"), calls.index("process_queue"))
@@ -565,6 +567,11 @@ class DiskGuardTests(unittest.TestCase):
                     root.parent.mkdir()
                     root.symlink_to(inner)
                     os.utime(root.parent, (1, 1))
+                    if depth == 2:
+                        # The configured link reaches another link under an
+                        # expired directory. Both hops must remain usable.
+                        (tmp / "guard").symlink_to(root)
+                        root = tmp / "guard"
                 config["supervisor"]["disk_guard"]["archive_root"] = str(root)
                 settings = config["supervisor"]["worker_workspace_cleanup"]
                 old_size = sum(p.stat().st_size for p in older.rglob("*") if p.is_file())

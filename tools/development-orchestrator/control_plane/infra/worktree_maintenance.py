@@ -276,9 +276,18 @@ def _archive_locations(path: Path) -> set[Path]:
     # Veto removal both at the target (including a not-yet-created suffix)
     # and at links needed to reach it through the configured path.
     locations = {path.resolve(strict=False)}
-    for part in (path, *path.parents):
-        if part.is_symlink():
-            locations.add(part.parent.resolve(strict=True) / part.name)
+    pending = [path]
+    while pending:
+        current = pending.pop()
+        for part in (current, *current.parents):
+            if part.name == "..":
+                # Traversing x/.. still requires x to exist.
+                locations.add(part.parent.resolve(strict=False))
+            if part.is_symlink():
+                link = part.parent.resolve(strict=True) / part.name
+                if link not in locations:
+                    locations.add(link)
+                    pending.append(link.parent / link.readlink())
     return locations
 
 
@@ -334,6 +343,8 @@ def _archive_snapshot_dirs(settings: dict[str, Any]) -> list[Path]:
             if root in nested.parents:
                 roots.append(nested)
 
+    # Also protect the actual writer's root if an alias became unavailable.
+    protected.update(Path(name).parent for name in settings.get("_reserved_archives", {}))
     # A directory containing the other root is never a snapshot. Do not
     # recurse into arbitrary directories (in particular, snapshot payloads).
     return [
@@ -619,7 +630,8 @@ def _write_worktree_archive(
         size = _archive_size_bytes(archive_dir, strict=True)
         reserved = sum(batch.values()) if batch else 0
         if reserved + size > retention_limit:
-            return [f"snapshot size {size} plus {reserved} reserved exceeds archive_max_total_bytes {retention_limit}"]
+            detail = f" plus {reserved} reserved" if reserved else ""
+            return [f"snapshot size {size}{detail} exceeds archive_max_total_bytes {retention_limit}"]
 
     # Untracked files have no patch to fall back on. Verify both membership
     # and contents while the caller can still roll back this attempt.
