@@ -1,4 +1,4 @@
-import { Module } from "@nestjs/common";
+import { Module, forwardRef } from "@nestjs/common";
 
 import { DatabaseModule } from "../../common/db";
 import { AuditNotificationModule } from "../audit-notification/audit-notification.module";
@@ -12,7 +12,7 @@ import { PlatformPresenceRepository } from "./platform-presence.repository";
   imports: [
     DatabaseModule,
     AuditNotificationModule,
-    ForwarderModule,
+    forwardRef(() => ForwarderModule),
     DriverLeaveModule,
   ],
   controllers: [PlatformPresenceController],

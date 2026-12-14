@@ -1,5 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { HttpStatus, Inject, Injectable, Logger, Optional } from "@nestjs/common";
+import {
+  HttpStatus,
+  Inject,
+  Injectable,
+  Logger,
+  type OnModuleInit,
+  Optional,
+  forwardRef,
+} from "@nestjs/common";
 import type {
   AdapterHealthRecord,
   DriverMatchingSuppression,
@@ -69,7 +77,7 @@ export interface PlatformPresenceSelfServiceConfig {
 }
 
 @Injectable()
-export class PlatformPresenceService {
+export class PlatformPresenceService implements OnModuleInit {
   private readonly logger = new Logger(PlatformPresenceService.name);
 
   // in-memory fallback storage: driverId -> platformCode -> record
@@ -77,7 +85,9 @@ export class PlatformPresenceService {
 
   constructor(
     @Optional() private readonly repo?: PlatformPresenceRepository,
-    @Optional() private readonly forwarderService?: ForwarderService,
+    @Optional()
+    @Inject(forwardRef(() => ForwarderService))
+    private readonly forwarderService?: ForwarderService,
     // Nest must resolve the leave authority in the application graph.
     private readonly driverLeaveService?: DriverLeaveService,
     @Optional() private readonly sandboxAdapter?: SandboxAdapter,
@@ -85,6 +95,14 @@ export class PlatformPresenceService {
     @Inject(PLATFORM_PRESENCE_SELF_SERVICE_CONFIG)
     private readonly selfServiceConfig?: PlatformPresenceSelfServiceConfig,
   ) {
+    this.registerForwarderPresenceProvider();
+  }
+
+  onModuleInit(): void {
+    this.registerForwarderPresenceProvider();
+  }
+
+  private registerForwarderPresenceProvider(): void {
     if (
       this.forwarderService &&
       typeof this.forwarderService.registerPlatformPresenceProvider === "function"

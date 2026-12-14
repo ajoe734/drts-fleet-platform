@@ -32,7 +32,8 @@ echo -e "\n${BOLD}════════════════════�
 echo -e "${BOLD}  E2E-006 — Driver multi-platform owned + forwarded chain${RESET}"
 echo -e "${BOLD}════════════════════════════════════════════════════════${RESET}"
 
-DRIVER_ACTOR_ID="${E2E_DRIVER_ACTOR_ID:-e2e-driver-${E2E_SEED_DRIVER_ID}}"
+DRIVER_ACTOR_ID="${E2E_FORWARDER_DRIVER_ID:-drv-demo-001}"
+FORWARDER_SANDBOX_PLATFORM="forwarder_sandbox"
 OWNED_TASK_ID=""
 OWNED_TASK_STATUS=""
 OWNED_SOURCE_PLATFORM=""
@@ -45,51 +46,244 @@ FORWARDED_ROUTE_LOCKED=""
 FORWARDED_ACCEPTED_AT=""
 FORWARDED_ACCEPT_OUTCOME=""
 FORWARDED_MIRROR_ORDER_ID=""
+BOOKING_FIXTURE=""
+DISPATCH_FIXTURE=""
+ASSIGN_FIXTURE=""
+BIND_FIXTURE=""
+ONLINE_FIXTURE=""
+INBOUND_FIXTURE=""
+BROADCAST_FIXTURE=""
 ACCEPT_FIXTURE=""
 FORWARDED_ACCEPT_FIXTURE=""
 
 cleanup_e2e_006() {
-  rm -f "${ACCEPT_FIXTURE:-}" "${FORWARDED_ACCEPT_FIXTURE:-}"
+  rm -f \
+    "${BOOKING_FIXTURE:-}" \
+    "${DISPATCH_FIXTURE:-}" \
+    "${ASSIGN_FIXTURE:-}" \
+    "${BIND_FIXTURE:-}" \
+    "${ONLINE_FIXTURE:-}" \
+    "${INBOUND_FIXTURE:-}" \
+    "${BROADCAST_FIXTURE:-}" \
+    "${ACCEPT_FIXTURE:-}" \
+    "${FORWARDED_ACCEPT_FIXTURE:-}"
 }
 trap cleanup_e2e_006 EXIT
+
+scan_driver_mixed_inbox() {
+  switch_actor "driver_user" "$DRIVER_ACTOR_ID" "$E2E_SEED_TENANT_ID"
+
+  log_step "1.1 — GET /driver/task-views (find owned + forwarded tasks)"
+  http_call GET "/driver/task-views"
+  assert_status "200"
+
+  TOTAL_VIEWS=$(json_get ".data.items | length")
+  log_info "Total unified driver task views visible: ${TOTAL_VIEWS:-0}"
+
+  OWNED_TASK_ID=$(echo "$RESP_BODY" | \
+    jq -r '.data.items[] | select(((.orderDomain // .order_domain) == "owned") or (((.sourcePlatform // .source_platform) == null) or ((.sourcePlatform // .source_platform) == "drts"))) | (.taskId // .task_id)' \
+      2>/dev/null | head -1 || true)
+  FORWARDED_TASK_ID=$(echo "$RESP_BODY" | \
+    jq -r '.data.items[] | select(((.orderDomain // .order_domain) == "forwarded") or (((.sourcePlatform // .source_platform) != null) and ((.sourcePlatform // .source_platform) != "drts"))) | (.taskId // .task_id)' \
+      2>/dev/null | head -1 || true)
+
+  log_step "1.2 — GET /driver/tasks (confirm owned tasks & detect any forwarded mirror row)"
+  http_call GET "/driver/tasks"
+  assert_status "200"
+
+  TOTAL_TASKS=$(json_get ".data.items | length")
+  log_info "Total owned-endpoint driver tasks visible: ${TOTAL_TASKS:-0}"
+
+  if [[ -z "$OWNED_TASK_ID" ]]; then
+    OWNED_TASK_ID=$(echo "$RESP_BODY" | \
+      jq -r '.data.items[] | select(((.sourcePlatform // .source_platform) == null) or ((.sourcePlatform // .source_platform) == "drts")) | (.taskId // .task_id)' \
+        2>/dev/null | head -1 || true)
+  fi
+
+  FORWARDED_OWNED_MIRROR_TASK_ID=$(echo "$RESP_BODY" | \
+    jq -r '.data.items[] | select(((.sourcePlatform // .source_platform) != null) and ((.sourcePlatform // .source_platform) != "drts")) | (.taskId // .task_id)' \
+      2>/dev/null | head -1 || true)
+}
+
+seed_missing_owned_task() {
+  log_step "0.1 — Seed owned task for ${DRIVER_ACTOR_ID} via tenant/bookings + dispatch"
+  local window_start window_end booking_id order_id dispatch_job_id assign_vehicle_id selected_candidate
+
+  window_start=$(date -u -d "+1 hour" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null \
+    || date -u -v+1H +"%Y-%m-%dT%H:%M:%SZ")
+  window_end=$(date -u -d "+2 hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null \
+    || date -u -v+2H +"%Y-%m-%dT%H:%M:%SZ")
+
+  switch_actor "tenant_admin" "e2e-tenant-admin-001" "$E2E_SEED_TENANT_ID"
+
+  BOOKING_FIXTURE=$(mktemp /tmp/drts-e2e-006-booking-XXXXXX.json)
+  jq \
+    --arg ws "$window_start" \
+    --arg we "$window_end" \
+    '.reservationWindowStart = $ws | .reservationWindowEnd = $we' \
+    "${SCRIPT_DIR}/fixtures/e2e-booking-enterprise.json" > "$BOOKING_FIXTURE"
+
+  http_call POST "/tenant/bookings" "$BOOKING_FIXTURE"
+  assert_status "200|201"
+  booking_id=$(json_get_first ".data.bookingId" ".data.booking_id")
+  if [[ -z "$booking_id" ]]; then
+    log_fail "E2E-006 setup: POST /tenant/bookings missing bookingId: ${RESP_BODY}"
+    exit 1
+  fi
+
+  http_call GET "/tenant/bookings/${booking_id}"
+  assert_status "200"
+  order_id=$(json_get_first ".data.orderId" ".data.order_id")
+  if [[ -z "$order_id" ]]; then
+    log_fail "E2E-006 setup: GET /tenant/bookings/${booking_id} missing orderId: ${RESP_BODY}"
+    exit 1
+  fi
+
+  switch_actor "ops_user" "e2e-ops-001"
+  prime_enterprise_dispatch_supply_locations
+
+  DISPATCH_FIXTURE=$(mktemp /tmp/drts-e2e-006-dispatch-XXXXXX.json)
+  printf '%s\n' '{"mode":"auto"}' > "$DISPATCH_FIXTURE"
+  http_call POST "/orders/${order_id}/dispatch" "$DISPATCH_FIXTURE"
+  assert_status "200|201"
+  dispatch_job_id=$(json_get_first ".data.dispatchJobId" ".data.dispatch_job_id")
+
+  if [[ -z "$dispatch_job_id" ]]; then
+    http_call GET "/dispatch/tasks"
+    assert_status "200"
+    dispatch_job_id=$(echo "$RESP_BODY" | jq -r --arg oid "$order_id" \
+      '.data.items[] | select((.orderId // .order_id) == $oid) | (.dispatchJobId // .dispatch_job_id)' \
+      2>/dev/null | head -1 || true)
+  fi
+
+  if [[ -z "$dispatch_job_id" ]]; then
+    log_fail "E2E-006 setup: dispatchJobId missing for orderId=${order_id}"
+    exit 1
+  fi
+
+  http_call GET "/dispatch/tasks/${dispatch_job_id}/candidates"
+  assert_status "200"
+  selected_candidate=$(echo "$RESP_BODY" | jq -c --arg did "$DRIVER_ACTOR_ID" \
+    '(.data.items // [])
+     | map(select(((.driverId // .driver_id) == $did) and ((.eligibilityDecision // .eligibility_decision // "eligible") != "ineligible")))
+     | .[0] // empty' 2>/dev/null || true)
+
+  if [[ -z "$selected_candidate" ]]; then
+    log_fail "E2E-006 setup: eligible candidate ${DRIVER_ACTOR_ID} not found for dispatchJobId=${dispatch_job_id}: ${RESP_BODY}"
+    exit 1
+  fi
+
+  assign_vehicle_id=$(echo "$selected_candidate" | jq -r '(.vehicleId // .vehicle_id // empty)' 2>/dev/null || true)
+  if [[ -z "$assign_vehicle_id" ]]; then
+    log_fail "E2E-006 setup: candidate missing vehicleId: ${selected_candidate}"
+    exit 1
+  fi
+
+  ASSIGN_FIXTURE=$(mktemp /tmp/drts-e2e-006-assign-XXXXXX.json)
+  jq \
+    --arg jobId "$dispatch_job_id" \
+    --arg vehicle "$assign_vehicle_id" \
+    --arg driver "$DRIVER_ACTOR_ID" \
+    '.dispatchJobId = $jobId | .vehicleId = $vehicle | .driverId = $driver' \
+    "${SCRIPT_DIR}/fixtures/e2e-dispatch-assign.json" > "$ASSIGN_FIXTURE"
+
+  http_call POST "/dispatch/assign" "$ASSIGN_FIXTURE"
+  assert_status "200|201"
+  log_ok "E2E-006 setup: seeded owned task for ${DRIVER_ACTOR_ID} (orderId=${order_id}, dispatchJobId=${dispatch_job_id})"
+}
+
+seed_missing_forwarded_task() {
+  log_step "0.2 — Seed ${FORWARDER_SANDBOX_PLATFORM} presence + forwarded task for ${DRIVER_ACTOR_ID}"
+  local existing_presence binding_state account_id binding_epoch online_status mirror_order_id
+
+  switch_actor "driver_user" "$DRIVER_ACTOR_ID" "$E2E_SEED_TENANT_ID"
+  http_call GET "/platform-presence"
+  assert_status "200"
+
+  existing_presence=$(echo "$RESP_BODY" | jq -c --arg p "$FORWARDER_SANDBOX_PLATFORM" \
+    '(.data.presences // []) | map(select((.platformCode // .platform_code) == $p)) | .[0] // empty' \
+    2>/dev/null || true)
+  binding_state=$(echo "$existing_presence" | jq -r '(.bindingState // .binding_state // empty)' 2>/dev/null || true)
+  account_id=$(echo "$existing_presence" | jq -r '(.accountId // .account_id // empty)' 2>/dev/null || true)
+  binding_epoch=$(echo "$existing_presence" | jq -r '(.bindingEpoch // .binding_epoch // empty)' 2>/dev/null || true)
+  online_status=$(echo "$existing_presence" | jq -r '(.status // empty)' 2>/dev/null || true)
+
+  if [[ -z "$account_id" || "$binding_state" == "not_bound" ]]; then
+    BIND_FIXTURE=$(mktemp /tmp/drts-e2e-006-bind-XXXXXX.json)
+    jq -n \
+      --arg platformCode "$FORWARDER_SANDBOX_PLATFORM" \
+      --arg accountId "sbx-e2e-006-${_E2E_RUN_ID}" \
+      '{ platformCode: $platformCode, accountId: $accountId }' > "$BIND_FIXTURE"
+    http_call POST "/platform-presence/bind" "$BIND_FIXTURE"
+    assert_status "200|201"
+    account_id=$(json_get_first ".data.accountId" ".data.account_id")
+    binding_epoch=$(json_get_first ".data.bindingEpoch" ".data.binding_epoch")
+    online_status=$(json_get ".data.status")
+  fi
+
+  if [[ "$online_status" != "online" ]]; then
+    ONLINE_FIXTURE=$(mktemp /tmp/drts-e2e-006-online-XXXXXX.json)
+    jq -n \
+      --arg platformCode "$FORWARDER_SANDBOX_PLATFORM" \
+      --arg expectedAccountId "$account_id" \
+      --arg expectedBindingEpoch "$binding_epoch" \
+      '{
+        platformCode: $platformCode,
+        expectedAccountId: $expectedAccountId,
+        expectedBindingEpoch: (if ($expectedBindingEpoch | length) > 0 then $expectedBindingEpoch else null end)
+      }' > "$ONLINE_FIXTURE"
+    http_call POST "/platform-presence/online" "$ONLINE_FIXTURE"
+    assert_status "200|201"
+  fi
+
+  switch_actor "ops_user" "e2e-ops-001"
+  INBOUND_FIXTURE=$(mktemp /tmp/drts-e2e-006-inbound-XXXXXX.json)
+  jq -n \
+    --arg platformCode "$FORWARDER_SANDBOX_PLATFORM" \
+    --arg externalOrderId "SBX-E2E-006-${_E2E_RUN_ID}" \
+    '{
+      platformCode: $platformCode,
+      externalOrderId: $externalOrderId,
+      payload: {
+        serviceBucket: "standard_taxi",
+        pickupAddress: "台中市梧棲區中二路一段9號",
+        dropoffAddress: "台中市大安區興安路378號",
+        sandbox: true,
+        scenario: "E2E-006"
+      }
+    }' > "$INBOUND_FIXTURE"
+
+  http_call POST "/forwarder/orders/inbound" "$INBOUND_FIXTURE"
+  assert_status "200|201"
+  mirror_order_id=$(json_get ".data.mirrorOrderId")
+  if [[ -z "$mirror_order_id" ]]; then
+    log_fail "E2E-006 setup: POST /forwarder/orders/inbound missing mirrorOrderId: ${RESP_BODY}"
+    exit 1
+  fi
+
+  BROADCAST_FIXTURE=$(mktemp /tmp/drts-e2e-006-broadcast-XXXXXX.json)
+  jq -n --arg driverId "$DRIVER_ACTOR_ID" '{ candidateDriverIds: [$driverId] }' > "$BROADCAST_FIXTURE"
+  http_call POST "/forwarder/orders/${mirror_order_id}/broadcast" "$BROADCAST_FIXTURE"
+  assert_status "200|201"
+  log_ok "E2E-006 setup: seeded forwarded task mirrorOrderId=${mirror_order_id} for ${DRIVER_ACTOR_ID}"
+}
 
 # ══════════════════════════════════════════════════════════════════════════════
 # LEG 1 — Driver App: mixed owned + forwarded visibility
 # ══════════════════════════════════════════════════════════════════════════════
 log_surface "Driver App — mixed task inbox visibility"
 
-switch_actor "driver_user" "$DRIVER_ACTOR_ID" "$E2E_SEED_TENANT_ID"
+scan_driver_mixed_inbox
 
-log_step "1.1 — GET /driver/task-views (find owned + forwarded tasks)"
-http_call GET "/driver/task-views"
-assert_status "200"
-
-TOTAL_VIEWS=$(json_get ".data.items | length")
-log_info "Total unified driver task views visible: ${TOTAL_VIEWS:-0}"
-
-OWNED_TASK_ID=$(echo "$RESP_BODY" | \
-  jq -r '.data.items[] | select(((.orderDomain // .order_domain) == "owned") or (((.sourcePlatform // .source_platform) == null) or ((.sourcePlatform // .source_platform) == "drts"))) | (.taskId // .task_id)' \
-    2>/dev/null | head -1 || true)
-FORWARDED_TASK_ID=$(echo "$RESP_BODY" | \
-  jq -r '.data.items[] | select(((.orderDomain // .order_domain) == "forwarded") or (((.sourcePlatform // .source_platform) != null) and ((.sourcePlatform // .source_platform) != "drts"))) | (.taskId // .task_id)' \
-    2>/dev/null | head -1 || true)
-
-log_step "1.2 — GET /driver/tasks (confirm owned tasks & detect any forwarded mirror row)"
-http_call GET "/driver/tasks"
-assert_status "200"
-
-TOTAL_TASKS=$(json_get ".data.items | length")
-log_info "Total owned-endpoint driver tasks visible: ${TOTAL_TASKS:-0}"
-
-if [[ -z "$OWNED_TASK_ID" ]]; then
-  OWNED_TASK_ID=$(echo "$RESP_BODY" | \
-    jq -r '.data.items[] | select(((.sourcePlatform // .source_platform) == null) or ((.sourcePlatform // .source_platform) == "drts")) | (.taskId // .task_id)' \
-      2>/dev/null | head -1 || true)
+if [[ -z "$OWNED_TASK_ID" || -z "$FORWARDED_TASK_ID" ]]; then
+  if [[ -z "$OWNED_TASK_ID" ]]; then
+    seed_missing_owned_task
+  fi
+  if [[ -z "$FORWARDED_TASK_ID" ]]; then
+    seed_missing_forwarded_task
+  fi
+  scan_driver_mixed_inbox
 fi
-
-FORWARDED_OWNED_MIRROR_TASK_ID=$(echo "$RESP_BODY" | \
-  jq -r '.data.items[] | select(((.sourcePlatform // .source_platform) != null) and ((.sourcePlatform // .source_platform) != "drts")) | (.taskId // .task_id)' \
-    2>/dev/null | head -1 || true)
 
 if [[ -z "$OWNED_TASK_ID" || -z "$FORWARDED_TASK_ID" ]]; then
   log_fail "E2E-006 requires one owned task and one forwarded task in the same driver inbox."
@@ -278,7 +472,7 @@ log_ok "No owned order or dispatch job found for forwarded task"
 log_surface "Ops Console — by-platform earnings breakdown"
 
 log_step "4.1 — GET /platform-earnings/summary"
-http_call GET "/platform-earnings/summary"
+http_call GET "/platform-earnings/summary?driverId=${DRIVER_ACTOR_ID}"
 assert_status "200"
 
 EARNINGS_DRIVER_ID=$(json_get ".data.driverId")
@@ -288,7 +482,7 @@ save_evidence "$SCENARIO" "earnings" "totalNetAmountMinor" "${EARNINGS_TOTAL_NET
 log_ok "Platform earnings summary driverId=${EARNINGS_DRIVER_ID:-unknown} totalNet=${EARNINGS_TOTAL_NET:-0}"
 
 log_step "4.2 — GET /platform-earnings/by-platform"
-http_call GET "/platform-earnings/by-platform"
+http_call GET "/platform-earnings/by-platform?driverId=${DRIVER_ACTOR_ID}"
 assert_status "200"
 
 PLATFORM_ITEM_COUNT=$(json_get ".data.items | length")

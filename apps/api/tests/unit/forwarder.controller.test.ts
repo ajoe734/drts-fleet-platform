@@ -1,4 +1,11 @@
+import "reflect-metadata";
 import { describe, expect, it, vi } from "vitest";
+import { Module } from "@nestjs/common";
+import {
+  MODULE_METADATA,
+  SELF_DECLARED_DEPS_METADATA,
+} from "@nestjs/common/constants";
+import { NestFactory } from "@nestjs/core";
 
 import type {
   DriverMatchingSuppression,
@@ -10,14 +17,22 @@ import type { BootstrapRequestIdentity } from "../../src/common/auth";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
 import { ForwarderController } from "../../src/modules/forwarder/forwarder.controller";
+import { FORWARDER_ADAPTERS } from "../../src/modules/forwarder/forwarder-adapter.interface";
+import { ForwarderModule } from "../../src/modules/forwarder/forwarder.module";
 import { ForwarderRepository } from "../../src/modules/forwarder/forwarder.repository";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
 import { GRAB_TAIWAN_PLATFORM_CODE } from "../../src/modules/forwarder/grab-taiwan.adapter";
 import { SandboxAdapter } from "../../src/modules/forwarder/sandbox.adapter";
 import { FORWARDER_SANDBOX_FIXTURES } from "../../src/modules/forwarder/sandbox.fixtures";
+import { DriverLeaveRepository } from "../../src/modules/driver-leave/driver-leave.repository";
+import { DriverLeaveService } from "../../src/modules/driver-leave/driver-leave.service";
 import { PlatformPresenceController } from "../../src/modules/platform-presence/platform-presence.controller";
+import { PlatformPresenceModule } from "../../src/modules/platform-presence/platform-presence.module";
 import { PlatformPresenceRepository } from "../../src/modules/platform-presence/platform-presence.repository";
-import { PlatformPresenceService } from "../../src/modules/platform-presence/platform-presence.service";
+import {
+  PLATFORM_PRESENCE_SELF_SERVICE_CONFIG,
+  PlatformPresenceService,
+} from "../../src/modules/platform-presence/platform-presence.service";
 import { RegulatoryRegistryService } from "../../src/modules/regulatory-registry/regulatory-registry.service";
 import { VehicleEligibilityService } from "../../src/modules/vehicle-eligibility/vehicle-eligibility.service";
 
@@ -5197,5 +5212,186 @@ describe("ForwarderController", () => {
       code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
       response: { error: { details: { persisted: false } } },
     });
+  });
+
+  it("wires PlatformPresenceService -> ForwarderService across CommonJS circular imports via Nest forwardRef", async () => {
+    const selfDeps =
+      (Reflect.getMetadata(
+        SELF_DECLARED_DEPS_METADATA,
+        PlatformPresenceService,
+      ) as Array<{ index: number; param: unknown }> | undefined) ?? [];
+    const forwarderDep = selfDeps.find((dep) => dep.index === 1);
+    expect(forwarderDep).toBeDefined();
+    expect(
+      typeof (forwarderDep?.param as { forwardRef?: unknown })?.forwardRef,
+    ).toBe("function");
+    expect(
+      (forwarderDep?.param as { forwardRef: () => unknown }).forwardRef(),
+    ).toBe(ForwarderService);
+
+    const moduleImports =
+      (Reflect.getMetadata(
+        MODULE_METADATA.IMPORTS,
+        PlatformPresenceModule,
+      ) as unknown[] | undefined) ?? [];
+    const forwardRefModuleImport = moduleImports.find(
+      (item) =>
+        typeof item === "object" &&
+        item !== null &&
+        typeof (item as { forwardRef?: unknown }).forwardRef === "function",
+    ) as { forwardRef: () => unknown } | undefined;
+    expect(forwardRefModuleImport).toBeDefined();
+    expect(forwardRefModuleImport?.forwardRef()).toBe(ForwarderModule);
+
+    const audit = new AuditNotificationService();
+    const registry = new RegulatoryRegistryService(
+      undefined,
+      audit,
+      new DriverProfileService(audit),
+    );
+    const sandbox = new SandboxAdapter();
+    const leaveService = new DriverLeaveService(new DriverLeaveRepository());
+    const presenceRepo = new PlatformPresenceRepository();
+
+    const prevPresenceParamTypes = Reflect.getMetadata(
+      "design:paramtypes",
+      PlatformPresenceService,
+    );
+    const prevForwarderParamTypes = Reflect.getMetadata(
+      "design:paramtypes",
+      ForwarderService,
+    );
+
+    try {
+      // Simulate CommonJS circular import evaluation where ForwarderService
+      // is undefined at PlatformPresenceService decoration time.
+      Reflect.defineMetadata(
+        "design:paramtypes",
+        [
+          PlatformPresenceRepository,
+          undefined,
+          DriverLeaveService,
+          SandboxAdapter,
+          Object,
+        ],
+        PlatformPresenceService,
+      );
+      Reflect.defineMetadata(
+        "design:paramtypes",
+        [
+          RegulatoryRegistryService,
+          AuditNotificationService,
+          Array,
+          Object,
+          Object,
+          Object,
+          Object,
+        ],
+        ForwarderService,
+      );
+
+      const resolvedForwarder = await (async () => {
+        @Module({
+          providers: [
+            { provide: RegulatoryRegistryService, useValue: registry },
+            { provide: AuditNotificationService, useValue: audit },
+            { provide: SandboxAdapter, useValue: sandbox },
+            { provide: FORWARDER_ADAPTERS, useValue: [sandbox] },
+            { provide: DriverLeaveService, useValue: leaveService },
+            { provide: PlatformPresenceRepository, useValue: presenceRepo },
+            {
+              provide: PLATFORM_PRESENCE_SELF_SERVICE_CONFIG,
+              useValue: undefined,
+            },
+            PlatformPresenceService,
+            ForwarderService,
+          ],
+        })
+        class CircularDiTestModule {}
+
+        const app = await NestFactory.createApplicationContext(
+          CircularDiTestModule,
+          { logger: false },
+        );
+        try {
+          const forwarder = app.get(ForwarderService);
+          const presence = app.get(PlatformPresenceService);
+          expect(presence).toBeInstanceOf(PlatformPresenceService);
+          expect(forwarder.hasPlatformPresenceAuthority()).toBe(true);
+
+          const ingested = await forwarder.ingestExternalOrder(
+            {
+              ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+              externalOrderId: "di-circular-r11a-001",
+              payload: {
+                ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+                serviceBucket: "standard_taxi",
+              },
+            },
+            "req-di-ing-1",
+          );
+
+          // Unbound drv-demo-001 must fail broadcast until bound + online.
+          await expect(
+            forwarder.broadcastOrder(
+              ingested.mirrorOrderId,
+              { candidateDriverIds: ["drv-demo-001"] },
+              "req-di-bcast-unbound",
+            ),
+          ).rejects.toMatchObject({
+            status: 400,
+            code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+          });
+
+          const bound = await presence.bindAccount(
+            "drv-demo-001",
+            "forwarder_sandbox",
+            "sbx-di-acc-001",
+            { enforceDriverSelfService: true },
+          );
+          await presence.setOnline(
+            "drv-demo-001",
+            "forwarder_sandbox",
+            undefined,
+            {
+              expectedAccountId: bound.accountId,
+              expectedBindingEpoch: bound.bindingEpoch,
+              enforceDriverSelfService: true,
+            },
+          );
+
+          const broadcasted = await forwarder.broadcastOrder(
+            ingested.mirrorOrderId,
+            { candidateDriverIds: ["drv-demo-001"] },
+            "req-di-bcast-bound",
+          );
+          expect(broadcasted.status).toBe("broadcasted");
+          expect(broadcasted.candidateDriverIds).toEqual(["drv-demo-001"]);
+          return forwarder;
+        } finally {
+          await app.close();
+        }
+      })();
+      expect(resolvedForwarder).toBeInstanceOf(ForwarderService);
+    } finally {
+      if (prevPresenceParamTypes === undefined) {
+        Reflect.deleteMetadata("design:paramtypes", PlatformPresenceService);
+      } else {
+        Reflect.defineMetadata(
+          "design:paramtypes",
+          prevPresenceParamTypes,
+          PlatformPresenceService,
+        );
+      }
+      if (prevForwarderParamTypes === undefined) {
+        Reflect.deleteMetadata("design:paramtypes", ForwarderService);
+      } else {
+        Reflect.defineMetadata(
+          "design:paramtypes",
+          prevForwarderParamTypes,
+          ForwarderService,
+        );
+      }
+    }
   });
 });
