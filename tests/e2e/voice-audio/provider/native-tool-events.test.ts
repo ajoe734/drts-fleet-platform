@@ -22,9 +22,12 @@ import {
   vi,
 } from "vitest";
 import { VOICE_AGENT_TOOL_NAMES } from "@drts/contracts";
+import type { NativeProviderObservation } from "../../../../apps/voice-media-worker/src/providers/native-voice/native-provider-observation";
 import {
+  createNativeToolEvidenceCollector,
   createNativeToolEvidenceConnection,
   projectNativeToolEvidenceEvent,
+  NativeToolEvidenceConflictError,
   type NativeToolEvidenceEvent,
 } from "./native-tool-events";
 
@@ -59,6 +62,36 @@ function sha256(id: string): string {
 function clockFrom(start = 0): () => number {
   let atMs = start;
   return () => (atMs += 1);
+}
+
+/** Returns each value in `values` in order, one per call; throws if called
+ * more times than `values` has entries (a test bug, not a production path). */
+function clockSequence(values: readonly number[]): () => number {
+  let index = 0;
+  return () => {
+    const value = values[index];
+    index += 1;
+    if (value === undefined) {
+      throw new Error(
+        "clockSequence: exhausted -- test called the clock too many times",
+      );
+    }
+    return value;
+  };
+}
+
+/** Like `clockFrom`, but the `nth` call (1-indexed) throws instead of
+ * returning a value, simulating the run clock itself failing rather than
+ * merely returning an out-of-range `atMs`. */
+function clockThrowingOnCall(nth: number, start = 0): () => number {
+  let atMs = start;
+  let call = 0;
+  return () => {
+    call += 1;
+    if (call === nth)
+      throw new Error("native-tool-events test: run clock failure");
+    return (atMs += 1);
+  };
 }
 
 // --- Pure `projectNativeToolEvidenceEvent` coverage ------------------------
@@ -201,15 +234,75 @@ describe("projectNativeToolEvidenceEvent", () => {
       ).toThrow(RangeError);
     },
   );
+
+  it("throws NativeToolEvidenceConflictError when a tool_result_sent's wire tool name contradicts expectedToolName", () => {
+    expect(() =>
+      projectNativeToolEvidenceEvent(
+        {
+          provider: "gemini_vertex",
+          connection_sha256: connection,
+          sequence: 3,
+          event_type: "tool_result_sent",
+          call_id_sha256: sha256("call_1"),
+          tool_name: "search_service_knowledge",
+        },
+        12,
+        "resolve_location",
+      ),
+    ).toThrow(NativeToolEvidenceConflictError);
+  });
+
+  it("does not throw when a tool_result_sent's wire tool name matches expectedToolName", () => {
+    const event = projectNativeToolEvidenceEvent(
+      {
+        provider: "gemini_vertex",
+        connection_sha256: connection,
+        sequence: 3,
+        event_type: "tool_result_sent",
+        call_id_sha256: sha256("call_1"),
+        tool_name: "resolve_location",
+      },
+      12,
+      "resolve_location",
+    );
+    expect(event).toStrictEqual({
+      sessionIdHash: connection,
+      kind: "tool_output",
+      atMs: 12,
+      toolCallIdHash: sha256("call_1"),
+    });
+  });
+
+  it("does not throw when there is no expectedToolName to compare against", () => {
+    expect(() =>
+      projectNativeToolEvidenceEvent(
+        {
+          provider: "gemini_vertex",
+          connection_sha256: connection,
+          sequence: 3,
+          event_type: "tool_result_sent",
+          call_id_sha256: sha256("call_1"),
+          tool_name: "search_service_knowledge",
+        },
+        12,
+        // expectedToolName omitted -- e.g. no prior arguments_complete was
+        // observed for this call id, or it was already ambiguous.
+      ),
+    ).not.toThrow();
+  });
 });
 
 // --- End-to-end through the real createNativeProviderProjection -----------
 
 function openaiConnection(clock: () => number) {
-  const { hook, events } = createNativeToolEvidenceConnection("openai", clock);
+  const { hook, events, failures } = createNativeToolEvidenceConnection(
+    "openai",
+    clock,
+  );
   hook("open");
   return {
     events,
+    failures,
     created(responseId: string, eventId: string) {
       hook(
         "message",
@@ -290,13 +383,14 @@ function openaiConnection(clock: () => number) {
 }
 
 function geminiConnection(clock: () => number) {
-  const { hook, events } = createNativeToolEvidenceConnection(
+  const { hook, events, failures } = createNativeToolEvidenceConnection(
     "gemini_vertex",
     clock,
   );
   hook("open");
   return {
     events,
+    failures,
     toolCall(callId: string, name: string) {
       hook(
         "message",
@@ -414,6 +508,9 @@ describe("createNativeToolEvidenceConnection (OpenAI, real correlation engine)",
       new Set(toolCalls.map((e) => `${e.sessionIdHash}/${e.toolCallIdHash}`))
         .size,
     ).toBe(1);
+    // A plain repeated wire event with the same tool name both times is not
+    // a collection failure -- only a genuinely conflicting name is.
+    expect(conn.failures).toHaveLength(0);
   });
 
   it("preserves an ambiguous reused call id as two conflicting tool_call events", () => {
@@ -509,6 +606,155 @@ describe("createNativeToolEvidenceConnection (Gemini, real correlation engine)",
         toolCallIdHash: sha256("tc_1"),
       },
     ]);
+    // A matching wire-carried result name is not a conflict.
+    expect(conn.failures).toHaveLength(0);
+  });
+
+  it("records a collection failure instead of silently losing a duplicate arguments_complete when the run clock returns an invalid atMs", () => {
+    // Exact reproduction from the R1 review finding: open, the identical
+    // toolCall wire frame observed twice (a duplicate, not two distinct
+    // calls), the matching toolResponse, close -- 5 observations total, so
+    // the clock is called exactly 5 times. Before this fix, the second
+    // arguments_complete's invalid atMs (-1) threw past this module's own
+    // callback and was silently absorbed by
+    // native-provider-observation.ts's inbound-frame try/catch (meant only
+    // for malformed JSON): `events` ended up with only one tool_call and
+    // one tool_output, with nothing in the output distinguishing that from
+    // a connection that only ever sent the call once.
+    const conn = geminiConnection(clockSequence([0, 11, -1, 14, 15]));
+    conn.toolCall("wire", "get_booking");
+    conn.toolCall("wire", "get_booking");
+    conn.toolResultSent("wire", "get_booking");
+    conn.close();
+
+    const toolCalls = conn.events.filter((e) => e.kind === "tool_call");
+    expect(toolCalls).toHaveLength(1);
+    expect(conn.failures).toHaveLength(1);
+    expect(conn.failures[0]?.error).toBeInstanceOf(RangeError);
+    expect(conn.failures[0]?.observation.event_type).toBe("arguments_complete");
+  });
+
+  it("records a collection failure instead of silently losing a duplicate arguments_complete when the run clock itself throws", () => {
+    // Same reproduction, except the run clock throws on its 3rd call
+    // (connected, 1st arguments_complete, 2nd arguments_complete) instead
+    // of merely returning an out-of-range atMs.
+    const conn = geminiConnection(clockThrowingOnCall(3));
+    conn.toolCall("wire", "get_booking");
+    conn.toolCall("wire", "get_booking");
+    conn.toolResultSent("wire", "get_booking");
+    conn.close();
+
+    const toolCalls = conn.events.filter((e) => e.kind === "tool_call");
+    expect(toolCalls).toHaveLength(1);
+    expect(conn.failures).toHaveLength(1);
+    expect(conn.failures[0]?.error.message).toContain("run clock failure");
+  });
+
+  it("records a collection failure instead of writing a conflicting wire tool name onto tool_output", () => {
+    // R2 review finding: a single, unambiguous arguments_complete recorded
+    // "resolve_location" for this call id on this connection, but the
+    // outbound toolResponse's own wire frame names "search_service_knowledge"
+    // for the same id -- a contradiction the original code silently
+    // ignored by unconditionally dropping tool_result_sent's tool_name.
+    const conn = geminiConnection(clockFrom());
+    conn.toolCall("wire", "resolve_location");
+    conn.toolResultSent("wire", "search_service_knowledge");
+    conn.close();
+
+    expect(conn.events).toStrictEqual([
+      {
+        sessionIdHash: expect.any(String),
+        kind: "tool_call",
+        atMs: expect.any(Number),
+        toolCallIdHash: sha256("wire"),
+        toolName: "resolve_location",
+      },
+    ]);
+    // Never deleted: the conflicting observation is preserved in failures,
+    // not silently skipped and not merged into a second ledger.
+    expect(conn.failures).toHaveLength(1);
+    expect(conn.failures[0]?.error).toBeInstanceOf(
+      NativeToolEvidenceConflictError,
+    );
+    expect(conn.failures[0]?.observation.event_type).toBe("tool_result_sent");
+    expect(conn.failures[0]?.observation.call_id_sha256).toBe(sha256("wire"));
+  });
+});
+
+describe("createNativeToolEvidenceCollector: tool-name cross-check is scoped per connection", () => {
+  it("does not let two different connections' identical raw call ids contaminate each other's recorded tool name", () => {
+    // The same raw wire call_id hashes to the same toolCallIdHash
+    // regardless of connection (see the sessionIdHash-only test above), so
+    // a collector shared across every connection one process observes
+    // (as native-tool-events.ts's own module doc recommends for
+    // subscribeNativeProviderObservation, which is itself process-wide)
+    // must key its tool-name memory by (sessionIdHash, toolCallIdHash),
+    // never by toolCallIdHash alone -- otherwise an unrelated connection's
+    // own, internally-consistent call would be misread as a conflict.
+    const collector = createNativeToolEvidenceCollector();
+    const callId = sha256("wire");
+
+    const connectionA = sha256("connection-a");
+    const connectionB = sha256("connection-b");
+
+    const observation = (
+      overrides: Partial<NativeProviderObservation> &
+        Pick<
+          NativeProviderObservation,
+          "connection_sha256" | "sequence" | "event_type"
+        >,
+    ): NativeProviderObservation =>
+      Object.freeze({ provider: "gemini_vertex", ...overrides });
+
+    collector.observe(
+      observation({
+        connection_sha256: connectionA,
+        sequence: 1,
+        event_type: "arguments_complete",
+        call_id_sha256: callId,
+        tool_name: "resolve_location",
+      }),
+      () => 1,
+    );
+    collector.observe(
+      observation({
+        connection_sha256: connectionB,
+        sequence: 1,
+        event_type: "arguments_complete",
+        call_id_sha256: callId,
+        tool_name: "search_service_knowledge",
+      }),
+      () => 2,
+    );
+    // Connection A's own result, carrying its own (matching) name.
+    collector.observe(
+      observation({
+        connection_sha256: connectionA,
+        sequence: 2,
+        event_type: "tool_result_sent",
+        call_id_sha256: callId,
+        tool_name: "resolve_location",
+      }),
+      () => 3,
+    );
+    // Connection B's own result, carrying its own (matching) name.
+    collector.observe(
+      observation({
+        connection_sha256: connectionB,
+        sequence: 2,
+        event_type: "tool_result_sent",
+        call_id_sha256: callId,
+        tool_name: "search_service_knowledge",
+      }),
+      () => 4,
+    );
+
+    expect(collector.failures).toHaveLength(0);
+    expect(collector.events).toHaveLength(4);
+    const outputs = collector.events.filter((e) => e.kind === "tool_output");
+    expect(outputs.map((e) => e.sessionIdHash).sort()).toStrictEqual(
+      [connectionA, connectionB].sort(),
+    );
   });
 });
 

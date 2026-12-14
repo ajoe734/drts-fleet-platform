@@ -56,6 +56,60 @@
  *   `tool_result_sent` can legitimately carry one). `validateProvider`
  *   requires `Boolean(toolName) === (kind === "tool_call")`; this module
  *   enforces that by construction rather than special-casing per provider.
+ *   That wire-carried name is not simply thrown away, though -- see the
+ *   next section.
+ *
+ * ## Collection failures: an unignorable, non-silent signal
+ *
+ * `native-provider-observation.ts`'s own inbound-frame handler wraps every
+ * `observe()` call inside a `try { ... } catch { ... }` meant only for
+ * malformed JSON (see its own comment at that catch), and
+ * `hosted-native-websocket.ts`'s `observeConnection` isolates observer
+ * exceptions the same way, one layer further out, so one subscriber can
+ * never fail delivery to its peers. If this module's own mapping step threw
+ * past its own callback boundary -- an invalid `atMs` from the caller's run
+ * clock, or a clock that itself throws -- that throw would be caught by one
+ * of those two outer, unrelated handlers and the event would vanish with no
+ * trace, exactly as if the frame had been malformed JSON. A bare `throw`
+ * from inside the callback `subscribeNativeProviderObservation` (or a
+ * test's synthetic `TransportFrameHook`) drives is therefore not enough on
+ * its own to surface a problem.
+ *
+ * `createNativeToolEvidenceCollector` (and `createNativeToolEvidenceConnection`,
+ * which is built on it) closes over this: every call into
+ * `projectNativeToolEvidenceEvent` happens inside its own `try/catch`,
+ * *inside* this module's own callback, before the exception can reach
+ * either of those two outer, unrelated catch clauses. A failure here is
+ * recorded in the returned `failures` array (the full de-identified
+ * `NativeProviderObservation` that failed, plus the `Error`) instead of
+ * being thrown past this module's boundary or dropped. A caller that reads
+ * `events` without also checking `failures.length === 0` has not seen the
+ * whole stream: `events.length` alone cannot distinguish "this connection
+ * emitted no further tool activity" from "N observations silently failed
+ * to project." COMPOSE (or any consumer assembling a full
+ * `observed.provider.events` timeline from this output) must treat a
+ * non-empty `failures` as incomplete evidence, never as a partial pass.
+ *
+ * The same mechanism also catches a second, independent anomaly: a wire
+ * `tool_result_sent` whose own observed tool name (Gemini only -- the
+ * outbound `toolResponse` item carries one; OpenAI's wire protocol never
+ * does) contradicts the name this same connection's own prior
+ * `arguments_complete` already recorded for that `toolCallIdHash`.
+ * `createNativeToolEvidenceCollector` remembers, per
+ * `(sessionIdHash, toolCallIdHash)` pair, the one tool name recorded so far
+ * -- `null` once two different names have been recorded for the same pair,
+ * mirroring `native-provider-observation.ts`'s own `calls.set(id, null)`
+ * "no longer safely attributable" state -- and passes it to
+ * `projectNativeToolEvidenceEvent` as `expectedToolName`. On a mismatch,
+ * that function throws `NativeToolEvidenceConflictError` instead of
+ * silently emitting a `tool_output` under either name; the throw is caught
+ * by the same `try/catch` described above and lands in `failures`,
+ * carrying the original (already de-identified) observation for
+ * traceability. This module never deletes the conflicting observation,
+ * never writes the wire-carried name onto the emitted `tool_output` event
+ * (that event's shape still never carries `toolName`, unchanged from the
+ * section above), and never keeps a second ledger for this case --
+ * `failures` is the one place both kinds of collection failure land.
  *
  * ## What this module cannot prove by itself
  *
@@ -95,18 +149,40 @@
  * ```ts
  * import { subscribeNativeProviderObservation } from
  *   "../../../../apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket";
- * import { projectNativeToolEvidenceEvent } from "./native-tool-events";
+ * import { createNativeToolEvidenceCollector } from "./native-tool-events";
  *
+ * const collector = createNativeToolEvidenceCollector();
  * const unsubscribe = subscribeNativeProviderObservation((observation) => {
- *   const event = projectNativeToolEvidenceEvent(observation, clock());
- *   if (event) pushIntoObservedProviderEvents(event);
+ *   collector.observe(observation, clock);
  * });
+ *
+ * // ... later, when COMPOSE assembles this run's observed.provider.events:
+ * if (collector.failures.length > 0) {
+ *   // Incomplete evidence: do not emit observed.provider.events as if this
+ *   // were a clean, complete stream. See "Collection failures" above.
+ *   throw new Error(
+ *     `native-tool-events: ${collector.failures.length} collection failure(s); refusing to emit incomplete provider tool evidence`,
+ *   );
+ * }
+ * for (const event of collector.events) pushIntoObservedProviderEvents(event);
  * ```
  *
- * `clock()` must be the same elapsed-ms clock the rest of that run's
- * `observed.provider.events` timeline uses; this module reads no system
- * clock and performs no I/O. Wiring the subscription into a real hosted run
- * is the original card's own acceptance, not this one's.
+ * `clock` is passed as the function itself, not called at the subscription
+ * callback's call site -- `observe` calls it exactly once, inside its own
+ * try/catch, so a clock that itself throws is caught the same way an
+ * invalid `atMs` is (see "Collection failures" below); calling `clock()`
+ * before passing its result in would put that call back outside this
+ * module's protection. It must read the same elapsed-ms clock the rest of
+ * that run's `observed.provider.events` timeline uses; this module reads
+ * no system clock itself and performs no I/O. `subscribeNativeProviderObservation` is a
+ * single, process-wide subscription that can deliver observations from more
+ * than one connection (`observation.connection_sha256` distinguishes them);
+ * `createNativeToolEvidenceCollector` is safe to use as the single, shared
+ * collector for that whole subscription because its tool-name cross-check
+ * is keyed by `(sessionIdHash, toolCallIdHash)`, not by `toolCallIdHash`
+ * alone (see `native-tool-events.test.ts`'s cross-connection regression).
+ * Wiring the subscription into a real hosted run is the original card's own
+ * acceptance, not this one's.
  */
 
 import type { VoiceAgentToolName } from "@drts/contracts";
@@ -131,6 +207,30 @@ export interface NativeToolEvidenceEvent {
   readonly toolName?: VoiceAgentToolName;
 }
 
+/** One observation that could not be projected into v2 evidence: either the
+ * caller's run clock rejected (or threw for) this event's `atMs`, or a
+ * `tool_result_sent`'s wire-carried tool name contradicted the name this
+ * connection's own `arguments_complete` already recorded for the same
+ * `toolCallIdHash`. `observation` is the original (already de-identified)
+ * `NativeProviderObservation` that failed, preserved for traceability --
+ * never the raw wire frame, which this module never sees. */
+export interface NativeToolEvidenceCollectionFailure {
+  readonly observation: NativeProviderObservation;
+  readonly error: Error;
+}
+
+/** Thrown by `projectNativeToolEvidenceEvent` when a `tool_result_sent`'s
+ * own wire-carried tool name contradicts `expectedToolName`. Always caught
+ * by `createNativeToolEvidenceCollector`'s own `try/catch` and turned into a
+ * `NativeToolEvidenceCollectionFailure`; never expected to cross this
+ * module's boundary uncaught. */
+export class NativeToolEvidenceConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NativeToolEvidenceConflictError";
+  }
+}
+
 function checkAtMs(atMs: number): void {
   if (!Number.isSafeInteger(atMs) || Object.is(atMs, -0) || atMs < 0) {
     throw new RangeError(
@@ -148,10 +248,20 @@ function checkAtMs(atMs: number): void {
  * observation did not already carry, and never drops a duplicate or
  * ambiguous event -- only remaps the ones the real projection already
  * emitted.
+ *
+ * `expectedToolName`, when supplied, is the one tool name this connection's
+ * own `arguments_complete` events have unambiguously recorded so far for
+ * this observation's `toolCallIdHash` (see `createNativeToolEvidenceCollector`).
+ * It is only ever consulted for a `tool_result_sent` observation that
+ * itself carries a wire-observed `tool_name` (Gemini only); when that name
+ * contradicts `expectedToolName`, this function throws
+ * `NativeToolEvidenceConflictError` rather than silently emitting a
+ * `tool_output` under either name.
  */
 export function projectNativeToolEvidenceEvent(
   observation: NativeProviderObservation,
   atMs: number,
+  expectedToolName?: VoiceAgentToolName,
 ): NativeToolEvidenceEvent | null {
   checkAtMs(atMs);
   if (observation.event_type === "arguments_complete") {
@@ -166,8 +276,13 @@ export function projectNativeToolEvidenceEvent(
     });
   }
   if (observation.event_type === "tool_result_sent") {
-    const { call_id_sha256: toolCallIdHash } = observation;
+    const { call_id_sha256: toolCallIdHash, tool_name: toolName } = observation;
     if (!toolCallIdHash) return null;
+    if (toolName && expectedToolName && toolName !== expectedToolName) {
+      throw new NativeToolEvidenceConflictError(
+        `native-tool-events: tool_result_sent for toolCallIdHash ${toolCallIdHash} carries wire tool name "${toolName}", which contradicts this connection's own "${expectedToolName}" recorded from arguments_complete; refusing to emit an ambiguous tool_output.`,
+      );
+    }
     return Object.freeze({
       sessionIdHash: observation.connection_sha256,
       kind: "tool_output",
@@ -179,15 +294,98 @@ export function projectNativeToolEvidenceEvent(
 }
 
 /**
+ * Stateful collector that turns a stream of already-correlated
+ * `NativeProviderObservation`s (in arrival order, from one or more
+ * connections) into de-identified evidence events, catching every
+ * collection failure -- an invalid/throwing `atMs`, or a tool-name conflict
+ * -- inside its own callback boundary instead of letting it escape to be
+ * silently swallowed elsewhere (see the module doc's "Collection failures"
+ * section). `observe` never throws.
+ *
+ * Safe to share across every connection one process observes:
+ * `(sessionIdHash, toolCallIdHash)` is the cross-check key, so two
+ * different connections that happen to reuse the same raw wire `call_id`
+ * (and therefore the same `toolCallIdHash`) never share recorded tool-name
+ * state. Intended to be created once per run/session and discarded with it
+ * -- it keeps one map entry per distinct `(sessionIdHash, toolCallIdHash)`
+ * pair it has seen, with no eviction, so it is not meant to outlive the run
+ * it was created for.
+ */
+export function createNativeToolEvidenceCollector(): {
+  readonly observe: (
+    observation: NativeProviderObservation,
+    clock: () => number,
+  ) => void;
+  readonly events: readonly NativeToolEvidenceEvent[];
+  readonly failures: readonly NativeToolEvidenceCollectionFailure[];
+} {
+  const events: NativeToolEvidenceEvent[] = [];
+  const failures: NativeToolEvidenceCollectionFailure[] = [];
+  // `null` mirrors native-provider-observation.ts's own `calls.set(id,
+  // null)`: once a (sessionIdHash, toolCallIdHash) pair has recorded two
+  // different tool names, it is no longer safely attributable, so this
+  // module stops asserting an expected name for it rather than guessing.
+  const recordedToolNames = new Map<string, VoiceAgentToolName | null>();
+
+  // `clock` is the function, not a pre-fetched number: calling it here,
+  // inside this same try, is what keeps a throwing clock from ever
+  // escaping this module's own callback boundary (see the module doc's
+  // "Collection failures" section). Evaluating `clock()` at the call site
+  // -- before entering this function -- would put that call back outside
+  // this try, exactly the bug this module exists to avoid.
+  function observe(
+    observation: NativeProviderObservation,
+    clock: () => number,
+  ) {
+    try {
+      let expectedToolName: VoiceAgentToolName | undefined;
+      if (
+        observation.event_type === "tool_result_sent" &&
+        observation.call_id_sha256
+      ) {
+        const recorded = recordedToolNames.get(
+          `${observation.connection_sha256}:${observation.call_id_sha256}`,
+        );
+        if (recorded) expectedToolName = recorded;
+      }
+      const projected = projectNativeToolEvidenceEvent(
+        observation,
+        clock(),
+        expectedToolName,
+      );
+      if (projected) {
+        events.push(projected);
+        if (projected.kind === "tool_call" && projected.toolName) {
+          const key = `${projected.sessionIdHash}:${projected.toolCallIdHash}`;
+          const prior = recordedToolNames.get(key);
+          recordedToolNames.set(
+            key,
+            prior === undefined || prior === projected.toolName
+              ? projected.toolName
+              : null,
+          );
+        }
+      }
+    } catch (error) {
+      failures.push(
+        Object.freeze({
+          observation,
+          error: error instanceof Error ? error : new Error(String(error)),
+        }),
+      );
+    }
+  }
+
+  return { observe, events, failures };
+}
+
+/**
  * Convenience collector for one connection: wires a fresh
  * `createNativeProviderProjection` hook (the real, unmodified correlation
- * engine) to `projectNativeToolEvidenceEvent`, appending to `events` in
- * arrival order. `clock` is called once per observed event, at the moment
- * it is observed -- never read from `Date.now()` inside this module.
- *
- * `hook` has the exact `TransportFrameHook` signature a transport (or a
- * synthetic frame sequence in a test) drives directly; this module never
- * constructs a socket, dials a provider, or reads the network itself.
+ * engine) to a fresh `createNativeToolEvidenceCollector`, so a transport (or
+ * a synthetic frame sequence in a test) can drive it directly through the
+ * exact `TransportFrameHook` signature. This module never constructs a
+ * socket, dials a provider, or reads the network itself.
  */
 export function createNativeToolEvidenceConnection(
   provider: NativeProviderObservation["provider"],
@@ -195,11 +393,11 @@ export function createNativeToolEvidenceConnection(
 ): {
   readonly hook: TransportFrameHook;
   readonly events: readonly NativeToolEvidenceEvent[];
+  readonly failures: readonly NativeToolEvidenceCollectionFailure[];
 } {
-  const events: NativeToolEvidenceEvent[] = [];
+  const collector = createNativeToolEvidenceCollector();
   const hook = createNativeProviderProjection(provider, (observation) => {
-    const projected = projectNativeToolEvidenceEvent(observation, clock());
-    if (projected) events.push(projected);
+    collector.observe(observation, clock);
   });
-  return { hook, events };
+  return { hook, events: collector.events, failures: collector.failures };
 }
