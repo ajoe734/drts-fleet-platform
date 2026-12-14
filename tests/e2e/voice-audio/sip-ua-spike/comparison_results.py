@@ -64,6 +64,7 @@ from comparison_inputs import (
     _render_baresip_files,
     _strict_equal_json,
     _validate_baresip_module_path,
+    _validate_sipp_command,
     parse_and_validate_sipp_xml,
 )
 from verify_capture import EvidenceError, trace_rows, validate_trace, write_reconstructed_tracks
@@ -201,6 +202,32 @@ def _load_manifest(bundle_dir: Path) -> dict[str, Any]:
         "comparison-manifest.json fixture_profile does not match the pinned isolated loopback profile",
     )
 
+    # Re-checked here too: a manifest rewritten to flip timed-playback's prohibition
+    # notice into an affirmative return-trigger claim, or to clear untested_capabilities,
+    # must still be rejected post-run, not just by comparison_inputs.py's pre-run gate.
+    limitations = manifest.get("limitations")
+    require(isinstance(limitations, dict), "comparison-manifest.json missing limitations")
+    require(
+        set(limitations.keys()) == {"runtime_tested", "untested_capabilities", "timed_playback_not_return_trigger"},
+        "comparison-manifest.json limitations keys mismatch",
+    )
+    require(
+        limitations.get("runtime_tested") is False,
+        "comparison-manifest.json limitations.runtime_tested must be false",
+    )
+    require(
+        limitations.get("timed_playback_not_return_trigger") == TIMED_PLAYBACK_NOT_RETURN_TRIGGER_NOTICE,
+        "comparison-manifest.json limitations.timed_playback_not_return_trigger must match the pinned prohibition notice",
+    )
+    require(
+        _strict_equal_json(
+            limitations.get("untested_capabilities"),
+            ["dynamic_barge_in", "fault_injection_netem", "hosted_sip_rtp_trace"],
+        ),
+        "comparison-manifest.json limitations.untested_capabilities must list dynamic_barge_in, "
+        "fault_injection_netem, and hosted_sip_rtp_trace",
+    )
+
     files = manifest.get("files")
     require(
         isinstance(files, dict) and set(files.keys()) == set(EXPECTED_MANIFEST_FILE_PATHS),
@@ -216,7 +243,7 @@ def _load_manifest(bundle_dir: Path) -> dict[str, Any]:
             and entry["bytes"] > 0 and isinstance(entry.get("sha256"), str),
             f"comparison-manifest.json files.{key} does not match the pinned bundle layout",
         )
-        file_path = bundle_dir / entry["path"]
+        file_path = resolved_root / entry["path"]
         require(
             not file_path.is_symlink() and file_path.is_file()
             and file_path.resolve().is_relative_to(resolved_root),
@@ -319,10 +346,20 @@ def _load_manifest(bundle_dir: Path) -> dict[str, Any]:
         _strict_equal_json(manifest["sipp"].get("media_schedule"), sipp_report["media_schedule"]),
         "comparison-manifest.json sipp.media_schedule disagrees with the pinned SIPp XML's actual pacing/source",
     )
-
-    baresip_capture_dir = resolved_root / "baresip" / "capture"
+    # The checks above only confirm the pinned sipp_xml's own bytes are present and its
+    # pacing/source references are correct; they never confirm the manifest's self-reported
+    # ``command`` argv actually invokes SIPp against *this* pinned XML rather than some
+    # other, unverified scenario file pointed to by a rewritten ``-sf`` argument.
+    sipp_dir = resolved_root / "sipp"
     try:
-        settings, _modules, _module_apps = _parse_baresip_main_config(resolved_files["baresip_config"])
+        _validate_sipp_command(manifest["sipp"].get("command"), sipp_dir, resolved_files["sipp_xml"], target)
+    except ComparisonInputError as error:
+        raise ComparisonResultError(str(error)) from error
+
+    baresip_dir = resolved_root / "baresip"
+    baresip_capture_dir = baresip_dir / "capture"
+    try:
+        settings, modules, module_apps = _parse_baresip_main_config(resolved_files["baresip_config"])
         # module_path is the one host-specific value a legitimate run may pin to something
         # other than the generator's default; everything else must match the canonical
         # render byte-for-byte, so the actual config is re-rendered with the *reported*
@@ -334,18 +371,43 @@ def _load_manifest(bundle_dir: Path) -> dict[str, Any]:
         )
     except ComparisonInputError as error:
         raise ComparisonResultError(str(error)) from error
+    # The byte-for-byte config render check below re-derives module_path/modules/
+    # module_apps from the actual on-disk config and proves *that file* is internally
+    # self-consistent; it never confirms the manifest's own self-reported command/
+    # module_path/modules/module_apps (the receipt's claims about how baresip was
+    # actually invoked) agree with that same actual config, so a manifest rewritten to
+    # claim a different ``-f`` config dir, a different module_path, or a shrunk modules
+    # list (e.g. dropping ``g711.so``) would otherwise go undetected.
+    require(
+        manifest["baresip"].get("command") == ["baresip", "-f", str(baresip_dir)],
+        "comparison-manifest.json baresip.command does not match the pinned isolated config dir invocation",
+    )
+    require(
+        manifest["baresip"].get("module_path") == module_path,
+        "comparison-manifest.json baresip.module_path disagrees with the actual baresip/config module_path",
+    )
+    require(
+        _strict_equal_json(manifest["baresip"].get("modules"), modules),
+        "comparison-manifest.json baresip.modules disagrees with the actual baresip/config module directives",
+    )
+    require(
+        _strict_equal_json(manifest["baresip"].get("module_apps"), module_apps),
+        "comparison-manifest.json baresip.module_apps disagrees with the actual baresip/config module_app directives",
+    )
     for key, rendered_key in (
         ("baresip_config", "config"),
         ("baresip_accounts", "accounts"),
         ("baresip_contacts", "contacts"),
         ("baresip_control_sequence", "control_sequence"),
     ):
-        try:
-            actual_text = resolved_files[key].read_text(encoding="utf-8")
-        except UnicodeDecodeError as error:
-            raise ComparisonResultError(f"invalid files.{key} encoding: {error}") from error
+        # Compared as raw bytes against the canonical render's UTF-8 encoding, not via
+        # ``Path.read_text()``: text-mode reads apply universal-newline translation, so a
+        # file whose LF separators were rewritten to lone CRs (collapsing every line but
+        # the first into the trailing comment) would decode right back into the original
+        # canonical string and silently pass a ``str == str`` comparison.
+        actual_bytes = resolved_files[key].read_bytes()
         require(
-            actual_text == rendered_baresip[rendered_key],
+            actual_bytes == rendered_baresip[rendered_key].encode("utf-8"),
             f"comparison-manifest.json files.{key} target deviates from the canonical isolated "
             "baresip configuration (module_path aside); the UA is not actually wired to the "
             "pinned audio sources, return capture path, or isolation settings",
@@ -433,8 +495,8 @@ def _validate_ua_capture(
     segment on a timer, not in response to the return leg, so this calls the shared
     ``validate_trace`` with ``require_return_triggered=False``; the two-segment caller
     ordering and the sustained duplex-overlap requirement still apply unchanged. Kept
-    write-free (unlike ``summarize_ua_capture``) so ``compare_results`` can validate both
-    UAs' captures before either one's reconstructed WAV tracks are written to disk.
+    write-free so ``compare_results`` can validate both UAs' captures before either one's
+    reconstructed WAV tracks are written to disk.
     """
     validated_report = validate_run_report(
         ua_key, manifest_section, report,
@@ -442,31 +504,6 @@ def _validate_ua_capture(
     )
     sent, received, trace = validate_trace(rows, call_id_sha256, require_return_triggered=False)
     return validated_report, sent, received, trace
-
-
-def summarize_ua_capture(
-    ua_key: str,
-    directory: Path,
-    rows: list[dict[str, str]],
-    call_id_sha256: str,
-    pcap_sha256: str,
-    candidate_sha: str,
-    manifest_section: dict[str, Any],
-    report: Any,
-) -> dict[str, Any]:
-    """Validate one UA's SIP dialog, duplex RTP, and run report, then write its reconstructed
-    WAV tracks via the shared formal parsing path (see ``_validate_ua_capture``).
-    """
-    validated_report, sent, received, trace = _validate_ua_capture(
-        ua_key, rows, call_id_sha256, pcap_sha256, candidate_sha, manifest_section, report,
-    )
-    reconstructed_wav_sha256 = write_reconstructed_tracks(Path(directory), sent, received)
-    return {
-        "ua": ua_key,
-        "trace": trace,
-        "reconstructed_wav_sha256": reconstructed_wav_sha256,
-        **validated_report,
-    }
 
 
 def compare_results(
@@ -483,7 +520,7 @@ def compare_results(
     dialogs and distinct PCAPs: this rejects a reused capture (the same Call-ID or the same
     PCAP bound to both UA keys) rather than cross-checking the reconstructed WAV digests,
     since two distinct synthetic captures may legitimately hash identically. Each report is
-    further cross-checked (in ``summarize_ua_capture``/``validate_run_report``) against the
+    further cross-checked (in ``_validate_ua_capture``/``validate_run_report``) against the
     specific ``call_id_sha256``/``pcap_sha256``/``candidate_sha`` it is paired with here, so
     a report cannot be silently combined with a different UA's rows/call_id_sha256/
     pcap_sha256, or replayed unchanged under a different ``candidate_sha``.

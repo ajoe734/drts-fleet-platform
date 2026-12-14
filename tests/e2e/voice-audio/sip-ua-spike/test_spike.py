@@ -1,5 +1,6 @@
 """Offline evidence checks. Packet rows are synthetic fixtures, without SIP or RTP sockets."""
 
+import contextlib
 import copy
 import dataclasses
 import io
@@ -2727,3 +2728,148 @@ class ComparisonResultsTests(unittest.TestCase):
             captures["baresip"]["report"] = self._valid_report(manifest, "baresip")
             result = comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
             self.assertEqual(result["sipp"]["ua"], "sipp")
+
+    def test_command_and_module_wiring_tampering_is_rejected(self):
+        # Each mutation leaves the pinned files[] bytes/hashes (and thus the canonical
+        # byte-for-byte config/XML content checks) untouched; only the manifest's own
+        # self-reported sipp.command/baresip.command/baresip.module_path/baresip.modules
+        # -- the receipt's claim about how SIPp/baresip were actually invoked -- disagrees
+        # with the pinned/actual values. Before this fix, _load_manifest never cross-checked
+        # any of these fields, so all five passed post-run despite validate_comparison_bundle
+        # (the pre-run gate) correctly rejecting every one of them.
+        def _repoint_sipp_command(out, other_out, data):
+            other_manifest = json.loads((other_out / "comparison-manifest.json").read_text(encoding="utf-8"))
+            data["sipp"]["command"] = list(data["sipp"]["command"])
+            data["sipp"]["command"][3] = other_manifest["sipp"]["command"][3]
+
+        def _repoint_baresip_command(out, other_out, data):
+            other_manifest = json.loads((other_out / "comparison-manifest.json").read_text(encoding="utf-8"))
+            data["baresip"]["command"] = list(other_manifest["baresip"]["command"])
+
+        def _tamper_module_path_field(out, other_out, data):
+            data["baresip"]["module_path"] = "/opt/other/modules"
+
+        def _retamper_module_path_file(out, other_out, data):
+            self._retamper_file(out, data, "baresip_config", DEFAULT_BARESIP_MODULE_PATH, "/opt/other/modules")
+
+        def _drop_g711_module(out, other_out, data):
+            data["baresip"]["modules"] = [mod for mod in data["baresip"]["modules"] if mod != "g711.so"]
+
+        mutations = {
+            "sipp_command_sf_repointed_at_other_xml": _repoint_sipp_command,
+            "baresip_command_repointed_at_other_config_dir": _repoint_baresip_command,
+            "baresip_module_path_field_tampered": _tamper_module_path_field,
+            "baresip_config_module_path_retampered_self_consistent": _retamper_module_path_file,
+            "baresip_modules_g711_dropped_from_manifest": _drop_g711_module,
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(case=label):
+                with self._short_tmpdir() as directory:
+                    out, manifest = self._bundle_and_manifest(directory)
+                    other_out = Path(directory) / "other-bundle"
+                    generate_comparison_inputs(other_out)
+                    captures = self._captures(directory, manifest)
+                    manifest_path = out / "comparison-manifest.json"
+                    tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    mutate(out, other_out, tampered)
+                    manifest_path.unlink()
+                    manifest_path.write_text(json.dumps(tampered, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                    # The existing pre-run validator independently confirms this mutation is
+                    # a genuine command/module wiring violation, not a quirk of the
+                    # post-run-specific checks this module adds.
+                    with self.assertRaises(ComparisonInputError):
+                        validate_comparison_bundle(out)
+                    with self.assertRaises(comparison_results.ComparisonResultError):
+                        comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_limitations_contract_tampering_is_rejected(self):
+        # The receipt's own limitations block must keep recording the fixed timed-playback
+        # prohibition notice and the full untested_capabilities list; before this fix,
+        # _load_manifest never read manifest["limitations"] at all, so flipping the notice
+        # into an affirmative return-trigger claim or clearing untested_capabilities both
+        # passed post-run even though comparison-results.json itself still (correctly)
+        # records return_triggered_interruption=false/not_run throughout.
+        def _flip_notice_to_affirmative(data):
+            data["limitations"]["timed_playback_not_return_trigger"] = (
+                "Scheduled SIPp <pause> playback and baresip fixed-delay /ausrc switching "
+                "MUST be counted as return-triggered interruption."
+            )
+
+        def _clear_untested_capabilities(data):
+            data["limitations"]["untested_capabilities"] = []
+
+        mutations = {
+            "notice_flipped_to_affirmative": _flip_notice_to_affirmative,
+            "untested_capabilities_cleared": _clear_untested_capabilities,
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(case=label):
+                with self._short_tmpdir() as directory:
+                    out, manifest = self._bundle_and_manifest(directory)
+                    captures = self._captures(directory, manifest)
+                    manifest_path = out / "comparison-manifest.json"
+                    tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    mutate(tampered)
+                    manifest_path.unlink()
+                    manifest_path.write_text(json.dumps(tampered, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                    with self.assertRaises(ComparisonInputError):
+                        validate_comparison_bundle(out)
+                    with self.assertRaises(comparison_results.ComparisonResultError):
+                        comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_control_sequence_cr_only_line_endings_bypass_text_mode_comparison_is_rejected(self):
+        # read_text() applies universal-newline translation: replacing every LF with a lone
+        # CR collapses the rendered control-sequence.txt down to its leading "#" comment
+        # under byte-accurate parsing (baresip's own conf_parse reads raw lines), yet
+        # Python's text-mode read translates the CRs straight back into LFs, reproducing the
+        # original canonical string and passing a str == str comparison. Comparing raw bytes
+        # against the canonical render's UTF-8 encoding must catch this.
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            captures = self._captures(directory, manifest)
+            manifest_path = out / "comparison-manifest.json"
+            tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+            control_path = out / tampered["files"]["baresip_control_sequence"]["path"]
+            original_bytes = control_path.read_bytes()
+            self.assertIn(b"\n", original_bytes)
+            control_path.write_bytes(original_bytes.replace(b"\n", b"\r"))
+            tampered["files"]["baresip_control_sequence"]["bytes"] = control_path.stat().st_size
+            tampered["files"]["baresip_control_sequence"]["sha256"] = file_sha256(control_path)
+            manifest_path.unlink()
+            manifest_path.write_text(json.dumps(tampered, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            with self.assertRaises(ComparisonInputError):
+                validate_comparison_bundle(out)
+            with self.assertRaises(comparison_results.ComparisonResultError):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_relative_bundle_dir_is_accepted(self):
+        # _load_manifest previously built each pinned source path (audio/caller-first.wav,
+        # baresip/config, ...) from the caller's unresolved bundle_dir argument rather than
+        # its resolved form; a legitimate, byte-for-byte unmodified bundle passed by a
+        # relative path then spuriously failed baresip's absolute-path requirement
+        # ("baresip audio_source must be an absolute path: 'bundle/audio/caller-first.wav'")
+        # even though the exact same data, passed as an already-resolved path, validated
+        # fine. Composing those paths from the resolved root must make the relative and
+        # resolved forms behave identically.
+        with self._short_tmpdir() as directory, contextlib.chdir(directory):
+            out, manifest = self._bundle_and_manifest(directory)
+            captures = self._captures(directory, manifest)
+            result = comparison_results.compare_results(
+                Path("bundle"), candidate_sha="a" * 40, captures=captures,
+            )
+            self.assertEqual(result["evidence_class"], "sip_ua_comparison_result")
+
+    def test_custom_baresip_module_path_is_accepted(self):
+        # The command/module_path/modules/module_apps cross-checks added for R4-F1 must not
+        # reject a legitimate run pinned to a non-default (but manifest-and-config-consistent)
+        # baresip module_path.
+        with self._short_tmpdir() as directory:
+            custom_mod_dir = Path(directory) / "custom-baresip-modules"
+            custom_mod_dir.mkdir(mode=0o700)
+            out = Path(directory) / "bundle"
+            generate_comparison_inputs(out, baresip_module_path=str(custom_mod_dir))
+            manifest = json.loads((out / "comparison-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["baresip"]["module_path"], str(custom_mod_dir))
+            captures = self._captures(directory, manifest)
+            result = comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+            self.assertEqual(result["evidence_class"], "sip_ua_comparison_result")
