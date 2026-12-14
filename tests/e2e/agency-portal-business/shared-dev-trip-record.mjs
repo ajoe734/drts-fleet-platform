@@ -788,7 +788,7 @@ function assertExactExportScope(
   };
   const allowedScopeWireKeys = new Set(Object.values(scopeMap).flat());
   for (const [k, v] of Object.entries(actualScope)) {
-    if (v !== undefined && v !== null) {
+    if (v !== undefined) {
       check(allowedScopeWireKeys.has(k), mismatchCode);
     }
   }
@@ -819,7 +819,9 @@ export async function exportRecord(
     orderId: cfg.fixture.orderId,
     tripId: cfg.fixture.tripId,
   };
+  const EXPORT_POLL_CLOCK_SKEW_MS = 5_000;
   await visit(page, `/trip-records/exports?${new URLSearchParams(scope)}`, cfg);
+  const previewStartedMs = Date.now();
   const preview = await clickResponse(
     page,
     "trip-records/export-jobs/preview",
@@ -900,9 +902,17 @@ export async function exportRecord(
     previewData.purpose_required === true,
     "export-preview-purpose-required-invalid",
   );
+  const previewedAtMs = parseStrictIsoTimestampMs(previewData.previewed_at);
+  check(previewedAtMs !== null, "export-preview-timestamp-invalid");
+  const previewObservedMs = parseStrictIsoTimestampMs(previewRes.observedAt);
   check(
-    parseStrictIsoTimestampMs(previewData.previewed_at) !== null,
-    "export-preview-timestamp-invalid",
+    previewObservedMs !== null &&
+      previewedAtMs >= previewStartedMs - EXPORT_POLL_CLOCK_SKEW_MS,
+    "export-preview-timestamp-before-request",
+  );
+  check(
+    previewedAtMs <= previewObservedMs + EXPORT_POLL_CLOCK_SKEW_MS,
+    "export-preview-timestamp-after-observed-at",
   );
   await page
     .getByLabel("Export Purpose (Required)", { exact: true })
@@ -945,7 +955,12 @@ export async function exportRecord(
       "export-create-status-expected-pending",
     );
   }
-  const EXPORT_POLL_CLOCK_SKEW_MS = 5_000;
+  const EXPORT_JOB_STATUS_RANK = {
+    pending: 0,
+    running: 1,
+    completed: 2,
+  };
+  let lastObservedStatusRank = EXPORT_JOB_STATUS_RANK[created.status];
   const path = `trip-records/export-jobs/${created.job_id}`;
   const statusResponses = [];
   await expect
@@ -986,6 +1001,12 @@ export async function exportRecord(
           "export-job-status-invalid",
         );
         check(job.status !== "failed", "export-job-failed");
+        const currentStatusRank = EXPORT_JOB_STATUS_RANK[job.status];
+        check(
+          currentStatusRank >= lastObservedStatusRank,
+          "export-job-status-regressed",
+        );
+        lastObservedStatusRank = currentStatusRank;
         check(
           typeof job.download_available === "boolean",
           "export-job-download-available-required",

@@ -83,6 +83,8 @@ export const ACTION_ROUTE_KEYS = {
 const SHA40_RE = /^[a-f0-9]{40}$/;
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const USER_AGENT_HASH_RE = /^sha256:[a-f0-9]{64}$/;
+const MASKED_IPV4_PREFIX_RE =
+  /^(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.0\/24$/;
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
 const SAFE_OP_KEY_RE = /^[A-Za-z0-9:_-]{1,120}$/;
 const SAFE_TOKEN_ID_RE = /^[A-Za-z0-9._-]{1,200}$/;
@@ -709,6 +711,31 @@ function hasUnmaskedIpv6(text) {
   return false;
 }
 
+function isValidSourceIpPrefix(value) {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.trim() !== value
+  ) {
+    return false;
+  }
+  if (USER_AGENT_HASH_RE.test(value)) {
+    return true;
+  }
+  if (MASKED_IPV4_PREFIX_RE.test(value)) {
+    return true;
+  }
+  const slashIdx = value.indexOf("/");
+  if (slashIdx > 0 && value.indexOf("/", slashIdx + 1) === -1) {
+    const addr = value.slice(0, slashIdx);
+    const cidr = value.slice(slashIdx + 1);
+    if (isMaskedIpv6Prefix(addr, cidr)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function toSafeReceiptIdentifier(value, { maxLength = 120 } = {}) {
   const normalized = readOptionalString(value);
   if (!normalized || normalized.length > maxLength) return null;
@@ -931,9 +958,112 @@ function projectExportScope(scope) {
     throw new Error("invalid-export-scope");
   }
   const out = {};
+  let reservedFrom = null;
+  let reservedTo = null;
   for (const [k, v] of Object.entries(normalized.value)) {
+    if (v === undefined) continue;
+    if (FORBIDDEN_EXPORT_SCOPE_KEYS.has(k)) {
+      throw new Error("invalid-export-scope");
+    }
     if (!ALLOWED_EXPORT_SCOPE_KEYS.has(k)) continue;
+    if (v !== null) {
+      if (!isValidTripQueryValue(k, v)) {
+        throw new Error("invalid-export-scope");
+      }
+      if (k === "reservedFrom") reservedFrom = v;
+      if (k === "reservedTo") reservedTo = v;
+    }
     out[k] = v;
+  }
+  if (reservedFrom && reservedTo && reservedFrom > reservedTo) {
+    throw new Error("invalid-export-scope");
+  }
+  return out;
+}
+
+const DAILY_DISPATCH_ALLOWED_FILTER_KEYS = new Set([
+  "serviceDate",
+  "serviceDateFrom",
+  "serviceDateTo",
+  "page",
+  "pageSize",
+]);
+
+function projectOperationExpectedFilter(op) {
+  if (op.expectedFilter === undefined || op.expectedFilter === null) {
+    return {};
+  }
+  const normalized = normalizeFilterObject(op.expectedFilter);
+  if (!normalized.valid) {
+    throw new Error("invalid-operation-expected-filter");
+  }
+  if (op.expectedOutcome === "success") {
+    if (
+      op.action === "export_status" ||
+      op.action === "export_download" ||
+      op.action === "detail"
+    ) {
+      for (const [k, v] of Object.entries(normalized.value)) {
+        if (v === undefined) continue;
+        if (FORBIDDEN_EXPORT_SCOPE_KEYS.has(k) || v !== null) {
+          throw new Error("invalid-operation-expected-filter");
+        }
+      }
+      return {};
+    }
+    if (
+      (op.action === "export_preview" || op.action === "export_create") &&
+      op.resourceType === "trip_record_export"
+    ) {
+      try {
+        return projectExportScope(normalized.value);
+      } catch {
+        throw new Error("invalid-operation-expected-filter");
+      }
+    }
+    if (op.action === "list" && op.resourceType === "trip_record") {
+      const filtered = {};
+      for (const [k, v] of Object.entries(normalized.value)) {
+        if (v === undefined) continue;
+        if (FORBIDDEN_TRIP_LIST_KEYS.has(k)) {
+          throw new Error("invalid-operation-expected-filter");
+        }
+        if (TRIP_AUDIT_FILTER_KEYS.has(k)) {
+          filtered[k] = v;
+        }
+      }
+      if (!isValidTripRecordListFilter(filtered)) {
+        throw new Error("invalid-operation-expected-filter");
+      }
+      return filtered;
+    }
+    if (op.action === "list" && op.resourceType === "daily_dispatch_record") {
+      const filtered = {};
+      for (const [k, v] of Object.entries(normalized.value)) {
+        if (v === undefined) continue;
+        if (FORBIDDEN_DAILY_DISPATCH_KEYS.has(k)) {
+          throw new Error("invalid-operation-expected-filter");
+        }
+        if (DAILY_DISPATCH_ALLOWED_FILTER_KEYS.has(k)) {
+          filtered[k] = v;
+        }
+      }
+      return filtered;
+    }
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(normalized.value)) {
+    if (v === undefined) continue;
+    if (
+      ALLOWED_EXPORT_SCOPE_KEYS.has(k) ||
+      TRIP_AUDIT_FILTER_KEYS.has(k) ||
+      FORBIDDEN_EXPORT_SCOPE_KEYS.has(k) ||
+      FORBIDDEN_TRIP_LIST_KEYS.has(k) ||
+      FORBIDDEN_DAILY_DISPATCH_KEYS.has(k) ||
+      DAILY_DISPATCH_ALLOWED_FILTER_KEYS.has(k)
+    ) {
+      out[k] = v;
+    }
   }
   return out;
 }
@@ -1123,7 +1253,7 @@ function projectReceiptOperation(op) {
       SAFE_TOKEN_ID_RE.test(op.expectedResourceId)
         ? op.expectedResourceId
         : null,
-    expectedFilter: projectExportScope(op.expectedFilter),
+    expectedFilter: projectOperationExpectedFilter(op),
     ...(Number.isSafeInteger(op.expectedRowCount) ||
     op.expectedRowCount === null
       ? { expectedRowCount: op.expectedRowCount }
@@ -1636,6 +1766,19 @@ export function normalizeAccessLogRecord(raw) {
         if (!USER_AGENT_HASH_RE.test(fields.userAgentHash)) {
           return { valid: false, reason: "invalid-user-agent-hash" };
         }
+      } else if (optStrKey === "sourceIpPrefix") {
+        if (
+          hasUnmaskedIpv4(fields.sourceIpPrefix) ||
+          hasUnmaskedIpv6(fields.sourceIpPrefix)
+        ) {
+          return {
+            valid: false,
+            reason: "sensitive-field-detected-in-receipt",
+          };
+        }
+        if (!isValidSourceIpPrefix(fields.sourceIpPrefix)) {
+          return { valid: false, reason: "invalid-source-ip-prefix" };
+        }
       } else {
         fields[optStrKey] = readOptionalString(fields[optStrKey]);
       }
@@ -1652,13 +1795,6 @@ export function normalizeAccessLogRecord(raw) {
     (fields.requestId.length > 100 || !SAFE_TOKEN_ID_RE.test(fields.requestId))
   ) {
     return { valid: false, reason: "invalid-access-log-contract" };
-  }
-  if (
-    fields.sourceIpPrefix &&
-    (hasUnmaskedIpv4(fields.sourceIpPrefix) ||
-      hasUnmaskedIpv6(fields.sourceIpPrefix))
-  ) {
-    return { valid: false, reason: "sensitive-field-detected-in-receipt" };
   }
   for (const numKey of ["rowCount", "totalCount"]) {
     if (
@@ -2597,6 +2733,8 @@ function evaluatePersistenceEvidence({
   expectedJobEarliestMs = new Map(),
   downloadedJobIds = new Set(),
   expectedJobDownloadMs = new Map(),
+  opJobNotReadyLatestMs = new Map(),
+  auditJobNotReadyLatestMs = new Map(),
   nonReplayCreatedJobs = new Map(),
   operationByRequestId = new Map(),
   auditRecordByRequestId = new Map(),
@@ -2838,6 +2976,7 @@ function evaluatePersistenceEvidence({
       }
     }
     if (downloadedJobIds.has(job.jobId) && job.status != null) {
+      const earliestDownloadMs = expectedJobDownloadMs.get(job.jobId) ?? null;
       if (job.status === "failed") {
         return {
           status: "fail",
@@ -2850,7 +2989,6 @@ function evaluatePersistenceEvidence({
         job.status === "queued" ||
         job.status === "running"
       ) {
-        const earliestDownloadMs = expectedJobDownloadMs.get(job.jobId) ?? null;
         if (
           earliestDownloadMs !== null &&
           ((collectedAtMs !== null && collectedAtMs >= earliestDownloadMs) ||
@@ -2862,6 +3000,36 @@ function evaluatePersistenceEvidence({
             reason: "persistence-job-status-contradicts-download",
           };
         }
+      }
+      if (
+        job.status === "completed" &&
+        updatedMs !== null &&
+        earliestDownloadMs !== null &&
+        updatedMs > earliestDownloadMs + skewMs
+      ) {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "persistence-job-completed-after-download",
+        };
+      }
+    }
+    if (job.status === "completed" && updatedMs !== null) {
+      const latestNotReadyAuditMs =
+        auditJobNotReadyLatestMs.get(job.jobId) ?? null;
+      const latestNotReadyOpMs = opJobNotReadyLatestMs.get(job.jobId) ?? null;
+      if (
+        (latestNotReadyAuditMs !== null &&
+          latestNotReadyAuditMs > updatedMs + skewMs) ||
+        (latestNotReadyOpMs !== null &&
+          latestNotReadyOpMs >
+            updatedMs + skewMs + MAX_OPERATION_RESPONSE_LATENCY_MS)
+      ) {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "persistence-job-completed-before-not-ready",
+        };
       }
     }
     if (
@@ -3024,6 +3192,32 @@ function evaluatePersistenceEvidence({
           status: "fail",
           authoritativeNoJobCreatedVerified: false,
           reason: "persistence-job-created-before-create-request",
+        };
+      }
+    }
+    if (updatedMs !== null && nonReplayCreatedJobs.has(job.jobId)) {
+      if (updatedMs < startMs - skewMs) {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "persistence-job-updated-before-probe-window",
+        };
+      }
+      const createInfo = nonReplayCreatedJobs.get(job.jobId);
+      if (
+        (createInfo.auditOccurredMs !== null &&
+          updatedMs <
+            createInfo.auditOccurredMs -
+              (skewMs + MAX_OPERATION_RESPONSE_LATENCY_MS)) ||
+        (createInfo.observedMs !== null &&
+          updatedMs <
+            createInfo.observedMs -
+              (skewMs + MAX_OPERATION_RESPONSE_LATENCY_MS))
+      ) {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "persistence-job-updated-before-create-request",
         };
       }
     }
@@ -3646,7 +3840,11 @@ function evaluatePersistenceEvidence({
         ownerPrincipal !== null &&
         qs.requestedByActorIds.includes(ownerPrincipal));
     if (!queryCoversOwner) continue;
-    const createCommittedMs = info.observedMs ?? info.auditOccurredMs ?? endMs;
+    const commitUpperBounds = [info.auditOccurredMs, info.observedMs].filter(
+      (ms) => ms !== null,
+    );
+    const createCommittedMs =
+      commitUpperBounds.length > 0 ? Math.min(...commitUpperBounds) : endMs;
     const createEventMs = info.auditOccurredMs ?? info.observedMs ?? startMs;
     if (
       collectedAtMs >= createCommittedMs &&
@@ -3820,46 +4018,36 @@ export function evaluateAgencyAccessAuditEvidence({
   const nonReplayCreatedJobs = new Map();
   const downloadedJobIds = new Set();
   const expectedJobDownloadMs = new Map();
-  const recordJobEarliestMs = (jobId, ms) => {
+  const opJobCompletedDownloadEarliestMs = new Map();
+  const auditJobCompletedDownloadEarliestMs = new Map();
+  const opJobNotReadyLatestMs = new Map();
+  const auditJobNotReadyLatestMs = new Map();
+  const recordMinMap = (map, jobId, ms) => {
     if (typeof jobId !== "string" || ms === null || !Number.isFinite(ms))
       return;
-    const prev = expectedJobEarliestMs.get(jobId);
+    const prev = map.get(jobId);
     if (prev === undefined || ms < prev) {
-      expectedJobEarliestMs.set(jobId, ms);
+      map.set(jobId, ms);
     }
   };
-  const recordJobEarliestSuccessMs = (jobId, ms) => {
+  const recordMaxMap = (map, jobId, ms) => {
     if (typeof jobId !== "string" || ms === null || !Number.isFinite(ms))
       return;
-    const prev = expectedJobEarliestSuccessMs.get(jobId);
-    if (prev === undefined || ms < prev) {
-      expectedJobEarliestSuccessMs.set(jobId, ms);
+    const prev = map.get(jobId);
+    if (prev === undefined || ms > prev) {
+      map.set(jobId, ms);
     }
   };
-  const recordJobUsageObservedMs = (jobId, ms) => {
-    if (typeof jobId !== "string" || ms === null || !Number.isFinite(ms))
-      return;
-    const prev = expectedJobUsageObservedMs.get(jobId);
-    if (prev === undefined || ms < prev) {
-      expectedJobUsageObservedMs.set(jobId, ms);
-    }
-  };
-  const recordJobReplayObservedMs = (jobId, ms) => {
-    if (typeof jobId !== "string" || ms === null || !Number.isFinite(ms))
-      return;
-    const prev = expectedJobReplayObservedMs.get(jobId);
-    if (prev === undefined || ms < prev) {
-      expectedJobReplayObservedMs.set(jobId, ms);
-    }
-  };
-  const recordJobDownloadMs = (jobId, ms) => {
-    if (typeof jobId !== "string" || ms === null || !Number.isFinite(ms))
-      return;
-    const prev = expectedJobDownloadMs.get(jobId);
-    if (prev === undefined || ms < prev) {
-      expectedJobDownloadMs.set(jobId, ms);
-    }
-  };
+  const recordJobEarliestMs = (jobId, ms) =>
+    recordMinMap(expectedJobEarliestMs, jobId, ms);
+  const recordJobEarliestSuccessMs = (jobId, ms) =>
+    recordMinMap(expectedJobEarliestSuccessMs, jobId, ms);
+  const recordJobUsageObservedMs = (jobId, ms) =>
+    recordMinMap(expectedJobUsageObservedMs, jobId, ms);
+  const recordJobReplayObservedMs = (jobId, ms) =>
+    recordMinMap(expectedJobReplayObservedMs, jobId, ms);
+  const recordJobDownloadMs = (jobId, ms) =>
+    recordMinMap(expectedJobDownloadMs, jobId, ms);
   for (const op of operations) {
     const opErr = validateOperationExpectations(op, {
       expectedRuntimeSha,
@@ -3901,11 +4089,29 @@ export function evaluateAgencyAccessAuditEvidence({
       DOWNLOAD_OWNED_JOB_ERROR_CODES.has(op.expectedReasonCode ?? "") &&
       typeof op.expectedResourceId === "string"
     ) {
-      if (op.observedAt !== undefined && op.observedAt !== null) {
-        const obsMs = parseIsoMs(op.observedAt);
+      const obsMs =
+        op.observedAt !== undefined && op.observedAt !== null
+          ? parseIsoMs(op.observedAt)
+          : null;
+      if (obsMs !== null) {
         recordJobEarliestMs(op.expectedResourceId, obsMs);
         recordJobEarliestSuccessMs(op.expectedResourceId, obsMs);
         recordJobUsageObservedMs(op.expectedResourceId, obsMs);
+      }
+      if (op.expectedReasonCode === "CONTROLLED_DOWNLOAD_CONTENT_MISMATCH") {
+        downloadedJobIds.add(op.expectedResourceId);
+        if (obsMs !== null) {
+          recordJobDownloadMs(op.expectedResourceId, obsMs);
+          recordMinMap(
+            opJobCompletedDownloadEarliestMs,
+            op.expectedResourceId,
+            obsMs,
+          );
+        }
+      } else if (op.expectedReasonCode === "MULTI_TAXI_EXPORT_NOT_READY") {
+        if (obsMs !== null) {
+          recordMaxMap(opJobNotReadyLatestMs, op.expectedResourceId, obsMs);
+        }
       }
       const opPrincipalId = roleBindingInfo[op.role]?.binding?.principalId;
       if (opPrincipalId) {
@@ -4034,9 +4240,12 @@ export function evaluateAgencyAccessAuditEvidence({
         if (op.action === "export_download") {
           downloadedJobIds.add(op.expectedResourceId);
           if (op.observedAt !== undefined && op.observedAt !== null) {
-            recordJobDownloadMs(
+            const dlObsMs = parseIsoMs(op.observedAt);
+            recordJobDownloadMs(op.expectedResourceId, dlObsMs);
+            recordMinMap(
+              opJobCompletedDownloadEarliestMs,
               op.expectedResourceId,
-              parseIsoMs(op.observedAt),
+              dlObsMs,
             );
           }
           if (opJobManifests.has(op.expectedResourceId)) {
@@ -4069,6 +4278,17 @@ export function evaluateAgencyAccessAuditEvidence({
         createInfo.observedMs - (skewMs + MAX_OPERATION_RESPONSE_LATENCY_MS)
     ) {
       return buildFail("operation-job-usage-before-create");
+    }
+  }
+  for (const [jobId, notReadyOpMs] of opJobNotReadyLatestMs.entries()) {
+    if (
+      opJobCompletedDownloadEarliestMs.has(jobId) &&
+      notReadyOpMs >
+        opJobCompletedDownloadEarliestMs.get(jobId) +
+          skewMs +
+          MAX_OPERATION_RESPONSE_LATENCY_MS
+    ) {
+      return buildFail("operation-download-not-ready-after-completed");
     }
   }
   for (const denied of ownedJobNotFoundDeniedOps) {
@@ -4296,6 +4516,21 @@ export function evaluateAgencyAccessAuditEvidence({
             if (prevUsage === undefined || recOccurredMs < prevUsage) {
               auditJobUsageOccurredMs.set(rec.resourceId, recOccurredMs);
             }
+            if (rec.reasonCode === "CONTROLLED_DOWNLOAD_CONTENT_MISMATCH") {
+              downloadedJobIds.add(rec.resourceId);
+              recordJobDownloadMs(rec.resourceId, recOccurredMs);
+              recordMinMap(
+                auditJobCompletedDownloadEarliestMs,
+                rec.resourceId,
+                recOccurredMs,
+              );
+            } else if (rec.reasonCode === "MULTI_TAXI_EXPORT_NOT_READY") {
+              recordMaxMap(
+                auditJobNotReadyLatestMs,
+                rec.resourceId,
+                recOccurredMs,
+              );
+            }
           }
           continue;
         }
@@ -4423,7 +4658,12 @@ export function evaluateAgencyAccessAuditEvidence({
         if (rec.action === "export_download") {
           if (rec.agencyId === expectedAgencyId) {
             downloadedJobIds.add(rec.resourceId);
-            recordJobDownloadMs(rec.resourceId, parseIsoMs(rec.occurredAt));
+            recordJobDownloadMs(rec.resourceId, recOccurredMs);
+            recordMinMap(
+              auditJobCompletedDownloadEarliestMs,
+              rec.resourceId,
+              recOccurredMs,
+            );
           }
           if (
             rec.rowCount !== rec.totalCount ||
@@ -4508,6 +4748,21 @@ export function evaluateAgencyAccessAuditEvidence({
           ) {
             return "audit-owned-job-not-found-contradiction";
           }
+        }
+      }
+      for (const [
+        jobId,
+        notReadyAuditMs,
+      ] of auditJobNotReadyLatestMs.entries()) {
+        if (
+          (auditJobCompletedDownloadEarliestMs.has(jobId) &&
+            notReadyAuditMs >
+              auditJobCompletedDownloadEarliestMs.get(jobId) + skewMs) ||
+          (opJobCompletedDownloadEarliestMs.has(jobId) &&
+            notReadyAuditMs >
+              opJobCompletedDownloadEarliestMs.get(jobId) + skewMs)
+        ) {
+          return "audit-download-not-ready-after-completed";
         }
       }
       return null;
@@ -4910,6 +5165,8 @@ export function evaluateAgencyAccessAuditEvidence({
     expectedJobEarliestMs,
     downloadedJobIds,
     expectedJobDownloadMs,
+    opJobNotReadyLatestMs,
+    auditJobNotReadyLatestMs,
     nonReplayCreatedJobs,
     operationByRequestId,
     auditRecordByRequestId,
