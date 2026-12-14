@@ -2438,6 +2438,19 @@ export default function TripScreen() {
             }
           }
           setForwardedActionResult(null);
+          // A forwarded order returning to `broadcasted` for the SAME taskId
+          // means a brand-new round started (re-dispatch after a prior
+          // accept/reject round ended, e.g. via `cancelled_by_platform`):
+          // the accept/reject buttons become actionable again, so any
+          // cached receipt from the earlier round (accept OR reject) is now
+          // stale and must not keep showing against the new round's button.
+          if (resolvedTask && resolvedView?.localStatus === "broadcasted") {
+            setScopedActionReceipt((current) =>
+              current && current.taskId === resolvedTask.taskId
+                ? null
+                : current,
+            );
+          }
         }
         setQueuedCompletionTaskId(pendingCompletion?.taskId ?? null);
         setQueuedCompletionUpdatedAt(pendingCompletion?.updatedAt ?? null);
@@ -2663,7 +2676,11 @@ export default function TripScreen() {
       if (waypointActionInFlightRef.current || ownedRejectionInFlight.current)
         return;
       void loadTrip(false, true);
-    }, 15_000);
+      // `/trip` is refresh tier T1 Fast (3s) per
+      // driver-app-design-handoff-packet-20260525.md §3.2 / §5.3; polling
+      // slower than that leaves the action buttons disabled (per the
+      // backend's matching `staleAfterMs`) for most of each interval.
+    }, 3_000);
     tripRefreshTimerRef.current = timer;
     return () => {
       clearInterval(timer);

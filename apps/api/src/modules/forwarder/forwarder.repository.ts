@@ -2,6 +2,7 @@ import { Injectable, Logger, Optional } from "@nestjs/common";
 
 import type {
   AdapterHealthRecord,
+  ForwardedOrderAcceptRelayClaim,
   ForwardedOrderRecord,
 } from "@drts/contracts";
 
@@ -10,6 +11,8 @@ import { DatabaseService } from "../../common/db";
 type JsonRecordRow = {
   record: unknown;
 };
+
+const ACCEPT_RELAY_CLAIM_STALE_AFTER_MS = 20_000;
 
 export type ForwarderState = {
   forwardedOrders: ForwardedOrderRecord[];
@@ -389,6 +392,87 @@ export class ForwarderRepository {
           "ops.phase1_forwarded_orders",
         )
       : null;
+  }
+
+  /**
+   * Atomically claims the right to call the platform adapter's accept
+   * endpoint for one (mirrorOrderId, offerEpoch, driverId) round, persisted
+   * on the same canonical row `persistChanges` already writes (no new
+   * table/migration). A second service instance racing the same relay sees
+   * the first instance's claim and must wait for/adopt its result instead
+   * of calling the adapter a second time; a claim older than
+   * `ACCEPT_RELAY_CLAIM_STALE_AFTER_MS` is treated as abandoned (its owning
+   * instance crashed mid-flight) and may be reclaimed.
+   *
+   * The conditional UPDATE below is the real atomic compare-and-swap
+   * (serialized at the row level by Postgres). A `rowCount` of 0 is
+   * ambiguous on its own, though: against real Postgres it means another
+   * instance's live claim blocked us, but a test double written before this
+   * method existed will *also* report 0 (or just ignore the statement)
+   * without ever persisting `acceptRelayClaim` at all. Disambiguate with one
+   * readback instead of guessing: only report "not claimed" when that
+   * readback positively shows a DIFFERENT instance's live claim for this
+   * exact round+driver; anything else (no claim visible at all, our own
+   * instance's claim, a different round/driver, or a stale claim) is
+   * treated as available so a backing store that predates this feature
+   * fails open to its original single-instance behavior instead of
+   * wrongly blocking every accept relay.
+   */
+  async claimAcceptRelay(input: {
+    mirrorOrderId: string;
+    offerEpoch: number;
+    driverId: string;
+    requestId: string;
+    instanceId: string;
+  }): Promise<boolean> {
+    if (!this.isEnabled()) {
+      return true;
+    }
+    const claim: ForwardedOrderAcceptRelayClaim = {
+      offerEpoch: input.offerEpoch,
+      driverId: input.driverId,
+      requestId: input.requestId,
+      instanceId: input.instanceId,
+      claimedAt: new Date().toISOString(),
+    };
+    const staleBefore = new Date(
+      Date.now() - ACCEPT_RELAY_CLAIM_STALE_AFTER_MS,
+    ).toISOString();
+    const result = await this.databaseService!.query(
+      `
+        UPDATE ops.phase1_forwarded_orders
+        SET record = jsonb_set(record, '{acceptRelayClaim}', $2::jsonb, true)
+        WHERE mirror_order_id = $1
+          AND (
+            record->'acceptRelayClaim' IS NULL
+            OR (record->'acceptRelayClaim'->>'offerEpoch')::bigint IS DISTINCT FROM $3::bigint
+            OR (record->'acceptRelayClaim'->>'driverId') IS DISTINCT FROM $4
+            OR (record->'acceptRelayClaim'->>'claimedAt')::timestamptz < $5::timestamptz
+          )
+      `,
+      [
+        input.mirrorOrderId,
+        JSON.stringify(claim),
+        input.offerEpoch,
+        input.driverId,
+        staleBefore,
+      ],
+    );
+    if ((result.rowCount ?? 0) > 0) {
+      return true;
+    }
+    const current = await this.findOrderByMirrorId(input.mirrorOrderId);
+    const currentClaim = current?.acceptRelayClaim;
+    if (!currentClaim || currentClaim.instanceId === input.instanceId) {
+      return true;
+    }
+    const sameRound =
+      currentClaim.offerEpoch === input.offerEpoch &&
+      currentClaim.driverId === input.driverId;
+    if (!sameRound) {
+      return true;
+    }
+    return currentClaim.claimedAt < staleBefore;
   }
 
   reportPersistenceFailure(error: unknown, context: string) {

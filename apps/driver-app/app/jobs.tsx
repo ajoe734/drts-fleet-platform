@@ -1861,6 +1861,21 @@ export default function JobsScreen() {
     };
   }, [identityReady, isProvisioned]);
 
+  useEffect(() => {
+    if (!identityReady || !isProvisioned) return;
+    // `/jobs` is refresh tier T3 Medium (15s) per
+    // driver-app-design-handoff-packet-20260525.md §3.2 / §5.2: a push
+    // interrupt on `driver.task.offered` is the primary channel, but this
+    // poll is the required fallback so the task inbox (and its per-task
+    // `staleAfterMs`-gated action buttons) does not sit locked indefinitely
+    // between manual pull-to-refreshes.
+    const timer = setInterval(() => {
+      if (submittingTaskIdRef.current !== null) return;
+      void loadTasks();
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [identityReady, isProvisioned]);
+
   const onRefresh = async () => {
     const refreshSeq = ++jobsRefreshSeqRef.current;
     setRefreshing(true);

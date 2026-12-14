@@ -7120,8 +7120,27 @@ export interface ForwardedOrderRecord {
   reconciliationJob: ReconciliationJobRecord | null;
   offerEpoch?: number;
   driverActionAudits?: ForwardedOrderDriverActionAuditBinding[];
+  // Cross-instance claim on the right to call the platform adapter's accept
+  // endpoint for one specific (offerEpoch, driverId) round, persisted on the
+  // same canonical row so a second service instance racing the same relay
+  // can detect an in-progress (or just-completed) claim via one more
+  // read/write of this row instead of calling the adapter a second time.
+  acceptRelayClaim?: ForwardedOrderAcceptRelayClaim | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ForwardedOrderAcceptRelayClaim {
+  offerEpoch: number;
+  driverId: string;
+  requestId: string;
+  // Identifies the SERVICE PROCESS INSTANCE holding this claim (distinct
+  // from `requestId`, which a retried client request can legitimately reuse
+  // across two different instances, e.g. behind a load balancer). Lets a
+  // losing instance tell "this is my own earlier claim" apart from "another
+  // instance already holds this exact round+driver".
+  instanceId: string;
+  claimedAt: string;
 }
 
 export const FORWARDED_DRIVER_ACTION_OUTCOMES = [

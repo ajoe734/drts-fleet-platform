@@ -122,6 +122,13 @@ export class ForwarderService implements OnModuleInit {
 
   private readonly orderOfferEpochs = new Map<string, number>();
 
+  // Identifies THIS service process instance when claiming the right to
+  // call the platform adapter's accept endpoint (`claimAcceptRelay`), so a
+  // losing instance can tell its own earlier claim apart from a different
+  // instance's live claim even when both share the same client requestId
+  // (e.g. a retried request landing on a different pod).
+  private readonly instanceId = randomUUID();
+
   private readonly inFlightDriverAcceptRelays = new Map<
     string,
     {
@@ -621,29 +628,38 @@ export class ForwarderService implements OnModuleInit {
       ).map((order) => [order.orderId, order]),
     );
     if (this.isRepositoryReadbackEnabled() && this.forwarderRepository) {
-      // 1) A locally-known forwarded order can have reached a newer/terminal
-      //    state (e.g. another instance's syncNativeStatus) that never
-      //    reached this instance's in-memory `forwardedOrders`.
-      //    `refreshOrderFromRepository` re-reads canonical state and (via
-      //    `commitOrder`) updates this instance's local copy in place when
-      //    the persisted record is newer, so list reads stay in sync with
-      //    single-item reads instead of reporting a stale status/
-      //    allowedActions pair as if it were fresh.
-      const knownVisible = this.forwardedOrders.filter((order) =>
-        this.isForwardedOrderVisibleToDriver(order, driverId),
-      );
-      for (const order of knownVisible) {
-        await this.refreshOrderFromRepository(order.mirrorOrderId);
-      }
+      // A single bulk `loadState()` read reconciles both gaps without one
+      // query per order:
+      // 1) A locally-known forwarded order -- in ANY status, not only ones
+      //    that already LOOK visible to this driver from stale local data --
+      //    can have reached a newer/terminal state on another instance
+      //    (e.g. `received` -> `broadcasted`, or a reject followed by a
+      //    later re-dispatch that restores this driver's candidacy).
+      //    Filtering by `isForwardedOrderVisibleToDriver` BEFORE refreshing
+      //    permanently excludes an order from ever refreshing again once it
+      //    looks locally invisible, even after the canonical record makes it
+      //    visible again -- so every known order is reconciled here instead.
       // 2) An order ingested/broadcast by another instance after this
       //    instance's own onModuleInit hydration never reaches this
-      //    instance's `forwardedOrders` at all, so step (1) above cannot
-      //    find it to refresh. Adopt any such order directly from the
-      //    canonical store, mirroring onModuleInit's own hydration.
+      //    instance's `forwardedOrders` at all, so (1) above cannot find it
+      //    to reconcile. Adopt any such order directly from the canonical
+      //    store, mirroring onModuleInit's own hydration.
+      const persistedState = await this.forwarderRepository.loadState();
+      const persistedByMirrorId = new Map(
+        persistedState.forwardedOrders.map((order) => [
+          order.mirrorOrderId,
+          order,
+        ]),
+      );
+      for (const local of [...this.forwardedOrders]) {
+        const persisted = persistedByMirrorId.get(local.mirrorOrderId);
+        if (persisted) {
+          this.mergePersistedOrderState(local, persisted);
+        }
+      }
       const knownIds = new Set(
         this.forwardedOrders.map((order) => order.mirrorOrderId),
       );
-      const persistedState = await this.forwarderRepository.loadState();
       for (const persisted of persistedState.forwardedOrders) {
         if (!knownIds.has(persisted.mirrorOrderId)) {
           const cloned = this.cloneOrder(persisted);
@@ -1697,9 +1713,20 @@ export class ForwarderService implements OnModuleInit {
     if (!persisted || persisted.mirrorOrderId !== local.mirrorOrderId) {
       return local;
     }
+    return this.mergePersistedOrderState(local, persisted);
+  }
 
+  // Shared by `refreshOrderFromRepository` (one order, one query) and
+  // `listDriverTaskViewsForRead` (every known order, reconciled in-memory
+  // against a SINGLE bulk `loadState()` already fetched for that call) so
+  // list reads can pick up another instance's status/round changes without
+  // issuing one extra query per locally-known order.
+  private mergePersistedOrderState(
+    local: ForwardedOrderRecord,
+    persisted: ForwardedOrderRecord,
+  ): ForwardedOrderRecord {
     const localEpoch = Math.max(
-      this.orderOfferEpochs.get(orderId) ?? 0,
+      this.orderOfferEpochs.get(local.mirrorOrderId) ?? 0,
       this.resolveRestoredOfferEpoch(local),
     );
     const persistedEpoch = this.resolveRestoredOfferEpoch(persisted);
@@ -1817,6 +1844,15 @@ export class ForwarderService implements OnModuleInit {
 
   getOrderOfferEpoch(orderId: string): number {
     return this.orderOfferEpochs.get(orderId) ?? 0;
+  }
+
+  // Whether this order is already present in THIS instance's in-memory
+  // `forwardedOrders` right now, before any read/discovery call runs. Lets a
+  // caller distinguish "genuinely unknown order, epoch 0 means not-yet-
+  // discovered" from "known order, epoch 0 (or anything else) is its real
+  // last-observed round" -- see `assertDriverCanPerformForwardedAction`'s use.
+  hasLocallyKnownForwardedOrder(orderId: string): boolean {
+    return this.forwardedOrders.some((order) => order.mirrorOrderId === orderId);
   }
 
   private recordAcceptRequestId(
@@ -1949,6 +1985,49 @@ export class ForwarderService implements OnModuleInit {
       return null;
     }
     return entry.requestId;
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  // Bounded poll used by the loser of a cross-instance `claimAcceptRelay`
+  // race: waits for the claim holder's commit to land on the canonical row
+  // (via the SAME monotonic merge `refreshOrderFromRepository` already
+  // uses) instead of calling the adapter itself. Returns `null` if the
+  // round moved on (no longer applicable to this call) or the bound was
+  // exhausted (the claim holder likely crashed mid-flight); the caller
+  // treats either as a retryable failure rather than double-dispatching.
+  private async awaitAcceptRelayResolution(
+    orderId: string,
+    offerEpoch: number,
+    driverId: string,
+    options?: { attempts?: number; delayMs?: number },
+  ): Promise<{
+    status: ForwardedOrderStatus;
+    acceptedDriverId: string | null;
+  } | null> {
+    const attempts = options?.attempts ?? 40;
+    const delayMs = options?.delayMs ?? 50;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      const fresh = this.isRepositoryReadbackEnabled()
+        ? await this.refreshOrderFromRepository(orderId)
+        : this.requireOrder(orderId);
+      if ((this.orderOfferEpochs.get(orderId) ?? 0) !== offerEpoch) {
+        return null;
+      }
+      if (
+        fresh.status !== "broadcasted" ||
+        !fresh.candidateDriverIds.includes(driverId)
+      ) {
+        return {
+          status: fresh.status,
+          acceptedDriverId: fresh.acceptedDriverId,
+        };
+      }
+      await this.sleep(delayMs);
+    }
+    return null;
   }
 
   async relayDriverAccept(
@@ -2102,16 +2181,17 @@ export class ForwarderService implements OnModuleInit {
       } else {
         presence = presenceOrPromise as PlatformPresenceRecord | null;
       }
-      const suppressionCheck = this.assertDriverAcceptMatchingSuppressionClear(
-        latestAfterPresence,
-        command.driverId,
-      );
-      if (
-        suppressionCheck &&
-        typeof (suppressionCheck as PromiseLike<unknown>).then === "function"
-      ) {
-        await suppressionCheck;
-      }
+      // Read the order one final time BEFORE the suppression check (rather than
+      // after it, as a prior round did): the suppression check below ends by
+      // freshly reloading `assertDriverAcceptMatchingSuppressionClear`'s backing
+      // cache from the registry repository, and `isDriverAcceptMatchingSuppressedNow`
+      // right after it reads that SAME just-reloaded in-memory cache with no
+      // intervening `await`. Any order re-read placed *between* the suppression
+      // reload and the `isSuppressed` check reopens the exact race this guards
+      // against: another instance could activate a suppression during that gap,
+      // after which this instance's cache is stale again by the time it actually
+      // decides. Ordering it this way means the only state read after the final
+      // suppression reload is the synchronous in-memory cache itself.
       const latestAfterSuppression = this.isRepositoryReadbackEnabled()
         ? await this.refreshOrderFromRepository(orderId)
         : this.requireOrder(orderId);
@@ -2129,17 +2209,52 @@ export class ForwarderService implements OnModuleInit {
           acceptedDriverId: latestAfterSuppression.acceptedDriverId,
         };
       }
-      const isSuppressed = this.isDriverAcceptMatchingSuppressedNow(
+      const suppressionCheck = this.assertDriverAcceptMatchingSuppressionClear(
         latestAfterSuppression,
         command.driverId,
       );
+      if (
+        suppressionCheck &&
+        typeof (suppressionCheck as PromiseLike<unknown>).then === "function"
+      ) {
+        await suppressionCheck;
+      }
+      // A FREE (synchronous, in-memory-only) re-check right after the
+      // suppression reload resolves, with NO further await before it: a
+      // same-process native-status sync (e.g. `syncNativeStatus`) racing
+      // this exact await window commits straight into `this.forwardedOrders`
+      // and must still be caught here, but re-reading it through another
+      // repository round-trip (as a prior round did) would reopen the gap
+      // `isDriverAcceptMatchingSuppressedNow` below needs to stay closed:
+      // another instance's suppression write landing during THAT round-trip
+      // would go undetected by the cache this already reloaded. Reading the
+      // local in-memory copy instead costs no additional async gap.
+      const finalOrderState = this.requireOrder(orderId);
+      this.assertOfferEpochMatchesOrThrow(
+        finalOrderState,
+        command.driverId,
+        currentOfferEpoch,
+      );
+      if (
+        finalOrderState.status !== "broadcasted" ||
+        !finalOrderState.candidateDriverIds.includes(command.driverId)
+      ) {
+        return {
+          status: finalOrderState.status,
+          acceptedDriverId: finalOrderState.acceptedDriverId,
+        };
+      }
+      const isSuppressed = this.isDriverAcceptMatchingSuppressedNow(
+        finalOrderState,
+        command.driverId,
+      );
       const latestView = this.mapForwardedOrderToView(
-        latestAfterSuppression,
+        finalOrderState,
         presence,
       );
       const presenceMeta = this.resolvePresenceBlockMeta(
         presence,
-        latestAfterSuppression.platformCode,
+        finalOrderState.platformCode,
         this.hasPlatformPresenceAuthority(),
       );
       const acceptDescriptor = buildTaskAvailableActions(latestView, {
@@ -2181,7 +2296,41 @@ export class ForwarderService implements OnModuleInit {
         );
       }
 
-      const adapter = this.findAdapter(latestAfterSuppression.platformCode);
+      if (this.isRepositoryReadbackEnabled() && this.forwarderRepository) {
+        // `inFlightDriverAcceptRelays` above only dedupes concurrent calls
+        // within THIS process; a second service instance racing the same
+        // relay has no visibility into it and would independently call the
+        // adapter a second time for the same order+round+driver. Claim the
+        // right to call the adapter on the shared canonical row first: the
+        // loser must wait for/adopt the winner's commit instead of
+        // double-dispatching the accept to the platform.
+        const claimed = await this.forwarderRepository.claimAcceptRelay({
+          mirrorOrderId: orderId,
+          offerEpoch: currentOfferEpoch,
+          driverId: command.driverId,
+          requestId: effectiveRequestId,
+          instanceId: this.instanceId,
+        });
+        if (!claimed) {
+          const resolved = await this.awaitAcceptRelayResolution(
+            orderId,
+            currentOfferEpoch,
+            command.driverId,
+          );
+          if (resolved) {
+            return resolved;
+          }
+          throw new ApiRequestError(
+            HttpStatus.BAD_GATEWAY,
+            "FORWARDER_ACCEPT_RELAY_FAILED",
+            "Another instance's accept relay claim did not resolve in time; retry.",
+            { orderId, driverId: command.driverId },
+            true,
+          );
+        }
+      }
+
+      const adapter = this.findAdapter(finalOrderState.platformCode);
       if (!adapter) {
         return this.withLock(orderId, async () => {
           if (this.isRepositoryReadbackEnabled()) {
@@ -2242,11 +2391,11 @@ export class ForwarderService implements OnModuleInit {
       let adapterError: unknown = null;
       try {
         const adapterResult = await adapter.accept({
-          externalOrderId: latestAfterSuppression.externalOrderId,
+          externalOrderId: finalOrderState.externalOrderId,
           driverId: command.driverId,
           payload: {
-            mirrorOrderId: latestAfterSuppression.mirrorOrderId,
-            platformCode: latestAfterSuppression.platformCode,
+            mirrorOrderId: finalOrderState.mirrorOrderId,
+            platformCode: finalOrderState.platformCode,
           },
         });
 

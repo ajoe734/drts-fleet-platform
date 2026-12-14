@@ -493,6 +493,15 @@ export class ForwarderController {
       : undefined;
   }
 
+  private hasLocallyKnownForwardedOrder(taskId: string): boolean {
+    const service = this.forwarderService as unknown as {
+      hasLocallyKnownForwardedOrder?: (id: string) => boolean;
+    };
+    return typeof service.hasLocallyKnownForwardedOrder === "function"
+      ? service.hasLocallyKnownForwardedOrder(taskId)
+      : false;
+  }
+
   private async assertDriverCanPerformForwardedAction(
     taskId: string,
     driverId: string,
@@ -510,17 +519,15 @@ export class ForwarderController {
         targetTaskId: string,
       ) => UnifiedDriverTaskView;
     };
-    // Capture the offer epoch BEFORE any async read below: `getDriverTaskViewForRead`
-    // and `resolveDriverPlatformPresence` can both await real repository/presence
-    // reads, during which a competing broadcast/re-dispatch can advance the order
-    // to a new round. Reading the epoch only after those awaits would silently
-    // bind this call to the *new* round instead of the one the caller actually
-    // observed, masking supersession: the mutating service methods below already
-    // re-validate `expectedOfferEpoch` against their own fresh canonical read and
-    // correctly throw 409 FORWARDED_OFFER_SUPERSEDED / 404 DRIVER_TASK_VIEW_NOT_FOUND
-    // on mismatch (see `assertOfferEpochMatchesOrThrow`), but only if given the
-    // epoch from *before* this request's own races, not after.
-    const offerEpoch = this.getOrderOfferEpoch(taskId);
+    // Captured BEFORE any await below, from THIS instance's own local cache:
+    // if the order is already known locally, this is the round the local
+    // state (hence this request) actually started from. A competing
+    // broadcast/re-dispatch racing the awaits below must not silently rebind
+    // this call to a newer round it never observed (the original cross-round
+    // landing bug) -- so for an ALREADY-known order, this pre-await value is
+    // what gets used, not whatever `this.orderOfferEpochs` says afterwards.
+    const wasLocallyKnownBeforeRead = this.hasLocallyKnownForwardedOrder(taskId);
+    const preReadOfferEpoch = this.getOrderOfferEpoch(taskId);
     let currentView: UnifiedDriverTaskView | null = null;
     try {
       currentView =
@@ -535,10 +542,30 @@ export class ForwarderController {
         error instanceof ApiRequestError &&
         error.code === "DRIVER_TASK_VIEW_NOT_FOUND"
       ) {
-        return { wasBroadcasted: false, offerEpoch };
+        return {
+          wasBroadcasted: false,
+          offerEpoch: wasLocallyKnownBeforeRead
+            ? preReadOfferEpoch
+            : this.getOrderOfferEpoch(taskId),
+        };
       }
       throw error;
     }
+    // If the order was ALREADY known locally before this call, keep the
+    // pre-await snapshot above (protects against a round advancing
+    // underneath this request while it awaits `getDriverTaskViewForRead`'s
+    // own presence-backed read). If it was genuinely unknown -- a cold
+    // instance discovering it for the first time via this very call -- there
+    // is no earlier round to protect: reading the epoch only NOW (after
+    // discovery/hydration populated `this.orderOfferEpochs`) is what makes
+    // this the order's real just-discovered round instead of a never-
+    // populated local cache defaulting to 0 and falsely superseding this
+    // request. The mutating service methods below still re-validate
+    // `expectedOfferEpoch` against their own fresh canonical read under lock
+    // (`assertOfferEpochMatchesOrThrow`) either way.
+    const offerEpoch = wasLocallyKnownBeforeRead
+      ? preReadOfferEpoch
+      : this.getOrderOfferEpoch(taskId);
 
     if (currentView && currentView.localStatus !== "broadcasted") {
       return { wasBroadcasted: false, offerEpoch };
@@ -737,7 +764,10 @@ export class ForwarderController {
     return toApiSuccessEnvelope(
       {
         items: enrichedItems,
-        refresh: buildUiRefreshMetadata({ staleAfterMs: 5_000 }),
+        // `/driver/task-views` backs `/jobs`'s task inbox, documented as
+        // refresh tier T3 Medium (15s) in
+        // driver-app-design-handoff-packet-20260525.md §3.2 / §5.2.
+        refresh: buildUiRefreshMetadata({ staleAfterMs: 15_000 }),
         opsInstructions,
         matchingSuppressions,
       },
@@ -774,7 +804,10 @@ export class ForwarderController {
       {
         ...enriched,
         matchingSuppressions,
-        refresh: buildUiRefreshMetadata({ staleAfterMs: 5_000 }),
+        // `/driver/task-views/:taskId` backs `/trip`'s single active-task
+        // detail, documented as refresh tier T1 Fast (3s) in
+        // driver-app-design-handoff-packet-20260525.md §3.2 / §5.3.
+        refresh: buildUiRefreshMetadata({ staleAfterMs: 3_000 }),
       },
       requestId,
     );

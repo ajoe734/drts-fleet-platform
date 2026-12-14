@@ -137,7 +137,7 @@ describe("ForwarderController", () => {
         ],
         refresh: {
           generatedAt: expect.any(String),
-          staleAfterMs: 5000,
+          staleAfterMs: 15000,
           dataFreshness: "fresh",
           source: "live",
         },
@@ -461,7 +461,7 @@ describe("ForwarderController", () => {
         ],
         refresh: {
           generatedAt: expect.any(String),
-          staleAfterMs: 5000,
+          staleAfterMs: 15000,
           dataFreshness: "fresh",
           source: "live",
         },
@@ -5194,6 +5194,188 @@ describe("ForwarderController", () => {
       "req-r12d-warm-detail",
     );
     expect(warmDetail.data.localStatus).toBe("cancelled_by_platform");
+  });
+
+  it("does not double-dispatch adapter.accept across two service instances racing the same accept relay (R12-E)", async () => {
+    const driverA = "drv-demo-001";
+    const storedOrders = new Map<string, Record<string, unknown>>();
+
+    const dbStub = {
+      isEnabled: () => true,
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.includes("INSERT INTO ops.phase1_forwarded_orders")) {
+          const mirrorOrderId = String(params?.[0]);
+          const jsonRecord = String(params?.[6]);
+          storedOrders.set(
+            mirrorOrderId,
+            JSON.parse(jsonRecord) as Record<string, unknown>,
+          );
+          return { rows: [], rowCount: 1 };
+        }
+        if (sql.includes("INSERT INTO ops.phase1_adapter_health")) {
+          return { rows: [], rowCount: 1 };
+        }
+        if (
+          sql.includes("UPDATE ops.phase1_forwarded_orders") &&
+          sql.includes("acceptRelayClaim")
+        ) {
+          const mirrorOrderId = String(params?.[0]);
+          const claim = JSON.parse(String(params?.[1])) as {
+            offerEpoch: number;
+            driverId: string;
+            claimedAt: string;
+          };
+          const offerEpoch = Number(params?.[2]);
+          const driverId = String(params?.[3]);
+          const staleBefore = String(params?.[4]);
+          const existing = storedOrders.get(mirrorOrderId);
+          if (!existing) return { rows: [], rowCount: 0 };
+          const existingClaim = existing.acceptRelayClaim as
+            | { offerEpoch: number; driverId: string; claimedAt: string }
+            | null
+            | undefined;
+          const canClaim =
+            !existingClaim ||
+            existingClaim.offerEpoch !== offerEpoch ||
+            existingClaim.driverId !== driverId ||
+            existingClaim.claimedAt < staleBefore;
+          if (!canClaim) return { rows: [], rowCount: 0 };
+          existing.acceptRelayClaim = claim;
+          storedOrders.set(mirrorOrderId, existing);
+          return { rows: [], rowCount: 1 };
+        }
+        if (
+          sql.includes("FROM ops.phase1_forwarded_orders") &&
+          sql.includes("WHERE mirror_order_id")
+        ) {
+          const found = storedOrders.get(String(params?.[0]));
+          return found
+            ? { rows: [{ record: found }], rowCount: 1 }
+            : { rows: [], rowCount: 0 };
+        }
+        if (
+          sql.includes("FROM ops.phase1_forwarded_orders") &&
+          sql.includes("WHERE platform_code")
+        ) {
+          const platformCode = String(params?.[0]);
+          const externalOrderId = String(params?.[1]);
+          const found = [...storedOrders.values()].find(
+            (rec) =>
+              (rec as { platformCode?: string; externalOrderId?: string })
+                .platformCode === platformCode &&
+              (rec as { platformCode?: string; externalOrderId?: string })
+                .externalOrderId === externalOrderId,
+          );
+          return found
+            ? { rows: [{ record: found }], rowCount: 1 }
+            : { rows: [], rowCount: 0 };
+        }
+        if (sql.includes("FROM ops.phase1_forwarded_orders")) {
+          return {
+            rows: [...storedOrders.values()].map((record) => ({ record })),
+            rowCount: storedOrders.size,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      }),
+    };
+    const forwarderRepository = new ForwarderRepository(dbStub as never);
+    const auditNotificationService = new AuditNotificationService();
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+      {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async () => [],
+      } as never,
+    );
+    const createInstance = async () => {
+      const sandboxAdapter = new SandboxAdapter();
+      const origAccept = sandboxAdapter.accept.bind(sandboxAdapter);
+      const acceptSpy = vi.spyOn(sandboxAdapter, "accept");
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+        forwarderRepository,
+      );
+      await forwarderService.onModuleInit();
+      const controller = new ForwarderController(
+        forwarderService,
+        auditNotificationService,
+        regulatoryRegistryService,
+      );
+      return { forwarderService, controller, acceptSpy, origAccept };
+    };
+
+    const writer = await createInstance();
+    const ingested = await writer.forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: "r12e-cross-instance-dup-accept",
+      },
+      "req-r12e-ing",
+    );
+    await writer.forwarderService.broadcastOrder(
+      ingested.mirrorOrderId,
+      { candidateDriverIds: [driverA] },
+      "req-r12e-bcast-1",
+    );
+
+    // "warm": a second instance that hydrated after the broadcast, exactly
+    // like a load balancer routing a retried same-request-id accept to a
+    // different pod than the one that handled the first attempt.
+    const warm = await createInstance();
+
+    let releaseWriterAdapter!: () => void;
+    const writerAdapterGate = new Promise<void>((resolve) => {
+      releaseWriterAdapter = resolve;
+    });
+    let writerAdapterEntered!: () => void;
+    const writerAdapterEnteredPromise = new Promise<void>((resolve) => {
+      writerAdapterEntered = resolve;
+    });
+    writer.acceptSpy.mockImplementationOnce(async (input) => {
+      writerAdapterEntered();
+      await writerAdapterGate;
+      return writer.origAccept(input);
+    });
+
+    const writerPromise = writer.controller.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverA),
+      {},
+      "same-request",
+    );
+    await writerAdapterEnteredPromise;
+
+    // warm races the SAME request onto a different instance while writer's
+    // own adapter call is still paused mid-flight.
+    const warmPromise = warm.controller.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverA),
+      {},
+      "same-request",
+    );
+    // Give warm's call a chance to reach (and lose) the cross-instance claim
+    // and start polling before releasing writer's adapter call.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    releaseWriterAdapter();
+
+    const [writerResult, warmResult] = await Promise.all([
+      writerPromise,
+      warmPromise,
+    ]);
+
+    expect(writer.acceptSpy).toHaveBeenCalledTimes(1);
+    expect(warm.acceptSpy).toHaveBeenCalledTimes(0);
+    expect(writerResult.data.outcome).toBe("accept_pending");
+    expect(warmResult.data.outcome).toBe("accept_pending");
+    expect(writerResult.data.actionReceipt?.auditId).toBeTruthy();
+    expect(warmResult.data.actionReceipt?.auditId).toBe(
+      writerResult.data.actionReceipt?.auditId,
+    );
   });
 
   it("re-checks full-scope matching suppressions after the final presence lookup in relayDriverAccept and broadcastOrder while keeping distinct serviceBucket orders eligible (R11-B)", async () => {
