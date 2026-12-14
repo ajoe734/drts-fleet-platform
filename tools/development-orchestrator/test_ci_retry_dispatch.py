@@ -1,8 +1,11 @@
 """Detached board, worker state and GitHub evidence for owner CI retry routing."""
 import copy
 import importlib.util
+import json
 import os
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -58,6 +61,73 @@ class RetryDispatchTest(unittest.TestCase):
         self.assertEqual(self.task["ci_run_url"], self.check["detailsUrl"])
         self.assertEqual(self.task["reviewed_sha"], SHA)
         self.assertFalse(self.task.get("merge_sha"))
+
+    def test_reviewed_retry_survives_owner_redispatch_on_disk(self):
+        """Exercise both GitHub bus and worker transactions on a detached board."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True))
+        path = root / "ai-status.json"
+        config = {"paths": {"status_file": str(path)}}
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=root, text=True, timeout=10).strip()
+
+        git("init", "-q", "-b", "feature")
+        git("-c", "user.name=Owner", "-c", "user.email=owner@example.org",
+            "commit", "-q", "--allow-empty", "-m", "Candidate")
+        sha = git("rev-parse", "HEAD")
+        self.observation["headRefOid"] = self.run["head_sha"] = sha
+
+        def read():
+            return json.loads(path.read_text())["tasks"][0]
+
+        def execute(command, *args, actor="Supervisor", run_id="", **env):
+            if run_id:
+                task = read()
+                env.update(ORCH_RUN_ID=run_id, ORCH_DISPATCH_AGENT=actor, ORCH_DISPATCH_TASK_ID="T",
+                           ORCH_DISPATCH_ROLE="owner" if actor == "Codex" else "reviewer",
+                           ORCH_DISPATCH_CANDIDATE_SHA=task.get("candidate_sha", ""),
+                           ORCH_DISPATCH_CANDIDATE_GENERATION=task.get("candidate_generation", ""))
+            result = bus.run_task_board_command(config, command, ["T", *args], environ=dict(env, AI_NAME=actor))
+            self.assertTrue(result.ok, result.error)
+
+        def poll():
+            with mock.patch.object(bus, "gh_json", side_effect=[
+                {k: v for k, v in self.observation.items() if k != "workflowRuns"},
+                [{"workflow_runs": [self.run]}],
+            ]):
+                return bus.reconcile_candidate_lifecycle(
+                    config, {}, json.loads(path.read_text()), REPO, runtime_state=self.runtime)
+
+        execute("assign", "Codex", "Codex2", "CI retry")
+        execute("start", "Implement", actor="Codex", run_id="author")
+        execute("handoff", "Codex2", "Ready", actor="Codex", run_id="author",
+                CANDIDATE_SHA=sha, CANDIDATE_BRANCH="feature", PR_URL=URL)
+        original = read()
+        execute("approve", "Independent review", actor="Codex2", run_id="review", REVIEWED_SHA=sha)
+        with mock.patch.dict(self.run, run_attempt=1, conclusion="failure"), \
+                mock.patch.dict(self.check, conclusion="FAILURE"):
+            self.assertTrue(poll())
+        self.assertEqual((read()["status"], read()["ci_status"]), ("in_progress", "failure"))
+        execute("blocker", "CI unavailable", "Codex2", actor="Codex", run_id="hold")
+        self.assertFalse(poll())
+        execute("resume-blocked", "in_progress", "Retry available")
+        execute("progress", "Retry pending", actor="Codex", run_id="watch")
+        self.assertEqual(read()["candidate_review_handoff"], original["candidate_review_handoff"])
+        execute("start", "Check existing retry", actor="Codex", run_id="follow-up")
+        execute("progress", "Await existing checks", actor="Codex", run_id="follow-up")
+        self.assertEqual(read()["candidate_review_handoff"], original["candidate_review_handoff"])
+        self.assertTrue(poll())
+        task = read()
+        self.assertEqual((task["status"], task["ci_status"], task["reviewed_sha"]), ("integrating", "success", sha))
+        for key in ("candidate_review_handoff", "candidate_sha", "candidate_generation", "candidate_branch", "pr_url"):
+            self.assertEqual(task[key], original[key])
+        self.assertEqual(task["worker_outcomes"]["review"]["candidate_generation"], original["candidate_generation"])
+        self.assertNotIn("merge_sha", task)
+        self.assertNotIn("acceptance_evidence", task)
+        events = [json.loads(line)["type"] for line in (root / "ai-activity-log.jsonl").read_text().splitlines()]
+        self.assertEqual(events.count("candidate_handoff"), 1)
+        self.assertEqual(events.count("candidate_approved"), 1)
 
     def test_unreviewed_retry_requires_independent_review(self):
         self.apply(self.reconcile())
