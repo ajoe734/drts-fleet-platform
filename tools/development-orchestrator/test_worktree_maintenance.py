@@ -367,7 +367,7 @@ class DiskGuardTests(unittest.TestCase):
         (dirty / "a").unlink()
         return config, dirty, clean, previous
 
-    def _assert_archive_failure_isolated(self, config: dict, dirty: Path, clean: Path, previous: Path) -> str:
+    def _run_archive_tick(self, config: dict) -> dict:
         calls = []
         ports = replace(
             recording_ports(calls, focus_mode="execution"),
@@ -376,15 +376,20 @@ class DiskGuardTests(unittest.TestCase):
         state = ports.load_runtime_state(config)
         tick = SupervisorTickRunner(ports).run(config, SupervisorTickOptions(watch=False, manage_pid_file=False))
         result = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
+        event = json.loads(Path(config["paths"]["activity_log"]).read_text(encoding="utf-8"))
+        self.assertEqual(event["errors"], result["errors"])
+        self.assertTrue(tick.saved)
+        self.assertEqual(calls.count("dispatch_ready"), 1)
+        self.assertLess(calls.index("dispatch_ready"), calls.index("process_queue"))
+        return result
+
+    def _assert_archive_failure_isolated(self, config: dict, dirty: Path, clean: Path, previous: Path) -> str:
+        result = self._run_archive_tick(config)
         self.assertEqual((result["failed"], result["removed"], result["archived"]), (1, 1, 0), result)
         self.assertTrue(dirty.is_dir())
         self.assertFalse(clean.exists())
         self.assertEqual(list(previous.parent.iterdir()), [previous])
         self.assertEqual((previous / "files" / "a").read_bytes(), b"prior")
-        event = json.loads(Path(config["paths"]["activity_log"]).read_text(encoding="utf-8"))
-        self.assertEqual(event["errors"], result["errors"])
-        self.assertTrue(tick.saved)
-        self.assertLess(calls.index("dispatch_ready"), calls.index("process_queue"))
         return result["errors"][0]
 
     @unittest.skipUnless(os.name == "posix", "requires byte-valued filenames")
@@ -405,6 +410,107 @@ class DiskGuardTests(unittest.TestCase):
             self.assertIn("untracked", error)
             self.assertEqual((dirty / "a").read_bytes(), b"local")
             self.assertEqual(late.read_bytes(), b"late contents")
+
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued names and symbolic links")
+    def test_untracked_path_changed_after_copy_prevents_removal(self) -> None:
+        for change in ("replace", "rewrite", "file_to_link", "retarget", "link_to_file"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmpdir:
+                config, dirty, clean, previous = self._archive_tick_fixture(Path(tmpdir))
+                first = dirty / os.fsdecode(b"a-\xff")
+                if change in ("retarget", "link_to_file"):
+                    first.symlink_to("first")
+                else:
+                    first.write_bytes(b"first")
+                (dirty / "b").write_bytes(b"other")
+                copyfile = shutil.copyfile
+
+                def change_first(source, destination, **kwargs):
+                    if source == dirty / "b":
+                        if not first.is_symlink():
+                            self.assertEqual((destination.parent / first.name).read_bytes(), b"first")
+                        if change == "rewrite":
+                            before = first.stat()
+                            first.write_bytes(b"later")
+                            os.utime(first, ns=(before.st_atime_ns, before.st_mtime_ns))
+                        else:
+                            replacement = Path(tmpdir) / "replacement"
+                            if change in ("file_to_link", "retarget"):
+                                replacement.symlink_to("later")
+                            else:
+                                replacement.write_bytes(b"late contents" if change == "replace" else b"later")
+                            replacement.replace(first)
+                    return copyfile(source, destination, **kwargs)
+
+                with mock.patch.object(shutil, "copyfile", side_effect=change_first):
+                    error = self._assert_archive_failure_isolated(config, dirty, clean, previous)
+                self.assertIn("untracked", error)
+                if change in ("file_to_link", "retarget"):
+                    self.assertEqual(os.readlink(first), "later")
+                else:
+                    self.assertEqual(first.read_bytes(), b"late contents" if change == "replace" else b"later")
+                self.assertEqual((dirty / "b").read_bytes(), b"other")
+
+    def test_damaged_or_missing_archive_copy_prevents_removal(self) -> None:
+        for damage in ("overwrite", "unlink"):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as tmpdir:
+                config, dirty, clean, previous = self._archive_tick_fixture(Path(tmpdir))
+                (dirty / "a").write_bytes(b"local")
+                copy2 = shutil.copy2
+
+                def damage_copy(source, destination):
+                    result = copy2(source, destination)
+                    if damage == "overwrite":
+                        destination.write_bytes(b"wrong")
+                    else:
+                        destination.unlink()
+                    return result
+
+                with mock.patch.object(shutil, "copy2", side_effect=damage_copy):
+                    self._assert_archive_failure_isolated(config, dirty, clean, previous)
+                self.assertEqual((dirty / "a").read_bytes(), b"local")
+
+    @unittest.skipUnless(os.name == "posix", "requires symbolic links")
+    def test_archive_root_loop_does_not_stop_dispatch_or_prune_prior_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, dirty, clean, previous = self._archive_tick_fixture(Path(tmpdir))
+            (dirty / "a").write_bytes(b"local")
+            loop = Path(tmpdir) / "loop"
+            loop.symlink_to("loop")
+            settings = config["supervisor"]["worker_workspace_cleanup"]
+            settings.update(archive_root=str(loop), archive_max_total_bytes=1)
+            with self.subTest(operation="cleanup"):
+                error = self._assert_archive_failure_isolated(config, dirty, clean, previous)
+                self.assertIn("archive root unavailable", error)
+            with self.subTest(operation="prune"):
+                self.assertEqual(worktree_maintenance._prune_worktree_archive(settings),
+                                 {"removed": 0, "freed_bytes": 0})
+            self.assertEqual((dirty / "a").read_bytes(), b"local")
+            self.assertEqual((previous / "files" / "a").read_bytes(), b"prior")
+            self.assertEqual(os.readlink(loop), "loop")
+
+    @unittest.skipUnless(os.name == "posix", "requires symbolic links")
+    def test_valid_archive_root_symlink_supports_cleanup_and_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, dirty, clean, previous = self._archive_tick_fixture(Path(tmpdir))
+            (dirty / "a").write_bytes(b"local")
+            link = Path(tmpdir) / "link"
+            link.symlink_to(previous.parent)
+            settings = config["supervisor"]["worker_workspace_cleanup"]
+            settings["archive_root"] = str(link)
+            result = self._run_archive_tick(config)
+            self.assertEqual((result["failed"], result["removed"], result["archived"]), (0, 2, 1), result)
+            self.assertFalse(dirty.exists())
+            self.assertFalse(clean.exists())
+            current, = set(previous.parent.iterdir()) - {previous}
+            expired = link / "expired"
+            expired.mkdir()
+            (expired / "payload").write_bytes(b"old")
+            os.utime(expired, (1, 1))
+            self.assertEqual(worktree_maintenance._prune_worktree_archive(settings),
+                             {"removed": 1, "freed_bytes": 3})
+            self.assertFalse(expired.exists())
+            self.assertEqual((current / "files" / "a").read_bytes(), b"local")
+            self.assertEqual((previous / "files" / "a").read_bytes(), b"prior")
 
     @unittest.skipUnless(os.name == "posix", "requires symbolic links")
     def test_symlink_loop_in_staged_file_parent_does_not_stop_dispatch(self) -> None:
