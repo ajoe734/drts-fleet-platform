@@ -56,6 +56,7 @@ from control_plane.domain.chair_policy import (  # noqa: E402
     CANDIDATE_CI_RECOVERED,
     CANDIDATE_CI_RECOVERY_IDENTITY_KEYS,
     candidate_ci_blockers_recoverable,
+    github_actions_run_id,
     open_task_blockers,
     candidate_ci_recovery_identity,
     retained_ci_retry,
@@ -2765,7 +2766,8 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         or observed_generation != task.get("candidate_generation") or head_sha != candidate_sha
         or os.environ.get("CANDIDATE_BRANCH") != task["candidate_branch"]
         or os.environ.get("PR_URL") != task["pr_url"]
-        or ci_status != "success" or merge_sha or not os.environ.get("CI_RUN_URL")
+        or ci_status != "success" or merge_sha
+        or not github_actions_run_id(os.environ.get("CI_RUN_URL"), pr_url=task["pr_url"])
     ):
         return
     observed_blocked = os.environ.get("OBSERVED_BLOCKED_CI") == "1"

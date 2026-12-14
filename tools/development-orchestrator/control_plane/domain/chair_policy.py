@@ -78,12 +78,23 @@ def candidate_ci_recovery_identity(task: Mapping[str, Any]) -> dict[str, str] | 
     return None if task.get("reviewed_sha") else _retained_handoff(task)
 
 
+def github_actions_run_id(url: Any, *, pr_url: str | None = None) -> int | None:
+    """Parse an Actions run or job link, optionally bound to the candidate repository."""
+    match = re.fullmatch(
+        r"(https://github\.com/[^/\s]+/[^/\s]+)/actions/runs/(\d+)(?:/job/\d+)?(?:\?[^#]*)?",
+        url if isinstance(url, str) else "",
+    )
+    if not match or (pr_url is not None and not pr_url.startswith(match[1] + "/pull/")):
+        return None
+    return int(match[2])
+
+
 def retained_ci_retry(state: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
     """Only a failed, unmodified owner handoff awaiting CI, never an independent hold."""
     if task.get("status") != "in_progress" or task.get("ci_status") != "failure":
         return False
     identity = _retained_handoff(task)
-    if not identity or task.get("ci_sha") != identity["candidate_sha"]:
+    if not identity or task.get("ci_sha") != identity["candidate_sha"] or not _PR_URL.fullmatch(identity["pr_url"]):
         return False
     if task.get("reviewed_sha") and task["reviewed_sha"] != identity["candidate_sha"]:
         return False

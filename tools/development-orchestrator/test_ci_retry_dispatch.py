@@ -134,6 +134,43 @@ class RetryDispatchTest(unittest.TestCase):
         self.assertEqual(self.task["status"], "review")
         self.assertFalse(self.task.get("reviewed_sha"))
 
+    def test_historical_null_is_not_reconstructed_from_receipts(self):
+        self.task.update(reviewed_sha=SHA, candidate_review_handoff=None, worker_outcomes={
+            "approval": dict(command="approve", outcome="advanced", agent="Gemini", role="reviewer",
+                             candidate_sha=SHA, candidate_generation="generation"),
+        })
+        dispatch = dict(AI_NAME="Codex", ORCH_RUN_ID="follow-up", ORCH_DISPATCH_ROLE="owner",
+                        ORCH_DISPATCH_AGENT="Codex", ORCH_DISPATCH_TASK_ID="T",
+                        ORCH_DISPATCH_CANDIDATE_SHA=SHA, ORCH_DISPATCH_CANDIDATE_GENERATION="generation")
+        with mock.patch.dict(os.environ, dispatch, clear=True), mock.patch.object(ai_status, "append_log"):
+            ai_status.command_start(self.board, ["T", "Check existing retry"])
+        self.assertIsNone(self.task["candidate_review_handoff"])
+        for runtime in (self.runtime, None):
+            with mock.patch.object(bus, "candidate_pr_observation") as observe:
+                self.assertFalse(bus.reconcile_candidate_lifecycle({}, {}, self.board, REPO, runtime_state=runtime))
+                observe.assert_not_called()
+        self.task["worker_outcomes"]["original"] = dict(command="handoff", outcome="advanced", agent="Codex",
+                                                        role="owner", candidate_sha=SHA, candidate_generation="generation")
+        self.reconcile().assert_not_called()
+
+    def test_locked_retry_rejects_incomplete_or_foreign_evidence(self):
+        self.task["reviewed_sha"] = SHA
+        write = self.reconcile()
+        env = write.call_args.kwargs["extra_env"]
+        for field, value in [
+            ("OBSERVED_RETRY_SNAPSHOT", ""), ("OBSERVED_CANDIDATE_GENERATION", "other"),
+            ("CANDIDATE_HEAD_SHA", "b" * 40), ("PR_URL", URL + "1"), ("CANDIDATE_BRANCH", "other"),
+            ("CI_RUN_URL", ""), ("CI_RUN_URL", " "), ("CI_RUN_URL", self.check["detailsUrl"].replace(REPO, "x/y")),
+            ("CANDIDATE_CI_STATUS", "running"), ("MERGE_SHA", "c" * 40),
+        ]:
+            with self.subTest(field=field, value=value), mock.patch.dict(self.task), \
+                    mock.patch.dict(os.environ, {**env, field: value}, clear=True), \
+                    mock.patch.object(ai_status, "append_log") as log:
+                before = copy.deepcopy(self.board)
+                ai_status.command_reconcile_candidate(self.board, ["T"])
+                self.assertEqual(self.board, before)
+                log.assert_not_called()
+
     def test_unsafe_or_missing_evidence_never_promotes(self):
         self.task["reviewed_sha"] = SHA
         for changes in [dict(state="MERGED"), dict(isDraft=True), dict(mergeCommit={"oid": SHA}),

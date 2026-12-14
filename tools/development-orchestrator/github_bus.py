@@ -32,7 +32,7 @@ from common import (
 )
 from github_command_parser import GitHubCommand, parse_command
 from control_plane.domain.chair_policy import (
-    candidate_ci_blockers_recoverable, candidate_ci_recovery_identity, retained_ci_retry,
+    candidate_ci_blockers_recoverable, candidate_ci_recovery_identity, github_actions_run_id, retained_ci_retry,
 )
 from control_plane.domain.dispatch_policy import claim_snapshot, material_task_fingerprint
 from control_plane.domain.worker_lifecycle import is_active_worker
@@ -873,11 +873,7 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
 
 
 def action_run_id(check: dict[str, Any]) -> int | None:
-    match = re.fullmatch(
-        r"https://github\.com/[^/]+/[^/]+/actions/runs/(\d+)(?:/job/\d+)?(?:\?[^#]*)?",
-        str(check.get("detailsUrl") or ""),
-    )
-    return int(match.group(1)) if match else None
+    return github_actions_run_id(check.get("detailsUrl"))
 
 
 def _workflow_context(run: dict[str, Any]) -> tuple[Any, ...]:
@@ -1193,12 +1189,12 @@ def reconcile_candidate_lifecycle(
                     or observation.get("mergeCommit")):
                 continue
             failed_url = task.get("ci_run_url")
-            failed_run_id = action_run_id({"detailsUrl": failed_url})
-            if failed_url and (not failed_run_id or not failed_url.startswith(f"https://github.com/{repo}/actions/runs/")):
+            failed_run_id = github_actions_run_id(failed_url, pr_url=task["pr_url"])
+            if failed_url and not failed_run_id:
                 continue
             recovered, recovery_url = candidate_ci_recovery_observation_succeeded(
                 observation, failed_run_id=failed_run_id)
-            if not recovered or not recovery_url.startswith(f"https://github.com/{repo}/actions/runs/"):
+            if not recovered or not github_actions_run_id(recovery_url, pr_url=task["pr_url"]):
                 continue
         if blocked and (
             head_sha != candidate_sha or observation.get("url") != task["pr_url"]
