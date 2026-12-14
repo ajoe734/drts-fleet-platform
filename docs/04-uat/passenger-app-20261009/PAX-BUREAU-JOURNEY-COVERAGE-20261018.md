@@ -91,7 +91,7 @@ Supervisor 正常補配兩個 API 原檔後，`passenger-booking.service.ts` 用
 2. 確認叫車時以 `fareSnapshotId` 引用報價，無須再傳輪椅選項。`PassengerBookingService.createRide` 從該乘客的報價快照取用 `serviceSelection`。記下原單 `orderId`，在 Ops 一般派遣頁核對「輪椅需求」，由調度員手動指派合成車司 B。
 3. Driver 核對原單及所派任務，輸入車資並完程。乘客重整後仍應看見原單和輪椅需求，報價快照不變。Ops 讀回原單及唯一的司機任務，兩者均為 `completed` 且保留 `accessible=true`。核對任務的 `assignmentId`、`taskId` 與原指派一致。
 
-[三角色旅程](../../../tests/e2e/pax-review-shared-order-demo.spec.ts) 的兩次執行各自通過上述流程。逐列比對附件 `wheelchair-review-b-same-order-facts` 與 `A-ordinary-Ops-assign-facts`。兩案皆記錄 `autoTrialAssignmentUsed=false`，車輛為 `pax-review-vehicle-b`。
+[三角色旅程](../../../tests/e2e/pax-review-shared-order-demo.spec.ts) 的兩案均以保留輪椅需求的報價建單並完程。逐列比對附件 `wheelchair-review-b-same-order-facts` 與 `A-ordinary-Ops-assign-facts`。兩案皆記錄 `autoTrialAssignmentUsed=false`，車輛為 `pax-review-vehicle-b`。
 
 | 環境與原始附件                                                                                                                                  | 報價快照 UUID                          | 訂單 UUID                              | 指派 UUID                              | 任務 UUID                              |
 | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- | -------------------------------------- | -------------------------------------- | -------------------------------------- |
@@ -139,7 +139,7 @@ Supervisor 正常補配兩個 API 原檔後，`passenger-booking.service.ts` 用
 
 `review-runtime.ts` 的 `disposablePhones.crossAccount` 固定為 `0900000119`，只供隔離測試。共享環境設有 `PAX_REVIEW_SHARED_DEV_SMOKE=true`，`bureauPhone` 依上方 JSON 取號。此例的 `0900000119` 已分給 `expiry`，UC10 第二帳號須用 `crossAccount` 的 `0900000124`，也不能借用 UC01 的 `wrong`。若缺鍵或重號，`shared-runtime-check.py` 會在旅程前分別回報 `Allocate all nine case identities` 或 `Case identities must be distinct`。
 
-原卡的同版驗收使用不可變的 `publish/v…` 分支作為 `PUBLISH_REF`，將該分支與部署收據核對過的同一個完整 40 位 SHA 作為 `RELEASE_SHA`。以下命令僅供原卡主控執行。
+將本輪分配收據的完整 JSON 物件存為 `PAX_BUREAU_PHONES` 字串。原卡主控核對不可變的 `publish/v…` 分支與部署收據後，以該分支為 `PUBLISH_REF`，用兩者一致的完整 40 位 SHA 設定 `RELEASE_SHA`，再執行以下命令。
 
 ```bash
 # PAX_BUREAU_PHONES 由本輪分配收據取得，JSON 僅含九鍵
@@ -289,6 +289,19 @@ Root／supervisor 的 `parallel-readonly-audit-20261019/bureau-16case-live-audit
 文件檢查在 `487688439` 通過。`git diff --check`、`git diff --check 5a490d70a HEAD` 與 `timeout 20s python3 -B -m unittest discover -s tests/unit/pax-bureau-journey-coverage-20261018 -p test_shared_runtime_check.py` 均退出 0，Python 8/8 通過。以 `git merge-tree --write-tree HEAD 781e8da2a` 試合併無衝突，清冊增刪逐行相同。
 
 補充單元測試使用相同產品程式（`dea28bb42`）。首次執行有五檔因共用依賴連結失效而未載入。僅在 Vitest 程序內指定既有外部套件路徑後，六檔 149/149 通過，退出 0。指令、版本與讀回見 `.local/pax-bureau-journey-coverage-20261018/codex2-dev-20261213T1333Z/` 的 `inputs-checks.log`、`probe.sh` 與 `unit.sh`。本輪只修文件，未啟動產品、瀏覽器或資料庫，未部署或派送共享驗收。
+
+### 2026-12-14 原案驗收複查 23ac34b2
+
+Claude2 退回 [#3786](https://github.com/ajoe734/drts-fleet-platform/pull/3786) 候選 `f3b9b40f5` 的文件。沿用 [#3900](https://github.com/ajoe734/drts-fleet-platform/pull/3900)（`111bb2e50`）已合入的九鍵說明與兩種語音資格，本輪只補操作與查證資料。
+
+| 觸發情境                        | 複查結果                                                                                                                                                                          | 尚待驗證                                               |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| UC01 錯碼與 UC10 跨帳號共用門號 | 舊版八鍵或重用 `wrong` 皆遭拒。從[共享驗收入口](#可執行的-shared-hosted-入口)直接取九鍵 JSON，正式檢查器在模擬 Git 和 Cloud Run 下通過前後核對。                                  | 各帳號首次同意、錯碼鎖定與跨帳號拒絕須由共享旅程驗證。 |
+| UC16 語音預約及乘客輪椅需求     | [語音資格](#語音即時與預約的資格)分列相符預約與跨產品拒絕。[乘客兩筆原單](#uc16-輪椅需求的兩條路徑)各自核對報價、訂單、人工指派及完程任務，另以單元測試核對無合格車時拒派普通車。 | 兩筆證據跨版本，實車、福利與人工轉介尚待查驗。         |
+
+上列第一項驗收 `pax-bureau-coverage_each-finding-real-evidence-and-applicability` 仍待逐案審查。第二項 `pax-bureau-coverage_same-release-hosted-journeys` 尚未取得同版共享證據。[舊共享報告](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48748650488/artifacts/16503790842) 為三過、三敗、三未執行。[#3786 隔離報告](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48766616836/artifacts/16515608906) 九案通過，其中 `UC10-real-cross-account-refusal` 記錄原單 `2517408e-601e-4bd0-ab21-c95edb45d3ae` 的異帳號重送回 404。
+
+本輪在 `48bb4592b` 執行 `test_shared_runtime_check.py`，8/8 通過。在 `88d6100fb` 執行七檔 Vitest，155/155 通過。兩者退出碼均為 0。完整命令及結果見 `.local/pax-bureau-journey-coverage-20261018/codex2-reopen-23ac34b2-20261214T0841Z/`。未部署或派送共享驗收。
 
 ## Current16 Guide followup WIP — exact technical limits retained
 
