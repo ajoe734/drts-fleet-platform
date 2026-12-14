@@ -112,6 +112,40 @@ function cleanupEvidence(data) {
   return peer;
 }
 
+// #3850 calls libCreate before libInit disables logging. These are the
+// ordered POSIX messages from pj_init and pjsua_create (2.17, select()).
+const callerStartup = [
+  ["os_core_unix.c", /^ !pjlib 2\.17 for POSIX initialized$/],
+  ["sip_endpoint.c", /^  \.Creating endpoint instance\.\.\.$/],
+  ["pjlib", /^  \.select\(\) I\/O Queue created \(0x[0-9a-f]{1,16}\)$/],
+  ["sip_endpoint.c", /^  \.Module "mod-msg-print" registered$/],
+  ["sip_transport.c", /^  \.Transport manager created\.$/],
+  ["pjsua_core.c", /^  \.PJSUA state changed: NULL --> CREATED$/],
+];
+
+function verifyCallerLog(log) {
+  // C stdout can flush after Python stderr. Only a complete timeout line
+  // and a prefix of the startup sequence may appear, in either order.
+  const lines = log.toString("latin1").split("\n");
+  const reason = "Wrong caller timeout";
+  const timeout = "duplex media: timeout";
+  requireEvidence(lines.pop() === "", reason);
+  if (lines[0] === timeout) lines.shift();
+  else requireEvidence(lines.pop() === timeout, reason);
+  requireEvidence(lines.length <= callerStartup.length, reason);
+  // pj_log right-aligns (or truncates) the sender to PJ_LOG_SENDER_WIDTH.
+  const width = lines[0]?.startsWith("os_core_unix.c", 13) ? 14 : 22;
+  for (const [i, line] of lines.entries()) {
+    const [sender, message] = callerStartup[i];
+    requireEvidence(
+      /^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3} /.test(line) &&
+        line.slice(13, 13 + width) === sender.padStart(width).slice(0, width) &&
+        message.test(line.slice(13 + width)),
+      reason,
+    );
+  }
+}
+
 function captureCount(log) {
   const lines = log.toString("utf8").trimEnd().split("\n");
   const counts = lines.filter((line) => line.includes("captured"));
@@ -652,10 +686,7 @@ export function verifyNoReturnEvidence(directory, candidate, run) {
     );
     return data;
   }
-  requireEvidence(
-    read("caller.log").equals(Buffer.from("duplex media: timeout\n")),
-    "Wrong caller timeout",
-  );
+  verifyCallerLog(read("caller.log"));
   const count = captureCount(read("capture.log"));
   // peer.ready is created by touch(). A successful peer emits no output.
   for (const name of ["peer.ready", "peer.log"]) {
