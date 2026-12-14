@@ -731,6 +731,10 @@ def _cleanup_registered_worktree(
             ancestors = _ancestors(registered)
         if worktree in ancestors:
             raise ValueError("contains another registered worktree")
+        # A surviving directory with a missing .git file is not a missing
+        # checkout. Git might otherwise report the enclosing repo's status.
+        if not stat.S_ISREG((worktree / ".git").lstat().st_mode):
+            raise ValueError("expected a linked worktree .git file")
         status = _git_capture(
             worktree, ["-c", "core.quotePath=true", "status", "--porcelain", "--untracked-files=all"],
             timeout=30.0,
@@ -760,6 +764,12 @@ def _cleanup_registered_worktree(
             error = _diagnostic(f"archive: {message}")[:240]
             return {"removed": False, "archived": None, "warning": None, "error": error}
 
+    return _remove_worktree(repo_root, worktree, settings, archive_dir)
+
+
+def _remove_worktree(
+    repo_root: Path, worktree: Path, settings: dict[str, Any], archive_dir: Path | None,
+) -> dict[str, Any]:
     command = ["worktree", "remove"]
     force_remove = bool(
         settings.get("force_remove_dirty_worktrees_after_archive", True)
@@ -768,21 +778,18 @@ def _cleanup_registered_worktree(
     if archive_dir is not None and force_remove:
         command.append("--force")
     command.append(str(worktree))
-    result = _git_capture(repo_root, command, timeout=60.0)
-    if result.returncode != 0:
-        message = (result.stderr or result.stdout or "").strip().replace("\n", " | ")
-        return {
-            "removed": False,
-            "archived": str(archive_dir) if archive_dir else None,
-            "warning": None,
-            "error": _diagnostic(message)[:240],
-        }
-
+    error = None
+    try:
+        result = _git_capture(repo_root, command, timeout=60.0)
+        if result.returncode != 0:
+            error = (result.stderr or result.stdout or "git worktree remove failed").strip().replace("\n", " | ")
+    except (OSError, subprocess.SubprocessError) as exc:
+        error = str(exc)
     return {
-        "removed": True,
+        "removed": error is None,
         "archived": str(archive_dir) if archive_dir else None,
         "warning": None,
-        "error": None,
+        "error": _diagnostic(error)[:240] if error is not None else None,
     }
 
 
@@ -831,9 +838,20 @@ def _protected_worktree(
     # answer stays with the thing being protected rather than in a list here
     # that the next location would escape. Removing the file gives the tree
     # back; the sweep needs no further knowledge of who claimed it.
-    if (path / SESSION_CLAIM_FILENAME).exists():
-        return "claimed by a session"
-    return None
+    try:
+        (path / SESSION_CLAIM_FILENAME).lstat()
+    except FileNotFoundError:
+        return None
+    return "claimed by a session"
+
+
+def _worktree_root_stat(path: Path) -> os.stat_result | None:
+    # Git marks even an existing checkout "prunable" on EACCES. Only ENOENT
+    # on the root itself permits removal of a stale registration.
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
 
 
 def _cleanup_registered_worker_worktrees(
@@ -907,7 +925,15 @@ def _cleanup_registered_worker_worktrees(
     for path, lock_reason in sorted(records.items(), key=lambda item: str(item[0])):
         if max_removed and removed >= max_removed:
             break
-        if path in ancestors or _protected_worktree(path, repo_root, active_roots, archive_roots) is not None:
+        try:
+            if path in ancestors or _protected_worktree(path, repo_root, active_roots, archive_roots) is not None:
+                continue
+            root_stat = _worktree_root_stat(path)
+        except (OSError, RuntimeError) as exc:
+            checked += 1
+            failed += 1
+            if len(errors) < 10:
+                errors.append(f"{path}: {exc}")
             continue
         checked += 1
         # A lock is an explicit ownership signal from Git, so it is respected --
@@ -929,15 +955,15 @@ def _cleanup_registered_worker_worktrees(
                     if detail:
                         warnings[-1] += f" [{detail}]"
                 continue
-        try:
-            stat = path.stat()
-        except OSError:
+        if root_stat is None:
+            # Repository-wide prune can discard an inaccessible or active
+            # sibling's index. Ask Git to drop just this absent checkout.
+            outcome = _remove_worktree(repo_root, path, cleanup_settings, archive_dir=None)
+        elif cutoff is not None and root_stat.st_mtime > cutoff:
             skipped += 1
             continue
-        if cutoff is not None and stat.st_mtime > cutoff:
-            skipped += 1
-            continue
-        outcome = _cleanup_registered_worktree(repo_root, path, cleanup_settings, batch=batch, ancestors=ancestors)
+        else:
+            outcome = _cleanup_registered_worktree(repo_root, path, cleanup_settings, batch=batch, ancestors=ancestors)
         if outcome.get("skipped"):
             skipped += 1
             continue
@@ -953,9 +979,6 @@ def _cleanup_registered_worker_worktrees(
         if len(errors) < 10:
             errors.append(f"{path}: {outcome.get('error') or 'cleanup failed'}")
 
-    prune = _git_capture(repo_root, ["worktree", "prune"], timeout=30.0)
-    if prune.returncode != 0 and len(errors) < 10:
-        errors.append(f"git worktree prune: {(prune.stderr or prune.stdout or '').strip()[:240]}")
     result = {
         "checked": checked,
         "removed": removed,
