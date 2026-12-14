@@ -255,7 +255,16 @@ export async function body(response, status = 200) {
     `http-${response.status()}-expected-${status}`,
   );
   const envelope = await response.json();
-  if (status >= 400) return envelope;
+  check(
+    Boolean(envelope) &&
+      typeof envelope === "object" &&
+      !Array.isArray(envelope),
+    "api-envelope-object-required",
+  );
+  if (status >= 400) {
+    check(envelope.data === undefined, "api-error-envelope-unexpected-data");
+    return envelope;
+  }
   check(envelope.data != null && !envelope.error, "api-data-envelope");
   return envelope.data;
 }
@@ -270,8 +279,16 @@ export async function readApiResponse(
     `http-${response.status()}-expected-${status}`,
   );
   const envelope = await response.json();
+  check(
+    Boolean(envelope) &&
+      typeof envelope === "object" &&
+      !Array.isArray(envelope),
+    "api-envelope-object-required",
+  );
   if (status < 400) {
     check(envelope.data != null && !envelope.error, "api-data-envelope");
+  } else {
+    check(envelope.data === undefined, "api-error-envelope-unexpected-data");
   }
   const reqHeaders =
     typeof response.request === "function"
@@ -828,10 +845,29 @@ export async function exportRecord(
   );
   const created = createRes.data;
   check(
+    Boolean(created) && typeof created === "object" && !Array.isArray(created),
+    "export-create-view-required",
+  );
+  check(
     typeof created.job_id === "string" &&
       /^[A-Za-z0-9_-]+$/.test(created.job_id),
     "export-job-id",
   );
+  check(
+    ["pending", "running", "completed", "failed"].includes(created.status),
+    "export-create-status-invalid",
+  );
+  check(created.status !== "failed", "export-job-failed");
+  check(
+    typeof created.idempotent_replay === "boolean",
+    "export-create-idempotent-replay-invalid",
+  );
+  if (!created.idempotent_replay) {
+    check(
+      created.status === "pending",
+      "export-create-status-expected-pending",
+    );
+  }
   const path = `trip-records/export-jobs/${created.job_id}`;
   const statusResponses = [];
   await expect
@@ -953,6 +989,8 @@ export async function exportRecord(
     jobId: created.job_id,
     recordCount: 1,
     scope,
+    createStatus: created.status,
+    idempotentReplay: created.idempotent_replay,
     csvFacts,
     operations: [
       {
@@ -981,6 +1019,7 @@ export async function exportRecord(
         expectedOutcome: "success",
         expectedResourceId: created.job_id,
         expectedFilter: scope,
+        idempotentReplay: created.idempotent_replay,
         expectedRowCount: 0,
         expectedTotalCount: 1,
         expectedManifestHash: null,

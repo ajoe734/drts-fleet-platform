@@ -2,6 +2,7 @@
 // Evaluates same-SHA AgencyAccessLogRecord evidence and authoritative export
 // job persistence readback without secrets, network calls, or local servers.
 import { readFileSync } from "node:fs";
+import { isIPv6 } from "node:net";
 
 export const AUDIT_EVIDENCE_ENV_VAR = "AGENCY_ACCESS_AUDIT_EVIDENCE_PATH";
 
@@ -176,6 +177,18 @@ const FAILURE_REASON_CONTRACTS = {
     outcome: "denied",
     denialLayer: "service",
     httpStatuses: [404],
+    actions: ["export_status", "export_download"],
+  },
+  REPORT_JOB_NOT_FOUND: {
+    outcome: "denied",
+    denialLayer: "service",
+    httpStatuses: [404],
+    actions: ["export_status", "export_download"],
+  },
+  REPORT_READ_FAILED: {
+    outcome: "error",
+    denialLayer: null,
+    httpStatuses: [503],
     actions: ["export_status", "export_download"],
   },
   AGENCY_TRIP_RECORD_NOT_FOUND: {
@@ -354,8 +367,8 @@ const SIGNED_QUERY_RE =
 const RAW_CSV_HEADER_RE = /\brecordId,orderId,tripId\b/;
 const IPV4_RE =
   /(?<![\d.])((?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))(?:\/(\d{1,2}))?(?![\d.])/g;
-const IPV6_CANDIDATE_RE =
-  /(?<![A-Za-z0-9_])((?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{1,4})*|::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})(?:\/(\d{1,3}))?(?![A-Za-z0-9_])/g;
+const IPV6_TOKEN_RE =
+  /(?<![A-Za-z0-9])[0-9A-Fa-f:]+(?:\.[0-9]{1,3}){0,3}(?:\/\d{1,3})?(?![A-Za-z0-9])/g;
 
 function normalizeKey(key) {
   return String(key)
@@ -410,22 +423,60 @@ function hasUnmaskedIpv4(text) {
   return false;
 }
 
+function isMaskedIpv6Prefix(addr, cidr) {
+  if (cidr !== "64" || addr.includes(".")) return false;
+  if (!isIPv6(addr)) return false;
+  const parts = addr.split("::");
+  if (parts.length > 2) return false;
+  const left = parts[0] ? parts[0].split(":") : [];
+  const right = parts.length === 2 && parts[1] ? parts[1].split(":") : [];
+  if (parts.length === 1 && left.length !== 8) return false;
+  if (parts.length === 2 && left.length + right.length > 7) return false;
+  const missing = 8 - left.length - right.length;
+  const groups = [...left, ...Array(missing).fill("0"), ...right].map((g) =>
+    Number.parseInt(g, 16),
+  );
+  if (groups.length !== 8 || groups.some((n) => !Number.isInteger(n))) {
+    return false;
+  }
+  return (
+    groups[4] === 0 && groups[5] === 0 && groups[6] === 0 && groups[7] === 0
+  );
+}
+
+function trimOuterSingleColons(value) {
+  let out = value;
+  if (out.startsWith(":") && !out.startsWith("::")) out = out.slice(1);
+  if (out.endsWith(":") && !out.endsWith("::")) out = out.slice(0, -1);
+  return out;
+}
+
 function hasUnmaskedIpv6(text) {
-  IPV6_CANDIDATE_RE.lastIndex = 0;
+  IPV6_TOKEN_RE.lastIndex = 0;
   let match;
-  while ((match = IPV6_CANDIDATE_RE.exec(text)) !== null) {
-    const addr = match[1];
-    const cidr = match[2];
-    const doubleColonCount = (addr.match(/::/g) ?? []).length;
-    const colonCount = (addr.match(/:/g) ?? []).length;
-    if (doubleColonCount > 1) continue;
-    if (doubleColonCount === 0 && colonCount !== 7) continue;
-    const groups = addr.split(":").filter(Boolean);
-    if (doubleColonCount === 1 && groups.length > 7) continue;
-    if (cidr === "64" && addr.endsWith("::") && groups.length <= 4) {
-      continue;
+  while ((match = IPV6_TOKEN_RE.exec(text)) !== null) {
+    const token = match[0];
+    if ((token.match(/:/g)?.length ?? 0) < 2) continue;
+    const slashIdx = token.indexOf("/");
+    const rawAddr = slashIdx >= 0 ? token.slice(0, slashIdx) : token;
+    const cidr = slashIdx >= 0 ? token.slice(slashIdx + 1) : undefined;
+    const addr = trimOuterSingleColons(rawAddr);
+    if (isIPv6(addr)) {
+      if (isMaskedIpv6Prefix(addr, cidr)) continue;
+      return true;
     }
-    return true;
+    for (let i = 0; i < addr.length; i++) {
+      if (addr[i] !== ":") continue;
+      const prevIsColon = i > 0 && addr[i - 1] === ":";
+      const nextIsColon = i + 1 < addr.length && addr[i + 1] === ":";
+      if (prevIsColon || nextIsColon) continue;
+      const suffix = addr.slice(i + 1);
+      if ((suffix.match(/:/g)?.length ?? 0) < 2) break;
+      if (isIPv6(suffix)) {
+        if (isMaskedIpv6Prefix(suffix, cidr)) break;
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -791,6 +842,13 @@ function projectReceiptOperation(op) {
   ) {
     throw new Error("invalid-operation-key");
   }
+  if (
+    op.idempotentReplay !== undefined &&
+    op.idempotentReplay !== null &&
+    (op.action !== "export_create" || typeof op.idempotentReplay !== "boolean")
+  ) {
+    throw new Error("invalid-operation-idempotent-replay");
+  }
   const projected = {
     operationKey: deriveReceiptOperationLabel(op),
     role: op.role,
@@ -798,6 +856,9 @@ function projectReceiptOperation(op) {
     action: op.action,
     resourceType: op.resourceType,
     expectedOutcome: op.expectedOutcome,
+    ...(typeof op.idempotentReplay === "boolean"
+      ? { idempotentReplay: op.idempotentReplay }
+      : {}),
     ...(op.expectedReasonCode !== undefined
       ? { expectedReasonCode: readOptionalString(op.expectedReasonCode) }
       : {}),
@@ -897,6 +958,12 @@ export function buildViewerExportRefusalReceipt(input = {}) {
   }
   if (!isPlainObject(preview) || !isPlainObject(create)) {
     throw new Error("observed-viewer-refusal-required");
+  }
+  const hasUnexpectedErrorData = (entry) =>
+    (entry.data !== undefined && entry.data !== null) ||
+    (isPlainObject(entry.envelope) && entry.envelope.data !== undefined);
+  if (hasUnexpectedErrorData(preview) || hasUnexpectedErrorData(create)) {
+    throw new Error("api-error-envelope-unexpected-data");
   }
   const sanitizedScope = projectExportScope(scope);
   const previewReqId = preview.requestIdInfo;
@@ -1082,6 +1149,8 @@ export function buildExporterExportReceipt({
   jobId,
   recordCount = 1,
   scope = {},
+  createStatus,
+  idempotentReplay,
   csvFacts = {},
   operations = [],
 }) {
@@ -1094,6 +1163,16 @@ export function buildExporterExportReceipt({
   if (!Number.isSafeInteger(recordCount) || recordCount < 0) {
     throw new Error("invalid-record-count");
   }
+  if (
+    createStatus !== undefined &&
+    (typeof createStatus !== "string" ||
+      !["pending", "running", "completed", "failed"].includes(createStatus))
+  ) {
+    throw new Error("invalid-export-create-status");
+  }
+  if (idempotentReplay !== undefined && typeof idempotentReplay !== "boolean") {
+    throw new Error("invalid-export-create-idempotent-replay");
+  }
   if (!Array.isArray(operations)) {
     throw new Error("invalid-operations-list");
   }
@@ -1101,6 +1180,8 @@ export function buildExporterExportReceipt({
     agencyId,
     jobId,
     scope,
+    createStatus,
+    idempotentReplay,
     csvFacts,
     operations,
   });
@@ -1139,6 +1220,8 @@ export function buildExporterExportReceipt({
     jobId,
     recordCount,
     scope: projectExportScope(scope),
+    ...(createStatus !== undefined ? { createStatus } : {}),
+    ...(idempotentReplay !== undefined ? { idempotentReplay } : {}),
     ...safeCsvFacts,
     operations: operations.map(projectReceiptOperation),
   };
@@ -1548,6 +1631,14 @@ function validateOperationExpectations(
       return "invalid-operation-reason-code";
     }
   }
+  if (op.idempotentReplay !== undefined && op.idempotentReplay !== null) {
+    if (
+      op.action !== "export_create" ||
+      typeof op.idempotentReplay !== "boolean"
+    ) {
+      return "invalid-operation-idempotent-replay";
+    }
+  }
   if (op.httpStatus === undefined || op.httpStatus === null) {
     return "operation-http-status-missing";
   }
@@ -1615,7 +1706,7 @@ function validateOperationExpectations(
       return "operation-http-status-mismatch";
     }
   } else {
-    if (![400, 409, 500].includes(op.httpStatus)) {
+    if (![400, 409, 500, 503].includes(op.httpStatus)) {
       return "operation-http-status-mismatch";
     }
   }
@@ -1768,7 +1859,7 @@ function validateOperationExpectations(
     }
   }
 
-  if (op.observedAt !== undefined) {
+  if (op.observedAt !== undefined && op.observedAt !== null) {
     const obsMs = parseIsoMs(op.observedAt);
     if (obsMs === null || obsMs < startMs - skewMs || obsMs > endMs + skewMs) {
       return "operation-observed-at-outside-window";
@@ -1888,7 +1979,7 @@ function evaluateSingleOperationAudit(
   if (auditCollectedMs !== null && auditCollectedMs < occurredMs) {
     return "audit-collected-at-before-record";
   }
-  if (op.observedAt !== undefined) {
+  if (op.observedAt !== undefined && op.observedAt !== null) {
     const observedMs = parseIsoMs(op.observedAt);
     if (observedMs !== null) {
       if (occurredMs > observedMs + skewMs) {
@@ -2056,12 +2147,15 @@ function evaluatePersistenceEvidence({
   expectedAgencyId,
   startMs,
   endMs,
+  skewMs = DEFAULT_WINDOW_SKEW_MS,
   roleBindingInfo,
   operations,
   auditStatus,
   correlatedViewerCreateAuditRecords = [],
   correlatedViewerSuccessfulCreateAuditRecords = [],
   expectedJobRecordCounts = new Map(),
+  expectedJobOwners = new Map(),
+  expectedJobEarliestMs = new Map(),
 }) {
   const viewerCreateDenials = operations.filter(
     (op) =>
@@ -2279,28 +2373,64 @@ function evaluatePersistenceEvidence({
         };
       }
     }
-    const rawJobRecordCount =
-      job.recordCount !== undefined
-        ? job.recordCount
-        : job.multiTaxiTripExport?.recordCount;
-    if (rawJobRecordCount !== undefined && rawJobRecordCount !== null) {
-      if (!Number.isSafeInteger(rawJobRecordCount) || rawJobRecordCount < 0) {
+    if (
+      job.multiTaxiTripExport !== undefined &&
+      job.multiTaxiTripExport !== null &&
+      !isPlainObject(job.multiTaxiTripExport)
+    ) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "invalid-persistence-job-entry",
+      };
+    }
+    const rawCountCandidates = [
+      job.multiTaxiTripExport?.recordCount,
+      job.multiTaxiTripExport?.record_count,
+      job.recordCount,
+      job.record_count,
+    ];
+    const presentCounts = [];
+    for (const candidate of rawCountCandidates) {
+      if (candidate === undefined || candidate === null) continue;
+      if (!Number.isSafeInteger(candidate) || candidate < 0) {
         return {
           status: "fail",
           authoritativeNoJobCreatedVerified: false,
           reason: "invalid-persistence-job-entry",
         };
       }
-      if (
-        expectedJobRecordCounts.has(job.jobId) &&
-        expectedJobRecordCounts.get(job.jobId) !== rawJobRecordCount
-      ) {
-        return {
-          status: "fail",
-          authoritativeNoJobCreatedVerified: false,
-          reason: "persistence-job-record-count-mismatch",
-        };
-      }
+      presentCounts.push(candidate);
+    }
+    const uniqueCounts = [...new Set(presentCounts)];
+    if (uniqueCounts.length > 1) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "persistence-job-record-count-conflict",
+      };
+    }
+    if (
+      uniqueCounts.length === 1 &&
+      expectedJobRecordCounts.has(job.jobId) &&
+      expectedJobRecordCounts.get(job.jobId) !== uniqueCounts[0]
+    ) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "persistence-job-record-count-mismatch",
+      };
+    }
+    if (
+      createdMs !== null &&
+      expectedJobEarliestMs.has(job.jobId) &&
+      createdMs > expectedJobEarliestMs.get(job.jobId) + skewMs
+    ) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "persistence-job-created-after-usage",
+      };
     }
     const agencyValues = [
       job.agencyId,
@@ -2358,9 +2488,16 @@ function evaluatePersistenceEvidence({
       status: job.status ?? null,
     });
     const jobReqId = readOptionalString(job.requestId);
+    const matchesViewerRefusalReq = Boolean(
+      jobReqId && viewerRefusalRequestIds.has(jobReqId),
+    );
+    const isStrictlyPreProbe =
+      createdMs !== null && createdMs < startMs - skewMs;
     if (
-      (viewerPrincipalId && jobPrincipal === viewerPrincipalId) ||
-      (jobReqId && viewerRefusalRequestIds.has(jobReqId))
+      matchesViewerRefusalReq ||
+      (viewerPrincipalId &&
+        jobPrincipal === viewerPrincipalId &&
+        !isStrictlyPreProbe)
     ) {
       unexpectedJobs.push(job.jobId);
     }
@@ -2372,10 +2509,14 @@ function evaluatePersistenceEvidence({
         op.expectedResourceId &&
         op.expectedResourceId === job.jobId,
     );
+    const expectedOwner = expectedJobOwners.get(job.jobId);
     if (
-      exporterCreateOps.length > 0 &&
-      exporterPrincipalId &&
-      jobPrincipal !== exporterPrincipalId
+      (exporterCreateOps.length > 0 &&
+        exporterPrincipalId &&
+        jobPrincipal !== exporterPrincipalId) ||
+      (expectedOwner &&
+        (expectedOwner.principalId !== jobPrincipal ||
+          expectedOwner.agencyId !== expectedAgencyId))
     ) {
       return {
         status: "fail",
@@ -2389,7 +2530,9 @@ function evaluatePersistenceEvidence({
     return {
       status: "fail",
       authoritativeNoJobCreatedVerified: false,
-      reason: "viewer-refusal-created-persistent-export-job",
+      reason: hasViewerCreateDenial
+        ? "viewer-refusal-created-persistent-export-job"
+        : "viewer-export-job-present-in-probe-window",
       unexpectedJobCount: unexpectedJobs.length,
       unexpectedJobIds: unexpectedJobs,
     };
@@ -2879,6 +3022,16 @@ export function evaluateAgencyAccessAuditEvidence({
   const seenOpRequestIds = new Set();
   const opJobCounts = new Map();
   const opJobManifests = new Map();
+  const expectedJobOwners = new Map();
+  const expectedJobEarliestMs = new Map();
+  const recordJobEarliestMs = (jobId, ms) => {
+    if (typeof jobId !== "string" || ms === null || !Number.isFinite(ms))
+      return;
+    const prev = expectedJobEarliestMs.get(jobId);
+    if (prev === undefined || ms < prev) {
+      expectedJobEarliestMs.set(jobId, ms);
+    }
+  };
   for (const op of operations) {
     const opErr = validateOperationExpectations(op, {
       expectedRuntimeSha,
@@ -2898,26 +3051,53 @@ export function evaluateAgencyAccessAuditEvidence({
     if (
       op.expectedOutcome === "success" &&
       op.resourceType === "trip_record_export" &&
-      (op.action === "export_status" || op.action === "export_download") &&
+      (op.action === "export_create" ||
+        op.action === "export_status" ||
+        op.action === "export_download") &&
       typeof op.expectedResourceId === "string"
     ) {
-      if (opJobCounts.has(op.expectedResourceId)) {
-        if (opJobCounts.get(op.expectedResourceId) !== op.expectedTotalCount) {
-          return buildFail("operation-same-job-record-count-mismatch");
-        }
-      } else {
-        opJobCounts.set(op.expectedResourceId, op.expectedTotalCount);
+      if (op.observedAt !== undefined && op.observedAt !== null) {
+        recordJobEarliestMs(op.expectedResourceId, parseIsoMs(op.observedAt));
       }
-      if (op.action === "export_download") {
-        if (opJobManifests.has(op.expectedResourceId)) {
+      const opPrincipalId = roleBindingInfo[op.role]?.binding?.principalId;
+      if (opPrincipalId) {
+        const owner = {
+          agencyId: expectedAgencyId,
+          principalId: opPrincipalId,
+        };
+        const prevOwner = expectedJobOwners.get(op.expectedResourceId);
+        if (prevOwner) {
           if (
-            opJobManifests.get(op.expectedResourceId) !==
-            op.expectedManifestHash
+            prevOwner.principalId !== owner.principalId ||
+            prevOwner.agencyId !== owner.agencyId
           ) {
-            return buildFail("operation-same-job-manifest-hash-mismatch");
+            return buildFail("operation-same-job-owner-mismatch");
           }
         } else {
-          opJobManifests.set(op.expectedResourceId, op.expectedManifestHash);
+          expectedJobOwners.set(op.expectedResourceId, owner);
+        }
+      }
+      if (op.action === "export_status" || op.action === "export_download") {
+        if (opJobCounts.has(op.expectedResourceId)) {
+          if (
+            opJobCounts.get(op.expectedResourceId) !== op.expectedTotalCount
+          ) {
+            return buildFail("operation-same-job-record-count-mismatch");
+          }
+        } else {
+          opJobCounts.set(op.expectedResourceId, op.expectedTotalCount);
+        }
+        if (op.action === "export_download") {
+          if (opJobManifests.has(op.expectedResourceId)) {
+            if (
+              opJobManifests.get(op.expectedResourceId) !==
+              op.expectedManifestHash
+            ) {
+              return buildFail("operation-same-job-manifest-hash-mismatch");
+            }
+          } else {
+            opJobManifests.set(op.expectedResourceId, op.expectedManifestHash);
+          }
         }
       }
     }
@@ -3064,22 +3244,40 @@ export function evaluateAgencyAccessAuditEvidence({
         if (
           rec.outcome !== "success" ||
           rec.resourceType !== "trip_record_export" ||
-          (rec.action !== "export_status" &&
+          (rec.action !== "export_create" &&
+            rec.action !== "export_status" &&
             rec.action !== "export_download") ||
           typeof rec.resourceId !== "string"
         ) {
           continue;
         }
+        const prevOwner = expectedJobOwners.get(rec.resourceId);
+        if (prevOwner) {
+          if (
+            prevOwner.principalId !== rec.principalId ||
+            prevOwner.agencyId !== rec.agencyId
+          ) {
+            return "audit-same-job-owner-mismatch";
+          }
+        } else {
+          expectedJobOwners.set(rec.resourceId, {
+            agencyId: rec.agencyId,
+            principalId: rec.principalId,
+          });
+        }
+        recordJobEarliestMs(rec.resourceId, parseIsoMs(rec.occurredAt));
+        if (rec.action === "export_create") {
+          continue;
+        }
         if (!Number.isSafeInteger(rec.totalCount)) {
           return "audit-same-job-record-count-mismatch";
         }
-        const jobKey = `${rec.agencyId}:${rec.resourceId}`;
-        if (recordCounts.has(jobKey)) {
-          if (recordCounts.get(jobKey) !== rec.totalCount) {
+        if (recordCounts.has(rec.resourceId)) {
+          if (recordCounts.get(rec.resourceId) !== rec.totalCount) {
             return "audit-same-job-record-count-mismatch";
           }
         } else {
-          recordCounts.set(jobKey, rec.totalCount);
+          recordCounts.set(rec.resourceId, rec.totalCount);
         }
         if (
           rec.agencyId === expectedAgencyId &&
@@ -3099,12 +3297,14 @@ export function evaluateAgencyAccessAuditEvidence({
           ) {
             return "audit-same-job-manifest-hash-mismatch";
           }
-          if (recordManifests.has(jobKey)) {
-            if (recordManifests.get(jobKey) !== rec.exportManifestHash) {
+          if (recordManifests.has(rec.resourceId)) {
+            if (
+              recordManifests.get(rec.resourceId) !== rec.exportManifestHash
+            ) {
               return "audit-same-job-manifest-hash-mismatch";
             }
           } else {
-            recordManifests.set(jobKey, rec.exportManifestHash);
+            recordManifests.set(rec.resourceId, rec.exportManifestHash);
           }
         }
       }
@@ -3116,12 +3316,10 @@ export function evaluateAgencyAccessAuditEvidence({
       : null;
     const recordInRelevantWindow = (rec) => {
       const ms = parseIsoMs(rec.occurredAt);
-      if (ms === null) return false;
-      const inProbe = ms >= startMs - skewMs && ms <= endMs + skewMs;
+      if (ms === null || ms < startMs - skewMs) return false;
+      const inProbe = ms <= endMs + skewMs;
       const inPersistence =
-        persistenceWindowBounds !== null &&
-        ms >= persistenceWindowBounds.startMs &&
-        ms <= persistenceWindowBounds.endMs;
+        persistenceWindowBounds !== null && ms <= persistenceWindowBounds.endMs;
       return inProbe || inPersistence;
     };
 
@@ -3362,6 +3560,17 @@ export function evaluateAgencyAccessAuditEvidence({
             reason: mismatchReason,
             accessId: matches[0].accessId,
           });
+        } else if (op.observedAt === undefined || op.observedAt === null) {
+          anyPending = true;
+          firstPendingReason ??= "operation-observed-at-missing";
+          operationResults.push({
+            operationKey: opKey,
+            role: op.role,
+            action: op.action,
+            status: "pending",
+            reason: "operation-observed-at-missing",
+            accessId: matches[0].accessId,
+          });
         } else {
           operationResults.push({
             operationKey: opKey,
@@ -3399,7 +3608,7 @@ export function evaluateAgencyAccessAuditEvidence({
         }
         if (auditCollectedMs !== null) {
           for (const op of operations) {
-            if (op.observedAt !== undefined) {
+            if (op.observedAt !== undefined && op.observedAt !== null) {
               const obsMs = parseIsoMs(op.observedAt);
               if (obsMs !== null && auditCollectedMs < obsMs) {
                 return buildFail("audit-collected-at-before-operation");
@@ -3437,12 +3646,15 @@ export function evaluateAgencyAccessAuditEvidence({
     expectedAgencyId,
     startMs,
     endMs,
+    skewMs,
     roleBindingInfo,
     operations,
     auditStatus,
     correlatedViewerCreateAuditRecords,
     correlatedViewerSuccessfulCreateAuditRecords,
     expectedJobRecordCounts,
+    expectedJobOwners,
+    expectedJobEarliestMs,
   });
 
   const finalStatus =

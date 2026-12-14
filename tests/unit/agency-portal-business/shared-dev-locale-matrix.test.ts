@@ -5463,4 +5463,26 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
       );
     }
   });
+
+  it("Round-4 Finding 4: rejects contradictory 403 viewer refusal responses that also contain data in verifyViewerTripExportsForbidden and locale.mjs main()", async () => {
+    const contradictoryPayload = {
+      error: { code: "AUTH_SCOPE_DENIED" },
+      data: { job_id: "JOB-v", status: "pending", idempotent_replay: false },
+    };
+    await expect(runDirectForbidden(contradictoryPayload)).rejects.toThrow(
+      "api-error-envelope-unexpected-data",
+    );
+
+    const mainRun = await runMainWithViewerPreviewPayload(contradictoryPayload);
+    expect(mainRun.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(mainRun.serialized.status).toBe("fail");
+    const checkEntry = mainRun.serialized.checks.find(
+      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+    );
+    expect(checkEntry).toMatchObject({
+      status: "fail",
+      reason: "api-error-envelope-unexpected-data",
+    });
+    expect(JSON.stringify(mainRun.serialized)).not.toContain("JOB-v");
+  });
 });

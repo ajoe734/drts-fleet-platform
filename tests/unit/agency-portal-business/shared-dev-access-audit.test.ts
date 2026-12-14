@@ -340,7 +340,7 @@ type SyntheticOperation = {
   httpStatus: number;
   requestId: string | null;
   requestIdProvenance: string;
-  observedAt: string;
+  observedAt?: string | null | undefined;
   [key: string]: unknown;
 };
 
@@ -781,11 +781,15 @@ function createExportPageStub({
   role,
   jobId = "JOB-synth-1",
   previewPayload,
+  createPayload,
+  viewerCreatePayload,
   statusPayloads,
 }: {
   role: "viewer" | "exporter";
   jobId?: string;
   previewPayload?: Record<string, unknown>;
+  createPayload?: Record<string, unknown>;
+  viewerCreatePayload?: Record<string, unknown>;
   statusPayloads?: Array<Record<string, unknown>>;
 }) {
   let currentUrl = new URL("https://fixture.invalid/");
@@ -921,7 +925,7 @@ function createExportPageStub({
                   "/api/agency/trip-records/export-jobs",
                   "POST",
                   403,
-                  {
+                  viewerCreatePayload ?? {
                     error: {
                       code: "AUTH_SCOPE_DENIED",
                       message: "Forbidden",
@@ -935,7 +939,11 @@ function createExportPageStub({
                   "POST",
                   201,
                   {
-                    data: { job_id: jobId, status: "queued" },
+                    data: createPayload ?? {
+                      job_id: jobId,
+                      status: "pending",
+                      idempotent_replay: false,
+                    },
                     meta: { request_id: "random-bff-create" },
                   },
                 );
@@ -2217,6 +2225,10 @@ describe("evaluateAgencyAccessAuditEvidence() positive & negative matrix", () =>
 describe("shared-dev-trip-record.mjs main() offline replay", () => {
   function runWithTripRecordSandbox(
     evidenceBundle: Record<string, unknown> | null,
+    options?: {
+      viewerCreatePayload?: Record<string, unknown>;
+      exporterCreatePayload?: Record<string, unknown>;
+    },
   ) {
     const originalCwd = process.cwd();
     const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
@@ -2580,12 +2592,21 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
               click: async () => {
                 expect(purposeValue.trim().length).toBeGreaterThan(0);
                 if (activeRole === "viewer") {
-                  emit("/api/agency/trip-records/export-jobs", "POST", 403, {
-                    error: { code: "AUTH_SCOPE_DENIED", trace_id: "t2" },
-                  });
+                  emit(
+                    "/api/agency/trip-records/export-jobs",
+                    "POST",
+                    403,
+                    options?.viewerCreatePayload ?? {
+                      error: { code: "AUTH_SCOPE_DENIED", trace_id: "t2" },
+                    },
+                  );
                 } else {
                   emit("/api/agency/trip-records/export-jobs", "POST", 201, {
-                    data: { job_id: "JOB-synth-1", status: "queued" },
+                    data: options?.exporterCreatePayload ?? {
+                      job_id: "JOB-synth-1",
+                      status: "pending",
+                      idempotent_replay: false,
+                    },
                   });
                 }
               },
@@ -2792,6 +2813,46 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
     ).toMatchObject({
       status: "fail",
       reason: "viewer-refusal-created-persistent-export-job",
+    });
+  });
+
+  it("Round-4 Finding 4: fails main() with zero echo when viewer 403 contains data or exporter create 201 violates status/replay contract", async () => {
+    const mainContradiction = await runWithTripRecordSandbox(null, {
+      viewerCreatePayload: {
+        error: { code: "AUTH_SCOPE_DENIED", trace_id: "t-v" },
+        data: { job_id: "JOB-v", status: "pending", idempotent_replay: false },
+      },
+    }).run();
+    expect(mainContradiction.caughtError?.message).toBe(
+      "probe-has-failed-checks",
+    );
+    expect(mainContradiction.parsed.status).toBe("fail");
+    expect(mainContradiction.raw).not.toContain("JOB-v");
+    expect(mainContradiction.raw).not.toContain("jobCreated");
+    const viewerCheck = mainContradiction.parsed.checks.find(
+      (c) => c.check === "viewer:R11-controlled-export",
+    );
+    expect(viewerCheck).toMatchObject({
+      status: "fail",
+      reason: "api-error-envelope-unexpected-data",
+    });
+
+    const badExporterCreate = await runWithTripRecordSandbox(null, {
+      exporterCreatePayload: {
+        job_id: "JOB-synth-1",
+        status: "INVALID",
+      },
+    }).run();
+    expect(badExporterCreate.caughtError?.message).toBe(
+      "probe-has-failed-checks",
+    );
+    expect(badExporterCreate.parsed.status).toBe("fail");
+    const exporterCheck = badExporterCreate.parsed.checks.find(
+      (c) => c.check === "exporter:R11-controlled-export",
+    );
+    expect(exporterCheck).toMatchObject({
+      status: "fail",
+      reason: "export-create-status-invalid",
     });
   });
 
@@ -3793,6 +3854,468 @@ describe("PR #3942 Codex2 round-2 Findings 1-6 regressions", () => {
     ).toMatchObject({
       status: "fail",
       reason: "operation-http-status-mismatch",
+    });
+  });
+});
+
+describe("PR #3950 Codex round-4 Findings 1-6 regressions", () => {
+  it("Finding 1: detects unmasked compressed IPv6 across pass/pending/fail and viewer requestId with zero echo, preserving ::/64 and normal IDs", () => {
+    const rawIpv6 = "2001:db8:12:34::42";
+    const base = buildPositiveMatrix();
+
+    for (const mutate of [
+      (d: ReturnType<typeof buildPositiveMatrix>) => {
+        d.auditEvidence.records[0]!.accessId = rawIpv6;
+      },
+      (d: ReturnType<typeof buildPositiveMatrix>) => {
+        d.auditEvidence.records[0]!.accessId = rawIpv6;
+        (d as Record<string, unknown>).persistenceEvidence = null;
+      },
+      (d: ReturnType<typeof buildPositiveMatrix>) => {
+        d.auditEvidence.records[0]!.accessId = rawIpv6;
+        d.auditEvidence.records[0]!.outcome = "error";
+      },
+      (d: ReturnType<typeof buildPositiveMatrix>) => {
+        d.auditEvidence.records[0]!.sourceIpPrefix = rawIpv6;
+      },
+    ]) {
+      const sample = structuredClone(base);
+      mutate(sample);
+      expect(findSensitiveReceiptLeaks(sample).length).toBeGreaterThan(0);
+      const res = evaluateAgencyAccessAuditEvidence(sample);
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "sensitive-field-detected-in-receipt",
+      });
+      expect(JSON.stringify(res)).not.toContain(rawIpv6);
+    }
+
+    expect(() =>
+      buildViewerExportRefusalReceipt({
+        agencyId: AGENCY_ID,
+        scope: SCOPE,
+        preview: {
+          status: 403,
+          errorCode: "AUTH_SCOPE_DENIED",
+          requestIdInfo: {
+            requestId: rawIpv6,
+            provenance: "confirmed-x-request-id",
+          },
+          observedAt: "2026-11-20T04:00:00.000Z",
+        },
+        create: {
+          status: 403,
+          errorCode: "AUTH_SCOPE_DENIED",
+          requestIdInfo: {
+            requestId: "req-c",
+            provenance: "confirmed-x-request-id",
+          },
+          observedAt: "2026-11-20T04:00:01.000Z",
+        },
+      }),
+    ).toThrow("sensitive-field-detected-in-receipt");
+
+    const maskedIpv6 = structuredClone(base);
+    maskedIpv6.auditEvidence.records[0]!.sourceIpPrefix = "2001:db8:12:34::/64";
+    maskedIpv6.auditEvidence.records[1]!.sourceIpPrefix = "::/64";
+    expect(findSensitiveReceiptLeaks(maskedIpv6)).toEqual([]);
+    expect(evaluateAgencyAccessAuditEvidence(maskedIpv6)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
+
+  it("Finding 2: rejects shadowed job recordCount, cross-owner same-job audit records, and late job createdAt while preserving unrelated jobs, replays, and same-owner sessions", () => {
+    const base = buildPositiveMatrix();
+
+    const metaConflict = structuredClone(base);
+    metaConflict.persistenceEvidence.jobs[0]!.multiTaxiTripExport = {
+      agencyId: AGENCY_ID,
+      requestedByActorId: EXPORTER_BINDING.principalId,
+      recordCount: 77,
+    };
+    expect(evaluateAgencyAccessAuditEvidence(metaConflict)).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-record-count-mismatch",
+    });
+
+    const shadowedFlatCount = structuredClone(metaConflict);
+    shadowedFlatCount.persistenceEvidence.jobs[0]!.recordCount = 1;
+    expect(evaluateAgencyAccessAuditEvidence(shadowedFlatCount)).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-record-count-conflict",
+    });
+
+    const shadowedNullCount = structuredClone(metaConflict);
+    shadowedNullCount.persistenceEvidence.jobs[0]!.recordCount = null;
+    expect(evaluateAgencyAccessAuditEvidence(shadowedNullCount)).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-record-count-mismatch",
+    });
+
+    const otherOwnerAudit = structuredClone(base);
+    otherOwnerAudit.auditEvidence.records.push({
+      ...structuredClone(otherOwnerAudit.auditEvidence.records[10]!),
+      accessId: "acc-other",
+      requestId: "req-other",
+      principalId: "other",
+      membershipId: "other-m",
+      sessionId: null,
+    });
+    expect(evaluateAgencyAccessAuditEvidence(otherOwnerAudit)).toMatchObject({
+      status: "fail",
+      reason: "audit-same-job-owner-mismatch",
+    });
+
+    const lateCreated = structuredClone(base);
+    lateCreated.persistenceEvidence.jobs[0]!.createdAt =
+      "2026-11-20T04:03:00.000Z";
+    expect(evaluateAgencyAccessAuditEvidence(lateCreated)).toMatchObject({
+      status: "fail",
+      reason: "persistence-job-created-after-usage",
+    });
+
+    const positiveVariants = structuredClone(base);
+    positiveVariants.persistenceEvidence.jobs[0]!.createdAt =
+      "2026-11-20T04:01:19.500Z";
+    positiveVariants.persistenceEvidence.jobs[0]!.multiTaxiTripExport = {
+      agencyId: AGENCY_ID,
+      requestedByActorId: EXPORTER_BINDING.principalId,
+      recordCount: 1,
+    };
+    positiveVariants.persistenceEvidence.jobs.push({
+      jobId: "JOB-unrelated-other",
+      agencyId: AGENCY_ID,
+      requestedByActorId: "principal-colleague",
+      createdAt: "2026-11-20T04:03:00.000Z",
+      requestId: "req-colleague",
+    });
+    positiveVariants.auditEvidence.records.push(
+      makeAuditRecord({
+        accessId: "acc-e-create-replay",
+        occurredAt: "2026-11-20T04:01:25.000Z",
+        action: "export_create",
+        routeKey: "agency:trip-records:export:create",
+        resourceId: "JOB-synth-1",
+        filter: { ...SCOPE },
+        rowCount: 0,
+        totalCount: 1,
+        outcome: "success",
+        reasonCode: null,
+        requestId: "req-e-create-replay",
+      }),
+      makeAuditRecord({
+        accessId: "acc-e-download-second-sess",
+        occurredAt: "2026-11-20T04:01:51.000Z",
+        sessionId: null,
+        action: "export_download",
+        routeKey: "agency:trip-records:export:download",
+        resourceId: "JOB-synth-1",
+        filter: {},
+        rowCount: 1,
+        totalCount: 1,
+        outcome: "success",
+        reasonCode: null,
+        exportManifestHash: MANIFEST_HASH,
+        requestId: "req-e-download-2",
+      }),
+    );
+    expect(evaluateAgencyAccessAuditEvidence(positiveVariants)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
+
+  it("Finding 3: excludes pre-probe unrelated jobs and never reports refusal-created-job when no refusal was observed", () => {
+    const base = buildPositiveMatrix();
+    const withPreProbeJob = structuredClone(base);
+    withPreProbeJob.persistenceEvidence.window = {
+      ...withPreProbeJob.persistenceEvidence.window,
+      startedAt: "2026-11-19T00:00:00.000Z",
+    };
+    withPreProbeJob.persistenceEvidence.jobs.push({
+      jobId: "JOB-old",
+      agencyId: AGENCY_ID,
+      requestedByActorId: VIEWER_BINDING.principalId,
+      createdAt: "2026-11-19T23:30:00.000Z",
+      requestId: "unrelated-req",
+    });
+    expect(evaluateAgencyAccessAuditEvidence(withPreProbeJob)).toMatchObject({
+      status: "pass",
+      persistenceStatus: "verified",
+      viewerNoJobCreatedPersistence: {
+        status: "verified",
+        authoritativeNoJobCreatedVerified: true,
+      },
+    });
+
+    const zeroOpsWithOldJob = structuredClone(withPreProbeJob);
+    zeroOpsWithOldJob.operations = [];
+    (zeroOpsWithOldJob as Record<string, unknown>).auditEvidence = null;
+    expect(evaluateAgencyAccessAuditEvidence(zeroOpsWithOldJob)).toMatchObject({
+      status: "pending",
+      persistenceStatus: "not-applicable",
+      viewerNoJobCreatedPersistence: {
+        status: "not-applicable",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "no-viewer-export-create-refusal-observed",
+      },
+    });
+
+    const zeroOpsWithInWindowViewerJob = structuredClone(zeroOpsWithOldJob);
+    zeroOpsWithInWindowViewerJob.persistenceEvidence.jobs.push({
+      jobId: "JOB-in-window-viewer",
+      agencyId: AGENCY_ID,
+      requestedByActorId: VIEWER_BINDING.principalId,
+      createdAt: "2026-11-20T04:01:00.000Z",
+      requestId: "unrelated-in-window",
+    });
+    expect(
+      evaluateAgencyAccessAuditEvidence(zeroOpsWithInWindowViewerJob),
+    ).toMatchObject({
+      status: "fail",
+      persistenceStatus: "fail",
+      reason: "viewer-export-job-present-in-probe-window",
+    });
+
+    const refusalWithInWindowViewerJob = structuredClone(base);
+    refusalWithInWindowViewerJob.persistenceEvidence.jobs.push({
+      jobId: "JOB-in-window-viewer",
+      agencyId: AGENCY_ID,
+      requestedByActorId: VIEWER_BINDING.principalId,
+      createdAt: "2026-11-20T04:01:00.000Z",
+      requestId: "unrelated-in-window",
+    });
+    expect(
+      evaluateAgencyAccessAuditEvidence(refusalWithInWindowViewerJob),
+    ).toMatchObject({
+      status: "fail",
+      reason: "viewer-refusal-created-persistent-export-job",
+    });
+  });
+
+  it("Finding 4: enforces export_create 201 status/idempotent_replay contract and rejects contradictory 403 data envelopes in exportRecord and trip-record main()", async () => {
+    const cfg = {
+      origin: "https://fixture.invalid",
+      runtimeSha: RUNTIME_SHA,
+      fixture: { agencyId: AGENCY_ID, ...SCOPE },
+    };
+    const row = {
+      record_id: SCOPE.recordId,
+      order_id: SCOPE.orderId,
+      trip_id: SCOPE.tripId,
+      route: { source: "driver_gps" },
+      collected_fare_minor: 25000,
+      payment_status: "captured",
+      toll_minor: 0,
+      retain_until: "2030-01-01T00:00:00Z",
+    };
+
+    for (const [badCreate, expectedErr] of [
+      [{ job_id: "JOB-synth-1" }, "export-create-status-invalid"],
+      [
+        { job_id: "JOB-synth-1", status: "INVALID", idempotent_replay: false },
+        "export-create-status-invalid",
+      ],
+      [
+        { job_id: "JOB-synth-1", status: "queued", idempotent_replay: false },
+        "export-create-status-invalid",
+      ],
+      [
+        { job_id: "JOB-synth-1", status: "pending", idempotent_replay: "no" },
+        "export-create-idempotent-replay-invalid",
+      ],
+      [
+        {
+          job_id: "JOB-synth-1",
+          status: "completed",
+          idempotent_replay: false,
+        },
+        "export-create-status-expected-pending",
+      ],
+    ] as Array<[Record<string, unknown>, string]>) {
+      const page = createExportPageStub({
+        role: "exporter",
+        createPayload: badCreate,
+      });
+      await expect(
+        exportRecord(
+          page,
+          "exporter",
+          cfg,
+          row,
+          playwrightExpectMock,
+          EXPORTER_BINDING,
+        ),
+      ).rejects.toThrow(expectedErr);
+    }
+
+    const replayReceipt = await exportRecord(
+      createExportPageStub({
+        role: "exporter",
+        createPayload: {
+          job_id: "JOB-synth-1",
+          status: "running",
+          idempotent_replay: true,
+        },
+      }),
+      "exporter",
+      cfg,
+      row,
+      playwrightExpectMock,
+      EXPORTER_BINDING,
+    );
+    expect(replayReceipt).toMatchObject({
+      role: "exporter",
+      createStatus: "running",
+      idempotentReplay: true,
+    });
+    expect(
+      (replayReceipt.operations as Array<Record<string, unknown>>)[1],
+    ).toMatchObject({
+      action: "export_create",
+      idempotentReplay: true,
+    });
+
+    const badViewerPage = createExportPageStub({
+      role: "viewer",
+      viewerCreatePayload: {
+        error: { code: "AUTH_SCOPE_DENIED", trace_id: "t-v" },
+        data: { job_id: "JOB-v", status: "pending", idempotent_replay: false },
+      },
+    });
+    await expect(
+      exportRecord(
+        badViewerPage,
+        "viewer",
+        cfg,
+        { record_id: SCOPE.recordId },
+        playwrightExpectMock,
+      ),
+    ).rejects.toThrow("api-error-envelope-unexpected-data");
+
+    expect(() =>
+      buildViewerExportRefusalReceipt({
+        agencyId: AGENCY_ID,
+        scope: SCOPE,
+        preview: {
+          status: 403,
+          errorCode: "AUTH_SCOPE_DENIED",
+          requestIdInfo: {
+            requestId: "req-p",
+            provenance: "confirmed-x-request-id",
+          },
+          observedAt: "2026-11-20T04:00:00.000Z",
+        },
+        create: {
+          status: 403,
+          errorCode: "AUTH_SCOPE_DENIED",
+          data: {
+            job_id: "JOB-v",
+            status: "pending",
+            idempotent_replay: false,
+          },
+          requestIdInfo: {
+            requestId: "req-c",
+            provenance: "confirmed-x-request-id",
+          },
+          observedAt: "2026-11-20T04:00:01.000Z",
+        },
+      }),
+    ).toThrow("api-error-envelope-unexpected-data");
+  });
+
+  it("Finding 5: supports formal 404 REPORT_JOB_NOT_FOUND and 503 REPORT_READ_FAILED on status/download while rejecting mismatches", () => {
+    const base = buildPositiveMatrix();
+
+    for (const [opIdx, recIdx] of [
+      [9, 9],
+      [11, 11],
+    ] as const) {
+      const notFound = structuredClone(base);
+      notFound.operations[opIdx]!.expectedReasonCode = "REPORT_JOB_NOT_FOUND";
+      notFound.auditEvidence.records[recIdx]!.reasonCode =
+        "REPORT_JOB_NOT_FOUND";
+      expect(evaluateAgencyAccessAuditEvidence(notFound)).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+      });
+
+      const readFailed = structuredClone(base);
+      const action = readFailed.operations[opIdx]!.action;
+      readFailed.operations[opIdx] = {
+        ...readFailed.operations[opIdx]!,
+        operationKey: `exporter:${action}_error`,
+        expectedOutcome: "error",
+        expectedReasonCode: "REPORT_READ_FAILED",
+        denialLayer: null,
+        httpStatus: 503,
+      };
+      readFailed.auditEvidence.records[recIdx] = {
+        ...readFailed.auditEvidence.records[recIdx]!,
+        outcome: "error",
+        reasonCode: "REPORT_READ_FAILED",
+      };
+      expect(evaluateAgencyAccessAuditEvidence(readFailed)).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+      });
+
+      const badStatusOnReadFailed = structuredClone(readFailed);
+      badStatusOnReadFailed.operations[opIdx]!.httpStatus = 500;
+      expect(
+        evaluateAgencyAccessAuditEvidence(badStatusOnReadFailed),
+      ).toMatchObject({
+        status: "fail",
+        reason: "operation-http-status-mismatch",
+      });
+
+      const badStatusOnNotFound = structuredClone(notFound);
+      badStatusOnNotFound.operations[opIdx]!.httpStatus = 403;
+      expect(
+        evaluateAgencyAccessAuditEvidence(badStatusOnNotFound),
+      ).toMatchObject({
+        status: "fail",
+        reason: "operation-http-status-mismatch",
+      });
+    }
+  });
+
+  it("Finding 6: keeps missing operation observedAt pending while still failing explicit inversions and outcome mismatches", () => {
+    const base = buildPositiveMatrix();
+
+    const inverted = structuredClone(base);
+    inverted.auditEvidence.records[4]!.occurredAt = "2026-11-20T04:03:20.000Z";
+    expect(evaluateAgencyAccessAuditEvidence(inverted)).toMatchObject({
+      status: "fail",
+      reason: "audit-occurred-at-after-operation-observed-at",
+    });
+
+    const missingObservedAt = structuredClone(inverted);
+    delete missingObservedAt.operations[4]!.observedAt;
+    const pendingRes = evaluateAgencyAccessAuditEvidence(missingObservedAt);
+    expect(pendingRes).toMatchObject({
+      status: "pending",
+      auditStatus: "pending",
+      auditReason: "operation-observed-at-missing",
+      correlatedOperationCount: 11,
+      totalOperationCount: 12,
+    });
+    expect(
+      (pendingRes.operationResults as Array<Record<string, unknown>>)[4],
+    ).toMatchObject({
+      status: "pending",
+      reason: "operation-observed-at-missing",
+    });
+
+    const missingObsWithOutcomeMismatch = structuredClone(base);
+    delete missingObsWithOutcomeMismatch.operations[4]!.observedAt;
+    missingObsWithOutcomeMismatch.auditEvidence.records[4]!.outcome = "error";
+    expect(
+      evaluateAgencyAccessAuditEvidence(missingObsWithOutcomeMismatch),
+    ).toMatchObject({
+      status: "fail",
+      reason: "audit-outcome-mismatch",
     });
   });
 });
