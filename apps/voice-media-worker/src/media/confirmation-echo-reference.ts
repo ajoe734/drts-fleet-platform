@@ -47,17 +47,18 @@ const LAGS = MAX_EXTENDED_REFLECTION_DELAY - MAX_REFLECTION_DELAY;
 // Group by later window end and delay. Rounding up can only add checks.
 class ReflectionBounds {
   #blocks: Uint8Array[] = [];
+  #end = 0;
+  #sums = new Float64Array(MAX_EXTENDED_REFLECTION_DELAY + 1);
+  #powers = new Float64Array(MAX_EXTENDED_REFLECTION_DELAY + 1);
+  #inverseNorms = new Float64Array(MAX_EXTENDED_REFLECTION_DELAY + 1);
+  #cross = new Float64Array(2 * LAGS);
+  #edges = new Float64Array(FRAME * LAGS);
+
   // The final, incomplete block and the padded tail are always verified
   // without a bound. A later provider delta can still extend either one.
   completedBlock(index: number): Uint8Array | undefined {
     return (index + 1) * BLOCK <= this.#end ? this.#blocks[index] : undefined;
   }
-
-  #end = 0;
-  #sums = new Float64Array(MAX_EXTENDED_REFLECTION_DELAY + 1);
-  #powers = new Float64Array(MAX_EXTENDED_REFLECTION_DELAY + 1);
-  #cross = new Float64Array(2 * LAGS);
-  #edges = new Float64Array(FRAME * LAGS);
 
   extend(pcm: Int16Array, length: number) {
     const size = this.#sums.length;
@@ -80,6 +81,8 @@ class ReflectionBounds {
       this.#sums[at] = sum;
       this.#powers[at] = power;
       const xx = HALF * power - sum * sum;
+      const inverseNorm = xx > 0 ? 1 / Math.sqrt(xx) : 0;
+      this.#inverseNorms[at] = inverseNorm;
       if (!power && !leave) continue;
       const block = (this.#blocks[Math.floor(end / BLOCK)] ??= new Uint8Array(
         LAGS,
@@ -98,11 +101,10 @@ class ReflectionBounds {
         this.#cross[parity + k] = mix;
         if (!xx) continue;
         const other = (end - d) % size;
-        const z = this.#sums[other]!;
-        const zz = HALF * this.#powers[other]! - z * z;
-        if (!zz) continue;
-        const xz = HALF * mix - sum * z;
-        const bound = Math.ceil((255 * Math.abs(xz)) / Math.sqrt(xx * zz));
+        const xz = HALF * mix - sum * this.#sums[other]!;
+        const bound = Math.ceil(
+          255 * Math.abs(xz) * inverseNorm * this.#inverseNorms[other]!,
+        );
         if (bound > block[k]!) block[k] = Math.min(255, bound);
       }
     }
@@ -172,7 +174,7 @@ export class RecentCarrierAudio {
 export class ConfirmationEchoReference {
   // Never evict the beginning of a long readback. Both edges are zero-padded
   // so a replay that includes a prefix or tail of silence can also match.
-  #bounds?: ReflectionBounds;
+  #bounds: ReflectionBounds | undefined;
   #samples = new Int16Array(MAX_SAMPLES + 2 * FRAME);
   #length = 0;
   #audible = false;
@@ -467,7 +469,7 @@ export class ConfirmationEchoReference {
     let remaining = MAX_SAMPLE_PRODUCTS;
     let ambiguous = false;
     const verify = (end: number, d: number) => {
-      remaining -= FRAME * (d ? 5 : 2);
+      remaining -= FRAME * 5;
       if (remaining < 0) return undefined;
       let sx = 0,
         sz = 0,
@@ -478,7 +480,7 @@ export class ConfirmationEchoReference {
         mix = 0;
       for (let i = 0; i < FRAME; i++) {
         const x = pcm[end + 1 + i]!;
-        const z = d ? pcm[end + 1 + i - d]! : 0;
+        const z = pcm[end + 1 + i - d]!;
         sx += x;
         sz += z;
         px += x * x;

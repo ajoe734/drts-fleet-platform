@@ -341,6 +341,44 @@ describe("per-playback G.711 confirmation echo reference", () => {
     mandarinRef.dispose();
   });
 
+  it("keeps the padded head of a fragmented follow-up in the long readback scan at odd offsets", () => {
+    const ref = referenceFor(new Uint8Array(24000).fill(0xff));
+    ref.recordSent(prompt.subarray(0, frame));
+    const next = readFileSync(
+      "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+    ).subarray(2945, 3905);
+    for (const part of [
+      next.subarray(0, 5),
+      next.subarray(5, 87),
+      next.subarray(87),
+    ]) {
+      expect(ref.recordFollowUp("fragmented", part)).toBe(true);
+    }
+    const outgoing = muLawToPcm16(next);
+    // Use just the duplicated head and its trailing silence, not the
+    // contiguous next packet. Later chunks fill the head retroactively.
+    const padded = new Int16Array(2 * frame);
+    padded.set(outgoing.subarray(0, frame));
+    const headReflection = pcm16ToMuLaw(
+      Int16Array.from({ length: frame }, (_, i) =>
+        Math.round(0.55 * (padded[i]! + padded[i + 79]!)),
+      ),
+    );
+    expect(ref.isLikelyEcho(muLawToPcm16(headReflection))).toBe(true);
+    for (const delay of [33, 79, 159, 239, 240]) {
+      const packet = pcm16ToMuLaw(
+        Int16Array.from({ length: frame }, (_, i) =>
+          Math.round(0.55 * (outgoing[257 + i]! - outgoing[257 + i - delay]!)),
+        ),
+      );
+      expect(ref.isLikelyEcho(muLawToPcm16(packet)), `delay ${delay}`).not.toBe(
+        false,
+      );
+    }
+    expect(ref.isLikelyEcho(caller)).toBe(false);
+    ref.dispose();
+  });
+
   it("fails closed (undefined) when Stage 2 peak verification exceeds the remaining budget on a dense readback", () => {
     let seed = 42;
     const ortho = Int16Array.from({ length: frame }, () => {
