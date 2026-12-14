@@ -1,0 +1,620 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import {
+  loadInputs,
+  main,
+  projectTaskAuthority,
+  readArchivedTaskAuthority,
+  readCurrentTaskAuthority,
+  runReconciliation,
+  type MinimalTaskRecord,
+} from "./run-capability-evidence-reconciliation";
+import {
+  loadSources,
+  type Inputs,
+  type Receipt,
+} from "./capability-evidence-reconciliation";
+
+// SR-ACCEPT-001-DEV-4: tests for the new offline entry point only. The DEV-3
+// loadSources/reconcileEvidence business logic keeps its own regression suite
+// unchanged in capability-evidence-reconciliation.test.ts. This file proves:
+// (a) the live ai-status.json / ai-task-archive.jsonl projection fails closed
+// on a missing source, malformed entry, duplicate id, or conflicting id;
+// (b) the entry point calls the existing loadSources/reconcileEvidence rather
+// than reimplementing reconciliation, both for a complete fixture and for the
+// real, current absence of production receipts; (c) the official source
+// (ai-status.json/ai-task-archive.jsonl, when present on this machine) covers
+// every coverage-referenced task id, counted dynamically rather than hardcoded;
+// (d) the CLI entry returns the right exit code and never prints board text.
+// Reconnects to parent SR-ACCEPT-001
+// (docs/04-uat/system-remediation-20260906/SR-ACCEPT-001.md); this file does
+// not record parent acceptance and performs no external/live action.
+
+const root = path.resolve(__dirname, "../../../..");
+const version = "a".repeat(40);
+const taskVersion = "b".repeat(40);
+const mergedVersion = "c".repeat(40);
+
+function makeTmpDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "sr-accept-001-dev-4-"));
+}
+
+function writeStatus(dir: string, tasks: readonly MinimalTaskRecord[]) {
+  fs.writeFileSync(path.join(dir, "ai-status.json"), JSON.stringify({ tasks }));
+}
+
+function writeArchive(dir: string, tasks: readonly MinimalTaskRecord[]) {
+  fs.writeFileSync(
+    path.join(dir, "ai-task-archive.jsonl"),
+    tasks.map((t) => JSON.stringify(t)).join("\n") + (tasks.length ? "\n" : ""),
+  );
+}
+
+describe("readCurrentTaskAuthority / readArchivedTaskAuthority: isolated source reads", () => {
+  it("reports a missing source file as a gap, not a crash", () => {
+    const dir = makeTmpDir();
+    const current = readCurrentTaskAuthority(path.join(dir, "ai-status.json"));
+    expect(current.records).toEqual([]);
+    expect(current.invalid).toEqual([
+      "authority:source_missing:ai-status.json",
+    ]);
+    const archived = readArchivedTaskAuthority(
+      path.join(dir, "ai-task-archive.jsonl"),
+    );
+    expect(archived.records).toEqual([]);
+    expect(archived.invalid).toEqual([
+      "authority:source_missing:ai-task-archive.jsonl",
+    ]);
+  });
+
+  it("reports malformed JSON/shape as a gap instead of throwing", () => {
+    const dir = makeTmpDir();
+    fs.writeFileSync(path.join(dir, "ai-status.json"), "{not json");
+    expect(
+      readCurrentTaskAuthority(path.join(dir, "ai-status.json")).invalid,
+    ).toEqual(["authority:source_unreadable:ai-status.json"]);
+    fs.writeFileSync(path.join(dir, "ai-status.json"), JSON.stringify({}));
+    expect(
+      readCurrentTaskAuthority(path.join(dir, "ai-status.json")).invalid,
+    ).toEqual(["authority:source_malformed:ai-status.json"]);
+    fs.writeFileSync(
+      path.join(dir, "ai-task-archive.jsonl"),
+      `not json\n${JSON.stringify({ no_id: true })}\n`,
+    );
+    expect(
+      readArchivedTaskAuthority(path.join(dir, "ai-task-archive.jsonl"))
+        .invalid,
+    ).toEqual([
+      "authority:source_malformed_entry:ai-task-archive.jsonl:0",
+      "authority:source_malformed_entry:ai-task-archive.jsonl:1",
+    ]);
+  });
+
+  it("reads real-shaped records and ignores extra archive-only fields", () => {
+    const dir = makeTmpDir();
+    writeStatus(dir, [
+      { id: "T1", required_acceptance: ["a"], mutates_canonical: true },
+    ]);
+    const current = readCurrentTaskAuthority(path.join(dir, "ai-status.json"));
+    expect(current.invalid).toEqual([]);
+    expect(current.records).toEqual([
+      { id: "T1", required_acceptance: ["a"], mutates_canonical: true },
+    ]);
+    fs.writeFileSync(
+      path.join(dir, "ai-task-archive.jsonl"),
+      `${JSON.stringify({
+        id: "T2",
+        required_acceptance: ["b"],
+        mutates_canonical: false,
+        _archived_at: "2026-01-01T00:00:00Z",
+        _archived_by: "Supervisor",
+        title: "irrelevant board text",
+      })}\n`,
+    );
+    const archived = readArchivedTaskAuthority(
+      path.join(dir, "ai-task-archive.jsonl"),
+    );
+    expect(archived.invalid).toEqual([]);
+    expect(archived.records).toEqual([
+      { id: "T2", required_acceptance: ["b"], mutates_canonical: false },
+    ]);
+  });
+});
+
+describe("projectTaskAuthority: merges current + archived, fails closed on gaps", () => {
+  it("drops entries missing a valid required_acceptance/mutates_canonical", () => {
+    const result = projectTaskAuthority([
+      { label: "current", records: [{ id: "T1", mutates_canonical: true }] },
+    ]);
+    expect(result.authority).toEqual({});
+    expect(result.invalid).toEqual(["authority:T1:incomplete:current"]);
+  });
+
+  it("flags same-value duplicates across sources and excludes them", () => {
+    const record: MinimalTaskRecord = {
+      id: "T1",
+      required_acceptance: ["a"],
+      mutates_canonical: true,
+    };
+    const result = projectTaskAuthority([
+      { label: "current", records: [record] },
+      { label: "archived", records: [record] },
+    ]);
+    expect(result.authority).toEqual({});
+    expect(result.invalid).toEqual([
+      "authority:T1:duplicate:current_and_archived",
+    ]);
+  });
+
+  it("flags conflicting required_acceptance/mutates_canonical across sources", () => {
+    const differentKeys = projectTaskAuthority([
+      {
+        label: "current",
+        records: [
+          { id: "T1", required_acceptance: ["a"], mutates_canonical: true },
+        ],
+      },
+      {
+        label: "archived",
+        records: [
+          {
+            id: "T1",
+            required_acceptance: ["a", "b"],
+            mutates_canonical: true,
+          },
+        ],
+      },
+    ]);
+    expect(differentKeys.authority).toEqual({});
+    expect(differentKeys.invalid).toEqual([
+      "authority:T1:conflict:current_vs_archived",
+    ]);
+    const differentFlag = projectTaskAuthority([
+      {
+        label: "current",
+        records: [
+          { id: "T2", required_acceptance: ["a"], mutates_canonical: true },
+        ],
+      },
+      {
+        label: "archived",
+        records: [
+          { id: "T2", required_acceptance: ["a"], mutates_canonical: false },
+        ],
+      },
+    ]);
+    expect(differentFlag.authority).toEqual({});
+    expect(differentFlag.invalid).toEqual([
+      "authority:T2:conflict:current_vs_archived",
+    ]);
+  });
+
+  it("projects a clean authority from distinct ids across both sources", () => {
+    const result = projectTaskAuthority([
+      {
+        label: "current",
+        records: [
+          { id: "T1", required_acceptance: ["a"], mutates_canonical: true },
+        ],
+      },
+      {
+        label: "archived",
+        records: [
+          { id: "T2", required_acceptance: [], mutates_canonical: false },
+        ],
+      },
+    ]);
+    expect(result.invalid).toEqual([]);
+    expect(result.authority).toEqual({
+      T1: { required_acceptance: ["a"], mutates_canonical: true },
+      T2: { required_acceptance: [], mutates_canonical: false },
+    });
+  });
+});
+
+describe("loadInputs: separately-supplied candidate/receipt snapshot", () => {
+  it("rejects a file missing system_sha/tasks/receipts", () => {
+    const dir = makeTmpDir();
+    const file = path.join(dir, "inputs.json");
+    fs.writeFileSync(file, JSON.stringify({ tasks: [], receipts: [] }));
+    expect(() => loadInputs(file)).toThrow(/system_sha/);
+  });
+
+  it("loads a well-formed snapshot", () => {
+    const dir = makeTmpDir();
+    const file = path.join(dir, "inputs.json");
+    const inputs: Inputs = {
+      system_sha: "a".repeat(40),
+      tasks: [],
+      receipts: [],
+    };
+    fs.writeFileSync(file, JSON.stringify(inputs));
+    expect(loadInputs(file)).toEqual(inputs);
+  });
+});
+
+// Reuses the committed manifests exactly as the DEV-3 fixture does (an
+// independently projected authority, never the snapshot under test), then
+// splits it across synthetic ai-status.json / ai-task-archive.jsonl files to
+// exercise the new wiring end to end against the real, committed
+// docs/04-uat/system-remediation-20260906 sources.
+type Authority = { required_acceptance: string[]; mutates_canonical: boolean };
+
+function manifestProjection(): Record<string, Authority> {
+  const projection: Record<string, Authority> = Object.fromEntries(
+    [
+      "system-remediation-20260906",
+      "unattended-voice-booking-20260906",
+    ].flatMap((name) => {
+      const manifest = JSON.parse(
+        fs.readFileSync(
+          path.join(root, "tools/task-dispatch/manifests", `${name}.json`),
+          "utf8",
+        ),
+      ) as {
+        tasks: {
+          id: string;
+          required_acceptance?: string[];
+          mutates_canonical?: boolean;
+        }[];
+      };
+      return manifest.tasks.map(
+        (t) =>
+          [
+            t.id,
+            {
+              required_acceptance: t.required_acceptance ?? [],
+              mutates_canonical: t.mutates_canonical !== false,
+            },
+          ] as const,
+      );
+    }),
+  );
+  projection["SR-BANK-002"] = {
+    required_acceptance: [
+      "bank_three_role_cross_tenant_html_json_csv",
+      "bank_denial_outage_no_seed_fallback",
+    ],
+    mutates_canonical: true,
+  };
+  projection["SR-LIVE-PUSH-001"] = {
+    required_acceptance: [
+      "authorized_partner_test_endpoint",
+      "partner_endpoint_receipt_and_durable_outbox_evidence",
+      "authorized_test_device",
+      "device_delivery_evidence",
+      "native_notification_click_fresh_handoff_evidence",
+      "live_candidate_sha",
+    ],
+    mutates_canonical: true,
+  };
+  return projection;
+}
+
+function buildCompleteInputs(sources: ReturnType<typeof loadSources>): Inputs {
+  const tasks = [
+    ...new Set(
+      Object.values(sources.coverage).flatMap((c) => [
+        ...c.implementation_tasks,
+        ...c.verification_tasks,
+      ]),
+    ),
+  ].map((id) => ({
+    id,
+    status: "done",
+    owner: "Pi",
+    reviewer: "Codex2",
+    mutates_canonical: true,
+    candidate_sha: taskVersion,
+    reviewed_sha: taskVersion,
+    ci_sha: taskVersion,
+    ci_status: "success",
+    ci_run_url: "https://example.invalid/synthetic-ci",
+    merge_sha: mergedVersion,
+    merged_candidate_sha: taskVersion,
+    merge_evidence_ref: "redacted://synthetic/merge-pr",
+    required_acceptance: sources.taskAuthority[id]?.required_acceptance ?? [],
+    acceptance_evidence: Object.fromEntries(
+      (sources.taskAuthority[id]?.required_acceptance ?? []).map((key) => [
+        key,
+        {
+          evidence_ref:
+            key === "live_acceptance_candidate_sha"
+              ? taskVersion
+              : key === "live_candidate_sha"
+                ? version
+                : "redacted://synthetic/acceptance",
+          task_candidate_sha: taskVersion,
+          merge_sha: mergedVersion,
+          system_sha: version,
+        },
+      ]),
+    ),
+  }));
+  const receipts: Receipt[] = [];
+  const add = (subject_id: string, task_id: string, excluded = false) => {
+    const cap = sources.capabilities.find((c) => c.ID === subject_id);
+    receipts.push({
+      subject_id,
+      task_id,
+      system_sha: version,
+      task_candidate_sha: taskVersion,
+      status: excluded ? "not_applicable" : "passed",
+      sample_count: excluded ? 0 : 2,
+      evidence_ref: "redacted://synthetic/receipt",
+      readback_ref: excluded ? undefined : "redacted://synthetic/resource",
+      exclusion_reason: excluded ? cap?.["缺口／下一個驗收條件"] : undefined,
+      exclusion_source: excluded ? cap?.["目前證據與限制"] : undefined,
+    });
+  };
+  for (const [id, cov] of Object.entries(sources.coverage)) {
+    const excluded =
+      sources.capabilities.find((c) => c.ID === id)?.狀態 === "範圍排除";
+    for (const task of cov.verification_tasks) add(id, task, excluded);
+  }
+  for (const id of [...sources.findings, ...sources.newGaps].map(
+    (i) => i.編號 ?? i.ID!,
+  )) {
+    for (const task of new Set(
+      Object.values(sources.coverage)
+        .filter((c) => c.source_refs.includes(id))
+        .flatMap((c) => c.verification_tasks),
+    ))
+      add(id, task);
+  }
+  return { system_sha: version, tasks, receipts };
+}
+
+describe("runReconciliation: wires split current/archived authority into the existing reconciler", () => {
+  const authority = manifestProjection();
+  const sources = loadSources(authority);
+  const referencedIds = [
+    ...new Set(
+      Object.values(sources.coverage).flatMap((c) => [
+        ...c.implementation_tasks,
+        ...c.verification_tasks,
+      ]),
+    ),
+  ].sort();
+
+  function splitRecords(currentCount: number) {
+    const currentIds = referencedIds.slice(0, currentCount);
+    const archivedIds = referencedIds.slice(currentCount);
+    return {
+      currentRecords: currentIds.map((id) => ({ id, ...authority[id]! })),
+      archivedRecords: archivedIds.map((id) => ({ id, ...authority[id]! })),
+    };
+  }
+
+  it("passes when every referenced task resolves across both files and receipts are complete", () => {
+    const statusDir = makeTmpDir();
+    const { currentRecords, archivedRecords } = splitRecords(9);
+    writeStatus(statusDir, currentRecords);
+    writeArchive(statusDir, archivedRecords);
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, JSON.stringify(buildCompleteInputs(sources)));
+    const report = runReconciliation({ statusRoot: statusDir, inputsPath });
+    expect(report.invalid).toEqual([]);
+    expect(report.passed).toBe(true);
+  });
+
+  it("honestly reports every gap and ends non-success when no real receipts exist yet", () => {
+    const statusDir = makeTmpDir();
+    const { currentRecords, archivedRecords } = splitRecords(9);
+    writeStatus(statusDir, currentRecords);
+    writeArchive(statusDir, archivedRecords);
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    const emptyInputs: Inputs = {
+      system_sha: version,
+      tasks: [],
+      receipts: [],
+    };
+    fs.writeFileSync(inputsPath, JSON.stringify(emptyInputs));
+    const report = runReconciliation({ statusRoot: statusDir, inputsPath });
+    expect(report.passed).toBe(false);
+    expect(report.result.rows.length).toBeGreaterThan(0);
+    expect(report.result.rows.every((r) => !r.passed)).toBe(true);
+    expect(
+      report.result.rows.every((r) =>
+        r.missing.some((m) => m.endsWith(":missing")),
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects a wrong task candidate version even through the split authority", () => {
+    const statusDir = makeTmpDir();
+    const { currentRecords, archivedRecords } = splitRecords(9);
+    writeStatus(statusDir, currentRecords);
+    writeArchive(statusDir, archivedRecords);
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    const inputs = buildCompleteInputs(sources);
+    inputs.tasks[0]!.reviewed_sha = version;
+    fs.writeFileSync(inputsPath, JSON.stringify(inputs));
+    const report = runReconciliation({ statusRoot: statusDir, inputsPath });
+    expect(report.passed).toBe(false);
+    expect(report.invalid).toEqual([]);
+    expect(
+      report.result.rows.some((r) =>
+        r.missing.includes(
+          `task:${inputs.tasks[0]!.id}:candidate_review_mismatch`,
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it("fails closed when a task id is duplicated across current and archived", () => {
+    const statusDir = makeTmpDir();
+    const { currentRecords, archivedRecords } = splitRecords(9);
+    const dupId = archivedRecords[0]!.id;
+    writeStatus(statusDir, [
+      ...currentRecords,
+      { id: dupId, ...authority[dupId]! },
+    ]);
+    writeArchive(statusDir, archivedRecords);
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, JSON.stringify(buildCompleteInputs(sources)));
+    const report = runReconciliation({ statusRoot: statusDir, inputsPath });
+    expect(report.invalid).toContain(
+      `authority:${dupId}:duplicate:current_and_archived`,
+    );
+    expect(report.passed).toBe(false);
+  });
+
+  it("fails closed when a task id's required_acceptance conflicts across current and archived", () => {
+    const statusDir = makeTmpDir();
+    const { currentRecords, archivedRecords } = splitRecords(9);
+    const conflictId = archivedRecords[0]!.id;
+    writeStatus(statusDir, [
+      ...currentRecords,
+      {
+        id: conflictId,
+        required_acceptance: [
+          ...authority[conflictId]!.required_acceptance,
+          "invented-conflicting-key",
+        ],
+        mutates_canonical: authority[conflictId]!.mutates_canonical,
+      },
+    ]);
+    writeArchive(statusDir, archivedRecords);
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, JSON.stringify(buildCompleteInputs(sources)));
+    const report = runReconciliation({ statusRoot: statusDir, inputsPath });
+    expect(report.invalid).toContain(
+      `authority:${conflictId}:conflict:current_vs_archived`,
+    );
+    expect(report.passed).toBe(false);
+  });
+
+  it("fails closed when a referenced task is registered in neither file", () => {
+    const statusDir = makeTmpDir();
+    const { currentRecords, archivedRecords } = splitRecords(9);
+    const missingId = archivedRecords[0]!.id;
+    writeStatus(statusDir, currentRecords);
+    writeArchive(
+      statusDir,
+      archivedRecords.filter((r) => r.id !== missingId),
+    );
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, JSON.stringify(buildCompleteInputs(sources)));
+    const report = runReconciliation({ statusRoot: statusDir, inputsPath });
+    expect(report.passed).toBe(false);
+    // The task record itself is still supplied (buildCompleteInputs covers
+    // every referenced id); what is absent is its authority, so the
+    // reconciler must flag identity, not presence.
+    expect(
+      report.result.rows.some((r) =>
+        r.missing.includes(`task:${missingId}:authority_unknown`),
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("official source: task coverage only, no real receipts needed or used", () => {
+  const statusRoot =
+    process.env.AI_STATUS_ROOT ?? process.env.ORCH_STATUS_ROOT ?? root;
+  const hasRealBoard =
+    fs.existsSync(path.join(statusRoot, "ai-status.json")) &&
+    fs.existsSync(path.join(statusRoot, "ai-task-archive.jsonl"));
+
+  it.skipIf(!hasRealBoard)(
+    "resolves every coverage-referenced task id from the live board; current+archived counts sum to full coverage",
+    () => {
+      const current = readCurrentTaskAuthority(
+        path.join(statusRoot, "ai-status.json"),
+      );
+      const archived = readArchivedTaskAuthority(
+        path.join(statusRoot, "ai-task-archive.jsonl"),
+      );
+      expect(current.invalid).toEqual([]);
+      expect(archived.invalid).toEqual([]);
+      const projected = projectTaskAuthority([
+        { label: "current", records: current.records },
+        { label: "archived", records: archived.records },
+      ]);
+      const sources = loadSources(projected.authority);
+      const referenced = new Set(
+        Object.values(sources.coverage).flatMap((c) => [
+          ...c.implementation_tasks,
+          ...c.verification_tasks,
+        ]),
+      );
+      expect(referenced.size).toBeGreaterThan(0);
+      const unresolved = [...referenced].filter(
+        (id) => !Object.hasOwn(projected.authority, id),
+      );
+      expect(unresolved).toEqual([]);
+      const currentIds = new Set(current.records.map((r) => r.id));
+      const archivedIds = new Set(archived.records.map((r) => r.id));
+      const resolvedViaCurrent = [...referenced].filter((id) =>
+        currentIds.has(id),
+      ).length;
+      const resolvedViaArchived = [...referenced].filter((id) =>
+        archivedIds.has(id),
+      ).length;
+      // Dynamic cross-check, not a hardcoded baseline: every referenced id
+      // must resolve through exactly one of the two live sources.
+      expect(resolvedViaCurrent + resolvedViaArchived).toBe(referenced.size);
+      expect(
+        projected.invalid.filter((entry) =>
+          [...referenced].some((id) => entry.startsWith(`authority:${id}:`)),
+        ),
+      ).toEqual([]);
+    },
+  );
+
+  if (!hasRealBoard)
+    // Honest gap record for environments (e.g. a hosted CI checkout) where
+    // ai-status.json / ai-task-archive.jsonl -- both gitignored machine
+    // state, never committed -- are not present.
+    console.warn(
+      `[SR-ACCEPT-001-DEV-4] skipping live-board coverage check: ai-status.json/ai-task-archive.jsonl not found under ${statusRoot}`,
+    );
+});
+
+describe("main(): CLI entry returns an exit code and a redacted summary", () => {
+  it("fails fast with usage when --inputs is missing", () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(main([])).toBe(2);
+    errorSpy.mockRestore();
+  });
+
+  it("prints only ids/booleans/diagnostics, never board text, and exits non-zero on real gaps", () => {
+    const authority = manifestProjection();
+    const sources = loadSources(authority);
+    const referencedIds = [
+      ...new Set(
+        Object.values(sources.coverage).flatMap((c) => [
+          ...c.implementation_tasks,
+          ...c.verification_tasks,
+        ]),
+      ),
+    ];
+    const statusDir = makeTmpDir();
+    writeStatus(
+      statusDir,
+      referencedIds.map((id) => ({ id, ...authority[id]! })),
+    );
+    writeArchive(statusDir, []);
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    const emptyInputs: Inputs = {
+      system_sha: version,
+      tasks: [],
+      receipts: [],
+    };
+    fs.writeFileSync(inputsPath, JSON.stringify(emptyInputs));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const code = main(["--inputs", inputsPath, "--status-root", statusDir]);
+    expect(code).toBe(1);
+    expect(logSpy).toHaveBeenCalledTimes(1);
+    const printed = logSpy.mock.calls[0]![0] as string;
+    logSpy.mockRestore();
+    expect(printed).not.toContain(sources.capabilities[0]!["目前證據與限制"]);
+    expect(printed).not.toContain(
+      sources.capabilities[0]!["缺口／下一個驗收條件"],
+    );
+    expect(printed.length).toBeLessThan(200_000);
+    expect(JSON.parse(printed)).toHaveProperty("passed", false);
+  });
+});
