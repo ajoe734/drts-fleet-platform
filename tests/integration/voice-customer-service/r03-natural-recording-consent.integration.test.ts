@@ -5,7 +5,7 @@
  * in a disposable database. Only the PBX/media provider and HTTP transport
  * are simulated. The parent task owns live bridge wiring and speech grants.
  */
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -36,7 +36,11 @@ import { VoiceUsageService } from "../../../apps/api/src/modules/voice-booking/v
 import { VoiceBookingMetricsService } from "../../../apps/api/src/observability/voice-booking-metrics.service";
 import type { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
 import type { PbxCarrierDtmfEvent } from "../../../apps/voice-media-worker/src/pbx/stasis-call-controller";
-import { attachPbxRecordingConsent } from "../../../apps/voice-media-worker/src/server/pbx-recording-consent";
+import {
+  attachPbxRecordingConsent,
+  createNaturalRecordingConsentRecorder,
+  type NaturalRecordingConsentInput,
+} from "../../../apps/voice-media-worker/src/server/pbx-recording-consent";
 import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
 import {
   createW7PgHarness,
@@ -54,6 +58,7 @@ const line = { providerAccountId: "r03-trunk", dnis: "1001" };
 const brandId = "r03-recording";
 const audio = Buffer.alloc(160, 0x42);
 const audioSha256 = createHash("sha256").update(audio).digest("hex");
+const nextDtmfId = () => `asterisk-dtmf:${randomBytes(32).toString("hex")}`;
 
 describe.skipIf(!connectionString)(
   "R03 PBX recording consent (PostgreSQL)",
@@ -178,7 +183,7 @@ describe.skipIf(!connectionString)(
       ).toBeUndefined();
       const events = () => pg.bookingRepo.listSessionEvents(sessionId);
       expect(await events()).toEqual([]);
-      // Anchor synthetic provider time to the DB clock, including sub-ms PG precision.
+      // Leave a margin for PG's sub-millisecond leg start time.
       const { rows } = await pg.pool.query<{ started_at: Date }>(
         "SELECT started_at FROM voice.call_leg WHERE leg_id = $1",
         [carrierLegId],
@@ -279,22 +284,14 @@ describe.skipIf(!connectionString)(
         {
           async getSession(id) {
             const { session } = (await controller.getSession(id)).data;
-            const {
-              voiceSessionId,
-              resourceScopeId,
-              routeProfileVersion,
-              leaseEpoch,
-              sessionVersion,
-              lastAppliedControlSequence,
-            } = session;
             return {
               session: {
-                voiceSessionId,
-                resourceScopeId,
-                routeProfileVersion,
-                leaseEpoch,
-                sessionVersion,
-                lastAppliedControlSequence,
+                voiceSessionId: session.voiceSessionId,
+                resourceScopeId: session.resourceScopeId,
+                routeProfileVersion: session.routeProfileVersion,
+                leaseEpoch: session.leaseEpoch,
+                sessionVersion: session.sessionVersion,
+                lastAppliedControlSequence: session.lastAppliedControlSequence,
               },
             };
           },
@@ -311,7 +308,7 @@ describe.skipIf(!connectionString)(
                     digit,
                     durationMs: 80,
                     occurredAt: at(1300),
-                    sourceEventId: `asterisk-dtmf:${createHash("sha256").update(randomUUID()).digest("hex")}`,
+                    sourceEventId: nextDtmfId(),
                   } satisfies PbxCarrierDtmfEvent);
               }
               return receipt;
@@ -377,34 +374,365 @@ describe.skipIf(!connectionString)(
       });
     }
 
-    it("issues scoped recording authority for the first valid carrier DTMF after completed playback", async () => {
+    // Supply only external utterance facts. The worker validates the input and
+    // constructs the speech_llm event which the same controller persists.
+    async function recordSpeech(
+      call: Call,
+      notice: Submission,
+      options: {
+        granted: boolean;
+        callerLegId?: string;
+        echoFiltered?: boolean;
+        purpose?: NaturalRecordingConsentInput["purpose"];
+      },
+    ) {
+      const { appliedThroughSequence } = notice.receipt;
+      const input: NaturalRecordingConsentInput = {
+        voiceSessionId: call.sessionId,
+        capabilityToken: call.lineCapability.token,
+        purpose: options.purpose ?? "recording_disclosure",
+        noticeSourceEventId: notice.command.sourceEventId,
+        granted: options.granted,
+        sequence: appliedThroughSequence + 1,
+        mediaEpoch: notice.command.mediaEpoch,
+        utterance: {
+          voiceSessionId: call.sessionId,
+          callerLegId: options.callerLegId ?? call.carrierLegId,
+          evidenceRef: randomUUID(),
+          inputItemId: randomUUID(),
+          inputSequence: appliedThroughSequence + 1,
+          startedAfterPlaybackSeq: appliedThroughSequence,
+          echoFiltered: options.echoFiltered ?? true,
+          capturedAt: call.at(1500),
+        },
+      };
+      const submitted: Command[] = [];
+      const record = createNaturalRecordingConsentRecorder({
+        recordPbxRecordingEvidence: (id, token, command) => {
+          submitted.push(command);
+          return post(id, token, command);
+        },
+      });
+      const receipt = await record(input);
+      expect(submitted).toHaveLength(1);
+      const command = submitted[0]!;
+      const persisted = await call.events();
+      expect(persisted).toMatchObject([
+        expectApplied(call, notice),
+        expectApplied(call, { command, receipt }),
+      ]);
+      expect(persisted[1]).toMatchObject({
+        eventType: PBX_RECORDING_CONSENT,
+        sourceEventId: `speech-consent:${input.utterance.evidenceRef}`,
+        sequence: 2,
+        occurredAt: input.utterance.capturedAt,
+        payload: {
+          method: "speech_llm",
+          consentPurpose: input.purpose,
+          noticeSourceEventId: input.noticeSourceEventId,
+          granted: options.granted,
+          callerLegId: input.utterance.callerLegId,
+          sourceUtteranceRef: input.utterance.evidenceRef,
+          inputItemId: input.utterance.inputItemId,
+          inputSequence: input.utterance.inputSequence,
+          startedAfterPlaybackSeq: input.utterance.startedAfterPlaybackSeq,
+          echoFiltered: true,
+          timingSource: "speech_utterance",
+          replay: false,
+        },
+      });
+      return { command, receipt };
+    }
+
+    async function expectDenied(call: Call, { command, receipt }: Submission) {
+      expect(receipt.recordingAuthorityToken).toBeUndefined();
+      expect(await issue(call, command)).toBeUndefined();
+    }
+
+    async function submitDtmf(
+      digit: string,
+      alter?: (command: Command) => Command,
+    ) {
       const call = await admit();
-      const { notice, answer } = await playNotice(call, "1");
+      const { notice, answer } = await playNotice(call, digit, alter);
+      if (!answer) throw new Error("No carrier DTMF submitted");
       const events = await call.events();
       expect(events).toMatchObject([
         expectApplied(call, notice),
-        expectApplied(call, answer!),
+        expectApplied(call, answer),
       ]);
+      expect(events[1]).toMatchObject({
+        sequence: 2,
+        eventType: PBX_RECORDING_CONSENT,
+        sourceEventId: expect.stringMatching(/^asterisk-dtmf:[a-f0-9]{64}$/),
+        payload: { digit, timingSource: "provider" },
+      });
+      return { call, notice, answer, events };
+    }
+
+    it("issues scoped recording authority for the first valid carrier DTMF after completed playback", async () => {
+      const { call, notice, answer, events } = await submitDtmf("1");
       expect(events[0]?.payload).toMatchObject({
         outcome: "completed",
         completionSource: "provider_playback",
         audioSha256,
       });
-      expect(events[1]).toMatchObject({
-        sequence: 2,
-        eventType: PBX_RECORDING_CONSENT,
-        payload: {
-          digit: "1",
-          noticeSourceEventId: notice.command.sourceEventId,
-          replay: false,
-        },
+      expect(events[1]?.payload).toMatchObject({
+        noticeSourceEventId: notice.command.sourceEventId,
+        replay: false,
       });
-      verify(call, answer!.receipt.recordingAuthorityToken);
-      verify(call, await issue(call, answer!.command));
+      verify(call, answer.receipt.recordingAuthorityToken);
+      verify(call, await issue(call, answer.command));
       const other = await admit();
       expect(
-        await issue(call, answer!.command, other.carrierLegId),
+        await issue(call, answer.command, other.carrierLegId),
       ).toBeUndefined();
+    });
+
+    it("does not let a second answer override a DTMF refusal on the same notice", async () => {
+      const { call, answer } = await submitDtmf("2");
+      await expectDenied(call, answer);
+      const command = {
+        ...answer.command,
+        sourceEventId: nextDtmfId(),
+        sequence: answer.receipt.appliedThroughSequence + 1,
+        occurredAt: call.at(1700),
+        payload: { ...(answer.command.payload as object), digit: "1" },
+      };
+      const receipt = await post(
+        call.sessionId,
+        call.lineCapability.token,
+        command,
+      );
+      expect(await call.events()).toMatchObject([
+        { eventType: PBX_RECORDING_NOTICE },
+        { payload: { digit: "2" } },
+        expectApplied(call, { command, receipt }),
+      ]);
+      await expectDenied(call, { command, receipt });
+    });
+
+    // Corrupt one field of the worker request at the transport boundary. All
+    // other fields and the control sequence still come from the real opening.
+    it.each([
+      {
+        reason: "incomplete playback",
+        type: PBX_RECORDING_NOTICE,
+        invalid: { outcome: "interrupted" },
+      },
+      {
+        reason: "unapproved notice audio",
+        type: PBX_RECORDING_NOTICE,
+        invalid: { audioSha256: "0".repeat(64) },
+      },
+      {
+        reason: "no matching notice",
+        type: PBX_RECORDING_CONSENT,
+        invalid: { noticeSourceEventId: "asterisk-recording-notice:missing" },
+      },
+      {
+        reason: "replayed input",
+        type: PBX_RECORDING_CONSENT,
+        invalid: { replay: true },
+      },
+      {
+        reason: "a tone starting before playback finished",
+        type: PBX_RECORDING_CONSENT,
+        invalid: { durationMs: 400 },
+      },
+    ])("withholds DTMF authority for $reason", async ({ type, invalid }) => {
+      const { call, answer, events } = await submitDtmf("1", (command) =>
+        command.eventType === type
+          ? {
+              ...command,
+              payload: { ...(command.payload as object), ...invalid },
+            }
+          : command,
+      );
+      expect(
+        events.find((event) => event.eventType === type)?.payload,
+      ).toMatchObject(invalid);
+      await expectDenied(call, answer);
+    });
+
+    it("does not apply or grant across a missing control sequence", async () => {
+      const call = await admit();
+      const { notice, answer } = await playNotice(call, "1", (command) =>
+        command.eventType === PBX_RECORDING_CONSENT
+          ? { ...command, sequence: command.sequence + 1 }
+          : command,
+      );
+      if (!answer) throw new Error("No carrier DTMF submitted");
+      expect(answer.receipt).toMatchObject({
+        applied: false,
+        gap: true,
+        appliedThroughSequence: 1,
+      });
+      expect(await call.events()).toMatchObject([expectApplied(call, notice)]);
+      await expectDenied(call, answer);
+    });
+
+    it("cannot revive an earlier grant by replaying the same answer after clear", async () => {
+      const { call, answer } = await submitDtmf("1");
+      verify(call, answer.receipt.recordingAuthorityToken);
+      const clear = await controller.recordControlEvent(
+        call.sessionId,
+        { authorization: `Bearer ${call.lineCapability.token}` },
+        {
+          source: "voice_media_worker",
+          sourceEventId: randomUUID(),
+          occurredAt: call.at(1700),
+          eventType: "clear",
+          sequence: answer.receipt.appliedThroughSequence + 1,
+          mediaEpoch: answer.command.mediaEpoch,
+        },
+      );
+      expect(clear.data).toMatchObject({
+        applied: true,
+        appliedThroughSequence: 3,
+      });
+      const receipt = await post(
+        call.sessionId,
+        call.lineCapability.token,
+        answer.command,
+      );
+      expect(receipt).toMatchObject({
+        deduped: true,
+        applied: false,
+        gap: false,
+        appliedThroughSequence: 3,
+      });
+      expect(await call.events()).toMatchObject([
+        { eventType: PBX_RECORDING_NOTICE },
+        { sourceEventId: answer.command.sourceEventId },
+        { eventType: "clear", sequence: 3 },
+      ]);
+      await expectDenied(call, { command: answer.command, receipt });
+    });
+
+    it("rejects the old capability and consent after control returns to AI on a new lease", async () => {
+      const { call, answer, events } = await submitDtmf("1");
+      verify(call, answer.receipt.recordingAuthorityToken);
+      const human = await pg.sessionService.claimControlOwner(
+        call.sessionId,
+        answer.receipt.session.sessionVersion,
+        call.lineCapability.claims.leaseEpoch,
+        "human",
+      );
+      const current = await pg.sessionService.claimControlOwner(
+        call.sessionId,
+        human.sessionVersion,
+        human.leaseEpoch,
+        "ai",
+      );
+      expect(current.leaseEpoch).toBeGreaterThan(
+        call.lineCapability.claims.leaseEpoch,
+      );
+      await expect(
+        post(call.sessionId, call.lineCapability.token, answer.command),
+      ).rejects.toMatchObject({ code: "VOICE_SESSION_NOT_OWNER" });
+      expect(await issue(call, answer.command)).toBeUndefined();
+      const renewed = await admission.admitCall(WORKLOAD_IDENTITY, {
+        ...line,
+        providerCallId: call.providerCallId,
+      });
+      expect(renewed.lineCapability.claims).toMatchObject({
+        voiceSessionId: call.sessionId,
+        leaseEpoch: current.leaseEpoch,
+      });
+      expect(
+        await issue(
+          { ...call, lineCapability: renewed.lineCapability },
+          answer.command,
+        ),
+      ).toBeUndefined();
+      expect(await call.events()).toEqual(events);
+    });
+
+    it("persists an affirmative speech_llm answer and reports the separate issuer decision", async () => {
+      const call = await admit();
+      const { notice } = await playNotice(call);
+      const { command, receipt } = await recordSpeech(call, notice, {
+        granted: true,
+      });
+      // At f7812209 readScopedRecordingConsent only recognizes asterisk-dtmf.
+      // Compare the API with a fresh issuer read, leaving the future valid
+      // speech grant to the parent task. Never log the token or utterance.
+      const issued = await issue(call, command);
+      const returned = receipt.recordingAuthorityToken;
+      expect(returned !== undefined).toBe(issued !== undefined);
+      if (issued !== undefined) {
+        verify(call, issued);
+        verify(call, returned);
+      }
+      console.info("R03 speech_llm consent", {
+        appliedThroughSequence: receipt.appliedThroughSequence,
+        authorityIssued: issued !== undefined,
+        authorityReturned: returned !== undefined,
+      });
+    });
+
+    it("preserves a speech_llm refusal against replay with a changed decision", async () => {
+      const call = await admit();
+      const { notice } = await playNotice(call);
+      const answer = await recordSpeech(call, notice, { granted: false });
+      await expectDenied(call, answer);
+      const before = await call.events();
+      await expect(
+        post(call.sessionId, call.lineCapability.token, {
+          ...answer.command,
+          payload: { ...(answer.command.payload as object), granted: true },
+        }),
+      ).rejects.toMatchObject({ code: "VOICE_ACTION_PAYLOAD_CONFLICT" });
+      expect(await call.events()).toEqual(before);
+      expect(await issue(call, answer.command)).toBeUndefined();
+    });
+
+    it("denies speech_llm consent naming another admitted call's carrier leg", async () => {
+      const call = await admit();
+      const other = await admit();
+      const { notice } = await playNotice(call);
+      const answer = await recordSpeech(call, notice, {
+        granted: true,
+        callerLegId: other.carrierLegId,
+      });
+      await expectDenied(call, answer);
+      expect(
+        await issue(call, answer.command, other.carrierLegId),
+      ).toBeUndefined();
+      expect(await other.events()).toEqual([]);
+    });
+
+    it("does not convert callback_contact speech permission into recording authority", async () => {
+      const call = await admit();
+      const { notice } = await playNotice(call);
+      const answer = await recordSpeech(call, notice, {
+        granted: true,
+        purpose: "callback_contact",
+      });
+      await expectDenied(call, answer);
+    });
+
+    it("denies speech_llm authority if playback was interrupted", async () => {
+      const call = await admit();
+      const { notice } = await playNotice(call, undefined, (command) => ({
+        ...command,
+        payload: { ...(command.payload as object), outcome: "interrupted" },
+      }));
+      const answer = await recordSpeech(call, notice, { granted: true });
+      expect((await call.events())[0]?.payload).toMatchObject({
+        outcome: "interrupted",
+      });
+      await expectDenied(call, answer);
+    });
+
+    it("rejects unfiltered speech in the recorder before appending a consent event", async () => {
+      const call = await admit();
+      const { notice } = await playNotice(call);
+      await expect(
+        recordSpeech(call, notice, { granted: true, echoFiltered: false }),
+      ).rejects.toThrow("recording_consent_utterance_not_echo_filtered");
+      expect(await call.events()).toMatchObject([expectApplied(call, notice)]);
     });
   },
 );
