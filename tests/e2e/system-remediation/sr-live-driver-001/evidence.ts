@@ -84,6 +84,88 @@ const NON_ACCEPTED_DRIVER_TASK_STATUS_SET = new Set<string>([
   "not_run",
 ]);
 
+export const ACCEPTED_OWNED_ORDER_STATUSES = [
+  "driver_accepted",
+  "enroute_pickup",
+  "arrived_pickup",
+  "on_trip",
+  "proof_pending",
+  "completed",
+] as const;
+
+const ACCEPTED_OWNED_ORDER_STATUS_SET = new Set<string>(
+  ACCEPTED_OWNED_ORDER_STATUSES,
+);
+
+const NON_ACCEPTED_OWNED_ORDER_STATUS_SET = new Set<string>([
+  "created",
+  "recording_pending",
+  "ready_for_dispatch",
+  "preassigned",
+  "assigned",
+  "cancelled",
+  "canceled",
+  "redispatch_required",
+  "dispatch_failed",
+  "dispatch_timeout",
+  "no_supply",
+  "delayed_queue",
+  "exception_hold",
+]);
+
+const VALID_DRIVER_ACTION_STATES = new Set<string>([
+  "action_required",
+  "in_progress",
+  "blocked",
+  "completed",
+  "read_only",
+]);
+
+function normalizeAcceptedOrderStatusToTaskProgress(
+  status: string,
+): AcceptedDriverTaskStatus | null {
+  if (!ACCEPTED_OWNED_ORDER_STATUS_SET.has(status)) {
+    return null;
+  }
+  return status === "driver_accepted"
+    ? "accepted"
+    : (status as AcceptedDriverTaskStatus);
+}
+
+function isOwnedOrderRecordLike(
+  obj: Record<string, unknown>,
+  normalizedTopStatus: string,
+): boolean {
+  if (
+    "taskId" in obj ||
+    "task_id" in obj ||
+    "acceptedAt" in obj ||
+    "accepted_at" in obj ||
+    "accepted_at_utc" in obj ||
+    "localStatus" in obj ||
+    "local_status" in obj
+  ) {
+    return false;
+  }
+  if (!("orderId" in obj || "order_id" in obj)) {
+    return false;
+  }
+  return (
+    "orderDomain" in obj ||
+    "order_domain" in obj ||
+    "serviceBucket" in obj ||
+    "service_bucket" in obj ||
+    "dispatchSemantics" in obj ||
+    "dispatch_semantics" in obj ||
+    "quotedFare" in obj ||
+    "quoted_fare" in obj ||
+    "pickup" in obj ||
+    "dropoff" in obj ||
+    normalizedTopStatus === "driver_accepted" ||
+    NON_ACCEPTED_OWNED_ORDER_STATUS_SET.has(normalizedTopStatus)
+  );
+}
+
 export const REQUIRED_PERMISSIONS = [
   "location",
   "camera",
@@ -699,6 +781,8 @@ const CANONICAL_LATIN_SECRET_KEYS = [
   "case_handler",
   "plan_pickup_address",
   "plan_dropoff_address",
+  "pickup_summary",
+  "dropoff_summary",
 ] as const;
 
 const CANONICAL_LATIN_EXTRA_STRUCTURAL_KEYS = [
@@ -1104,6 +1188,93 @@ const SAME_ORDER_SCENARIOS = new Set<LifecycleScenarioName>([
   "process_kill_and_reopen",
   "device_reboot_recovery",
 ]);
+
+const SAME_ORDER_RECOVERY_OR_PROOF_SCENARIOS = new Set<LifecycleScenarioName>([
+  "proof_photo_capture_and_readback",
+  "foreground_background_lockscreen",
+  "weak_network_offline_recovery",
+  "process_kill_and_reopen",
+  "device_reboot_recovery",
+]);
+
+const SCENARIO_OBSERVATION_KEYWORDS: Record<LifecycleScenarioName, RegExp> = {
+  permissions_denied_and_regranted:
+    /\b(?:permission|permissions|location|camera|notification|notifications|regranted|denied)\b|(?:權限|定位|相機|通知|拒絕|授權)/i,
+  auth_and_keyboard_input:
+    /\b(?:auth|login|register|registration|keyboard|session|binding|task[\s_-]*list)\b|(?:登入|註冊|鍵盤|工作階段|任務列表|會話)/i,
+  order_accept_trip_navigation:
+    /\b(?:order|task|accept|accepted|driver_accepted|trip|navigation|nav|route|map)\b|(?:接單|訂單|行程|導航|地圖)/i,
+  proof_photo_capture_and_readback:
+    /\b(?:proof|photo|photos|camera|attachment|capture|readback)\b|(?:完成證明|照片|拍照|附件|回讀)/i,
+  foreground_background_lockscreen:
+    /\b(?:foreground|background|lockscreen|lock[\s_-]*screen|replay|replayed)\b|(?:前景|背景|鎖屏|鎖定畫面)/i,
+  weak_network_offline_recovery:
+    /\b(?:weak[\s_-]*network|offline|reconnect|recovered|recovery|4g|lte)\b|(?:弱網|離線|斷網|恢復|復網|重連)/i,
+  process_kill_and_reopen:
+    /\b(?:process|kill|killed|force[\s_-]*stop|reopen|relaunch|restart)\b|(?:終止|殺程序|重開|重新開啟)/i,
+  device_reboot_recovery:
+    /\b(?:reboot|rebooted|device[\s_-]*restart|cold[\s_-]*boot|recovery)\b|(?:重啟|重新開機|全機重啟)/i,
+  push_notification_delivery:
+    /\b(?:push|fcm|apns|notification|delivered|delivery)\b|(?:推播|推送|通知送達)/i,
+  offline_sos_recovery_and_settlement:
+    /\b(?:sos|incident|emergency|duty|ack|acked|acknowledged|settled|settlement|isolated)\b|(?:緊急|警報|接收端|簽收|結清|事件)/i,
+  post_test_cleanup:
+    /\b(?:cleanup|cleaned|logout|logged[\s_-]*out|revoked|released|untouched)\b|(?:清理|登出|撤銷|解除|未影響)/i,
+};
+
+const GENERIC_NON_DISTINGUISHABLE_OBSERVATION_REGEX =
+  /^(?:available\s+for\s+review|ready\s+for\s+review|see\s+attached(?:\s+evidence)?|attached\s+(?:for\s+review|evidence)|checked|verified|confirmed|tested|observed|recorded|evidence\s+(?:recorded|captured|attached|verified)|same\s+as\s+(?:above|previous))\.?$/i;
+
+function findForeignScenarioMention(
+  text: string,
+  currentScenario: LifecycleScenarioName,
+): LifecycleScenarioName | null {
+  const lower = text.toLowerCase();
+  if (lower.includes(currentScenario)) {
+    return null;
+  }
+  for (const candidate of REQUIRED_LIFECYCLE_SCENARIOS) {
+    if (candidate !== currentScenario && lower.includes(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function hasDistinguishableScenarioObservation(
+  text: string,
+  ctx: {
+    scenario: LifecycleScenarioName;
+    expectedTaskRef: string;
+    isolatedSosRecipientRef: string | null;
+  },
+): boolean {
+  const trimmed = text.trim();
+  if (looksLikeStructuredJson(trimmed)) {
+    return true;
+  }
+  if (GENERIC_NON_DISTINGUISHABLE_OBSERVATION_REGEX.test(trimmed)) {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.includes(ctx.scenario)) {
+    return true;
+  }
+  if (
+    ctx.expectedTaskRef.length >= 4 &&
+    lower.includes(ctx.expectedTaskRef.toLowerCase())
+  ) {
+    return true;
+  }
+  if (
+    ctx.isolatedSosRecipientRef &&
+    ctx.isolatedSosRecipientRef.length >= 4 &&
+    lower.includes(ctx.isolatedSosRecipientRef.toLowerCase())
+  ) {
+    return true;
+  }
+  return SCENARIO_OBSERVATION_KEYWORDS[ctx.scenario].test(trimmed);
+}
 
 const SCENARIO_DETAIL_KEY_MAP: Record<LifecycleScenarioName, string> = {
   permissions_denied_and_regranted: "permissions_detail",
@@ -2678,38 +2849,61 @@ function extractSameOrderTaskMetadata(
   } else {
     return empty;
   }
-  const orderObj = isRecord(payload.task)
-    ? payload.task
-    : isRecord(payload.order)
-      ? payload.order
-      : payload;
+  const taskObj = isRecord(payload.task) ? payload.task : null;
+  const orderRec = isRecord(payload.order) ? payload.order : null;
+  const orderSummaryRec = isRecord(payload.orderSummary)
+    ? payload.orderSummary
+    : isRecord(payload.order_summary)
+      ? payload.order_summary
+      : null;
+  const containers: Record<string, unknown>[] = [payload];
+  if (taskObj) {
+    containers.push(taskObj);
+  }
+  if (orderRec) {
+    containers.push(orderRec);
+  }
+  if (orderSummaryRec) {
+    containers.push(orderSummaryRec);
+  }
   const orderIds = Array.from(
     new Set(
-      [orderObj.orderId, orderObj.order_id, payload.orderId, payload.order_id]
+      containers
+        .flatMap((c) => [c.orderId, c.order_id])
         .filter((v): v is string => typeof v === "string" && v.trim() !== "")
         .map((v) => v.trim()),
     ),
   );
   const taskIds = Array.from(
     new Set(
-      [orderObj.taskId, orderObj.task_id, payload.taskId, payload.task_id]
+      [payload, ...(taskObj ? [taskObj] : []), ...(orderRec ? [orderRec] : [])]
+        .flatMap((c) => [c.taskId, c.task_id])
         .filter((v): v is string => typeof v === "string" && v.trim() !== "")
         .map((v) => v.trim()),
     ),
   );
-  const explicitTaskCandidates = [
-    orderObj !== payload ? orderObj.status : undefined,
-    orderObj.taskStatus,
-    orderObj.task_status,
-    orderObj.orderStatus,
-    orderObj.order_status,
+  const taskTypedCandidates: unknown[] = [
+    taskObj?.status,
     payload.taskStatus,
     payload.task_status,
+    taskObj?.taskStatus,
+    taskObj?.task_status,
+    payload.localStatus,
+    payload.local_status,
+    taskObj?.localStatus,
+    taskObj?.local_status,
+  ];
+  const orderTypedCandidates: unknown[] = [
+    orderRec?.status,
     payload.orderStatus,
     payload.order_status,
+    taskObj?.orderStatus,
+    taskObj?.order_status,
+    orderRec?.orderStatus,
+    orderRec?.order_status,
   ];
   let status: AcceptedDriverTaskStatus | null = null;
-  for (const candidate of explicitTaskCandidates) {
+  for (const candidate of taskTypedCandidates) {
     if (typeof candidate === "string") {
       const normalized = candidate.trim().toLowerCase();
       if (ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalized)) {
@@ -2718,37 +2912,55 @@ function extractSameOrderTaskMetadata(
       }
     }
   }
+  if (status === null) {
+    for (const candidate of orderTypedCandidates) {
+      if (typeof candidate === "string") {
+        const mapped = normalizeAcceptedOrderStatusToTaskProgress(
+          candidate.trim().toLowerCase(),
+        );
+        if (mapped !== null) {
+          status = mapped;
+          break;
+        }
+      }
+    }
+  }
   if (status === null && typeof payload.status === "string") {
     const normalizedTop = payload.status.trim().toLowerCase();
-    if (ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedTop)) {
+    if (isOwnedOrderRecordLike(payload, normalizedTop)) {
+      status = normalizeAcceptedOrderStatusToTaskProgress(normalizedTop);
+    } else if (ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedTop)) {
       status = normalizedTop as AcceptedDriverTaskStatus;
     }
   }
-  const completedAtRaw =
-    orderObj.completedAt ??
-    orderObj.completed_at ??
-    orderObj.completed_at_utc ??
-    payload.completedAt ??
-    payload.completed_at ??
-    payload.completed_at_utc;
-  const completedAtUs = parseUtcTimestampUs(completedAtRaw);
-  const acceptedAtRaw =
-    orderObj.acceptedAt ??
-    orderObj.accepted_at ??
-    orderObj.accepted_at_utc ??
-    payload.acceptedAt ??
-    payload.accepted_at ??
-    payload.accepted_at_utc;
-  const acceptedAtUs = parseUtcTimestampUs(acceptedAtRaw);
+  const timeContainers: Record<string, unknown>[] = [
+    ...(taskObj ? [taskObj] : []),
+    ...(orderRec ? [orderRec] : []),
+    payload,
+  ];
+  const firstPresentField = (keys: readonly string[]): unknown => {
+    for (const c of timeContainers) {
+      for (const k of keys) {
+        if (c[k] !== undefined) {
+          return c[k];
+        }
+      }
+    }
+    return undefined;
+  };
+  const completedAtUs = parseUtcTimestampUs(
+    firstPresentField(["completedAt", "completed_at", "completed_at_utc"]),
+  );
+  const acceptedAtUs = parseUtcTimestampUs(
+    firstPresentField(["acceptedAt", "accepted_at", "accepted_at_utc"]),
+  );
   const fallbackObservedAtUs = parseUtcTimestampUs(
-    orderObj.updatedAt ??
-      orderObj.updated_at ??
-      payload.updatedAt ??
-      payload.updated_at ??
-      orderObj.observedAtUtc ??
-      orderObj.observed_at_utc ??
-      payload.observedAtUtc ??
-      payload.observed_at_utc,
+    firstPresentField([
+      "updatedAt",
+      "updated_at",
+      "observedAtUtc",
+      "observed_at_utc",
+    ]),
   );
   return {
     orderIds,
@@ -3481,6 +3693,8 @@ function inspectNegativeOrNonPhysicalObjectFlags(
       "task_status",
       "orderStatus",
       "order_status",
+      "localStatus",
+      "local_status",
     ] as const) {
       const rawStatus = obj[statusKey];
       const normalizedStatus =
@@ -3753,19 +3967,24 @@ function inspectStructuredPayloadObject(
     return "malformed_structured_json";
   }
 
-  const nestedCandidate = isRecord(payload.task)
-    ? payload.task
-    : isRecord(payload.order)
-      ? payload.order
-      : isRecord(payload.event)
-        ? payload.event
-        : null;
   const targetsToInspect: Record<string, unknown>[] = [payload];
-  if (nestedCandidate) {
-    targetsToInspect.push(nestedCandidate);
+  if (isRecord(payload.task)) {
+    targetsToInspect.push(payload.task);
+  }
+  if (isRecord(payload.order)) {
+    targetsToInspect.push(payload.order);
+  }
+  if (isRecord(payload.event)) {
+    targetsToInspect.push(payload.event);
   }
   if (isRecord(payload.receipt)) {
     targetsToInspect.push(payload.receipt);
+  }
+  if (isRecord(payload.orderSummary)) {
+    targetsToInspect.push(payload.orderSummary);
+  }
+  if (isRecord(payload.order_summary)) {
+    targetsToInspect.push(payload.order_summary);
   }
   const expectedBindingMeta = {
     platform: ctx.platform,
@@ -3888,12 +4107,13 @@ function inspectStructuredPayloadObject(
     }
   }
 
-  const TASK_ORDER_STATUS_KEYS = [
+  const TASK_STATUS_KEYS = [
     "taskStatus",
     "task_status",
-    "orderStatus",
-    "order_status",
+    "localStatus",
+    "local_status",
   ] as const;
+  const ORDER_STATUS_KEYS = ["orderStatus", "order_status"] as const;
   const rawTopStatus = payload.status;
   const normalizedTopStatus =
     typeof rawTopStatus === "string" ? rawTopStatus.trim().toLowerCase() : "";
@@ -3913,30 +4133,57 @@ function inspectStructuredPayloadObject(
     ) {
       return "unrelated_or_incomplete_order_payload";
     }
-    const orderObj = isRecord(payload.task)
-      ? payload.task
-      : isRecord(payload.order)
-        ? payload.order
-        : payload;
+    for (const summaryKey of ["orderSummary", "order_summary"] as const) {
+      if (
+        summaryKey in payload &&
+        payload[summaryKey] !== undefined &&
+        payload[summaryKey] !== null &&
+        (!isRecord(payload[summaryKey]) ||
+          Object.keys(payload[summaryKey]).length === 0)
+      ) {
+        return "unrelated_or_incomplete_order_payload";
+      }
+    }
+    const taskObj = isRecord(payload.task) ? payload.task : null;
+    const orderRec = isRecord(payload.order) ? payload.order : null;
+    const orderSummaryRec = isRecord(payload.orderSummary)
+      ? payload.orderSummary
+      : isRecord(payload.order_summary)
+        ? payload.order_summary
+        : null;
+    const orderObj = taskObj ?? orderRec ?? payload;
+    const primaryOrderContainers: Record<string, unknown>[] = [payload];
+    if (taskObj) {
+      primaryOrderContainers.push(taskObj);
+    }
+    if (orderRec) {
+      primaryOrderContainers.push(orderRec);
+    }
+    const allOrderRefContainers: Record<string, unknown>[] = [
+      ...primaryOrderContainers,
+      ...(orderSummaryRec ? [orderSummaryRec] : []),
+    ];
     const rawOrderRefKeys = [
       "orderId",
       "order_id",
       "taskId",
       "task_id",
     ] as const;
-    const hasOrderRefKey = rawOrderRefKeys.some(
-      (k) => k in orderObj || k in payload,
+    const hasOrderRefKey = allOrderRefContainers.some((c) =>
+      rawOrderRefKeys.some((k) => k in c),
     );
     const orderIdValues = Array.from(
       new Set(
-        [orderObj.orderId, orderObj.order_id, payload.orderId, payload.order_id]
+        allOrderRefContainers
+          .flatMap((c) => [c.orderId, c.order_id])
           .filter((v): v is string => typeof v === "string" && v.trim() !== "")
           .map((v) => v.trim()),
       ),
     );
     const taskIdValues = Array.from(
       new Set(
-        [orderObj.taskId, orderObj.task_id, payload.taskId, payload.task_id]
+        primaryOrderContainers
+          .flatMap((c) => [c.taskId, c.task_id])
           .filter((v): v is string => typeof v === "string" && v.trim() !== "")
           .map((v) => v.trim()),
       ),
@@ -3957,9 +4204,7 @@ function inspectStructuredPayloadObject(
     }
 
     const orderDriverIds: string[] = [];
-    for (const driverTarget of orderObj !== payload
-      ? [payload, orderObj]
-      : [payload]) {
+    for (const driverTarget of primaryOrderContainers) {
       if ("driverId" in driverTarget || "driver_id" in driverTarget) {
         if (
           "driverId" in driverTarget &&
@@ -3979,81 +4224,217 @@ function inspectStructuredPayloadObject(
       return "driver_id_mismatch";
     }
 
-    const explicitTaskStatusEntries: Array<{ raw: unknown; norm: string }> = [];
-    for (const key of TASK_ORDER_STATUS_KEYS) {
-      if (key in payload && payload[key] !== undefined) {
-        const raw = payload[key];
-        explicitTaskStatusEntries.push({
-          raw,
-          norm: typeof raw === "string" ? raw.trim().toLowerCase() : "",
-        });
+    const orderDomains = new Set<string>();
+    for (const c of primaryOrderContainers) {
+      if ("orderDomain" in c || "order_domain" in c) {
+        if (
+          "orderDomain" in c &&
+          "order_domain" in c &&
+          c.orderDomain !== c.order_domain
+        ) {
+          return "invalid_order_domain";
+        }
+        const rawDom = c.orderDomain ?? c.order_domain;
+        const normDom =
+          typeof rawDom === "string" ? rawDom.trim().toLowerCase() : "";
+        if (normDom !== "owned" && normDom !== "forwarded") {
+          return "invalid_order_domain";
+        }
+        orderDomains.add(normDom);
       }
     }
-    if (orderObj !== payload) {
-      for (const key of ["status", ...TASK_ORDER_STATUS_KEYS] as const) {
-        if (key in orderObj && orderObj[key] !== undefined) {
-          const raw = orderObj[key];
-          explicitTaskStatusEntries.push({
+    if (orderDomains.size > 1) {
+      return "invalid_order_domain";
+    }
+    const resolvedOrderDomain =
+      orderDomains.size === 1 ? Array.from(orderDomains)[0]! : null;
+    for (const c of primaryOrderContainers) {
+      if ("sourcePlatform" in c || "source_platform" in c) {
+        if (
+          "sourcePlatform" in c &&
+          "source_platform" in c &&
+          c.sourcePlatform !== c.source_platform
+        ) {
+          return "invalid_task_view_source";
+        }
+        const rawSp = c.sourcePlatform ?? c.source_platform;
+        if (
+          !isNonEmptyString(rawSp) ||
+          isPlaceholderValue(rawSp) ||
+          isSyntheticOrNonLiveSource(rawSp)
+        ) {
+          return "invalid_task_view_source";
+        }
+        if (
+          resolvedOrderDomain === "owned" &&
+          rawSp.trim().toLowerCase() !== "drts"
+        ) {
+          return "invalid_task_view_source";
+        }
+      }
+      if (
+        c.requiresReauth === true ||
+        c.requires_reauth === true ||
+        c.requiresManualFallback === true ||
+        c.requires_manual_fallback === true
+      ) {
+        return "invalid_task_view_state";
+      }
+    }
+
+    const taskStatusEntries: Array<{ raw: unknown; norm: string }> = [];
+    const orderStatusEntries: Array<{ raw: unknown; norm: string }> = [];
+    const localViewStatusEntries: Array<{ raw: unknown; norm: string }> = [];
+    for (const key of TASK_STATUS_KEYS) {
+      for (const c of [payload, ...(taskObj ? [taskObj] : [])]) {
+        if (key in c && c[key] !== undefined) {
+          const raw = c[key];
+          const entry = {
+            raw,
+            norm: typeof raw === "string" ? raw.trim().toLowerCase() : "",
+          };
+          taskStatusEntries.push(entry);
+          if (key === "localStatus" || key === "local_status") {
+            localViewStatusEntries.push(entry);
+          }
+        }
+      }
+    }
+    if (taskObj && "status" in taskObj && taskObj.status !== undefined) {
+      const raw = taskObj.status;
+      taskStatusEntries.push({
+        raw,
+        norm: typeof raw === "string" ? raw.trim().toLowerCase() : "",
+      });
+    }
+    for (const key of ORDER_STATUS_KEYS) {
+      for (const c of primaryOrderContainers) {
+        if (key in c && c[key] !== undefined) {
+          const raw = c[key];
+          orderStatusEntries.push({
             raw,
             norm: typeof raw === "string" ? raw.trim().toLowerCase() : "",
           });
         }
       }
     }
-    const acceptedTaskStatusSet = new Set<string>();
-    for (const entry of explicitTaskStatusEntries) {
+    if (orderRec && "status" in orderRec && orderRec.status !== undefined) {
+      const raw = orderRec.status;
+      orderStatusEntries.push({
+        raw,
+        norm: typeof raw === "string" ? raw.trim().toLowerCase() : "",
+      });
+    }
+
+    const topIsOwnedOrderRecord =
+      !options?.isAttachmentServerReadback &&
+      isOwnedOrderRecordLike(payload, normalizedTopStatus);
+    const acceptedProgressStatusSet = new Set<AcceptedDriverTaskStatus>();
+    for (const entry of taskStatusEntries) {
       if (ACCEPTED_DRIVER_TASK_STATUS_SET.has(entry.norm)) {
-        acceptedTaskStatusSet.add(entry.norm);
+        acceptedProgressStatusSet.add(entry.norm as AcceptedDriverTaskStatus);
       }
     }
-    if (ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedTopStatus)) {
-      acceptedTaskStatusSet.add(normalizedTopStatus);
+    for (const entry of orderStatusEntries) {
+      const mapped = normalizeAcceptedOrderStatusToTaskProgress(entry.norm);
+      if (mapped !== null) {
+        acceptedProgressStatusSet.add(mapped);
+      }
     }
-    if (acceptedTaskStatusSet.size > 1) {
+    if (topIsOwnedOrderRecord) {
+      const mappedTop =
+        normalizeAcceptedOrderStatusToTaskProgress(normalizedTopStatus);
+      if (mappedTop !== null) {
+        acceptedProgressStatusSet.add(mappedTop);
+      }
+    } else if (ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedTopStatus)) {
+      acceptedProgressStatusSet.add(
+        normalizedTopStatus as AcceptedDriverTaskStatus,
+      );
+    }
+    if (acceptedProgressStatusSet.size > 1) {
       return "conflicting_nested_task_status";
     }
-    const hasExplicitTaskStatus = explicitTaskStatusEntries.length > 0;
+
+    const hasExplicitStatus =
+      taskStatusEntries.length > 0 || orderStatusEntries.length > 0;
     const hasReceiptStatus = "status" in payload && rawTopStatus !== undefined;
-    const resolvedExplicitTaskStatus =
-      explicitTaskStatusEntries.find((e) => e.norm !== "")?.norm ?? "";
-    const normalizedOrderStatus =
-      resolvedExplicitTaskStatus || normalizedTopStatus;
+    const resolvedProgressStatus: string =
+      acceptedProgressStatusSet.size === 1
+        ? Array.from(acceptedProgressStatusSet)[0]!
+        : normalizedTopStatus;
+
+    for (const c of [payload, ...(taskObj ? [taskObj] : [])]) {
+      if ("driverActionState" in c || "driver_action_state" in c) {
+        if (
+          "driverActionState" in c &&
+          "driver_action_state" in c &&
+          c.driverActionState !== c.driver_action_state
+        ) {
+          return "invalid_task_view_state";
+        }
+        const rawDas = c.driverActionState ?? c.driver_action_state;
+        const normDas =
+          typeof rawDas === "string" ? rawDas.trim().toLowerCase() : "";
+        if (
+          !VALID_DRIVER_ACTION_STATES.has(normDas) ||
+          normDas === "action_required" ||
+          normDas === "read_only" ||
+          (scenario !== "order_accept_trip_navigation" && normDas === "blocked")
+        ) {
+          return "invalid_task_view_state";
+        }
+        if (resolvedOrderDomain !== "forwarded") {
+          for (const ls of localViewStatusEntries) {
+            if (
+              (ls.norm === "completed" && normDas !== "completed") ||
+              (ls.norm === "proof_pending" && normDas !== "blocked") ||
+              ((ls.norm === "accepted" ||
+                ls.norm === "enroute_pickup" ||
+                ls.norm === "arrived_pickup" ||
+                ls.norm === "on_trip") &&
+                normDas !== "in_progress")
+            ) {
+              return "invalid_task_view_state";
+            }
+          }
+        }
+      }
+    }
 
     if (
       !options?.isAttachmentServerReadback &&
       (field === "observed_server_or_recipient" ||
-        "task" in payload ||
-        "order" in payload) &&
+        taskObj !== null ||
+        orderRec !== null) &&
       !hasOrderRefKey &&
-      !hasExplicitTaskStatus &&
+      !hasExplicitStatus &&
       !hasReceiptStatus &&
-      !("proof" in orderObj) &&
-      !("photos" in orderObj) &&
-      !("proof" in payload) &&
-      !("photos" in payload)
+      !primaryOrderContainers.some((c) => "proof" in c || "photos" in c)
     ) {
       return "unrelated_or_incomplete_order_payload";
     }
 
-    const hasAcceptedAtKey =
-      "acceptedAt" in orderObj ||
-      "accepted_at" in orderObj ||
-      "accepted_at_utc" in orderObj ||
-      "acceptedAt" in payload ||
-      "accepted_at" in payload ||
-      "accepted_at_utc" in payload;
+    const collectFieldValues = (keys: readonly string[]): unknown[] => {
+      const vals: unknown[] = [];
+      for (const c of primaryOrderContainers) {
+        for (const k of keys) {
+          if (k in c && c[k] !== undefined) {
+            vals.push(c[k]);
+          }
+        }
+      }
+      return vals;
+    };
+
+    const acceptedCandidates = collectFieldValues([
+      "acceptedAt",
+      "accepted_at",
+      "accepted_at_utc",
+    ]);
     let parsedAcceptedUs: bigint | null = null;
-    if (hasAcceptedAtKey) {
-      const acceptedCandidates = [
-        orderObj.acceptedAt,
-        orderObj.accepted_at,
-        orderObj.accepted_at_utc,
-        payload.acceptedAt,
-        payload.accepted_at,
-        payload.accepted_at_utc,
-      ].filter((v) => v !== undefined);
+    if (acceptedCandidates.length > 0) {
       if (
-        acceptedCandidates.length === 0 ||
         acceptedCandidates.some((v) => typeof v !== "string") ||
         new Set(acceptedCandidates.map((v) => String(v).trim())).size > 1
       ) {
@@ -4078,29 +4459,47 @@ function inspectStructuredPayloadObject(
     }
 
     if (scenario === "order_accept_trip_navigation") {
+      const badTopStatus =
+        hasReceiptStatus &&
+        (topIsOwnedOrderRecord
+          ? !normalizedTopStatus ||
+            !ACCEPTED_OWNED_ORDER_STATUS_SET.has(normalizedTopStatus)
+          : !normalizedTopStatus ||
+            !ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedTopStatus));
       if (
-        explicitTaskStatusEntries.some(
+        taskStatusEntries.some(
           (e) => !e.norm || !ACCEPTED_DRIVER_TASK_STATUS_SET.has(e.norm),
         ) ||
-        (hasReceiptStatus &&
-          (!normalizedTopStatus ||
-            !ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedTopStatus)))
+        orderStatusEntries.some(
+          (e) => !e.norm || !ACCEPTED_OWNED_ORDER_STATUS_SET.has(e.norm),
+        ) ||
+        badTopStatus
       ) {
         return "order_not_accepted";
       }
     } else if (scenario === "proof_photo_capture_and_readback") {
+      const badTopStatus =
+        hasReceiptStatus &&
+        (normalizedTopStatus === "proof_pending" ||
+          (topIsOwnedOrderRecord
+            ? !ACCEPTED_OWNED_ORDER_STATUS_SET.has(normalizedTopStatus)
+            : !ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedTopStatus) &&
+              normalizedTopStatus !== "confirmed" &&
+              normalizedTopStatus !== "verified"));
       if (
-        explicitTaskStatusEntries.some(
+        taskStatusEntries.some(
           (e) =>
             !e.norm ||
             e.norm === "proof_pending" ||
             !ACCEPTED_DRIVER_TASK_STATUS_SET.has(e.norm),
         ) ||
-        (hasReceiptStatus &&
-          (normalizedTopStatus === "proof_pending" ||
-            (!ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedTopStatus) &&
-              normalizedTopStatus !== "confirmed" &&
-              normalizedTopStatus !== "verified")))
+        orderStatusEntries.some(
+          (e) =>
+            !e.norm ||
+            e.norm === "proof_pending" ||
+            !ACCEPTED_OWNED_ORDER_STATUS_SET.has(e.norm),
+        ) ||
+        badTopStatus
       ) {
         return "proof_not_completed";
       }
@@ -4119,11 +4518,9 @@ function inspectStructuredPayloadObject(
           }
         }
       }
-      const hasProofKey =
-        "proof" in orderObj ||
-        "photos" in orderObj ||
-        "proof" in payload ||
-        "photos" in payload;
+      const hasProofKey = primaryOrderContainers.some(
+        (c) => "proof" in c || "photos" in c,
+      );
       if (
         hasProofKey ||
         (!options?.isAttachmentServerReadback &&
@@ -4135,27 +4532,34 @@ function inspectStructuredPayloadObject(
         }
       }
     } else {
+      const badTopStatus =
+        hasReceiptStatus &&
+        (normalizedTopStatus === "proof_pending" ||
+          (topIsOwnedOrderRecord
+            ? !ACCEPTED_OWNED_ORDER_STATUS_SET.has(normalizedTopStatus)
+            : !ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedTopStatus) &&
+              normalizedTopStatus !== "confirmed" &&
+              normalizedTopStatus !== "verified"));
       if (
-        explicitTaskStatusEntries.some(
+        taskStatusEntries.some(
           (e) =>
             !e.norm ||
             e.norm === "proof_pending" ||
             !ACCEPTED_DRIVER_TASK_STATUS_SET.has(e.norm),
         ) ||
-        (hasReceiptStatus &&
-          (normalizedTopStatus === "proof_pending" ||
-            (!ACCEPTED_DRIVER_TASK_STATUS_SET.has(normalizedTopStatus) &&
-              normalizedTopStatus !== "confirmed" &&
-              normalizedTopStatus !== "verified")))
+        orderStatusEntries.some(
+          (e) =>
+            !e.norm ||
+            e.norm === "proof_pending" ||
+            !ACCEPTED_OWNED_ORDER_STATUS_SET.has(e.norm),
+        ) ||
+        badTopStatus
       ) {
         return "invalid_recovery_task_status";
       }
       if (
-        normalizedOrderStatus === "completed" &&
-        ("proof" in orderObj ||
-          "photos" in orderObj ||
-          "proof" in payload ||
-          "photos" in payload)
+        resolvedProgressStatus === "completed" &&
+        primaryOrderContainers.some((c) => "proof" in c || "photos" in c)
       ) {
         const proofIssue = validateStructuredProofPayload(orderObj, payload);
         if (proofIssue !== null) {
@@ -4164,23 +4568,23 @@ function inspectStructuredPayloadObject(
       }
     }
 
-    const hasCompletedAtKey =
-      "completedAt" in orderObj ||
-      "completed_at" in orderObj ||
-      "completed_at_utc" in orderObj ||
-      "completedAt" in payload ||
-      "completed_at" in payload ||
-      "completed_at_utc" in payload;
-    if (hasCompletedAtKey) {
-      const rawCompletedAt =
-        orderObj.completedAt ??
-        orderObj.completed_at ??
-        orderObj.completed_at_utc ??
-        payload.completedAt ??
-        payload.completed_at ??
-        payload.completed_at_utc;
-      if (normalizedOrderStatus === "completed") {
-        const completedAtUs = parseUtcTimestampUs(rawCompletedAt);
+    const completedCandidates = collectFieldValues([
+      "completedAt",
+      "completed_at",
+      "completed_at_utc",
+    ]);
+    let parsedCompletedAtUs: bigint | null = null;
+    if (completedCandidates.length > 0) {
+      const nonNullCompleted = completedCandidates.filter((v) => v !== null);
+      if (resolvedProgressStatus === "completed") {
+        if (
+          nonNullCompleted.length === 0 ||
+          nonNullCompleted.length !== completedCandidates.length ||
+          new Set(nonNullCompleted.map((v) => String(v).trim())).size > 1
+        ) {
+          return "invalid_completed_at";
+        }
+        const completedAtUs = parseUtcTimestampUs(nonNullCompleted[0]);
         if (
           completedAtUs === null ||
           !isTimestampInWindows(
@@ -4199,12 +4603,35 @@ function inspectStructuredPayloadObject(
         if (parsedAcceptedUs !== null && parsedAcceptedUs > completedAtUs) {
           return "invalid_accepted_at";
         }
-      } else if (
-        normalizedOrderStatus !== "" &&
-        rawCompletedAt !== undefined &&
-        rawCompletedAt !== null
-      ) {
+        parsedCompletedAtUs = completedAtUs;
+      } else if (resolvedProgressStatus !== "" && nonNullCompleted.length > 0) {
         return "invalid_completed_at";
+      }
+    }
+
+    const updatedCandidates = collectFieldValues(["updatedAt", "updated_at"]);
+    for (const rawUpdatedAt of updatedCandidates) {
+      const updatedAtUs = parseUtcTimestampUs(rawUpdatedAt);
+      if (
+        updatedAtUs === null ||
+        !isTimestampInWindows(
+          updatedAtUs,
+          scenario === "order_accept_trip_navigation" ? utcStartUs : null,
+          utcEndUs,
+          devWindowStartUs,
+          devWindowEndUs,
+        )
+      ) {
+        return "invalid_order_updated_at";
+      }
+      if (parsedAcceptedUs !== null && updatedAtUs < parsedAcceptedUs) {
+        return "invalid_order_updated_at";
+      }
+      if (parsedCompletedAtUs !== null && updatedAtUs < parsedCompletedAtUs) {
+        return "invalid_order_updated_at";
+      }
+      if (metaTsUs !== null && metaTsUs < updatedAtUs) {
+        return "invalid_api_meta_timestamp";
       }
     }
   } else if (scenario === "auth_and_keyboard_input") {
@@ -4924,6 +5351,12 @@ function inspectStructuredPayloadObject(
             (origTrigUs !== null && parsedCreatedAt < origTrigUs) ||
             (sosTimeline?.emittedUs != null &&
               parsedCreatedAt < sosTimeline.emittedUs) ||
+            (srvRecvUs !== null && parsedCreatedAt < srvRecvUs) ||
+            (sosTimeline?.ingestedUs != null &&
+              parsedCreatedAt < sosTimeline.ingestedUs) ||
+            (fleetConfirmedUs !== null && parsedCreatedAt > fleetConfirmedUs) ||
+            (sosTimeline?.ackedUs != null &&
+              parsedCreatedAt > sosTimeline.ackedUs) ||
             (sosTimeline?.settledUs != null &&
               parsedCreatedAt > sosTimeline.settledUs)
           ) {
@@ -4955,6 +5388,7 @@ function inspectStructuredPayloadObject(
 
     let ackByRef: string | null = null;
     let ackAtUs: bigint | null = null;
+    let eventUpdatedAtUs: bigint | null = null;
     if (
       !options?.isAttachmentServerReadback &&
       field === "observed_client" &&
@@ -5077,39 +5511,62 @@ function inspectStructuredPayloadObject(
           }
         }
       }
+    }
 
-      if (
-        "updatedAt" in sosObj ||
-        "updated_at" in sosObj ||
-        "updatedAt" in payload ||
-        "updated_at" in payload
-      ) {
-        const rawUpdatedAt =
-          sosObj.updatedAt ??
-          sosObj.updated_at ??
-          payload.updatedAt ??
-          payload.updated_at;
-        const updatedAtUs = parseUtcTimestampUs(rawUpdatedAt);
+    for (const container of sosObj !== payload
+      ? [payload, sosObj]
+      : [payload]) {
+      if ("updatedAt" in container || "updated_at" in container) {
         if (
-          updatedAtUs === null ||
-          !isTimestampInWindows(
-            updatedAtUs,
-            utcStartUs,
-            utcEndUs,
-            devWindowStartUs,
-            devWindowEndUs,
-          ) ||
-          (origTrigUs !== null && updatedAtUs < origTrigUs) ||
-          (sosTimeline?.emittedUs != null &&
-            updatedAtUs < sosTimeline.emittedUs) ||
-          (ackAtUs !== null && updatedAtUs < ackAtUs)
+          "updatedAt" in container &&
+          "updated_at" in container &&
+          container.updatedAt !== container.updated_at
         ) {
           return "sos_invalid_updated_at";
         }
-        if (metaTsUs !== null && metaTsUs < updatedAtUs) {
-          return "invalid_api_meta_timestamp";
+        const rawUpdatedAt = container.updatedAt ?? container.updated_at;
+        if (rawUpdatedAt !== undefined) {
+          const updatedAtUs = parseUtcTimestampUs(rawUpdatedAt);
+          if (
+            updatedAtUs === null ||
+            !isTimestampInWindows(
+              updatedAtUs,
+              utcStartUs,
+              utcEndUs,
+              devWindowStartUs,
+              devWindowEndUs,
+            ) ||
+            (origTrigUs !== null && updatedAtUs < origTrigUs) ||
+            (sosTimeline?.emittedUs != null &&
+              updatedAtUs < sosTimeline.emittedUs) ||
+            (srvRecvUs !== null && updatedAtUs < srvRecvUs) ||
+            (sosTimeline?.ingestedUs != null &&
+              updatedAtUs < sosTimeline.ingestedUs) ||
+            (fleetConfirmedUs !== null && updatedAtUs < fleetConfirmedUs) ||
+            (createdAtUs !== null && updatedAtUs < createdAtUs) ||
+            (ackAtUs !== null && updatedAtUs < ackAtUs) ||
+            (sosTimeline?.ackedUs != null && updatedAtUs < sosTimeline.ackedUs)
+          ) {
+            return "sos_invalid_updated_at";
+          }
+          if (metaTsUs !== null && metaTsUs < updatedAtUs) {
+            return "invalid_api_meta_timestamp";
+          }
+          if (eventUpdatedAtUs !== null && eventUpdatedAtUs !== updatedAtUs) {
+            return "sos_invalid_updated_at";
+          }
+          eventUpdatedAtUs = updatedAtUs;
         }
       }
+    }
+
+    if (
+      createdAtUs !== null &&
+      ((ackAtUs !== null && createdAtUs > ackAtUs) ||
+        (sosTimeline?.ackedUs != null && createdAtUs > sosTimeline.ackedUs) ||
+        (eventUpdatedAtUs !== null && createdAtUs > eventUpdatedAtUs))
+    ) {
+      return "sos_invalid_created_at";
     }
 
     if ("timeline" in payload && payload.timeline !== undefined) {
@@ -5188,7 +5645,8 @@ function inspectStructuredPayloadObject(
             devWindowEndUs,
           ) ||
           (origTrigUs !== null && occUs < origTrigUs) ||
-          (sosTimeline?.emittedUs != null && occUs < sosTimeline.emittedUs)
+          (sosTimeline?.emittedUs != null && occUs < sosTimeline.emittedUs) ||
+          (eventUpdatedAtUs !== null && occUs > eventUpdatedAtUs)
         ) {
           return "sos_timeline_timestamp_invalid";
         }
@@ -5209,7 +5667,8 @@ function inspectStructuredPayloadObject(
           ) ||
           (origTrigUs !== null && recUs < origTrigUs) ||
           (sosTimeline?.emittedUs != null && recUs < sosTimeline.emittedUs) ||
-          recUs < occUs
+          recUs < occUs ||
+          (eventUpdatedAtUs !== null && recUs > eventUpdatedAtUs)
         ) {
           return "sos_timeline_timestamp_invalid";
         }
@@ -5279,11 +5738,24 @@ function inspectStructuredPayloadObject(
             (srvRecvUs !== null && recUs < srvRecvUs) ||
             (sosTimeline?.ingestedUs != null &&
               recUs < sosTimeline.ingestedUs) ||
-            (sosTimeline?.settledUs != null && occUs > sosTimeline.settledUs) ||
-            (ackAtUs !== null && occUs > ackAtUs) ||
-            (sosTimeline?.ackedUs != null && occUs > sosTimeline.ackedUs)
+            (sosTimeline?.settledUs != null &&
+              (occUs > sosTimeline.settledUs ||
+                recUs > sosTimeline.settledUs)) ||
+            (ackAtUs !== null && (occUs > ackAtUs || recUs > ackAtUs)) ||
+            (sosTimeline?.ackedUs != null &&
+              (occUs > sosTimeline.ackedUs || recUs > sosTimeline.ackedUs))
           ) {
             return "sos_timeline_timestamp_invalid";
+          }
+          if ("actorType" in entry || "actor_type" in entry) {
+            const rawActorType = entry.actorType ?? entry.actor_type;
+            const normActorType =
+              typeof rawActorType === "string"
+                ? rawActorType.trim().toLowerCase()
+                : "";
+            if (normActorType !== "system") {
+              return "sos_timeline_incident_created_mismatch";
+            }
           }
         }
         if (evType === "duty_acknowledged") {
@@ -5295,7 +5767,8 @@ function inspectStructuredPayloadObject(
             (srvRecvUs !== null && occUs < srvRecvUs) ||
             (sosTimeline?.ingestedUs != null &&
               occUs < sosTimeline.ingestedUs) ||
-            (sosTimeline?.settledUs != null && occUs > sosTimeline.settledUs)
+            (sosTimeline?.settledUs != null &&
+              (occUs > sosTimeline.settledUs || recUs > sosTimeline.settledUs))
           ) {
             return "sos_timeline_timestamp_invalid";
           }
@@ -5305,12 +5778,25 @@ function inspectStructuredPayloadObject(
           if (sosTimeline?.ackedUs != null && occUs !== sosTimeline.ackedUs) {
             return "sos_timeline_ack_mismatch";
           }
-          const rawActorType = entry.actorType ?? entry.actor_type;
           if (
-            typeof rawActorType === "string" &&
-            rawActorType.trim().toLowerCase() === "driver"
+            "actorType" in entry &&
+            "actor_type" in entry &&
+            entry.actorType !== entry.actor_type
           ) {
             return "sos_timeline_ack_mismatch";
+          }
+          const rawActorType = entry.actorType ?? entry.actor_type;
+          const normActorType =
+            typeof rawActorType === "string"
+              ? rawActorType.trim().toLowerCase()
+              : "";
+          if (
+            rawActorType !== undefined ||
+            (field === "observed_server_or_recipient" && looksLikeTimelineEntry)
+          ) {
+            if (normActorType !== "ops") {
+              return "sos_timeline_ack_mismatch";
+            }
           }
           const rawActorId = entry.actorId ?? entry.actor_id;
           if (!isValidReferenceId(rawActorId)) {
@@ -5329,6 +5815,79 @@ function inspectStructuredPayloadObject(
             payloadAckBy.trim() !== ackByRef
           ) {
             return "sos_timeline_ack_mismatch";
+          }
+        }
+        if (
+          evType === "closed" ||
+          evType === "resolved" ||
+          evType === "investigation_started"
+        ) {
+          if (
+            (srvRecvUs !== null && (occUs < srvRecvUs || recUs < srvRecvUs)) ||
+            (sosTimeline?.ingestedUs != null &&
+              (occUs < sosTimeline.ingestedUs ||
+                recUs < sosTimeline.ingestedUs)) ||
+            (createdAtUs !== null &&
+              (occUs < createdAtUs || recUs < createdAtUs)) ||
+            (fleetConfirmedUs !== null &&
+              (occUs < fleetConfirmedUs || recUs < fleetConfirmedUs)) ||
+            (sosTimeline?.settledUs != null &&
+              (occUs > sosTimeline.settledUs || recUs > sosTimeline.settledUs))
+          ) {
+            return "sos_timeline_timestamp_invalid";
+          }
+          if (evType === "closed" || evType === "resolved") {
+            if (
+              (ackAtUs !== null && (occUs < ackAtUs || recUs < ackAtUs)) ||
+              (sosTimeline?.ackedUs != null &&
+                (occUs < sosTimeline.ackedUs || recUs < sosTimeline.ackedUs))
+            ) {
+              return "sos_timeline_timestamp_invalid";
+            }
+            if (
+              nestedPayload &&
+              ("incidentStatus" in nestedPayload ||
+                "incident_status" in nestedPayload)
+            ) {
+              if (
+                "incidentStatus" in nestedPayload &&
+                "incident_status" in nestedPayload &&
+                nestedPayload.incidentStatus !== nestedPayload.incident_status
+              ) {
+                return "sos_timeline_settlement_mismatch";
+              }
+              const rawIncStatus =
+                nestedPayload.incidentStatus ?? nestedPayload.incident_status;
+              const normIncStatus =
+                typeof rawIncStatus === "string"
+                  ? rawIncStatus.trim().toLowerCase()
+                  : "";
+              if (
+                (evType === "closed" && normIncStatus !== "closed") ||
+                (evType === "resolved" &&
+                  normIncStatus !== "resolved" &&
+                  normIncStatus !== "closed")
+              ) {
+                return "sos_timeline_settlement_mismatch";
+              }
+            }
+          }
+          if ("actorType" in entry || "actor_type" in entry) {
+            if (
+              "actorType" in entry &&
+              "actor_type" in entry &&
+              entry.actorType !== entry.actor_type
+            ) {
+              return "sos_timeline_settlement_mismatch";
+            }
+            const rawActorType = entry.actorType ?? entry.actor_type;
+            const normActorType =
+              typeof rawActorType === "string"
+                ? rawActorType.trim().toLowerCase()
+                : "";
+            if (normActorType !== "system" && normActorType !== "ops") {
+              return "sos_timeline_settlement_mismatch";
+            }
           }
         }
       }
@@ -5731,6 +6290,26 @@ function inspectStructuredObservation(
   }
 
   if (isRecord(parsedObs.root) && parsedObs.root !== parsedObs.payload) {
+    const rootFlagIssue = inspectNegativeOrNonPhysicalObjectFlags(
+      parsedObs.root,
+    );
+    if (rootFlagIssue !== null) {
+      return rootFlagIssue;
+    }
+    const rootDetailFlagIssue = inspectNegativeScenarioDetailFlags(
+      parsedObs.root,
+    );
+    if (rootDetailFlagIssue !== null) {
+      return rootDetailFlagIssue;
+    }
+    if (isRecord(parsedObs.root.meta)) {
+      const metaFlagIssue = inspectNegativeOrNonPhysicalObjectFlags(
+        parsedObs.root.meta,
+      );
+      if (metaFlagIssue !== null) {
+        return metaFlagIssue;
+      }
+    }
     const rootMetaMismatch = findScenarioBindingMetadataMismatch(
       parsedObs.root,
       {
@@ -9606,6 +10185,17 @@ export function evaluateLiveDriverEvidence(
     }>
   >();
   const srObservedAtByPlatformScenario = new Map<string, bigint>();
+  const seenClientObsByPlatform = new Map<
+    NativePlatform,
+    Map<string, LifecycleScenarioName>
+  >();
+  const seenServerObsByPlatform = new Map<
+    NativePlatform,
+    Map<
+      string,
+      { scenario: LifecycleScenarioName; isStructuredSameOrder: boolean }
+    >
+  >();
   const pushEventIds = new Set<string>();
   const sosEventIds = new Set<string>();
   const referencedFilesToCheck: Array<{
@@ -9924,6 +10514,99 @@ export function evaluateLiveDriverEvidence(
                 `${sPath}.${textField}`,
                 `Scenario ${compositeKey} field ${textField} indicates failed/incomplete state (${structuredIssue}).`,
               );
+            } else {
+              const trimmedObs = String(rec[textField]).trim();
+              const isStructuredObs = looksLikeStructuredJson(trimmedObs);
+              if (!isStructuredObs) {
+                const foreignScenario = findForeignScenarioMention(
+                  trimmedObs,
+                  scenarioName as LifecycleScenarioName,
+                );
+                if (foreignScenario !== null) {
+                  pushError(
+                    "CROSS_SCENARIO_OBSERVATION_MISMATCH",
+                    "background_offline_sos_evidence",
+                    `${sPath}.${textField}`,
+                    `Scenario ${compositeKey} field ${textField} references foreign scenario "${foreignScenario}" without matching current scenario evidence.`,
+                  );
+                } else if (
+                  !hasDistinguishableScenarioObservation(trimmedObs, {
+                    scenario: scenarioName as LifecycleScenarioName,
+                    expectedTaskRef: taskRef,
+                    isolatedSosRecipientRef,
+                  })
+                ) {
+                  unverifiedItems.push({
+                    code: "OBSERVATION_READBACK_UNDISTINGUISHABLE",
+                    gate: "background_offline_sos_evidence",
+                    path: `${sPath}.${textField}`,
+                    message: `Scenario ${compositeKey} field ${textField} lacks distinguishable scenario-specific readback or reference correlation.`,
+                    blocksLiveAcceptance: true,
+                  });
+                }
+              }
+              const normalizedObs = trimmedObs
+                .toLowerCase()
+                .replace(/\s+/g, " ");
+              if (textField === "observed_client") {
+                let platSeen = seenClientObsByPlatform.get(plat);
+                if (!platSeen) {
+                  platSeen = new Map<string, LifecycleScenarioName>();
+                  seenClientObsByPlatform.set(plat, platSeen);
+                }
+                const prevScenario = platSeen.get(normalizedObs);
+                if (
+                  prevScenario !== undefined &&
+                  prevScenario !== (scenarioName as LifecycleScenarioName)
+                ) {
+                  pushError(
+                    "REUSED_SCENARIO_OBSERVATION",
+                    "background_offline_sos_evidence",
+                    `${sPath}.${textField}`,
+                    `Scenario ${compositeKey} field ${textField} reuses the exact observation from "${prevScenario}".`,
+                  );
+                } else if (prevScenario === undefined) {
+                  platSeen.set(
+                    normalizedObs,
+                    scenarioName as LifecycleScenarioName,
+                  );
+                }
+              } else {
+                const isStructuredSameOrder =
+                  SAME_ORDER_RECOVERY_OR_PROOF_SCENARIOS.has(
+                    scenarioName as LifecycleScenarioName,
+                  ) && isStructuredObs;
+                let platSeen = seenServerObsByPlatform.get(plat);
+                if (!platSeen) {
+                  platSeen = new Map<
+                    string,
+                    {
+                      scenario: LifecycleScenarioName;
+                      isStructuredSameOrder: boolean;
+                    }
+                  >();
+                  seenServerObsByPlatform.set(plat, platSeen);
+                }
+                const prevEntry = platSeen.get(normalizedObs);
+                if (
+                  prevEntry !== undefined &&
+                  prevEntry.scenario !==
+                    (scenarioName as LifecycleScenarioName) &&
+                  !(isStructuredSameOrder && prevEntry.isStructuredSameOrder)
+                ) {
+                  pushError(
+                    "REUSED_SCENARIO_OBSERVATION",
+                    "background_offline_sos_evidence",
+                    `${sPath}.${textField}`,
+                    `Scenario ${compositeKey} field ${textField} reuses the exact observation from "${prevEntry.scenario}".`,
+                  );
+                } else if (prevEntry === undefined) {
+                  platSeen.set(normalizedObs, {
+                    scenario: scenarioName as LifecycleScenarioName,
+                    isStructuredSameOrder,
+                  });
+                }
+              }
             }
           }
         }
@@ -11667,6 +12350,12 @@ export function evaluateLiveDriverEvidence(
                 srAtUs,
                 { isAttachmentServerReadback: true },
               );
+              const srMetaFlagIssue = isRecord(sr.meta)
+                ? inspectNegativeOrNonPhysicalObjectFlags(sr.meta)
+                : null;
+              if (srMetaFlagIssue !== null) {
+                mismatches.push(`server_readback(${srMetaFlagIssue})`);
+              }
               const srDataIssue = hasUnwrappedSrData
                 ? inspectStructuredPayloadObject(
                     srEnvelope.payload,
