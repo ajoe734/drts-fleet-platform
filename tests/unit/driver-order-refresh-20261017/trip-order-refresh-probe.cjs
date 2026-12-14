@@ -396,6 +396,14 @@ globalThis.fetch = async (url, options) => {
               driverActionState: "action_required",
               allowedActions:
                 scenario === "not-allowed" ? ["accept"] : ["accept", "reject"],
+              ...(scenario === "auto-forwarded-result"
+                ? {
+                    availableActions: [
+                      { action: "accept", enabled: true, riskLevel: "low" },
+                      { action: "reject", enabled: true, riskLevel: "medium" },
+                    ],
+                  }
+                : {}),
               routeLocked: false,
               fareAuthority: "drts",
               settlementAuthority: "drts",
@@ -440,6 +448,15 @@ async function press(r, label) {
   assert.equal(b.props.disabled, false);
   await act(async () => {
     b.props.onPress();
+  });
+}
+// Owned completion now opens a confirm modal before submitting.
+async function pressComplete(r) {
+  await press(r, "完成行程");
+  const confirm = button(r, "確認完成");
+  assert.equal(confirm.props.disabled, false);
+  await act(async () => {
+    confirm.props.onPress();
   });
 }
 async function tick() {
@@ -582,7 +599,7 @@ async function tick() {
         pauseNextTask = true;
         await trigger();
         assert.equal(pendingTaskResponses.length, 1);
-        await press(r, "完成行程");
+        await pressComplete(r);
         assert.equal(
           typeof releaseComplete,
           "function",

@@ -278,6 +278,7 @@ function createHarness(initial: DriverTaskRecord[], requestedTaskId?: string) {
     "@drts/contracts": contracts,
     "react-native": {
       ActivityIndicator: Box,
+      Modal: Box,
       Image: Box,
       ScrollView: Box,
       Pressable,
@@ -498,6 +499,7 @@ describe("Driver selected task custody through normal screens and SDK", () => {
       expect(screen.getByRole("button", { name: "完成行程" })).toBeTruthy(),
     );
     fireEvent.click(screen.getByRole("button", { name: "完成行程" }));
+    fireEvent.click(await screen.findByRole("button", { name: "確認完成" }));
     await waitFor(() =>
       expect(
         h.requests
@@ -559,7 +561,8 @@ describe("Driver selected task custody through normal screens and SDK", () => {
     expect(screen.queryByRole("button", { name: "完成行程" })).toBeNull();
     expect(
       h.requests.some(
-        (request) => request.pathname === "/api/orders/order-forwarded-closed",
+        (request) =>
+          request.pathname === "/api/driver/tasks/forwarded-closed/order",
       ),
     ).toBe(true);
     expect(h.requests.some((request) => request.method === "POST")).toBe(false);
