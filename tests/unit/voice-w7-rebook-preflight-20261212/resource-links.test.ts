@@ -13,20 +13,24 @@ import { fixture } from "./fixture";
 function linkReader(h: ReturnType<typeof fixture>) {
   h.repo.listCallResourceLinks =
     VoiceBookingRepository.prototype.listCallResourceLinks;
-  const query = vi.fn(async (_sql: string, _values?: readonly unknown[]) => ({
-    rows: [
-      {
-        link_id: "link",
-        voice_session_id: h.session.voiceSessionId,
-        call_id: h.session.callId,
-        intent_id: null,
-        resource_type: "order",
-        resource_ref: h.order.orderId,
-        ownership_source: "receipt_bound",
-        created_at: new Date(),
-      },
-    ],
-  }));
+  const query = vi.fn(async (sql: string, values?: readonly unknown[]) => {
+    expect(sql).toContain("FROM voice.call_resource_link");
+    expect(values?.[0]).toBe(h.session.voiceSessionId);
+    return {
+      rows: [
+        {
+          link_id: "link",
+          voice_session_id: h.session.voiceSessionId,
+          call_id: h.session.callId,
+          intent_id: null,
+          resource_type: "order",
+          resource_ref: h.order.orderId,
+          ownership_source: "receipt_bound",
+          created_at: new Date(),
+        },
+      ],
+    };
+  });
   return { query, tx: { query } as unknown as VoiceQueryExecutor };
 }
 
