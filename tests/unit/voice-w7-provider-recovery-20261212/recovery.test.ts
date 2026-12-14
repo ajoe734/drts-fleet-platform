@@ -1273,3 +1273,35 @@ it("VA-R06 A never falls back to the initial admission after active media", asyn
   expect(f.adapter.isTerminated()).toBe(true);
   expect(f.wires).toHaveLength(2);
 });
+
+it.each([
+  ["booking", "create_booking"],
+  ["booking_cancel", "cancel_booking"],
+  ["booking_change", "change_booking"],
+  ["customer_case", "append_customer_case"],
+  ["customer_case", "create_customer_case"],
+  ["refund", "execute_policy_refund"],
+  ["refund", "submit_refund_review"],
+  ["callback", "schedule_callback"],
+])("VA-R06 C correlates %s with %s", async (kind, effect) => {
+  const f = await setup();
+  for (const task of f.snapshot.content.tasks) task.kind = kind!;
+  f.statusOverride.effect = effect;
+  const next = await drop(f);
+  next.ready();
+  await tick();
+  expect(f.route.isConnected()).toBe(true);
+});
+
+it.each([undefined, null, "unrecognized"])(
+  "VA-R06 C closes on invalid effect %s",
+  async (effect) => {
+    const f = await setup();
+    f.statusOverride.effect = effect;
+    const next = await drop(f);
+    next.ready();
+    await tick();
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(next.sent).toHaveLength(1);
+  },
+);

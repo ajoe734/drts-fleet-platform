@@ -19,6 +19,21 @@ import {
 } from "./voice-api-client";
 
 type Session = GetSessionResult["session"];
+type Task = NonNullable<VoiceDialogueSnapshotContent["tasks"]>[number];
+
+const taskEffects: Record<Task["kind"], readonly string[]> = {
+  booking: ["create_booking"],
+  booking_change: ["change_booking"],
+  booking_cancel: ["cancel_booking"],
+  customer_case: ["create_customer_case", "append_customer_case"],
+  refund: ["execute_policy_refund", "submit_refund_review"],
+  callback: ["schedule_callback"],
+  inquiry: [],
+};
+
+function matchesEffect(kind: Task["kind"], effect: unknown): effect is string {
+  return typeof effect === "string" && taskEffects[kind].includes(effect);
+}
 
 export interface NativeProviderRecoveryOptions {
   api: Pick<
@@ -459,7 +474,7 @@ export class NativeProviderRecovery {
 }
 
 function checkOperation(
-  task: NonNullable<VoiceDialogueSnapshotContent["tasks"]>[number],
+  task: Task,
   executionRef: string,
   result: VoiceToolExecutionResult,
 ) {
@@ -470,6 +485,7 @@ function checkOperation(
       result.correlation_ref === executionRef &&
       result.data.operation_ref === task.operationRef &&
       result.data.task_ref === task.taskRef &&
+      matchesEffect(task.kind, result.data.effect) &&
       typeof status === "string" &&
       (resource_ref == null || validRef(resource_ref)),
   );
