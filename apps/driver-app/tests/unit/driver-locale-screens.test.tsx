@@ -951,6 +951,15 @@ describe("normal Driver committed bilingual presentation", () => {
           sourcePlatform: "fixture-platform",
           localStatus: "broadcasted",
           allowedActions: ["accept", "reject"],
+          availableActions: [
+            { action: "accept", enabled: true, riskLevel: "low" },
+            {
+              action: "reject",
+              enabled: true,
+              riskLevel: "medium",
+              requiresReason: false,
+            },
+          ],
           driverActionState: "action_required",
           routeLocked: false,
         },
@@ -1004,6 +1013,71 @@ describe("normal Driver committed bilingual presentation", () => {
       ]);
       await flush();
       expect(ports.forwardedAccept).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ["missing availableActions", undefined],
+    [
+      "disabled accept action descriptor",
+      [
+        {
+          action: "accept",
+          enabled: false,
+          riskLevel: "low",
+          disabledReasonCode: "MATCHING_SUPPRESSED",
+        },
+        {
+          action: "reject",
+          enabled: true,
+          riskLevel: "medium",
+          requiresReason: false,
+        },
+      ],
+    ],
+  ] as const)(
+    "does not enable or invoke forwarded accept when backend has %s despite legacy allowedActions",
+    async (_label, availableActions) => {
+      const { task, order } = routeFixture("pending_acceptance");
+      ports.overrides.set("listDriverTasks", async () => [
+        { ...task, sourcePlatform: "fixture-platform", waypoints: [] },
+      ]);
+      ports.overrides.set("listUnifiedDriverTasks", async () => [
+        {
+          taskId: task.taskId,
+          orderId: task.orderId,
+          orderDomain: "forwarded",
+          sourcePlatform: "fixture-platform",
+          localStatus: "broadcasted",
+          allowedActions: ["accept", "reject"],
+          ...(availableActions !== undefined ? { availableActions } : {}),
+          driverActionState: "action_required",
+          routeLocked: false,
+        },
+      ]);
+      ports.overrides.set("getOrder", async () => ({
+        ...order,
+        orderDomain: "forwarded",
+      }));
+
+      const renderer = await mount(Trip);
+      const acceptButtons = renderer.root.findAll(
+        (node) =>
+          (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+          buttonText(node).includes("接受"),
+      );
+      expect(acceptButtons.length).toBeGreaterThan(0);
+      for (const button of acceptButtons) {
+        expect(button.props.disabled).toBe(true);
+        const handler = button.props.onPress;
+        if (typeof handler === "function") {
+          await act(async () => {
+            void handler();
+          });
+          await flush();
+        }
+      }
+      expect(ports.forwardedAccept).not.toHaveBeenCalled();
     },
   );
 

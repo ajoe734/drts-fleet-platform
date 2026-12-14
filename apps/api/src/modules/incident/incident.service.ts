@@ -2231,11 +2231,9 @@ export class IncidentService implements OnModuleInit {
       incident,
       suppression,
     );
-    const {
-      opsInstructions: _prevOpsInstructions,
-      availableActions: _prevAvailableActions,
-      ...restIncident
-    } = incident;
+    const restIncident: IncidentRecord = { ...incident };
+    delete restIncident.opsInstructions;
+    delete restIncident.availableActions;
     return {
       ...restIncident,
       serviceRecoveryActions: recoveryActions,

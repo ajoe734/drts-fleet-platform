@@ -195,6 +195,15 @@ const FORWARDED_TASK = {
   localStatus: "pending_acceptance",
   driverActionState: "action_required",
   allowedActions: ["accept", "reject"],
+  availableActions: [
+    { action: "accept", enabled: true, riskLevel: "low" as const },
+    {
+      action: "reject",
+      enabled: true,
+      riskLevel: "medium" as const,
+      requiresReason: false,
+    },
+  ],
   routeLocked: true,
   fareAuthority: "external_platform",
   settlementAuthority: "external_platform",
@@ -363,4 +372,43 @@ describe("driver jobs screen keeps the last list while offline", () => {
     expect(visible(renderer)).not.toContain(FORWARDED_TASK.taskId);
     expect(visible(renderer)).not.toContain("目前離線");
   });
+
+  it.each([
+    ["missing availableActions", undefined],
+    [
+      "disabled accept action descriptor",
+      [
+        {
+          action: "accept" as const,
+          enabled: false,
+          riskLevel: "low" as const,
+          disabledReasonCode: "MATCHING_SUPPRESSED",
+        },
+        {
+          action: "reject" as const,
+          enabled: true,
+          riskLevel: "medium" as const,
+          requiresReason: false,
+        },
+      ],
+    ],
+  ] as const)(
+    "does not display or send forwarded accept when backend has %s despite legacy allowedActions",
+    async (_label, availableActions) => {
+      const taskWithoutAccept = {
+        ...structuredClone(FORWARDED_TASK),
+        allowedActions: ["accept", "reject"],
+        availableActions,
+      };
+      ports.overrides.set("listUnifiedDriverTasks", async () => [
+        taskWithoutAccept,
+      ]);
+
+      const renderer = await mount();
+
+      expect(visible(renderer)).toContain(FORWARDED_TASK.taskId);
+      expect(findButton(renderer, "接受平台訂單")).toBeUndefined();
+      expect(ports.forwardedAccept).not.toHaveBeenCalled();
+    },
+  );
 });

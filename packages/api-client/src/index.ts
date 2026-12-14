@@ -123,8 +123,6 @@ import type {
   DriverLocationHeartbeatBatchRequest,
   DriverLocationHeartbeatBatchResponse,
   DriverLocationSnapshot,
-  DriverMatchingSuppression,
-  DriverOpsInstruction,
   DriverDepartTaskCommand,
   DriverFeePlanRecord,
   DriverFleetAffiliationRecord,

@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
+import type { DriverMatchingSuppression } from "@drts/contracts";
+
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
+import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { ForwarderController } from "../../src/modules/forwarder/forwarder.controller";
 
 function driverIdentity(driverId: string): BootstrapRequestIdentity {
@@ -98,8 +101,18 @@ describe("ForwarderController", () => {
             taskId: "task-001",
             orderId: "task-001",
             orderDomain: "forwarded",
+            availableActions: [],
+            opsInstructions: [],
           },
         ],
+        refresh: {
+          generatedAt: expect.any(String),
+          staleAfterMs: 5000,
+          dataFreshness: "fresh",
+          source: "live",
+        },
+        opsInstructions: [],
+        matchingSuppressions: [],
       },
       meta: {
         requestId: "req-driver-task-views-001",
@@ -232,6 +245,8 @@ describe("ForwarderController", () => {
           taskId: "FWD-accept-001",
           orderDomain: "forwarded",
           allowedActions: [],
+          availableActions: [],
+          opsInstructions: [],
         },
         managementCorrelationIds: {
           mirrorOrderId: "FWD-accept-001",
@@ -292,5 +307,276 @@ describe("ForwarderController", () => {
         timestamp: expect.any(String),
       },
     });
+  });
+
+  it("emits formal refresh, opsInstructions, matchingSuppressions, availableActions, and actionReceipt when registry and audit services are wired", async () => {
+    const activeSuppression: DriverMatchingSuppression = {
+      suppressionId: "incident:INC-FWD-001",
+      driverId: "driver-suppressed-001",
+      platformCode: null,
+      serviceBucket: null,
+      reason: "incident_hold",
+      reasonMessage: "Active incident hold",
+      status: "active",
+      createdAt: "2026-12-14T00:00:00.000Z",
+      releasedAt: null,
+      createdByActorId: "ops-01",
+      expiresAt: "2026-12-15T00:00:00.000Z",
+      releaseAction: null,
+      auditId: "aud-sup-001",
+    };
+    const auditNotificationService = new AuditNotificationService();
+    const regulatoryRegistryService = {
+      prepareMatchingSuppressions: vi.fn(async () => undefined),
+      getPublicMatchingSuppressions: vi.fn(() => [activeSuppression]),
+    };
+    const forwarderService = {
+      listDriverTaskViewsForRead: vi.fn(() => [
+        {
+          taskId: "FWD-sup-001",
+          orderId: "FWD-sup-001",
+          orderDomain: "forwarded",
+          localStatus: "broadcasted",
+          allowedActions: ["accept", "reject", "start", "complete"],
+          requiresManualFallback: false,
+          requiresReauth: false,
+          blockingReason: null,
+        },
+      ]),
+      acceptForwardedOrder: vi.fn(async () => ({
+        action: "accept",
+        outcome: "accept_pending",
+        driverMessage: "已送出接單，平台確認前請先不要出發。",
+        taskView: {
+          taskId: "FWD-sup-001",
+          orderDomain: "forwarded",
+          localStatus: "broadcasted",
+          allowedActions: ["accept", "reject"],
+          requiresManualFallback: false,
+          requiresReauth: false,
+          blockingReason: null,
+        },
+        managementCorrelationIds: {
+          mirrorOrderId: "FWD-sup-001",
+          reconciliationJobId: null,
+        },
+      })),
+      rejectForwardedOrder: vi.fn(() => ({
+        action: "reject",
+        outcome: "rejected",
+        driverMessage: "已婉拒這筆訂單。",
+        taskView: null,
+        managementCorrelationIds: {
+          mirrorOrderId: "FWD-sup-001",
+          reconciliationJobId: null,
+        },
+      })),
+    };
+    const controller = new ForwarderController(
+      forwarderService as never,
+      auditNotificationService,
+      regulatoryRegistryService as never,
+    );
+
+    const listResponse = await controller.listDriverTaskViews(
+      driverIdentity("driver-suppressed-001"),
+      undefined,
+      "req-sup-list-001",
+    );
+
+    expect(
+      regulatoryRegistryService.prepareMatchingSuppressions,
+    ).toHaveBeenCalledWith("driver-suppressed-001");
+    expect(listResponse).toEqual({
+      data: {
+        items: [
+          {
+            taskId: "FWD-sup-001",
+            orderId: "FWD-sup-001",
+            orderDomain: "forwarded",
+            localStatus: "broadcasted",
+            allowedActions: ["accept", "reject", "start", "complete"],
+            requiresManualFallback: false,
+            requiresReauth: false,
+            blockingReason: null,
+            availableActions: [
+              {
+                action: "accept",
+                enabled: false,
+                riskLevel: "low",
+                disabledReasonCode: "MATCHING_SUPPRESSED",
+              },
+              {
+                action: "reject",
+                enabled: true,
+                riskLevel: "medium",
+                requiresReason: false,
+              },
+            ],
+            opsInstructions: [
+              {
+                instructionId: "inst:suppression:incident:INC-FWD-001",
+                kind: "incident_hold",
+                severity: "critical",
+                title: "Incident matching hold active",
+                message: "Active incident hold",
+                driverId: "driver-suppressed-001",
+                platformCode: null,
+                effectiveAt: "2026-12-14T00:00:00.000Z",
+                expiresAt: "2026-12-15T00:00:00.000Z",
+                availableActions: [],
+              },
+            ],
+          },
+        ],
+        refresh: {
+          generatedAt: expect.any(String),
+          staleAfterMs: 5000,
+          dataFreshness: "fresh",
+          source: "live",
+        },
+        opsInstructions: [
+          {
+            instructionId: "inst:suppression:incident:INC-FWD-001",
+            kind: "incident_hold",
+            severity: "critical",
+            title: "Incident matching hold active",
+            message: "Active incident hold",
+            driverId: "driver-suppressed-001",
+            platformCode: null,
+            effectiveAt: "2026-12-14T00:00:00.000Z",
+            expiresAt: "2026-12-15T00:00:00.000Z",
+            availableActions: [],
+          },
+        ],
+        matchingSuppressions: [activeSuppression],
+      },
+      meta: {
+        requestId: "req-sup-list-001",
+        timestamp: expect.any(String),
+      },
+    });
+
+    const acceptResponse = await controller.acceptForwardedOrder(
+      "FWD-sup-001",
+      driverIdentity("driver-suppressed-001"),
+      {},
+      "req-sup-accept-001",
+    );
+    expect(acceptResponse).toEqual({
+      data: {
+        action: "accept",
+        outcome: "accept_pending",
+        driverMessage: "已送出接單，平台確認前請先不要出發。",
+        taskView: {
+          taskId: "FWD-sup-001",
+          orderDomain: "forwarded",
+          localStatus: "broadcasted",
+          allowedActions: ["accept", "reject"],
+          requiresManualFallback: false,
+          requiresReauth: false,
+          blockingReason: null,
+          availableActions: [
+            {
+              action: "accept",
+              enabled: false,
+              riskLevel: "low",
+              disabledReasonCode: "MATCHING_SUPPRESSED",
+            },
+            {
+              action: "reject",
+              enabled: true,
+              riskLevel: "medium",
+              requiresReason: false,
+            },
+          ],
+          opsInstructions: [
+            {
+              instructionId: "inst:suppression:incident:INC-FWD-001",
+              kind: "incident_hold",
+              severity: "critical",
+              title: "Incident matching hold active",
+              message: "Active incident hold",
+              driverId: "driver-suppressed-001",
+              platformCode: null,
+              effectiveAt: "2026-12-14T00:00:00.000Z",
+              expiresAt: "2026-12-15T00:00:00.000Z",
+              availableActions: [],
+            },
+          ],
+        },
+        managementCorrelationIds: {
+          mirrorOrderId: "FWD-sup-001",
+          reconciliationJobId: null,
+        },
+        actionReceipt: {
+          actionId: "req-sup-accept-001",
+          auditId: expect.any(String),
+          status: "accepted",
+          resourceType: "forwarded_order",
+          resourceId: "FWD-sup-001",
+          message: "已送出接單，平台確認前請先不要出發。",
+          requestId: "req-sup-accept-001",
+          actorId: "driver-suppressed-001",
+          actorType: "system",
+          tenantId: null,
+          actionName: "driver_accept_forwarded_order",
+          createdAt: expect.any(String),
+        },
+      },
+      meta: {
+        requestId: "req-sup-accept-001",
+        timestamp: expect.any(String),
+      },
+    });
+
+    const rejectResponse = await controller.rejectForwardedOrder(
+      "FWD-sup-001",
+      driverIdentity("driver-suppressed-001"),
+      { reason: "Blocked" },
+      "req-sup-reject-001",
+    );
+    expect(rejectResponse).toEqual({
+      data: {
+        action: "reject",
+        outcome: "rejected",
+        driverMessage: "已婉拒這筆訂單。",
+        taskView: null,
+        managementCorrelationIds: {
+          mirrorOrderId: "FWD-sup-001",
+          reconciliationJobId: null,
+        },
+        actionReceipt: {
+          actionId: "req-sup-reject-001",
+          auditId: expect.any(String),
+          status: "completed",
+          resourceType: "forwarded_order",
+          resourceId: "FWD-sup-001",
+          message: "已婉拒這筆訂單。",
+          requestId: "req-sup-reject-001",
+          actorId: "driver-suppressed-001",
+          actorType: "system",
+          tenantId: null,
+          actionName: "driver_reject_forwarded_order",
+          createdAt: expect.any(String),
+        },
+      },
+      meta: {
+        requestId: "req-sup-reject-001",
+        timestamp: expect.any(String),
+      },
+    });
+
+    const recordedAuditIds = new Set(
+      auditNotificationService
+        .listAuditLogs()
+        .map((entry) => entry.auditId),
+    );
+    expect(
+      recordedAuditIds.has(acceptResponse.data.actionReceipt!.auditId),
+    ).toBe(true);
+    expect(
+      recordedAuditIds.has(rejectResponse.data.actionReceipt!.auditId),
+    ).toBe(true);
   });
 });
