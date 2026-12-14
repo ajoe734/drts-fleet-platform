@@ -32295,6 +32295,133 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         }
       }, 120_000);
 
+      it("Round-44: API data does not hide same-layer SOS receipts or contradictory fields", () => {
+        const bundle = makeValidBundle();
+        const f = makeFixturesR37().find((item) => item.idx === 18)!;
+        const b = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
+        const d = b.data as Record<string, unknown>;
+        const ev = d.event as Record<string, unknown>;
+        const receipt = {
+          sos_event_id: ev.sos_event_id,
+          incident_id: ev.incident_id,
+          client_event_id: ev.client_event_id,
+          event_no: ev.event_no,
+          duplicate: false,
+          server_received_at: ev.server_received_at,
+          fleet_report_confirmed_at: ev.fleet_report_confirmed_at,
+        };
+        for (const key of ["result", "payload"]) {
+          const run = (extra: Record<string, unknown>) =>
+            placeServerContainerR37(
+              18,
+              f.detailKey,
+              "sr",
+              false,
+              bundle.scenarios[18]!.observed_client,
+              { [key]: { ...b, ...extra } },
+            );
+          expect(run({ receipt }).errors).toEqual([]);
+          for (const field of Object.keys(receipt)) {
+            const broken = { ...receipt } as Record<string, unknown>;
+            delete broken[field];
+            expect(
+              run({ receipt: broken }).liveAcceptanceEligible,
+              `${key}/${field}`,
+            ).toBe(false);
+          }
+          for (const extra of [
+            { event: { ...ev, status: "submitted" } },
+            { event: null },
+            { timeline: [] },
+          ])
+            expect(
+              run(extra).liveAcceptanceEligible,
+              `${key}/${JSON.stringify(extra)}`,
+            ).toBe(false);
+        }
+      }, 180_000);
+
+      it("Round-44: complete SOS DL label values are masked, including quoted ID prefixes", () => {
+        for (const raw of [
+          'Driver\n"TEST-DRIVER-01" Person',
+          "Reported by\n{Sample} Person",
+          "駕駛\n「TEST-DRIVER-01」名甲",
+          "回報來源\n{測試}名甲",
+          "Driver\nSample “Tester” Person",
+          "駕駛\n虛構「測試」名甲",
+          "位置\n試驗「測試」地址甲",
+          'Location\n"Sample" ROAD-001',
+        ]) {
+          expect(detectSensitiveDataLeaks(raw).length, raw).toBeGreaterThan(0);
+          const declared = runRound9Case((b) => {
+            b.unverifiedDeclarations = [
+              {
+                gate: "background_offline_sos_evidence",
+                code: "CUSTOM_CHECK",
+                path: "$.scenarios[18]",
+                message: raw,
+                blocksLiveAcceptance: true,
+              },
+            ];
+          });
+          for (const rendered of [
+            redactDriverEvidenceText(raw),
+            JSON.stringify(redactDriverEvidenceObject({ note: raw })),
+            JSON.stringify(declared.errors),
+            JSON.stringify(declared.unverifiedItems),
+            formatEvaluationFailureSummary(declared),
+          ]) {
+            expect(rendered, raw).not.toMatch(/Person|名甲|地址甲|ROAD-001/);
+          }
+          for (const field of [
+            "observed_client",
+            "observed_server_or_recipient",
+          ] as const) {
+            const bad = runRound9Case((b) => {
+              b.scenarios[18]![field] += `\n${raw}`;
+            });
+            expect(bad.liveAcceptanceEligible, `${field}/${raw}`).toBe(false);
+          }
+          const attached = runRound9Case(undefined, (i, attachment) => {
+            if (i !== 18) return false;
+            attachment.note = raw;
+            return true;
+          });
+          expect(attached.liveAcceptanceEligible, raw).toBe(false);
+        }
+        expect(detectSensitiveDataLeaks("Driver\nTEST-DRIVER-01")).toEqual([]);
+        expect(detectSensitiveDataLeaks("Driver\n[REDACTED]")).toEqual([]);
+      });
+
+      it("Round-44: unwrapped paired task/order client cannot be reused as task readback", () => {
+        const bundle = makeValidBundle();
+        const f = makeFixturesR37().find((item) => item.idx === 6)!;
+        const pair = makeRichOrderTask();
+        const b = toSnakeCaseApiEnvelope(pair.task, f.origUuid, f.ts);
+        const task = b.data as Record<string, unknown>;
+        for (const placement of [
+          "row_root",
+          "att_root",
+          "detail",
+          "sr",
+        ] as const) {
+          for (const server of [task, { task }]) {
+            const result = placeServerContainerR37(
+              6,
+              f.detailKey,
+              placement,
+              false,
+              `${bundle.scenarios[6]!.observed_client}\n${JSON.stringify(pair)}`,
+              server,
+            );
+            expect(
+              result.errors.map((e) => e.code),
+              `${placement}/${JSON.stringify(server).slice(0, 80)}`,
+            ).toContain("REUSED_SCENARIO_OBSERVATION");
+          }
+        }
+      }, 180_000);
+
       it("Round-43: nested SOS receipts require all submission fields and complete records cannot be empty", () => {
         const bundle = makeValidBundle();
         const f = makeFixturesR37().find((item) => item.idx === 18)!;

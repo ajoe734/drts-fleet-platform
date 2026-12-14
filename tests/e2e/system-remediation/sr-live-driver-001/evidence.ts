@@ -2705,30 +2705,17 @@ function findSosRecipientInlineLabelSpans(
     }
     const rest = text.slice(valStart);
     if (
-      /^\\?\{/.test(rest) ||
-      (rest.startsWith("[") &&
-        !REDACTED_TOKEN_AT_START_REGEX.test(rest) &&
-        findBalancedBracketEnd(text, valStart) !== -1)
+      rest.startsWith("[") &&
+      !REDACTED_TOKEN_AT_START_REGEX.test(rest) &&
+      findBalancedBracketEnd(text, valStart) !== -1
     ) {
       continue;
     }
-    let spanStart = valStart;
+    const spanStart = valStart;
     let spanEnd = valStart;
-    const quotePair = matchQuotedOpenToken(rest);
-    if (quotePair) {
-      spanStart = valStart + quotePair.open.length;
-      const closeIdx = findClosingQuoteIndex(
-        text,
-        spanStart,
-        quotePair.close,
-        text.length,
-      );
-      spanEnd = closeIdx === -1 ? text.length : closeIdx;
-      SOS_INLINE_LABEL_PREFIX_GLOBAL_REGEX.lastIndex = Math.max(
-        SOS_INLINE_LABEL_PREFIX_GLOBAL_REGEX.lastIndex,
-        closeIdx === -1 ? text.length : closeIdx + quotePair.close.length,
-      );
-    } else {
+    {
+      // DL displays an entire line, not a quoted token. A quote at the
+      // beginning can enclose only a prefix of a displayed name or address.
       let idx = valStart;
       while (idx < text.length) {
         const sliceFromIdx = text.slice(idx);
@@ -2752,10 +2739,7 @@ function findSosRecipientInlineLabelSpans(
             !(
               /[A-Za-z0-9]/.test(text[idx - 1] ?? "") &&
               /^(?:\s*)[A-Za-z0-9]/.test(text.slice(idx + 1))
-            )) ||
-          ch === "”" ||
-          ch === "」" ||
-          ch === "』"
+            ))
         ) {
           break;
         }
@@ -13267,13 +13251,17 @@ function validateStructuredEnvelopeLayers(
     if (
       readbackAtUs !== null &&
       ctx.scenario === "offline_sos_recovery_and_settlement" &&
-      isRecord(obj.receipt) &&
-      !("data" in obj)
+      ("receipt" in obj ||
+        ("data" in obj && ("event" in obj || "timeline" in obj)))
     ) {
       // Submission receipts are valid without an event/timeline, but every
       // required field belongs to the receipt itself, not to its wrapper.
       const receiptIssue = inspectStructuredPayloadObject(
-        { receipt: obj.receipt },
+        Object.fromEntries(
+          ["receipt", "event", "timeline"]
+            .filter((key) => key in obj)
+            .map((key) => [key, obj[key]]),
+        ),
         ctx,
         effectiveCeilingUs,
         { isAttachmentServerReadback: true },
@@ -14645,6 +14633,30 @@ function isSameStructuredClientServerContainerCopy(
     )
   )
     return true;
+  if (
+    depth === 0 &&
+    isRecord(clientObs.root) &&
+    !isRecord(clientObs.root.meta) &&
+    !("data" in clientObs.root)
+  ) {
+    // A controller may return {task, order} without an API meta envelope.
+    // Compare its complete task branch with each readback entry, including
+    // flattened row and attachment roots, without conflating the order proof.
+    if (
+      structuredCopyCandidates(clientObs).some(
+        (candidate) =>
+          candidate !== clientObs &&
+          candidate.valid &&
+          isSameStructuredClientServerContainerCopy(
+            candidate,
+            container,
+            wrapperKeys,
+            1,
+          ),
+      )
+    )
+      return true;
+  }
   if (depth === 0 && isRecord(clientObs.root)) {
     const nestedClientEnvelopes = structuredCopyCandidates(clientObs).filter(
       (candidate) =>
