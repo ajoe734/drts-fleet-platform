@@ -5,6 +5,7 @@ import type {
 } from "@drts/contracts";
 import { PLATFORM_CODE_FORWARDER_SANDBOX } from "@drts/contracts";
 import type { DatabaseService } from "../../common/db";
+import { driverAcceptanceLockKey } from "./driver-acceptance-lock";
 import {
   dispatchLocation,
   type DispatchLocationRow,
@@ -25,6 +26,11 @@ export async function lockOwnedAvailability(
   driverId: string,
   vehicleId: string,
 ): Promise<DriverLocationSnapshot | null> {
+  // Read in a subsequent statement so that a mirror committed while we
+  // waited for this driver is visible under READ COMMITTED.
+  await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+    driverAcceptanceLockKey(driverId),
+  ]);
   const { rows } = await tx.query<DispatchLocationRow>(
     `SELECT loc.lat, loc.lng, loc.accuracy_m, loc.recorded_at, loc.updated_at
        FROM ops.phase1_driver_locations loc

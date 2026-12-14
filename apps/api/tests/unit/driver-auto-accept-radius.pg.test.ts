@@ -17,6 +17,9 @@ import { DriverSettingsController } from "../../src/modules/driver-settings/driv
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
 import { DriverSettingsRepository } from "../../src/modules/driver-settings/driver-settings.repository";
 import { DriverSettingsService } from "../../src/modules/driver-settings/driver-settings.service";
+import { ForwarderRepository } from "../../src/modules/forwarder/forwarder.repository";
+import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
+import { SandboxAdapter } from "../../src/modules/forwarder/sandbox.adapter";
 import { lockOwnedAvailability } from "../../src/modules/driver-settings/owned-auto-accept";
 import {
   lockDispatchLocation,
@@ -35,10 +38,10 @@ describe.skipIf(!process.env.DATABASE_URL)(
     afterAll(() => database.onModuleDestroy());
     afterEach(() => vi.unstubAllEnvs());
 
-    async function isolated(check: () => Promise<void>) {
+    async function isolated(check: () => Promise<void>, db = database) {
       const rollback = new Error("rollback dispatch fixture");
       try {
-        await database.withTransaction(async () => {
+        await db.withTransaction(async () => {
           await check();
           throw rollback;
         });
@@ -46,6 +49,75 @@ describe.skipIf(!process.env.DATABASE_URL)(
         if (error !== rollback) throw error;
       }
     }
+
+    it("serializes a new accepted mirror and owned eligibility for the same driver in either order", async () => {
+      // Separate pools ensure the second writer cannot inherit the first
+      // transaction via DatabaseService's ambient transaction context.
+      const peer = new DatabaseService();
+      const audit = new AuditNotificationService();
+      const adapter = new SandboxAdapter();
+      const forwarder = new ForwarderService(
+        new RegulatoryRegistryService(
+          new OpsDispatchEventsService(new EventEmitter2()),
+          audit,
+          new DriverProfileService(audit),
+        ),
+        audit,
+        [adapter],
+      );
+      const driverId = randomUUID();
+      const otherDriverId = randomUUID();
+      const vehicleId = randomUUID();
+      const mirrorFor = async (id: string) => ({
+        ...(await forwarder.ingestExternalOrder({
+          platformCode: adapter.platformCode,
+          externalOrderId: randomUUID(),
+          payload: { serviceBucket: "standard_taxi" },
+        })),
+        candidateDriverIds: [id],
+        acceptedDriverId: id,
+        status: "accept_pending" as const,
+      });
+      try {
+        const mirror = await mirrorFor(driverId);
+        const other = await mirrorFor(otherDriverId);
+        const writer = new ForwarderRepository(peer);
+        await isolated(async () => {
+          // No prior mirror, location or registry row can provide a row lock.
+          await lockOwnedAvailability(database, driverId, vehicleId);
+          await isolated(async () => {
+            await peer.query("SET LOCAL lock_timeout = '300ms'");
+            await writer.persistChanges({ forwardedOrders: [other] });
+            expect(
+              await writer.findOrderByIdentity(
+                other.platformCode,
+                other.externalOrderId,
+              ),
+            ).toEqual(other);
+            await expect(
+              writer.persistChanges({ forwardedOrders: [mirror] }),
+            ).rejects.toThrow(/lock timeout/i);
+          }, peer);
+        });
+
+        await isolated(async () => {
+          await new ForwarderRepository(database).persistChanges({
+            forwardedOrders: [mirror],
+          });
+          await isolated(async () => {
+            await peer.query("SET LOCAL lock_timeout = '300ms'");
+            expect(
+              await lockOwnedAvailability(peer, otherDriverId, vehicleId),
+            ).toBeNull();
+            await expect(
+              lockOwnedAvailability(peer, driverId, vehicleId),
+            ).rejects.toMatchObject({ code: "55P03" });
+          }, peer);
+        });
+      } finally {
+        await peer.onModuleDestroy();
+      }
+    });
 
     it.each([true, false])(
       "checks the locked order before writing a no-supply job (peer cancelled: %s)",
