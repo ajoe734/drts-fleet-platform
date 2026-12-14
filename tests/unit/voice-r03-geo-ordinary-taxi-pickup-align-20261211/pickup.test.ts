@@ -1,6 +1,8 @@
 import type { GeocodeCandidate, VoiceLocationClues } from "@drts/contracts";
 import { describe, expect, it } from "vitest";
-import type { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
+import { GeoProviderConfigService } from "../../../apps/api/src/modules/geo/geo-provider-config.service";
+import type { GeoProvider } from "../../../apps/api/src/modules/geo/geo.provider";
+import { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
 import { InMemoryVoiceLocationRevisionRepository } from "../../../apps/api/src/modules/geo/voice-location-revision.repository";
 import {
   VoiceLocationService,
@@ -8,8 +10,8 @@ import {
 } from "../../../apps/api/src/modules/geo/voice-location.service";
 import type { VoiceVerifiedExecutionContext } from "../../../apps/api/src/modules/voice-booking/voice-customer-service-ports";
 
-// Only the external GeoService boundary is replaced. The official bridge,
-// VoiceLocationService and production in-memory revision repository execute.
+// Only the external GeoProvider boundary is replaced. The official bridge,
+// GeoService, VoiceLocationService and production revision repository execute.
 // Transactional confirmation/qualification require the separate hosted PG suite.
 const hospital: GeocodeCandidate = {
   candidateId: "hospital",
@@ -28,10 +30,14 @@ function fixture(
   productKind: "ordinary_taxi" | "autonomous" = "ordinary_taxi",
 ) {
   const store = new InMemoryVoiceLocationRevisionRepository();
-  const geo = {
-    health: () => ({ status: "healthy", mode: "external", failClosed: false }),
-    search: async () => ({ candidates, degraded: false }),
-    resolve: async (input: { candidateId: string }) => {
+  const provider: GeoProvider = {
+    providerId: "google",
+    search: async () => ({
+      provider: "google",
+      candidates,
+      generatedAt: new Date().toISOString(),
+    }),
+    resolve: async (input) => {
       const candidate = candidates.find(
         (c) => (c.providerCandidateId ?? c.candidateId) === input.candidateId,
       )!;
@@ -42,14 +48,31 @@ function fixture(
           address: candidate.address,
           normalizedAddress: candidate.address,
           addressName: candidate.displayName,
-          ...candidate.location,
-          placeId: candidate.placeId,
+          ...candidate.location!,
+          placeId: candidate.placeId ?? null,
+          resolvedAt: new Date().toISOString(),
           coordinateSource: "provider_candidate",
           geocodeConfidence: "exact",
         },
       };
     },
-  } as unknown as GeoService;
+    reverse: async () => {
+      throw new Error("Unexpected reverse geocode");
+    },
+    route: async () => {
+      throw new Error("Unexpected route");
+    },
+  };
+  const geo = new GeoService(
+    provider,
+    new GeoProviderConfigService({
+      DRTS_ENV: "dev",
+      MAP_PROVIDER_MODE: "external",
+      MAP_PROVIDER_NAME: "google",
+      GOOGLE_MAPS_GEOCODING_API_KEY: "fixture-key",
+      GOOGLE_MAPS_ROUTES_API_KEY: "fixture-key",
+    }),
+  );
   const port = createVoiceConversationalGeoPort({
     locationService: new VoiceLocationService(geo),
     store,
@@ -233,7 +256,57 @@ describe("R03 F13 ordinary taxi passenger pickup descriptions", () => {
     expect(searched.data.location_ref).toBeUndefined();
   });
 
-  it("offers accessible provider entrances first, still requires explicit choice, and preserves point-level stopping restrictions", async () => {
+  it("does not let passenger directions substitute for usable provider coordinates", async () => {
+    const f = fixture([{ ...hospital, location: { lat: 91, lng: 121.52 } }]);
+    const selected = await f.select(
+      await f.search({ entrance_description: "急診門口" }),
+    );
+    expect(selected).toMatchObject({
+      outcome: "rejected",
+      error_code: "LOCATION_AMBIGUOUS",
+    });
+    expect(selected.data.location_ref).toBeUndefined();
+  });
+
+  it("offers accessible entrances from the first search and reads back the chosen provider label separately from passenger notes", async () => {
+    const f = fixture([
+      {
+        ...hospital,
+        metadata: {
+          ...hospital.metadata,
+          pickupPointOptions: [
+            { pickup_point_ref: "steps", entrance_id: "main", label: "正門" },
+            {
+              pickup_point_ref: "ramp",
+              entrance_id: "east",
+              label: "東側斜坡",
+              accessible: true,
+            },
+          ],
+        },
+      },
+    ]);
+    const searched = await f.search({ mobility_constraints: ["wheelchair"] });
+    const [candidate] = searched.data.candidates as {
+      pickup_point_options: { pickup_point_ref: string }[];
+    }[];
+    expect(candidate!.pickup_point_options[0]?.pickup_point_ref).toBe("ramp");
+    const selected = await f.select(searched, "ramp");
+    expect(selected.data.operational_status).toBe("eligible");
+    const saved = await f.store.findLocationTaskByRef(
+      String(selected.data.location_task_ref),
+    );
+    expect(saved?.resolvedLocation).toMatchObject({
+      entranceId: "east",
+      address: {
+        address: `${hospital.address}（選定接送點：東側斜坡）（乘客描述：wheelchair）`,
+        normalizedAddress: hospital.address,
+      },
+    });
+    expect(saved?.pickupPlan?.passengerDescription).toBe("wheelchair");
+  });
+
+  it("requires explicit choice and rejects a prohibited point even if marked accessible", async () => {
     const f = fixture([
       {
         ...hospital,
@@ -260,10 +333,8 @@ describe("R03 F13 ordinary taxi passenger pickup descriptions", () => {
     const searched = await f.search({ mobility_constraints: ["wheelchair"] });
     const ambiguous = await f.select(searched);
     expect(ambiguous.outcome).toBe("needs_input");
-    expect(
-      (ambiguous.data.pickup_point_options as { pickup_point_ref: string }[])[0]
-        ?.pickup_point_ref,
-    ).toBe("ramp");
+    expect(ambiguous.data.location_ref).toBeUndefined();
+    expect(ambiguous.data.pickup_point_options).toHaveLength(2);
     const prohibited = await f.select(searched, "ramp");
     expect(prohibited.data.operational_status).toBe("ineligible");
   });

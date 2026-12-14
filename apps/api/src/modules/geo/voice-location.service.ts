@@ -438,7 +438,9 @@ export class VoiceLocationService {
 
       const candidates = this.normalizeCandidates(
         searchResult.candidates,
-        deriveCluePickupHints(clues, params.pickupHints),
+        clues,
+        productKind,
+        params.pickupHints,
       );
       const expiresAt = new Date(Date.now() + 120_000).toISOString();
       const resolutionState: VoiceLocationResolutionState =
@@ -608,7 +610,9 @@ export class VoiceLocationService {
       });
       const candidates = this.normalizeCandidates(
         filteredRaw,
-        deriveCluePickupHints(nextClues, params.pickupHints),
+        nextClues,
+        productKind,
+        params.pickupHints,
       );
       const expiresAt = new Date(Date.now() + 120_000).toISOString();
       const resolutionState: VoiceLocationResolutionState =
@@ -691,19 +695,8 @@ export class VoiceLocationService {
       };
     }
 
-    const mobilityClue = existing.currentClues.find(
-      (clue) => clue.field === "mobility_constraints",
-    )?.value;
-    const needsAccessiblePickup =
-      Array.isArray(mobilityClue) && mobilityClue.length > 0;
     const pickupOptions = Array.isArray(candidate.pickup_point_options)
-      ? [
-          ...(candidate.pickup_point_options as Array<Record<string, unknown>>),
-        ].sort((a, b) =>
-          needsAccessiblePickup
-            ? Number(b.accessible === true) - Number(a.accessible === true)
-            : 0,
-        )
+      ? (candidate.pickup_point_options as Array<Record<string, unknown>>)
       : [];
     if (pickupOptions.length > 1 && !input.pickup_point_ref) {
       return {
@@ -981,11 +974,13 @@ export class VoiceLocationService {
 
     const landmark = clueByField.get("landmark");
     const roadNames = clueByField.get("road_names");
+    const entrance =
+      typeof entranceDescription === "string" ? entranceDescription.trim() : "";
     const passengerDescription = [
-      typeof relation === "string" ? RELATION_QUERY_CUES[relation] : null,
-      typeof entranceDescription === "string"
-        ? entranceDescription.trim()
+      typeof relation === "string" && !(relation === "at_entrance" && entrance)
+        ? RELATION_QUERY_CUES[relation]
         : null,
+      entrance,
       typeof landmark === "string" && landmark.trim()
         ? `地標：${landmark.trim()}`
         : null,
@@ -995,14 +990,29 @@ export class VoiceLocationService {
       ...(Array.isArray(mobilityConstraints)
         ? mobilityConstraints.map((item) => String(item).trim())
         : []),
-    ].filter((part): part is string => Boolean(part));
-    const address = structuredClone(resolved.address);
-    if (productKind === "ordinary_taxi" && passengerDescription.length > 0) {
-      const note = `乘客描述：${passengerDescription.join("、")}`;
+    ]
+      .filter(Boolean)
+      .join("、");
+    const address = { ...resolved.address };
+    if (productKind === "ordinary_taxi") {
+      const label = selectedPickupOption?.label;
+      const point =
+        input.pickup_point_ref &&
+        typeof label === "string" &&
+        label !== selectedPickupOption?.entrance_id &&
+        label !== entrance &&
+        !address.address.includes(label)
+          ? `（選定接送點：${label}）`
+          : "";
+      const note = passengerDescription
+        ? `（乘客描述：${passengerDescription}）`
+        : "";
       // Driver trip/route views render address; ops also uses addressName.
       // Keep normalizedAddress, coordinates and provider identity untouched.
-      address.addressName = `${address.addressName || candidate.label}（${note}）`;
-      address.address = `${address.address}（${note}）`;
+      if (point || note) {
+        address.addressName = `${address.addressName || candidate.label}${point}${note}`;
+        address.address += point + note;
+      }
     }
 
     const locationRef = `locref_${randomUUID().slice(0, 12)}`;
@@ -1032,9 +1042,10 @@ export class VoiceLocationService {
         : [],
       ...(productKind === "ordinary_taxi"
         ? {
-            descriptionSource:
-              passengerDescription.length > 0 ? "passenger_statement" : null,
-            passengerDescription: passengerDescription.join("、"),
+            descriptionSource: passengerDescription
+              ? "passenger_statement"
+              : null,
+            passengerDescription,
             requiresDriverAssessment: true,
           }
         : {}),
@@ -1133,9 +1144,19 @@ export class VoiceLocationService {
 
   private normalizeCandidates(
     rawCandidates: readonly GeocodeCandidate[],
+    clues: ConversationalLocationTaskState["currentClues"],
+    productKind: "ordinary_taxi" | "autonomous",
     pickupHints?: readonly string[],
   ): Array<Record<string, unknown>> {
-    const hints = pickupHints ?? [];
+    const hints = deriveCluePickupHints(clues, pickupHints);
+    const preferAccessible =
+      productKind === "ordinary_taxi" &&
+      clues.some(
+        ({ field, value }) =>
+          field === "mobility_constraints" &&
+          Array.isArray(value) &&
+          value.length > 0,
+      );
     const sorted = [...rawCandidates].sort((a, b) => {
       const aHint = hints.some(
         (h) => a.address.includes(h) || a.displayName.includes(h),
@@ -1154,7 +1175,7 @@ export class VoiceLocationService {
       const pickupPointOptions = Array.isArray(
         candidate.metadata?.pickupPointOptions,
       )
-        ? candidate.metadata.pickupPointOptions
+        ? [...candidate.metadata.pickupPointOptions]
         : entranceId
           ? [
               {
@@ -1164,6 +1185,15 @@ export class VoiceLocationService {
               },
             ]
           : [];
+      if (preferAccessible) {
+        // Rank before publishing the search/refine choices. Preserve provider
+        // order among equal options and never promote a prohibited stop.
+        const preferred = (option: Record<string, unknown>) =>
+          option.accessible === true && option.curbside_stop_allowed !== false;
+        pickupPointOptions.sort(
+          (a, b) => Number(preferred(b)) - Number(preferred(a)),
+        );
+      }
       const verifiedFeatures = Array.isArray(
         candidate.metadata?.verifiedFeatures,
       )
