@@ -31562,47 +31562,186 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         const bundle = makeValidBundle();
         for (const f of makeFixturesR37()) {
           const envelope = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
-          const key = f.idx === 16 ? "notification" : f.idx === 18 ? "sos" : "payload";
+          const key =
+            f.idx === 16 ? "notification" : f.idx === 18 ? "sos" : "payload";
           const wrapped = { [key]: envelope };
           const client = bundle.scenarios[f.idx]!.observed_client;
-          for (const placement of ["row_root", "att_root", "detail", "sr"] as const) {
-            for (const text of [JSON.stringify(envelope), JSON.stringify(wrapped), JSON.stringify({ [key]: deepToCamelCaseR37(envelope) })]) {
-              const result = placeServerContainerR37(f.idx, f.detailKey, placement, f.needsLoginBindings, `${client}\n${text}`, wrapped);
-              expect(result.errors.map((e) => e.code), `${f.idx}/${placement}/copy`).toContain("REUSED_SCENARIO_OBSERVATION");
+          for (const placement of [
+            "row_root",
+            "att_root",
+            "detail",
+            "sr",
+          ] as const) {
+            for (const text of [
+              JSON.stringify(envelope),
+              JSON.stringify(wrapped),
+              JSON.stringify({ [key]: deepToCamelCaseR37(envelope) }),
+            ]) {
+              const result = placeServerContainerR37(
+                f.idx,
+                f.detailKey,
+                placement,
+                f.needsLoginBindings,
+                `${client}\n${text}`,
+                wrapped,
+              );
+              expect(
+                result.errors.map((e) => e.code),
+                `${f.idx}/${placement}/copy`,
+              ).toContain("REUSED_SCENARIO_OBSERVATION");
             }
-            const reread = placeServerContainerR37(f.idx, f.detailKey, placement, f.needsLoginBindings,
-              `${client}\n${JSON.stringify({ [key]: toSnakeCaseApiEnvelope(f.payload, f.newUuid, f.prevTs) })}`, wrapped);
+            const reread = placeServerContainerR37(
+              f.idx,
+              f.detailKey,
+              placement,
+              f.needsLoginBindings,
+              `${client}\n${JSON.stringify({ [key]: toSnakeCaseApiEnvelope(f.payload, f.newUuid, f.prevTs) })}`,
+              wrapped,
+            );
             expect(reread.errors, `${f.idx}/${placement}/reread`).toEqual([]);
             for (const broken of [
               { ...envelope, meta: "invalid" },
-              { ...envelope, meta: [{ ...(envelope.meta as object), platform: "IOS" }] },
-              { ...envelope, meta: { ...(envelope.meta as object), request_id: [] } },
-              { ...envelope, meta: { ...(envelope.meta as object), timestamp: "invalid" } },
+              {
+                ...envelope,
+                meta: [{ ...(envelope.meta as object), platform: "IOS" }],
+              },
+              {
+                ...envelope,
+                meta: { ...(envelope.meta as object), request_id: [] },
+              },
+              {
+                ...envelope,
+                meta: { ...(envelope.meta as object), timestamp: "invalid" },
+              },
               { ...envelope, data: null },
             ]) {
-              const result = placeServerContainerR37(f.idx, f.detailKey, placement, f.needsLoginBindings, client, { [key]: broken });
-              expect(result.liveAcceptanceEligible, `${f.idx}/${placement}/invalid envelope`).toBe(false);
+              const result = placeServerContainerR37(
+                f.idx,
+                f.detailKey,
+                placement,
+                f.needsLoginBindings,
+                client,
+                { [key]: broken },
+              );
+              expect(
+                result.liveAcceptanceEligible,
+                `${f.idx}/${placement}/invalid envelope`,
+              ).toBe(false);
             }
           }
         }
       }, 180_000);
 
+      it("Round-39: text wrappers and readback receipt timestamps cannot erase the inner API timestamp", () => {
+        const bundle = makeValidBundle();
+        for (const f of makeFixturesR37()) {
+          const envelope = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
+          const key =
+            f.idx === 16 ? "notification" : f.idx === 18 ? "sos" : "payload";
+          const wrapped = { [key]: envelope };
+          const client = bundle.scenarios[f.idx]!.observed_client;
+          const originalObs =
+            bundle.scenarios[f.idx]!.observed_server_or_recipient;
+          for (const [clientText, serverText] of [
+            [
+              `${client}\n${JSON.stringify(envelope)}`,
+              `${originalObs}\n${JSON.stringify(wrapped)}`,
+            ],
+            [
+              `${client}\n${JSON.stringify(wrapped)}`,
+              `${originalObs}\n${JSON.stringify(envelope)}`,
+            ],
+            [
+              `${client}\n${JSON.stringify(wrapped)}`,
+              `${originalObs}\n${JSON.stringify(wrapped)}`,
+            ],
+          ] as const) {
+            const result = runRound9Case((b) => {
+              if (f.needsLoginBindings) attachLoginBindingsR37(b);
+              b.scenarios[f.idx]!.observed_client = clientText;
+              b.scenarios[f.idx]!.observed_server_or_recipient = serverText;
+            });
+            expect(
+              result.errors.map((e) => e.code),
+              `${f.idx}/text copy`,
+            ).toContain("REUSED_SCENARIO_OBSERVATION");
+          }
+          const beforeMeta = new Date(Date.parse(f.ts) - 1).toISOString();
+          for (const data of [envelope, wrapped]) {
+            const result = runRound9Case(
+              (b) => {
+                if (f.needsLoginBindings) attachLoginBindingsR37(b);
+              },
+              (idx, att) => {
+                if (idx !== f.idx) return false;
+                Object.assign(
+                  att.server_readback as Record<string, unknown>,
+                  data,
+                  { observed_at_utc: beforeMeta },
+                );
+                return true;
+              },
+            );
+            expect(
+              result.liveAcceptanceEligible,
+              `${f.idx}/early readback`,
+            ).toBe(false);
+          }
+        }
+      }, 120_000);
+
       it("Round-39: native task wrappers validate API errors and envelopes", () => {
         const f = makeFixturesR37()[1]!;
         const client = makeValidBundle().scenarios[f.idx]!.observed_client;
         const envelope = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
-        for (const placement of ["row_root", "att_root", "detail", "sr"] as const) {
+        for (const placement of [
+          "row_root",
+          "att_root",
+          "detail",
+          "sr",
+        ] as const) {
           for (const payload of [
-            { task: { error: { code: "DRIVER_TASK_NOT_FOUND", message: "Driver task was not found." } } },
+            {
+              task: {
+                error: {
+                  code: "DRIVER_TASK_NOT_FOUND",
+                  message: "Driver task was not found.",
+                },
+              },
+            },
             { task: { ...envelope, data: null } },
             { task: { ...envelope, data: {} } },
-            { task: { ...envelope, meta: { ...(envelope.meta as object), timestamp: "not-a-date" } } },
+            {
+              task: {
+                ...envelope,
+                meta: { ...(envelope.meta as object), timestamp: "not-a-date" },
+              },
+            },
           ]) {
-            expect(placeServerContainerR37(f.idx, f.detailKey, placement, false, client, payload).liveAcceptanceEligible,
-              `${placement}/${JSON.stringify(payload).slice(0, 90)}`).toBe(false);
+            expect(
+              placeServerContainerR37(
+                f.idx,
+                f.detailKey,
+                placement,
+                false,
+                client,
+                payload,
+              ).liveAcceptanceEligible,
+              `${placement}/${JSON.stringify(payload).slice(0, 90)}`,
+            ).toBe(false);
           }
-          const valid = placeServerContainerR37(f.idx, f.detailKey, placement, false, client, { task: envelope.data });
-          expect(valid.liveAcceptanceEligible, `${placement}/native entity`).toBe(true);
+          const valid = placeServerContainerR37(
+            f.idx,
+            f.detailKey,
+            placement,
+            false,
+            client,
+            { task: envelope.data },
+          );
+          expect(
+            valid.liveAcceptanceEligible,
+            `${placement}/native entity`,
+          ).toBe(true);
         }
       }, 120_000);
 
@@ -31614,15 +31753,51 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         for (const data of good) {
           expect(detectSensitiveDataLeaks(JSON.stringify(data))).toEqual([]);
         }
-        const headerEn = ["Event number", "Status", "Wait", "Driver", "Plate", "Trip", "Location", "Type", "Severity", "Owner"];
-        const headerZh = ["事件編號", "狀態", "等待", "駕駛", "車牌", "行程", "位置", "類型", "嚴重程度", "負責人"];
+        const headerEn = [
+          "Event number",
+          "Status",
+          "Wait",
+          "Driver",
+          "Plate",
+          "Trip",
+          "Location",
+          "Type",
+          "Severity",
+          "Owner",
+        ];
+        const headerZh = [
+          "事件編號",
+          "狀態",
+          "等待",
+          "駕駛",
+          "車牌",
+          "行程",
+          "位置",
+          "類型",
+          "嚴重程度",
+          "負責人",
+        ];
         for (const data of [
           { relatedDriverId: "TEST-DRIVER-01", reportedBy: "TEST-PERSON-001" },
           { relatedDriverId: "TEST-DRIVER-01", reported_by: "TEST-PERSON-001" },
           { driverLabel: "TEST-PERSON-001" },
           ...[headerEn, headerZh].flatMap((headers) => {
-            const row = ["SOS-20261213101920-ABCDEF", "Settled", "2m", "TEST-PERSON-001", "TEST-PLATE-001", "—", "TEST-ADDRESS-001", "Other", "Major", "DUTY-TEST-01"];
-            return [headers.join("\t") + "\n" + row.join("\t"), headers.concat(row).join("\n")];
+            const row = [
+              "SOS-20261213101920-ABCDEF",
+              "Settled",
+              "2m",
+              "TEST-PERSON-001",
+              "TEST-PLATE-001",
+              "—",
+              "TEST-ADDRESS-001",
+              "Other",
+              "Major",
+              "DUTY-TEST-01",
+            ];
+            return [
+              headers.join("\t") + "\n" + row.join("\t"),
+              headers.concat(row).join("\n"),
+            ];
           }),
           "Other · TEST·PERSON-001 · TEST-PLATE-001 · —",
           "Location\nTEST Kings' ROAD-001",
@@ -31630,14 +31805,41 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           const raw = typeof data === "string" ? data : JSON.stringify(data);
           expect(detectSensitiveDataLeaks(raw).length, raw).toBeGreaterThan(0);
           const declared = runRound9Case((b) => {
-            b.unverifiedDeclarations = [{gate: "background_offline_sos_evidence", code: "CUSTOM_CHECK", path: "$.scenarios[18]", message: raw, blocksLiveAcceptance: true}];
+            b.unverifiedDeclarations = [
+              {
+                gate: "background_offline_sos_evidence",
+                code: "CUSTOM_CHECK",
+                path: "$.scenarios[18]",
+                message: raw,
+                blocksLiveAcceptance: true,
+              },
+            ];
           });
-          for (const diagnostic of [redactDriverEvidenceText(raw), JSON.stringify(redactDriverEvidenceObject({note: raw})), JSON.stringify(declared.errors), JSON.stringify(declared.unverifiedItems), formatEvaluationFailureSummary(declared)]) {
-            expect(diagnostic, raw).not.toMatch(/PERSON-001|PLATE-001|ADDRESS-001|ROAD-001/);
+          for (const diagnostic of [
+            redactDriverEvidenceText(raw),
+            JSON.stringify(redactDriverEvidenceObject({ note: raw })),
+            JSON.stringify(declared.errors),
+            JSON.stringify(declared.unverifiedItems),
+            formatEvaluationFailureSummary(declared),
+          ]) {
+            expect(diagnostic, raw).not.toMatch(
+              /PERSON-001|PLATE-001|ADDRESS-001|ROAD-001/,
+            );
           }
         }
         for (const headers of [headerEn, headerZh]) {
-          const row = ["SOS-20261213101920-ABCDEF", "Settled", "2m", "[REDACTED]", "[REDACTED]", "—", "—", "Other", "Major", "DUTY-TEST-01"];
+          const row = [
+            "SOS-20261213101920-ABCDEF",
+            "Settled",
+            "2m",
+            "[REDACTED]",
+            "[REDACTED]",
+            "—",
+            "—",
+            "Other",
+            "Major",
+            "DUTY-TEST-01",
+          ];
           const rendered = headers.join("\t") + "\n" + row.join("\t");
           expect(redactDriverEvidenceText(rendered)).toBe(rendered);
           expect(detectSensitiveDataLeaks(rendered)).toEqual([]);

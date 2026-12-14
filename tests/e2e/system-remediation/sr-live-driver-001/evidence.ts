@@ -2600,13 +2600,27 @@ function findSosSubtitleSpans(
     if (match.index === undefined) continue;
     // A middle dot can also be part of a displayed person's name. In that
     // case the usual three-segment split would misidentify the vehicle cell.
-    const composite = /^(?:Traffic accident|Passenger medical emergency|Driver injury|Safety incident|Vehicle damage|Other|交通事故|乘客急病|駕駛受傷|治安事件|車損事件|其他)\s*·\s*(TEST·PERSON-[0-9A-Za-z-]+)\s*·\s*([^·\r\n]+)\s*·/i.exec(text.slice(match.index));
+    const composite =
+      /^(?:Traffic accident|Passenger medical emergency|Driver injury|Safety incident|Vehicle damage|Other|交通事故|乘客急病|駕駛受傷|治安事件|車損事件|其他)\s*·\s*(TEST·PERSON-[0-9A-Za-z-]+)\s*·\s*([^·\r\n]+)\s*·/i.exec(
+        text.slice(match.index),
+      );
     if (composite) {
       const driverStart = match.index + composite[0].indexOf(composite[1]!);
-      const plateStart = match.index + composite[0].indexOf(composite[2]!, composite[0].indexOf(composite[1]!) + composite[1]!.length);
-      spans.push({ start: driverStart, end: driverStart + composite[1]!.length });
+      const plateStart =
+        match.index +
+        composite[0].indexOf(
+          composite[2]!,
+          composite[0].indexOf(composite[1]!) + composite[1]!.length,
+        );
+      spans.push({
+        start: driverStart,
+        end: driverStart + composite[1]!.length,
+      });
       if (!isAllowedSosPlateLabelValue(composite[2]!.trim(), {}))
-        spans.push({ start: plateStart, end: plateStart + composite[2]!.trimEnd().length });
+        spans.push({
+          start: plateStart,
+          end: plateStart + composite[2]!.trimEnd().length,
+        });
       continue;
     }
     let cursor = match.index + match[0].indexOf("·") + 1;
@@ -2626,7 +2640,10 @@ function findSosSubtitleSpans(
 
 // Table renders headers and cells in separate rows. Pair columns by position,
 // not the nearest adjacent label; never redact a header instead of its cell.
-function findSosQueueTableSpans(text: string, headersOnly = false): Array<{ start: number; end: number }> {
+function findSosQueueTableSpans(
+  text: string,
+  headersOnly = false,
+): Array<{ start: number; end: number }> {
   const cells = Array.from(text.matchAll(/[^\t\r\n]+/g)).map((match) => ({
     value: match[0]!.trim(),
     start: match.index! + match[0]!.indexOf(match[0]!.trim()),
@@ -2634,10 +2651,15 @@ function findSosQueueTableSpans(text: string, headersOnly = false): Array<{ star
   }));
   const spans: Array<{ start: number; end: number }> = [];
   for (let i = 0; i + 19 < cells.length; i += 1) {
-    const headers = cells.slice(i, i + 10).map((c) => normalizeSensitiveKeyName(c.value));
-    if (!KV_PAIR_SOS_DRIVER_KEYS.has(headers[3]!) ||
-        !KV_PAIR_SOS_PLATE_KEYS.has(headers[4]!) ||
-        !KV_PAIR_SOS_LOCATION_KEYS.has(headers[6]!)) continue;
+    const headers = cells
+      .slice(i, i + 10)
+      .map((c) => normalizeSensitiveKeyName(c.value));
+    if (
+      !KV_PAIR_SOS_DRIVER_KEYS.has(headers[3]!) ||
+      !KV_PAIR_SOS_PLATE_KEYS.has(headers[4]!) ||
+      !KV_PAIR_SOS_LOCATION_KEYS.has(headers[6]!)
+    )
+      continue;
     if (headersOnly) {
       spans.push({ start: cells[i]!.start, end: cells[i + 9]!.end });
       continue;
@@ -2645,11 +2667,12 @@ function findSosQueueTableSpans(text: string, headersOnly = false): Array<{ star
     for (let row = i + 10; row + 9 < cells.length; row += 10) {
       for (const col of [3, 4, 6] as const) {
         const cell = cells[row + col]!;
-        const allowed = col === 3
-          ? isAllowedSosDriverLabelValue(cell.value, {})
-          : col === 4
-            ? isAllowedSosPlateLabelValue(cell.value, {})
-            : isEmptyOrDashLabel(cell.value);
+        const allowed =
+          col === 3
+            ? isAllowedSosDriverLabelValue(cell.value, {})
+            : col === 4
+              ? isAllowedSosPlateLabelValue(cell.value, {})
+              : isEmptyOrDashLabel(cell.value);
         if (!allowed) spans.push({ start: cell.start, end: cell.end });
       }
       // One rendered row is sufficient; a following unrelated line is not
@@ -2669,7 +2692,11 @@ function findSosRecipientInlineLabelSpans(
   let match: RegExpExecArray | null;
   while ((match = SOS_INLINE_LABEL_PREFIX_GLOBAL_REGEX.exec(text)) !== null) {
     const trimmedMatch = match[0].trimStart();
-    if (tableHeaders.some((header) => match!.index >= header.start && match!.index < header.end)) {
+    if (
+      tableHeaders.some(
+        (header) => match!.index >= header.start && match!.index < header.end,
+      )
+    ) {
       continue;
     }
     if (
@@ -14190,11 +14217,16 @@ function structuredCopyCandidates(
   // A wrapper without its own meta cannot be compared as a flat payload if it
   // contains a signed/identified envelope: that would discard the inner
   // request_id and timestamp and falsely equate two independent readbacks.
-  if (candidates.some((candidate) =>
-    candidate !== obs && isRecord(candidate.root) && isRecord(candidate.root.meta)
-  )) {
-    return candidates.filter((candidate) =>
-      isRecord(candidate.root) && isRecord(candidate.root.meta)
+  if (
+    candidates.some(
+      (candidate) =>
+        candidate !== obs &&
+        isRecord(candidate.root) &&
+        isRecord(candidate.root.meta),
+    )
+  ) {
+    return candidates.filter(
+      (candidate) => isRecord(candidate.root) && isRecord(candidate.root.meta),
     );
   }
   return candidates;
@@ -14436,13 +14468,24 @@ function isSameStructuredClientServerContainerCopy(
   wrapperKeys: ReadonlySet<string>,
   depth = 0,
 ): boolean {
-  if (depth === 0 && isRecord(clientObs.root) && !isRecord(clientObs.root.meta)) {
+  if (
+    depth === 0 &&
+    isRecord(clientObs.root) &&
+    !isRecord(clientObs.root.meta)
+  ) {
     const nestedClientEnvelopes = structuredCopyCandidates(clientObs).filter(
-      (candidate) => candidate !== clientObs && isRecord(candidate.root) && isRecord(candidate.root.meta),
+      (candidate) =>
+        candidate !== clientObs &&
+        isRecord(candidate.root) &&
+        isRecord(candidate.root.meta),
     );
     if (nestedClientEnvelopes.length > 0) {
       return nestedClientEnvelopes.some((candidate) =>
-        isSameStructuredClientServerContainerCopy(candidate, container, wrapperKeys),
+        isSameStructuredClientServerContainerCopy(
+          candidate,
+          container,
+          wrapperKeys,
+        ),
       );
     }
   }
@@ -14602,14 +14645,15 @@ function isQualifyingEmbeddedDedupObservation(
   if (isApiEnvelopeObservation(obs)) {
     return true;
   }
-  const strippedPayload = stripBindingKeysForBusinessComparison(obs.payload);
-  const candidates = structuredCopyCandidates(obs).flatMap((candidate) => {
-    const stripped = stripBindingKeysForBusinessComparison(candidate.payload);
-    return [
-      ...unwrapPureEntityWrappers(candidate.payload),
-      ...(stripped !== null ? unwrapPureEntityWrappers(stripped) : []),
-    ];
-  }).filter(isRecord);
+  const candidates = structuredCopyCandidates(obs)
+    .flatMap((candidate) => {
+      const stripped = stripBindingKeysForBusinessComparison(candidate.payload);
+      return [
+        ...unwrapPureEntityWrappers(candidate.payload),
+        ...(stripped !== null ? unwrapPureEntityWrappers(stripped) : []),
+      ];
+    })
+    .filter(isRecord);
   if (candidates.length === 0) {
     return false;
   }
@@ -15097,24 +15141,28 @@ function redactDriverEvidenceTextInternal(
     result = `${result.slice(0, span.start)}"[REDACTED]"${result.slice(span.end)}`;
   }
   const outsideTableHeader = (span: { start: number; end: number }) =>
-    !findSosQueueTableSpans(result, true).some((header) =>
-      span.start < header.end && span.end > header.start,
+    !findSosQueueTableSpans(result, true).some(
+      (header) => span.start < header.end && span.end > header.start,
     );
   const sosInlineSpans = [
     ...findSosRecipientInlineLabelSpans(result),
     ...findSosSubtitleSpans(result),
     ...findSosQueueTableSpans(result),
-  ].filter(outsideTableHeader).sort((a, b) => a.start - b.start);
+  ]
+    .filter(outsideTableHeader)
+    .sort((a, b) => a.start - b.start);
   for (let i = sosInlineSpans.length - 1; i >= 0; i -= 1) {
     const span = sosInlineSpans[i]!;
     result = `${result.slice(0, span.start)}[REDACTED]${result.slice(span.end)}`;
   }
-  const quotedSecretSpans = findQuotedLabeledSecretSpans(result).filter(outsideTableHeader);
+  const quotedSecretSpans =
+    findQuotedLabeledSecretSpans(result).filter(outsideTableHeader);
   for (let i = quotedSecretSpans.length - 1; i >= 0; i -= 1) {
     const span = quotedSecretSpans[i]!;
     result = `${result.slice(0, span.start)}[REDACTED]${result.slice(span.end)}`;
   }
-  const unquotedSecretSpans = findUnquotedLabeledSecretSpans(result).filter(outsideTableHeader);
+  const unquotedSecretSpans =
+    findUnquotedLabeledSecretSpans(result).filter(outsideTableHeader);
   for (let i = unquotedSecretSpans.length - 1; i >= 0; i -= 1) {
     const span = unquotedSecretSpans[i]!;
     result = `${result.slice(0, span.start)}[REDACTED]${result.slice(span.end)}`;
@@ -15263,8 +15311,8 @@ function scanStringForLeaks(
     }
   }
   const outsideHeader = (span: { start: number; end: number }) =>
-    !findSosQueueTableSpans(text, true).some((header) =>
-      span.start < header.end && span.end > header.start,
+    !findSosQueueTableSpans(text, true).some(
+      (header) => span.start < header.end && span.end > header.start,
     );
   if (
     findArrayLabeledSecretSpans(text).some(outsideHeader) ||
