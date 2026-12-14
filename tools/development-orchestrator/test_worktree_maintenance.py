@@ -471,7 +471,8 @@ class DiskGuardTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "requires byte-valued names and symbolic links")
     def test_cleanup_protects_worktree_holding_current_archive(self) -> None:
         name = os.fsdecode(b"local-\xff")
-        for guard, on_source, location in product((False, True), (False, True), ("direct", "alias", "new_under_alias")):
+        locations = ("direct", "alias", "new_under_alias")
+        for guard, on_source, location in product((False, True), (False, True), locations):
             with (self.subTest(guard=guard, on_source=on_source, location=location),
                   tempfile.TemporaryDirectory() as tmpdir):
                 tmp = Path(tmpdir)
@@ -485,8 +486,11 @@ class DiskGuardTests(unittest.TestCase):
                 dest = host / ".local" / "archives"
                 alias = tmp / "alias"
                 if location == "new_under_alias":
-                    alias.symlink_to(host)
-                    root = alias / ".local" / "archives"
+                    # Creating .local during the sweep would refresh the host's
+                    # mtime and let the retention check mask a missed host.
+                    dest.parent.mkdir()
+                    alias.symlink_to(dest.parent)
+                    root = alias / "archives"
                 else:
                     dest.mkdir(parents=True)
                     alias.symlink_to(dest)
@@ -511,34 +515,33 @@ class DiskGuardTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "requires symbolic links")
     def test_both_sweeps_protect_prior_archives_in_either_configured_root(self) -> None:
-        for guard in (False, True):
-            for layer in ("worker_workspace_cleanup", "disk_guard"):
-                with self.subTest(guard=guard, layer=layer), tempfile.TemporaryDirectory() as tmpdir:
-                    tmp = Path(tmpdir)
-                    config, dirty, host, external = self._archive_tick_fixture(tmp)
-                    repo = tmp / "repo"
-                    (repo / ".git/info/exclude").write_text(".local/\n", encoding="utf-8")
-                    other = tmp / "c-unrelated"
-                    _git(repo, "worktree", "add", "--detach", str(other), "dev")
-                    dest = host / ".local" / "archives"
-                    dest.mkdir(parents=True)
-                    alias = tmp / "alias"
-                    alias.symlink_to(dest)
-                    config["supervisor"]["disk_guard"]["archive_root"] = str(external.parent)
-                    config["supervisor"][layer]["archive_root"] = str(alias)
-                    (dirty / "a").write_bytes(b"prior")
-                    prior, warnings = worktree_maintenance._archive_dirty_worktree(dirty, {"archive_root": str(alias)})
-                    self.assertEqual(warnings, [])
-                    (dirty / "a").write_bytes(b"unarchivable")
+        for guard, layer in product((False, True), ("worker_workspace_cleanup", "disk_guard")):
+            with self.subTest(guard=guard, layer=layer), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                config, dirty, host, external = self._archive_tick_fixture(tmp)
+                repo = tmp / "repo"
+                (repo / ".git/info/exclude").write_text(".local/\n", encoding="utf-8")
+                other = tmp / "c-unrelated"
+                _git(repo, "worktree", "add", "--detach", str(other), "dev")
+                dest = host / ".local" / "archives"
+                dest.mkdir(parents=True)
+                alias = tmp / "alias"
+                alias.symlink_to(dest)
+                config["supervisor"]["disk_guard"]["archive_root"] = str(external.parent)
+                config["supervisor"][layer]["archive_root"] = str(alias)
+                (dirty / "a").write_bytes(b"prior")
+                prior, warnings = worktree_maintenance._archive_dirty_worktree(dirty, {"archive_root": str(alias)})
+                self.assertEqual(warnings, [])
+                (dirty / "a").write_bytes(b"unarchivable")
 
-                    result = (self._run_disk_guard_tick(config)["last_cleanup"] if guard
+                result = (self._run_disk_guard_tick(config)["last_cleanup"] if guard
                           else self._run_archive_tick(config))
-                    self.assertTrue(prior.is_dir(), result)
-                    self.assertEqual((prior / "files" / "a").read_bytes(), b"prior")
-                    self.assertEqual((external / "files" / "a").read_bytes(), b"prior")
-                    self.assertEqual((dirty / "a").read_bytes(), b"unarchivable")
-                    self.assertEqual((result["failed"], result["removed"], result["archived"]), (1, 1, 0), result)
-                    self.assertFalse(other.exists())
+                self.assertTrue(prior.is_dir(), result)
+                self.assertEqual((prior / "files" / "a").read_bytes(), b"prior")
+                self.assertEqual((external / "files" / "a").read_bytes(), b"prior")
+                self.assertEqual((dirty / "a").read_bytes(), b"unarchivable")
+                self.assertEqual((result["failed"], result["removed"], result["archived"]), (1, 1, 0), result)
+                self.assertFalse(other.exists())
 
     @unittest.skipUnless(os.name == "posix", "requires byte-valued filenames")
     def test_disk_guard_checks_entire_snapshot_before_removing_source(self) -> None:
