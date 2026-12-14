@@ -39,25 +39,40 @@ function explainedEnergy(
   return first + (residualDot * residualDot) / residualPower;
 }
 
-// Two of three comparable independent paths explain roughly 2/3 of the
-// energy. Allow some cancellation when screening for a third path. This is
-// a search threshold only, never sufficient to declare an echo.
+// A strong two-path projection is one reason to check a third path.
+// Destructive interference can make *all* pairs weak. Independently look
+// for delayed copies in the sample differences, then fit the original PCM.
 const PAIR_SCREEN = 0.75 ** 2;
 
-// Keep the fast pair scan intact so a definite replay takes precedence
-// over an earlier ambiguous fit. Only unresolved pairs need a third path.
+// Finish the fast pair scan first so a definite replay takes precedence
+// over an earlier ambiguous fit. Both scans share the same work budget.
 class ReflectionCandidates {
-  #pairs: [number, number][] = [];
+  #anchors = new Set<number>();
   #uncertain = false;
+  #intervals: [number, number][] = [];
 
   constructor(private readonly clippedHead: number) {}
 
+  // For y = sum(g_i x_i), <y,y> = sum(g_i <x_i,y>), even for
+  // cancelling, inverted or correlated copies. In either linear projection
+  // at least one unnormalised dot reaches a third of the input energy
+  // for three unit-or-lower gains. Include a margin for G.711 rounding.
+  // The original pair scan remains independent of gain.
+  screenPath(start: number, dot: number, power: number) {
+    if (this.#uncertain || Math.abs(dot) < 0.3 * power) return;
+    // Starts arrive in descending order. Coalesce overlapping searches.
+    const low = start - MAX_EXTENDED_REFLECTION_DELAY;
+    const high = start + MAX_EXTENDED_REFLECTION_DELAY;
+    const last = this.#intervals.at(-1);
+    if (last && high >= last[0]) last[0] = low;
+    else this.#intervals.push([low, high]);
+  }
+
   consider(a: number, b: number, fit: number, variance: number) {
     if (this.#uncertain || fit < PAIR_SCREEN * variance) return;
-    // A ring eviction is not a silence boundary. Do not build additional
-    // paths out of zero padding before an incomplete history fragment (or
-    // its contiguous tail copy). Definite matches were checked above and
-    // the original short-delay uncertainty check still applies.
+    // A ring eviction is not a silence boundary. Definite matches have
+    // already been checked. Preserve the original short-delay uncertainty
+    // check, but avoid fitting additional paths to the artificial padding.
     const head = a >= RESPONSE_BOUNDARY ? RESPONSE_BOUNDARY + FRAME : FRAME;
     if (this.clippedHead && a < head && b < head + this.clippedHead) {
       if (b - a <= MAX_REFLECTION_DELAY && fit >= AMBIGUOUS_SQUARED * variance)
@@ -69,12 +84,21 @@ class ReflectionCandidates {
       return;
     }
     if (a === b) return;
-    // Bound storage independently of the number of periodic matches.
-    if (this.#pairs.length >= 128) {
-      this.#uncertain = true;
-      return;
-    }
-    this.#pairs.push([a, b]);
+    // Check the entire neighbourhood of a, including this pair.
+    this.#anchors.add(a);
+    if (this.#anchors.size > 128) this.#uncertain = true;
+  }
+
+  // The same clipped fragment occurs twice: at the start, and as the
+  // contiguous tail before the next response. A window spanning that
+  // transition may still contain real subsequent audio.
+  #onlyClippedHistory(pcm: Int16Array, start: number, n: number) {
+    if (!this.clippedHead) return false;
+    const end = FRAME + this.clippedHead;
+    if (start < end) return true;
+    const next = RESPONSE_BOUNDARY + end;
+    if (start < RESPONSE_BOUNDARY || start >= next) return false;
+    return !pcm.subarray(next, start + n).some(Boolean);
   }
 
   resolve(
@@ -87,71 +111,132 @@ class ReflectionCandidates {
   ): boolean | undefined {
     if (this.#uncertain) return undefined;
     const n = input.length;
-    for (const [a, b] of this.#pairs) {
-      // All three paths come from a single interval of at most 30 ms.
-      // The third copy can precede, follow, or lie between the other two.
-      const first = Math.max(FRAME - n + 1, b - MAX_EXTENDED_REFLECTION_DELAY);
-      const last = Math.min(
-        FRAME + length - 1,
-        a + MAX_EXTENDED_REFLECTION_DELAY,
-      );
-      // Five products per sample for the pair, four per trial copy.
-      const trials = last - first + 1 - 2; // exclude a and b
-      remaining -= n * (5 + 4 * trials);
+
+    const delay = MAX_EXTENDED_REFLECTION_DELAY;
+    const width = 2 * delay + 1;
+    // Upper bound per fixed path: three products per window sample, then
+    // one initial dot per lag and two products per sliding update.
+    const cost = n * (2 + 3 * width) + delay * (n + 2 * width);
+    const check = (anchor: number) => {
+      remaining -= cost;
       if (remaining < 0) return undefined;
-      let sx = 0,
-        sz = 0,
-        xx = 0,
-        zz = 0,
-        xy = 0,
-        zy = 0,
-        xz = 0;
-      for (let i = 0; i < n; i++) {
-        const x = pcm[a + i]!,
-          z = pcm[b + i]!;
-        sx += x;
-        sz += z;
-        xx += x * x;
-        zz += z * z;
-        xy += x * input[i]!;
-        zy += z * input[i]!;
-        xz += x * z;
-      }
-      xx -= (sx * sx) / n;
-      if (xx <= 0) continue;
-      xy -= (sx * sum) / n;
-      xz -= (sx * sz) / n;
-      // Remove x from y, z and each trial w. The remaining two-column
-      // least-squares fit then gives the additional energy explained by z,w.
-      const base = (xy * xy) / xx;
-      zz -= (sz * sz) / n + (xz * xz) / xx;
-      zy -= (sz * sum) / n + (xz * xy) / xx;
-      for (let c = first; c <= last; c++) {
-        if (c === a || c === b) continue;
-        let sw = 0,
-          ww = 0,
-          wx = 0,
-          wz = 0,
-          wy = 0;
-        for (let i = 0; i < n; i++) {
-          const w = pcm[c + i]!;
-          sw += w;
-          ww += w * w;
-          wx += w * pcm[a + i]!;
-          wz += w * pcm[b + i]!;
-          wy += w * input[i]!;
+      const first = Math.max(FRAME - n + 1, anchor - delay);
+      const last = Math.min(FRAME + length - 1, anchor + delay);
+      return fitNeighbourhood(pcm, input, sum, variance, anchor, first, last);
+    };
+    for (const anchor of this.#anchors) {
+      const result = check(anchor);
+      if (result !== false) return result;
+    }
+    // First differences reduce the shared, slowly varying component of
+    // delayed speech. Use these peaks only to seed full three-path fits.
+    // No differentiated sample is used as proof of a match.
+    if (!this.#intervals.length) return false;
+    remaining -= n - 1;
+    if (remaining < 0) return undefined;
+    const delta = new Int32Array(n - 1);
+    let energy = 0;
+    for (let i = 1; i < n; i++) {
+      const d = input[i]! - input[i - 1]!;
+      delta[i - 1] = d;
+      energy += d * d;
+    }
+    for (const [low, high] of this.#intervals) {
+      const end = Math.min(high, FRAME + length - 1);
+      for (let a = Math.max(low, FRAME - n + 1); a <= end; a++) {
+        remaining -= 2 * (n - 1);
+        if (remaining < 0) return undefined;
+        let power = 0,
+          dot = 0;
+        for (let i = 0; i < n - 1; i++) {
+          const d = pcm[a + i + 1]! - pcm[a + i]!;
+          power += d * d;
+          dot += d * delta[i]!;
         }
-        wx -= (sw * sx) / n;
-        ww -= (sw * sw) / n + (wx * wx) / xx;
-        wy -= (sw * sum) / n + (wx * xy) / xx;
-        wz -= (sw * sz) / n + (wx * xz) / xx;
-        const fit = base + explainedEnergy(zz, zy, ww, wy, wz);
-        if (fit >= MATCH_SQUARED * variance) return true;
-        if (fit >= AMBIGUOUS_SQUARED * variance) return undefined;
+        // One peak suffices. Do not require the other two paths to
+        // correlate individually with the mixture or with its differences.
+        if (!power || dot * dot < (power * energy) / 9) continue;
+        if (this.#anchors.has(a) || this.#onlyClippedHistory(pcm, a, n))
+          continue;
+        const result = check(a);
+        if (result !== false) return result;
       }
     }
     return false;
   }
+}
+
+// Fix one path x. Remove its projection from y and every neighbouring
+// window, then solve for *both* remaining paths together. No threshold on
+// the fit of any pair is needed. For each separation slide the raw cross
+// product one sample at a time instead of fitting every triple from scratch.
+function fitNeighbourhood(
+  pcm: Int16Array,
+  input: Int16Array,
+  sum: number,
+  variance: number,
+  anchor: number,
+  first: number,
+  last: number,
+): boolean | undefined {
+  const n = input.length;
+  let sx = 0,
+    xx = 0,
+    xy = 0;
+  for (let i = 0; i < n; i++) {
+    const x = pcm[anchor + i]!;
+    sx += x;
+    xx += x * x;
+    xy += x * input[i]!;
+  }
+  xx -= (sx * sx) / n;
+  if (xx <= 0) return false;
+  xy -= (sx * sum) / n;
+  const base = (xy * xy) / xx;
+  const size = last - first + 1;
+  const sums = new Float64Array(size);
+  const powers = new Float64Array(size);
+  const dots = new Float64Array(size);
+  const cross = new Float64Array(size);
+  for (let j = 0; j < size; j++) {
+    let sz = 0,
+      zz = 0,
+      zy = 0,
+      xz = 0;
+    for (let i = 0; i < n; i++) {
+      const z = pcm[first + j + i]!;
+      sz += z;
+      zz += z * z;
+      zy += z * input[i]!;
+      xz += z * pcm[anchor + i]!;
+    }
+    xz -= (sx * sz) / n;
+    sums[j] = sz;
+    cross[j] = xz;
+    powers[j] = zz - (sz * sz) / n - (xz * xz) / xx;
+    dots[j] = zy - (sz * sum) / n - (xz * xy) / xx;
+  }
+  let ambiguous = false;
+  for (let d = 1; d < size && d <= MAX_EXTENDED_REFLECTION_DELAY; d++) {
+    let mix = 0;
+    for (let i = first; i < first + n; i++) mix += pcm[i]! * pcm[i + d]!;
+    for (let j = 0; j < size - d; j++) {
+      if (j) {
+        const i = first + j - 1;
+        mix += pcm[i + n]! * pcm[i + n + d]! - pcm[i]! * pcm[i + d]!;
+      }
+      const k = j + d;
+      if (first + j === anchor || first + k === anchor) continue;
+      const residual =
+        mix - (sums[j]! * sums[k]!) / n - (cross[j]! * cross[k]!) / xx;
+      const fit =
+        base +
+        explainedEnergy(powers[j]!, dots[j]!, powers[k]!, dots[k]!, residual);
+      if (fit >= MATCH_SQUARED * variance) return true;
+      if (fit >= AMBIGUOUS_SQUARED * variance) ambiguous = true;
+    }
+  }
+  return ambiguous ? undefined : false;
 }
 
 // Use the sums of adjacent pairs to screen long 20 ms frames. The squared
@@ -487,6 +572,7 @@ export class ConfirmationEchoReference {
       const xy = dot - refSum * inputMean;
       variances[index] = variances[index + size] = xx;
       covariances[index] = covariances[index + size] = xy;
+      candidates.screenPath(start, xy, middleVariance);
       if (refPower) lastNonzero = start;
       if (lastNonzero > start + limit) continue;
       // Factor the first path once per offset. The residual dot product
@@ -679,6 +765,8 @@ export class ConfirmationEchoReference {
             xy += (pcm[first + 2 * i]! + pcm[first + 2 * i + 1]!) * y[i]!;
           xy -= (sx * sum) / HALF;
         }
+        if (end < duplicateStart || end >= duplicateEnd)
+          candidates.screenPath(first, xy, projected);
         dots[end] = xy;
         const strength = Math.abs(xy) / Math.sqrt(xx * minExplained);
         strengths[end] = strength;
