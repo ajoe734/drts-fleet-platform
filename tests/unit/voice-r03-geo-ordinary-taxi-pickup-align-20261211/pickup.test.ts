@@ -28,6 +28,7 @@ const hospital: GeocodeCandidate = {
 function fixture(
   candidates: GeocodeCandidate[] = [hospital],
   productKind: "ordinary_taxi" | "autonomous" = "ordinary_taxi",
+  approvedAutonomousZoneIds: string[] = [],
 ) {
   const store = new InMemoryVoiceLocationRevisionRepository();
   const provider: GeoProvider = {
@@ -76,7 +77,7 @@ function fixture(
   const port = createVoiceConversationalGeoPort({
     locationService: new VoiceLocationService(geo),
     store,
-    resolveProductPolicy: () => ({ productKind }),
+    resolveProductPolicy: () => ({ productKind, approvedAutonomousZoneIds }),
   });
   const ctx: VoiceVerifiedExecutionContext = {
     trusted: {
@@ -222,6 +223,38 @@ describe("R03 F13 ordinary taxi passenger pickup descriptions", () => {
       "autonomous_approved_pickup_zone_required",
     );
   });
+
+  it.each([true, false])(
+    "requires verified wheelchair access even inside an approved autonomous zone (accessible=%s)",
+    async (accessiblePickup) => {
+      const f = fixture(
+        [
+          {
+            ...hospital,
+            metadata: { pickupZoneId: "zone-1", accessiblePickup },
+          },
+        ],
+        "autonomous",
+        ["zone-1"],
+      );
+      const selected = await f.select(
+        await f.search({ mobility_constraints: ["wheelchair"] }),
+      );
+      expect(selected.data.operational_status).toBe(
+        accessiblePickup ? "eligible" : "needs_input",
+      );
+      expect(selected.data.unresolved_constraints).toEqual(
+        accessiblePickup ? [] : ["mobility_access_unverified"],
+      );
+      const saved = await f.store.findLocationTaskByRef(
+        String(selected.data.location_task_ref),
+      );
+      expect(saved?.resolvedLocation?.address).toMatchObject({
+        address: hospital.address,
+      });
+      expect(saved?.pickupPlan?.descriptionSource).toBeUndefined();
+    },
+  );
 
   it("keeps explicitly prohibited curbside stopping ineligible despite passenger descriptions", async () => {
     const f = fixture([
