@@ -2,6 +2,8 @@ import { EventEmitter } from "node:events";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   voiceToolExecutionRequestSchema,
+  voiceDialogueSnapshotContentSchema,
+  type VoiceToolExecutionResult,
   type VoiceToolExecutionRequest,
 } from "@drts/contracts";
 import {
@@ -20,7 +22,10 @@ import {
   createNativeDuplexConfirmationReadbackAudioPlayer,
   createNativeToolCallExecutor,
 } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
-import { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
+import {
+  VoiceApiClient,
+  type PersistDialogueSnapshotCommand,
+} from "../../../apps/voice-media-worker/src/server/voice-api-client";
 
 class Wire extends EventEmitter implements NativeVoiceTransportLike {
   addEventListener = this.on;
@@ -150,6 +155,16 @@ function fixture() {
       ],
     },
   };
+  const store = {
+    snapshot: snapshot as object | null,
+    writes: [] as PersistDialogueSnapshotCommand[],
+    reads: 0,
+    execute: undefined as
+      | ((
+          request: VoiceToolExecutionRequest,
+        ) => Promise<VoiceToolExecutionResult>)
+      | undefined,
+  };
   const calls: VoiceToolExecutionRequest[] = [];
   const scopes: string[][] = [];
   const statusOverride: Record<string, unknown> = {};
@@ -165,11 +180,49 @@ function fixture() {
           return ok({ token: "capability" });
         }
         if (path.endsWith("/sessions/voice")) return ok({ session });
-        if (path.endsWith("/dialogue-snapshot"))
-          return ok({ session, snapshot });
+        if (path.endsWith("/input-resolutions")) {
+          if (
+            body.expectedSessionVersion !== session.session_version ||
+            body.inputEpoch !== session.input_epoch ||
+            body.resolution !== "relevant"
+          )
+            return new Response(null, { status: 409 });
+          session.session_version++;
+          return ok({ session });
+        }
+        if (path.endsWith("/dialogue-snapshot")) {
+          if (init?.method === "POST") {
+            if (
+              body.expectedSessionVersion !== session.session_version ||
+              body.inputEpoch !== session.input_epoch ||
+              body.mediaEpoch !== 0 ||
+              store.writes.some(
+                (w) => w.expectedSessionVersion === body.expectedSessionVersion,
+              )
+            )
+              return new Response(null, { status: 409 });
+            const content = voiceDialogueSnapshotContentSchema.parse(
+              body.content,
+            );
+            store.writes.push(body);
+            store.snapshot = {
+              ...snapshot,
+              snapshot_id: "saved-" + session.session_version,
+              session_version: session.session_version,
+              input_epoch: session.input_epoch,
+              turn_id: body.turnId,
+              content,
+            };
+            return ok({ snapshot: store.snapshot, deduped: false });
+          }
+          store.reads++;
+          return ok({ session, snapshot: store.snapshot });
+        }
         if (path.endsWith("/tool-executions")) {
           const { toolCall, trustedContext } = body;
-          calls.push(voiceToolExecutionRequestSchema.parse(body));
+          const request = voiceToolExecutionRequestSchema.parse(body);
+          calls.push(request);
+          if (store.execute) return ok(await store.execute(request));
           if (toolCall.name !== "get_operation_status") {
             return ok({
               tool: toolCall.name,
@@ -177,7 +230,18 @@ function fixture() {
               correlation_ref: trustedContext.executionRef,
               data:
                 toolCall.name === "prepare_booking"
-                  ? { proposal_ref: "new-proposal", task_ref: "next" }
+                  ? {
+                      proposal_ref:
+                        toolCall.args.task_ref === "next"
+                          ? "new-proposal"
+                          : "proposal-" + toolCall.args.task_ref,
+                      task_ref: toolCall.args.task_ref,
+                      operation_ref:
+                        toolCall.args.task_ref === "next"
+                          ? "op2"
+                          : "op-" + toolCall.args.task_ref,
+                      effect: "create_booking",
+                    }
                   : toolCall.name === "present_confirmation"
                     ? {
                         proposal_ref: toolCall.args.proposal_ref,
@@ -226,6 +290,7 @@ function fixture() {
   return {
     session,
     snapshot,
+    store,
     wires,
     api,
     calls,
@@ -237,8 +302,10 @@ function fixture() {
   };
 }
 
-async function setup(provider: NativeVoiceProviderKind = "openai_realtime") {
-  const boundary = fixture();
+async function setup(
+  provider: NativeVoiceProviderKind = "openai_realtime",
+  boundary = fixture(),
+) {
   const { pbx, api, transportFactory } = boundary;
   const access = new AbortController();
   const token = vi.fn(async () => "offline");
@@ -846,8 +913,11 @@ it("does not reset the per-call budget on success or confuse a third socket with
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it("wires recovery through main with the HTTP server, PBX and external IO replaced in-process", async () => {
-  const f = fixture();
+async function withMain(
+  f: ReturnType<typeof fixture>,
+  run: () => Promise<void>,
+) {
+  vi.resetModules();
   const start = vi.fn(async () => 0);
   vi.doMock(
     "../../../apps/voice-media-worker/src/server/media-worker-server",
@@ -888,19 +958,7 @@ it("wires recovery through main with the HTTP server, PBX and external IO replac
     expect(start).toHaveBeenCalledOnce();
     f.attach();
     await tick();
-    f.wires[0]!.ready();
-    f.wires[0]!.close();
-    await tick(250);
-    expect(f.wires).toHaveLength(2);
-    f.wires[1]!.ready();
-    await tick();
-    expect(f.calls.map((c) => c.toolCall.name)).toEqual([
-      "get_operation_status",
-      "get_operation_status",
-    ]);
-    f.wires[1]!.start("resumed");
-    f.wires[1]!.audio("resumed");
-    expect(f.pbx.sendAudio).toHaveBeenCalledOnce();
+    await run();
   } finally {
     f.pbx.emit("media.closed", { sessionId: "voice" });
     for (const name of ["SIGTERM", "SIGINT"] as const) {
@@ -922,6 +980,25 @@ it("wires recovery through main with the HTTP server, PBX and external IO replac
       "../../../apps/voice-media-worker/src/handoff/pbx-handoff-worker",
     );
   }
+}
+
+it("wires recovery through main with the HTTP server, PBX and external IO replaced in-process", async () => {
+  const f = fixture();
+  await withMain(f, async () => {
+    f.wires[0]!.ready();
+    f.wires[0]!.close();
+    await tick(250);
+    expect(f.wires).toHaveLength(2);
+    f.wires[1]!.ready();
+    await tick();
+    expect(f.calls.map((c) => c.toolCall.name)).toEqual([
+      "get_operation_status",
+      "get_operation_status",
+    ]);
+    f.wires[1]!.start("resumed");
+    f.wires[1]!.audio("resumed");
+    expect(f.pbx.sendAudio).toHaveBeenCalledOnce();
+  });
 });
 
 it.each(["accepted", "pending"])(
@@ -946,4 +1023,205 @@ it("refuses a succeeded booking bound to another resource even with matching tas
   await tick();
   expect(f.adapter.isTerminated()).toBe(true);
   expect(next.sent).toHaveLength(1);
+});
+
+function admitted() {
+  const f = fixture();
+  Object.assign(f.session, {
+    dialog_state: "admitted",
+    media_state: "connecting",
+    lease_epoch: 0,
+    session_version: 1,
+    input_epoch: 0,
+    last_applied_control_sequence: 0,
+  });
+  f.snapshot.session_version = 1;
+  f.snapshot.input_epoch = 0;
+  return f;
+}
+
+it("VA-R06 A recovers a PBX-attached leg still reporting the admission defaults", async () => {
+  const f = await setup("openai_realtime", admitted());
+  const next = await drop(f);
+  next.ready();
+  await tick();
+  expect(f.store.reads).toBe(1);
+  expect(f.route.isConnected()).toBe(true);
+});
+
+it("VA-R06 C stops on a cancel receipt for a booking even if the resource matches", async () => {
+  const f = await setup();
+  f.statusOverride.effect = "cancel_booking";
+  const next = await drop(f);
+  next.ready();
+  await tick();
+  expect(next.sent.join("")).not.toContain("dialogue_restored");
+  expect(f.adapter.isTerminated()).toBe(true);
+});
+
+it("VA-R06 D protects a draft after a later status read returns success", async () => {
+  const f = await setup();
+  const next = await drop(f);
+  next.ready();
+  await tick();
+  Object.assign(f.statusOverride, {
+    status: "succeeded",
+    resource_ref: "order2",
+  });
+  next.start("resumed");
+  next.propose("resumed", "check", "get_operation_status", {
+    operation_ref: "op2",
+  });
+  next.propose("resumed", "redo", "prepare_booking", booking("next"));
+  await tick();
+  expect(next.outputs()).toEqual([
+    ["check", "ok"],
+    ["redo", "rejected"],
+  ]);
+  expect(
+    f.calls.filter((c) => c.toolCall.name === "prepare_booking"),
+  ).toHaveLength(0);
+});
+
+it.each(["active", "connecting"])(
+  "VA-R06 E persists a new %s main call's own task before restoring it",
+  async (media) => {
+    const f = admitted();
+    f.session.media_state = media;
+    f.store.snapshot = null;
+    await withMain(f, async () => {
+      const first = f.wires[0]!;
+      first.ready();
+      first.start("initial");
+      first.propose("initial", "one", "prepare_booking", booking("next"));
+      await tick();
+      expect(first.outputs()).toEqual([["one", "ok"]]);
+      first.frame({
+        type: "response.done",
+        response: { id: "initial", status: "completed" },
+      });
+      first.close();
+      await tick(250);
+      f.wires[1]?.ready();
+      await tick();
+      expect(f.store.writes).toHaveLength(1);
+      expect(f.store.writes[0]?.content.tasks).toMatchObject([
+        {
+          taskRef: "next",
+          operationRef: "op2",
+          activeProposalRef: "new-proposal",
+          kind: "booking",
+          status: "prepared",
+        },
+      ]);
+      expect(f.calls.map((c) => c.toolCall.name)).toEqual([
+        "prepare_booking",
+        "get_operation_status",
+      ]);
+      const next = f.wires[1]!;
+      expect(next.sent.join("")).toContain("dialogue_restored");
+      next.start("resumed");
+      next.audio("resumed");
+      expect(f.pbx.sendAudio).toHaveBeenCalledOnce();
+    });
+  },
+);
+
+it("VA-R06 B revalidates on the same domain intent with a different proposal and reconciles it again", async () => {
+  const { VoiceDomainToolPorts } =
+    await import("../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports");
+  const f = await setup();
+  f.store.snapshot = null;
+  type Intent = {
+    taskRef: string;
+    operationRef: string;
+    effect: string;
+    voiceSessionId: string;
+    action: string;
+  };
+  const intents: Intent[] = [];
+  const proposals: string[] = [];
+  const repository = {
+    findSessionById: async () => ({ callId: "call" }),
+    findResourceScopeById: async () => ({ scopeId: "scope", version: 1 }),
+    findResolvedLocationByRef: async (
+      _session: string,
+      locationRef: string,
+    ) => ({ locationRef }),
+    createOrGetTaskIntent: async (intent: Intent) => {
+      intents.push(intent);
+      return { ...intent, intentId: intent.operationRef, status: "drafting" };
+    },
+    createProposal: async (p: { proposalRef: string }) => {
+      proposals.push(p.proposalRef);
+      return p;
+    },
+    listSessionIntents: async () =>
+      intents.map((i) => ({
+        ...i,
+        intentId: i.operationRef,
+        status: "drafting",
+      })),
+    findIntentByOperationRef: async (_session: string, ref: string) => {
+      const intent = intents.find((i) => i.operationRef === ref);
+      return intent ? { ...intent, intentId: ref, status: "drafting" } : null;
+    },
+    findReceiptByActionKey: async () => null,
+    findOperationReceiptByExecutionRef: async () => null,
+  };
+  const ports = new VoiceDomainToolPorts({} as never, undefined, undefined, {
+    repository,
+  } as never);
+  f.store.execute = ({ toolCall, trustedContext }) =>
+    ports.executeToolCall(toolCall, {
+      trustedContext,
+      claims: { voiceSessionId: "voice", resourceScopeId: "scope" } as never,
+      authorizedOrderIds: [],
+      signal: f.access.signal,
+    });
+  const first = f.wires[0]!;
+  first.ready();
+  first.start("initial");
+  first.propose("initial", "one", "prepare_booking", booking("next"));
+  await tick();
+  expect(first.outputs()).toEqual([["one", "ok"]]);
+  // Isolate operation identity from the original missing-writer defect.
+  if (!f.store.snapshot) {
+    f.snapshot.content.tasks = [
+      {
+        ...f.snapshot.content.tasks[1]!,
+        operation_ref: intents[0]!.operationRef,
+        active_proposal_ref: proposals[0]!,
+      },
+    ];
+    f.store.snapshot = f.snapshot;
+  }
+  first.close();
+  await tick(250);
+  const second = f.wires[1]!;
+  second.ready();
+  await tick();
+  expect(f.route.isConnected()).toBe(true);
+  second.start("resumed");
+  second.propose("resumed", "two", "prepare_booking", booking("next"));
+  await tick();
+  expect(intents.map((i) => i.operationRef)).toEqual([
+    intents[0]!.operationRef,
+    intents[0]!.operationRef,
+  ]);
+  expect(new Set(proposals).size).toBe(2);
+  expect(second.outputs()).toEqual([["two", "ok"]]);
+  second.close();
+  await tick(500);
+  f.wires[2]!.ready();
+  await tick();
+  expect(f.route.isConnected()).toBe(true);
+  expect(
+    f.calls
+      .filter((c) => c.toolCall.name === "get_operation_status")
+      .map((c) => c.toolCall.args),
+  ).toEqual([
+    { operation_ref: intents[0]!.operationRef },
+    { operation_ref: intents[0]!.operationRef },
+  ]);
 });
