@@ -783,6 +783,19 @@ const CANONICAL_LATIN_SECRET_KEYS = [
   "plan_dropoff_address",
   "pickup_summary",
   "dropoff_summary",
+  "meeting_point",
+  "via_stops",
+  "claim_number",
+  "claim_reference",
+  "policy_number",
+] as const;
+
+const CANONICAL_LATIN_INLINE_ADDRESS_LABELS = [
+  "pickup",
+  "drop_off",
+  "dropoff",
+  "planned_stops",
+  "claim_case_number",
 ] as const;
 
 const CANONICAL_LATIN_EXTRA_STRUCTURAL_KEYS = [
@@ -909,6 +922,28 @@ const CANONICAL_CJK_SENSITIVE_SECRET_LABELS = [
   "姓氏（自行提供）",
   "姓氏(自行提供)",
   "姓氏",
+  "上車點",
+  "上车点",
+  "下車點",
+  "下车点",
+  "集合地點",
+  "集合地点",
+  "規劃停靠點（非導航路線）",
+  "規劃停靠點(非導航路線)",
+  "規劃停靠點",
+  "规划停靠点（非导航路线）",
+  "规划停靠点(非导航路线)",
+  "规划停靠点",
+  "理賠案件編號",
+  "理赔案件编号",
+  "理賠編號",
+  "理赔编号",
+  "理賠參考號",
+  "理赔参考号",
+  "保單號碼",
+  "保单号码",
+  "保單編號",
+  "保单编号",
 ] as const;
 
 const CANONICAL_CJK_SENSITIVE_LOCATION_LABELS = [
@@ -977,13 +1012,23 @@ function isBuildMetadataNameContext(
   );
 }
 
+const INLINE_STRING_ONLY_ADDRESS_KEYS = new Set<string>([
+  "pickup",
+  "dropoff",
+  "drop_off",
+]);
+
 function isForbiddenSensitiveKeyInContext(
   normalizedKey: string,
   parentNormalizedKey: string | null,
   containerObj: Record<string, unknown>,
+  value?: unknown,
 ): boolean {
   if (FORBIDDEN_SENSITIVE_KEY_NAMES.has(normalizedKey)) {
     return true;
+  }
+  if (INLINE_STRING_ONLY_ADDRESS_KEYS.has(normalizedKey)) {
+    return typeof value === "string";
   }
   if (normalizedKey === "name") {
     return !isBuildMetadataNameContext(parentNormalizedKey, containerObj);
@@ -997,7 +1042,10 @@ function snakeToCamelKey(snake: string): string {
 
 const SENSITIVE_INLINE_KEY_PATTERN = Array.from(
   new Set(
-    CANONICAL_LATIN_SECRET_KEYS.flatMap((key) =>
+    [
+      ...CANONICAL_LATIN_SECRET_KEYS,
+      ...CANONICAL_LATIN_INLINE_ADDRESS_LABELS,
+    ].flatMap((key) =>
       key.includes("_")
         ? [key, snakeToCamelKey(key), key.replace(/_/g, "[\\s-]+")]
         : [key, snakeToCamelKey(key)],
@@ -1067,11 +1115,11 @@ const FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_GLOBAL_REGEX = new RegExp(
   "gi",
 );
 const FORBIDDEN_LABELED_DEVICE_SECRET_UNQUOTED_REGEX = new RegExp(
-  `((?:${SECRET_QUOTED_OPEN})?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*)(?!${SECRET_QUOTED_OPEN}|\\[|${SECRET_REDACTED_LITERAL}${SECRET_UNQUOTED_STOP}|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+${SECRET_REDACTED_LITERAL}${SECRET_UNQUOTED_STOP}|null\\b|undefined\\b)([^\\s"',;}\\]，。；：、！？）】」』》〉]+)`,
+  `((?:${SECRET_QUOTED_OPEN})?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*)(?!${SECRET_QUOTED_OPEN}|\\[|\\{|${SECRET_REDACTED_LITERAL}${SECRET_UNQUOTED_STOP}|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+${SECRET_REDACTED_LITERAL}${SECRET_UNQUOTED_STOP}|null\\b|undefined\\b)([^\\s"',;}\\]，。；：、！？）】」』》〉]+)`,
   "i",
 );
 const FORBIDDEN_LABELED_DEVICE_SECRET_UNQUOTED_GLOBAL_REGEX = new RegExp(
-  `((?:${SECRET_QUOTED_OPEN})?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*)(?!${SECRET_QUOTED_OPEN}|\\[|${SECRET_REDACTED_LITERAL}${SECRET_UNQUOTED_STOP}|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+${SECRET_REDACTED_LITERAL}${SECRET_UNQUOTED_STOP}|null\\b|undefined\\b)([^\\s"',;}\\]，。；：、！？）】」』》〉]+)`,
+  `((?:${SECRET_QUOTED_OPEN})?\\b(?:${SENSITIVE_INLINE_KEY_PATTERN})\\b(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*)(?!${SECRET_QUOTED_OPEN}|\\[|\\{|${SECRET_REDACTED_LITERAL}${SECRET_UNQUOTED_STOP}|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+${SECRET_REDACTED_LITERAL}${SECRET_UNQUOTED_STOP}|null\\b|undefined\\b)([^\\s"',;}\\]，。；：、！？）】」』》〉]+)`,
   "gi",
 );
 const FORBIDDEN_LABELED_DEVICE_SECRET_ARRAY_REGEX = new RegExp(
@@ -1241,10 +1289,14 @@ function findForeignScenarioMention(
   return null;
 }
 
+const BARE_SCENARIO_LABEL_FILLER_REGEX =
+  /^(?:[\s:：=,.;\-_/()[\]「」『』【】]|scenario|case|test|step|check|pass|passed|ok|done|ready|available|verified|confirmed|observed|recorded|readback|server|client|recipient|state|status|result|evidence|for|on|of|in|at|to|the|a|an|review|only)*$/i;
+
 function hasDistinguishableScenarioObservation(
   text: string,
   ctx: {
     scenario: LifecycleScenarioName;
+    deviceAlias: string;
     expectedTaskRef: string;
     isolatedSosRecipientRef: string | null;
   },
@@ -1256,24 +1308,40 @@ function hasDistinguishableScenarioObservation(
   if (GENERIC_NON_DISTINGUISHABLE_OBSERVATION_REGEX.test(trimmed)) {
     return false;
   }
-  const lower = trimmed.toLowerCase();
-  if (lower.includes(ctx.scenario)) {
+  const withoutScenario = trimmed
+    .replace(new RegExp(escapeRegexLiteral(ctx.scenario), "gi"), " ")
+    .replace(
+      new RegExp(escapeRegexLiteral(ctx.scenario.replace(/_/g, " ")), "gi"),
+      " ",
+    )
+    .trim();
+  if (
+    withoutScenario.length === 0 ||
+    BARE_SCENARIO_LABEL_FILLER_REGEX.test(withoutScenario)
+  ) {
+    return false;
+  }
+  const lowerRest = withoutScenario.toLowerCase();
+  if (
+    ctx.deviceAlias.length >= 4 &&
+    lowerRest.includes(ctx.deviceAlias.toLowerCase())
+  ) {
     return true;
   }
   if (
     ctx.expectedTaskRef.length >= 4 &&
-    lower.includes(ctx.expectedTaskRef.toLowerCase())
+    lowerRest.includes(ctx.expectedTaskRef.toLowerCase())
   ) {
     return true;
   }
   if (
     ctx.isolatedSosRecipientRef &&
     ctx.isolatedSosRecipientRef.length >= 4 &&
-    lower.includes(ctx.isolatedSosRecipientRef.toLowerCase())
+    lowerRest.includes(ctx.isolatedSosRecipientRef.toLowerCase())
   ) {
     return true;
   }
-  return SCENARIO_OBSERVATION_KEYWORDS[ctx.scenario].test(trimmed);
+  return SCENARIO_OBSERVATION_KEYWORDS[ctx.scenario].test(withoutScenario);
 }
 
 const SCENARIO_DETAIL_KEY_MAP: Record<LifecycleScenarioName, string> = {
@@ -3277,13 +3345,165 @@ function extractDeviceBindingMetadata(
   };
 }
 
+function validateProofComplianceGates(
+  containers: readonly Record<string, unknown>[],
+): string | null {
+  for (const c of containers) {
+    const hasCamel = "complianceGates" in c;
+    const hasSnake = "compliance_gates" in c;
+    if (!hasCamel && !hasSnake) {
+      continue;
+    }
+    if (
+      hasCamel &&
+      hasSnake &&
+      c.complianceGates !== undefined &&
+      c.compliance_gates !== undefined &&
+      stableStringify(c.complianceGates) !== stableStringify(c.compliance_gates)
+    ) {
+      return "proof_compliance_gate_not_clear";
+    }
+    const rawGates = hasCamel ? c.complianceGates : c.compliance_gates;
+    if (rawGates === undefined) {
+      continue;
+    }
+    if (!Array.isArray(rawGates)) {
+      return "proof_compliance_gate_not_clear";
+    }
+    for (const gate of rawGates) {
+      if (!isRecord(gate)) {
+        return "proof_compliance_gate_not_clear";
+      }
+      const gateTypeVals = [gate.gateType, gate.gate_type, gate.type].filter(
+        (v) => v !== undefined,
+      );
+      if (new Set(gateTypeVals.map((v) => String(v))).size > 1) {
+        return "proof_compliance_gate_not_clear";
+      }
+      const rawGateType = gate.gateType ?? gate.gate_type ?? gate.type;
+      const normGateType =
+        typeof rawGateType === "string" ? rawGateType.trim().toLowerCase() : "";
+      if (normGateType !== "proof") {
+        continue;
+      }
+      const normState =
+        typeof gate.state === "string" ? gate.state.trim().toLowerCase() : "";
+      if (normState !== "clear" || gate.blocking === true) {
+        return "proof_compliance_gate_not_clear";
+      }
+      const hasCamelEv = "evidenceState" in gate;
+      const hasSnakeEv = "evidence_state" in gate;
+      if (
+        hasCamelEv &&
+        hasSnakeEv &&
+        gate.evidenceState !== undefined &&
+        gate.evidence_state !== undefined &&
+        gate.evidenceState !== gate.evidence_state
+      ) {
+        return "proof_compliance_gate_not_clear";
+      }
+      const rawEvState = hasCamelEv ? gate.evidenceState : gate.evidence_state;
+      if (rawEvState !== undefined) {
+        const normEvState =
+          typeof rawEvState === "string" ? rawEvState.trim().toLowerCase() : "";
+        if (normEvState !== "verified") {
+          return "proof_compliance_gate_not_clear";
+        }
+      }
+      const hasCamelMiss = "missingItems" in gate;
+      const hasSnakeMiss = "missing_items" in gate;
+      if (
+        hasCamelMiss &&
+        hasSnakeMiss &&
+        gate.missingItems !== undefined &&
+        gate.missing_items !== undefined &&
+        stableStringify(gate.missingItems) !==
+          stableStringify(gate.missing_items)
+      ) {
+        return "proof_compliance_gate_not_clear";
+      }
+      const rawMissing = hasCamelMiss ? gate.missingItems : gate.missing_items;
+      if (
+        rawMissing !== undefined &&
+        (!Array.isArray(rawMissing) || rawMissing.length > 0)
+      ) {
+        return "proof_compliance_gate_not_clear";
+      }
+      if (Array.isArray(gate.impacts)) {
+        for (const impact of gate.impacts) {
+          if (
+            isRecord(impact) &&
+            impact.stage === "completion" &&
+            impact.effect !== "clear"
+          ) {
+            return "proof_compliance_gate_not_clear";
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function hasActiveProofRequirement(
+  containers: readonly Record<string, unknown>[],
+): boolean {
+  for (const c of containers) {
+    const rawReq =
+      "proofRequirements" in c
+        ? c.proofRequirements
+        : "proof_requirements" in c
+          ? c.proof_requirements
+          : undefined;
+    if (rawReq !== undefined && rawReq !== null) {
+      if (!isRecord(rawReq)) {
+        return true;
+      }
+      const minP = rawReq.minPhotoCount ?? rawReq.min_photo_count;
+      const signoff = rawReq.signoffRequired ?? rawReq.signoff_required;
+      const expense =
+        rawReq.expenseProofRequired ?? rawReq.expense_proof_required;
+      if (
+        (typeof minP === "number" && minP > 0) ||
+        (minP !== undefined && typeof minP !== "number") ||
+        signoff === true ||
+        (signoff !== undefined && typeof signoff !== "boolean") ||
+        expense === true ||
+        (expense !== undefined && typeof expense !== "boolean")
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function validateStructuredProofPayload(
   orderObj: Record<string, unknown>,
   payload: Record<string, unknown>,
+  primaryOrderContainers: readonly Record<string, unknown>[] = [
+    orderObj,
+    payload,
+  ],
+  requireProofBundle = true,
 ): string | null {
-  const rawProof = "proof" in orderObj ? orderObj.proof : payload.proof;
-  const rawPhotos = "photos" in orderObj ? orderObj.photos : payload.photos;
-  if ("proof" in orderObj || "proof" in payload) {
+  const proofContainers: Record<string, unknown>[] = [orderObj, payload];
+  for (const c of primaryOrderContainers) {
+    if (!proofContainers.includes(c)) {
+      proofContainers.push(c);
+    }
+  }
+  const proofHolder = proofContainers.find((c) => "proof" in c);
+  const photosHolder = proofContainers.find((c) => "photos" in c);
+  const rawProof = proofHolder?.proof;
+  const rawPhotos = photosHolder?.photos;
+
+  let photoCount = 0;
+  let signatureId: unknown = undefined;
+  let expenseItems: unknown = undefined;
+  let hasProofBundle = false;
+
+  if (proofHolder !== undefined) {
     if (!isRecord(rawProof) || !Array.isArray(rawProof.photos)) {
       return "missing_proof_bundle";
     }
@@ -3302,9 +3522,11 @@ function validateStructuredProofPayload(
         return "invalid_proof_photo_hash";
       }
     }
-    return null;
-  }
-  if ("photos" in orderObj || "photos" in payload) {
+    hasProofBundle = true;
+    photoCount = rawProof.photos.length;
+    signatureId = rawProof.signatureId ?? rawProof.signature_id;
+    expenseItems = rawProof.expenseItems ?? rawProof.expense_items;
+  } else if (photosHolder !== undefined) {
     if (
       !Array.isArray(rawPhotos) ||
       rawPhotos.length === 0 ||
@@ -3312,9 +3534,141 @@ function validateStructuredProofPayload(
     ) {
       return "missing_proof_photos";
     }
-    return null;
+    hasProofBundle = true;
+    photoCount = rawPhotos.length;
+  } else if (requireProofBundle) {
+    return "missing_proof_bundle";
   }
-  return "missing_proof_bundle";
+
+  for (const c of primaryOrderContainers) {
+    const hasCamelReq = "proofRequirements" in c;
+    const hasSnakeReq = "proof_requirements" in c;
+    if (!hasCamelReq && !hasSnakeReq) {
+      continue;
+    }
+    if (
+      hasCamelReq &&
+      hasSnakeReq &&
+      c.proofRequirements !== undefined &&
+      c.proof_requirements !== undefined &&
+      stableStringify(c.proofRequirements) !==
+        stableStringify(c.proof_requirements)
+    ) {
+      return "invalid_proof_requirements";
+    }
+    const rawReq = hasCamelReq ? c.proofRequirements : c.proof_requirements;
+    if (rawReq === undefined || rawReq === null) {
+      continue;
+    }
+    if (!isRecord(rawReq)) {
+      return "invalid_proof_requirements";
+    }
+    if (
+      "minPhotoCount" in rawReq &&
+      "min_photo_count" in rawReq &&
+      rawReq.minPhotoCount !== rawReq.min_photo_count
+    ) {
+      return "invalid_proof_requirements";
+    }
+    const rawMinPhoto = rawReq.minPhotoCount ?? rawReq.min_photo_count;
+    if (rawMinPhoto !== undefined) {
+      if (
+        typeof rawMinPhoto !== "number" ||
+        !Number.isInteger(rawMinPhoto) ||
+        rawMinPhoto < 0
+      ) {
+        return "invalid_proof_requirements";
+      }
+      if (rawMinPhoto > 0 && (!hasProofBundle || photoCount < rawMinPhoto)) {
+        return "proof_min_photo_count_not_met";
+      }
+    }
+    if (
+      "signoffRequired" in rawReq &&
+      "signoff_required" in rawReq &&
+      rawReq.signoffRequired !== rawReq.signoff_required
+    ) {
+      return "invalid_proof_requirements";
+    }
+    const rawSignoff = rawReq.signoffRequired ?? rawReq.signoff_required;
+    if (rawSignoff !== undefined) {
+      if (typeof rawSignoff !== "boolean") {
+        return "invalid_proof_requirements";
+      }
+      if (
+        rawSignoff &&
+        (!hasProofBundle ||
+          !isNonEmptyString(signatureId) ||
+          isPlaceholderValue(signatureId))
+      ) {
+        return "proof_signoff_required";
+      }
+    }
+    if (
+      "expenseProofRequired" in rawReq &&
+      "expense_proof_required" in rawReq &&
+      rawReq.expenseProofRequired !== rawReq.expense_proof_required
+    ) {
+      return "invalid_proof_requirements";
+    }
+    const rawExpense =
+      rawReq.expenseProofRequired ?? rawReq.expense_proof_required;
+    if (rawExpense !== undefined) {
+      if (typeof rawExpense !== "boolean") {
+        return "invalid_proof_requirements";
+      }
+      if (
+        rawExpense &&
+        (!hasProofBundle ||
+          !Array.isArray(expenseItems) ||
+          expenseItems.length === 0)
+      ) {
+        return "proof_expense_required";
+      }
+    }
+  }
+
+  return null;
+}
+
+function isUnifiedDriverTaskViewLike(obj: Record<string, unknown>): boolean {
+  const viewKeys = [
+    "orderDomain",
+    "order_domain",
+    "localStatus",
+    "local_status",
+    "driverActionState",
+    "driver_action_state",
+    "allowedActions",
+    "allowed_actions",
+    "platformDisplayName",
+    "platform_display_name",
+    "fareAuthority",
+    "fare_authority",
+    "settlementAuthority",
+    "settlement_authority",
+    "driverPayoutAuthority",
+    "driver_payout_authority",
+    "routeLocked",
+    "route_locked",
+    "requiresManualFallback",
+    "requires_manual_fallback",
+    "requiresReauth",
+    "requires_reauth",
+    "nativeStatus",
+    "native_status",
+    "syncIssueSummary",
+    "sync_issue_summary",
+    "blockingReason",
+    "blocking_reason",
+    "pickupSummary",
+    "pickup_summary",
+    "dropoffSummary",
+    "dropoff_summary",
+    "orderSummary",
+    "order_summary",
+  ] as const;
+  return viewKeys.some((key) => key in obj);
 }
 
 function validateCleanupNegativeBooleans(
@@ -3986,6 +4340,9 @@ function inspectStructuredPayloadObject(
   if (isRecord(payload.order_summary)) {
     targetsToInspect.push(payload.order_summary);
   }
+  if (isRecord(payload.meta)) {
+    targetsToInspect.push(payload.meta);
+  }
   const expectedBindingMeta = {
     platform: ctx.platform,
     deviceAlias: ctx.deviceAlias,
@@ -4257,7 +4614,20 @@ function inspectStructuredPayloadObject(
         ) {
           return "invalid_task_view_source";
         }
-        const rawSp = c.sourcePlatform ?? c.source_platform;
+        const rawSp =
+          "sourcePlatform" in c ? c.sourcePlatform : c.source_platform;
+        if (rawSp === undefined) {
+          continue;
+        }
+        if (rawSp === null) {
+          if (
+            isUnifiedDriverTaskViewLike(c) ||
+            resolvedOrderDomain === "forwarded"
+          ) {
+            return "invalid_task_view_source";
+          }
+          continue;
+        }
         if (
           !isNonEmptyString(rawSp) ||
           isPlaceholderValue(rawSp) ||
@@ -4503,30 +4873,30 @@ function inspectStructuredPayloadObject(
       ) {
         return "proof_not_completed";
       }
-      const rawGates = orderObj.complianceGates ?? orderObj.compliance_gates;
-      if (Array.isArray(rawGates)) {
-        for (const gate of rawGates) {
-          if (isRecord(gate) && gate.type === "proof") {
-            const evState = gate.evidenceState ?? gate.evidence_state;
-            if (
-              gate.state !== "clear" ||
-              evState === "missing" ||
-              evState === "not_required"
-            ) {
-              return "proof_compliance_gate_not_clear";
-            }
-          }
-        }
+      const proofGateIssue = validateProofComplianceGates(
+        primaryOrderContainers,
+      );
+      if (proofGateIssue !== null) {
+        return proofGateIssue;
       }
       const hasProofKey = primaryOrderContainers.some(
         (c) => "proof" in c || "photos" in c,
       );
-      if (
+      const hasProofReqKey = primaryOrderContainers.some(
+        (c) => "proofRequirements" in c || "proof_requirements" in c,
+      );
+      const requireProofBundle =
         hasProofKey ||
+        hasActiveProofRequirement(primaryOrderContainers) ||
         (!options?.isAttachmentServerReadback &&
-          field === "observed_server_or_recipient")
-      ) {
-        const proofIssue = validateStructuredProofPayload(orderObj, payload);
+          field === "observed_server_or_recipient");
+      if (hasProofKey || hasProofReqKey || requireProofBundle) {
+        const proofIssue = validateStructuredProofPayload(
+          orderObj,
+          payload,
+          primaryOrderContainers,
+          requireProofBundle,
+        );
         if (proofIssue !== null) {
           return proofIssue;
         }
@@ -4557,13 +4927,30 @@ function inspectStructuredPayloadObject(
       ) {
         return "invalid_recovery_task_status";
       }
-      if (
-        resolvedProgressStatus === "completed" &&
-        primaryOrderContainers.some((c) => "proof" in c || "photos" in c)
-      ) {
-        const proofIssue = validateStructuredProofPayload(orderObj, payload);
-        if (proofIssue !== null) {
-          return proofIssue;
+      if (resolvedProgressStatus === "completed") {
+        const proofGateIssue = validateProofComplianceGates(
+          primaryOrderContainers,
+        );
+        if (proofGateIssue !== null) {
+          return proofGateIssue;
+        }
+        const hasProofKey = primaryOrderContainers.some(
+          (c) => "proof" in c || "photos" in c,
+        );
+        const hasProofReqKey = primaryOrderContainers.some(
+          (c) => "proofRequirements" in c || "proof_requirements" in c,
+        );
+        const activeReq = hasActiveProofRequirement(primaryOrderContainers);
+        if (hasProofKey || hasProofReqKey || activeReq) {
+          const proofIssue = validateStructuredProofPayload(
+            orderObj,
+            payload,
+            primaryOrderContainers,
+            hasProofKey || activeReq,
+          );
+          if (proofIssue !== null) {
+            return proofIssue;
+          }
         }
       }
     }
@@ -5573,6 +5960,20 @@ function inspectStructuredPayloadObject(
       if (!Array.isArray(payload.timeline)) {
         return "invalid_sos_timeline";
       }
+      const SOS_LIFECYCLE_STAGES = [
+        "incident_created",
+        "duty_acknowledged",
+        "investigation_started",
+        "resolved",
+        "closed",
+      ] as const;
+      type SosLifecycleStage = (typeof SOS_LIFECYCLE_STAGES)[number];
+      const isSosLifecycleStage = (val: string): val is SosLifecycleStage =>
+        (SOS_LIFECYCLE_STAGES as readonly string[]).includes(val);
+      const seenLifecycleStages = new Map<
+        SosLifecycleStage,
+        { occUs: bigint; recUs: bigint }
+      >();
       const seenTimelineIds = new Set<string>();
       let dutyAckTimelineCount = 0;
       for (const entry of payload.timeline) {
@@ -5667,8 +6068,7 @@ function inspectStructuredPayloadObject(
           ) ||
           (origTrigUs !== null && recUs < origTrigUs) ||
           (sosTimeline?.emittedUs != null && recUs < sosTimeline.emittedUs) ||
-          recUs < occUs ||
-          (eventUpdatedAtUs !== null && recUs > eventUpdatedAtUs)
+          recUs < occUs
         ) {
           return "sos_timeline_timestamp_invalid";
         }
@@ -5738,12 +6138,9 @@ function inspectStructuredPayloadObject(
             (srvRecvUs !== null && recUs < srvRecvUs) ||
             (sosTimeline?.ingestedUs != null &&
               recUs < sosTimeline.ingestedUs) ||
-            (sosTimeline?.settledUs != null &&
-              (occUs > sosTimeline.settledUs ||
-                recUs > sosTimeline.settledUs)) ||
-            (ackAtUs !== null && (occUs > ackAtUs || recUs > ackAtUs)) ||
-            (sosTimeline?.ackedUs != null &&
-              (occUs > sosTimeline.ackedUs || recUs > sosTimeline.ackedUs))
+            (sosTimeline?.settledUs != null && occUs > sosTimeline.settledUs) ||
+            (ackAtUs !== null && occUs > ackAtUs) ||
+            (sosTimeline?.ackedUs != null && occUs > sosTimeline.ackedUs)
           ) {
             return "sos_timeline_timestamp_invalid";
           }
@@ -5767,8 +6164,7 @@ function inspectStructuredPayloadObject(
             (srvRecvUs !== null && occUs < srvRecvUs) ||
             (sosTimeline?.ingestedUs != null &&
               occUs < sosTimeline.ingestedUs) ||
-            (sosTimeline?.settledUs != null &&
-              (occUs > sosTimeline.settledUs || recUs > sosTimeline.settledUs))
+            (sosTimeline?.settledUs != null && occUs > sosTimeline.settledUs)
           ) {
             return "sos_timeline_timestamp_invalid";
           }
@@ -5831,8 +6227,7 @@ function inspectStructuredPayloadObject(
               (occUs < createdAtUs || recUs < createdAtUs)) ||
             (fleetConfirmedUs !== null &&
               (occUs < fleetConfirmedUs || recUs < fleetConfirmedUs)) ||
-            (sosTimeline?.settledUs != null &&
-              (occUs > sosTimeline.settledUs || recUs > sosTimeline.settledUs))
+            (sosTimeline?.settledUs != null && occUs > sosTimeline.settledUs)
           ) {
             return "sos_timeline_timestamp_invalid";
           }
@@ -5890,6 +6285,28 @@ function inspectStructuredPayloadObject(
             }
           }
         }
+        if (isSosLifecycleStage(evType)) {
+          if (seenLifecycleStages.has(evType)) {
+            return "sos_duplicate_lifecycle_timeline_event";
+          }
+          seenLifecycleStages.set(evType, { occUs, recUs });
+        }
+      }
+      let prevOccUs: bigint | null = null;
+      let prevRecUs: bigint | null = null;
+      for (const stage of SOS_LIFECYCLE_STAGES) {
+        const stageTimes = seenLifecycleStages.get(stage);
+        if (!stageTimes) {
+          continue;
+        }
+        if (
+          (prevOccUs !== null && stageTimes.occUs < prevOccUs) ||
+          (prevRecUs !== null && stageTimes.recUs < prevRecUs)
+        ) {
+          return "sos_timeline_progression_invalid";
+        }
+        prevOccUs = stageTimes.occUs;
+        prevRecUs = stageTimes.recUs;
       }
     }
   } else if (scenario === "push_notification_delivery") {
@@ -6308,6 +6725,29 @@ function inspectStructuredObservation(
       );
       if (metaFlagIssue !== null) {
         return metaFlagIssue;
+      }
+      const metaDetailFlagIssue = inspectNegativeScenarioDetailFlags(
+        parsedObs.root.meta,
+      );
+      if (metaDetailFlagIssue !== null) {
+        return metaDetailFlagIssue;
+      }
+      const nestedMetaMismatch = findScenarioBindingMetadataMismatch(
+        parsedObs.root.meta,
+        {
+          platform: ctx.platform,
+          deviceAlias: ctx.deviceAlias,
+          scenario,
+          sourceSha: ctx.sourceSha,
+          observedRuntimeSha: ctx.observedRuntimeSha,
+          os: ctx.os,
+          buildReceiptRef: ctx.buildReceiptRef,
+          syntheticTaskEventRef: ctx.expectedTaskRef,
+          liveCandidateSha: ctx.liveCandidateSha,
+        },
+      );
+      if (nestedMetaMismatch !== null) {
+        return `mismatched_metadata_${nestedMetaMismatch}`;
       }
     }
     const rootMetaMismatch = findScenarioBindingMetadataMismatch(
@@ -6819,6 +7259,7 @@ function redactDriverEvidenceObjectInternal<T>(
           normalizedKey,
           parentNormalizedKey,
           value,
+          val,
         )
       ) {
         out[key] =
@@ -7009,6 +7450,7 @@ export function detectSensitiveDataLeaks(
             normalizedKey,
             parentNormalizedKey,
             node,
+            val,
           )
         ) {
           if (
@@ -7860,6 +8302,26 @@ function containsOtherPlatformAliasLeak(
     }
   }
   return JSON.stringify(sanitizedRoot).toLowerCase().includes(lowerAlias);
+}
+
+function containsCrossPlatformRefLeak(
+  text: string,
+  otherRefs: ReadonlySet<string>,
+  ownRefs?: ReadonlySet<string>,
+): string | null {
+  for (const otherRef of otherRefs) {
+    if (otherRef.length < 4 || ownRefs?.has(otherRef)) {
+      continue;
+    }
+    const pattern = new RegExp(
+      `(?<![A-Za-z0-9_-])${escapeRegexLiteral(otherRef)}(?![A-Za-z0-9_-])`,
+      "i",
+    );
+    if (pattern.test(text)) {
+      return otherRef;
+    }
+  }
+  return null;
 }
 
 /**
@@ -10198,6 +10660,13 @@ export function evaluateLiveDriverEvidence(
   >();
   const pushEventIds = new Set<string>();
   const sosEventIds = new Set<string>();
+  const scenarioCrossPlatformTexts: Array<{
+    platform: NativePlatform;
+    compositeKey: string;
+    sPath: string;
+    observedClient: string;
+    observedServerOrRecipient: string;
+  }> = [];
   const referencedFilesToCheck: Array<{
     path: string;
     expectedSha256: string;
@@ -10532,6 +11001,7 @@ export function evaluateLiveDriverEvidence(
                 } else if (
                   !hasDistinguishableScenarioObservation(trimmedObs, {
                     scenario: scenarioName as LifecycleScenarioName,
+                    deviceAlias: scenarioDeviceAlias,
                     expectedTaskRef: taskRef,
                     isolatedSosRecipientRef,
                   })
@@ -10996,13 +11466,19 @@ export function evaluateLiveDriverEvidence(
           }
         }
       }
-      if (isNonEmptyString(rec.observed_server_or_recipient)) {
+      for (const [obsField, rawObs] of [
+        ["observed_client", rec.observed_client],
+        ["observed_server_or_recipient", rec.observed_server_or_recipient],
+      ] as const) {
+        if (!isNonEmptyString(rawObs)) {
+          continue;
+        }
         for (const [otherPlat, otherDev] of devicesByPlatform.entries()) {
           if (
             otherPlat !== plat &&
             otherDev.alias.length >= 4 &&
             containsOtherPlatformAliasLeak(
-              rec.observed_server_or_recipient.trim(),
+              rawObs.trim(),
               scenarioName as LifecycleScenarioName,
               otherDev.alias,
               {
@@ -11016,12 +11492,25 @@ export function evaluateLiveDriverEvidence(
             pushError(
               "CROSS_PLATFORM_READBACK_MISMATCH",
               "background_offline_sos_evidence",
-              `${sPath}.observed_server_or_recipient`,
-              `Scenario ${compositeKey} observed_server_or_recipient references ${otherPlat} device_alias instead of ${plat}.`,
+              `${sPath}.${obsField}`,
+              `Scenario ${compositeKey} ${obsField} references ${otherPlat} device_alias instead of ${plat}.`,
             );
           }
         }
       }
+      scenarioCrossPlatformTexts.push({
+        platform: plat,
+        compositeKey,
+        sPath,
+        observedClient: isNonEmptyString(rec.observed_client)
+          ? rec.observed_client.trim()
+          : "",
+        observedServerOrRecipient: isNonEmptyString(
+          rec.observed_server_or_recipient,
+        )
+          ? rec.observed_server_or_recipient.trim()
+          : "",
+      });
       if (isPlaceholderValue(rec.redacted_evidence_path)) {
         pushError(
           "PLACEHOLDER_SCENARIO_FIELD",
@@ -11385,6 +11874,35 @@ export function evaluateLiveDriverEvidence(
           );
         }
       }
+      for (const item of scenarioCrossPlatformTexts) {
+        const ownRefs =
+          item.platform === "ANDROID" ? androidAllRefs : iosAllRefs;
+        const otherPlat: NativePlatform =
+          item.platform === "ANDROID" ? "IOS" : "ANDROID";
+        const otherRefs =
+          item.platform === "ANDROID" ? iosAllRefs : androidAllRefs;
+        for (const [obsField, obsText] of [
+          ["observed_client", item.observedClient],
+          ["observed_server_or_recipient", item.observedServerOrRecipient],
+        ] as const) {
+          if (!obsText) {
+            continue;
+          }
+          const leakedRef = containsCrossPlatformRefLeak(
+            obsText,
+            otherRefs,
+            ownRefs,
+          );
+          if (leakedRef !== null) {
+            pushError(
+              "CROSS_PLATFORM_READBACK_MISMATCH",
+              "background_offline_sos_evidence",
+              `${item.sPath}.${obsField}`,
+              `Scenario ${item.compositeKey} ${obsField} references ${otherPlat} synthetic_task_event_ref "${leakedRef}" instead of ${item.platform}.`,
+            );
+          }
+        }
+      }
     }
   }
 
@@ -11744,6 +12262,20 @@ export function evaluateLiveDriverEvidence(
                   );
                 }
               }
+              const attOtherPlat: NativePlatform =
+                ref.platform === "ANDROID" ? "IOS" : "ANDROID";
+              const attOtherRefs = allRefsByPlatform.get(attOtherPlat);
+              const attOwnRefs = allRefsByPlatform.get(ref.platform);
+              if (
+                attOtherRefs &&
+                containsCrossPlatformRefLeak(
+                  parsedArtifact.observed_server_or_recipient.trim(),
+                  attOtherRefs,
+                  attOwnRefs,
+                ) !== null
+              ) {
+                mismatches.push("observed_server_or_recipient_cross_platform");
+              }
             }
             if (parsedArtifact.observed_client !== undefined) {
               if (
@@ -11818,6 +12350,20 @@ export function evaluateLiveDriverEvidence(
                   ) {
                     mismatches.push("observed_client_cross_platform");
                   }
+                }
+                const attOtherPlat: NativePlatform =
+                  ref.platform === "ANDROID" ? "IOS" : "ANDROID";
+                const attOtherRefs = allRefsByPlatform.get(attOtherPlat);
+                const attOwnRefs = allRefsByPlatform.get(ref.platform);
+                if (
+                  attOtherRefs &&
+                  containsCrossPlatformRefLeak(
+                    parsedArtifact.observed_client.trim(),
+                    attOtherRefs,
+                    attOwnRefs,
+                  ) !== null
+                ) {
+                  mismatches.push("observed_client_cross_platform");
                 }
               }
             }
@@ -12350,11 +12896,49 @@ export function evaluateLiveDriverEvidence(
                 srAtUs,
                 { isAttachmentServerReadback: true },
               );
-              const srMetaFlagIssue = isRecord(sr.meta)
-                ? inspectNegativeOrNonPhysicalObjectFlags(sr.meta)
-                : null;
-              if (srMetaFlagIssue !== null) {
-                mismatches.push(`server_readback(${srMetaFlagIssue})`);
+              if (isRecord(sr.meta)) {
+                const srMetaFlagIssue = inspectNegativeOrNonPhysicalObjectFlags(
+                  sr.meta,
+                );
+                if (srMetaFlagIssue !== null) {
+                  mismatches.push(`server_readback(${srMetaFlagIssue})`);
+                }
+                const srMetaDetailFlagIssue =
+                  inspectNegativeScenarioDetailFlags(sr.meta);
+                if (srMetaDetailFlagIssue !== null) {
+                  mismatches.push(`server_readback(${srMetaDetailFlagIssue})`);
+                }
+                const srMetaBindingMismatch =
+                  findScenarioBindingMetadataMismatch(sr.meta, {
+                    platform: ref.platform,
+                    deviceAlias: ref.deviceAlias,
+                    scenario: ref.scenario,
+                    sourceSha: ref.sourceSha,
+                    observedRuntimeSha: ref.observedRuntimeSha,
+                    os: ref.os,
+                    buildReceiptRef: ref.buildReceiptRef,
+                    syntheticTaskEventRef: ref.syntheticTaskEventRef,
+                    liveCandidateSha,
+                  });
+                if (srMetaBindingMismatch !== null) {
+                  mismatches.push(
+                    `server_readback(mismatched_metadata_${srMetaBindingMismatch})`,
+                  );
+                }
+              }
+              const srOtherPlat: NativePlatform =
+                ref.platform === "ANDROID" ? "IOS" : "ANDROID";
+              const srOtherRefs = allRefsByPlatform.get(srOtherPlat);
+              const srOwnRefs = allRefsByPlatform.get(ref.platform);
+              if (
+                srOtherRefs &&
+                containsCrossPlatformRefLeak(
+                  JSON.stringify(sr),
+                  srOtherRefs,
+                  srOwnRefs,
+                ) !== null
+              ) {
+                mismatches.push("server_readback_cross_platform");
               }
               const srDataIssue = hasUnwrappedSrData
                 ? inspectStructuredPayloadObject(
