@@ -2,6 +2,7 @@
 /* global document, getComputedStyle, innerWidth */
 import { pathToFileURL } from "node:url";
 import {
+  assertNoSensitiveReceiptFields,
   classifyViewerRefusalErrorCode,
   evaluatePlatformAdminAuditCheck,
 } from "./shared-dev-access-audit.mjs";
@@ -496,7 +497,7 @@ export async function verifyViewerTripExportsForbidden(
     MATRIX_COPY[locale].tripExportsForbidden,
   );
   const verdict = classifyViewerRefusalErrorCode(res.errorCode);
-  return {
+  const receipt = {
     path: "/trip-records/exports",
     locale,
     routeState: "permission",
@@ -504,13 +505,15 @@ export async function verifyViewerTripExportsForbidden(
     ...(verdict.reason ? { reason: verdict.reason } : {}),
     role: "viewer",
     httpStatus: 403,
-    errorCode: res.errorCode,
+    errorCode: verdict.projectedErrorCode,
     observedAt: res.observedAt,
     requestId: res.requestIdInfo.requestId,
     requestIdProvenance: res.requestIdInfo.provenance,
     visibleText: MATRIX_COPY[locale].tripExportsForbidden,
     unauthenticatedCoveredBy: "matrix:redirect-uri-bounce:tripExports",
   };
+  assertNoSensitiveReceiptFields(receipt);
+  return receipt;
 }
 
 export async function main() {

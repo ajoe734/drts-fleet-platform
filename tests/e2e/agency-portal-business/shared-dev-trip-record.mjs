@@ -20,6 +20,7 @@ import {
   evaluatePlatformAdminAuditCheck,
   extractDeidentifiedRoleBinding,
   extractProvenRequestId,
+  hasSensitiveStringPattern,
 } from "./shared-dev-access-audit.mjs";
 
 export const OUT = ".artifacts/agency-shared";
@@ -675,6 +676,41 @@ export function assertCsv(bytes, manifestHash, row) {
   };
 }
 
+function assertExactExportScope(
+  actualScope,
+  expectedScope,
+  requiredCode,
+  mismatchCode,
+) {
+  check(
+    Boolean(actualScope) &&
+      typeof actualScope === "object" &&
+      !Array.isArray(actualScope),
+    requiredCode,
+  );
+  const scopeMap = {
+    recordId: ["record_id", "recordId"],
+    orderId: ["order_id", "orderId"],
+    tripId: ["trip_id", "tripId"],
+  };
+  const allowedScopeWireKeys = new Set(Object.values(scopeMap).flat());
+  for (const [k, v] of Object.entries(actualScope)) {
+    if (v !== undefined && v !== null) {
+      check(allowedScopeWireKeys.has(k), mismatchCode);
+    }
+  }
+  const normalized = {};
+  for (const [scopeKey, wireKeys] of Object.entries(scopeMap)) {
+    const present = wireKeys.filter((wk) => actualScope[wk] !== undefined);
+    check(present.length > 0, mismatchCode);
+    for (const wk of present) {
+      check(actualScope[wk] === expectedScope[scopeKey], mismatchCode);
+    }
+    normalized[scopeKey] = actualScope[present[0]];
+  }
+  return normalized;
+}
+
 export async function exportRecord(
   page,
   role,
@@ -752,7 +788,30 @@ export async function exportRecord(
     "exporter-role-binding-required",
   );
   const previewRes = await readApiResponse(preview, 201, { forwardedToApi });
-  check(previewRes.data.record_count === 1, "export-preview-one-record");
+  const previewData = previewRes.data;
+  check(
+    Boolean(previewData) &&
+      typeof previewData === "object" &&
+      !Array.isArray(previewData),
+    "export-preview-view-required",
+  );
+  check(previewData.record_count === 1, "export-preview-one-record");
+  const verifiedPreviewScope = assertExactExportScope(
+    previewData.scope,
+    scope,
+    "export-preview-scope-required",
+    "export-preview-scope-mismatch",
+  );
+  check(previewData.format === "csv", "export-preview-format-invalid");
+  check(
+    previewData.purpose_required === true,
+    "export-preview-purpose-required-invalid",
+  );
+  check(
+    typeof previewData.previewed_at === "string" &&
+      Number.isFinite(Date.parse(previewData.previewed_at)),
+    "export-preview-timestamp-invalid",
+  );
   await page
     .getByLabel("Export Purpose (Required)", { exact: true })
     .fill(
@@ -802,54 +861,31 @@ export async function exportRecord(
             job.requested_by_actor_id === expectedActorId,
           "export-job-actor-mismatch",
         );
-        check(
-          Boolean(job.scope) &&
-            typeof job.scope === "object" &&
-            !Array.isArray(job.scope),
+        assertExactExportScope(
+          job.scope,
+          scope,
           "export-job-scope-required",
+          "export-job-scope-mismatch",
         );
-        const scopeMap = {
-          recordId: ["record_id", "recordId"],
-          orderId: ["order_id", "orderId"],
-          tripId: ["trip_id", "tripId"],
-        };
-        const allowedScopeWireKeys = new Set(Object.values(scopeMap).flat());
-        for (const [k, v] of Object.entries(job.scope)) {
-          if (v !== undefined && v !== null) {
-            check(allowedScopeWireKeys.has(k), "export-job-scope-mismatch");
-          }
-        }
-        for (const [scopeKey, wireKeys] of Object.entries(scopeMap)) {
-          const present = wireKeys.filter((wk) => job.scope[wk] !== undefined);
-          check(present.length > 0, "export-job-scope-mismatch");
-          for (const wk of present) {
-            check(
-              job.scope[wk] === scope[scopeKey],
-              "export-job-scope-mismatch",
-            );
-          }
-        }
         check(
           ["pending", "running", "completed", "failed"].includes(job.status),
           "export-job-status-invalid",
         );
         check(job.status !== "failed", "export-job-failed");
-        if (job.download_available !== undefined) {
+        check(
+          typeof job.download_available === "boolean",
+          "export-job-download-available-required",
+        );
+        if (job.status !== "completed") {
           check(
-            typeof job.download_available === "boolean",
-            "export-job-download-available-invalid",
+            job.download_available === false,
+            "export-job-download-available-before-completed",
           );
-          if (job.status !== "completed") {
-            check(
-              job.download_available === false,
-              "export-job-download-available-before-completed",
-            );
-          } else {
-            check(
-              job.download_available === true,
-              "export-job-download-available-expected-true",
-            );
-          }
+        } else {
+          check(
+            job.download_available === true,
+            "export-job-download-available-expected-true",
+          );
         }
         statusResponses.push({ statusRes, jobId: job.job_id });
         return job.status;
@@ -927,7 +963,7 @@ export async function exportRecord(
         resourceType: "trip_record_export",
         expectedOutcome: "success",
         expectedResourceId: null,
-        expectedFilter: scope,
+        expectedFilter: verifiedPreviewScope,
         expectedRowCount: 0,
         expectedTotalCount: 1,
         expectedManifestHash: null,
@@ -1171,6 +1207,14 @@ export async function probe(name, operation) {
   const record = async (label, action) => {
     try {
       const facts = await action();
+      if (facts != null && hasSensitiveStringPattern(facts)) {
+        result.checks.push({
+          check: label,
+          status: "fail",
+          reason: "sensitive-field-detected-in-receipt",
+        });
+        return null;
+      }
       const status =
         facts?.status === "fail"
           ? "fail"
@@ -1695,7 +1739,7 @@ export async function selfTest() {
   };
   const viewerAuditRow = {
     access_id: "acc-viewer-1",
-    occurred_at: "2026-11-20T04:00:10.500Z",
+    occurred_at: "2026-11-20T04:00:09.800Z",
     agency_id: AGENCY,
     principal_id: "principal-viewer",
     membership_id: "membership-viewer",
@@ -1809,6 +1853,69 @@ export async function selfTest() {
   assert.equal(completeZeroJobsRes.status, "pass");
   assert.equal(
     completeZeroJobsRes.viewerNoJobCreatedPersistence
+      .authoritativeNoJobCreatedVerified,
+    true,
+  );
+  const incompleteFourStatusZeroJobsRes = evaluateAgencyAccessAuditEvidence({
+    expectedRuntimeSha: runtimeSha,
+    expectedAgencyId: AGENCY,
+    window,
+    roleBindings: { viewer: viewerBinding },
+    operations: [viewerCreateOp],
+    auditEvidence: validAuditEvidence,
+    persistenceEvidence: {
+      runtimeSha,
+      agencyId: AGENCY,
+      collectedAt: "2026-11-20T04:00:30.000Z",
+      window,
+      queryScope: {
+        source: "admin.phase1_report_jobs",
+        jobType: "multi_taxi_trip_records",
+        agencyId: AGENCY,
+        requestedByActorId: viewerBinding.principalId,
+        statuses: ["pending", "running", "completed", "failed"],
+      },
+      jobs: [],
+    },
+  });
+  assert.equal(incompleteFourStatusZeroJobsRes.status, "pending");
+  assert.equal(
+    incompleteFourStatusZeroJobsRes.viewerNoJobCreatedPersistence
+      .authoritativeNoJobCreatedVerified,
+    false,
+  );
+  const sixStatusZeroJobsRes = evaluateAgencyAccessAuditEvidence({
+    expectedRuntimeSha: runtimeSha,
+    expectedAgencyId: AGENCY,
+    window,
+    roleBindings: { viewer: viewerBinding },
+    operations: [viewerCreateOp],
+    auditEvidence: validAuditEvidence,
+    persistenceEvidence: {
+      runtimeSha,
+      agencyId: AGENCY,
+      collectedAt: "2026-11-20T04:00:30.000Z",
+      window,
+      queryScope: {
+        source: "admin.phase1_report_jobs",
+        jobType: "multi_taxi_trip_records",
+        agencyId: AGENCY,
+        requestedByActorId: viewerBinding.principalId,
+        statuses: [
+          "pending",
+          "queued",
+          "running",
+          "completed",
+          "failed",
+          "expired",
+        ],
+      },
+      jobs: [],
+    },
+  });
+  assert.equal(sixStatusZeroJobsRes.status, "pass");
+  assert.equal(
+    sixStatusZeroJobsRes.viewerNoJobCreatedPersistence
       .authoritativeNoJobCreatedVerified,
     true,
   );
