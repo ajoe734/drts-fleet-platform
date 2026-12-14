@@ -1527,6 +1527,7 @@ export default function JobsScreen() {
   const router = useRouter();
   const jobsMountedRef = useRef(true);
   const jobsLoadGenerationRef = useRef(0);
+  const jobsRefreshSeqRef = useRef(0);
 
   const [identityReady, setIdentityReady] = useState(isDriverIdentityHydrated);
   const isProvisioned = identityReady && isDriverIdentityProvisioned();
@@ -1589,6 +1590,8 @@ export default function JobsScreen() {
   useEffect(() => {
     const unregister = registerProtectedCacheClearHandler(() => {
       jobsLoadGenerationRef.current += 1;
+      jobsRefreshSeqRef.current += 1;
+      setRefreshing(false);
       setTasks([]);
       setOrderMap({});
       setRefreshMetadata(null);
@@ -1835,9 +1838,15 @@ export default function JobsScreen() {
   }, [identityReady, isProvisioned]);
 
   const onRefresh = async () => {
+    const refreshSeq = ++jobsRefreshSeqRef.current;
     setRefreshing(true);
-    await loadTasks();
-    if (jobsMountedRef.current) setRefreshing(false);
+    try {
+      await loadTasks();
+    } finally {
+      if (jobsMountedRef.current && jobsRefreshSeqRef.current === refreshSeq) {
+        setRefreshing(false);
+      }
+    }
   };
 
   const assignedCount = tasks.length;
@@ -2030,6 +2039,9 @@ export default function JobsScreen() {
       }
       if (!isCurrentAction()) return;
 
+      jobsLoadGenerationRef.current += 1;
+      jobsRefreshSeqRef.current += 1;
+      setRefreshing(false);
       setPendingForwardedReject(null);
       setJobsRefreshOfflineLocked(true);
       setRefreshMetadata((current) =>

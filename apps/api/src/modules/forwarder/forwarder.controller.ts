@@ -263,13 +263,23 @@ export class ForwarderController {
     };
   }
 
+  private getOrderOfferEpoch(taskId: string): number | undefined {
+    const service = this.forwarderService as unknown as {
+      getOrderOfferEpoch?: (id: string) => number;
+    };
+    return typeof service.getOrderOfferEpoch === "function"
+      ? service.getOrderOfferEpoch(taskId)
+      : undefined;
+  }
+
   private async assertDriverCanPerformForwardedAction(
     taskId: string,
     driverId: string,
     action: "accept" | "reject",
     identity: BootstrapRequestIdentity | null,
     options?: { allowViewNotFoundPassthrough?: boolean },
-  ): Promise<{ wasBroadcasted: boolean }> {
+  ): Promise<{ wasBroadcasted: boolean; offerEpoch: number | undefined }> {
+    const offerEpoch = this.getOrderOfferEpoch(taskId);
     const serviceReads = this.forwarderService as unknown as {
       getDriverTaskViewForRead?: (
         targetDriverId: string,
@@ -294,13 +304,13 @@ export class ForwarderController {
         error instanceof ApiRequestError &&
         error.code === "DRIVER_TASK_VIEW_NOT_FOUND"
       ) {
-        return { wasBroadcasted: false };
+        return { wasBroadcasted: false, offerEpoch };
       }
       throw error;
     }
 
     if (currentView && currentView.localStatus !== "broadcasted") {
-      return { wasBroadcasted: false };
+      return { wasBroadcasted: false, offerEpoch };
     }
 
     const matchingSuppressions = await this.loadMatchingSuppressions(
@@ -359,7 +369,7 @@ export class ForwarderController {
       );
     }
 
-    return { wasBroadcasted: true };
+    return { wasBroadcasted: true, offerEpoch };
   }
 
   private resolveDriverId(
@@ -498,30 +508,26 @@ export class ForwarderController {
   ) {
     const driverId = this.resolveDriverId(identity, command.driverId);
     const resolvedRequestId = requestId?.trim() || randomUUID();
-    const { wasBroadcasted } =
+    const { wasBroadcasted, offerEpoch } =
       await this.assertDriverCanPerformForwardedAction(
         taskId,
         driverId,
         "accept",
         identity,
       );
-    const offerEpochBeforeAccept =
-      typeof (
-        this.forwarderService as unknown as {
-          getOrderOfferEpoch?: (id: string) => number;
-        }
-      ).getOrderOfferEpoch === "function"
-        ? (
-            this.forwarderService as unknown as {
-              getOrderOfferEpoch: (id: string) => number;
-            }
-          ).getOrderOfferEpoch(taskId)
-        : undefined;
-    const result = await this.forwarderService.acceptForwardedOrder(
-      taskId,
-      driverId,
-      resolvedRequestId,
-    );
+    const result =
+      offerEpoch !== undefined
+        ? await this.forwarderService.acceptForwardedOrder(
+            taskId,
+            driverId,
+            resolvedRequestId,
+            offerEpoch,
+          )
+        : await this.forwarderService.acceptForwardedOrder(
+            taskId,
+            driverId,
+            resolvedRequestId,
+          );
     const matchingSuppressions = await this.loadMatchingSuppressions(
       driverId,
       identity,
@@ -538,7 +544,7 @@ export class ForwarderController {
       this.forwarderService.getCanonicalAcceptRequestId?.(
         taskId,
         driverId,
-        offerEpochBeforeAccept,
+        offerEpoch,
       ) ?? null;
     const actionReceipt = this.resolveForwardedActionReceipt(
       "driver_accept_forwarded_order",
@@ -571,19 +577,28 @@ export class ForwarderController {
   ) {
     const driverId = this.resolveDriverId(identity, command.driverId);
     const resolvedRequestId = requestId?.trim() || randomUUID();
-    const { wasBroadcasted } =
+    const { wasBroadcasted, offerEpoch } =
       await this.assertDriverCanPerformForwardedAction(
         taskId,
         driverId,
         "reject",
         identity,
       );
-    const result = await this.forwarderService.rejectForwardedOrder(
-      taskId,
-      driverId,
-      command.reason,
-      resolvedRequestId,
-    );
+    const result =
+      offerEpoch !== undefined
+        ? await this.forwarderService.rejectForwardedOrder(
+            taskId,
+            driverId,
+            command.reason,
+            resolvedRequestId,
+            offerEpoch,
+          )
+        : await this.forwarderService.rejectForwardedOrder(
+            taskId,
+            driverId,
+            command.reason,
+            resolvedRequestId,
+          );
     const matchingSuppressions = await this.loadMatchingSuppressions(
       driverId,
       identity,
@@ -644,21 +659,29 @@ export class ForwarderController {
     @Body() command: RelayDriverAcceptCommand,
     @Headers("x-request-id") requestId?: string,
   ) {
+    let offerEpoch: number | undefined;
     if (command?.driverId?.trim()) {
-      await this.assertDriverCanPerformForwardedAction(
+      ({ offerEpoch } = await this.assertDriverCanPerformForwardedAction(
         orderId,
         command.driverId.trim(),
         "accept",
         null,
         { allowViewNotFoundPassthrough: true },
-      );
+      ));
     }
     return toApiSuccessEnvelope(
-      await this.forwarderService.relayDriverAccept(
-        orderId,
-        command,
-        requestId,
-      ),
+      offerEpoch !== undefined
+        ? await this.forwarderService.relayDriverAccept(
+            orderId,
+            command,
+            requestId,
+            offerEpoch,
+          )
+        : await this.forwarderService.relayDriverAccept(
+            orderId,
+            command,
+            requestId,
+          ),
       requestId,
     );
   }

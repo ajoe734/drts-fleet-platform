@@ -2216,6 +2216,7 @@ export default function TripScreen() {
     const client = getDriverClient();
     const clientWithMeta = client as typeof client & {
       listDriverTasksWithMeta?: () => Promise<DriverTaskListResponse>;
+      getDriverTask?: (id: string) => Promise<DriverTaskRecord>;
       listUnifiedDriverTasksWithMeta?: () => Promise<UnifiedDriverTaskListResponse>;
       getUnifiedDriverTask?: (id: string) => Promise<UnifiedDriverTaskView>;
     };
@@ -2316,8 +2317,33 @@ export default function TripScreen() {
         matchedView = unifiedTasks?.[0] ?? null;
       }
 
+      let resolvedOwnedTask = selectedOwnedTask;
+      if (
+        resolvedOwnedTask &&
+        !Array.isArray(resolvedOwnedTask.availableActions) &&
+        !Array.isArray(matchedView?.availableActions)
+      ) {
+        let detailedTask: DriverTaskRecord | null = null;
+        if (typeof clientWithMeta.getDriverTask === "function") {
+          detailedTask = await clientWithMeta
+            .getDriverTask(resolvedOwnedTask.taskId)
+            .catch(() => null);
+          if (!isCurrentSelection()) return;
+        }
+        if (
+          detailedTask &&
+          typeof detailedTask === "object" &&
+          detailedTask.taskId === resolvedOwnedTask.taskId &&
+          Array.isArray(detailedTask.availableActions)
+        ) {
+          resolvedOwnedTask = { ...resolvedOwnedTask, ...detailedTask };
+        } else if (unifiedReadError !== null) {
+          resolvedOwnedTask = { ...resolvedOwnedTask, availableActions: [] };
+        }
+      }
+
       const firstTask =
-        selectedOwnedTask ??
+        resolvedOwnedTask ??
         (matchedView && matchedView.orderDomain === "forwarded"
           ? buildTaskRecordFromUnifiedView(matchedView, driverId)
           : null);
@@ -3376,24 +3402,30 @@ export default function TripScreen() {
       }
       if (!isCurrentAction()) return;
 
-      setPendingForwardedReject(null);
-      setTripRefreshOfflineLocked(true);
-      setTripRefresh((current) =>
-        current ? { ...current, dataFreshness: "stale" } : current,
-      );
-      setTaskViewDetail((current) =>
-        current?.refresh
-          ? {
-              ...current,
-              refresh: { ...current.refresh, dataFreshness: "stale" },
-            }
-          : current,
-      );
+      invalidateTripReadAndLockRefresh();
       Alert.alert(driverMessage("m1618"), getErrorMessage(acceptError));
     } finally {
       forwardedAcceptInFlightRef.current = false;
       setSubmittingAction(null);
     }
+  }
+
+  function invalidateTripReadAndLockRefresh() {
+    tripLoadGenerationRef.current += 1;
+    tripLoadPendingRef.current = false;
+    setPendingForwardedReject(null);
+    setTripRefreshOfflineLocked(true);
+    setTripRefresh((current) =>
+      current ? { ...current, dataFreshness: "stale" } : current,
+    );
+    setTaskViewDetail((current) =>
+      current?.refresh
+        ? {
+            ...current,
+            refresh: { ...current.refresh, dataFreshness: "stale" },
+          }
+        : current,
+    );
   }
 
   function requestForwardedReject() {
@@ -3582,19 +3614,7 @@ export default function TripScreen() {
       }
       if (!isCurrentAction()) return;
 
-      setPendingForwardedReject(null);
-      setTripRefreshOfflineLocked(true);
-      setTripRefresh((current) =>
-        current ? { ...current, dataFreshness: "stale" } : current,
-      );
-      setTaskViewDetail((current) =>
-        current?.refresh
-          ? {
-              ...current,
-              refresh: { ...current.refresh, dataFreshness: "stale" },
-            }
-          : current,
-      );
+      invalidateTripReadAndLockRefresh();
       Alert.alert(driverMessage("m1618"), getErrorMessage(rejectError));
     } finally {
       forwardedRejectInFlightRef.current = false;

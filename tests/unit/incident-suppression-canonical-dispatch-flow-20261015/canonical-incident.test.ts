@@ -1812,4 +1812,98 @@ describe("R5-A scoped matching suppression across OwnedMobilityService & Vehicle
     );
     expect(departed.data.status).toBe("enroute_pickup");
   });
+
+  it("re-verifies latest task and assignment before finalizing in-memory owned accept so concurrent reject cannot be overwritten back to accepted (R8-B)", async () => {
+    const driverId = command.relatedDriverId;
+    const driverIdentity = {
+      authMode: "bootstrap_headers",
+      actorType: "driver_user",
+      actorId: driverId,
+      realm: "driver",
+      tenantId: null,
+      roleFamilies: ["driver"],
+      roles: ["driver_user"],
+      scopes: ["driver:read", "driver:write"],
+      requestId: null,
+    } as import("../../../apps/api/src/common/auth").BootstrapRequestIdentity;
+
+    const midRead = await enabledAssignment();
+    const midAssignment = await midRead.fixture.assignDispatch({
+      dispatchJobId: midRead.job.dispatchJobId,
+      vehicleId: "veh-av-demo-001",
+      driverId,
+    });
+    const midController = new OwnedMobilityController(
+      midRead.fixture,
+      {} as never,
+      undefined,
+      midRead.audit,
+      undefined,
+      midRead.registry,
+    );
+
+    let suppressionQueryCount = 0;
+    let entered!: () => void;
+    const enteredPromise = new Promise<void>((r) => {
+      entered = r;
+    });
+    let release!: () => void;
+    const releasePromise = new Promise<void>((r) => {
+      release = r;
+    });
+    const origQuery = midRead.db.query.bind(midRead.db);
+    vi.spyOn(midRead.db, "query").mockImplementation(
+      async (text: string, params?: unknown[]) => {
+        if (text.includes("FROM ops.phase1_driver_matching_suppressions")) {
+          suppressionQueryCount += 1;
+          if (suppressionQueryCount === 2) {
+            entered();
+            await releasePromise;
+          }
+        }
+        return origQuery(text, params);
+      },
+    );
+
+    const acceptPromise = midController.acceptDriverTask(
+      midAssignment.taskId,
+      { acceptedAt: "2026-12-14T08:40:00.000Z" },
+      driverIdentity,
+      "req-r8b-owned-accept",
+    );
+    await enteredPromise;
+
+    const rejectResp = await midController.rejectDriverTask(
+      midAssignment.taskId,
+      {
+        rejectedAt: "2026-12-14T08:40:05.000Z",
+        reasonCode: "driver_unavailable",
+      },
+      driverIdentity,
+      "req-r8b-owned-reject",
+    );
+    expect(rejectResp.data.status).toBe("rejected");
+
+    release();
+    await expect(acceptPromise).rejects.toMatchObject({
+      status: 409,
+      code: "DRIVER_TASK_TRANSITION_INVALID",
+    });
+    expect(midRead.fixture.getDriverTask(midAssignment.taskId).status).toBe(
+      "rejected",
+    );
+    expect(
+      midRead.fixture
+        .getDispatchAssignmentsForOrder(midRead.booking.orderId)
+        .find((a) => a.assignmentId === midAssignment.assignmentId)?.status,
+    ).toBe("rejected");
+    expect(
+      midRead.fixture.getOrder(midRead.booking.orderId).status,
+    ).not.toBe("driver_accepted");
+    expect(
+      midRead.audit
+        .listAuditLogs()
+        .filter((entry) => entry.actionName === "accept_task"),
+    ).toHaveLength(0);
+  });
 });

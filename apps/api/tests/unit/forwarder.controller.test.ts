@@ -2346,4 +2346,496 @@ describe("ForwarderController", () => {
     );
     expect(round1Resp.data.actionReceipt?.auditId).not.toBe(round2AuditId);
   });
+
+  it("pins offerEpoch before the first async controller read so stale accept, reject, and relay reject 409/404 with zero side effects (R8-A)", async () => {
+    const driverA = "drv-demo-001";
+    const driverB = "drv-demo-004";
+    const makeHarness = async () => {
+      type GateState = {
+        entered: () => void;
+        release: () => void;
+        enteredPromise: Promise<void>;
+        releasePromise: Promise<void>;
+      };
+      let activeGate: GateState | null = null;
+      const repoStubTyped = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async () => {
+          if (activeGate) {
+            const g = activeGate;
+            activeGate = null;
+            g.entered();
+            await g.releasePromise;
+          }
+          return [];
+        },
+      };
+      const armGate = (): GateState => {
+        let entered!: () => void;
+        const enteredPromise = new Promise<void>((r) => {
+          entered = r;
+        });
+        let release!: () => void;
+        const releasePromise = new Promise<void>((r) => {
+          release = r;
+        });
+        activeGate = { entered, release, enteredPromise, releasePromise };
+        return activeGate;
+      };
+      const auditNotificationService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        repoStubTyped as never,
+      );
+      const sandboxAdapter = new SandboxAdapter();
+      const adapterAcceptSpy = vi.spyOn(sandboxAdapter, "accept");
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+      );
+      await forwarderService.onModuleInit();
+      const controller = new ForwarderController(
+        forwarderService,
+        auditNotificationService,
+        regulatoryRegistryService,
+      );
+      return {
+        armGate,
+        auditNotificationService,
+        adapterAcceptSpy,
+        forwarderService,
+        controller,
+      };
+    };
+
+    // 1) Same-driver re-broadcast ([driverA]) across acceptForwardedOrder / rejectForwardedOrder / relayDriverAccept
+    for (const op of ["accept", "reject", "relay"] as const) {
+      const h = await makeHarness();
+      const ingested = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r8a-same-${op}`,
+        },
+        `req-r8a-ing-${op}`,
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        `req-r8a-b1-${op}`,
+      );
+
+      const gate = h.armGate();
+      const pending =
+        op === "accept"
+          ? h.controller.acceptForwardedOrder(
+              ingested.mirrorOrderId,
+              driverIdentity(driverA),
+              {},
+              `req-r8a-stale-${op}`,
+            )
+          : op === "reject"
+            ? h.controller.rejectForwardedOrder(
+                ingested.mirrorOrderId,
+                driverIdentity(driverA),
+                { reason: "too_far" },
+                `req-r8a-stale-${op}`,
+              )
+            : h.controller.relayDriverAccept(
+                ingested.mirrorOrderId,
+                { driverId: driverA },
+                `req-r8a-stale-${op}`,
+              );
+      await gate.enteredPromise;
+
+      await h.forwarderService.syncNativeStatus(
+        ingested.mirrorOrderId,
+        { nativeStatus: "lost_race" },
+        `req-r8a-lost-${op}`,
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        `req-r8a-b2-${op}`,
+      );
+
+      gate.release();
+      await expect(pending).rejects.toMatchObject({
+        status: 409,
+        code: "FORWARDED_OFFER_SUPERSEDED",
+      });
+      expect(h.adapterAcceptSpy).toHaveBeenCalledTimes(0);
+      expect(
+        h.forwarderService.getDriverTaskView(driverA, ingested.mirrorOrderId)
+          .localStatus,
+      ).toBe("broadcasted");
+      expect(
+        h.forwarderService
+          .listOrders()
+          .find((o) => o.mirrorOrderId === ingested.mirrorOrderId)
+          ?.candidateDriverIds,
+      ).toEqual([driverA]);
+      expect(
+        h.auditNotificationService
+          .listAuditLogs()
+          .filter((entry) => entry.requestId === `req-r8a-stale-${op}`),
+      ).toEqual([]);
+    }
+
+    // 2) Driver removed in re-broadcast ([driverB]) across all 3 controller calls -> 404 DRIVER_TASK_VIEW_NOT_FOUND
+    for (const op of ["accept", "reject", "relay"] as const) {
+      const h = await makeHarness();
+      const ingested = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r8a-rem-${op}`,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        `req-r8a-rem-ing-${op}`,
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        `req-r8a-rem-b1-${op}`,
+      );
+
+      const gate = h.armGate();
+      const pending =
+        op === "accept"
+          ? h.controller.acceptForwardedOrder(
+              ingested.mirrorOrderId,
+              driverIdentity(driverA),
+              {},
+              `req-r8a-rem-stale-${op}`,
+            )
+          : op === "reject"
+            ? h.controller.rejectForwardedOrder(
+                ingested.mirrorOrderId,
+                driverIdentity(driverA),
+                { reason: "too_far" },
+                `req-r8a-rem-stale-${op}`,
+              )
+            : h.controller.relayDriverAccept(
+                ingested.mirrorOrderId,
+                { driverId: driverA },
+                `req-r8a-rem-stale-${op}`,
+              );
+      await gate.enteredPromise;
+
+      await h.forwarderService.syncNativeStatus(
+        ingested.mirrorOrderId,
+        { nativeStatus: "lost_race" },
+        `req-r8a-rem-lost-${op}`,
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverB] },
+        `req-r8a-rem-b2-${op}`,
+      );
+
+      gate.release();
+      await expect(pending).rejects.toMatchObject({
+        status: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
+      expect(h.adapterAcceptSpy).toHaveBeenCalledTimes(0);
+      expect(
+        h.forwarderService
+          .listOrders()
+          .find((o) => o.mirrorOrderId === ingested.mirrorOrderId)
+          ?.candidateDriverIds,
+      ).toEqual([driverB]);
+    }
+
+    // 3) Driver A already accepted round 2 before round-1 suppression read releases -> 409 FORWARDED_OFFER_SUPERSEDED, never borrows new-accept requestId
+    {
+      const h = await makeHarness();
+      const ingested = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r8a-post-r2`,
+        },
+        "req-r8a-post-ing",
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-r8a-post-b1",
+      );
+
+      const gate = h.armGate();
+      const oldAcceptPromise = h.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "old-accept",
+      );
+      await gate.enteredPromise;
+
+      await h.forwarderService.syncNativeStatus(
+        ingested.mirrorOrderId,
+        { nativeStatus: "lost_race" },
+        "req-r8a-post-lost",
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-r8a-post-b2",
+      );
+      const newAcceptResp = await h.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "new-accept",
+      );
+      expect(newAcceptResp.data.outcome).toBe("accept_pending");
+      expect(newAcceptResp.data.actionReceipt?.requestId).toBe("new-accept");
+
+      gate.release();
+      await expect(oldAcceptPromise).rejects.toMatchObject({
+        status: 409,
+        code: "FORWARDED_OFFER_SUPERSEDED",
+      });
+      expect(h.adapterAcceptSpy).toHaveBeenCalledTimes(1);
+      expect(
+        h.forwarderService.getCanonicalAcceptRequestId(
+          ingested.mirrorOrderId,
+          driverA,
+        ),
+      ).toBe("new-accept");
+    }
+  });
+
+  it("re-verifies latest status, candidate list, and action descriptor after service suppression read so cancelled, rejected, competing-accept, and manual-fallback orders never invoke adapter.accept (R8-B)", async () => {
+    const driverA = "drv-demo-001";
+    const driverB = "drv-demo-004";
+    const makeHarness = async () => {
+      type GateState = {
+        entered: () => void;
+        release: () => void;
+        enteredPromise: Promise<void>;
+        releasePromise: Promise<void>;
+      };
+      let loadCount = 0;
+      let gateOnCallIndex: number | null = null;
+      let activeGate: GateState | null = null;
+      const repoStub = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async () => {
+          loadCount += 1;
+          if (gateOnCallIndex !== null && loadCount === gateOnCallIndex && activeGate) {
+            const g = activeGate;
+            gateOnCallIndex = null;
+            activeGate = null;
+            g.entered();
+            await g.releasePromise;
+          }
+          return [];
+        },
+      };
+      const armGateAtCall = (targetCall: number): GateState => {
+        loadCount = 0;
+        let entered!: () => void;
+        const enteredPromise = new Promise<void>((r) => {
+          entered = r;
+        });
+        let release!: () => void;
+        const releasePromise = new Promise<void>((r) => {
+          release = r;
+        });
+        activeGate = { entered, release, enteredPromise, releasePromise };
+        gateOnCallIndex = targetCall;
+        return activeGate;
+      };
+      const auditNotificationService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        repoStub as never,
+      );
+      const sandboxAdapter = new SandboxAdapter();
+      const adapterAcceptSpy = vi.spyOn(sandboxAdapter, "accept");
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+      );
+      await forwarderService.onModuleInit();
+      const controller = new ForwarderController(
+        forwarderService,
+        auditNotificationService,
+        regulatoryRegistryService,
+      );
+      return {
+        armGateAtCall,
+        adapterAcceptSpy,
+        forwarderService,
+        controller,
+      };
+    };
+
+    // 1) syncNativeStatus(cancelled_by_platform) while paused on 2nd suppression read (inside relayDriverAccept)
+    {
+      const h = await makeHarness();
+      const ingested = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r8b-cancel`,
+        },
+        "req-r8b-cancel-ing",
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-r8b-cancel-bcast",
+      );
+      const gate = h.armGateAtCall(2);
+      const acceptPromise = h.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "req-r8b-cancel-accept",
+      );
+      await gate.enteredPromise;
+
+      await h.forwarderService.syncNativeStatus(
+        ingested.mirrorOrderId,
+        { nativeStatus: "cancelled_by_platform" },
+        "req-r8b-cancel-sync",
+      );
+      gate.release();
+      await expect(acceptPromise).rejects.toMatchObject({
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
+      expect(h.adapterAcceptSpy).toHaveBeenCalledTimes(0);
+    }
+
+    // 2) driverA rejectForwardedOrder succeeds while driverA's accept is paused on 2nd suppression read
+    {
+      const h = await makeHarness();
+      const ingested = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r8b-reject`,
+        },
+        "req-r8b-reject-ing",
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-r8b-reject-bcast",
+      );
+      const gate = h.armGateAtCall(2);
+      const acceptPromise = h.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "req-r8b-reject-accept",
+      );
+      await gate.enteredPromise;
+
+      const rejectResp = await h.controller.rejectForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        { reason: "declined" },
+        "req-r8b-reject-cmd",
+      );
+      expect(rejectResp.data.outcome).toBe("rejected");
+      gate.release();
+      await expect(acceptPromise).rejects.toMatchObject({
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
+      expect(h.adapterAcceptSpy).toHaveBeenCalledTimes(0);
+    }
+
+    // 3) Competing driverB accepts while driverA's accept is paused on 2nd suppression read -> 0 adapter calls for driverA
+    {
+      const h = await makeHarness();
+      const ingested = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r8b-race`,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        "req-r8b-race-ing",
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, driverB] },
+        "req-r8b-race-bcast",
+      );
+      const gate = h.armGateAtCall(2);
+      const driverAAccept = h.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "req-r8b-race-a",
+      );
+      await gate.enteredPromise;
+
+      const driverBAccept = await h.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverB),
+        {},
+        "req-r8b-race-b",
+      );
+      expect(driverBAccept.data.outcome).toBe("accept_pending");
+      expect(h.adapterAcceptSpy).toHaveBeenCalledTimes(1);
+
+      gate.release();
+      await expect(driverAAccept).rejects.toMatchObject({
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+      });
+      expect(h.adapterAcceptSpy).toHaveBeenCalledTimes(1);
+      expect(h.adapterAcceptSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ driverId: driverB }),
+      );
+    }
+
+    // 4) engageManualFallback while paused on 2nd suppression read -> 403 ACTION_NOT_AUTHORIZED, 0 adapter calls
+    {
+      const h = await makeHarness();
+      const ingested = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r8b-fb`,
+        },
+        "req-r8b-fb-ing",
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-r8b-fb-bcast",
+      );
+      const gate = h.armGateAtCall(2);
+      const acceptPromise = h.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "req-r8b-fb-accept",
+      );
+      await gate.enteredPromise;
+
+      await h.forwarderService.engageManualFallback(
+        ingested.mirrorOrderId,
+        { reason: "ops_manual" },
+        "req-r8b-fb-engage",
+      );
+      gate.release();
+      await expect(acceptPromise).rejects.toMatchObject({
+        status: 403,
+        code: "ACTION_NOT_AUTHORIZED",
+      });
+      expect(h.adapterAcceptSpy).toHaveBeenCalledTimes(0);
+    }
+  });
 });

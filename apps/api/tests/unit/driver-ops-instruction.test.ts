@@ -2657,5 +2657,206 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
       );
       expect(proofFromEmpty?.availableActions).toEqual([]);
     });
+
+    it("populates availableActions on OwnedMobilityController.listDriverTasks matching detail authorization across read-only, write, and suppressed states (R8-E)", async () => {
+      const auditService = new AuditNotificationService();
+      const registry = new RegulatoryRegistryService(
+        undefined,
+        auditService,
+        new DriverProfileService(auditService),
+      );
+      const ownedService = new OwnedMobilityService(
+        registry,
+        auditService,
+        new CallcenterService(auditService),
+        new OwnedMobilityTaskEventsService(new EventEmitter2()),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        createEnterpriseGeoServiceStub() as never,
+        createEnterpriseFareRepositoryStub() as never,
+      );
+      const ownedController = new OwnedMobilityController(
+        ownedService,
+        {} as never,
+        undefined,
+        auditService,
+        undefined,
+        registry,
+      );
+
+      const booking = await ownedService.createTenantBooking(
+        {
+          businessDispatchSubtype: "enterprise_dispatch",
+          reservationWindowStart: new Date(
+            Date.now() + 2 * 3600_000,
+          ).toISOString(),
+          reservationWindowEnd: new Date(
+            Date.now() + 3 * 3600_000,
+          ).toISOString(),
+          pickup: { address: "Pickup R8-E" },
+          dropoff: { address: "Dropoff R8-E" },
+          passenger: { name: "Rider R8-E", phone: "0912000008" },
+          signoffRequired: true,
+        },
+        "tenant-demo-001",
+      );
+      const dispatchJob = ownedService.dispatchOrder(booking.orderId, {
+        mode: "auto",
+      });
+      const driverId = "safety-op-001";
+      const assignment = ownedService.assignDispatch({
+        dispatchJobId: dispatchJob.dispatchJobId,
+        vehicleId: "veh-av-demo-001",
+        driverId,
+      });
+
+      const readOnlyIdentity: BootstrapRequestIdentity = {
+        ...makeDriverIdentity(driverId),
+        scopes: ["driver:read", "dispatch:read"],
+      };
+      const writeIdentity: BootstrapRequestIdentity = {
+        ...makeDriverIdentity(driverId),
+        scopes: ["driver:read", "driver:write", "dispatch:read"],
+      };
+
+      // 1) pending_acceptance: read-only vs write
+      const roPendingList = await ownedController.listDriverTasks(
+        readOnlyIdentity,
+        undefined,
+        "req-r8e-ro-pending",
+      );
+      for (const action of ["accept", "reject"] as const) {
+        expect(
+          roPendingList.data.items[0]?.availableActions?.find(
+            (d) => d.action === action,
+          ),
+        ).toMatchObject({
+          action,
+          enabled: false,
+          disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+        });
+      }
+      const rwPendingList = await ownedController.listDriverTasks(
+        writeIdentity,
+        undefined,
+        "req-r8e-rw-pending",
+      );
+      for (const action of ["accept", "reject"] as const) {
+        expect(
+          rwPendingList.data.items[0]?.availableActions?.find(
+            (d) => d.action === action,
+          ),
+        ).toMatchObject({ action, enabled: true });
+      }
+
+      // 2) on_trip: read-only vs write
+      await ownedController.acceptDriverTask(
+        assignment.taskId,
+        { acceptedAt: "2026-04-29T12:00:00.000Z" },
+        writeIdentity,
+        "req-r8e-acc",
+      );
+      await ownedController.departDriverTask(
+        assignment.taskId,
+        { departedAt: "2026-04-29T12:05:00.000Z" },
+        writeIdentity,
+        "req-r8e-dep",
+      );
+      await ownedController.arrivePickup(
+        assignment.taskId,
+        { arrivedAt: "2026-04-29T12:15:00.000Z" },
+        writeIdentity,
+        "req-r8e-arr",
+      );
+      await ownedController.startDriverTask(
+        assignment.taskId,
+        { startedAt: "2026-04-29T12:20:00.000Z" },
+        writeIdentity,
+        "req-r8e-start",
+      );
+
+      const roOnTripList = await ownedController.listDriverTasks(
+        readOnlyIdentity,
+        undefined,
+        "req-r8e-ro-ontrip",
+      );
+      expect(
+        roOnTripList.data.items[0]?.availableActions?.find(
+          (d) => d.action === "complete",
+        ),
+      ).toMatchObject({
+        action: "complete",
+        enabled: false,
+        disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+      });
+      const rwOnTripList = await ownedController.listDriverTasks(
+        writeIdentity,
+        undefined,
+        "req-r8e-rw-ontrip",
+      );
+      expect(
+        rwOnTripList.data.items[0]?.availableActions?.find(
+          (d) => d.action === "complete",
+        ),
+      ).toMatchObject({ action: "complete", enabled: true });
+
+      // 3) proof_pending: read-only vs write
+      await expect(
+        ownedController.completeDriverTask(
+          assignment.taskId,
+          {
+            completedAt: "2026-04-29T12:40:00.000Z",
+            actualDistanceKm: 5.0,
+            actualDurationSec: 900,
+            proof: { photos: ["cHJvb2YtcGhvdG8tMDAx"] },
+          },
+          writeIdentity,
+          "req-r8e-proof-pend",
+        ),
+      ).rejects.toMatchObject({ status: 400, code: "PROOF_REQUIRED" });
+
+      const roProofList = await ownedController.listDriverTasks(
+        readOnlyIdentity,
+        undefined,
+        "req-r8e-ro-proof",
+      );
+      expect(
+        roProofList.data.items[0]?.availableActions?.find(
+          (d) => d.action === "complete",
+        ),
+      ).toMatchObject({
+        action: "complete",
+        enabled: false,
+        disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+      });
+      const rwProofList = await ownedController.listDriverTasks(
+        writeIdentity,
+        undefined,
+        "req-r8e-rw-proof",
+      );
+      expect(
+        rwProofList.data.items[0]?.availableActions?.find(
+          (d) => d.action === "complete",
+        ),
+      ).toMatchObject({ action: "complete", enabled: true });
+    });
   });
 });

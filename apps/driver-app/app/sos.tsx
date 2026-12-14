@@ -783,7 +783,10 @@ async function syncCoordinatorCase(
     }
   };
 
-  if (targetCase.falseAlarm.dismissed) {
+  if (
+    targetCase.falseAlarm.dismissed ||
+    isDriverSosStatusTerminal(targetCase.status)
+  ) {
     releaseClaimedIfEarlyReturn();
     return;
   }
@@ -867,52 +870,100 @@ async function syncCoordinatorCase(
       return;
     }
 
-    const result = await getDriverClient().submitDriverSosEvent(
-      buildDriverSosSubmitCommand(sendingCase),
-      {
-        headers: {
-          "Idempotency-Key": sendingCase.clientEventId,
-          "X-Request-Id": sendingCase.clientEventId,
-        },
-      },
-    );
-    const stillSignedIn = isCurrentSendContext();
-    const landedAfterAutoSignOut =
-      !stillSignedIn && canFinishAfterAutomaticSignOut();
-    if (
-      (!stillSignedIn && !landedAfterAutoSignOut) ||
-      (result.event?.driverId && result.event.driverId !== requestDriverId)
-    ) {
-      return;
-    }
-    const submittedCase: DriverSosActiveCase = {
-      ...markDriverSosCaseSubmitted(
-        latestCoordinatorCopyOf(sendingCase),
-        result,
+    const pendingSyncAttachments = [
+      ...sendingCase.attachments,
+      ...(sendingCase.supplements ?? []).flatMap(
+        (supplement) => supplement.attachments,
       ),
-      sessionLostAt: null,
-      autoResendBlocked: false,
-    };
-    const savedSubmitted = await save(submittedCase, landedAfterAutoSignOut);
-    if (!savedSubmitted) {
-      return;
-    }
-    noteDriverSosDelivered();
-    clearCoordinatorSessionLoss();
-    if (!isCurrentSendContext()) {
-      notifySosSubscribers();
-      return;
-    }
-    if (result.actionReceipt) {
-      sosScopedActionReceipt = {
-        clientEventId: submittedCase.clientEventId,
-        driverId: requestDriverId,
-        sessionEpoch: requestSessionEpoch,
-        receipt: result.actionReceipt,
+    ];
+    const canRetryScanDirectly = Boolean(
+      sendingCase.receipt?.sosEventId &&
+        pendingSyncAttachments.length > 0 &&
+        pendingSyncAttachments.every(
+          (attachment) =>
+            attachment.uploadState === "confirmed" &&
+            Boolean(attachment.serverAttachmentId),
+        ) &&
+        pendingSyncAttachments.some(
+          (attachment) =>
+            attachment.scanStatus === "pending" ||
+            attachment.scanStatus === "unavailable" ||
+            attachment.scanStatus === "error",
+        ),
+    );
+
+    let submittedCase: DriverSosActiveCase;
+    let sosEventId: string;
+    let eventNo: string;
+
+    if (canRetryScanDirectly) {
+      submittedCase = {
+        ...latestCoordinatorCopyOf(sendingCase),
+        syncState: "attachment_pending",
+        sessionLostAt: null,
+        autoResendBlocked: false,
       };
+      const savedSubmitted = await save(submittedCase);
+      if (!savedSubmitted) {
+        return;
+      }
+      noteDriverSosDelivered();
+      clearCoordinatorSessionLoss();
+      if (!isCurrentSendContext()) {
+        notifySosSubscribers();
+        return;
+      }
+      sosEventId = submittedCase.receipt!.sosEventId;
+      eventNo =
+        submittedCase.receipt!.eventNo ?? submittedCase.eventNo ?? sosEventId;
+    } else {
+      const result = await getDriverClient().submitDriverSosEvent(
+        buildDriverSosSubmitCommand(sendingCase),
+        {
+          headers: {
+            "Idempotency-Key": sendingCase.clientEventId,
+            "X-Request-Id": sendingCase.clientEventId,
+          },
+        },
+      );
+      const stillSignedIn = isCurrentSendContext();
+      const landedAfterAutoSignOut =
+        !stillSignedIn && canFinishAfterAutomaticSignOut();
+      if (
+        (!stillSignedIn && !landedAfterAutoSignOut) ||
+        (result.event?.driverId && result.event.driverId !== requestDriverId)
+      ) {
+        return;
+      }
+      submittedCase = {
+        ...markDriverSosCaseSubmitted(
+          latestCoordinatorCopyOf(sendingCase),
+          result,
+        ),
+        sessionLostAt: null,
+        autoResendBlocked: false,
+      };
+      const savedSubmitted = await save(submittedCase, landedAfterAutoSignOut);
+      if (!savedSubmitted) {
+        return;
+      }
+      noteDriverSosDelivered();
+      clearCoordinatorSessionLoss();
+      if (!isCurrentSendContext()) {
+        notifySosSubscribers();
+        return;
+      }
+      if (result.actionReceipt) {
+        sosScopedActionReceipt = {
+          clientEventId: submittedCase.clientEventId,
+          driverId: requestDriverId,
+          sessionEpoch: requestSessionEpoch,
+          receipt: result.actionReceipt,
+        };
+      }
+      sosEventId = result.receipt.sosEventId;
+      eventNo = result.receipt.eventNo;
     }
-    const sosEventId = result.receipt.sosEventId;
-    const eventNo = result.receipt.eventNo;
     const attachments = [
       ...submittedCase.attachments,
       ...submittedCase.supplements.flatMap(
@@ -1017,6 +1068,7 @@ async function syncCoordinatorCase(
     }
     const savedHere = sosSavedHereLabel();
     sosUiNotice = () =>
+      completedCase.syncState === "attachment_pending" ||
       attachmentSync.unavailableCount + attachmentSync.failedCount > 0
         ? driverMessage("m1932", [
             eventNo,
@@ -1158,8 +1210,11 @@ function normalizeLoadedCase(
   }
   if (
     loaded.receipt &&
-    (loaded.syncState === "submitted" || loaded.syncState === "complete") &&
-    (hasPendingSupplementPhotos(loaded) || hasPendingAttachmentScan(loaded))
+    !loaded.falseAlarm.dismissed &&
+    !isDriverSosStatusTerminal(loaded.status) &&
+    ((loaded.syncState === "submitted" && hasPendingSosAttachments(loaded)) ||
+      (loaded.syncState === "complete" &&
+        (hasPendingSupplementPhotos(loaded) || hasPendingAttachmentScan(loaded))))
   ) {
     loaded = { ...loaded, syncState: "attachment_pending" };
   }
@@ -2239,6 +2294,7 @@ export default function DriverSosScreen() {
     if (
       !latest ||
       latest.falseAlarm.dismissed ||
+      isDriverSosStatusTerminal(latest.status) ||
       browserOnline === false ||
       submitting
     ) {
@@ -2449,11 +2505,16 @@ export default function DriverSosScreen() {
   }
   const showResendButton = Boolean(
     activeCase &&
+    !submitting &&
     !activeCase.falseAlarm.dismissed &&
+    !isDriverSosStatusTerminal(activeCase.status) &&
     !staleCase &&
     (activeCase.syncState === "pending" ||
       activeCase.syncState === "failed_retryable" ||
-      activeCase.syncState === "attachment_pending"),
+      activeCase.syncState === "attachment_pending" ||
+      (Boolean(activeCase.receipt) &&
+        activeCase.syncState === "submitted" &&
+        hasPendingSosAttachments(activeCase))),
   );
   const resolvedUiNotice = localizeDriverText(uiNotice, locale);
   const resolvedScreenError = localizeDriverText(screenError, locale);

@@ -598,11 +598,15 @@ export function markDriverSosCaseSubmitted(
   result: SubmitDriverSosEventResult,
 ): DriverSosActiveCase {
   const receivedAt = result.receipt.fleetReportConfirmedAt;
+  const hasPendingAttachments =
+    !activeCase.falseAlarm.dismissed &&
+    !isDriverSosStatusTerminal(result.event.status) &&
+    hasPendingSosAttachments(activeCase);
   let nextCase: DriverSosActiveCase = {
     ...activeCase,
     incidentId: result.receipt.incidentId,
     eventNo: result.receipt.eventNo,
-    syncState: "submitted",
+    syncState: hasPendingAttachments ? "attachment_pending" : "submitted",
     lastError: null,
     receipt: result.receipt,
     dutyAcknowledgement: { ...activeCase.dutyAcknowledgement },
@@ -1048,13 +1052,19 @@ function reconcileMergedCaseSyncState(
   incoming: DriverSosActiveCase,
   merged: DriverSosActiveCase,
 ): DriverSosActiveCase {
-  if (!merged.receipt || merged.syncState === "sending") {
+  if (
+    !merged.receipt ||
+    merged.syncState === "sending" ||
+    merged.falseAlarm.dismissed ||
+    isDriverSosStatusTerminal(merged.status)
+  ) {
     return merged;
   }
   if (hasPendingSosAttachments(merged)) {
     if (
       base.syncState === "attachment_pending" ||
       incoming.syncState === "attachment_pending" ||
+      merged.syncState === "submitted" ||
       merged.syncState === "complete"
     ) {
       return {

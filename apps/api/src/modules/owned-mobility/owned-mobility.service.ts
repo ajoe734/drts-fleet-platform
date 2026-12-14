@@ -9447,22 +9447,49 @@ export class OwnedMobilityService
     } else {
       this.assertDriverTaskTransition(task, "accepted");
       const finalizeInMemoryAccept = () => {
-        task.status = "accepted";
-        task.acceptedAt = command.acceptedAt;
-        assignment.status = "accepted";
-        assignment.acceptedAt = command.acceptedAt;
-        assignment.updatedAt = now;
-        order.status = "driver_accepted";
-        order.updatedAt = now;
-        const traceLog = this.appendTrace(order.orderId, "driver.accepted", {
-          taskId,
-          assignmentId: assignment.assignmentId,
-        });
+        const latestTask = this.requireTask(taskId);
+        const latestAssignment = this.requireAssignment(
+          latestTask.assignmentId,
+        );
+        const latestOrder = this.requireOrder(latestTask.orderId);
+        this.assertDriverTaskTransition(latestTask, "accepted");
+        if (
+          latestTask.status === "accepted" &&
+          latestAssignment.status === "accepted"
+        ) {
+          return;
+        }
+        if (latestAssignment.status !== "assigned") {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "ASSIGNMENT_NOT_AWAITING_ACCEPTANCE",
+            "This offer is no longer awaiting driver acceptance.",
+            {
+              assignmentId: latestAssignment.assignmentId,
+              status: latestAssignment.status,
+            },
+          );
+        }
+        latestTask.status = "accepted";
+        latestTask.acceptedAt = command.acceptedAt;
+        latestAssignment.status = "accepted";
+        latestAssignment.acceptedAt = command.acceptedAt;
+        latestAssignment.updatedAt = now;
+        latestOrder.status = "driver_accepted";
+        latestOrder.updatedAt = now;
+        const traceLog = this.appendTrace(
+          latestOrder.orderId,
+          "driver.accepted",
+          {
+            taskId,
+            assignmentId: latestAssignment.assignmentId,
+          },
+        );
         return this.persistChangesRequired(
           {
-            orders: [order],
-            dispatchAssignments: [assignment],
-            driverTasks: [task],
+            orders: [latestOrder],
+            dispatchAssignments: [latestAssignment],
+            driverTasks: [latestTask],
             dispatchTraceLogs: [traceLog],
           },
           "accept_driver_task",

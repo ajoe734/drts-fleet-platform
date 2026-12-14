@@ -39,6 +39,7 @@ import type {
   DriverRejectTaskCommand,
   DriverStartTaskCommand,
   DriverTaskRecord,
+  OwnedOrderRecord,
   QueueCheckInCommand,
   QueueCheckOutCommand,
   ReassignDispatchCommand,
@@ -170,6 +171,62 @@ export class OwnedMobilityController {
       isDriverWriter,
     });
     return { matchingSuppressions, opsInstructions };
+  }
+
+  private async decorateDriverTasksWithAvailableActions(
+    items: DriverTaskRecord[],
+    matchingSuppressions: readonly DriverMatchingSuppression[],
+    identity: BootstrapRequestIdentity | null,
+  ): Promise<DriverTaskRecord[]> {
+    if (items.length === 0) {
+      return items;
+    }
+    const orderIds = Array.from(
+      new Set(items.map((task) => task.orderId).filter(Boolean)),
+    );
+    const ordersById = new Map<string, OwnedOrderRecord>();
+    if (orderIds.length > 0) {
+      if (typeof this.ownedMobilityService.listOrdersForRead === "function") {
+        const orders = await this.ownedMobilityService
+          .listOrdersForRead(orderIds)
+          .catch(() => [] as OwnedOrderRecord[]);
+        for (const order of orders) {
+          ordersById.set(order.orderId, order);
+        }
+      } else if (
+        typeof this.ownedMobilityService.getOrderForRead === "function"
+      ) {
+        await Promise.all(
+          orderIds.map(async (orderId) => {
+            const order = await this.ownedMobilityService
+              .getOrderForRead(orderId)
+              .catch(() => null);
+            if (order) {
+              ordersById.set(order.orderId, order);
+            }
+          }),
+        );
+      }
+    }
+    const isDriverWriter = hasDriverWriteScope(identity);
+    return items.map((task) => {
+      const order = ordersById.get(task.orderId) ?? null;
+      const isSuppressed = hasApplicableActiveMatchingSuppression(
+        matchingSuppressions,
+        {
+          platformCode: task.sourcePlatform ?? "drts",
+          serviceBucket: order?.serviceBucket ?? null,
+          failClosedOnUnknownScope: true,
+        },
+      );
+      return {
+        ...task,
+        availableActions: buildOwnedTaskRecordAvailableActions(task, {
+          isSuppressed,
+          isDriverWriter,
+        }),
+      };
+    });
   }
 
   private static readonly OWNED_TASK_AUDIT_ACTION_NAMES: Record<
@@ -1420,9 +1477,15 @@ export class OwnedMobilityController {
         items,
         identity,
       );
+      const decoratedItems =
+        await this.decorateDriverTasksWithAvailableActions(
+          items,
+          context.matchingSuppressions,
+          identity,
+        );
       return toApiSuccessEnvelope(
         {
-          items,
+          items: decoratedItems,
           refresh,
           ...(driverId
             ? {
@@ -1440,9 +1503,14 @@ export class OwnedMobilityController {
     const context = normalizedDriverId
       ? await this.resolveDriverOpsContext(normalizedDriverId, items, identity)
       : null;
+    const decoratedItems = await this.decorateDriverTasksWithAvailableActions(
+      items,
+      context?.matchingSuppressions ?? [],
+      identity,
+    );
     return toApiSuccessEnvelope(
       {
-        items,
+        items: decoratedItems,
         refresh,
         ...(context
           ? {

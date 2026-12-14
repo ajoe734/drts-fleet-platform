@@ -1218,5 +1218,73 @@ describe("driver-sos-outbox", () => {
       expect(mergedSup.syncState).toBe("attachment_pending");
       expect(mergedSup.supplements[0]?.state).toBe("attachment_pending");
     });
+
+    it("marks submitted cases with unuploaded primary attachments as attachment_pending and preserves terminal cases (R8-D)", () => {
+      const caseWithLocal = createDriverSosActiveCase({
+        situation: "passenger_conflict",
+        description: "乘客衝突",
+        attachments: [createAttachment("att-r8d-local")],
+        offlineAtTrigger: false,
+        location: null,
+        orderId: null,
+        taskId: null,
+      });
+
+      const submittedPending = markDriverSosCaseSubmitted(caseWithLocal, {
+        event: {
+          status: "submitted",
+          dutyAcknowledgement: {
+            acknowledgedAt: null,
+            acknowledgedByActorId: null,
+          },
+        } as any,
+        receipt: {
+          sosEventId: "sos-r8d-1",
+          incidentId: "INC-R8D-1",
+          clientEventId: caseWithLocal.clientEventId,
+          eventNo: "SOS-R8D-1",
+          duplicate: false,
+          serverReceivedAt: "2026-12-14T08:40:00.000Z",
+          fleetReportConfirmedAt: "2026-12-14T08:40:00.000Z",
+        },
+      });
+      expect(submittedPending.syncState).toBe("attachment_pending");
+
+      const submittedClosed = markDriverSosCaseSubmitted(caseWithLocal, {
+        event: {
+          status: "closed",
+          dutyAcknowledgement: {
+            acknowledgedAt: null,
+            acknowledgedByActorId: null,
+          },
+        } as any,
+        receipt: {
+          sosEventId: "sos-r8d-closed",
+          incidentId: "INC-R8D-2",
+          clientEventId: caseWithLocal.clientEventId,
+          eventNo: "SOS-R8D-2",
+          duplicate: false,
+          serverReceivedAt: "2026-12-14T08:40:00.000Z",
+          fleetReportConfirmedAt: "2026-12-14T08:40:00.000Z",
+        },
+      });
+      expect(submittedClosed.syncState).toBe("submitted");
+
+      const legacySubmittedLocal = {
+        ...submittedPending,
+        syncState: "submitted" as const,
+      };
+      const mergedLegacy = mergeSameDriverSosCases(
+        legacySubmittedLocal,
+        legacySubmittedLocal,
+      );
+      expect(mergedLegacy.syncState).toBe("attachment_pending");
+
+      const mergedClosed = mergeSameDriverSosCases(
+        submittedClosed,
+        submittedClosed,
+      );
+      expect(mergedClosed.syncState).toBe("submitted");
+    });
   });
 });
