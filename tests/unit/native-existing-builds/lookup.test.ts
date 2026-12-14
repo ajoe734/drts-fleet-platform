@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, createSign } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -568,6 +568,100 @@ with zipfile.ZipFile(sys.argv[3], "w", zipfile.ZIP_DEFLATED) as z:
   );
   return signedIpaPath;
 }
+
+describe("lookup.cjs CLI output", () => {
+  const cli = path.join(path.dirname(INSPECT_SCRIPT), "lookup.cjs");
+  const env = {
+    WORKFLOW_MODE: " lookup-existing ",
+    DRIVER_APP_EAS_PROJECT_ID: DRIVER_PROJECT_ID,
+    EXPO_TOKEN: SENTINEL_TOKEN,
+    LOOKUP_ANDROID_BUILD_ID: "11111111-1111-4111-8111-111111111111",
+    LOOKUP_IOS_BUILD_ID: "22222222-2222-4222-8222-222222222222",
+    LOOKUP_EXPECTED_SOURCE_SHA: "a".repeat(40),
+    GITHUB_SHA: "b".repeat(40),
+    GITHUB_REF: "refs/heads/private-fixture",
+  };
+  let cwd: string;
+  beforeAll(() => {
+    cwd = fs.mkdtempSync(path.join(os.tmpdir(), "private-lookup-"));
+  });
+  afterAll(() => fs.rmSync(cwd, { recursive: true, force: true }));
+
+  function run(command: string, overrides: Record<string, string> = {}) {
+    // No inherited credentials, Git or npx. Exercise the GITHUB_SHA fallback
+    // and let the real lookup record the unavailable CLI in a private receipt.
+    const result = spawnSync(process.execPath, [cli, command], {
+      cwd,
+      env: { PATH: cwd, TMPDIR: cwd, ...env, ...overrides },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    expect(result.error).toBeUndefined();
+    return result;
+  }
+
+  it("prints only one guard status line with the pinned CLI version", () => {
+    const { status, stdout, stderr } = run("guard");
+    expect(status).toBe(0);
+    expect(stderr).toBe("");
+    expect(stdout).toBe(
+      JSON.stringify({
+        phase: "guard",
+        result: "pass",
+        mode: "lookup-existing",
+        cliVersion: "21.4.0",
+      }) + "\n",
+    );
+  });
+
+  it.each([
+    ["guard", { DRIVER_APP_EAS_PROJECT_ID: env.LOOKUP_ANDROID_BUILD_ID }],
+    ["guard", { LOOKUP_ANDROID_BUILD_ID: "private\ninvalid-android" }],
+    ["guard", { LOOKUP_IOS_BUILD_ID: env.LOOKUP_ANDROID_BUILD_ID }],
+    ["guard", { LOOKUP_EXPECTED_SOURCE_SHA: "private-source" }],
+    ["guard", { SUBMIT_TO_TESTFLIGHT: "true" }],
+    ["guard", { EXPO_TOKEN: "" }],
+    ["lookup", { TMPDIR: "missing-private-directory" }],
+    ["unknown-private-command", {}],
+  ] as const)(
+    "rejects %s case %# with a fixed diagnostic",
+    (command, overrides) => {
+      const { status, stdout, stderr } = run(command, overrides);
+      expect(status).toBe(1);
+      expect(stdout).toBe("");
+      expect(stderr).toBe(
+        "Existing Driver EAS build lookup failed (LOOKUP_FAILED); sensitive details withheld.\n",
+      );
+    },
+  );
+
+  it("keeps identifiers and revisions in the controlled receipt only", () => {
+    const { status, stdout, stderr } = run("lookup");
+    expect(status).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toBe(
+      "Existing Driver EAS build lookup finished with status=incomplete_or_failed; controlled receipt written.\n",
+    );
+    const file = path.join(
+      cwd,
+      ".artifacts/native-existing-builds/driver-existing-builds-receipt.json",
+    );
+    const ids = [env.LOOKUP_ANDROID_BUILD_ID, env.LOOKUP_IOS_BUILD_ID];
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject({
+      project: { projectId: DRIVER_PROJECT_ID },
+      expectedSourceSha: env.LOOKUP_EXPECTED_SOURCE_SHA,
+      checkedOutHeadSha: env.GITHUB_SHA,
+      builds: ids.map((id) => ({
+        id,
+        readbackStatus: "blocked_cli_view_failed",
+      })),
+      downstreamCardBindings: {
+        "NATIVE-SIGNED-BUILD-READBACK-20261123": { targetBuildIds: ids },
+        "SR-LIVE-DRIVER-001": { targetBuildIds: ids },
+      },
+    });
+  });
+});
 
 describe("NATIVE-EXISTING-EAS-HOSTED-BUILD-LOOKUP-20261123", () => {
   let suiteTempDir = "";
