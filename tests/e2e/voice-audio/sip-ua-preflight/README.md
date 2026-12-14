@@ -80,3 +80,25 @@ timeout 25s pnpm exec prettier --check "$d"
 依[執行計畫 A0](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)，
 `VOICE-E2E-ASTERISK-001` 保留啟停、readiness、timing test、通道、橋接、ExternalMedia 與清場。
 原 SPIKE 卡保留隔離 runner 上三個 UA 的比較、baseline、no-return、受控 trace／WAV 及 driver 契約。這些皆為 `not_run`，沒有 hosted 或 live D2 通過紀錄。
+
+## No-return 控制組的離線核對
+
+`VOICE-E2E-SIP-UA-SPIKE-001-DEV-3` 從 `9f7baa950a06f45516ee5b8f0f6927b25d51b702` 接續
+[#3914](https://github.com/ajoe734/drts-fleet-platform/commit/8fcf0fc803c62c4c4a7c5575899f4cb13e94ba46)。
+[原卡 #3850 的成功分支](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/run-hosted.sh#L78-L88)
+只核對 capture log 中一行零丟包、兩個退出碼及 caller log 中一行逾時文字。
+以下探針只取該提交的原判斷，模擬上游程序退出與兩份日誌。
+沒有 PCAP、WAV 或清場證明，仍印出已驗證 ingress 並退出 0。
+這只重現腳本的判斷缺口。原 peer 的 `verify_ingress` 另有獨立檢查。
+
+```bash
+set -eo pipefail
+old=087da476a1594412a99c144c5063897f8ea428ee
+run_dir=$(mktemp -d)
+trap 'unlink "$run_dir/caller.log"; unlink "$run_dir/capture.log"; rmdir "$run_dir"' EXIT
+printf '%s\n' '0 packets dropped by kernel' >"$run_dir/capture.log"
+printf '%s\n' 'duplex media: timeout' >"$run_dir/caller.log"
+git show "$old:tests/e2e/voice-audio/sip-ua-spike/run-hosted.sh" |
+  sed -n '78,88p' |
+  env run_dir="$run_dir" mode=no-return caller_status=1 peer_status=0 timeout 5s bash -euo pipefail
+```
