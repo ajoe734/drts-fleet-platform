@@ -119,6 +119,14 @@ class RetryDispatchTest(unittest.TestCase):
         execute("start", "Check existing retry", actor="Codex", run_id="follow-up")
         execute("progress", "Await existing checks", actor="Codex", run_id="follow-up")
         self.assertEqual(read()["candidate_review_handoff"], original["candidate_review_handoff"])
+        before = path.read_bytes()
+        result = bus.run_task_board_command(config, "reconcile-candidate", ["T"], environ={
+            "AI_NAME": "Codex", "ORCH_RUN_ID": "follow-up", "ORCH_DISPATCH_ROLE": "owner",
+            "ORCH_DISPATCH_AGENT": "Codex", "ORCH_DISPATCH_TASK_ID": "T",
+            "ORCH_DISPATCH_CANDIDATE_SHA": sha, "ORCH_DISPATCH_CANDIDATE_GENERATION": original["candidate_generation"],
+        })
+        self.assertIn("assigned task lifecycle commands", result.error)
+        self.assertEqual(path.read_bytes(), before)
         # The remote head alone cannot rule out local owner work.
         pending = owner / "repair"
         pending.write_text("unpublished")
@@ -149,6 +157,8 @@ class RetryDispatchTest(unittest.TestCase):
         self.assertFalse(self.task.get("reviewed_sha"))
 
     def test_historical_null_is_not_reconstructed_from_receipts(self):
+        self.task["reviewed_sha"] = SHA
+        observed = self.reconcile()
         self.task.update(reviewed_sha=SHA, candidate_review_handoff=None, worker_outcomes={
             "approval": dict(command="approve", outcome="advanced", agent="Gemini", role="reviewer",
                              candidate_sha=SHA, candidate_generation="generation"),
@@ -166,6 +176,11 @@ class RetryDispatchTest(unittest.TestCase):
         self.task["worker_outcomes"]["original"] = dict(command="handoff", outcome="advanced", agent="Codex",
                                                         role="owner", candidate_sha=SHA, candidate_generation="generation")
         self.reconcile().assert_not_called()
+        # Even an up-to-date observation cannot substitute for a revoked handoff.
+        observed.call_args.kwargs["extra_env"]["OBSERVED_RETRY_SNAPSHOT"] = bus.claim_snapshot(self.task)
+        before = copy.deepcopy(self.board)
+        self.apply(observed)
+        self.assertEqual(self.board, before)
 
     def test_locked_retry_rejects_incomplete_or_foreign_evidence(self):
         self.task["reviewed_sha"] = SHA
@@ -186,7 +201,11 @@ class RetryDispatchTest(unittest.TestCase):
                 log.assert_not_called()
 
     def test_unsafe_or_missing_evidence_never_promotes(self):
-        self.task["reviewed_sha"] = SHA
+        for reviewed in (None, SHA):
+            with self.subTest(reviewed=reviewed), mock.patch.dict(self.task, reviewed_sha=reviewed):
+                self.check_unsafe_evidence()
+
+    def check_unsafe_evidence(self):
         for changes in [dict(state="MERGED"), dict(isDraft=True), dict(mergeCommit={"oid": SHA}),
                         dict(headRefOid="b" * 40), dict(headRefName="another"), dict(number=9),
                         dict(url=URL+"0"), dict(workflowRuns=[]), dict(statusCheckRollup=[]),
@@ -201,7 +220,11 @@ class RetryDispatchTest(unittest.TestCase):
                 self.reconcile().assert_not_called()
 
     def test_no_handoff_or_independent_hold_or_active_attempt(self):
-        self.task["reviewed_sha"] = SHA
+        for reviewed in (None, SHA):
+            with self.subTest(reviewed=reviewed), mock.patch.dict(self.task, reviewed_sha=reviewed):
+                self.check_ineligible_task()
+
+    def check_ineligible_task(self):
         for changes in [dict(external_gate=True), dict(waiting_for="owner"), dict(depends_on=["unknown"]),
                         dict(owner="Pi"), dict(reviewer="Codex2"), dict(candidate_branch="different"),
                         dict(candidate_sha="b" * 40), dict(merge_sha=SHA), dict(non_dispatchable=True),
@@ -212,8 +235,8 @@ class RetryDispatchTest(unittest.TestCase):
                 self.reconcile().assert_not_called()
         with mock.patch.dict(self.runtime["workers"], w=dict(task_id="T", status="running")):
             self.reconcile().assert_not_called()
-        self.board["blockers"].append(dict(task_id="T", status="open"))
-        self.reconcile().assert_not_called()
+        with mock.patch.dict(self.board, blockers=[dict(task_id="T", status="open")]):
+            self.reconcile().assert_not_called()
 
     def test_owner_or_replacement_arriving_during_observation_stops_retry(self):
         self.task["reviewed_sha"] = SHA

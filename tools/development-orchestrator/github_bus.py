@@ -1209,7 +1209,8 @@ def reconcile_candidate_lifecycle(
         if retry:
             # Failure sent the task to its owner. Only the same, strictly verified
             # open PR can return to its previous route. No merge or new approval.
-            if (head_sha != candidate_sha or observation.get("url") != task["pr_url"]
+            if (retry_snapshot != claim_snapshot(task) or head_sha != candidate_sha
+                    or observation.get("url") != task["pr_url"]
                     or observation.get("headRefName") != task["candidate_branch"]
                     or observation.get("number") != number or observation.get("isDraft") is not False
                     or observation.get("mergeCommit")):
@@ -1285,8 +1286,7 @@ def reconcile_candidate_lifecycle(
         if task.get("candidate_generation"):
             env["OBSERVED_CANDIDATE_GENERATION"] = task["candidate_generation"]
         if retry:
-            if (_retry_has_local_work(config, task) or retry_snapshot != claim_snapshot(task)
-                    or _has_active_worker(runtime_state, task["id"])):
+            if _retry_has_local_work(config, task) or _has_active_worker(runtime_state, task["id"]):
                 continue
             env["OBSERVED_RETRY_SNAPSHOT"] = retry_snapshot
             env["CI_RUN_URL"] = recovery_url
