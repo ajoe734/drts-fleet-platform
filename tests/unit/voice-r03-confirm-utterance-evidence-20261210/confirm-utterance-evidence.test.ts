@@ -2905,45 +2905,54 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       };
     }
 
+    async function assertControllerRejectsReflection(
+      player: NonNullable<Parameters<typeof createR03Bridge>[2]>,
+      echoFrames: () => Uint8Array[],
+    ) {
+      const { bridge, stack, callbackCount } = createControllerLifecycleFixture(
+        { player },
+      );
+      const args = { proposal_ref: "prop_r03_1" };
+      const confirm = () =>
+        bridge.tool({
+          name: "respond_to_confirmation",
+          args: { ...args, decision: "confirm" },
+        });
+      try {
+        await bridge.tool({ name: "present_confirmation", args });
+        await bridge.played(1);
+        for (const frame of echoFrames()) bridge.inbound(frame);
+        bridge.silence();
+        expect(await confirm()).toMatchObject({
+          outcome: "rejected",
+          error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+        });
+        expect(bridge.requests).toHaveLength(0);
+        expect(callbackCount()).toBe(0);
+        expect(stack.getConfirmations()[0]?.state).toBe("awaiting_answer");
+        expect(stack.getProposal(args.proposal_ref)?.status).toBe(
+          "awaiting_confirmation",
+        );
+        bridge.speech(329);
+        bridge.silence();
+        expect((await confirm()).outcome).toBe("ok");
+        expect(bridge.requests).toHaveLength(1);
+        expect(bridge.requests[0]?.audio).toEqual(makeSpeechMuLawFrame(329));
+        expect(callbackCount()).toBe(1);
+        expect(stack.getProposal(args.proposal_ref)?.status).toBe("consumed");
+      } finally {
+        bridge.close();
+      }
+    }
+
     it.each(threePathCases)(
       "rejects only three-path TTS via %s (%i samples in %i), then accepts one distinct caller",
       async (kind, samples, total) => {
         const { sent, player } = mandarinReadback(kind, samples, total);
-        const { bridge, stack, callbackCount } =
-          createControllerLifecycleFixture({ player });
-        const args = { proposal_ref: "prop_r03_1" };
-        const confirm = () =>
-          bridge.tool({
-            name: "respond_to_confirmation",
-            args: { ...args, decision: "confirm" },
-          });
-        try {
-          await bridge.tool({ name: "present_confirmation", args });
-          await bridge.played(1);
+        await assertControllerRejectsReflection(player, () => {
           expect(sent).toHaveLength(total / 160);
-          for (const frame of threePathEcho(sent, samples))
-            bridge.inbound(frame);
-          bridge.silence();
-          expect(await confirm()).toMatchObject({
-            outcome: "rejected",
-            error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
-          });
-          expect(bridge.requests).toHaveLength(0);
-          expect(callbackCount()).toBe(0);
-          expect(stack.getConfirmations()[0]?.state).toBe("awaiting_answer");
-          expect(stack.getProposal(args.proposal_ref)?.status).toBe(
-            "awaiting_confirmation",
-          );
-          bridge.speech(329);
-          bridge.silence();
-          expect((await confirm()).outcome).toBe("ok");
-          expect(bridge.requests).toHaveLength(1);
-          expect(bridge.requests[0]?.audio).toEqual(makeSpeechMuLawFrame(329));
-          expect(callbackCount()).toBe(1);
-          expect(stack.getProposal(args.proposal_ref)?.status).toBe("consumed");
-        } finally {
-          bridge.close();
-        }
+          return threePathEcho(sent, samples);
+        });
       },
     );
 
@@ -2951,38 +2960,10 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
       "rejects only reflected audio after an 8s readback at j=%i delay=%i gain=%s samples=%i, then accepts one new caller",
       async (j, delay, gain, samples) => {
         const { sent, player, reflection } = longReadback(samples);
-        const { bridge, stack, callbackCount } =
-          createControllerLifecycleFixture({ player });
-        const args = { proposal_ref: "prop_r03_1" };
-        const confirm = () =>
-          bridge.tool({
-            name: "respond_to_confirmation",
-            args: { ...args, decision: "confirm" },
-          });
-        try {
-          await bridge.tool({ name: "present_confirmation", args });
-          await bridge.played(1);
+        await assertControllerRejectsReflection(player, () => {
           expect(sent).toHaveLength(400);
-          bridge.inbound(reflection(j, delay, gain));
-          bridge.silence();
-          expect(await confirm()).toMatchObject({
-            outcome: "rejected",
-            error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
-          });
-          expect(bridge.requests).toHaveLength(0);
-          expect(callbackCount()).toBe(0);
-          expect(stack.getProposal(args.proposal_ref)?.status).toBe(
-            "awaiting_confirmation",
-          );
-          bridge.speech(329);
-          bridge.silence();
-          expect((await confirm()).outcome).toBe("ok");
-          expect(bridge.requests).toHaveLength(1);
-          expect(callbackCount()).toBe(1);
-          expect(stack.getProposal(args.proposal_ref)?.status).toBe("consumed");
-        } finally {
-          bridge.close();
-        }
+          return [reflection(j, delay, gain)];
+        });
       },
     );
 

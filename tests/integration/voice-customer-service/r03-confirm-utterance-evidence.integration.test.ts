@@ -1458,6 +1458,68 @@ describe.skipIf(!connectionString)(
       expect(f.listenerTotal()).toBe(0);
     });
 
+    async function waitForBlockedTransaction(holder: number, target: string) {
+      const deadline = Date.now() + 4_000;
+      while (Date.now() < deadline) {
+        const waiting = await pool.query<{
+          pid: number;
+          query: string;
+          started: string;
+        }>(
+          `SELECT pid, query, xact_start::text AS started FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND wait_event_type = 'Lock'
+             AND $1::int = ANY(pg_blocking_pids(pid))
+             AND query LIKE $2`,
+          [holder, `%voice.${target}%`],
+        );
+        if (waiting.rows[0]) return waiting.rows[0];
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`No transaction blocked by ${holder} on voice.${target}`);
+    }
+
+    it("rechecks the active confirmation after a competing writer invalidates the locked row without any HTTP abort", async () => {
+      const f = await controllerFixture();
+      await f.present();
+      f.bridge.speech();
+      f.bridge.silence();
+      const writer = await pool.connect();
+      let committed = false;
+      try {
+        await writer.query("BEGIN");
+        const locked = await writer.query<{ holder: number }>(
+          `UPDATE voice.confirmation SET state = 'invalidated'
+           WHERE voice_session_id = $1 AND state = 'awaiting_answer'
+           RETURNING pg_backend_pid() AS holder`,
+          [f.sid],
+        );
+        expect(locked.rowCount).toBe(1);
+        const pending = f.respond();
+        const waiter = await waitForBlockedTransaction(
+          locked.rows[0]!.holder,
+          "confirmation",
+        );
+        await writer.query("COMMIT");
+        committed = true;
+        expect(await pending).toMatchObject({
+          outcome: "rejected",
+          error_code: "CONFIRMATION_NOT_ARMED",
+        });
+        expect(waiter.query).toContain("FOR UPDATE");
+        expect(
+          await repository.findActiveSessionConfirmation(f.sid),
+        ).toBeNull();
+        expect(
+          (await repository.findProposalByRef(f.p.proposalRef))?.status,
+        ).toBe("awaiting_confirmation");
+        expect(await f.count()).toBe(0);
+      } finally {
+        if (!committed) await writer.query("ROLLBACK").catch(() => undefined);
+        writer.release();
+      }
+    });
+
     it.each(
       ["onset", "provider_onset", "ended"].flatMap((trigger) => [
         [trigger, "session"],
@@ -1480,7 +1542,7 @@ describe.skipIf(!connectionString)(
 
         const lockClient = await pool.connect();
         let rolledBack = false;
-        let waiter: { pid: number; query: string; started: string } | undefined;
+        let waiter: Awaited<ReturnType<typeof waitForBlockedTransaction>>;
         try {
           await lockClient.query("BEGIN");
           const locked = await lockClient.query<{ holder: number }>(
@@ -1492,25 +1554,10 @@ describe.skipIf(!connectionString)(
           expect(locked.rowCount).toBe(1);
           const pendingRespond = f.respond();
 
-          const deadline = Date.now() + 4_000;
-          while (Date.now() < deadline) {
-            const waiting = await pool.query<{
-              pid: number;
-              query: string;
-              started: string;
-            }>(
-              `SELECT pid, query, xact_start::text AS started FROM pg_stat_activity
-               WHERE datname = current_database()
-                 AND wait_event_type = 'Lock'
-                 AND $1::int = ANY(pg_blocking_pids(pid))
-                 AND query LIKE $2`,
-              [locked.rows[0]!.holder, `%voice.${target}%`],
-            );
-            waiter = waiting.rows[0];
-            if (waiter) break;
-            await new Promise((r) => setTimeout(r, 25));
-          }
-          expect(waiter).toBeDefined();
+          waiter = await waitForBlockedTransaction(
+            locked.rows[0]!.holder,
+            target,
+          );
           expect(
             (await repository.findActiveSessionConfirmation(f.sid))?.state,
           ).toBe("awaiting_answer");
@@ -1557,13 +1604,13 @@ describe.skipIf(!connectionString)(
         while (true) {
           const active = await pool.query(
             "SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND xact_start = $2::timestamptz",
-            [waiter!.pid, waiter!.started],
+            [waiter.pid, waiter.started],
           );
           if (!active.rowCount) break;
           expect(Date.now()).toBeLessThan(deadline);
           await new Promise((r) => setTimeout(r, 25));
         }
-        expect(waiter!.query).toContain("FOR UPDATE");
+        expect(waiter.query).toContain("FOR UPDATE");
 
         expect(
           (await repository.findActiveSessionConfirmation(f.sid))?.state,
