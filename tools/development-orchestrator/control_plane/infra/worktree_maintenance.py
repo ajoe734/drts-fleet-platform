@@ -482,6 +482,9 @@ def _cleanup_registered_worktree(
         if archive_dir is None or warnings:
             # No removal, even with force enabled. Other worktrees can still be checked.
             message = " | ".join(warnings[:2]) or "incomplete archive"
+            # A failed copy can put os.fsdecode surrogates in the diagnostic.
+            # Both the activity log and supervisor state require strict UTF-8.
+            message = message.encode("utf-8", errors="backslashreplace").decode("utf-8")
             return {"removed": False, "archived": None, "warning": None, "error": f"archive: {message}"[:240]}
 
     command = ["worktree", "remove"]

@@ -314,6 +314,33 @@ class DiskGuardTests(unittest.TestCase):
             self.assertEqual((dirty / "scratch").read_bytes(), b"keep \xff\r\n")
             self.assertEqual(list(archive_root.iterdir()), [])
 
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued filenames")
+    def test_copy_failure_with_non_utf8_name_can_be_logged_during_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            self._init_repo(root)
+            dirty, clean = root / "a-dirty", root / "b-clean"
+            for path in (dirty, clean):
+                _git(root, "worktree", "add", "--detach", str(path), "dev")
+            source = dirty / os.fsdecode(b"local-\xff")
+            source.write_bytes(b"keep")
+            archive_root = Path(tmpdir) / "archive"
+            config = self._repo_config(root)
+            config["supervisor"]["worker_workspace_cleanup"] = {"archive_root": str(archive_root)}
+            state = {"workers": {}}
+            with mock.patch.object(worktree_maintenance.shutil, "copy2", side_effect=OSError("disk full")):
+                self.assertTrue(worktree_maintenance.cleanup_inactive_worker_worktrees(config, state))
+
+            self.assertEqual(source.read_bytes(), b"keep")
+            self.assertFalse(clean.exists())
+            self.assertEqual(list(archive_root.iterdir()), [])
+            event = json.loads(Path(config["paths"]["activity_log"]).read_text(encoding="utf-8"))
+            result = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
+            self.assertEqual(event["errors"], result["errors"])
+            self.assertIn(r"local-\udcff", event["errors"][0])
+            self.assertIn("disk full", event["errors"][0])
+
     def test_failed_archive_retries_keep_only_the_previous_complete_archive(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "repo"
