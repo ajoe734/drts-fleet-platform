@@ -56,6 +56,30 @@ function collect(
   return calls;
 }
 
+async function connectGemini() {
+  const sockets: Wire[] = [];
+  const session = new GeminiLiveDuplexSession(
+    () => {
+      const socket = new Wire();
+      sockets.push(socket);
+      return socket;
+    },
+    {
+      url: "wss://fixture.invalid",
+      headers: {},
+      model: "models/test",
+      voice: "Aoede",
+    },
+  );
+  const calls = collect(session);
+  const ready = session.connect();
+  const primary = sockets[0]!;
+  primary.open();
+  primary.message({ setupComplete: { sessionId: "main" } });
+  await ready;
+  return { session, sockets, primary, calls };
+}
+
 describe("R03 provider confirmation correlation", () => {
   it.each([
     "matched",
@@ -186,26 +210,7 @@ describe("R03 provider confirmation correlation", () => {
   ])(
     "Gemini only associates the one isolated PCM input (%s)",
     async (scenario) => {
-      const sockets: Wire[] = [];
-      const session = new GeminiLiveDuplexSession(
-        () => {
-          const socket = new Wire();
-          sockets.push(socket);
-          return socket;
-        },
-        {
-          url: "wss://fixture.invalid",
-          headers: {},
-          model: "models/test",
-          voice: "Aoede",
-        },
-      );
-      const calls = collect(session);
-      const ready = session.connect();
-      const primary = sockets[0]!;
-      primary.open();
-      primary.message({ setupComplete: { sessionId: "main" } });
-      await ready;
+      const { session, sockets, primary, calls } = await connectGemini();
       try {
         const cancel = new AbortController();
         const audio = makeSpeechMuLawFrame();
@@ -278,6 +283,138 @@ describe("R03 provider confirmation correlation", () => {
         }
         cancel.abort();
         expect(isolated.closed).toBe(true);
+      } finally {
+        session.terminate();
+      }
+    },
+  );
+
+  it.each([
+    "turnComplete",
+    "interrupted",
+    "toolCallCancellation",
+    "replayed tool",
+    "isolated disconnect",
+    "primary disconnect",
+    "caller abort",
+    "replacement",
+    "terminate",
+  ])(
+    "Gemini keeps the primary tool reply separate from a revoked confirmation (%s)",
+    async (scenario) => {
+      const { session, sockets, primary, calls } = await connectGemini();
+      // Wire IDs are local to a connection. Use the same one on every socket.
+      const id = "shared";
+      const reply = { toolCall: { functionCalls: [{ id, ...tool }] } };
+      const complete = { serverContent: { turnComplete: true } };
+      const startDecision = async (signal: AbortSignal, frequency: number) => {
+        const requestId = randomUUID();
+        session.requestConfirmationDecision(
+          {
+            requestId,
+            audio: makeSpeechMuLawFrame(frequency),
+            instructions: "確認",
+          },
+          signal,
+        );
+        const wire = sockets.at(-1)!;
+        wire.open();
+        wire.message({ setupComplete: { sessionId: "isolated" } });
+        await Promise.resolve();
+        expect(wire.sent.at(-1)).toEqual({
+          realtimeInput: { activityEnd: {} },
+        });
+        wire.message(reply);
+        const call = calls.at(-1)!;
+        expect(call.confirmationRequestId).toBe(requestId);
+        expect(call.isConfirmationCurrent?.()).toBe(true);
+        expect(call.confirmationSignal?.aborted).toBe(false);
+        return { wire, call };
+      };
+      try {
+        const cancel = new AbortController();
+        const { wire, call } = await startDecision(cancel.signal, 233);
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              { id: "bad", name: "get_operation_status", args: {} },
+              {
+                id,
+                name: "get_operation_status",
+                args: { operation_ref: "op" },
+              },
+            ],
+          },
+        });
+        primary.message(complete);
+        expect(calls).toHaveLength(2);
+        const ordinary = calls[1]!;
+        expect(ordinary.confirmationRequestId).toBeUndefined();
+        expect(primary.sent.at(-1)).toMatchObject({
+          toolResponse: {
+            functionResponses: [
+              { id: "bad", response: { error_code: "INVALID_TOOL_ARGUMENTS" } },
+            ],
+          },
+        });
+        session.sendToolResponse(ordinary.callId, { status: "pending" });
+        expect(primary.sent.at(-1)).toMatchObject({
+          toolResponse: {
+            functionResponses: [{ id, name: "get_operation_status" }],
+          },
+        });
+        expect(call.isConfirmationCurrent?.()).toBe(true);
+        switch (scenario) {
+          case "turnComplete":
+            wire.message(complete);
+            break;
+          case "interrupted":
+            wire.message({ serverContent: { interrupted: true } });
+            break;
+          case "toolCallCancellation":
+            wire.message({ toolCallCancellation: { ids: [id] } });
+            break;
+          case "replayed tool":
+            wire.message(reply);
+            break;
+          case "isolated disconnect":
+            wire.close();
+            break;
+          case "primary disconnect":
+            primary.close();
+            break;
+          case "caller abort":
+            cancel.abort();
+            break;
+          case "replacement":
+            await startDecision(new AbortController().signal, 329);
+            break;
+          case "terminate":
+            session.terminate();
+            break;
+        }
+        expect(wire.closed).toBe(true);
+        expect(call.confirmationSignal?.aborted).toBe(true);
+        wire.message(reply);
+        wire.message(complete);
+        expect(call.isConfirmationCurrent?.()).toBe(false);
+        expect(() =>
+          session.submitToolResult(call.callId, {
+            tool: "respond_to_confirmation",
+            outcome: "rejected",
+            data: {},
+            correlation_ref: call.callId,
+          }),
+        ).toThrow("no longer active");
+        expect(wire.sent.some((message) => message.toolResponse)).toBe(false);
+        expect(primary.sent.some((message) => message.clientContent)).toBe(
+          false,
+        );
+        expect(calls).toHaveLength(scenario === "replacement" ? 3 : 2);
+        if (scenario === "replacement") {
+          expect(calls[2]!.callId).not.toBe(call.callId);
+          expect(calls[2]!.isConfirmationCurrent?.()).toBe(true);
+        }
       } finally {
         session.terminate();
       }
