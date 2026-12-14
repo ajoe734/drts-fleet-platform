@@ -164,6 +164,44 @@ const ALLOWED_PERSISTENCE_QUERY_SCOPE_KEYS = new Set([
   "truncated",
   "complete",
 ]);
+// Flat, normalized admin.phase1_report_jobs readback shape (packages/contracts
+// ReportJobRecord fields). A raw `record`/`record_wrapper` jsonb column copy is
+// not part of this offline harness contract and must be rejected, not silently
+// ignored, so a job entry cannot smuggle attribution through an unchecked nested
+// copy while the flat fields it is cross-checked against look consistent.
+const ALLOWED_PERSISTENCE_JOB_KEYS = new Set([
+  "jobId",
+  "job_id",
+  "jobType",
+  "job_type",
+  "status",
+  "createdAt",
+  "created_at",
+  "updatedAt",
+  "updated_at",
+  "artifact",
+  "filters",
+  "recordCount",
+  "record_count",
+  "requestId",
+  "request_id",
+  "requestedByActorId",
+  "requested_by_actor_id",
+  "requestedByPrincipalId",
+  "requested_by_principal_id",
+  "actorId",
+  "actor_id",
+  "principalId",
+  "principal_id",
+  "agencyId",
+  "agency_id",
+  "multiTaxiTripExport",
+  "multi_taxi_trip_export",
+  "runtimeSha",
+  "runtime_sha",
+  "definitionSha",
+  "definition_sha",
+]);
 const ALLOWED_LOCALES = new Set(["zh", "en"]);
 const ALLOWED_EXPORT_SCOPE_KEYS = new Set([
   "month",
@@ -510,8 +548,15 @@ const PHONE_SEP_OR_PAREN = "[\\s._()/-]*";
 const PHONE_EXT_SUFFIX =
   "(?:[\\s._/-]*(?:\\([\\s._/-]*(?:ext\\.?|x|#|分機|轉)[\\s.:_/-]*\\d{1,8}[\\s._/-]*\\)|(?:ext\\.?|x|#|分機|轉)[\\s.:_/-]*\\d{1,8}))?";
 const PHONE_END_BOUNDARY = `${PHONE_EXT_SUFFIX}(?![0-9A-Za-z])`;
+// Excludes a date token from phone-digit masking when it is immediately
+// preceded by what looks like a landline area code + separator (e.g. the
+// "02-" in "02-2026-11-20"): that shape is a plausible real landline number
+// whose trailing 8 digits happen to parse as a calendar date, so it must stay
+// intact for TAIWAN_LANDLINE_RE to still see all of its digits. A bare date
+// with no such lead-in (e.g. "2026-04-01-00001") is still masked.
 const ISO_DATE_TOKEN_RE =
-  /(?<![0-9])(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![0-9])/g;
+  /(?<![0-9])(?<!0[2-8][\s._()/-]{0,4})(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![0-9])/g;
+const PHONE_START_BOUNDARY = "(?:(?<![0-9A-Za-z])|(?<=[Tt][Ee][Ll][.:]?))";
 const TAIWAN_MOBILE_RE = new RegExp(
   `(?:(?<![0-9A-Za-z])(?:(?:00)?886${PHONE_SEP_OR_PAREN}0?9|09)|\\(09)(?:${PHONE_SEP_OR_PAREN}\\d){8}${PHONE_END_BOUNDARY}`,
   "i",
@@ -521,7 +566,7 @@ const INTL_PHONE_RE = new RegExp(
   "i",
 );
 const TAIWAN_LANDLINE_RE = new RegExp(
-  `(?:(?<![0-9A-Za-z])(?:00)?886${PHONE_SEP_OR_PAREN}(?:(?:\\(0?[2-8]\\)|0?[2-8])(?:${PHONE_SEP_OR_PAREN}\\d){7,8}|(?:\\(0?(?:37|82|89)\\)|0?(?:37|82|89))(?:${PHONE_SEP_OR_PAREN}\\d){6}|(?:\\(0?49\\)|0?49)(?:${PHONE_SEP_OR_PAREN}\\d){7}|(?:\\(0?(?:826|836)\\)|0?(?:826|836))(?:${PHONE_SEP_OR_PAREN}\\d){5})|(?:(?:\\(0[2-8]\\)|(?<![0-9A-Za-z])0[2-8])(?:${PHONE_SEP_OR_PAREN}\\d){7,8}|(?:\\(0(?:37|82|89)\\)|(?<![0-9A-Za-z])0(?:37|82|89))(?:${PHONE_SEP_OR_PAREN}\\d){6}|(?:\\(049\\)|(?<![0-9A-Za-z])049)(?:${PHONE_SEP_OR_PAREN}\\d){7}|(?:\\(0(?:826|836)\\)|(?<![0-9A-Za-z])0(?:826|836))(?:${PHONE_SEP_OR_PAREN}\\d){5}))${PHONE_END_BOUNDARY}`,
+  `(?:${PHONE_START_BOUNDARY}(?:00)?886${PHONE_SEP_OR_PAREN}(?:(?:\\(0?[2-8]\\)|0?[2-8])(?:${PHONE_SEP_OR_PAREN}\\d){7,8}|(?:\\(0?(?:37|82|89)\\)|0?(?:37|82|89))(?:${PHONE_SEP_OR_PAREN}\\d){6}|(?:\\(0?49\\)|0?49)(?:${PHONE_SEP_OR_PAREN}\\d){7}|(?:\\(0?(?:826|836)\\)|0?(?:826|836))(?:${PHONE_SEP_OR_PAREN}\\d){5})|(?:(?:\\(0[2-8]\\)|${PHONE_START_BOUNDARY}0[2-8])(?:${PHONE_SEP_OR_PAREN}\\d){7,8}|(?:\\(0(?:37|82|89)\\)|${PHONE_START_BOUNDARY}0(?:37|82|89))(?:${PHONE_SEP_OR_PAREN}\\d){6}|(?:\\(049\\)|${PHONE_START_BOUNDARY}049)(?:${PHONE_SEP_OR_PAREN}\\d){7}|(?:\\(0(?:826|836)\\)|${PHONE_START_BOUNDARY}0(?:826|836))(?:${PHONE_SEP_OR_PAREN}\\d){5}))${PHONE_END_BOUNDARY}`,
   "i",
 );
 const TAIWAN_NATIONAL_ID_RE = /(?<![0-9A-Za-z])[A-Z][12]\d{8}(?![0-9A-Za-z])/;
@@ -1680,6 +1725,12 @@ function projectReceiptOperation(op) {
     "invalid-operation-definition-sha",
   );
   let projectedRequestId = null;
+  if (
+    Object.prototype.hasOwnProperty.call(op, "request_id") &&
+    op.request_id !== op.requestId
+  ) {
+    throw new Error("invalid-operation-request-id");
+  }
   if (op.requestId !== undefined && op.requestId !== null) {
     if (
       typeof op.requestId !== "string" ||
@@ -2489,6 +2540,16 @@ function inspectRoleBinding(roleName, binding, expectedAgencyId) {
     }
   }
 
+  if (
+    Object.prototype.hasOwnProperty.call(binding, "principal_id") &&
+    binding.principal_id !== binding.principalId
+  ) {
+    return {
+      state: "invalid",
+      reason: `invalid-${roleName}-role-binding`,
+      binding: null,
+    };
+  }
   const principalId = readOptionalString(binding.principalId);
   const membershipId = readOptionalString(binding.membershipId);
   const sessionId = readOptionalString(binding.sessionId);
@@ -2945,6 +3006,12 @@ function validateOperationExpectations(
     }
   }
 
+  if (
+    Object.prototype.hasOwnProperty.call(op, "request_id") &&
+    op.request_id !== op.requestId
+  ) {
+    return "invalid-operation-request-id";
+  }
   if (op.requestId !== null && op.requestId !== undefined) {
     if (
       typeof op.requestId !== "string" ||
@@ -3605,6 +3672,19 @@ function evaluatePersistenceEvidence({
         reason: "invalid-persistence-job-entry",
       };
     }
+    for (const [jk, jv] of Object.entries(job)) {
+      if (
+        jv !== undefined &&
+        jv !== null &&
+        !ALLOWED_PERSISTENCE_JOB_KEYS.has(jk)
+      ) {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "invalid-persistence-job-entry",
+        };
+      }
+    }
     const jobVersionErr = checkVersionPair(
       job,
       expectedRuntimeSha,
@@ -3679,7 +3759,12 @@ function evaluatePersistenceEvidence({
       };
     }
     const createdAtRes = readDualField(job, "createdAt", "created_at");
-    if (createdAtRes.conflict) {
+    if (
+      createdAtRes.conflict ||
+      (createdAtRes.present && createdAtRes.value === null)
+    ) {
+      // admin.phase1_report_jobs.created_at is NOT NULL (V0012); an explicit
+      // null is a contract violation, not a compact omission to tolerate.
       return {
         status: "fail",
         authoritativeNoJobCreatedVerified: false,
@@ -3720,7 +3805,12 @@ function evaluatePersistenceEvidence({
       }
     }
     const updatedAtRes = readDualField(job, "updatedAt", "updated_at");
-    if (updatedAtRes.conflict) {
+    if (
+      updatedAtRes.conflict ||
+      (updatedAtRes.present && updatedAtRes.value === null)
+    ) {
+      // admin.phase1_report_jobs.updated_at is NOT NULL (V0012); same as
+      // createdAt above, explicit null is a contract violation.
       return {
         status: "fail",
         authoritativeNoJobCreatedVerified: false,
@@ -4992,11 +5082,22 @@ function evaluatePersistenceEvidence({
     };
   }
 
+  const hasExplicitNullCompleteness =
+    (Object.prototype.hasOwnProperty.call(persistenceEvidence, "truncated") &&
+      persistenceEvidence.truncated === null) ||
+    (Object.prototype.hasOwnProperty.call(persistenceEvidence, "complete") &&
+      persistenceEvidence.complete === null) ||
+    (Object.prototype.hasOwnProperty.call(qs, "truncated") &&
+      qs.truncated === null) ||
+    (Object.prototype.hasOwnProperty.call(qs, "complete") &&
+      qs.complete === null);
+
   const isReadbackIncomplete =
     persistenceEvidence.truncated === true ||
     persistenceEvidence.complete === false ||
     qs.truncated === true ||
-    qs.complete === false;
+    qs.complete === false ||
+    hasExplicitNullCompleteness;
 
   if (isReadbackIncomplete) {
     return {
@@ -5607,7 +5708,19 @@ export function evaluateAgencyAccessAuditEvidence({
     ) {
       return buildFail("audit-evidence-agency-mismatch");
     }
+    if (
+      Object.prototype.hasOwnProperty.call(auditEvidence, "agency_id") &&
+      auditEvidence.agency_id !== auditEvidence.agencyId
+    ) {
+      return buildFail("audit-evidence-agency-mismatch");
+    }
     let auditCollectedMs = null;
+    if (
+      Object.prototype.hasOwnProperty.call(auditEvidence, "collected_at") &&
+      auditEvidence.collected_at !== auditEvidence.collectedAt
+    ) {
+      return buildFail("invalid-audit-collected-at");
+    }
     if (
       auditEvidence.collectedAt !== undefined &&
       auditEvidence.collectedAt !== null
@@ -5641,6 +5754,39 @@ export function evaluateAgencyAccessAuditEvidence({
     if (!Array.isArray(auditEvidence.records)) {
       return buildFail("invalid-audit-records-array");
     }
+    // AgencyPage<AgencyAccessLogRecord> (packages/contracts/src/index.ts:8259-8264)
+    // paginates the access log; a page short of `total` cannot prove a unique
+    // request-id correlation or the absence of a duplicate on another page.
+    if (
+      auditEvidence.truncated !== undefined &&
+      typeof auditEvidence.truncated !== "boolean"
+    ) {
+      return buildFail("invalid-audit-evidence-contract");
+    }
+    if (
+      auditEvidence.complete !== undefined &&
+      typeof auditEvidence.complete !== "boolean"
+    ) {
+      return buildFail("invalid-audit-evidence-contract");
+    }
+    if (
+      typeof auditEvidence.truncated === "boolean" &&
+      typeof auditEvidence.complete === "boolean" &&
+      auditEvidence.truncated === auditEvidence.complete
+    ) {
+      return buildFail("invalid-audit-evidence-contract");
+    }
+    if (
+      auditEvidence.total !== undefined &&
+      (!Number.isSafeInteger(auditEvidence.total) || auditEvidence.total < 0)
+    ) {
+      return buildFail("invalid-audit-evidence-contract");
+    }
+    const isAuditReadbackIncomplete =
+      auditEvidence.truncated === true ||
+      auditEvidence.complete === false ||
+      (typeof auditEvidence.total === "number" &&
+        auditEvidence.total > auditEvidence.records.length);
 
     const normalizedRecords = [];
     const seenAccessIds = new Set();
@@ -6421,6 +6567,9 @@ export function evaluateAgencyAccessAuditEvidence({
             correlatedViewerSuccessfulCreateAuditRecords.length > 0
               ? "viewer-export-create-succeeded-in-audit-window"
               : "viewer-export-action-succeeded-in-audit-window";
+        } else if (isAuditReadbackIncomplete) {
+          auditStatus = "pending";
+          auditReason = "audit-log-readback-truncated";
         } else if (anyPending) {
           auditStatus = "pending";
           auditReason = firstPendingReason;

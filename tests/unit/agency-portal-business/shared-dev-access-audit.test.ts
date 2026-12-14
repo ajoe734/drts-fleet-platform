@@ -10211,4 +10211,484 @@ describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
       });
     }
   });
+
+  it("Round-15 Finding 1A: rejects a persistence job's unsupported raw `record` wrapper key so a hidden multiTaxiTripExport viewer attribution inside it cannot bypass the flat, cross-checked job contract", () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r15-f1a-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const wrapped = structuredClone(buildPositiveMatrix());
+    const j = wrapped.persistenceEvidence.jobs[0] as unknown as Record<
+      string,
+      unknown
+    >;
+    j.status = "queued";
+    j.record = {
+      jobId: j.jobId,
+      agencyId: j.agencyId,
+      status: "queued",
+      multiTaxiTripExport: {
+        agencyId: j.agencyId,
+        requestedByActorId: VIEWER_BINDING.principalId,
+        scope: wrapped.operations[6]!.expectedFilter,
+        recordCount: 1,
+      },
+    };
+    for (const res of Object.values(runBoth(wrapped))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "invalid-persistence-job-entry",
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: false,
+        },
+      });
+    }
+
+    // Positive regression: the flat contract without a record wrapper still passes
+    const flat = structuredClone(buildPositiveMatrix());
+    for (const res of Object.values(runBoth(flat))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: true,
+        },
+      });
+    }
+  });
+
+  it("Round-15 Finding 1B: treats explicit null complete/truncated (top-level or queryScope) as an unproven readback (pending), not an implicit complete readback, while preserving omitted-field and explicit true/false regressions", () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r15-f1b-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const buildViewerZeroMatrix = () => {
+      const d = structuredClone(buildPositiveMatrix());
+      d.operations[6]!.idempotentReplay = false;
+      delete d.persistenceEvidence.queryScope.actorScope;
+      d.persistenceEvidence.queryScope.requestedByActorId =
+        VIEWER_BINDING.principalId;
+      d.persistenceEvidence.jobs = [];
+      return d;
+    };
+
+    // Explicit null at top level or queryScope level -> pending, not pass
+    for (const nullCase of [
+      () => {
+        const d = buildViewerZeroMatrix();
+        Object.assign(d.persistenceEvidence, { complete: null });
+        return d;
+      },
+      () => {
+        const d = buildViewerZeroMatrix();
+        Object.assign(d.persistenceEvidence, { truncated: null });
+        return d;
+      },
+      () => {
+        const d = buildViewerZeroMatrix();
+        Object.assign(d.persistenceEvidence.queryScope, { complete: null });
+        return d;
+      },
+      () => {
+        const d = buildViewerZeroMatrix();
+        Object.assign(d.persistenceEvidence.queryScope, { truncated: null });
+        return d;
+      },
+    ]) {
+      const d = nullCase();
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "pending",
+          reason: "persistence-readback-truncated",
+          viewerNoJobCreatedPersistence: {
+            status: "pending",
+            authoritativeNoJobCreatedVerified: false,
+          },
+        });
+      }
+    }
+
+    // Preserve existing pass/omitted regressions
+    for (const okTop of [{}, { complete: true }, { truncated: false }]) {
+      const d = buildViewerZeroMatrix();
+      Object.assign(d.persistenceEvidence, okTop);
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "pass",
+          correlatedOperationCount: 12,
+          viewerNoJobCreatedPersistence: {
+            authoritativeNoJobCreatedVerified: true,
+          },
+        });
+      }
+    }
+  });
+
+  it("Round-15 Finding 2: treats an audit log page shorter than its reported total (or explicitly truncated/incomplete) as an unproven readback (pending), not an implicit complete correlation, while preserving a fully merged duplicate failing and a complete unique page passing", () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r15-f2-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    // Page 1 of 12 records hiding a req-v-create duplicate on an unfetched
+    // page 2 (total=13), or an explicit truncated/incomplete marker -> pending
+    for (const incompleteFlag of [
+      { total: 13 },
+      { truncated: true },
+      { complete: false },
+    ]) {
+      const d = structuredClone(buildPositiveMatrix());
+      Object.assign(
+        d.auditEvidence as unknown as Record<string, unknown>,
+        incompleteFlag,
+      );
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "pending",
+          reason: "audit-log-readback-truncated",
+        });
+      }
+    }
+
+    // Merging the hidden duplicate page-2 record into records[] still fails
+    // as a genuine contradiction once total correctly reflects the full set.
+    const merged = structuredClone(buildPositiveMatrix());
+    const dup = {
+      ...merged.auditEvidence.records[1]!,
+      accessId: "acc-v-create-page2-dup",
+      occurredAt: "2026-11-20T04:00:01.000Z",
+    };
+    merged.auditEvidence.records = [...merged.auditEvidence.records, dup];
+    (merged.auditEvidence as unknown as Record<string, unknown>).total =
+      merged.auditEvidence.records.length;
+    for (const res of Object.values(runBoth(merged))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "duplicate-audit-record-for-request-id",
+      });
+    }
+
+    // Unsupported completeness format or contradictory flags -> fail
+    for (const badFlag of [
+      { total: -1 },
+      { total: "12" },
+      { truncated: "true" },
+      { truncated: true, complete: true },
+    ]) {
+      const d = structuredClone(buildPositiveMatrix());
+      Object.assign(
+        d.auditEvidence as unknown as Record<string, unknown>,
+        badFlag,
+      );
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "invalid-audit-evidence-contract",
+        });
+      }
+    }
+
+    // Explicit complete/total-matching (or omitted) page still passes
+    for (const okFlag of [
+      {},
+      { total: 12 },
+      { complete: true },
+      { truncated: false },
+    ]) {
+      const d = structuredClone(buildPositiveMatrix());
+      Object.assign(
+        d.auditEvidence as unknown as Record<string, unknown>,
+        okFlag,
+      );
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "pass",
+          correlatedOperationCount: 12,
+          viewerNoJobCreatedPersistence: {
+            authoritativeNoJobCreatedVerified: true,
+          },
+        });
+      }
+    }
+  });
+
+  it("Round-15 Finding 3: rejects a TEL-labelled or date-tail-shaped landline across leaks/receipts while preserving safe date-prefixed IDs and 64-char truncation", () => {
+    const phoneWithTelOrDateTailMarkers = [
+      "SYNTHETIC_PASSENGER_NAME-TEL02-2345-6789",
+      "SYNTHETIC_PASSENGER_NAME-Tel:02-2345-6789",
+      "SYNTHETIC_PASSENGER_NAME-02-2026-11-20",
+    ];
+    for (const marker of phoneWithTelOrDateTailMarkers) {
+      expect(
+        findSensitiveReceiptLeaks({ expectedFilter: { orderId: marker } }),
+      ).toEqual([{ path: "expectedFilter.orderId", kind: "phone-pattern" }]);
+
+      const okMatrix = structuredClone(buildPositiveMatrix());
+      const j0 = okMatrix.persistenceEvidence.jobs[0]!;
+      okMatrix.operations[4]!.expectedFilter = { orderId: marker };
+      okMatrix.auditEvidence.records[4]!.filter = { orderId: marker };
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: okMatrix.operations[6]!.expectedFilter,
+          operations: okMatrix.operations.slice(4),
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+      expect(evaluateAgencyAccessAuditEvidence(okMatrix)).toMatchObject({
+        status: "fail",
+        reason: "sensitive-field-detected-in-receipt",
+      });
+      expect(
+        JSON.stringify(evaluateAgencyAccessAuditEvidence(okMatrix)),
+      ).not.toContain(marker);
+    }
+
+    // Preserve safe date-prefixed IDs with no leading area-code-shaped digits
+    for (const safeId of [
+      "req-2026-04-01-001-01",
+      "2026-04-01-00001",
+      "req-2026-04-15-00001",
+    ]) {
+      expect(
+        findSensitiveReceiptLeaks({ expectedFilter: { orderId: safeId } }),
+      ).toEqual([]);
+    }
+  });
+
+  it("Round-15 Finding 4: rejects a persistence job's unmodeled raw `rows` field and explicit null createdAt/updatedAt as contract violations, not compact omissions, while preserving omitted timestamps and legitimate completed jobs", () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r15-f4-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    // Raw `rows` on a job is not part of the offline harness contract and
+    // must not be silently accepted alongside a contradicting recordCount.
+    const withRawRows = structuredClone(buildPositiveMatrix());
+    (
+      withRawRows.persistenceEvidence.jobs[0] as unknown as Record<
+        string,
+        unknown
+      >
+    ).rows = [];
+    for (const res of Object.values(runBoth(withRawRows))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "invalid-persistence-job-entry",
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: false,
+        },
+      });
+    }
+
+    // admin.phase1_report_jobs.created_at/updated_at are NOT NULL (V0012):
+    // explicit null must fail, not be treated like an omitted field.
+    for (const nullField of ["createdAt", "updatedAt"] as const) {
+      const d = structuredClone(buildPositiveMatrix());
+      (d.persistenceEvidence.jobs[0] as unknown as Record<string, unknown>)[
+        nullField
+      ] = null;
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "invalid-persistence-job-entry",
+          viewerNoJobCreatedPersistence: {
+            authoritativeNoJobCreatedVerified: false,
+          },
+        });
+      }
+    }
+
+    // Preserve: omitted createdAt/updatedAt (compact native job) still passes.
+    const compactOmission = structuredClone(buildPositiveMatrix());
+    delete (
+      compactOmission.persistenceEvidence.jobs[0] as unknown as Record<
+        string,
+        unknown
+      >
+    ).createdAt;
+    delete (
+      compactOmission.persistenceEvidence.jobs[0] as unknown as Record<
+        string,
+        unknown
+      >
+    ).updatedAt;
+    for (const res of Object.values(runBoth(compactOmission))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: true,
+        },
+      });
+    }
+  });
+
+  it("Round-15 Finding 5: rejects conflicting unrecognized snake_case aliases (operation request_id, audit agency_id/collected_at, role-binding principal_id) rather than silently extracting only the correct camelCase source", () => {
+    // Operation-level request_id conflicting with the real requestId must
+    // not be silently dropped by receipt projection.
+    const opConflict = structuredClone(buildPositiveMatrix());
+    (opConflict.operations[6] as Record<string, unknown>).request_id =
+      opConflict.operations[1]!.requestId;
+    expect(evaluateAgencyAccessAuditEvidence(opConflict)).toMatchObject({
+      status: "fail",
+      reason: "invalid-operation-request-id",
+    });
+    const j0c = opConflict.persistenceEvidence.jobs[0]!;
+    expect(() =>
+      buildExporterExportReceipt({
+        agencyId: j0c.agencyId,
+        jobId: j0c.jobId,
+        scope: opConflict.operations[6]!.expectedFilter,
+        operations: opConflict.operations.slice(4),
+      }),
+    ).toThrow("invalid-operation-request-id");
+
+    // Audit-evidence-level agency_id conflicting with the real agencyId.
+    const auditAgencyConflict = structuredClone(buildPositiveMatrix());
+    (
+      auditAgencyConflict.auditEvidence as unknown as Record<string, unknown>
+    ).agency_id = "agency_other";
+    expect(
+      evaluateAgencyAccessAuditEvidence(auditAgencyConflict),
+    ).toMatchObject({
+      status: "fail",
+      reason: "audit-evidence-agency-mismatch",
+    });
+
+    // Audit-evidence-level collected_at conflicting with the real collectedAt.
+    const auditCollectedConflict = structuredClone(buildPositiveMatrix());
+    (
+      auditCollectedConflict.auditEvidence as unknown as Record<string, unknown>
+    ).collected_at = "2026-11-19T04:04:00.000Z";
+    expect(
+      evaluateAgencyAccessAuditEvidence(auditCollectedConflict),
+    ).toMatchObject({
+      status: "fail",
+      reason: "invalid-audit-collected-at",
+    });
+
+    // Exporter role-binding principal_id conflicting with viewer's principalId.
+    const bindingConflict = structuredClone(buildPositiveMatrix());
+    (
+      bindingConflict.roleBindings.exporter as unknown as Record<
+        string,
+        unknown
+      >
+    ).principal_id = VIEWER_BINDING.principalId;
+    expect(evaluateAgencyAccessAuditEvidence(bindingConflict)).toMatchObject({
+      status: "fail",
+      reason: "invalid-exporter-role-binding",
+    });
+
+    // Preserve: a consistent (non-conflicting) snake_case alias is harmless,
+    // and the unmodified flat baseline still passes.
+    const consistentAlias = structuredClone(buildPositiveMatrix());
+    (
+      consistentAlias.roleBindings.exporter as unknown as Record<
+        string,
+        unknown
+      >
+    ).principal_id = EXPORTER_BINDING.principalId;
+    expect(evaluateAgencyAccessAuditEvidence(consistentAlias)).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+    expect(
+      evaluateAgencyAccessAuditEvidence(structuredClone(buildPositiveMatrix())),
+    ).toMatchObject({
+      status: "pass",
+      correlatedOperationCount: 12,
+    });
+  });
 });
