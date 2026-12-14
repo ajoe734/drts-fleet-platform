@@ -189,6 +189,20 @@ function fixture(t) {
         " packets received by filter\n0 packets dropped by kernel\n",
     );
   }
+  const receipt = join(root, "runner.json");
+  function invoke(text = JSON.stringify(run)) {
+    writeFileSync(receipt, text);
+    return spawnSync(
+      process.execPath,
+      [
+        fileURLToPath(new URL("./no-return-evidence.mjs", import.meta.url)),
+        root,
+        candidate,
+        receipt,
+      ],
+      { encoding: "utf8", env: {}, timeout: 3000, killSignal: "SIGKILL" },
+    );
+  }
   write("caller.log", caller);
   write("peer.ready", "");
   write("peer.log", "");
@@ -202,6 +216,7 @@ function fixture(t) {
     run,
     write,
     capture,
+    invoke,
     check: () => verifyNoReturnEvidence(root, candidate, run),
   };
 }
@@ -496,6 +511,77 @@ test("requires first markers on wire and rejects any second or return frame", (t
   }
 });
 
+function expectRejected(invoke, reason) {
+  const result = invoke();
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, reason);
+}
+
+// At 5010 ms the caller has sent 248 frames, through extended sequence
+// 65530 + 247. The PBX reports on that stream, followed by its SDES chunk.
+const rr = Buffer.from(
+  "81c900070000002a0000002900000000000100f1000000000000000000000000" +
+    "81ca00030000002a0103706278000000",
+  "hex",
+);
+const sr = Buffer.from(
+  "81c8000c0000002a83aa7e850000000000009c40000000c800007d00" +
+    "0000002900000000000100f1000000000000000000000000" +
+    "81ca00030000002a0103706278000000",
+  "hex",
+);
+
+function withReport(data, reverse = false, fromCaller = false) {
+  const rows = trace(reverse);
+  const ports = fromCaller ? [16001, 16013] : [16013, 16001];
+  rows.splice(reverse ? 500 : 252, 0, packet(5010, ...ports, data));
+  return rows;
+}
+
+test("accepts the PBX zero-loss RTCP report across caller sequence wrap", (t) => {
+  const { capture, invoke } = fixture(t);
+  capture(withReport(rr));
+  const result = invoke();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).captured_packets, 357);
+});
+
+test("rejects RTCP reception loss despite a continuous capture and zero kernel drops", (t) => {
+  const { capture, invoke } = fixture(t);
+  const lost = Buffer.from(rr);
+  lost.writeUInt32BE(0x01000001, 12);
+  capture(withReport(lost));
+  expectRejected(invoke, /RTCP.*loss/);
+});
+
+test("rejects an RTCP sender report of 200 PBX packets with no return RTP", (t) => {
+  const { capture, invoke } = fixture(t);
+  capture(withReport(sr));
+  expectRejected(invoke, /RTCP.*sender counts/);
+});
+
+for (const hz of [700, 950]) {
+  test(`rejects clipped ${hz} Hz on caller RTP alone after rehashing the PCAP`, (t) => {
+    const { capture, invoke } = fixture(t);
+    const rows = trace();
+    for (const row of rows.slice(34, 64)) {
+      payload(hz).copy(row, 70);
+      row[70] = 0x80; // PCMU decodes to +32124
+    }
+    capture(rows);
+    expectRejected(invoke, /Clipped/);
+  });
+
+  test(`rejects clipped ${hz} Hz in ingress alone after rehashing the WAV`, (t) => {
+    const { write, invoke } = fixture(t);
+    const bytes = wav(...Array(30).fill(450), ...Array(30).fill(hz));
+    for (let i = 30; i < 60; i++) bytes.writeInt16LE(32124, 44 + 320 * i);
+    write(ingress, bytes);
+    expectRejected(invoke, /Clipped/);
+  });
+}
+
 test("refuses a short capture with a plausible log, clean teardown and valid first clip", (t) => {
   const { capture, check } = fixture(t);
   const rows = trace();
@@ -508,21 +594,7 @@ test("refuses a short capture with a plausible log, clean teardown and valid fir
 });
 
 test("the command uses the same verifier and fails closed without leaking file content", (t) => {
-  const { root, run, check, write } = fixture(t);
-  const receipt = join(root, "runner.json");
-  function invoke(text = JSON.stringify(run)) {
-    writeFileSync(receipt, text);
-    return spawnSync(
-      process.execPath,
-      [
-        fileURLToPath(new URL("./no-return-evidence.mjs", import.meta.url)),
-        root,
-        candidate,
-        receipt,
-      ],
-      { encoding: "utf8", env: {}, timeout: 3000, killSignal: "SIGKILL" },
-    );
-  }
+  const { invoke, run, check, write } = fixture(t);
   const ok = invoke();
   assert.equal(ok.status, 0, ok.stderr);
   assert.deepEqual(JSON.parse(ok.stdout), check());
