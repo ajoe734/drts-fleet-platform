@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 import watch_events
-from adapters.base import DeliveryResult
+from adapters import codex
 from control_plane.infra import worktree_maintenance
 from control_plane.runtime import supervisor_runtime as supervisor
 from control_plane.tests.test_supervisor_tick import recording_ports
@@ -487,7 +487,7 @@ class DiskGuardTests(unittest.TestCase):
         config["paths"].update(status_file=str(repo / "board.json"), event_queue=str(repo / "queue.jsonl"))
         task = {"id": "ISOLATED-NEXT", "owner": "Codex", "reviewer": "Claude", "status": "todo", "depends_on": []}
         (repo / "board.json").write_text(json.dumps({"tasks": [task]}), encoding="utf-8")
-        config["agents"] = {"codex": {"display_name": "Codex", "provider": "codex"}}
+        config["agents"] = {"codex": {"display_name": "Codex", "provider": "codex", "adapter": "codex"}}
         config["supervisor"]["disk_guard"].update(
             worktree_retention_days=0, block_dispatch_usage_percent=101, min_free_gb=0,
         )
@@ -506,23 +506,93 @@ class DiskGuardTests(unittest.TestCase):
               mock.patch.object(watch_events, "render_wakeup_message", return_value="wake"),
               mock.patch.object(watch_events, "selected_shared_files", return_value=[repo / "README.md"]),
               mock.patch.object(supervisor, "ensure_task_brief"),
-              mock.patch.object(supervisor, "build_adapter") as adapter):
-            deliver = adapter.return_value.deliver
-            deliver.return_value = DeliveryResult(True, "file_inbox", "file_inbox", "Codex", True, False)
+              mock.patch.object(codex, "preflight", return_value=("codex", "key", "1.0.0", "")),
+              mock.patch.object(codex, "spawn_background_process", return_value=(mock.Mock(pid=123), None)) as spawn):
             tick = SupervisorTickRunner(ports).run(config, SupervisorTickOptions(watch=False, manage_pid_file=False))
 
         self.assertTrue(tick.saved)
-        deliver.assert_called_once()
-        request = deliver.call_args.args[0]
-        self.assertEqual(request.task_id, task["id"])
-        workspace = Path(request.metadata["workspace_root"])
-        self.assertTrue(workspace.is_relative_to(repo / ".artifacts/worktrees/auto"))
-        self.assertEqual(_git(workspace, "branch", "--show-current").stdout.strip(), "codex/isolated-next")
+        spawn.assert_called_once()
+        workspace = spawn.call_args.kwargs["cwd"]
+        command, = spawn.call_args.args
+        self.assertEqual(command[command.index("-C") + 1], str(workspace))
+        self.assertEqual(spawn.call_args.kwargs["env"]["ORCH_WORKSPACE_ROOT"], str(workspace))
+        base = repo / ".artifacts/worktrees/auto"
+        self.assertTrue(workspace.is_relative_to(base))
+        self.assertFalse(workspace.is_relative_to(base / "review"))
+        self.assertTrue(workspace.is_dir(), workspace)
+        self.assertEqual(_git(workspace, "branch", "--show-current").stdout, "codex/isolated-next\n")
         event, = supervisor.load_event_queue(config)
+        self.assertEqual(event["task_id"], task["id"])
         state = json.loads(Path(config["paths"]["state_file"]).read_text(encoding="utf-8"))
         record = state["queue"]["events"][event["event_id"]]
         self.assertEqual((record["status"], record["attempt_count"]), ("started", 1))
+        worker = state["workers"][record["run_id"]]
+        self.assertEqual(worker["workspace_root"], str(workspace))
+        self.assertEqual(worker["command"], command)
+        request = supervisor.request_from_snapshot(worker["request_snapshot"])
+        self.assertEqual(request.task_id, task["id"])
+        self.assertEqual(request.metadata["workspace_root"], str(workspace))
+        self.assertEqual(request.message, command[-1])
+        self.assertIn(str(workspace), worktree_maintenance.active_worker_workspace_roots(
+            supervisor.load_runtime_state(config)
+        ))
+        with Path(config["paths"]["activity_log"]).open(encoding="utf-8") as log:
+            started, = (row for row in map(json.loads, log) if row["type"] == "worker_started")
+        self.assertEqual(started["worker_run_id"], record["run_id"])
+        self.assertIn(str(workspace), started["command_summary"]["args_preview"])
         return state
+
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued names")
+    def test_literal_registrations_survive_both_sweeps_and_worker_delivery(self) -> None:
+        byte_name = os.fsdecode(b"owner-\xff")
+        for name, reason in ((byte_name, None), (byte_name, "keep"), ("plain", os.fsdecode(b"keep-\xff"))):
+            with self.subTest(name=name, reason=reason), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                config, original, clean, prior = self._archive_tick_fixture(tmp)
+                repo, tree = tmp / "repo", tmp / name
+                _git(repo, "config", "core.quotePath", "false")
+                _git(repo, "worktree", "move", str(original), str(tree))
+                if reason:
+                    _git(repo, "worktree", "lock", "--reason", reason, str(tree))
+                source = tree / os.fsdecode(b"local-\xff")
+                source.write_bytes(b"only local copy")
+
+                state = self._run_cleanup_and_delivery(config)
+                self._assert_retained_tree(repo, tree, source, b"only local copy")
+                self.assertFalse(clean.exists())
+                self.assertEqual(list(prior.parent.iterdir()), [prior])
+                self.assertEqual(worktree_maintenance._registered_worktrees(repo)[tree], reason)
+                for result in (state["disk_guard"]["last_cleanup"],
+                               state["maintenance"]["worker_workspace_cleanup"]["last_result"]):
+                    self.assertEqual(result["skipped" if reason else "failed"], 1, result)
+                    self.assertIn(r"\udcff", result["warnings" if reason else "errors"][0])
+
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued names")
+    def test_delivery_reuses_literal_branch_path_outside_reviewer_directory(self) -> None:
+        for name in (" 上次 ", "上次\r\n作業 ", os.fsdecode(b"owner-\xff"), "review/copy "):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                config, original, clean, prior = self._archive_tick_fixture(tmp)
+                repo = tmp / "repo"
+                base = repo / ".artifacts/worktrees/auto"
+                tree = base / name
+                tree.parent.mkdir(parents=True)
+                _git(repo, "config", "core.quotePath", "false")
+                _git(original, "switch", "-c", "codex/isolated-next")
+                _git(repo, "worktree", "move", str(original), str(tree))
+                source = tree / os.fsdecode(b"local-\xff")
+                source.write_bytes(b"only local copy")
+
+                state = self._run_cleanup_and_delivery(config)
+                worker, = state["workers"].values()
+                if tree.is_relative_to(base / "review"):
+                    self.assertEqual(worker["workspace_source"], "created_worktree")
+                else:
+                    self.assertEqual(worker["workspace_source"], "existing_worktree")
+                    self.assertEqual(os.fsencode(worker["workspace_root"]), os.fsencode(tree))
+                self._assert_retained_tree(repo, tree, source, b"only local copy")
+                self.assertFalse(clean.exists())
+                self.assertEqual(list(prior.parent.iterdir()), [prior])
 
     def test_dirty_removal_requires_a_fresh_archive_in_each_sweep(self) -> None:
         for guard_archives, remove_dirty in product((False, True), repeat=2):
