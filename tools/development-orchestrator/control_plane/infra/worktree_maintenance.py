@@ -573,11 +573,13 @@ def _cleanup_registered_worktree(
         )
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         return {"removed": False, "archived": None, "warning": None, "error": str(exc)[:240]}
-    if status.returncode != 0:
+    dirty = bool((status.stdout or "").strip())
+    # Git can report an empty status and exit zero after failing to read a
+    # directory. Even a non-forced remove can then discard the worktree index.
+    if status.returncode != 0 or (not dirty and status.stderr):
         message = (status.stderr or status.stdout or "").strip().replace("\n", " | ")
         return {"removed": False, "archived": None, "warning": None, "error": message[:240]}
 
-    dirty = bool((status.stdout or "").strip())
     archive_dir: Path | None = None
     if dirty and bool(settings.get("archive_dirty_worktrees", True)):
         try:
