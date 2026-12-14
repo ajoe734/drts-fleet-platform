@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   loadSources,
@@ -21,16 +23,83 @@ import {
 // below exercises reconcileEvidence directly and documents the old failure.
 // These synthetic redacted manifests/receipts are NOT live acceptance or proof of
 // merge ancestry; parent SR-ACCEPT-001 retains those checks and external authority.
-// New candidate (this file): timeout 55s node -e Vitest 4.1.4 startVitest
-// (config:false, node, alias only vitest module) -> 12/12 for this file,
-// scope/readiness combined 34/34 exit 0; TS 5.9.3 compiler API strict --noEmit
-// two files -> zero diagnostics exit 0; Prettier --check, git diff --check
-// exit 0. pnpm exec vitest failed exit 1 (broken shared node_modules link).
-// No root typecheck or live hosted workflow was claimed. No VM services.
+// Codex2 second review: PR #3953 SHA 7f6992bbc0d5f16162ee19a3a57fe6e98f8dbd52;
+// timeout 35s node -e memory probe, 12 supplemental assertions: 11 fail (exit 1).
+// F2: bank omission C005/R15 passes; old PUSH key required and new keys missed;
+//     whole ENTRY missing skips four itemized keys. New F2 test checks both rows,
+//     deleted card, added/replaced/unknown keys against independent projection.
+// F6: PUBLIC forged false canonical flag passes -> new F6 rejects; C003 mock
+//     authority explicitly false plus snapshot false is the legitimate exemption.
+// F7: Codex2/codex2 self-review passes -> new F7 rejects, distinct Pi passes;
+//     nonstandard spellings fail closed (orchestrator identity source ai_status.py:757).
+// F8: duplicate task before good copy keeps C001/R01 passed -> new F8 rejects both orders.
+// F9: absent declaration throws TypeError -> new F9 diagnoses C001, preserves C003 IAM.
+// All tests call reconcileEvidence with synthetic redacted receipts; only the external
+// authority boundary is mocked. Initial manifests seed test data, NOT production truth.
+// New candidate: timeout 70s node --input-type=module -e startVitest (4.1.4,
+// config:false, node, only vitest alias): 17/17 this file, scope/readiness
+// combined 39/39, exit 0. timeout 40s node -e TypeScript 5.9.3 compiler API
+// strict noEmit (two files): zero diagnostics, exit 0. Prettier and diff --check
+// recorded on closeout. No root typecheck/live hosted/merge/parent acceptance.
+// Broken shared node_modules symlinks require direct existing .pnpm packages.
 const version = "a".repeat(40);
 const taskVersion = "b".repeat(40);
 const mergedVersion = "c".repeat(40);
-const sources = loadSources();
+// Offline mock of an independently projected task authority; manifests are a
+// fixture seed ONLY, never a runtime authority. Real callers must project current
+// canonical archived and active records without using the snapshots under test.
+const root = path.resolve(__dirname, "../../../..");
+const projection = Object.fromEntries(
+  ["system-remediation-20260906", "unattended-voice-booking-20260906"].flatMap(
+    (name) => {
+      const manifest = JSON.parse(
+        fs.readFileSync(
+          path.join(root, "tools/task-dispatch/manifests", `${name}.json`),
+          "utf8",
+        ),
+      ) as {
+        tasks: {
+          id: string;
+          required_acceptance?: string[];
+          mutates_canonical?: boolean;
+        }[];
+      };
+      return manifest.tasks.map(
+        (t) =>
+          [
+            t.id,
+            {
+              required_acceptance: t.required_acceptance ?? [],
+              mutates_canonical: t.mutates_canonical !== false,
+            },
+          ] as const,
+      );
+    },
+  ),
+) as Record<
+  string,
+  { required_acceptance: string[]; mutates_canonical: boolean }
+>;
+// Regression fixture for a requirement added after the initial manifest.
+projection["SR-BANK-002"] = {
+  required_acceptance: [
+    "bank_three_role_cross_tenant_html_json_csv",
+    "bank_denial_outage_no_seed_fallback",
+  ],
+  mutates_canonical: true,
+};
+projection["SR-LIVE-PUSH-001"] = {
+  required_acceptance: [
+    "authorized_partner_test_endpoint",
+    "partner_endpoint_receipt_and_durable_outbox_evidence",
+    "authorized_test_device",
+    "device_delivery_evidence",
+    "native_notification_click_fresh_handoff_evidence",
+    "live_candidate_sha",
+  ],
+  mutates_canonical: true,
+};
+const sources = loadSources(projection);
 function complete(): Inputs {
   const tasks = [
     ...new Set(
@@ -42,8 +111,8 @@ function complete(): Inputs {
   ].map((id) => ({
     id,
     status: "done",
-    owner: "owner",
-    reviewer: "independent-reviewer",
+    owner: "Pi",
+    reviewer: "Codex2",
     mutates_canonical: true,
     candidate_sha: taskVersion,
     reviewed_sha: taskVersion,
@@ -53,9 +122,9 @@ function complete(): Inputs {
     merge_sha: mergedVersion,
     merged_candidate_sha: taskVersion,
     merge_evidence_ref: "redacted://synthetic/merge-pr",
-    required_acceptance: sources.requiredByTask[id] ?? [],
+    required_acceptance: sources.taskAuthority[id]?.required_acceptance ?? [],
     acceptance_evidence: Object.fromEntries(
-      (sources.requiredByTask[id] ?? []).map((key) => [
+      (sources.taskAuthority[id]?.required_acceptance ?? []).map((key) => [
         key,
         {
           evidence_ref: key.endsWith("candidate_sha")
@@ -273,7 +342,7 @@ describe("SR-ACCEPT-001-DEV-3 authoritative itemized evidence preflight", () => 
     expect(row(input, "C001").missing).toEqual(
       expect.arrayContaining([
         "task:SR-LIVE-ENTRY-001:requirements_mismatch",
-        ...sources.requiredByTask[t.id]!.map(
+        ...sources.taskAuthority[t.id]!.required_acceptance.map(
           (key) => `task:${t.id}:acceptance:${key}:missing`,
         ),
       ]),
@@ -298,7 +367,7 @@ describe("SR-ACCEPT-001-DEV-3 authoritative itemized evidence preflight", () => 
     evidence.legitimate_role_accounts!.merge_sha = taskVersion;
     expect(row(wrong, "C001").missing).toEqual(
       expect.arrayContaining(
-        sources.requiredByTask[t.id]!.map(
+        sources.taskAuthority[t.id]!.required_acceptance.map(
           (key) => `task:${t.id}:acceptance:${key}:version_mismatch`,
         ),
       ),
@@ -355,6 +424,14 @@ describe("SR-ACCEPT-001-DEV-3 authoritative itemized evidence preflight", () => 
   });
   it("only accepts explicit noncanonical not_applicable identity; no requirements stay optional", () => {
     const input = complete();
+    const authority = structuredClone(sources);
+    authority.taskAuthority = {
+      ...authority.taskAuthority,
+      [sources.coverage.C003!.verification_tasks[0]!]: {
+        required_acceptance: [],
+        mutates_canonical: false,
+      },
+    };
     const t = input.tasks.find(
       (t) => t.id === sources.coverage.C003!.verification_tasks[0],
     )!;
@@ -365,18 +442,137 @@ describe("SR-ACCEPT-001-DEV-3 authoritative itemized evidence preflight", () => 
       .forEach((r) => {
         r.task_candidate_sha = "not_applicable";
       });
-    expect(row(input, "C003").passed).toBe(true);
-    expect(row(input, "C003").passed).toBe(true); // manifest has no required keys
+    expect(row(input, "C003", authority).passed).toBe(true);
     Reflect.deleteProperty(t, "required_acceptance");
-    expect(row(input, "C003").passed).toBe(true); // truly no keys: absent list is allowed
+    expect(row(input, "C003", authority).passed).toBe(true); // truly no keys: absent list is allowed
     t.required_acceptance = ["invented-key"];
-    expect(row(input, "C003").missing).toContain(
+    expect(row(input, "C003", authority).missing).toContain(
       `task:${t.id}:requirements_mismatch`,
     );
     t.required_acceptance = [];
     t.merge_sha = mergedVersion;
-    expect(row(input, "C003").missing).toContain(
+    expect(row(input, "C003", authority).missing).toContain(
       `task:${t.id}:invalid_not_applicable`,
     );
+  });
+  it("F2: independent current authority rejects omitted, replaced and unknown requirements even with a missing task", () => {
+    const input = complete();
+    const bank = input.tasks.find((t) => t.id === "SR-BANK-002")!;
+    delete bank.required_acceptance;
+    delete bank.acceptance_evidence;
+    for (const id of ["C005", "R15"]) {
+      expect(row(input, id).missing).toEqual(
+        expect.arrayContaining([
+          "task:SR-BANK-002:requirements_mismatch",
+          ...sources.taskAuthority[bank.id]!.required_acceptance.map(
+            (key) => `task:${bank.id}:acceptance:${key}:missing`,
+          ),
+        ]),
+      );
+    }
+    expect(reconcileEvidence(sources, input).passed).toBe(false);
+    const replaced = complete();
+    const old = replaced.tasks.find((t) => t.id === bank.id)!;
+    old.required_acceptance = ["obsolete_bank_key"];
+    expect(row(replaced, "C005").missing).toContain(
+      `task:${bank.id}:requirements_mismatch`,
+    );
+    const push = complete();
+    const pushTask = push.tasks.find((t) => t.id === "SR-LIVE-PUSH-001")!;
+    pushTask.required_acceptance = [
+      "push_provider_account",
+      "live_candidate_sha",
+    ];
+    expect(row(push, "C023").missing).toContain(
+      "task:SR-LIVE-PUSH-001:requirements_mismatch",
+    );
+    expect(row(push, "N10").missing).toContain(
+      "task:SR-LIVE-PUSH-001:requirements_mismatch",
+    );
+    const absent = complete();
+    absent.tasks.splice(
+      absent.tasks.findIndex((t) => t.id === "SR-LIVE-ENTRY-001"),
+      1,
+    );
+    expect(row(absent, "C001").missing).toEqual(
+      expect.arrayContaining([
+        "task:SR-LIVE-ENTRY-001:missing",
+        ...sources.taskAuthority["SR-LIVE-ENTRY-001"]!.required_acceptance.map(
+          (key) => `task:SR-LIVE-ENTRY-001:acceptance:${key}:missing`,
+        ),
+      ]),
+    );
+    expect(row(absent, "R01").passed).toBe(false);
+    const unknown = structuredClone(sources);
+    unknown.taskAuthority = { ...unknown.taskAuthority };
+    delete (unknown.taskAuthority as Record<string, unknown>)[bank.id];
+    expect(row(complete(), "C005", unknown).missing).toContain(
+      `task:${bank.id}:authority_unknown`,
+    );
+    // Old 7f6992bbc: bank omission and missing whole ENTRY card did not itemize keys.
+  });
+  it("F6: canonical snapshot cannot self-exempt, but matching noncanonical authority can", () => {
+    const input = complete();
+    const t = input.tasks.find((t) => t.id === "SR-PUBLIC-001")!;
+    t.mutates_canonical = false;
+    t.candidate_sha = t.reviewed_sha = t.merge_sha = "not_applicable";
+    delete t.ci_sha;
+    expect(row(input, "C001").missing).toEqual(
+      expect.arrayContaining([
+        `task:${t.id}:canonical_mismatch`,
+        `task:${t.id}:candidate_review_mismatch`,
+        `task:${t.id}:ci_missing_or_mismatch`,
+      ]),
+    );
+    expect(row(input, "R01").passed).toBe(false);
+    // The matching both-sides-positive exemption is exercised above on C003.
+    // Old 7f6992bbc: a forged false flag with not_applicable passed all rows.
+  });
+  it("F7: owner and reviewer differing only by case are the same person", () => {
+    const input = complete();
+    const t = input.tasks.find((t) => t.id === "SR-PUBLIC-001")!;
+    t.owner = "Codex2";
+    t.reviewer = "codex2";
+    expect(row(input, "C001").missing).toContain(
+      `task:${t.id}:independent_review_missing`,
+    );
+    expect(row(input, "R01").passed).toBe(false);
+    t.reviewer = "Pi";
+    expect(row(input, "C001").passed).toBe(true);
+    t.reviewer = "codex 2";
+    expect(row(input, "C001").missing).toContain(
+      `task:${t.id}:independent_review_missing`,
+    );
+    // Old 7f6992bbc: case alias let self-review through.
+  });
+  it("F8: duplicate tasks invalidate linked capability and issue in either order", () => {
+    for (const before of [true, false]) {
+      const input = complete();
+      const at = input.tasks.findIndex((t) => t.id === "SR-PUBLIC-001");
+      const duplicate = {
+        ...input.tasks[at]!,
+        status: "blocked",
+        reviewed_sha: "",
+      };
+      input.tasks.splice(before ? at : at + 1, 0, duplicate);
+      const result = reconcileEvidence(sources, input);
+      expect(result.invalid).toContain("task:duplicate:SR-PUBLIC-001");
+      for (const id of ["C001", "R01"])
+        expect(result.rows.find((r) => r.id === id)!.missing).toContain(
+          "task:SR-PUBLIC-001:duplicate",
+        );
+    }
+    // Old 7f6992bbc: duplicate preceding the valid task left C001/R01 passed.
+  });
+  it("F9: malformed declaration is local to its row; IAM markers remain legal", () => {
+    const authority = structuredClone(sources);
+    Reflect.deleteProperty(authority.capabilities[0]!, "需求／證據");
+    const result = reconcileEvidence(authority, complete());
+    expect(result.rows.find((r) => r.id === "C001")!.missing).toContain(
+      "source:declaration_invalid",
+    );
+    expect(result.rows.find((r) => r.id === "C003")!.passed).toBe(true);
+    expect(result.rows.find((r) => r.id === "C002")!.id).toBe("C002");
+    // Old 7f6992bbc threw TypeError before producing any row results.
   });
 });

@@ -29,7 +29,7 @@ export type TaskSnapshot = {
       system_sha: string;
     }
   >;
-  required_acceptance?: string[];
+  required_acceptance?: readonly string[];
 };
 export type Receipt = {
   subject_id: string;
@@ -81,17 +81,26 @@ type Coverage = Record<
     source_refs: string[];
   }
 >;
+export type TaskAuthority = {
+  /** Current canonical task record, projected without secrets or mutable receipt fields. */
+  required_acceptance: readonly string[];
+  mutates_canonical: boolean;
+};
+export type TaskAuthorityProjection = Readonly<Record<string, TaskAuthority>>;
 export type Sources = {
   capabilities: Capability[];
   findings: Issue[];
   newGaps: Issue[];
   coverage: Coverage;
-  /** Tracked task manifests, never supplied by mutable task snapshots. */
-  requiredByTask: Record<string, string[]>;
+  /** Independently obtained current task projection; never derive from receipt snapshots or initial manifests. */
+  taskAuthority: TaskAuthorityProjection;
 };
 
-/** Loads coverage, three original sources and task acceptance manifests; not readiness.json. */
+/** Caller supplies a fresh, read-only projection of canonical task records (including archived tasks).
+ * No implicit manifest fallback: unknown tasks fail closed. Never pass input.tasks as authority.
+ */
 export function loadSources(
+  taskAuthority: TaskAuthorityProjection,
   root = path.resolve(__dirname, "../../../.."),
 ): Sources {
   const base = path.join(root, "docs/04-uat/system-remediation-20260906");
@@ -102,26 +111,27 @@ export function loadSources(
     findings: read("source/findings.json") as Issue[],
     newGaps: read("source/new-gaps.json") as Issue[],
     coverage: read("coverage.json") as Coverage,
-    requiredByTask: Object.fromEntries(
-      [
-        "system-remediation-20260906",
-        "unattended-voice-booking-20260906",
-      ].flatMap((name) => {
-        const manifest = JSON.parse(
-          fs.readFileSync(
-            path.join(root, "tools/task-dispatch/manifests", `${name}.json`),
-            "utf8",
-          ),
-        ) as { tasks: { id: string; required_acceptance?: string[] }[] };
-        return manifest.tasks.map(
-          (task) => [task.id, task.required_acceptance ?? []] as const,
-        );
-      }),
-    ),
+    taskAuthority,
   };
 }
 
 const sha = /^[a-f0-9]{40}$/;
+// Match the orchestrator's known agents; reject nonstandard names rather than
+// treating unrecognized spellings/legacy aliases as distinct reviewers.
+const knownAgents = new Set([
+  "claude",
+  "claude2",
+  "gemini",
+  "gemini2",
+  "codex",
+  "codex2",
+  "copilot",
+  "pi",
+]);
+const agentIdentity = (name: unknown) =>
+  typeof name === "string" && knownAgents.has(name.trim().toLowerCase())
+    ? name.trim().toLowerCase()
+    : null;
 const nonempty = (s: unknown): s is string =>
   typeof s === "string" && s.trim().length > 0;
 const unique = (ids: readonly string[], label: string, invalid: string[]) => {
@@ -160,8 +170,12 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
   )
     invalid.push("coverage:incomplete_or_unknown");
   const taskMap = new Map<string, TaskSnapshot>();
+  const duplicateTasks = new Set<string>();
   for (const t of input.tasks) {
-    if (taskMap.has(t.id)) invalid.push(`task:duplicate:${t.id}`);
+    if (taskMap.has(t.id)) {
+      invalid.push(`task:duplicate:${t.id}`);
+      duplicateTasks.add(t.id);
+    }
     taskMap.set(t.id, t);
   }
   const receipts = new Map<string, Receipt>();
@@ -191,20 +205,42 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
   const rows: Row[] = [];
   const taskMissing = (id: string, missing: string[]) => {
     const t = taskMap.get(id);
+    const authority =
+      sources.taskAuthority && Object.hasOwn(sources.taskAuthority, id)
+        ? sources.taskAuthority[id]
+        : undefined;
+    const validAuthority =
+      authority &&
+      typeof authority.mutates_canonical === "boolean" &&
+      Array.isArray(authority.required_acceptance) &&
+      authority.required_acceptance.every(nonempty) &&
+      new Set(authority.required_acceptance).size ===
+        authority.required_acceptance.length;
+    if (!validAuthority) missing.push(`task:${id}:authority_unknown`);
     if (!t) {
       missing.push(`task:${id}:missing`);
+      if (validAuthority)
+        for (const key of authority.required_acceptance)
+          missing.push(`task:${id}:acceptance:${key}:missing`);
       return;
     }
+    if (duplicateTasks.has(id)) missing.push(`task:${id}:duplicate`);
     if (t.status !== "done") missing.push(`task:${id}:not_done`);
     if (
-      !nonempty(t.owner) ||
-      !nonempty(t.reviewer) ||
-      t.owner === t.reviewer ||
+      !agentIdentity(t.owner) ||
+      !agentIdentity(t.reviewer) ||
+      agentIdentity(t.owner) === agentIdentity(t.reviewer) ||
       !nonempty(t.reviewed_sha)
     )
       missing.push(`task:${id}:independent_review_missing`);
-    const na = t.mutates_canonical === false;
-    const required = sources.requiredByTask[id];
+    // A snapshot cannot grant itself a canonical-candidate exemption.
+    if (authority && t.mutates_canonical !== authority.mutates_canonical)
+      missing.push(`task:${id}:canonical_mismatch`);
+    const na =
+      validAuthority &&
+      authority.mutates_canonical === false &&
+      t.mutates_canonical === false;
+    const required = validAuthority ? authority.required_acceptance : undefined;
     if (!Array.isArray(required))
       missing.push(`task:${id}:requirements_unknown`);
     else {
@@ -294,9 +330,13 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
       cov.state_at_audit !== cap.狀態
     )
       missing.push("coverage:source_mismatch");
-    const declared = cap["需求／證據"]
-      .split(/[,，\s]+/)
-      .filter((ref) => /^[RN]\d+$/.test(ref));
+    const declaration = cap["需求／證據"];
+    if (typeof declaration !== "string")
+      missing.push("source:declaration_invalid");
+    const declared =
+      typeof declaration === "string"
+        ? declaration.split(/[,，\s]+/).filter((ref) => /^[RN]\d+$/.test(ref))
+        : [];
     unique(declared, `${id}:declared_issue`, missing);
     for (const ref of declared)
       if (!issueSet.has(ref)) missing.push(`source:unknown_declared:${ref}`);
