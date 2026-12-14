@@ -4,14 +4,24 @@ Offline comparison-results entry point. It reuses ``verify_capture.py``'s formal
 dialog, duplex RTP, and WAV reconstruction parsing path (the same path the official
 PJSUA2 spike driver's ``summarize_run`` uses) instead of duplicating a second parser,
 and it cross-checks every post-run capability claim against the pinned
-``comparison-manifest.json`` produced by ``comparison_inputs.py``. SIPp and baresip
-never expose PJSUA2-style UA/peer callback evidence (``ua.json``/``peer.json``,
+``comparison-manifest.json`` produced by ``comparison_inputs.py``: the manifest's
+``official_spike_driver`` identity, isolated ``fixture_profile``, pinned input file
+digests, and each UA's ``return_capture`` contract are all re-verified against the
+manifest file and bundle contents on disk, since the manifest is rewritable evidence
+between bundle generation and this post-run comparison. SIPp and baresip never expose
+PJSUA2-style UA/peer callback evidence (``ua.json``/``peer.json``,
 ``interrupt_after_rx_frames``, ``answer_ms``/``media_ms``/``bye_ms``); this module
 does not assume or read any such field. Scheduled SIPp ``<pause>`` playback and
 baresip fixed-delay ``/ausrc`` switching are never recorded as return-triggered
-interruption, dynamic barge-in, or netem fault injection. This module never starts a
-UA, PBX, socket, capture, or call; ``caller.py``/``run-hosted.sh``/``verify_capture.py``
-remain the official spike driver and keep their own strict PJSUA2
+interruption, dynamic barge-in, or netem fault injection, and the shared
+``verify_capture.validate_trace`` path distinguishes the two: SIPp/baresip's timed
+playback only requires the caller's two segments to stay in order and the return leg
+to sustain duplex overlap during the interruption, not that the return leg precede the
+interruption (the PJSUA2 return-triggered ordering `verify_capture.summarize_run` keeps
+unchanged). SIPp and baresip are independent calls, so their captures must carry
+distinct Call-IDs; a reused capture across UA keys is rejected. This module never
+starts a UA, PBX, socket, capture, or call; ``caller.py``/``run-hosted.sh``/
+``verify_capture.py`` remain the official spike driver and keep their own strict PJSUA2
 return-triggered-interruption determination unchanged.
 """
 
@@ -23,8 +33,16 @@ import re
 from pathlib import Path
 from typing import Any
 
-from audio import sha256
-from comparison_inputs import BARESIP_VERSION, SIPP_VERSION, TIMED_PLAYBACK_NOT_RETURN_TRIGGER_NOTICE
+from audio import RATE, file_sha256, sha256
+from comparison_inputs import (
+    BARESIP_VERSION,
+    CAPTURE_FILTER,
+    EXPECTED_RECONSTRUCTED_WAVS,
+    PJSUA2_VERSION,
+    SIPP_VERSION,
+    TIMED_PLAYBACK_NOT_RETURN_TRIGGER_NOTICE,
+    ComparisonTarget,
+)
 from verify_capture import EvidenceError, trace_rows, validate_trace, write_reconstructed_tracks
 
 UA_KEYS = ("sipp", "baresip")
@@ -36,6 +54,57 @@ RUN_REPORT_FIELDS = (
     "dynamic_barge_in_status",
     "fault_injection_status",
 )
+CANDIDATE_SHA_RE = re.compile(r"[a-f0-9]{40}")
+
+# The official_spike_driver block comparison_inputs.py pins into comparison-manifest.json;
+# re-checked here (rather than written through unverified) since the manifest file is
+# rewritable evidence between bundle generation and this post-run comparison.
+EXPECTED_OFFICIAL_SPIKE_DRIVER = {
+    "entrypoint": "tests/e2e/voice-audio/sip-ua-spike/caller.py",
+    "ua": "PJSUA2",
+    "version": PJSUA2_VERSION,
+    "runner": "tests/e2e/voice-audio/sip-ua-spike/run-hosted.sh",
+    "verifier": "tests/e2e/voice-audio/sip-ua-spike/verify_capture.py",
+}
+
+# comparison_inputs.py's isolated bundle layout (stable directory/file names from
+# generate_comparison_inputs); re-verified here against the on-disk bytes so a rewritten
+# manifest cannot claim a tampered size/hash for an input file untouched by the actual run.
+EXPECTED_MANIFEST_FILE_PATHS = {
+    "first_wav": "audio/caller-first.wav",
+    "interrupt_wav": "audio/caller-interrupt.wav",
+    "first_ulaw": "sipp/caller-first.ulaw",
+    "interrupt_ulaw": "sipp/caller-interrupt.ulaw",
+    "sipp_xml": "sipp/uac-media-spike.xml",
+    "baresip_config": "baresip/config",
+    "baresip_accounts": "baresip/accounts",
+    "baresip_contacts": "baresip/contacts",
+    "baresip_control_sequence": "baresip/control-sequence.txt",
+}
+
+RETURN_CAPTURE_KEYS = {
+    "sipp": {"interface", "capture_filter", "reconstructed_wavs"},
+    "baresip": {"interface", "capture_filter", "reconstructed_wavs", "ua_rx_dump"},
+}
+
+
+def _expected_fixture_profile() -> dict[str, Any]:
+    """Re-derive comparison_inputs.py's pinned isolated loopback profile for the default target."""
+    target = ComparisonTarget()
+    return {
+        "target_uri": f"sip:{target.target_user}@{target.host}:{target.target_sip_port}",
+        "caller_uri": f"sip:{target.caller_user}@{target.host}:{target.caller_sip_port}",
+        "caller_rtp_port": target.caller_rtp_port,
+        "caller_rtcp_port": target.caller_rtcp_port,
+        "pbx_rtp_port_range": [target.pbx_rtp_port_start, target.pbx_rtp_port_end],
+        "codec": target.codec,
+        "payload_type": target.payload_type,
+        "rate_hz": RATE,
+        "channels": 1,
+        "ptime_ms": target.ptime_ms,
+        "max_calls": target.max_calls,
+        "register_interval": target.register_interval,
+    }
 
 
 class ComparisonResultError(EvidenceError):
@@ -49,8 +118,17 @@ def require(condition: bool, reason: str) -> None:
 
 
 def _load_manifest(bundle_dir: Path) -> dict[str, Any]:
-    """Load comparison-manifest.json and defensively re-check the fields this module trusts."""
-    manifest_path = Path(bundle_dir) / "comparison-manifest.json"
+    """Load comparison-manifest.json and defensively re-check every field this module trusts.
+
+    This re-checks the post-run-stable parts of comparison_inputs.py's bundle contract
+    (official spike driver identity, fixture profile, pinned input file digests, and each
+    UA's return-capture contract) directly against the manifest file and the bundle's input
+    files on disk. It deliberately does not call comparison_inputs.py's pre-run gates (e.g.
+    requiring sipp-messages.log to not yet exist): this module runs after SIPp and baresip
+    have already produced their post-run capture output in ``bundle_dir``.
+    """
+    bundle_dir = Path(bundle_dir)
+    manifest_path = bundle_dir / "comparison-manifest.json"
     require(
         not manifest_path.is_symlink() and manifest_path.is_file(),
         f"missing comparison-manifest.json: {manifest_path}",
@@ -60,6 +138,48 @@ def _load_manifest(bundle_dir: Path) -> dict[str, Any]:
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ComparisonResultError(f"invalid comparison-manifest.json: {error}") from error
     require(isinstance(manifest, dict), "comparison-manifest.json must be a JSON object")
+
+    require(
+        manifest.get("official_spike_driver") == EXPECTED_OFFICIAL_SPIKE_DRIVER,
+        "comparison-manifest.json official_spike_driver does not match the pinned spike driver",
+    )
+
+    profile = manifest.get("fixture_profile")
+    expected_profile = _expected_fixture_profile()
+    require(
+        isinstance(profile, dict) and set(profile.keys()) == set(expected_profile.keys())
+        and all(
+            type(profile[key]) is type(expected_profile[key]) and profile[key] == expected_profile[key]
+            for key in expected_profile
+        ),
+        "comparison-manifest.json fixture_profile does not match the pinned isolated loopback profile",
+    )
+
+    files = manifest.get("files")
+    require(
+        isinstance(files, dict) and set(files.keys()) == set(EXPECTED_MANIFEST_FILE_PATHS),
+        "comparison-manifest.json files map does not match the pinned bundle layout",
+    )
+    resolved_root = bundle_dir.resolve()
+    for key, expected_rel in EXPECTED_MANIFEST_FILE_PATHS.items():
+        entry = files[key]
+        require(
+            isinstance(entry, dict) and set(entry.keys()) == {"path", "bytes", "sha256"}
+            and entry.get("path") == expected_rel and type(entry.get("bytes")) is int
+            and entry["bytes"] > 0 and isinstance(entry.get("sha256"), str),
+            f"comparison-manifest.json files.{key} does not match the pinned bundle layout",
+        )
+        file_path = bundle_dir / entry["path"]
+        require(
+            not file_path.is_symlink() and file_path.is_file()
+            and file_path.resolve().is_relative_to(resolved_root),
+            f"comparison-manifest.json files.{key} target missing or escapes the bundle: {file_path}",
+        )
+        require(
+            file_path.stat().st_size == entry["bytes"] and file_sha256(file_path) == entry["sha256"],
+            f"comparison-manifest.json files.{key} size or SHA-256 does not match the on-disk input",
+        )
+
     for ua_key in UA_KEYS:
         section = manifest.get(ua_key)
         require(isinstance(section, dict), f"comparison-manifest.json missing {ua_key} section")
@@ -82,6 +202,13 @@ def _load_manifest(bundle_dir: Path) -> dict[str, Any]:
         require(
             section.get("fault_injection_status") == "not_run",
             f"comparison-manifest.json {ua_key}.fault_injection_status must be not_run",
+        )
+        capture = section.get("return_capture")
+        require(
+            isinstance(capture, dict) and set(capture.keys()) == RETURN_CAPTURE_KEYS[ua_key]
+            and capture.get("interface") == "lo" and capture.get("capture_filter") == CAPTURE_FILTER
+            and list(capture.get("reconstructed_wavs", [])) == list(EXPECTED_RECONSTRUCTED_WAVS),
+            f"comparison-manifest.json {ua_key}.return_capture does not match the pinned loopback capture contract",
         )
     return manifest
 
@@ -128,9 +255,15 @@ def summarize_ua_capture(
     manifest_section: dict[str, Any],
     report: Any,
 ) -> dict[str, Any]:
-    """Validate one UA's SIP dialog, duplex RTP, and run report via the shared formal parsing path."""
+    """Validate one UA's SIP dialog, duplex RTP, and run report via the shared formal parsing path.
+
+    SIPp's ``<pause>`` schedule and baresip's fixed-delay ``/ausrc`` switch the caller's
+    segment on a timer, not in response to the return leg, so this calls the shared
+    ``validate_trace`` with ``require_return_triggered=False``; the two-segment caller
+    ordering and the sustained duplex-overlap requirement still apply unchanged.
+    """
     validated_report = validate_run_report(ua_key, manifest_section, report)
-    sent, received, trace = validate_trace(rows, call_id_sha256)
+    sent, received, trace = validate_trace(rows, call_id_sha256, require_return_triggered=False)
     reconstructed_wav_sha256 = write_reconstructed_tracks(Path(directory), sent, received)
     return {
         "ua": ua_key,
@@ -149,9 +282,18 @@ def compare_results(
     """Validate SIPp and baresip post-run evidence against one offline comparison bundle.
 
     ``captures`` maps each UA key to a dict with ``directory``, ``rows``,
-    ``call_id_sha256``, and ``report`` entries.
+    ``call_id_sha256``, and ``report`` entries. SIPp and baresip are two independent calls
+    against the PBX, so their captures must come from two distinct dialogs: this rejects a
+    reused capture (the same Call-ID bound to both UA keys) rather than cross-checking the
+    reconstructed WAV digests, since two distinct synthetic captures may legitimately hash
+    identically.
     """
+    require(CANDIDATE_SHA_RE.fullmatch(candidate_sha) is not None, "candidate_sha must be the full 40-character hex commit SHA")
     require(set(captures.keys()) == set(UA_KEYS), "comparison results require both sipp and baresip captures")
+    require(
+        captures["sipp"]["call_id_sha256"] != captures["baresip"]["call_id_sha256"],
+        "sipp and baresip captures must not share the same Call-ID (reused capture)",
+    )
     manifest = _load_manifest(bundle_dir)
     summaries = {
         ua_key: summarize_ua_capture(

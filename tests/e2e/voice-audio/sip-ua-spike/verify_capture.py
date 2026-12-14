@@ -326,7 +326,16 @@ def marker_times(packets, hz):
     ]
 
 
-def validate_trace(rows, call_id):
+def validate_trace(rows, call_id, *, require_return_triggered=True):
+    """Validate one UA's SIP dialog and duplex RTP.
+
+    ``require_return_triggered`` gates the PJSUA2-only check that the return leg must start
+    before the caller's interruption segment (i.e. the interruption was triggered by the
+    return audio). SIPp's ``<pause>`` scheduling and baresip's fixed-delay ``/ausrc`` switch
+    their caller segment on a timer, independent of when the return leg happens to start, so
+    callers comparing scheduled playback must pass ``require_return_triggered=False``; the
+    two-segment caller ordering and the sustained duplex-overlap requirement always apply.
+    """
     require(all(row["ip.src"] == row["ip.dst"] == "127.0.0.1" for row in rows),
             "trace escaped the loopback profile")
     direction, ack, bye = dialog(rows, call_id)
@@ -345,8 +354,9 @@ def validate_trace(rows, call_id):
     interrupt = marker_times(outgoing, INTERRUPT_HZ)
     returned = marker_times(incoming, RETURN_HZ)
     require(min(len(first), len(interrupt), len(returned)) >= MIN_MARKERS, "missing synthetic WAV marker on wire")
-    require(first[0] < returned[0] < interrupt[0] and first[-1] < interrupt[0],
-            "caller segments or return-driven interruption out of order")
+    require(first[-1] < interrupt[0], "caller segments out of order")
+    if require_return_triggered:
+        require(first[0] < returned[0] < interrupt[0], "return-driven interruption out of order")
     overlap = sum(interrupt[0] < timestamp < interrupt[-1] for timestamp in returned)
     require(overlap >= MIN_MARKERS, "no sustained duplex RTP during caller interruption")
     return sent, received, {

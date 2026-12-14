@@ -34,6 +34,8 @@ from verify_capture import (
 )
 
 CALL_ID = sha256(b"test-dialog")
+BARESIP_DIALOG_ID = "test-dialog-baresip"
+BARESIP_CALL_ID = sha256(BARESIP_DIALOG_ID.encode())
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SPIKE_DIR = Path(__file__).resolve().parent
 INPUTS_LOCK_PATH = REPO_ROOT / "operations/verification/voice-pbx-release-build/inputs.lock.json"
@@ -48,10 +50,10 @@ def row(time, src, dst, **fields):
     } | fields
 
 
-def sip(time, method, seq, status="", sdp=""):
+def sip(time, method, seq, status="", sdp="", dialog_id="test-dialog"):
     src, dst = (15060, 15061) if status else (15061, 15060)
     return row(time, src, dst, **{
-        "sip.Call-ID": "test-dialog", "sip.CSeq.method": method, "sip.CSeq.seq": seq,
+        "sip.Call-ID": dialog_id, "sip.CSeq.method": method, "sip.CSeq.seq": seq,
         "sip.Status-Code": status, "sdp.media.port": sdp,
         "sip.r-uri.user": "media-spike" if method == "INVITE" and not status else "",
     })
@@ -69,10 +71,12 @@ def stream(start, src, dst, tones):
     ]
 
 
-def trace():
+def trace(dialog_id="test-dialog"):
     rows = [
-        sip(0, "INVITE", "12", sdp="16000"), sip(0.04, "INVITE", "12", "200", "16012"),
-        sip(0.05, "ACK", "12"), sip(1.9, "BYE", "13"), sip(1.91, "BYE", "13", "200"),
+        sip(0, "INVITE", "12", sdp="16000", dialog_id=dialog_id),
+        sip(0.04, "INVITE", "12", "200", "16012", dialog_id=dialog_id),
+        sip(0.05, "ACK", "12", dialog_id=dialog_id), sip(1.9, "BYE", "13", dialog_id=dialog_id),
+        sip(1.91, "BYE", "13", "200", dialog_id=dialog_id),
     ]
     rows += stream(0.10, 16000, 16012, [FIRST_HZ] * 25 + [0] * 10 + [INTERRUPT_HZ] * 20)
     rows += stream(0.22, 16012, 16000, [RETURN_HZ] * 55)
@@ -683,6 +687,49 @@ class TraceTests(unittest.TestCase):
         rows += stream(0.22, 16012, 16000, [RETURN_HZ] * 10)
         with self.assertRaisesRegex(ValueError, "no sustained duplex"):
             validate_trace(sorted(rows, key=lambda row: float(row["frame.time_relative"])), CALL_ID)
+
+    def _late_return_trace(self, return_start, return_frames=32):
+        rows = [
+            sip(0, "INVITE", "12", sdp="16000"), sip(0.04, "INVITE", "12", "200", "16012"),
+            sip(0.05, "ACK", "12"), sip(1.50, "BYE", "13"), sip(1.51, "BYE", "13", "200"),
+        ]
+        rows += stream(0.10, 16000, 16012, [FIRST_HZ] * 30 + [INTERRUPT_HZ] * 30)
+        rows += stream(return_start, 16012, 16000, [RETURN_HZ] * return_frames)
+        return sorted(rows, key=lambda record: float(record["frame.time_relative"]))
+
+    def test_return_triggered_ordering_violation_is_rejected(self):
+        # The return leg (0.74s) starts after the caller's interruption segment begins
+        # (0.70s): a legitimate scheduled-playback timing, but not return-triggered.
+        rows = self._late_return_trace(0.74)
+        with self.assertRaisesRegex(ValueError, "return-driven interruption out of order"):
+            validate_trace(rows, CALL_ID)
+
+    def test_scheduled_mode_allows_late_return_with_sustained_overlap(self):
+        rows = self._late_return_trace(0.74)
+        sent, returned, report = validate_trace(rows, CALL_ID, require_return_triggered=False)
+        self.assertEqual(report["caller_to_pbx"]["packets"], 60)
+        self.assertEqual(report["pbx_to_caller"]["packets"], 32)
+        self.assertGreaterEqual(report["overlapping_return_packets"], 6)
+
+    def test_scheduled_mode_still_rejects_missing_duplex_overlap(self):
+        # The return leg finishes well before the caller's interruption segment starts
+        # (0.70s): a timed playback is still required to show real bidirectional overlap.
+        rows = self._late_return_trace(0.12, return_frames=20)
+        with self.assertRaisesRegex(ValueError, "no sustained duplex"):
+            validate_trace(rows, CALL_ID, require_return_triggered=False)
+
+    def test_caller_segment_order_violation_is_rejected_regardless_of_mode(self):
+        rows = [
+            sip(0, "INVITE", "12", sdp="16000"), sip(0.04, "INVITE", "12", "200", "16012"),
+            sip(0.05, "ACK", "12"), sip(1.9, "BYE", "13"), sip(1.91, "BYE", "13", "200"),
+        ]
+        rows += stream(0.10, 16000, 16012, [INTERRUPT_HZ] * 25 + [0] * 10 + [FIRST_HZ] * 20)
+        rows += stream(0.22, 16012, 16000, [RETURN_HZ] * 55)
+        rows = sorted(rows, key=lambda record: float(record["frame.time_relative"]))
+        for require_return_triggered in (True, False):
+            with self.subTest(require_return_triggered=require_return_triggered):
+                with self.assertRaisesRegex(ValueError, "caller segments out of order"):
+                    validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
 
     def test_wire_evidence_also_requires_pbx_ingress_wav(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
@@ -2190,6 +2237,9 @@ class ComparisonResultsTests(unittest.TestCase):
         sipp_report=None,
         baresip_report=None,
     ):
+        # SIPp and baresip are two independent calls against the PBX; the default
+        # fixtures use two distinct dialogs (Call-IDs) so a normal passing comparison
+        # never relies on a single reused capture being counted for both UAs.
         sipp_dir = Path(tempfile.mkdtemp(dir=directory, prefix="sipp-capture-"))
         baresip_dir = Path(tempfile.mkdtemp(dir=directory, prefix="baresip-capture-"))
         return {
@@ -2201,8 +2251,8 @@ class ComparisonResultsTests(unittest.TestCase):
             },
             "baresip": {
                 "directory": baresip_dir,
-                "rows": trace() if baresip_rows is None else baresip_rows,
-                "call_id_sha256": CALL_ID if baresip_call_id is None else baresip_call_id,
+                "rows": trace(BARESIP_DIALOG_ID) if baresip_rows is None else baresip_rows,
+                "call_id_sha256": BARESIP_CALL_ID if baresip_call_id is None else baresip_call_id,
                 "report": self._valid_report(manifest, "baresip") if baresip_report is None else baresip_report,
             },
         }
@@ -2222,7 +2272,8 @@ class ComparisonResultsTests(unittest.TestCase):
                 self.assertIs(section["scheduled_playback_only"], True)
                 self.assertEqual(section["dynamic_barge_in_status"], "not_run")
                 self.assertEqual(section["fault_injection_status"], "not_run")
-                self.assertEqual(section["trace"]["call_id_sha256"], CALL_ID)
+                expected_call_id = CALL_ID if ua_key == "sipp" else BARESIP_CALL_ID
+                self.assertEqual(section["trace"]["call_id_sha256"], expected_call_id)
                 self.assertGreater(section["trace"]["overlapping_return_packets"], 6)
                 self.assertEqual(
                     set(section["reconstructed_wav_sha256"]), {"caller-rtp.wav", "return-rtp.wav"},
@@ -2235,8 +2286,9 @@ class ComparisonResultsTests(unittest.TestCase):
     def test_missing_return_audio_is_rejected(self):
         with self._short_tmpdir() as directory:
             out, manifest = self._bundle_and_manifest(directory)
-            silent_rows = [row for row in trace() if row["udp.srcport"] != "16012"]
-            for original in trace():
+            baresip_trace = trace(BARESIP_DIALOG_ID)
+            silent_rows = [row for row in baresip_trace if row["udp.srcport"] != "16012"]
+            for original in baresip_trace:
                 if original["udp.srcport"] == "16012":
                     silent_rows.append(original | {"rtp.payload": pcm_to_ulaw(SILENCE).hex()})
             silent_rows = sorted(silent_rows, key=lambda row: float(row["frame.time_relative"]))
@@ -2281,6 +2333,20 @@ class ComparisonResultsTests(unittest.TestCase):
             with self.assertRaisesRegex(comparison_results.ComparisonResultError, "disagrees with pinned"):
                 comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
 
+    def test_fault_injection_passed_claim_is_rejected_for_both_uas(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+
+            sipp_report = self._valid_report(manifest, "sipp") | {"fault_injection_status": "passed"}
+            captures = self._captures(directory, manifest, sipp_report=sipp_report)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "disagrees with pinned"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+            baresip_report = self._valid_report(manifest, "baresip") | {"fault_injection_status": "passed"}
+            captures = self._captures(directory, manifest, baresip_report=baresip_report)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "disagrees with pinned"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
     def test_run_report_rejects_malformed_or_extra_keys(self):
         with self._short_tmpdir() as directory:
             out, manifest = self._bundle_and_manifest(directory)
@@ -2307,3 +2373,74 @@ class ComparisonResultsTests(unittest.TestCase):
                 comparison_results.ComparisonResultError, "return_triggered_interruption must be false",
             ):
                 comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_tampered_manifest_contract_is_rejected(self):
+        mutations = {
+            "truncated_sipp_return_capture_wavs": lambda data: data["sipp"]["return_capture"].__setitem__(
+                "reconstructed_wavs", data["sipp"]["return_capture"]["reconstructed_wavs"][:-1],
+            ),
+            "missing_baresip_return_capture": lambda data: data["baresip"].pop("return_capture"),
+            "forged_official_driver_version": lambda data: data["official_spike_driver"].__setitem__(
+                "version", "0.0.0",
+            ),
+            "forged_fixture_profile_ptime": lambda data: data["fixture_profile"].__setitem__("ptime_ms", 40),
+            "forged_first_wav_sha256": lambda data: data["files"]["first_wav"].__setitem__("sha256", "0" * 64),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(case=label):
+                with self._short_tmpdir() as directory:
+                    out, manifest = self._bundle_and_manifest(directory)
+                    manifest_path = out / "comparison-manifest.json"
+                    tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    mutate(tampered)
+                    manifest_path.unlink()
+                    manifest_path.write_text(json.dumps(tampered, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                    # The existing pre-run validator independently confirms this mutation is a
+                    # genuine comparison-manifest.json contract violation, not a quirk of the
+                    # post-run-specific checks this module adds.
+                    with self.assertRaises(ComparisonInputError):
+                        validate_comparison_bundle(out)
+                    captures = self._captures(directory, tampered)
+                    with self.assertRaises(comparison_results.ComparisonResultError):
+                        comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_reused_capture_across_uas_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            # Same dialog, Call-ID, output directories, and reports for both UA keys: a
+            # single physical capture masquerading as two independent SIPp/baresip runs.
+            captures = self._captures(directory, manifest, baresip_rows=trace(), baresip_call_id=CALL_ID)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "reused capture"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_invalid_candidate_sha_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            captures = self._captures(directory, manifest)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "candidate_sha"):
+                comparison_results.compare_results(out, candidate_sha="not-a-sha", captures=captures)
+
+    def test_late_scheduled_return_is_accepted_only_for_timed_comparison(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            late_rows = [
+                sip(0, "INVITE", "12", sdp="16000", dialog_id=BARESIP_DIALOG_ID),
+                sip(0.04, "INVITE", "12", "200", "16012", dialog_id=BARESIP_DIALOG_ID),
+                sip(0.05, "ACK", "12", dialog_id=BARESIP_DIALOG_ID),
+                sip(1.50, "BYE", "13", dialog_id=BARESIP_DIALOG_ID),
+                sip(1.51, "BYE", "13", "200", dialog_id=BARESIP_DIALOG_ID),
+            ]
+            late_rows += stream(0.10, 16000, 16012, [FIRST_HZ] * 30 + [INTERRUPT_HZ] * 30)
+            late_rows += stream(0.74, 16012, 16000, [RETURN_HZ] * 32)
+            late_rows = sorted(late_rows, key=lambda record: float(record["frame.time_relative"]))
+
+            # The same rows fail the PJSUA2-strict return-triggered ordering directly.
+            with self.assertRaisesRegex(ValueError, "return-driven interruption out of order"):
+                validate_trace(late_rows, BARESIP_CALL_ID)
+
+            captures = self._captures(directory, manifest, baresip_rows=late_rows)
+            result = comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+            baresip_section = result["baresip"]
+            self.assertGreaterEqual(baresip_section["trace"]["overlapping_return_packets"], 6)
+            self.assertEqual(baresip_section["dynamic_barge_in_status"], "not_run")
+            self.assertEqual(baresip_section["fault_injection_status"], "not_run")
