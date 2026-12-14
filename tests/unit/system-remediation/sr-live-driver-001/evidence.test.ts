@@ -31827,6 +31827,68 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             );
           }
         }
+        for (const raw of [
+          JSON.stringify({
+            relatedDriverId: "TEST-DRIVER-01",
+            reportedBy: "TEST-PERSON-001",
+          }),
+          headerEn.join("\t") +
+            "\n" +
+            [
+              "SOS-20261213101920-ABCDEF",
+              "Settled",
+              "2m",
+              "TEST-PERSON-001",
+              "TEST-PLATE-001",
+              "—",
+              "TEST-ADDRESS-001",
+              "Other",
+              "Major",
+              "DUTY-TEST-01",
+            ].join("\t"),
+          headerZh
+            .concat([
+              "SOS-20261213101920-ABCDEF",
+              "Settled",
+              "2m",
+              "TEST-PERSON-001",
+              "TEST-PLATE-001",
+              "—",
+              "TEST-ADDRESS-001",
+              "Other",
+              "Major",
+              "DUTY-TEST-01",
+            ])
+            .join("\n"),
+        ]) {
+          const results = [
+            runRound9Case((b) => {
+              b.scenarios[18]!.observed_client += `\n${raw}`;
+            }),
+            runRound9Case((b) => {
+              b.scenarios[18]!.observed_server_or_recipient += `\n${raw}`;
+            }),
+            runRound9Case(
+              () => {},
+              (idx, att) => {
+                if (idx !== 18) return false;
+                Object.assign(att, { note: raw });
+                return true;
+              },
+            ),
+          ];
+          for (const result of results) {
+            expect(
+              result.errors.map((e) => e.code),
+              raw,
+            ).toContain("SENSITIVE_DATA_LEAK");
+            expect(result.liveAcceptanceEligible).toBe(false);
+            expect(result.canAutoRecordAcceptance).toBe(false);
+            expect(formatEvaluationFailureSummary(result)).not.toMatch(
+              /PERSON-001|PLATE-001|ADDRESS-001/,
+            );
+          }
+        }
         for (const headers of [headerEn, headerZh]) {
           const row = [
             "SOS-20261213101920-ABCDEF",
