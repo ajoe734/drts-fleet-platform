@@ -2178,6 +2178,9 @@ export function attachNativeVoiceCallBridge(
             providerRecovery: {
               ...options.providerRecovery,
               binding: state.binding,
+              // This route is registered only after BOTH PBX signals for this leg.
+              isPbxAttached: (): boolean =>
+                !closed && routes.get(sessionId) === route,
             },
           }
         : {}),

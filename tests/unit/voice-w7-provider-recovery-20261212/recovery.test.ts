@@ -956,8 +956,6 @@ async function withMain(
       await import("../../../apps/voice-media-worker/src/server");
     await main({ nativeVoiceTransportFactory: f.transportFactory });
     expect(start).toHaveBeenCalledOnce();
-    f.attach();
-    await tick();
     await run();
   } finally {
     f.pbx.emit("media.closed", { sessionId: "voice" });
@@ -985,6 +983,8 @@ async function withMain(
 it("wires recovery through main with the HTTP server, PBX and external IO replaced in-process", async () => {
   const f = fixture();
   await withMain(f, async () => {
+    f.attach();
+    await tick();
     f.wires[0]!.ready();
     f.wires[0]!.close();
     await tick(250);
@@ -1090,6 +1090,8 @@ it.each(["active", "connecting"])(
     f.session.media_state = media;
     f.store.snapshot = null;
     await withMain(f, async () => {
+      f.attach();
+      await tick();
       const first = f.wires[0]!;
       first.ready();
       first.start("initial");
@@ -1224,4 +1226,50 @@ it("VA-R06 B revalidates on the same domain intent with a different proposal and
     { operation_ref: intents[0]!.operationRef },
     { operation_ref: intents[0]!.operationRef },
   ]);
+});
+
+it.each(["media.ready", "call.media_attached"])(
+  "VA-R06 A requires both PBX signals, not just %s",
+  async (event) => {
+    const f = admitted();
+    await withMain(f, async () => {
+      f.pbx.emit(event, { sessionId: "voice" });
+      f.pbx.emit(
+        event === "media.ready" ? "call.media_attached" : "media.ready",
+        { sessionId: "another" },
+      );
+      await tick(20000);
+      expect(f.wires).toHaveLength(0);
+    });
+  },
+);
+
+it.each([
+  { lease_epoch: 1 },
+  { conversation_mode: "connecting" },
+  { dialog_state: "handoff_pending" },
+  { control_owner: "human" },
+])("VA-R06 A refuses an attached admission after %j", async (patch) => {
+  const f = await setup("openai_realtime", admitted());
+  f.wires[0]!.ready();
+  f.wires[0]!.close();
+  Object.assign(f.session, patch);
+  await tick(1000);
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(f.wires).toHaveLength(1);
+  expect(f.store.reads).toBe(0);
+});
+
+it("VA-R06 A never falls back to the initial admission after active media", async () => {
+  const f = await setup("openai_realtime", admitted());
+  const second = await drop(f);
+  f.session.media_state = "active";
+  second.ready();
+  await tick();
+  expect(f.route.isConnected()).toBe(true);
+  f.session.media_state = "connecting";
+  second.close();
+  await tick(1000);
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(f.wires).toHaveLength(2);
 });

@@ -29,6 +29,7 @@ export interface NativeProviderRecoveryOptions {
     | "executeToolCall"
   >;
   signal: AbortSignal;
+  isPbxAttached?: () => boolean;
 }
 
 // A lifetime budget also bounds a provider which keeps accepting setup and
@@ -46,43 +47,6 @@ function validRef(value: unknown): value is string {
     value.length > 0 &&
     value.length <= 160 &&
     value.trim() === value
-  );
-}
-
-function verifySession(binding: Session, session: Session) {
-  requireValid(
-    session.voiceSessionId === binding.voiceSessionId &&
-      validRef(session.callId) &&
-      session.callId === binding.callId &&
-      session.providerCallId === binding.providerCallId &&
-      session.providerAccountId === binding.providerAccountId &&
-      validRef(session.resourceScopeId) &&
-      session.resourceScopeId === binding.resourceScopeId &&
-      Number.isSafeInteger(session.routeProfileVersion) &&
-      session.routeProfileVersion >= 0 &&
-      session.routeProfileVersion === binding.routeProfileVersion &&
-      Number.isSafeInteger(session.leaseEpoch) &&
-      session.leaseEpoch >= 0 &&
-      session.leaseEpoch === binding.leaseEpoch &&
-      Number.isSafeInteger(session.sessionVersion) &&
-      session.sessionVersion > 0 &&
-      session.sessionVersion >= binding.sessionVersion &&
-      session.controlOwner === "ai" &&
-      session.mediaState === "active" &&
-      (session.conversationMode === undefined ||
-        session.conversationMode === "active") &&
-      session.dialogState &&
-      [
-        "admitted",
-        "greeting",
-        "collecting",
-        "resolving",
-        "confirming",
-        "committing",
-        "reconciling",
-        "awaiting_dispatch",
-        "reporting",
-      ].includes(session.dialogState),
   );
 }
 
@@ -173,7 +137,7 @@ export class NativeProviderRecovery {
 
   constructor(
     private readonly options: NativeProviderRecoveryOptions,
-    private readonly binding: Session,
+    private binding: Session,
     private readonly duplex: NativeAudioDuplexSession,
     private readonly ownsMedia: () => boolean,
     private readonly resume: (generation: number, tasks: RestoredTasks) => void,
@@ -233,6 +197,56 @@ export class NativeProviderRecovery {
     );
   }
 
+  private verifySession(session: Session) {
+    const binding = this.binding;
+    // V0086 admission leaves media_state at connecting. Only the original
+    // admitted lease with a still-attached PBX leg may supply the missing
+    // readiness evidence. An observed active -> connecting is a regression.
+    const attachedAdmission =
+      binding.mediaState === "connecting" &&
+      binding.dialogState === "admitted" &&
+      binding.leaseEpoch === 0 &&
+      session.mediaState === "connecting" &&
+      session.dialogState === "admitted" &&
+      this.options.isPbxAttached?.() === true;
+
+    requireValid(
+      session.voiceSessionId === binding.voiceSessionId &&
+        validRef(session.callId) &&
+        session.callId === binding.callId &&
+        session.providerCallId === binding.providerCallId &&
+        session.providerAccountId === binding.providerAccountId &&
+        validRef(session.resourceScopeId) &&
+        session.resourceScopeId === binding.resourceScopeId &&
+        Number.isSafeInteger(session.routeProfileVersion) &&
+        session.routeProfileVersion >= 0 &&
+        session.routeProfileVersion === binding.routeProfileVersion &&
+        Number.isSafeInteger(session.leaseEpoch) &&
+        session.leaseEpoch >= 0 &&
+        session.leaseEpoch === binding.leaseEpoch &&
+        Number.isSafeInteger(session.sessionVersion) &&
+        session.sessionVersion > 0 &&
+        session.sessionVersion >= binding.sessionVersion &&
+        session.controlOwner === "ai" &&
+        (session.mediaState === "active" || attachedAdmission) &&
+        (session.conversationMode === undefined ||
+          session.conversationMode === "active") &&
+        session.dialogState &&
+        [
+          "admitted",
+          "greeting",
+          "collecting",
+          "resolving",
+          "confirming",
+          "committing",
+          "reconciling",
+          "awaiting_dispatch",
+          "reporting",
+        ].includes(session.dialogState),
+    );
+    this.binding = session;
+  }
+
   private async run(attempt: Attempt, previous: number) {
     const { api } = this.options;
     const { voiceSessionId } = this.binding;
@@ -250,7 +264,7 @@ export class NativeProviderRecovery {
     check();
     const { session: before } = await api.getSession(voiceSessionId, signal);
     check();
-    verifySession(this.binding, before);
+    this.verifySession(before);
 
     // OpenAI resolves on socket open, Gemini after setup (possibly through
     // a token refresh). Register before reconnect so neither ordering loses ready.
@@ -274,11 +288,11 @@ export class NativeProviderRecovery {
     check();
 
     const { session, expiresAt, restored, publicProjection } =
-      await this.restore(before, generation, signal, check);
+      await this.restore(generation, signal, check);
     check();
     const { session: final } = await api.getSession(voiceSessionId, signal);
     check();
-    verifySession(session, final);
+    this.verifySession(final);
     requireValid(
       final.sessionVersion === session.sessionVersion &&
         final.inputEpoch === session.inputEpoch &&
@@ -302,7 +316,6 @@ export class NativeProviderRecovery {
   }
 
   private async restore(
-    before: Session,
     generation: number,
     signal: AbortSignal,
     check: () => void,
@@ -327,7 +340,7 @@ export class NativeProviderRecovery {
       signal,
     );
     check();
-    verifySession(before, session);
+    this.verifySession(session);
     requireValid(
       snapshot &&
         snapshot.voiceSessionId === voiceSessionId &&
