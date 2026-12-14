@@ -45,6 +45,7 @@ import {
   longReadback,
   longReflectionCases,
   mandarinReadback,
+  cancellingEchoCases,
   threePathCases,
   threePathEcho,
   makeValidAsteriskWav,
@@ -1095,6 +1096,47 @@ describe.skipIf(!connectionString)(
         await f.present();
         expect(sent).toHaveLength(total / 160);
         for (const frame of threePathEcho(sent, samples))
+          f.bridge.inbound(frame);
+        await assertEchoRejectedThenSingleCallback(f, 329);
+      },
+    );
+
+    it.each(cancellingEchoCases)(
+      "rejects cancelling three-path TTS via %s (%i samples in %i) at %i for %i packet(s) before fresh speech",
+      async (kind, samples, total, start, packets) => {
+        const { sent, player } = mandarinReadback(kind, samples, total);
+        const f = await fixture(player);
+        await f.present();
+        expect(sent).toHaveLength(total / 160);
+        for (const frame of threePathEcho(sent, samples, {
+          start,
+          packets,
+          first: 12,
+          second: 48,
+        }))
+          f.bridge.inbound(frame);
+        await assertEchoRejectedThenSingleCallback(f, 329);
+      },
+    );
+
+    it.each(["wav", "native"] as const)(
+      "rejects reflected speech after a repeated 52000-sample %s readback and accepts one fresh short answer",
+      async (kind) => {
+        const { sent, player } = mandarinReadback(kind, 52000, 52000);
+        const f = await fixture(player);
+        await f.present();
+        await f.present();
+        expect(sent).toHaveLength(650);
+        expect(
+          (await repository.findActiveSessionConfirmation(f.sid))
+            ?.armedAfterPlaybackSeq,
+        ).toBe(2);
+        for (const frame of threePathEcho(sent, 52000, {
+          start: 4160,
+          packets: 1,
+          first: 12,
+          second: 48,
+        }))
           f.bridge.inbound(frame);
         await assertEchoRejectedThenSingleCallback(f, 329);
       },

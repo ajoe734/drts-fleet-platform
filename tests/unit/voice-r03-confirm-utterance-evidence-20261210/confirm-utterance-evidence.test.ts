@@ -6,6 +6,7 @@ import {
   longReadback,
   longReflectionCases,
   mandarinReadback,
+  cancellingEchoCases,
   threePathCases,
   threePathEcho,
   makeValidAsteriskWav,
@@ -2953,6 +2954,61 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
           expect(sent).toHaveLength(total / 160);
           return threePathEcho(sent, samples);
         });
+      },
+    );
+
+    it.each(cancellingEchoCases)(
+      "rejects cancelling three-path TTS via %s (%i samples in %i) at %i for %i packet(s) before fresh speech",
+      async (kind, samples, total, start, packets) => {
+        const { sent, player } = mandarinReadback(kind, samples, total);
+        await assertControllerRejectsReflection(player, () => {
+          expect(sent).toHaveLength(total / 160);
+          return threePathEcho(sent, samples, {
+            start,
+            packets,
+            first: 12,
+            second: 48,
+          });
+        });
+      },
+    );
+
+    it.each([
+      ["wav", 1],
+      ["native", 1],
+      ["wav", 2],
+      ["native", 2],
+    ] as const)(
+      "accepts a fresh short answer after %s plays the same 52000 samples %i time(s)",
+      async (kind, times) => {
+        const { sent, player } = mandarinReadback(kind, 52000, 52000);
+        const { bridge, stack, callbackCount } =
+          createControllerLifecycleFixture({ player });
+        const args = { proposal_ref: "prop_r03_1" };
+        try {
+          for (let seq = 1; seq <= times; seq++) {
+            await bridge.tool({ name: "present_confirmation", args });
+            await bridge.played(seq);
+            expect(bridge.events.at(-1)?.event_type).toBe(
+              "confirmation_readback_completed",
+            );
+          }
+          expect(sent).toHaveLength(325 * times);
+          expect(bridge.requests).toHaveLength(0);
+          bridge.speech(329);
+          bridge.silence();
+          const result = await bridge.tool({
+            name: "respond_to_confirmation",
+            args: { ...args, decision: "confirm" },
+          });
+          expect(result.outcome).toBe("ok");
+          expect(bridge.requests).toHaveLength(1);
+          expect(bridge.requests[0]?.audio).toEqual(makeSpeechMuLawFrame(329));
+          expect(stack.getProposal(args.proposal_ref)?.status).toBe("consumed");
+          expect(callbackCount()).toBe(1);
+        } finally {
+          bridge.close();
+        }
       },
     );
 

@@ -191,15 +191,39 @@ export function mandarinReadback(
   };
 }
 
-export function threePathEcho(sent: readonly Uint8Array[], samples: number) {
+// In these returns the delayed copies partially cancel. No pair alone
+// explains the single packet at 4160, even though all of it came from TTS.
+export const cancellingEchoCases = threePathCases.flatMap(
+  ([kind, samples, total]) =>
+    (
+      [
+        [4160, 1],
+        [4160, 2],
+        [3840, 4],
+      ] as const
+    ).map(
+      ([start, packets]) => [kind, samples, total, start, packets] as const,
+    ),
+);
+
+export function threePathEcho(
+  sent: readonly Uint8Array[],
+  samples: number,
+  { start: offset, first, second, packets } = {
+    start: 1120,
+    first: 40,
+    second: 96,
+    packets: 4,
+  },
+) {
   const pcm = muLawToPcm16(Buffer.concat(sent));
-  const start = pcm.length - samples + 1120;
-  return Array.from({ length: 4 }, (_, frame) =>
+  const start = pcm.length - samples + offset;
+  return Array.from({ length: packets }, (_, frame) =>
     pcm16ToMuLaw(
       Int16Array.from({ length: 160 }, (_, i) => {
         const k = start + frame * 160 + i;
         return Math.round(
-          0.4 * (pcm[k]! + 0.85 * pcm[k - 40]! + 0.7 * pcm[k - 96]!),
+          0.4 * (pcm[k]! + 0.85 * pcm[k - first]! + 0.7 * pcm[k - second]!),
         );
       }),
     ),
