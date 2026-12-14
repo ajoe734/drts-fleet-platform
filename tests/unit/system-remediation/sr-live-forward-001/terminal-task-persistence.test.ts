@@ -27,6 +27,7 @@ function harness() {
   let fail = false;
   let loseCommitAck = false;
   let failRelease = false;
+  let failTaskReadOnce = false;
   const writes: Array<{
     assignments: string[];
     tasks: string[];
@@ -98,6 +99,10 @@ function harness() {
       if (failRelease) throw new Error("release failed");
       return { rows: [], rowCount: 1 };
     } else if (sql.includes("SELECT record") && table && table in tables) {
+      if (table === "phase1_driver_tasks" && failTaskReadOnce) {
+        failTaskReadOnce = false;
+        throw new Error("task read failed");
+      }
       const records = tables[table] as Map<string, unknown>;
       if (sql.includes("FOR UPDATE")) {
         const record = records.get(args[0] as string);
@@ -136,7 +141,9 @@ function harness() {
       repository,
     );
   const owned = newOwned();
-  const forwarder = new ForwarderService(registry, audit, [], undefined, owned);
+  const newForwarder = (instance: OwnedMobilityService) =>
+    new ForwarderService(registry, audit, [], undefined, instance);
+  const forwarder = newForwarder(owned);
   function seed(orderId: string, id: string) {
     const task: DriverTaskRecord = {
       taskId: `task-${id}`,
@@ -188,6 +195,7 @@ function harness() {
   return {
     owned,
     newOwned,
+    newForwarder,
     forwarder,
     seed,
     assignments,
@@ -204,6 +212,9 @@ function harness() {
     },
     setFailRelease: (value: boolean) => {
       failRelease = value;
+    },
+    failTaskReadOnce: () => {
+      failTaskReadOnce = true;
     },
   };
 }
@@ -561,6 +572,122 @@ describe("terminal mirror cancellation repository contract (offline, synthetic l
       )?.status,
     ).toBe("accepted");
   });
+
+  it.each(["sync", "reconciliation"] as const)(
+    "%s discovers durable tasks after an init read failure, and retries a failed discovery",
+    async (entry) => {
+      for (const status of ["lost_race", "cancelled_by_platform"] as const) {
+        const h = harness();
+        const fresh = h.newOwned();
+        const forwarder = h.newForwarder(fresh);
+        const mirror = await forwarder.ingestExternalOrder({
+          platformCode: PLATFORM_CODE_UBER,
+          externalOrderId: `init-${entry}-${status}`,
+          payload: {},
+        });
+        const { assignment, task } = h.seed(mirror.mirrorOrderId, "init");
+        h.failTaskReadOnce();
+        await fresh.onModuleInit();
+        if (entry === "reconciliation")
+          await forwarder.engageManualFallback(mirror.mirrorOrderId, { reason: "test" });
+        h.failTaskReadOnce();
+        if (entry === "reconciliation")
+          await expect(forwarder.completeReconciliation(mirror.mirrorOrderId, {
+            nativeStatus: status, mismatchCount: 0,
+          })).rejects.toThrow("task read failed");
+        else
+          await expect(forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+            nativeStatus: status,
+          })).rejects.toThrow("task read failed");
+        expect(h.writes).toHaveLength(0);
+        if (entry === "reconciliation")
+          await forwarder.completeReconciliation(mirror.mirrorOrderId, {
+            nativeStatus: status, mismatchCount: 0,
+          });
+        else await forwarder.syncNativeStatus(mirror.mirrorOrderId, { nativeStatus: status });
+        expect(h.tasks.get(task.taskId)?.status).toBe("cancelled");
+        expect(h.assignments.get(assignment.assignmentId)?.status).toBe("cancelled");
+        expect(h.reservations.get(assignment.assignmentId)).toBe("released");
+        expect(h.traces.size).toBe(1);
+        expect(h.writes).toHaveLength(1);
+      }
+    },
+  );
+
+  it.each(["sync", "reconciliation"] as const)(
+    "%s refreshes stale active getters only after committed closure",
+    async (entry) => {
+      for (const status of ["lost_race", "cancelled_by_platform"] as const) {
+        for (const mode of ["ack", "other-instance"] as const) {
+          const h = harness();
+          const mirror = await h.forwarder.ingestExternalOrder({
+            platformCode: PLATFORM_CODE_UBER,
+            externalOrderId: `refresh-${entry}-${status}-${mode}`,
+            payload: {},
+          });
+          const { assignment, task } = h.seed(mirror.mirrorOrderId, "refresh");
+          const second = h.newOwned();
+          await second.onModuleInit();
+          if (entry === "reconciliation")
+            await h.forwarder.engageManualFallback(mirror.mirrorOrderId, { reason: "test" });
+          if (mode === "ack") {
+            h.loseCommitAck();
+            await expect(entry === "sync"
+              ? h.forwarder.syncNativeStatus(mirror.mirrorOrderId, { nativeStatus: status })
+              : h.forwarder.completeReconciliation(mirror.mirrorOrderId, { nativeStatus: status, mismatchCount: 0 })
+            ).rejects.toThrow("commit ACK lost");
+          } else {
+            await second.cancelForwarderTasks(mirror.mirrorOrderId, status);
+          }
+          expect(h.owned.getActiveDispatchAssignmentForOrder(mirror.mirrorOrderId)?.status).toBe("accepted");
+          if (entry === "sync")
+            await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, { nativeStatus: status });
+          else await h.forwarder.completeReconciliation(mirror.mirrorOrderId, { nativeStatus: status, mismatchCount: 0 });
+          expect(h.owned.getActiveDispatchAssignmentForOrder(mirror.mirrorOrderId)).toBeNull();
+          expect(h.owned.getActiveDriverTaskForAssignment(assignment.assignmentId)).toBeNull();
+          expect(h.owned.getReportingSnapshot().driverTasks.find((t) => t.taskId === task.taskId)?.status).toBe("cancelled");
+          expect(h.owned.getReportingSnapshot().dispatchAssignments.find((a) => a.assignmentId === assignment.assignmentId)?.status).toBe("cancelled");
+          expect(h.traces.size).toBe(1);
+          expect(h.reservations.get(assignment.assignmentId)).toBe("released");
+          expect(h.writes.filter((write) => write.traces.length > 0)).toHaveLength(1);
+          expect(h.writes.every((write) => write.assignments.length === write.tasks.length)).toBe(true);
+        }
+      }
+    },
+  );
+
+  it.each(["sync", "reconciliation"] as const)(
+    "%s closes own active task even when a cross-order assignment is terminal",
+    async (entry) => {
+      for (const status of ["lost_race", "cancelled_by_platform"] as const) {
+        for (const foreignStatus of ["accepted", "completed"] as const) {
+          const h = harness();
+          const a = await h.forwarder.ingestExternalOrder({ platformCode: PLATFORM_CODE_UBER, externalOrderId: `cross-a-${entry}-${status}-${foreignStatus}`, payload: {} });
+          const b = await h.forwarder.ingestExternalOrder({ platformCode: PLATFORM_CODE_UBER, externalOrderId: `cross-b-${entry}-${status}-${foreignStatus}`, payload: {} });
+          const own = h.seed(a.mirrorOrderId, "A");
+          const foreign = h.seed(b.mirrorOrderId, "B");
+          h.assignments.delete(own.assignment.assignmentId);
+          h.reservations.delete(own.assignment.assignmentId);
+          const task = h.tasks.get(own.task.taskId);
+          const foreignAssignment = h.assignments.get(foreign.assignment.assignmentId);
+          if (!task || !foreignAssignment) throw new Error("missing seeded rows");
+          task.assignmentId = foreign.assignment.assignmentId;
+          foreignAssignment.status = foreignStatus;
+          if (foreignStatus === "completed") h.reservations.set(foreign.assignment.assignmentId, "released");
+          await h.owned.onModuleInit();
+          if (entry === "reconciliation") {
+            await h.forwarder.engageManualFallback(a.mirrorOrderId, { reason: "test" });
+            await h.forwarder.completeReconciliation(a.mirrorOrderId, { nativeStatus: status, mismatchCount: 0 });
+          } else await h.forwarder.syncNativeStatus(a.mirrorOrderId, { nativeStatus: status });
+          expect(h.tasks.get(own.task.taskId)?.status).toBe("cancelled");
+          expect(h.traces.size).toBe(1);
+          expect(h.assignments.get(foreign.assignment.assignmentId)?.status).toBe(foreignStatus);
+          expect(h.reservations.get(foreign.assignment.assignmentId)).toBe(foreignStatus === "accepted" ? "held" : "released");
+          expect(h.tasks.get(foreign.task.taskId)?.status).toBe("accepted");
+        }
+      }
+    },
+  );
 
   it("a task with an unrelated assignment ID cannot close or release that assignment", async () => {
     const h = harness();

@@ -8619,18 +8619,41 @@ export class OwnedMobilityService
     terminalStatus: string,
     requestId?: string,
   ) {
-    const activeTasks = this.driverTasks.filter(
-      (task) =>
-        task.orderId === mirrorOrderId &&
-        !["completed", "cancelled", "rejected"].includes(task.status),
+    const repository = this.ownedMobilityRepository;
+    // Initialization is best-effort; a failed load (or a second instance's
+    // commit) must not make a durable mirror-linked task invisible here.
+    // Discovery failures propagate so the terminal event can be retried.
+    const candidates = repository?.isEnabled()
+      ? (await repository.listDriverTasksForRead(mirrorOrderId)).filter(
+          (task) => task.orderId === mirrorOrderId,
+        )
+      : this.driverTasks.filter((task) => task.orderId === mirrorOrderId);
+    const activeTasks = candidates.filter(
+      (task) => !["completed", "cancelled", "rejected"].includes(task.status),
     );
-    if (activeTasks.length === 0) {
-      return [];
-    }
+    if (
+      candidates.length === 0 ||
+      (activeTasks.length === 0 &&
+        !candidates.some(
+          (task) =>
+            this.driverTasks.some(
+              (cached) =>
+                cached.taskId === task.taskId && cached.status !== task.status,
+            ) ||
+            this.dispatchAssignments.some(
+              (cached) =>
+                cached.orderId === mirrorOrderId &&
+                cached.taskId === task.taskId &&
+                ["assigned", "accepted"].includes(cached.status),
+            ),
+        ))
+    ) return [];
 
     const now = new Date().toISOString();
     const cancelledTasks: DriverTaskRecord[] = [];
     const cancelledAssignments: DispatchAssignmentRecord[] = [];
+    const observedTasks: DriverTaskRecord[] = [];
+    const observedAssignments: DispatchAssignmentRecord[] = [];
     const traceLogs: DispatchTraceLogRecord[] = [];
     const recordCancellation = (task: DriverTaskRecord) => {
       const closed: DriverTaskRecord = {
@@ -8652,10 +8675,9 @@ export class OwnedMobilityService
     // mirror-linked owned rows, use the durable assignment -> task lock order
     // before deciding whether to cancel or release. A stale projection (or
     // an ACK lost after COMMIT) must not upsert a terminal row or add a trace.
-    const repository = this.ownedMobilityRepository;
     if (repository?.isEnabled()) {
       await repository.withTransaction(async (tx) => {
-        for (const candidate of [...activeTasks].sort(
+        for (const candidate of [...candidates].sort(
           (a, b) =>
             a.assignmentId.localeCompare(b.assignmentId) ||
             a.taskId.localeCompare(b.taskId),
@@ -8673,23 +8695,31 @@ export class OwnedMobilityService
           if (
             !task ||
             task.orderId !== mirrorOrderId ||
-            task.assignmentId !== candidate.assignmentId ||
-            !DRIVER_TASK_TRANSITIONS[task.status]?.includes("cancelled") ||
-            (assignment &&
-              !["assigned", "accepted"].includes(assignment.status))
+            task.assignmentId !== candidate.assignmentId
           ) {
+            continue;
+          }
+          // A foreign or incoherent assignment cannot authorize any change
+          // to that assignment. Its status must not prevent closing our task.
+          const ownAssignment =
+            assignment?.orderId === mirrorOrderId &&
+            assignment.taskId === task.taskId
+              ? assignment
+              : null;
+          observedTasks.push(task);
+          if (ownAssignment) observedAssignments.push(ownAssignment);
+          if (!DRIVER_TASK_TRANSITIONS[task.status]?.includes("cancelled")) {
             continue;
           }
           // Incoherent assignment/task pairs cannot authorize capacity release.
           // The task itself may still be cancelled without touching the
           // assignment; its reservation remains held for reconciliation.
           if (
-            assignment &&
-            assignment.orderId === mirrorOrderId &&
-            this.isReconciledAssignmentTask(assignment, task)
+            ownAssignment &&
+            this.isReconciledAssignmentTask(ownAssignment, task)
           ) {
             cancelledAssignments.push({
-              ...assignment,
+              ...ownAssignment,
               status: "cancelled",
               updatedAt: now,
             });
@@ -8728,16 +8758,30 @@ export class OwnedMobilityService
         recordCancellation(task);
       }
     }
+    // Reconcile only records verified under the transaction locks, and only
+    // after COMMIT succeeds. A lost ACK is repaired on the next invocation;
+    // a rollback leaves the local projection unchanged.
+    const refreshedTasks = repository?.isEnabled()
+      ? [...observedTasks, ...cancelledTasks]
+      : cancelledTasks;
+    const refreshedAssignments = repository?.isEnabled()
+      ? [...observedAssignments, ...cancelledAssignments]
+      : cancelledAssignments;
+    for (const task of refreshedTasks) {
+      this.driverTasks = [
+        ...this.driverTasks.filter((cached) => cached.taskId !== task.taskId),
+        this.cloneTask(task),
+      ];
+    }
+    for (const assignment of refreshedAssignments) {
+      this.dispatchAssignments = [
+        ...this.dispatchAssignments.filter(
+          (cached) => cached.assignmentId !== assignment.assignmentId,
+        ),
+        { ...assignment },
+      ];
+    }
     if (!cancelledTasks.length) return [];
-    this.driverTasks = this.driverTasks.map(
-      (task) => cancelledTasks.find((closed) => closed.taskId === task.taskId) ?? task,
-    );
-    this.dispatchAssignments = this.dispatchAssignments.map(
-      (assignment) =>
-        cancelledAssignments.find(
-          (closed) => closed.assignmentId === assignment.assignmentId,
-        ) ?? assignment,
-    );
     this.dispatchTraceLogs = [...traceLogs.reverse(), ...this.dispatchTraceLogs];
     this.recordAudit(
       {
