@@ -1130,25 +1130,6 @@ def _reviewer_candidate_commit(
     return "", False
 
 
-def _current_commit(path: Path) -> str | None:
-    result = _git_capture(path, ["rev-parse", "--verify", "--quiet", "HEAD"])
-    value = (result.stdout or "").strip()
-    return value if result.returncode == 0 and value else None
-
-
-def _worktree_is_dirty(path: Path) -> bool:
-    # Both filenames and warnings can contain arbitrary bytes. Git can also
-    # exit zero with only a warning when it cannot read a directory.
-    try:
-        result = subprocess.run(
-            ["git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all"],
-            cwd=path, capture_output=True, timeout=30.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return True
-    return result.returncode != 0 or bool(result.stdout or result.stderr)
-
-
 def _reusable_review_worktree(path: Path, commit: str) -> bool:
     """True only when `path` is still exactly what a fresh reviewer allocation would be.
 
@@ -1161,15 +1142,31 @@ def _reusable_review_worktree(path: Path, commit: str) -> bool:
     back before (see SR-ORCH-REVIEW-WORKTREE-ISOLATION-20260923 R3-N1). Such
     a path is left untouched and a fresh one is allocated instead.
     """
-    return (
-        _current_commit(path) == commit
-        and not _worktree_is_dirty(path)
-        and _current_branch(path) is None
-    )
+    try:
+        # Don't discover the enclosing repository through a missing .git.
+        if not (path / ".git").is_file():
+            return False
+        head = _git_capture(path, ["rev-parse", "--is-inside-work-tree", "--verify", "--quiet", "HEAD"])
+        if head.returncode or head.stderr or head.stdout.splitlines() != ["true", commit]:
+            return False
+        # Filenames and warnings can contain arbitrary bytes. Git can exit
+        # zero with only a warning when it cannot read a directory.
+        status = subprocess.run(
+            ["git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all"],
+            cwd=path, capture_output=True, timeout=30.0,
+        )
+        if status.returncode or status.stdout or status.stderr:
+            return False
+        # Only a successful, empty answer proves HEAD is detached.
+        branch = _git_capture(path, ["branch", "--show-current"])
+        return branch.returncode == 0 and not (branch.stdout or branch.stderr)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        # Even entering the old workspace as Git's cwd can fail.
+        return False
 
 
-def _candidate_reviewer_worktree_path(review_base: Path, agent_id: str, task_id: str, commit: str) -> Path:
-    """Pick a path for a reviewer's detached workspace, reusing a clean one already on `commit`.
+def _select_review_worktree(review_base: Path, agent_id: str, task_id: str, commit: str) -> tuple[Path, bool]:
+    """Return the detached workspace path and whether it is safe to reuse.
 
     Never resets or force-checks-out an existing path: if something already
     occupies the natural slug and isn't already a clean, still-detached
@@ -1179,14 +1176,17 @@ def _candidate_reviewer_worktree_path(review_base: Path, agent_id: str, task_id:
     is left untouched (see SR-ORCH-REVIEW-WORKTREE-ISOLATION-20260923).
     """
     slug = f"{_agent_task_slug(agent_id, task_id)}-{commit[:12]}"
-    candidate = review_base / slug
-    if not candidate.exists() or _reusable_review_worktree(candidate, commit):
-        return candidate
-    for index in range(2, 20):
-        suffixed = review_base / f"{slug}-{index}"
-        if not suffixed.exists() or _reusable_review_worktree(suffixed, commit):
-            return suffixed
-    return review_base / f"{slug}-{new_runtime_id('rev')}"
+    for index in range(1, 20):
+        candidate = review_base / (slug if index == 1 else f"{slug}-{index}")
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            return candidate, False
+        except OSError:
+            continue
+        if _reusable_review_worktree(candidate, commit):
+            return candidate, True
+    return review_base / f"{slug}-{new_runtime_id('rev')}", False
 
 
 def ensure_reviewer_review_workspace(
@@ -1243,8 +1243,8 @@ def ensure_reviewer_review_workspace(
 
     review_base = _reviewer_workspace_base(base)
     review_base.mkdir(parents=True, exist_ok=True)
-    destination = _candidate_reviewer_worktree_path(review_base, request.agent_id, request.task_id or "", commit)
-    if _is_git_worktree(destination) and _reusable_review_worktree(destination, commit):
+    destination, reuse = _select_review_worktree(review_base, request.agent_id, request.task_id or "", commit)
+    if reuse:
         return destination.resolve(), commit, base_branch, "existing_review_worktree"
 
     result = _git_capture(repo_root, ["worktree", "add", "--detach", str(destination), commit], timeout=90.0)
