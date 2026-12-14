@@ -2393,47 +2393,6 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     },
   );
 
-  it.each(longReflectionCases)(
-    "rejects only reflected audio after an 8s readback at j=%i delay=%i gain=%s samples=%i, then accepts one new caller",
-    async (j, delay, gain, samples) => {
-      const stack = createRealConfirmationStack();
-      const { sent, player, reflection } = longReadback(samples);
-      const bridge = createR03Bridge(
-        SESSION_ID,
-        buildApiClient(stack, []),
-        player,
-      );
-      const args = { proposal_ref: "prop_r03_1" };
-      const confirm = () =>
-        bridge.tool({
-          name: "respond_to_confirmation",
-          args: { ...args, decision: "confirm" },
-        });
-      try {
-        await bridge.tool({ name: "present_confirmation", args });
-        await bridge.played(1);
-        expect(sent).toHaveLength(400);
-        bridge.inbound(reflection(j, delay, gain));
-        bridge.silence();
-        expect(await confirm()).toMatchObject({
-          outcome: "rejected",
-          error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
-        });
-        expect(bridge.requests).toHaveLength(0);
-        expect(stack.getProposal(args.proposal_ref)?.status).toBe(
-          "awaiting_confirmation",
-        );
-        bridge.speech(329);
-        bridge.silence();
-        expect((await confirm()).outcome).toBe("ok");
-        expect(bridge.requests).toHaveLength(1);
-        expect(stack.getProposal(args.proposal_ref)?.status).toBe("consumed");
-      } finally {
-        bridge.close();
-      }
-    },
-  );
-
   describe("VoiceConfirmationService transactional abort signal barrier", () => {
     function createSignalTestFixture(options?: {
       onLock?: () => Promise<void>;
@@ -2688,6 +2647,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
     }
 
     function createControllerLifecycleFixture(options?: {
+      player?: Parameters<typeof createR03Bridge>[2];
       onLock?: () => Promise<void>;
       onRespondCommitted?: (controls: {
         req: ReturnType<typeof createHttpMocks>["req"];
@@ -2915,7 +2875,7 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
         }),
       };
 
-      const bridge = createR03Bridge(SESSION_ID, api);
+      const bridge = createR03Bridge(SESSION_ID, api, options?.player);
       return {
         stack,
         controller,
@@ -2933,6 +2893,45 @@ describe("VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210: confirmation only trust
           ),
       };
     }
+
+    it.each(longReflectionCases)(
+      "rejects only reflected audio after an 8s readback at j=%i delay=%i gain=%s samples=%i, then accepts one new caller",
+      async (j, delay, gain, samples) => {
+        const { sent, player, reflection } = longReadback(samples);
+        const { bridge, stack, callbackCount } =
+          createControllerLifecycleFixture({ player });
+        const args = { proposal_ref: "prop_r03_1" };
+        const confirm = () =>
+          bridge.tool({
+            name: "respond_to_confirmation",
+            args: { ...args, decision: "confirm" },
+          });
+        try {
+          await bridge.tool({ name: "present_confirmation", args });
+          await bridge.played(1);
+          expect(sent).toHaveLength(400);
+          bridge.inbound(reflection(j, delay, gain));
+          bridge.silence();
+          expect(await confirm()).toMatchObject({
+            outcome: "rejected",
+            error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+          });
+          expect(bridge.requests).toHaveLength(0);
+          expect(callbackCount()).toBe(0);
+          expect(stack.getProposal(args.proposal_ref)?.status).toBe(
+            "awaiting_confirmation",
+          );
+          bridge.speech(329);
+          bridge.silence();
+          expect((await confirm()).outcome).toBe("ok");
+          expect(bridge.requests).toHaveLength(1);
+          expect(callbackCount()).toBe(1);
+          expect(stack.getProposal(args.proposal_ref)?.status).toBe("consumed");
+        } finally {
+          bridge.close();
+        }
+      },
+    );
 
     it("ignores normal post-body req close (complete=true) and normal res close, commits once, and cleans up listeners", async () => {
       const f = createControllerLifecycleFixture({
