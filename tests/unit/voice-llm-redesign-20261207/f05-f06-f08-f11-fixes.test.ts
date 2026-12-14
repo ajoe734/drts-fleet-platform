@@ -1,3 +1,4 @@
+import { createCallbackFixture } from "../voice-r03-callback-recipient-20261210/callback-fixture";
 import { describe, expect, it, vi } from "vitest";
 import type {
   BookingQualification,
@@ -191,7 +192,6 @@ function makeHarness(options?: {
   refundGrants?: Array<Record<string, unknown>>;
   extraGrants?: Array<Record<string, unknown>>;
   policyAutoMaxMinor?: number;
-  callbacksOverride?: Record<string, unknown>;
   complaintsOverride?: Record<string, unknown>;
   invokeOnConfirmed?: boolean;
 }) {
@@ -338,8 +338,7 @@ function makeHarness(options?: {
     ),
     listActiveIdentityGrants: vi.fn(async (sid: string, purpose?: string) =>
       grants.filter(
-        (g) =>
-          g.voiceSessionId === sid && (!purpose || g.purpose === purpose),
+        (g) => g.voiceSessionId === sid && (!purpose || g.purpose === purpose),
       ),
     ),
     appendApplicationEvent: vi.fn(async (ev: Record<string, unknown>) => {
@@ -521,7 +520,6 @@ function makeHarness(options?: {
       ownedMobility: ownedMobility as never,
       complaints: options?.complaintsOverride as never,
       paymentRefund: paymentRefund as never,
-      callbacks: options?.callbacksOverride as never,
       handoffService: handoffService as never,
     },
   );
@@ -773,114 +771,72 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
   });
 
   it("F08: checks callback capability/phone before cancelling handoff and invokes createCallbackDurable with parsed window", async () => {
-    const missingCb = makeHarness({ assertedCallerPhone: null });
-    const prepFail = await missingCb.ports.executeToolCall(
-      {
-        name: "prepare_callback",
-        args: {
-          contact_ref: "contact_1",
-          callback_window: "2026-12-09T10:00:00+08:00",
-          pending_goal: "改約回撥",
-          replace_handoff_ref: "handoff_1",
-        },
-      },
-      missingCb.ctx("prep_cb_fail"),
-    );
-    // Add callback_contact grant so prepare succeeds
-    const hFail = makeHarness({
-      assertedCallerPhone: null,
-      refundGrants: [
-        {
-          grantId: "g_cb",
-          grantRef: "g_cb",
-          voiceSessionId: SID,
-          purpose: "callback_contact",
-          contactRef: "contact_1",
-          maskedDestination: "0912-***-678",
-        },
-      ],
+    const hFail = await createCallbackFixture({
+      claims: makeClaims(),
+      callId: CALL_ID,
+      withoutCallbacks: true,
     });
-    const prepCb = await hFail.ports.executeToolCall(
-      {
+    const handoff = await hFail.requestHandoff();
+    const cancel = vi.spyOn(hFail.handoffService, "cancelHandoff");
+    const prepare = (contact_ref: string) =>
+      hFail.execute({
         name: "prepare_callback",
         args: {
-          contact_ref: "contact_1",
+          contact_ref,
           callback_window: "2026-12-09T10:00:00+08:00",
           pending_goal: "改約回撥",
-          replace_handoff_ref: "handoff_1",
+          replace_handoff_ref: handoff,
         },
-      },
-      hFail.ctx("prep_cb_1"),
-    );
+      });
+    expect(await prepare("unverified")).toMatchObject({
+      outcome: "rejected",
+      error_code: "IDENTITY_REQUIRED",
+    });
+    const prepCb = await prepare(await hFail.verify());
     expect(prepCb.outcome).toBe("ok");
-    const execMissingSvc = await hFail.ports.executeToolCall(
-      {
-        name: "respond_to_confirmation",
-        args: {
-          proposal_ref: String(prepCb.data.proposal_ref),
-          decision: "confirm",
-        },
-      },
-      hFail.ctx("exec_cb_missing"),
+    const confirmMissing = await hFail.present(
+      String(prepCb.data.proposal_ref),
     );
-    expect(execMissingSvc.outcome).toBe("rejected");
-    expect(execMissingSvc.error_code).toBe("CAPABILITY_UNAVAILABLE");
-    expect(hFail.handoffService.cancelHandoff).not.toHaveBeenCalled();
+    expect(await confirmMissing()).toMatchObject({
+      outcome: "rejected",
+      error_code: "CAPABILITY_UNAVAILABLE",
+    });
+    expect(cancel).not.toHaveBeenCalled();
+    expect((await hFail.queue.getHandoffItem(handoff))?.status).toBe("queued");
+    expect(hFail.tasks).toHaveLength(0);
 
-    // Now test durable callback path with ISO window
-    const durableCalls: Array<Record<string, unknown>> = [];
-    const hDurable = makeHarness({
-      refundGrants: [
-        {
-          grantId: "g_cb",
-          grantRef: "g_cb",
-          voiceSessionId: SID,
-          purpose: "callback_contact",
-          contactRef: "contact_1",
-          maskedDestination: "0912-***-678",
-        },
-      ],
-      callbacksOverride: {
-        isDbBacked: () => true,
-        createCallbackDurable: vi.fn(async (input: Record<string, unknown>) => {
-          durableCalls.push(input);
-          return {
-            task: { taskId: "cb_durable_1" },
-            receipt: null,
-            replayed: false,
-          };
-        }),
+    const hDurable = await createCallbackFixture({
+      claims: makeClaims(),
+      callId: CALL_ID,
+    });
+    const handoffRef = await hDurable.requestHandoff();
+    const cancelDurable = vi.spyOn(hDurable.handoffService, "cancelHandoff");
+    const durable = vi.spyOn(hDurable.callbacks, "createCallbackDurable");
+    const prepDur = await hDurable.execute({
+      name: "prepare_callback",
+      args: {
+        contact_ref: await hDurable.verify(),
+        callback_window: "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
+        pending_goal: "改約回撥",
+        replace_handoff_ref: handoffRef,
       },
     });
-    const prepDur = await hDurable.ports.executeToolCall(
-      {
-        name: "prepare_callback",
-        args: {
-          contact_ref: "contact_1",
-          callback_window:
-            "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
-          pending_goal: "改約回撥",
-          replace_handoff_ref: "handoff_1",
-        },
-      },
-      hDurable.ctx("prep_cb_dur"),
+    expect(prepDur.outcome).toBe("ok");
+    const confirmDurable = await hDurable.present(
+      String(prepDur.data.proposal_ref),
     );
-    const execDur = await hDurable.ports.executeToolCall(
-      {
-        name: "respond_to_confirmation",
-        args: {
-          proposal_ref: String(prepDur.data.proposal_ref),
-          decision: "confirm",
-        },
-      },
-      hDurable.ctx("exec_cb_dur"),
-    );
+    const execDur = await confirmDurable();
     expect(execDur.outcome).toBe("ok");
-    expect(execDur.data.callback_ref).toBe("cb_durable_1");
-    expect(hDurable.handoffService.cancelHandoff).toHaveBeenCalledTimes(1);
-    expect(durableCalls[0]?.scheduledAt).toBe("2026-12-09T02:00:00.000Z");
-    expect(durableCalls[0]?.dueAt).toBe("2026-12-09T03:00:00.000Z");
-    expect(prepFail.outcome).toBe("rejected");
+    expect(hDurable.tasks).toHaveLength(1);
+    expect(execDur.data.callback_ref).toBe(hDurable.tasks[0]!.task_id);
+    expect(cancelDurable).toHaveBeenCalledTimes(1);
+    expect((await hDurable.queue.getHandoffItem(handoffRef))?.status).toBe(
+      "cancelled",
+    );
+    expect(durable.mock.calls[0]?.[0]).toMatchObject({
+      scheduledAt: "2026-12-09T02:00:00.000Z",
+      dueAt: "2026-12-09T03:00:00.000Z",
+    });
   });
 
   it("F09: persists luggage/pickup_point on change_booking after requalification, rejects wheelchair/oversized requirement changes under the formal qualification core, avoids claiming unknown cancel fee is free, and rejects drifted cancel commits", async () => {
