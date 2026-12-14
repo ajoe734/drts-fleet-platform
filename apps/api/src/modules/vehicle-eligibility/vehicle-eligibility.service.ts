@@ -67,6 +67,8 @@ type EligibleSupplyContext = {
     lng: number;
   } | null;
   serviceBucketOverride?: Phase1ServiceBucket;
+  platformCode?: string | null;
+  failClosedOnUnknownScope?: boolean;
   requestingOperatorId?: string | null;
   operatingAuthorizationId?: string | null;
   auditRefusal?: boolean;
@@ -586,20 +588,45 @@ export class VehicleEligibilityService implements OnModuleInit {
       context?.requestingOperatorId?.trim() ||
       context?.operatingAuthorizationId?.trim(),
     );
+    const hasPlatformContext =
+      context !== undefined &&
+      ("platformCode" in context || "failClosedOnUnknownScope" in context);
+    const resolvedPlatformCode =
+      context && "platformCode" in context
+        ? (context.platformCode ?? null)
+        : "drts";
+    const resolvedServiceBucket =
+      typeof serviceBucket === "string" && serviceBucket.trim()
+        ? serviceBucket.trim()
+        : null;
+    const failClosedOnUnknownScope = context?.failClosedOnUnknownScope ?? true;
+    const nowMs = Date.now();
 
     return (
-      hasOperatorContext
+      hasOperatorContext || hasPlatformContext
         ? this.regulatoryRegistryService.getEligibleCandidates(
             serviceBucket,
             context?.destination ?? null,
             {
-              requestingOperatorId: context?.requestingOperatorId ?? null,
-              operatingAuthorizationId:
-                context?.operatingAuthorizationId ?? null,
-              ...(context?.auditRefusal !== undefined
-                ? { auditRefusal: context.auditRefusal }
+              ...(hasOperatorContext
+                ? {
+                    requestingOperatorId: context?.requestingOperatorId ?? null,
+                    operatingAuthorizationId:
+                      context?.operatingAuthorizationId ?? null,
+                    ...(context?.auditRefusal !== undefined
+                      ? { auditRefusal: context.auditRefusal }
+                      : {}),
+                    ...(context?.requestId
+                      ? { requestId: context.requestId }
+                      : {}),
+                  }
                 : {}),
-              ...(context?.requestId ? { requestId: context.requestId } : {}),
+              ...(context && "platformCode" in context
+                ? { platformCode: context.platformCode ?? null }
+                : {}),
+              ...(context?.failClosedOnUnknownScope !== undefined
+                ? { failClosedOnUnknownScope: context.failClosedOnUnknownScope }
+                : {}),
             },
           )
         : this.regulatoryRegistryService.getEligibleCandidates(
@@ -607,11 +634,23 @@ export class VehicleEligibilityService implements OnModuleInit {
             context?.destination ?? null,
           )
     )
-      .filter((candidate) =>
-        this.isVehicleEligibleForServiceProduct(
-          candidate.vehicleId,
-          definition.serviceProduct,
-        ),
+      .filter(
+        (candidate) =>
+          this.isVehicleEligibleForServiceProduct(
+            candidate.vehicleId,
+            definition.serviceProduct,
+          ) &&
+          !(
+            this.regulatoryRegistryService.hasActiveMatchingSuppression?.(
+              candidate.driverId,
+              nowMs,
+              {
+                platformCode: resolvedPlatformCode,
+                serviceBucket: resolvedServiceBucket,
+                failClosedOnUnknownScope,
+              },
+            ) ?? false
+          ),
       )
       .map((candidate) => ({
         ...candidate,
@@ -696,12 +735,17 @@ export class VehicleEligibilityService implements OnModuleInit {
     > & {
       operatingAuthorizationId?: string | null;
       requestingOperatorId?: string | null;
+      orderDomain?: OwnedOrderRecord["orderDomain"] | string | null;
+      sourcePlatform?: string | null;
     },
     vehicleId: string,
     driverId: string,
     options?: {
       requestingOperatorId?: string | null;
       operatingAuthorizationId?: string | null;
+      platformCode?: string | null;
+      serviceBucket?: Phase1ServiceBucket | null;
+      failClosedOnUnknownScope?: boolean;
       requestId?: string;
     },
   ) {
@@ -784,10 +828,34 @@ export class VehicleEligibilityService implements OnModuleInit {
       );
     }
 
+    const resolvedPlatformCode =
+      options && "platformCode" in options
+        ? (options.platformCode ?? null)
+        : order.sourcePlatform?.trim()
+          ? order.sourcePlatform.trim()
+          : order.orderDomain === undefined
+            ? "drts"
+            : typeof order.orderDomain === "string" &&
+                order.orderDomain.trim().toLowerCase() === "owned"
+              ? "drts"
+              : null;
+    const resolvedServiceBucket =
+      options && "serviceBucket" in options
+        ? options.serviceBucket
+        : order.serviceBucket === "standard_taxi" ||
+            order.serviceBucket === "business_dispatch"
+          ? order.serviceBucket
+          : definition.serviceBucket;
+    const failClosedOnUnknownScope = options?.failClosedOnUnknownScope ?? true;
+
     if (
       !this.regulatoryRegistryService.getDriverAvailability(
         driverId,
-        definition.serviceBucket,
+        resolvedServiceBucket as Phase1ServiceBucket,
+        {
+          platformCode: resolvedPlatformCode,
+          failClosedOnUnknownScope,
+        },
       )
     ) {
       throw new ApiRequestError(
