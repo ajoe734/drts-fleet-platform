@@ -95,6 +95,8 @@ export interface NativeVoiceToolCallMeta {
   /** Local fence only. A reconnect can start during API admission, before
    * the replacement provider is ready to emit its reconnected event. */
   readonly isConnectionCurrent?: () => boolean;
+  /** Local-only check before minting a capability for the current leg. */
+  readonly checkSession?: (session: GetSessionResult["session"]) => void;
   readonly playbackGeneration: number;
   readonly playbackSequence: number;
 }
@@ -1401,7 +1403,12 @@ export class NativeVoiceCallRoute {
             ? AbortSignal.any([decision.signal, event.confirmationSignal])
             : decision.signal
           : undefined;
+      let waitingForHandoff = false;
       const toolMeta: NativeVoiceToolCallMeta = {
+        checkSession: (session) => {
+          this.recovery?.checkToolSession(session);
+          waitingForHandoff = session.conversationMode === "handoff_wait";
+        },
         providerConnectionGeneration,
         isConnectionCurrent,
         ...(hasWireResponse ? { providerResponseId: responseId } : {}),
@@ -1475,7 +1482,7 @@ export class NativeVoiceCallRoute {
             callId,
             result,
           );
-          if (changed && changed.status !== "pending") {
+          if (changed && !waitingForHandoff && changed.status !== "pending") {
             await this.recovery.persistTask(changed, signal);
             if (!isConnectionCurrent()) return;
           }

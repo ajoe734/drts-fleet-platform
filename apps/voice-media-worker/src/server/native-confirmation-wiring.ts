@@ -111,6 +111,7 @@ export function createNativeToolCallExecutor(
     };
     const { session } = await voiceApiClient.getSession(sessionId, signal);
     requireCurrentConnection();
+    meta?.checkSession?.(session);
     const scopes: VoiceCapabilityScope[] = [
       "session_execute",
       scopeForVoiceTool(toolCall.name),

@@ -401,19 +401,28 @@ export class NativeProviderRecovery {
     );
   }
 
-  private verifySession(session: Session) {
-    const binding = this.binding;
-    // V0086 admission leaves media_state at connecting. Only the original
-    // admitted lease with a still-attached PBX leg may supply the missing
-    // readiness evidence. An observed active -> connecting is a regression.
-    const attachedAdmission =
-      binding.mediaState === "connecting" &&
-      binding.dialogState === "admitted" &&
-      binding.leaseEpoch === 0 &&
-      session.mediaState === "connecting" &&
-      session.dialogState === "admitted" &&
-      this.options.isPbxAttached?.() === true;
+  // The API authorizes individual tools in handoff_wait (including
+  // callback replacement). Keep that decision separate from resumption,
+  // but never mint a capability using a different call or lease.
+  checkToolSession(session: Session) {
+    try {
+      requireValid(this.live());
+      if (session.conversationMode === "handoff_wait") {
+        this.verifyBinding(session);
+        requireValid(
+          session.dialogState !== "closed" && session.mediaState !== "ended",
+        );
+      } else {
+        this.verifySession(session);
+      }
+    } catch (error) {
+      this.stop();
+      throw error;
+    }
+  }
 
+  private verifyBinding(session: Session) {
+    const binding = this.binding;
     requireValid(
       session.voiceSessionId === binding.voiceSessionId &&
         validRef(session.callId) &&
@@ -431,8 +440,26 @@ export class NativeProviderRecovery {
         Number.isSafeInteger(session.sessionVersion) &&
         session.sessionVersion > 0 &&
         session.sessionVersion >= binding.sessionVersion &&
-        session.controlOwner === "ai" &&
-        (session.mediaState === "active" || attachedAdmission) &&
+        session.controlOwner === "ai",
+    );
+  }
+
+  private verifySession(session: Session) {
+    const binding = this.binding;
+    // V0086 admission leaves media_state at connecting. Only the original
+    // admitted lease with a still-attached PBX leg may supply the missing
+    // readiness evidence. An observed active -> connecting is a regression.
+    const attachedAdmission =
+      binding.mediaState === "connecting" &&
+      binding.dialogState === "admitted" &&
+      binding.leaseEpoch === 0 &&
+      session.mediaState === "connecting" &&
+      session.dialogState === "admitted" &&
+      this.options.isPbxAttached?.() === true;
+
+    this.verifyBinding(session);
+    requireValid(
+      (session.mediaState === "active" || attachedAdmission) &&
         (session.conversationMode === undefined ||
           session.conversationMode === "active") &&
         session.dialogState &&
