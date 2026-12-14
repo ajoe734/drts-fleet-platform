@@ -827,6 +827,7 @@ const CANONICAL_LATIN_SECRET_KEYS = [
   "active_driver_names",
   "active_driver_name",
   "driver_names",
+  "driver_display_name",
 ] as const;
 
 const CANONICAL_LATIN_INLINE_ADDRESS_LABELS = [
@@ -1100,6 +1101,114 @@ function isBuildMetadataNameContext(
   );
 }
 
+const NON_PERSON_DISPLAY_NAME_PARENT_KEYS = new Set<string>([
+  ...BUILD_METADATA_NAME_PARENT_KEYS,
+  "platform",
+  "platforms",
+  "source_platform",
+  "platform_code",
+  "platform_presence",
+  "connected_platforms",
+  "platform_registry",
+  "channel",
+  "channels",
+  "provider",
+  "service",
+  "fleet",
+  "partner",
+  "agency",
+  "tenant",
+  "organization",
+  "company",
+  "app",
+  "build",
+  "vehicle",
+  "service_bucket",
+  "runtime_profile",
+  "capability",
+]);
+
+const PERSON_DISPLAY_NAME_SIBLING_KEYS = [
+  "driverId",
+  "driver_id",
+  "driverSurname",
+  "driver_surname",
+  "passengerId",
+  "passenger_id",
+  "userId",
+  "user_id",
+  "registrationMaskedDisplay",
+  "registration_masked_display",
+  "credentialVersion",
+  "credential_version",
+  "registrationStatus",
+  "registration_status",
+  "emergencyContact",
+  "emergency_contact",
+  "bankAccount",
+  "bank_account",
+  "deviceBindings",
+  "device_bindings",
+  "phone",
+  "email",
+  "relationship",
+  "nationalId",
+  "national_id",
+  "licenseNumber",
+  "license_number",
+] as const;
+
+const NON_PERSON_DISPLAY_NAME_SIBLING_KEYS = [
+  "platformCode",
+  "platform_code",
+  "sourcePlatform",
+  "source_platform",
+  "platformId",
+  "platform_id",
+  "channelCode",
+  "channel_code",
+  "providerCode",
+  "provider_code",
+  "agencyId",
+  "agency_id",
+  "fleetId",
+  "fleet_id",
+  "partnerId",
+  "partner_id",
+  "tenantId",
+  "tenant_id",
+  "runtimeProfileCode",
+  "runtime_profile_code",
+  "slug",
+  "ownerAccount",
+  "eas_project_id",
+  "device_identifiers_recorded",
+  "bundleIdentifier",
+  "bundle_identifier",
+  "packageName",
+  "package_name",
+  "appId",
+  "app_id",
+] as const;
+
+function isNonPersonDisplayNameContext(
+  parentNormalizedKey: string | null,
+  containerObj: Record<string, unknown>,
+): boolean {
+  if (PERSON_DISPLAY_NAME_SIBLING_KEYS.some((hint) => hint in containerObj)) {
+    return false;
+  }
+  if (
+    parentNormalizedKey !== null &&
+    NON_PERSON_DISPLAY_NAME_PARENT_KEYS.has(parentNormalizedKey)
+  ) {
+    return true;
+  }
+  return NON_PERSON_DISPLAY_NAME_SIBLING_KEYS.some(
+    (hint) => hint in containerObj,
+  );
+}
+
 const INLINE_STRING_ONLY_ADDRESS_KEYS = new Set<string>([
   "pickup",
   "dropoff",
@@ -1179,6 +1288,9 @@ function isForbiddenSensitiveKeyInContext(
   }
   if (normalizedKey === "name") {
     return !isBuildMetadataNameContext(parentNormalizedKey, containerObj);
+  }
+  if (normalizedKey === "display_name") {
+    return !isNonPersonDisplayNameContext(parentNormalizedKey, containerObj);
   }
   return false;
 }
@@ -1314,6 +1426,7 @@ const SPACE_SEP_LATIN_UI_LABELS = [
   "encoded[\\s-]+polyline",
   "active[\\s-]+driver[\\s-]+names",
   "driver[\\s-]+names",
+  "driver[\\s-]+display[\\s-]+name",
 ].join("|");
 const SPACE_SEP_LATIN_UI_LABEL_PREFIX_BRANCH = `(?<![A-Za-z0-9_])(?:${SECRET_QUOTED_OPEN})?(?:${SPACE_SEP_LATIN_UI_LABELS})(?:${SECRET_QUOTED_CLOSE})?(?![A-Za-z0-9_])(?:${INLINE_HSPACE_CLASS}+(?:is|was|are|were)(?:${INLINE_HSPACE_CLASS}*[:=：＝]${INLINE_HSPACE_CLASS}*(?:\\r?\\n${INLINE_HSPACE_CLASS}*)?|${INLINE_HSPACE_CLASS}*\\r?\\n${INLINE_HSPACE_CLASS}*|${INLINE_HSPACE_CLASS}+)|${INLINE_HSPACE_CLASS}+)(?!(?:is|are|was|were|has|have|had|not|no|none|empty|redacted|masked|omitted|hidden|verified|confirmed|displayed|shown|checked|cleared|removed|untouched|protected|encrypted|and|or|to|from|in|on|at|for|with|only|observed|input|completed|recorded|logged|stored|saved|exposed)\\b|已(?:遮罩|隱藏|移除|清除|去識別|脫敏|保護|加密)|未(?:記錄|紀錄|保存|留存|顯示|輸出|暴露|包含)|不(?:記錄|紀錄|保存|留存|顯示|包含)|無(?:記錄|紀錄|外洩|洩漏))`;
 const QUOTED_LABELED_SECRET_PREFIX_GLOBAL_REGEX = new RegExp(
@@ -4146,20 +4259,26 @@ function extractPushTimestampValues(
   return Array.from(timestamps);
 }
 
+const PUSH_DELIVERED_AT_KEYS = [
+  "deliveredAt",
+  "delivered_at",
+  "delivered_at_utc",
+  "deliveredAtUtc",
+] as const;
+
+const PUSH_RECEIVED_AT_KEYS = [
+  "receivedAt",
+  "received_at",
+  "received_at_utc",
+  "receivedAtUtc",
+] as const;
+
 function extractPushDeliveredAtUs(value: unknown): bigint[] {
-  return extractPushTimestampValues(value, [
-    "deliveredAt",
-    "delivered_at",
-    "delivered_at_utc",
-  ]);
+  return extractPushTimestampValues(value, PUSH_DELIVERED_AT_KEYS);
 }
 
 function extractPushReceivedAtUs(value: unknown): bigint[] {
-  return extractPushTimestampValues(value, [
-    "receivedAt",
-    "received_at",
-    "received_at_utc",
-  ]);
+  return extractPushTimestampValues(value, PUSH_RECEIVED_AT_KEYS);
 }
 
 function isValidPhotoEntry(entry: unknown): boolean {
@@ -5202,6 +5321,7 @@ const SOS_UNIQUE_LIFECYCLE_STAGE_SET = new Set<string>(SOS_LIFECYCLE_STAGES);
 const SOS_UNIQUE_SINGLETON_TIMELINE_EVENT_SET = new Set<string>([
   ...SOS_LIFECYCLE_STAGES,
   "ops_alert_rendered",
+  "duty_alert_dispatched",
 ]);
 
 interface SosTimelineImmutableFact {
@@ -9874,10 +9994,12 @@ function inspectStructuredPayloadObject(
       }> = [];
       let dutyAckTimelineCount = 0;
       let opsAlertRenderedCount = 0;
+      let dutyAlertDispatchedCount = 0;
       const opsAlertRenderedAnchors: Array<{
         sosEventId: string;
         occUs: bigint;
-        incidentId: string | null;
+        recUs: bigint;
+        incidentId: string;
       }> = [];
       for (const preEntry of payload.timeline) {
         if (!isRecord(preEntry)) {
@@ -9889,34 +10011,72 @@ function inspectStructuredPayloadObject(
         if (preEvType !== "ops_alert_rendered") {
           continue;
         }
+        const preActorRaw = preEntry.actorType ?? preEntry.actor_type;
+        if (
+          preActorRaw !== undefined &&
+          (typeof preActorRaw !== "string" ||
+            preActorRaw.trim().toLowerCase() !== "ops")
+        ) {
+          continue;
+        }
         const preOccUs = parseUtcTimestampUs(
           preEntry.occurredAt ?? preEntry.occurred_at,
         );
-        if (preOccUs === null) {
+        const preRecUs = parseUtcTimestampUs(
+          preEntry.recordedAt ?? preEntry.recorded_at,
+        );
+        if (preOccUs === null || preRecUs === null) {
           continue;
         }
         const prePayload = isRecord(preEntry.payload) ? preEntry.payload : null;
+        if (prePayload === null) {
+          continue;
+        }
+        if (
+          "incidentId" in prePayload &&
+          "incident_id" in prePayload &&
+          prePayload.incidentId !== prePayload.incident_id
+        ) {
+          continue;
+        }
+        if (
+          "opsAlertRenderedAt" in prePayload &&
+          "ops_alert_rendered_at" in prePayload &&
+          prePayload.opsAlertRenderedAt !== prePayload.ops_alert_rendered_at
+        ) {
+          continue;
+        }
+        const rawPreRenderedAt =
+          prePayload.opsAlertRenderedAt ?? prePayload.ops_alert_rendered_at;
+        if (rawPreRenderedAt !== undefined) {
+          const prePayloadRenderedUs = parseUtcTimestampUs(rawPreRenderedAt);
+          if (prePayloadRenderedUs !== preOccUs) {
+            continue;
+          }
+        }
         const rawPreSosId =
           preEntry.sosEventId ??
           preEntry.sos_event_id ??
           preEntry.eventId ??
           preEntry.event_id ??
-          prePayload?.sosEventId ??
-          prePayload?.sos_event_id ??
+          prePayload.sosEventId ??
+          prePayload.sos_event_id ??
           expectedTaskRef;
         const preSosId =
           typeof rawPreSosId === "string" && rawPreSosId.trim() !== ""
             ? normalizeUuidRefForComparison(rawPreSosId.trim())
             : "";
-        const rawPreIncId = prePayload?.incidentId ?? prePayload?.incident_id;
-        const preIncId =
-          typeof rawPreIncId === "string" && rawPreIncId.trim() !== ""
-            ? rawPreIncId.trim()
-            : null;
+        const rawPreIncId = prePayload.incidentId ?? prePayload.incident_id;
+        if (
+          !isValidReferenceId(rawPreIncId, { allowSyntheticTaskPrefix: true })
+        ) {
+          continue;
+        }
         opsAlertRenderedAnchors.push({
           sosEventId: preSosId,
           occUs: preOccUs,
-          incidentId: preIncId,
+          recUs: preRecUs,
+          incidentId: rawPreIncId.trim(),
         });
       }
       for (const entry of payload.timeline) {
@@ -10072,39 +10232,36 @@ function inspectStructuredPayloadObject(
         if (
           evType === "duty_alert_dispatched" &&
           occUs !== null &&
+          nestedPayload !== null &&
           (!hasActorTypeField || normActorTypeVal === "system")
         ) {
           const hasConflictingRendered =
-            nestedPayload !== null &&
             "opsAlertRenderedAt" in nestedPayload &&
             "ops_alert_rendered_at" in nestedPayload &&
             nestedPayload.opsAlertRenderedAt !==
               nestedPayload.ops_alert_rendered_at;
           const hasConflictingIncident =
-            nestedPayload !== null &&
             "incidentId" in nestedPayload &&
             "incident_id" in nestedPayload &&
             nestedPayload.incidentId !== nestedPayload.incident_id;
           const rawDutyRenderedAt =
-            nestedPayload?.opsAlertRenderedAt ??
-            nestedPayload?.ops_alert_rendered_at;
-          const dutyRenderedUs =
-            rawDutyRenderedAt !== undefined
-              ? parseUtcTimestampUs(rawDutyRenderedAt)
-              : occUs;
+            nestedPayload.opsAlertRenderedAt ??
+            nestedPayload.ops_alert_rendered_at;
+          const dutyRenderedUs = parseUtcTimestampUs(rawDutyRenderedAt);
           const rawDutyInc =
-            nestedPayload?.incidentId ?? nestedPayload?.incident_id;
-          const dutyIncId =
-            typeof rawDutyInc === "string" && rawDutyInc.trim() !== ""
-              ? rawDutyInc.trim()
-              : null;
+            nestedPayload.incidentId ?? nestedPayload.incident_id;
+          const dutyIncId = isValidReferenceId(rawDutyInc, {
+            allowSyntheticTaskPrefix: true,
+          })
+            ? rawDutyInc.trim()
+            : null;
           const rawDutySosId =
             entry.sosEventId ??
             entry.sos_event_id ??
             entry.eventId ??
             entry.event_id ??
-            nestedPayload?.sosEventId ??
-            nestedPayload?.sos_event_id ??
+            nestedPayload.sosEventId ??
+            nestedPayload.sos_event_id ??
             expectedTaskRef;
           const dutySosId =
             typeof rawDutySosId === "string" && rawDutySosId.trim() !== ""
@@ -10113,15 +10270,15 @@ function inspectStructuredPayloadObject(
           if (
             !hasConflictingRendered &&
             !hasConflictingIncident &&
-            dutyRenderedUs === occUs
+            dutyRenderedUs !== null &&
+            dutyRenderedUs === occUs &&
+            dutyIncId !== null
           ) {
             isPairedDutyAlertDispatched = opsAlertRenderedAnchors.some(
               (anchor) =>
                 anchor.sosEventId === dutySosId &&
                 anchor.occUs === occUs &&
-                (anchor.incidentId === null ||
-                  dutyIncId === null ||
-                  anchor.incidentId === dutyIncId),
+                anchor.incidentId === dutyIncId,
             );
           }
         }
@@ -10142,6 +10299,7 @@ function inspectStructuredPayloadObject(
                 occUs < sosTimeline.ingestedUs))) ||
           (!isIndependentAttachmentEvent &&
             !isOpsAlertRenderedEvent &&
+            !isPairedDutyAlertDispatched &&
             eventUpdatedAtUs !== null &&
             occUs > eventUpdatedAtUs)
         ) {
@@ -10169,16 +10327,28 @@ function inspectStructuredPayloadObject(
             ? occUs > recUs + OPS_RENDER_RECEIPT_FUTURE_TOLERANCE_US
             : recUs < occUs) ||
           (isPairedDutyAlertDispatched &&
-            recUs < occUs &&
-            ((srvRecvUs !== null && recUs < srvRecvUs) ||
+            ((srvRecvUs !== null && (occUs < srvRecvUs || recUs < srvRecvUs)) ||
               (sosTimeline?.ingestedUs != null &&
-                recUs < sosTimeline.ingestedUs) ||
-              (fleetConfirmedUs !== null && recUs < fleetConfirmedUs)))
+                (occUs < sosTimeline.ingestedUs ||
+                  recUs < sosTimeline.ingestedUs)) ||
+              (fleetConfirmedUs !== null &&
+                (occUs < fleetConfirmedUs || recUs < fleetConfirmedUs)) ||
+              (eventUpdatedAtUs !== null && recUs > eventUpdatedAtUs) ||
+              (sosTimeline?.settledUs != null &&
+                recUs > sosTimeline.settledUs) ||
+              (ackAtUs !== null && recUs > ackAtUs) ||
+              (sosTimeline?.ackedUs != null && recUs > sosTimeline.ackedUs)))
         ) {
           return "sos_timeline_timestamp_invalid";
         }
         if (metaTsUs !== null && metaTsUs < recUs) {
           return "invalid_api_meta_timestamp";
+        }
+        if (evType === "duty_alert_dispatched") {
+          dutyAlertDispatchedCount += 1;
+          if (dutyAlertDispatchedCount > 1) {
+            return "sos_duplicate_duty_alert_dispatched";
+          }
         }
         if (isOpsAlertRenderedEvent) {
           opsAlertRenderedCount += 1;
@@ -11128,19 +11298,11 @@ function inspectStructuredPayloadObject(
       (k) => typeof payload[k] === "string" && payload[k]!.trim() !== "",
     );
     const hasPushDetail = "push_detail" in payload || "pushDetail" in payload;
-    const deliveredKeys = [
-      "deliveredAt",
-      "delivered_at",
-      "delivered_at_utc",
-    ] as const;
+    const deliveredKeys = PUSH_DELIVERED_AT_KEYS;
     const presentDelivered = deliveredKeys.filter(
       (k) => k in payload && payload[k] !== undefined,
     );
-    const receivedKeys = [
-      "receivedAt",
-      "received_at",
-      "received_at_utc",
-    ] as const;
+    const receivedKeys = PUSH_RECEIVED_AT_KEYS;
     const presentReceived = receivedKeys.filter(
       (k) => k in payload && payload[k] !== undefined,
     );
@@ -11672,10 +11834,8 @@ const EMBEDDED_PAYLOAD_KEYS_BY_SCENARIO: Record<
     "delivery_status",
     "pushStatus",
     "push_status",
-    "deliveredAt",
-    "delivered_at",
-    "receivedAt",
-    "received_at",
+    ...PUSH_DELIVERED_AT_KEYS,
+    ...PUSH_RECEIVED_AT_KEYS,
     "deviceReceiptObserved",
     "device_receipt_observed",
   ],
@@ -12065,6 +12225,11 @@ const BUSINESS_COMPARISON_EXCLUDED_BINDING_KEYS = new Set<string>([
   "status_code",
   "http_status",
   "http_status_code",
+  "request_id",
+  "timestamp",
+  "trace_id",
+  "correlation_id",
+  "x_request_id",
 ]);
 
 function isRedactedOrMaskedBusinessValue(value: unknown): boolean {
@@ -12166,27 +12331,54 @@ function stripNestedRedactedValuesForBusinessComparison(
   return out;
 }
 
-function stripBindingKeysForBusinessComparison(value: unknown): unknown {
+function buildCanonicalMetaValueMap(
+  metaObj?: Record<string, unknown> | null,
+): Map<string, string> {
+  const metaCanonicalValues = new Map<string, string>();
+  if (metaObj) {
+    for (const [mk, mv] of Object.entries(metaObj)) {
+      if (mv !== undefined) {
+        metaCanonicalValues.set(
+          canonicalizeKeyForComparison(mk),
+          stableStringifyCanonicalKeys(mv),
+        );
+      }
+    }
+  }
+  return metaCanonicalValues;
+}
+
+function stripBindingKeysForBusinessComparison(
+  value: unknown,
+  metaObj?: Record<string, unknown> | null,
+): unknown {
   if (!isRecord(value)) {
     return value;
   }
+  const metaCanonicalValues = buildCanonicalMetaValueMap(metaObj);
   const stripped: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value)) {
-    if (
-      v !== undefined &&
-      !isExcludedBusinessComparisonEntry(canonicalizeKeyForComparison(k), v)
-    ) {
-      const cleaned = stripNestedRedactedValuesForBusinessComparison(v);
-      if (
-        isRecord(v) &&
-        Object.keys(v).length > 0 &&
-        isRecord(cleaned) &&
-        Object.keys(cleaned).length === 0
-      ) {
-        continue;
-      }
-      stripped[k] = cleaned;
+    if (v === undefined) {
+      continue;
     }
+    const ck = canonicalizeKeyForComparison(k);
+    if (
+      isExcludedBusinessComparisonEntry(ck, v) ||
+      (metaCanonicalValues.has(ck) &&
+        metaCanonicalValues.get(ck) === stableStringifyCanonicalKeys(v))
+    ) {
+      continue;
+    }
+    const cleaned = stripNestedRedactedValuesForBusinessComparison(v);
+    if (
+      isRecord(v) &&
+      Object.keys(v).length > 0 &&
+      isRecord(cleaned) &&
+      Object.keys(cleaned).length === 0
+    ) {
+      continue;
+    }
+    stripped[k] = cleaned;
   }
   return Object.keys(stripped).length > 0 ? stripped : null;
 }
@@ -12233,7 +12425,10 @@ function extractComparableObservationPayloadAndMeta(
   }
   const rootObj = isRecord(obs.root) ? obs.root : null;
   const metaObj = rootObj && isRecord(rootObj.meta) ? rootObj.meta : null;
-  const businessPayload = stripBindingKeysForBusinessComparison(obs.payload);
+  const businessPayload = stripBindingKeysForBusinessComparison(
+    obs.payload,
+    metaObj,
+  );
   if (businessPayload === null) {
     return { valid: false, metaObj, businessPayload: null };
   }
@@ -12496,6 +12691,7 @@ function isSameStructuredClientServerContainerCopy(
   if (clientCanonicalKeys.size === 0) {
     return false;
   }
+  const srvMetaCanonicalValues = buildCanonicalMetaValueMap(srvMetaObj);
   const extractedBusiness: Record<string, unknown> = {};
   let hasNonWrapperBusinessKey = false;
   for (const [k, v] of Object.entries(container)) {
@@ -12507,7 +12703,9 @@ function isSameStructuredClientServerContainerCopy(
       ck === "meta" ||
       ck === "data" ||
       ck === "error" ||
-      isExcludedBusinessComparisonEntry(ck, v)
+      isExcludedBusinessComparisonEntry(ck, v) ||
+      (srvMetaCanonicalValues.has(ck) &&
+        srvMetaCanonicalValues.get(ck) === stableStringifyCanonicalKeys(v))
     ) {
       continue;
     }
@@ -14081,12 +14279,12 @@ function validateScenarioDetail(
           }
         };
         validatePushDetailTimestamps(
-          ["deliveredAt", "delivered_at", "delivered_at_utc"],
+          PUSH_DELIVERED_AT_KEYS,
           "delivered_at",
           ctx.expectedPushDeliveredAtUs,
         );
         validatePushDetailTimestamps(
-          ["receivedAt", "received_at", "received_at_utc"],
+          PUSH_RECEIVED_AT_KEYS,
           "received_at",
           ctx.expectedPushReceivedAtUs,
         );
@@ -18050,6 +18248,7 @@ export function evaluateLiveDriverEvidence(
         scenarioName === "push_notification_delivery" && pushDetailRec
           ? parseUtcTimestampUs(
               pushDetailRec.delivered_at_utc ??
+                pushDetailRec.deliveredAtUtc ??
                 pushDetailRec.delivered_at ??
                 pushDetailRec.deliveredAt,
             )
@@ -18058,6 +18257,7 @@ export function evaluateLiveDriverEvidence(
         scenarioName === "push_notification_delivery" && pushDetailRec
           ? parseUtcTimestampUs(
               pushDetailRec.received_at_utc ??
+                pushDetailRec.receivedAtUtc ??
                 pushDetailRec.received_at ??
                 pushDetailRec.receivedAt,
             )
@@ -21235,6 +21435,7 @@ export function evaluateLiveDriverEvidence(
                 if (isRecord(parsedArtifact.push_detail)) {
                   const attPushDeliveredUs = parseUtcTimestampUs(
                     parsedArtifact.push_detail.delivered_at_utc ??
+                      parsedArtifact.push_detail.deliveredAtUtc ??
                       parsedArtifact.push_detail.delivered_at ??
                       parsedArtifact.push_detail.deliveredAt,
                   );
@@ -21246,6 +21447,7 @@ export function evaluateLiveDriverEvidence(
                   }
                   const attPushReceivedUs = parseUtcTimestampUs(
                     parsedArtifact.push_detail.received_at_utc ??
+                      parsedArtifact.push_detail.receivedAtUtc ??
                       parsedArtifact.push_detail.received_at ??
                       parsedArtifact.push_detail.receivedAt,
                   );
@@ -21734,7 +21936,10 @@ export function evaluateLiveDriverEvidence(
                 ref.scenario === "push_notification_delivery" &&
                 isRecord(parsedArtifact.push_detail)
                   ? parseUtcTimestampUs(
-                      parsedArtifact.push_detail.delivered_at_utc,
+                      parsedArtifact.push_detail.delivered_at_utc ??
+                        parsedArtifact.push_detail.deliveredAtUtc ??
+                        parsedArtifact.push_detail.delivered_at ??
+                        parsedArtifact.push_detail.deliveredAt,
                     )
                   : null;
               const pushReadbackAfterDelivery =
@@ -22712,14 +22917,29 @@ export function evaluateLiveDriverEvidence(
             (typeof timelineSosObs)[number],
             boolean
           >();
+          const alertSingletonsByObs = new Map<
+            (typeof timelineSosObs)[number],
+            Map<string, SosTimelineImmutableFact>
+          >();
           for (const obs of timelineSosObs) {
             const perAtt = new Map<string, SosTimelineImmutableFact[]>();
             const mentionedAttKeys = new Set<string>();
             const uploadedAttKeys = new Set<string>();
+            const alertSingletons = new Map<string, SosTimelineImmutableFact>();
             let hasIncidentCreated = false;
             for (const fact of obs.timelineFacts) {
               if (fact.eventType === "incident_created") {
                 hasIncidentCreated = true;
+              }
+              if (
+                fact.eventType === "ops_alert_rendered" ||
+                fact.eventType === "duty_alert_dispatched"
+              ) {
+                const evKey =
+                  fact.normalizedSosEventId ??
+                  obs.primarySosEventId ??
+                  fallbackSosEventKey;
+                alertSingletons.set(`${evKey}:${fact.eventType}`, fact);
               }
               if (
                 fact.attachmentId === null ||
@@ -22765,6 +22985,7 @@ export function evaluateLiveDriverEvidence(
             mentionedAttKeysByObs.set(obs, mentionedAttKeys);
             uploadedAttKeysByObs.set(obs, uploadedAttKeys);
             isFullTimelineByObs.set(obs, hasIncidentCreated);
+            alertSingletonsByObs.set(obs, alertSingletons);
           }
           const fullTimelineObs = timelineSosObs.filter(
             (obs) => isFullTimelineByObs.get(obs) === true,
@@ -22773,6 +22994,7 @@ export function evaluateLiveDriverEvidence(
             for (const obsA of fullTimelineObs) {
               const mentionedA = mentionedAttKeysByObs.get(obsA)!;
               const uploadedA = uploadedAttKeysByObs.get(obsA)!;
+              const alertsA = alertSingletonsByObs.get(obsA)!;
               const evPrefixA = `${obsA.primarySosEventId ?? fallbackSosEventKey}:`;
               for (const obsB of fullTimelineObs) {
                 if (obsA === obsB) {
@@ -22780,6 +23002,7 @@ export function evaluateLiveDriverEvidence(
                 }
                 const mentionedB = mentionedAttKeysByObs.get(obsB)!;
                 const uploadedB = uploadedAttKeysByObs.get(obsB)!;
+                const alertsB = alertSingletonsByObs.get(obsB)!;
                 const evPrefixB = `${obsB.primarySosEventId ?? fallbackSosEventKey}:`;
                 let missingFromB = false;
                 for (const key of mentionedA) {
@@ -22796,23 +23019,45 @@ export function evaluateLiveDriverEvidence(
                     }
                   }
                 }
-                if (!missingFromB) {
-                  continue;
-                }
-                let missingFromA = false;
-                for (const key of mentionedB) {
-                  if (key.startsWith(evPrefixA) && !mentionedA.has(key)) {
-                    missingFromA = true;
+                if (missingFromB) {
+                  let missingFromA = false;
+                  for (const key of mentionedB) {
+                    if (key.startsWith(evPrefixA) && !mentionedA.has(key)) {
+                      missingFromA = true;
+                      break;
+                    }
+                  }
+                  const bAtOrAfterA =
+                    obsA.readbackTsUs !== null &&
+                    obsB.readbackTsUs !== null &&
+                    obsB.readbackTsUs >= obsA.readbackTsUs;
+                  if (bAtOrAfterA || missingFromA) {
+                    hasTimelineReplayConflict = true;
                     break;
                   }
                 }
-                const bAtOrAfterA =
-                  obsA.readbackTsUs !== null &&
-                  obsB.readbackTsUs !== null &&
-                  obsB.readbackTsUs >= obsA.readbackTsUs;
-                if (bAtOrAfterA || missingFromA) {
-                  hasTimelineReplayConflict = true;
-                  break;
+                if (evPrefixA === evPrefixB) {
+                  for (const [alertKey, factA] of alertsA.entries()) {
+                    if (!alertsB.has(alertKey)) {
+                      const bAtOrAfterA =
+                        obsA.readbackTsUs !== null &&
+                        obsB.readbackTsUs !== null &&
+                        obsB.readbackTsUs >= obsA.readbackTsUs;
+                      const bAfterMissingRec =
+                        factA.recordedAtUs !== null &&
+                        ((obsB.readbackTsUs !== null &&
+                          obsB.readbackTsUs > factA.recordedAtUs) ||
+                          (obsB.maxTimelineRecUs !== null &&
+                            obsB.maxTimelineRecUs > factA.recordedAtUs));
+                      if (bAtOrAfterA || bAfterMissingRec) {
+                        hasTimelineReplayConflict = true;
+                        break;
+                      }
+                    }
+                  }
+                  if (hasTimelineReplayConflict) {
+                    break;
+                  }
                 }
               }
               if (hasTimelineReplayConflict) {
