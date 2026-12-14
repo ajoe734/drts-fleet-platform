@@ -724,9 +724,11 @@ class DiskGuardTests(unittest.TestCase):
                 return mock.patch.object(subprocess, "run", side_effect=run_git)
 
             untracked = ("ls-files", "--others", "--exclude-standard", "-z")
+            staged = ("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z")
             for error, failure in (
                 ("git-diff-cached.patch", fail_git_command("diff", "--cached", "--binary", "--full-index")),
                 ("--name-only", fail_git_command("diff", "--name-only", "-z")),
+                ("--raw", fail_git_command(*staged, skip=1)),
                 ("copy failed", mock.patch.object(
                     worktree_maintenance.shutil, "copy2", side_effect=OSError("copy failed"),
                 )),
@@ -735,6 +737,7 @@ class DiskGuardTests(unittest.TestCase):
                 ("ls-files", fail_git_command(*untracked, skip=1)),
                 ("incomplete", fail_git_command(*untracked, skip=1, partial=(b"scratch", b""))),
                 ("unreadable", fail_git_command(*untracked, skip=1, partial=(b"scratch\0", b"warning: unreadable"))),
+                ("size unavailable", mock.patch.object(os.path, "getsize", side_effect=OSError("size unavailable"))),
             ):
                 with self.subTest(error=error), failure:
                     outcome = worktree_maintenance._cleanup_registered_worktree(root, dirty, settings)
