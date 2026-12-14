@@ -296,7 +296,7 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
     const e = fixture();
     const cancel = e.receipts.find((r) => r.action === "cancel")!;
     const completion = e.receipts.find((r) => r.action === "complete")!;
-    completion.providerEventRef = cancel.providerEventRef;
+    completion.providerEventRef = cancel.providerEventRef!;
     e.cases[2]!.receiptIndexes.push(completion.index);
     expect(codes(e)).toEqual(
       expect.arrayContaining([
