@@ -76,7 +76,11 @@ describe("C046: Incident Matching Suppression & Service Recovery (SR-QA-CALL-001
         relatedDriverId: "drv-qa-c046-02",
       });
 
-      const originalExpiry = new Date(incident.matchingSuppression!.expiresAt).getTime();
+      const originalExpiresAt = incident.matchingSuppression?.expiresAt;
+      if (!originalExpiresAt) {
+        throw new Error("Expected incident matchingSuppression.expiresAt");
+      }
+      const originalExpiry = new Date(originalExpiresAt).getTime();
 
       // Extend suppression by 48 hours
       const extended = incidentService.extendMatchingSuppression(
@@ -89,7 +93,11 @@ describe("C046: Incident Matching Suppression & Service Recovery (SR-QA-CALL-001
         "req-extend-01",
       );
 
-      const newExpiry = new Date(extended.matchingSuppression!.expiresAt).getTime();
+      const extendedExpiresAt = extended.matchingSuppression?.expiresAt;
+      if (!extendedExpiresAt) {
+        throw new Error("Expected extended matchingSuppression.expiresAt");
+      }
+      const newExpiry = new Date(extendedExpiresAt).getTime();
       expect(newExpiry).toBeGreaterThan(originalExpiry);
 
       // Timeline entry verification

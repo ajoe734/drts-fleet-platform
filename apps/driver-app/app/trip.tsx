@@ -2329,6 +2329,7 @@ export default function TripScreen() {
       let resolvedOwnedTask = selectedOwnedTask;
       if (
         resolvedOwnedTask &&
+        (!matchedView || unifiedReadError !== null) &&
         !Array.isArray(resolvedOwnedTask.availableActions) &&
         !Array.isArray(matchedView?.availableActions)
       ) {

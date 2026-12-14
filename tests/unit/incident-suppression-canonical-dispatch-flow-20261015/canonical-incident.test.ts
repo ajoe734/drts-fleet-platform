@@ -222,9 +222,12 @@ describe("ordinary required ACK, restore and original TTL", () => {
         title: "Second active incident",
       })
     ).data;
+    const firstExpiresAt = first.matchingSuppression?.expiresAt;
+    if (!firstExpiresAt) {
+      throw new Error("Expected first matchingSuppression.expiresAt");
+    }
     expect(
-      Date.parse(first.matchingSuppression!.expiresAt) -
-        Date.parse(first.createdAt),
+      Date.parse(firstExpiresAt) - Date.parse(first.createdAt),
     ).toBe(24 * 3600000);
     const replica = setup(db);
     await replica.incident.onModuleInit();
@@ -298,11 +301,15 @@ describe("ordinary required ACK, restore and original TTL", () => {
         identity,
       )
     ).data;
+    const secondExpiresAt = second.matchingSuppression?.expiresAt;
+    const extendedExpiresAt = extended.matchingSuppression?.expiresAt;
+    if (!secondExpiresAt || !extendedExpiresAt) {
+      throw new Error("Expected second and extended matchingSuppression.expiresAt");
+    }
     expect(
-      Date.parse(extended.matchingSuppression!.expiresAt) -
-        Date.parse(second.matchingSuppression!.expiresAt),
+      Date.parse(extendedExpiresAt) - Date.parse(secondExpiresAt),
     ).toBe(3600000);
-    vi.setSystemTime(new Date(second.matchingSuppression!.expiresAt));
+    vi.setSystemTime(new Date(secondExpiresAt));
     await replica.registry.prepareMatchingSuppressions(command.relatedDriverId);
     expect(
       replica.registry.getDriverAvailability(
@@ -310,7 +317,7 @@ describe("ordinary required ACK, restore and original TTL", () => {
         "business_dispatch",
       ),
     ).toBe(false);
-    vi.setSystemTime(new Date(extended.matchingSuppression!.expiresAt));
+    vi.setSystemTime(new Date(extendedExpiresAt));
     await replica.registry.prepareMatchingSuppressions(command.relatedDriverId);
     expect(
       replica.registry.getDriverAvailability(
@@ -1766,7 +1773,6 @@ describe("R5-A scoped matching suppression across OwnedMobilityService & Vehicle
     const rejectResult = await execController.rejectDriverTask(
       execAssignment.taskId,
       {
-        rejectedAt: "2026-12-14T08:33:00.000Z",
         reasonCode: "driver_unavailable",
       },
       driverIdentity,
@@ -1855,7 +1861,7 @@ describe("R5-A scoped matching suppression across OwnedMobilityService & Vehicle
     });
     const origQuery = midRead.db.query.bind(midRead.db);
     vi.spyOn(midRead.db, "query").mockImplementation(
-      async (text: string, params?: unknown[]) => {
+      async (text: string, params?: readonly unknown[]) => {
         if (text.includes("FROM ops.phase1_driver_matching_suppressions")) {
           suppressionQueryCount += 1;
           if (suppressionQueryCount === 2) {
@@ -1878,7 +1884,6 @@ describe("R5-A scoped matching suppression across OwnedMobilityService & Vehicle
     const rejectResp = await midController.rejectDriverTask(
       midAssignment.taskId,
       {
-        rejectedAt: "2026-12-14T08:40:05.000Z",
         reasonCode: "driver_unavailable",
       },
       driverIdentity,
@@ -2011,7 +2016,6 @@ describe("R5-A scoped matching suppression across OwnedMobilityService & Vehicle
       ownedController.rejectDriverTask(
         mirrorAssignment.taskId,
         {
-          rejectedAt: "2026-12-14T08:50:01.000Z",
           reasonCode: "driver_unavailable",
         },
         driverIdentity,
