@@ -23920,6 +23920,1172 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         }
       }, 60_000);
     });
+
+    describe("Round-31 Codex review remediations", () => {
+      const snakeToCamelR31 = (key: string): string =>
+        key.replace(/_([a-z])/g, (_m, letter: string) => letter.toUpperCase());
+
+      const deepToCamelCaseR31 = (value: unknown): unknown => {
+        if (Array.isArray(value)) {
+          return value.map((item) => deepToCamelCaseR31(item));
+        }
+        if (value && typeof value === "object") {
+          return Object.fromEntries(
+            Object.entries(value).map(([key, nestedValue]) => [
+              snakeToCamelR31(key),
+              deepToCamelCaseR31(nestedValue),
+            ]),
+          );
+        }
+        return value;
+      };
+
+      const attachLoginBindingsR31 = (b: DriverLiveEvidenceBundleInput) => {
+        b.scenarios[2]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            loginPayload,
+            "REQ-R31-AUTH-AND",
+            "2026-12-13T10:11:40Z",
+          ),
+        );
+        b.scenarios[3]!.observed_server_or_recipient = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            {
+              ...loginPayload,
+              driverId: "TEST-DRIVER-02",
+              deviceId: "TEST-DEVICE-B",
+              bindingId: "TEST-BIND-IOS-01",
+              issuedAt: "2026-12-13T10:26:25Z",
+            },
+            "REQ-R31-AUTH-IOS",
+            "2026-12-13T10:26:40Z",
+          ),
+        );
+      };
+
+      const pushU_R31: Record<string, unknown> = {
+        pushEventId: "PUSH-ANDROID-001",
+        serverEventCorrelated: true,
+        deviceReceiptObserved: true,
+        driverId: loginPayload.driverId,
+        deviceId: loginPayload.deviceId,
+        bindingId: loginPayload.bindingId,
+        deliveryStatus: "delivered",
+        deliveredAt: "2026-12-13T10:18:05Z",
+        receivedAt: "2026-12-13T10:18:15Z",
+      };
+
+      it("1. strips scenario window, outcome, and empty note/notes in same-scenario copy checks while preserving business differences and fresh-provenance rereads", () => {
+        const fixtures = [
+          {
+            idx: 2,
+            detailKey: "auth_keyboard_detail" as const,
+            payload: loginPayload as Record<string, unknown>,
+            origUuid: "31111111-1111-4111-8111-111111111102",
+            newUuid: "42222222-2222-4222-8222-222222222202",
+            ts: "2026-12-13T10:11:40Z",
+            earlierTs: "2026-12-13T10:11:39Z",
+            needsLogin: false,
+            extraBusiness: { notes: ["verified login session"] },
+          },
+          {
+            idx: 4,
+            detailKey: "navigation_detail" as const,
+            payload: taskEnvelopePayload as Record<string, unknown>,
+            origUuid: "31111111-1111-4111-8111-111111111104",
+            newUuid: "42222222-2222-4222-8222-222222222204",
+            ts: "2026-12-13T10:12:40Z",
+            earlierTs: "2026-12-13T10:12:39Z",
+            needsLogin: false,
+            extraBusiness: { notes: ["verified gate arrival"] },
+          },
+          {
+            idx: 6,
+            detailKey: "proof_detail" as const,
+            payload: makeRichOrderTask().task as Record<string, unknown>,
+            origUuid: "31111111-1111-4111-8111-111111111106",
+            newUuid: "42222222-2222-4222-8222-222222222206",
+            ts: "2026-12-13T10:13:40Z",
+            earlierTs: "2026-12-13T10:13:39Z",
+            needsLogin: false,
+            extraBusiness: { notes: ["verified proof photo"] },
+          },
+          {
+            idx: 16,
+            detailKey: "push_detail" as const,
+            payload: pushU_R31,
+            origUuid: "31111111-1111-4111-8111-111111111116",
+            newUuid: "42222222-2222-4222-8222-222222222216",
+            ts: "2026-12-13T10:18:25Z",
+            earlierTs: "2026-12-13T10:18:24Z",
+            needsLogin: true,
+            extraBusiness: { notes: ["verified push banner"] },
+          },
+          {
+            idx: 18,
+            detailKey: "sos_detail" as const,
+            payload: makeReconciledOpsSos() as unknown as Record<
+              string,
+              unknown
+            >,
+            origUuid: "31111111-1111-4111-8111-111111111118",
+            newUuid: "42222222-2222-4222-8222-222222222218",
+            ts: "2026-12-13T10:19:44Z",
+            earlierTs: "2026-12-13T10:19:43Z",
+            needsLogin: false,
+            extraBusiness: { notes: ["verified ops ack"] },
+          },
+        ] as const;
+
+        const placeSecond = (
+          idx: number,
+          detailKey: string,
+          placement: "obs" | "row_root" | "att_root" | "sr" | "detail",
+          clientStr: string,
+          secondObj: Record<string, unknown>,
+          needsLogin: boolean,
+        ) =>
+          runRound9Case(
+            (b) => {
+              if (needsLogin) {
+                attachLoginBindingsR31(b);
+              }
+              b.scenarios[idx]!.observed_client = clientStr;
+              if (placement === "obs") {
+                b.scenarios[idx]!.observed_server_or_recipient =
+                  JSON.stringify(secondObj);
+              } else if (placement === "row_root") {
+                Object.assign(b.scenarios[idx]!, secondObj);
+              } else if (placement === "detail") {
+                Object.assign(
+                  (b.scenarios[idx] as unknown as Record<string, unknown>)[
+                    detailKey
+                  ] as Record<string, unknown>,
+                  secondObj,
+                );
+              }
+            },
+            (attIdx, attPayload) => {
+              if (attIdx !== idx) {
+                return false;
+              }
+              if (placement === "att_root") {
+                Object.assign(attPayload, secondObj);
+                return true;
+              }
+              if (placement === "sr") {
+                Object.assign(
+                  attPayload.server_readback as Record<string, unknown>,
+                  secondObj,
+                );
+                return true;
+              }
+              return false;
+            },
+          );
+
+        const placements = [
+          "obs",
+          "row_root",
+          "att_root",
+          "sr",
+          "detail",
+        ] as const;
+
+        for (const fix of fixtures) {
+          const baseEnv = toSnakeCaseApiEnvelope(
+            fix.payload,
+            fix.origUuid,
+            fix.ts,
+          );
+          const clientDataStr = JSON.stringify(
+            deepToCamelCaseR31(baseEnv.data),
+          );
+          const baseBundle = makeValidBundle();
+          const rowRef = baseBundle.scenarios[fix.idx]!;
+
+          // Negative 1: UTC_start or empty notes=[] inside B.data across all 5 placements (50 cases)
+          for (const extraData of [
+            { UTC_start: rowRef.UTC_start },
+            { notes: [] },
+          ] as const) {
+            const mutatedEnv = {
+              ...baseEnv,
+              data: {
+                ...(baseEnv.data as Record<string, unknown>),
+                ...extraData,
+              },
+            };
+            for (const placement of placements) {
+              const negRes = placeSecond(
+                fix.idx,
+                fix.detailKey,
+                placement,
+                clientDataStr,
+                mutatedEnv,
+                fix.needsLogin,
+              );
+              expect(negRes.passed).toBe(false);
+              expect(negRes.liveAcceptanceEligible).toBe(false);
+              expect(negRes.canAutoRecordAcceptance).toBe(false);
+              expect(negRes.errors.map((e) => e.code)).toContain(
+                "REUSED_SCENARIO_OBSERVATION",
+              );
+            }
+          }
+
+          // Negative 2: UTC_end, outcome, or empty note="" in obs
+          for (const extraObsData of [
+            { UTC_end: rowRef.UTC_end },
+            { outcome: rowRef.outcome },
+            { note: "" },
+          ] as const) {
+            const mutatedObsEnv = {
+              ...baseEnv,
+              data: {
+                ...(baseEnv.data as Record<string, unknown>),
+                ...extraObsData,
+              },
+            };
+            const negObsRes = placeSecond(
+              fix.idx,
+              fix.detailKey,
+              "obs",
+              clientDataStr,
+              mutatedObsEnv,
+              fix.needsLogin,
+            );
+            expect(negObsRes.passed).toBe(false);
+            expect(negObsRes.liveAcceptanceEligible).toBe(false);
+            expect(negObsRes.canAutoRecordAcceptance).toBe(false);
+            expect(negObsRes.errors.map((e) => e.code)).toContain(
+              "REUSED_SCENARIO_OBSERVATION",
+            );
+          }
+
+          // Positive 1: non-empty business difference in notes passes
+          const posBusinessEnv = {
+            ...baseEnv,
+            data: {
+              ...(baseEnv.data as Record<string, unknown>),
+              ...fix.extraBusiness,
+            },
+          };
+          const posBusinessRes = placeSecond(
+            fix.idx,
+            fix.detailKey,
+            "obs",
+            clientDataStr,
+            posBusinessEnv,
+            fix.needsLogin,
+          );
+          expect(posBusinessRes.errors).toEqual([]);
+          expect(posBusinessRes.unverifiedItems).toEqual([]);
+          expect(posBusinessRes.passed).toBe(true);
+
+          // Negative 3 & Positive 2: client = C(B), B 1s earlier with redacted request_id (25 fail) vs fresh UUID (25 pass)
+          const clientEnvStr = JSON.stringify(deepToCamelCaseR31(baseEnv));
+          const redactedReqEnv = {
+            ...baseEnv,
+            meta: {
+              request_id: "[REDACTED]",
+              timestamp: fix.earlierTs,
+            },
+          };
+          const freshUuidEnv = {
+            ...baseEnv,
+            meta: {
+              request_id: fix.newUuid,
+              timestamp: fix.earlierTs,
+            },
+          };
+          for (const placement of placements) {
+            const negRedactedReq = placeSecond(
+              fix.idx,
+              fix.detailKey,
+              placement,
+              clientEnvStr,
+              redactedReqEnv,
+              fix.needsLogin,
+            );
+            expect(negRedactedReq.passed).toBe(false);
+            expect(negRedactedReq.liveAcceptanceEligible).toBe(false);
+            expect(negRedactedReq.canAutoRecordAcceptance).toBe(false);
+            expect(negRedactedReq.errors.length).toBeGreaterThan(0);
+
+            const posFreshUuid = placeSecond(
+              fix.idx,
+              fix.detailKey,
+              placement,
+              clientEnvStr,
+              freshUuidEnv,
+              fix.needsLogin,
+            );
+            expect(posFreshUuid.errors).toEqual([]);
+            expect(posFreshUuid.unverifiedItems).toEqual([]);
+            expect(posFreshUuid.passed).toBe(true);
+          }
+        }
+
+        // Positive 3: cross-scenario same-order reread ([8] & [10]) preserved
+        const posCrossOrder = runRound9Case((b) => {
+          const env8 = toSnakeCaseApiEnvelope(
+            taskEnvelopePayload,
+            "55555555-5555-4555-8555-555555555508",
+            "2026-12-13T10:14:40Z",
+          );
+          const env10 = toSnakeCaseApiEnvelope(
+            taskEnvelopePayload,
+            "55555555-5555-4555-8555-555555555510",
+            "2026-12-13T10:15:40Z",
+          );
+          b.scenarios[8]!.observed_server_or_recipient = JSON.stringify(env8);
+          b.scenarios[10]!.observed_server_or_recipient = JSON.stringify(env10);
+        });
+        expect(posCrossOrder.errors).toEqual([]);
+        expect(posCrossOrder.unverifiedItems).toEqual([]);
+        expect(posCrossOrder.passed).toBe(true);
+      }, 90_000);
+
+      it("2. detects and redacts enterprise trip receipt passenger lines across observations, notes, and unverified declarations while preserving [REDACTED]", () => {
+        const passengerReceiptSamples = [
+          "乘客 / Passenger: TEST-PERSON-001",
+          "乘客：TEST-PERSON-001",
+        ] as const;
+
+        for (const sample of passengerReceiptSamples) {
+          const negClient = runRound9Case((b) => {
+            b.scenarios[4]!.observed_client = `${b.scenarios[4]!.observed_client}\n${sample}`;
+          });
+          expect(negClient.passed).toBe(false);
+          expect(negClient.liveAcceptanceEligible).toBe(false);
+          expect(negClient.canAutoRecordAcceptance).toBe(false);
+          expect(negClient.errors.map((e) => e.code)).toContain(
+            "SENSITIVE_DATA_LEAK",
+          );
+          expect(negClient.sensitiveLeaks.length).toBeGreaterThan(0);
+
+          const negNote = runRound9Case(undefined, (attIdx, attPayload) => {
+            if (attIdx !== 4) {
+              return false;
+            }
+            attPayload.note = sample;
+            return true;
+          });
+          expect(negNote.passed).toBe(false);
+          expect(negNote.liveAcceptanceEligible).toBe(false);
+          expect(negNote.canAutoRecordAcceptance).toBe(false);
+          expect(negNote.errors.map((e) => e.code)).toContain(
+            "SENSITIVE_DATA_LEAK",
+          );
+          expect(negNote.sensitiveLeaks.length).toBeGreaterThan(0);
+
+          const redactedText = redactDriverEvidenceText(sample);
+          expect(redactedText).toContain("[REDACTED]");
+          expect(redactedText).not.toContain("TEST-PERSON-001");
+
+          const redactedNoteJson = JSON.stringify(
+            redactDriverEvidenceObject({ note: sample }),
+          );
+          expect(redactedNoteJson).toContain("[REDACTED]");
+          expect(redactedNoteJson).not.toContain("TEST-PERSON-001");
+
+          const declLeak = runRound9Case((b) => {
+            b.unverifiedDeclarations = [
+              {
+                gate: "bundle",
+                path: "$",
+                code: "NO_PROOF",
+                blocksLiveAcceptance: true,
+                message: sample,
+              },
+            ];
+          });
+          expect(declLeak.passed).toBe(false);
+          expect(declLeak.liveAcceptanceEligible).toBe(false);
+          expect(declLeak.canAutoRecordAcceptance).toBe(false);
+          expect(JSON.stringify(declLeak.errors)).not.toContain(
+            "TEST-PERSON-001",
+          );
+          expect(JSON.stringify(declLeak.unverifiedItems)).not.toContain(
+            "TEST-PERSON-001",
+          );
+          expect(formatEvaluationFailureSummary(declLeak)).not.toContain(
+            "TEST-PERSON-001",
+          );
+        }
+
+        // Positive guardrails: [REDACTED] passenger lines and structured passenger object pass
+        for (const redactedSample of [
+          "乘客 / Passenger: [REDACTED]",
+          "乘客：[REDACTED]",
+        ] as const) {
+          const posClient = runRound9Case((b) => {
+            b.scenarios[4]!.observed_client = `${b.scenarios[4]!.observed_client}\n${redactedSample}`;
+          });
+          expect(posClient.sensitiveLeaks).toEqual([]);
+          expect(posClient.errors).toEqual([]);
+          expect(posClient.passed).toBe(true);
+
+          const posNote = runRound9Case(undefined, (attIdx, attPayload) => {
+            if (attIdx !== 4) {
+              return false;
+            }
+            attPayload.note = redactedSample;
+            return true;
+          });
+          expect(posNote.sensitiveLeaks).toEqual([]);
+          expect(posNote.errors).toEqual([]);
+          expect(posNote.passed).toBe(true);
+        }
+
+        const posPassengerObj = runRound9Case(
+          undefined,
+          (attIdx, attPayload) => {
+            if (attIdx !== 4) {
+              return false;
+            }
+            attPayload.passenger = { name: "[REDACTED]" };
+            return true;
+          },
+        );
+        expect(posPassengerObj.sensitiveLeaks).toEqual([]);
+        expect(posPassengerObj.errors).toEqual([]);
+        expect(posPassengerObj.passed).toBe(true);
+      }, 60_000);
+
+      it("3. enforces SOS recipient_ref across envelope root, meta, and timeline duty_acknowledged.payload and rejects explicit HTTP error status_code", () => {
+        const recipientAliases = [
+          "recipient_ref",
+          "recipientRef",
+          "isolated_recipient_ref",
+          "isolatedRecipientRef",
+        ] as const;
+
+        const placeSosRecipientCase = (
+          obsField: "observed_client" | "observed_server_or_recipient",
+          location: "root" | "meta" | "ack_payload" | "data" | "data_event",
+          alias: (typeof recipientAliases)[number],
+          refValue: string,
+        ) => {
+          const sosData = makeReconciledOpsSos();
+          if (location === "ack_payload") {
+            const ackEntry = (
+              sosData.timeline as Array<Record<string, unknown>>
+            ).find((t) => t.eventType === "duty_acknowledged")!;
+            (ackEntry.payload as Record<string, unknown>)[alias] = refValue;
+          } else if (location === "data") {
+            (sosData as Record<string, unknown>)[alias] = refValue;
+          } else if (location === "data_event") {
+            (sosData.event as Record<string, unknown>)[alias] = refValue;
+          }
+          const env = toSnakeCaseApiEnvelope(
+            sosData,
+            `REQ-R31-RECIP-${obsField}-${location}-${alias}`,
+            "2026-12-13T10:19:44Z",
+          );
+          if (location === "root") {
+            env[alias] = refValue;
+          } else if (location === "meta") {
+            (env.meta as Record<string, unknown>)[alias] = refValue;
+          }
+          return runRound9Case((b) => {
+            b.scenarios[18]![obsField] = JSON.stringify(env);
+          });
+        };
+
+        // Negatives: wrong recipient in root / meta / duty_acknowledged.payload across client & obs (24 cases)
+        for (const obsField of [
+          "observed_client",
+          "observed_server_or_recipient",
+        ] as const) {
+          for (const location of ["root", "meta", "ack_payload"] as const) {
+            for (const alias of recipientAliases) {
+              const negRecip = placeSosRecipientCase(
+                obsField,
+                location,
+                alias,
+                "ISOLATED-SOS-DISPATCH-TEST-02",
+              );
+              expect(negRecip.passed).toBe(false);
+              expect(negRecip.liveAcceptanceEligible).toBe(false);
+              expect(negRecip.canAutoRecordAcceptance).toBe(false);
+              expect(negRecip.errors.length).toBeGreaterThan(0);
+            }
+          }
+
+          // Positives: authorized recipient ...-01 in all 5 locations (40 cases)
+          for (const location of [
+            "root",
+            "meta",
+            "ack_payload",
+            "data",
+            "data_event",
+          ] as const) {
+            for (const alias of recipientAliases) {
+              const posRecip = placeSosRecipientCase(
+                obsField,
+                location,
+                alias,
+                "ISOLATED-SOS-DISPATCH-TEST-01",
+              );
+              expect(posRecip.errors).toEqual([]);
+              expect(posRecip.unverifiedItems).toEqual([]);
+              expect(posRecip.passed).toBe(true);
+            }
+          }
+        }
+
+        // HTTP status_code error rejection across [2,4,6,16,18] in client & obs (20 cases)
+        const httpFixtures = [
+          {
+            idx: 2,
+            payload: loginPayload as Record<string, unknown>,
+            ts: "2026-12-13T10:11:40Z",
+            reqId: "REQ-R31-HTTP-2",
+            isAuth: true,
+          },
+          {
+            idx: 4,
+            payload: taskEnvelopePayload as Record<string, unknown>,
+            ts: "2026-12-13T10:12:40Z",
+            reqId: "REQ-R31-HTTP-4",
+            isAuth: false,
+          },
+          {
+            idx: 6,
+            payload: makeRichOrderTask().task as Record<string, unknown>,
+            ts: "2026-12-13T10:13:40Z",
+            reqId: "REQ-R31-HTTP-6",
+            isAuth: false,
+          },
+          {
+            idx: 16,
+            payload: pushU_R31,
+            ts: "2026-12-13T10:18:25Z",
+            reqId: "REQ-R31-HTTP-16",
+            isAuth: false,
+          },
+          {
+            idx: 18,
+            payload: makeReconciledOpsSos() as unknown as Record<
+              string,
+              unknown
+            >,
+            ts: "2026-12-13T10:19:44Z",
+            reqId: "REQ-R31-HTTP-18",
+            isAuth: false,
+          },
+        ] as const;
+
+        for (const fix of httpFixtures) {
+          const baseEnv = toSnakeCaseApiEnvelope(
+            fix.payload,
+            fix.reqId,
+            fix.ts,
+          );
+          const setupBindings = (b: DriverLiveEvidenceBundleInput) => {
+            if (fix.isAuth) {
+              b.scenarios[4]!.observed_server_or_recipient = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  taskEnvelopePayload,
+                  "REQ-R31-HTTP-TASK",
+                  "2026-12-13T10:12:40Z",
+                ),
+              );
+            } else {
+              attachLoginBindingsR31(b);
+            }
+          };
+
+          for (const obsField of [
+            "observed_client",
+            "observed_server_or_recipient",
+          ] as const) {
+            for (const errPatch of [
+              { status_code: 500 },
+              { statusCode: 404 },
+            ] as const) {
+              const negHttp = runRound9Case((b) => {
+                setupBindings(b);
+                b.scenarios[fix.idx]![obsField] = JSON.stringify({
+                  ...baseEnv,
+                  ...errPatch,
+                });
+              });
+              expect(negHttp.passed).toBe(false);
+              expect(negHttp.liveAcceptanceEligible).toBe(false);
+              expect(negHttp.canAutoRecordAcceptance).toBe(false);
+              expect(negHttp.errors.length).toBeGreaterThan(0);
+            }
+
+            // Positive: 200 OK passes
+            const posHttp200 = runRound9Case((b) => {
+              setupBindings(b);
+              b.scenarios[fix.idx]![obsField] = JSON.stringify({
+                ...baseEnv,
+                status_code: 200,
+              });
+            });
+            expect(posHttp200.errors).toEqual([]);
+            expect(posHttp200.unverifiedItems).toEqual([]);
+            expect(posHttp200.passed).toBe(true);
+          }
+        }
+      }, 90_000);
+
+      it("4. validates API envelopes and attribution inside *_detail containers across scenarios while preserving order_accept proof:null", () => {
+        const detailScenarios = [
+          { idx: 0, detailKey: "permissions_detail" },
+          { idx: 4, detailKey: "navigation_detail" },
+          { idx: 6, detailKey: "proof_detail" },
+          { idx: 8, detailKey: "lifecycle_detail" },
+          { idx: 10, detailKey: "lifecycle_detail" },
+          { idx: 12, detailKey: "lifecycle_detail" },
+          { idx: 14, detailKey: "lifecycle_detail" },
+          { idx: 16, detailKey: "push_detail" },
+          { idx: 20, detailKey: "cleanup_detail" },
+        ] as const;
+
+        for (const item of detailScenarios) {
+          const negDetailErr = runRound9Case((b) => {
+            Object.assign(
+              (b.scenarios[item.idx] as unknown as Record<string, unknown>)[
+                item.detailKey
+              ] as Record<string, unknown>,
+              { error: { code: "SERVER_ERROR" } },
+            );
+          });
+          expect(negDetailErr.passed).toBe(false);
+          expect(negDetailErr.liveAcceptanceEligible).toBe(false);
+          expect(negDetailErr.canAutoRecordAcceptance).toBe(false);
+          expect(negDetailErr.errors.length).toBeGreaterThan(0);
+        }
+
+        // Mutated B merged into navigation_detail ([4]), proof_detail ([6]), push_detail ([16])
+        const detailAttrCases = [
+          {
+            idx: 4,
+            detailKey: "navigation_detail" as const,
+            basePayload: taskEnvelopePayload as Record<string, unknown>,
+            ts: "2026-12-13T10:12:40Z",
+            reqId: "REQ-R31-DET-4",
+            mutations: [
+              { orderId: "TEST-ORDER-IOS-001" },
+              { driverId: "TEST-DRIVER-02" },
+              { status: "cancelled" },
+            ],
+            posDataPatch: { proof: null },
+          },
+          {
+            idx: 6,
+            detailKey: "proof_detail" as const,
+            basePayload: makeRichOrderTask().task as Record<string, unknown>,
+            ts: "2026-12-13T10:13:40Z",
+            reqId: "REQ-R31-DET-6",
+            mutations: [
+              { orderId: "TEST-ORDER-IOS-001" },
+              { driverId: "TEST-DRIVER-02" },
+              { status: "cancelled" },
+            ],
+            posDataPatch: {},
+          },
+          {
+            idx: 16,
+            detailKey: "push_detail" as const,
+            basePayload: pushU_R31,
+            ts: "2026-12-13T10:18:25Z",
+            reqId: "REQ-R31-DET-16",
+            mutations: [
+              { pushStatus: "not_delivered" },
+              { driverId: "TEST-DRIVER-02" },
+            ],
+            posDataPatch: {},
+          },
+        ] as const;
+
+        for (const c of detailAttrCases) {
+          for (const patch of c.mutations) {
+            const badEnv = toSnakeCaseApiEnvelope(
+              { ...c.basePayload, ...patch },
+              `${c.reqId}-BAD`,
+              c.ts,
+            );
+            const negDetail = runRound9Case((b) => {
+              attachLoginBindingsR31(b);
+              Object.assign(
+                (b.scenarios[c.idx] as unknown as Record<string, unknown>)[
+                  c.detailKey
+                ] as Record<string, unknown>,
+                badEnv,
+              );
+            });
+            expect(negDetail.passed).toBe(false);
+            expect(negDetail.liveAcceptanceEligible).toBe(false);
+            expect(negDetail.canAutoRecordAcceptance).toBe(false);
+            expect(negDetail.errors.length).toBeGreaterThan(0);
+          }
+
+          const goodEnv = toSnakeCaseApiEnvelope(
+            { ...c.basePayload, ...c.posDataPatch },
+            `${c.reqId}-OK`,
+            c.ts,
+          );
+          const posDetail = runRound9Case((b) => {
+            attachLoginBindingsR31(b);
+            Object.assign(
+              (b.scenarios[c.idx] as unknown as Record<string, unknown>)[
+                c.detailKey
+              ] as Record<string, unknown>,
+              goodEnv,
+            );
+          });
+          expect(posDetail.errors).toEqual([]);
+          expect(posDetail.unverifiedItems).toEqual([]);
+          expect(posDetail.passed).toBe(true);
+        }
+      }, 60_000);
+
+      it("5. enforces exact SOS scanAttemptCount increments, rejects pending scan updates, and checks full scan history across readbacks", () => {
+        const makeRetrySosR31 = (
+          firstScanStatus: "unavailable" | "error" | "pending",
+          firstAttempts: number,
+          secondAttempts: number,
+        ) => {
+          const s = makeReconciledOpsSos();
+          s.timeline.push(
+            {
+              timelineId: "TL-AND-ATT-UP-R31",
+              sosEventId: "SOS-ANDROID-001",
+              eventType: "attachment_uploaded",
+              actorType: "driver",
+              actorId: "TEST-DRIVER-01",
+              occurredAt: "2026-12-13T10:19:26Z",
+              recordedAt: "2026-12-13T10:19:26Z",
+              payload: {
+                attachmentId: "ATT-SOS-AND-01",
+                attachmentType: "photo",
+                objectKey: "sos/SOS-ANDROID-001/att-01.jpg",
+                contentType: "image/jpeg",
+                fileSize: 1024,
+              },
+            },
+            {
+              timelineId: "TL-AND-ATT-SCAN-1-R31",
+              sosEventId: "SOS-ANDROID-001",
+              eventType: "attachment_scan_updated",
+              actorType: "system",
+              actorId: "clamav-managed-scanner",
+              occurredAt: "2026-12-13T10:19:28Z",
+              recordedAt: "2026-12-13T10:19:28Z",
+              payload: {
+                attachmentId: "ATT-SOS-AND-01",
+                scanStatus: firstScanStatus,
+                scannerProvider: "clamav-managed-scanner",
+                scanReason:
+                  firstScanStatus === "unavailable"
+                    ? "No attachment scanner is configured."
+                    : "Scan attempt issue",
+                scanAttemptCount: firstAttempts,
+                failClosed: true,
+              },
+            },
+            {
+              timelineId: "TL-AND-ATT-SCAN-2-R31",
+              sosEventId: "SOS-ANDROID-001",
+              eventType: "attachment_scan_updated",
+              actorType: "system",
+              actorId: "clamav-managed-scanner",
+              occurredAt: "2026-12-13T10:19:42Z",
+              recordedAt: "2026-12-13T10:19:42Z",
+              payload: {
+                attachmentId: "ATT-SOS-AND-01",
+                scanStatus: "clean",
+                scannerProvider: "clamav-managed-scanner",
+                scanReason: null,
+                scanAttemptCount: secondAttempts,
+                failClosed: false,
+              },
+            },
+          );
+          return s;
+        };
+
+        const placeCrossRetrySos = (
+          placement: "row_root" | "att_root" | "sr" | "sos_detail",
+          obsSos: Record<string, unknown>,
+          obsTs: string,
+          secondSos: Record<string, unknown>,
+          secondTs: string,
+        ) => {
+          const obsEnv = toSnakeCaseApiEnvelope(
+            obsSos,
+            `REQ-R31-SCAN-OBS-${placement}`,
+            obsTs,
+          );
+          const secondEnv = toSnakeCaseApiEnvelope(
+            secondSos,
+            `REQ-R31-SCAN-R2-${placement}`,
+            secondTs,
+          );
+          return runRound9Case(
+            (b) => {
+              b.scenarios[18]!.observed_server_or_recipient =
+                JSON.stringify(obsEnv);
+              if (placement === "row_root") {
+                Object.assign(b.scenarios[18]!, secondEnv);
+              } else if (placement === "sos_detail") {
+                Object.assign(
+                  b.scenarios[18]!.sos_detail as unknown as Record<
+                    string,
+                    unknown
+                  >,
+                  secondEnv,
+                );
+              }
+            },
+            (attIdx, attPayload) => {
+              if (attIdx !== 18) {
+                return false;
+              }
+              if (placement === "sr") {
+                Object.assign(
+                  attPayload.server_readback as Record<string, unknown>,
+                  secondEnv,
+                );
+                return true;
+              }
+              if (placement === "att_root") {
+                Object.assign(attPayload, secondEnv);
+                return true;
+              }
+              return false;
+            },
+          );
+        };
+
+        // Cross-readback contradictions across row_root/att_root/sr/sos_detail
+        for (const placement of [
+          "row_root",
+          "att_root",
+          "sr",
+          "sos_detail",
+        ] as const) {
+          const baseObs = makeRetrySosR31("error", 1, 2);
+
+          // Negative A: second readback swaps last scan to infected/true/2 with new timelineId
+          const swappedInfected = makeRetrySosR31("error", 1, 2);
+          const lastEntry = swappedInfected.timeline[
+            swappedInfected.timeline.length - 1
+          ] as Record<string, unknown>;
+          lastEntry.timelineId = "TL-AND-ATT-SCAN-2-SWAP";
+          (lastEntry.payload as Record<string, unknown>).scanStatus =
+            "infected";
+          (lastEntry.payload as Record<string, unknown>).failClosed = true;
+          const negSwap = placeCrossRetrySos(
+            placement,
+            baseObs,
+            "2026-12-13T10:19:43Z",
+            swappedInfected,
+            "2026-12-13T10:19:44Z",
+          );
+          expect(negSwap.passed).toBe(false);
+          expect(negSwap.liveAcceptanceEligible).toBe(false);
+          expect(negSwap.canAutoRecordAcceptance).toBe(false);
+          expect(negSwap.errors.map((e) => e.code)).toContain(
+            "SOS_TIMELINE_REPLAY_CONFLICT",
+          );
+
+          // Negative B: second readback at 19:44 deletes the 19:42 scan entry
+          const deletedLast = makeRetrySosR31("error", 1, 2);
+          deletedLast.timeline.pop();
+          const negDeleted = placeCrossRetrySos(
+            placement,
+            baseObs,
+            "2026-12-13T10:19:43Z",
+            deletedLast,
+            "2026-12-13T10:19:44Z",
+          );
+          expect(negDeleted.passed).toBe(false);
+          expect(negDeleted.liveAcceptanceEligible).toBe(false);
+          expect(negDeleted.canAutoRecordAcceptance).toBe(false);
+          expect(negDeleted.errors.map((e) => e.code)).toContain(
+            "SOS_TIMELINE_REPLAY_CONFLICT",
+          );
+
+          // Positive A: identical reread at 19:43 and 19:44 passes
+          const posReread = placeCrossRetrySos(
+            placement,
+            baseObs,
+            "2026-12-13T10:19:43Z",
+            makeRetrySosR31("error", 1, 2),
+            "2026-12-13T10:19:44Z",
+          );
+          expect(posReread.errors).toEqual([]);
+          expect(posReread.unverifiedItems).toEqual([]);
+          expect(posReread.passed).toBe(true);
+
+          // Positive B: earlier readback at 19:41 before retry at 19:42, followed by full readback at 19:44 passes
+          const earlierObs = makeRetrySosR31("error", 1, 2);
+          earlierObs.timeline.pop();
+          const posNewRetry = placeCrossRetrySos(
+            placement,
+            earlierObs,
+            "2026-12-13T10:19:41Z",
+            makeRetrySosR31("error", 1, 2),
+            "2026-12-13T10:19:44Z",
+          );
+          expect(posNewRetry.errors).toEqual([]);
+          expect(posNewRetry.unverifiedItems).toEqual([]);
+          expect(posNewRetry.passed).toBe(true);
+        }
+
+        // Single-observation checks across all 5 placements
+        for (const placement of [
+          "obs",
+          "row_root",
+          "att_root",
+          "sr",
+          "sos_detail",
+        ] as const) {
+          const placeSingle = (sosData: Record<string, unknown>) => {
+            const env = toSnakeCaseApiEnvelope(
+              sosData,
+              `REQ-R31-SCAN-SINGLE-${placement}`,
+              "2026-12-13T10:19:44Z",
+            );
+            return runRound9Case(
+              (b) => {
+                if (placement === "obs") {
+                  b.scenarios[18]!.observed_server_or_recipient =
+                    JSON.stringify(env);
+                } else if (placement === "row_root") {
+                  Object.assign(b.scenarios[18]!, env);
+                } else if (placement === "sos_detail") {
+                  Object.assign(
+                    b.scenarios[18]!.sos_detail as unknown as Record<
+                      string,
+                      unknown
+                    >,
+                    env,
+                  );
+                }
+              },
+              (attIdx, attPayload) => {
+                if (attIdx !== 18) {
+                  return false;
+                }
+                if (placement === "sr") {
+                  Object.assign(
+                    attPayload.server_readback as Record<string, unknown>,
+                    env,
+                  );
+                  return true;
+                }
+                if (placement === "att_root") {
+                  Object.assign(attPayload, env);
+                  return true;
+                }
+                return false;
+              },
+            );
+          };
+
+          // Negative: 1 -> 3 count jump, and pending/true/0 -> clean/false/1
+          for (const badSos of [
+            makeRetrySosR31("error", 1, 3),
+            makeRetrySosR31("pending", 0, 1),
+          ]) {
+            const negSingle = placeSingle(badSos);
+            expect(negSingle.passed).toBe(false);
+            expect(negSingle.liveAcceptanceEligible).toBe(false);
+            expect(negSingle.canAutoRecordAcceptance).toBe(false);
+            expect(negSingle.errors.length).toBeGreaterThan(0);
+          }
+
+          // Positive: unavailable/true/0 -> clean/false/1
+          const posUnavail = placeSingle(makeRetrySosR31("unavailable", 0, 1));
+          expect(posUnavail.errors).toEqual([]);
+          expect(posUnavail.unverifiedItems).toEqual([]);
+          expect(posUnavail.passed).toBe(true);
+        }
+      }, 90_000);
+
+      it("6. allows legitimate ops_alert_rendered client clock ahead of server clock up to 5 minutes while preserving latency, readback ceiling, and >5m bounds", () => {
+        const makeSkewedOpsRenderedSos = (
+          renderedAt: string,
+          recordedAt: string,
+          fleetConfirmedAt = "2026-12-13T10:19:20Z",
+          eventType = "ops_alert_rendered",
+        ) => {
+          const s = makeReconciledOpsSos();
+          const latencyMs =
+            Date.parse(renderedAt) - Date.parse(fleetConfirmedAt);
+          s.timeline.push({
+            timelineId: "TL-AND-OPS-RENDER-R31",
+            sosEventId: "SOS-ANDROID-001",
+            eventType,
+            actorType: eventType === "ops_alert_rendered" ? "ops" : "system",
+            actorId:
+              eventType === "ops_alert_rendered"
+                ? "DUTY-TEST-01"
+                : "system.incident-sync",
+            occurredAt: renderedAt,
+            recordedAt,
+            payload:
+              eventType === "ops_alert_rendered"
+                ? {
+                    incidentId: (s.event as Record<string, unknown>).incidentId,
+                    fleetReportConfirmedAt: fleetConfirmedAt,
+                    opsAlertRenderedAt: renderedAt,
+                    opsAlertReceiptRecordedAt: recordedAt,
+                    alertToOpsLatencyMs: latencyMs,
+                  }
+                : {
+                    attachmentId: "ATT-NON-OPS-01",
+                  },
+          });
+          return s;
+        };
+
+        // Positive 1: 200ms client clock ahead (renderedAt=19:38.000Z, server recordedAt=19:37.800Z)
+        const pos200ms = runRound9Case((b) => {
+          const env = toSnakeCaseApiEnvelope(
+            makeSkewedOpsRenderedSos(
+              "2026-12-13T10:19:38.000Z",
+              "2026-12-13T10:19:37.800Z",
+            ),
+            "REQ-R31-SKEW-200MS",
+            "2026-12-13T10:19:44Z",
+          );
+          b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(env);
+        });
+        expect(pos200ms.errors).toEqual([]);
+        expect(pos200ms.unverifiedItems).toEqual([]);
+        expect(pos200ms.passed).toBe(true);
+        expect(pos200ms.liveAcceptanceEligible).toBe(true);
+        expect(pos200ms.canAutoRecordAcceptance).toBe(false);
+
+        // Positive 2: 4m59s client clock ahead inside widened scenario window and <= meta.timestamp
+        const pos4m59s = runRound9Case((b) => {
+          b.scenarios[18]!.UTC_end = "2026-12-13T10:25:00Z";
+          b.scenarios[20]!.UTC_start = "2026-12-13T10:25:10Z";
+          b.scenarios[20]!.UTC_end = "2026-12-13T10:25:45Z";
+          const env = toSnakeCaseApiEnvelope(
+            makeSkewedOpsRenderedSos(
+              "2026-12-13T10:24:37.000Z",
+              "2026-12-13T10:19:38.000Z",
+            ),
+            "REQ-R31-SKEW-4M59S",
+            "2026-12-13T10:24:50Z",
+          );
+          b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(env);
+        });
+        expect(pos4m59s.errors).toEqual([]);
+        expect(pos4m59s.unverifiedItems).toEqual([]);
+        expect(pos4m59s.passed).toBe(true);
+
+        // Negative 1: > 5 minutes client clock ahead (5m01s) rejected
+        const neg5m01s = runRound9Case((b) => {
+          b.scenarios[18]!.UTC_end = "2026-12-13T10:25:00Z";
+          b.scenarios[20]!.UTC_start = "2026-12-13T10:25:10Z";
+          b.scenarios[20]!.UTC_end = "2026-12-13T10:25:45Z";
+          const env = toSnakeCaseApiEnvelope(
+            makeSkewedOpsRenderedSos(
+              "2026-12-13T10:24:39.001Z",
+              "2026-12-13T10:19:38.000Z",
+            ),
+            "REQ-R31-SKEW-5M01S",
+            "2026-12-13T10:24:50Z",
+          );
+          b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(env);
+        });
+        expect(neg5m01s.passed).toBe(false);
+        expect(neg5m01s.liveAcceptanceEligible).toBe(false);
+        expect(neg5m01s.canAutoRecordAcceptance).toBe(false);
+        expect(neg5m01s.errors.map((e) => e.code)).toContain(
+          "MISSING_OR_NEGATIVE_READBACK_TEXT",
+        );
+
+        // Negative 2: negative latency (renderedAt < fleetReportConfirmedAt) rejected
+        const negLatency = runRound9Case((b) => {
+          const env = toSnakeCaseApiEnvelope(
+            makeSkewedOpsRenderedSos(
+              "2026-12-13T10:19:19.000Z",
+              "2026-12-13T10:19:19.000Z",
+            ),
+            "REQ-R31-SKEW-NEGLAT",
+            "2026-12-13T10:19:44Z",
+          );
+          b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(env);
+        });
+        expect(negLatency.passed).toBe(false);
+        expect(negLatency.liveAcceptanceEligible).toBe(false);
+        expect(negLatency.canAutoRecordAcceptance).toBe(false);
+        expect(negLatency.errors.length).toBeGreaterThan(0);
+
+        // Negative 3: renderedAt > meta.timestamp (readback ceiling) rejected
+        const negPastMeta = runRound9Case((b) => {
+          const env = toSnakeCaseApiEnvelope(
+            makeSkewedOpsRenderedSos(
+              "2026-12-13T10:19:44.500Z",
+              "2026-12-13T10:19:43.000Z",
+            ),
+            "REQ-R31-SKEW-META",
+            "2026-12-13T10:19:44Z",
+          );
+          b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(env);
+        });
+        expect(negPastMeta.passed).toBe(false);
+        expect(negPastMeta.liveAcceptanceEligible).toBe(false);
+        expect(negPastMeta.canAutoRecordAcceptance).toBe(false);
+        expect(negPastMeta.errors.length).toBeGreaterThan(0);
+
+        // Negative 4: non-ops_alert_rendered entry with recordedAt < occurredAt still rejected
+        const negNonOpsSkew = runRound9Case((b) => {
+          const s = makeReconciledOpsSos();
+          s.timeline.push(
+            {
+              timelineId: "TL-AND-ATT-UP-SKEW",
+              sosEventId: "SOS-ANDROID-001",
+              eventType: "attachment_uploaded",
+              actorType: "driver",
+              actorId: "TEST-DRIVER-01",
+              occurredAt: "2026-12-13T10:19:26.000Z",
+              recordedAt: "2026-12-13T10:19:26.000Z",
+              payload: {
+                attachmentId: "ATT-SKEW-01",
+              },
+            },
+            {
+              timelineId: "TL-AND-ATT-SCAN-SKEW",
+              sosEventId: "SOS-ANDROID-001",
+              eventType: "attachment_scan_updated",
+              actorType: "system",
+              actorId: "clamav-managed-scanner",
+              occurredAt: "2026-12-13T10:19:38.000Z",
+              recordedAt: "2026-12-13T10:19:37.800Z",
+              payload: {
+                attachmentId: "ATT-SKEW-01",
+                scanStatus: "clean",
+                scanAttemptCount: 1,
+                failClosed: false,
+              },
+            },
+          );
+          const env = toSnakeCaseApiEnvelope(
+            s,
+            "REQ-R31-SKEW-NONOPS",
+            "2026-12-13T10:19:44Z",
+          );
+          b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(env);
+        });
+        expect(negNonOpsSkew.passed).toBe(false);
+        expect(negNonOpsSkew.liveAcceptanceEligible).toBe(false);
+        expect(negNonOpsSkew.canAutoRecordAcceptance).toBe(false);
+        expect(negNonOpsSkew.errors.length).toBeGreaterThan(0);
+      }, 60_000);
+    });
   });
 });
 
