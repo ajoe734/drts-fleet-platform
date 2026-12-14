@@ -78,7 +78,13 @@ def worktree_cleanup_settings(config: dict[str, Any], overrides: dict[str, Any] 
     raw = supervisor_settings.get("worker_workspace_cleanup")
     settings = dict(raw) if isinstance(raw, dict) else {}
     if isinstance(overrides, dict):
+        # maintain_disk_guard prunes with the original settings immediately
+        # after cleanup. An override may tighten that limit, never waive it.
+        prune_limit = _archive_retention_limit(settings)
         settings.update(overrides)
+        cleanup_limit = _archive_retention_limit(settings)
+        if prune_limit and (not cleanup_limit or cleanup_limit > prune_limit):
+            settings["archive_max_total_bytes"] = prune_limit
     settings.setdefault("enabled", True)
     settings.setdefault("archive_dirty_worktrees", True)
     settings.setdefault("force_remove_dirty_worktrees_after_archive", True)
