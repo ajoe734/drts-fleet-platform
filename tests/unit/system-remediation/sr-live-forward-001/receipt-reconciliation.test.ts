@@ -26,7 +26,9 @@ function fixture(): ReconciliationEvidence {
     ["reject", ["inbound", "reject"], "provider-reject-state", "broadcasted"],
     [
       "platform_cancel",
-      ["inbound", "cancel"],
+      // Default case models the "task already active" UAT row: a verified
+      // prior local accept, then the platform-initiated cancellation.
+      ["inbound", "accept", "cancel"],
       "cancelled_by_platform",
       "cancelled_by_platform",
     ],
@@ -360,5 +362,53 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
     e.cases.push(fixture().cases[3]!);
     e.cases[3]!.readback.ownedTripCount = 1;
     expect(codes(e)).toContain("owned_trip_created");
+  });
+  it("rejects a local reject whose native status shows a known contradictory platform state", () => {
+    const cancelled = fixture();
+    cancelled.cases[1]!.readback.nativeStatus = "cancelled_by_platform";
+    expect(codes(cancelled)).toContain("authority_or_persistence_mismatch");
+    const completed = fixture();
+    completed.cases[1]!.readback.nativeStatus = "completed";
+    expect(codes(completed)).toContain("authority_or_persistence_mismatch");
+    // An uncontracted vendor value is still left unchecked, not rejected.
+    expect(reconcile(fixture()).verdict).toBe("ready_for_external_review");
+  });
+  it("rejects an accept_complete readback that denies local fulfillment despite confirm/complete receipts", () => {
+    const e = fixture();
+    e.cases[0]!.readback.acceptedLocally = false;
+    expect(codes(e)).toContain("accept_complete_missing_local_acceptance");
+  });
+  it("accepts a platform cancellation whether or not it had a prior verified local accept", () => {
+    const withAccept = fixture();
+    expect(reconcile(withAccept).verdict).toBe("ready_for_external_review");
+    const withoutAccept = fixture();
+    const acceptIndex = "receipt-2-1";
+    withoutAccept.cases[2]!.receiptIndexes =
+      withoutAccept.cases[2]!.receiptIndexes.filter((i) => i !== acceptIndex);
+    withoutAccept.receipts = withoutAccept.receipts.filter(
+      (r) => r.index !== acceptIndex,
+    );
+    withoutAccept.verifications = withoutAccept.verifications.filter(
+      (v) => v.receiptIndex !== acceptIndex,
+    );
+    expect(reconcile(withoutAccept).verdict).toBe("ready_for_external_review");
+  });
+  it("rejects a platform-cancel accept leg borrowed from a different order instead of fabricating a cancel-egress protocol", () => {
+    const e = fixture();
+    const borrowed = e.receipts.find(
+      (r) => r.action === "accept" && r.caseId === "case-0",
+    )!;
+    e.cases[2]!.receiptIndexes[1] = borrowed.index;
+    expect(codes(e)).toContain("receipt_wrong_order");
+  });
+  it("rejects reused local-action and persistence references across different cases", () => {
+    const sharedAction = fixture();
+    sharedAction.cases[1]!.localActionRef =
+      sharedAction.cases[0]!.localActionRef!;
+    expect(codes(sharedAction)).toContain("duplicate_local_action_index");
+    const sharedPersistence = fixture();
+    sharedPersistence.cases[3]!.readback.persistenceRef =
+      sharedPersistence.cases[2]!.readback.persistenceRef;
+    expect(codes(sharedPersistence)).toContain("duplicate_persistence_index");
   });
 });

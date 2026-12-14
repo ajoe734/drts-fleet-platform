@@ -135,11 +135,18 @@ const actions: Action[] = [
   "cancel",
   "lost_race",
 ];
-const expected: Record<Scenario, Action[]> = {
-  accept_complete: ["inbound", "accept", "confirm", "complete"],
-  reject: ["inbound", "reject"],
-  platform_cancel: ["inbound", "cancel"],
-  lost_race: ["inbound", "accept", "lost_race"],
+// Each scenario's contractually valid receipt chain(s). Platform cancellation
+// may arrive before any local accept, or after one (UAT: "若任務已活躍，核對
+// 司機可見性及任務關閉"); both chains reuse the existing "accept" egress
+// action rather than inventing an uncontracted cancellation-ack protocol.
+const expected: Record<Scenario, Action[][]> = {
+  accept_complete: [["inbound", "accept", "confirm", "complete"]],
+  reject: [["inbound", "reject"]],
+  platform_cancel: [
+    ["inbound", "cancel"],
+    ["inbound", "accept", "cancel"],
+  ],
+  lost_race: [["inbound", "accept", "lost_race"]],
 };
 const direction: Record<Action, Direction> = {
   inbound: "ingress",
@@ -158,6 +165,15 @@ const terminal: Record<Scenario, [string | null, string]> = {
   platform_cancel: ["cancelled_by_platform", "cancelled_by_platform"],
   lost_race: ["lost_race", "lost_race"],
 };
+// Native-side terminal values that ARE defined by the adapter contract for
+// some other scenario. A local reject never reaches platform acceptance, so
+// any of these appearing as its nativeStatus is a known-mapping contradiction,
+// not an uncontracted vendor value (those remain unchecked, same as today).
+const knownNativeAuthorityStatuses = new Set(
+  Object.values(terminal)
+    .map(([native]) => native)
+    .filter((native): native is string => native !== null),
+);
 
 // Reject unknown keys everywhere: prevents accidentally persisting raw headers,
 // signatures or PII alongside an otherwise valid controlled-reference index.
@@ -452,6 +468,18 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
         .filter((r) => r.providerEventRef)
         .map((r) => `${r.platformRef}:${r.providerEventRef}`),
     ],
+    // A case's own local action and its authority/persistence/cleanup
+    // readback indexes must each belong to exactly one order; reusing one
+    // across cases means two different orders' outcomes can't be told apart.
+    [
+      "local_action",
+      e.cases
+        .map((c) => c.localActionRef)
+        .filter((v): v is string => v !== undefined),
+    ],
+    ["authority", e.cases.map((c) => c.readback.authorityRef)],
+    ["persistence", e.cases.map((c) => c.readback.persistenceRef)],
+    ["task_read", e.cases.map((c) => c.readback.taskReadRef)],
   ] as const) {
     if (new Set(ids).size !== ids.length)
       add(global, "rejected", `duplicate_${name}_index`);
@@ -514,7 +542,9 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
       .filter((r): r is Receipt => !!r);
     if (new Set(c.receiptIndexes).size !== c.receiptIndexes.length)
       add(id, "rejected", "duplicate_case_receipt");
-    const required = expected[c.scenario];
+    const required =
+      expected[c.scenario].find((chain) => chain.length === events.length) ??
+      expected[c.scenario][0]!;
     if (required.some((action, i) => events[i]?.action !== action))
       add(id, "pending", "required_receipt_chain_missing_or_out_of_order");
     if (
@@ -585,10 +615,16 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
       b.acceptedLocally
     )
       add(id, "rejected", "terminal_misidentified_as_local_success");
+    // The reverse direction: platform confirmation and completion receipts
+    // without a matching local-fulfillment readback is just as invalid as
+    // the failure/cancel/reject cases above misreporting local success.
+    if (c.scenario === "accept_complete" && !b.acceptedLocally)
+      add(id, "rejected", "accept_complete_missing_local_acceptance");
     if (b.ownedTripCount !== 0) add(id, "rejected", "owned_trip_created");
     const [native, mirror] = terminal[c.scenario];
     if (
       (native !== null && b.nativeStatus !== native) ||
+      (native === null && knownNativeAuthorityStatuses.has(b.nativeStatus)) ||
       b.mirrorStatus !== mirror ||
       b.persistedStatus !== mirror ||
       !forwardedStatuses.has(b.mirrorStatus)
