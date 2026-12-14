@@ -6170,6 +6170,7 @@ export class OwnedMobilityService
           : this.getActiveDispatchAssignmentForOrder(orderId)) ||
         (jobId &&
           (!target ||
+            target.status === "closed" ||
             target.status !== jobStatus ||
             target.updatedAt !== jobUpdatedAt)) ||
         jobs.some(
@@ -6196,8 +6197,23 @@ export class OwnedMobilityService
     options?: DispatchOrderOptions,
   ) {
     const original = this.requireOrder(orderId);
-    const guard = this.dispatchGuard(original);
     const repository = this.ownedMobilityRepository;
+    // redispatchOrder already opened this job. A local caller may request
+    // its ID again before selecting the replacement driver.
+    if (!repository?.isEnabled() && original.status === "redispatch_required") {
+      const existing = this.getActiveDispatchJobForOrder(orderId);
+      if (
+        existing?.status === "matching" &&
+        existing.mode === command.mode &&
+        !this.getActiveDispatchAssignmentForOrder(orderId)
+      ) {
+        return {
+          dispatchJobId: existing.dispatchJobId,
+          status: existing.status,
+        };
+      }
+    }
+    const guard = this.dispatchGuard(original);
     return this.afterMaybePromise(
       this.prepareDispatchOrder(
         this.cloneOrder(original),
@@ -6208,6 +6224,21 @@ export class OwnedMobilityService
       (prepared) => {
         guard();
         if (!repository?.isEnabled()) return prepared.apply();
+        // Legacy synchronous callers open a job and immediately pass its ID
+        // to assignDispatch, which drains pending writes before locking. This
+        // path never writes an order or performs an async preference read.
+        if (
+          !options?.required &&
+          !options?.autonomous &&
+          !this.driverSettingsService &&
+          !prepared.shouldPersistOrder
+        ) {
+          this.persistChanges(
+            { ...prepared.changes, orders: [] },
+            "dispatch_order",
+          );
+          return prepared.apply();
+        }
         return Promise.all([...this.pendingWorkflowWrites])
           .then(() =>
             repository.withTransaction(async (tx) => {
@@ -6387,8 +6418,8 @@ export class OwnedMobilityService
     return {
       changes,
       shouldPersistOrder,
-      apply: () => {
-        this.applyAuthoritativeOrder(order);
+      apply: (projectOrder = shouldPersistOrder) => {
+        if (projectOrder) this.applyAuthoritativeOrder(order);
         this.dispatchJobs = [dispatchJob, ...this.dispatchJobs];
         this.dispatchAttempts = [dispatchAttempt, ...this.dispatchAttempts];
         this.dispatchTraceLogs = [...traceLogs, ...this.dispatchTraceLogs];
@@ -6812,6 +6843,16 @@ export class OwnedMobilityService
       latestTask.completedAt = now;
     }
 
+    // Match redispatchOrderDurably: retire this order's previous jobs
+    // before opening another. An outstanding shortlist for one of those
+    // jobs will observe the closure in dispatchGuard.
+    for (const job of this.dispatchJobs) {
+      if (job.orderId === orderId && job.status !== "closed") {
+        job.status = "closed";
+        job.updatedAt = now;
+      }
+    }
+
     const traceLog = this.appendTrace(orderId, "dispatch.redispatch_required", {
       reasonCode: command.reasonCode,
       reasonNote: command.reasonNote ?? null,
@@ -6974,7 +7015,7 @@ export class OwnedMobilityService
           ),
         ];
     }
-    const result = prepared.apply();
+    const result = prepared.apply(true);
     this.recordAudit(
       {
         actorId: command.operatorId ?? null,

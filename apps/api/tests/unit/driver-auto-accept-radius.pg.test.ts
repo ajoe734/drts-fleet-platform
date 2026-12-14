@@ -6,6 +6,10 @@ import { DriverProfileService } from "../../src/modules/driver-profile/driver-pr
 import { RegulatoryRegistryService } from "../../src/modules/regulatory-registry/regulatory-registry.service";
 import { PlatformPresenceRepository } from "../../src/modules/platform-presence/platform-presence.repository";
 import { PlatformPresenceService } from "../../src/modules/platform-presence/platform-presence.service";
+import { CallcenterService } from "../../src/modules/callcenter/callcenter.service";
+import { OwnedMobilityRepository } from "../../src/modules/owned-mobility/owned-mobility.repository";
+import { OwnedMobilityService } from "../../src/modules/owned-mobility/owned-mobility.service";
+import { OwnedMobilityTaskEventsService } from "../../src/modules/owned-mobility/owned-mobility-task-events.service";
 import { DatabaseService } from "../../src/common/db";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { DriverDeviceSessionRepository } from "../../src/modules/auth/driver-device-session.repository";
@@ -42,6 +46,84 @@ describe.skipIf(!process.env.DATABASE_URL)(
         if (error !== rollback) throw error;
       }
     }
+
+    it.each([true, false])(
+      "checks the locked order before writing a no-supply job (peer cancelled: %s)",
+      async (cancel) => {
+        await isolated(async () => {
+          const repository = new OwnedMobilityRepository(database);
+          const peer = (persisted = true) => {
+            const audit = new AuditNotificationService();
+            const events = new EventEmitter2();
+            const ops = new OpsDispatchEventsService(events);
+            const settings = new DriverSettingsService(
+              audit,
+              new DriverSettingsRepository(database),
+            );
+            const args: ConstructorParameters<typeof OwnedMobilityService> = [
+              new RegulatoryRegistryService(
+                ops,
+                audit,
+                new DriverProfileService(audit),
+              ),
+              audit,
+              new CallcenterService(audit),
+              new OwnedMobilityTaskEventsService(events),
+              ops,
+              persisted ? repository : undefined,
+            ];
+            args[28] = settings;
+            return { service: new OwnedMobilityService(...args), settings };
+          };
+          // Use separate service projections and real repository transitions.
+          // The outer rollback isolates the fixture. The two commands are
+          // ordered via savepoints, not concurrent PostgreSQL connections.
+          const order = await peer(false).service.createPassengerOrder({
+            pickup: { address: "No location" },
+            dropoff: { address: "Destination" },
+            passenger: { name: "Test rider", phone: "0900000000" },
+          });
+          const { orderId } = order;
+          await repository.persistChanges({ orders: [order] });
+          const { service, settings } = peer();
+          const other = peer().service;
+          const read = settings.readForDispatch.bind(settings);
+          vi.spyOn(settings, "readForDispatch").mockImplementationOnce(
+            async (...args) => {
+              const result = await read(...args);
+              if (cancel) {
+                await other.prepareOrderAction({ orderId });
+                await other.cancelOwnedOrder(orderId, {
+                  reason: "changed plans",
+                });
+                expect(other.getOrder(orderId).status).toBe("cancelled");
+              }
+              return result;
+            },
+          );
+          const dispatch = service.executeAutoDispatch(orderId);
+          if (cancel)
+            await expect(dispatch).rejects.toMatchObject({
+              code: "DISPATCH_ROUND_SUPERSEDED",
+            });
+          else
+            await expect(dispatch).resolves.toMatchObject({
+              status: "no_supply",
+            });
+          const stored = await repository.loadOrderActionContext({ orderId });
+          expect(stored?.orders[0]).toMatchObject({
+            status: cancel ? "cancelled" : "delayed_queue",
+            cancelReason: cancel ? "changed plans" : null,
+          });
+          expect(stored?.dispatchJobs).toHaveLength(cancel ? 0 : 1);
+          expect(stored?.dispatchAssignments).toEqual([]);
+          expect(stored?.driverTasks).toEqual([]);
+          expect(
+            service.getAutonomousDispatchExecutor().getOutboxRecords(),
+          ).toEqual([]);
+        });
+      },
+    );
 
     it("reads the current radius and does not resurrect revoked consent from a stale settings cache", async () => {
       vi.stubEnv("DRTS_OWNED_AUTO_ACCEPT_ALLOWED", "true");
