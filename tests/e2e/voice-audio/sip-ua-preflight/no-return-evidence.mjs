@@ -477,7 +477,7 @@ function rtp(stream, { data, time }, firstMarker) {
 
 // One RTP source per endpoint. Counters describe a prefix at report time,
 // not the final totals. PCMU here carries exactly one octet per sample.
-function rtcpReport(packet, sender, peer, count) {
+function rtcpReport(packet, sender, peer, count, time) {
   const sr = packet[1] === 200;
   const start = sr ? 28 : 8;
   requireEvidence(
@@ -497,11 +497,20 @@ function rtcpReport(packet, sender, peer, count) {
       "Inconsistent RTCP sender counts",
     );
     sender.sent = packets;
+    // Index the middle 32 NTP bits by source, even for an SR with no
+    // reception data. Only SRs already seen in PCAP order can be cited.
+    sender.srTimes.set(packet.readUInt32BE(10), time);
   }
   if (!count) return;
+  const block = packet.subarray(start);
+  if (sender.stop)
+    requireEvidence(
+      sameReception(sender.stop.block, block),
+      "Unexpected RTCP after BYE",
+    );
   // pjmedia_rtcp_build_rtcp keeps count=1 in both RR and SR before
   // the first incoming RTP. Only that caller block can be entirely zero.
-  if (packet.subarray(start).every((byte) => byte === 0)) {
+  if (block.every((byte) => byte === 0)) {
     requireEvidence(
       sender.isCaller && !peer.rtp.packets,
       "Unexpected empty RTCP report block",
@@ -509,18 +518,34 @@ function rtcpReport(packet, sender, peer, count) {
     return;
   }
   requireEvidence(
-    packet.readUInt32BE(start) === peer.rtp.ssrc,
+    block.readUInt32BE(0) === peer.rtp.ssrc,
     "Unknown RTCP report source",
   );
   // Both the fraction lost and the signed 24-bit cumulative loss must be zero.
-  requireEvidence(packet.readUInt32BE(start + 4) === 0, "RTCP reports loss");
-  const highest = packet.readUInt32BE(start + 8);
+  requireEvidence(block.readUInt32BE(4) === 0, "RTCP reports loss");
+  const highest = block.readUInt32BE(8);
   requireEvidence(
     highest >= (sender.highest ?? peer.rtp.firstSeq) &&
       highest < peer.rtp.firstSeq + peer.rtp.packets,
     "Inconsistent RTCP extended sequence",
   );
   sender.highest = highest;
+
+  const lsr = block.readUInt32BE(16);
+  const dlsr = block.readUInt32BE(20);
+  if (lsr === 0 && dlsr === 0) return;
+  // pjmedia clears both fields for a zero LSR. Asterisk can time an
+  // actual SR whose middle NTP bits happen to be zero.
+  const srTime = peer.srTimes.get(lsr);
+  requireEvidence(
+    srTime !== undefined && (lsr !== 0 || !sender.isCaller),
+    "Missing or inconsistent RTCP LSR",
+  );
+  // DLSR runs from receipt to report generation, inside the interval
+  // between the two loopback captures. Allow one 20 ms scheduling period
+  // and round up to the next 1/65536 second tick.
+  const maxDelay = Math.ceil(((time - srTime + 20_000) * 65536) / 1e6);
+  requireEvidence(dlsr <= maxDelay, "Excessive RTCP DLSR");
 }
 
 // Parse the single SDES chunk or BYE reason through its word boundary.
@@ -565,15 +590,10 @@ function rtcpBye(sender, report, sdes, bye) {
     sdes[9] > 0 &&
     sdes[10 + sdes[9]] === 0 &&
     bye.length === 8;
-  const block = report?.subarray(-24);
   if (sender.bye) {
     const stop = sender.stop;
     requireEvidence(
-      pjmediaBye &&
-        stop &&
-        report[1] === 201 &&
-        sdes.equals(stop.sdes) &&
-        sameReception(stop.block, block),
+      pjmediaBye && stop && report[1] === 201 && sdes.equals(stop.sdes),
       "Unexpected RTCP after BYE",
     );
     sender.stop = undefined;
@@ -582,12 +602,12 @@ function rtcpBye(sender, report, sdes, bye) {
       report[1] === 201 || sender.sent === sender.rtp.packets,
       "Inconsistent final RTCP sender counts",
     );
-    sender.stop = { block, sdes };
+    sender.stop = { block: report.subarray(-24), sdes };
   }
   sender.bye = true;
 }
 
-function rtcp(data, sender, peer) {
+function rtcp({ data, time }, sender, peer) {
   requireEvidence(data.length >= 8, "Truncated RTCP datagram");
   let report, sdes;
   for (let at = 0; at < data.length; ) {
@@ -607,7 +627,7 @@ function rtcp(data, sender, peer) {
     sender.ssrc ??= ssrc;
     requireEvidence(sender.ssrc === ssrc, "Inconsistent RTCP SSRC");
     if (type === 200 || type === 201) {
-      rtcpReport(packet, sender, peer, count);
+      rtcpReport(packet, sender, peer, count, time);
       requireEvidence(at === 0, "Unexpected RTCP report order");
       report = packet;
     } else {
@@ -651,12 +671,17 @@ function verifyTrace(pcap, count) {
   const dialog = { step: 0, times: {} };
   const sent = { packets: 0, first: 0, jitter: 0 };
   const returned = { packets: 0, jitter: 0 };
-  const caller = { isCaller: true, rtp: sent, firstMarker: markerDetector() };
-  const pbx = { rtp: returned };
+  const caller = {
+    isCaller: true,
+    rtp: sent,
+    firstMarker: markerDetector(),
+    srTimes: new Map(),
+  };
+  const pbx = { rtp: returned, srTimes: new Map() };
   let records = 0;
   for (const packet of datagrams(pcap)) {
     records++;
-    const { src, dst, data, time } = packet;
+    const { src, dst, time } = packet;
     if (src === 15060 || dst === 15060) {
       signal(dialog, packet);
       continue;
@@ -674,8 +699,8 @@ function verifyTrace(pcap, count) {
         time - dialog.times.invite < limit,
         "RTCP beyond process timeout",
       );
-      if (src === 16001) rtcp(data, caller, pbx);
-      else rtcp(data, pbx, caller);
+      if (src === 16001) rtcp(packet, caller, pbx);
+      else rtcp(packet, pbx, caller);
       continue;
     }
     const outgoing = src === 16000 && dst === port;
