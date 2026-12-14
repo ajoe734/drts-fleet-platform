@@ -144,12 +144,14 @@ timeout 15s node "$d/no-return-evidence.mjs" "$run_dir" "$VOICE_SPIKE_CANDIDATE_
 - `caller-first.wav`、`caller-interrupt.wav` 比對 `audio.make_inputs` 的原始 SHA-256。兩個輸入檔都要有，第二段不得送出。`pbx-ingress.wav` 依 Python wave 的 8 kHz 單聲道 PCM16LE、20 ms 完整影格及 `audio.has_tone` 檢查。ingress 和 caller RTP 各需至少六幀 450 Hz，兩者都拒絕任何 700 Hz 或 950 Hz 標記。
 - `capture.log` 需記錄 lo、零 kernel drops，captured 數量須與 `sip-rtp.pcap` 相同。直接讀取 tcpdump 的 classic PCAP（上限 50 MiB，小端微秒、Ethernet、IPv4 loopback UDP）。依 `verify_capture.dialog` 的順序、方向、CSeq、目標、SDP 埠和同一 Call-ID 核對 INVITE、200、ACK、BYE、200。僅支援此受控格式，遇到其他封裝或不明流量即拒絕。
 - ACK 至 BYE 需涵蓋七秒等待，短於外層 23 秒。依 `caller.configure` 的 noVad 和 20 ms 送音時鐘，本離線檢查要求至少 350 包且首尾跨度至少 6.9 秒。各向 RTP 只接受單一 SSRC、PT 0、160 bytes、無擴充標頭，序號連續且時間戳步距 160，允許回繞。回程可無 RTP，若有則每個 PCMU 樣本解碼後須為零。序號核對能發現串流內缺包，無法單憑封包缺席證明對端的發送意圖，故同時要求 runner 保留實際參數。
+- RTCP 可缺席。若在 SDP 兩端 RTP 埠各加一的流向看到 RTCP，逐段核對版本、長度與 SSRC。受控格式限無 padding 的 SR、RR、隨附的 SDES 及 BYE，每端只有一個來源。PBX 沒送 RTP 時仍可用固定 SSRC 回報 caller 的接收狀況。每份 SR 或 RR 至多一個接收區塊，須指向已擷取的對向 RTP，區間與累計遺失都為零，延伸最高序號在當時已見的範圍內。SR 的送包數不得超過當時同向的擷取量，payload 位元組數須為送包數乘 160。送包數與延伸最高序號均不得倒退。無法判讀、來源不符或同端 RTCP BYE 後仍送包都拒絕。
+- Caller RTP 解碼與 ingress WAV 共用 `firstMarker`。任一取樣絕對值達 32000 即拒絕該次證據，避免把削波幀算成無標記。完整且未削波的低能量幀才可直接計為零。
 
 ### DEV-3 離線重跑
 
-下列 [18 項 Node 單測](./no-return-evidence.test.mjs) 只在臨時目錄合成封包、WAV、日誌與 runner 數值，
+下列 [29 項 Node 單測](./no-return-evidence.test.mjs) 只在臨時目錄合成封包、WAV、日誌與 runner 數值，
 實際呼叫驗證函式與 CLI。套件欄位在此是測試資料，沒有解包或載入。
-[根層入口](./no-return-evidence.node.test.ts) 沿用配置測試的限時及 TAP 逐項核對，要求 18 項全過，拒絕缺項、取消、跳過與待辦。
+[根層入口](./no-return-evidence.node.test.ts) 沿用配置測試的限時及 TAP 逐項核對，要求 29 項全過，拒絕缺項、取消、跳過與待辦。
 
 ```bash
 set -eo pipefail
@@ -169,6 +171,8 @@ timeout 25s pnpm exec prettier --check "$d"
 git diff --check origin/dev...HEAD
 ```
 
+#### 首輪候選的離線證據
+
 驗證程式和測試版本為 `d9adf0b90227a98f8a68da52929df9728dd096bb`，Node 22.23.2、Vitest 4.1.4、TypeScript 5.9.3。
 本節保留離線證據，交接另記含文件的候選 SHA。
 
@@ -185,3 +189,41 @@ git diff --check origin/dev...HEAD
 以本機快取、同一鎖檔及 `pnpm install --offline --frozen-lockfile --ignore-scripts --package-import-method=hardlink` 在隔離目錄準備依賴後重驗，
 上表的根層合跑及提高 heap 上限的型別檢查均退出 0。原依賴連結已還原。ESLint、Prettier 及差異檢查均退出 0。
 本輪機器紀錄在任務工作樹的 `.local/voice-sip-no-return/`，包含 `no-return.tap`、`voice.tap`、`discovery.txt`、`interop.txt`、`locked-root-unit.txt` 及 `locked-typecheck.txt`。
+
+#### Codex2 退修後的逐項核對
+
+[#3930](https://github.com/ajoe734/drts-fleet-platform/pull/3930) 首輪候選 `80ddb7a1851c107e9fc4c770bd5c42e6cf6ca2b7`，審查 generation `299523bd92c6453bb1f7f3bd5a35390c`。
+固定重現測試為 `d974485a4`。只換驗證器，同一組 25 項在舊版有 6 項失敗，退出 1，修正後 25 項全過，退出 0。
+從根目錄執行以下指令即可比對兩版。新增的六個反例都重算變更檔案的 SHA-256，封包改動一併重算擷取計數，再將 runner 紀錄交給正式 CLI。
+
+```bash
+(
+  set -eo pipefail
+  d=tests/e2e/voice-audio/sip-ua-preflight
+  probe=$(mktemp -d)
+  trap 'unlink "$probe/no-return-evidence.test.mjs"; unlink "$probe/no-return-evidence.mjs"; rmdir "$probe"' EXIT
+  git show "d974485a4bbf21bd998b0636df96d9e4269443ee:$d/no-return-evidence.test.mjs" >"$probe/no-return-evidence.test.mjs"
+  for ref in 80ddb7a1851c107e9fc4c770bd5c42e6cf6ca2b7 HEAD; do
+    git show "$ref:$d/no-return-evidence.mjs" >"$probe/no-return-evidence.mjs"
+    rc=0
+    timeout 30s node --test "$probe/no-return-evidence.test.mjs" || rc=$?
+    echo "$ref exit $rc"
+    if [[ "$ref" == HEAD ]]; then test "$rc" = 0; else test "$rc" = 1; fi
+  done
+)
+```
+
+| 觸發情境                            | 修改位置與重跑結果                                                                                                                                                                                                                                            | 佐證與限制                                                                                                                                            |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| RR 明報遺失，或 SR 送包數與回程矛盾 | `verifyTrace` 原先跳過相鄰埠的報告內容。`f7eb249e4` 加入 `rtcp`、`rtcpReport`、`rtcpMetadata`。在 5010 ms 插入 PBX 對 caller 的報告，兩案均擷取 357 包、kernel drops 為零、回程 RTP 為零。舊 CLI 均退出 0，新版分別因遺失與送包數退出 1。                     | `tcpdump -n -t -vvv -T rtcp -r - 'udp and port 16001'` 只讀合成 PCAP，解出 `rr 42 41 1l 65777s` 與 `sr 42` 的 `200p 32000b`。改成零遺失 RR 仍退出 0。 |
+| 700 或 950 Hz 被單一削波取樣掩蓋    | `eee6dcac1` 在 `verifyIngress` 與 `rtp` 共用的 `firstMarker` 先驗取樣，再由 `hasTone` 做頻譜判斷。30 幀 450 Hz 後，另 30 幀各只改首取樣。出向 PCMU `0x80` 與 ingress PCM16 `32124` 分開測，四案舊 CLI 退出 0，新版退出 1。                                    | 末幀最後一個取樣為 ±32000 也拒絕，±31999 對照通過。回程仍只接受數位靜音。                                                                             |
+| 與 #3850 音訊互通                   | 以 Python 3.12.3 執行原 `audio.py` 的函式。將 30 幀 450 Hz、30 幀削波 700 Hz 和 290 幀靜音的 PCMU 解碼，用 `verify_ingress(..., suppress_return=True)` 與 `write_wav` 產生 ingress。兩側同時混入時舊 CLI 退出 0，新版退出 1。原乾淨對照兩側各 30 幀，退出 0。 | 削波 WAV 的 SHA-256 為 `2e39f1dafddde69e2562cf35412444685a525e804c19d3967529285b4d5c6bef`。只有合成媒體，沒有啟動通話。                               |
+| 離線回歸及根層收集                  | 沿用本節限時指令。Node 29/29、語音 221/221、根層入口 1/1、合跑 6 檔 338/338，全數退出 0，零跳過。列檔 1257，語音 7，新入口 1。                                                                                                                                | 保留無 RTCP、純靜音回程、雙向序號及時間戳回繞、錯版、缺件、退出碼、逾時與清場測試。hosted PG 只列檔。                                                 |
+| 同版交付                            | 修正及測試版本為 `eee6dcac1567e6d175cbe70b81e216b992a41350`。含文件的候選 SHA 由本卡 handoff 記錄，交 Codex2 複審。                                                                                                                                           | 同版 CI 及 dev 合併待 GitHub bus 核對。原卡仍須替換 #3850 的提前成功判斷，保留 baseline 與 ingress 驗證。hosted 未跑，live D2 0。                     |
+
+本輪使用 Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4 與 TypeScript 5.9.3。
+工作樹的共用 `@nestjs/common` 連結失效，沿用上節的離線鎖檔安裝方式準備隔離依賴，檢查後還原原連結。
+根層型別檢查、ESLint、Prettier、`git diff --check`、提交格式及文件一致性檢查均退出 0。
+機器紀錄位於本任務工作樹的 `.local/voice-sip-no-return/review-80ddb7a18/`。
+`compare.tap` 保留兩版結果，`rtcp.tap` 與 `clip.tap` 分別記錄 9/9 和 8/8 的窄範圍檢查。
+`interop.sh` 與 `interop.txt` 保留 #3850 兩日誌探針、音訊對照與 tcpdump 離線解碼，`code-checks.txt` 及各項 `code-*.txt` 記錄回歸結果。
