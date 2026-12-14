@@ -275,6 +275,7 @@ async function runNoticeConsent(
       boundary.connectionId !== fence.connectionId ||
       boundary.carrierLegId !== carrierLegId ||
       boundary.carrierChannelId !== carrierChannelId ||
+      !boundary.markerId ||
       !Number.isFinite(noticeAt) ||
       !gateway.isRecordingNoticeCurrent(sessionId, fence)
     )
@@ -307,10 +308,10 @@ async function runNoticeConsent(
       },
       playbackSignal,
     );
+    // If the retained prefix had no answer, a dropped tone could be a refusal.
     if (
-      playbackSignal.aborted ||
-      // A missing suffix could contain the first answer only if the prefix did not.
       (overflowed && !firstAnswer) ||
+      playbackSignal.aborted ||
       stored?.gap !== false ||
       stored.session?.voiceSessionId !== sessionId ||
       stored.appliedThroughSequence !== watermark + 1 ||
@@ -322,8 +323,9 @@ async function runNoticeConsent(
       firstAnswer ??
       (await new Promise<PbxCarrierDtmfEvent | undefined>((resolve) => {
         const cancel = () => finish();
-        const timer = setTimeout(cancel, ANSWER_TIMEOUT_MS);
+        const timer = setTimeout(cancel, ANSWER_TIMEOUT_MS).unref();
         function finish(input?: PbxCarrierDtmfEvent) {
+          notify = undefined;
           clearTimeout(timer);
           signal.removeEventListener("abort", cancel);
           resolve(input);
