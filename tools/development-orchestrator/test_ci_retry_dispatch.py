@@ -63,7 +63,7 @@ class RetryDispatchTest(unittest.TestCase):
         self.assertEqual(self.task["reviewed_sha"], SHA)
         self.assertFalse(self.task.get("merge_sha"))
 
-    def reviewed_candidate_on_disk(self):
+    def reviewed_candidate_on_disk(self, **metadata):
         """Exercise both GitHub bus and worker transactions on a detached board."""
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True))
@@ -102,7 +102,7 @@ class RetryDispatchTest(unittest.TestCase):
                 return bus.reconcile_candidate_lifecycle(
                     config, {}, json.loads(path.read_text()), REPO, runtime_state=self.runtime)
 
-        execute("assign", "Codex", "Codex2", "CI retry")
+        execute("assign", "Codex", "Codex2", "CI retry", TASK_METADATA_JSON=json.dumps(metadata))
         execute("start", "Implement", actor="Codex", run_id="author")
         execute("handoff", "Codex2", "Ready", actor="Codex", run_id="author",
                 CANDIDATE_SHA=sha, CANDIDATE_BRANCH="feature", PR_URL=URL)
@@ -189,6 +189,57 @@ class RetryDispatchTest(unittest.TestCase):
             "commit", "-q", "--allow-empty", "-m", "Unpushed checkpoint")
         self.assertFalse(poll())
         self.assertEqual(read()["status"], "in_progress")
+
+    def successor_worktree(self, *, configured=True, worker=True, branch="codex/successor"):
+        original = self.reviewed_candidate_on_disk(**({"execution_branch": branch} if configured else {}))
+        workspace = self.root / "successor"
+        self.git("worktree", "add", "-q", "-b", branch, str(workspace))
+        with mock.patch.dict(self.run, run_attempt=1, conclusion="failure"), \
+                mock.patch.dict(self.check, conclusion="FAILURE"):
+            self.assertTrue(self.poll())
+        for command in ("start", "progress"):
+            self.execute(command, "Investigating failure", actor="Codex", run_id="successor",
+                         ORCH_TASK_BRANCH=branch, ORCH_WORKSPACE_ROOT=str(workspace))
+        if worker:
+            metadata = dict(dispatch_role="owner", dispatch_candidate_sha=original["candidate_sha"],
+                            dispatch_candidate_generation=original["candidate_generation"])
+            self.runtime["workers"]["successor"] = dict(
+                task_id="T", agent_id="codex", status="completed", terminal_outcome="progress",
+                task_branch=branch, workspace_root=str(workspace), request_snapshot=dict(metadata=metadata))
+        self.assertEqual(self.read()["candidate_review_handoff"], original["candidate_review_handoff"])
+        self.assertEqual(self.git("-C", str(self.root / "owner"), "status", "--porcelain"), "")
+        return workspace
+
+    def test_dirty_successor_blocks_retry_until_clean(self):
+        workspace = self.successor_worktree()
+        pending = workspace / "pending-fix"
+        pending.write_text("unfinished")
+        changed = self.poll()
+        self.assertEqual((self.read()["status"], self.read()["ci_status"]), ("in_progress", "failure"))
+        self.assertFalse(changed)
+        pending.unlink()
+        self.assertTrue(self.poll())
+        self.assertEqual(self.read()["status"], "integrating")
+
+    def test_successor_checkpoint_blocks_retry_without_worker_history(self):
+        workspace = self.successor_worktree(worker=False)
+        self.git("-C", str(workspace), "-c", "user.name=Owner", "-c", "user.email=owner@example.org",
+                 "commit", "-q", "--allow-empty", "-m", "Unpublished successor")
+        self.assertFalse(self.poll())
+        self.assertEqual(self.read()["status"], "in_progress")
+
+    def test_owner_dispatch_branch_and_workspace_override_a_clean_candidate(self):
+        workspace = self.successor_worktree(configured=False)
+        (workspace / "pending-fix").write_text("unfinished")
+        self.assertFalse(self.poll())
+        self.git("-C", str(workspace), "switch", "-q", "--detach")
+        self.assertFalse(self.poll())
+        self.assertEqual(self.read()["status"], "in_progress")
+
+    def test_default_owner_branch_can_differ_from_the_candidate(self):
+        workspace = self.successor_worktree(configured=False, worker=False, branch="codex/t")
+        (workspace / "pending-fix").write_text("unfinished")
+        self.assertFalse(self.poll())
 
     def test_unreviewed_retry_requires_independent_review(self):
         self.apply(self.reconcile())

@@ -21,6 +21,7 @@ from common import (
     config_path,
     load_config,
     load_json,
+    normalize_agent_id,
     load_status,
     relpath,
     render_template,
@@ -35,6 +36,7 @@ from control_plane.domain.chair_policy import (
     candidate_ci_blockers_recoverable, candidate_ci_recovery_identity, github_actions_run_id, retained_ci_retry,
 )
 from control_plane.domain.dispatch_policy import claim_snapshot, material_task_fingerprint
+from control_plane.domain.task_records import _task_branch
 from control_plane.domain.worker_lifecycle import is_active_worker
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.usecases.task_board_commands import run_task_board_command
@@ -1154,30 +1156,63 @@ def _has_active_worker(runtime_state: dict[str, Any], task_id: str) -> bool:
                for w in runtime_state.get("workers", {}).values())
 
 
-def _retry_has_local_work(config: dict[str, Any], task: dict[str, Any]) -> bool:
-    """A published head can lag an owner checkpoint or a dirty task worktree."""
+def _retry_has_local_work(
+    config: dict[str, Any], task: dict[str, Any], runtime_state: dict[str, Any],
+) -> bool:
+    """Check both the published branch and where the owner actually worked."""
     if not config.get("paths", {}).get("status_file"):
         return False
     root = config_path(config, "status_file").parent
-    ref = f"refs/heads/{task['candidate_branch']}"
+    owner = normalize_agent_id(task["owner"])
+    override = str(task.get("execution_branch") or "").strip()
+    branches: dict[str, set[str]] = {
+        task["candidate_branch"]: set(),
+        override or _task_branch(owner, task["id"]): set(),
+    }
+    # Worker history can outlive a branch override. Ignore reviewer worktrees
+    # and dispatches fenced to older candidates, even on the same task.
+    for worker in runtime_state.get("workers", {}).values():
+        if worker.get("task_id") != task["id"] or normalize_agent_id(worker.get("agent_id")) != owner:
+            continue
+        metadata = (worker.get("request_snapshot") or {}).get("metadata") or {}
+        if metadata.get("dispatch_role", "owner") != "owner" or any(
+            metadata.get(f"dispatch_{key}", task[key]) != task[key]
+            for key in ("candidate_sha", "candidate_generation")
+        ):
+            continue
+        branch = worker.get("task_branch") or metadata.get("task_branch")
+        workspace = worker.get("workspace_root") or metadata.get("workspace_root")
+        if branch:
+            paths = branches.setdefault(branch, set())
+            if workspace:
+                paths.add(workspace)
+
     try:
-        # Query the registered worktree for this branch only. A released
-        # worktree can still have an unpublished local tip. Keep paths as bytes.
-        result = subprocess.check_output(
-            ["git", "for-each-ref", "--format=%(refname)%00%(objectname)%00%(worktreepath)", ref],
-            cwd=root, stderr=subprocess.PIPE, timeout=5,
-        )
-        if not result.startswith(ref.encode() + b"\0"):
-            return False
-        _, tip, workspace = result.removesuffix(b"\n").split(b"\0", 2)
-        if tip != task["candidate_sha"].encode():
-            return True
-        return bool(workspace and subprocess.check_output(
-            ["git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=normal"],
-            cwd=workspace, stderr=subprocess.PIPE, timeout=5,
-        ))
-    except (OSError, subprocess.SubprocessError):
+        for branch, paths in branches.items():
+            ref = f"refs/heads/{branch}"
+            result = subprocess.check_output(
+                ["git", "for-each-ref", "--format=%(refname)%00%(objectname)%00%(worktreepath)", ref],
+                cwd=root, stderr=subprocess.PIPE, timeout=5,
+            )
+            if not result.startswith(ref.encode() + b"\0"):
+                if paths or branch == override:
+                    return True
+                continue  # No local ref for a remote candidate or unused default.
+            _, tip, workspace = result.removesuffix(b"\n").split(b"\0", 2)
+            if tip != task["candidate_sha"].encode():
+                return True
+            # Never run Git in an arbitrary worker-supplied directory. A
+            # detached or switched workspace is not evidence of a clean retry.
+            if any(os.fsencode(path) != workspace for path in paths):
+                return True
+            if workspace and subprocess.check_output(
+                ["git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=normal"],
+                cwd=workspace, stderr=subprocess.PIPE, timeout=5,
+            ):
+                return True
+    except (OSError, ValueError, subprocess.SubprocessError):
         return True
+    return False
 
 
 def reconcile_candidate_lifecycle(
@@ -1297,7 +1332,7 @@ def reconcile_candidate_lifecycle(
         if task.get("candidate_generation"):
             env["OBSERVED_CANDIDATE_GENERATION"] = task["candidate_generation"]
         if retry:
-            if _retry_has_local_work(config, task) or _has_active_worker(runtime_state, task["id"]):
+            if _retry_has_local_work(config, task, runtime_state) or _has_active_worker(runtime_state, task["id"]):
                 continue
             env["OBSERVED_RETRY_SNAPSHOT"] = retry_snapshot
             env["CI_RUN_URL"] = recovery_url
