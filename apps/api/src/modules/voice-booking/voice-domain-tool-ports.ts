@@ -3218,8 +3218,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         return {
           ok: false,
           errorCode: "IDENTITY_REQUIRED",
-          message:
-            "Verified or asserted caller phone number is required to create a booking.",
+          message: rebook
+            ? "原單已取消。因無法核實您的電話號碼，未建立新單。請分別查詢取消與重訂結果。"
+            : "Verified or asserted caller phone number is required to create a booking.",
         };
       }
       if (rebook) {
