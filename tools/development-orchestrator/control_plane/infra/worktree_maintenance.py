@@ -184,29 +184,41 @@ def _worktree_admin_root(repo_root: Path) -> Path:
     return repo_root / os.fsdecode(common.removesuffix(b"\n")) / "worktrees"
 
 
-def _registered_worktrees(repo_root: Path) -> dict[Path, str | None]:
-    """Map each literal worktree path to its lock reason (None if unlocked)."""
+def worktree_entries(repo_root: Path) -> list[dict[str, str]]:
+    """Read Git's literal fields for both dispatch and cleanup.
+
+    Only NULs delimit fields and records. A path or lock reason can contain
+    newlines and arbitrary filesystem bytes. Flags such as a reasonless lock
+    have an empty value, distinct from an absent field.
+    """
     result = subprocess.run(
         ["git", "worktree", "list", "--porcelain", "-z"], cwd=repo_root,
         capture_output=True, check=True, timeout=30.0,
     )
     if result.stderr or not result.stdout.endswith(b"\0\0"):
         raise OSError(f"incomplete worktree list: {os.fsdecode(result.stderr)[:160]}")
+    entries = []
+    for record in result.stdout[:-2].split(b"\0\0"):
+        entry: dict[str, str] = {}
+        for field in record.split(b"\0"):
+            key, _, value = os.fsdecode(field).partition(" ")
+            if not key or key in entry or (not entry and key != "worktree"):
+                raise ValueError(f"ambiguous worktree field: {field!r}")
+            entry[key] = value
+        if not Path(entry["worktree"]).is_absolute():
+            raise ValueError(f"invalid worktree path: {entry['worktree']!r}")
+        entries.append(entry)
+    return entries
+
+
+def _registered_worktrees(repo_root: Path) -> dict[Path, str | None]:
+    """Require a complete, unambiguous inventory before recursive removal."""
     records: dict[Path, str | None] = {}
-    for entry in result.stdout[:-2].split(b"\0\0"):
-        header, *fields = entry.split(b"\0")
-        key, _, name = header.partition(b" ")
-        path = Path(os.fsdecode(name))
-        if key != b"worktree" or not path.is_absolute() or path.resolve() != path or path in records:
-            raise ValueError(f"ambiguous worktree registration: {header!r}")
-        reason = None
-        for field in fields:
-            key, _, value = field.partition(b" ")
-            if key == b"worktree":
-                raise ValueError("missing worktree record separator")
-            if key == b"locked":
-                reason = os.fsdecode(value)
-        records[path] = reason
+    for entry in worktree_entries(repo_root):
+        path = Path(entry["worktree"])
+        if path.resolve() != path or path in records:
+            raise ValueError(f"ambiguous worktree registration: {path!r}")
+        records[path] = entry.get("locked")
     if repo_root not in records:
         raise ValueError("worktree list missing canonical checkout")
     # Git silently omits a linked checkout when it cannot read its gitdir

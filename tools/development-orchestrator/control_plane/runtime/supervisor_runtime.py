@@ -159,6 +159,7 @@ from control_plane.infra.worktree_maintenance import (
     disk_usage_snapshot,
     prune_stale_worker_worktrees,
     worktree_cleanup_settings,
+    worktree_entries,
 )
 from control_plane.projections.control_plane_summary import (
     refresh_control_plane_summary,
@@ -942,25 +943,6 @@ def _execution_branch(repo_root: Path, request: DeliveryRequest) -> str:
     return (result.stdout or "").strip() or default_branch
 
 
-def _worktree_entries(repo_root: Path) -> list[dict[str, str]]:
-    result = _git_capture(repo_root, ["worktree", "list", "--porcelain"])
-    if result.returncode != 0:
-        return []
-    entries: list[dict[str, str]] = []
-    current: dict[str, str] = {}
-    for line in result.stdout.splitlines():
-        if not line.strip():
-            if current:
-                entries.append(current)
-                current = {}
-            continue
-        key, _, value = line.partition(" ")
-        current[key] = value.strip()
-    if current:
-        entries.append(current)
-    return entries
-
-
 def _path_is_within(path: Path, parent: Path) -> bool:
     try:
         path.resolve().relative_to(parent.resolve())
@@ -981,8 +963,13 @@ def _worktree_for_branch(
     excluded = exclude.resolve() if exclude else None
     required_parent = within.resolve() if within else None
     excluded_parent = exclude_within.resolve() if exclude_within else None
-    for entry in _worktree_entries(repo_root):
-        if entry.get("branch") == ref and entry.get("worktree"):
+    try:
+        entries = worktree_entries(repo_root)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Never reuse a guessed path. Let Git check branch occupancy on add.
+        return None
+    for entry in entries:
+        if entry.get("branch") == ref:
             path = Path(entry["worktree"]).resolve()
             if excluded is not None and path == excluded:
                 continue
