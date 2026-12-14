@@ -286,4 +286,26 @@ describe("Ops completed revenue selection against buildRevenueInsights", () => {
       },
     ]);
   });
+
+  it("requires completedAt to carry an explicit timezone like the formal selection path", () => {
+    const orders = [
+      order("no-tz"),
+      order("explicit-z"),
+      order("explicit-offset"),
+    ];
+    const tasks = [
+      task("no-tz", { completedAt: "2026-10-15T12:00:00", fare: twd(1000) }),
+      task("explicit-z", {
+        completedAt: "2026-10-15T12:00:00Z",
+        fare: twd(2000),
+      }),
+      task("explicit-offset", {
+        completedAt: "2026-10-15T20:00:00+08:00",
+        fare: twd(3000),
+      }),
+    ];
+    expect(
+      checkParity(orders, tasks, { period: "today" }).map((row) => row.taskId),
+    ).toEqual(["task-explicit-z", "task-explicit-offset"]);
+  });
 });
