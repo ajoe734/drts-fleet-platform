@@ -1,6 +1,7 @@
 // Normal shared portal UI only; no mocked data, seeded accounts or DOM edits.
 /* global document, getComputedStyle, innerWidth */
 import { pathToFileURL } from "node:url";
+import { evaluatePlatformAdminAuditCheck } from "./shared-dev-access-audit.mjs";
 import {
   api,
   assertRecord,
@@ -466,19 +467,15 @@ async function rejection(page, cfg, kind, locale) {
 
 export async function main() {
   await probe("locale", async (browser, cfg, record) => {
+    const windowStartedAt = new Date().toISOString();
+    const roleBindings = {};
+    const operations = [];
     await publicEntries(browser, cfg, record);
     await unauthenticatedPathMatrix(browser, cfg, record);
-    // §3.6 audit read-back needs a platform-admin account bound to
-    // agency:access_audit:read (platform realm, not Ops); §3.7 needs a real
-    // Google OIDC agency account and a deliverable invite mailbox. Neither is
-    // available to this probe, so both stay pending rather than faked; the
-    // existing password-login fixture accounts remain the authorized
-    // substitute for every session-bound check above.
-    await record("matrix:platform-admin-audit-chain", async () => ({
-      status: "pending",
-      reason:
-        "no platform-admin account bound to agency:access_audit:read scope available to this probe; cannot call GET /api/platform-admin/agency-access-logs",
-    }));
+    // §3.7 needs a real Google OIDC agency account and a deliverable invite
+    // mailbox; neither is available to this probe, so it stays pending rather
+    // than faked. §3.6 audit read-back is evaluated after role operations via
+    // the formal evaluatePlatformAdminAuditCheck() entrypoint.
     await record("matrix:real-oauth-invite-smtp-round-trip", async () => ({
       status: "pending",
       reason:
@@ -488,6 +485,7 @@ export async function main() {
       let opened;
       await record(`${role}:locale-normal-ui-login`, async () => {
         opened = await openRole(browser, role, cfg);
+        if (opened.roleBinding) roleBindings[role] = opened.roleBinding;
         return { role, sessionBound: true };
       });
       if (!opened) continue;
@@ -647,13 +645,35 @@ export async function main() {
             },
           );
           if (role === "viewer") {
-            await record(
+            const forbiddenFacts = await record(
               `viewer:matrix:tripExports-forbidden:${locale}`,
               async () => {
                 const { expect } = await import("@playwright/test");
                 return exportForbiddenForViewer(page, cfg, locale, expect);
               },
             );
+            if (forbiddenFacts && forbiddenFacts.status !== "fail") {
+              operations.push({
+                operationKey: `viewer:tripExports-forbidden:${locale}`,
+                role: "viewer",
+                agencyId: cfg.fixture.agencyId,
+                action: "export_preview",
+                resourceType: "trip_record_export",
+                expectedOutcome: "denied",
+                expectedReasonCode: "AUTH_SCOPE_DENIED",
+                denialLayer: "guard",
+                expectedResourceId: null,
+                expectedFilter: {},
+                expectedRowCount: null,
+                expectedTotalCount: null,
+                expectedManifestHash: null,
+                httpStatus: 403,
+                requestId: null,
+                requestIdProvenance:
+                  "unavailable-bff-proxy-strips-x-request-id",
+                observedAt: new Date().toISOString(),
+              });
+            }
           }
           await record(
             `${role}:matrix:route-state:tripExports:${locale}`,
@@ -722,6 +742,16 @@ export async function main() {
         await opened.context.close();
       }
     }
+    await record("matrix:platform-admin-audit-chain", async () =>
+      evaluatePlatformAdminAuditCheck(cfg, {
+        window: {
+          startedAt: windowStartedAt,
+          finishedAt: new Date().toISOString(),
+        },
+        roleBindings,
+        operations,
+      }),
+    );
   });
 }
 

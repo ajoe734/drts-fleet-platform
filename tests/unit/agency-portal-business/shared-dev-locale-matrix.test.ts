@@ -3769,3 +3769,442 @@ describe("inviteTokenPreservedAcrossLocale", () => {
     });
   });
 });
+
+describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", () => {
+  async function replayLocaleWithAuditBundle(
+    bundle: Record<string, unknown> | null,
+  ) {
+    const originalCwd = process.cwd();
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    const gitDir = resolve(
+      originalCwd,
+      execFileSync("git", ["rev-parse", "--git-dir"], {
+        encoding: "utf8",
+      }).trim(),
+    );
+    const tmpDir = mkdtempSync(join(tmpdir(), "agency-locale-audit-"));
+    const savedEnv: Record<string, string | undefined> = {};
+    const fixture = {
+      agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+      recordId: "mtr_fixture_audit",
+      orderId: "order_fixture_audit",
+      tripId: "trip_fixture_audit",
+      serviceDate: "2026-11-20",
+    };
+
+    let bundlePath: string | undefined;
+    if (bundle) {
+      bundlePath = join(tmpDir, "locale-audit-bundle.json");
+      const hydrated = JSON.parse(
+        JSON.stringify(bundle).replaceAll("__HEAD_SHA__", headSha),
+      ) as Record<string, unknown>;
+      writeFileSync(bundlePath, JSON.stringify(hydrated));
+    }
+
+    const nextEnv: Record<string, string | undefined> = {
+      GITHUB_ACTIONS: "true",
+      GITHUB_SHA: headSha,
+      EXPECTED_DEFINITION_SHA: headSha,
+      EXPECTED_RUNTIME_SHA: headSha,
+      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
+      DEV_GCP_REGION: "us-central1",
+      AGENCY_SHARED_FIXTURE: JSON.stringify(fixture),
+      GITHUB_RUN_ID: "9990004",
+      GITHUB_RUN_ATTEMPT: "1",
+      GIT_DIR: gitDir,
+      OPS_DEV_TEST_INVITEE_EMAIL: undefined,
+      OPS_DEV_AGENCY_VIEWER_PASSWORD: undefined,
+      OPS_DEV_AGENCY_EXPORTER_PASSWORD: undefined,
+      AGENCY_ID_TOKEN: undefined,
+      AGENCY_ACCESS_AUDIT_EVIDENCE_PATH: bundlePath,
+    };
+
+    mkdirSync(join(tmpDir, ".artifacts", "agency-shared"), { recursive: true });
+    writeFileSync(
+      join(tmpDir, ".artifacts", "agency-shared", "runtime-before.json"),
+      JSON.stringify({
+        definitionSha: headSha,
+        runtimeSha: headSha,
+        services: { agency: { origin: CFG.origin } },
+      }),
+    );
+
+    for (const [k, v] of Object.entries(nextEnv)) {
+      savedEnv[k] = process.env[k];
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+
+    const createPassingPublicPage = () => {
+      let currentUrl = new URL(CFG.origin);
+      let activeLocale: Locale = "zh";
+      return {
+        url: () => currentUrl.toString(),
+        goto: async (target: string) => {
+          const requested = new URL(target);
+          currentUrl =
+            requested.pathname !== "/login" && requested.pathname !== "/invite"
+              ? new URL(
+                  `/login?redirect_uri=${encodeURIComponent(requested.pathname)}`,
+                  CFG.origin,
+                )
+              : requested;
+          return {
+            status: () => 200,
+            headers: () => ({ "x-drts-candidate-sha": headSha }),
+          };
+        },
+        reload: async () => ({
+          status: () => 200,
+          headers: () => ({ "x-drts-candidate-sha": headSha }),
+        }),
+        request: {
+          get: async (target: string) => {
+            const requested = new URL(target);
+            if (
+              requested.pathname !== "/login" &&
+              requested.pathname !== "/invite"
+            ) {
+              return {
+                status: () => 307,
+                headers: () => ({
+                  location: `/login?redirect_uri=${encodeURIComponent(requested.pathname)}`,
+                }),
+              };
+            }
+            return { status: () => 200, headers: () => ({}) };
+          },
+        },
+        setViewportSize: async () => {},
+        waitForTimeout: async () => {},
+        keyboard: { press: async () => {} },
+        evaluate: async () => true,
+        context: () => ({
+          addCookies: async (
+            cookies: Array<{ name: string; value: string }>,
+          ) => {
+            if (cookies.some((c) => c.name === "drts-locale-v2")) {
+              activeLocale = "zh";
+            }
+          },
+        }),
+        locator: (selector: string) => {
+          if (selector === "html") {
+            return {
+              __attr: () => toHtmlLang(activeLocale),
+              getAttribute: async (attr: string) =>
+                attr === "lang" ? toHtmlLang(activeLocale) : null,
+            };
+          }
+          if (selector === "main") {
+            return {
+              getByRole: (role: string) => {
+                if (role !== "alert") return { __count: () => 0 };
+                if (currentUrl.pathname === "/invite") {
+                  return {
+                    __text: () =>
+                      activeLocale === "zh"
+                        ? "邀請連結無效。請向平台管理者確認。"
+                        : "Invalid invitation link. Please contact the platform administrator.",
+                  };
+                }
+                return { __text: () => null };
+              },
+            };
+          }
+          return {};
+        },
+        getByRole: (
+          role: string,
+          opts?: { name?: string | RegExp; exact?: boolean },
+        ) => {
+          const name = opts?.name;
+          if (role === "button") {
+            if (
+              name === "切換語言至 English" ||
+              name === "Switch language to Traditional Chinese"
+            ) {
+              return {
+                click: async () => {
+                  activeLocale = name === "切換語言至 English" ? "en" : "zh";
+                },
+              };
+            }
+            return {
+              focus: async () => {},
+              evaluate: async () => ({
+                focused: true,
+                visible: true,
+                inViewport: true,
+              }),
+            };
+          }
+          if (role === "heading") {
+            const expectedHeading =
+              currentUrl.pathname === "/login"
+                ? MATRIX_COPY[activeLocale].loginTitle
+                : MATRIX_COPY[activeLocale].inviteTitle;
+            return { __matches: name === expectedHeading };
+          }
+          if (role === "link") {
+            if (currentUrl.pathname === "/login") {
+              const redirectUri =
+                currentUrl.searchParams.get("redirect_uri") ?? "/";
+              return {
+                getAttribute: async () =>
+                  `/api/auth/agency/login?redirect_uri=${encodeURIComponent(redirectUri)}`,
+              };
+            }
+            if (currentUrl.pathname === "/invite") {
+              const token = currentUrl.searchParams.get("token");
+              return {
+                getAttribute: async () =>
+                  token ? `/api/auth/agency/login?token=${token}` : null,
+              };
+            }
+            return { getAttribute: async () => null };
+          }
+          return {};
+        },
+      };
+    };
+
+    launchMock.mockImplementationOnce(async () => ({
+      newContext: async () => ({
+        setDefaultTimeout: () => {},
+        setDefaultNavigationTimeout: () => {},
+        newPage: async () => createPassingPublicPage(),
+        close: async () => {},
+      }),
+      close: async () => {},
+    }));
+
+    let caughtError: Error | null = null;
+    try {
+      process.chdir(tmpDir);
+      try {
+        await runLocaleProbeMain();
+      } catch (err) {
+        caughtError = err as Error;
+      }
+      const serialized = JSON.parse(
+        readFileSync(
+          join(tmpDir, ".artifacts", "agency-shared", "locale.json"),
+          "utf8",
+        ),
+      ) as {
+        status: string;
+        checks: Array<Record<string, unknown>>;
+      };
+      return {
+        caughtError,
+        serialized,
+        auditCheck: serialized.checks.find(
+          (entry) => entry.check === "matrix:platform-admin-audit-chain",
+        ),
+      };
+    } finally {
+      process.chdir(originalCwd);
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  it("evaluates matrix:platform-admin-audit-chain via the shared verifier (pending without evidence, fail on cross-SHA, pass on valid same-SHA bundle)", async () => {
+    const failedChecks = (res: {
+      serialized: { checks: Array<Record<string, unknown>> };
+    }) =>
+      res.serialized.checks
+        .filter((c) => c.status === "fail")
+        .map((c) => c.check);
+
+    const withoutEvidence = await replayLocaleWithAuditBundle(null);
+    expect(failedChecks(withoutEvidence)).toEqual([
+      "viewer:locale-normal-ui-login",
+      "exporter:locale-normal-ui-login",
+    ]);
+    expect(withoutEvidence.auditCheck).toMatchObject({
+      check: "matrix:platform-admin-audit-chain",
+      status: "pending",
+      reason: "no-observed-operations-to-correlate",
+    });
+
+    const crossVersion = await replayLocaleWithAuditBundle({
+      window: {
+        startedAt: "2026-11-20T04:00:00.000Z",
+        finishedAt: "2026-11-20T04:01:00.000Z",
+      },
+      roleBindings: {
+        viewer: {
+          role: "viewer",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          principalId: "p-viewer",
+          membershipId: "m-viewer",
+          sessionId: "s-viewer",
+          roles: ["agency_viewer"],
+        },
+      },
+      operations: [
+        {
+          operationKey: "viewer:export_create",
+          role: "viewer",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          action: "export_create",
+          resourceType: "trip_record_export",
+          expectedOutcome: "denied",
+          expectedReasonCode: "AUTH_SCOPE_DENIED",
+          denialLayer: "guard",
+          expectedResourceId: null,
+          expectedFilter: {},
+          requestId: "req-locale-cross",
+          observedAt: "2026-11-20T04:00:10.000Z",
+        },
+      ],
+      auditEvidence: {
+        runtimeSha: "0".repeat(40),
+        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+        records: [],
+      },
+      persistenceEvidence: {
+        runtimeSha: "__HEAD_SHA__",
+        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+        jobs: [],
+      },
+    });
+    expect(crossVersion.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(failedChecks(crossVersion)).toContain(
+      "matrix:platform-admin-audit-chain",
+    );
+    expect(crossVersion.auditCheck).toMatchObject({
+      check: "matrix:platform-admin-audit-chain",
+      status: "fail",
+      reason: "audit-evidence-runtime-sha-mismatch",
+    });
+
+    const sameVersionPass = await replayLocaleWithAuditBundle({
+      window: {
+        startedAt: "2026-11-20T04:00:00.000Z",
+        finishedAt: "2026-11-20T04:01:00.000Z",
+      },
+      roleBindings: {
+        viewer: {
+          role: "viewer",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          principalId: "p-viewer",
+          membershipId: "m-viewer",
+          sessionId: "s-viewer",
+          roles: ["agency_viewer"],
+        },
+        exporter: {
+          role: "exporter",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          principalId: "p-exporter",
+          membershipId: "m-exporter",
+          sessionId: "s-exporter",
+          roles: ["agency_exporter"],
+        },
+      },
+      operations: [
+        {
+          operationKey: "viewer:export_create",
+          role: "viewer",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          action: "export_create",
+          resourceType: "trip_record_export",
+          expectedOutcome: "denied",
+          expectedReasonCode: "AUTH_SCOPE_DENIED",
+          denialLayer: "guard",
+          expectedResourceId: null,
+          expectedFilter: {},
+          requestId: "req-locale-viewer-create",
+          observedAt: "2026-11-20T04:00:10.000Z",
+        },
+        {
+          operationKey: "exporter:export_preview",
+          role: "exporter",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          action: "export_preview",
+          resourceType: "trip_record_export",
+          expectedOutcome: "success",
+          expectedResourceId: null,
+          expectedFilter: { recordId: "mtr_fixture_audit" },
+          expectedRowCount: 0,
+          expectedTotalCount: 1,
+          requestId: "req-locale-exporter-preview",
+          observedAt: "2026-11-20T04:00:20.000Z",
+        },
+      ],
+      auditEvidence: {
+        runtimeSha: "__HEAD_SHA__",
+        definitionSha: "__HEAD_SHA__",
+        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+        records: [
+          {
+            access_id: "acc-locale-1",
+            occurred_at: "2026-11-20T04:00:10.500Z",
+            agency_id: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+            principal_id: "p-viewer",
+            membership_id: "m-viewer",
+            session_id: "s-viewer",
+            action: "export_create",
+            resource_type: "trip_record_export",
+            route_key: "agency:trip-records:export:POST",
+            resource_id: null,
+            filter: {},
+            row_count: null,
+            total_count: null,
+            outcome: "denied",
+            reason_code: "AUTH_SCOPE_DENIED",
+            export_manifest_hash: null,
+            request_id: "req-locale-viewer-create",
+            source_ip_prefix: "198.51.100.0/24",
+            user_agent_hash: `sha256:${"0".repeat(64)}`,
+          },
+          {
+            access_id: "acc-locale-2",
+            occurred_at: "2026-11-20T04:00:20.500Z",
+            agency_id: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+            principal_id: "p-exporter",
+            membership_id: "m-exporter",
+            session_id: "s-exporter",
+            action: "export_preview",
+            resource_type: "trip_record_export",
+            route_key: "agency:trip-records:export:preview",
+            resource_id: null,
+            filter: { record_id: "mtr_fixture_audit" },
+            row_count: 0,
+            total_count: 1,
+            outcome: "success",
+            reason_code: null,
+            export_manifest_hash: null,
+            request_id: "req-locale-exporter-preview",
+            source_ip_prefix: "198.51.100.0/24",
+            user_agent_hash: `sha256:${"0".repeat(64)}`,
+          },
+        ],
+      },
+      persistenceEvidence: {
+        runtimeSha: "__HEAD_SHA__",
+        definitionSha: "__HEAD_SHA__",
+        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+        jobs: [],
+      },
+    });
+    expect(failedChecks(sameVersionPass)).toEqual([
+      "viewer:locale-normal-ui-login",
+      "exporter:locale-normal-ui-login",
+    ]);
+    expect(sameVersionPass.auditCheck).toMatchObject({
+      check: "matrix:platform-admin-audit-chain",
+      status: "pass",
+      auditStatus: "verified",
+      persistenceStatus: "verified",
+      correlatedOperationCount: 2,
+    });
+  });
+});

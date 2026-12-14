@@ -12,6 +12,15 @@ import {
   appendFileSync,
 } from "node:fs";
 import { pathToFileURL } from "node:url";
+import {
+  assertNoSensitiveReceiptFields,
+  buildExporterExportReceipt,
+  buildViewerExportRefusalReceipt,
+  evaluateAgencyAccessAuditEvidence,
+  evaluatePlatformAdminAuditCheck,
+  extractDeidentifiedRoleBinding,
+  extractProvenRequestId,
+} from "./shared-dev-access-audit.mjs";
 
 export const OUT = ".artifacts/agency-shared";
 const PROJECT = "drts-dev-devcc-20260825";
@@ -250,6 +259,45 @@ export async function body(response, status = 200) {
   return envelope.data;
 }
 
+export async function readApiResponse(
+  response,
+  status = 200,
+  { forwardedToApi = false } = {},
+) {
+  check(
+    response.status() === status,
+    `http-${response.status()}-expected-${status}`,
+  );
+  const envelope = await response.json();
+  if (status < 400) {
+    check(envelope.data != null && !envelope.error, "api-data-envelope");
+  }
+  const reqHeaders =
+    typeof response.request === "function"
+      ? (response.request()?.headers?.() ?? {})
+      : {};
+  const sentRequestId =
+    reqHeaders["x-request-id"] ?? reqHeaders["X-Request-Id"] ?? null;
+  const responseHeaders =
+    typeof response.headers === "function" ? (response.headers() ?? {}) : {};
+  const requestIdInfo = extractProvenRequestId({
+    sentRequestId,
+    forwardedToApi,
+    responseHeaders,
+    responseEnvelope: envelope,
+    status,
+  });
+  return {
+    status,
+    envelope,
+    data: status >= 400 ? null : envelope.data,
+    errorCode:
+      typeof envelope?.error?.code === "string" ? envelope.error.code : null,
+    requestIdInfo,
+    observedAt: new Date().toISOString(),
+  };
+}
+
 export async function visit(page, path, cfg) {
   const response = await page.goto(`${cfg.origin}${path}`, {
     waitUntil: "load",
@@ -405,7 +453,11 @@ export async function openRole(browser, role, cfg) {
           !session.identity.roles.includes("agency_exporter")),
       "role-session-permissions",
     );
-    return { context, page };
+    return {
+      context,
+      page,
+      roleBinding: extractDeidentifiedRoleBinding(role, session.identity),
+    };
   } catch (error) {
     await context.close();
     throw error;
@@ -618,13 +670,15 @@ export function assertCsv(bytes, manifestHash, row) {
   };
 }
 
-async function exportRecord(page, role, cfg, row) {
-  const { expect } = await import("@playwright/test");
-  await visit(
-    page,
-    `/trip-records/exports?${new URLSearchParams({ recordId: cfg.fixture.recordId, orderId: cfg.fixture.orderId, tripId: cfg.fixture.tripId })}`,
-    cfg,
-  );
+export async function exportRecord(page, role, cfg, row, expectImpl) {
+  const expect = expectImpl ?? (await import("@playwright/test")).expect;
+  const forwardedToApi = cfg?.apiRequestIdForwarded === true;
+  const scope = {
+    recordId: cfg.fixture.recordId,
+    orderId: cfg.fixture.orderId,
+    tripId: cfg.fixture.tripId,
+  };
+  await visit(page, `/trip-records/exports?${new URLSearchParams(scope)}`, cfg);
   const preview = await clickResponse(
     page,
     "trip-records/export-jobs/preview",
@@ -635,7 +689,7 @@ async function exportRecord(page, role, cfg, row) {
         .click(),
   );
   if (role === "viewer") {
-    await body(preview, 403);
+    const previewRes = await readApiResponse(preview, 403, { forwardedToApi });
     await expect(pageAlerts(page)).toHaveText(
       "This account lacks export permission (agency_exporter), or the requested data does not belong to this agency.",
     );
@@ -651,59 +705,72 @@ async function exportRecord(page, role, cfg, row) {
           .getByRole("button", { name: "Create Export Job", exact: true })
           .click(),
     );
-    await body(denied, 403);
+    const createRes = await readApiResponse(denied, 403, { forwardedToApi });
     await expect(page.locator("main code")).toHaveCount(0);
-    return { previewStatus: 403, createStatus: 403, jobCreated: false };
+    return buildViewerExportRefusalReceipt({
+      agencyId: cfg.fixture.agencyId,
+      scope,
+      preview: previewRes,
+      create: createRes,
+    });
   }
-  check(
-    (await body(preview, 201)).record_count === 1,
-    "export-preview-one-record",
-  );
+  const previewRes = await readApiResponse(preview, 201, { forwardedToApi });
+  check(previewRes.data.record_count === 1, "export-preview-one-record");
   await page
     .getByLabel("Export Purpose (Required)", { exact: true })
     .fill(
       "Authorized shared-dev synthetic same-trip R11 acceptance; no customer data changes.",
     );
-  const created = await body(
+  const createRes = await readApiResponse(
     await clickResponse(page, "trip-records/export-jobs", "POST", () =>
       page
         .getByRole("button", { name: "Create Export Job", exact: true })
         .click(),
     ),
     201,
+    { forwardedToApi },
   );
+  const created = createRes.data;
   check(
     typeof created.job_id === "string" &&
       /^[A-Za-z0-9_-]+$/.test(created.job_id),
     "export-job-id",
   );
   const path = `trip-records/export-jobs/${created.job_id}`;
+  let lastStatusRes = null;
   await expect
     .poll(
       async () => {
-        const job = await body(
+        const statusRes = await readApiResponse(
           await clickResponse(page, path, "GET", () =>
             page
               .getByRole("button", { name: "Refresh Status", exact: true })
               .click(),
           ),
+          200,
+          { forwardedToApi },
         );
+        const job = statusRes.data;
         check(
           job.agency_id === cfg.fixture.agencyId && job.record_count === 1,
           "export-job-owner-and-count",
         );
+        lastStatusRes = statusRes;
         return job.status;
       },
       { timeout: 60000 },
     )
     .toBe("completed");
-  const metadata = await body(
+  const downloadRes = await readApiResponse(
     await clickResponse(page, `${path}/download`, "GET", () =>
       page
         .getByRole("button", { name: "Get Download Link", exact: true })
         .click(),
     ),
+    200,
+    { forwardedToApi },
   );
+  const metadata = downloadRes.data;
   check(
     metadata.record_count === 1 && metadata.job_id === created.job_id,
     "download-same-job",
@@ -722,10 +789,88 @@ async function exportRecord(page, role, cfg, row) {
   check(stream, "download-stream-required");
   const chunks = [];
   for await (const chunk of stream) chunks.push(Buffer.from(chunk));
-  return {
+  const csvFacts = assertCsv(
+    Buffer.concat(chunks),
+    metadata.manifest_hash,
+    row,
+  );
+  return buildExporterExportReceipt({
+    agencyId: cfg.fixture.agencyId,
     jobId: created.job_id,
-    ...assertCsv(Buffer.concat(chunks), metadata.manifest_hash, row),
-  };
+    recordCount: 1,
+    scope,
+    csvFacts,
+    operations: [
+      {
+        operationKey: "exporter:export_preview",
+        role: "exporter",
+        agencyId: cfg.fixture.agencyId,
+        action: "export_preview",
+        resourceType: "trip_record_export",
+        expectedOutcome: "success",
+        expectedResourceId: null,
+        expectedFilter: scope,
+        expectedRowCount: 0,
+        expectedTotalCount: 1,
+        expectedManifestHash: null,
+        httpStatus: 201,
+        requestId: previewRes.requestIdInfo.requestId,
+        requestIdProvenance: previewRes.requestIdInfo.provenance,
+        observedAt: previewRes.observedAt,
+      },
+      {
+        operationKey: "exporter:export_create",
+        role: "exporter",
+        agencyId: cfg.fixture.agencyId,
+        action: "export_create",
+        resourceType: "trip_record_export",
+        expectedOutcome: "success",
+        expectedResourceId: created.job_id,
+        expectedFilter: scope,
+        expectedRowCount: 0,
+        expectedTotalCount: 1,
+        expectedManifestHash: null,
+        httpStatus: 201,
+        requestId: createRes.requestIdInfo.requestId,
+        requestIdProvenance: createRes.requestIdInfo.provenance,
+        observedAt: createRes.observedAt,
+      },
+      {
+        operationKey: "exporter:export_status",
+        role: "exporter",
+        agencyId: cfg.fixture.agencyId,
+        action: "export_status",
+        resourceType: "trip_record_export",
+        expectedOutcome: "success",
+        expectedResourceId: created.job_id,
+        expectedFilter: {},
+        expectedRowCount: 0,
+        expectedTotalCount: 1,
+        expectedManifestHash: null,
+        httpStatus: 200,
+        requestId: lastStatusRes.requestIdInfo.requestId,
+        requestIdProvenance: lastStatusRes.requestIdInfo.provenance,
+        observedAt: lastStatusRes.observedAt,
+      },
+      {
+        operationKey: "exporter:export_download",
+        role: "exporter",
+        agencyId: cfg.fixture.agencyId,
+        action: "export_download",
+        resourceType: "trip_record_export",
+        expectedOutcome: "success",
+        expectedResourceId: created.job_id,
+        expectedFilter: {},
+        expectedRowCount: 1,
+        expectedTotalCount: 1,
+        expectedManifestHash: metadata.manifest_hash,
+        httpStatus: 200,
+        requestId: downloadRes.requestIdInfo.requestId,
+        requestIdProvenance: downloadRes.requestIdInfo.provenance,
+        observedAt: downloadRes.observedAt,
+      },
+    ],
+  });
 }
 
 export async function dailyDispatch(page, cfg, row) {
@@ -991,12 +1136,16 @@ export async function probe(name, operation) {
   check(result.status !== "fail", "probe-has-failed-checks");
 }
 
-async function main() {
+export async function main() {
   await probe("trip-record", async (browser, cfg, record) => {
+    const windowStartedAt = new Date().toISOString();
+    const roleBindings = {};
+    const operations = [];
     for (const role of ["viewer", "exporter"]) {
       let opened;
       await record(`${role}:normal-ui-login`, async () => {
         opened = await openRole(browser, role, cfg);
+        if (opened.roleBinding) roleBindings[role] = opened.roleBinding;
         return { role, sessionBound: true };
       });
       if (!opened) continue;
@@ -1023,10 +1172,16 @@ async function main() {
         await record(`${role}:R13-dated-daily-dispatch`, () =>
           dailyDispatch(opened.page, cfg, row),
         );
-        await record(`${role}:R11-controlled-export`, async () => {
-          check(row, "detail-prerequisite");
-          return exportRecord(opened.page, role, cfg, row);
-        });
+        const exportFacts = await record(
+          `${role}:R11-controlled-export`,
+          async () => {
+            check(row, "detail-prerequisite");
+            return exportRecord(opened.page, role, cfg, row);
+          },
+        );
+        if (Array.isArray(exportFacts?.operations)) {
+          operations.push(...exportFacts.operations);
+        }
         if (cfg.secondFixture) {
           const secondCfg = { ...cfg, fixture: cfg.secondFixture };
           let secondRow;
@@ -1059,6 +1214,16 @@ async function main() {
         await opened.context.close();
       }
     }
+    await record("R11-access-audit-and-persistence", async () =>
+      evaluatePlatformAdminAuditCheck(cfg, {
+        window: {
+          startedAt: windowStartedAt,
+          finishedAt: new Date().toISOString(),
+        },
+        roleBindings,
+        operations,
+      }),
+    );
   });
 }
 
@@ -1329,6 +1494,184 @@ export async function selfTest() {
         pickup_at: null,
       }),
     /daily-dispatch-trip-correlation-fields-required/,
+  );
+  // Socket-free request-id provenance, refusal receipt separation & audit checks.
+  assert.equal(
+    extractProvenRequestId({
+      sentRequestId: "req-bff-1",
+      forwardedToApi: false,
+      responseEnvelope: { error: { trace_id: "trace-only" } },
+      status: 403,
+    }).requestId,
+    null,
+  );
+  assert.equal(
+    extractProvenRequestId({
+      sentRequestId: null,
+      forwardedToApi: true,
+      responseEnvelope: { data: {}, meta: { request_id: "random-uuid" } },
+      status: 200,
+    }).requestId,
+    null,
+  );
+  assert.equal(
+    extractProvenRequestId({
+      sentRequestId: "req-api-1",
+      forwardedToApi: true,
+      responseEnvelope: { data: {}, meta: { request_id: "req-api-1" } },
+      status: 200,
+    }).requestId,
+    "req-api-1",
+  );
+  const refusalReceipt = buildViewerExportRefusalReceipt({
+    agencyId: AGENCY,
+    scope: { recordId: "r1", orderId: "o1", tripId: "t1" },
+    preview: {
+      status: 403,
+      errorCode: "AUTH_SCOPE_DENIED",
+      requestIdInfo: {
+        requestId: null,
+        provenance: "unavailable-bff-proxy-strips-x-request-id",
+      },
+      observedAt: "2026-11-20T04:00:00.000Z",
+    },
+    create: {
+      status: 403,
+      errorCode: "AUTH_SCOPE_DENIED",
+      requestIdInfo: {
+        requestId: null,
+        provenance: "unavailable-bff-proxy-strips-x-request-id",
+      },
+      observedAt: "2026-11-20T04:00:01.000Z",
+    },
+  });
+  assert.equal("jobCreated" in refusalReceipt, false);
+  assert.equal(refusalReceipt.status, "pending");
+  assert.equal(refusalReceipt.observedRefusal.status, "verified");
+  assert.equal(refusalReceipt.persistenceVerification.status, "pending");
+  assertNoSensitiveReceiptFields(refusalReceipt);
+
+  const runtimeSha = "c".repeat(40);
+  const window = {
+    startedAt: "2026-11-20T04:00:00.000Z",
+    finishedAt: "2026-11-20T04:01:00.000Z",
+  };
+  const viewerBinding = {
+    role: "viewer",
+    agencyId: AGENCY,
+    principalId: "principal-viewer",
+    membershipId: "membership-viewer",
+    sessionId: "sess-viewer",
+    roles: ["agency_viewer"],
+  };
+  const viewerCreateOp = {
+    operationKey: "viewer:export_create",
+    role: "viewer",
+    agencyId: AGENCY,
+    action: "export_create",
+    resourceType: "trip_record_export",
+    expectedOutcome: "denied",
+    expectedReasonCode: "AUTH_SCOPE_DENIED",
+    denialLayer: "guard",
+    expectedResourceId: null,
+    expectedFilter: {},
+    requestId: "req-viewer-create",
+    observedAt: "2026-11-20T04:00:10.000Z",
+  };
+  const viewerAuditRow = {
+    access_id: "acc-viewer-1",
+    occurred_at: "2026-11-20T04:00:10.500Z",
+    agency_id: AGENCY,
+    principal_id: "principal-viewer",
+    membership_id: "membership-viewer",
+    session_id: "sess-viewer",
+    action: "export_create",
+    resource_type: "trip_record_export",
+    route_key: "agency:trip-records:export:POST",
+    resource_id: null,
+    filter: {},
+    row_count: null,
+    total_count: null,
+    outcome: "denied",
+    reason_code: "AUTH_SCOPE_DENIED",
+    export_manifest_hash: null,
+    request_id: "req-viewer-create",
+    source_ip_prefix: "198.51.100.0/24",
+    user_agent_hash: "sha256:" + "0".repeat(64),
+  };
+  assert.equal(
+    evaluateAgencyAccessAuditEvidence({
+      expectedRuntimeSha: runtimeSha,
+      expectedAgencyId: AGENCY,
+      window,
+      roleBindings: { viewer: viewerBinding },
+      operations: [viewerCreateOp],
+      auditEvidence: {
+        runtimeSha,
+        agencyId: AGENCY,
+        records: [viewerAuditRow],
+      },
+      persistenceEvidence: null,
+    }).status,
+    "pending",
+  );
+  assert.equal(
+    evaluateAgencyAccessAuditEvidence({
+      expectedRuntimeSha: runtimeSha,
+      expectedAgencyId: AGENCY,
+      window,
+      roleBindings: { viewer: viewerBinding },
+      operations: [viewerCreateOp],
+      auditEvidence: {
+        runtimeSha: "d".repeat(40),
+        agencyId: AGENCY,
+        records: [viewerAuditRow],
+      },
+      persistenceEvidence: { runtimeSha, agencyId: AGENCY, jobs: [] },
+    }).status,
+    "fail",
+  );
+  assert.equal(
+    evaluateAgencyAccessAuditEvidence({
+      expectedRuntimeSha: runtimeSha,
+      expectedAgencyId: AGENCY,
+      window,
+      roleBindings: { viewer: viewerBinding },
+      operations: [viewerCreateOp],
+      auditEvidence: {
+        runtimeSha,
+        agencyId: AGENCY,
+        records: [viewerAuditRow],
+      },
+      persistenceEvidence: {
+        runtimeSha,
+        agencyId: AGENCY,
+        jobs: [
+          {
+            jobId: "JOB-bad",
+            agencyId: AGENCY,
+            requestedByPrincipalId: "principal-viewer",
+          },
+        ],
+      },
+    }).status,
+    "fail",
+  );
+  assert.equal(
+    evaluateAgencyAccessAuditEvidence({
+      expectedRuntimeSha: runtimeSha,
+      expectedAgencyId: AGENCY,
+      window,
+      roleBindings: { viewer: viewerBinding },
+      operations: [viewerCreateOp],
+      auditEvidence: {
+        runtimeSha,
+        agencyId: AGENCY,
+        records: [viewerAuditRow],
+      },
+      persistenceEvidence: { runtimeSha, agencyId: AGENCY, jobs: [] },
+    }).status,
+    "pass",
   );
   console.log(
     "PASS: socket-free fixture, runtime, RFC4180, CSV bytes/hash/readback, masked collision, pagination and null/zero controls",
