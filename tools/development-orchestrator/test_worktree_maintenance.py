@@ -496,7 +496,7 @@ class DiskGuardTests(unittest.TestCase):
                 tree = parent / "restore"
                 _git(repo, "worktree", "add", "--detach", str(tree), "dev")
                 if location == "locked":
-                    _git(repo, "worktree", "lock", "--reason", "retain", str(tree))
+                    _git(repo, "worktree", "lock", "--reason", os.fsdecode(b"keep\nworktree /other\xff"), str(tree))
                 source = tree / os.fsdecode(b"local-\xff")
                 payload = b"only local copy"
                 when = 1
@@ -518,6 +518,9 @@ class DiskGuardTests(unittest.TestCase):
                 result = guard["last_cleanup"]
                 self.assertEqual(result["archived"], 0)
                 self.assertEqual(result["skipped" if location == "locked" else "failed"], 1, result)
+                if location == "locked":
+                    self.assertIn(r"\udcff", result["warnings"][0])
+                    json.dumps(result, ensure_ascii=False).encode("utf-8")
 
     @unittest.skipUnless(os.name == "posix", "requires byte-valued names")
     def test_neither_sweep_removes_parent_of_ignored_registered_worktree(self) -> None:
@@ -590,13 +593,43 @@ class DiskGuardTests(unittest.TestCase):
             os.utime(source.parent, (1, 1))
             os.utime(prior, (1, 1))
 
-            result = self._run_disk_guard_tick(config)["last_cleanup"]
+            self._run_disk_guard_tick(config)
             self._assert_retained_tree(repo, tree, source, b"keep")
             self.assertFalse(clean.exists())
             self.assertFalse(prior.exists())
-            self.assertEqual(result["skipped"], 1, result)
-            self.assertIn(r"\udcff", result["warnings"][0])
-            json.dumps(result, ensure_ascii=False).encode("utf-8")
+            listing = subprocess.check_output(["git", "worktree", "list", "--porcelain", "-z"], cwd=repo)
+            self.assertIn(b"locked keep\nworktree /other\xff", listing.split(b"\0"))
+
+    @unittest.skipUnless(os.name == "posix", "requires file permissions")
+    def test_unreadable_worktree_registration_prevents_partial_cleanup_and_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            config, parent, clean, prior = self._archive_tick_fixture(tmp)
+            repo = tmp / "repo"
+            (repo / ".git/info/exclude").write_text(".artifacts/\n", encoding="utf-8")
+            trees = (parent / ".artifacts/child", prior.parent / "restore")
+            pointers = []
+            for tree in trees:
+                _git(repo, "worktree", "add", "--detach", str(tree), "dev")
+                (tree / "only").write_bytes(b"only local copy")
+                os.utime(tree, (1, 1))
+                pointers.append(Path(_git(tree, "rev-parse", "--absolute-git-dir").stdout.strip()) / "gitdir")
+            # Git can silently omit a whole record yet return zero and emit
+            # well-formed, double-NUL-terminated output for the others.
+            try:
+                for pointer in pointers:
+                    pointer.chmod(0)
+                if os.access(pointers[0], os.R_OK):
+                    self.skipTest("process can read mode 000 files")
+                result = self._run_disk_guard_tick(config)["last_cleanup"]
+            finally:
+                for pointer in pointers:
+                    if pointer.exists():
+                        pointer.chmod(0o600)
+            for tree in trees:
+                self._assert_retained_tree(repo, tree, tree / "only", b"only local copy")
+            self.assertTrue(clean.is_dir())
+            self.assertIn("worktree list", result["errors"][0])
 
     def test_incomplete_worktree_listing_suspends_recursive_removals(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
