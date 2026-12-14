@@ -264,3 +264,6 @@ timeout 30s python3 tools/ci/git/check_canonical_consistency.py --ci --base orig
 共用依賴缺少 `@drts/passenger-client` 等連結，並混用 Next.js 16.2.3 和 16.4.6，首次根層型別檢查退出 2，見 `code-typecheck.txt`。
 依鎖檔離線安裝隔離依賴後，根層型別檢查退出 0。六檔合跑時，43 項測試的 Node 子程序觸及原 15 秒時限，337/338，退出 1，見 `locked-checks.txt` 和 `locked-unit.txt`。
 將子程序時限對齊上方獨立測試的 30 秒，外層保留 5 秒餘裕。每次 CLI 限時、SIP 判定與 TAP 要求不變。
+在 `f4863665e9f564def4c3098b5bb4b92d40080a24` 以相同鎖檔和兩個 worker 重跑六檔，338/338、零跳過。
+專測 43/43、語音 235/235、根層入口 1/1 與 2/2、列檔 1257/7/1、兩入口及根層型別、ESLint、Prettier、差異和提交檢查均退出 0。
+完整指令及結果見 `locked-rerun/checks.txt`，檢查後已比對並還原原有依賴連結。此版本到交接候選僅更新本段重驗紀錄。
