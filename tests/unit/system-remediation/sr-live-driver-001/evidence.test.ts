@@ -31558,6 +31558,45 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         }
       }, 180_000);
 
+      it("Round-40: native envelopes and sibling bare payloads retain independent dedup provenance", () => {
+        const baseBundle = makeValidBundle();
+        for (const f of makeFixturesR37()) {
+          if (f.idx !== 4 && f.idx !== 6 && f.idx !== 16) continue;
+          const b = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
+          const c = toSnakeCaseApiEnvelope(f.payload, f.newUuid, f.prevTs);
+          const key = f.idx === 16 ? "receipt" : "task";
+          for (const placement of ["obs", "row_root", "att_root", "detail", "sr"] as const) {
+            for (const server of [{ [key]: b }, b]) {
+              const copied = placeServerContainerR37(f.idx, f.detailKey, placement, f.needsLoginBindings,
+                `${baseBundle.scenarios[f.idx]!.observed_client}\n${JSON.stringify(b)}`, server);
+              expect(copied.errors.map(e => e.code), `${f.idx}/${placement}/${key}`).toContain("REUSED_SCENARIO_OBSERVATION");
+            }
+            const independent = placeServerContainerR37(f.idx, f.detailKey, placement, f.needsLoginBindings,
+              `${baseBundle.scenarios[f.idx]!.observed_client}\n${JSON.stringify(c)}`, { [key]: b });
+            expect(independent.errors, `${f.idx}/${placement}/independent`).toEqual([]);
+          }
+        }
+        const f = makeFixturesR37()[2]!;
+        const b = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
+        const c = toSnakeCaseApiEnvelope(f.payload, f.newUuid, f.prevTs);
+        (c.data as Record<string, unknown>).proof = {
+          ...(c.data as Record<string, any>).proof, notes: "driver verified receipt",
+        };
+        for (const placement of ["obs", "row_root", "att_root", "detail", "sr"] as const) {
+          for (const branches of [
+            { payload: b.data, result: c },
+            { result: c, payload: b.data },
+          ]) {
+            const copied = placeServerContainerR37(f.idx, f.detailKey, placement, false,
+              `${baseBundle.scenarios[f.idx]!.observed_client}\n${JSON.stringify(branches)}`, b);
+            expect(copied.errors.map(e => e.code), `${placement}/sibling`).toContain("REUSED_SCENARIO_OBSERVATION");
+          }
+          const distinct = placeServerContainerR37(f.idx, f.detailKey, placement, false,
+            `${baseBundle.scenarios[f.idx]!.observed_client}\n${JSON.stringify({ result: c })}`, b);
+          expect(distinct.errors, `${placement}/distinct`).toEqual([]);
+        }
+      }, 180_000);
+
       it("Round-39: wrapped transport observations retain provenance and readback bounds", () => {
         const bundle = makeValidBundle();
         for (const f of makeFixturesR37()) {
@@ -31689,6 +31728,44 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           }
         }
       }, 120_000);
+
+      it("Round-40: bare entity wrappers in receipt validate scenario, explicit meta and earliest observation", () => {
+        const baseBundle = makeValidBundle();
+        for (const f of makeFixturesR37()) {
+          const envelope = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
+          const data = envelope.data as Record<string, unknown>;
+          const key = f.idx === 16 ? "notification" : f.idx === 18 ? "sos" : "payload";
+          const mutations: Array<Record<string, unknown>> = [
+            { ...data, meta: { ...(envelope.meta as Record<string, unknown>), request_id: [] } },
+          ];
+          if (f.idx === 2) mutations.push(
+            { ...data, issued_at: "2026-12-13T10:11:55Z" },
+            { ...data, status: "revoked" },
+          );
+          if (f.idx === 16) mutations.push({ ...data, delivery_status: "failed" });
+          if (f.idx === 18) mutations.push(
+            { ...data, event: { ...(data.event as Record<string, unknown>), status: "submitted" } },
+            { ...data, event: { ...(data.event as Record<string, unknown>), duty_acknowledgement: { acknowledged_at: null, acknowledged_by: null } } },
+          );
+          for (const mutated of mutations) {
+            const result = placeServerContainerR37(f.idx, f.detailKey, "sr", f.needsLoginBindings,
+              baseBundle.scenarios[f.idx]!.observed_client, { [key]: mutated });
+            expect(result.passed, `${f.idx}/${key}/${JSON.stringify(mutated).slice(0, 80)}`).toBe(false);
+          }
+          const valid = placeServerContainerR37(f.idx, f.detailKey, "sr", f.needsLoginBindings,
+            baseBundle.scenarios[f.idx]!.observed_client, { [key]: data });
+          expect(valid.errors, `${f.idx}/valid`).toEqual([]);
+        }
+        for (const idx of [2, 18] as const) {
+          const f = makeFixturesR37().find(item => item.idx === idx)!;
+          const envelope = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
+          const data = envelope.data as Record<string, unknown>;
+          const early = idx === 2 ? "2026-12-13T10:11:10Z" : "2026-12-13T10:19:10Z";
+          const result = placeServerContainerR37(idx, f.detailKey, "sr", f.needsLoginBindings,
+            baseBundle.scenarios[idx]!.observed_client, { observed_at_utc: early, [idx === 2 ? "payload" : "sos"]: data });
+          expect(result.passed, `${idx}/early`).toBe(false);
+        }
+      }, 180_000);
 
       it("Round-39: native task wrappers validate API errors and envelopes", () => {
         const f = makeFixturesR37()[1]!;
