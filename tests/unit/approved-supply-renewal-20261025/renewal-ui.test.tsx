@@ -462,15 +462,13 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025: Fleet & Platform Ren
         ],
       };
       const submissionId = `sub-edited-${submissionType}`;
-      const fetcher = vi
-        .fn<typeof fetch>()
-        .mockResolvedValueOnce(
-          Response.json({
-            data: {
-              submission: { submissionId, submissionType, status: "draft" },
-            },
-          }),
-        );
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(
+        Response.json({
+          data: {
+            submission: { submissionId, submissionType, status: "draft" },
+          },
+        }),
+      );
       vi.stubGlobal("fetch", fetcher);
       const { container } = render(
         <FleetLanguageProvider defaultLocale="zh">
