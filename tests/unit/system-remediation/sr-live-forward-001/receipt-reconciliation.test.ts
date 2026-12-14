@@ -361,6 +361,21 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
     )!.observedAt;
     expect(codes(e)).toContain("provider_event_order_invalid");
   });
+  it("preserves valid sub-millisecond UTC provider-only ordering", () => {
+    const e = fixture();
+    const inbound = e.receipts.find(
+      (r) => r.caseId === "case-2" && r.action === "inbound",
+    )!;
+    const cancel = e.receipts.find((r) => r.action === "cancel")!;
+    for (const r of [inbound, cancel]) delete r.providerSequence;
+    inbound.providerOccurredAt = "2026-01-01T00:00:00.000000001Z";
+    cancel.providerOccurredAt = "2026-01-01T00:00:00.000000002Z";
+    expect(reconcile(parseReconciliationEvidence(e)).verdict).toBe(
+      "ready_for_external_review",
+    );
+    cancel.providerOccurredAt = "2026-01-01T00:00:00.000000000Z";
+    expect(codes(e)).toContain("provider_event_order_invalid");
+  });
   it("refuses duplicate provider events and a late complete after platform cancellation", () => {
     const e = fixture();
     const cancel = e.receipts.find((r) => r.action === "cancel")!;
@@ -487,6 +502,7 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
     e.cases[2]!.readback.cancellationTaskReadRef = "cancel-task-2";
     e.cases[2]!.readback.cancellationVisible = true;
     e.cases[2]!.readback.cancellationTaskState = "read_only";
+    e.cases[2]!.readback.cancellationTaskStatus = "cancelled_by_platform";
     expect(reconcile(e).verdict).toBe("ready_for_external_review");
     e.cases[2]!.readback.activeTaskCount = 1;
     expect(codes(e)).toContain("terminal_task_still_active");
@@ -496,6 +512,13 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
     e.cases[2]!.readback.activeTaskVisible = true;
     e.cases[2]!.readback.activeTaskReadRef = e.cases[2]!.readback.taskReadRef;
     expect(codes(e)).toContain("duplicate_task_read_index");
+    // Reversing from a proven active cancellation must not silently downgrade
+    // to awaiting_platform merely because the confirm index was removed.
+    e.cases[2]!.readback.activeTaskReadRef = "active-task-2";
+    e.cases[2]!.receiptIndexes.splice(2, 1);
+    e.receipts.pop();
+    e.verifications.pop();
+    expect(codes(e)).toContain("active_task_confirmation_missing");
   });
   it("rejects a platform-cancel accept leg borrowed from a different order instead of fabricating a cancel-egress protocol", () => {
     const e = fixture();
@@ -568,6 +591,7 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
     b.cancellationTaskReadRef = "cancel-task-2";
     b.cancellationVisible = false;
     b.cancellationTaskState = "read_only";
+    b.cancellationTaskStatus = "cancelled_by_platform";
     expect(codes(e)).toContain("cancellation_driver_readback_mismatch");
     b.cancellationVisible = true;
     expect(reconcile(e).verdict).toBe("ready_for_external_review");
@@ -630,6 +654,9 @@ describe("SR-LIVE-FORWARD-001-DEV-4 controlled index (offline only)", () => {
     e.cases[2]!.readback.ownedCancellationPolicyApplied = true;
     expect(codes(e)).toContain("owned_assignment_created");
     expect(codes(e)).toContain("owned_cancellation_policy_applied");
+    e.cases[2]!.readback.ownedAssignmentReadRef =
+      e.cases[0]!.readback.ownedAssignmentReadRef!;
+    expect(codes(e)).toContain("duplicate_owned_assignment_read_index");
   });
   it("rejects reused local-action and persistence references across different cases", () => {
     const sharedAction = fixture();

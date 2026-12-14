@@ -90,6 +90,7 @@ type Readback = {
   cancellationTaskReadRef?: string;
   cancellationVisible?: boolean;
   cancellationTaskState?: "read_only";
+  cancellationTaskStatus?: "cancelled_by_platform";
   cancellationReasonRef?: string;
   externalWinnerRef?: string;
 };
@@ -148,6 +149,12 @@ function timestamp(s: string): boolean {
     date.getUTCMinutes() === minute &&
     date.getUTCSeconds() === second
   );
+}
+// Fixed-width ISO-UTC comparison preserves provider sub-millisecond order;
+// Date.parse truncates fractional seconds beyond three digits.
+function timeKey(s: string): string {
+  const [whole, fractional = ""] = s.slice(0, -1).split(".");
+  return `${whole}.${fractional.padEnd(9, "0")}Z`;
 }
 const scenarios: Scenario[] = [
   "accept_complete",
@@ -436,6 +443,7 @@ export function parseReconciliationEvidence(
         "cancellationTaskReadRef",
         "cancellationVisible",
         "cancellationTaskState",
+        "cancellationTaskStatus",
         "cancellationReasonRef",
         "externalWinnerRef",
       ],
@@ -493,6 +501,11 @@ export function parseReconciliationEvidence(
     )
       throw new Error("invalid cancellationTaskState");
     if (
+      b.cancellationTaskStatus !== undefined &&
+      b.cancellationTaskStatus !== "cancelled_by_platform"
+    )
+      throw new Error("invalid cancellationTaskStatus");
+    if (
       b.ownedAssignmentCount !== undefined &&
       (!Number.isSafeInteger(b.ownedAssignmentCount) ||
         (b.ownedAssignmentCount as number) < 0)
@@ -546,6 +559,22 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
     ],
     ["authority", e.cases.map((c) => c.readback.authorityRef)],
     ["persistence", e.cases.map((c) => c.readback.persistenceRef)],
+    [
+      "owned_assignment_read",
+      e.cases.flatMap((c) =>
+        c.readback.ownedAssignmentReadRef
+          ? [c.readback.ownedAssignmentReadRef]
+          : [],
+      ),
+    ],
+    [
+      "owned_cancellation_policy_read",
+      e.cases.flatMap((c) =>
+        c.readback.ownedCancellationPolicyReadRef
+          ? [c.readback.ownedCancellationPolicyReadRef]
+          : [],
+      ),
+    ],
     [
       "task_read",
       e.cases.flatMap((c) => [
@@ -602,7 +631,7 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
             checked.add(v.index);
             if (
               v.receiptIndex !== r.index ||
-              Date.parse(v.checkedAt) < Date.parse(r.observedAt)
+              timeKey(v.checkedAt) < timeKey(r.observedAt)
             )
               add(id, "rejected", "verification_binding_mismatch");
             if (v.result === "rejected")
@@ -642,7 +671,8 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
         if (
           !b.cancellationTaskReadRef ||
           b.cancellationVisible === undefined ||
-          b.cancellationTaskState === undefined
+          b.cancellationTaskState === undefined ||
+          b.cancellationTaskStatus === undefined
         )
           add(id, "pending", "cancellation_driver_readback_missing");
         else if (
@@ -665,8 +695,7 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
     if (
       events.some(
         (r, i) =>
-          i > 0 &&
-          Date.parse(events[i - 1]!.observedAt) >= Date.parse(r.observedAt),
+          i > 0 && timeKey(events[i - 1]!.observedAt) >= timeKey(r.observedAt),
       )
     )
       add(id, "rejected", "observed_event_order_invalid");
@@ -686,8 +715,8 @@ export function reconcile(e: ReconciliationEvidence): ReconciliationResult {
       timed.some(
         (r, i) =>
           i > 0 &&
-          Date.parse(r.providerOccurredAt!) <=
-            Date.parse(timed[i - 1]!.providerOccurredAt!),
+          timeKey(r.providerOccurredAt!) <=
+            timeKey(timed[i - 1]!.providerOccurredAt!),
       )
     )
       add(id, "rejected", "provider_event_order_invalid");
