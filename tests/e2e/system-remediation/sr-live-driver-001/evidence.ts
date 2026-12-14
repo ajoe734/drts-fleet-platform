@@ -1335,9 +1335,9 @@ function isAllowedSosDriverLabelValue(
     "related_driver_id",
     "driverId",
     "driver_id",
-    "reportedBy",
-    "reported_by",
   ]);
+  // reportedBy is rendered as a display label by the SOS recipient. It is
+  // not an independent driver identifier and cannot authorize its own value.
   if (explicitIds.length > 0) {
     return explicitIds.includes(trimmed);
   }
@@ -2598,6 +2598,17 @@ function findSosSubtitleSpans(
   const spans: Array<{ start: number; end: number }> = [];
   for (const match of text.matchAll(SOS_SUBTITLE_REGEX)) {
     if (match.index === undefined) continue;
+    // A middle dot can also be part of a displayed person's name. In that
+    // case the usual three-segment split would misidentify the vehicle cell.
+    const composite = /^(?:Traffic accident|Passenger medical emergency|Driver injury|Safety incident|Vehicle damage|Other|交通事故|乘客急病|駕駛受傷|治安事件|車損事件|其他)\s*·\s*(TEST·PERSON-[0-9A-Za-z-]+)\s*·\s*([^·\r\n]+)\s*·/i.exec(text.slice(match.index));
+    if (composite) {
+      const driverStart = match.index + composite[0].indexOf(composite[1]!);
+      const plateStart = match.index + composite[0].indexOf(composite[2]!, composite[0].indexOf(composite[1]!) + composite[1]!.length);
+      spans.push({ start: driverStart, end: driverStart + composite[1]!.length });
+      if (!isAllowedSosPlateLabelValue(composite[2]!.trim(), {}))
+        spans.push({ start: plateStart, end: plateStart + composite[2]!.trimEnd().length });
+      continue;
+    }
     let cursor = match.index + match[0].indexOf("·") + 1;
     for (const [value, allowed] of [
       [match[1]!, isAllowedSosDriverLabelValue(match[1], {})],
@@ -2613,14 +2624,54 @@ function findSosSubtitleSpans(
   return spans;
 }
 
+// Table renders headers and cells in separate rows. Pair columns by position,
+// not the nearest adjacent label; never redact a header instead of its cell.
+function findSosQueueTableSpans(text: string, headersOnly = false): Array<{ start: number; end: number }> {
+  const cells = Array.from(text.matchAll(/[^\t\r\n]+/g)).map((match) => ({
+    value: match[0]!.trim(),
+    start: match.index! + match[0]!.indexOf(match[0]!.trim()),
+    end: match.index! + match[0]!.trimEnd().length,
+  }));
+  const spans: Array<{ start: number; end: number }> = [];
+  for (let i = 0; i + 19 < cells.length; i += 1) {
+    const headers = cells.slice(i, i + 10).map((c) => normalizeSensitiveKeyName(c.value));
+    if (!KV_PAIR_SOS_DRIVER_KEYS.has(headers[3]!) ||
+        !KV_PAIR_SOS_PLATE_KEYS.has(headers[4]!) ||
+        !KV_PAIR_SOS_LOCATION_KEYS.has(headers[6]!)) continue;
+    if (headersOnly) {
+      spans.push({ start: cells[i]!.start, end: cells[i + 9]!.end });
+      continue;
+    }
+    for (let row = i + 10; row + 9 < cells.length; row += 10) {
+      for (const col of [3, 4, 6] as const) {
+        const cell = cells[row + col]!;
+        const allowed = col === 3
+          ? isAllowedSosDriverLabelValue(cell.value, {})
+          : col === 4
+            ? isAllowedSosPlateLabelValue(cell.value, {})
+            : isEmptyOrDashLabel(cell.value);
+        if (!allowed) spans.push({ start: cell.start, end: cell.end });
+      }
+      // One rendered row is sufficient; a following unrelated line is not
+      // automatically another table row without its own header contract.
+      break;
+    }
+  }
+  return spans;
+}
+
 function findSosRecipientInlineLabelSpans(
   text: string,
 ): Array<{ start: number; end: number }> {
   const spans: Array<{ start: number; end: number }> = [];
+  const tableHeaders = findSosQueueTableSpans(text, true);
   SOS_INLINE_LABEL_PREFIX_GLOBAL_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = SOS_INLINE_LABEL_PREFIX_GLOBAL_REGEX.exec(text)) !== null) {
     const trimmedMatch = match[0].trimStart();
+    if (tableHeaders.some((header) => match!.index >= header.start && match!.index < header.end)) {
+      continue;
+    }
     if (
       (trimmedMatch.startsWith('"') || trimmedMatch.startsWith('\\"')) &&
       isIndexInsideValidJsonSpan(text, match.index)
@@ -2681,7 +2732,7 @@ function findSosRecipientInlineLabelSpans(
           (ch === "'" &&
             !(
               /[A-Za-z0-9]/.test(text[idx - 1] ?? "") &&
-              /[A-Za-z0-9]/.test(text[idx + 1] ?? "")
+              /^(?:\s*)[A-Za-z0-9]/.test(text.slice(idx + 1))
             )) ||
           ch === "”" ||
           ch === "」" ||
@@ -4452,6 +4503,17 @@ function unwrapStructuredApiEnvelope(
   }
   if (isRecord(root)) {
     const metaRec = isRecord(root.meta) ? root.meta : null;
+    if ("meta" in root && root.meta !== undefined && metaRec === null) {
+      return {
+        isJsonLike: true,
+        valid: false,
+        root,
+        payload: null,
+        envelopeError: "invalid_api_meta",
+        hasMetaTimestamp: false,
+        metaTimestampRaw: undefined,
+      };
+    }
     const hasMetaTimestamp = Boolean(metaRec && "timestamp" in metaRec);
     const metaTimestampRaw = hasMetaTimestamp ? metaRec?.timestamp : undefined;
     if (metaRec !== null) {
@@ -4461,6 +4523,17 @@ function unwrapStructuredApiEnvelope(
           mv !== undefined &&
           canonicalizeKeyForComparison(mk) === "request_id"
         ) {
+          if (typeof mv !== "string" || mv.trim() === "") {
+            return {
+              isJsonLike: true,
+              valid: false,
+              root,
+              payload: null,
+              envelopeError: "invalid_api_meta_request_id",
+              hasMetaTimestamp,
+              metaTimestampRaw,
+            };
+          }
           seenMetaReqNorm.add(
             typeof mv === "string"
               ? `str:${mv.trim().toLowerCase()}`
@@ -13084,6 +13157,7 @@ function validateStructuredEnvelopeLayers(
   root: Record<string, unknown>,
   ctx: StructuredObservationContext,
   maxDepth = 6,
+  readbackAtUs: bigint | null = null,
 ): string | null {
   const expected = {
     platform: ctx.platform,
@@ -13097,12 +13171,14 @@ function validateStructuredEnvelopeLayers(
     liveCandidateSha: ctx.liveCandidateSha,
     isolatedSosRecipientRef: ctx.isolatedSosRecipientRef,
   };
-  const queue: Array<{ obj: Record<string, unknown>; depth: number }> = [
-    { obj: root, depth: 0 },
-  ];
+  const queue: Array<{
+    obj: Record<string, unknown>;
+    depth: number;
+    ceilingUs: bigint | null;
+  }> = [{ obj: root, depth: 0, ceilingUs: readbackAtUs }];
   const seen = new Set<Record<string, unknown>>();
   while (queue.length > 0) {
-    const { obj, depth } = queue.shift()!;
+    const { obj, depth, ceilingUs } = queue.shift()!;
     if (seen.has(obj)) continue;
     seen.add(obj);
     if (findConflictingCanonicalAliasKey(obj) !== null)
@@ -13116,6 +13192,9 @@ function validateStructuredEnvelopeLayers(
     if ("error" in obj && obj.error != null && obj.error !== false)
       return "api_error_envelope";
     if (hasErrorHttpStatusCode(obj)) return "api_error_status_code";
+    if ("meta" in obj && obj.meta !== undefined && !isRecord(obj.meta))
+      return "invalid_api_meta";
+    let effectiveCeilingUs = ceilingUs;
     if (isRecord(obj.meta)) {
       const meta = obj.meta;
       const metaMismatch = findScenarioBindingMetadataMismatch(meta, expected);
@@ -13137,20 +13216,19 @@ function validateStructuredEnvelopeLayers(
           )
         )
           return "invalid_api_meta_timestamp";
+        if (ceilingUs !== null && ts > ceilingUs)
+          return "readback_before_meta_timestamp";
+        effectiveCeilingUs = ts;
       }
     }
     if ("data" in obj) {
       const envelope = unwrapStructuredApiEnvelope(obj);
       if (!envelope.valid || envelope.envelopeError !== null)
         return envelope.envelopeError ?? "invalid_api_envelope";
-      const metaTs =
-        isRecord(obj.meta) && "timestamp" in obj.meta
-          ? parseUtcTimestampUs(obj.meta.timestamp)
-          : null;
       const payloadIssue = inspectStructuredPayloadObject(
         envelope.payload,
         ctx,
-        metaTs,
+        effectiveCeilingUs,
         {
           isAttachmentServerReadback: false,
         },
@@ -13163,9 +13241,7 @@ function validateStructuredEnvelopeLayers(
           ([k, v]) =>
             isRecord(v) &&
             (k === "data" ||
-              NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(
-                canonicalizeKeyForComparison(k),
-              )),
+              PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k))),
         )
       )
         return "nested_api_envelope_depth_exceeded";
@@ -13175,11 +13251,9 @@ function validateStructuredEnvelopeLayers(
       if (
         isRecord(v) &&
         (k === "data" ||
-          NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(
-            canonicalizeKeyForComparison(k),
-          ))
+          PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)))
       ) {
-        queue.push({ obj: v, depth: depth + 1 });
+        queue.push({ obj: v, depth: depth + 1, ceilingUs: effectiveCeilingUs });
       }
     }
   }
@@ -14113,6 +14187,16 @@ function structuredCopyCandidates(
       }
     }
   }
+  // A wrapper without its own meta cannot be compared as a flat payload if it
+  // contains a signed/identified envelope: that would discard the inner
+  // request_id and timestamp and falsely equate two independent readbacks.
+  if (candidates.some((candidate) =>
+    candidate !== obs && isRecord(candidate.root) && isRecord(candidate.root.meta)
+  )) {
+    return candidates.filter((candidate) =>
+      isRecord(candidate.root) && isRecord(candidate.root.meta)
+    );
+  }
   return candidates;
 }
 
@@ -14352,6 +14436,16 @@ function isSameStructuredClientServerContainerCopy(
   wrapperKeys: ReadonlySet<string>,
   depth = 0,
 ): boolean {
+  if (depth === 0 && isRecord(clientObs.root) && !isRecord(clientObs.root.meta)) {
+    const nestedClientEnvelopes = structuredCopyCandidates(clientObs).filter(
+      (candidate) => candidate !== clientObs && isRecord(candidate.root) && isRecord(candidate.root.meta),
+    );
+    if (nestedClientEnvelopes.length > 0) {
+      return nestedClientEnvelopes.some((candidate) =>
+        isSameStructuredClientServerContainerCopy(candidate, container, wrapperKeys),
+      );
+    }
+  }
   if (depth < 6) {
     for (const [k, v] of Object.entries(container)) {
       if (
@@ -14509,12 +14603,13 @@ function isQualifyingEmbeddedDedupObservation(
     return true;
   }
   const strippedPayload = stripBindingKeysForBusinessComparison(obs.payload);
-  const candidates = [
-    ...unwrapPureEntityWrappers(obs.payload),
-    ...(strippedPayload !== null
-      ? unwrapPureEntityWrappers(strippedPayload)
-      : []),
-  ].filter(isRecord);
+  const candidates = structuredCopyCandidates(obs).flatMap((candidate) => {
+    const stripped = stripBindingKeysForBusinessComparison(candidate.payload);
+    return [
+      ...unwrapPureEntityWrappers(candidate.payload),
+      ...(stripped !== null ? unwrapPureEntityWrappers(stripped) : []),
+    ];
+  }).filter(isRecord);
   if (candidates.length === 0) {
     return false;
   }
@@ -15001,20 +15096,25 @@ function redactDriverEvidenceTextInternal(
     const span = arraySecretSpans[i]!;
     result = `${result.slice(0, span.start)}"[REDACTED]"${result.slice(span.end)}`;
   }
+  const outsideTableHeader = (span: { start: number; end: number }) =>
+    !findSosQueueTableSpans(result, true).some((header) =>
+      span.start < header.end && span.end > header.start,
+    );
   const sosInlineSpans = [
     ...findSosRecipientInlineLabelSpans(result),
     ...findSosSubtitleSpans(result),
-  ].sort((a, b) => a.start - b.start);
+    ...findSosQueueTableSpans(result),
+  ].filter(outsideTableHeader).sort((a, b) => a.start - b.start);
   for (let i = sosInlineSpans.length - 1; i >= 0; i -= 1) {
     const span = sosInlineSpans[i]!;
     result = `${result.slice(0, span.start)}[REDACTED]${result.slice(span.end)}`;
   }
-  const quotedSecretSpans = findQuotedLabeledSecretSpans(result);
+  const quotedSecretSpans = findQuotedLabeledSecretSpans(result).filter(outsideTableHeader);
   for (let i = quotedSecretSpans.length - 1; i >= 0; i -= 1) {
     const span = quotedSecretSpans[i]!;
     result = `${result.slice(0, span.start)}[REDACTED]${result.slice(span.end)}`;
   }
-  const unquotedSecretSpans = findUnquotedLabeledSecretSpans(result);
+  const unquotedSecretSpans = findUnquotedLabeledSecretSpans(result).filter(outsideTableHeader);
   for (let i = unquotedSecretSpans.length - 1; i >= 0; i -= 1) {
     const span = unquotedSecretSpans[i]!;
     result = `${result.slice(0, span.start)}[REDACTED]${result.slice(span.end)}`;
@@ -15162,12 +15262,17 @@ function scanStringForLeaks(
       });
     }
   }
+  const outsideHeader = (span: { start: number; end: number }) =>
+    !findSosQueueTableSpans(text, true).some((header) =>
+      span.start < header.end && span.end > header.start,
+    );
   if (
-    findArrayLabeledSecretSpans(text).length > 0 ||
-    findQuotedLabeledSecretSpans(text).length > 0 ||
-    findUnquotedLabeledSecretSpans(text).length > 0 ||
-    findSosRecipientInlineLabelSpans(text).length > 0 ||
-    findSosSubtitleSpans(text).length > 0
+    findArrayLabeledSecretSpans(text).some(outsideHeader) ||
+    findQuotedLabeledSecretSpans(text).some(outsideHeader) ||
+    findUnquotedLabeledSecretSpans(text).some(outsideHeader) ||
+    findSosRecipientInlineLabelSpans(text).some(outsideHeader) ||
+    findSosSubtitleSpans(text).some(outsideHeader) ||
+    findSosQueueTableSpans(text).length > 0
   ) {
     findings.push({
       code: "SENSITIVE_DATA_LEAK",
@@ -23736,6 +23841,8 @@ export function evaluateLiveDriverEvidence(
               const srLayerIssue = validateStructuredEnvelopeLayers(
                 sr,
                 srObsContext,
+                6,
+                srAtUs,
               );
               if (srLayerIssue !== null)
                 mismatches.push(`server_readback(${srLayerIssue})`);

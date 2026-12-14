@@ -31558,6 +31558,92 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         }
       }, 180_000);
 
+      it("Round-39: wrapped transport observations retain provenance and readback bounds", () => {
+        const bundle = makeValidBundle();
+        for (const f of makeFixturesR37()) {
+          const envelope = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
+          const key = f.idx === 16 ? "notification" : f.idx === 18 ? "sos" : "payload";
+          const wrapped = { [key]: envelope };
+          const client = bundle.scenarios[f.idx]!.observed_client;
+          for (const placement of ["row_root", "att_root", "detail", "sr"] as const) {
+            for (const text of [JSON.stringify(envelope), JSON.stringify(wrapped), JSON.stringify({ [key]: deepToCamelCaseR37(envelope) })]) {
+              const result = placeServerContainerR37(f.idx, f.detailKey, placement, f.needsLoginBindings, `${client}\n${text}`, wrapped);
+              expect(result.errors.map((e) => e.code), `${f.idx}/${placement}/copy`).toContain("REUSED_SCENARIO_OBSERVATION");
+            }
+            const reread = placeServerContainerR37(f.idx, f.detailKey, placement, f.needsLoginBindings,
+              `${client}\n${JSON.stringify({ [key]: toSnakeCaseApiEnvelope(f.payload, f.newUuid, f.prevTs) })}`, wrapped);
+            expect(reread.errors, `${f.idx}/${placement}/reread`).toEqual([]);
+            for (const broken of [
+              { ...envelope, meta: "invalid" },
+              { ...envelope, meta: [{ ...(envelope.meta as object), platform: "IOS" }] },
+              { ...envelope, meta: { ...(envelope.meta as object), request_id: [] } },
+              { ...envelope, meta: { ...(envelope.meta as object), timestamp: "invalid" } },
+              { ...envelope, data: null },
+            ]) {
+              const result = placeServerContainerR37(f.idx, f.detailKey, placement, f.needsLoginBindings, client, { [key]: broken });
+              expect(result.liveAcceptanceEligible, `${f.idx}/${placement}/invalid envelope`).toBe(false);
+            }
+          }
+        }
+      }, 180_000);
+
+      it("Round-39: native task wrappers validate API errors and envelopes", () => {
+        const f = makeFixturesR37()[1]!;
+        const client = makeValidBundle().scenarios[f.idx]!.observed_client;
+        const envelope = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
+        for (const placement of ["row_root", "att_root", "detail", "sr"] as const) {
+          for (const payload of [
+            { task: { error: { code: "DRIVER_TASK_NOT_FOUND", message: "Driver task was not found." } } },
+            { task: { ...envelope, data: null } },
+            { task: { ...envelope, data: {} } },
+            { task: { ...envelope, meta: { ...(envelope.meta as object), timestamp: "not-a-date" } } },
+          ]) {
+            expect(placeServerContainerR37(f.idx, f.detailKey, placement, false, client, payload).liveAcceptanceEligible,
+              `${placement}/${JSON.stringify(payload).slice(0, 90)}`).toBe(false);
+          }
+          const valid = placeServerContainerR37(f.idx, f.detailKey, placement, false, client, { task: envelope.data });
+          expect(valid.liveAcceptanceEligible, `${placement}/native entity`).toBe(true);
+        }
+      }, 120_000);
+
+      it("Round-39: SOS reporter, queue columns and subtitle protect five diagnostic surfaces", () => {
+        const good = [
+          { relatedDriverId: "TEST-DRIVER-01", reportedBy: "TEST-DRIVER-01" },
+          { relatedDriverId: "TEST-DRIVER-01", reported_by: "[REDACTED]" },
+        ];
+        for (const data of good) {
+          expect(detectSensitiveDataLeaks(JSON.stringify(data))).toEqual([]);
+        }
+        const headerEn = ["Event number", "Status", "Wait", "Driver", "Plate", "Trip", "Location", "Type", "Severity", "Owner"];
+        const headerZh = ["事件編號", "狀態", "等待", "駕駛", "車牌", "行程", "位置", "類型", "嚴重程度", "負責人"];
+        for (const data of [
+          { relatedDriverId: "TEST-DRIVER-01", reportedBy: "TEST-PERSON-001" },
+          { relatedDriverId: "TEST-DRIVER-01", reported_by: "TEST-PERSON-001" },
+          { driverLabel: "TEST-PERSON-001" },
+          ...[headerEn, headerZh].flatMap((headers) => {
+            const row = ["SOS-20261213101920-ABCDEF", "Settled", "2m", "TEST-PERSON-001", "TEST-PLATE-001", "—", "TEST-ADDRESS-001", "Other", "Major", "DUTY-TEST-01"];
+            return [headers.join("\t") + "\n" + row.join("\t"), headers.concat(row).join("\n")];
+          }),
+          "Other · TEST·PERSON-001 · TEST-PLATE-001 · —",
+          "Location\nTEST Kings' ROAD-001",
+        ]) {
+          const raw = typeof data === "string" ? data : JSON.stringify(data);
+          expect(detectSensitiveDataLeaks(raw).length, raw).toBeGreaterThan(0);
+          const declared = runRound9Case((b) => {
+            b.unverifiedDeclarations = [{gate: "background_offline_sos_evidence", code: "CUSTOM_CHECK", path: "$.scenarios[18]", message: raw, blocksLiveAcceptance: true}];
+          });
+          for (const diagnostic of [redactDriverEvidenceText(raw), JSON.stringify(redactDriverEvidenceObject({note: raw})), JSON.stringify(declared.errors), JSON.stringify(declared.unverifiedItems), formatEvaluationFailureSummary(declared)]) {
+            expect(diagnostic, raw).not.toMatch(/PERSON-001|PLATE-001|ADDRESS-001|ROAD-001/);
+          }
+        }
+        for (const headers of [headerEn, headerZh]) {
+          const row = ["SOS-20261213101920-ABCDEF", "Settled", "2m", "[REDACTED]", "[REDACTED]", "—", "—", "Other", "Major", "DUTY-TEST-01"];
+          const rendered = headers.join("\t") + "\n" + row.join("\t");
+          expect(redactDriverEvidenceText(rendered)).toBe(rendered);
+          expect(detectSensitiveDataLeaks(rendered)).toEqual([]);
+        }
+      });
+
       it("Round-38: SOS recipient summary labels and apostrophes redact completely", () => {
         const samples = [
           "Reported by\nTEST-PERSON-001",
