@@ -396,6 +396,23 @@ for (const [name, log] of [
   });
 }
 
+test("accepts the 14-column pj_log sender format including truncated sip_transport.c", (t) => {
+  const { write, check } = fixture(t);
+  const log = [
+    "23:59:59.999 os_core_unix.c !pjlib 2.17 for POSIX initialized",
+    "00:00:00.000 sip_endpoint.c  .Creating endpoint instance...",
+    "00:00:00.001          pjlib  .select() I/O Queue created (0x123abc)",
+    '00:00:00.001 sip_endpoint.c  .Module "mod-msg-print" registered',
+    "00:00:00.001 sip_transport.  .Transport manager created.",
+    "00:00:00.001   pjsua_core.c  .PJSUA state changed: NULL --> CREATED",
+    caller,
+  ].join("\n");
+  write("caller.log", log);
+  assert.equal(check().file_sha256["caller.log"], hash(log));
+  write("caller.log", log.replace("sip_transport.", "sip_transport.c"));
+  assert.throws(check, /Wrong caller timeout/);
+});
+
 test("rejects unexpected caller output even beside valid initialization and timeout lines", (t) => {
   const { write, check } = fixture(t);
   const init = startup.join("");
@@ -648,6 +665,14 @@ test("accepts an empty PJSUA2 SR block with no return RTP and checks its sender 
     seal(wrong);
     assert.throws(check, /sender counts/);
   }
+  // Before the first send the cached SR counters and TX count are both
+  // zero, so the fixed caller emits RR, not a zero-count SR.
+  const rows = trace();
+  const beforeSend = Buffer.from(data);
+  beforeSend.fill(0, 16, 28);
+  rows.splice(3, 0, packet(45, 16001, 16013, beforeSend));
+  capture(rows);
+  assert.throws(check, /sender counts/);
 });
 
 test("limits the empty PJSUA2 block to a caller with no return RTP and validates every member", (t) => {
@@ -705,6 +730,29 @@ test("accepts the PJSUA2 stop SR and destroy RR, each with SDES and BYE", (t) =>
   const result = invoke();
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).captured_packets, 708);
+});
+
+test("allows only the delay since the same PBX SR to advance between PJSUA2 closing RRs", (t) => {
+  const { capture, check } = fixture(t);
+  const rows = withReport(sr, { reverse: true });
+  const closing = (ms, delayMs) => {
+    const data = Buffer.from(callerRr + finalTail, "hex");
+    // LSR is the middle 32 bits of the peer NTP timestamp. DLSR uses
+    // units of 1/65536 s from the SR at 5010 ms.
+    data.writeUInt32BE(sr.readUInt32BE(10), 24);
+    data.writeUInt32BE(Math.floor((delayMs * 65536) / 1000), 28);
+    return packet(ms, 16001, 16013, data);
+  };
+  rows.splice(-2, 0, closing(7051, 2041), closing(7052, 2042));
+  capture(rows);
+  assert.equal(check().trace.pbx_to_caller.packets, 350);
+  for (const offset of [20, 24, 28]) {
+    const wrong = closing(7052, 2042);
+    wrong.writeUInt32BE(1, 58 + offset);
+    rows[rows.length - 3] = wrong;
+    capture(rows);
+    assert.throws(check, /RTCP after BYE/);
+  }
 });
 
 for (const reverse of [false, true]) {
