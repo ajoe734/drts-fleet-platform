@@ -462,18 +462,15 @@ test.describe("enterprise dispatch localization smoke", () => {
 test.describe("partner booking localization smoke", () => {
   test.setTimeout(240_000);
 
-  test.beforeEach(async ({ page }, testInfo) => {
-    test.skip(testInfo.project.name !== PARTNER_BOOKING_PROJECT);
-    await primeLocale(
-      page,
-      "zh",
-      String(testInfo.project.use.baseURL ?? "http://127.0.0.1:3307"),
-    );
+  test.beforeEach(() => {
+    test.skip(test.info().project.name !== PARTNER_BOOKING_PROJECT);
   });
 
   test("zh routes render in the canonical partner-booking app", async ({
     page,
+    baseURL,
   }) => {
+    await primeLocale(page, "zh", baseURL ?? "http://127.0.0.1:3307");
     for (const route of PARTNER_BOOKING_ROUTES) {
       await gotoAndSettle(page, route);
       await expect(page.locator("html")).toHaveAttribute("lang", "zh-Hant");
@@ -505,67 +502,82 @@ test.describe("partner booking localization smoke", () => {
     await expect(page.locator("body")).not.toContainText("信用卡機場接送");
   });
 
-  test("en program site landing keeps card funnel localized", async ({
-    page,
-  }, testInfo) => {
-    await primeLocale(
+  for (const entry of [
+    {
+      slug: "bank-demo-alpha-airport",
+      segment: "landing",
+      kind: "card",
+      title: "Credit-card airport transfer",
+      exclude: /信用卡機場接送|查看資格確認|View eligibility|8842|BR198/,
+    },
+    {
+      slug: "tailspin",
+      segment: "insurance_policy",
+      kind: "insurance",
+      title: "Insurance replacement vehicle",
+      exclude:
+        /保險理賠代步|保單驗證|此連結無法顯示個人資格結果|保單資格不符|聯絡泰思賓產險|原因|Policy eligibility failed|Policy No\.|Contact Tailspin Insurance|POL-558|CLM-2026/,
+    },
+    {
+      slug: "adventureworks",
+      segment: "review",
+      kind: "travel",
+      title: "Travel agency transfer",
+      exclude:
+        /團體接送|車輛配置與費用|已含團費|Group transfer · segment 1|Vehicle assignment and fees|Roster and group seats are aligned|ADVENTURE-TPE/,
+    },
+  ]) {
+    test(`en ${entry.kind} ${entry.segment} shows localized guidance without a session`, async ({
       page,
-      "en",
-      String(testInfo.project.use.baseURL ?? "http://127.0.0.1:3307"),
-    );
-    await gotoAndSettle(page, "/bank-demo-alpha-airport/program/site/landing");
-    await expect(page.locator("html")).toHaveAttribute("lang", "en");
-    await expect(page.locator("body")).toContainText(
-      "Credit-card airport transfer",
-    );
-    await expect(page.locator("body")).toContainText("View eligibility");
-    await expect(page.locator("body")).not.toContainText("信用卡機場接送");
-    await expect(page.locator("body")).not.toContainText("查看資格確認");
-  });
-
-  test("en insurance blocked state keeps claim copy localized", async ({
-    page,
-  }, testInfo) => {
-    await primeLocale(
-      page,
-      "en",
-      String(testInfo.project.use.baseURL ?? "http://127.0.0.1:3307"),
-    );
-    await gotoAndSettle(page, "/tailspin/program/site/insurance_policy");
-    await expect(page.locator("html")).toHaveAttribute("lang", "en");
-    await expect(page.locator("body")).toContainText(
-      "Policy eligibility failed",
-    );
-    await expect(page.locator("body")).toContainText("Policy No.");
-    await expect(page.locator("body")).toContainText("Contact Tailspin Insurance");
-    await expect(page.locator("body")).not.toContainText("保單資格不符");
-    await expect(page.locator("body")).not.toContainText("聯絡泰思賓產險");
-    await expect(page.locator("body")).not.toContainText("原因");
-  });
-
-  test("en travel review keeps group transfer copy localized", async ({
-    page,
-  }, testInfo) => {
-    await primeLocale(
-      page,
-      "en",
-      String(testInfo.project.use.baseURL ?? "http://127.0.0.1:3307"),
-    );
-    await gotoAndSettle(page, "/adventureworks/program/site/review");
-    await expect(page.locator("html")).toHaveAttribute("lang", "en");
-    await expect(page.locator("body")).toContainText(
-      "Group transfer · segment 1",
-    );
-    await expect(page.locator("body")).toContainText(
-      "Vehicle assignment and fees",
-    );
-    await expect(page.locator("body")).toContainText(
-      "Roster and group seats are aligned",
-    );
-    await expect(page.locator("body")).not.toContainText("團體接送");
-    await expect(page.locator("body")).not.toContainText("車輛配置與費用");
-    await expect(page.locator("body")).not.toContainText("已含團費");
-  });
+      baseURL,
+    }) => {
+      await primeLocale(page, "en", baseURL ?? "http://127.0.0.1:3307");
+      await gotoAndSettle(page, `/${entry.slug}/program/site/${entry.segment}`);
+      await expect(page.locator("html")).toHaveAttribute("lang", "en");
+      const site = page
+        .getByRole("main")
+        .locator(
+          `[data-program-surface="site"][data-program-kind="${entry.kind}"]`,
+        );
+      await expect(site.getByRole("heading", { level: 1 })).toHaveText(
+        entry.title,
+      );
+      const status = site.getByRole("status");
+      await expect(status).toBeVisible();
+      if (entry.kind === "insurance") {
+        await expect(status).toHaveAttribute(
+          "data-program-state",
+          "insurance_policy",
+        );
+        await expect(status.getByRole("heading")).toHaveText(
+          "Booking help for Policy check",
+        );
+        await expect(status).toContainText(
+          "This link does not show an individual eligibility decision. Return to the partner to check the current status.",
+        );
+      } else {
+        await expect(status).toHaveText(
+          "Sign in with your partner and reopen the booking link.",
+        );
+      }
+      await expect(
+        site.getByRole("link", { name: "Booking help", exact: true }),
+      ).toHaveAttribute("href", `/${entry.slug}/help`);
+      // The registry supplies the brand name in the header in its own language.
+      const copy = site.locator("header h1, :scope > :not(header)");
+      await expect(
+        copy.filter({
+          hasText: /預約協助|請回到合作夥伴登入|尚未開放線上預約/,
+        }),
+      ).toHaveCount(0);
+      await expect(copy.filter({ hasText: entry.exclude })).toHaveCount(0);
+      await expect(
+        site.locator(
+          'form, button, a[href$="/success"], [data-testid="partner-booking-confirmation"]',
+        ),
+      ).toHaveCount(0);
+    });
+  }
 
   test("en embed unsupported token values stay localized", async ({
     page,
