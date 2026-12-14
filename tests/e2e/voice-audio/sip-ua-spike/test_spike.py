@@ -20,9 +20,9 @@ from audio import (
     make_inputs, pcm_to_ulaw, read_wav, sha256, tone, ulaw_to_pcm, verify_ingress, write_wav,
 )
 from comparison_inputs import (
-    CAPTURE_FILTER, ComparisonInputError, ComparisonTarget,
-    generate_comparison_inputs, parse_and_validate_baresip_config,
-    parse_and_validate_sipp_xml, validate_comparison_bundle,
+    BARESIP_AUDIO_DEV_MAX_BYTES, CAPTURE_FILTER, ComparisonInputError, ComparisonTarget,
+    DEFAULT_BARESIP_MODULE_PATH, SAMPLES, SIPP_CONTROL_PORT, generate_comparison_inputs,
+    parse_and_validate_baresip_config, parse_and_validate_sipp_xml, validate_comparison_bundle,
 )
 import verify_capture
 from verify_capture import (
@@ -727,23 +727,71 @@ class TraceTests(unittest.TestCase):
 
 
 class ComparisonInputsTests(unittest.TestCase):
+    def _short_tmpdir(self):
+        return tempfile.TemporaryDirectory(prefix="drts-sip-cmp-")
+
+    def _build_rtp_rows_from_ulaws(self, first_ulaw: bytes, interrupt_ulaw: bytes, second_start_ms: int):
+        rows = []
+        seq = 1
+        for start_ms, raw in ((0, first_ulaw), (second_start_ms, interrupt_ulaw)):
+            for idx in range(0, len(raw), SAMPLES):
+                rel_s = (start_ms / 1000.0) + (idx // SAMPLES) * 0.02
+                ts = int(round(rel_s * 8000))
+                rows.append({
+                    "rtp.ssrc": "0x1",
+                    "rtp.seq": str(seq),
+                    "rtp.timestamp": str(ts),
+                    "frame.time_relative": f"{rel_s:.6f}",
+                    "rtp.p_type": "0",
+                    "rtp.payload": raw[idx : idx + SAMPLES].hex(),
+                })
+                seq += 1
+        return rows
+
+    def _rewrite_bundle_file_and_manifest(self, bundle_dir: Path, file_key: str, rel_path: str, new_text: str):
+        target_file = bundle_dir / rel_path
+        target_file.write_text(new_text, encoding="utf-8")
+        manifest_path = bundle_dir / "comparison-manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["files"][file_key]["bytes"] = target_file.stat().st_size
+        manifest["files"][file_key]["sha256"] = file_sha256(target_file)
+        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
     def test_generates_reproducible_isolated_inputs_and_passes_offline_validation(self):
-        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+        with self._short_tmpdir() as directory:
             root = Path(directory)
             ref_audio = root / "ref-audio"
             ref_audio.mkdir(mode=0o700)
             make_inputs(ref_audio)
 
-            out_a = root / "bundle-a"
-            out_b = root / "bundle-b"
+            out_a = root / "b-a"
+            out_b = root / "b-b"
             manifest_a = generate_comparison_inputs(out_a)
             manifest_b = generate_comparison_inputs(out_b)
 
             report = validate_comparison_bundle(out_a)
             self.assertEqual(report["runtime_status"], "not_run")
             self.assertEqual(report["sipp"]["payload_type"], 0)
+            self.assertEqual(report["sipp"]["media_schedule"], {
+                "first_segment_ms": 600,
+                "between_pause_ms": 600,
+                "interrupt_segment_ms": 600,
+                "post_interrupt_pause_ms": 800,
+                "bye_drain_ms": 200,
+                "scheduled_playback_only": True,
+            })
             self.assertEqual(report["baresip"]["regint"], "0")
             self.assertEqual(report["baresip"]["audio_codecs"], "PCMU/8000/1")
+            self.assertEqual(report["baresip"]["sip_transports"], "udp")
+            self.assertEqual(report["baresip"]["module_path"], DEFAULT_BARESIP_MODULE_PATH)
+            self.assertEqual(report["baresip"]["module_apps"], ["account.so", "menu.so"])
+
+            for wav_key in ("first_wav", "interrupt_wav", "return_capture_wav"):
+                self.assertLessEqual(
+                    len(report["baresip"][wav_key].encode("utf-8")),
+                    BARESIP_AUDIO_DEV_MAX_BYTES,
+                    wav_key,
+                )
 
             self.assertEqual(
                 (out_a / "audio/caller-first.wav").read_bytes(),
@@ -783,6 +831,23 @@ class ComparisonInputsTests(unittest.TestCase):
                 norm_b = (out_b / rel).read_text(encoding="utf-8").replace(str(out_b.resolve()), "<OUT>")
                 self.assertEqual(norm_a, norm_b)
 
+            sipp_cmd = manifest_a["sipp"]["command"]
+            self.assertEqual(sipp_cmd[sipp_cmd.index("-ci") + 1], "127.0.0.1")
+            self.assertEqual(sipp_cmd[sipp_cmd.index("-cp") + 1], str(SIPP_CONTROL_PORT))
+            self.assertTrue(any("127.0.0.1:15062" in item for item in manifest_a["sipp"]["cleanup"]))
+
+            baresip_cfg = (out_a / "baresip/config").read_text(encoding="utf-8")
+            self.assertIn("sip_transports udp\n", baresip_cfg)
+            self.assertIn(f"module_path {DEFAULT_BARESIP_MODULE_PATH}\n", baresip_cfg)
+            self.assertIn("module_app account.so\n", baresip_cfg)
+            self.assertIn("module_app menu.so\n", baresip_cfg)
+
+            custom_mod_dir = root / "custom-mods"
+            custom_bundle = root / "b-custom"
+            custom_manifest = generate_comparison_inputs(custom_bundle, baresip_module_path=str(custom_mod_dir))
+            self.assertEqual(custom_manifest["baresip"]["module_path"], str(custom_mod_dir))
+            self.assertEqual(validate_comparison_bundle(custom_bundle)["baresip"]["module_path"], str(custom_mod_dir))
+
             self.assertEqual(manifest_a["runtime_status"], "not_run")
             self.assertEqual(manifest_a["official_spike_driver"]["entrypoint"], "tests/e2e/voice-audio/sip-ua-spike/caller.py")
             self.assertEqual(manifest_a["official_spike_driver"]["version"], "2.17")
@@ -793,7 +858,7 @@ class ComparisonInputsTests(unittest.TestCase):
             self.assertIn(CAPTURE_FILTER, (SPIKE_DIR / "run-hosted.sh").read_text(encoding="utf-8"))
 
     def test_rejects_non_isolated_targets_and_off_profile_parameters(self):
-        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+        with self._short_tmpdir() as directory:
             root = Path(directory)
             cases = [
                 ("external_ip", ComparisonTarget(host="203.0.113.10"), "loopback 127.0.0.1"),
@@ -804,6 +869,7 @@ class ComparisonInputsTests(unittest.TestCase):
                 ("caller_port", ComparisonTarget(caller_sip_port=5061), "caller SIP port"),
                 ("caller_rtp", ComparisonTarget(caller_rtp_port=17000), "caller RTP port"),
                 ("caller_rtcp", ComparisonTarget(caller_rtcp_port=17001), "caller RTCP port"),
+                ("sipp_ctrl_port", ComparisonTarget(sipp_control_port=8888), "control port"),
                 ("pbx_rtp", ComparisonTarget(pbx_rtp_port_start=17010), "PBX RTP start"),
                 ("max_calls_two", ComparisonTarget(max_calls=2), "single-call"),
                 ("max_calls_bool", ComparisonTarget(max_calls=True), "must be an integer"),
@@ -819,8 +885,21 @@ class ComparisonInputsTests(unittest.TestCase):
                         generate_comparison_inputs(out, target=bad_target)
                     self.assertFalse(out.exists())
 
+            for label, bad_mod_path, message in (
+                ("relative_dot", ".", "absolute directory path"),
+                ("relative_subdir", "./modules", "absolute directory path"),
+                ("traversal", "/usr/local/../tmp", "traversal"),
+                ("whitespace", "/opt/bare sip/modules", "whitespace"),
+                ("empty", "", "missing module_path"),
+            ):
+                with self.subTest(case=f"mod_path_{label}"):
+                    out = root / f"bad-mp-{label}"
+                    with self.assertRaisesRegex(ComparisonInputError, message):
+                        generate_comparison_inputs(out, baresip_module_path=bad_mod_path)
+                    self.assertFalse(out.exists())
+
     def test_rejects_overwriting_existing_directory_or_files(self):
-        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+        with self._short_tmpdir() as directory:
             root = Path(directory)
 
             existing_dir = root / "existing-dir"
@@ -842,20 +921,43 @@ class ComparisonInputsTests(unittest.TestCase):
 
             populated = root / "populated"
             before = generate_comparison_inputs(populated)
+            manifest_sha_before = file_sha256(populated / "comparison-manifest.json")
+            sipp_xml_sha_before = file_sha256(populated / "sipp/uac-media-spike.xml")
+            baresip_cfg_sha_before = file_sha256(populated / "baresip/config")
             with self.assertRaisesRegex(ComparisonInputError, "refusing to overwrite"):
                 generate_comparison_inputs(populated)
-            self.assertEqual(file_sha256(populated / "comparison-manifest.json"),
-                             file_sha256(populated / "comparison-manifest.json"))
-            self.assertEqual(before["files"]["sipp_xml"]["sha256"],
-                             file_sha256(populated / "sipp/uac-media-spike.xml"))
+            self.assertEqual(file_sha256(populated / "comparison-manifest.json"), manifest_sha_before)
+            self.assertEqual(file_sha256(populated / "sipp/uac-media-spike.xml"), sipp_xml_sha_before)
+            self.assertEqual(file_sha256(populated / "baresip/config"), baresip_cfg_sha_before)
+            self.assertEqual(before["files"]["sipp_xml"]["sha256"], sipp_xml_sha_before)
 
             unsafe_dir = root / "unsafe,comma"
             with self.assertRaisesRegex(ComparisonInputError, "unsafe delimiter"):
                 generate_comparison_inputs(unsafe_dir)
             self.assertFalse(unsafe_dir.exists())
 
-    def test_sipp_xml_parser_rejects_register_external_target_wrong_codec_segments_and_missing_bye(self):
-        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+    def test_baresip_path_length_limit_enforces_128_byte_c_buffer(self):
+        with self._short_tmpdir() as directory:
+            root = Path(directory)
+            suffix_len = len("/baresip/capture/ua-return.wav")
+
+            # Exact 127-byte boundary (128 bytes including NUL terminator) must pass.
+            ok_name_len = BARESIP_AUDIO_DEV_MAX_BYTES - len(str(root.resolve())) - 1 - suffix_len
+            self.assertGreater(ok_name_len, 0)
+            ok_dir = root / ("a" * ok_name_len)
+            self.assertEqual(len(str(ok_dir / "baresip/capture/ua-return.wav").encode("utf-8")), BARESIP_AUDIO_DEV_MAX_BYTES)
+            generate_comparison_inputs(ok_dir)
+            validate_comparison_bundle(ok_dir)
+
+            # 128-byte overflow must fail cleanly without leaving a partial directory.
+            bad_dir = root / ("b" * (ok_name_len + 1))
+            self.assertEqual(len(str(bad_dir / "baresip/capture/ua-return.wav").encode("utf-8")), BARESIP_AUDIO_DEV_MAX_BYTES + 1)
+            with self.assertRaisesRegex(ComparisonInputError, "128-byte"):
+                generate_comparison_inputs(bad_dir)
+            self.assertFalse(bad_dir.exists())
+
+    def test_sipp_xml_parser_rejects_register_external_target_setdest_pacing_and_missing_bye(self):
+        with self._short_tmpdir() as directory:
             out = Path(directory) / "bundle"
             generate_comparison_inputs(out)
             xml_path = out / "sipp/uac-media-spike.xml"
@@ -895,6 +997,16 @@ class ComparisonInputsTests(unittest.TestCase):
                 "external_sdp_c",
                 baseline_xml.replace("c=IN IP4 127.0.0.1", "c=IN IP4 198.51.100.2"),
                 "127.0.0.1",
+            )
+            check_mutated(
+                "extra_sdp_candidate",
+                baseline_xml.replace("a=sendrecv", "a=sendrecv\na=candidate:1 1 UDP 1 192.0.2.1 5000 typ host"),
+                "unexpected SDP line",
+            )
+            check_mutated(
+                "route_header",
+                baseline_xml.replace("Max-Forwards: 70\nSubject:", "Max-Forwards: 70\nRoute: <sip:192.0.2.1:5060;lr>\nSubject:"),
+                "unexpected SIP header",
             )
             check_mutated(
                 "wrong_target_port",
@@ -965,6 +1077,73 @@ class ComparisonInputsTests(unittest.TestCase):
                 baseline_xml.replace("CSeq: 2 BYE", "CSeq: 1 BYE"),
                 "CSeq ordering",
             )
+            check_mutated(
+                "setdest_in_nop_action",
+                baseline_xml.replace(
+                    "    <action>\n      <exec rtp_stream=",
+                    '    <action>\n      <setdest host="192.0.2.1" port="5060" protocol="udp"/>\n      <exec rtp_stream=',
+                    1,
+                ),
+                "rejecting setdest",
+            )
+            check_mutated(
+                "setdest_in_recv_action",
+                baseline_xml.replace(
+                    '  <recv response="200" rtd="true" crlf="true"/>',
+                    '  <recv response="200" rtd="true" crlf="true"><action><setdest host="192.0.2.1" port="5060" protocol="udp"/></action></recv>',
+                ),
+                "nested elements",
+            )
+            check_mutated(
+                "exec_system_command",
+                baseline_xml.replace(f'<exec rtp_stream="{first_ulaw},1,0"/>', '<exec command="id"/>'),
+                "unsupported <exec>",
+            )
+            check_mutated(
+                "recv_flow_next",
+                baseline_xml.replace('  <recv response="200" crlf="true"/>', '  <recv response="200" crlf="true" next="1"/>'),
+                "unexpected attributes on <recv>",
+            )
+            check_mutated(
+                "nop_flow_next",
+                baseline_xml.replace("  <nop>", '  <nop next="1">', 1),
+                "flow-control attributes",
+            )
+            check_mutated(
+                "pause_flow_next",
+                baseline_xml.replace('  <pause milliseconds="600"/>', '  <pause milliseconds="600" next="1"/>'),
+                "milliseconds",
+            )
+            check_mutated(
+                "xml_entity",
+                baseline_xml.replace("<scenario ", '<!DOCTYPE scenario [<!ENTITY x "y">]>\n<scenario '),
+                "XML entities",
+            )
+            check_mutated(
+                "pause_1ms_truncated",
+                baseline_xml.replace('milliseconds="600"', 'milliseconds="1"').replace('milliseconds="800"', 'milliseconds="1"'),
+                "must equal first segment duration",
+            )
+            check_mutated(
+                "pause_800ms_gap",
+                baseline_xml.replace('milliseconds="600"', 'milliseconds="800"'),
+                "must equal first segment duration",
+            )
+            check_mutated(
+                "pause_580ms_short",
+                baseline_xml.replace('milliseconds="600"', 'milliseconds="580"'),
+                "must equal first segment duration",
+            )
+            check_mutated(
+                "after_pause_600ms_no_drain",
+                baseline_xml.replace('milliseconds="800"', 'milliseconds="600"'),
+                "pre-BYE drain",
+            )
+            check_mutated(
+                "after_pause_599ms_truncated",
+                baseline_xml.replace('milliseconds="800"', 'milliseconds="599"'),
+                "pre-BYE drain",
+            )
 
             silent_ulaw = out / "sipp/silent.ulaw"
             silent_ulaw.write_bytes(pcm_to_ulaw(SILENCE * CALLER_FRAMES))
@@ -974,8 +1153,29 @@ class ComparisonInputsTests(unittest.TestCase):
                 "missing 450 Hz",
             )
 
+    def test_sipp_schedule_continuity_offline_model_against_verify_capture_rtp_stream(self):
+        with self._short_tmpdir() as directory:
+            out = Path(directory) / "bundle"
+            generate_comparison_inputs(out)
+            report = validate_comparison_bundle(out)
+            first_ulaw = (out / "sipp/caller-first.ulaw").read_bytes()
+            interrupt_ulaw = (out / "sipp/caller-interrupt.ulaw").read_bytes()
+
+            between_ms = report["sipp"]["media_schedule"]["between_pause_ms"]
+            self.assertEqual(between_ms, 600)
+
+            contiguous_rows = self._build_rtp_rows_from_ulaws(first_ulaw, interrupt_ulaw, between_ms)
+            pcm, summary = verify_capture.rtp_stream(contiguous_rows)
+            self.assertEqual(summary["packets"], CALLER_FRAMES * 2)
+            self.assertEqual(count_tone(pcm, FIRST_HZ), CALLER_FRAMES)
+            self.assertEqual(count_tone(pcm, INTERRUPT_HZ), CALLER_FRAMES)
+
+            gapped_rows = self._build_rtp_rows_from_ulaws(first_ulaw, interrupt_ulaw, 800)
+            with self.assertRaisesRegex(ValueError, "RTP timestamp step differs from 20 ms"):
+                verify_capture.rtp_stream(gapped_rows)
+
     def test_baresip_parser_rejects_registration_external_target_multicall_wrong_codec_and_unsafe_paths(self):
-        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+        with self._short_tmpdir() as directory:
             root = Path(directory)
             out = root / "bundle"
             generate_comparison_inputs(out)
@@ -988,7 +1188,7 @@ class ComparisonInputsTests(unittest.TestCase):
 
             def mutated_copy(label, mutator, expected_msg):
                 with self.subTest(case=label):
-                    clone = root / f"baresip-{label}"
+                    clone = root / f"br-{label}"
                     shutil.copytree(baresip_dir, clone)
                     os.chmod(clone, 0o700)
                     os.chmod(clone / "capture", 0o700)
@@ -1061,6 +1261,16 @@ class ComparisonInputsTests(unittest.TestCase):
                 "net_interface must be lo",
             )
             mutated_copy(
+                "missing_sip_transports",
+                lambda d: edit_text(d / "config", "sip_transports udp\n", ""),
+                "sip_transports must be udp",
+            )
+            mutated_copy(
+                "multi_sip_transports",
+                lambda d: edit_text(d / "config", "sip_transports udp", "sip_transports udp,tcp"),
+                "sip_transports must be udp",
+            )
+            mutated_copy(
                 "tls_transport",
                 lambda d: edit_text(d / "config", "sip_trans_def udp", "sip_trans_def tls"),
                 "sip_trans_def must be udp",
@@ -1079,21 +1289,70 @@ class ComparisonInputsTests(unittest.TestCase):
                 "baresip modules must match",
             )
             mutated_copy(
+                "duplicate_module",
+                lambda d: (d / "config").write_text(
+                    (d / "config").read_text(encoding="utf-8") + "module g711.so\n",
+                    encoding="utf-8",
+                ),
+                "duplicate baresip module directive",
+            )
+            mutated_copy(
                 "missing_sndfile",
                 lambda d: edit_text(d / "config", "module sndfile.so\n", ""),
                 "baresip modules must match",
             )
             mutated_copy(
-                "escape_snd_path",
-                lambda d: (
-                    (d / "config").write_text(
-                        (d / "config").read_text(encoding="utf-8").replace(
-                            f"snd_path {d / 'capture'}",
-                            f"snd_path {root}",
-                        ),
-                        encoding="utf-8",
-                    ),
+                "missing_account_app_module",
+                lambda d: edit_text(d / "config", "module_app account.so\n", ""),
+                "module_app entries must match",
+            )
+            mutated_copy(
+                "missing_menu_app_module",
+                lambda d: edit_text(d / "config", "module_app menu.so\n", ""),
+                "module_app entries must match",
+            )
+            mutated_copy(
+                "duplicate_account_app_module",
+                lambda d: (d / "config").write_text(
+                    (d / "config").read_text(encoding="utf-8") + "module_app account.so\n",
+                    encoding="utf-8",
                 ),
+                "duplicate baresip module_app directive",
+            )
+            mutated_copy(
+                "extra_ctrl_tcp_app_module",
+                lambda d: (d / "config").write_text(
+                    (d / "config").read_text(encoding="utf-8") + "module_app ctrl_tcp.so\n",
+                    encoding="utf-8",
+                ),
+                "module_app entries must match",
+            )
+            mutated_copy(
+                "missing_module_path",
+                lambda d: edit_text(d / "config", f"module_path {DEFAULT_BARESIP_MODULE_PATH}\n", ""),
+                "missing module_path",
+            )
+            mutated_copy(
+                "duplicate_module_path",
+                lambda d: (d / "config").write_text(
+                    (d / "config").read_text(encoding="utf-8") + f"module_path {DEFAULT_BARESIP_MODULE_PATH}\n",
+                    encoding="utf-8",
+                ),
+                "duplicate baresip config directive",
+            )
+            mutated_copy(
+                "relative_module_path",
+                lambda d: edit_text(d / "config", f"module_path {DEFAULT_BARESIP_MODULE_PATH}", "module_path ."),
+                "absolute directory path",
+            )
+            mutated_copy(
+                "nonempty_contacts",
+                lambda d: (d / "contacts").write_text("<sip:ext@203.0.113.1:5060>\n", encoding="utf-8"),
+                "contacts must remain empty",
+            )
+            mutated_copy(
+                "escape_snd_path",
+                lambda d: edit_text(d / "config", f"snd_path {d / 'capture'}", f"snd_path {root}"),
                 "permissions|escapes",
             )
             mutated_copy(
@@ -1104,6 +1363,48 @@ class ComparisonInputsTests(unittest.TestCase):
                     "audio_player aufile,/tmp/escape.wav",
                 ),
                 "escapes private snd_path",
+            )
+            mutated_copy(
+                "preexisting_ua_return_wav",
+                lambda d: (d / "capture" / "ua-return.wav").write_bytes(b"preexisting"),
+                "already exists or is a symlink",
+            )
+            mutated_copy(
+                "preexisting_ua_return_symlink",
+                lambda d: (d / "capture" / "ua-return.wav").symlink_to(first_wav),
+                "already exists or is a symlink",
+            )
+            mutated_copy(
+                "non_empty_capture_dir",
+                lambda d: (d / "capture" / "stale.wav").write_bytes(b"stale"),
+                "snd_path must be empty before run",
+            )
+            mutated_copy(
+                "audio_source_over_127_bytes",
+                lambda d: edit_text(
+                    d / "config",
+                    f"audio_source aufile,{first_wav}",
+                    f"audio_source aufile,/{'a' * 124}.wav",
+                ),
+                "128-byte",
+            )
+            mutated_copy(
+                "audio_player_over_127_bytes",
+                lambda d: edit_text(
+                    d / "config",
+                    f"audio_player aufile,{d / 'capture' / 'ua-return.wav'}",
+                    f"audio_player aufile,/{'b' * 124}.wav",
+                ),
+                "128-byte",
+            )
+            mutated_copy(
+                "ausrc_over_127_bytes",
+                lambda d: edit_text(
+                    d / "control-sequence.txt",
+                    f"/ausrc aufile,{interrupt_wav}",
+                    f"/ausrc aufile,/{'c' * 124}.wav",
+                ),
+                "128-byte",
             )
             mutated_copy(
                 "external_dial",
@@ -1130,85 +1431,192 @@ class ComparisonInputsTests(unittest.TestCase):
                 "permissions too permissive",
             )
 
-    def test_manifest_validator_rejects_timed_playback_claimed_as_return_trigger_and_tampered_hashes(self):
-        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+    def test_manifest_validator_rejects_tampered_profile_capture_xml_and_preexisting_targets(self):
+        with self._short_tmpdir() as directory:
             root = Path(directory)
-            out = root / "bundle"
-            generate_comparison_inputs(out)
-            manifest_path = out / "comparison-manifest.json"
-            baseline_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-            def check_manifest_mutation(label, mutate_fn, expected_msg):
+            def check_standalone_mutation(label, mutate_fn, expected_msg):
                 with self.subTest(case=label):
-                    clone = root / f"manifest-{label}"
-                    shutil.copytree(out, clone)
-                    os.chmod(clone, 0o700)
-                    os.chmod(clone / "baresip", 0o700)
-                    os.chmod(clone / "baresip/capture", 0o700)
-                    data = copy.deepcopy(baseline_manifest)
-                    for key in ("command",):
-                        data["sipp"][key] = [item.replace(str(out.resolve()), str(clone.resolve())) for item in data["sipp"][key]]
-                        data["baresip"][key] = [item.replace(str(out.resolve()), str(clone.resolve())) for item in data["baresip"][key]]
-                    data["baresip"]["return_capture"]["ua_rx_dump"] = data["baresip"]["return_capture"]["ua_rx_dump"].replace(
-                        str(out.resolve()), str(clone.resolve())
-                    )
-                    mutate_fn(data, clone)
-                    (clone / "comparison-manifest.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+                    bundle = root / f"case-{label}"
+                    generate_comparison_inputs(bundle)
+                    mutate_fn(bundle)
                     with self.assertRaisesRegex(ComparisonInputError, expected_msg):
-                        validate_comparison_bundle(clone)
+                        validate_comparison_bundle(bundle)
 
-            check_manifest_mutation(
+            def mutate_manifest(bundle: Path, fn):
+                m_path = bundle / "comparison-manifest.json"
+                data = json.loads(m_path.read_text(encoding="utf-8"))
+                fn(data, bundle)
+                m_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+            check_standalone_mutation(
                 "sipp_claims_return_trigger",
-                lambda data, _: data["sipp"].__setitem__("return_triggered_interruption", True),
+                lambda b: mutate_manifest(b, lambda d, _: d["sipp"].__setitem__("return_triggered_interruption", True)),
                 "return_triggered_interruption=false",
             )
-            check_manifest_mutation(
+            check_standalone_mutation(
                 "baresip_claims_return_trigger",
-                lambda data, _: data["baresip"].__setitem__("return_triggered_interruption", True),
+                lambda b: mutate_manifest(b, lambda d, _: d["baresip"].__setitem__("return_triggered_interruption", True)),
                 "return_triggered_interruption=false",
             )
-            check_manifest_mutation(
+            check_standalone_mutation(
                 "runtime_status_passed",
-                lambda data, _: data.__setitem__("runtime_status", "passed"),
+                lambda b: mutate_manifest(b, lambda d, _: d.__setitem__("runtime_status", "passed")),
                 "not_run",
             )
-            check_manifest_mutation(
+            check_standalone_mutation(
                 "runtime_tested_true",
-                lambda data, _: data["limitations"].__setitem__("runtime_tested", True),
+                lambda b: mutate_manifest(b, lambda d, _: d["limitations"].__setitem__("runtime_tested", True)),
                 "runtime_tested must be false",
             )
-            check_manifest_mutation(
+            check_standalone_mutation(
                 "replaced_official_driver",
-                lambda data, _: data["official_spike_driver"].__setitem__("entrypoint", "comparison_inputs.py"),
+                lambda b: mutate_manifest(b, lambda d, _: d["official_spike_driver"].__setitem__("entrypoint", "comparison_inputs.py")),
                 "caller.py",
             )
-            check_manifest_mutation(
+            check_standalone_mutation(
                 "sipp_multicall_cli",
-                lambda data, _: data["sipp"]["command"].__setitem__(
-                    data["sipp"]["command"].index("-m") + 1, "2"
-                ),
+                lambda b: mutate_manifest(b, lambda d, _: d["sipp"]["command"].__setitem__(d["sipp"]["command"].index("-m") + 1, "2")),
                 "isolated single-call",
             )
-            check_manifest_mutation(
+            check_standalone_mutation(
+                "sipp_missing_ci",
+                lambda b: mutate_manifest(b, lambda d, _: [
+                    d["sipp"]["command"].pop(d["sipp"]["command"].index("-ci") + 1),
+                    d["sipp"]["command"].pop(d["sipp"]["command"].index("-ci")),
+                ]),
+                "-ci",
+            )
+            check_standalone_mutation(
+                "sipp_wildcard_ci",
+                lambda b: mutate_manifest(b, lambda d, _: d["sipp"]["command"].__setitem__(d["sipp"]["command"].index("-ci") + 1, "0.0.0.0")),
+                "-ci",
+            )
+            check_standalone_mutation(
+                "sipp_wrong_cp",
+                lambda b: mutate_manifest(b, lambda d, _: d["sipp"]["command"].__setitem__(d["sipp"]["command"].index("-cp") + 1, "8888")),
+                "-cp",
+            )
+            check_standalone_mutation(
                 "tampered_xml_sha256",
-                lambda _, clone: (clone / "sipp/uac-media-spike.xml").write_text(
-                    (clone / "sipp/uac-media-spike.xml").read_text(encoding="utf-8") + "\n<!-- tampered -->\n",
+                lambda b: (b / "sipp/uac-media-spike.xml").write_text(
+                    (b / "sipp/uac-media-spike.xml").read_text(encoding="utf-8") + "\n<!-- tampered -->\n",
                     encoding="utf-8",
                 ),
-                "SHA-256 mismatch",
+                "byte count|SHA-256 mismatch",
+            )
+            check_standalone_mutation(
+                "tampered_xml_bytes",
+                lambda b: mutate_manifest(b, lambda d, _: d["files"]["sipp_xml"].__setitem__("bytes", 1)),
+                "byte count mismatch",
+            )
+            check_standalone_mutation(
+                "setdest_with_recomputed_manifest_hash",
+                lambda b: self._rewrite_bundle_file_and_manifest(
+                    b,
+                    "sipp_xml",
+                    "sipp/uac-media-spike.xml",
+                    (b / "sipp/uac-media-spike.xml").read_text(encoding="utf-8").replace(
+                        "    <action>\n      <exec rtp_stream=",
+                        '    <action>\n      <setdest host="192.0.2.1" port="5060" protocol="udp"/>\n      <exec rtp_stream=',
+                        1,
+                    ),
+                ),
+                "rejecting setdest",
+            )
+            check_standalone_mutation(
+                "pause_1ms_with_recomputed_manifest_hash",
+                lambda b: self._rewrite_bundle_file_and_manifest(
+                    b,
+                    "sipp_xml",
+                    "sipp/uac-media-spike.xml",
+                    (b / "sipp/uac-media-spike.xml").read_text(encoding="utf-8")
+                    .replace('milliseconds="600"', 'milliseconds="1"')
+                    .replace('milliseconds="800"', 'milliseconds="1"'),
+                ),
+                "must equal first segment duration",
+            )
+            check_standalone_mutation(
+                "fixture_profile_external_target",
+                lambda b: mutate_manifest(b, lambda d, _: d["fixture_profile"].__setitem__("target_uri", "sip:ext@203.0.113.9:5060")),
+                "fixture_profile.target_uri",
+            )
+            check_standalone_mutation(
+                "fixture_profile_max_calls_two",
+                lambda b: mutate_manifest(b, lambda d, _: d["fixture_profile"].__setitem__("max_calls", 2)),
+                "fixture_profile.max_calls",
+            )
+            check_standalone_mutation(
+                "fixture_profile_max_calls_bool",
+                lambda b: mutate_manifest(b, lambda d, _: d["fixture_profile"].__setitem__("max_calls", True)),
+                "fixture_profile.max_calls",
+            )
+            check_standalone_mutation(
+                "fixture_profile_register_nonzero",
+                lambda b: mutate_manifest(b, lambda d, _: d["fixture_profile"].__setitem__("register_interval", 3600)),
+                "fixture_profile.register_interval",
+            )
+            check_standalone_mutation(
+                "empty_sipp_reconstructed_wavs",
+                lambda b: mutate_manifest(b, lambda d, _: d["sipp"]["return_capture"].__setitem__("reconstructed_wavs", [])),
+                "reconstructed_wavs",
+            )
+            check_standalone_mutation(
+                "empty_baresip_reconstructed_wavs",
+                lambda b: mutate_manifest(b, lambda d, _: d["baresip"]["return_capture"].__setitem__("reconstructed_wavs", [])),
+                "reconstructed_wavs",
+            )
+            check_standalone_mutation(
+                "baresip_ua_rx_dump_outside_bundle",
+                lambda b: mutate_manifest(b, lambda d, _: d["baresip"]["return_capture"].__setitem__("ua_rx_dump", "/tmp/outside.wav")),
+                "ua_rx_dump",
+            )
+            check_standalone_mutation(
+                "preexisting_baresip_ua_return_wav",
+                lambda b: (b / "baresip/capture/ua-return.wav").write_bytes(b"preexisting"),
+                "already exists or is a symlink",
+            )
+            check_standalone_mutation(
+                "preexisting_sipp_log_file",
+                lambda b: (b / "sipp/sipp-messages.log").write_text("stale\n", encoding="utf-8"),
+                "SIPp log output target already exists",
+            )
+            check_standalone_mutation(
+                "preexisting_sipp_log_symlink",
+                lambda b: (b / "sipp/sipp-messages.log").symlink_to(b / "sipp/uac-media-spike.xml"),
+                "SIPp log output target already exists",
+            )
+            check_standalone_mutation(
+                "manifest_config_module_path_mismatch",
+                lambda b: self._rewrite_bundle_file_and_manifest(
+                    b,
+                    "baresip_config",
+                    "baresip/config",
+                    (b / "baresip/config").read_text(encoding="utf-8").replace(
+                        f"module_path {DEFAULT_BARESIP_MODULE_PATH}",
+                        "module_path /opt/other/baresip/modules",
+                    ),
+                ),
+                "module_path disagrees",
+            )
+            check_standalone_mutation(
+                "manifest_sipp_schedule_tampered",
+                lambda b: mutate_manifest(b, lambda d, _: d["sipp"]["media_schedule"].__setitem__("between_pause_ms", 1)),
+                "media_schedule",
             )
 
     def test_cli_generate_and_validate_offline_and_refuse_overwrite(self):
-        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
-            out = Path(directory) / "cli-bundle"
+        with self._short_tmpdir() as directory:
+            out = Path(directory) / "cli-b"
             script = str(SPIKE_DIR / "comparison_inputs.py")
 
             gen = subprocess.run(
-                [sys.executable, "-B", script, "generate", str(out)],
+                [sys.executable, "-B", script, "generate", str(out), "--baresip-module-path", "/opt/baresip/lib/baresip/modules"],
                 capture_output=True, text=True, timeout=15, check=False,
             )
             self.assertEqual(gen.returncode, 0, gen.stdout + gen.stderr)
             self.assertIn("Generated isolated SIPp 3.8.0 and baresip 4.14.0", gen.stdout)
+            self.assertIn("module_path /opt/baresip/lib/baresip/modules", (out / "baresip/config").read_text(encoding="utf-8"))
 
             val = subprocess.run(
                 [sys.executable, "-B", script, "validate", str(out)],
