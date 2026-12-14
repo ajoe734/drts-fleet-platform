@@ -151,7 +151,8 @@ export type LeakKind =
   | "forbidden_secret_field"
   | "bearer_or_private_key"
   | "raw_pii_identifier"
-  | "invalid_digest12_field";
+  | "invalid_digest12_field"
+  | "unverified_nested_payload";
 
 export interface LeakFinding {
   path: string;
@@ -1051,26 +1052,150 @@ function isEncryptedPaymentTokenObject(obj: Record<string, unknown>): boolean {
   );
 }
 
-function hasForbiddenRawSecretInRecord(
+const MAX_NESTED_PAYLOAD_SCAN_DEPTH = 16;
+
+type SerializedScanResult = "clean" | "leak" | "depth_exceeded";
+
+function mergeSerializedScanResult(
+  a: SerializedScanResult,
+  b: SerializedScanResult,
+): SerializedScanResult {
+  if (a === "leak" || b === "leak") {
+    return "leak";
+  }
+  if (a === "depth_exceeded" || b === "depth_exceeded") {
+    return "depth_exceeded";
+  }
+  return "clean";
+}
+
+function stripErrorPrefixes(text: string): string[] {
+  const candidates: string[] = [];
+  let current = text.trim();
+  for (let i = 0; i < 4; i += 1) {
+    const match = /^[A-Za-z_$][A-Za-z0-9_$.-]{0,63}:\s+([\s\S]+)$/.exec(
+      current,
+    );
+    if (!match || !match[1]) {
+      break;
+    }
+    const stripped = match[1].trim();
+    if (!stripped || stripped === current) {
+      break;
+    }
+    candidates.push(stripped);
+    current = stripped;
+  }
+  return candidates;
+}
+
+function looksLikeSerializedStructuredText(text: string): boolean {
+  const toCheck = [text.trim(), ...stripErrorPrefixes(text)];
+  for (const candidate of toCheck) {
+    if (!candidate) {
+      continue;
+    }
+    if (
+      (candidate.startsWith("{") && candidate.endsWith("}")) ||
+      (candidate.startsWith("[") && candidate.endsWith("]")) ||
+      (candidate.startsWith('"') &&
+        candidate.endsWith('"') &&
+        candidate.length >= 2)
+    ) {
+      return true;
+    }
+    if (
+      (candidate.includes("{") || candidate.includes("[")) &&
+      (candidate.includes(":") || candidate.includes('"'))
+    ) {
+      return true;
+    }
+    if (/(?:^|[&\s?,;])([A-Za-z0-9_.-]+)=([^&\s]+)/.test(candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractEmbeddedJsonCandidates(text: string): string[] {
+  const candidates: string[] = [];
+  const stack: string[] = [];
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      if (stack.length === 0) {
+        start = i;
+      }
+      stack.push(ch === "{" ? "}" : "]");
+    } else if ((ch === "}" || ch === "]") && stack.length > 0) {
+      const expected = stack[stack.length - 1];
+      if (ch === expected) {
+        stack.pop();
+        if (stack.length === 0 && start >= 0) {
+          const slice = text.slice(start, i + 1);
+          if (slice.length > 2) {
+            candidates.push(slice);
+            if (candidates.length >= 16) {
+              return candidates;
+            }
+          }
+          start = -1;
+        }
+      } else {
+        stack.length = 0;
+        start = -1;
+      }
+    }
+  }
+
+  const quotedMatches = text.match(/"(?:\\.|[^"\\]){4,}"/g);
+  if (quotedMatches) {
+    let added = 0;
+    for (const q of quotedMatches) {
+      if (q.includes("{") || q.includes("[") || q.includes('\\"')) {
+        candidates.push(q);
+        added += 1;
+        if (added >= 8 || candidates.length >= 24) {
+          break;
+        }
+      }
+    }
+  }
+  return candidates;
+}
+
+function scanNestedValueForLeaks(
   value: unknown,
   visited = new WeakSet<object>(),
   depth = 0,
   keyName: string | null = null,
-): boolean {
+): SerializedScanResult {
   if (typeof value === "string") {
-    if (
-      BEARER_OR_KEY_REGEX.test(value) ||
-      RAW_ECPAY_ID_REGEX.test(value) ||
-      isSerializedPaymentTokenKeyRing(value) ||
-      (depth < 8 &&
-        isSerializedEcpayEnvelopeOrCallback(value, visited, depth + 1))
-    ) {
-      return true;
-    }
     const digitsOnly = value.replace(/[\s-]/g, "");
     const withoutUuids = value.replace(UUID_REGEX, " ");
     const skipHashPatterns = isStrictlyValidHashValue(keyName, value);
     if (
+      BEARER_OR_KEY_REGEX.test(value) ||
+      RAW_ECPAY_ID_REGEX.test(value) ||
+      isSerializedPaymentTokenKeyRing(value) ||
       digitsOnly.includes(STAGE_TEST_CARD.number) ||
       (!skipHashPatterns && PAN_DIGIT_RUN_REGEX.test(withoutUuids)) ||
       TW_NATIONAL_ID_REGEX.test(withoutUuids) ||
@@ -1078,35 +1203,51 @@ function hasForbiddenRawSecretInRecord(
       (!skipHashPatterns && TW_PHONE_REGEX.test(withoutUuids)) ||
       NON_EXAMPLE_EMAIL_REGEX.test(value)
     ) {
-      return true;
+      return "leak";
     }
-    return false;
+    return scanSerializedPayloadString(value, visited, depth + 1);
   }
   if (Array.isArray(value)) {
     if (visited.has(value)) {
-      return false;
+      return "clean";
+    }
+    if (depth >= MAX_NESTED_PAYLOAD_SCAN_DEPTH) {
+      return value.length > 0 ? "depth_exceeded" : "clean";
     }
     visited.add(value);
-    return value.some((item) =>
-      hasForbiddenRawSecretInRecord(item, visited, depth + 1, keyName),
-    );
+    let result: SerializedScanResult = "clean";
+    for (const item of value) {
+      result = mergeSerializedScanResult(
+        result,
+        scanNestedValueForLeaks(item, visited, depth + 1, keyName),
+      );
+      if (result === "leak") {
+        return "leak";
+      }
+    }
+    return result;
   }
   if (!isPlainObject(value)) {
-    return false;
+    return "clean";
   }
   if (visited.has(value)) {
-    return false;
+    return "clean";
   }
-  visited.add(value);
   if (
     isPaymentTokenKeyRingObject(value) ||
     isEncryptedPaymentTokenObject(value) ||
     isEcpayEnvelopeObject(value)
   ) {
-    return true;
+    return "leak";
   }
+  const entries = Object.entries(value);
+  if (depth >= MAX_NESTED_PAYLOAD_SCAN_DEPTH) {
+    return entries.length > 0 ? "depth_exceeded" : "clean";
+  }
+  visited.add(value);
   const looksLikeEcpayEnvelope = isEcpayEnvelopeObject(value);
-  for (const [k, v] of Object.entries(value)) {
+  let result: SerializedScanResult = "clean";
+  for (const [k, v] of entries) {
     const normalized = normalizeKey(k);
     if (
       (FORBIDDEN_RAW_SECRET_KEYS.has(normalized) ||
@@ -1116,88 +1257,177 @@ function hasForbiddenRawSecretInRecord(
       v !== undefined &&
       v !== ""
     ) {
-      return true;
+      return "leak";
     }
-    if (hasForbiddenRawSecretInRecord(v, visited, depth + 1, k)) {
-      return true;
+    if (!KNOWN_FIXED_SCHEMA_KEYS.has(k)) {
+      result = mergeSerializedScanResult(
+        result,
+        scanNestedValueForLeaks(k, visited, depth + 1, null),
+      );
+      if (result === "leak") {
+        return "leak";
+      }
+    }
+    result = mergeSerializedScanResult(
+      result,
+      scanNestedValueForLeaks(v, visited, depth + 1, k),
+    );
+    if (result === "leak") {
+      return "leak";
     }
   }
-  return false;
+  return result;
 }
 
-function isSerializedEcpayEnvelopeOrCallback(
+function scanSerializedPayloadString(
   text: string,
-  visited?: WeakSet<object>,
+  visited = new WeakSet<object>(),
   depth = 0,
-): boolean {
-  if (depth >= 8) {
-    return false;
-  }
+): SerializedScanResult {
   const trimmed = text.trim();
   if (!trimmed) {
-    return false;
+    return "clean";
   }
-  const looksJsonContainer =
-    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
-    (trimmed.startsWith("[") && trimmed.endsWith("]"));
-  const looksFormWithEquals = trimmed.includes("=");
-  if (!looksJsonContainer && !looksFormWithEquals) {
-    return false;
+  if (depth >= MAX_NESTED_PAYLOAD_SCAN_DEPTH) {
+    return looksLikeSerializedStructuredText(trimmed)
+      ? "depth_exceeded"
+      : "clean";
   }
-  if (trimmed.startsWith("{")) {
-    try {
-      const normalized = normalizeEcpayEnvelopeInput(trimmed);
-      if (
-        isPlainObject(normalized) &&
-        hasForbiddenRawSecretInRecord(normalized, visited, depth + 1)
-      ) {
-        return true;
-      }
-    } catch {
-      // Fall back to direct JSON/form inspection for partial or non-standard payloads.
-    }
-  }
-  if (looksJsonContainer) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      return (
-        (isPlainObject(parsed) || Array.isArray(parsed)) &&
-        hasForbiddenRawSecretInRecord(parsed, visited, depth + 1)
-      );
-    } catch {
-      return false;
-    }
-  }
-  if (looksFormWithEquals) {
-    try {
-      const normalized = normalizeEcpayEnvelopeInput(trimmed);
-      if (
-        isPlainObject(normalized) &&
-        hasForbiddenRawSecretInRecord(normalized, visited, depth + 1)
-      ) {
-        return true;
-      }
-    } catch {
-      // Fall back to form entry inspection for non-ECPay form values.
-    }
-    const params = new URLSearchParams(trimmed);
-    for (const [k, v] of params.entries()) {
-      if (!v) {
-        continue;
-      }
-      const normKey = normalizeKey(k);
-      if (
-        FORBIDDEN_RAW_SECRET_KEYS.has(normKey) ||
-        FORBIDDEN_RAW_PII_KEYS.has(normKey)
-      ) {
-        return true;
-      }
-      if (hasForbiddenRawSecretInRecord(v, visited, depth + 1, k)) {
-        return true;
+
+  let result: SerializedScanResult = "clean";
+  const candidates = [trimmed, ...stripErrorPrefixes(trimmed)];
+
+  for (const cand of candidates) {
+    const looksJsonObject = cand.startsWith("{") && cand.endsWith("}");
+    const looksJsonArray = cand.startsWith("[") && cand.endsWith("]");
+    const looksJsonString =
+      cand.startsWith('"') && cand.endsWith('"') && cand.length >= 2;
+    const looksJsonValue = looksJsonObject || looksJsonArray || looksJsonString;
+
+    if (looksJsonObject) {
+      try {
+        const normalized = normalizeEcpayEnvelopeInput(cand);
+        if (isPlainObject(normalized)) {
+          result = mergeSerializedScanResult(
+            result,
+            scanNestedValueForLeaks(normalized, visited, depth + 1),
+          );
+          if (result === "leak") {
+            return "leak";
+          }
+        }
+      } catch {
+        // Fall back to direct JSON/form inspection for partial or non-standard payloads.
       }
     }
+
+    let parsedFullJson = false;
+    if (looksJsonValue) {
+      try {
+        const parsed: unknown = JSON.parse(cand);
+        if (
+          typeof parsed === "string" ||
+          isPlainObject(parsed) ||
+          Array.isArray(parsed)
+        ) {
+          parsedFullJson = true;
+          result = mergeSerializedScanResult(
+            result,
+            scanNestedValueForLeaks(parsed, visited, depth + 1),
+          );
+          if (result === "leak") {
+            return "leak";
+          }
+        }
+      } catch {
+        // Fall through to embedded JSON / form inspection.
+      }
+    }
+
+    if (!parsedFullJson && (cand.includes("{") || cand.includes("["))) {
+      for (const embedded of extractEmbeddedJsonCandidates(cand)) {
+        try {
+          const parsed: unknown = JSON.parse(embedded);
+          if (
+            typeof parsed === "string" ||
+            isPlainObject(parsed) ||
+            Array.isArray(parsed)
+          ) {
+            result = mergeSerializedScanResult(
+              result,
+              scanNestedValueForLeaks(parsed, visited, depth + 1),
+            );
+            if (result === "leak") {
+              return "leak";
+            }
+          }
+        } catch {
+          // Ignore malformed non-JSON bracketed snippets.
+        }
+      }
+    }
+
+    if (cand.includes("=")) {
+      try {
+        const normalized = normalizeEcpayEnvelopeInput(cand);
+        if (isPlainObject(normalized)) {
+          result = mergeSerializedScanResult(
+            result,
+            scanNestedValueForLeaks(normalized, visited, depth + 1),
+          );
+          if (result === "leak") {
+            return "leak";
+          }
+        }
+      } catch {
+        // Fall back to form entry inspection for non-ECPay form values.
+      }
+      const params = new URLSearchParams(cand);
+      for (const [k, v] of params.entries()) {
+        if (!v) {
+          continue;
+        }
+        const normKey = normalizeKey(k);
+        if (
+          FORBIDDEN_RAW_SECRET_KEYS.has(normKey) ||
+          FORBIDDEN_RAW_PII_KEYS.has(normKey)
+        ) {
+          return "leak";
+        }
+        result = mergeSerializedScanResult(
+          result,
+          scanNestedValueForLeaks(v, visited, depth + 1, k),
+        );
+        if (result === "leak") {
+          return "leak";
+        }
+      }
+      const kvRegex = /([A-Za-z0-9_.-]+)=([^&\s]+)/g;
+      for (const match of cand.matchAll(kvRegex)) {
+        const k = match[1];
+        const v = match[2];
+        if (!k || !v || v === "=") {
+          continue;
+        }
+        const normKey = normalizeKey(k);
+        if (
+          FORBIDDEN_RAW_SECRET_KEYS.has(normKey) ||
+          FORBIDDEN_RAW_PII_KEYS.has(normKey)
+        ) {
+          return "leak";
+        }
+        result = mergeSerializedScanResult(
+          result,
+          scanNestedValueForLeaks(v, visited, depth + 1, k),
+        );
+        if (result === "leak") {
+          return "leak";
+        }
+      }
+    }
   }
-  return false;
+
+  return result;
 }
 
 /**
@@ -1220,12 +1450,15 @@ export function scanDeidentifiedPayloadForLeaks(
     if (BEARER_OR_KEY_REGEX.test(text)) {
       findings.push({ path: targetPath, kind: "bearer_or_private_key" });
     }
+    const serializedScan = scanSerializedPayloadString(text);
     if (
       RAW_ECPAY_ID_REGEX.test(text) ||
       isSerializedPaymentTokenKeyRing(text) ||
-      isSerializedEcpayEnvelopeOrCallback(text)
+      serializedScan === "leak"
     ) {
       findings.push({ path: targetPath, kind: "forbidden_secret_field" });
+    } else if (serializedScan === "depth_exceeded") {
+      findings.push({ path: targetPath, kind: "unverified_nested_payload" });
     }
     const digitsOnly = text.replace(/[\s-]/g, "");
     const withoutUuids = text.replace(UUID_REGEX, " ");
@@ -1756,6 +1989,7 @@ type RefundCallsOutcome =
       dbStatus: "refunded";
       journalOutcome: "completed";
       errorCode: null;
+      maskedLifecycleUnrecorded?: boolean;
     } & RefundCallSummary)
   | ({
       kind: "failed";
@@ -1763,6 +1997,7 @@ type RefundCallsOutcome =
       dbStatus: "captured";
       journalOutcome: "failed";
       errorCode: "payment_refund_failed";
+      maskedLifecycleUnrecorded?: boolean;
     } & RefundCallSummary)
   | ({
       kind: "unknown";
@@ -1770,6 +2005,7 @@ type RefundCallsOutcome =
       dbStatus: "captured";
       journalOutcome: "unknown";
       errorCode: "payment_processing_pending";
+      maskedLifecycleUnrecorded?: boolean;
     } & RefundCallSummary)
   | ({
       kind: "ambiguous_refunded_masked_fields";
@@ -1950,6 +2186,7 @@ function parseRefundCloseState(q: ParsedReceiptCall): {
   source: "status" | "closeStatus" | null;
 } {
   let hasVisibleField = false;
+  let hasNonEmptyStatusField = false;
   const rawStatus = Object.hasOwn(q.fields, "status")
     ? q.fields.status
     : q.fields.Status;
@@ -1960,6 +2197,7 @@ function parseRefundCloseState(q: ParsedReceiptCall): {
     String(rawStatus).trim() !== ""
   ) {
     hasVisibleField = true;
+    hasNonEmptyStatusField = true;
     const statusState = parseRtnValueStatus(rawStatus);
     if (statusState !== null) {
       return { state: statusState, hasVisibleField: true, source: "status" };
@@ -1980,7 +2218,11 @@ function parseRefundCloseState(q: ParsedReceiptCall): {
       source: "closeStatus",
     };
   }
-  return { state: null, hasVisibleField, source: null };
+  return {
+    state: null,
+    hasVisibleField,
+    source: hasNonEmptyStatusField ? "status" : null,
+  };
 }
 
 function classifyRefundCalls(
@@ -2040,35 +2282,49 @@ function classifyRefundCalls(
           : null,
   };
 
-  const makeCompleted = (): RefundCallsOutcome => ({
+  const makeCompleted = (
+    maskedLifecycleUnrecorded = false,
+  ): RefundCallsOutcome => ({
     kind: "completed",
     httpStatus: 201,
     dbStatus: "refunded",
     journalOutcome: "completed",
     errorCode: null,
+    ...(maskedLifecycleUnrecorded ? { maskedLifecycleUnrecorded: true } : {}),
     ...callSummary,
   });
-  const makeFailed = (): RefundCallsOutcome => ({
+  const makeFailed = (
+    maskedLifecycleUnrecorded = false,
+  ): RefundCallsOutcome => ({
     kind: "failed",
     httpStatus: 409,
     dbStatus: "captured",
     journalOutcome: "failed",
     errorCode: "payment_refund_failed",
+    ...(maskedLifecycleUnrecorded ? { maskedLifecycleUnrecorded: true } : {}),
     ...callSummary,
   });
-  const makeUnknown = (): RefundCallsOutcome => ({
+  const makeUnknown = (
+    maskedLifecycleUnrecorded = false,
+  ): RefundCallsOutcome => ({
     kind: "unknown",
     httpStatus: 503,
     dbStatus: "captured",
     journalOutcome: "unknown",
     errorCode: "payment_processing_pending",
+    ...(maskedLifecycleUnrecorded ? { maskedLifecycleUnrecorded: true } : {}),
     ...callSummary,
   });
-  const outcomeFromAction = (a: ParsedReceiptCall): RefundCallsOutcome => {
+  const outcomeFromAction = (
+    a: ParsedReceiptCall,
+    maskedLifecycleUnrecorded = false,
+  ): RefundCallsOutcome => {
     if (!isVerifiedOkEcpayCall(a)) {
-      return makeUnknown();
+      return makeUnknown(maskedLifecycleUnrecorded);
     }
-    return a.rtnCode === 1 ? makeCompleted() : makeFailed();
+    return a.rtnCode === 1
+      ? makeCompleted(maskedLifecycleUnrecorded)
+      : makeFailed(maskedLifecycleUnrecorded);
   };
 
   if (!isVerifiedOkEcpayCall(q)) {
@@ -2092,6 +2348,16 @@ function classifyRefundCalls(
     hasVisibleField,
     source,
   } = parseRefundCloseState(q);
+  if (source === "status" && refundDoActionCalls.length > 0) {
+    // createRecordingFetch copies RtnValue.Status to fields.status while omitting
+    // RtnValue.close_data, which EcpayPaymentProvider.parseCreditLifecycle evaluates
+    // with higher priority. Preserve ambiguity on action count while keeping
+    // sequence/first-action-success/final-outcome checks intact.
+    return outcomeFromAction(
+      refundDoActionCalls[refundDoActionCalls.length - 1]!,
+      true,
+    );
+  }
   if (closeState === "REFUNDED") {
     if (refundDoActionCalls.length > 0) {
       return { kind: "invalid_sequence" };
@@ -2558,6 +2824,8 @@ interface PaxReceiptStepSummary {
   step05IndicatesThreeD: boolean;
   step05ClaimsCompleted: boolean;
   step06PresentNonSkipped: boolean;
+  step06MerchantTradeNoSha12: string | null;
+  step06TradeNoSha12: string | null;
   step06b: ParsedStep06bSummary | null;
   step08UnsettledBlocked409: boolean | null;
   step10: ParsedStep10Summary | null;
@@ -2575,6 +2843,8 @@ function validatePaxReceiptSteps(
     step05IndicatesThreeD: false,
     step05ClaimsCompleted: false,
     step06PresentNonSkipped: false,
+    step06MerchantTradeNoSha12: null,
+    step06TradeNoSha12: null,
     step06b: null,
     step08UnsettledBlocked409: null,
     step10: null,
@@ -2599,6 +2869,8 @@ function validatePaxReceiptSteps(
   let step05Outcome: Record<string, unknown> | null = null;
   let step06Outcome: Record<string, unknown> | null = null;
   let step06NonSkipped = false;
+  let step06MerchantTradeNoSha12: string | null = null;
+  let step06TradeNoSha12: string | null = null;
   let step06bSummary: ParsedStep06bSummary | null = null;
   let step07Outcome: Record<string, unknown> | null = null;
   let step08UnsettledBlocked409: boolean | null = null;
@@ -2943,6 +3215,37 @@ function validatePaxReceiptSteps(
         rejectionCodes.push("callback_controller_verification_failed");
       }
       if (
+        Object.hasOwn(stepOutcome, "diag_decrypted_keys") &&
+        stepOutcome.diag_decrypted_keys !== undefined
+      ) {
+        if (typeof stepOutcome.diag_decrypted_keys !== "string") {
+          rejectionCodes.push("callback_controller_verification_failed");
+        } else {
+          const decryptedKeys = new Set(
+            stepOutcome.diag_decrypted_keys
+              .split(",")
+              .map((k) => k.trim())
+              .filter((k) => k.length > 0),
+          );
+          const hasRtnCode = decryptedKeys.has("RtnCode");
+          const hasNestedCardInfo = decryptedKeys.has("CardInfo");
+          const hasFlatExpiry =
+            (decryptedKeys.has("CardValidMM") &&
+              decryptedKeys.has("CardValidYY")) ||
+            (decryptedKeys.has("ExpiryMonth") &&
+              decryptedKeys.has("ExpiryYear")) ||
+            decryptedKeys.has("ExpireDate") ||
+            decryptedKeys.has("CardValidYYMM");
+          const hasFlatBoundCard =
+            decryptedKeys.has("BindCardID") &&
+            decryptedKeys.has("Card4No") &&
+            hasFlatExpiry;
+          if (!hasRtnCode || (!hasNestedCardInfo && !hasFlatBoundCard)) {
+            rejectionCodes.push("callback_controller_verification_failed");
+          }
+        }
+      }
+      if (
         Object.hasOwn(stepOutcome, "diag_header_field_kind") &&
         stepOutcome.diag_header_field_kind !== undefined &&
         stepOutcome.diag_header_field_kind !== "undefined" &&
@@ -3148,6 +3451,28 @@ function validatePaxReceiptSteps(
         !isBoolean(stepOutcome.sentOtpRequest)
       ) {
         rejectionCodes.push("pax_source_step_mismatch");
+      }
+      if (
+        Object.hasOwn(stepOutcome, "merchantTradeNo_sha12") &&
+        stepOutcome.merchantTradeNo_sha12 !== undefined &&
+        stepOutcome.merchantTradeNo_sha12 !== null
+      ) {
+        if (!isValidDigest12(stepOutcome.merchantTradeNo_sha12)) {
+          rejectionCodes.push("pax_source_step_mismatch");
+        } else {
+          step06MerchantTradeNoSha12 = stepOutcome.merchantTradeNo_sha12;
+        }
+      }
+      if (
+        Object.hasOwn(stepOutcome, "tradeNo_sha12") &&
+        stepOutcome.tradeNo_sha12 !== undefined &&
+        stepOutcome.tradeNo_sha12 !== null
+      ) {
+        if (!isValidDigest12(stepOutcome.tradeNo_sha12)) {
+          rejectionCodes.push("pax_source_step_mismatch");
+        } else {
+          step06TradeNoSha12 = stepOutcome.tradeNo_sha12;
+        }
       }
       if (
         Object.hasOwn(stepOutcome, "otpFrameHost") &&
@@ -3807,6 +4132,8 @@ function validatePaxReceiptSteps(
     step05IndicatesThreeD,
     step05ClaimsCompleted,
     step06PresentNonSkipped: step06NonSkipped,
+    step06MerchantTradeNoSha12,
+    step06TradeNoSha12,
     step06b: step06bSummary,
     step08UnsettledBlocked409,
     step10: step10Summary,
@@ -3990,8 +4317,7 @@ function validatePaxReceiptRefund(
     if (
       Object.hasOwn(ref, "queryTradeHttp") &&
       ref.queryTradeHttp !== undefined &&
-      ref.queryTradeHttp !== null &&
-      !isHttpOkStatus(ref.queryTradeHttp)
+      (ref.queryTradeHttp === null || !isHttpOkStatus(ref.queryTradeHttp))
     ) {
       rejectionCodes.push("stage_refund_contract_violation");
     }
@@ -4023,7 +4349,11 @@ function validatePaxReceiptRefund(
     ) {
       rejectionCodes.push("stage_refund_contract_violation");
     }
-    if (Object.hasOwn(ref, "doActionRtnCode") && ref.doActionRtnCode === 1) {
+    if (
+      ref.controllerHttpStatus === 409 &&
+      Object.hasOwn(ref, "doActionRtnCode") &&
+      ref.doActionRtnCode === 1
+    ) {
       rejectionCodes.push("stage_refund_contract_violation");
     }
     if (ref.doActionAttempted === false) {
@@ -4066,9 +4396,10 @@ function validatePaxReceiptRefund(
     }
     if (ref.controllerHttpStatus === 409) {
       if (
-        (ref.queryTradeHttp !== undefined &&
-          ref.queryTradeHttp !== null &&
-          !isHttpOkStatus(ref.queryTradeHttp)) ||
+        (Object.hasOwn(ref, "queryTradeHttp") &&
+          ref.queryTradeHttp !== undefined &&
+          (ref.queryTradeHttp === null ||
+            !isHttpOkStatus(ref.queryTradeHttp))) ||
         (ref.doActionHttp !== undefined &&
           ref.doActionHttp !== null &&
           !isHttpOkStatus(ref.doActionHttp))
@@ -4533,6 +4864,24 @@ function validatePaxReceiptCalls(
         step === "06_three_d_verification" ||
         step === "06b_cancel_binding_authorization"
       ) {
+        if (
+          Object.hasOwn(fields, "merchantTradeNo_sha12") &&
+          fields.merchantTradeNo_sha12 !== undefined &&
+          fields.merchantTradeNo_sha12 !== null &&
+          !isValidDigest12(fields.merchantTradeNo_sha12)
+        ) {
+          rejectionCodes.push("merchant_trade_no_correlation_mismatch");
+          rejectionCodes.push("pax_source_call_mismatch");
+        }
+        if (
+          Object.hasOwn(fields, "tradeNo_sha12") &&
+          fields.tradeNo_sha12 !== undefined &&
+          fields.tradeNo_sha12 !== null &&
+          !isValidDigest12(fields.tradeNo_sha12)
+        ) {
+          rejectionCodes.push("missing_or_invalid_trade_no_digest");
+          rejectionCodes.push("pax_source_call_mismatch");
+        }
         if (endpoint === "/1.0.0/Credit/DoAction") {
           bindingCancelDoActionCalls.push(callObj);
         } else {
@@ -4635,23 +4984,91 @@ function validatePaxReceiptCalls(
     ...bindingCancelDoActionCalls,
     ...bindingCancelQueryCalls,
   ];
-  if (bindingCancelQueryCalls.length > 0) {
-    if (bindingCancelDoActionCalls.length === 0) {
+  const seenBindingMerchantTradeNos: string[] = [];
+  if (stepSummary.step06MerchantTradeNoSha12 !== null) {
+    seenBindingMerchantTradeNos.push(stepSummary.step06MerchantTradeNoSha12);
+  }
+  const seenBindingTradeNos: string[] = [];
+  if (stepSummary.step06TradeNoSha12 !== null) {
+    seenBindingTradeNos.push(stepSummary.step06TradeNoSha12);
+  }
+  for (const bc of bindingCancelCalls) {
+    if (isValidDigest12(bc.fields.merchantTradeNo_sha12)) {
+      seenBindingMerchantTradeNos.push(bc.fields.merchantTradeNo_sha12);
+    }
+    if (isValidDigest12(bc.fields.tradeNo_sha12)) {
+      seenBindingTradeNos.push(bc.fields.tradeNo_sha12);
+    }
+  }
+  if (dedupe(seenBindingMerchantTradeNos).length > 1) {
+    rejectionCodes.push("merchant_trade_no_correlation_mismatch");
+    rejectionCodes.push("pax_source_call_mismatch");
+  }
+  if (dedupe(seenBindingTradeNos).length > 1) {
+    rejectionCodes.push("missing_or_invalid_trade_no_digest");
+    rejectionCodes.push("pax_source_call_mismatch");
+  }
+  if (
+    bindingCancelDoActionCalls.length > 1 ||
+    bindingCancelQueryCalls.length > 1
+  ) {
+    rejectionCodes.push("pax_source_call_mismatch");
+  }
+  if (bindingCancelDoActionCalls.length === 0) {
+    if (bindingCancelQueryCalls.length > 0) {
       rejectionCodes.push("pax_source_call_mismatch");
-    } else {
-      const firstCancelDo = bindingCancelDoActionCalls[0]!;
-      const firstCancelQuery = bindingCancelQueryCalls[0]!;
-      if (firstCancelDo.index > firstCancelQuery.index) {
+    }
+  } else if (bindingCancelDoActionCalls.length === 1) {
+    const firstCancelDo = bindingCancelDoActionCalls[0]!;
+    const cancelDoVerifiedOk = isVerifiedOkEcpayCall(firstCancelDo);
+    if (cancelDoVerifiedOk && firstCancelDo.rtnCode === 1) {
+      if (bindingCancelQueryCalls.length > 0) {
         rejectionCodes.push("pax_source_call_mismatch");
       }
-      const doMs = Date.parse(firstCancelDo.startedAt);
-      const queryMs = Date.parse(firstCancelQuery.startedAt);
-      if (Number.isFinite(doMs) && Number.isFinite(queryMs) && queryMs < doMs) {
+    } else if (cancelDoVerifiedOk) {
+      if (bindingCancelQueryCalls.length !== 1) {
         rejectionCodes.push("pax_source_call_mismatch");
+      } else {
+        const firstCancelQuery = bindingCancelQueryCalls[0]!;
+        if (firstCancelDo.index > firstCancelQuery.index) {
+          rejectionCodes.push("pax_source_call_mismatch");
+        }
+        const doMs = Date.parse(firstCancelDo.startedAt);
+        const queryMs = Date.parse(firstCancelQuery.startedAt);
+        if (
+          Number.isFinite(doMs) &&
+          Number.isFinite(queryMs) &&
+          queryMs < doMs
+        ) {
+          rejectionCodes.push("pax_source_call_mismatch");
+        }
       }
-      if (isVerifiedOkEcpayCall(firstCancelDo) && firstCancelDo.rtnCode === 1) {
-        rejectionCodes.push("pax_source_call_mismatch");
-      }
+    } else if (bindingCancelQueryCalls.length > 0) {
+      rejectionCodes.push("pax_source_call_mismatch");
+    }
+  }
+  if (priorBindCalls.length > 0 && bindingCancelCalls.length > 0) {
+    const maxBindIdx = Math.max(...priorBindCalls.map((c) => c.index));
+    const minCancelIdx = Math.min(...bindingCancelCalls.map((c) => c.index));
+    if (maxBindIdx > minCancelIdx) {
+      rejectionCodes.push("pax_source_call_mismatch");
+    }
+    const lastBindMs = Math.max(
+      ...priorBindCalls
+        .map((c) => Date.parse(c.startedAt))
+        .filter((ms) => Number.isFinite(ms)),
+    );
+    const firstCancelMs = Math.min(
+      ...bindingCancelCalls
+        .map((c) => Date.parse(c.startedAt))
+        .filter((ms) => Number.isFinite(ms)),
+    );
+    if (
+      Number.isFinite(lastBindMs) &&
+      Number.isFinite(firstCancelMs) &&
+      firstCancelMs < lastBindMs
+    ) {
+      rejectionCodes.push("pax_source_call_mismatch");
     }
   }
   if (bindingCancelCalls.length > 0 && captureCalls.length > 0) {
@@ -5027,6 +5444,15 @@ function validatePaxReceiptCalls(
         missingEvidence.push(
           "refund_query_trade_lifecycle_unrecorded_by_masker",
         );
+      } else if (
+        (callsOutcome.kind === "completed" ||
+          callsOutcome.kind === "failed" ||
+          callsOutcome.kind === "unknown") &&
+        callsOutcome.maskedLifecycleUnrecorded === true
+      ) {
+        missingEvidence.push(
+          "refund_query_trade_lifecycle_unrecorded_by_masker",
+        );
       }
 
       if (
@@ -5202,6 +5628,7 @@ function validatePaxReceiptCalls(
     }
   }
 
+  const seenCaptureAndReadbackTradeNos: string[] = [];
   for (const c of captureCalls) {
     const isVerifiedOkEnvelope = isVerifiedOkEcpayCall(c);
 
@@ -5219,6 +5646,15 @@ function validatePaxReceiptCalls(
       }
     } else if (isVerifiedOkEnvelope && c.rtnCode === 1) {
       rejectionCodes.push("merchant_trade_no_correlation_mismatch");
+    }
+
+    if (
+      Object.hasOwn(c.fields, "tradeNo_sha12") &&
+      c.fields.tradeNo_sha12 !== undefined &&
+      c.fields.tradeNo_sha12 !== null &&
+      isValidDigest12(c.fields.tradeNo_sha12)
+    ) {
+      seenCaptureAndReadbackTradeNos.push(c.fields.tradeNo_sha12);
     }
 
     if (
@@ -5337,12 +5773,18 @@ function validatePaxReceiptCalls(
     if (
       Object.hasOwn(q.fields, "tradeNo_sha12") &&
       q.fields.tradeNo_sha12 !== undefined &&
-      q.fields.tradeNo_sha12 !== null &&
-      (!isValidDigest12(q.fields.tradeNo_sha12) ||
-        (outcome.tradeNo_sha12 !== null &&
-          q.fields.tradeNo_sha12 !== outcome.tradeNo_sha12))
+      q.fields.tradeNo_sha12 !== null
     ) {
-      rejectionCodes.push("missing_or_invalid_trade_no_digest");
+      if (isValidDigest12(q.fields.tradeNo_sha12)) {
+        seenCaptureAndReadbackTradeNos.push(q.fields.tradeNo_sha12);
+      }
+      if (
+        !isValidDigest12(q.fields.tradeNo_sha12) ||
+        (outcome.tradeNo_sha12 !== null &&
+          q.fields.tradeNo_sha12 !== outcome.tradeNo_sha12)
+      ) {
+        rejectionCodes.push("missing_or_invalid_trade_no_digest");
+      }
     }
     if (i < readbackCalls.length - 1) {
       const qClass = classifyEcpayReadbackCall(q);
@@ -5350,6 +5792,10 @@ function validatePaxReceiptCalls(
         rejectionCodes.push("pax_source_call_mismatch");
       }
     }
+  }
+  if (dedupe(seenCaptureAndReadbackTradeNos).length > 1) {
+    rejectionCodes.push("missing_or_invalid_trade_no_digest");
+    rejectionCodes.push("pax_source_call_mismatch");
   }
 
   if (readbackCalls.length > 0) {
@@ -7569,6 +8015,9 @@ export function evaluateSrLiveFinanceEvidence(
 
   if (leakFindings.length > 0) {
     rejectionCodes.push("deidentification_leak_detected");
+    if (leakFindings.some((f) => f.kind === "unverified_nested_payload")) {
+      missingEvidence.push("unverified_nested_payload_scan_depth_exceeded");
+    }
   }
   if (bundle.schema !== SR_LIVE_FINANCE_EVIDENCE_SCHEMA) {
     rejectionCodes.push("invalid_bundle_schema");
