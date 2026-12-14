@@ -23,10 +23,18 @@ const healthyBaseURL = shouldStartLocalPartnerBooking
 // The bundled map mock lacks the card entry and uses legacy insurance and
 // travel subtypes. Localization needs a host backed by the tenant registry.
 const useRouteRegistry = process.env.PARTNER_BOOKING_ROUTE_REGISTRY === "1";
-if (useRouteRegistry && (!useLocalWebServers || !process.env.DATABASE_URL)) {
-  throw new Error(
-    "Partner route registry requires local servers and the seeded route database",
-  );
+if (useRouteRegistry) {
+  const database = URL.parse(process.env.DATABASE_URL ?? "");
+  if (
+    !useLocalWebServers ||
+    !database ||
+    !["localhost", "127.0.0.1"].includes(database.hostname) ||
+    database.pathname !== "/drts_route_suite"
+  ) {
+    throw new Error(
+      "Partner route registry requires local servers and the seeded route database",
+    );
+  }
 }
 const registryBaseURL = "http://127.0.0.1:3307";
 const registryServers = useRouteRegistry
