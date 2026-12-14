@@ -32295,6 +32295,246 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         }
       }, 120_000);
 
+      it("Round-43: nested SOS receipts require all submission fields and complete records cannot be empty", () => {
+        const bundle = makeValidBundle();
+        const f = makeFixturesR37().find((item) => item.idx === 18)!;
+        const b = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
+        const d = b.data as Record<string, unknown>;
+        const ev = d.event as Record<string, unknown>;
+        const receipt = {
+          sos_event_id: ev.sos_event_id,
+          incident_id: ev.incident_id,
+          client_event_id: ev.client_event_id,
+          event_no: ev.event_no,
+          duplicate: false,
+          server_received_at: ev.server_received_at,
+          fleet_report_confirmed_at: ev.fleet_report_confirmed_at,
+        };
+        for (const wrap of [
+          (x: unknown) => ({ result: { receipt: x } }),
+          (x: unknown) => ({ payload: { receipt: x } }),
+        ]) {
+          const good = placeServerContainerR37(
+            18,
+            f.detailKey,
+            "sr",
+            false,
+            bundle.scenarios[18]!.observed_client,
+            wrap(receipt),
+          );
+          expect(good.errors).toEqual([]);
+          for (const key of [
+            "sos_event_id",
+            "server_received_at",
+            "fleet_report_confirmed_at",
+            "duplicate",
+          ]) {
+            const broken = { ...receipt } as Record<string, unknown>;
+            delete broken[key];
+            const result = placeServerContainerR37(
+              18,
+              f.detailKey,
+              "sr",
+              false,
+              bundle.scenarios[18]!.observed_client,
+              wrap(broken),
+            );
+            expect(result.liveAcceptanceEligible, key).toBe(false);
+          }
+          for (const key of [
+            "server_received_at",
+            "fleet_report_confirmed_at",
+            "duplicate",
+          ]) {
+            const broken = { ...receipt, [key]: null };
+            expect(
+              placeServerContainerR37(
+                18,
+                f.detailKey,
+                "sr",
+                false,
+                bundle.scenarios[18]!.observed_client,
+                wrap(broken),
+              ).liveAcceptanceEligible,
+              key,
+            ).toBe(false);
+          }
+          for (const key of ["sos", "record"] as const) {
+            for (const value of [
+              null,
+              {},
+              "None",
+              [
+                {
+                  ...d,
+                  event: {
+                    ...(d.event as Record<string, unknown>),
+                    status: "submitted",
+                  },
+                },
+              ],
+            ]) {
+              const nested = placeServerContainerR37(
+                18,
+                f.detailKey,
+                "sr",
+                false,
+                bundle.scenarios[18]!.observed_client,
+                { result: { [key]: value } },
+              );
+              expect(
+                nested.liveAcceptanceEligible,
+                `${key}/${JSON.stringify(value)}`,
+              ).toBe(false);
+            }
+          }
+          const whole = placeServerContainerR37(
+            18,
+            f.detailKey,
+            "sr",
+            false,
+            bundle.scenarios[18]!.observed_client,
+            { result: { sos: d } },
+          );
+          expect(whole.errors).toEqual([]);
+        }
+      }, 180_000);
+
+      it("Round-43: SOS display values redact complete quoted and braced names at field boundaries", () => {
+        for (const label of [
+          "Driver",
+          "Reported by",
+          "Location",
+          "駕駛",
+          "回報來源",
+          "位置",
+        ]) {
+          const name =
+            label === "Location"
+              ? 'Street "Sample" ROAD-001'
+              : label === "位置"
+                ? '試驗"測試"地址甲'
+                : 'Sample "Tester" Person';
+          const raw = `${label}\n${name}`;
+          expect(detectSensitiveDataLeaks(raw).length, raw).toBeGreaterThan(0);
+          expect(redactDriverEvidenceText(raw), raw).not.toContain(
+            name.split(" ").at(-1)!,
+          );
+        }
+        for (const raw of [
+          'Driver\nTEST-DRIVER-01 "Tester" Person',
+          '駕駛\nTEST-DRIVER-01 "測試"名甲',
+          "Other · EXAMPLE {SAMPLE} PERSON · TEST-PLATE-001 · —",
+          "其他 · 虛構{測試}名甲 · TEST-PLATE-001 · —",
+        ]) {
+          expect(detectSensitiveDataLeaks(raw).length, raw).toBeGreaterThan(0);
+          for (const field of [
+            "observed_client",
+            "observed_server_or_recipient",
+          ] as const) {
+            const bad = runRound9Case((bundle) => {
+              bundle.scenarios[18]![field] += `\n${raw}`;
+            });
+            expect(bad.liveAcceptanceEligible, `${field}/${raw}`).toBe(false);
+          }
+          const attached = runRound9Case(undefined, (i, attachment) => {
+            if (i !== 18) return false;
+            attachment.note = raw;
+            return true;
+          });
+          expect(attached.liveAcceptanceEligible, raw).toBe(false);
+          const declared = runRound9Case((b) => {
+            b.unverifiedDeclarations = [
+              {
+                gate: "background_offline_sos_evidence",
+                code: "CUSTOM_CHECK",
+                path: "$.scenarios[18]",
+                message: raw,
+                blocksLiveAcceptance: true,
+              },
+            ];
+          });
+          for (const rendered of [
+            redactDriverEvidenceText(raw),
+            JSON.stringify(redactDriverEvidenceObject({ note: raw })),
+            JSON.stringify(declared.errors),
+            JSON.stringify(declared.unverifiedItems),
+            formatEvaluationFailureSummary(declared),
+          ]) {
+            expect(rendered, raw).not.toMatch(/Person|名甲|PLATE-001/);
+          }
+        }
+        expect(detectSensitiveDataLeaks("Driver\nTEST-DRIVER-01")).toEqual([]);
+        expect(
+          detectSensitiveDataLeaks("Other · [REDACTED] · [REDACTED] · —"),
+        ).toEqual([]);
+      }, 120_000);
+
+      it("Round-43: deeply nested branches preserve their own API provenance on both sides", () => {
+        const bundle = makeValidBundle();
+        const f = makeFixturesR37().find((item) => item.idx === 6)!;
+        const b = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
+        const d = b.data as Record<string, unknown>;
+        const c = toSnakeCaseApiEnvelope(f.payload, f.newUuid, f.prevTs);
+        (c.data as Record<string, unknown>).proof = {
+          ...((c.data as Record<string, unknown>).proof as Record<
+            string,
+            unknown
+          >),
+          notes: "driver verified receipt",
+        };
+        const m = {
+          ...(c.meta as Record<string, unknown>),
+          request_id: "[REDACTED]",
+        };
+        for (const placement of [
+          "row_root",
+          "att_root",
+          "detail",
+          "sr",
+        ] as const) {
+          for (const [client, server, copied] of [
+            [{ data: { record: { task: d, result: c } }, meta: m }, d, true],
+            [
+              { data: { payload: { task: d, result: c } }, meta: m },
+              { task: d },
+              true,
+            ],
+            [{ data: { record: { task: d, result: c } }, meta: m }, b, true],
+            [b, { task: d, meta: c.meta }, false],
+            [
+              { data: makeRichOrderTask(), meta: b.meta },
+              { ...makeRichOrderTask(), meta: c.meta },
+              false,
+            ],
+            [
+              { data: { record: { task: d, result: c } }, meta: c.meta },
+              b,
+              false,
+            ],
+          ] as const) {
+            const result = placeServerContainerR37(
+              6,
+              f.detailKey,
+              placement,
+              false,
+              `${bundle.scenarios[6]!.observed_client}\n${JSON.stringify(client)}`,
+              server,
+            );
+            if (copied)
+              expect(
+                result.errors.map((e) => e.code),
+                `${placement}/${JSON.stringify(client).slice(0, 110)}`,
+              ).toContain("REUSED_SCENARIO_OBSERVATION");
+            else
+              expect(
+                result.errors,
+                `${placement}/${JSON.stringify(client).slice(0, 110)}`,
+              ).toEqual([]);
+          }
+        }
+      }, 180_000);
+
       it("Round-40: bare entity wrappers in receipt validate scenario, explicit meta and earliest observation", () => {
         const baseBundle = makeValidBundle();
         for (const f of makeFixturesR37()) {

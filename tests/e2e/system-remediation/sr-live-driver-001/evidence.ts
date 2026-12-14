@@ -2590,7 +2590,7 @@ const SOS_SCOPE_ACTION_VALUE_REGEX =
 // Ops SOS detail subtitle: typeLabel · driverLabel · plateLabel · orderLabel.
 // Preserve the event type, order ID, already-masked labels, and ID fallbacks.
 const SOS_SUBTITLE_REGEX =
-  /(?:Traffic accident|Passenger medical emergency|Driver injury|Safety incident|Vehicle damage|Other|交通事故|乘客急病|駕駛受傷|治安事件|車損事件|其他)\s*·\s*([^\r\n}]+)/gi;
+  /(?:Traffic accident|Passenger medical emergency|Driver injury|Safety incident|Vehicle damage|Other|交通事故|乘客急病|駕駛受傷|治安事件|車損事件|其他)\s*·\s*([^\r\n]+)/gi;
 
 function findSosSubtitleSpans(
   text: string,
@@ -2689,7 +2689,6 @@ function findSosRecipientInlineLabelSpans(
   SOS_INLINE_LABEL_PREFIX_GLOBAL_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = SOS_INLINE_LABEL_PREFIX_GLOBAL_REGEX.exec(text)) !== null) {
-    const trimmedMatch = match[0].trimStart();
     if (
       tableHeaders.some(
         (header) => match!.index >= header.start && match!.index < header.end,
@@ -2697,10 +2696,7 @@ function findSosRecipientInlineLabelSpans(
     ) {
       continue;
     }
-    if (
-      (trimmedMatch.startsWith('"') || trimmedMatch.startsWith('\\"')) &&
-      isIndexInsideValidJsonSpan(text, match.index)
-    ) {
+    if (isIndexInsideValidJsonSpan(text, match.index)) {
       continue;
     }
     const valStart = match.index + match[0].length;
@@ -2748,12 +2744,10 @@ function findSosRecipientInlineLabelSpans(
           (ch === "\\" && (text[idx + 1] === "r" || text[idx + 1] === "n")) ||
           ch === ";" ||
           ch === "；" ||
-          ch === "}" ||
           ch === "]" ||
           ch === "。" ||
           ch === "！" ||
           ch === "？" ||
-          ch === '"' ||
           (ch === "'" &&
             !(
               /[A-Za-z0-9]/.test(text[idx - 1] ?? "") &&
@@ -13270,6 +13264,22 @@ function validateStructuredEnvelopeLayers(
         effectiveCeilingUs = ts;
       }
     }
+    if (
+      readbackAtUs !== null &&
+      ctx.scenario === "offline_sos_recovery_and_settlement" &&
+      isRecord(obj.receipt) &&
+      !("data" in obj)
+    ) {
+      // Submission receipts are valid without an event/timeline, but every
+      // required field belongs to the receipt itself, not to its wrapper.
+      const receiptIssue = inspectStructuredPayloadObject(
+        { receipt: obj.receipt },
+        ctx,
+        effectiveCeilingUs,
+        { isAttachmentServerReadback: true },
+      );
+      if (receiptIssue !== null) return receiptIssue;
+    }
     if (entityPayload && !("data" in obj)) {
       // A complete SOS readback must satisfy settlement and timeline checks
       // even when wrapped more than once. An event alone is only a fragment.
@@ -13380,16 +13390,10 @@ function validateStructuredEnvelopeLayers(
       const canonicalKey = canonicalizeKeyForComparison(k);
       const isEntityWrapper =
         canonicalKey !== "event" && PURE_ENTITY_WRAPPER_KEYS.has(canonicalKey);
-      if (
-        readbackAtUs !== null &&
-        depth === 0 &&
-        isEntityWrapper &&
-        !isRecord(v)
-      )
+      if (readbackAtUs !== null && isEntityWrapper && !isRecord(v))
         return "invalid_wrapped_payload";
       if (
         readbackAtUs !== null &&
-        depth === 0 &&
         isEntityWrapper &&
         isRecord(v) &&
         Object.keys(v).length === 0
@@ -14628,15 +14632,20 @@ function isSameStructuredClientServerContainerCopy(
   wrapperKeys: ReadonlySet<string>,
   depth = 0,
 ): boolean {
+  // Compare the same bounded branch walk on both sides before using the
+  // receipt-wrapper fallback below. Neither `data.record.task` nor a server
+  // `task` nested under its own meta may lose its enclosing provenance.
   if (
     depth === 0 &&
     isRecord(clientObs.root) &&
-    (!isRecord(clientObs.root.meta) ||
-      (isRecord(clientObs.root.data) &&
-        Object.keys(clientObs.root.data).filter((key) =>
-          PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(key)),
-        ).length > 1))
-  ) {
+    (isRecord(clientObs.root.meta) || "data" in clientObs.root) &&
+    isSameStructuredClientServerCopy(
+      clientObs,
+      unwrapStructuredApiEnvelope(container),
+    )
+  )
+    return true;
+  if (depth === 0 && isRecord(clientObs.root)) {
     const nestedClientEnvelopes = structuredCopyCandidates(clientObs).filter(
       (candidate) =>
         candidate !== clientObs &&
@@ -14667,12 +14676,17 @@ function isSameStructuredClientServerContainerCopy(
         isRecord(v) &&
         k !== "event" &&
         PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)) &&
-        isSameStructuredClientServerContainerCopy(
-          clientObs,
-          v,
-          wrapperKeys,
-          depth + 1,
-        )
+        (isRecord(container.meta)
+          ? isSameStructuredClientServerCopy(
+              clientObs,
+              unwrapStructuredApiEnvelope({ data: v, meta: container.meta }),
+            )
+          : isSameStructuredClientServerContainerCopy(
+              clientObs,
+              v,
+              wrapperKeys,
+              depth + 1,
+            ))
       ) {
         return true;
       }
