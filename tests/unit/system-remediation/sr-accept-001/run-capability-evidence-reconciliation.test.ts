@@ -739,7 +739,11 @@ describe("F2 regression: CLI output never echoes unverified input content", () =
     const statusDir = makeTmpDir();
     const boardTasks = referencedIds.map((id) => ({ id, ...authority[id]! }));
     const target = boardTasks.find((t) => t.id === "SR-PUBLIC-001")!;
-    target.required_acceptance = [MARKER];
+    // An actual LF embedded in the key, not just the marker text -- the
+    // regex that redacts this key anchors on `^...$` over the whole string;
+    // without matching line terminators, a key spanning a newline used to
+    // fail that match entirely and fall through to the raw (leaking) entry.
+    target.required_acceptance = ["contact\ndemo-contact@example.invalid"];
     writeStatus(statusDir, boardTasks);
     writeArchive(statusDir, []);
     const inputs = buildCompleteInputs(sources);
@@ -757,6 +761,92 @@ describe("F2 regression: CLI output never echoes unverified input content", () =
     expect(printed).not.toContain(MARKER);
     expect(printedErrors.some((line) => line.includes(MARKER))).toBe(false);
   });
+
+  const LINE_TERMINATORS: readonly (readonly [string, string])[] = [
+    ["CR", "\r"],
+    ["CRLF", "\r\n"],
+    ["U+2028", " "],
+    ["U+2029", " "],
+  ];
+
+  describe.each(LINE_TERMINATORS)(
+    "a required_acceptance key containing a %s line terminator must never leak",
+    (label, terminator) => {
+      const key = `contact${terminator}${MARKER}`;
+
+      it(`redacts the key on the :missing diagnostic (${label})`, () => {
+        const statusDir = makeTmpDir();
+        const boardTasks = referencedIds.map((id) => ({
+          id,
+          ...authority[id]!,
+        }));
+        const target = boardTasks.find((t) => t.id === "SR-PUBLIC-001")!;
+        target.required_acceptance = [key];
+        writeStatus(statusDir, boardTasks);
+        writeArchive(statusDir, []);
+        const inputs = buildCompleteInputs(sources);
+        const inputsPath = path.join(makeTmpDir(), "inputs.json");
+        fs.writeFileSync(inputsPath, JSON.stringify(inputs));
+        const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+        const errorSpy = vi
+          .spyOn(console, "error")
+          .mockImplementation(() => {});
+        const code = main(["--inputs", inputsPath, "--status-root", statusDir]);
+        const printed = logSpy.mock.calls[0]?.[0] as string | undefined;
+        const printedErrors = errorSpy.mock.calls.map((c) => String(c[0]));
+        logSpy.mockRestore();
+        errorSpy.mockRestore();
+        expect(code).toBe(1);
+        expect(printed).toBeDefined();
+        expect(printed).not.toContain(MARKER);
+        expect(printed).not.toContain(key);
+        expect(printedErrors.some((line) => line.includes(MARKER))).toBe(false);
+      });
+
+      it(`redacts the key on the :version_mismatch diagnostic (${label})`, () => {
+        // A valid, non-empty evidence_ref is supplied (so the :missing branch
+        // never fires), but evidence.system_sha is a wrong-but-valid-shaped
+        // SHA -- exercising the sibling :version_mismatch diagnostic, which
+        // embeds the same board-authored key verbatim.
+        const statusDir = makeTmpDir();
+        const boardTasks = referencedIds.map((id) => ({
+          id,
+          ...authority[id]!,
+        }));
+        const target = boardTasks.find((t) => t.id === "SR-PUBLIC-001")!;
+        target.required_acceptance = [key];
+        writeStatus(statusDir, boardTasks);
+        writeArchive(statusDir, []);
+        const inputs = buildCompleteInputs(sources);
+        const task = inputs.tasks.find((t) => t.id === "SR-PUBLIC-001")!;
+        task.required_acceptance = [key];
+        task.acceptance_evidence = {
+          [key]: {
+            evidence_ref: "redacted://synthetic/acceptance",
+            task_candidate_sha: taskVersion,
+            merge_sha: mergedVersion,
+            system_sha: "d".repeat(40),
+          },
+        };
+        const inputsPath = path.join(makeTmpDir(), "inputs.json");
+        fs.writeFileSync(inputsPath, JSON.stringify(inputs));
+        const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+        const errorSpy = vi
+          .spyOn(console, "error")
+          .mockImplementation(() => {});
+        const code = main(["--inputs", inputsPath, "--status-root", statusDir]);
+        const printed = logSpy.mock.calls[0]?.[0] as string | undefined;
+        const printedErrors = errorSpy.mock.calls.map((c) => String(c[0]));
+        logSpy.mockRestore();
+        errorSpy.mockRestore();
+        expect(code).toBe(1);
+        expect(printed).toBeDefined();
+        expect(printed).not.toContain(MARKER);
+        expect(printed).not.toContain(key);
+        expect(printedErrors.some((line) => line.includes(MARKER))).toBe(false);
+      });
+    },
+  );
 
   it("never echoes malformed inputs-file content on a JSON parse failure", () => {
     const statusDir = makeTmpDir();
@@ -887,5 +977,142 @@ describe("F3 regression: a malformed required_acceptance/sample_count shape in -
       inputsPath: writeTmpInputs(inputs),
     });
     expect(report.passed).toBe(true);
+  });
+
+  it("rejects a not_applicable receipt (C126/SR-SCOPE-001) whose sample_count is negative", () => {
+    const inputs = buildCompleteInputs(sources);
+    const receipt = inputs.receipts.find((r) => r.subject_id === "C126")!;
+    expect(receipt.task_id).toBe("SR-SCOPE-001");
+    (receipt as unknown as { sample_count: unknown }).sample_count = -1;
+    expect(() => loadInputs(writeTmpInputs(inputs))).toThrow(/sample_count/);
+  });
+
+  it("rejects a not_applicable receipt (C126/SR-SCOPE-001) whose sample_count is not an integer", () => {
+    const inputs = buildCompleteInputs(sources);
+    const receipt = inputs.receipts.find((r) => r.subject_id === "C126")!;
+    expect(receipt.task_id).toBe("SR-SCOPE-001");
+    (receipt as unknown as { sample_count: unknown }).sample_count = 0.5;
+    expect(() => loadInputs(writeTmpInputs(inputs))).toThrow(/sample_count/);
+  });
+
+  it("rejects a not_applicable receipt whose readback_ref is not a string", () => {
+    // Receipt.readback_ref is typed `string | undefined` -- legitimately
+    // absent on an excluded receipt, but a wrong-shaped value supplied
+    // anyway (an object instead of a string) must fail closed, not pass
+    // silently because nothing downstream re-checks its type.
+    const inputs = buildCompleteInputs(sources);
+    const receipt = inputs.receipts.find((r) => r.subject_id === "C126")!;
+    (receipt as unknown as { readback_ref: unknown }).readback_ref = {};
+    expect(() => loadInputs(writeTmpInputs(inputs))).toThrow();
+  });
+
+  it("rejects a real-check receipt whose exclusion_source is not a string", () => {
+    // exclusion_source is typed `string | undefined` and is normally absent
+    // on a real (non-excluded) receipt; a wrong-shaped value supplied anyway
+    // must still fail closed rather than pass through unexamined.
+    const inputs = buildCompleteInputs(sources);
+    const receipt = inputs.receipts.find((r) => r.status === "passed")!;
+    (receipt as unknown as { exclusion_source: unknown }).exclusion_source = {};
+    expect(() => loadInputs(writeTmpInputs(inputs))).toThrow();
+  });
+});
+
+describe("F4 regression: authority key trimming at projection decides the contract, not snapshot content", () => {
+  const authority = manifestProjection();
+  const sources = loadSources(authority);
+  const referencedIds = [
+    ...new Set(
+      Object.values(sources.coverage).flatMap((c) => [
+        ...c.implementation_tasks,
+        ...c.verification_tasks,
+      ]),
+    ),
+  ];
+
+  // Simulates the live board's required_acceptance key gaining a trailing
+  // space (as it would before tools/development-orchestrator/bin/ai_status.py
+  // :617-621,2940 trims it), synchronized identically onto the board
+  // authority, the snapshot task's own required_acceptance, and the
+  // acceptance_evidence object's key -- so the key still matches *itself*
+  // across all three locations, but no longer matches the fixed key name
+  // ("live_candidate_sha" / "live_acceptance_candidate_sha") that DEV-3's
+  // taskMissing uses to pick the version field a given key's evidence_ref
+  // must actually equal.
+  function runWithKeyVariant(opts: {
+    taskId: string;
+    key: "live_candidate_sha" | "live_acceptance_candidate_sha";
+    wrongEvidenceRef: string;
+    trailingSpace: boolean;
+  }): boolean {
+    const statusDir = makeTmpDir();
+    const keyName = opts.trailingSpace ? `${opts.key} ` : opts.key;
+    const boardTasks = referencedIds.map((id) => ({
+      id,
+      ...authority[id]!,
+    }));
+    const boardTarget = boardTasks.find((t) => t.id === opts.taskId)!;
+    boardTarget.required_acceptance = boardTarget.required_acceptance.map(
+      (k) => (k === opts.key ? keyName : k),
+    );
+    writeStatus(statusDir, boardTasks);
+    writeArchive(statusDir, []);
+    const inputs = buildCompleteInputs(sources);
+    const task = inputs.tasks.find((t) => t.id === opts.taskId)!;
+    task.required_acceptance = (task.required_acceptance ?? []).map((k) =>
+      k === opts.key ? keyName : k,
+    );
+    const evidence = task.acceptance_evidence![opts.key]!;
+    delete task.acceptance_evidence![opts.key];
+    task.acceptance_evidence![keyName] = {
+      ...evidence,
+      evidence_ref: opts.wrongEvidenceRef,
+    };
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, JSON.stringify(inputs));
+    return runReconciliation({ statusRoot: statusDir, inputsPath }).passed;
+  }
+
+  it("rejects SR-LIVE-PUSH-001's live_candidate_sha pointing at the task version instead of the system version, without a trailing-space bypass (pre-existing correct behavior)", () => {
+    expect(
+      runWithKeyVariant({
+        taskId: "SR-LIVE-PUSH-001",
+        key: "live_candidate_sha",
+        wrongEvidenceRef: taskVersion,
+        trailingSpace: false,
+      }),
+    ).toBe(false);
+  });
+
+  it("rejects SR-LIVE-PUSH-001's live_candidate_sha pointing at the task version instead of the system version, even with a trailing space synchronized across board authority, snapshot required_acceptance, and acceptance_evidence", () => {
+    expect(
+      runWithKeyVariant({
+        taskId: "SR-LIVE-PUSH-001",
+        key: "live_candidate_sha",
+        wrongEvidenceRef: taskVersion,
+        trailingSpace: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("rejects UV-EXEC-028's live_acceptance_candidate_sha pointing at the system version instead of the task version, without a trailing-space bypass (pre-existing correct behavior)", () => {
+    expect(
+      runWithKeyVariant({
+        taskId: "UV-EXEC-028",
+        key: "live_acceptance_candidate_sha",
+        wrongEvidenceRef: version,
+        trailingSpace: false,
+      }),
+    ).toBe(false);
+  });
+
+  it("rejects UV-EXEC-028's live_acceptance_candidate_sha pointing at the system version instead of the task version, even with a trailing space synchronized across board authority, snapshot required_acceptance, and acceptance_evidence", () => {
+    expect(
+      runWithKeyVariant({
+        taskId: "UV-EXEC-028",
+        key: "live_acceptance_candidate_sha",
+        wrongEvidenceRef: version,
+        trailingSpace: true,
+      }),
+    ).toBe(false);
   });
 });

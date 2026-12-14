@@ -150,10 +150,23 @@ export function projectTaskAuthority(
     for (const record of records) {
       const required = record.required_acceptance;
       const mutates = record.mutates_canonical;
+      // tools/development-orchestrator/bin/ai_status.py (:617-621,2940) trims
+      // required_acceptance keys when it writes the board; project the same
+      // normalization here, before uniqueness is checked, so a key that
+      // differs from its canonical form only by leading/trailing whitespace
+      // can never be stored as -- and later treated by DEV-3's taskMissing as
+      // -- a distinct acceptance item from the one acceptance_evidence is
+      // actually keyed by. Two keys that only differ by such whitespace now
+      // collide and fail closed as a duplicate, rather than silently letting
+      // whichever one happens to be in the as-supplied snapshot decide the
+      // contract.
+      const requiredStrings =
+        Array.isArray(required) && required.every(isNonEmptyString)
+          ? required.map((key) => key.trim())
+          : undefined;
       const valid =
-        Array.isArray(required) &&
-        required.every(isNonEmptyString) &&
-        new Set(required).size === required.length &&
+        requiredStrings !== undefined &&
+        new Set(requiredStrings).size === requiredStrings.length &&
         typeof mutates === "boolean";
       if (!valid) {
         record_(record.id, `authority:${record.id}:incomplete:${label}`);
@@ -161,7 +174,7 @@ export function projectTaskAuthority(
         continue;
       }
       const authority: TaskAuthority = {
-        required_acceptance: required,
+        required_acceptance: requiredStrings,
         mutates_canonical: mutates,
       };
       const existing = byId.get(record.id);
@@ -204,13 +217,27 @@ const isValidTaskShape = (value: Record<string, unknown>): boolean =>
     value.required_acceptance.every(isNonEmptyString));
 
 /** `Receipt.sample_count` is typed `number` (required, not optional) --
- * reconcileEvidence only re-checks its type on the non-excluded ("real check")
- * branch; a `not_applicable` (excluded) receipt's `sample_count` is never
- * type-checked at all, so a malformed value there (an object, or the key
- * missing outright) would otherwise pass silently. `0` remains valid: it is
- * the legitimate value for an excluded receipt. */
+ * reconcileEvidence only re-checks it as `Number.isInteger(...) && >= 1` on
+ * the non-excluded ("real check") branch; a `not_applicable` (excluded)
+ * receipt's `sample_count` is never type- or range-checked at all, so a
+ * malformed value there (an object, the key missing outright, a negative
+ * number, or a non-integer like 0.5) would otherwise pass silently. `0`
+ * remains valid: it is the legitimate value for an excluded receipt.
+ * `readback_ref`/`exclusion_reason`/`exclusion_source` are each typed
+ * `string | undefined` -- legitimately omitted, but if present must actually
+ * be a string; reconcileEvidence's own comparisons against these fields never
+ * re-check their type, so a non-string value (e.g. `{}`) would otherwise
+ * compare unequal to the expected string and could, depending on the branch,
+ * pass undetected rather than failing closed. */
+const isOptionalString = (value: unknown): boolean =>
+  value === undefined || typeof value === "string";
+
 const isValidReceiptShape = (value: Record<string, unknown>): boolean =>
-  typeof value.sample_count === "number" && Number.isFinite(value.sample_count);
+  Number.isInteger(value.sample_count) &&
+  (value.sample_count as number) >= 0 &&
+  isOptionalString(value.readback_ref) &&
+  isOptionalString(value.exclusion_reason) &&
+  isOptionalString(value.exclusion_source);
 
 /** Reads the separately-supplied, de-identified candidate snapshot and
  * real-check receipts. This file is never generated from the task board;
@@ -388,8 +415,13 @@ function redactUnverifiedInvalid(entries: readonly string[]): string[] {
  * and the fixed suffix are safe; the key itself is replaced with a one-way,
  * deterministic digest, which still lets a reader see *how many* distinct
  * acceptance items are missing/mismatched without ever recovering their text. */
+// The key capture uses `[\s\S]` rather than `.` -- a plain `.` never matches a
+// line terminator (LF, CR, U+2028, U+2029), so a board-authored key containing
+// one would make this whole-string anchored pattern fail to match at all and
+// fall through to the `entry` (unredacted) branch below. `[\s\S]` matches any
+// character, including every line terminator, closing that gap.
 const ACCEPTANCE_KEY_PATTERN =
-  /^(task:.+?:acceptance:)(.+)(:(?:missing|version_mismatch))$/;
+  /^(task:.+?:acceptance:)([\s\S]+)(:(?:missing|version_mismatch))$/;
 
 function redactAcceptanceKey(key: string): string {
   return crypto.createHash("sha256").update(key).digest("hex").slice(0, 16);
@@ -398,9 +430,16 @@ function redactAcceptanceKey(key: string): string {
 function redactMissing(missing: readonly string[]): string[] {
   return missing.map((entry) => {
     const match = ACCEPTANCE_KEY_PATTERN.exec(entry);
-    if (!match) return entry;
-    const [, prefix, key, suffix] = match;
-    return `${prefix}${redactAcceptanceKey(key!)}${suffix}`;
+    if (match) {
+      const [, prefix, key, suffix] = match;
+      return `${prefix}${redactAcceptanceKey(key!)}${suffix}`;
+    }
+    // Any other diagnostic shaped like an acceptance-key embed is still built
+    // from the same board-authored, not-yet-verified key -- if the pattern
+    // above somehow fails to recognize it, never fall back to the raw entry.
+    return entry.includes(":acceptance:")
+      ? "task:acceptance:unrecognized"
+      : entry;
   });
 }
 
