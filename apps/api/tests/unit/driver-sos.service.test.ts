@@ -97,7 +97,13 @@ describe("DriverSosService", () => {
         reportedBy: "drv-sos-001",
       }),
     );
-    expect(incidents[0]?.matchingSuppression?.active).toBe(true);
+    expect(incidents[0]?.matchingSuppression).toMatchObject({
+      suppressionId: `incident:${first.receipt.incidentId}`,
+      driverId: "drv-sos-001",
+      status: "active",
+      reason: "incident_hold",
+      releasedAt: null,
+    });
     expect(auditNotificationService.recordAuditLog).toHaveBeenCalledTimes(2);
   });
 

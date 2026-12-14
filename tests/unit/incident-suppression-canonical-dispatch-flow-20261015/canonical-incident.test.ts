@@ -190,7 +190,7 @@ describe("ordinary required ACK, restore and original TTL", () => {
       await rejection;
       expect(db.rows.incidents.get(created.incidentId)?.status).toBe("open");
       expect(
-        db.rows.suppressions.get(created.incidentId)?.suppression.active,
+        db.rows.suppressions.get(created.incidentId)?.active,
       ).toBe(true);
       db.gate = null;
       db.reject = false;
@@ -203,7 +203,7 @@ describe("ordinary required ACK, restore and original TTL", () => {
         ),
       ).toBe(true);
       expect(
-        db.rows.suppressions.get(created.incidentId)?.suppression.liftedAt,
+        db.rows.suppressions.get(created.incidentId)?.liftedAt,
       ).not.toBeNull();
     },
   );
@@ -661,8 +661,18 @@ it("actual SOS publishes only its coherent atomic submission ACK and restores du
   expect(first.event.driverId).toBe(command.relatedDriverId);
   expect(first.receipt.duplicate).toBe(false);
   expect(
-    incident.getIncident(first.receipt.incidentId).matchingSuppression?.active,
-  ).toBe(true);
+    incident.getIncident(first.receipt.incidentId).matchingSuppression,
+  ).toMatchObject({
+    status: "active",
+    reason: "incident_hold",
+    releasedAt: null,
+    suppressionId: `incident:${first.receipt.incidentId}`,
+  });
+  expect(db.rows.suppressions.get(first.receipt.incidentId)).toMatchObject({
+    active: true,
+    reasonCode: "incident",
+    liftedAt: null,
+  });
   expect(db.rows.raw.get("safety.driver_sos_events")).toHaveLength(1);
   expect(
     db.rows.raw.get("safety.driver_sos_urgent_alert_outbox")?.[0]?.incident_id,

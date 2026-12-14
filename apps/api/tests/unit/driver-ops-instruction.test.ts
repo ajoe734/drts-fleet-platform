@@ -1,4 +1,7 @@
+import "reflect-metadata";
+import { NestFactory } from "@nestjs/core";
 import { describe, expect, it, vi } from "vitest";
+import { AppModule } from "../../src/app.module";
 
 import type {
   DriverTaskRecord,
@@ -12,6 +15,7 @@ import { AuditNotificationService } from "../../src/modules/audit-notification/a
 import { DriverProfileController } from "../../src/modules/driver-profile/driver-profile.controller";
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
 import { DriverSosController } from "../../src/modules/driver-sos/driver-sos.controller";
+import { DriverSosRepository } from "../../src/modules/driver-sos/driver-sos.repository";
 import { DriverSosService } from "../../src/modules/driver-sos/driver-sos.service";
 import { ForwarderController } from "../../src/modules/forwarder/forwarder.controller";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
@@ -628,6 +632,128 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
       expect((sosRead.data as { refresh?: { staleAfterMs: number } }).refresh).toMatchObject({
         staleAfterMs: 15_000,
       });
+    });
+  });
+
+  describe("SOS persistence contract & PlatformPresenceModule formal NestJS DI", () => {
+    it("persists canonical storage columns and round-trips through DriverSosRepository.persistSubmission", async () => {
+      const queries: Array<{ text: string; values?: readonly unknown[] }> = [];
+      const mockClient = {
+        query: vi.fn(async (text: string, values?: readonly unknown[]) => {
+          queries.push({ text, values });
+          return { rows: [] };
+        }),
+        release: vi.fn(),
+      };
+      const mockDb = {
+        isEnabled: () => true,
+        connect: vi.fn(async () => mockClient),
+        query: vi.fn(async (text: string, values?: readonly unknown[]) => {
+          queries.push({ text, values });
+          return { rows: [] };
+        }),
+      };
+
+      const auditService = new AuditNotificationService();
+      const incidentService = new IncidentService(auditService);
+      const sosRepository = new DriverSosRepository(mockDb as never);
+      const sosService = new DriverSosService(
+        auditService,
+        incidentService,
+        sosRepository,
+      );
+
+      const driver = makeDriverIdentity("drv-sos-persist-1");
+      const result = await sosService.submitSosEvent(
+        {
+          clientEventId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          eventType: "traffic_accident",
+          severity: "major",
+          description: "Persisted SOS suppression contract test",
+          originalTriggeredAt: "2026-12-14T01:30:00.000Z",
+          offlineAtTrigger: false,
+        },
+        driver,
+        "req-sos-persist-1",
+      );
+
+      const suppressionInsert = queries.find((q) =>
+        q.text.includes("INSERT INTO ops.phase1_driver_matching_suppressions"),
+      );
+      expect(suppressionInsert).toBeDefined();
+      const values = suppressionInsert!.values!;
+      expect(values[0]).toBe(result.receipt.incidentId);
+      expect(values[1]).toBe("drv-sos-persist-1");
+      expect(values[2]).toBe(true);
+      expect(values[3]).toBe("incident");
+      expect(typeof values[4]).toBe("string");
+      expect(values[5]).toBeNull();
+      expect(typeof values[6]).toBe("string");
+      expect(typeof values[7]).toBe("string");
+
+      const parsed = parsePersistedSuppressionRow({
+        source_incident_id: String(values[0]),
+        driver_id: String(values[1]),
+        active: Boolean(values[2]),
+        reason_code: String(values[3]),
+        expires_at: String(values[4]),
+        lifted_at: null,
+        updated_at: String(values[6]),
+        record: JSON.parse(String(values[7])),
+      });
+      expect(parsed).not.toBeNull();
+      const publicSuppression = mapPersistedSuppressionToPublic(parsed!, {
+        audience: "ops",
+      });
+      expect(publicSuppression).toMatchObject({
+        suppressionId: `incident:${result.receipt.incidentId}`,
+        driverId: "drv-sos-persist-1",
+        status: "active",
+        reason: "incident_hold",
+        releasedAt: null,
+      });
+    });
+
+    it("resolves AuditNotificationService inside PlatformPresenceModule via NestJS DI and emits real ActionReceipt", async () => {
+      const app = await NestFactory.createApplicationContext(AppModule, {
+        logger: ["error"],
+        abortOnError: false,
+      });
+      try {
+        const controller = app.get(PlatformPresenceController);
+        const auditService = app.get(AuditNotificationService);
+        expect(controller).toBeDefined();
+        expect(auditService).toBeDefined();
+
+        const driver = makeDriverIdentity("drv-di-presence-1");
+        const bound = await controller.bindAccount(
+          driver,
+          {
+            platformCode: "forwarder_sandbox",
+            accountId: "sandbox-drv-di-1",
+          },
+          undefined,
+          "req-di-bind-1",
+        );
+
+        expect(bound.data.actionReceipt).toMatchObject({
+          actionId: "req-di-bind-1",
+          actionName: "bind_platform_account",
+          status: "completed",
+        });
+        expect(bound.data.actionReceipt?.auditId).toBeTruthy();
+
+        const logs = auditService.listAuditLogs();
+        expect(
+          logs.some(
+            (log) =>
+              log.auditId === bound.data.actionReceipt?.auditId &&
+              log.actionName === "bind_platform_account",
+          ),
+        ).toBe(true);
+      } finally {
+        await app.close();
+      }
     });
   });
 });

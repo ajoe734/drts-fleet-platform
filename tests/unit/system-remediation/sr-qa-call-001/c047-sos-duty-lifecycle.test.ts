@@ -122,7 +122,13 @@ describe("C047: SOS Duty Lifecycle, Deduplication, Alert Receipt & Latency Metri
       expect(incident.incidentId).toBe(result.receipt.incidentId);
       expect(incident.relatedDriverId).toBe("drv-qa-c047-01");
       expect(incident.category).toBe("traffic");
-      expect(incident.matchingSuppression?.active).toBe(true);
+      expect(incident.matchingSuppression).toMatchObject({
+        suppressionId: `incident:${result.receipt.incidentId}`,
+        driverId: "drv-qa-c047-01",
+        status: "active",
+        reason: "incident_hold",
+        releasedAt: null,
+      });
     });
 
     it("deduplicates network retransmissions on identical (driverId, clientEventId) idempotently", async () => {

@@ -46,11 +46,13 @@ describe("C046: Incident Matching Suppression & Service Recovery (SR-QA-CALL-001
       expect(incident.relatedDriverId).toBe("drv-qa-c046-01");
 
       // Verify automatic matching suppression activation
-      expect(incident.matchingSuppression).toBeDefined();
-      expect(incident.matchingSuppression?.active).toBe(true);
-      expect(incident.matchingSuppression?.reasonCode).toBe("incident");
-      expect(incident.matchingSuppression?.sourceIncidentId).toBe(incident.incidentId);
-      expect(incident.matchingSuppression?.liftedAt).toBeNull();
+      expect(incident.matchingSuppression).toMatchObject({
+        suppressionId: `incident:${incident.incidentId}`,
+        driverId: "drv-qa-c046-01",
+        status: "active",
+        reason: "incident_hold",
+        releasedAt: null,
+      });
 
       // Verify timeline action recorded
       const timeline = incidentService.getTimeline(incident.incidentId);
@@ -58,7 +60,7 @@ describe("C046: Incident Matching Suppression & Service Recovery (SR-QA-CALL-001
 
       // Verify readback from getIncident
       const fetched = incidentService.getIncident(incident.incidentId);
-      expect(fetched.matchingSuppression?.active).toBe(true);
+      expect(fetched.matchingSuppression?.status).toBe("active");
     });
 
     it("extends active matching suppression with authorized ops_manager identity", () => {
@@ -170,7 +172,7 @@ describe("C046: Incident Matching Suppression & Service Recovery (SR-QA-CALL-001
         relatedDriverId: "drv-qa-c046-04",
       });
 
-      expect(incident.matchingSuppression?.active).toBe(true);
+      expect(incident.matchingSuppression?.status).toBe("active");
 
       // Resolve incident after inspection passes
       const resolved = incidentService.updateIncident(
@@ -184,16 +186,16 @@ describe("C046: Incident Matching Suppression & Service Recovery (SR-QA-CALL-001
 
       // Verify suppression is lifted and driver capability is restored
       expect(resolved.status).toBe("resolved");
-      expect(resolved.matchingSuppression?.active).toBe(false);
-      expect(resolved.matchingSuppression?.liftedAt).toBeDefined();
+      expect(resolved.matchingSuppression?.status).toBe("released");
+      expect(resolved.matchingSuppression?.releasedAt).toBeTruthy();
 
       const timeline = incidentService.getTimeline(incident.incidentId);
       expect(timeline.some((e) => e.action === "matching_suppression_lifted")).toBe(true);
 
       // Readback check
       const fetched = incidentService.getIncident(incident.incidentId);
-      expect(fetched.matchingSuppression?.active).toBe(false);
-      expect(fetched.matchingSuppression?.liftedAt).not.toBeNull();
+      expect(fetched.matchingSuppression?.status).toBe("released");
+      expect(fetched.matchingSuppression?.releasedAt).not.toBeNull();
     });
   });
 

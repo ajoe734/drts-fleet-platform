@@ -293,6 +293,7 @@ export class IncidentService implements OnModuleInit {
           committed,
           ...this.incidents.filter((entry) => entry.incidentId !== incidentId),
         ];
+        this.timelines.set(incidentId, timelineEntries);
         const auditLog = this.recordAudit(
           {
             actorId: this.resolveActorId(identity, command.reportedBy),

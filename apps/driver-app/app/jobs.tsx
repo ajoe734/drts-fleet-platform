@@ -23,6 +23,7 @@ import {
   type ForwardedDriverActionResponse,
   type PlatformCode,
   type UiRefreshMetadata,
+  type UnifiedDriverTaskListResponse,
   type UnifiedDriverTaskView,
 } from "@drts/contracts";
 
@@ -54,7 +55,6 @@ import {
   initializeDriverIdentity,
   isDriverIdentityHydrated,
   isDriverIdentityProvisioned,
-  listUnifiedDriverTasksWithMeta,
   registerProtectedCacheClearHandler,
   rejectForwardedDriverOffer,
 } from "@/lib/api-client";
@@ -1485,11 +1485,24 @@ export default function JobsScreen() {
       );
 
       try {
-        const metaResponse = await listUnifiedDriverTasksWithMeta();
-        fetchedTasks = metaResponse.items;
-        nextRefresh = metaResponse.refresh ?? null;
-        nextInstructions = metaResponse.opsInstructions ?? [];
-        nextSuppressions = metaResponse.matchingSuppressions ?? [];
+        const clientWithMeta = client as typeof client & {
+          listUnifiedDriverTasksWithMeta?: () => Promise<UnifiedDriverTaskListResponse>;
+        };
+        if (
+          "listUnifiedDriverTasksWithMeta" in client &&
+          typeof clientWithMeta.listUnifiedDriverTasksWithMeta === "function"
+        ) {
+          const metaResponse =
+            await clientWithMeta.listUnifiedDriverTasksWithMeta();
+          fetchedTasks = Array.isArray(metaResponse?.items)
+            ? metaResponse.items
+            : [];
+          nextRefresh = metaResponse?.refresh ?? null;
+          nextInstructions = metaResponse?.opsInstructions ?? [];
+          nextSuppressions = metaResponse?.matchingSuppressions ?? [];
+        } else {
+          fetchedTasks = await client.listUnifiedDriverTasks();
+        }
       } catch {
         const legacyTasks = await client.listDriverTasks();
         fetchedTasks = legacyTasks.map(buildFallbackUnifiedTaskView);
@@ -1941,7 +1954,7 @@ export default function JobsScreen() {
       {renderNoticeBanner()}
       <DriverRefreshMetadataBar
         refresh={refreshMetadata}
-        fallbackGeneratedAt={lastSyncedAt}
+        fallbackGeneratedAt={usingCachedSnapshot ? lastSyncedAt : undefined}
       />
       <DriverActionReceiptBanner
         receipt={actionReceipt}

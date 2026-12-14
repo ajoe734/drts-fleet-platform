@@ -26,12 +26,13 @@ describe("Incident escalation, service recovery, and dispatch-exception handoff"
       });
       const after = Date.now();
 
-      expect(incident.matchingSuppression).toBeTruthy();
-      expect(incident.matchingSuppression?.active).toBe(true);
-      expect(incident.matchingSuppression?.reasonCode).toBe("incident");
-      expect(incident.matchingSuppression?.sourceIncidentId).toBe(
-        incident.incidentId,
-      );
+      expect(incident.matchingSuppression).toMatchObject({
+        suppressionId: `incident:${incident.incidentId}`,
+        driverId: "DRV-100",
+        status: "active",
+        reason: "incident_hold",
+        releasedAt: null,
+      });
 
       const expiresAt = Date.parse(incident.matchingSuppression!.expiresAt);
       expect(expiresAt).toBeGreaterThanOrEqual(before + 23.5 * 60 * 60 * 1000);
@@ -61,8 +62,8 @@ describe("Incident escalation, service recovery, and dispatch-exception handoff"
         status: "resolved",
       });
 
-      expect(updated.matchingSuppression?.active).toBe(false);
-      expect(updated.matchingSuppression?.liftedAt).toBeTruthy();
+      expect(updated.matchingSuppression?.status).toBe("released");
+      expect(updated.matchingSuppression?.releasedAt).toBeTruthy();
 
       const timeline = incidentService.getTimeline(incident.incidentId);
       expect(

@@ -49,7 +49,6 @@ type IncidentDetailSearchParams = Record<string, string | string[] | undefined>;
 type IncidentRuntimeRecord = IncidentRecord & {
   availableActions?: ResourceActionDescriptor[];
   refreshMetadata?: UiRefreshMetadata;
-  driverMatchingSuppression?: DriverMatchingSuppression | null;
   assignmentAcknowledgedAt?: string | null;
 };
 
@@ -378,9 +377,6 @@ function inferSuppression(
 ): DriverMatchingSuppression | null {
   if (incident.matchingSuppression) {
     return incident.matchingSuppression;
-  }
-  if (incident.driverMatchingSuppression) {
-    return incident.driverMatchingSuppression;
   }
 
   if (

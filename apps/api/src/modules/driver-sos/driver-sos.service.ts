@@ -16,7 +16,6 @@ import type {
   CreateDriverSosAttachmentUploadIntentCommand,
   CreateDriverSosAttachmentUploadIntentResult,
   DriverSosAlertLatencySummary,
-  DriverMatchingSuppression,
   DriverSosAlertRenderObservation,
   DriverSosAttachmentRecord,
   DriverSosEventRecord,
@@ -44,7 +43,10 @@ import {
   normalizeDriverId,
 } from "../../common/auth";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
-import { mapPersistedSuppressionToPublic } from "../incident/driver-ops-instruction";
+import {
+  mapPersistedSuppressionToPublic,
+  type PersistedDriverMatchingSuppression,
+} from "../incident/driver-ops-instruction";
 import { IncidentService } from "../incident/incident.service";
 import {
   type DriverSosRepositoryState,
@@ -234,7 +236,17 @@ export class DriverSosService implements OnModuleInit {
       updatedAt: now,
     };
 
-    const incident = this.buildIncident(event, incidentId, now);
+    const persistedSuppression = this.buildPersistedSuppression(
+      incidentId,
+      event.driverId,
+      now,
+    );
+    const incident = this.buildIncident(
+      event,
+      incidentId,
+      now,
+      persistedSuppression,
+    );
     const incidentTimeline = this.buildIncidentTimeline(event, incidentId, now);
     const urgentAlertOutbox = this.buildUrgentAlertOutbox(event, now);
     const sosTimeline = this.buildSosTimeline(event, urgentAlertOutbox, now);
@@ -245,6 +257,7 @@ export class DriverSosService implements OnModuleInit {
       urgentAlertOutbox,
       incident,
       incidentTimelines: [incidentTimeline],
+      persistedSuppression,
     };
     const persisted =
       this.repository?.isEnabled() === true
@@ -1926,8 +1939,11 @@ export class DriverSosService implements OnModuleInit {
     event: DriverSosEventRecord,
     incidentId: string,
     now: string,
+    persistedSuppression: PersistedDriverMatchingSuppression,
   ): IncidentRecord {
-    const suppression = this.buildSuppression(incidentId, event.driverId, now);
+    const suppression = mapPersistedSuppressionToPublic(persistedSuppression, {
+      audience: "ops",
+    });
     return {
       incidentId,
       title: this.buildIncidentTitle(event),
@@ -2036,28 +2052,25 @@ export class DriverSosService implements OnModuleInit {
     };
   }
 
-  private buildSuppression(
+  private buildPersistedSuppression(
     incidentId: string,
     driverId: string,
     now: string,
-  ): DriverMatchingSuppression {
-    return mapPersistedSuppressionToPublic(
-      {
-        sourceKey: incidentId,
-        driverId,
-        active: true,
-        reasonCode: "incident",
-        expiresAt: new Date(
-          new Date(now).getTime() + DRIVER_MATCHING_SUPPRESSION_DEFAULT_TTL_MS,
-        ).toISOString(),
-        liftedAt: null,
-        updatedAt: now,
-        createdAt: now,
-        createdByActorId: driverId,
-        reasonMessage: `Driver matching suspended due to SOS incident ${incidentId}.`,
-      },
-      { audience: "ops" },
-    );
+  ): PersistedDriverMatchingSuppression {
+    return {
+      sourceKey: incidentId,
+      driverId,
+      active: true,
+      reasonCode: "incident",
+      expiresAt: new Date(
+        new Date(now).getTime() + DRIVER_MATCHING_SUPPRESSION_DEFAULT_TTL_MS,
+      ).toISOString(),
+      liftedAt: null,
+      updatedAt: now,
+      createdAt: now,
+      createdByActorId: driverId,
+      reasonMessage: `Driver matching suspended due to SOS incident ${incidentId}.`,
+    };
   }
 
   private buildIncidentTitle(event: DriverSosEventRecord) {

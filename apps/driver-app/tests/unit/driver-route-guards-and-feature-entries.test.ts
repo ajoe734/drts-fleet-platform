@@ -220,6 +220,9 @@ vi.mock("@/lib/api-client", () => ({
     isFeatureEnabled: mocks.isFeatureEnabled,
     listDriverTasks: mocks.listDriverTasks,
     listUnifiedDriverTasks: mocks.listUnifiedDriverTasks,
+    listUnifiedDriverTasksWithMeta: async () => ({
+      items: await mocks.listUnifiedDriverTasks(),
+    }),
     getPlatformPresence: mocks.getPlatformPresence,
     listShifts: mocks.listShifts,
     getDriverSettings: mocks.getDriverSettings,
@@ -849,7 +852,12 @@ describe("DRV-AUTH-002: Route guards and feature entries agree with server autho
       mocks.isDriverIdentityProvisioned.mockReturnValue(true);
       mocks.getPlatformPresence.mockResolvedValue({
         presences: [],
-        refreshMeta: { source: "sandbox" },
+        refresh: {
+          generatedAt: "2026-12-14T00:00:00.000Z",
+          staleAfterMs: 15_000,
+          dataFreshness: "fresh",
+          source: "sandbox",
+        },
       });
 
       let renderer: any;
