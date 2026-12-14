@@ -2590,49 +2590,43 @@ const SOS_SCOPE_ACTION_VALUE_REGEX =
 // Ops SOS detail subtitle: typeLabel · driverLabel · plateLabel · orderLabel.
 // Preserve the event type, order ID, already-masked labels, and ID fallbacks.
 const SOS_SUBTITLE_REGEX =
-  /(?:Traffic accident|Passenger medical emergency|Driver injury|Safety incident|Vehicle damage|Other|交通事故|乘客急病|駕駛受傷|治安事件|車損事件|其他)\s*·\s*([^·\r\n]+?)\s*·\s*([^·\r\n]+?)\s*·\s*([^·\r\n"}]+)/gi;
+  /(?:Traffic accident|Passenger medical emergency|Driver injury|Safety incident|Vehicle damage|Other|交通事故|乘客急病|駕駛受傷|治安事件|車損事件|其他)\s*·\s*([^"\r\n}]+)/gi;
 
 function findSosSubtitleSpans(
   text: string,
 ): Array<{ start: number; end: number }> {
   const spans: Array<{ start: number; end: number }> = [];
   for (const match of text.matchAll(SOS_SUBTITLE_REGEX)) {
-    if (match.index === undefined) continue;
-    // A middle dot can also be part of a displayed person's name. In that
-    // case the usual three-segment split would misidentify the vehicle cell.
-    const composite =
-      /^(?:Traffic accident|Passenger medical emergency|Driver injury|Safety incident|Vehicle damage|Other|交通事故|乘客急病|駕駛受傷|治安事件|車損事件|其他)\s*·\s*((?:TEST|DEMO|試驗)·(?:PERSON-[0-9A-Za-z-]+|姓名樣本))\s*·\s*([^·\r\n]+)\s*·/i.exec(
-        text.slice(match.index),
-      );
-    if (composite) {
-      const driverStart = match.index + composite[0].indexOf(composite[1]!);
-      const plateStart =
-        match.index +
-        composite[0].indexOf(
-          composite[2]!,
-          composite[0].indexOf(composite[1]!) + composite[1]!.length,
-        );
-      spans.push({
-        start: driverStart,
-        end: driverStart + composite[1]!.length,
-      });
-      if (!isAllowedSosPlateLabelValue(composite[2]!.trim(), {}))
-        spans.push({
-          start: plateStart,
-          end: plateStart + composite[2]!.trimEnd().length,
-        });
-      continue;
+    const tail = match[1];
+    if (match.index === undefined || !tail) continue;
+    // The UI renders type · driverLabel · plateLabel · orderLabel. Driver
+    // display names may themselves contain any number of middle dots (with
+    // or without surrounding spaces). Locate the last two fields from the
+    // right, not by enumerating sample name prefixes or splitting from left.
+    const segments = Array.from(tail.matchAll(/[^·]+/g));
+    if (segments.length < 3) continue;
+    const startOfTail = match.index + match[0].indexOf(tail);
+    const driverFirst = segments[0]!;
+    const driverLast = segments[segments.length - 3]!;
+    const plate = segments[segments.length - 2]!;
+    const driverStart =
+      startOfTail + driverFirst.index! + driverFirst[0]!.search(/\S/);
+    const driverEnd =
+      startOfTail + driverLast.index! + driverLast[0]!.trimEnd().length;
+    const driver = text.slice(driverStart, driverEnd);
+    if (
+      !isAllowedSosDriverLabelValue(driver, {}) &&
+      !isAllowedRedactedValue(driver)
+    ) {
+      spans.push({ start: driverStart, end: driverEnd });
     }
-    let cursor = match.index + match[0].indexOf("·") + 1;
-    for (const [value, allowed] of [
-      [match[1]!, isAllowedSosDriverLabelValue(match[1], {})],
-      [match[2]!, isAllowedSosPlateLabelValue(match[2], {})],
-    ] as const) {
-      const start = text.indexOf(value, cursor);
-      if (start < 0) break;
-      if (!allowed && !isAllowedRedactedValue(value.trim()))
-        spans.push({ start, end: start + value.trimEnd().length });
-      cursor = start + value.length + 1;
+    const plateStart = startOfTail + plate.index! + plate[0]!.search(/\S/);
+    const plateValue = plate[0]!.trim();
+    if (
+      !isAllowedSosPlateLabelValue(plateValue, {}) &&
+      !isAllowedRedactedValue(plateValue)
+    ) {
+      spans.push({ start: plateStart, end: plateStart + plateValue.length });
     }
   }
   return spans;
@@ -13273,16 +13267,15 @@ function validateStructuredEnvelopeLayers(
       }
     }
     if (entityPayload && !("data" in obj)) {
-      // A bare entity inside a known wrapper is still an observed server
-      // readback. Check its scenario semantics against the earliest receipt
-      // ceiling rather than treating it as incidental wrapper metadata.
+      // Only the receipt itself has the receipt-status vocabulary. A bare
+      // session in its payload is an active session, not an outer confirmed
+      // receipt; nevertheless it inherits the earliest observation ceiling.
+      if (Object.keys(obj).length === 0) return "invalid_wrapped_payload";
       const bareIssue = inspectStructuredPayloadObject(
         obj,
         ctx,
         effectiveCeilingUs,
-        {
-          isAttachmentServerReadback: readbackAtUs !== null,
-        },
+        { isAttachmentServerReadback: false },
       );
       if (bareIssue !== null) return bareIssue;
     }
@@ -13313,21 +13306,39 @@ function validateStructuredEnvelopeLayers(
       continue;
     }
     for (const [k, v] of Object.entries(obj)) {
+      const canonicalKey = canonicalizeKeyForComparison(k);
+      const isEntityWrapper =
+        canonicalKey !== "event" && PURE_ENTITY_WRAPPER_KEYS.has(canonicalKey);
       if (
+        readbackAtUs !== null &&
+        depth === 0 &&
+        isEntityWrapper &&
+        !isRecord(v)
+      )
+        return "invalid_wrapped_payload";
+      if (
+        readbackAtUs !== null &&
+        depth === 0 &&
+        isEntityWrapper &&
         isRecord(v) &&
-        (k === "data" ||
-          PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)))
-      ) {
+        Object.keys(v).length === 0
+      )
+        return "invalid_wrapped_payload";
+      if (isRecord(v) && (k === "data" || isEntityWrapper)) {
         queue.push({
           obj: v,
           depth: depth + 1,
           ceilingUs: effectiveCeilingUs,
+          // A nested SOS `event` fragment is not an entire SOS readback.
+          // Other known aliases carry a complete bare entity when present
+          // directly on the server receipt; envelope data is checked above.
           entityPayload:
             depth === 0 &&
             readbackAtUs !== null &&
-            ["payload", "notification", "sos"].includes(
-              canonicalizeKeyForComparison(k),
-            ),
+            isEntityWrapper &&
+            (ctx.scenario !== "offline_sos_recovery_and_settlement" ||
+              "event" in v ||
+              "timeline" in v),
         });
       }
     }
@@ -14233,6 +14244,7 @@ function structuredCopyCandidates(
   if (!isRecord(obs.root)) return [obs];
   const candidates = [obs];
   const visited = new Set<Record<string, unknown>>();
+  const independentBareSiblings = new Set<Record<string, unknown>>();
   const queue: Array<{
     obj: Record<string, unknown>;
     depth: number;
@@ -14246,17 +14258,22 @@ function structuredCopyCandidates(
       candidates.push(unwrapStructuredApiEnvelope(obj));
     }
     if (depth >= 6) continue;
+    const entityBranches = Object.entries(obj).filter(
+      ([k, v]) =>
+        isRecord(v) &&
+        k !== "event" && // an SOS event fragment is not a full readback
+        PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)),
+    );
     for (const [k, v] of Object.entries(obj)) {
       if (
         isRecord(v) &&
         (k === "data" ||
-          NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(
-            canonicalizeKeyForComparison(k),
-          ) ||
-          (PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)) &&
-            "data" in v &&
-            isRecord(v.meta)))
+          (k !== "event" &&
+            PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k))))
       ) {
+        if (entityBranches.length > 1 && k !== "data") {
+          independentBareSiblings.add(v);
+        }
         queue.push({
           obj: v,
           depth: depth + 1,
@@ -14273,14 +14290,10 @@ function structuredCopyCandidates(
       nested !== obs && isRecord(nested.root) && isRecord(nested.root.meta),
   );
   if (!hasNestedEnvelope) return candidates;
-  const hasSiblingEntities =
-    Object.keys(obs.root).filter((key) =>
-      PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(key)),
-    ).length > 1;
   return candidates.filter(
     (candidate) =>
       (isRecord(candidate.root) && isRecord(candidate.root.meta)) ||
-      (hasSiblingEntities && candidate !== obs && candidate.root !== null),
+      (isRecord(candidate.root) && independentBareSiblings.has(candidate.root)),
   );
 }
 
@@ -14534,16 +14547,11 @@ function isSameStructuredClientServerContainerCopy(
     if (nestedClientEnvelopes.length > 0) {
       // Compare each branch on its own. Falling back to the parent wrapper
       // after an independent envelope would erase its request/time identity.
-      const bareSiblings =
-        Object.keys(clientObs.root).filter((key) =>
-          PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(key)),
-        ).length > 1
-          ? structuredCopyCandidates(clientObs).filter(
-              (candidate) =>
-                candidate !== clientObs &&
-                !(isRecord(candidate.root) && isRecord(candidate.root.meta)),
-            )
-          : [];
+      const bareSiblings = structuredCopyCandidates(clientObs).filter(
+        (candidate) =>
+          candidate !== clientObs &&
+          !(isRecord(candidate.root) && isRecord(candidate.root.meta)),
+      );
       return [...nestedClientEnvelopes, ...bareSiblings].some((candidate) =>
         isSameStructuredClientServerContainerCopy(
           candidate,
@@ -14557,12 +14565,8 @@ function isSameStructuredClientServerContainerCopy(
     for (const [k, v] of Object.entries(container)) {
       if (
         isRecord(v) &&
-        (NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(
-          canonicalizeKeyForComparison(k),
-        ) ||
-          (PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)) &&
-            "data" in v &&
-            isRecord(v.meta))) &&
+        k !== "event" &&
+        PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k)) &&
         isSameStructuredClientServerContainerCopy(
           clientObs,
           v,

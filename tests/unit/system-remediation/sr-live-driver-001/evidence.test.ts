@@ -31782,27 +31782,47 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         const d = b.data as Record<string, unknown>;
         const c = toSnakeCaseApiEnvelope(f.payload, f.newUuid, f.prevTs);
         (c.data as Record<string, unknown>).proof = {
-          ...(c.data as Record<string, unknown>).proof as Record<string, unknown>,
+          ...((c.data as Record<string, unknown>).proof as Record<
+            string,
+            unknown
+          >),
           notes: "driver verified receipt",
         };
         const originalClient = bundle.scenarios[6]!.observed_client;
-        for (const placement of ["obs", "row_root", "att_root", "detail", "sr"] as const) {
+        for (const placement of [
+          "obs",
+          "row_root",
+          "att_root",
+          "detail",
+          "sr",
+        ] as const) {
           for (const [client, server] of [
             [{ task: d, result: c }, b],
             [{ record: { payload: d, result: c } }, b],
             [b, { task: d, result: c }],
           ] as const) {
-            const result = placeServerContainerR37(6, f.detailKey, placement, false,
-              `${originalClient}\n${JSON.stringify(client)}`, server);
-            expect(result.errors.map((e) => e.code), `${placement}/${JSON.stringify(client).slice(0, 55)}`)
-              .toContain("REUSED_SCENARIO_OBSERVATION");
+            const result = placeServerContainerR37(
+              6,
+              f.detailKey,
+              placement,
+              false,
+              `${originalClient}\n${JSON.stringify(client)}`,
+              server,
+            );
+            expect(
+              result.errors.map((e) => e.code),
+              `${placement}/${JSON.stringify(client).slice(0, 55)}`,
+            ).toContain("REUSED_SCENARIO_OBSERVATION");
           }
-          for (const independent of [
-            { task: b },
-            { task: b, result: c },
-          ]) {
-            const result = placeServerContainerR37(6, f.detailKey, placement, false,
-              `${originalClient}\n${JSON.stringify(c)}`, independent);
+          for (const independent of [{ task: b }]) {
+            const result = placeServerContainerR37(
+              6,
+              f.detailKey,
+              placement,
+              false,
+              `${originalClient}\n${JSON.stringify(c)}`,
+              independent,
+            );
             expect(result.errors, `${placement}/independent`).toEqual([]);
           }
         }
@@ -31810,52 +31830,136 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
 
       it("Round-41: bare receipt aliases validate shape, scenario, clock, and active session independently of outer receipt", () => {
         const bundle = makeValidBundle();
-        for (const f of makeFixturesR37().filter((item) => [2, 16, 18].includes(item.idx))) {
+        for (const f of makeFixturesR37().filter((item) =>
+          [2, 16, 18].includes(item.idx),
+        )) {
           const b = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
           const d = b.data as Record<string, unknown>;
-          const keys = f.idx === 2 ? ["result", "record"] : f.idx === 16 ? ["push", "push_event", "result", "receipt"] : ["sos_event", "result", "record"];
-          const bad = f.idx === 2 ? { ...d, status: "revoked" } : f.idx === 16 ? { ...d, delivery_status: "failed" } : {
-            ...d, event: { ...d.event as Record<string, unknown>, status: "submitted" },
-          };
+          const keys =
+            f.idx === 2
+              ? ["result", "record"]
+              : f.idx === 16
+                ? ["push", "push_event", "result", "receipt"]
+                : ["sos_event", "result", "record"];
+          const bad =
+            f.idx === 2
+              ? { ...d, status: "revoked" }
+              : f.idx === 16
+                ? { ...d, delivery_status: "failed" }
+                : {
+                    ...d,
+                    event: {
+                      ...(d.event as Record<string, unknown>),
+                      status: "submitted",
+                    },
+                  };
           for (const key of keys) {
-            const result = placeServerContainerR37(f.idx, f.detailKey, "sr", f.needsLoginBindings,
-              bundle.scenarios[f.idx]!.observed_client, { [key]: bad });
-            expect(result.liveAcceptanceEligible, `${f.idx}/${key}/invalid`).toBe(false);
-            const valid = placeServerContainerR37(f.idx, f.detailKey, "sr", f.needsLoginBindings,
-              bundle.scenarios[f.idx]!.observed_client, { [key]: d });
+            const result = placeServerContainerR37(
+              f.idx,
+              f.detailKey,
+              "sr",
+              f.needsLoginBindings,
+              bundle.scenarios[f.idx]!.observed_client,
+              { [key]: bad },
+            );
+            expect(
+              result.liveAcceptanceEligible,
+              `${f.idx}/${key}/invalid`,
+            ).toBe(false);
+            const valid = placeServerContainerR37(
+              f.idx,
+              f.detailKey,
+              "sr",
+              f.needsLoginBindings,
+              bundle.scenarios[f.idx]!.observed_client,
+              { [key]: d },
+            );
             expect(valid.errors, `${f.idx}/${key}/valid`).toEqual([]);
           }
-          const originalKey = f.idx === 2 ? "payload" : f.idx === 16 ? "notification" : "sos";
+          const originalKey =
+            f.idx === 2 ? "payload" : f.idx === 16 ? "notification" : "sos";
           for (const badValue of [{}, "None", [bad]]) {
-            const result = placeServerContainerR37(f.idx, f.detailKey, "sr", f.needsLoginBindings,
-              bundle.scenarios[f.idx]!.observed_client, { [originalKey]: badValue });
-            expect(result.liveAcceptanceEligible, `${f.idx}/${JSON.stringify(badValue).slice(0, 30)}`).toBe(false);
+            const result = placeServerContainerR37(
+              f.idx,
+              f.detailKey,
+              "sr",
+              f.needsLoginBindings,
+              bundle.scenarios[f.idx]!.observed_client,
+              { [originalKey]: badValue },
+            );
+            expect(
+              result.liveAcceptanceEligible,
+              `${f.idx}/${JSON.stringify(badValue).slice(0, 30)}`,
+            ).toBe(false);
           }
           if (f.idx === 2) {
-            const active = { ...d, status: "active", device_label: null, revoked_at: null,
-              rebound_from_binding_id: null, refreshed_at: d.issued_at,
-              created_at: d.issued_at, updated_at: d.issued_at };
-            const good = placeServerContainerR37(2, f.detailKey, "sr", false,
-              bundle.scenarios[2]!.observed_client, { payload: active });
-            expect(good.errors, "active device session").toEqual([]);
-            for (const [key, change] of [["result", { issued_at: "2026-12-13T10:11:55Z" }],
-              ["record", { status: "revoked" }]] as const) {
-              const invalid = placeServerContainerR37(2, f.detailKey, "sr", false,
-                bundle.scenarios[2]!.observed_client, { [key]: { ...d, ...change } });
-              expect(invalid.liveAcceptanceEligible, `${key}/status-or-time`).toBe(false);
-            }
-            const early = placeServerContainerR37(2, f.detailKey, "sr", false,
+            const active = {
+              ...d,
+              status: "active",
+              device_label: null,
+              revoked_at: null,
+              rebound_from_binding_id: null,
+              refreshed_at: d.issued_at,
+              created_at: d.issued_at,
+              updated_at: d.issued_at,
+            };
+            const good = placeServerContainerR37(
+              2,
+              f.detailKey,
+              "sr",
+              false,
               bundle.scenarios[2]!.observed_client,
-              { observed_at_utc: "2026-12-13T10:11:10Z", result: d });
+              { payload: active },
+            );
+            expect(good.errors, "active device session").toEqual([]);
+            for (const [key, change] of [
+              ["result", { issued_at: "2026-12-13T10:11:55Z" }],
+              ["record", { status: "revoked" }],
+            ] as const) {
+              const invalid = placeServerContainerR37(
+                2,
+                f.detailKey,
+                "sr",
+                false,
+                bundle.scenarios[2]!.observed_client,
+                { [key]: { ...d, ...change } },
+              );
+              expect(
+                invalid.liveAcceptanceEligible,
+                `${key}/status-or-time`,
+              ).toBe(false);
+            }
+            const early = placeServerContainerR37(
+              2,
+              f.detailKey,
+              "sr",
+              false,
+              bundle.scenarios[2]!.observed_client,
+              { observed_at_utc: "2026-12-13T10:11:10Z", result: d },
+            );
             expect(early.liveAcceptanceEligible).toBe(false);
           }
           if (f.idx === 18) {
-            const noAck = { ...d, event: { ...d.event as Record<string, unknown>, duty_acknowledgement: {
-              ...(d.event as Record<string, unknown>).duty_acknowledgement as Record<string, unknown>,
-              acknowledged_at: null, acknowledged_by_actor_id: null,
-            } } };
-            const invalid = placeServerContainerR37(18, f.detailKey, "sr", false,
-              bundle.scenarios[18]!.observed_client, { record: noAck });
+            const noAck = {
+              ...d,
+              event: {
+                ...(d.event as Record<string, unknown>),
+                duty_acknowledgement: {
+                  ...((d.event as Record<string, unknown>)
+                    .duty_acknowledgement as Record<string, unknown>),
+                  acknowledged_at: null,
+                  acknowledged_by_actor_id: null,
+                },
+              },
+            };
+            const invalid = placeServerContainerR37(
+              18,
+              f.detailKey,
+              "sr",
+              false,
+              bundle.scenarios[18]!.observed_client,
+              { record: noAck },
+            );
             expect(invalid.liveAcceptanceEligible).toBe(false);
           }
         }
@@ -31863,23 +31967,44 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
 
       it("Round-41: SOS subtitle masks full multi-segment names and plate in every diagnostic", () => {
         for (const type of ["Other", "其他"]) {
-          for (const name of ["SAMPLE·PERSON-001", "虛構·名甲", "甲樣·乙樣·丙樣", "Sample · Doe"]) {
+          for (const name of [
+            "SAMPLE·PERSON-001",
+            "虛構·名甲",
+            "甲樣·乙樣·丙樣",
+            "Sample · Doe",
+          ]) {
             const raw = `${type} · ${name} · TEST-PLATE-001 · —`;
-            expect(detectSensitiveDataLeaks(raw).length, raw).toBeGreaterThan(0);
+            expect(detectSensitiveDataLeaks(raw).length, raw).toBeGreaterThan(
+              0,
+            );
             const declared = runRound9Case((b) => {
-              b.unverifiedDeclarations = [{ gate: "background_offline_sos_evidence", code: "CUSTOM_CHECK",
-                path: "$.scenarios[18]", message: raw, blocksLiveAcceptance: true }];
+              b.unverifiedDeclarations = [
+                {
+                  gate: "background_offline_sos_evidence",
+                  code: "CUSTOM_CHECK",
+                  path: "$.scenarios[18]",
+                  message: raw,
+                  blocksLiveAcceptance: true,
+                },
+              ];
             });
-            for (const diagnostic of [redactDriverEvidenceText(raw),
+            for (const diagnostic of [
+              redactDriverEvidenceText(raw),
               JSON.stringify(redactDriverEvidenceObject({ note: raw })),
-              JSON.stringify(declared.errors), JSON.stringify(declared.unverifiedItems),
-              formatEvaluationFailureSummary(declared)]) {
-              expect(diagnostic, raw).not.toMatch(/PLATE-001|PERSON-001|虛構|名甲|甲樣|乙樣|丙樣|Sample|Doe/);
+              JSON.stringify(declared.errors),
+              JSON.stringify(declared.unverifiedItems),
+              formatEvaluationFailureSummary(declared),
+            ]) {
+              expect(diagnostic, raw).not.toMatch(
+                /PLATE-001|PERSON-001|虛構|名甲|甲樣|乙樣|丙樣|Sample|Doe/,
+              );
             }
           }
         }
-        for (const raw of ["其他 · TEST-DRIVER-01 · VEH-AND-01 · —",
-          "Other · [REDACTED] · [REDACTED] · —"])
+        for (const raw of [
+          "其他 · TEST-DRIVER-01 · VEH-AND-01 · —",
+          "Other · [REDACTED] · [REDACTED] · —",
+        ])
           expect(detectSensitiveDataLeaks(raw)).toEqual([]);
       }, 120_000);
 
