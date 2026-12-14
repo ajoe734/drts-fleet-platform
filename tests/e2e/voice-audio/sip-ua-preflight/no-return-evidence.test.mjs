@@ -532,7 +532,7 @@ const sr = Buffer.from(
   "hex",
 );
 
-function withReport(data, reverse = false, fromCaller = false) {
+function withReport(data, { reverse = false, fromCaller = false } = {}) {
   const rows = trace(reverse);
   const ports = fromCaller ? [16001, 16013] : [16013, 16001];
   rows.splice(reverse ? 500 : 252, 0, packet(5010, ...ports, data));
@@ -559,6 +559,97 @@ test("rejects an RTCP sender report of 200 PBX packets with no return RTP", (t) 
   const { capture, invoke } = fixture(t);
   capture(withReport(sr));
   expectRejected(invoke, /RTCP.*sender counts/);
+});
+
+test("checks RTCP sender counts and reception blocks in both directions with silent return", (t) => {
+  const { capture, check } = fixture(t);
+  for (const fromCaller of [false, true]) {
+    const report = Buffer.from(sr);
+    if (fromCaller) {
+      report.writeUInt32BE(41, 4);
+      report.writeUInt32BE(42, 28);
+      report.writeUInt32BE(41, 56);
+    }
+    const seal = (bytes) =>
+      capture(withReport(bytes, { reverse: true, fromCaller }));
+    seal(report);
+    assert.equal(check().trace.pbx_to_caller.packets, 350);
+    for (const [offset, value, error] of [
+      [4, 99, /RTCP SSRC/],
+      [24, 31999, /sender counts/],
+      [28, 99, /report source/],
+      [32, 1, /RTCP.*loss/],
+      [32, 0x01000000, /RTCP.*loss/],
+      [32, 0x00ffffff, /RTCP.*loss/],
+      [36, 65529, /extended sequence/],
+      [36, 65778, /extended sequence/],
+    ]) {
+      const bad = Buffer.from(report);
+      bad.writeUInt32BE(value, offset);
+      seal(bad);
+      assert.throws(check, error);
+    }
+    const future = Buffer.from(report);
+    future.writeUInt32BE(249, 20);
+    future.writeUInt32BE(249 * 160, 24);
+    seal(future);
+    assert.throws(check, /sender counts/);
+  }
+});
+
+test("ties RTCP to the observed media and rejects regressing reports or RTP after BYE", (t) => {
+  const { capture, check } = fixture(t);
+  capture(withReport(rr, { fromCaller: true }));
+  assert.throws(check, /report source/);
+  const stranger = Buffer.from(rr.subarray(0, 32));
+  stranger.writeUInt32BE(99, 4);
+  capture(withReport(stranger, { reverse: true }));
+  assert.throws(check, /RTCP SSRC differs from RTP/);
+  for (const offset of [20, 36]) {
+    const rows = withReport(sr, { reverse: true });
+    const earlier = Buffer.from(sr);
+    earlier.writeUInt32BE(earlier.readUInt32BE(offset) - 1, offset);
+    if (offset === 20) earlier.writeUInt32BE(199 * 160, 24);
+    rows.splice(501, 0, packet(5011, 16013, 16001, earlier));
+    capture(rows);
+    assert.throws(check, /sender counts|extended sequence/);
+  }
+  const bye = Buffer.from("81cb00010000002a", "hex");
+  capture(withReport(Buffer.concat([rr, bye])));
+  assert.equal(check().trace.pbx_to_caller.packets, 0);
+  capture(withReport(bye, { reverse: true }));
+  assert.throws(check, /RTP after RTCP BYE/);
+});
+
+test("checks every RTCP compound member and rejects unreadable or conflicting data", (t) => {
+  const { capture, check } = fixture(t);
+  const lost = Buffer.from(rr);
+  lost.writeUInt32BE(1, 12);
+  capture(withReport(Buffer.concat([rr, lost])));
+  assert.throws(check, /RTCP.*loss/);
+  for (const invalid of [
+    rr.subarray(0, 8),
+    rr.subarray(0, -1),
+    Buffer.concat([rr, Buffer.of(0)]),
+    Buffer.concat([rr, Buffer.from("80cc00010000002a", "hex")]),
+  ]) {
+    capture(withReport(invalid));
+    assert.throws(check, /RTCP/);
+  }
+  for (const [offset, value] of [
+    [0, 0xa1], // padding
+    [0, 0x80], // hidden report block
+    [0, 0x82], // missing block
+    [3, 0], // invalid length
+    [32, 1], // SDES version
+    [39, 41], // SDES SSRC
+    [41, 50], // truncated SDES item
+  ]) {
+    const bad = Buffer.from(rr);
+    bad[offset] = value;
+    capture(withReport(bad));
+    assert.throws(check, /RTCP/);
+  }
 });
 
 for (const hz of [700, 950]) {

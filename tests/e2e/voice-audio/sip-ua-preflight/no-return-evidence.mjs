@@ -344,10 +344,100 @@ function rtp(stream, { data, time }, outgoing) {
     );
 }
 
+// One RTP source per endpoint. Counters describe a prefix at report time,
+// not the final totals. PCMU here carries exactly one octet per sample.
+function rtcpReport(packet, sender, peer, count) {
+  const sr = packet[1] === 200;
+  const start = sr ? 28 : 8;
+  requireEvidence(
+    count <= 1 && packet.length === start + 24 * count,
+    "Invalid RTCP report length or block count",
+  );
+  if (sr) {
+    const packets = packet.readUInt32BE(20);
+    requireEvidence(
+      packets >= (sender.sent ?? 0) &&
+        packets <= sender.rtp.packets &&
+        (packets > 0 || !sender.rtp.packets) &&
+        packet.readUInt32BE(24) === packets * samples,
+      "Inconsistent RTCP sender counts",
+    );
+    sender.sent = packets;
+  }
+  if (!count) return;
+  requireEvidence(
+    packet.readUInt32BE(start) === peer.rtp.ssrc,
+    "Unknown RTCP report source",
+  );
+  // Both the fraction lost and the signed 24-bit cumulative loss must be zero.
+  requireEvidence(packet.readUInt32BE(start + 4) === 0, "RTCP reports loss");
+  const highest = packet.readUInt32BE(start + 8);
+  requireEvidence(
+    highest >= (sender.highest ?? peer.rtp.firstSeq) &&
+      highest < peer.rtp.firstSeq + peer.rtp.packets,
+    "Inconsistent RTCP extended sequence",
+  );
+  sender.highest = highest;
+}
+
+// Parse the single SDES chunk or BYE reason through its word boundary.
+// Never treat unparsed trailing bytes as harmless compound report metadata.
+function rtcpMetadata(packet, count) {
+  requireEvidence(count === 1, "Invalid RTCP source count");
+  let at = 8;
+  if (packet[1] === 202) {
+    while (at + 1 < packet.length && packet[at]) at += 2 + packet[at + 1];
+    requireEvidence(packet[at] === 0, "Invalid RTCP SDES");
+    at++;
+  } else if (at < packet.length) {
+    at += 1 + packet[at];
+  }
+  requireEvidence(
+    at <= packet.length &&
+      packet.length - at < 4 &&
+      packet.subarray(at).every((byte) => byte === 0),
+    "Invalid RTCP metadata length or alignment",
+  );
+}
+
+function rtcp(data, sender, peer) {
+  requireEvidence(data.length >= 8, "Truncated RTCP datagram");
+  for (let at = 0; at < data.length; ) {
+    requireEvidence(
+      at + 8 <= data.length && (data[at] & 0xe0) === 0x80 && !sender.bye,
+      "Invalid RTCP header, padding or order",
+    );
+    const length = (data.readUInt16BE(at + 2) + 1) * 4;
+    requireEvidence(
+      length >= 8 && at + length <= data.length,
+      "Invalid RTCP length",
+    );
+    const packet = data.subarray(at, at + length);
+    const count = packet[0] & 31;
+    const type = packet[1];
+    const ssrc = packet.readUInt32BE(4);
+    sender.ssrc ??= ssrc;
+    requireEvidence(sender.ssrc === ssrc, "Inconsistent RTCP SSRC");
+    if (type === 200 || type === 201) {
+      rtcpReport(packet, sender, peer, count);
+    } else {
+      requireEvidence(
+        (type === 202 && at > 0) || type === 203,
+        "Unexpected RTCP packet",
+      );
+      rtcpMetadata(packet, count);
+      if (type === 203) sender.bye = true;
+    }
+    at += length;
+  }
+}
+
 function verifyTrace(pcap, count) {
   const dialog = { step: 0 };
   const sent = { packets: 0, first: 0, jitter: 0 };
   const returned = { packets: 0, jitter: 0 };
+  const caller = { rtp: sent };
+  const pbx = { rtp: returned };
   let records = 0;
   for (const packet of datagrams(pcap)) {
     records++;
@@ -363,12 +453,8 @@ function verifyTrace(pcap, count) {
       (src === 16001 && dst === port + 1) ||
       (src === port + 1 && dst === 16001)
     ) {
-      requireEvidence(
-        data.length >= 8 &&
-          data[0] >> 6 === 2 &&
-          [200, 201, 203].includes(data[1]),
-        "Unexpected RTCP packet",
-      );
+      if (src === 16001) rtcp(data, caller, pbx);
+      else rtcp(data, pbx, caller);
       continue;
     }
     const outgoing = src === 16000 && dst === port;
@@ -378,13 +464,28 @@ function verifyTrace(pcap, count) {
         (outgoing || (src === port && dst === 16000)),
       "Unexpected RTP flow or call window",
     );
-    rtp(outgoing ? sent : returned, packet, outgoing);
+    const sender = outgoing ? caller : pbx;
+    requireEvidence(!sender.bye, "RTP after RTCP BYE");
+    rtp(sender.rtp, packet, outgoing);
   }
   requireEvidence(
     records === count && dialog.step === 5,
     "Capture count or SIP teardown mismatch",
   );
   requireEvidence(sent.first >= minMarkers, "Missing first caller WAV on wire");
+  // An endpoint may send its first RTCP before RTP, or only send RR.
+  for (const source of [caller, pbx]) {
+    requireEvidence(
+      !source.rtp.packets ||
+        source.ssrc === undefined ||
+        source.ssrc === source.rtp.ssrc,
+      "RTCP SSRC differs from RTP",
+    );
+  }
+  requireEvidence(
+    sent.ssrc !== (pbx.ssrc ?? returned.ssrc),
+    "Ambiguous RTP/RTCP SSRC",
+  );
   // caller.wait(..., "duplex media", 7) runs between ACK and cleanup BYE.
   // noVad keeps the caller clock running after the 30-frame first clip.
   const duration = dialog.bye - dialog.ack;
