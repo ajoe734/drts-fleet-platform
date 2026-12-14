@@ -242,6 +242,7 @@ export interface BuildEntryReceiptInput {
   readbackStatus: string;
   cliFailure?: unknown | undefined;
   alternateIdentityUsed?: boolean | undefined;
+  retryPerformed?: boolean | undefined;
   metadataComparison?:
     | {
         id?: string | null | undefined;
@@ -475,6 +476,9 @@ export interface BuildReceiptInput {
         signedUrlsRecorded?: boolean | undefined;
         rawUrlsRecorded?: boolean | undefined;
         accountSwitched?: boolean | undefined;
+        alternateIdentityUsed?: boolean | undefined;
+        retryOnUnauthorizedPerformed?: boolean | undefined;
+        temporaryArtifactsDeleted?: boolean | undefined;
       }
     | null
     | undefined;
@@ -789,6 +793,8 @@ const CANONICAL_LATIN_SECRET_KEYS = [
   "dropoff_summary",
   "meeting_point",
   "via_stops",
+  "signage",
+  "itinerary_link",
   "claim_number",
   "claim_reference",
   "policy_number",
@@ -934,6 +940,10 @@ const CANONICAL_CJK_SENSITIVE_SECRET_LABELS = [
   "領隊/導遊電話",
   "领队／导游电话",
   "领队/导游电话",
+  "舉牌文字",
+  "举牌文字",
+  "行程連結",
+  "行程链接",
   "代步使用人",
   "案件聯絡人",
   "案件联络人",
@@ -1125,31 +1135,11 @@ const FORBIDDEN_APPLE_UDID_GLOBAL_REGEX = /\b00008\d{3}-[0-9A-Fa-f]{16}\b/gi;
 const SECRET_QUOTED_OPEN = "\\\\?[\"'“‘「『]";
 const SECRET_QUOTED_CLOSE = "\\\\?[\"'”’」』]";
 const SECRET_REDACTED_LITERAL = "\\[REDACTED(?:_[A-Z0-9_]+)?\\]";
-
-const FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_REGEX = new RegExp(
-  `((?:${SECRET_QUOTED_OPEN})?(?<![A-Za-z0-9_])(?:${SENSITIVE_INLINE_KEY_PATTERN})(?![A-Za-z0-9_])(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*${SECRET_QUOTED_OPEN})(?!${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE}|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE})((?:(?!${SECRET_QUOTED_CLOSE})[^\\r\\n])+?)(${SECRET_QUOTED_CLOSE})`,
-  "i",
-);
-const FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_GLOBAL_REGEX = new RegExp(
-  `((?:${SECRET_QUOTED_OPEN})?(?<![A-Za-z0-9_])(?:${SENSITIVE_INLINE_KEY_PATTERN})(?![A-Za-z0-9_])(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*${SECRET_QUOTED_OPEN})(?!${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE}|(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\\s+${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE})((?:(?!${SECRET_QUOTED_CLOSE})[^\\r\\n])+?)(${SECRET_QUOTED_CLOSE})`,
-  "gi",
-);
-const FORBIDDEN_LABELED_DEVICE_SECRET_ARRAY_REGEX = new RegExp(
-  `((?:${SECRET_QUOTED_OPEN})?(?<![A-Za-z0-9_])(?:${SENSITIVE_INLINE_KEY_PATTERN})(?![A-Za-z0-9_])(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*\\[)(?!REDACTED(?:_[A-Z0-9_]+)?\\]|\\s*(?:${SECRET_QUOTED_OPEN}${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE}(?:\\s*,\\s*${SECRET_QUOTED_OPEN}${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE})*\\s*)?\\])([^\\]]+)(\\])`,
-  "i",
-);
-const FORBIDDEN_LABELED_DEVICE_SECRET_ARRAY_GLOBAL_REGEX = new RegExp(
-  `((?:${SECRET_QUOTED_OPEN})?(?<![A-Za-z0-9_])(?:${SENSITIVE_INLINE_KEY_PATTERN})(?![A-Za-z0-9_])(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*\\[)(?!REDACTED(?:_[A-Z0-9_]+)?\\]|\\s*(?:${SECRET_QUOTED_OPEN}${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE}(?:\\s*,\\s*${SECRET_QUOTED_OPEN}${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE})*\\s*)?\\])([^\\]]+)(\\])`,
-  "gi",
-);
-const FORBIDDEN_CJK_LABELED_SECRET_QUOTED_REGEX = new RegExp(
-  `((?:${SECRET_QUOTED_OPEN})?(?:${CJK_SENSITIVE_LABEL_PATTERN})(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*${SECRET_QUOTED_OPEN})(?!${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE})((?:(?!${SECRET_QUOTED_CLOSE})[^\\r\\n])+?)(${SECRET_QUOTED_CLOSE})`,
-);
-const FORBIDDEN_CJK_LABELED_SECRET_QUOTED_GLOBAL_REGEX = new RegExp(
-  `((?:${SECRET_QUOTED_OPEN})?(?:${CJK_SENSITIVE_LABEL_PATTERN})(?:${SECRET_QUOTED_CLOSE})?\\s*[:=：＝]\\s*${SECRET_QUOTED_OPEN})(?!${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE})((?:(?!${SECRET_QUOTED_CLOSE})[^\\r\\n])+?)(${SECRET_QUOTED_CLOSE})`,
-  "g",
-);
 const LABELED_SECRET_KEY_BRANCH = `(?:(?:${SECRET_QUOTED_OPEN})?(?<![A-Za-z0-9_])(?:${SENSITIVE_INLINE_KEY_PATTERN})(?![A-Za-z0-9_])(?:${SECRET_QUOTED_CLOSE})?|(?:${SECRET_QUOTED_OPEN})?(?:${CJK_SENSITIVE_LABEL_PATTERN})(?:${SECRET_QUOTED_CLOSE})?)`;
+const QUOTED_LABELED_SECRET_PREFIX_GLOBAL_REGEX = new RegExp(
+  `${LABELED_SECRET_KEY_BRANCH}[ \\t]*[:=：＝][ \\t]*(?:\\r?\\n[ \\t]*)?`,
+  "gi",
+);
 const UNQUOTED_LABELED_SECRET_PREFIX_GLOBAL_REGEX = new RegExp(
   `${LABELED_SECRET_KEY_BRANCH}[ \\t]*[:=：＝][ \\t]*(?:\\r?\\n[ \\t]*)?|(?:^|(?<=\\r?\\n))[ \\t]*${LABELED_SECRET_KEY_BRANCH}[ \\t]*\\r?\\n[ \\t]*`,
   "gi",
@@ -1160,6 +1150,10 @@ const NEXT_LABELED_FIELD_AFTER_WS_REGEX = new RegExp(
 );
 const ALREADY_REDACTED_MULTI_VALUE_REGEX =
   /^(?:(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth)\s+)?\[REDACTED(?:_[A-Z0-9_]+)?\](?:\s*(?:、|→|->|,|，)\s*\[REDACTED(?:_[A-Z0-9_]+)?\])*$/i;
+const ARRAY_ONLY_REDACTED_INNER_REGEX = new RegExp(
+  `^\\s*(?:(?:${SECRET_QUOTED_OPEN}${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE}|${SECRET_REDACTED_LITERAL}|null|undefined)(?:\\s*(?:,|，|、)\\s*(?:${SECRET_QUOTED_OPEN}${SECRET_REDACTED_LITERAL}${SECRET_QUOTED_CLOSE}|${SECRET_REDACTED_LITERAL}|null|undefined))*)?\\s*$`,
+  "i",
+);
 const REDACTED_TOKEN_AT_START_REGEX = /^\[REDACTED(?:_[A-Z0-9_]+)?\]/;
 const QUOTED_OPEN_TO_CLOSE: ReadonlyArray<readonly [string, string]> = [
   ['\\"', '\\"'],
@@ -1183,6 +1177,130 @@ function matchQuotedOpenToken(
   return null;
 }
 
+function findClosingQuoteIndex(
+  text: string,
+  innerStart: number,
+  closeToken: string,
+  lineLimit: number,
+): number {
+  const maxStart = lineLimit - closeToken.length;
+  for (let idx = innerStart; idx <= maxStart; idx += 1) {
+    if (!text.startsWith(closeToken, idx)) {
+      continue;
+    }
+    const isInnerApostrophe =
+      (closeToken === "'" || closeToken === "’") &&
+      idx > innerStart &&
+      /[A-Za-z0-9]/.test(text[idx - 1]!) &&
+      idx + 1 < text.length &&
+      /[A-Za-z0-9]/.test(text[idx + 1]!);
+    if (isInnerApostrophe) {
+      continue;
+    }
+    return idx;
+  }
+  return -1;
+}
+
+function findBalancedBracketEnd(text: string, openIdx: number): number {
+  if (text[openIdx] !== "[") {
+    return -1;
+  }
+  let depth = 0;
+  for (let idx = openIdx; idx < text.length; idx += 1) {
+    const ch = text[idx]!;
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        return idx;
+      }
+    }
+  }
+  return -1;
+}
+
+function findArrayLabeledSecretSpans(
+  text: string,
+): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  UNQUOTED_LABELED_SECRET_PREFIX_GLOBAL_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while (
+    (match = UNQUOTED_LABELED_SECRET_PREFIX_GLOBAL_REGEX.exec(text)) !== null
+  ) {
+    const valStart = match.index + match[0].length;
+    if (valStart >= text.length) {
+      continue;
+    }
+    const rest = text.slice(valStart);
+    if (!rest.startsWith("[") || REDACTED_TOKEN_AT_START_REGEX.test(rest)) {
+      continue;
+    }
+    const closeBracketIdx = findBalancedBracketEnd(text, valStart);
+    if (closeBracketIdx === -1) {
+      continue;
+    }
+    const inner = text.slice(valStart + 1, closeBracketIdx);
+    if (ARRAY_ONLY_REDACTED_INNER_REGEX.test(inner)) {
+      continue;
+    }
+    const spanStart = valStart + 1;
+    const prev = spans[spans.length - 1];
+    if (!prev || spanStart >= prev.end) {
+      spans.push({ start: spanStart, end: closeBracketIdx });
+    }
+  }
+  return spans;
+}
+
+function findQuotedLabeledSecretSpans(
+  text: string,
+): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  QUOTED_LABELED_SECRET_PREFIX_GLOBAL_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while (
+    (match = QUOTED_LABELED_SECRET_PREFIX_GLOBAL_REGEX.exec(text)) !== null
+  ) {
+    const quotePos = match.index + match[0].length;
+    if (quotePos >= text.length) {
+      continue;
+    }
+    const quotePair = matchQuotedOpenToken(text.slice(quotePos));
+    if (!quotePair) {
+      continue;
+    }
+    const innerStart = quotePos + quotePair.open.length;
+    const lineBreakRel = text.slice(innerStart).search(/[\r\n]/);
+    const lineLimit =
+      lineBreakRel === -1 ? text.length : innerStart + lineBreakRel;
+    const closeIdx = findClosingQuoteIndex(
+      text,
+      innerStart,
+      quotePair.close,
+      lineLimit,
+    );
+    if (closeIdx === -1) {
+      continue;
+    }
+    const trimmedInner = text.slice(innerStart, closeIdx).trim();
+    const isRedacted =
+      trimmedInner === "" ||
+      /^(?:null|undefined)$/i.test(trimmedInner) ||
+      ALREADY_REDACTED_MULTI_VALUE_REGEX.test(trimmedInner);
+    if (isRedacted) {
+      continue;
+    }
+    const prev = spans[spans.length - 1];
+    if (!prev || innerStart >= prev.end) {
+      spans.push({ start: innerStart, end: closeIdx });
+    }
+  }
+  return spans;
+}
+
 function collectQuotedOrMixedListSpans(
   text: string,
   valStart: number,
@@ -1197,8 +1315,13 @@ function collectQuotedOrMixedListSpans(
       const lineBreakRel = text.slice(innerStart).search(/[\r\n]/);
       const lineLimit =
         lineBreakRel === -1 ? text.length : innerStart + lineBreakRel;
-      const closeIdx = text.indexOf(quotePair.close, innerStart);
-      if (closeIdx === -1 || closeIdx >= lineLimit) {
+      const closeIdx = findClosingQuoteIndex(
+        text,
+        innerStart,
+        quotePair.close,
+        lineLimit,
+      );
+      if (closeIdx === -1) {
         break;
       }
       const rawInner = text.slice(innerStart, closeIdx);
@@ -1272,16 +1395,24 @@ function collectQuotedOrMixedListSpans(
       pos = idx;
     }
 
-    const sepMatch = /^[ \t]*(?:、|→|->|,|，)[ \t]*/.exec(text.slice(pos));
+    const sepMatch = /^[ \t]*(?:、|→|->|,|，)[ \t]*(?:\r?\n[ \t]*)?/.exec(
+      text.slice(pos),
+    );
     if (!sepMatch) {
       break;
     }
     const nextStart = pos + sepMatch[0].length;
-    if (sepMatch[0].includes(",") || sepMatch[0].includes("，")) {
-      const afterComma = text.slice(nextStart);
+    if (
+      sepMatch[0].includes(",") ||
+      sepMatch[0].includes("，") ||
+      sepMatch[0].includes("\n") ||
+      sepMatch[0].includes("\r")
+    ) {
+      const afterSep = text.slice(nextStart);
       if (
-        /^\s*(?:[\]}]|$)/.test(afterComma) ||
-        NEXT_LABELED_FIELD_AFTER_WS_REGEX.test(` ${afterComma}`)
+        afterSep.length === 0 ||
+        /^(?:\r|\n|\s*(?:[\]}]|$))/.test(afterSep) ||
+        NEXT_LABELED_FIELD_AFTER_WS_REGEX.test(` ${afterSep}`)
       ) {
         break;
       }
@@ -1314,7 +1445,9 @@ function findUnquotedLabeledSecretSpans(
     const hasDelimiter = /[:=：＝]/.test(match[0]);
     if (
       (hasDelimiter && /^\\?\{/.test(rest)) ||
-      (rest.startsWith("[") && !REDACTED_TOKEN_AT_START_REGEX.test(rest))
+      (rest.startsWith("[") &&
+        !REDACTED_TOKEN_AT_START_REGEX.test(rest) &&
+        findBalancedBracketEnd(text, valStart) !== -1)
     ) {
       continue;
     }
@@ -1347,9 +1480,38 @@ function findUnquotedLabeledSecretSpans(
         /[A-Za-z0-9]/.test(text[idx - 1]!) &&
         idx + 1 < text.length &&
         /[A-Za-z0-9]/.test(text[idx + 1]!);
+      if (ch === "\r" || ch === "\n") {
+        let back = idx - 1;
+        while (
+          back >= valStart &&
+          (text[back] === " " || text[back] === "\t")
+        ) {
+          back -= 1;
+        }
+        const endsWithListSep =
+          back >= valStart &&
+          (text[back] === "、" ||
+            text[back] === "," ||
+            text[back] === "，" ||
+            text[back] === "→" ||
+            (text[back] === ">" && back > valStart && text[back - 1] === "-"));
+        if (endsWithListSep) {
+          const nlMatch = /^\r?\n[ \t]*/.exec(text.slice(idx));
+          if (nlMatch) {
+            const afterNl = text.slice(idx + nlMatch[0].length);
+            if (
+              afterNl.length > 0 &&
+              !/^(?:\r|\n|\]|\})/.test(afterNl) &&
+              !NEXT_LABELED_FIELD_AFTER_WS_REGEX.test(` ${afterNl}`)
+            ) {
+              idx += nlMatch[0].length;
+              continue;
+            }
+          }
+        }
+        break;
+      }
       if (
-        ch === "\r" ||
-        ch === "\n" ||
         ch === '"' ||
         ((ch === "'" || ch === "’") && !isInnerApostrophe) ||
         ch === "”" ||
@@ -1528,7 +1690,7 @@ const SCENARIO_POSITIVE_OBSERVATION_SPECS: Record<
   },
   order_accept_trip_navigation: {
     subject:
-      /\b(?:order|task|trip|navigation|nav|map|route|pickup|drop[\s-]*off|planned[\s_-]*stops|meeting[\s_-]*point|claim)\b|(?:接單|訂單|行程|導航|地圖|上車|下車|集合地點|停靠點|旅客名單|理賠|聯絡人|領隊|導遊|代步使用人|姓氏)/i,
+      /\b(?:order|task|trip|navigation|nav|map|route|pickup|drop[\s-]*off|planned[\s_-]*stops|meeting[\s_-]*point|greeting[\s-]+sign|claim)\b|(?:接單|訂單|行程|導航|地圖|上車|下車|集合地點|停靠點|舉牌文字|舉牌|旅客名單|理賠|聯絡人|領隊|導遊|代步使用人|姓氏)/i,
     outcome:
       /\b(?:accept(?:ed)?|driver_accepted|opened|launched|returned|displayed|shown|rendered|loaded)\b|\[REDACTED|(?:已接單|接單成功|開啟|打開|返回|回跳|顯示|完成|清除)/i,
   },
@@ -1615,6 +1777,90 @@ function stripMatchedReferenceTokens(
     out = out.replace(new RegExp(escapeRegexLiteral(token), "gi"), " ");
   }
   return out.replace(/\s+/g, " ").trim();
+}
+
+const NON_TASK_GENERIC_STEMS = new Set([
+  "test-",
+  "test_",
+  "ref-",
+  "ref_",
+  "id-",
+  "id_",
+]);
+const NON_TASK_REF_PREFIX_REGEX =
+  /^(?:TEST-)?(?:DRIVER|PHOTO|SIGN|EXP|BIND|TL|OUTBOX|DUTY|INC|REQ|SR)-/i;
+
+function findForeignTaskEventRefInText(
+  text: string,
+  ctx: {
+    scenario: LifecycleScenarioName;
+    expectedTaskRef: string;
+    deviceAlias: string;
+    isolatedSosRecipientRef: string | null;
+    buildReceiptRef: string;
+  },
+): string | null {
+  const trimmed = text.trim();
+  if (!trimmed || looksLikeStructuredJson(trimmed) || !ctx.expectedTaskRef) {
+    return null;
+  }
+  const allowedRefs = new Set<string>();
+  for (const allowed of [
+    ctx.expectedTaskRef,
+    ctx.deviceAlias,
+    ctx.isolatedSosRecipientRef,
+    ctx.buildReceiptRef,
+  ]) {
+    if (allowed && allowed.trim() !== "") {
+      allowedRefs.add(allowed.trim().toLowerCase());
+    }
+  }
+  const stemMatch = /^([A-Za-z][A-Za-z0-9_-]*?[-_])([A-Za-z0-9]+)$/.exec(
+    ctx.expectedTaskRef.trim(),
+  );
+  if (stemMatch) {
+    const stem = stemMatch[1]!;
+    const lowerStem = stem.toLowerCase();
+    if (stem.length >= 3 && !NON_TASK_GENERIC_STEMS.has(lowerStem)) {
+      const stemPattern = new RegExp(
+        `(?<![A-Za-z0-9_-])${escapeRegexLiteral(stem)}[A-Za-z0-9_-]+(?![A-Za-z0-9_-])`,
+        "gi",
+      );
+      for (const m of trimmed.matchAll(stemPattern)) {
+        const candidate = m[0];
+        if (
+          !allowedRefs.has(candidate.toLowerCase()) &&
+          !NON_TASK_REF_PREFIX_REGEX.test(candidate)
+        ) {
+          return candidate;
+        }
+      }
+    }
+  }
+  let domainPattern: RegExp | null = null;
+  if (SAME_ORDER_SCENARIOS.has(ctx.scenario)) {
+    domainPattern =
+      /(?<![A-Za-z0-9_-])(?:TEST-)?(?:ORDER|ORD)-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?![A-Za-z0-9_-])/gi;
+  } else if (ctx.scenario === "push_notification_delivery") {
+    domainPattern =
+      /(?<![A-Za-z0-9_-])(?:TEST-)?PUSH-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?![A-Za-z0-9_-])/gi;
+  } else if (ctx.scenario === "offline_sos_recovery_and_settlement") {
+    domainPattern =
+      /(?<![A-Za-z0-9_-])(?:TEST-)?SOS-(?!\d{14}-)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?![A-Za-z0-9_-])/gi;
+  }
+  if (domainPattern) {
+    for (const m of trimmed.matchAll(domainPattern)) {
+      const candidate = m[0];
+      if (
+        /\d/.test(candidate) &&
+        !allowedRefs.has(candidate.toLowerCase()) &&
+        !NON_TASK_REF_PREFIX_REGEX.test(candidate)
+      ) {
+        return candidate;
+      }
+    }
+  }
+  return null;
 }
 
 function hasDistinguishableScenarioObservation(
@@ -2254,7 +2500,7 @@ const CORE_NEGATIVE_READBACK_PATTERNS: readonly RegExp[] = [
   /\b(?:no|without|missing|unavailable|none|not|unobserved|unverified|never|absent|pending|skipped|omitted|failed)\b(?:\s+\w+){0,3}\s+\b(?:readback|receipt|ack(?:nowledg(?:e|ed|ement))?|confirm(?:ed|ation)?|server|recipient|correlat(?:ed|ion)|deliver(?:ed|y)|evidence|proof|timeline|log)\b/i,
   /\b(?:readback|receipt|ack(?:nowledg(?:e|ed|ement))?|confirm(?:ed|ation)?|server|recipient|correlat(?:ed|ion)|deliver(?:ed|y)|evidence|proof|timeline|log)\b(?:\s+\w+){0,3}\s+\b(?:unavailable|missing|not\s+(?:available|observed|verified|received|confirmed|recorded|present|found|performed|run)|absent|none|pending|failed|skipped)\b/i,
   /\bno\s+(?:readback|receipt|server|recipient|confirmation|delivery|ack|evidence|proof|data|record|log)\b/i,
-  /\bnot\s+(?:yet\s+)?(?:been\s+|be\s+)?(?:available|observed|verified|received|confirmed|recorded|captured|settled|acked|acknowledged|delivered|uploaded|attached|completed|accepted|tested|executed|run|applicable|performed|conducted|recovered|restored|reconnected|regranted|granted|authorized)\b/i,
+  /\bnot\s+(?:yet\s+)?(?:been\s+|be\s+)?(?:available|observed|verified|received|confirmed|recorded|captured|settled|acked|acknowledged|delivered|uploaded|attached|complete(?:d)?|accepted|tested|executed|run|applicable|performed|conducted|recovered|restored|reconnected|regranted|granted|authorized)\b/i,
   /\b(?:no|zero)\s+(?:live\s+|real\s+|physical\s+|device\s+|actual\s+|field\s+)?(?:test(?:ing|s)?|execution|verification|validation|check(?:s|ing)?|run(?:s|ning)?|scenario(?:s)?|operation(?:s)?)\s+(?:was|were|has\s+been|have\s+been|is|are)?\s*(?:performed|conducted|executed|run|completed|carried\s+out|done|recorded|collected|captured|obtained)\b/i,
   /\b(?:no|without)\s+(?:live\s+|real\s+|physical\s+|device\s+|actual\s+|field\s+)?(?:testing|test\s+execution|live\s+test(?:ing|s)?|device\s+test(?:ing|s)?|execution|verification)\b/i,
   /\b(?:not|never)\s+(?:performed|conducted|carried\s+out)\b/i,
@@ -2263,7 +2509,7 @@ const CORE_NEGATIVE_READBACK_PATTERNS: readonly RegExp[] = [
   /\bunable\s+to\s+(?:verify|confirm|observe|read|correlate)\b/i,
   /\b(?:unreceived|undelivered|unacked|unacknowledged|unsettled|unconfirmed|uncorrelated|unverified|unobserved|incomplete|failed|failure|rejected|cancelled|canceled|declined|timed[\s_-]?out|timeout|error(?:ed)?)\b/i,
   /\b(?:not|never|still\s+not|did\s+not|didn't|was\s+not|wasn't|were\s+not|weren't|is\s+not|isn't|are\s+not|aren't|has\s+not|hasn't|have\s+not|haven't|cannot|can't|can\s+not|could\s+not|couldn't|will\s+not|won't|failed\s+to|unable\s+to)\s+(?:yet\s+)?(?:been\s+|be\s+)?(?:received|delivered|acked|acknowledged|settled|confirmed|correlated|completed|accepted|verified|observed|recovered|restored|captured|uploaded|attached|regranted|granted|authorized|synced|replayed|reopened|relaunched|logged\s+in|authenticated|bound|issued)\b/i,
-  /\b(?:settlement|delivery|ack(?:nowledg(?:e|ement))?|receipt|readback|recovery|acceptance|correlation|sync|ingestion)\s+(?:failed|failure|pending|incomplete|missing|not\s+completed|timed\s+out|error)\b/i,
+  /\b(?:settlement|delivery|ack(?:nowledg(?:e|ement))?|receipt|readback|recovery|acceptance|correlation|sync|ingestion)\s+(?:failed|failure|pending|incomplete|(?:is\s+|was\s+|remains?\s+)?not\s+(?:yet\s+)?(?:complete(?:d)?|settled|acked|acknowledged|delivered|received|confirmed|verified|closed)|missing|timed\s+out|error)\b/i,
   /(?:無|缺|未|沒有|無法)(?:法)?(?:讀回|回讀|回執|簽收|驗證|核對|確認|收到|觀測|紀錄|記錄|執行|證據|收據)/,
   /(?:仍)?(?:未|沒有|無法)收(?=$|[\s，,；;。.\n])/,
   /(?:未|沒有|無法)(?:送達|結清)/,
@@ -2277,12 +2523,18 @@ const NATURAL_LANGUAGE_NEGATIVE_PATTERNS: readonly RegExp[] = [
   /(?:仍在|仍處於|持續|依然|依舊)?(?:等待|等候)(?:簽收|結清|送達|推播|回執|回讀|讀回|恢復|復網|重連|重新授權|授權|接單|完成|處理|確認)/,
   /(?:狀態|結果|進度)(?:為|是|:|：|=)?\s*(?:待送|待發|待傳|待推播|待簽收|待結清|待處理|等待中|排隊中|暫存中|佇列中|pending|queued|waiting)/i,
   /(?:為|是)\s*(?:待送|待簽收|待結清|未送達|未簽收|未結清)(?=$|[\s，,；;。.\n])/,
-  /\b(?:pending\s+(?:test(?:ing)?|execution|verification|recovery|delivery|ack(?:nowledgement)?|settlement|logout|cleanup)|(?:awaiting|pending)\s+(?:ack(?:nowledg(?:e|ement))?|settlement|delivery|receipt|readback|recovery|reconnect(?:ion)?|capture|upload|regrant|authorization|cleanup|logout|verification|confirmation|sync|replay)|(?:ack(?:nowledg(?:e|ement))?|settlement|delivery|receipt|readback|proof|photo|sos|push|cleanup|logout)\s+(?:is\s+|remains?\s+)?(?:pending|awaiting|incomplete|unsettled|unacked|unacknowledged|unreceived|undelivered)|to\s+be\s+tested|not\s+yet\s+(?:tested|executed|verified|observed|recovered|reconnected|regranted|captured|uploaded|logged\s+out|revoked|cleaned|delivered|received|acked|settled)|still\s+(?:pending|queued|offline|open|unrevoked|unsettled|unreceived|undelivered|waiting)|waiting\s+(?:for\s+)?(?:ack(?:nowledgement)?|settlement|delivery|receipt|readback|recovery|reconnect(?:ion)?)|status\s*(?:is|=|:)\s*(?:pending|queued|waiting|undelivered|unreceived|unacked|unsettled))\b/i,
+  /\b(?:pending\s+(?:test(?:ing)?|execution|verification|recovery|delivery|ack(?:nowledgement)?|settlement|logout|cleanup)|(?:awaiting|pending)\s+(?:ack(?:nowledg(?:e|ement))?|settlement|delivery|receipt|readback|recovery|reconnect(?:ion)?|capture|upload|regrant|authorization|cleanup|logout|verification|confirmation|sync|replay)|(?:ack(?:nowledg(?:e|ement))?|settlement|delivery|receipt|readback|proof|photo|sos|push|cleanup|logout)\s+(?:is\s+|was\s+|remains?\s+)?(?:pending|awaiting|incomplete|unsettled|unacked|unacknowledged|unreceived|undelivered|not\s+(?:yet\s+)?complete(?:d)?)|to\s+be\s+tested|not\s+yet\s+(?:tested|executed|verified|observed|recovered|reconnected|regranted|captured|uploaded|logged\s+out|revoked|cleaned|delivered|received|acked|settled|complete(?:d)?)|still\s+(?:pending|queued|offline|open|unrevoked|unsettled|unreceived|undelivered|waiting)|waiting\s+(?:for\s+)?(?:ack(?:nowledgement)?|settlement|delivery|receipt|readback|recovery|reconnect(?:ion)?)|status\s*(?:is|=|:)\s*(?:pending|queued|waiting|undelivered|unreceived|unacked|unsettled))\b/i,
   /(?:皆|均|都|仍|一直|完全|從|始終)?(?:尚未|還未|還沒(?:有)?|未曾|並未|沒有|沒|未|無法|未能)(?:任何)?(?:開啟|打開|啟動|拍照|拍攝|上傳|附上|附加|收到|接收|送達|回傳|回讀|讀回|回執|簽收|結清|確認|驗證|核對|觀測|紀錄|記錄|恢復|復網|重連|重新連線|重新授權|授權|登入|註冊|輸入|接單|導航|重開|重新開啟|重啟|推播|登出|撤銷|解除|清理|清除|完成)/,
   /(?:沒有|無)(?:任何)?(?:紀錄|記錄|資料|照片|附件|回讀|讀回|回執|簽收|推播|通知|證據|權限|恢復|連線|網路)/,
   /(?:照片|附件|回執|紀錄|記錄|推播)(?:數|量|筆數)?(?:為|是|=|：|:)?\s*(?:零|0)(?=$|[\s，,；;。.\n張筆份個])/,
   /\b(?:never|not|did\s+not|didn't|was\s+not|wasn't|were\s+not|weren't|is\s+not|isn't|are\s+not|aren't|has\s+not|hasn't|have\s+not|haven't|cannot|can't|can\s+not|could\s+not|couldn't|failed\s+to|unable\s+to)\s+(?:yet\s+)?(?:been\s+|be\s+)?(?:open(?:ed)?|launch(?:ed)?|capture(?:d)?|upload(?:ed)?|attach(?:ed)?|regrant(?:ed)?|grant(?:ed)?|authoriz(?:e|ed)|recover(?:ed)?|reconnect(?:ed)?|restor(?:e|ed)|receiv(?:e|ed)|deliver(?:ed)?|ack(?:ed|nowledged)?|settle(?:d)?|log\s*out|logged\s*out|revok(?:e|ed)|clear(?:ed)?|releas(?:e|ed)|clean(?:ed)?|reopen(?:ed)?|reboot(?:ed)?|accept(?:ed)?)\b/i,
   /\b(?:zero|0)\s+(?:photos?|attachments?|records?|receipts?|deliveries|notifications?)\b/i,
+  /\b(?:with\s+duplicates?|duplicates?\s+(?:detected|found|observed|created|present|occurred|recorded)|duplicated\s+(?:order|task|event|record|entry|submission|replay|state)|(?:has|have|contains?)\s+duplicates?)\b/i,
+  /(?:出現|有|偵測到|產生|發現|存在|發生)重複(?:資料|紀錄|記錄|訂單|任務|事件|回放|入庫)?|重複(?:入庫|建立|寫入|回放)/,
+  /\b(?:customer|production|existing|real)\s+(?:data|records?|orders?|dispatch|customers?)\b(?:\s+\w+){0,3}\s+(?:was\s+|were\s+|has\s+been\s+|have\s+been\s+|is\s+|are\s+)?(?:deleted|removed|wiped|cleared|purged|corrupted|modified|altered|changed|affected|impacted|overwritten|lost|touched|damaged)\b/i,
+  /\b(?:deleted|removed|wiped|corrupted|modified|altered|affected|impacted|damaged)\s+(?:existing\s+)?(?:customer|production|real)\s+(?:data|records?|orders?|dispatch)\b/i,
+  /(?:既有)?(?:客戶資料|正式資料|正式派單)(?:被|已|遭)?(?:刪除|清除|移除|修改|變更|影響|異動|覆寫|遺失|毀損)/,
+  /(?:刪除|清除|移除|修改|變更|影響|異動|覆寫|毀損)(?:了)?(?:既有)?(?:客戶資料|正式資料|正式派單)/,
 ];
 
 const CLEANUP_STILL_ACTIVE_NEGATIVE_PATTERNS: readonly RegExp[] = [
@@ -2301,7 +2553,7 @@ const NON_CLEANUP_INACTIVE_SESSION_NEGATIVE_PATTERNS: readonly RegExp[] = [
 function stripSafeDomainNonNegativePhrases(text: string): string {
   return text
     .replace(
-      /無重複(?:資料)?|未重複|沒有重複|\bno\s+duplicates?\b|\bwithout\s+duplicates?\b/gi,
+      /無重複(?:資料)?|未重複|沒有重複|\bno\s+duplicates?\b|\bwithout\s+duplicates?\b|\b(?:zero|0)\s+duplicates?\b|零重複/gi,
       " ",
     )
     .replace(
@@ -2943,6 +3195,44 @@ function isValidPhotoEntry(entry: unknown): boolean {
   return true;
 }
 
+interface ExtractedProofRequirementsSummary {
+  present: boolean;
+  minPhotoCount: number | null;
+  signoffRequired: boolean | null;
+  expenseProofRequired: boolean | null;
+}
+
+function emptyProofRequirements(): ExtractedProofRequirementsSummary {
+  return {
+    present: false,
+    minPhotoCount: null,
+    signoffRequired: null,
+    expenseProofRequired: null,
+  };
+}
+
+function mergeProofRequirements(
+  reqs: ReadonlyArray<ExtractedProofRequirementsSummary>,
+): ExtractedProofRequirementsSummary {
+  const out = emptyProofRequirements();
+  for (const r of reqs) {
+    if (!r.present) {
+      continue;
+    }
+    out.present = true;
+    if (out.minPhotoCount === null && r.minPhotoCount !== null) {
+      out.minPhotoCount = r.minPhotoCount;
+    }
+    if (out.signoffRequired === null && r.signoffRequired !== null) {
+      out.signoffRequired = r.signoffRequired;
+    }
+    if (out.expenseProofRequired === null && r.expenseProofRequired !== null) {
+      out.expenseProofRequired = r.expenseProofRequired;
+    }
+  }
+  return out;
+}
+
 interface ExtractedProofPhotoArtifacts {
   photoRefs: Set<string>;
   photoHashes: Set<string>;
@@ -2952,6 +3242,9 @@ interface ExtractedProofPhotoArtifacts {
   expenseItems: Map<string, number>;
   expenseAttachmentIds: Set<string>;
   hasExpenseItemsField: boolean;
+  hasProofObject: boolean;
+  hasOrderObject: boolean;
+  proofRequirements: ExtractedProofRequirementsSummary;
 }
 
 function addPhotoRefHashPair(
@@ -3041,6 +3334,9 @@ function extractProofPhotoArtifacts(
     expenseItems: new Map<string, number>(),
     expenseAttachmentIds: new Set<string>(),
     hasExpenseItemsField: false,
+    hasProofObject: false,
+    hasOrderObject: false,
+    proofRequirements: emptyProofRequirements(),
   };
   let target: unknown = value;
   if (typeof value === "string") {
@@ -3064,14 +3360,62 @@ function extractProofPhotoArtifacts(
   if (!isRecord(target)) {
     return out;
   }
-  const orderObj = isRecord(target.task)
-    ? target.task
-    : isRecord(target.order)
-      ? target.order
-      : target;
-  const containers = orderObj !== target ? [orderObj, target] : [target];
+  out.hasOrderObject =
+    isRecord(target.order) ||
+    "orderDomain" in target ||
+    "order_domain" in target ||
+    "proofRequirements" in target ||
+    "proof_requirements" in target;
+  const containers: Record<string, unknown>[] = [];
+  if (isRecord(target.task)) {
+    containers.push(target.task);
+  }
+  if (isRecord(target.order)) {
+    containers.push(target.order);
+  }
+  if (!containers.includes(target)) {
+    containers.push(target);
+  }
   for (const container of containers) {
+    const rawReq = container.proofRequirements ?? container.proof_requirements;
+    if (isRecord(rawReq)) {
+      out.proofRequirements.present = true;
+      const rawMinPhoto = rawReq.minPhotoCount ?? rawReq.min_photo_count;
+      if (
+        typeof rawMinPhoto === "number" &&
+        Number.isInteger(rawMinPhoto) &&
+        rawMinPhoto >= 0 &&
+        out.proofRequirements.minPhotoCount === null
+      ) {
+        out.proofRequirements.minPhotoCount = rawMinPhoto;
+      }
+      const rawSignoff = rawReq.signoffRequired ?? rawReq.signoff_required;
+      if (
+        typeof rawSignoff === "boolean" &&
+        out.proofRequirements.signoffRequired === null
+      ) {
+        out.proofRequirements.signoffRequired = rawSignoff;
+      }
+      const rawExpenseReq =
+        rawReq.expenseProofRequired ?? rawReq.expense_proof_required;
+      if (
+        typeof rawExpenseReq === "boolean" &&
+        out.proofRequirements.expenseProofRequired === null
+      ) {
+        out.proofRequirements.expenseProofRequired = rawExpenseReq;
+      }
+    }
     const proofObj = isRecord(container.proof) ? container.proof : null;
+    if (
+      proofObj ||
+      Array.isArray(container.photos) ||
+      Array.isArray(container.expenseItems) ||
+      Array.isArray(container.expense_items) ||
+      typeof container.signatureId === "string" ||
+      typeof container.signature_id === "string"
+    ) {
+      out.hasProofObject = true;
+    }
     const sources = proofObj ? [proofObj, container] : [container];
     for (const src of sources) {
       for (const arrKey of [
@@ -3259,6 +3603,9 @@ type ComparableProofArtifacts = Pick<
   | "hasExplicitNullSignature"
   | "expenseItems"
   | "hasExpenseItemsField"
+  | "hasProofObject"
+  | "hasOrderObject"
+  | "proofRequirements"
 >;
 
 function proofArtifactsConflict(
@@ -3315,6 +3662,62 @@ function proofArtifactsConflict(
     !numberMapsEqual(a.expenseItems, b.expenseItems)
   ) {
     return true;
+  }
+  if (a.hasProofObject && b.hasProofObject) {
+    if (a.signatureIds.size > 0 !== b.signatureIds.size > 0) {
+      return true;
+    }
+    if (a.expenseItems.size > 0 !== b.expenseItems.size > 0) {
+      return true;
+    }
+  }
+  if (
+    a.hasOrderObject &&
+    b.hasOrderObject &&
+    a.proofRequirements.present !== b.proofRequirements.present
+  ) {
+    return true;
+  }
+  if (a.proofRequirements.present && b.proofRequirements.present) {
+    if (
+      a.proofRequirements.minPhotoCount !== b.proofRequirements.minPhotoCount ||
+      a.proofRequirements.signoffRequired !==
+        b.proofRequirements.signoffRequired ||
+      a.proofRequirements.expenseProofRequired !==
+        b.proofRequirements.expenseProofRequired
+    ) {
+      return true;
+    }
+  }
+  for (const [reqSrc, proofSrc] of [
+    [a, b],
+    [b, a],
+  ] as const) {
+    if (reqSrc.proofRequirements.present && proofSrc.hasProofObject) {
+      const photoCount = Math.max(
+        proofSrc.photoRefs.size,
+        proofSrc.photoHashes.size,
+      );
+      if (
+        reqSrc.proofRequirements.minPhotoCount !== null &&
+        reqSrc.proofRequirements.minPhotoCount > 0 &&
+        photoCount < reqSrc.proofRequirements.minPhotoCount
+      ) {
+        return true;
+      }
+      if (
+        reqSrc.proofRequirements.signoffRequired === true &&
+        proofSrc.signatureIds.size === 0
+      ) {
+        return true;
+      }
+      if (
+        reqSrc.proofRequirements.expenseProofRequired === true &&
+        proofSrc.expenseItems.size === 0
+      ) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -5495,6 +5898,7 @@ function inspectStructuredPayloadObject(
         devWindowEndUs,
         isolatedSosRecipientRef: ctx.isolatedSosRecipientRef,
         metaTsUs,
+        expectedBindingMeta,
         pushError: (code, gate, fieldPath, message) => {
           embeddedDetailErrors.push({ code, gate, path: fieldPath, message });
         },
@@ -6542,7 +6946,8 @@ function inspectStructuredPayloadObject(
       camelKey: string,
       snakeKey: string,
       errCode: string,
-    ): { value: string | null; error: string | null } => {
+      allowNullNonReceipt: boolean,
+    ): { value: string | null; hasNull: boolean; error: string | null } => {
       const nonNullRefs: string[] = [];
       let hasNullNonReceipt = false;
       for (const container of sosContainers) {
@@ -6558,30 +6963,31 @@ function inspectStructuredPayloadObject(
           hasSnake &&
           container[camelKey] !== container[snakeKey]
         ) {
-          return { value: null, error: errCode };
+          return { value: null, hasNull: false, error: errCode };
         }
         const rawVal = hasCamel ? container[camelKey] : container[snakeKey];
         if (rawVal === null) {
-          if (container === receiptObj) {
-            return { value: null, error: errCode };
+          if (container === receiptObj || !allowNullNonReceipt) {
+            return { value: null, hasNull: true, error: errCode };
           }
           hasNullNonReceipt = true;
           continue;
         }
         if (!isValidReferenceId(rawVal, { allowSyntheticTaskPrefix: true })) {
-          return { value: null, error: errCode };
+          return { value: null, hasNull: hasNullNonReceipt, error: errCode };
         }
         nonNullRefs.push(rawVal.trim());
       }
       if (hasNullNonReceipt && nonNullRefs.length > 0) {
-        return { value: null, error: errCode };
+        return { value: null, hasNull: true, error: errCode };
       }
       const distinct = new Set(nonNullRefs);
       if (distinct.size > 1) {
-        return { value: null, error: errCode };
+        return { value: null, hasNull: hasNullNonReceipt, error: errCode };
       }
       return {
         value: distinct.size === 1 ? Array.from(distinct)[0]! : null,
+        hasNull: hasNullNonReceipt,
         error: null,
       };
     };
@@ -6589,15 +6995,18 @@ function inspectStructuredPayloadObject(
       "incidentId",
       "incident_id",
       "sos_incident_id_mismatch",
+      true,
     );
     if (incidentRes.error !== null) {
       return incidentRes.error;
     }
     let canonicalIncidentId = incidentRes.value;
+    const hasNullIncidentId = incidentRes.hasNull;
     const eventNoRes = validateOptionalSosCorrelationRef(
       "eventNo",
       "event_no",
       "sos_event_no_mismatch",
+      false,
     );
     if (eventNoRes.error !== null) {
       return eventNoRes.error;
@@ -6874,8 +7283,29 @@ function inspectStructuredPayloadObject(
       if (!("clientEventId" in ev || "client_event_id" in ev)) {
         return "sos_client_event_id_mismatch";
       }
-      if (!("eventNo" in ev || "event_no" in ev)) {
+      if (
+        !(
+          ("eventNo" in ev && ev.eventNo !== undefined) ||
+          ("event_no" in ev && ev.event_no !== undefined)
+        ) ||
+        canonicalEventNo === null
+      ) {
         return "sos_event_no_mismatch";
+      }
+      if (field === "observed_server_or_recipient") {
+        const hasEvInc =
+          ("incidentId" in ev && ev.incidentId !== undefined) ||
+          ("incident_id" in ev && ev.incident_id !== undefined);
+        const rawEvInc =
+          "incidentId" in ev && ev.incidentId !== undefined
+            ? ev.incidentId
+            : ev.incident_id;
+        if (
+          !hasEvInc ||
+          !isValidReferenceId(rawEvInc, { allowSyntheticTaskPrefix: true })
+        ) {
+          return "sos_incident_id_mismatch";
+        }
       }
       if (!("offlineAtTrigger" in ev || "offline_at_trigger" in ev)) {
         return "sos_not_offline_at_trigger";
@@ -7388,8 +7818,9 @@ function inspectStructuredPayloadObject(
             }
             const trimmedInc = rawInc.trim();
             if (
-              canonicalIncidentId !== null &&
-              trimmedInc !== canonicalIncidentId
+              hasNullIncidentId ||
+              (canonicalIncidentId !== null &&
+                trimmedInc !== canonicalIncidentId)
             ) {
               return "sos_incident_id_mismatch";
             }
@@ -7415,6 +7846,27 @@ function inspectStructuredPayloadObject(
           }
         }
         if (evType === "incident_created") {
+          if (
+            hasOfficialSosEventMetadata &&
+            field === "observed_server_or_recipient"
+          ) {
+            const icInc =
+              nestedPayload?.incidentId ?? nestedPayload?.incident_id;
+            const icEvNo = nestedPayload?.eventNo ?? nestedPayload?.event_no;
+            if (
+              !isValidReferenceId(icInc, { allowSyntheticTaskPrefix: true }) ||
+              (canonicalIncidentId !== null &&
+                icInc.trim() !== canonicalIncidentId)
+            ) {
+              return "sos_incident_id_mismatch";
+            }
+            if (
+              !isValidReferenceId(icEvNo, { allowSyntheticTaskPrefix: true }) ||
+              (canonicalEventNo !== null && icEvNo.trim() !== canonicalEventNo)
+            ) {
+              return "sos_event_no_mismatch";
+            }
+          }
           if (
             (srvRecvUs !== null && occUs < srvRecvUs) ||
             (sosTimeline?.ingestedUs != null &&
@@ -7584,7 +8036,6 @@ function inspectStructuredPayloadObject(
       }
       if (
         field === "observed_server_or_recipient" &&
-        canonicalIncidentId !== null &&
         hasOfficialSosEventMetadata &&
         !seenLifecycleStages.has("incident_created")
       ) {
@@ -8587,21 +9038,16 @@ function redactDriverEvidenceTextInternal(
     FORBIDDEN_TAIWAN_LANDLINE_INLINE_GLOBAL_REGEX,
     "[REDACTED_PHONE]",
   );
-  result = result.replace(
-    FORBIDDEN_LABELED_DEVICE_SECRET_ARRAY_GLOBAL_REGEX,
-    (_m, prefix: string, _val: string, suffix: string) =>
-      `${prefix}"[REDACTED]"${suffix}`,
-  );
-  result = result.replace(
-    FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_GLOBAL_REGEX,
-    (_m, prefix: string, _val: string, suffix: string) =>
-      `${prefix}[REDACTED]${suffix}`,
-  );
-  result = result.replace(
-    FORBIDDEN_CJK_LABELED_SECRET_QUOTED_GLOBAL_REGEX,
-    (_m, prefix: string, _val: string, suffix: string) =>
-      `${prefix}[REDACTED]${suffix}`,
-  );
+  const arraySecretSpans = findArrayLabeledSecretSpans(result);
+  for (let i = arraySecretSpans.length - 1; i >= 0; i -= 1) {
+    const span = arraySecretSpans[i]!;
+    result = `${result.slice(0, span.start)}"[REDACTED]"${result.slice(span.end)}`;
+  }
+  const quotedSecretSpans = findQuotedLabeledSecretSpans(result);
+  for (let i = quotedSecretSpans.length - 1; i >= 0; i -= 1) {
+    const span = quotedSecretSpans[i]!;
+    result = `${result.slice(0, span.start)}[REDACTED]${result.slice(span.end)}`;
+  }
   const unquotedSecretSpans = findUnquotedLabeledSecretSpans(result);
   for (let i = unquotedSecretSpans.length - 1; i >= 0; i -= 1) {
     const span = unquotedSecretSpans[i]!;
@@ -8706,18 +9152,6 @@ function scanStringForLeaks(
     [FORBIDDEN_EXPO_PUSH_REGEX, "expo_push_token"],
     [FORBIDDEN_FCM_TOKEN_REGEX, "fcm_push_token"],
     [FORBIDDEN_APPLE_UDID_REGEX, "apple_udid"],
-    [
-      FORBIDDEN_LABELED_DEVICE_SECRET_ARRAY_REGEX,
-      "labeled_device_or_auth_secret",
-    ],
-    [
-      FORBIDDEN_LABELED_DEVICE_SECRET_QUOTED_REGEX,
-      "labeled_device_or_auth_secret",
-    ],
-    [
-      FORBIDDEN_CJK_LABELED_SECRET_QUOTED_REGEX,
-      "labeled_device_or_auth_secret",
-    ],
     [FORBIDDEN_E164_PHONE_REGEX, "e164_phone"],
     [FORBIDDEN_TAIWAN_MOBILE_INLINE_REGEX, "taiwan_mobile_phone"],
     [FORBIDDEN_TAIWAN_LANDLINE_INLINE_REGEX, "taiwan_landline_phone"],
@@ -8740,7 +9174,11 @@ function scanStringForLeaks(
       });
     }
   }
-  if (findUnquotedLabeledSecretSpans(text).length > 0) {
+  if (
+    findArrayLabeledSecretSpans(text).length > 0 ||
+    findQuotedLabeledSecretSpans(text).length > 0 ||
+    findUnquotedLabeledSecretSpans(text).length > 0
+  ) {
     findings.push({
       code: "SENSITIVE_DATA_LEAK",
       path: fieldPath,
@@ -9118,6 +9556,19 @@ interface ScenarioDetailValidationContext {
   devWindowEndUs: bigint | null;
   isolatedSosRecipientRef: string;
   metaTsUs?: bigint | null | undefined;
+  expectedBindingMeta?:
+    | {
+        platform: NativePlatform;
+        deviceAlias: string;
+        scenario: LifecycleScenarioName;
+        sourceSha: string | null;
+        observedRuntimeSha: string | null;
+        os: string;
+        buildReceiptRef: string;
+        syntheticTaskEventRef: string;
+        liveCandidateSha: string | null;
+      }
+    | undefined;
   pushError: (
     code: string,
     gate: OriginalAcceptanceKey | "bundle",
@@ -9141,10 +9592,63 @@ function validateScenarioDetail(
     devWindowEndUs,
     isolatedSosRecipientRef,
     metaTsUs = null,
+    expectedBindingMeta,
     pushError,
   } = ctx;
   let pushEventId: string | null = null;
   let sosEventId: string | null = null;
+
+  const sharedDetailKey = SCENARIO_DETAIL_KEY_MAP[scenarioName];
+  const sharedDetailObj = isRecord(rawContainer[sharedDetailKey])
+    ? rawContainer[sharedDetailKey]
+    : null;
+  if (sharedDetailObj) {
+    const detailTargets: Record<string, unknown>[] = [sharedDetailObj];
+    if (scenarioName === "permissions_denied_and_regranted") {
+      for (const perm of REQUIRED_PERMISSIONS) {
+        if (isRecord(sharedDetailObj[perm])) {
+          detailTargets.push(sharedDetailObj[perm]);
+        }
+      }
+    }
+    for (const dTarget of detailTargets) {
+      if (expectedBindingMeta) {
+        const metaMismatch = findScenarioBindingMetadataMismatch(
+          dTarget,
+          expectedBindingMeta,
+        );
+        if (metaMismatch !== null) {
+          pushError(
+            "SCENARIO_DETAIL_METADATA_MISMATCH",
+            "background_offline_sos_evidence",
+            `${sPath}.${sharedDetailKey}`,
+            `Scenario ${compositeKey} ${sharedDetailKey} has mismatched metadata (${metaMismatch}).`,
+          );
+        }
+      }
+      const objFlagIssue = inspectNegativeOrNonPhysicalObjectFlags(dTarget, {
+        checkStatus: true,
+        checkOutcome: true,
+      });
+      if (objFlagIssue !== null) {
+        pushError(
+          "SCENARIO_DETAIL_NEGATIVE_FLAG",
+          "background_offline_sos_evidence",
+          `${sPath}.${sharedDetailKey}`,
+          `Scenario ${compositeKey} ${sharedDetailKey} reports negative or non-physical flag (${objFlagIssue}).`,
+        );
+      }
+      const detailFlagIssue = inspectNegativeScenarioDetailFlags(dTarget);
+      if (detailFlagIssue !== null) {
+        pushError(
+          "SCENARIO_DETAIL_NEGATIVE_FLAG",
+          "background_offline_sos_evidence",
+          `${sPath}.${sharedDetailKey}`,
+          `Scenario ${compositeKey} ${sharedDetailKey} reports contradictory detail flag (${detailFlagIssue}).`,
+        );
+      }
+    }
+  }
 
   switch (scenarioName) {
     case "permissions_denied_and_regranted": {
@@ -9429,23 +9933,42 @@ function validateScenarioDetail(
           `Scenario ${compositeKey} must correlate push_event_id across server event and physical device receipt.`,
         );
       } else {
-        if (
-          "delivery_status" in detail &&
-          detail.delivery_status !== undefined
-        ) {
-          const normDs =
-            typeof detail.delivery_status === "string"
-              ? detail.delivery_status.trim().toLowerCase()
+        for (const dsKey of ["delivery_status", "deliveryStatus"] as const) {
+          if (dsKey in detail && detail[dsKey] !== undefined) {
+            const normDs =
+              typeof detail[dsKey] === "string"
+                ? detail[dsKey].trim().toLowerCase()
+                : "";
+            if (
+              !normDs ||
+              (!VALID_PUSH_READBACK_STATUSES.has(normDs) &&
+                normDs !== "received")
+            ) {
+              pushError(
+                "INCOMPLETE_PUSH_EVIDENCE",
+                "background_offline_sos_evidence",
+                `${sPath}.push_detail.${dsKey}`,
+                `Scenario ${compositeKey} push_detail.${dsKey} indicates push was not delivered.`,
+              );
+            }
+          }
+        }
+        if ("status" in detail && detail.status !== undefined) {
+          const normStatus =
+            typeof detail.status === "string"
+              ? detail.status.trim().toLowerCase()
               : "";
           if (
-            !normDs ||
-            (!VALID_PUSH_READBACK_STATUSES.has(normDs) && normDs !== "received")
+            !normStatus ||
+            (!VALID_PUSH_READBACK_STATUSES.has(normStatus) &&
+              normStatus !== "received" &&
+              !VALID_STRUCTURED_PASS_OUTCOMES.has(normStatus))
           ) {
             pushError(
               "INCOMPLETE_PUSH_EVIDENCE",
               "background_offline_sos_evidence",
-              `${sPath}.push_detail.delivery_status`,
-              `Scenario ${compositeKey} push_detail.delivery_status indicates push was not delivered.`,
+              `${sPath}.push_detail.status`,
+              `Scenario ${compositeKey} push_detail.status indicates push was not delivered.`,
             );
           }
         }
@@ -10418,17 +10941,25 @@ export function evaluateLiveDriverEvidence(
           );
         }
       }
-      if (
-        "accountSwitched" in guardrails &&
-        guardrails.accountSwitched !== undefined &&
-        guardrails.accountSwitched !== false
-      ) {
-        pushError(
-          "BUILD_GUARDRAIL_VIOLATION",
-          "native_build_candidate",
-          "$.buildReceipt.guardrails.accountSwitched",
-          "buildReceipt.guardrails.accountSwitched must be false.",
-        );
+      const optionalGuardrailFlags: Array<[string, boolean]> = [
+        ["accountSwitched", false],
+        ["alternateIdentityUsed", false],
+        ["retryOnUnauthorizedPerformed", false],
+        ["temporaryArtifactsDeleted", true],
+      ];
+      for (const [flag, expectedVal] of optionalGuardrailFlags) {
+        if (
+          flag in guardrails &&
+          guardrails[flag] !== undefined &&
+          guardrails[flag] !== expectedVal
+        ) {
+          pushError(
+            "BUILD_GUARDRAIL_VIOLATION",
+            "native_build_candidate",
+            `$.buildReceipt.guardrails.${flag}`,
+            `buildReceipt.guardrails.${flag} must be ${String(expectedVal)}.`,
+          );
+        }
       }
     }
 
@@ -10526,17 +11057,22 @@ export function evaluateLiveDriverEvidence(
           `Build ${plat} cannot have a non-null cliFailure.`,
         );
       }
-      if (
-        "alternateIdentityUsed" in entry &&
-        entry.alternateIdentityUsed !== undefined &&
-        entry.alternateIdentityUsed !== false
-      ) {
-        pushError(
-          "BUILD_GUARDRAIL_VIOLATION",
-          "native_build_candidate",
-          `${bPath}.alternateIdentityUsed`,
-          `Build ${plat} alternateIdentityUsed must be false.`,
-        );
+      for (const entryBoolFlag of [
+        "alternateIdentityUsed",
+        "retryPerformed",
+      ] as const) {
+        if (
+          entryBoolFlag in entry &&
+          entry[entryBoolFlag] !== undefined &&
+          entry[entryBoolFlag] !== false
+        ) {
+          pushError(
+            "BUILD_GUARDRAIL_VIOLATION",
+            "native_build_candidate",
+            `${bPath}.${entryBoolFlag}`,
+            `Build ${plat} ${entryBoolFlag} must be false.`,
+          );
+        }
       }
 
       const meta = isRecord(entry.metadataComparison)
@@ -12056,6 +12592,9 @@ export function evaluateLiveDriverEvidence(
       expenseItems: Map<string, number>;
       expenseAttachmentIds: Set<string>;
       hasExpenseItemsField: boolean;
+      hasProofObject: boolean;
+      hasOrderObject: boolean;
+      proofRequirements: ExtractedProofRequirementsSummary;
       explicitNullProof: boolean;
     }>
   >();
@@ -12446,12 +12985,29 @@ export function evaluateLiveDriverEvidence(
                   trimmedObs,
                   scenarioName as LifecycleScenarioName,
                 );
+                const foreignTaskRef = findForeignTaskEventRefInText(
+                  trimmedObs,
+                  {
+                    scenario: scenarioName as LifecycleScenarioName,
+                    expectedTaskRef: taskRef,
+                    deviceAlias: scenarioDeviceAlias,
+                    isolatedSosRecipientRef,
+                    buildReceiptRef: scenarioBuildReceiptRef,
+                  },
+                );
                 if (foreignScenario !== null) {
                   pushError(
                     "CROSS_SCENARIO_OBSERVATION_MISMATCH",
                     "background_offline_sos_evidence",
                     `${sPath}.${textField}`,
                     `Scenario ${compositeKey} field ${textField} references foreign scenario "${foreignScenario}" without matching current scenario evidence.`,
+                  );
+                } else if (foreignTaskRef !== null) {
+                  pushError(
+                    "OBSERVATION_TASK_EVENT_REF_MISMATCH",
+                    "background_offline_sos_evidence",
+                    `${sPath}.${textField}`,
+                    `Scenario ${compositeKey} field ${textField} references mismatched task/event ref "${foreignTaskRef}" instead of "${taskRef}".`,
                   );
                 } else if (
                   !hasDistinguishableScenarioObservation(trimmedObs, {
@@ -12553,6 +13109,9 @@ export function evaluateLiveDriverEvidence(
                 expenseItems: new Map<string, number>(),
                 expenseAttachmentIds: new Set<string>(),
                 hasExpenseItemsField: false,
+                hasProofObject: false,
+                hasOrderObject: false,
+                proofRequirements: emptyProofRequirements(),
               };
         const proofSources = [clientProof, serverProof, detailProof];
         let hasProofSourceMismatch = proofSources.some((src) =>
@@ -12614,6 +13173,19 @@ export function evaluateLiveDriverEvidence(
         const combinedExpenseAttachmentIds = new Set<string>(
           expenseSource ? expenseSource.expenseAttachmentIds : [],
         );
+        const combinedHasProofObject =
+          clientProof.hasProofObject ||
+          serverProof.hasProofObject ||
+          detailProof.hasProofObject;
+        const combinedHasOrderObject =
+          clientProof.hasOrderObject ||
+          serverProof.hasOrderObject ||
+          detailProof.hasOrderObject;
+        const combinedProofRequirements = mergeProofRequirements([
+          clientProof.proofRequirements,
+          serverProof.proofRequirements,
+          detailProof.proofRequirements,
+        ]);
         const explicitNullProof =
           hasExplicitNullOrEmptyProof(rec.observed_client) ||
           hasExplicitNullOrEmptyProof(rec.observed_server_or_recipient);
@@ -12623,6 +13195,8 @@ export function evaluateLiveDriverEvidence(
           combinedSignatures.size > 0 ||
           combinedNullSignature ||
           expenseSource !== undefined ||
+          combinedHasProofObject ||
+          combinedProofRequirements.present ||
           explicitNullProof
         ) {
           let platProofObs = proofObsByPlatform.get(plat);
@@ -12642,6 +13216,9 @@ export function evaluateLiveDriverEvidence(
             expenseItems: combinedExpenseItems,
             expenseAttachmentIds: combinedExpenseAttachmentIds,
             hasExpenseItemsField: expenseSource !== undefined,
+            hasProofObject: combinedHasProofObject,
+            hasOrderObject: combinedHasOrderObject,
+            proofRequirements: combinedProofRequirements,
             explicitNullProof,
           });
         }
@@ -13207,6 +13784,17 @@ export function evaluateLiveDriverEvidence(
           devWindowStartUs: devInfo ? devInfo.windowStartUs : null,
           devWindowEndUs: devInfo ? devInfo.windowEndUs : null,
           isolatedSosRecipientRef,
+          expectedBindingMeta: {
+            platform: plat,
+            deviceAlias: scenarioDeviceAlias,
+            scenario: scenarioName as LifecycleScenarioName,
+            sourceSha: scenarioSourceSha,
+            observedRuntimeSha: scenarioObservedRuntimeSha,
+            os: scenarioOs,
+            buildReceiptRef: scenarioBuildReceiptRef,
+            syntheticTaskEventRef: taskRef,
+            liveCandidateSha,
+          },
           pushError,
         },
       );
@@ -13794,6 +14382,21 @@ export function evaluateLiveDriverEvidence(
               ) {
                 mismatches.push("observed_server_or_recipient_cross_platform");
               }
+              if (
+                findForeignTaskEventRefInText(
+                  parsedArtifact.observed_server_or_recipient.trim(),
+                  {
+                    scenario: ref.scenario,
+                    expectedTaskRef: ref.syntheticTaskEventRef,
+                    deviceAlias: ref.deviceAlias,
+                    isolatedSosRecipientRef:
+                      ref.isolatedSosRecipientRef ?? isolatedSosRecipientRef,
+                    buildReceiptRef: ref.buildReceiptRef,
+                  },
+                ) !== null
+              ) {
+                mismatches.push("observed_server_or_recipient_ref_mismatch");
+              }
             }
             if (parsedArtifact.observed_client !== undefined) {
               if (
@@ -13884,6 +14487,21 @@ export function evaluateLiveDriverEvidence(
                 ) {
                   mismatches.push("observed_client_cross_platform");
                 }
+                if (
+                  findForeignTaskEventRefInText(
+                    parsedArtifact.observed_client.trim(),
+                    {
+                      scenario: ref.scenario,
+                      expectedTaskRef: ref.syntheticTaskEventRef,
+                      deviceAlias: ref.deviceAlias,
+                      isolatedSosRecipientRef:
+                        ref.isolatedSosRecipientRef ?? isolatedSosRecipientRef,
+                      buildReceiptRef: ref.buildReceiptRef,
+                    },
+                  ) !== null
+                ) {
+                  mismatches.push("observed_client_ref_mismatch");
+                }
               }
             }
             if (parsedArtifact.cleanup !== undefined) {
@@ -13962,6 +14580,17 @@ export function evaluateLiveDriverEvidence(
                 devWindowStartUs: ref.deviceWindowStartUs,
                 devWindowEndUs: ref.deviceWindowEndUs,
                 isolatedSosRecipientRef,
+                expectedBindingMeta: {
+                  platform: ref.platform,
+                  deviceAlias: ref.deviceAlias,
+                  scenario: ref.scenario,
+                  sourceSha: ref.sourceSha,
+                  observedRuntimeSha: ref.observedRuntimeSha,
+                  os: ref.os,
+                  buildReceiptRef: ref.buildReceiptRef,
+                  syntheticTaskEventRef: ref.syntheticTaskEventRef,
+                  liveCandidateSha,
+                },
                 pushError: (code, gate, fieldPath, message) => {
                   detailErrors.push({ code, gate, path: fieldPath, message });
                 },
@@ -14151,6 +14780,8 @@ export function evaluateLiveDriverEvidence(
                     srProof.signatureIds.size > 0 ||
                     srProof.hasExplicitNullSignature ||
                     srProof.hasExpenseItemsField ||
+                    srProof.hasProofObject ||
+                    srProof.proofRequirements.present ||
                     srNullProof
                   ) {
                     let platProofObs = proofObsByPlatform.get(ref.platform);
@@ -14171,6 +14802,9 @@ export function evaluateLiveDriverEvidence(
                       expenseItems: srProof.expenseItems,
                       expenseAttachmentIds: srProof.expenseAttachmentIds,
                       hasExpenseItemsField: srProof.hasExpenseItemsField,
+                      hasProofObject: srProof.hasProofObject,
+                      hasOrderObject: srProof.hasOrderObject,
+                      proofRequirements: srProof.proofRequirements,
                       explicitNullProof: srNullProof,
                     });
                   }
@@ -14204,6 +14838,9 @@ export function evaluateLiveDriverEvidence(
                       expenseItems: attDetailProof.expenseItems,
                       expenseAttachmentIds: attDetailProof.expenseAttachmentIds,
                       hasExpenseItemsField: attDetailProof.hasExpenseItemsField,
+                      hasProofObject: attDetailProof.hasProofObject,
+                      hasOrderObject: attDetailProof.hasOrderObject,
+                      proofRequirements: attDetailProof.proofRequirements,
                       explicitNullProof: false,
                     });
                   }
