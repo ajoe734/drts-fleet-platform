@@ -45,7 +45,16 @@ let sosStorageEpoch = 0;
 let sosWriteSequence = 0;
 
 type AuthoritativeSosStorageState =
-  | { kind: "case"; serialized: string; seq: number; storageEpoch: number }
+  | {
+      kind: "case";
+      serialized: string;
+      seq: number;
+      storageEpoch: number;
+      clientEventId: string;
+      ownerDriverId: string | null;
+      sessionEpoch: number;
+      caseSnapshot: DriverSosActiveCase;
+    }
   | { kind: "deleted"; seq: number; storageEpoch: number };
 
 let latestAuthoritativeStorageState: AuthoritativeSosStorageState | null = null;
@@ -1011,6 +1020,39 @@ export function mergeStoredSosAttachments(
   };
 }
 
+export function mergeSameDriverSosCases(
+  base: DriverSosActiveCase | null,
+  incoming: DriverSosActiveCase,
+): DriverSosActiveCase {
+  if (!base || base.clientEventId !== incoming.clientEventId) {
+    return incoming;
+  }
+  let merged = mergeStoredSosAttachments(base, incoming);
+  if (!merged.receipt && base.receipt) {
+    merged = {
+      ...merged,
+      receipt: base.receipt,
+      incidentId: merged.incidentId ?? base.incidentId,
+      eventNo: merged.eventNo ?? base.eventNo,
+      syncState: "submitted",
+      lastError: null,
+    };
+  }
+  if (base.status === "false_alarm_dismissed" || base.falseAlarm?.dismissed) {
+    merged = {
+      ...merged,
+      status: "false_alarm_dismissed",
+      falseAlarm: base.falseAlarm,
+    };
+  } else if (base.status !== null) {
+    merged = applyDriverSosDutyReadback(merged, {
+      status: base.status,
+      dutyAcknowledgement: base.dutyAcknowledgement,
+    });
+  }
+  return merged;
+}
+
 async function readStoredCase(): Promise<DriverSosActiveCase | null> {
   try {
     const raw = await sosStorage.getItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY);
@@ -1179,13 +1221,23 @@ export async function markStoredDriverSosSessionLost(
     ) {
       return;
     }
-    const serialized = JSON.stringify({ ...stored, sessionLostAt: lostAt });
+    const updatedCase: DriverSosActiveCase = {
+      ...(stored as DriverSosActiveCase),
+      sessionLostAt: lostAt,
+    };
+    const serialized = JSON.stringify(updatedCase);
     const mySeq = ++sosWriteSequence;
     latestAuthoritativeStorageState = {
       kind: "case",
       serialized,
       seq: mySeq,
       storageEpoch: sosStorageEpoch,
+      clientEventId: updatedCase.clientEventId,
+      ownerDriverId: normalizeOwnerDriverId(
+        updatedCase.ownerDriverId ?? updatedCase.driverId,
+      ),
+      sessionEpoch: activeSosSessionEpoch,
+      caseSnapshot: updatedCase,
     };
     await sosStorage.setItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY, serialized);
     if (
@@ -1255,24 +1307,78 @@ export async function saveDriverSosActiveCase(
     return false;
   }
 
-  const serialized = JSON.stringify(
-    mergeStoredSosAttachments(compatibleStored, activeCase),
-  );
+  let mergedCase = mergeSameDriverSosCases(compatibleStored, activeCase);
+  if (
+    latestAuthoritativeStorageState?.kind === "case" &&
+    latestAuthoritativeStorageState.storageEpoch === startStorageEpoch &&
+    latestAuthoritativeStorageState.clientEventId === activeCase.clientEventId &&
+    (latestAuthoritativeStorageState.ownerDriverId === null ||
+      nextOwner === null ||
+      latestAuthoritativeStorageState.ownerDriverId === nextOwner)
+  ) {
+    mergedCase = mergeSameDriverSosCases(
+      latestAuthoritativeStorageState.caseSnapshot,
+      mergedCase,
+    );
+  }
+
+  const serialized = JSON.stringify(mergedCase);
   const mySeq = ++sosWriteSequence;
+  const resolvedOwner = normalizeOwnerDriverId(
+    mergedCase.ownerDriverId ?? mergedCase.driverId,
+  );
   latestAuthoritativeStorageState = {
     kind: "case",
     serialized,
     seq: mySeq,
     storageEpoch: sosStorageEpoch,
+    clientEventId: mergedCase.clientEventId,
+    ownerDriverId: resolvedOwner,
+    sessionEpoch: activeSosSessionEpoch,
+    caseSnapshot: mergedCase,
   };
   await sosStorage.setItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY, serialized);
-  if (
-    mySeq !== sosWriteSequence ||
+  const authorityChanged =
     sosStorageEpoch !== startStorageEpoch ||
     explicitLogoutGeneration !== startLogoutGen ||
     (!scope?.allowSessionEndedKeep &&
-      activeSosSessionEpoch !== startSessionEpoch)
-  ) {
+      activeSosSessionEpoch !== startSessionEpoch);
+  if (authorityChanged) {
+    await reconcileStoredSosCase();
+    return false;
+  }
+  if (mySeq !== sosWriteSequence) {
+    const authoritative = latestAuthoritativeStorageState;
+    if (
+      authoritative?.kind === "case" &&
+      authoritative.clientEventId === activeCase.clientEventId &&
+      (!sessionAuthorityActive ||
+        activeSosOwnerDriverId === null ||
+        resolvedOwner === null ||
+        activeSosOwnerDriverId === resolvedOwner) &&
+      (authoritative.ownerDriverId === null ||
+        resolvedOwner === null ||
+        authoritative.ownerDriverId === resolvedOwner)
+    ) {
+      const reconciledCase = mergeSameDriverSosCases(
+        authoritative.caseSnapshot,
+        mergedCase,
+      );
+      const reconciledSerialized = JSON.stringify(reconciledCase);
+      const reconciledSeq = ++sosWriteSequence;
+      latestAuthoritativeStorageState = {
+        kind: "case",
+        serialized: reconciledSerialized,
+        seq: reconciledSeq,
+        storageEpoch: sosStorageEpoch,
+        clientEventId: reconciledCase.clientEventId,
+        ownerDriverId: resolvedOwner,
+        sessionEpoch: activeSosSessionEpoch,
+        caseSnapshot: reconciledCase,
+      };
+      await reconcileStoredSosCase();
+      return true;
+    }
     await reconcileStoredSosCase();
     return false;
   }

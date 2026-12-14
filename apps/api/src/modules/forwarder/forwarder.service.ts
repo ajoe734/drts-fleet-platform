@@ -109,6 +109,29 @@ export class ForwarderService implements OnModuleInit {
   // mutate+persist+commit section.
   private readonly orderLocks = new Map<string, Promise<void>>();
 
+  private readonly orderOfferEpochs = new Map<string, number>();
+
+  private readonly inFlightDriverAcceptRelays = new Map<
+    string,
+    {
+      offerEpoch: number;
+      requestId: string;
+      promise: Promise<{
+        status: ForwardedOrderStatus;
+        acceptedDriverId: string | null;
+      }>;
+    }
+  >();
+
+  private readonly orderAcceptRequestIds = new Map<
+    string,
+    {
+      offerEpoch: number;
+      driverId: string;
+      requestId: string;
+    }
+  >();
+
   constructor(
     private readonly regulatoryRegistryService: RegulatoryRegistryService,
     private readonly auditNotificationService: AuditNotificationService,
@@ -775,6 +798,8 @@ export class ForwarderService implements OnModuleInit {
               )
             : this.regulatoryRegistryService.getEligibleCandidates(
                 serviceBucket,
+                null,
+                { platformCode: canonical.platformCode },
               )
         )
           .map((candidate) => candidate.driverId)
@@ -819,6 +844,13 @@ export class ForwarderService implements OnModuleInit {
       draft.status = "broadcasted";
       draft.acceptedDriverId = null;
       draft.candidateDriverIds = [...candidateDriverIds];
+      if (canonical.status === "sync_failed") {
+        draft.lastSyncError = null;
+        draft.manualFallback = {
+          ...draft.manualFallback,
+          required: false,
+        };
+      }
       draft.updatedAt = new Date().toISOString();
       const adapterHealth = this.updateAdapterHealth(
         draft.platformCode,
@@ -832,6 +864,11 @@ export class ForwarderService implements OnModuleInit {
         "broadcast_forwarded_order",
         requestId,
       );
+      this.orderOfferEpochs.set(
+        committed.mirrorOrderId,
+        (this.orderOfferEpochs.get(committed.mirrorOrderId) ?? 0) + 1,
+      );
+      this.orderAcceptRequestIds.delete(committed.mirrorOrderId);
       this.recordAudit(
         {
           actorId: null,
@@ -857,6 +894,16 @@ export class ForwarderService implements OnModuleInit {
     });
   }
 
+  getCanonicalAcceptRequestId(orderId: string, driverId: string): string | null {
+    const entry = this.orderAcceptRequestIds.get(orderId);
+    if (!entry) return null;
+    const currentEpoch = this.orderOfferEpochs.get(orderId) ?? 0;
+    if (entry.offerEpoch !== currentEpoch || entry.driverId !== driverId) {
+      return null;
+    }
+    return entry.requestId;
+  }
+
   async relayDriverAccept(
     orderId: string,
     command: RelayDriverAcceptCommand,
@@ -874,262 +921,274 @@ export class ForwarderService implements OnModuleInit {
         },
       );
     }
-    const operatorContext =
-      this.extractForwardedOperatorContext(forwardedOrder);
-    if (
-      operatorContext.hasOperatorContext &&
-      typeof this.regulatoryRegistryService
-        .evaluateVehicleOperatorExclusivity === "function"
-    ) {
-      if (operatorContext.operatingAuthorizationId) {
-        await this.regulatoryRegistryService.prepareOperatingAuthorizationOperator?.(
-          operatorContext.operatingAuthorizationId,
+    const currentOfferEpoch = this.orderOfferEpochs.get(orderId) ?? 0;
+    const relayKey = `${orderId}::${command.driverId}`;
+    const existingRelay = this.inFlightDriverAcceptRelays.get(relayKey);
+    if (existingRelay && existingRelay.offerEpoch === currentOfferEpoch) {
+      return existingRelay.promise;
+    }
+
+    const effectiveRequestId = requestId?.trim() || randomUUID();
+    const relayPromise = (async () => {
+      const operatorContext =
+        this.extractForwardedOperatorContext(forwardedOrder);
+      if (
+        operatorContext.hasOperatorContext &&
+        typeof this.regulatoryRegistryService
+          .evaluateVehicleOperatorExclusivity === "function"
+      ) {
+        if (operatorContext.operatingAuthorizationId) {
+          await this.regulatoryRegistryService.prepareOperatingAuthorizationOperator?.(
+            operatorContext.operatingAuthorizationId,
+          );
+        }
+        const pairedVehicles =
+          typeof this.regulatoryRegistryService.listSupplyPairs === "function"
+            ? this.regulatoryRegistryService
+                .listSupplyPairs()
+                .filter((pair) => pair.driverId === command.driverId)
+            : [];
+        for (const pair of pairedVehicles) {
+          const decision =
+            this.regulatoryRegistryService.evaluateVehicleOperatorExclusivity(
+              pair.vehicleId,
+              {
+                requestingOperatorId: operatorContext.requestingOperatorId,
+                operatingAuthorizationId:
+                  operatorContext.operatingAuthorizationId,
+                auditRefusal: true,
+                ...(effectiveRequestId ? { requestId: effectiveRequestId } : {}),
+              },
+            );
+          if (!decision.allowed) {
+            throw new ApiRequestError(
+              HttpStatus.CONFLICT,
+              decision.reasonCode === "exclusivity_other_operator"
+                ? "FORWARDER_VEHICLE_EXCLUSIVITY_OTHER_OPERATOR"
+                : "FORWARDER_VEHICLE_EXCLUSIVITY_OPERATOR_UNBOUND",
+              decision.reasonCode === "exclusivity_other_operator"
+                ? "Driver paired vehicle is exclusively bound to another operator."
+                : "Driver paired vehicle exclusivity declaration is not yet bound to an operator ID.",
+              {
+                orderId,
+                driverId: command.driverId,
+                vehicleId: pair.vehicleId,
+                reasonCode: decision.reasonCode,
+                reasonCodes: decision.reasonCode ? [decision.reasonCode] : [],
+                requestingOperatorId: decision.requestingOperatorId,
+                boundOperatorId: decision.boundOperatorId,
+                evaluatedAt: decision.evaluatedAt,
+              },
+            );
+          }
+        }
+      }
+      if (!forwardedOrder.candidateDriverIds.includes(command.driverId)) {
+        throw new ApiRequestError(
+          HttpStatus.BAD_REQUEST,
+          "FORWARDER_DRIVER_NOT_ELIGIBLE",
+          "Driver is not part of the local forwarded candidate set.",
+          {
+            orderId,
+            driverId: command.driverId,
+          },
         );
       }
-      const pairedVehicles =
-        typeof this.regulatoryRegistryService.listSupplyPairs === "function"
-          ? this.regulatoryRegistryService
-              .listSupplyPairs()
-              .filter((pair) => pair.driverId === command.driverId)
-          : [];
-      for (const pair of pairedVehicles) {
-        const decision =
-          this.regulatoryRegistryService.evaluateVehicleOperatorExclusivity(
-            pair.vehicleId,
+
+      const adapter = this.findAdapter(forwardedOrder.platformCode);
+      if (!adapter) {
+        return this.withLock(orderId, async () => {
+          const fresh = this.requireOrder(orderId);
+          if (
+            fresh.status !== "broadcasted" ||
+            !fresh.candidateDriverIds.includes(command.driverId)
+          ) {
+            return {
+              status: fresh.status,
+              acceptedDriverId: fresh.acceptedDriverId,
+            };
+          }
+          const draft = this.cloneOrder(fresh);
+          const { order: failedOrder, persisted } = await this.markSyncFailed(
+            draft,
             {
-              requestingOperatorId: operatorContext.requestingOperatorId,
-              operatingAuthorizationId:
-                operatorContext.operatingAuthorizationId,
-              auditRefusal: true,
-              ...(requestId ? { requestId } : {}),
+              errorCode: "FORWARDER_ADAPTER_UNAVAILABLE",
+              errorMessage:
+                "No forwarder adapter is registered for the platform accept relay.",
+              retryable: false,
+              manualFallbackReason:
+                "Dispatch must confirm the final platform state manually before re-offer.",
             },
+            effectiveRequestId,
+            command.driverId,
           );
-        if (!decision.allowed) {
           throw new ApiRequestError(
-            HttpStatus.CONFLICT,
-            decision.reasonCode === "exclusivity_other_operator"
-              ? "FORWARDER_VEHICLE_EXCLUSIVITY_OTHER_OPERATOR"
-              : "FORWARDER_VEHICLE_EXCLUSIVITY_OPERATOR_UNBOUND",
-            decision.reasonCode === "exclusivity_other_operator"
-              ? "Driver paired vehicle is exclusively bound to another operator."
-              : "Driver paired vehicle exclusivity declaration is not yet bound to an operator ID.",
+            HttpStatus.SERVICE_UNAVAILABLE,
+            "FORWARDER_ADAPTER_UNAVAILABLE",
+            "Forwarder adapter is unavailable for local accept relay.",
             {
               orderId,
-              driverId: command.driverId,
-              vehicleId: pair.vehicleId,
-              reasonCode: decision.reasonCode,
-              reasonCodes: decision.reasonCode ? [decision.reasonCode] : [],
-              requestingOperatorId: decision.requestingOperatorId,
-              boundOperatorId: decision.boundOperatorId,
-              evaluatedAt: decision.evaluatedAt,
+              platformCode: failedOrder.platformCode,
+              reconciliationJobId:
+                failedOrder.reconciliationJob?.reconciliationJobId ?? null,
+              persisted,
             },
+            true,
           );
-        }
+        });
       }
-    }
-    if (!forwardedOrder.candidateDriverIds.includes(command.driverId)) {
-      throw new ApiRequestError(
-        HttpStatus.BAD_REQUEST,
-        "FORWARDER_DRIVER_NOT_ELIGIBLE",
-        "Driver is not part of the local forwarded candidate set.",
-        {
-          orderId,
+
+      // Deliberately outside the order lock: this is a potentially slow
+      // external call and must never block other commands (in particular a
+      // native authority sync) on this same order while it is in flight. Any
+      // staleness this creates is re-checked immediately below, inside the
+      // lock, right before this relay's own mutation would be committed.
+      let adapterAcknowledged = true;
+      let adapterError: unknown = null;
+      try {
+        const adapterResult = await adapter.accept({
+          externalOrderId: forwardedOrder.externalOrderId,
           driverId: command.driverId,
-        },
-      );
-    }
+          payload: {
+            mirrorOrderId: forwardedOrder.mirrorOrderId,
+            platformCode: forwardedOrder.platformCode,
+          },
+        });
 
-    const adapter = this.findAdapter(forwardedOrder.platformCode);
-    if (!adapter) {
-      return this.withLock(orderId, async () => {
-        const fresh = this.requireOrder(orderId);
-        if (
-          fresh.status !== "broadcasted" ||
-          !fresh.candidateDriverIds.includes(command.driverId)
-        ) {
-          // A newer authoritative outcome, or a legitimate opt-out/
-          // rebroadcast that already dropped this driver from the current
-          // candidate set, landed before this relay command's own guard
-          // check was re-evaluated. Either way that outcome is canonical
-          // and must not be overwritten below.
-          return {
-            status: fresh.status,
-            acceptedDriverId: fresh.acceptedDriverId,
-          };
+        if (!adapterResult.acknowledged) {
+          throw new Error(adapterResult.detail ?? "adapter did not acknowledge");
         }
-        const draft = this.cloneOrder(fresh);
-        const { order: failedOrder, persisted } = await this.markSyncFailed(
-          draft,
-          {
-            errorCode: "FORWARDER_ADAPTER_UNAVAILABLE",
-            errorMessage:
-              "No forwarder adapter is registered for the platform accept relay.",
-            retryable: false,
-            manualFallbackReason:
-              "Dispatch must confirm the final platform state manually before re-offer.",
-          },
-          requestId,
-          command.driverId,
-        );
-        throw new ApiRequestError(
-          HttpStatus.SERVICE_UNAVAILABLE,
-          "FORWARDER_ADAPTER_UNAVAILABLE",
-          "Forwarder adapter is unavailable for local accept relay.",
-          {
-            orderId,
-            platformCode: failedOrder.platformCode,
-            reconciliationJobId:
-              failedOrder.reconciliationJob?.reconciliationJobId ?? null,
-            persisted,
-          },
-          true,
-        );
-      });
-    }
-
-    // Deliberately outside the order lock: this is a potentially slow
-    // external call and must never block other commands (in particular a
-    // native authority sync) on this same order while it is in flight. Any
-    // staleness this creates is re-checked immediately below, inside the
-    // lock, right before this relay's own mutation would be committed.
-    let adapterAcknowledged = true;
-    let adapterError: unknown = null;
-    try {
-      const adapterResult = await adapter.accept({
-        externalOrderId: forwardedOrder.externalOrderId,
-        driverId: command.driverId,
-        payload: {
-          mirrorOrderId: forwardedOrder.mirrorOrderId,
-          platformCode: forwardedOrder.platformCode,
-        },
-      });
-
-      if (!adapterResult.acknowledged) {
-        throw new Error(adapterResult.detail ?? "adapter did not acknowledge");
+      } catch (error) {
+        adapterAcknowledged = false;
+        adapterError = error;
       }
-    } catch (error) {
-      adapterAcknowledged = false;
-      adapterError = error;
-    }
 
-    if (!adapterAcknowledged) {
+      if (!adapterAcknowledged) {
+        return this.withLock(orderId, async () => {
+          const fresh = this.requireOrder(orderId);
+          if (
+            fresh.status !== "broadcasted" ||
+            !fresh.candidateDriverIds.includes(command.driverId)
+          ) {
+            return {
+              status: fresh.status,
+              acceptedDriverId: fresh.acceptedDriverId,
+            };
+          }
+
+          const errorMessage =
+            adapterError instanceof Error
+              ? adapterError.message
+              : String(adapterError);
+          const draft = this.cloneOrder(fresh);
+          const { order: failedOrder, persisted } = await this.markSyncFailed(
+            draft,
+            {
+              errorCode: "FORWARDER_ACCEPT_RELAY_FAILED",
+              errorMessage,
+              retryable: true,
+              manualFallbackReason:
+                "Dispatch must confirm platform acceptance manually before continuing.",
+            },
+            effectiveRequestId,
+            command.driverId,
+          );
+          throw new ApiRequestError(
+            HttpStatus.BAD_GATEWAY,
+            "FORWARDER_ACCEPT_RELAY_FAILED",
+            "Forwarder accept relay failed; reconciliation and manual fallback are required.",
+            {
+              orderId,
+              platformCode: failedOrder.platformCode,
+              reconciliationJobId:
+                failedOrder.reconciliationJob?.reconciliationJobId ?? null,
+              persisted,
+            },
+            true,
+          );
+        });
+      }
+
       return this.withLock(orderId, async () => {
         const fresh = this.requireOrder(orderId);
         if (
           fresh.status !== "broadcasted" ||
           !fresh.candidateDriverIds.includes(command.driverId)
         ) {
-          // A newer authoritative outcome (native sync/reconciliation, or a
-          // competing accept that already claimed the order), or a
-          // legitimate opt-out/rebroadcast that already dropped this driver
-          // from the current candidate set, landed while this relay call was
-          // awaiting the adapter. That outcome is canonical; this local
-          // relay failure is moot and must not reconstruct sync_failed over
-          // it.
           return {
             status: fresh.status,
             acceptedDriverId: fresh.acceptedDriverId,
           };
         }
 
-        const errorMessage =
-          adapterError instanceof Error
-            ? adapterError.message
-            : String(adapterError);
         const draft = this.cloneOrder(fresh);
-        const { order: failedOrder, persisted } = await this.markSyncFailed(
-          draft,
-          {
-            errorCode: "FORWARDER_ACCEPT_RELAY_FAILED",
-            errorMessage,
-            retryable: true,
-            manualFallbackReason:
-              "Dispatch must confirm platform acceptance manually before continuing.",
-          },
-          requestId,
-          command.driverId,
-        );
-        throw new ApiRequestError(
-          HttpStatus.BAD_GATEWAY,
-          "FORWARDER_ACCEPT_RELAY_FAILED",
-          "Forwarder accept relay failed; reconciliation and manual fallback are required.",
-          {
-            orderId,
-            platformCode: failedOrder.platformCode,
-            reconciliationJobId:
-              failedOrder.reconciliationJob?.reconciliationJobId ?? null,
-            persisted,
-          },
-          true,
-        );
-      });
-    }
-
-    return this.withLock(orderId, async () => {
-      const fresh = this.requireOrder(orderId);
-      if (
-        fresh.status !== "broadcasted" ||
-        !fresh.candidateDriverIds.includes(command.driverId)
-      ) {
-        // Same race as above, but the adapter call itself succeeded (late
-        // success): a newer native/competing outcome, or a legitimate
-        // opt-out/rebroadcast that already dropped this driver from the
-        // current candidate set, already landed during the await and must
-        // survive instead of being overwritten below.
-        return {
-          status: fresh.status,
-          acceptedDriverId: fresh.acceptedDriverId,
+        draft.status = "accept_pending";
+        draft.acceptedDriverId = command.driverId;
+        draft.lastSyncError = null;
+        draft.manualFallback = {
+          ...draft.manualFallback,
+          required: false,
         };
-      }
-
-      const draft = this.cloneOrder(fresh);
-      draft.status = "accept_pending";
-      draft.acceptedDriverId = command.driverId;
-      draft.lastSyncError = null;
-      draft.manualFallback = {
-        ...draft.manualFallback,
-        required: false,
-      };
-      draft.updatedAt = new Date().toISOString();
-      const adapterHealth = this.updateAdapterHealth(
-        draft.platformCode,
-        this.buildHealthyAdapterHealthPatch(draft.platformCode, {
-          credentialStatus: "valid",
-          authStatus: "authenticated",
-          rateLimitStatus: "ok",
-        }),
-      );
-      const committed = await this.persistOrFail(
-        draft,
-        {
-          adapterHealth: [{ ...adapterHealth }],
-        },
-        "relay_driver_accept",
-        requestId,
-        command.driverId,
-      );
-      this.recordAudit(
-        {
-          actorId: command.driverId,
-          actorType: "ops_user",
-          tenantId: null,
-          moduleName: "forwarder",
-          actionName: "relay_driver_accept",
-          resourceType: "forwarded_order",
-          resourceId: committed.mirrorOrderId,
-          newValuesSummary: {
-            status: committed.status,
-            acceptedDriverId: committed.acceptedDriverId,
+        draft.updatedAt = new Date().toISOString();
+        const adapterHealth = this.updateAdapterHealth(
+          draft.platformCode,
+          this.buildHealthyAdapterHealthPatch(draft.platformCode, {
+            credentialStatus: "valid",
+            authStatus: "authenticated",
+            rateLimitStatus: "ok",
+          }),
+        );
+        const committed = await this.persistOrFail(
+          draft,
+          {
+            adapterHealth: [{ ...adapterHealth }],
           },
-        },
-        requestId,
-      );
+          "relay_driver_accept",
+          effectiveRequestId,
+          command.driverId,
+        );
+        this.orderAcceptRequestIds.set(orderId, {
+          offerEpoch: currentOfferEpoch,
+          driverId: command.driverId,
+          requestId: effectiveRequestId,
+        });
+        this.recordAudit(
+          {
+            actorId: command.driverId,
+            actorType: "ops_user",
+            tenantId: null,
+            moduleName: "forwarder",
+            actionName: "relay_driver_accept",
+            resourceType: "forwarded_order",
+            resourceId: committed.mirrorOrderId,
+            newValuesSummary: {
+              status: committed.status,
+              acceptedDriverId: committed.acceptedDriverId,
+            },
+          },
+          effectiveRequestId,
+        );
 
-      return {
-        status: committed.status,
-        acceptedDriverId: committed.acceptedDriverId,
-      };
+        return {
+          status: committed.status,
+          acceptedDriverId: committed.acceptedDriverId,
+        };
+      });
+    })();
+
+    this.inFlightDriverAcceptRelays.set(relayKey, {
+      offerEpoch: currentOfferEpoch,
+      requestId: effectiveRequestId,
+      promise: relayPromise,
     });
+    const cleanupRelay = () => {
+      const current = this.inFlightDriverAcceptRelays.get(relayKey);
+      if (current?.promise === relayPromise) {
+        this.inFlightDriverAcceptRelays.delete(relayKey);
+      }
+    };
+    relayPromise.then(cleanupRelay, cleanupRelay);
+    return relayPromise;
   }
 
   async reportSyncFailure(

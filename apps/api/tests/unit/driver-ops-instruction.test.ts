@@ -1,4 +1,5 @@
 import "reflect-metadata";
+import { EventEmitter2 } from "@nestjs/event-emitter";
 import { NestFactory } from "@nestjs/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppModule } from "../../src/app.module";
@@ -12,6 +13,7 @@ import type {
 import { ApiRequestError } from "../../src/common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
+import { CallcenterService } from "../../src/modules/callcenter/callcenter.service";
 import { DriverLeaveRepository } from "../../src/modules/driver-leave/driver-leave.repository";
 import { DriverProfileController } from "../../src/modules/driver-profile/driver-profile.controller";
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
@@ -20,6 +22,7 @@ import { DriverSosRepository } from "../../src/modules/driver-sos/driver-sos.rep
 import { DriverSosService } from "../../src/modules/driver-sos/driver-sos.service";
 import { ForwarderController } from "../../src/modules/forwarder/forwarder.controller";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
+import { SandboxAdapter } from "../../src/modules/forwarder/sandbox.adapter";
 import {
   buildOwnedTaskRecordAvailableActions,
   buildTaskAvailableActions,
@@ -29,13 +32,19 @@ import {
 } from "../../src/modules/incident/driver-ops-instruction";
 import { IncidentService } from "../../src/modules/incident/incident.service";
 import { OwnedMobilityController } from "../../src/modules/owned-mobility/owned-mobility.controller";
+import { OwnedMobilityTaskEventsService } from "../../src/modules/owned-mobility/owned-mobility-task-events.service";
 import { OwnedMobilityService } from "../../src/modules/owned-mobility/owned-mobility.service";
 import { PlatformEarningsController } from "../../src/modules/platform-earnings/platform-earnings.controller";
 import { PlatformEarningsService } from "../../src/modules/platform-earnings/platform-earnings.service";
 import { PlatformPresenceController } from "../../src/modules/platform-presence/platform-presence.controller";
+import { PlatformPresenceRepository } from "../../src/modules/platform-presence/platform-presence.repository";
 import { PlatformPresenceService } from "../../src/modules/platform-presence/platform-presence.service";
 import { RegulatoryRegistryController } from "../../src/modules/regulatory-registry/regulatory-registry.controller";
 import { RegulatoryRegistryService } from "../../src/modules/regulatory-registry/regulatory-registry.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../../../../tests/unit/enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 function makeDriverIdentity(driverId: string): BootstrapRequestIdentity {
   return {
@@ -1339,6 +1348,742 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
         status: 409,
         code: "MATCHING_SUPPRESSED",
       });
+    });
+
+    it("fails closed on OwnedMobilityController when getOrderForRead throws under scoped bucket suppression (R5-A controller)", async () => {
+      const future = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      let dbRows: Array<Record<string, unknown>> = [
+        {
+          source_incident_id: "R5A-BUCKET-1",
+          driver_id: "drv-r5a-ctrl",
+          active: true,
+          reason_code: "manual_ops_hold",
+          expires_at: future,
+          lifted_at: null,
+          updated_at: "2026-12-14T00:00:00.000Z",
+          record: {
+            sourceIncidentId: "R5A-BUCKET-1",
+            driverId: "drv-r5a-ctrl",
+            active: true,
+            reasonCode: "manual_ops_hold",
+            serviceBucket: "business_dispatch",
+            expiresAt: future,
+            liftedAt: null,
+          },
+        },
+      ];
+      const registryRepoStub = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async (driverId?: string) =>
+          !driverId || driverId === "drv-r5a-ctrl" ? dbRows : [],
+      };
+      const auditService = new AuditNotificationService();
+      const registry = new RegulatoryRegistryService(
+        undefined,
+        auditService,
+        new DriverProfileService(auditService),
+        registryRepoStub as never,
+      );
+      const sampleOwnedTask = {
+        taskId: "task-r5a-ctrl",
+        orderId: "ord-r5a-ctrl",
+        dispatchJobId: "job-r5a-ctrl",
+        assignmentId: "asn-r5a-ctrl",
+        driverId: "drv-r5a-ctrl",
+        vehicleId: "veh-1",
+        sourcePlatform: null,
+        routeProvided: false,
+        waypoints: [],
+        status: "pending_acceptance",
+        acceptedAt: null,
+        departedAt: null,
+        arrivedPickupAt: null,
+        startedAt: null,
+        completedAt: null,
+        actualDistanceKm: null,
+        actualDurationSec: null,
+        fare: null,
+        proof: null,
+        updatedAt: "2026-12-14T00:00:00.000Z",
+      };
+      const acceptSpy = vi.fn(async () => ({
+        taskId: "task-r5a-ctrl",
+        orderId: "ord-r5a-ctrl",
+        driverId: "drv-r5a-ctrl",
+        status: "accepted",
+        updatedAt: "2026-12-14T00:00:01.000Z",
+      }));
+      let throwOrderRead = true;
+      const ownedServiceStub = {
+        prepareOrderAction: vi.fn().mockResolvedValue(undefined),
+        getDriverTask: () => sampleOwnedTask,
+        getDriverTaskForRead: async () => sampleOwnedTask,
+        getOrderForRead: async () => {
+          if (throwOrderRead) {
+            throw new Error("Order read unavailable");
+          }
+          return {
+            orderId: "ord-r5a-ctrl",
+            serviceBucket: "standard_ride",
+          };
+        },
+        acceptDriverTask: acceptSpy,
+      };
+      const controller = new OwnedMobilityController(
+        ownedServiceStub as never,
+        {} as never,
+        undefined,
+        auditService,
+        undefined,
+        registry,
+      );
+
+      // Unknown serviceBucket + active business_dispatch suppression MUST fail closed
+      const taskView = await controller.getDriverTask(
+        "task-r5a-ctrl",
+        makeDriverIdentity("drv-r5a-ctrl"),
+        "req-r5a-ctrl-get",
+      );
+      expect(
+        taskView.data.availableActions?.find((a) => a.action === "accept"),
+      ).toMatchObject({
+        action: "accept",
+        enabled: false,
+        disabledReasonCode: "MATCHING_SUPPRESSED",
+      });
+
+      await expect(
+        controller.acceptDriverTask(
+          "task-r5a-ctrl",
+          {},
+          makeDriverIdentity("drv-r5a-ctrl"),
+          "req-r5a-ctrl-accept-failclosed",
+        ),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "MATCHING_SUPPRESSED",
+      });
+      expect(acceptSpy).toHaveBeenCalledTimes(0);
+
+      // Known non-matching bucket (standard_ride) still succeeds
+      throwOrderRead = false;
+      const allowedOtherBucket = await controller.acceptDriverTask(
+        "task-r5a-ctrl",
+        {},
+        makeDriverIdentity("drv-r5a-ctrl"),
+        "req-r5a-ctrl-accept-other-bucket",
+      );
+      expect(allowedOtherBucket.data.status).toBe("accepted");
+      expect(acceptSpy).toHaveBeenCalledTimes(1);
+
+      // Cross-platform suppression (grab_taiwan) even when getOrderForRead throws does NOT block DRTS
+      throwOrderRead = true;
+      dbRows = [
+        {
+          source_incident_id: "R5A-GRAB-1",
+          driver_id: "drv-r5a-ctrl",
+          active: true,
+          reason_code: "external_platform_suspension",
+          expires_at: future,
+          lifted_at: null,
+          updated_at: "2026-12-14T00:00:00.000Z",
+          record: {
+            sourceIncidentId: "R5A-GRAB-1",
+            driverId: "drv-r5a-ctrl",
+            active: true,
+            reasonCode: "external_platform_suspension",
+            platformCode: "grab_taiwan",
+            expiresAt: future,
+            liftedAt: null,
+          },
+        },
+      ];
+      const allowedOtherPlatform = await controller.acceptDriverTask(
+        "task-r5a-ctrl",
+        {},
+        makeDriverIdentity("drv-r5a-ctrl"),
+        "req-r5a-ctrl-accept-other-platform",
+      );
+      expect(allowedOtherPlatform.data.status).toBe("accepted");
+      expect(acceptSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it("enforces scoped matching suppressions in RegulatoryRegistryService.getDriverAvailability (R5-A registry)", async () => {
+      const future = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      let dbRows: Array<Record<string, unknown>> = [];
+      const registryRepoStub = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async (driverId?: string) =>
+          !driverId || driverId === "drv-demo-001" ? dbRows : [],
+      };
+      const auditService = new AuditNotificationService();
+      const registry = new RegulatoryRegistryService(
+        undefined,
+        auditService,
+        new DriverProfileService(auditService),
+        registryRepoStub as never,
+      );
+
+      for (const scopeRecord of [
+        { platformCode: "drts" },
+        { serviceBucket: "business_dispatch" },
+        { platformCode: "drts", serviceBucket: "business_dispatch" },
+        {},
+      ]) {
+        dbRows = [
+          {
+            source_incident_id: "R5A-REG-1",
+            driver_id: "drv-demo-001",
+            active: true,
+            reason_code: "manual_ops_hold",
+            expires_at: future,
+            lifted_at: null,
+            updated_at: "2026-12-14T00:00:00.000Z",
+            record: {
+              sourceIncidentId: "R5A-REG-1",
+              driverId: "drv-demo-001",
+              active: true,
+              reasonCode: "manual_ops_hold",
+              ...scopeRecord,
+              expiresAt: future,
+              liftedAt: null,
+            },
+          },
+        ];
+        await registry.prepareMatchingSuppressions("drv-demo-001");
+        expect(
+          registry.getDriverAvailability("drv-demo-001", "business_dispatch"),
+        ).toBe(false);
+        if (
+          scopeRecord.platformCode === "drts" &&
+          !scopeRecord.serviceBucket
+        ) {
+          expect(
+            registry.getDriverAvailability("drv-demo-001", "business_dispatch", {
+              platformCode: "grab_taiwan",
+            }),
+          ).toBe(true);
+        }
+        if (
+          scopeRecord.serviceBucket === "business_dispatch" &&
+          !scopeRecord.platformCode
+        ) {
+          expect(
+            registry.getDriverAvailability("drv-demo-001", "standard_taxi"),
+          ).toBe(true);
+        }
+      }
+    });
+
+    it("returns non-completed ActionReceipt status on proof_pending replay and completed ActionReceipt only after proof satisfies completion (R5-F API)", async () => {
+      const auditService = new AuditNotificationService();
+      const registry = new RegulatoryRegistryService(
+        undefined,
+        auditService,
+        new DriverProfileService(auditService),
+      );
+      const service = new OwnedMobilityService(
+        registry,
+        auditService,
+        new CallcenterService(auditService),
+        new OwnedMobilityTaskEventsService(new EventEmitter2()),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        createEnterpriseGeoServiceStub() as never,
+        createEnterpriseFareRepositoryStub() as never,
+      );
+      const controller = new OwnedMobilityController(
+        service,
+        {} as never,
+        undefined,
+        auditService,
+        undefined,
+        registry,
+      );
+
+      const booking = await service.createTenantBooking(
+        {
+          businessDispatchSubtype: "enterprise_dispatch",
+          reservationWindowStart: new Date(Date.now() + 2 * 3600_000).toISOString(),
+          reservationWindowEnd: new Date(Date.now() + 3 * 3600_000).toISOString(),
+          pickup: { address: "Pickup" },
+          dropoff: { address: "Dropoff" },
+          passenger: { name: "Rider One", phone: "0912000000" },
+          signoffRequired: true,
+        },
+        "tenant-demo-001",
+      );
+      const dispatchJob = service.dispatchOrder(booking.orderId, {
+        mode: "auto",
+      });
+      const assignment = service.assignDispatch({
+        dispatchJobId: dispatchJob.dispatchJobId,
+        vehicleId: "veh-av-demo-001",
+        driverId: "safety-op-001",
+      });
+      const driverId = "safety-op-001";
+      const driverIdentity = makeDriverIdentity(driverId);
+      await service.acceptDriverTask(assignment.taskId, {
+        acceptedAt: "2026-04-29T12:05:00.000Z",
+      });
+      await service.departDriverTask(assignment.taskId, {
+        departedAt: "2026-04-29T12:10:00.000Z",
+      });
+      await service.arrivedPickup(assignment.taskId, {
+        arrivedAt: "2026-04-29T12:20:00.000Z",
+      });
+      await service.startDriverTask(assignment.taskId, {
+        startedAt: "2026-04-29T12:25:00.000Z",
+      });
+
+      const photoOnlyCmd = {
+        completedAt: "2026-04-29T12:45:00.000Z",
+        actualDistanceKm: 14.2,
+        actualDurationSec: 1200,
+        proof: {
+          photos: ["cHJvb2YtcGhvdG8tMDAx"],
+        },
+      };
+
+      await expect(
+        controller.completeDriverTask(
+          assignment.taskId,
+          photoOnlyCmd,
+          driverIdentity,
+          "req-proof-001",
+        ),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "PROOF_REQUIRED",
+      });
+      expect(
+        auditService
+          .listAuditLogs()
+          .filter((entry) => entry.actionName === "driver_complete_task"),
+      ).toHaveLength(0);
+
+      const replayedPending = await controller.completeDriverTask(
+        assignment.taskId,
+        photoOnlyCmd,
+        driverIdentity,
+        "req-proof-001",
+      );
+      expect(replayedPending.data.status).toBe("proof_pending");
+      expect(replayedPending.data.actionReceipt).toMatchObject({
+        status: "accepted",
+        actionName: "driver_complete_task_proof_pending",
+        resourceId: assignment.taskId,
+        requestId: "req-proof-001",
+      });
+      expect(replayedPending.data.actionReceipt?.message).toContain(
+        "awaiting completion proof",
+      );
+
+      // Replaying again reuses the existing proof_pending audit log idempotently
+      const replayedPendingAgain = await controller.completeDriverTask(
+        assignment.taskId,
+        photoOnlyCmd,
+        driverIdentity,
+        "req-proof-001",
+      );
+      expect(replayedPendingAgain.data.actionReceipt?.auditId).toBe(
+        replayedPending.data.actionReceipt?.auditId,
+      );
+
+      // Submitting complete proof afterwards completes the task and emits a distinct completed ActionReceipt
+      const completed = await controller.completeDriverTask(
+        assignment.taskId,
+        {
+          ...photoOnlyCmd,
+          proof: {
+            ...photoOnlyCmd.proof,
+            signatureId: "SIG-OK-001",
+          },
+        },
+        driverIdentity,
+        "req-proof-002",
+      );
+      expect(completed.data.status).toBe("completed");
+      expect(completed.data.actionReceipt).toMatchObject({
+        status: "completed",
+        actionName: "driver_complete_task",
+        resourceId: assignment.taskId,
+        requestId: "req-proof-002",
+      });
+      expect(completed.data.actionReceipt?.auditId).not.toBe(
+        replayedPending.data.actionReceipt?.auditId,
+      );
+      expect(
+        auditService
+          .listAuditLogs()
+          .filter(
+            (entry) =>
+              entry.resourceId === assignment.taskId &&
+              (entry.actionName === "driver_complete_task_proof_pending" ||
+                entry.actionName === "driver_complete_task"),
+          ),
+      ).toHaveLength(2);
+    });
+
+    it("scopes incident holds by platformCode, serviceBucket, and effective/expiry windows across PlatformPresenceRepository, Service, and Controller (R5-B)", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-14T12:00:00.000Z"));
+      const driverId = "drv-r5b-1";
+      let suppressionRows: Array<Record<string, unknown>> = [];
+      let presenceRows: Array<Record<string, unknown>> = [
+        {
+          driver_id: driverId,
+          platform_code: "forwarder_sandbox",
+          account_id: "acct-sandbox-1",
+          online_status: "offline",
+          eligibility: "eligible",
+          token_expires_at: new Date("2026-12-20T00:00:00.000Z"),
+          reauth_required: false,
+          last_online_at: null,
+          last_offline_at: new Date("2026-12-14T10:00:00.000Z"),
+          last_heartbeat_at: null,
+          updated_at: new Date("2026-12-14T10:00:00.000Z"),
+          record: {
+            driverId,
+            platformCode: "forwarder_sandbox",
+            accountId: "acct-sandbox-1",
+            status: "offline",
+            eligibility: "eligible",
+            _bindingEpoch: "ep-1",
+            _rowVersion: 1,
+          },
+        },
+        {
+          driver_id: driverId,
+          platform_code: "grab_taiwan",
+          account_id: "acct-grab-1",
+          online_status: "offline",
+          eligibility: "eligible",
+          token_expires_at: new Date("2026-12-20T00:00:00.000Z"),
+          reauth_required: false,
+          last_online_at: null,
+          last_offline_at: new Date("2026-12-14T10:00:00.000Z"),
+          last_heartbeat_at: null,
+          updated_at: new Date("2026-12-14T10:00:00.000Z"),
+          record: {
+            driverId,
+            platformCode: "grab_taiwan",
+            accountId: "acct-grab-1",
+            status: "offline",
+            eligibility: "eligible",
+            _bindingEpoch: "ep-2",
+            _rowVersion: 1,
+          },
+        },
+      ];
+      const capturedHoldQueries: Array<{ sql: string; values: readonly unknown[] }> = [];
+
+      function evalSuppressionSqlRow(
+        row: Record<string, unknown>,
+        values: readonly unknown[],
+      ): boolean {
+        const nowMs = Date.now();
+        const targetPlatform = (values[1] as string | null) ?? null;
+        const targetBucket = (values[2] as string | null) ?? null;
+        if (row.driver_id !== values[0]) return false;
+        if (row.active !== true || row.lifted_at !== null) return false;
+        if (String(row.reason_code) === "DRIVER_ON_LEAVE") return false;
+        const expMs = Date.parse(String(row.expires_at));
+        if (Number.isNaN(expMs) || expMs <= nowMs) return false;
+        const rec = (row.record ?? {}) as Record<string, unknown>;
+        const rawStart =
+          typeof rec.effectiveStart === "string"
+            ? rec.effectiveStart
+            : typeof rec.startsAt === "string"
+              ? rec.startsAt
+              : null;
+        if (rawStart && Date.parse(rawStart) > nowMs) return false;
+        const rowPlatform =
+          typeof rec.platformCode === "string" && rec.platformCode.trim()
+            ? rec.platformCode.trim().toLowerCase()
+            : null;
+        if (rowPlatform !== null && rowPlatform !== targetPlatform) return false;
+        const rowBucket =
+          typeof rec.serviceBucket === "string" && rec.serviceBucket.trim()
+            ? rec.serviceBucket.trim().toLowerCase()
+            : null;
+        if (rowBucket !== null && rowBucket !== targetBucket) return false;
+        return true;
+      }
+
+      const dbStub = {
+        isEnabled: () => true,
+        query: async (sql: string, values: readonly unknown[] = []) => {
+          const normalized = sql.replace(/\s+/g, " ").trim();
+          if (
+            normalized.includes("SELECT EXISTS") &&
+            normalized.includes("FROM ops.phase1_driver_matching_suppressions")
+          ) {
+            capturedHoldQueries.push({ sql: normalized, values });
+            const held = suppressionRows.some((row) =>
+              evalSuppressionSqlRow(row, values),
+            );
+            return { rows: [{ held }], rowCount: 1 };
+          }
+          if (
+            normalized.includes("SELECT source_incident_id") &&
+            normalized.includes("FROM ops.phase1_driver_matching_suppressions")
+          ) {
+            return {
+              rows: suppressionRows.filter((row) => row.driver_id === values[0]),
+              rowCount: suppressionRows.length,
+            };
+          }
+          if (normalized.includes("ops.phase1_platform_presence")) {
+            if (normalized.startsWith("SELECT")) {
+              return { rows: presenceRows, rowCount: presenceRows.length };
+            }
+            if (normalized.startsWith("UPDATE")) {
+              const targetPlatform = values[1];
+              const nextStatus = normalized.includes("online_status = 'online'")
+                ? "online"
+                : "offline";
+              const updated = presenceRows.map((row) =>
+                row.platform_code === targetPlatform
+                  ? {
+                      ...row,
+                      online_status: nextStatus,
+                      updated_at: new Date(),
+                    }
+                  : row,
+              );
+              presenceRows = updated;
+              const matched = updated.find(
+                (row) => row.platform_code === targetPlatform,
+              );
+              return { rows: matched ? [matched] : [], rowCount: matched ? 1 : 0 };
+            }
+          }
+          throw new Error(`Unexpected SQL: ${normalized}`);
+        },
+      };
+
+      const repo = new PlatformPresenceRepository(dbStub as never);
+      const auditService = new AuditNotificationService();
+      const service = new PlatformPresenceService(
+        repo,
+        undefined,
+        undefined,
+        new SandboxAdapter(),
+        {
+          driverSelfServiceBinding: {
+            forwarder_sandbox: true,
+          },
+        },
+      );
+      const controller = new PlatformPresenceController(service, auditService);
+
+      // 1) grab_taiwan-only active external_platform_suspension
+      suppressionRows = [
+        {
+          source_incident_id: "EXT-GRAB-R5B",
+          driver_id: driverId,
+          active: true,
+          reason_code: "external_platform_suspension",
+          expires_at: "2026-12-15T12:00:00.000Z",
+          lifted_at: null,
+          updated_at: "2026-12-14T11:00:00.000Z",
+          record: {
+            sourceIncidentId: "EXT-GRAB-R5B",
+            driverId,
+            active: true,
+            reasonCode: "external_platform_suspension",
+            platformCode: "grab_taiwan",
+            effectiveStart: "2026-12-14T11:00:00.000Z",
+            expiresAt: "2026-12-15T12:00:00.000Z",
+            liftedAt: null,
+          },
+        },
+      ];
+
+      expect(
+        await repo.hasActiveIncidentHold(driverId, { platformCode: "grab_taiwan" }),
+      ).toBe(true);
+      expect(
+        await repo.hasActiveIncidentHold(driverId, {
+          platformCode: "forwarder_sandbox",
+        }),
+      ).toBe(false);
+      expect(await repo.hasActiveIncidentHold(driverId)).toBe(false);
+      expect(capturedHoldQueries[0]?.sql).toContain("effectiveStart");
+      expect(capturedHoldQueries[0]?.sql).toContain("platformCode");
+      expect(capturedHoldQueries[0]?.sql).toContain("serviceBucket");
+
+      const summaryGrabOnly = await controller.getSummary(
+        makeDriverIdentity(driverId),
+        driverId,
+        "req-r5b-grab",
+      );
+      const sandboxSummary = summaryGrabOnly.data.presences.find(
+        (p) => p.platformCode === "forwarder_sandbox",
+      )!;
+      const grabSummary = summaryGrabOnly.data.presences.find(
+        (p) => p.platformCode === "grab_taiwan",
+      )!;
+      expect(sandboxSummary.bindingState).toBe("bound_offline");
+      expect(
+        sandboxSummary.availableActions?.find((a) => a.action === "go_online"),
+      ).toMatchObject({ action: "go_online", enabled: true });
+      expect(grabSummary.bindingState).toBe("incident_hold");
+      expect(grabSummary.eligibility).toBe("ineligible");
+      expect(summaryGrabOnly.data.driverSuppression?.incidentHeld).toBe(false);
+
+      // listForDriver marks grab_taiwan ineligible only
+      const listGrabOnly = await service.listForDriver(driverId);
+      expect(
+        listGrabOnly.find((p) => p.platformCode === "forwarder_sandbox")
+          ?.eligibility,
+      ).toBe("eligible");
+      expect(
+        listGrabOnly.find((p) => p.platformCode === "grab_taiwan")?.eligibility,
+      ).toBe("ineligible");
+
+      // Self-service go_online succeeds for forwarder_sandbox while grab_taiwan is suppressed;
+      // non-self-service setOnline on grab_taiwan isn't self-service gated, so also test grab_taiwan
+      // presence suppression directly and forwarder_sandbox 409 under global/sandbox hold below.
+      const sandboxOnline = await service.setOnline(
+        driverId,
+        "forwarder_sandbox",
+        undefined,
+        {
+          expectedAccountId: "acct-sandbox-1",
+          expectedBindingEpoch: "ep-1",
+          enforceDriverSelfService: true,
+        },
+      );
+      expect(sandboxOnline.status).toBe("online");
+      expect(sandboxOnline.bindingState).toBe("bound_online");
+
+      // Reset sandbox offline
+      await service.setOffline(driverId, "forwarder_sandbox", {
+        expectedAccountId: "acct-sandbox-1",
+        expectedBindingEpoch: "ep-1",
+        enforceDriverSelfService: true,
+      });
+
+      // 2) Before effectiveStart / after expiresAt -> both platforms unblocked
+      suppressionRows = [
+        {
+          source_incident_id: "EXT-GRAB-FUT",
+          driver_id: driverId,
+          active: true,
+          reason_code: "external_platform_suspension",
+          expires_at: "2026-12-15T12:00:00.000Z",
+          lifted_at: null,
+          updated_at: "2026-12-14T11:00:00.000Z",
+          record: {
+            sourceIncidentId: "EXT-GRAB-FUT",
+            driverId,
+            active: true,
+            reasonCode: "external_platform_suspension",
+            platformCode: "grab_taiwan",
+            effectiveStart: "2026-12-14T13:00:00.000Z",
+            expiresAt: "2026-12-15T12:00:00.000Z",
+            liftedAt: null,
+          },
+        },
+      ];
+      const beforeStart = await controller.getSummary(
+        makeDriverIdentity(driverId),
+        driverId,
+        "req-r5b-future",
+      );
+      expect(
+        beforeStart.data.presences.every(
+          (p) => p.bindingState === "bound_offline",
+        ),
+      ).toBe(true);
+      expect(
+        beforeStart.data.presences
+          .find((p) => p.platformCode === "forwarder_sandbox")
+          ?.availableActions?.find((a) => a.action === "go_online")?.enabled,
+      ).toBe(true);
+
+      // 3) Global incident_hold -> blocks both platforms, disables go_online, rejects setOnline 409, and sets driverSuppression.incidentHeld=true
+      suppressionRows = [
+        {
+          source_incident_id: "INC-GLOBAL-R5B",
+          driver_id: driverId,
+          active: true,
+          reason_code: "incident",
+          expires_at: "2026-12-15T12:00:00.000Z",
+          lifted_at: null,
+          updated_at: "2026-12-14T11:00:00.000Z",
+          record: {
+            sourceIncidentId: "INC-GLOBAL-R5B",
+            driverId,
+            active: true,
+            reasonCode: "incident",
+            expiresAt: "2026-12-15T12:00:00.000Z",
+            liftedAt: null,
+          },
+        },
+      ];
+      const globalSummary = await controller.getSummary(
+        makeDriverIdentity(driverId),
+        driverId,
+        "req-r5b-global",
+      );
+      expect(globalSummary.data.driverSuppression?.incidentHeld).toBe(true);
+      expect(
+        globalSummary.data.presences.every(
+          (p) => p.bindingState === "incident_hold",
+        ),
+      ).toBe(true);
+      expect(
+        globalSummary.data.presences
+          .find((p) => p.platformCode === "forwarder_sandbox")
+          ?.availableActions?.find((a) => a.action === "go_online"),
+      ).toMatchObject({
+        action: "go_online",
+        enabled: false,
+        disabledReasonCode: "INCIDENT_HOLD",
+      });
+      await expect(
+        service.setOnline(driverId, "forwarder_sandbox", undefined, {
+          expectedAccountId: "acct-sandbox-1",
+          expectedBindingEpoch: "ep-1",
+          enforceDriverSelfService: true,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "PLATFORM_INCIDENT_HOLD",
+      });
+
+      // 4) After expiry -> unblocked
+      vi.setSystemTime(new Date("2026-12-15T13:00:00.000Z"));
+      const afterExpiry = await controller.getSummary(
+        makeDriverIdentity(driverId),
+        driverId,
+        "req-r5b-expired",
+      );
+      expect(afterExpiry.data.driverSuppression?.incidentHeld).toBe(false);
+      expect(
+        afterExpiry.data.presences.every((p) => p.bindingState === "bound_offline"),
+      ).toBe(true);
     });
   });
 });

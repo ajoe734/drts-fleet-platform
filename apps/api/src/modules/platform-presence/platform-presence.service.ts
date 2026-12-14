@@ -17,8 +17,11 @@ import { ApiRequestError } from "../../common/api-envelope";
 import { buildUiRefreshMetadata } from "../../common/ui-read-model";
 import {
   deriveDriverOpsInstructions,
+  doesMatchingSuppressionApply,
+  isPersistedSuppressionActive,
   isPersistedSuppressionNotYetEffective,
   mapPersistedSuppressionToPublic,
+  type MatchingSuppressionScopeTarget,
   type PersistedDriverMatchingSuppression,
 } from "../incident/driver-ops-instruction";
 import { DriverLeaveService } from "../driver-leave/driver-leave.service";
@@ -102,7 +105,11 @@ export class PlatformPresenceService {
   async listForDriver(driverId: string): Promise<PlatformPresenceRecord[]> {
     const records = await this.listStoredForDriver(driverId);
     const context = await this.resolveSuspensionContext(driverId);
-    if (!context.onLeave && !context.incidentHeld) {
+    const nowMs = Date.now();
+    const anyHeld = records.some((record) =>
+      this.isIncidentHeldForPlatform(context, record.platformCode, nowMs),
+    );
+    if (!context.onLeave && !anyHeld) {
       // Return stored references directly when un-suppressed so existing
       // unit-test fixtures that inspect or adjust in-memory rows work as
       // expected without cloning.
@@ -111,7 +118,9 @@ export class PlatformPresenceService {
     // Read-time overlay preserves the platform's own eligibility and restores
     // it when leave or incident hold ends, without writing a sticky flag.
     return records.map((record) =>
-      this.hasBoundAccount(record) || record.status !== "offline"
+      (context.onLeave ||
+        this.isIncidentHeldForPlatform(context, record.platformCode, nowMs)) &&
+      (this.hasBoundAccount(record) || record.status !== "offline")
         ? {
             ...record,
             eligibility: "ineligible" as const,
@@ -737,7 +746,9 @@ export class PlatformPresenceService {
           },
         );
       }
-      const suspensionContext = await this.resolveSuspensionContext(driverId);
+      const suspensionContext = await this.resolveSuspensionContext(driverId, {
+        platformCode,
+      });
       const adapterStatus = this.mapAdapterStatus(
         platformCode,
         this.listAdapterHealthSafely(),
@@ -751,7 +762,7 @@ export class PlatformPresenceService {
             { driverId, platformCode },
           );
         }
-        if (suspensionContext.incidentHeld) {
+        if (this.isIncidentHeldForPlatform(suspensionContext, platformCode)) {
           throw new ApiRequestError(
             HttpStatus.CONFLICT,
             "PLATFORM_INCIDENT_HOLD",
@@ -908,7 +919,9 @@ export class PlatformPresenceService {
 
       // Resolve suspension signals before mutating adapter or DB state so a
       // transient read failure never leaves a partial bind committed.
-      const suspensionContext = await this.resolveSuspensionContext(driverId);
+      const suspensionContext = await this.resolveSuspensionContext(driverId, {
+        platformCode,
+      });
 
       const confirmed = await adapter.bindAccount({
         driverId,
@@ -1081,7 +1094,9 @@ export class PlatformPresenceService {
       // Resolve suspension signals before mutating adapter or DB state so a
       // transient read failure never leaves an unbind persisted while the
       // endpoint reports failure.
-      const suspensionContext = await this.resolveSuspensionContext(driverId);
+      const suspensionContext = await this.resolveSuspensionContext(driverId, {
+        platformCode,
+      });
 
       await adapter.unbindAccount({
         driverId,
@@ -1179,7 +1194,9 @@ export class PlatformPresenceService {
         );
       }
 
-      const suspensionContext = await this.resolveSuspensionContext(driverId);
+      const suspensionContext = await this.resolveSuspensionContext(driverId, {
+        platformCode,
+      });
 
       const nowIso = isoNow();
       const saved = requiresBinding
@@ -1252,7 +1269,9 @@ export class PlatformPresenceService {
         );
       }
 
-      const suspensionContext = await this.resolveSuspensionContext(driverId);
+      const suspensionContext = await this.resolveSuspensionContext(driverId, {
+        platformCode,
+      });
 
       const nowIso = isoNow();
       const saved = requiresBinding
@@ -1314,7 +1333,9 @@ export class PlatformPresenceService {
       }
 
       const existingToken = this.getConcurrencyToken(existing);
-      const suspensionContext = await this.resolveSuspensionContext(driverId);
+      const suspensionContext = await this.resolveSuspensionContext(driverId, {
+        platformCode,
+      });
       const nowIso = isoNow();
       const effectiveReauth = this.computeEffectiveReauthRequired(existing);
 
@@ -1348,14 +1369,55 @@ export class PlatformPresenceService {
   // matching suppression on `ops.phase1_driver_matching_suppressions` that
   // is NOT the leave authority's own row (reason_code 'DRIVER_ON_LEAVE') --
   // the distinct "incident_hold" binding state from contract §4.
+  private isIncidentHeldForPlatform(
+    context: {
+      onLeave: boolean;
+      incidentHeld: boolean;
+      persistedSuppressions?: readonly PersistedDriverMatchingSuppression[] | null;
+    },
+    platformCode?: PlatformCode | string | null,
+    nowMs: number = Date.now(),
+  ): boolean {
+    if (
+      context.persistedSuppressions !== undefined &&
+      context.persistedSuppressions !== null &&
+      context.persistedSuppressions.length > 0
+    ) {
+      return context.persistedSuppressions.some(
+        (row) =>
+          row.reasonCode.trim().toUpperCase() !== "DRIVER_ON_LEAVE" &&
+          isPersistedSuppressionActive(row, nowMs) &&
+          doesMatchingSuppressionApply(row, {
+            platformCode: platformCode ?? null,
+          }),
+      );
+    }
+    return context.incidentHeld;
+  }
+
   private async resolveSuspensionContext(
     driverId: string,
-  ): Promise<{ onLeave: boolean; incidentHeld: boolean }> {
-    const [onLeave, incidentHeld] = await Promise.all([
+    target?: MatchingSuppressionScopeTarget,
+  ): Promise<{
+    onLeave: boolean;
+    incidentHeld: boolean;
+    persistedSuppressions: readonly PersistedDriverMatchingSuppression[] | null;
+  }> {
+    const hasListFn =
+      typeof this.repo?.listDriverMatchingSuppressions === "function";
+    const [onLeave, incidentHeld, persistedSuppressions] = await Promise.all([
       this.driverLeaveService?.isDriverOnLeave(driverId) ?? Promise.resolve(false),
-      this.repo?.hasActiveIncidentHold(driverId) ?? Promise.resolve(false),
+      this.repo?.hasActiveIncidentHold(driverId, target) ??
+        Promise.resolve(false),
+      hasListFn
+        ? this.repo!.listDriverMatchingSuppressions(driverId)
+        : Promise.resolve(null),
     ]);
-    return { onLeave: Boolean(onLeave), incidentHeld: Boolean(incidentHeld) };
+    return {
+      onLeave: Boolean(onLeave),
+      incidentHeld: Boolean(incidentHeld),
+      persistedSuppressions: persistedSuppressions ?? null,
+    };
   }
 
   // Pure derivation of the 7 binding states from the already-owned presence
@@ -1460,7 +1522,11 @@ export class PlatformPresenceService {
 
   private decoratePresenceRecord(
     record: PlatformPresenceRecord,
-    context: { onLeave: boolean; incidentHeld: boolean },
+    context: {
+      onLeave: boolean;
+      incidentHeld: boolean;
+      persistedSuppressions?: readonly PersistedDriverMatchingSuppression[] | null;
+    },
     adapterStatus?: PlatformPresenceAdapterStatusRecord,
     access?: { canWrite?: boolean },
   ): PlatformPresenceRecord {
@@ -1471,8 +1537,16 @@ export class PlatformPresenceService {
     const isSelfService = this.isDriverSelfServiceBindingEnabled(
       record.platformCode,
     );
+    const platformIncidentHeld = this.isIncidentHeldForPlatform(
+      context,
+      record.platformCode,
+    );
+    const platformContext = {
+      onLeave: context.onLeave,
+      incidentHeld: platformIncidentHeld,
+    };
     const effectiveEligibility: PlatformEligibility =
-      (context.onLeave || context.incidentHeld) &&
+      (platformContext.onLeave || platformContext.incidentHeld) &&
       (hasAccount || record.status !== "offline")
         ? "ineligible"
         : record.eligibility;
@@ -1484,7 +1558,7 @@ export class PlatformPresenceService {
     };
     const bindingState = this.computeBindingState(
       effectiveRecord,
-      context,
+      platformContext,
       adapterStatus,
     );
     const canReceiveOrders =
@@ -1499,7 +1573,7 @@ export class PlatformPresenceService {
       isSelfService,
       hasAccount,
       status: record.status,
-      context,
+      context: platformContext,
       effectiveEligibility,
       effectiveReauthRequired,
       ...(adapterStatus !== undefined ? { adapterStatus } : {}),
@@ -1522,7 +1596,11 @@ export class PlatformPresenceService {
   // aborts before mutating adapter or database state.
   private attachBindingState(
     record: PlatformPresenceRecord,
-    context: { onLeave: boolean; incidentHeld: boolean },
+    context: {
+      onLeave: boolean;
+      incidentHeld: boolean;
+      persistedSuppressions?: readonly PersistedDriverMatchingSuppression[] | null;
+    },
     access?: { canWrite?: boolean },
   ): PlatformPresenceRecord {
     const adapterStatus = this.mapAdapterStatus(
@@ -1756,12 +1834,12 @@ export class PlatformPresenceService {
     const canWrite = Boolean(options?.canWrite);
     const audience = options?.audience ?? "driver";
     const nowIso = isoNow();
-    const [presences, context, persistedSuppressions] = await Promise.all([
+    const nowMs = Date.parse(nowIso);
+    const [presences, context] = await Promise.all([
       this.listStoredForDriver(driverId),
       this.resolveSuspensionContext(driverId),
-      this.repo?.listDriverMatchingSuppressions?.(driverId) ??
-        Promise.resolve([]),
     ]);
+    const persistedSuppressions = context.persistedSuppressions ?? [];
     const adapterHealth = this.listAdapterHealthSafely();
     const adapterStatuses = presences.map((presence) =>
       this.mapAdapterStatus(presence.platformCode, adapterHealth),
@@ -1789,11 +1867,16 @@ export class PlatformPresenceService {
       audience,
       nowIso,
     });
+    const globalIncidentHeld = this.isIncidentHeldForPlatform(
+      context,
+      null,
+      Number.isNaN(nowMs) ? Date.now() : nowMs,
+    );
     return {
       driverId,
       presences: decoratedPresences,
       driverSuppression: {
-        incidentHeld: context.incidentHeld,
+        incidentHeld: globalIncidentHeld,
         onLeave: context.onLeave,
       },
       ownedDispatchBlock,

@@ -8379,6 +8379,34 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "確認婉拒",
     en: "Confirm decline",
   },
+  m2096: {
+    zhTW: "尚未完成行程",
+    en: "Trip not yet completed",
+  },
+  m2097: {
+    zhTW: "尚缺完單證明，請補齊後再次送出。",
+    en: "Completion proof is still required. Please add the missing proof and submit again.",
+  },
+  m2098: {
+    zhTW: "確定要婉拒「{0}」訂單 {1} 嗎？婉拒後將無法再接受此筆派單。",
+    en: "Decline {0} order {1}? Once declined, it will no longer be available to accept.",
+  },
+  m2099: {
+    zhTW: "線上連線",
+    en: "Live",
+  },
+  m2100: {
+    zhTW: "本機暫存",
+    en: "Cache",
+  },
+  m2101: {
+    zhTW: "模擬測試",
+    en: "Sandbox",
+  },
+  m2102: {
+    zhTW: "固定設定",
+    en: "Static",
+  },
 } as const;
 
 export type DriverMessageKey = keyof typeof DRIVER_UI_MESSAGES;

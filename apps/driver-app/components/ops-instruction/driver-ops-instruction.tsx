@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type {
   ActionReceipt,
   DriverMatchingSuppression,
@@ -158,14 +159,14 @@ function getFreshnessLabel(
 function getSourceLabel(source: UiRefreshMetadata["source"]): string {
   switch (source) {
     case "cache":
-      return driverMessage("m1728");
+      return driverMessage("m2100");
     case "sandbox":
-      return driverMessage("m1526");
+      return driverMessage("m2101");
     case "static":
-      return driverMessage("m0333");
+      return driverMessage("m2102");
     case "live":
     default:
-      return driverMessage("m0739");
+      return driverMessage("m2099");
   }
 }
 
@@ -179,6 +180,22 @@ export function DriverRefreshMetadataBar({
   testID?: string;
 }) {
   useDriverLocale();
+  const [, setExpiryTick] = useState(0);
+  useEffect(() => {
+    const remaining = getUiRefreshRemainingFreshMs(refresh, Date.now());
+    if (remaining === null || remaining <= 0) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setExpiryTick((tick) => tick + 1);
+    }, remaining);
+    return () => clearTimeout(timer);
+  }, [
+    refresh?.generatedAt,
+    refresh?.staleAfterMs,
+    refresh?.dataFreshness,
+    refresh?.source,
+  ]);
   if (!refresh && !fallbackGeneratedAt) {
     return null;
   }

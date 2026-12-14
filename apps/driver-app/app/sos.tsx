@@ -78,6 +78,7 @@ import {
   markDriverSosCaseSending,
   markDriverSosCaseSubmitted,
   markDriverSosFalseAlarm,
+  mergeSameDriverSosCases,
   queueDriverSosSupplement,
   saveDriverSosActiveCase,
   type DriverSosActiveCase,
@@ -642,8 +643,14 @@ async function persistCoordinatorCase(
   ) {
     return false;
   }
-  sosCoordinatorCase = nextCase;
-  if (nextCase === null) {
+  const effectiveCase =
+    nextCase !== null &&
+    sosCoordinatorCase !== null &&
+    sosCoordinatorCase.clientEventId === nextCase.clientEventId
+      ? mergeSameDriverSosCases(sosCoordinatorCase, nextCase)
+      : nextCase;
+  sosCoordinatorCase = effectiveCase;
+  if (effectiveCase === null) {
     sosCoordinatorScope = null;
     sosScopedActionReceipt = null;
     sosScopedReadbackRefresh = null;
@@ -651,7 +658,7 @@ async function persistCoordinatorCase(
     sosCoordinatorScope = {
       driverId:
         resolvedGuard.driverId ??
-        nextCase.ownerDriverId ??
+        effectiveCase.ownerDriverId ??
         currentDriverId(),
       sessionEpoch: resolvedGuard.sessionEpoch ?? currentSessionEpoch(),
       logoutGeneration:
@@ -660,10 +667,10 @@ async function persistCoordinatorCase(
   }
   notifySosSubscribers();
   try {
-    const committed = await saveDriverSosActiveCase(nextCase, {
+    const committed = await saveDriverSosActiveCase(effectiveCase, {
       ownerDriverId:
         resolvedGuard.driverId ??
-        nextCase?.ownerDriverId ??
+        effectiveCase?.ownerDriverId ??
         currentDriverId(),
       sessionEpoch: resolvedGuard.sessionEpoch ?? currentSessionEpoch(),
       logoutGeneration:

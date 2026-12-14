@@ -3,6 +3,7 @@ import { Injectable, Optional } from "@nestjs/common";
 import { DatabaseService } from "../../common/db";
 import {
   parsePersistedSuppressionRow,
+  type MatchingSuppressionScopeTarget,
   type PersistedDriverMatchingSuppression,
   type PersistedSuppressionRowInput,
 } from "../incident/driver-ops-instruction";
@@ -538,8 +539,14 @@ export class PlatformPresenceRepository {
   // and surfaced as "suspended" via DriverLeaveService instead). Anything
   // else in this table -- ops/incident/SOS-triggered holds -- maps to the
   // distinct "incident_hold" binding state.
-  async hasActiveIncidentHold(driverId: string): Promise<boolean> {
+  async hasActiveIncidentHold(
+    driverId: string,
+    target?: MatchingSuppressionScopeTarget,
+  ): Promise<boolean> {
     if (!this.isEnabled()) return false;
+
+    const platformCode = target?.platformCode?.trim().toLowerCase() || null;
+    const serviceBucket = target?.serviceBucket?.trim().toLowerCase() || null;
 
     const result = await this.db!.query<{ held: boolean }>(
       `SELECT EXISTS (
@@ -549,8 +556,20 @@ export class PlatformPresenceRepository {
            AND lifted_at IS NULL
            AND expires_at > NOW()
            AND reason_code <> 'DRIVER_ON_LEAVE'
+           AND (
+             NULLIF(BTRIM(COALESCE(record->>'effectiveStart', record->>'startsAt', '')), '') IS NULL
+             OR NULLIF(BTRIM(COALESCE(record->>'effectiveStart', record->>'startsAt', '')), '')::timestamptz <= NOW()
+           )
+           AND (
+             NULLIF(BTRIM(COALESCE(record->>'platformCode', '')), '') IS NULL
+             OR ($2::text IS NOT NULL AND LOWER(BTRIM(COALESCE(record->>'platformCode', ''))) = $2::text)
+           )
+           AND (
+             NULLIF(BTRIM(COALESCE(record->>'serviceBucket', '')), '') IS NULL
+             OR ($3::text IS NOT NULL AND LOWER(BTRIM(COALESCE(record->>'serviceBucket', ''))) = $3::text)
+           )
        ) AS held`,
-      [driverId],
+      [driverId, platformCode, serviceBucket],
     );
     return Boolean(result.rows[0]?.held);
   }

@@ -117,6 +117,7 @@ function parseJsonRecord(raw: unknown): Record<string, unknown> | null {
 export interface MatchingSuppressionScopeTarget {
   platformCode?: string | null;
   serviceBucket?: string | null;
+  failClosedOnUnknownScope?: boolean;
 }
 
 function normalizeSuppressionScopeValue(
@@ -131,7 +132,8 @@ function normalizeSuppressionScopeValue(
  * Evaluates whether a suppression's `(platformCode, serviceBucket)` scope
  * applies to a dispatch/action target. Unscoped (`null`) dimensions apply
  * globally (e.g., `incident_hold` / `DRIVER_ON_LEAVE`). Scoped dimensions
- * apply only when the target matches that exact platform or serviceBucket.
+ * apply only when the target matches that exact platform or serviceBucket
+ * (or when `failClosedOnUnknownScope` is set and the target dimension is unknown).
  */
 export function doesMatchingSuppressionApply(
   suppression: {
@@ -140,12 +142,17 @@ export function doesMatchingSuppressionApply(
   },
   target?: MatchingSuppressionScopeTarget,
 ): boolean {
+  const failClosedOnUnknown = target?.failClosedOnUnknownScope === true;
   const suppressionPlatform = normalizeSuppressionScopeValue(
     suppression.platformCode,
   );
   const targetPlatform = normalizeSuppressionScopeValue(target?.platformCode);
   if (suppressionPlatform !== null) {
-    if (targetPlatform === null || targetPlatform !== suppressionPlatform) {
+    if (targetPlatform === null) {
+      if (!failClosedOnUnknown) {
+        return false;
+      }
+    } else if (targetPlatform !== suppressionPlatform) {
       return false;
     }
   }
@@ -155,7 +162,11 @@ export function doesMatchingSuppressionApply(
   );
   const targetBucket = normalizeSuppressionScopeValue(target?.serviceBucket);
   if (suppressionBucket !== null) {
-    if (targetBucket === null || targetBucket !== suppressionBucket) {
+    if (targetBucket === null) {
+      if (!failClosedOnUnknown) {
+        return false;
+      }
+    } else if (targetBucket !== suppressionBucket) {
       return false;
     }
   }

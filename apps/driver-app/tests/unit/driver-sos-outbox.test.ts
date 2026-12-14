@@ -859,5 +859,97 @@ describe("driver-sos-outbox", () => {
       await expect(pendingSave).resolves.toBe(false);
       expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
     });
+
+    it("merges same-case concurrent receipt and duty-readback writes without dropping receipt or duty progress (R5-C)", async () => {
+      const store = new Map<string, string>();
+      const delayedReceiptWrite = deferredPromise<void>();
+      let pauseFirstReceipt = true;
+
+      vi.mocked(SecureStore.getItemAsync).mockImplementation(
+        async (key) => store.get(key) ?? null,
+      );
+      vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
+        store.delete(key);
+      });
+      vi.mocked(SecureStore.setItemAsync).mockImplementation(
+        async (key, value) => {
+          if (pauseFirstReceipt && value.includes("SOS-SAME-1")) {
+            pauseFirstReceipt = false;
+            await delayedReceiptWrite.promise;
+          }
+          store.set(key, value);
+        },
+      );
+
+      setDriverSosOutboxSession("drv-same", {
+        sessionEpoch: 1,
+        resetEpoch: true,
+      });
+      const baseCase = {
+        ...newCase(),
+        ownerDriverId: "drv-same",
+        attachments: [
+          {
+            id: "att-1",
+            uri: "file:///tmp/photo.jpg",
+            name: "photo.jpg",
+            mimeType: "image/jpeg",
+            sizeBytes: 123,
+            uploadState: "pending" as const,
+            objectKey: null,
+            attachmentId: null,
+            scanStatus: null,
+            error: null,
+          },
+        ],
+      };
+      const receiptCase = deliveredCopyOf(baseCase);
+      receiptCase.receipt = {
+        ...receiptCase.receipt!,
+        eventNo: "SOS-SAME-1",
+      };
+      receiptCase.eventNo = "SOS-SAME-1";
+
+      // Start receipt save (pauses on SecureStore.setItemAsync)
+      const receiptSavePromise = saveDriverSosActiveCase(receiptCase, {
+        ownerDriverId: "drv-same",
+        sessionEpoch: 1,
+        logoutGeneration: 0,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Concurrent same-case duty readback write finishes first
+      const dutyAckCase = {
+        ...receiptCase,
+        status: "acknowledged" as const,
+        dutyAcknowledgement: {
+          acknowledgedAt: "2026-07-20T09:05:00.000Z",
+          acknowledgedByActorId: "ops-duty-1",
+        },
+      };
+      const dutySaveOk = await saveDriverSosActiveCase(dutyAckCase, {
+        ownerDriverId: "drv-same",
+        sessionEpoch: 1,
+        logoutGeneration: 0,
+      });
+      expect(dutySaveOk).toBe(true);
+
+      // Now release the delayed initial receipt write -> must return true and preserve BOTH receipt & duty acknowledgement & attachment
+      delayedReceiptWrite.resolve();
+      await expect(receiptSavePromise).resolves.toBe(true);
+
+      const finalStored = JSON.parse(
+        store.get("drts.driver.sos.activeCase")!,
+      ) as ReturnType<typeof deliveredCopyOf>;
+      expect(finalStored.clientEventId).toBe(baseCase.clientEventId);
+      expect(finalStored.receipt?.eventNo).toBe("SOS-SAME-1");
+      expect(finalStored.status).toBe("acknowledged");
+      expect(finalStored.dutyAcknowledgement.acknowledgedByActorId).toBe(
+        "ops-duty-1",
+      );
+      expect(finalStored.attachments).toHaveLength(1);
+    });
   });
 });

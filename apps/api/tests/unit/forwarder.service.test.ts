@@ -1898,4 +1898,87 @@ describe("ForwarderService", () => {
     });
     expect(stdBroadcast.candidateDriverIds).toEqual([driverId]);
   });
+
+  it("coalesces concurrent same-driver acceptForwardedOrder calls while preserving re-dispatch and failure recovery (R5-G)", async () => {
+    const auditNotificationService = new AuditNotificationService();
+    const registry = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+    );
+    const sandboxAdapter = new SandboxAdapter();
+    const origAccept = sandboxAdapter.accept.bind(sandboxAdapter);
+    let acceptCalls = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstEntered!: () => void;
+    const firstEnteredPromise = new Promise<void>((resolve) => {
+      firstEntered = resolve;
+    });
+    vi.spyOn(sandboxAdapter, "accept").mockImplementation(async (input) => {
+      acceptCalls += 1;
+      if (acceptCalls === 1) {
+        firstEntered();
+        await firstGate;
+      }
+      return origAccept(input);
+    });
+
+    const service = new ForwarderService(
+      registry,
+      auditNotificationService,
+      [sandboxAdapter],
+    );
+    await service.onModuleInit();
+
+    const ingested = await service.ingestExternalOrder({
+      platformCode: FORWARDER_SANDBOX_PLATFORM_CODE,
+      externalOrderId: "sbx-r5g-svc-conc",
+    });
+    await service.broadcastOrder(ingested.mirrorOrderId, {
+      candidateDriverIds: ["drv-demo-001"],
+    });
+
+    const p1 = service.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      "drv-demo-001",
+      "req-svc-conc-1",
+    );
+    await firstEnteredPromise;
+    const p2 = service.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      "drv-demo-001",
+      "req-svc-conc-2",
+    );
+    releaseFirst();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(acceptCalls).toBe(1);
+    expect(r1.outcome).toBe("accept_pending");
+    expect(r2.outcome).toBe("accept_pending");
+    expect(
+      service.getCanonicalAcceptRequestId(
+        ingested.mirrorOrderId,
+        "drv-demo-001",
+      ),
+    ).toBe("req-svc-conc-1");
+
+    await service.broadcastOrder(ingested.mirrorOrderId, {
+      candidateDriverIds: ["drv-demo-001"],
+    });
+    const r3 = await service.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      "drv-demo-001",
+      "req-svc-rebcast-3",
+    );
+    expect(acceptCalls).toBe(2);
+    expect(r3.outcome).toBe("accept_pending");
+    expect(
+      service.getCanonicalAcceptRequestId(
+        ingested.mirrorOrderId,
+        "drv-demo-001",
+      ),
+    ).toBe("req-svc-rebcast-3");
+  });
 });

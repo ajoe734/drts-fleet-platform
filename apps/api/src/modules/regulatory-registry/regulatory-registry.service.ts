@@ -4486,11 +4486,21 @@ export class RegulatoryRegistryService
     return true;
   }
 
-  getDriverAvailability(driverId: string, serviceBucket: Phase1ServiceBucket) {
+  getDriverAvailability(
+    driverId: string,
+    serviceBucket: Phase1ServiceBucket,
+    target?: { platformCode?: string | null },
+  ) {
     const driver = this.decorateDriver(this.requireDriver(driverId));
+    const platformCode =
+      target && "platformCode" in target ? target.platformCode : "drts";
     return (
       driver.dispatchEligible &&
-      driver.supportedServiceBuckets.includes(serviceBucket)
+      driver.supportedServiceBuckets.includes(serviceBucket) &&
+      !this.hasActiveMatchingSuppression(driverId, Date.now(), {
+        platformCode,
+        serviceBucket,
+      })
     );
   }
 

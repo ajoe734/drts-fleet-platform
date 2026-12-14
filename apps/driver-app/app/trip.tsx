@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Alert,
   Image,
+  Modal,
   StyleSheet,
   Text,
   View,
@@ -1192,6 +1193,20 @@ function isTemporaryTripRefreshError(error: unknown): boolean {
   );
 }
 
+function readNavigatorOnline(): boolean {
+  try {
+    if (
+      typeof navigator !== "undefined" &&
+      typeof navigator.onLine === "boolean"
+    ) {
+      return navigator.onLine;
+    }
+  } catch {
+    // Ignore environments without navigator.
+  }
+  return true;
+}
+
 function hasTripRouteVersion(
   record: Pick<DriverTaskRecord, "routeRevision" | "routeHistory"> | null,
 ): boolean {
@@ -1274,7 +1289,21 @@ export default function TripScreen() {
     string | (() => string) | null
   >(null);
   const ownedRejectionInFlight = useRef(false);
-  const [forwardedRejectionOpen, setForwardedRejectionOpen] = useState(false);
+  type PendingForwardedRejectTarget = {
+    taskId: string;
+    driverId: string | null;
+    platformLabel: string;
+    externalOrderId: string | null;
+  };
+  const [pendingForwardedReject, setPendingForwardedRejectState] =
+    useState<PendingForwardedRejectTarget | null>(null);
+  const pendingForwardedRejectRef =
+    useRef<PendingForwardedRejectTarget | null>(null);
+  function setPendingForwardedReject(next: PendingForwardedRejectTarget | null) {
+    pendingForwardedRejectRef.current = next;
+    setPendingForwardedRejectState(next);
+  }
+  const forwardedAcceptInFlightRef = useRef(false);
   const forwardedRejectInFlightRef = useRef(false);
   const [forwardedActionResult, setForwardedActionResult] =
     useState<ForwardedDriverActionResponse | null>(null);
@@ -1313,6 +1342,14 @@ export default function TripScreen() {
   function setTripRefreshOfflineLocked(locked: boolean) {
     tripRefreshOfflineLockedRef.current = locked;
     setTripRefreshOfflineLockedState(locked);
+  }
+  const [networkOffline, setNetworkOfflineState] = useState(
+    () => !readNavigatorOnline(),
+  );
+  const networkOfflineRef = useRef(!readNavigatorOnline());
+  function setNetworkOffline(offline: boolean) {
+    networkOfflineRef.current = offline;
+    setNetworkOfflineState(offline);
   }
   const [scopedActionReceipt, setScopedActionReceipt] = useState<{
     driverId: string | null;
@@ -1543,8 +1580,11 @@ export default function TripScreen() {
   const isForwardedOffer = tripExperienceState === "forwarded_offered";
   const forwardedOfferRefreshLocked =
     isForwardedOffer &&
-    (tripRefreshOfflineLocked ||
-      isUiRefreshStaleOrCached(tripRefresh, Date.now()));
+    (networkOffline ||
+      !readNavigatorOnline() ||
+      tripRefreshOfflineLocked ||
+      isUiRefreshStaleOrCached(tripRefresh, Date.now()) ||
+      isUiRefreshStaleOrCached(taskViewDetail?.refresh, Date.now()));
   // The platform reported a sync problem or handed the order to dispatch.
   const platformSyncIssue = Boolean(
     taskViewDetail?.blockingReason?.trim() ||
@@ -1790,17 +1830,7 @@ export default function TripScreen() {
         isForwardedTaskActionAuthorized(taskViewDetail, "reject")
       ? {
           title: driverMessage("m1145"),
-          onPress: () => {
-            if (
-              submittingAction !== null ||
-              forwardedOfferOfflineBlocked ||
-              forwardedOfferRefreshLocked ||
-              !forwardedRejectAllowed
-            ) {
-              return;
-            }
-            setForwardedRejectionOpen(true);
-          },
+          onPress: () => requestForwardedReject(),
           variant: "secondary" as const,
           loading: submittingAction === "forwarded_reject",
           disabled:
@@ -1927,16 +1957,48 @@ export default function TripScreen() {
 
   useEffect(() => {
     tripMountedRef.current = true;
+    const syncNetworkSignal = () => {
+      const offline = !readNavigatorOnline();
+      setNetworkOffline(offline);
+      if (offline) {
+        setTripRefreshOfflineLocked(true);
+        setPendingForwardedReject(null);
+      }
+    };
+    const onOffline = () => {
+      setNetworkOffline(true);
+      setTripRefreshOfflineLocked(true);
+      setPendingForwardedReject(null);
+    };
+    const onOnline = () => {
+      setNetworkOffline(!readNavigatorOnline());
+    };
+    syncNetworkSignal();
+    if (
+      typeof window !== "undefined" &&
+      typeof window.addEventListener === "function"
+    ) {
+      window.addEventListener("offline", onOffline);
+      window.addEventListener("online", onOnline);
+    }
     return () => {
       tripMountedRef.current = false;
       tripLoadGenerationRef.current += 1;
       tripLoadPendingRef.current = false;
       clearTripRefreshTimer();
+      if (
+        typeof window !== "undefined" &&
+        typeof window.removeEventListener === "function"
+      ) {
+        window.removeEventListener("offline", onOffline);
+        window.removeEventListener("online", onOnline);
+      }
     };
   }, []);
 
   useEffect(() => {
-    setTripRefreshOfflineLocked(false);
+    setTripRefreshOfflineLocked(!readNavigatorOnline());
+    setPendingForwardedReject(null);
     setScopedActionReceipt((current) =>
       current && selectedTaskId && current.taskId === selectedTaskId
         ? current
@@ -1957,8 +2019,8 @@ export default function TripScreen() {
       tripLoadGenerationRef.current += 1;
       tripLoadPendingRef.current = false;
       clearTripRefreshTimer();
-      setTripRefreshOfflineLocked(false);
-      setForwardedRejectionOpen(false);
+      setTripRefreshOfflineLocked(!readNavigatorOnline());
+      setPendingForwardedReject(null);
       completedForwardedRejectRef.current = null;
       setCompletedForwardedReject(null);
       setTaskDetail(null);
@@ -2152,12 +2214,19 @@ export default function TripScreen() {
       const preservingCompletedReject =
         !firstTask && Boolean(matchingCompletedReject);
       const presenceDriverId = resolvedTask?.driverId || driverId;
+      let presenceReadError: unknown = null;
       const presenceSummary = presenceDriverId
         ? await client
             .getPlatformPresence({ driverId: presenceDriverId })
-            .catch(() => null)
+            .catch((err) => {
+              presenceReadError = err;
+              return null;
+            })
         : null;
       if (!isCurrentSelection()) return;
+      const presenceTransientFailure =
+        presenceReadError !== null &&
+        isTemporaryTripRefreshError(presenceReadError);
 
       const commitTask = () => {
         setTaskDetail(resolvedTask);
@@ -2199,7 +2268,9 @@ export default function TripScreen() {
         setQueuedCompletionUpdatedAt(pendingCompletion?.updatedAt ?? null);
         setPlatformPresenceSummary(presenceSummary);
         setTaskViewDetail(resolvedView);
-        const taskLevelRefresh = isForwardedTask(resolvedTask, resolvedView)
+        const nowForCommitMs = Date.now();
+        const forwardedTask = isForwardedTask(resolvedTask, resolvedView);
+        const taskLevelRefresh = forwardedTask
           ? (resolvedView?.refresh ??
             unifiedMeta?.refresh ??
             resolvedTask?.refresh ??
@@ -2208,12 +2279,35 @@ export default function TripScreen() {
             resolvedTask?.refresh ??
             ownedMeta?.refresh ??
             unifiedMeta?.refresh);
-        const effectiveRefresh = taskLevelRefresh ?? presenceSummary?.refresh ?? null;
+        const relevantRefreshes = forwardedTask
+          ? unifiedMeta?.refresh || resolvedView?.refresh
+            ? [
+                unifiedMeta?.refresh,
+                resolvedView?.refresh,
+                resolvedTask?.refresh,
+              ]
+            : [resolvedTask?.refresh, ownedMeta?.refresh]
+          : [
+              ownedMeta?.refresh,
+              resolvedTask?.refresh,
+              resolvedView?.refresh,
+            ];
+        const staleOrCachedEnvelope = relevantRefreshes.find((candidate) =>
+          isUiRefreshStaleOrCached(candidate, nowForCommitMs),
+        );
+        const effectiveRefresh =
+          staleOrCachedEnvelope ??
+          taskLevelRefresh ??
+          presenceSummary?.refresh ??
+          null;
         setTripRefresh(effectiveRefresh);
         const authoritativeLiveRead =
           Boolean(firstTask) &&
           !transientReadFailure &&
-          !isUiRefreshStaleOrCached(effectiveRefresh, Date.now());
+          !presenceTransientFailure &&
+          readNavigatorOnline() &&
+          !networkOfflineRef.current &&
+          !isUiRefreshStaleOrCached(effectiveRefresh, nowForCommitMs);
         setTripRefreshOfflineLocked(!authoritativeLiveRead);
         const mergedSuppressions = Array.from(
           new Map(
@@ -2386,19 +2480,31 @@ export default function TripScreen() {
   useEffect(() => {
     setOwnedRejectionOpen(false);
     setOwnedRejectionError(null);
-    setForwardedRejectionOpen(false);
+    setPendingForwardedReject(null);
   }, [taskDetail?.taskId, taskDetail?.status]);
 
   useEffect(() => {
-    const remainingMs = getUiRefreshRemainingFreshMs(tripRefresh);
-    if (remainingMs === null) {
+    const candidates = [
+      tripRefresh,
+      taskViewDetail?.refresh,
+      taskDetail?.refresh,
+    ];
+    let soonestMs: number | null = null;
+    const nowMs = Date.now();
+    for (const candidate of candidates) {
+      const remaining = getUiRefreshRemainingFreshMs(candidate, nowMs);
+      if (remaining !== null && (soonestMs === null || remaining < soonestMs)) {
+        soonestMs = remaining;
+      }
+    }
+    if (soonestMs === null) {
       return;
     }
     const timer = setTimeout(() => {
       setRefreshFreshnessTick((tick) => tick + 1);
-    }, remainingMs);
+    }, soonestMs);
     return () => clearTimeout(timer);
-  }, [tripRefresh]);
+  }, [tripRefresh, taskViewDetail?.refresh, taskDetail?.refresh]);
 
   useEffect(() => {
     syncTripMetricsFromTask(taskDetail);
@@ -2742,6 +2848,7 @@ export default function TripScreen() {
       setSubmittingAction(action);
 
       let updatedTaskReceipt: ActionReceipt | undefined;
+      let completedTaskResultStatus: DriverTaskRecord["status"] | undefined;
       switch (action) {
         case "accept": {
           const accepted = await client.acceptTask(taskDetail.taskId, {
@@ -2829,6 +2936,7 @@ export default function TripScreen() {
               },
             );
             updatedTaskReceipt = completed.actionReceipt;
+            completedTaskResultStatus = completed.status;
           }
           break;
         default:
@@ -2844,7 +2952,13 @@ export default function TripScreen() {
         });
       }
 
-      if (action === "complete") {
+      const completionProofPending =
+        action === "complete" &&
+        (completedTaskResultStatus === "proof_pending" ||
+          (updatedTaskReceipt !== undefined &&
+            updatedTaskReceipt.status !== "completed"));
+
+      if (action === "complete" && !completionProofPending) {
         await stopDriverLocationHeartbeat();
         if (!isCurrentTask()) return;
         clearDurationTicker();
@@ -2855,14 +2969,21 @@ export default function TripScreen() {
         lastTrackedCoordinateRef.current = null;
       }
 
-      Alert.alert(
-        driverMessage("m0615"),
-        driverMessage("m0134", [
-          waypointVisit
-            ? primaryTripAction?.label
-            : formatTripActionSuccessLabel(action),
-        ]),
-      );
+      if (completionProofPending) {
+        Alert.alert(
+          driverMessage("m2096"),
+          updatedTaskReceipt?.message || driverMessage("m2097"),
+        );
+      } else {
+        Alert.alert(
+          driverMessage("m0615"),
+          driverMessage("m0134", [
+            waypointVisit
+              ? primaryTripAction?.label
+              : formatTripActionSuccessLabel(action),
+          ]),
+        );
+      }
       await loadTrip(false);
     } catch (actionError) {
       const actionErrorMessage = getErrorMessage(actionError);
@@ -2945,11 +3066,24 @@ export default function TripScreen() {
   }
 
   async function handleForwardedAccept() {
+    if (
+      forwardedAcceptInFlightRef.current ||
+      forwardedRejectInFlightRef.current ||
+      submittingActionRef.current !== null
+    ) {
+      return;
+    }
     const currentView = taskViewDetailRef.current ?? taskViewDetail;
     const currentRefresh = tripRefreshRef.current ?? tripRefresh;
-    const refreshStale = isUiRefreshStaleOrCached(currentRefresh, Date.now());
+    const nowMs = Date.now();
+    const offlineNow = !readNavigatorOnline() || networkOfflineRef.current;
+    const refreshStale =
+      offlineNow ||
+      isUiRefreshStaleOrCached(currentRefresh, nowMs) ||
+      isUiRefreshStaleOrCached(currentView?.refresh, nowMs);
     if (
       !taskDetail?.taskId ||
+      offlineNow ||
       forwardedOfferOfflineBlocked ||
       forwardedOfferRefreshLocked ||
       tripRefreshOfflineLockedRef.current ||
@@ -2957,6 +3091,9 @@ export default function TripScreen() {
       !forwardedAcceptAllowed ||
       !isForwardedTaskActionAuthorized(currentView, "accept")
     ) {
+      if (offlineNow) {
+        setNetworkOffline(true);
+      }
       if (refreshStale) {
         setTripRefreshOfflineLocked(true);
       }
@@ -2972,6 +3109,7 @@ export default function TripScreen() {
       getDriverId() === actionDriverId;
 
     try {
+      forwardedAcceptInFlightRef.current = true;
       setSubmittingAction("forwarded_accept");
       const result = await acceptForwardedDriverOffer(actionTaskId);
       if (!isCurrentAction()) return;
@@ -3004,19 +3142,32 @@ export default function TripScreen() {
       }
       Alert.alert(driverMessage("m1618"), getErrorMessage(acceptError));
     } finally {
+      forwardedAcceptInFlightRef.current = false;
       setSubmittingAction(null);
     }
   }
 
-  async function handleForwardedReject() {
-    if (forwardedRejectInFlightRef.current || submittingActionRef.current !== null) {
+  function requestForwardedReject() {
+    if (
+      pendingForwardedRejectRef.current !== null ||
+      forwardedAcceptInFlightRef.current ||
+      forwardedRejectInFlightRef.current ||
+      submittingActionRef.current !== null
+    ) {
       return;
     }
+    const currentTask = taskDetailRef.current ?? taskDetail;
     const currentView = taskViewDetailRef.current ?? taskViewDetail;
     const currentRefresh = tripRefreshRef.current ?? tripRefresh;
-    const refreshStale = isUiRefreshStaleOrCached(currentRefresh, Date.now());
+    const nowMs = Date.now();
+    const offlineNow = !readNavigatorOnline() || networkOfflineRef.current;
+    const refreshStale =
+      offlineNow ||
+      isUiRefreshStaleOrCached(currentRefresh, nowMs) ||
+      isUiRefreshStaleOrCached(currentView?.refresh, nowMs);
     if (
-      !taskDetail?.taskId ||
+      !currentTask?.taskId ||
+      offlineNow ||
       forwardedOfferOfflineBlocked ||
       forwardedOfferRefreshLocked ||
       tripRefreshOfflineLockedRef.current ||
@@ -3024,7 +3175,91 @@ export default function TripScreen() {
       !forwardedRejectAllowed ||
       !isForwardedTaskActionAuthorized(currentView, "reject")
     ) {
-      setForwardedRejectionOpen(false);
+      if (offlineNow) setNetworkOffline(true);
+      if (refreshStale) setTripRefreshOfflineLocked(true);
+      return;
+    }
+    setPendingForwardedReject({
+      taskId: currentTask.taskId,
+      driverId: isDriverIdentityProvisioned() ? getDriverId() : null,
+      platformLabel: getPlatformDisplayLabel(
+        currentView?.sourcePlatform ?? currentTask.sourcePlatform,
+      ),
+      externalOrderId: currentView?.externalOrderId ?? null,
+    });
+  }
+
+  async function confirmForwardedReject() {
+    const target = pendingForwardedRejectRef.current;
+    if (
+      !target ||
+      forwardedAcceptInFlightRef.current ||
+      forwardedRejectInFlightRef.current ||
+      submittingActionRef.current !== null
+    ) {
+      return;
+    }
+    const currentTask = taskDetailRef.current ?? taskDetail;
+    const currentView = taskViewDetailRef.current ?? taskViewDetail;
+    const currentRefresh = tripRefreshRef.current ?? tripRefresh;
+    const nowMs = Date.now();
+    const offlineNow = !readNavigatorOnline() || networkOfflineRef.current;
+    const refreshStale =
+      offlineNow ||
+      isUiRefreshStaleOrCached(currentRefresh, nowMs) ||
+      isUiRefreshStaleOrCached(currentView?.refresh, nowMs);
+    const activeDriver = isDriverIdentityProvisioned() ? getDriverId() : null;
+    if (
+      !currentTask?.taskId ||
+      currentTask.taskId !== target.taskId ||
+      activeDriver !== target.driverId ||
+      offlineNow ||
+      forwardedOfferOfflineBlocked ||
+      forwardedOfferRefreshLocked ||
+      tripRefreshOfflineLockedRef.current ||
+      refreshStale ||
+      !forwardedRejectAllowed ||
+      !isForwardedTaskActionAuthorized(currentView, "reject")
+    ) {
+      setPendingForwardedReject(null);
+      if (offlineNow) setNetworkOffline(true);
+      if (refreshStale) setTripRefreshOfflineLocked(true);
+      return;
+    }
+    setPendingForwardedReject(null);
+    await handleForwardedReject();
+  }
+
+  async function handleForwardedReject() {
+    if (
+      forwardedAcceptInFlightRef.current ||
+      forwardedRejectInFlightRef.current ||
+      submittingActionRef.current !== null
+    ) {
+      return;
+    }
+    const currentView = taskViewDetailRef.current ?? taskViewDetail;
+    const currentRefresh = tripRefreshRef.current ?? tripRefresh;
+    const nowMs = Date.now();
+    const offlineNow = !readNavigatorOnline() || networkOfflineRef.current;
+    const refreshStale =
+      offlineNow ||
+      isUiRefreshStaleOrCached(currentRefresh, nowMs) ||
+      isUiRefreshStaleOrCached(currentView?.refresh, nowMs);
+    if (
+      !taskDetail?.taskId ||
+      offlineNow ||
+      forwardedOfferOfflineBlocked ||
+      forwardedOfferRefreshLocked ||
+      tripRefreshOfflineLockedRef.current ||
+      refreshStale ||
+      !forwardedRejectAllowed ||
+      !isForwardedTaskActionAuthorized(currentView, "reject")
+    ) {
+      setPendingForwardedReject(null);
+      if (offlineNow) {
+        setNetworkOffline(true);
+      }
       if (refreshStale) {
         setTripRefreshOfflineLocked(true);
       }
@@ -3049,7 +3284,7 @@ export default function TripScreen() {
         "driver_declined_forwarded_offer",
       );
       if (!isCurrentAction()) return;
-      setForwardedRejectionOpen(false);
+      setPendingForwardedReject(null);
       if (result.outcome === "rejected") {
         const preservedState: CompletedForwardedRejectState = {
           driverId: actionDriverId,
@@ -3193,36 +3428,55 @@ export default function TripScreen() {
         onCancel={() => setOwnedRejectionOpen(false)}
         onConfirm={(reasonNote) => void handleOwnedReject(reasonNote)}
       />
-      {forwardedRejectionOpen &&
+      {pendingForwardedReject &&
       isForwardedOffer &&
       visibleForwardedActionResult === null &&
       forwardedRejectAllowed &&
       !forwardedOfferRefreshLocked &&
       !forwardedOfferOfflineBlocked ? (
-        <Card theme={driverCanvasTheme} title={driverMessage("m2093")}>
-          <Text style={styles.emptyBody}>{driverMessage("m2094")}</Text>
-          <View style={styles.inlineActionRow}>
-            <Btn
-              theme={driverCanvasTheme}
-              variant="secondary"
-              size="sm"
-              disabled={submittingAction !== null}
-              onPress={() => setForwardedRejectionOpen(false)}
-            >
-              {driverMessage("m0839")}
-            </Btn>
-            <Btn
-              theme={driverCanvasTheme}
-              variant="primary"
-              size="sm"
-              danger
-              disabled={submittingAction !== null}
-              onPress={() => void handleForwardedReject()}
-            >
-              {driverMessage("m2095")}
-            </Btn>
+        <Modal
+          transparent
+          animationType="fade"
+          visible
+          onRequestClose={() => {
+            if (submittingAction === null) setPendingForwardedReject(null);
+          }}
+        >
+          <View style={styles.modalOverlay}>
+            <View style={styles.modalDialog} accessibilityViewIsModal>
+              <Card theme={driverCanvasTheme} title={driverMessage("m2093")}>
+                <Text style={styles.emptyBody}>
+                  {driverMessage("m2098", [
+                    pendingForwardedReject.platformLabel,
+                    pendingForwardedReject.externalOrderId ??
+                      pendingForwardedReject.taskId,
+                  ])}
+                </Text>
+                <View style={styles.inlineActionRow}>
+                  <Btn
+                    theme={driverCanvasTheme}
+                    variant="secondary"
+                    size="sm"
+                    disabled={submittingAction !== null}
+                    onPress={() => setPendingForwardedReject(null)}
+                  >
+                    {driverMessage("m0839")}
+                  </Btn>
+                  <Btn
+                    theme={driverCanvasTheme}
+                    variant="primary"
+                    size="sm"
+                    danger
+                    disabled={submittingAction !== null}
+                    onPress={() => void confirmForwardedReject()}
+                  >
+                    {driverMessage("m2095")}
+                  </Btn>
+                </View>
+              </Card>
+            </View>
           </View>
-        </Card>
+        </Modal>
       ) : null}
       <PageHeader
         title={
@@ -3370,7 +3624,7 @@ export default function TripScreen() {
               } else if (descriptor.action === "accept" && isForwardedOffer) {
                 void handleForwardedAccept();
               } else if (descriptor.action === "reject" && isForwardedOffer) {
-                void handleForwardedReject();
+                requestForwardedReject();
               } else if (
                 !isForwardedTrip &&
                 (descriptor.action === "accept" ||
@@ -4218,5 +4472,16 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     color: driverCanvasTheme.textMuted,
     fontFamily: driverCanvasTheme.fontFamily,
+  },
+  modalOverlay: {
+    flex: 1,
+    padding: 20,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(0,0,0,0.5)",
+  },
+  modalDialog: {
+    width: "100%",
+    maxWidth: 480,
   },
 });

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Animated,
+  Modal,
   PanResponder,
   Pressable,
   ScrollView,
@@ -1419,6 +1420,20 @@ function DenseTaskRow({
   );
 }
 
+function readNavigatorOnline(): boolean {
+  try {
+    if (
+      typeof navigator !== "undefined" &&
+      typeof navigator.onLine === "boolean"
+    ) {
+      return navigator.onLine;
+    }
+  } catch {
+    // Ignore environments without navigator.
+  }
+  return true;
+}
+
 export default function JobsScreen() {
   useDriverLocale();
   const { driverJobFilterOptions, driverStrings } = useDriverStringResources();
@@ -1479,16 +1494,32 @@ export default function JobsScreen() {
     jobsRefreshOfflineLockedRef.current = locked;
     setJobsRefreshOfflineLockedState(locked);
   }
+  const [networkOffline, setNetworkOfflineState] = useState(
+    () => !readNavigatorOnline(),
+  );
+  const networkOfflineRef = useRef(!readNavigatorOnline());
+  function setNetworkOffline(offline: boolean) {
+    networkOfflineRef.current = offline;
+    setNetworkOfflineState(offline);
+  }
   const [, setRefreshFreshnessTick] = useState(0);
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
-  const [pendingForwardedReject, setPendingForwardedReject] = useState<{
+  type PendingForwardedRejectTarget = {
     taskId: string;
     ownerDriverId: string | null;
     sessionEpoch: number;
     platformLabel: string;
     externalOrderId: string | null;
-  } | null>(null);
+  };
+  const [pendingForwardedReject, setPendingForwardedRejectState] =
+    useState<PendingForwardedRejectTarget | null>(null);
+  const pendingForwardedRejectRef =
+    useRef<PendingForwardedRejectTarget | null>(null);
+  function setPendingForwardedReject(next: PendingForwardedRejectTarget | null) {
+    pendingForwardedRejectRef.current = next;
+    setPendingForwardedRejectState(next);
+  }
   const [queuedCompletionTaskId, setQueuedCompletionTaskId] = useState<
     string | null
   >(null);
@@ -1501,9 +1532,36 @@ export default function JobsScreen() {
 
   useEffect(() => {
     jobsMountedRef.current = true;
+    const offlineInit = !readNavigatorOnline();
+    setNetworkOffline(offlineInit);
+    if (offlineInit) {
+      setJobsRefreshOfflineLocked(true);
+    }
+    const onOffline = () => {
+      setNetworkOffline(true);
+      setJobsRefreshOfflineLocked(true);
+      setPendingForwardedReject(null);
+    };
+    const onOnline = () => {
+      setNetworkOffline(!readNavigatorOnline());
+    };
+    if (
+      typeof window !== "undefined" &&
+      typeof window.addEventListener === "function"
+    ) {
+      window.addEventListener("offline", onOffline);
+      window.addEventListener("online", onOnline);
+    }
     return () => {
       jobsMountedRef.current = false;
       jobsLoadGenerationRef.current += 1;
+      if (
+        typeof window !== "undefined" &&
+        typeof window.removeEventListener === "function"
+      ) {
+        window.removeEventListener("offline", onOffline);
+        window.removeEventListener("online", onOnline);
+      }
     };
   }, []);
 
@@ -1537,7 +1595,7 @@ export default function JobsScreen() {
       setActiveNotice(null);
       setLastSyncedAt(null);
       setUsingCachedSnapshot(false);
-      setJobsRefreshOfflineLocked(false);
+      setJobsRefreshOfflineLocked(!readNavigatorOnline());
       setPendingForwardedReject(null);
       setQueuedCompletionTaskId(null);
       setSubmittingTaskId(null);
@@ -1670,8 +1728,11 @@ export default function JobsScreen() {
       const fetchedAt = new Date().toISOString();
       setLastSyncedAt(fetchedAt);
       setUsingCachedSnapshot(false);
+      const offlineNow = !readNavigatorOnline() || networkOfflineRef.current;
       setJobsRefreshOfflineLocked(
-        degraded || isUiRefreshStaleOrCached(nextRefresh, Date.now()),
+        offlineNow ||
+          degraded ||
+          isUiRefreshStaleOrCached(nextRefresh, Date.now()),
       );
       saveDriverJobsSnapshot(fetchedTasks, nextOrderMap, fetchedAt, {
         refresh: nextRefresh,
@@ -1780,6 +1841,8 @@ export default function JobsScreen() {
     nowMs: number = Date.now(),
   ): boolean {
     return (
+      !readNavigatorOnline() ||
+      networkOfflineRef.current ||
       usingCachedSnapshotRef.current ||
       jobsRefreshOfflineLockedRef.current ||
       isUiRefreshStaleOrCached(refreshMetadataRef.current, nowMs) ||
@@ -1788,6 +1851,8 @@ export default function JobsScreen() {
   }
   const nowForRenderMs = Date.now();
   const baseRefreshLocked =
+    networkOffline ||
+    !readNavigatorOnline() ||
     usingCachedSnapshot ||
     jobsRefreshOfflineLocked ||
     isUiRefreshStaleOrCached(refreshMetadata, nowForRenderMs);
@@ -1859,6 +1924,7 @@ export default function JobsScreen() {
 
   function requestForwardedReject(task: UnifiedDriverTaskView) {
     if (
+      pendingForwardedRejectRef.current !== null ||
       submittingTaskIdRef.current !== null ||
       isJobsActionLocked(task, Date.now()) ||
       !isForwardedTaskActionAuthorized(task, "reject")
@@ -1876,17 +1942,18 @@ export default function JobsScreen() {
   }
 
   async function confirmForwardedReject() {
-    if (!pendingForwardedReject || submittingTaskIdRef.current !== null) {
+    const target = pendingForwardedRejectRef.current;
+    if (!target || submittingTaskIdRef.current !== null) {
       return;
     }
     const currentScope = getDriverJobsCacheScope();
     const latestTask = tasksRef.current.find(
-      (item) => item.taskId === pendingForwardedReject.taskId,
+      (item) => item.taskId === target.taskId,
     );
     if (
       !latestTask ||
-      currentScope.ownerDriverId !== pendingForwardedReject.ownerDriverId ||
-      currentScope.sessionEpoch !== pendingForwardedReject.sessionEpoch ||
+      currentScope.ownerDriverId !== target.ownerDriverId ||
+      currentScope.sessionEpoch !== target.sessionEpoch ||
       isJobsActionLocked(latestTask, Date.now()) ||
       !isForwardedTaskActionAuthorized(latestTask, "reject")
     ) {
@@ -2290,28 +2357,47 @@ export default function JobsScreen() {
         onDismiss={() => setActionReceipt(null)}
       />
       {pendingForwardedReject ? (
-        <Card title={driverMessage("m2093")}>
-          <Text style={styles.emptyBody}>{driverMessage("m2094")}</Text>
-          <View style={[styles.emptyActionRow, { gap: 8 }]}>
-            <Btn
-              variant="secondary"
-              size="sm"
-              disabled={submittingTaskId !== null}
-              onPress={() => setPendingForwardedReject(null)}
-            >
-              {driverMessage("m0839")}
-            </Btn>
-            <Btn
-              variant="primary"
-              size="sm"
-              danger
-              disabled={submittingTaskId !== null}
-              onPress={() => void confirmForwardedReject()}
-            >
-              {driverMessage("m2095")}
-            </Btn>
+        <Modal
+          transparent
+          animationType="fade"
+          visible
+          onRequestClose={() => {
+            if (submittingTaskId === null) setPendingForwardedReject(null);
+          }}
+        >
+          <View style={styles.modalOverlay}>
+            <View style={styles.modalDialog} accessibilityViewIsModal>
+              <Card title={driverMessage("m2093")}>
+                <Text style={styles.emptyBody}>
+                  {driverMessage("m2098", [
+                    pendingForwardedReject.platformLabel,
+                    pendingForwardedReject.externalOrderId ??
+                      pendingForwardedReject.taskId,
+                  ])}
+                </Text>
+                <View style={[styles.emptyActionRow, { gap: 8 }]}>
+                  <Btn
+                    variant="secondary"
+                    size="sm"
+                    disabled={submittingTaskId !== null}
+                    onPress={() => setPendingForwardedReject(null)}
+                  >
+                    {driverMessage("m0839")}
+                  </Btn>
+                  <Btn
+                    variant="primary"
+                    size="sm"
+                    danger
+                    disabled={submittingTaskId !== null}
+                    onPress={() => void confirmForwardedReject()}
+                  >
+                    {driverMessage("m2095")}
+                  </Btn>
+                </View>
+              </Card>
+            </View>
           </View>
-        </Card>
+        </Modal>
       ) : null}
       <DriverMatchingSuppressionBanner suppressions={matchingSuppressions} />
       <DriverOpsInstructionList
@@ -2719,5 +2805,16 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     lineHeight: 16,
     color: THEME.textDim,
+  },
+  modalOverlay: {
+    flex: 1,
+    padding: 20,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(0,0,0,0.5)",
+  },
+  modalDialog: {
+    width: "100%",
+    maxWidth: 480,
   },
 });

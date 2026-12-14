@@ -51,6 +51,7 @@ import {
   DRIVER_JOBS_CACHE_STALE_AFTER_MS,
   buildCachedJobsRefreshMetadata,
 } from "../../lib/driver-jobs-cache";
+import { commitDriverLocale, resetDriverLocale } from "../../lib/driver-locale";
 
 interface RenderedTreeHandle {
   toJSON(): unknown;
@@ -91,6 +92,8 @@ function collectText(renderer: ReturnType<typeof create>): string {
 
 describe("Driver App Ops Instruction, Suppression, ActionReceipt & Refresh Metadata", () => {
   afterEach(() => {
+    vi.useRealTimers();
+    resetDriverLocale();
     vi.restoreAllMocks();
   });
 
@@ -284,5 +287,96 @@ describe("Driver App Ops Instruction, Suppression, ActionReceipt & Refresh Metad
     });
     expect(collectText(renderer)).toContain("已過期");
     act(() => renderer.unmount());
+  });
+
+  it("renders accurate bilingual source labels and auto-transitions fresh -> stale when staleAfterMs elapses (R5-I)", async () => {
+    vi.useFakeTimers();
+    const baseMs = Date.parse("2026-12-14T08:00:00.000Z");
+    vi.setSystemTime(new Date(baseMs));
+
+    const expectedZh: Array<[UiRefreshMetadata["source"], string]> = [
+      ["live", "線上連線"],
+      ["cache", "本機暫存"],
+      ["sandbox", "模擬測試"],
+      ["static", "固定設定"],
+    ];
+    const expectedEn: Array<[UiRefreshMetadata["source"], string]> = [
+      ["live", "Live"],
+      ["cache", "Cache"],
+      ["sandbox", "Sandbox"],
+      ["static", "Static"],
+    ];
+    const forbiddenLegacyTexts = [
+      "答錯",
+      "撤回申請",
+      "平台回應前請勿開始行程",
+      "每 15 秒自動更新",
+    ];
+
+    await commitDriverLocale("zh-TW");
+    for (const [source, label] of expectedZh) {
+      let renderer!: ReturnType<typeof create>;
+      await act(async () => {
+        renderer = create(
+          React.createElement(DriverRefreshMetadataBar, {
+            refresh: {
+              generatedAt: new Date(baseMs).toISOString(),
+              staleAfterMs: 30_000,
+              dataFreshness: "fresh",
+              source,
+            },
+          }),
+        );
+      });
+      const text = collectText(renderer);
+      expect(text).toContain(label);
+      for (const bad of forbiddenLegacyTexts) {
+        expect(text).not.toContain(bad);
+      }
+      act(() => renderer.unmount());
+    }
+
+    await commitDriverLocale("en");
+    for (const [source, label] of expectedEn) {
+      let renderer!: ReturnType<typeof create>;
+      await act(async () => {
+        renderer = create(
+          React.createElement(DriverRefreshMetadataBar, {
+            refresh: {
+              generatedAt: new Date(baseMs).toISOString(),
+              staleAfterMs: 30_000,
+              dataFreshness: "fresh",
+              source,
+            },
+          }),
+        );
+      });
+      const text = collectText(renderer);
+      expect(text).toContain(label);
+      act(() => renderer.unmount());
+    }
+
+    await commitDriverLocale("zh-TW");
+    let expiryRenderer!: ReturnType<typeof create>;
+    await act(async () => {
+      expiryRenderer = create(
+        React.createElement(DriverRefreshMetadataBar, {
+          refresh: {
+            generatedAt: new Date(baseMs).toISOString(),
+            staleAfterMs: 30_000,
+            dataFreshness: "fresh",
+            source: "live",
+          },
+        }),
+      );
+    });
+    expect(collectText(expiryRenderer)).toContain("即時");
+    expect(collectText(expiryRenderer)).not.toContain("已過期");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(31_000);
+    });
+    expect(collectText(expiryRenderer)).toContain("已過期");
+    act(() => expiryRenderer.unmount());
   });
 });

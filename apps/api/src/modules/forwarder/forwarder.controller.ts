@@ -204,6 +204,7 @@ export class ForwarderController {
     identity: BootstrapRequestIdentity | null,
     resolvedRequestId: string,
     allowFallbackAudit = true,
+    canonicalRequestId?: string | null,
   ): ActionReceipt | undefined {
     if (!this.auditNotificationService) {
       return undefined;
@@ -212,7 +213,9 @@ export class ForwarderController {
       .getAuditLogsSnapshot?.()
       ?.find(
         (entry) =>
-          entry.requestId === resolvedRequestId &&
+          (entry.requestId === resolvedRequestId ||
+            (Boolean(canonicalRequestId) &&
+              entry.requestId === canonicalRequestId)) &&
           (entry.resourceId === taskId ||
             entry.resourceId === result.managementCorrelationIds?.mirrorOrderId),
       );
@@ -512,6 +515,9 @@ export class ForwarderController {
           identity,
         )
       : null;
+    const canonicalAcceptRequestId =
+      this.forwarderService.getCanonicalAcceptRequestId?.(taskId, driverId) ??
+      null;
     const actionReceipt = this.resolveForwardedActionReceipt(
       "driver_accept_forwarded_order",
       taskId,
@@ -520,6 +526,7 @@ export class ForwarderController {
       identity,
       resolvedRequestId,
       wasBroadcasted,
+      canonicalAcceptRequestId,
     );
     return toApiSuccessEnvelope(
       {

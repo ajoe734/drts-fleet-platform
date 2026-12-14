@@ -175,6 +175,7 @@ export class OwnedMobilityController {
     identity: BootstrapRequestIdentity | null,
     resolvedRequestId: string,
     message: string,
+    status?: ActionReceipt["status"],
   ): ActionReceipt | undefined {
     if (!this.auditNotificationService) {
       return undefined;
@@ -184,7 +185,8 @@ export class OwnedMobilityController {
       ?.find(
         (entry) =>
           entry.requestId === resolvedRequestId &&
-          entry.resourceId === task.taskId,
+          entry.resourceId === task.taskId &&
+          entry.actionName === actionName,
       );
     const actorType = resolveAuditLogActorType(identity?.actorType);
     const auditLog =
@@ -207,6 +209,7 @@ export class OwnedMobilityController {
       ...toActionReceipt({
         auditLog,
         actionId: resolvedRequestId,
+        ...(status ? { status } : {}),
         message,
       }),
       requestId: auditLog.requestId,
@@ -1474,6 +1477,7 @@ export class OwnedMobilityController {
       {
         platformCode: task.sourcePlatform ?? "drts",
         serviceBucket: order?.serviceBucket ?? null,
+        failClosedOnUnknownScope: true,
       },
     );
     const availableActions = buildOwnedTaskRecordAvailableActions(task, {
@@ -1549,6 +1553,7 @@ export class OwnedMobilityController {
         {
           platformCode: currentTask.sourcePlatform ?? "drts",
           serviceBucket: order?.serviceBucket ?? null,
+          failClosedOnUnknownScope: true,
         },
       );
       const availableActions = buildOwnedTaskRecordAvailableActions(
@@ -1747,15 +1752,24 @@ export class OwnedMobilityController {
       command,
       resolvedRequestId,
     );
-    const actionReceipt = this.resolveDriverActionReceipt(
-      "driver_complete_task",
-      completedTask,
-      identity,
-      resolvedRequestId,
+    const actionReceipt =
       completedTask.status === "proof_pending"
-        ? `Task ${completedTask.taskId} awaiting completion proof.`
-        : `Task ${completedTask.taskId} completed.`,
-    );
+        ? this.resolveDriverActionReceipt(
+            "driver_complete_task_proof_pending",
+            completedTask,
+            identity,
+            resolvedRequestId,
+            `Task ${completedTask.taskId} awaiting completion proof.`,
+            "accepted",
+          )
+        : this.resolveDriverActionReceipt(
+            "driver_complete_task",
+            completedTask,
+            identity,
+            resolvedRequestId,
+            `Task ${completedTask.taskId} completed.`,
+            "completed",
+          );
     return toApiSuccessEnvelope(
       actionReceipt ? { ...completedTask, actionReceipt } : completedTask,
       resolvedRequestId,

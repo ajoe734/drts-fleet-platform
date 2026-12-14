@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { Redirect } from "expo-router";
@@ -22,6 +22,7 @@ import {
 } from "@/components/canvas-primitives";
 import { DriverRefreshMetadataBar } from "@/components/ops-instruction/driver-ops-instruction";
 import { DriverStatementRow } from "@/components/earnings/driver-statement-row";
+import * as driverApiClient from "@/lib/api-client";
 import {
   formatDriverError,
   getDriverClient,
@@ -60,6 +61,26 @@ const DEFAULT_CURRENCY = "TWD";
 
 function toErrorMessage(error: unknown): string {
   return formatDriverError(error, driverMessage("m1431"));
+}
+
+function currentDriverId(): string | null {
+  try {
+    return typeof driverApiClient.getDriverId === "function"
+      ? driverApiClient.getDriverId()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function currentSessionEpoch(): number {
+  try {
+    return typeof driverApiClient.getDriverSessionEpoch === "function"
+      ? driverApiClient.getDriverSessionEpoch()
+      : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function sumPlatformAmounts(
@@ -346,16 +367,32 @@ export default function EarningsScreen() {
   const [error, setError] = useState<string | (() => string) | null>(null);
 
   const isProvisioned = isDriverIdentityProvisioned();
+  const activeDriverId = isProvisioned ? currentDriverId() : null;
+  const activeSessionEpoch = isProvisioned ? currentSessionEpoch() : 0;
+  const mountedRef = useRef(true);
+  const selectedPeriodRef = useRef<PeriodKey>(selectedPeriod);
+  selectedPeriodRef.current = selectedPeriod;
+  const loadSeqRef = useRef(0);
+  const cacheClearGenerationRef = useRef(0);
 
   useEffect(() => {
+    mountedRef.current = true;
     const unregister = registerProtectedCacheClearHandler(() => {
+      loadSeqRef.current += 1;
+      cacheClearGenerationRef.current += 1;
       setSummary(null);
       setRefreshMetadata(null);
       setPlatformItems([]);
       setStatements([]);
       setStatementError(null);
+      setError(null);
+      setLoading(false);
+      setRefreshing(false);
     });
-    return () => unregister();
+    return () => {
+      mountedRef.current = false;
+      unregister();
+    };
   }, []);
 
   const loadDashboard = async (period: PeriodKey) => {
@@ -365,8 +402,22 @@ export default function EarningsScreen() {
       setPlatformItems([]);
       setStatements([]);
       setStatementError(null);
+      setError(null);
       return;
     }
+
+    const requestSeq = ++loadSeqRef.current;
+    const requestClearGen = cacheClearGenerationRef.current;
+    const requestDriverId = currentDriverId();
+    const requestSessionEpoch = currentSessionEpoch();
+    const isCurrentRequest = () =>
+      mountedRef.current &&
+      isDriverIdentityProvisioned() &&
+      loadSeqRef.current === requestSeq &&
+      cacheClearGenerationRef.current === requestClearGen &&
+      currentDriverId() === requestDriverId &&
+      currentSessionEpoch() === requestSessionEpoch &&
+      selectedPeriodRef.current === period;
 
     const client = getDriverClient();
 
@@ -401,6 +452,10 @@ export default function EarningsScreen() {
       const [summaryResponse, byPlatformResponse, statementResult] =
         await Promise.all(requests);
 
+      if (!isCurrentRequest()) {
+        return;
+      }
+
       setSummary(summaryResponse);
       setRefreshMetadata(
         summaryResponse.refresh ?? byPlatformResponse.refresh ?? null,
@@ -414,7 +469,11 @@ export default function EarningsScreen() {
       setStatementError(() => statementResult.error);
       setError(null);
     } catch (nextError) {
+      if (!isCurrentRequest()) {
+        return;
+      }
       setSummary(null);
+      setRefreshMetadata(null);
       setPlatformItems([]);
       setStatements([]);
       setStatementError(null);
@@ -429,28 +488,73 @@ export default function EarningsScreen() {
       return;
     }
 
+    let cancelled = false;
+    const effectClearGen = cacheClearGenerationRef.current;
+    const effectDriverId = currentDriverId();
+    const effectSessionEpoch = currentSessionEpoch();
+    const effectPeriod = selectedPeriod;
+    const isCurrentEffect = () =>
+      !cancelled &&
+      mountedRef.current &&
+      isDriverIdentityProvisioned() &&
+      cacheClearGenerationRef.current === effectClearGen &&
+      currentDriverId() === effectDriverId &&
+      currentSessionEpoch() === effectSessionEpoch &&
+      selectedPeriodRef.current === effectPeriod;
+
     const client = getDriverClient();
 
     client
       .isFeatureEnabled("driver-app.earnings")
       .then((enabled) => {
+        if (!isCurrentEffect()) {
+          return undefined;
+        }
         setEarningsEnabled(enabled);
         if (enabled) {
-          return loadDashboard(selectedPeriod);
+          return loadDashboard(effectPeriod);
         }
         return undefined;
       })
-      .catch(() => loadDashboard(selectedPeriod))
+      .catch(() => {
+        if (!isCurrentEffect()) {
+          return undefined;
+        }
+        return loadDashboard(effectPeriod);
+      })
       .finally(() => {
+        if (
+          cancelled ||
+          !mountedRef.current ||
+          cacheClearGenerationRef.current !== effectClearGen ||
+          currentDriverId() !== effectDriverId ||
+          currentSessionEpoch() !== effectSessionEpoch
+        ) {
+          return;
+        }
         setLoading(false);
         setRefreshing(false);
       });
-  }, [isProvisioned, selectedPeriod]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isProvisioned, selectedPeriod, activeDriverId, activeSessionEpoch]);
 
   const onRefresh = async () => {
+    const refreshClearGen = cacheClearGenerationRef.current;
+    const refreshDriverId = currentDriverId();
+    const refreshSessionEpoch = currentSessionEpoch();
     setRefreshing(true);
     await loadDashboard(selectedPeriod);
-    setRefreshing(false);
+    if (
+      mountedRef.current &&
+      cacheClearGenerationRef.current === refreshClearGen &&
+      currentDriverId() === refreshDriverId &&
+      currentSessionEpoch() === refreshSessionEpoch
+    ) {
+      setRefreshing(false);
+    }
   };
 
   const handleSelectPeriod = (period: PeriodKey) => {
