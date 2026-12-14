@@ -559,12 +559,11 @@ describe("Driver selected task custody through normal screens and SDK", () => {
     expect(screen.queryByRole("button", { name: "抵達上車點" })).toBeNull();
     expect(screen.queryByRole("button", { name: "開始行程" })).toBeNull();
     expect(screen.queryByRole("button", { name: "完成行程" })).toBeNull();
+    // Forwarded order details now arrive embedded in task-views'
+    // orderSummary; no dedicated per-task order fetch is made for them.
     expect(
-      h.requests.some(
-        (request) =>
-          request.pathname === "/api/driver/tasks/forwarded-closed/order",
-      ),
-    ).toBe(true);
+      h.requests.some((request) => request.pathname.endsWith("/order")),
+    ).toBe(false);
     expect(h.requests.some((request) => request.method === "POST")).toBe(false);
   });
 
