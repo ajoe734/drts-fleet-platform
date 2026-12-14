@@ -2210,20 +2210,20 @@ export class OwnedMobilityService
     // verifiedServerQuote/referral path below, which keeps its own quote).
     const quotedFareReady: MaybePromise<void> =
       options?.verifiedServerQuote || isPartnerSettledBilling
-        ? undefined
-        : this.afterMaybePromise(
-            this.resolveTenantBookingFareQuote(
-              pickup,
-              dropoff,
-              command.reservationWindowStart,
-              identity,
-              requestId,
-            ),
-            (quote) => {
-              order.quotedFare = quote.quotedFare;
-              order.quotedFareRuleVersion = quote.quotedFareRuleVersion;
-            },
-          );
+      ? undefined
+      : this.afterMaybePromise(
+          this.resolveTenantBookingFareQuote(
+            pickup,
+            dropoff,
+            command.reservationWindowStart,
+            identity,
+            requestId,
+          ),
+          (quote) => {
+            order.quotedFare = quote.quotedFare;
+            order.quotedFareRuleVersion = quote.quotedFareRuleVersion;
+          },
+        );
 
     return this.afterMaybePromise(quotedFareReady, () => {
       if (options?.verifiedServerQuote) {
@@ -2248,335 +2248,332 @@ export class OwnedMobilityService
       }
 
       this.applyServiceAreaCreationPolicy(
-        order,
-        this.resolveBookingSpatialAuditContext(order, identity),
+      order,
+      this.resolveBookingSpatialAuditContext(order, identity),
+      requestId,
+    );
+    const bookingTraceLog = (
+      options?.verifiedServerQuote
+        ? this.buildTraceLog.bind(this)
+        : this.appendTrace.bind(this)
+    )(order.orderId, "tenant.booking_created", {
+      bookingId,
+      businessDispatchSubtype: order.businessDispatchSubtype,
+      dispatchSemantics: order.dispatchSemantics,
+    });
+    const holdTraceLog = (
+      options?.verifiedServerQuote
+        ? this.buildTraceLog.bind(this)
+        : this.appendTrace.bind(this)
+    )(order.orderId, "reservation.hold.created", {
+      bookingId,
+      reservationHoldId,
+      holdState: order.reservationHoldStatus,
+      confirmationWindowMinutes: bookingWindow.confirmationWindowMinutes,
+    });
+    const finalizeCreation = (
+      previousApprovalState: TenantBookingApprovalState,
+      approvalRequest: TenantBookingApprovalRequestRecord | null,
+      persistOrderWrite = true,
+    ): MaybePromise<TenantBookingResult> => {
+      order.approvalRequestIds = approvalRequest
+        ? [approvalRequest.approvalRequestId]
+        : [];
+      if (options?.verifiedServerQuote)
+        this.dispatchTraceLogs = [
+          bookingTraceLog,
+          holdTraceLog,
+          ...this.dispatchTraceLogs,
+        ];
+      this.orders = [this.stampServiceProductCode(order), ...this.orders];
+      if (persistOrderWrite) {
+        this.persistChanges(
+          {
+            orders: [order],
+            dispatchTraceLogs: [bookingTraceLog, holdTraceLog],
+          },
+          "create_tenant_booking",
+        );
+      }
+      this.recordAudit(
+        {
+          actorId: null,
+          actorType: "tenant_admin",
+          tenantId: order.tenantId,
+          moduleName: "order",
+          actionName: "create_tenant_booking",
+          resourceType: "booking",
+          resourceId: bookingId,
+          newValuesSummary: {
+            orderId,
+            subtype: order.businessDispatchSubtype,
+            status: order.status,
+            approvalState: order.approvalState,
+            approvalRequestIds: order.approvalRequestIds,
+            partnerId: order.partnerId,
+            partnerProgramId: order.partnerProgramId,
+            partnerEntrySlug: order.partnerEntrySlug,
+            eligibilityVerificationId: order.eligibilityVerificationId,
+            issuerAuthorizationRef: order.issuerAuthorizationRef,
+            benefitReference: order.benefitReference,
+          },
+        },
         requestId,
       );
-      const bookingTraceLog = (
-        options?.verifiedServerQuote
-          ? this.buildTraceLog.bind(this)
-          : this.appendTrace.bind(this)
-      )(order.orderId, "tenant.booking_created", {
+      this.recordBookingApprovalStateChanged(
+        order,
+        previousApprovalState,
+        requestId,
+      );
+      void this.publishTenantOrderWebhook(
+        order,
+        "order.created",
+        order.createdAt,
+      );
+      void this.opsDispatchEventsService?.publishOrderCreated(
+        this.cloneOrder(order),
+        requestId,
+      );
+      return {
+        orderId,
         bookingId,
-        businessDispatchSubtype: order.businessDispatchSubtype,
-        dispatchSemantics: order.dispatchSemantics,
-      });
-      const holdTraceLog = (
-        options?.verifiedServerQuote
-          ? this.buildTraceLog.bind(this)
-          : this.appendTrace.bind(this)
-      )(order.orderId, "reservation.hold.created", {
-        bookingId,
-        reservationHoldId,
-        holdState: order.reservationHoldStatus,
-        confirmationWindowMinutes: bookingWindow.confirmationWindowMinutes,
-      });
-      const finalizeCreation = (
-        previousApprovalState: TenantBookingApprovalState,
-        approvalRequest: TenantBookingApprovalRequestRecord | null,
-        persistOrderWrite = true,
-      ): MaybePromise<TenantBookingResult> => {
-        order.approvalRequestIds = approvalRequest
-          ? [approvalRequest.approvalRequestId]
-          : [];
-        if (options?.verifiedServerQuote)
-          this.dispatchTraceLogs = [
-            bookingTraceLog,
-            holdTraceLog,
-            ...this.dispatchTraceLogs,
-          ];
-        this.orders = [this.stampServiceProductCode(order), ...this.orders];
-        if (persistOrderWrite) {
-          this.persistChanges(
-            {
-              orders: [order],
-              dispatchTraceLogs: [bookingTraceLog, holdTraceLog],
-            },
-            "create_tenant_booking",
-          );
-        }
-        this.recordAudit(
-          {
-            actorId: null,
-            actorType: "tenant_admin",
-            tenantId: order.tenantId,
-            moduleName: "order",
-            actionName: "create_tenant_booking",
-            resourceType: "booking",
-            resourceId: bookingId,
-            newValuesSummary: {
-              orderId,
-              subtype: order.businessDispatchSubtype,
-              status: order.status,
-              approvalState: order.approvalState,
-              approvalRequestIds: order.approvalRequestIds,
-              partnerId: order.partnerId,
-              partnerProgramId: order.partnerProgramId,
-              partnerEntrySlug: order.partnerEntrySlug,
-              eligibilityVerificationId: order.eligibilityVerificationId,
-              issuerAuthorizationRef: order.issuerAuthorizationRef,
-              benefitReference: order.benefitReference,
-            },
-          },
-          requestId,
-        );
-        this.recordBookingApprovalStateChanged(
-          order,
-          previousApprovalState,
-          requestId,
-        );
-        void this.publishTenantOrderWebhook(
-          order,
-          "order.created",
-          order.createdAt,
-        );
-        void this.opsDispatchEventsService?.publishOrderCreated(
-          this.cloneOrder(order),
-          requestId,
-        );
-        return {
-          orderId,
-          bookingId,
-          serviceBucket: "business_dispatch",
-          businessDispatchSubtype: order.businessDispatchSubtype!,
-          dispatchSemantics: "reservation",
-          status: order.status,
-          replayed: false,
-        };
+        serviceBucket: "business_dispatch",
+        businessDispatchSubtype: order.businessDispatchSubtype!,
+        dispatchSemantics: "reservation",
+        status: order.status,
+        replayed: false,
       };
+    };
 
-      const writeReferralRoute = async (tx?: OwnedMobilityQueryExecutor) => {
-        if (!options?.writeReferralNotificationRoute) return;
-        const route = await resolveOrderPartnerNotificationRoute(
-          order,
-          identity,
-          this.partnerUserIdentityLinkRepository,
-          this.tenantPartnerService,
+    const writeReferralRoute = async (tx?: OwnedMobilityQueryExecutor) => {
+      if (!options?.writeReferralNotificationRoute) return;
+      const route = await resolveOrderPartnerNotificationRoute(
+        order,
+        identity,
+        this.partnerUserIdentityLinkRepository,
+        this.tenantPartnerService,
+      );
+      if (!route && options?.verifiedServerQuote)
+        throw new ApiRequestError(
+          503,
+          "FARE_QUOTE_UNAVAILABLE",
+          "Referral notification identity could not be resolved.",
         );
-        if (!route && options?.verifiedServerQuote)
+      if (route) {
+        const stored =
+          await this.ownedMobilityRepository?.writeOrderPartnerNotificationRoute(
+            route,
+            tx,
+          );
+        if (options?.verifiedServerQuote && !stored)
           throw new ApiRequestError(
             503,
             "FARE_QUOTE_UNAVAILABLE",
-            "Referral notification identity could not be resolved.",
+            "Referral notification route could not be persisted.",
           );
-        if (route) {
-          const stored =
-            await this.ownedMobilityRepository?.writeOrderPartnerNotificationRoute(
-              route,
-              tx,
-            );
-          if (options?.verifiedServerQuote && !stored)
-            throw new ApiRequestError(
-              503,
-              "FARE_QUOTE_UNAVAILABLE",
-              "Referral notification route could not be persisted.",
-            );
-        }
-      };
-      const finalizeWithRoute = (
-        previous: TenantBookingApprovalState,
-        approval: TenantBookingApprovalRequestRecord | null,
-      ) =>
-        options?.writeReferralNotificationRoute
-          ? writeReferralRoute().then(() =>
-              finalizeCreation(previous, approval),
-            )
-          : finalizeCreation(previous, approval);
-
-      const previousApprovalState = order.approvalState;
-      const governanceSnapshot = this.captureTenantGovernanceSnapshot();
-      const applyPassengerDisclosure = () =>
-        this.refreshPassengerDisclosureSnapshot(order, false, {
-          channel: this.resolvePassengerDisclosureChannel(order, identity),
-        });
-      const applyGovernance = (
-        tx?: OwnedMobilityQueryExecutor | null,
-        afterCommit?: Array<() => void | Promise<void>>,
-      ) =>
-        this.afterMaybePromise(
-          this.evaluateTenantBookingGovernance({
-            tx: tx ?? null,
-            order,
-            operation: "create",
-            ...(requestId ? { requestId } : {}),
-          }),
-          (evaluation) => {
-            order.approvalState =
-              this.resolveApprovalStateFromEvaluation(evaluation);
-            return this.createApprovalRequestForOrder({
-              tx: tx ?? null,
-              ...(afterCommit ? { afterCommit } : {}),
-              order,
-              evaluation,
-              ...(requestId ? { requestId } : {}),
-            });
-          },
-        );
-
-      if (
-        this.ownedMobilityRepository?.isEnabled() &&
-        (options?.verifiedServerQuote ||
-          this.tenantPartnerService?.isPersistenceEnabled() ||
-          (options?.writeReferralNotificationRoute &&
-            this.partnerUserIdentityLinkRepository))
-      ) {
-        const afterCommit: Array<() => void | Promise<void>> = [];
-        return (
-          this.ownedMobilityRepository
-            .withTransaction(async (tx) => {
-              if (options?.verifiedServerQuote) {
-                const quote = options.verifiedServerQuote;
-                const key =
-                  options.referralPassengerLifecyclePatch
-                    ?.bookingIdempotencyKey;
-                if (key) {
-                  await this.ownedMobilityRepository!.lockReferralBookingIntent(
-                    [
-                      quote.tenantId,
-                      quote.partnerId,
-                      quote.partnerProgramId,
-                      quote.entrySlug,
-                      quote.drtsPassengerId,
-                      key,
-                    ],
-                    tx,
-                  );
-                  if (
-                    await this.ownedMobilityRepository!.findReferralOrderByIdempotencyKey(
-                      quote,
-                      key,
-                      tx,
-                    )
-                  )
-                    throw new ApiRequestError(
-                      409,
-                      "REFERRAL_BOOKING_COMMITTED",
-                      "A booking for this intent has committed.",
-                    );
-                }
-                const claimed =
-                  await this.ownedMobilityRepository!.claimReferralFareQuoteSnapshot(
-                    quote,
-                    order.orderId,
-                    tx,
-                  );
-                const acknowledgement = await this.requireReferralFeeAgreement(
-                  claimed,
-                  claimed,
-                  tx,
-                );
-                const feeClock = await tx.query<{ now: Date | string }>(
-                  "SELECT clock_timestamp() AS now",
-                );
-                const feeConfirmation = {
-                  tenantId: claimed.tenantId,
-                  partnerId: claimed.partnerId,
-                  partnerProgramId: claimed.partnerProgramId,
-                  entrySlug: claimed.entrySlug,
-                  drtsPassengerId: claimed.drtsPassengerId,
-                  orderId: order.orderId,
-                  quoteId: claimed.quoteId,
-                  disclosureVersion: acknowledgement.disclosureVersion,
-                  contentHash: acknowledgement.contentHash,
-                  quotedFareRuleVersion: claimed.quotedFareRuleVersion,
-                  acknowledgedAt: acknowledgement.acknowledgedAt,
-                  feeConfirmedAt: new Date(feeClock.rows[0]!.now).toISOString(),
-                  summary: {
-                    pickupAddress: claimed.pickupAddress,
-                    dropoffAddress: claimed.dropoffAddress,
-                    requestedScheduledAt: claimed.requestedScheduledAt,
-                    vehicleType: claimed.vehicleType,
-                    estimatedMin: claimed.estimatedMin,
-                    estimatedMax: claimed.estimatedMax,
-                  },
-                };
-                await this.ownedMobilityRepository!.insertReferralOrderFeeConfirmation(
-                  feeConfirmation,
-                  tx,
-                );
-                order.referralPassengerLifecycle = {
-                  ...order.referralPassengerLifecycle,
-                  quote: claimed,
-                  confirmedAt: claimed.consumedAt!,
-                  feeConfirmation,
-                };
-              }
-              await applyPassengerDisclosure();
-              const approvalRequest = await applyGovernance(
-                this.tenantPartnerService?.isPersistenceEnabled() ? tx : null,
-                afterCommit,
-              );
-              await this.ownedMobilityRepository!.persistOrderWorkflow(tx, {
-                orders: [this.cloneOrder(order)],
-                dispatchTraceLogs: [bookingTraceLog, holdTraceLog],
-              });
-              await writeReferralRoute(tx);
-              if (command.passengerDisclosureAcknowledgement) {
-                await this.acknowledgePassengerDisclosure(
-                  tenantId,
-                  bookingId,
-                  command.passengerDisclosureAcknowledgement,
-                  identity,
-                  requestId,
-                  {
-                    order,
-                    tx,
-                    refreshDisclosure: false,
-                  },
-                );
-              }
-              return approvalRequest;
-            })
-            .catch((error) => {
-              // The DB transaction rolls back persisted rows, but the in-memory
-              // governance state (quota ledger / approval requests) is mutated
-              // eagerly during reservation. Restore the pre-booking snapshot so a
-              // rejected booking (e.g. APPROVAL_NO_RESOLVABLE_APPROVERS or a quota
-              // hard block) leaves no residue in the in-memory read models.
-              this.restoreTenantGovernanceSnapshot(governanceSnapshot);
-              throw error;
-            })
-            // Publish into the in-memory order feed and dispatch events only after
-            // commit: readers must not race the frozen route/sequence setup.
-            .then(async (approvalRequest) => {
-              const result = await finalizeCreation(
-                previousApprovalState,
-                approvalRequest,
-                false,
-              );
-              for (const effect of afterCommit) {
-                await effect();
-              }
-              return result;
-            })
-        );
       }
+    };
+    const finalizeWithRoute = (
+      previous: TenantBookingApprovalState,
+      approval: TenantBookingApprovalRequestRecord | null,
+    ) =>
+      options?.writeReferralNotificationRoute
+        ? writeReferralRoute().then(() => finalizeCreation(previous, approval))
+        : finalizeCreation(previous, approval);
 
-      return this.withRollback(
-        () =>
-          this.afterMaybePromise(applyPassengerDisclosure(), () =>
-            this.afterMaybePromise(applyGovernance(null), (approvalRequest) => {
-              return command.passengerDisclosureAcknowledgement
-                ? this.afterMaybePromise(
-                    this.acknowledgePassengerDisclosure(
-                      tenantId,
-                      bookingId,
-                      command.passengerDisclosureAcknowledgement,
-                      identity,
-                      requestId,
-                      {
-                        order,
-                        refreshDisclosure: false,
-                      },
-                    ),
-                    () =>
-                      finalizeWithRoute(previousApprovalState, approvalRequest),
-                  )
-                : finalizeWithRoute(previousApprovalState, approvalRequest);
-            }),
-          ),
-        () => this.restoreTenantGovernanceSnapshot(governanceSnapshot),
+    const previousApprovalState = order.approvalState;
+    const governanceSnapshot = this.captureTenantGovernanceSnapshot();
+    const applyPassengerDisclosure = () =>
+      this.refreshPassengerDisclosureSnapshot(order, false, {
+        channel: this.resolvePassengerDisclosureChannel(order, identity),
+      });
+    const applyGovernance = (
+      tx?: OwnedMobilityQueryExecutor | null,
+      afterCommit?: Array<() => void | Promise<void>>,
+    ) =>
+      this.afterMaybePromise(
+        this.evaluateTenantBookingGovernance({
+          tx: tx ?? null,
+          order,
+          operation: "create",
+          ...(requestId ? { requestId } : {}),
+        }),
+        (evaluation) => {
+          order.approvalState =
+            this.resolveApprovalStateFromEvaluation(evaluation);
+          return this.createApprovalRequestForOrder({
+            tx: tx ?? null,
+            ...(afterCommit ? { afterCommit } : {}),
+            order,
+            evaluation,
+            ...(requestId ? { requestId } : {}),
+          });
+        },
       );
+
+    if (
+      this.ownedMobilityRepository?.isEnabled() &&
+      (options?.verifiedServerQuote ||
+        this.tenantPartnerService?.isPersistenceEnabled() ||
+        (options?.writeReferralNotificationRoute &&
+          this.partnerUserIdentityLinkRepository))
+    ) {
+      const afterCommit: Array<() => void | Promise<void>> = [];
+      return (
+        this.ownedMobilityRepository
+          .withTransaction(async (tx) => {
+            if (options?.verifiedServerQuote) {
+              const quote = options.verifiedServerQuote;
+              const key =
+                options.referralPassengerLifecyclePatch?.bookingIdempotencyKey;
+              if (key) {
+                await this.ownedMobilityRepository!.lockReferralBookingIntent(
+                  [
+                    quote.tenantId,
+                    quote.partnerId,
+                    quote.partnerProgramId,
+                    quote.entrySlug,
+                    quote.drtsPassengerId,
+                    key,
+                  ],
+                  tx,
+                );
+                if (
+                  await this.ownedMobilityRepository!.findReferralOrderByIdempotencyKey(
+                    quote,
+                    key,
+                    tx,
+                  )
+                )
+                  throw new ApiRequestError(
+                    409,
+                    "REFERRAL_BOOKING_COMMITTED",
+                    "A booking for this intent has committed.",
+                  );
+              }
+              const claimed =
+                await this.ownedMobilityRepository!.claimReferralFareQuoteSnapshot(
+                  quote,
+                  order.orderId,
+                  tx,
+                );
+              const acknowledgement = await this.requireReferralFeeAgreement(
+                claimed,
+                claimed,
+                tx,
+              );
+              const feeClock = await tx.query<{ now: Date | string }>(
+                "SELECT clock_timestamp() AS now",
+              );
+              const feeConfirmation = {
+                tenantId: claimed.tenantId,
+                partnerId: claimed.partnerId,
+                partnerProgramId: claimed.partnerProgramId,
+                entrySlug: claimed.entrySlug,
+                drtsPassengerId: claimed.drtsPassengerId,
+                orderId: order.orderId,
+                quoteId: claimed.quoteId,
+                disclosureVersion: acknowledgement.disclosureVersion,
+                contentHash: acknowledgement.contentHash,
+                quotedFareRuleVersion: claimed.quotedFareRuleVersion,
+                acknowledgedAt: acknowledgement.acknowledgedAt,
+                feeConfirmedAt: new Date(feeClock.rows[0]!.now).toISOString(),
+                summary: {
+                  pickupAddress: claimed.pickupAddress,
+                  dropoffAddress: claimed.dropoffAddress,
+                  requestedScheduledAt: claimed.requestedScheduledAt,
+                  vehicleType: claimed.vehicleType,
+                  estimatedMin: claimed.estimatedMin,
+                  estimatedMax: claimed.estimatedMax,
+                },
+              };
+              await this.ownedMobilityRepository!.insertReferralOrderFeeConfirmation(
+                feeConfirmation,
+                tx,
+              );
+              order.referralPassengerLifecycle = {
+                ...order.referralPassengerLifecycle,
+                quote: claimed,
+                confirmedAt: claimed.consumedAt!,
+                feeConfirmation,
+              };
+            }
+            await applyPassengerDisclosure();
+            const approvalRequest = await applyGovernance(
+              this.tenantPartnerService?.isPersistenceEnabled() ? tx : null,
+              afterCommit,
+            );
+            await this.ownedMobilityRepository!.persistOrderWorkflow(tx, {
+              orders: [this.cloneOrder(order)],
+              dispatchTraceLogs: [bookingTraceLog, holdTraceLog],
+            });
+            await writeReferralRoute(tx);
+            if (command.passengerDisclosureAcknowledgement) {
+              await this.acknowledgePassengerDisclosure(
+                tenantId,
+                bookingId,
+                command.passengerDisclosureAcknowledgement,
+                identity,
+                requestId,
+                {
+                  order,
+                  tx,
+                  refreshDisclosure: false,
+                },
+              );
+            }
+            return approvalRequest;
+          })
+          .catch((error) => {
+            // The DB transaction rolls back persisted rows, but the in-memory
+            // governance state (quota ledger / approval requests) is mutated
+            // eagerly during reservation. Restore the pre-booking snapshot so a
+            // rejected booking (e.g. APPROVAL_NO_RESOLVABLE_APPROVERS or a quota
+            // hard block) leaves no residue in the in-memory read models.
+            this.restoreTenantGovernanceSnapshot(governanceSnapshot);
+            throw error;
+          })
+          // Publish into the in-memory order feed and dispatch events only after
+          // commit: readers must not race the frozen route/sequence setup.
+          .then(async (approvalRequest) => {
+            const result = await finalizeCreation(
+              previousApprovalState,
+              approvalRequest,
+              false,
+            );
+            for (const effect of afterCommit) {
+              await effect();
+            }
+            return result;
+          })
+      );
+    }
+
+    return this.withRollback(
+      () =>
+        this.afterMaybePromise(applyPassengerDisclosure(), () =>
+          this.afterMaybePromise(applyGovernance(null), (approvalRequest) => {
+            return command.passengerDisclosureAcknowledgement
+              ? this.afterMaybePromise(
+                  this.acknowledgePassengerDisclosure(
+                    tenantId,
+                    bookingId,
+                    command.passengerDisclosureAcknowledgement,
+                    identity,
+                    requestId,
+                    {
+                      order,
+                      refreshDisclosure: false,
+                    },
+                  ),
+                  () =>
+                    finalizeWithRoute(previousApprovalState, approvalRequest),
+                )
+              : finalizeWithRoute(previousApprovalState, approvalRequest);
+          }),
+        ),
+      () => this.restoreTenantGovernanceSnapshot(governanceSnapshot),
+    );
     });
   }
 
@@ -4943,12 +4940,11 @@ export class OwnedMobilityService
     executor?: OwnedMobilityQueryExecutor,
   ): Promise<OwnedOrderRecord | null> {
     if (!this.ownedMobilityRepository?.isEnabled()) return null;
-    const order =
-      await this.ownedMobilityRepository.findOrderByVoiceIntentOrCallId(
-        voiceIntentId,
-        callId,
-        executor,
-      );
+    const order = await this.ownedMobilityRepository.findOrderByVoiceIntentOrCallId(
+      voiceIntentId,
+      callId,
+      executor,
+    );
     return order ? this.cloneOrder(order) : null;
   }
 
@@ -8240,8 +8236,7 @@ export class OwnedMobilityService
       verifyAggregatePrecondition?: (order: OwnedOrderRecord) => void;
     },
   ): Promise<
-    | OwnedOrderRecord
-    | { order: OwnedOrderRecord; finalize: () => Promise<void> }
+    OwnedOrderRecord | { order: OwnedOrderRecord; finalize: () => Promise<void> }
   > {
     const now = new Date().toISOString();
     const executor = options?.executor;
@@ -8735,8 +8730,7 @@ export class OwnedMobilityService
     }
     if (!cancelledTasks.length) return [];
     this.driverTasks = this.driverTasks.map(
-      (task) =>
-        cancelledTasks.find((closed) => closed.taskId === task.taskId) ?? task,
+      (task) => cancelledTasks.find((closed) => closed.taskId === task.taskId) ?? task,
     );
     this.dispatchAssignments = this.dispatchAssignments.map(
       (assignment) =>
@@ -8744,10 +8738,7 @@ export class OwnedMobilityService
           (closed) => closed.assignmentId === assignment.assignmentId,
         ) ?? assignment,
     );
-    this.dispatchTraceLogs = [
-      ...traceLogs.reverse(),
-      ...this.dispatchTraceLogs,
-    ];
+    this.dispatchTraceLogs = [...traceLogs.reverse(), ...this.dispatchTraceLogs];
     this.recordAudit(
       {
         actorId: null,
