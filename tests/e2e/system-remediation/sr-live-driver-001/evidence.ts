@@ -1537,6 +1537,9 @@ const KV_PAIR_SOS_DRIVER_KEYS = new Set<string>([
   "駕駛姓名",
   "司機姓名",
   "司机姓名",
+  "reported_by",
+  "回報來源",
+  "回报来源",
 ]);
 
 const KV_PAIR_SOS_PLATE_KEYS = new Set<string>([
@@ -1626,7 +1629,12 @@ function isForbiddenSensitiveKeyInContext(
   if (normalizedKey === "display_name") {
     return !isNonPersonDisplayNameContext(parentNormalizedKey, containerObj);
   }
-  if (normalizedKey === "driver_label") {
+  if (
+    normalizedKey === "driver_label" ||
+    normalizedKey === "reported_by" ||
+    normalizedKey === "回報來源" ||
+    normalizedKey === "回报来源"
+  ) {
     return !isAllowedSosDriverLabelValue(value, containerObj);
   }
   if (normalizedKey === "plate_label") {
@@ -2566,18 +2574,44 @@ function findUnquotedLabeledSecretSpans(
 }
 
 const SOS_INLINE_DRIVER_LABEL_PATTERN =
-  "(?:driver[\\s_-]*label|driver|駕駛人|駕駛|驾驶人|驾驶|司機|司机)";
+  "(?:driver[\\s_-]*label|driver|reported[\\s_-]*by|回報來源|回报来源|駕駛人|駕駛|驾驶人|驾驶|司機|司机)";
 const SOS_INLINE_PLATE_LABEL_PATTERN = "(?:plate[\\s_-]*label|plate|車牌|车牌)";
 const SOS_INLINE_LOCATION_LABEL_ONLY_PATTERN = "(?:location[\\s_-]*label)";
 const SOS_INLINE_LOCATION_PATTERN = "(?:location|位置)";
 const SOS_INLINE_LABEL_CORE_PATTERN = `(?:(?<![A-Za-z0-9_])(?:${SOS_INLINE_DRIVER_LABEL_PATTERN}|${SOS_INLINE_PLATE_LABEL_PATTERN}|${SOS_INLINE_LOCATION_LABEL_ONLY_PATTERN}|${SOS_INLINE_LOCATION_PATTERN})(?![A-Za-z0-9_]))`;
 const SOS_INLINE_LABEL_PREFIX_GLOBAL_REGEX = new RegExp(
-  `(?:${SECRET_QUOTED_OPEN})?${SOS_INLINE_LABEL_CORE_PATTERN}(?:${SECRET_QUOTED_CLOSE})?${INLINE_HSPACE_CLASS}*[:=：＝]${INLINE_HSPACE_CLASS}*(?:\\r?\\n${INLINE_HSPACE_CLASS}*)?|(?:^|(?<=\\r?\\n))${INLINE_HSPACE_CLASS}*(?:${SECRET_QUOTED_OPEN})?${SOS_INLINE_LABEL_CORE_PATTERN}(?:${SECRET_QUOTED_CLOSE})?${INLINE_HSPACE_CLASS}*\\r?\\n${INLINE_HSPACE_CLASS}*`,
+  `(?:${SECRET_QUOTED_OPEN})?${SOS_INLINE_LABEL_CORE_PATTERN}(?:${SECRET_QUOTED_CLOSE})?${INLINE_HSPACE_CLASS}*[:=：＝]\\s*|(?:^|(?<=\\r?\\n))${INLINE_HSPACE_CLASS}*(?:${SECRET_QUOTED_OPEN})?${SOS_INLINE_LABEL_CORE_PATTERN}(?:${SECRET_QUOTED_CLOSE})?${INLINE_HSPACE_CLASS}*(?:\\r?\\n|\\t)\\s*`,
   "gi",
 );
 
 const SOS_SCOPE_ACTION_VALUE_REGEX =
   /^(?:read|write|admin|manage|delete|list|create|update|view|all|execute|sync|\*)$/i;
+
+// Ops SOS detail subtitle: typeLabel · driverLabel · plateLabel · orderLabel.
+// Preserve the event type, order ID, already-masked labels, and ID fallbacks.
+const SOS_SUBTITLE_REGEX =
+  /(?:Traffic accident|Passenger medical emergency|Driver injury|Safety incident|Vehicle damage|Other|交通事故|乘客急病|駕駛受傷|治安事件|車損事件|其他)\s*·\s*([^·\r\n]+?)\s*·\s*([^·\r\n]+?)\s*·\s*([^·\r\n"}]+)/gi;
+
+function findSosSubtitleSpans(
+  text: string,
+): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  for (const match of text.matchAll(SOS_SUBTITLE_REGEX)) {
+    if (match.index === undefined) continue;
+    let cursor = match.index + match[0].indexOf("·") + 1;
+    for (const [value, allowed] of [
+      [match[1]!, isAllowedSosDriverLabelValue(match[1], {})],
+      [match[2]!, isAllowedSosPlateLabelValue(match[2], {})],
+    ] as const) {
+      const start = text.indexOf(value, cursor);
+      if (start < 0) break;
+      if (!allowed && !isAllowedRedactedValue(value.trim()))
+        spans.push({ start, end: start + value.trimEnd().length });
+      cursor = start + value.length + 1;
+    }
+  }
+  return spans;
+}
 
 function findSosRecipientInlineLabelSpans(
   text: string,
@@ -2644,7 +2678,11 @@ function findSosRecipientInlineLabelSpans(
           ch === "！" ||
           ch === "？" ||
           ch === '"' ||
-          ch === "'" ||
+          (ch === "'" &&
+            !(
+              /[A-Za-z0-9]/.test(text[idx - 1] ?? "") &&
+              /[A-Za-z0-9]/.test(text[idx + 1] ?? "")
+            )) ||
           ch === "”" ||
           ch === "」" ||
           ch === "』"
@@ -13040,12 +13078,122 @@ const EMBEDDED_PAYLOAD_KEYS_BY_SCENARIO: Record<
   ],
 };
 
+// Inspect every transport layer before dropping its metadata or unwrapping its entity.
+// A readback nested under `sos`, `payload`, etc. is still a server response.
+function validateStructuredEnvelopeLayers(
+  root: Record<string, unknown>,
+  ctx: StructuredObservationContext,
+  maxDepth = 6,
+): string | null {
+  const expected = {
+    platform: ctx.platform,
+    deviceAlias: ctx.deviceAlias,
+    scenario: ctx.scenario,
+    sourceSha: ctx.sourceSha,
+    observedRuntimeSha: ctx.observedRuntimeSha,
+    os: ctx.os,
+    buildReceiptRef: ctx.buildReceiptRef,
+    syntheticTaskEventRef: ctx.expectedTaskRef,
+    liveCandidateSha: ctx.liveCandidateSha,
+    isolatedSosRecipientRef: ctx.isolatedSosRecipientRef,
+  };
+  const queue: Array<{ obj: Record<string, unknown>; depth: number }> = [
+    { obj: root, depth: 0 },
+  ];
+  const seen = new Set<Record<string, unknown>>();
+  while (queue.length > 0) {
+    const { obj, depth } = queue.shift()!;
+    if (seen.has(obj)) continue;
+    seen.add(obj);
+    if (findConflictingCanonicalAliasKey(obj) !== null)
+      return "conflicting_alias_key";
+    const mismatch = findScenarioBindingMetadataMismatch(obj, expected);
+    if (mismatch !== null) return `mismatched_metadata_${mismatch}`;
+    const flag =
+      inspectNegativeOrNonPhysicalObjectFlags(obj) ??
+      inspectNegativeScenarioDetailFlags(obj);
+    if (flag !== null) return flag;
+    if ("error" in obj && obj.error != null && obj.error !== false)
+      return "api_error_envelope";
+    if (hasErrorHttpStatusCode(obj)) return "api_error_status_code";
+    if (isRecord(obj.meta)) {
+      const meta = obj.meta;
+      const metaMismatch = findScenarioBindingMetadataMismatch(meta, expected);
+      if (metaMismatch !== null) return `mismatched_metadata_${metaMismatch}`;
+      const metaFlag =
+        inspectNegativeOrNonPhysicalObjectFlags(meta) ??
+        inspectNegativeScenarioDetailFlags(meta);
+      if (metaFlag !== null) return metaFlag;
+      if ("timestamp" in meta) {
+        const ts = parseUtcTimestampUs(meta.timestamp);
+        if (
+          ts === null ||
+          !isTimestampInWindows(
+            ts,
+            ctx.utcStartUs,
+            ctx.utcEndUs,
+            ctx.devWindowStartUs,
+            ctx.devWindowEndUs,
+          )
+        )
+          return "invalid_api_meta_timestamp";
+      }
+    }
+    if ("data" in obj) {
+      const envelope = unwrapStructuredApiEnvelope(obj);
+      if (!envelope.valid || envelope.envelopeError !== null)
+        return envelope.envelopeError ?? "invalid_api_envelope";
+      const metaTs =
+        isRecord(obj.meta) && "timestamp" in obj.meta
+          ? parseUtcTimestampUs(obj.meta.timestamp)
+          : null;
+      const payloadIssue = inspectStructuredPayloadObject(
+        envelope.payload,
+        ctx,
+        metaTs,
+        {
+          isAttachmentServerReadback: false,
+        },
+      );
+      if (payloadIssue !== null) return payloadIssue;
+    }
+    if (depth >= maxDepth) {
+      if (
+        Object.entries(obj).some(
+          ([k, v]) =>
+            isRecord(v) &&
+            (k === "data" ||
+              NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(
+                canonicalizeKeyForComparison(k),
+              )),
+        )
+      )
+        return "nested_api_envelope_depth_exceeded";
+      continue;
+    }
+    for (const [k, v] of Object.entries(obj)) {
+      if (
+        isRecord(v) &&
+        (k === "data" ||
+          NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(
+            canonicalizeKeyForComparison(k),
+          ))
+      ) {
+        queue.push({ obj: v, depth: depth + 1 });
+      }
+    }
+  }
+  return null;
+}
+
 function validateEmbeddedScenarioContainer(
   container: Record<string, unknown>,
   ctx: StructuredObservationContext,
   embeddedKeys: readonly string[],
   options?: { isScenarioDetailContainer?: boolean; wrapperDepth?: number },
 ): string | null {
+  const layerIssue = validateStructuredEnvelopeLayers(container, ctx);
+  if (layerIssue !== null) return layerIssue;
   if (
     "error" in container &&
     container.error !== null &&
@@ -13146,19 +13294,16 @@ function validateEmbeddedScenarioContainer(
       return "invalid_wrapped_payload";
     }
     if (wrapperDepth < 3) {
-      const wrappedIssue =
-        "data" in v && v.data !== undefined
-          ? validateEmbeddedScenarioContainer(v, ctx, embeddedKeys, {
-              ...options,
-              isScenarioDetailContainer: false,
-              wrapperDepth: wrapperDepth + 1,
-            })
-          : inspectStructuredPayloadObject(v, ctx, metaTsUs, {
-              isAttachmentServerReadback: true,
-              isScenarioDetailContainer:
-                options?.isScenarioDetailContainer === true,
-              wrapperDepth: wrapperDepth + 1,
-            });
+      const wrappedIssue = validateEmbeddedScenarioContainer(
+        v,
+        ctx,
+        embeddedKeys,
+        {
+          ...options,
+          isScenarioDetailContainer: false,
+          wrapperDepth: wrapperDepth + 1,
+        },
+      );
       if (wrappedIssue !== null) {
         return wrappedIssue;
       }
@@ -13203,6 +13348,10 @@ function inspectSingleStructuredObservation(
 ): string | null {
   const { scenario, utcStartUs, utcEndUs, devWindowStartUs, devWindowEndUs } =
     ctx;
+  if (isRecord(parsedObs.root)) {
+    const layerIssue = validateStructuredEnvelopeLayers(parsedObs.root, ctx);
+    if (layerIssue !== null) return layerIssue;
+  }
   if (!parsedObs.valid || parsedObs.envelopeError !== null) {
     return parsedObs.envelopeError ?? "malformed_structured_json";
   }
@@ -13929,7 +14078,45 @@ function areComparableBusinessPayloadsEquivalent(
   );
 }
 
-function isSameStructuredClientServerCopy(
+function structuredCopyCandidates(
+  obs: ParsedStructuredObservation,
+): ParsedStructuredObservation[] {
+  if (!isRecord(obs.root)) return [obs];
+  const candidates = [obs];
+  const visited = new Set<Record<string, unknown>>();
+  const queue: Array<{
+    obj: Record<string, unknown>;
+    depth: number;
+    comparable: boolean;
+  }> = [{ obj: obs.root, depth: 0, comparable: true }];
+  while (queue.length > 0) {
+    const { obj, depth, comparable } = queue.shift()!;
+    if (visited.has(obj)) continue;
+    visited.add(obj);
+    if (obj !== obs.root && (comparable || isRecord(obj.meta))) {
+      candidates.push(unwrapStructuredApiEnvelope(obj));
+    }
+    if (depth >= 6) continue;
+    for (const [k, v] of Object.entries(obj)) {
+      if (
+        isRecord(v) &&
+        (k === "data" ||
+          NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(
+            canonicalizeKeyForComparison(k),
+          ))
+      ) {
+        queue.push({
+          obj: v,
+          depth: depth + 1,
+          comparable: comparable && !(k === "data" && isRecord(obj.meta)),
+        });
+      }
+    }
+  }
+  return candidates;
+}
+
+function isSameStructuredClientServerCopyFlat(
   clientObs: ParsedStructuredObservation,
   serverObs: ParsedStructuredObservation,
 ): boolean {
@@ -13994,6 +14181,17 @@ function isSameStructuredClientServerCopy(
         srvInfo.businessPayload,
       ) &&
       !hasIndependentEnvelopeProvenance)
+  );
+}
+
+function isSameStructuredClientServerCopy(
+  clientObs: ParsedStructuredObservation,
+  serverObs: ParsedStructuredObservation,
+): boolean {
+  return structuredCopyCandidates(clientObs).some((client) =>
+    structuredCopyCandidates(serverObs).some((server) =>
+      isSameStructuredClientServerCopyFlat(client, server),
+    ),
   );
 }
 
@@ -14152,12 +14350,44 @@ function isSameStructuredClientServerContainerCopy(
   clientObs: ParsedStructuredObservation,
   container: Record<string, unknown>,
   wrapperKeys: ReadonlySet<string>,
+  depth = 0,
 ): boolean {
+  if (depth < 6) {
+    for (const [k, v] of Object.entries(container)) {
+      if (
+        isRecord(v) &&
+        NON_NATIVE_PURE_ENTITY_WRAPPER_KEYS.has(
+          canonicalizeKeyForComparison(k),
+        ) &&
+        isSameStructuredClientServerContainerCopy(
+          clientObs,
+          v,
+          wrapperKeys,
+          depth + 1,
+        )
+      ) {
+        return true;
+      }
+    }
+  }
   if ("data" in container && container.data !== undefined) {
     const containerEnvelope = unwrapStructuredApiEnvelope(container);
     if (isSameStructuredClientServerCopy(clientObs, containerEnvelope)) {
       return true;
     }
+  }
+  if (
+    depth < 6 &&
+    !isRecord(container.meta) &&
+    isRecord(container.data) &&
+    isSameStructuredClientServerContainerCopy(
+      clientObs,
+      container.data,
+      wrapperKeys,
+      depth + 1,
+    )
+  ) {
+    return true;
   }
   const cliRootObj = isRecord(clientObs.root) ? clientObs.root : null;
   const cliMetaObj =
@@ -14771,6 +15001,14 @@ function redactDriverEvidenceTextInternal(
     const span = arraySecretSpans[i]!;
     result = `${result.slice(0, span.start)}"[REDACTED]"${result.slice(span.end)}`;
   }
+  const sosInlineSpans = [
+    ...findSosRecipientInlineLabelSpans(result),
+    ...findSosSubtitleSpans(result),
+  ].sort((a, b) => a.start - b.start);
+  for (let i = sosInlineSpans.length - 1; i >= 0; i -= 1) {
+    const span = sosInlineSpans[i]!;
+    result = `${result.slice(0, span.start)}[REDACTED]${result.slice(span.end)}`;
+  }
   const quotedSecretSpans = findQuotedLabeledSecretSpans(result);
   for (let i = quotedSecretSpans.length - 1; i >= 0; i -= 1) {
     const span = quotedSecretSpans[i]!;
@@ -14779,11 +15017,6 @@ function redactDriverEvidenceTextInternal(
   const unquotedSecretSpans = findUnquotedLabeledSecretSpans(result);
   for (let i = unquotedSecretSpans.length - 1; i >= 0; i -= 1) {
     const span = unquotedSecretSpans[i]!;
-    result = `${result.slice(0, span.start)}[REDACTED]${result.slice(span.end)}`;
-  }
-  const sosInlineSpans = findSosRecipientInlineLabelSpans(result);
-  for (let i = sosInlineSpans.length - 1; i >= 0; i -= 1) {
-    const span = sosInlineSpans[i]!;
     result = `${result.slice(0, span.start)}[REDACTED]${result.slice(span.end)}`;
   }
   result = result.replace(
@@ -14933,7 +15166,8 @@ function scanStringForLeaks(
     findArrayLabeledSecretSpans(text).length > 0 ||
     findQuotedLabeledSecretSpans(text).length > 0 ||
     findUnquotedLabeledSecretSpans(text).length > 0 ||
-    findSosRecipientInlineLabelSpans(text).length > 0
+    findSosRecipientInlineLabelSpans(text).length > 0 ||
+    findSosSubtitleSpans(text).length > 0
   ) {
     findings.push({
       code: "SENSITIVE_DATA_LEAK",
@@ -23499,6 +23733,12 @@ export function evaluateLiveDriverEvidence(
                 pushDeliveredAtUs: ref.pushDeliveredAtUs,
                 pushReceivedAtUs: ref.pushReceivedAtUs,
               };
+              const srLayerIssue = validateStructuredEnvelopeLayers(
+                sr,
+                srObsContext,
+              );
+              if (srLayerIssue !== null)
+                mismatches.push(`server_readback(${srLayerIssue})`);
               const srStructuredIssue = inspectStructuredPayloadObject(
                 sr,
                 srObsContext,

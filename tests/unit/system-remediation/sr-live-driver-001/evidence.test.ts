@@ -31464,6 +31464,164 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         expect(posDiff.liveAcceptanceEligible).toBe(true);
         expect(posDiff.canAutoRecordAcceptance).toBe(false);
       }, 120_000);
+
+      it("Round-38: nested API failures, timestamps, attribution and copied observations cannot be hidden in entity wrappers", () => {
+        const baseBundle = makeValidBundle();
+        const fs = makeFixturesR37();
+        for (const f of fs) {
+          const original = toSnakeCaseApiEnvelope(f.payload, f.origUuid, f.ts);
+          const wrapper =
+            f.idx === 16 ? "notification" : f.idx === 18 ? "sos" : "payload";
+          for (const placement of [
+            "row_root",
+            "att_root",
+            "detail",
+            "sr",
+          ] as const) {
+            for (const broken of [
+              { ...original, data: null },
+              { ...original, data: {} },
+              {
+                ...original,
+                meta: { ...original.meta, timestamp: "not-a-date" },
+              },
+              {
+                ...original,
+                meta: { ...original.meta, timestamp: "2026-12-13T10:57:00Z" },
+              },
+              { ...original, platform: "IOS" },
+              { ...original, source_SHA: "f".repeat(40) },
+              { ...original, observed_runtime_SHA: "f".repeat(40) },
+              ...(f.idx === 16
+                ? [
+                    {
+                      ...original,
+                      data: { ...original.data, delivery_status: "failed" },
+                    },
+                  ]
+                : []),
+              ...(f.idx === 18
+                ? [
+                    {
+                      error: {
+                        code: "DRIVER_SOS_EVENT_NOT_FOUND",
+                        message: "The driver SOS event was not found.",
+                      },
+                    },
+                  ]
+                : []),
+            ]) {
+              const result = placeServerContainerR37(
+                f.idx,
+                f.detailKey,
+                placement,
+                f.needsLoginBindings,
+                baseBundle.scenarios[f.idx]!.observed_client,
+                { [wrapper]: broken },
+              );
+              expect(
+                result.passed,
+                `${f.idx}/${placement}/${JSON.stringify(broken).slice(0, 90)}`,
+              ).toBe(false);
+              expect(result.liveAcceptanceEligible).toBe(false);
+            }
+            const copied = placeServerContainerR37(
+              f.idx,
+              f.detailKey,
+              placement,
+              f.needsLoginBindings,
+              `${baseBundle.scenarios[f.idx]!.observed_client}\n${JSON.stringify(deepToCamelCaseR37(original.data))}`,
+              { [wrapper]: original },
+            );
+            expect(
+              copied.errors.some(
+                (e) => e.code === "REUSED_SCENARIO_OBSERVATION",
+              ),
+              `${f.idx}/${placement}/copy`,
+            ).toBe(true);
+            const independent = placeServerContainerR37(
+              f.idx,
+              f.detailKey,
+              placement,
+              f.needsLoginBindings,
+              `${baseBundle.scenarios[f.idx]!.observed_client}\n${JSON.stringify(toSnakeCaseApiEnvelope(f.payload, f.newUuid, f.prevTs))}`,
+              { [wrapper]: original },
+            );
+            expect(
+              independent.errors,
+              `${f.idx}/${placement}/independent`,
+            ).toEqual([]);
+            expect(independent.liveAcceptanceEligible).toBe(true);
+          }
+        }
+      }, 180_000);
+
+      it("Round-38: SOS recipient summary labels and apostrophes redact completely", () => {
+        const samples = [
+          "Reported by\nTEST-PERSON-001",
+          "回報來源\nTEST-PERSON-001",
+          "Reported by\tTEST-PERSON-001",
+          "回報來源\n\nTEST-PERSON-001",
+          "Other · TEST-PERSON-001 · TEST-PLATE-001 · —",
+          "Driver\nTEST O'PERSON-001\nLocation\nTEST King's ROAD-001",
+        ];
+        for (const raw of samples) {
+          const text = redactDriverEvidenceText(raw);
+          expect(text).not.toMatch(/PERSON-001|PLATE-001|ROAD-001/);
+          expect(detectSensitiveDataLeaks(raw).length).toBeGreaterThan(0);
+        }
+        expect(detectSensitiveDataLeaks("Reported by\n[REDACTED]")).toEqual([]);
+        expect(detectSensitiveDataLeaks("Location\ngranted")).toEqual([]);
+        for (const label of ["Reported by", "回報來源"]) {
+          const q = {
+            items: [{ k: label, v: "TEST-PERSON-001" }],
+            subtitle: `${label === "Reported by" ? "Other" : "其他"} · TEST-PERSON-001 · TEST-PLATE-001 · —`,
+          };
+          const text = JSON.stringify(q);
+          const results = [
+            runRound9Case((b) => {
+              b.scenarios[18]!.observed_client += `\n${text}`;
+            }),
+            runRound9Case((b) => {
+              b.scenarios[18]!.observed_server_or_recipient += `\n${text}`;
+            }),
+            runRound9Case(
+              () => {},
+              (idx, att) => {
+                if (idx !== 18) return false;
+                Object.assign(att, q);
+                return true;
+              },
+            ),
+          ];
+          for (const result of results) {
+            expect(result.passed).toBe(false);
+            expect(result.errors.map((e) => e.code)).toContain(
+              "SENSITIVE_DATA_LEAK",
+            );
+          }
+          const declared = runRound9Case((b) => {
+            b.unverifiedDeclarations = [
+              {
+                gate: "background_offline_sos_evidence",
+                code: "CUSTOM_CHECK",
+                path: "$.scenarios[18]",
+                message: text,
+                blocksLiveAcceptance: true,
+              },
+            ];
+          });
+          for (const diagnostic of [
+            redactDriverEvidenceText(text),
+            JSON.stringify(redactDriverEvidenceObject({ note: text })),
+            JSON.stringify(declared.errors),
+            JSON.stringify(declared.unverifiedItems),
+            formatEvaluationFailureSummary(declared),
+          ]) {
+            expect(diagnostic).not.toMatch(/PERSON-001|PLATE-001/);
+          }
+        }
+      });
     });
   });
 });
