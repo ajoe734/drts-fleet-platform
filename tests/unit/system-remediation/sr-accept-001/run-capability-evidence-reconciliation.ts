@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -113,6 +114,14 @@ export function readArchivedTaskAuthority(
 export type AuthorityProjectionResult = {
   authority: TaskAuthorityProjection;
   invalid: string[];
+  /** Parallel to `invalid`: the exact, structured record id each corresponding
+   * entry is about. A diagnostic string's own text must never be scanned (e.g.
+   * via `startsWith`) to recover this -- a record id that itself contains a
+   * colon (e.g. "SR-PUBLIC-001:followup") can make an unrelated record's
+   * formatted message start with another id's prefix. Callers that need to
+   * scope invalid entries to a specific set of ids must compare this field by
+   * exact membership, never the formatted message. */
+  invalidIds: string[];
 };
 
 const sameAuthority = (a: TaskAuthority, b: TaskAuthority): boolean =>
@@ -130,6 +139,11 @@ export function projectTaskAuthority(
   sources: readonly { label: string; records: readonly MinimalTaskRecord[] }[],
 ): AuthorityProjectionResult {
   const invalid: string[] = [];
+  const invalidIds: string[] = [];
+  const record_ = (id: string, message: string) => {
+    invalid.push(message);
+    invalidIds.push(id);
+  };
   const byId = new Map<string, { label: string; authority: TaskAuthority }>();
   const conflicted = new Set<string>();
   for (const { label, records } of sources) {
@@ -142,7 +156,7 @@ export function projectTaskAuthority(
         new Set(required).size === required.length &&
         typeof mutates === "boolean";
       if (!valid) {
-        invalid.push(`authority:${record.id}:incomplete:${label}`);
+        record_(record.id, `authority:${record.id}:incomplete:${label}`);
         conflicted.add(record.id);
         continue;
       }
@@ -156,7 +170,8 @@ export function projectTaskAuthority(
         continue;
       }
       conflicted.add(record.id);
-      invalid.push(
+      record_(
+        record.id,
         sameAuthority(existing.authority, authority)
           ? `authority:${record.id}:duplicate:${existing.label}_and_${label}`
           : `authority:${record.id}:conflict:${existing.label}_vs_${label}`,
@@ -166,11 +181,36 @@ export function projectTaskAuthority(
   const authority: Record<string, TaskAuthority> = {};
   for (const [id, entry] of byId)
     if (!conflicted.has(id)) authority[id] = entry.authority;
-  return { authority, invalid };
+  return { authority, invalid, invalidIds };
 }
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** `TaskSnapshot.required_acceptance` is typed `readonly string[]` -- when
+ * absent, omission is legitimate (an empty authority contract has nothing to
+ * compare against). But when present it must actually be a string array:
+ * reconcileEvidence's own mismatch check (capability-evidence-reconciliation.ts,
+ * the `required`/`t.required_acceptance` comparison in `taskMissing`) only
+ * fires through an `Array.isArray(t.required_acceptance)` branch or a
+ * `required.some(...)` scan over a *non-empty* authority list -- so a
+ * malformed, non-array `required_acceptance` on a task whose authority
+ * contract is legitimately empty would never be compared against anything
+ * and would pass unnoticed. Rejecting the wrong shape here, before that
+ * function ever sees it, closes the gap without touching its logic. */
+const isValidTaskShape = (value: Record<string, unknown>): boolean =>
+  !Object.hasOwn(value, "required_acceptance") ||
+  (Array.isArray(value.required_acceptance) &&
+    value.required_acceptance.every(isNonEmptyString));
+
+/** `Receipt.sample_count` is typed `number` (required, not optional) --
+ * reconcileEvidence only re-checks its type on the non-excluded ("real check")
+ * branch; a `not_applicable` (excluded) receipt's `sample_count` is never
+ * type-checked at all, so a malformed value there (an object, or the key
+ * missing outright) would otherwise pass silently. `0` remains valid: it is
+ * the legitimate value for an excluded receipt. */
+const isValidReceiptShape = (value: Record<string, unknown>): boolean =>
+  typeof value.sample_count === "number" && Number.isFinite(value.sample_count);
 
 /** Reads the separately-supplied, de-identified candidate snapshot and
  * real-check receipts. This file is never generated from the task board;
@@ -191,11 +231,13 @@ export function loadInputs(inputsPath: string): Inputs {
     !isNonEmptyString(candidate.system_sha) ||
     !Array.isArray(candidate.tasks) ||
     !candidate.tasks.every(isPlainObject) ||
+    !candidate.tasks.every((t) => isValidTaskShape(t)) ||
     !Array.isArray(candidate.receipts) ||
-    !candidate.receipts.every(isPlainObject)
+    !candidate.receipts.every(isPlainObject) ||
+    !candidate.receipts.every((r) => isValidReceiptShape(r))
   )
     throw new Error(
-      `${inputsPath} must provide system_sha, tasks[], and receipts[] of objects`,
+      `${inputsPath} must provide system_sha, tasks[] (with a string[] required_acceptance when present), and receipts[] (with a numeric sample_count)`,
     );
   return {
     system_sha: candidate.system_sha,
@@ -272,8 +314,8 @@ export function runReconciliation(options: RunOptions): RunReport {
   ]);
   const sources = loadSources(projected.authority, options.sourcesRoot);
   const referenced = referencedTaskIds(sources);
-  const scopedProjectedInvalid = projected.invalid.filter((entry) =>
-    [...referenced].some((id) => entry.startsWith(`authority:${id}:`)),
+  const scopedProjectedInvalid = projected.invalid.filter((_entry, i) =>
+    referenced.has(projected.invalidIds[i]!),
   );
   const authorityInvalid = [
     ...current.invalid,
@@ -335,6 +377,33 @@ function redactUnverifiedInvalid(entries: readonly string[]): string[] {
   return safe;
 }
 
+/** reconcileEvidence's `taskMissing` (DEV-3, unmodified) builds
+ * `task:<id>:acceptance:<key>:missing`/`:version_mismatch` by embedding the
+ * live task authority's own `required_acceptance` key verbatim. That key is
+ * board-authored free text (frequently a full Chinese sentence describing the
+ * acceptance condition, never a fixed identifier) and is never checked
+ * against any known-safe vocabulary before it is embedded -- so it must be
+ * treated exactly like the caller-controlled input payloads redacted above,
+ * not printed as-is. Only the row id (an already-known capability/issue id)
+ * and the fixed suffix are safe; the key itself is replaced with a one-way,
+ * deterministic digest, which still lets a reader see *how many* distinct
+ * acceptance items are missing/mismatched without ever recovering their text. */
+const ACCEPTANCE_KEY_PATTERN =
+  /^(task:.+?:acceptance:)(.+)(:(?:missing|version_mismatch))$/;
+
+function redactAcceptanceKey(key: string): string {
+  return crypto.createHash("sha256").update(key).digest("hex").slice(0, 16);
+}
+
+function redactMissing(missing: readonly string[]): string[] {
+  return missing.map((entry) => {
+    const match = ACCEPTANCE_KEY_PATTERN.exec(entry);
+    if (!match) return entry;
+    const [, prefix, key, suffix] = match;
+    return `${prefix}${redactAcceptanceKey(key!)}${suffix}`;
+  });
+}
+
 /** Only row ids, booleans, and the fixed `missing` diagnostic codes -- never
  * board text, capability/issue descriptions, PII, or secrets. */
 export function redactedSummary(report: RunReport) {
@@ -343,7 +412,9 @@ export function redactedSummary(report: RunReport) {
     passed: report.passed,
     row_count: report.result.rows.length,
     invalid: redactUnverifiedInvalid(report.invalid),
-    failed_rows: Object.fromEntries(failed.map((r) => [r.id, r.missing])),
+    failed_rows: Object.fromEntries(
+      failed.map((r) => [r.id, redactMissing(r.missing)]),
+    ),
   };
 }
 

@@ -130,6 +130,9 @@ describe("projectTaskAuthority: merges current + archived, fails closed on gaps"
     ]);
     expect(result.authority).toEqual({});
     expect(result.invalid).toEqual(["authority:T1:incomplete:current"]);
+    // invalidIds is the structured id each `invalid` entry is about; callers
+    // scoping by id must use this, never scan the formatted message itself.
+    expect(result.invalidIds).toEqual(["T1"]);
   });
 
   it("flags same-value duplicates across sources and excludes them", () => {
@@ -422,6 +425,31 @@ describe("runReconciliation: wires split current/archived authority into the exi
     expect(report.passed).toBe(true);
   });
 
+  it("F1 regression: an unrelated board task whose id merely shares a referenced id's prefix must not block an otherwise-clean pass", () => {
+    // "SR-PUBLIC-001" is referenced by coverage.json; "SR-PUBLIC-001:followup"
+    // is not -- it is a distinct, unrelated board task id that happens to
+    // start with the referenced id followed by a colon. Its own authority
+    // record is incomplete (no required_acceptance), which used to format as
+    // `authority:SR-PUBLIC-001:followup:incomplete:current` -- a string that
+    // (incorrectly) starts with `authority:SR-PUBLIC-001:`, the exact prefix
+    // a naive scan used to scope invalid entries to referenced ids. Scoping
+    // must compare the structured id exactly, not scan the formatted text.
+    expect(referencedIds).toContain("SR-PUBLIC-001");
+    const statusDir = makeTmpDir();
+    const { currentRecords, archivedRecords } = splitRecords(9);
+    writeStatus(statusDir, [
+      ...currentRecords,
+      { id: "SR-PUBLIC-001:followup", mutates_canonical: true },
+    ]);
+    writeArchive(statusDir, archivedRecords);
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, JSON.stringify(buildCompleteInputs(sources)));
+    const report = runReconciliation({ statusRoot: statusDir, inputsPath });
+    expect(report.result.passed).toBe(true);
+    expect(report.invalid).toEqual([]);
+    expect(report.passed).toBe(true);
+  });
+
   it("honestly reports every gap and ends non-success when no real receipts exist yet", () => {
     const statusDir = makeTmpDir();
     const { currentRecords, archivedRecords } = splitRecords(9);
@@ -578,9 +606,13 @@ describe("official source: task coverage only, no real receipts needed or used",
       // Dynamic cross-check, not a hardcoded baseline: every referenced id
       // must resolve through exactly one of the two live sources.
       expect(resolvedViaCurrent + resolvedViaArchived).toBe(referenced.size);
+      // Scope by the structured id (invalidIds), never by scanning the
+      // formatted message's text -- a record id containing a colon can make
+      // an unrelated entry's message start with another id's prefix (see the
+      // F1 regression above).
       expect(
-        projected.invalid.filter((entry) =>
-          [...referenced].some((id) => entry.startsWith(`authority:${id}:`)),
+        projected.invalid.filter((_entry, i) =>
+          referenced.has(projected.invalidIds[i]!),
         ),
       ).toEqual([]);
     },
@@ -697,6 +729,35 @@ describe("F2 regression: CLI output never echoes unverified input content", () =
     expect(JSON.parse(printed).invalid).toContain("receipt:unknown_task");
   });
 
+  it("redacts a required_acceptance key echoed via the live board's own authority instead of leaking it on stdout/stderr", () => {
+    // The live board's `required_acceptance` entries are board-authored free
+    // text (often a full sentence describing the acceptance condition), not
+    // a fixed identifier -- reconcileEvidence's taskMissing embeds that key
+    // verbatim into `task:<id>:acceptance:<key>:missing` once no matching
+    // acceptance_evidence is found for it. That key must never reach
+    // stdout/stderr, exactly like the caller-supplied receipt ids above.
+    const statusDir = makeTmpDir();
+    const boardTasks = referencedIds.map((id) => ({ id, ...authority[id]! }));
+    const target = boardTasks.find((t) => t.id === "SR-PUBLIC-001")!;
+    target.required_acceptance = [MARKER];
+    writeStatus(statusDir, boardTasks);
+    writeArchive(statusDir, []);
+    const inputs = buildCompleteInputs(sources);
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, JSON.stringify(inputs));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const code = main(["--inputs", inputsPath, "--status-root", statusDir]);
+    const printed = logSpy.mock.calls[0]?.[0] as string | undefined;
+    const printedErrors = errorSpy.mock.calls.map((c) => String(c[0]));
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+    expect(code).toBe(1);
+    expect(printed).toBeDefined();
+    expect(printed).not.toContain(MARKER);
+    expect(printedErrors.some((line) => line.includes(MARKER))).toBe(false);
+  });
+
   it("never echoes malformed inputs-file content on a JSON parse failure", () => {
     const statusDir = makeTmpDir();
     writeFullStatus(statusDir);
@@ -733,5 +794,98 @@ describe("F2 regression: CLI output never echoes unverified input content", () =
     const code = main(["--inputs", inputsPath, "--status-root", statusDir]);
     errorSpy.mockRestore();
     expect(code).toBe(1);
+  });
+});
+
+describe("F3 regression: a malformed required_acceptance/sample_count shape in --inputs must fail closed, not pass silently", () => {
+  const authority = manifestProjection();
+  const sources = loadSources(authority);
+  const referencedIds = [
+    ...new Set(
+      Object.values(sources.coverage).flatMap((c) => [
+        ...c.implementation_tasks,
+        ...c.verification_tasks,
+      ]),
+    ),
+  ];
+  const statusDir = makeTmpDir();
+  writeStatus(
+    statusDir,
+    referencedIds.map((id) => ({ id, ...authority[id]! })),
+  );
+  writeArchive(statusDir, []);
+
+  function writeTmpInputs(inputs: Inputs): string {
+    const inputsPath = path.join(makeTmpDir(), "inputs.json");
+    fs.writeFileSync(inputsPath, JSON.stringify(inputs));
+    return inputsPath;
+  }
+
+  it("rejects a non-array required_acceptance on a task whose live authority contract is legitimately empty", () => {
+    // SR-READINESS-001's authority required_acceptance is [] -- with an empty
+    // authority list, reconcileEvidence's own mismatch check (the
+    // `Array.isArray`/`.some` comparison in taskMissing) can never fire
+    // against anything, so a non-array `required_acceptance` on the task
+    // snapshot itself would otherwise slip through uncaught.
+    expect(authority["SR-READINESS-001"]!.required_acceptance).toEqual([]);
+    const inputs = buildCompleteInputs(sources);
+    const task = inputs.tasks.find((t) => t.id === "SR-READINESS-001")!;
+    (task as unknown as { required_acceptance: unknown }).required_acceptance =
+      "invented_key";
+    expect(() => loadInputs(writeTmpInputs(inputs))).toThrow(
+      /required_acceptance/,
+    );
+  });
+
+  it("still rejects an array required_acceptance with an unexpected member (pre-existing correct behavior)", () => {
+    const inputs = buildCompleteInputs(sources);
+    const task = inputs.tasks.find((t) => t.id === "SR-READINESS-001")!;
+    task.required_acceptance = ["invented_key"];
+    const report = runReconciliation({
+      statusRoot: statusDir,
+      inputsPath: writeTmpInputs(inputs),
+    });
+    expect(report.passed).toBe(false);
+  });
+
+  it("still accepts an omitted required_acceptance when the live authority contract is empty", () => {
+    const inputs = buildCompleteInputs(sources);
+    const task = inputs.tasks.find(
+      (t) => t.id === "SR-READINESS-001",
+    ) as Partial<Inputs["tasks"][number]>;
+    delete task.required_acceptance;
+    const report = runReconciliation({
+      statusRoot: statusDir,
+      inputsPath: writeTmpInputs(inputs),
+    });
+    expect(report.passed).toBe(true);
+  });
+
+  it("rejects a not_applicable receipt whose sample_count is not a number", () => {
+    const inputs = buildCompleteInputs(sources);
+    const receipt = inputs.receipts.find((r) => r.subject_id === "C126")!;
+    expect(receipt.status).toBe("not_applicable");
+    (receipt as unknown as { sample_count: unknown }).sample_count = {};
+    expect(() => loadInputs(writeTmpInputs(inputs))).toThrow(/sample_count/);
+  });
+
+  it("rejects a not_applicable receipt whose sample_count key is missing entirely", () => {
+    const inputs = buildCompleteInputs(sources);
+    const receipt = inputs.receipts.find(
+      (r) => r.subject_id === "C126",
+    ) as Partial<Receipt>;
+    delete receipt.sample_count;
+    expect(() => loadInputs(writeTmpInputs(inputs))).toThrow(/sample_count/);
+  });
+
+  it("still accepts a not_applicable receipt's legitimate sample_count of 0", () => {
+    const inputs = buildCompleteInputs(sources);
+    const receipt = inputs.receipts.find((r) => r.subject_id === "C126")!;
+    expect(receipt.sample_count).toBe(0);
+    const report = runReconciliation({
+      statusRoot: statusDir,
+      inputsPath: writeTmpInputs(inputs),
+    });
+    expect(report.passed).toBe(true);
   });
 });
