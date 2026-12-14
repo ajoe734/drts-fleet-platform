@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -221,6 +222,10 @@ def _registered_worktrees(repo_root: Path) -> dict[Path, str | None]:
     return records
 
 
+def _ancestors(paths: Iterable[Path]) -> set[Path]:
+    return {parent for path in paths for parent in path.parents}
+
+
 GIT_INITIALIZING_LOCK_REASON = "initializing"
 
 
@@ -376,13 +381,15 @@ def _archive_snapshot_dirs(settings: dict[str, Any]) -> list[Path]:
 
     # Take a fresh inventory after cleanup. A retained checkout can look
     # exactly like an expired snapshot, including under a grouping directory.
-    repo_root = settings.get("_worktree_repo_root", REPO_ROOT)
+    repo_root = settings.get("_worktree_repo_root")
     if not repo_root:
         return []
     registered = _registered_worktrees(Path(repo_root).resolve())
-    protected.update(registered)
     # Also protect the actual writer's root if an alias became unavailable.
     protected.update(Path(name).parent for name in settings.get("_reserved_archives", {}))
+    # Precompute membership once, independent of the number of snapshots.
+    protected.update(registered)
+    protected.update(_ancestors(protected))
     # A directory containing the other root is never a snapshot. Do not
     # recurse into arbitrary directories (in particular, snapshot payloads).
     return [
@@ -390,7 +397,7 @@ def _archive_snapshot_dirs(settings: dict[str, Any]) -> list[Path]:
         for parent in roots
         if parent not in registered
         for child in parent.iterdir()
-        if not any(location.is_relative_to(child) for location in protected)
+        if child not in protected
     ]
 
 
@@ -699,20 +706,31 @@ def _cleanup_registered_worktree(
     settings: dict[str, Any],
     *,
     batch: dict[str, int] | None = None,
+    ancestors: set[Path] | None = None,
 ) -> dict[str, Any]:
     try:
+        # The sweep shares one inventory. Standalone calls must establish
+        # the same boundary before Git can recursively remove a directory.
+        if ancestors is None:
+            registered = _registered_worktrees(repo_root.resolve())
+            worktree = worktree.resolve()
+            if worktree not in registered:
+                raise ValueError("unknown worktree")
+            ancestors = _ancestors(registered)
+        if worktree in ancestors:
+            raise ValueError("contains another registered worktree")
         status = _git_capture(
             worktree, ["-c", "core.quotePath=true", "status", "--porcelain", "--untracked-files=all"],
             timeout=30.0,
         )
-    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-        return {"removed": False, "archived": None, "warning": None, "error": str(exc)[:240]}
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return {"removed": False, "archived": None, "warning": None, "error": _diagnostic(str(exc))[:240]}
     dirty = bool((status.stdout or "").strip())
     # Git can report an empty status and exit zero after failing to read a
     # directory. Even a non-forced remove can then discard the worktree index.
     if status.returncode != 0 or (not dirty and status.stderr):
         message = (status.stderr or status.stdout or "").strip().replace("\n", " | ")
-        return {"removed": False, "archived": None, "warning": None, "error": message[:240]}
+        return {"removed": False, "archived": None, "warning": None, "error": _diagnostic(message)[:240]}
 
     archive_dir: Path | None = None
     if dirty and bool(settings.get("archive_dirty_worktrees", True)):
@@ -723,7 +741,8 @@ def _cleanup_registered_worktree(
         if archive_dir is None or warnings:
             # No removal, even with force enabled. Other worktrees can still be checked.
             message = " | ".join(warnings[:2]) or "incomplete archive"
-            return {"removed": False, "archived": None, "warning": None, "error": _diagnostic(f"archive: {message}")[:240]}
+            error = _diagnostic(f"archive: {message}")[:240]
+            return {"removed": False, "archived": None, "warning": None, "error": error}
 
     command = ["worktree", "remove"]
     force_remove = bool(
@@ -740,7 +759,7 @@ def _cleanup_registered_worktree(
             "removed": False,
             "archived": str(archive_dir) if archive_dir else None,
             "warning": None,
-            "error": message[:240],
+            "error": _diagnostic(message)[:240],
         }
 
     return {
@@ -868,7 +887,7 @@ def _cleanup_registered_worker_worktrees(
     # Git can remove an entire ignored directory without noticing a second
     # checkout inside it. Protect parents before lock, age or status checks,
     # including when a child is itself ineligible for this sweep.
-    ancestors = {parent for tree in records for parent in tree.parents}
+    ancestors = _ancestors(records)
     for path, lock_reason in sorted(records.items(), key=lambda item: str(item[0])):
         if max_removed and removed >= max_removed:
             break
@@ -902,7 +921,7 @@ def _cleanup_registered_worker_worktrees(
         if cutoff is not None and stat.st_mtime > cutoff:
             skipped += 1
             continue
-        outcome = _cleanup_registered_worktree(repo_root, path, cleanup_settings, batch=batch)
+        outcome = _cleanup_registered_worktree(repo_root, path, cleanup_settings, batch=batch, ancestors=ancestors)
         if outcome.get("removed"):
             removed += 1
             if outcome.get("archived"):
