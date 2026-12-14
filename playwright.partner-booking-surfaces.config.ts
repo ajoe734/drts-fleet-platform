@@ -10,6 +10,9 @@ const shouldStartLocalPartnerBooking =
   partnerBookingBaseURL === "http://127.0.0.1:3007";
 const skipLocalPartnerBookingWebServer =
   process.env.PARTNER_BOOKING_SKIP_WEBSERVER === "1";
+const healthyBaseURL = shouldStartLocalPartnerBooking
+  ? "http://127.0.0.1:3007"
+  : partnerBookingBaseURL;
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -25,11 +28,7 @@ export default defineConfig({
   projects: [
     {
       name: "healthy",
-      use: {
-        baseURL: shouldStartLocalPartnerBooking
-          ? "http://127.0.0.1:3007"
-          : partnerBookingBaseURL,
-      },
+      use: { baseURL: healthyBaseURL },
     },
     {
       name: "outage",
@@ -38,6 +37,17 @@ export default defineConfig({
           ? "http://127.0.0.1:3008"
           : (process.env.DRTS_DEV_PARTNER_BOOKING_OUTAGE_BASE_URL ??
             partnerBookingBaseURL),
+      },
+    },
+    {
+      name: "partner-booking-localization",
+      testDir: "./tests/tenant-localization",
+      testMatch: /tenant-localization\.spec\.ts$/,
+      grep: /partner booking localization smoke/,
+      fullyParallel: false,
+      use: {
+        baseURL: healthyBaseURL,
+        viewport: { width: 1440, height: 960 },
       },
     },
   ],
