@@ -610,6 +610,108 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
 
 
 class StatusCliBoundaryTest(unittest.TestCase):
+    def test_current_work_renders_structured_and_text_activity(self) -> None:
+        state = dict(tasks=[], sprint="dev", canonical_files=[], updated_at="now", objective="", agents=[])
+        event = dict(ts="t1", agent="Supervisor", task_id="T1", type="tooling_release_requested", sha="a" * 40)
+        blank_msg_event = dict(ts="t2", agent="Orchestrator", task_id="T2", type="approved_scope_resumed", message="   ")
+        note = dict(ts="t3", agent="Worker", type="note", message="Ready for review")
+        minimal = dict(type="custom_structured_event")
+        empty = dict(ts="t4", agent="Orchestrator")
+        with mock.patch.object(ai_status, "atomic_write_text") as write:
+            ai_status.write_current_work(state, [event, blank_msg_event, note, minimal, empty])
+        rendered = write.call_args.args[1]
+        self.assertIn("- t1 Supervisor: `T1` tooling_release_requested", rendered)
+        self.assertIn("- t2 Orchestrator: `T2` approved_scope_resumed", rendered)
+        self.assertIn("- t3 Worker: Ready for review", rendered)
+        self.assertIn("- - -: custom_structured_event", rendered)
+        self.assertNotIn("- t4 Orchestrator:", rendered)
+        self.assertNotIn("message", event)
+
+        with mock.patch.object(ai_status, "atomic_write_text") as write_empty:
+            ai_status.write_current_work(state, [empty])
+        self.assertIn("- No checkpoints yet.", write_empty.call_args.args[1])
+
+    def test_task_board_transactions_commit_with_structured_activity_log(self) -> None:
+        structured = {
+            "ts": "2026-12-13T23:49:11Z",
+            "agent": "Orchestrator",
+            "type": "tooling_release_requested",
+            "task_id": "ORCH-CI-RETRY-DISPATCH-20261213",
+            "sha": "69e3f19cc879da23cba1130dcba466f6df78a262",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = ai_status.default_state()
+            state["tasks"] = [
+                {
+                    "id": "T-REASSIGN",
+                    "title": "Reassignable",
+                    "phase": "Tooling",
+                    "owner": "Codex",
+                    "reviewer": "Gemini",
+                    "status": "todo",
+                    "depends_on": [],
+                    "next": "init",
+                },
+                {
+                    "id": "T-BLOCKED",
+                    "title": "Blocked",
+                    "phase": "Tooling",
+                    "owner": "Gemini",
+                    "reviewer": "Codex",
+                    "status": "blocked",
+                    "depends_on": [],
+                    "next": "waiting",
+                    "waiting_for": "Codex",
+                },
+            ]
+            state["blockers"] = [
+                {
+                    "task_id": "T-BLOCKED",
+                    "owner": "Gemini",
+                    "waiting_for": "Codex",
+                    "message": "Wait",
+                    "status": "open",
+                    "created_at": "2026-12-13T23:00:00Z",
+                }
+            ]
+            status_file = root / "ai-status.json"
+            log_file = root / "ai-activity-log.jsonl"
+            current_work_file = root / "current-work.md"
+            status_file.write_text(json.dumps(state), encoding="utf-8")
+            log_file.write_text(json.dumps(structured) + "\n", encoding="utf-8")
+
+            with mock.patch.object(ai_status, "ROOT", root), \
+                    mock.patch.object(ai_status, "STATUS_FILE", status_file), \
+                    mock.patch.object(ai_status, "LOG_FILE", log_file), \
+                    mock.patch.object(ai_status, "CURRENT_WORK_FILE", current_work_file), \
+                    mock.patch.object(ai_status, "DASHBOARD_DIR", root / "dashboard"), \
+                    mock.patch.object(ai_status, "TASK_ARCHIVE_FILE", root / "ai-task-archive.jsonl"), \
+                    mock.patch.dict(
+                        os.environ,
+                        {"AI_NAME": "Supervisor", "ORCH_STATUS_ROOT": str(root), "AI_STATUS_ROOT": str(root)},
+                        clear=True,
+                    ):
+                ai_status.execute_command("reassign", ["T-REASSIGN", "Gemini", "Codex", "Reassigned to available lane"])
+                ai_status.execute_command("resume-blocked", ["T-BLOCKED", "in_progress", "Blocker cleared"])
+
+            committed = json.loads(status_file.read_text(encoding="utf-8"))
+            tasks = {task["id"]: task for task in committed["tasks"]}
+            self.assertEqual(tasks["T-REASSIGN"]["owner"], "Gemini")
+            self.assertEqual(tasks["T-REASSIGN"]["reviewer"], "Codex")
+            self.assertEqual(tasks["T-BLOCKED"]["status"], "in_progress")
+            self.assertEqual(committed["blockers"][0]["status"], "resolved")
+
+            rendered = current_work_file.read_text(encoding="utf-8")
+            self.assertIn("- 2026-12-13T23:49:11Z Orchestrator: `ORCH-CI-RETRY-DISPATCH-20261213` tooling_release_requested", rendered)
+            self.assertIn("`T-REASSIGN` Reassigned to available lane", rendered)
+            self.assertIn("`T-BLOCKED` Blocker cleared", rendered)
+
+            log_lines = log_file.read_text(encoding="utf-8").splitlines()
+            first_entry = json.loads(log_lines[0])
+            self.assertEqual(first_entry, structured)
+            self.assertNotIn("message", first_entry)
+
     def test_release_wrapper_does_not_delegate_to_status_root_code(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             status_root = Path(temp)

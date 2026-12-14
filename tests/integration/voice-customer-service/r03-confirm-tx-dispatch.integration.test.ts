@@ -51,6 +51,7 @@ import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceBookingCommandService } from "../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
+import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import { VoiceCommandRunnerService } from "../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
@@ -407,11 +408,54 @@ describe.skipIf(!connectionString)(
       return { sid, scopeId, lineId, profileId, callId, brandId };
     }
 
+    async function seedBookingAccessGrant(
+      session: { sid: string; scopeId: string },
+      orderId: string,
+    ) {
+      // Resolve ownership against the real PostgreSQL order + resource_scope
+      // boundary before issuing a formal `booking_access` grant; never uses
+      // `accountVerified: true` or relaxes commit-time authorization.
+      const resolved = await new VoiceBookingAuthorizationService(
+        repository,
+        orders,
+      ).resolveAuthorizedHistoricalOrdersForVerifiedPhone({
+        voiceSessionId: session.sid,
+        resourceScopeId: session.scopeId,
+        verifiedPhone: "0912345678",
+        purpose: "booking_access",
+      });
+      const matched = resolved.entries.find(
+        (entry) => entry.orderId === orderId,
+      );
+      if (!matched) {
+        throw new Error(
+          `Order ${orderId} is not authorized for 0912345678 in scope ${session.scopeId}`,
+        );
+      }
+      const grant = await repository.createIdentityGrant({
+        grantRef: `grant_r03_tx_${randomUUID()}`,
+        voiceSessionId: session.sid,
+        purpose: "booking_access",
+        subjectRef: "phone:0912345678",
+        actorRole: matched.actorRole,
+        contactRef: null,
+        maskedDestination: "0912-***-678",
+        verifiedMethod: "otp",
+        accountVerified: false,
+        allowedResourceRefs: [orderId],
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      });
+      return grant.grantRef;
+    }
+
     async function seedProposal(
       session: { sid: string; callId: string; scopeId: string },
       effect: "create_booking" | "change_booking" | "cancel_booking",
       payload: Record<string, unknown>,
-      options?: { confirmationPurpose?: string },
+      options?: {
+        confirmationPurpose?: string;
+        identityGrantRef?: string | null;
+      },
     ) {
       const intentId = randomUUID();
       const taskRef = `task_${intentId}`;
@@ -471,9 +515,9 @@ describe.skipIf(!connectionString)(
         `INSERT INTO voice.proposal (
           proposal_id,proposal_ref,voice_session_id,intent_id,task_ref,operation_ref,
           proposal_version,effect,payload,payload_hash,policy_version,
-          authoritative_readback,readback_version,confirmation_purpose,status,expires_at,location_evidence_refs
+          authoritative_readback,readback_version,confirmation_purpose,status,expires_at,location_evidence_refs,identity_grant_ref
          ) VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8::jsonb,'hash-r03',$9,
-          'readback','v1',$10,'awaiting_confirmation',$11,$12::jsonb)`,
+          'readback','v1',$10,'awaiting_confirmation',$11,$12::jsonb,$13)`,
         [
           proposalId,
           proposalRef,
@@ -487,6 +531,7 @@ describe.skipIf(!connectionString)(
           confirmationPurpose,
           expiresAt,
           JSON.stringify(locationEvidenceRefs),
+          options?.identityGrantRef ?? null,
         ],
       );
       await pool.query(
@@ -851,6 +896,10 @@ describe.skipIf(!connectionString)(
       expect(beforeOrder.aggregateVersion).toBe(1);
 
       const changeSession = await seedSession(setupSession);
+      const changeGrantRef = await seedBookingAccessGrant(
+        changeSession,
+        orderId,
+      );
       const changeProposal = await seedProposal(
         changeSession,
         "change_booking",
@@ -859,6 +908,7 @@ describe.skipIf(!connectionString)(
           expectedAggregateVersion: 1,
           changes: { passenger_instructions: "請在側門等候" },
         },
+        { identityGrantRef: changeGrantRef },
       );
       fault = {
         matches: (sql) => sql.includes("INSERT INTO voice.call_resource_link"),
@@ -955,6 +1005,10 @@ describe.skipIf(!connectionString)(
       // change_booking: passenger_instructions is the simplest field to move
       // without touching location resolution.
       const changeSession = await seedSession(setupSession);
+      const changeGrantRef = await seedBookingAccessGrant(
+        changeSession,
+        orderId,
+      );
       const changeProposal = await seedProposal(
         changeSession,
         "change_booking",
@@ -963,6 +1017,7 @@ describe.skipIf(!connectionString)(
           expectedAggregateVersion: 1,
           changes: { passenger_instructions: "請在側門等候" },
         },
+        { identityGrantRef: changeGrantRef },
       );
       const changeRes = await ports.executeToolCall(
         {
@@ -996,6 +1051,10 @@ describe.skipIf(!connectionString)(
       // an uncaught ApiRequestError crashing the tool call (the gap this
       // task also closes).
       const staleCancelSession = await seedSession(setupSession);
+      const staleCancelGrantRef = await seedBookingAccessGrant(
+        staleCancelSession,
+        orderId,
+      );
       const staleCancelProposal = await seedProposal(
         staleCancelSession,
         "cancel_booking",
@@ -1005,6 +1064,7 @@ describe.skipIf(!connectionString)(
           expectedAggregateVersion: 1,
           feeKnown: false,
         },
+        { identityGrantRef: staleCancelGrantRef },
       );
       const staleCancelRes = await ports.executeToolCall(
         {
@@ -1027,6 +1087,10 @@ describe.skipIf(!connectionString)(
       // Re-confirm against the current (v2) version succeeds and commits
       // the cancellation, intent bind, and call_resource_link atomically.
       const cancelSession = await seedSession(setupSession);
+      const cancelGrantRef = await seedBookingAccessGrant(
+        cancelSession,
+        orderId,
+      );
       const cancelProposal = await seedProposal(
         cancelSession,
         "cancel_booking",
@@ -1036,6 +1100,7 @@ describe.skipIf(!connectionString)(
           expectedAggregateVersion: 2,
           feeKnown: false,
         },
+        { identityGrantRef: cancelGrantRef },
       );
       const cancelRes = await ports.executeToolCall(
         {
