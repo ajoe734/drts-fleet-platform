@@ -738,7 +738,10 @@ describe("ForwarderService", () => {
 
     expect(
       regulatoryRegistryService.getEligibleCandidates,
-    ).toHaveBeenCalledWith("business_dispatch", null);
+    ).toHaveBeenCalledWith("business_dispatch", null, {
+      platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+      failClosedOnUnknownScope: true,
+    });
     expect(broadcast).toMatchObject({
       status: "broadcasted",
       candidateDriverIds: ["driver-biz-001"],
@@ -1980,5 +1983,99 @@ describe("ForwarderService", () => {
         "drv-demo-001",
       ),
     ).toBe("req-svc-rebcast-3");
+  });
+
+  it("enforces scoped matching suppression via VehicleEligibilityService during forwarded broadcast (R5-A)", async () => {
+    const future = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    let dbRows: Array<Record<string, unknown>> = [
+      {
+        source_incident_id: "MANUAL-DRTS-ONLY",
+        driver_id: "drv-demo-001",
+        active: true,
+        reason_code: "manual_ops_hold",
+        expires_at: future,
+        lifted_at: null,
+        updated_at: new Date().toISOString(),
+        record: {
+          sourceIncidentId: "MANUAL-DRTS-ONLY",
+          driverId: "drv-demo-001",
+          active: true,
+          reasonCode: "manual_ops_hold",
+          platformCode: "drts",
+          expiresAt: future,
+          liftedAt: null,
+        },
+      },
+    ];
+    const auditNotificationService = new AuditNotificationService();
+    const registry = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+      {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async (driverId?: string) =>
+          !driverId || driverId === "drv-demo-001" ? dbRows : [],
+      } as never,
+    );
+    const vehicleEligibilityService = new VehicleEligibilityService(
+      registry,
+      auditNotificationService,
+    );
+    const service = new ForwarderService(
+      registry,
+      auditNotificationService,
+      [new GrabTaiwanAdapter()],
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      vehicleEligibilityService,
+    );
+    await service.onModuleInit();
+
+    const grabOrderAllowed = await service.ingestExternalOrder({
+      platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+      externalOrderId: "grab-r5a-drts-hold-allow",
+      payload: { serviceBucket: "standard_taxi" },
+    });
+    const allowedBroadcast = await service.broadcastOrder(
+      grabOrderAllowed.mirrorOrderId,
+      { candidateDriverIds: [] },
+    );
+    expect(allowedBroadcast.candidateDriverIds).toContain("drv-demo-001");
+
+    // Switching the suppression to grab_taiwan blocks broadcast for drv-demo-001
+    dbRows = [
+      {
+        source_incident_id: "MANUAL-GRAB-ONLY",
+        driver_id: "drv-demo-001",
+        active: true,
+        reason_code: "manual_ops_hold",
+        expires_at: future,
+        lifted_at: null,
+        updated_at: new Date().toISOString(),
+        record: {
+          sourceIncidentId: "MANUAL-GRAB-ONLY",
+          driverId: "drv-demo-001",
+          active: true,
+          reasonCode: "manual_ops_hold",
+          platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+          expiresAt: future,
+          liftedAt: null,
+        },
+      },
+    ];
+    await expect(
+      service.broadcastOrder(grabOrderAllowed.mirrorOrderId, {
+        candidateDriverIds: ["drv-demo-001"],
+      }),
+    ).rejects.toMatchObject({
+      response: expect.objectContaining({
+        error: expect.objectContaining({
+          code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+        }),
+      }),
+    });
   });
 });

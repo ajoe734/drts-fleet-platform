@@ -1187,3 +1187,420 @@ describe("Codex Finding 1: cross-instance suppression truth, expiry readback, an
     expect(readback.opsInstructions).toBeUndefined();
   });
 });
+
+describe("R5-A scoped matching suppression across OwnedMobilityService & VehicleEligibilityService", () => {
+  function seedScopedManualHold(
+    db: SqlTransport,
+    options: {
+      suppressionId?: string;
+      driverId?: string;
+      platformCode: string | null;
+      serviceBucket: string | null;
+      active?: boolean;
+      liftedAt?: string | null;
+    },
+  ) {
+    const id = options.suppressionId ?? "manual:r5a-scoped";
+    const driverId = options.driverId ?? command.relatedDriverId;
+    const futureIso = new Date(Date.now() + 86_400_000).toISOString();
+    const nowIso = new Date().toISOString();
+    const active = options.active ?? true;
+    const liftedAt = options.liftedAt ?? null;
+    db.rows.suppressions.set(id, {
+      sourceIncidentId: id,
+      driverId,
+      active,
+      reasonCode: "manual_ops_hold",
+      expiresAt: futureIso,
+      liftedAt,
+      updatedAt: nowIso,
+      record: {
+        suppressionId: id,
+        driverId,
+        platformCode: options.platformCode,
+        serviceBucket: options.serviceBucket,
+        reason: "manual_ops_hold",
+        reasonCode: "manual_ops_hold",
+        reasonMessage: "R5-A scoped hold",
+        status: active ? "active" : "released",
+        createdAt: nowIso,
+        releasedAt: liftedAt,
+        expiresAt: futureIso,
+        auditId: `aud-${id}`,
+      },
+    });
+  }
+
+  async function enabledEligibilityAssignment() {
+    const context = setup();
+    const { audit, registry, db } = context;
+    const serviceProductService = new ServiceProductService(audit, undefined);
+    const vehicleEligibilityService = new VehicleEligibilityService(
+      registry,
+      audit,
+      undefined,
+      serviceProductService,
+    );
+    const resolver = new EligibilityContextResolver(
+      registry,
+      serviceProductService,
+      vehicleEligibilityService,
+    );
+    const evaluator = new RuntimeEligibilityEvaluator(
+      resolver,
+      audit,
+      undefined,
+      undefined,
+      undefined,
+    );
+    const fixture = new OwnedMobilityService(
+      registry,
+      audit,
+      new CallcenterService(audit),
+      new OwnedMobilityTaskEventsService(new EventEmitter2()),
+      undefined,
+      undefined,
+      undefined,
+      vehicleEligibilityService,
+      serviceProductService,
+      undefined,
+      evaluator,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      createEnterpriseGeoServiceStub(),
+      createEnterpriseFareRepositoryStub(),
+    );
+    const booking = await fixture.createTenantBooking(
+      {
+        businessDispatchSubtype: "enterprise_dispatch",
+        reservationWindowStart: new Date(Date.now() + 3600000).toISOString(),
+        reservationWindowEnd: new Date(Date.now() + 7200000).toISOString(),
+        pickup: { address: "台中市西屯區台灣大道1號" },
+        dropoff: { address: "台中市南屯區公益路2號" },
+        passenger: { name: "測試乘客", phone: "0911222333" },
+      },
+      "tenant-demo-001",
+    );
+    const job = await fixture.dispatchOrder(booking.orderId, { mode: "auto" });
+    db.tables.set("ops.phase1_owned_orders", [fixture.getOrder(booking.orderId)]);
+    db.tables.set("ops.phase1_dispatch_jobs", [
+      fixture.getDispatchJob(job.dispatchJobId),
+    ]);
+    const owned = new OwnedMobilityService(
+      registry,
+      audit,
+      new CallcenterService(audit),
+      new OwnedMobilityTaskEventsService(new EventEmitter2()),
+      undefined,
+      new OwnedMobilityRepository(db.database()),
+      undefined,
+      vehicleEligibilityService,
+      serviceProductService,
+      undefined,
+      evaluator,
+    );
+    await owned.onModuleInit();
+    return {
+      ...context,
+      owned,
+      booking,
+      job,
+      vehicleEligibilityService,
+      evaluator,
+    };
+  }
+
+  it.each([
+    { label: "platformCode=drts", platformCode: "drts", serviceBucket: null },
+    {
+      label: "serviceBucket=business_dispatch",
+      platformCode: null,
+      serviceBucket: "business_dispatch",
+    },
+    {
+      label: "platformCode=drts + serviceBucket=business_dispatch",
+      platformCode: "drts",
+      serviceBucket: "business_dispatch",
+    },
+  ])(
+    "blocks availability, dispatch candidates (direct & eligibility-wired), and assignment for $label",
+    async ({ platformCode, serviceBucket }) => {
+      for (const harness of [
+        await enabledAssignment(),
+        await enabledEligibilityAssignment(),
+      ]) {
+        const { db, registry, owned, booking, job } = harness;
+        seedScopedManualHold(db, { platformCode, serviceBucket });
+        await registry.prepareMatchingSuppressions(command.relatedDriverId);
+
+        expect(
+          registry.getDriverAvailability(
+            command.relatedDriverId,
+            "business_dispatch",
+          ),
+        ).toBe(false);
+        expect(
+          (await owned.listDispatchCandidates(job.dispatchJobId)).some(
+            (c) => c.driverId === command.relatedDriverId,
+          ),
+        ).toBe(false);
+        expect(
+          (await owned.listDispatchCandidates(job.dispatchJobId, true)).some(
+            (c) => c.driverId === command.relatedDriverId,
+          ),
+        ).toBe(false);
+
+        const beforeWriteCount = db.rows.raw.get(
+          "ops.phase1_dispatch_assignments",
+        )?.length ?? 0;
+        await expect(
+          Promise.resolve().then(() =>
+            owned.assignDispatch({
+              dispatchJobId: job.dispatchJobId,
+              vehicleId: "veh-av-demo-001",
+              driverId: command.relatedDriverId,
+            }),
+          ),
+        ).rejects.toMatchObject({
+          status: 409,
+          code: "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT",
+          response: {
+            error: {
+              code: "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT",
+              details: {
+                reasonCodes: ["INCIDENT_MATCHING_SUPPRESSION"],
+              },
+            },
+          },
+        });
+        expect(owned.getDispatchAssignmentsForOrder(booking.orderId)).toEqual(
+          [],
+        );
+        expect(
+          db.rows.raw.get("ops.phase1_dispatch_assignments")?.length ?? 0,
+        ).toBe(beforeWriteCount);
+      }
+    },
+  );
+
+  it.each([
+    {
+      label: "other platform (grab_taiwan)",
+      platformCode: "grab_taiwan",
+      serviceBucket: null,
+    },
+    {
+      label: "other serviceBucket (standard_taxi)",
+      platformCode: null,
+      serviceBucket: "standard_taxi",
+    },
+    {
+      label: "same platform + other bucket (drts + standard_taxi)",
+      platformCode: "drts",
+      serviceBucket: "standard_taxi",
+    },
+  ])(
+    "allows DRTS business_dispatch candidates and assignment under non-matching $label suppression",
+    async ({ platformCode, serviceBucket }) => {
+      const { db, registry, owned, booking, job } =
+        await enabledEligibilityAssignment();
+      seedScopedManualHold(db, { platformCode, serviceBucket });
+      await registry.prepareMatchingSuppressions(command.relatedDriverId);
+
+      expect(
+        registry.getDriverAvailability(
+          command.relatedDriverId,
+          "business_dispatch",
+        ),
+      ).toBe(true);
+      expect(
+        (await owned.listDispatchCandidates(job.dispatchJobId)).some(
+          (c) => c.driverId === command.relatedDriverId,
+        ),
+      ).toBe(true);
+
+      await owned.assignDispatch({
+        dispatchJobId: job.dispatchJobId,
+        vehicleId: "veh-av-demo-001",
+        driverId: command.relatedDriverId,
+      });
+      expect(
+        owned.getDispatchAssignmentsForOrder(booking.orderId),
+      ).toHaveLength(1);
+    },
+  );
+
+  it("fails closed when order platform or serviceBucket scope is unknown, and fails closed on omitted assertCurrentMatchingSuppressionClear target", async () => {
+    const { db, registry, owned, booking, job } = await enabledAssignment();
+    seedScopedManualHold(db, {
+      platformCode: "grab_taiwan",
+      serviceBucket: null,
+    });
+    await registry.prepareMatchingSuppressions(command.relatedDriverId);
+
+    // Direct assertCurrentMatchingSuppressionClear without target must fail closed
+    await expect(
+      Promise.resolve().then(() =>
+        registry.assertCurrentMatchingSuppressionClear(command.relatedDriverId),
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT",
+    });
+
+    // Mutate orderDomain to unknown on persisted order (not in forwarderSourceMap)
+    const storedOrder = db.tables.get("ops.phase1_owned_orders")![0] as {
+      orderDomain: string;
+      serviceBucket: string;
+    };
+    storedOrder.orderDomain = "unknown_domain";
+    await owned.onModuleInit();
+    expect(
+      (await owned.listDispatchCandidates(job.dispatchJobId)).some(
+        (c) => c.driverId === command.relatedDriverId,
+      ),
+    ).toBe(false);
+    await expect(
+      Promise.resolve().then(() =>
+        owned.assignDispatch({
+          dispatchJobId: job.dispatchJobId,
+          vehicleId: "veh-av-demo-001",
+          driverId: command.relatedDriverId,
+        }),
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT",
+    });
+    expect(owned.getDispatchAssignmentsForOrder(booking.orderId)).toEqual([]);
+
+    // Restore owned orderDomain, set unknown serviceBucket under business_dispatch hold -> fail closed
+    storedOrder.orderDomain = "owned";
+    storedOrder.serviceBucket = "unknown_bucket";
+    await owned.onModuleInit();
+    seedScopedManualHold(db, {
+      platformCode: null,
+      serviceBucket: "business_dispatch",
+    });
+    await registry.prepareMatchingSuppressions(command.relatedDriverId);
+    expect(
+      (await owned.listDispatchCandidates(job.dispatchJobId)).some(
+        (c) => c.driverId === command.relatedDriverId,
+      ),
+    ).toBe(false);
+    await expect(
+      Promise.resolve().then(() =>
+        owned.assignDispatch({
+          dispatchJobId: job.dispatchJobId,
+          vehicleId: "veh-av-demo-001",
+          driverId: command.relatedDriverId,
+        }),
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT",
+    });
+    expect(owned.getDispatchAssignmentsForOrder(booking.orderId)).toEqual([]);
+  });
+
+  it("re-checks committed DB suppressions under driver lock during transaction (newly suppressed vs lifted mid-flight)", async () => {
+    // Case A: Candidate initially clear, then scoped manual_ops_hold commits in DB before assignDispatch lock
+    const caseA = await enabledAssignment();
+    expect(
+      (await caseA.owned.listDispatchCandidates(caseA.job.dispatchJobId)).some(
+        (c) => c.driverId === command.relatedDriverId,
+      ),
+    ).toBe(true);
+    seedScopedManualHold(caseA.db, {
+      suppressionId: "manual:r5a-race-suppressed",
+      platformCode: "drts",
+      serviceBucket: "business_dispatch",
+    });
+    const callStart = caseA.db.calls.length;
+    await expect(
+      Promise.resolve().then(() =>
+        caseA.owned.assignDispatch({
+          dispatchJobId: caseA.job.dispatchJobId,
+          vehicleId: "veh-av-demo-001",
+          driverId: command.relatedDriverId,
+        }),
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT",
+      response: {
+        error: {
+          code: "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT",
+          details: {
+            reasonCodes: ["INCIDENT_MATCHING_SUPPRESSION"],
+          },
+        },
+      },
+    });
+    const caseAQueries = caseA.db.calls.slice(callStart);
+    const caseALock = caseAQueries.find(
+      (q) =>
+        q.text.includes("reg.phase1_registry_drivers") &&
+        q.text.includes("FOR UPDATE"),
+    );
+    expect(caseALock?.connection).toBeGreaterThan(0);
+    expect(
+      caseAQueries.some(
+        (q) =>
+          q.connection === caseALock!.connection &&
+          q.text.includes("ops.phase1_driver_matching_suppressions"),
+      ),
+    ).toBe(true);
+    expect(caseAQueries.some((q) => q.text === "ROLLBACK")).toBe(true);
+    expect(
+      caseAQueries.some((q) =>
+        q.text.includes("INSERT INTO ops.phase1_dispatch_assignments"),
+      ),
+    ).toBe(false);
+    expect(
+      caseA.owned.getDispatchAssignmentsForOrder(caseA.booking.orderId),
+    ).toEqual([]);
+
+    // Case B: Driver cached as suppressed (drts), then lifted in DB before assignDispatch lock -> succeeds
+    const caseB = await enabledAssignment();
+    seedScopedManualHold(caseB.db, {
+      suppressionId: "manual:r5a-race-lift",
+      platformCode: "drts",
+      serviceBucket: null,
+      active: true,
+    });
+    await caseB.registry.prepareMatchingSuppressions(command.relatedDriverId);
+    expect(
+      (await caseB.owned.listDispatchCandidates(caseB.job.dispatchJobId)).some(
+        (c) => c.driverId === command.relatedDriverId,
+      ),
+    ).toBe(false);
+
+    seedScopedManualHold(caseB.db, {
+      suppressionId: "manual:r5a-race-lift",
+      platformCode: "drts",
+      serviceBucket: null,
+      active: false,
+      liftedAt: new Date().toISOString(),
+    });
+    await caseB.owned.assignDispatch({
+      dispatchJobId: caseB.job.dispatchJobId,
+      vehicleId: "veh-av-demo-001",
+      driverId: command.relatedDriverId,
+    });
+    expect(
+      caseB.owned.getDispatchAssignmentsForOrder(caseB.booking.orderId),
+    ).toHaveLength(1);
+  });
+});

@@ -1103,8 +1103,15 @@ export class RegulatoryRegistryService
     executor?: Pick<import("../../common/db").DatabaseService, "query">,
     target?: MatchingSuppressionScopeTarget,
   ) {
+    const resolvedTarget: MatchingSuppressionScopeTarget = {
+      platformCode: target?.platformCode ?? null,
+      serviceBucket: target?.serviceBucket ?? null,
+      failClosedOnUnknownScope: target?.failClosedOnUnknownScope ?? true,
+    };
     const assertClear = () => {
-      if (this.hasActiveMatchingSuppression(driverId, Date.now(), target))
+      if (
+        this.hasActiveMatchingSuppression(driverId, Date.now(), resolvedTarget)
+      )
         throw new ApiRequestError(
           HttpStatus.CONFLICT,
           "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT",
@@ -4371,6 +4378,7 @@ export class RegulatoryRegistryService
       requestingOperatorId?: string | null;
       operatingAuthorizationId?: string | null;
       platformCode?: string | null;
+      failClosedOnUnknownScope?: boolean;
       auditRefusal?: boolean;
       requestId?: string;
     },
@@ -4383,6 +4391,16 @@ export class RegulatoryRegistryService
       this.normalizeNullableText(operatorContext?.requestingOperatorId) ||
       this.normalizeNullableText(operatorContext?.operatingAuthorizationId),
     );
+    const platformCode =
+      operatorContext && "platformCode" in operatorContext
+        ? operatorContext.platformCode
+        : "drts";
+    const failClosedOnUnknownScope =
+      operatorContext?.failClosedOnUnknownScope ?? true;
+    const normalizedServiceBucket =
+      typeof serviceBucket === "string" && serviceBucket.trim()
+        ? serviceBucket.trim()
+        : null;
     const nowMs = Date.now();
     return this.supplyPairs
       .map((pair) => {
@@ -4403,8 +4421,9 @@ export class RegulatoryRegistryService
           decoratedDriver.dispatchEligible &&
           decoratedDriver.supportedServiceBuckets.includes(serviceBucket) &&
           !this.hasActiveMatchingSuppression(driver.driverId, nowMs, {
-            platformCode: operatorContext?.platformCode ?? null,
-            serviceBucket,
+            platformCode,
+            serviceBucket: normalizedServiceBucket,
+            failClosedOnUnknownScope,
           });
         if (!eligibleVehicle || !eligibleDriver) {
           return null;
@@ -4489,17 +4508,26 @@ export class RegulatoryRegistryService
   getDriverAvailability(
     driverId: string,
     serviceBucket: Phase1ServiceBucket,
-    target?: { platformCode?: string | null },
+    target?: {
+      platformCode?: string | null;
+      failClosedOnUnknownScope?: boolean;
+    },
   ) {
     const driver = this.decorateDriver(this.requireDriver(driverId));
     const platformCode =
       target && "platformCode" in target ? target.platformCode : "drts";
+    const normalizedServiceBucket =
+      typeof serviceBucket === "string" && serviceBucket.trim()
+        ? serviceBucket.trim()
+        : null;
+    const failClosedOnUnknownScope = target?.failClosedOnUnknownScope ?? true;
     return (
       driver.dispatchEligible &&
       driver.supportedServiceBuckets.includes(serviceBucket) &&
       !this.hasActiveMatchingSuppression(driverId, Date.now(), {
         platformCode,
-        serviceBucket,
+        serviceBucket: normalizedServiceBucket,
+        failClosedOnUnknownScope,
       })
     );
   }

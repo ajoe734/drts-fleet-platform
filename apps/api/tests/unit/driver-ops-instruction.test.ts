@@ -32,6 +32,7 @@ import {
 } from "../../src/modules/incident/driver-ops-instruction";
 import { IncidentService } from "../../src/modules/incident/incident.service";
 import { OwnedMobilityController } from "../../src/modules/owned-mobility/owned-mobility.controller";
+import { VehicleEligibilityService } from "../../src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import { OwnedMobilityTaskEventsService } from "../../src/modules/owned-mobility/owned-mobility-task-events.service";
 import { OwnedMobilityService } from "../../src/modules/owned-mobility/owned-mobility.service";
 import { PlatformEarningsController } from "../../src/modules/platform-earnings/platform-earnings.controller";
@@ -1348,6 +1349,144 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
         status: 409,
         code: "MATCHING_SUPPRESSED",
       });
+    });
+
+    it("enforces scoped matching suppression and fail-closed unknown scope in VehicleEligibilityService (R5-A)", async () => {
+      const future = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      let dbRows: Array<Record<string, unknown>> = [
+        {
+          source_incident_id: "MANUAL-R5A-VE",
+          driver_id: "drv-demo-001",
+          active: true,
+          reason_code: "manual_ops_hold",
+          expires_at: future,
+          lifted_at: null,
+          updated_at: "2026-12-14T00:00:00.000Z",
+          record: {
+            sourceIncidentId: "MANUAL-R5A-VE",
+            driverId: "drv-demo-001",
+            active: true,
+            reasonCode: "manual_ops_hold",
+            platformCode: "drts",
+            serviceBucket: "business_dispatch",
+            expiresAt: future,
+            liftedAt: null,
+          },
+        },
+      ];
+      const auditService = new AuditNotificationService();
+      const registry = new RegulatoryRegistryService(
+        undefined,
+        auditService,
+        new DriverProfileService(auditService),
+        {
+          isEnabled: () => true,
+          loadDriverMatchingSuppressions: async (driverId?: string) =>
+            !driverId || driverId === "drv-demo-001" ? dbRows : [],
+        } as never,
+      );
+      await registry.prepareMatchingSuppressions("drv-demo-001");
+      const eligibility = new VehicleEligibilityService(registry, auditService);
+
+      // Default (drts) + business_dispatch blocks drv-demo-001; taxi_realtime (standard_taxi) allows
+      expect(
+        eligibility
+          .listEligibleSupply("enterprise_dispatch", { platformCode: "drts" })
+          .some((c) => c.driverId === "drv-demo-001"),
+      ).toBe(false);
+      expect(
+        eligibility
+          .listEligibleSupply("taxi_realtime", { platformCode: "drts" })
+          .some((c) => c.driverId === "drv-demo-001"),
+      ).toBe(true);
+      expect(
+        eligibility
+          .listEligibleSupply("enterprise_dispatch", {
+            platformCode: "grab_taiwan",
+          })
+          .some((c) => c.driverId === "drv-demo-001"),
+      ).toBe(true);
+      // Unknown platform fail-closed
+      expect(
+        eligibility
+          .listEligibleSupply("enterprise_dispatch", {
+            platformCode: null,
+            failClosedOnUnknownScope: true,
+          })
+          .some((c) => c.driverId === "drv-demo-001"),
+      ).toBe(false);
+
+      // assertDispatchAssignmentEligible: blocks drts enterprise_dispatch, allows grab_taiwan & taxi_realtime, fails closed on unknown domain
+      expect(() =>
+        eligibility.assertDispatchAssignmentEligible(
+          {
+            serviceBucket: "business_dispatch",
+            businessDispatchSubtype: "enterprise_dispatch",
+            serviceProductCode: "enterprise_dispatch",
+            orderDomain: "owned",
+          },
+          "veh-demo-001",
+          "drv-demo-001",
+        ),
+      ).toThrowError();
+      expect(() =>
+        eligibility.assertDispatchAssignmentEligible(
+          {
+            serviceBucket: "business_dispatch",
+            businessDispatchSubtype: "enterprise_dispatch",
+            serviceProductCode: "enterprise_dispatch",
+            sourcePlatform: "grab_taiwan",
+          },
+          "veh-demo-001",
+          "drv-demo-001",
+        ),
+      ).not.toThrow();
+      expect(() =>
+        eligibility.assertDispatchAssignmentEligible(
+          {
+            serviceBucket: "standard_taxi",
+            businessDispatchSubtype: null,
+            serviceProductCode: "taxi_realtime",
+            orderDomain: "owned",
+          },
+          "veh-demo-001",
+          "drv-demo-001",
+        ),
+      ).not.toThrow();
+      expect(() =>
+        eligibility.assertDispatchAssignmentEligible(
+          {
+            serviceBucket: "business_dispatch",
+            businessDispatchSubtype: "enterprise_dispatch",
+            serviceProductCode: "enterprise_dispatch",
+            orderDomain: "unknown",
+          },
+          "veh-demo-001",
+          "drv-demo-001",
+        ),
+      ).toThrowError();
+
+      // Lifted -> restores eligibility
+      dbRows = [
+        {
+          ...dbRows[0]!,
+          active: false,
+          lifted_at: "2026-12-14T01:00:00.000Z",
+        },
+      ];
+      await registry.prepareMatchingSuppressions("drv-demo-001");
+      expect(() =>
+        eligibility.assertDispatchAssignmentEligible(
+          {
+            serviceBucket: "business_dispatch",
+            businessDispatchSubtype: "enterprise_dispatch",
+            serviceProductCode: "enterprise_dispatch",
+            orderDomain: "owned",
+          },
+          "veh-demo-001",
+          "drv-demo-001",
+        ),
+      ).not.toThrow();
     });
 
     it("fails closed on OwnedMobilityController when getOrderForRead throws under scoped bucket suppression (R5-A controller)", async () => {

@@ -764,6 +764,7 @@ export class ForwarderService implements OnModuleInit {
       const suppressionTarget = {
         platformCode: canonical.platformCode,
         serviceBucket,
+        failClosedOnUnknownScope: true,
       };
       const eligibleDrivers = new Set(
         (this.vehicleEligibilityService
@@ -771,6 +772,8 @@ export class ForwarderService implements OnModuleInit {
               "third_party_forwarded_order",
               {
                 serviceBucketOverride: serviceBucket,
+                platformCode: canonical.platformCode,
+                failClosedOnUnknownScope: true,
                 ...(operatorContext.hasOperatorContext
                   ? {
                       requestingOperatorId:
@@ -789,6 +792,7 @@ export class ForwarderService implements OnModuleInit {
                 null,
                 {
                   platformCode: canonical.platformCode,
+                  failClosedOnUnknownScope: true,
                   requestingOperatorId: operatorContext.requestingOperatorId,
                   operatingAuthorizationId:
                     operatorContext.operatingAuthorizationId,
@@ -799,7 +803,10 @@ export class ForwarderService implements OnModuleInit {
             : this.regulatoryRegistryService.getEligibleCandidates(
                 serviceBucket,
                 null,
-                { platformCode: canonical.platformCode },
+                {
+                  platformCode: canonical.platformCode,
+                  failClosedOnUnknownScope: true,
+                },
               )
         )
           .map((candidate) => candidate.driverId)

@@ -215,6 +215,7 @@ import {
   type PartnerBookingListScope,
 } from "./owned-mobility.repository";
 import { RegulatoryRegistryService } from "../regulatory-registry/regulatory-registry.service";
+import type { MatchingSuppressionScopeTarget } from "../incident/driver-ops-instruction";
 import { SandboxDispatchGateService } from "../sandbox-dispatch-gate/sandbox-dispatch-gate.service";
 import { VoiceBookingRepository } from "../voice-booking/voice-booking.repository";
 import { resolveVoiceOrderFence } from "../voice-booking/voice-order-fence";
@@ -537,6 +538,7 @@ const DISPATCH_MATCHING_TIMEOUT_DEFAULT_MS = 90_000;
 // reasons keep the existing anti-stranding fallback behaviour.
 const NON_BYPASSABLE_HARD_REASON_CODES: ReadonlySet<string> = new Set([
   "MISSING_AIRPORT_ELIGIBILITY",
+  "INCIDENT_MATCHING_SUPPRESSION",
 ]);
 
 /** In-memory twin of the repository's open-or-recent SQL predicate. */
@@ -7977,6 +7979,7 @@ export class OwnedMobilityService
           await this.regulatoryRegistryService.assertCurrentMatchingSuppressionClear(
             driverId,
             tx,
+            this.resolveOrderMatchingSuppressionTarget(bundle.order),
           );
           await this.assertAssignmentEligibilityRecheck(
             bundle.order,
@@ -8098,6 +8101,8 @@ export class OwnedMobilityService
         this.afterMaybePromise(
           this.regulatoryRegistryService.assertCurrentMatchingSuppressionClear(
             driverId,
+            undefined,
+            this.resolveOrderMatchingSuppressionTarget(order),
           ),
           () =>
             this.assertAssignmentEligibilityRecheck(
@@ -14551,11 +14556,17 @@ export class OwnedMobilityService
         }
       }
 
+      const suppressionTarget = this.resolveOrderMatchingSuppressionTarget(order);
       if (this.vehicleEligibilityService) {
         this.vehicleEligibilityService.assertDispatchAssignmentEligible(
           order,
           vehicleId,
           driverId,
+          {
+            platformCode: suppressionTarget.platformCode,
+            serviceBucket: suppressionTarget.serviceBucket,
+            failClosedOnUnknownScope: true,
+          },
         );
       } else {
         if (
@@ -14585,6 +14596,10 @@ export class OwnedMobilityService
           !this.regulatoryRegistryService.getDriverAvailability(
             driverId,
             order.serviceBucket,
+            {
+              platformCode: suppressionTarget.platformCode,
+              failClosedOnUnknownScope: true,
+            },
           )
         ) {
           throw new ApiRequestError(
@@ -16638,6 +16653,10 @@ export class OwnedMobilityService
     const operatingAuthorizationId =
       order.operatingAuthorizationId?.trim() || null;
     const hasOperatorContext = Boolean(operatingAuthorizationId);
+    const suppressionTarget = this.resolveOrderMatchingSuppressionTarget(order);
+    const requiresExplicitSuppressionContext =
+      hasOperatorContext || suppressionTarget.platformCode !== "drts";
+    const nowMs = Date.now();
     const candidates = this.vehicleEligibilityService
       ? this.vehicleEligibilityService.listEligibleSupply(
           this.vehicleEligibilityService.resolveServiceProductForOwnedOrder(
@@ -16645,6 +16664,11 @@ export class OwnedMobilityService
           ),
           {
             destination,
+            ...(suppressionTarget.serviceBucket
+              ? { serviceBucketOverride: suppressionTarget.serviceBucket }
+              : {}),
+            platformCode: suppressionTarget.platformCode,
+            failClosedOnUnknownScope: true,
             ...(hasOperatorContext
               ? {
                   operatingAuthorizationId,
@@ -16653,13 +16677,19 @@ export class OwnedMobilityService
               : {}),
           },
         )
-      : hasOperatorContext
+      : requiresExplicitSuppressionContext
         ? this.regulatoryRegistryService.getEligibleCandidates(
             order.serviceBucket,
             destination,
             {
-              operatingAuthorizationId,
-              auditRefusal: true,
+              ...(hasOperatorContext
+                ? {
+                    operatingAuthorizationId,
+                    auditRefusal: true,
+                  }
+                : {}),
+              platformCode: suppressionTarget.platformCode,
+              failClosedOnUnknownScope: true,
             },
           )
         : this.regulatoryRegistryService.getEligibleCandidates(
@@ -16674,6 +16704,13 @@ export class OwnedMobilityService
             order,
             candidate.vehicleId,
             candidate.driverId,
+          ) &&
+          !(
+            this.regulatoryRegistryService.hasActiveMatchingSuppression?.(
+              candidate.driverId,
+              nowMs,
+              suppressionTarget,
+            ) ?? false
           ),
       )
       .map((candidate) => ({
@@ -16776,20 +16813,30 @@ export class OwnedMobilityService
     const operatingAuthorizationId =
       order.operatingAuthorizationId?.trim() || null;
     const hasOperatorContext = Boolean(operatingAuthorizationId);
-    const candidates =
-      hasOperatorContext && !includeIneligible
-        ? this.regulatoryRegistryService.getEligibleCandidates(
-            order.serviceBucket,
-            destination,
-            {
-              operatingAuthorizationId,
-              auditRefusal: true,
-            },
-          )
-        : this.regulatoryRegistryService.getEligibleCandidates(
-            order.serviceBucket,
-            destination,
-          );
+    const suppressionTarget = this.resolveOrderMatchingSuppressionTarget(order);
+    const requiresExplicitSuppressionContext =
+      (hasOperatorContext && !includeIneligible) ||
+      suppressionTarget.platformCode !== "drts";
+    const nowMs = Date.now();
+    const candidates = requiresExplicitSuppressionContext
+      ? this.regulatoryRegistryService.getEligibleCandidates(
+          order.serviceBucket,
+          destination,
+          {
+            ...(hasOperatorContext && !includeIneligible
+              ? {
+                  operatingAuthorizationId,
+                  auditRefusal: true,
+                }
+              : {}),
+            platformCode: suppressionTarget.platformCode,
+            failClosedOnUnknownScope: true,
+          },
+        )
+      : this.regulatoryRegistryService.getEligibleCandidates(
+          order.serviceBucket,
+          destination,
+        );
     const sourcePlatform = this.forwarderSourceMap.get(order.orderId) ?? null;
 
     const evaluatedCandidates = await Promise.all(
@@ -16804,6 +16851,13 @@ export class OwnedMobilityService
               order,
               candidate.vehicleId,
               candidate.driverId,
+            ) &&
+            !(
+              this.regulatoryRegistryService.hasActiveMatchingSuppression?.(
+                candidate.driverId,
+                nowMs,
+                suppressionTarget,
+              ) ?? false
             ),
         )
         .map(async (candidate) => {
@@ -16917,6 +16971,35 @@ export class OwnedMobilityService
     }
 
     return null;
+  }
+
+  private resolveOrderMatchingSuppressionTarget(
+    order: Pick<OwnedOrderRecord, "orderId" | "serviceBucket"> & {
+      orderDomain?: OwnedOrderRecord["orderDomain"] | string | null;
+    },
+  ): MatchingSuppressionScopeTarget & {
+    platformCode: string | null;
+    serviceBucket: OwnedOrderRecord["serviceBucket"] | null;
+    failClosedOnUnknownScope: true;
+  } {
+    const forwardedPlatform =
+      this.forwarderSourceMap.get(order.orderId)?.trim() || null;
+    const normalizedDomain =
+      typeof order.orderDomain === "string"
+        ? order.orderDomain.trim().toLowerCase()
+        : null;
+    const platformCode =
+      forwardedPlatform ?? (normalizedDomain === "owned" ? "drts" : null);
+    const serviceBucket =
+      order.serviceBucket === "standard_taxi" ||
+      order.serviceBucket === "business_dispatch"
+        ? order.serviceBucket
+        : null;
+    return {
+      platformCode,
+      serviceBucket,
+      failClosedOnUnknownScope: true,
+    };
   }
 
   private findLatestTaskForOrder(orderId: string) {
