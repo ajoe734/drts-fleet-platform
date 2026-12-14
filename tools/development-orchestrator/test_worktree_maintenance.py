@@ -559,10 +559,13 @@ class DiskGuardTests(unittest.TestCase):
                     dirty, {"archive_root": str(inner)},
                 )
                 self.assertEqual(warnings, [])
-                alias = outer / "alias"
+                root = inner
                 if link:
-                    alias.symlink_to(inner)
-                config["supervisor"]["disk_guard"]["archive_root"] = str(alias if link else inner)
+                    root = outer / "links" / "alias"
+                    root.parent.mkdir()
+                    root.symlink_to(inner)
+                    os.utime(root.parent, (1, 1))
+                config["supervisor"]["disk_guard"]["archive_root"] = str(root)
                 settings = config["supervisor"]["worker_workspace_cleanup"]
                 old_size = sum(p.stat().st_size for p in older.rglob("*") if p.is_file())
                 if policy == "size":
@@ -582,17 +585,66 @@ class DiskGuardTests(unittest.TestCase):
                 self.assertFalse(dirty.exists())
                 self.assertEqual((result["failed"], result["archived"]), (0, 1), result)
                 self.assertTrue(inner.is_dir(), guard)
-                current, = inner.iterdir()
-                self.assertEqual((current / "files" / name).read_bytes(), b"local")
                 self.assertFalse(older.exists())
-                if link:
-                    self.assertTrue(alias.samefile(inner))
+                current, = root.iterdir()
+                self.assertEqual((current / "files" / name).read_bytes(), b"local")
                 if policy == "size":
                     self.assertFalse(prior.exists())
                     self.assertEqual(guard["last_archive_prune"]["removed"], 2)
                 else:
                     self.assertEqual((prior / "files" / "a").read_bytes(), b"prior")
                     self.assertEqual(guard["last_archive_prune"], {"removed": 1, "freed_bytes": old_size})
+
+    def test_disk_guard_reserves_space_for_all_new_snapshots_until_pruning_finishes(self) -> None:
+        for policy in ("capacity", "clock_skew", "short_retention"):
+            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                config, dirty, clean, prior = self._archive_tick_fixture(tmp)
+                inner = prior.parent / "disk"
+                config["supervisor"]["disk_guard"]["archive_root"] = str(inner)
+                settings = config["supervisor"]["worker_workspace_cleanup"]
+                settings["archive_max_total_bytes"] = sum(
+                    p.stat().st_size for p in prior.rglob("*") if p.is_file()
+                )
+                (dirty / "a").write_bytes(b"first")
+                if policy == "capacity":
+                    second = tmp / "b-dirty"
+                    _git(tmp / "repo", "worktree", "add", "--detach", str(second), "dev")
+                    (second / "a").write_bytes(b"other")
+                elif policy == "clock_skew":
+                    future = time.time() + 60
+                    os.utime(prior, (future, future))
+                else:
+                    settings["archive_retention_days"] = 1e-9
+
+                guard = self._run_disk_guard_tick(config)
+                result = guard["last_cleanup"]
+                self.assertFalse(clean.exists())
+                self.assertFalse(dirty.exists())
+                self.assertFalse(prior.exists(), guard)
+                self.assertEqual((result["removed"], result["archived"]), (2, 1), result)
+                current, = inner.iterdir()
+                self.assertEqual((current / "files" / "a").read_bytes(), b"first")
+                if policy == "capacity":
+                    self.assertEqual(result["failed"], 1)
+                    self.assertEqual((second / "a").read_bytes(), b"other")
+                    self.assertIn("README.md", _git(second, "ls-files", "--stage").stdout)
+                # A subsequent pass may expire this snapshot normally.
+                os.utime(current, (1, 1))
+                policy_settings = worktree_maintenance.worktree_cleanup_settings(config)
+                worktree_maintenance._prune_worktree_archive(policy_settings)
+                self.assertFalse(current.exists())
+                self.assertTrue(inner.is_dir())
+
+    def test_missing_guard_archive_does_not_disable_regular_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, _, _, prior = self._archive_tick_fixture(Path(tmpdir))
+            inner = prior.parent / "disk" / "new"
+            config["supervisor"]["disk_guard"]["archive_root"] = str(inner)
+            os.utime(prior, (1, 1))
+            guard = self._run_disk_guard_tick(config)
+            self.assertFalse(prior.exists(), guard)
+            self.assertFalse(inner.exists())
 
     @unittest.skipUnless(os.name == "posix", "requires byte-valued filenames")
     def test_disk_guard_checks_entire_snapshot_before_removing_source(self) -> None:
