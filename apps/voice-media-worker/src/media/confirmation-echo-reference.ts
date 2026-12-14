@@ -303,6 +303,7 @@ export class ConfirmationEchoReference {
   #lastResponseId: string | symbol | undefined;
   #responseStart = 0;
   #clippedHead = 0;
+  readonly #historyLength: number;
 
   constructor(previousResponses: Iterable<Uint8Array> = [], clipped = false) {
     for (const response of previousResponses) {
@@ -310,6 +311,7 @@ export class ConfirmationEchoReference {
         this.#clippedHead = response.length;
       if (!this.#append(Symbol(), response)) break;
     }
+    this.#historyLength = this.#length;
     // Only recordSent on this playback can set #audible. The prefix has
     // no authority and shares the current comparison and storage limits.
   }
@@ -566,6 +568,22 @@ export class ConfirmationEchoReference {
     );
   }
 
+  // A new rendering may differ from the previous one, even on a retry of
+  // the same proposal. Reuse work only for an exact PCM copy already in the
+  // current playback. Keep the old samples and both response boundaries.
+  #repeatedHistoryOffset(): number {
+    const offset = this.#length - this.#historyLength;
+    if (
+      !this.#historyLength ||
+      offset < this.#historyLength + RESPONSE_BOUNDARY
+    )
+      return 0;
+    for (let i = FRAME; i < FRAME + this.#historyLength; i++) {
+      if (this.#samples[i] !== this.#samples[offset + i]) return 0;
+    }
+    return offset;
+  }
+
   // Full frames on long readbacks use a projection to exclude impossible
   // pairs. A surviving pair is always checked against the original PCM.
   #scanLongReadback(
@@ -594,7 +612,15 @@ export class ConfirmationEchoReference {
     const cross = new Float64Array(2 * MAX_REFLECTION_DELAY);
     let remaining = MAX_SAMPLE_PRODUCTS;
     const candidates = new ReflectionCandidates(this.#clippedHead);
+    const repeat = this.#repeatedHistoryOffset();
+    // An end index covers pcm[end+1 .. end+FRAME]. Skip a fit only when
+    // every possible third path is also inside the identical interval.
+    const duplicateStart = FRAME - 1 + MAX_EXTENDED_REFLECTION_DELAY;
+    const duplicateEnd = repeat
+      ? this.#historyLength - MAX_EXTENDED_REFLECTION_DELAY
+      : 0;
     const verify = (end: number, d: number) => {
+      if (end >= duplicateStart && end < duplicateEnd) return false;
       remaining -= FRAME * 5;
       if (remaining < 0) return undefined;
       let sx = 0,
@@ -643,11 +669,16 @@ export class ConfirmationEchoReference {
       energies[end] = xx;
       let xy = 0;
       if (xx > 0) {
-        remaining -= HALF;
-        if (remaining < 0) return undefined;
-        for (let i = 0; i < HALF; i++)
-          xy += (pcm[first + 2 * i]! + pcm[first + 2 * i + 1]!) * y[i]!;
-        xy -= (sx * sum) / HALF;
+        if (repeat && end >= FRAME - 1 && end < this.#historyLength) {
+          // Descending order guarantees the matching window is complete.
+          xy = dots[end + repeat]!;
+        } else {
+          remaining -= HALF;
+          if (remaining < 0) return undefined;
+          for (let i = 0; i < HALF; i++)
+            xy += (pcm[first + 2 * i]! + pcm[first + 2 * i + 1]!) * y[i]!;
+          xy -= (sx * sum) / HALF;
+        }
         dots[end] = xy;
         const strength = Math.abs(xy) / Math.sqrt(xx * minExplained);
         strengths[end] = strength;
@@ -697,6 +728,7 @@ export class ConfirmationEchoReference {
       const index = Math.floor(start / BLOCK);
       const a = maxima[index]!;
       const limit = Math.min(count, start + BLOCK);
+      if (start >= duplicateStart && limit <= duplicateEnd) continue;
       const block = bounds?.completedBlock(index);
       for (let k = 0; k < LAGS; k++) {
         const d = k + MAX_REFLECTION_DELAY + 1;
