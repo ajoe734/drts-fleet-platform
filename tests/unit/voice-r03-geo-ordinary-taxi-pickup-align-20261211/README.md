@@ -1,6 +1,55 @@
 # VOICE-R03-GEO-ORDINARY-TAXI-PICKUP-ALIGN-20261211 — R03 F13
 
-## 2026-12-14 owner verification for Claude2
+## 2026-12-14 follow-up on the PostgreSQL failure in PR #3972
+
+Claude2 approved `3365500b745c7f5006f3b9c5d4ed3d33062dfc4a`. The
+[integration job](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49362456463/job/151931724978)
+tested that head against `b88c58b8c` at GitHub's temporary merge
+`0da4cee22b3153bfe5898b2635b353aad520938f`. The [PostgreSQL report](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49362456463/artifacts/16800930980)
+has 229 passes, one failure and zero skipped (exit 1). Six of this task's
+seven cases passed. At line 611 the hospital case expected a successful
+order with wheelchair equipment. The bridge returned `unavailable` after
+the eligibility and spoken address checks had passed.
+
+[Booking SD §6.4](../../../docs/02-architecture/phase1-unattended-voice-booking-sd-20260906.md#64-地址服務區與乘車需求的領域映射)
+requires an exception when equipment cannot be verified.
+`VoiceDomainToolPorts.executeConfirmedProposalEffect` forwards the requested
+capabilities to `VoiceBookingDraftService.qualifyResolved`. The current
+`vehicle-eligibility/booking-requirements.ts` validator rejects any nonempty
+list. The ports rethrow that error and `native-voice-route.ts` returns
+`CAPABILITY_UNAVAILABLE`. Only the dedicated integration test changed at
+`0afe0e186fb7b25de48a29af81cd0221f0d8c32f`. The closeout adds this evidence.
+
+| Finding / acceptance                                                          | Production path                                                                                 | Reproduction and change                                                                                                                                                                                                                    | Verification                                                                                                                                              | Pending                                                                                 |
+| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| F13 hospital pickup with a vehicle requirement                                | `prepare_booking` → native playback → `respond_to_confirmation` → `validateBookingRequirements` | Kept 急診門口, wheelchair, 不能過馬路 and the explicit equipment request. The test observes and rethrows the actual ports error, checks both error codes, the original armed confirmation and absence of orders, receipts and order links. | Failing job above. Direct validator probe on the original SHA returned 409 `BOOKING_REQUIREMENTS_UNSUPPORTED` for wheelchair and accepted the empty list. | New hosted PG run must verify the exact error and transaction rollback.                 |
+| F13 driver-visible notes on qualified orders                                  | Same caller, real order and qualification repositories                                          | A separate hospital case retains 急診門口 and 不能過馬路 without an equipment request. Both that case and the bento shop require a succeeded receipt, both addresses, ownership checks and a consumed confirmation.                        | The original bento case passed on hosted PG. All eight revised cases collect.                                                                             | Hosted PG for the revised suite.                                                        |
+| F13 location and refusal controls                                             | Official conversational bridge and real location service                                        | Rechecked `origin/dev` at `668749672b415755ffab6729345936581f36f3cb`. Five location decisions and the first accessible choice still failed there.                                                                                          | 6 failed, 7 passed on dev (exit 1), 13 passed on the fix (exit 0). Expanded regression passed 372 tests in 34 files with zero skipped.                    | No live provider or UI session.                                                         |
+| `voice_r03_geo_ordinary_taxi_pickup_align_20261211_merged_with_ci_and_review` | [PR #3972](https://github.com/ajoe734/drts-fleet-platform/pull/3972)                            | Prior approval applies only to the failed head.                                                                                                                                                                                            | New head and run IDs belong in the PR and task state.                                                                                                     | Same-SHA CI including the no-skip gate, fresh independent review, merge and acceptance. |
+
+### Follow-up commands and evidence
+
+The command block below the original verification applies with Node 22.23.2,
+pnpm 10.33.0, Vitest 4.1.4 and TypeScript 5.9.3. The broad unit command also
+includes `tests/unit/voice-llm-redesign-20261207/f05-f06-f08-f11-fixes.test.ts`.
+Broken dependency links initially prevented imports and type resolution.
+The final commands resolve existing pnpm packages through local paths.
+No package installation or local PostgreSQL execution occurred.
+
+Logs for this round are under the canonical root's
+`.local/voice-r03-geo-ordinary-taxi-pickup-align-20261211/` (`L`).
+The worktree's local configs are preserved in `$L/local-config-0afe0e186/`.
+
+- `151931724978-assertion.log` and `16800930980.zip` preserve the failing diff and report.
+  The archive SHA256 is `276882c4759f7500842dd7264c2c80175f8051ee65260af8090a9399bac01c23`.
+- `timeout 30s node -r tsx/cjs "$L/requirements-probe.cjs"` exited 0
+  (`requirements-probe.log`). This isolated policy check complements the hosted caller test.
+- `dev-668749672.log`, `final-pickup.log` and `final-affected.log` record the comparisons above.
+  Scoped TypeScript (`fixed-typecheck.log`), ESLint (`lint.log`), test discovery
+  (`timeout 75s python3 tools/ci/check_test_coverage.py`, `coverage.log`) and
+  integration collection (`final-collect.log`) exited 0. **真 PG 證據待 CI gate**。
+
+## 2026-12-14 original owner verification for Claude2
 
 This section supersedes the historical checkpoint limitations below. No prior
 review candidate was returned. The task retains published checkpoint
