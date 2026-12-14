@@ -932,6 +932,23 @@ function checkRetryTiming(
 
   const failed = parseUtcMs(attempt.failedAtUtc);
   const scheduled = parseUtcMs(attempt.nextAttemptAtUtc);
+  const attemptClaimed =
+    attempt.claimedAtUtc != null ? parseUtcMs(attempt.claimedAtUtc) : null;
+  const failLeaseEndMs =
+    attemptClaimed !== null
+      ? attemptClaimed + PARTNER_CLAIM_LEASE_MS
+      : started !== null
+        ? started + PARTNER_CLAIM_LEASE_MS
+        : null;
+  if (failed !== null && failLeaseEndMs !== null && failed >= failLeaseEndMs) {
+    rejections.push({
+      code: "retry_lease_recovery_timestamp_invalid",
+      layer: "B",
+      path: `${path}.failedAtUtc`,
+      message:
+        "Persisted failure writeback requires lease_expires_at > clock_timestamp() (< 120s from claim or attempt start)",
+    });
+  }
   const delayMs =
     Math.min(
       policy.initialBackoffSeconds * policy.backoffMultiplier ** index,
@@ -2318,6 +2335,17 @@ function evaluateLayerBInternal(
         });
       }
     }
+    if (
+      isExplicitPlaceholderString(binding.bindingId) ||
+      isExplicitPlaceholderString(binding.webhookId) ||
+      isExplicitPlaceholderString(binding.tenantId) ||
+      isExplicitPlaceholderString(binding.entryTenantId) ||
+      isExplicitPlaceholderString(binding.webhookTenantId) ||
+      isExplicitPlaceholderString(binding.partnerId) ||
+      isExplicitPlaceholderString(binding.entryPartnerId)
+    ) {
+      missingRequirements.push("authorized_partner_test_endpoint");
+    }
 
     if (binding.state !== "ready") {
       rejections.push({
@@ -2401,6 +2429,12 @@ function evaluateLayerBInternal(
     let activationTransitionValid = false;
     if (binding.activationTransition !== undefined) {
       const transition = binding.activationTransition;
+      if (
+        isPlainObject(transition) &&
+        isExplicitPlaceholderString(transition.bindingId)
+      ) {
+        missingRequirements.push("authorized_partner_test_endpoint");
+      }
       const transitionValidShape =
         isPlainObject(transition) &&
         isNonEmptyString(transition.bindingId) &&
@@ -3494,6 +3528,12 @@ function evaluateLayerBInternal(
             "V0105 requires a frozen WebhookRetryPolicyRecord including retryableStatusCodes",
         });
       }
+      if (
+        isExplicitPlaceholderString(ctxRaw.bindingId) ||
+        isExplicitPlaceholderString(ctxRaw.webhookId)
+      ) {
+        missingRequirements.push("authorized_partner_test_endpoint");
+      }
       const ctxExpMs = parseUtcMs(ctxRaw.expiresAtUtc);
       if (
         !isNonEmptyString(ctxRaw.outboxId) ||
@@ -3551,6 +3591,12 @@ function evaluateLayerBInternal(
           "outbox.attemptCount exceeds frozen retryPolicySnapshot.maxAttempts",
       });
     }
+    const effectiveAttemptDeadlineMs =
+      effectiveRetryPolicy &&
+      "attemptTimeoutMs" in effectiveRetryPolicy &&
+      isPositiveSafeInteger(effectiveRetryPolicy.attemptTimeoutMs)
+        ? Math.min(deadlineMs, effectiveRetryPolicy.attemptTimeoutMs)
+        : deadlineMs;
 
     // V0099 claim & pushDeliveryReceipt validation
     const claimRaw = recordRaw.claim;
@@ -3681,6 +3727,7 @@ function evaluateLayerBInternal(
       acknowledgedAtMs: number | null;
       acknowledgedAtUtc: string | null;
     } | null = null;
+    const priorVerifiedAckUtcs = new Set<string>();
     let finalAttemptMs: number | null = null;
     let finalConfirmedMs: number | null = tAcc;
     let finalAttemptAckUtc: string | null = null;
@@ -3692,6 +3739,34 @@ function evaluateLayerBInternal(
         message:
           "Multi-attempt delivery (attemptCount >= 2) requires attempts[] evidence to verify prior transient failure, monotonic fenceToken, expiry, and identical wire bytes",
       });
+    } else if (recordRaw.attempts === undefined) {
+      if (
+        tAtt !== null &&
+        ((tOutDel !== null && tOutDel >= tAtt + PARTNER_CLAIM_LEASE_MS) ||
+          (tAcc !== null && tAcc >= tAtt + PARTNER_CLAIM_LEASE_MS))
+      ) {
+        rejections.push({
+          code: "retry_lease_recovery_timestamp_invalid",
+          layer: "B",
+          path: `${pathPrefix}.outbox.deliveredAtUtc`,
+          message:
+            "Single-attempt confirmation and outbox writeback require lease_expires_at > clock_timestamp() (< 120s from attempt start)",
+        });
+      }
+      if (
+        tAtt !== null &&
+        tAcc !== null &&
+        tAcc >= tAtt &&
+        tAcc - tAtt > effectiveAttemptDeadlineMs
+      ) {
+        rejections.push({
+          code: "attempt_ack_timeout_exceeded",
+          layer: "B",
+          path: `${pathPrefix}.timestamps.partnerAcceptedAtUtc`,
+          message:
+            "HTTP dispatch-to-ACK duration (including partner_ack_v1 body read) exceeds per-attempt timeout deadline",
+        });
+      }
     } else if (recordRaw.attempts !== undefined) {
       const attemptsRaw = recordRaw.attempts;
       if (
@@ -3811,6 +3886,18 @@ function evaluateLayerBInternal(
               });
             } else {
               attAckUtc = String(attRaw.acknowledgedAtUtc);
+              if (
+                attMs !== null &&
+                attAckMs - attMs > effectiveAttemptDeadlineMs
+              ) {
+                rejections.push({
+                  code: "attempt_ack_timeout_exceeded",
+                  layer: "B",
+                  path: `${attPath}.acknowledgedAtUtc`,
+                  message:
+                    "HTTP dispatch-to-ACK duration (including partner_ack_v1 body read) exceeds per-attempt timeout deadline",
+                });
+              }
             }
           }
 
@@ -3880,7 +3967,7 @@ function evaluateLayerBInternal(
               nextAttRaw,
               attIdx,
               effectiveRetryPolicy,
-              deadlineMs,
+              effectiveAttemptDeadlineMs,
               tQue,
               wireEnvelope.expiresAtMs,
               attPath,
@@ -4043,15 +4130,20 @@ function evaluateLayerBInternal(
                 });
               } else if (
                 postAckUnknownDb &&
-                attRaw.ackStatus === "accepted" &&
-                attMs !== null &&
-                firstPriorAcceptedAttempt === null
+                (attRaw.ackStatus === "accepted" ||
+                  attRaw.ackStatus === "duplicate") &&
+                attMs !== null
               ) {
-                firstPriorAcceptedAttempt = {
-                  attemptedAtMs: attMs,
-                  acknowledgedAtMs: attAckMs,
-                  acknowledgedAtUtc: attAckUtc,
-                };
+                if (firstPriorAcceptedAttempt === null) {
+                  firstPriorAcceptedAttempt = {
+                    attemptedAtMs: attMs,
+                    acknowledgedAtMs: attAckMs,
+                    acknowledgedAtUtc: attAckUtc,
+                  };
+                }
+                if (attAckUtc !== null) {
+                  priorVerifiedAckUtcs.add(attAckUtc);
+                }
               }
             } else {
               rejections.push({
@@ -4086,6 +4178,34 @@ function evaluateLayerBInternal(
                 ? tAcc
                 : (tOutDel ?? attMs));
 
+            if (attAckMs === null && tAcc !== null && attMs !== null) {
+              if (tAcc >= attMs) {
+                if (tAcc - attMs > effectiveAttemptDeadlineMs) {
+                  rejections.push({
+                    code: "attempt_ack_timeout_exceeded",
+                    layer: "B",
+                    path: `${pathPrefix}.timestamps.partnerAcceptedAtUtc`,
+                    message:
+                      "HTTP dispatch-to-ACK duration (including partner_ack_v1 body read) exceeds per-attempt timeout deadline",
+                  });
+                }
+              } else if (
+                firstPriorAcceptedAttempt !== null &&
+                firstPriorAcceptedAttempt.acknowledgedAtMs === null &&
+                tAcc >= firstPriorAcceptedAttempt.attemptedAtMs &&
+                tAcc - firstPriorAcceptedAttempt.attemptedAtMs >
+                  effectiveAttemptDeadlineMs
+              ) {
+                rejections.push({
+                  code: "attempt_ack_timeout_exceeded",
+                  layer: "B",
+                  path: `${pathPrefix}.timestamps.partnerAcceptedAtUtc`,
+                  message:
+                    "HTTP dispatch-to-ACK duration (including partner_ack_v1 body read) exceeds per-attempt timeout deadline",
+                });
+              }
+            }
+
             if (
               attRaw.outcome !== "partner_accepted" ||
               attRaw.retryDisposition !== "none" ||
@@ -4118,18 +4238,21 @@ function evaluateLayerBInternal(
                   "Outbox deliveredAtUtc must be >= final attempt timestamp",
               });
             }
+            const finalLeaseUpperBoundMs =
+              activeClaimLeaseEndMs ??
+              (attMs !== null ? attMs + PARTNER_CLAIM_LEASE_MS : null);
             if (
-              activeClaimLeaseEndMs !== null &&
-              ((tOutDel !== null && tOutDel >= activeClaimLeaseEndMs) ||
+              finalLeaseUpperBoundMs !== null &&
+              ((tOutDel !== null && tOutDel >= finalLeaseUpperBoundMs) ||
                 (finalConfirmedMs !== null &&
-                  finalConfirmedMs >= activeClaimLeaseEndMs))
+                  finalConfirmedMs >= finalLeaseUpperBoundMs))
             ) {
               rejections.push({
                 code: "retry_lease_recovery_timestamp_invalid",
                 layer: "B",
                 path: `${pathPrefix}.outbox.deliveredAtUtc`,
                 message:
-                  "Final attempt confirmation and outbox writeback require lease_expires_at > clock_timestamp()",
+                  "Final attempt confirmation and outbox writeback require lease_expires_at > clock_timestamp() (< 120s from claim or attempt start)",
               });
             }
           }
@@ -4175,6 +4298,9 @@ function evaluateLayerBInternal(
         acceptedPartnerTimestampUtcs.add(
           firstPriorAcceptedAttempt.acknowledgedAtUtc,
         );
+      }
+      for (const priorUtc of priorVerifiedAckUtcs) {
+        acceptedPartnerTimestampUtcs.add(priorUtc);
       }
       if (finalAttemptAckUtc) {
         acceptedPartnerTimestampUtcs.add(finalAttemptAckUtc);
@@ -4568,17 +4694,20 @@ function evaluateLayerCInternal(
     }
   }
 
-  if (
-    supportedPlatforms.length === 1 &&
-    !isNonEmptyString(resolvedAuth.singlePlatformLimitationNote)
-  ) {
-    rejections.push({
-      code: "single_platform_limitation_note_missing",
-      layer: "C",
-      path: "layerC.authorization.singlePlatformLimitationNote",
-      message:
-        "Single-platform pilot must declare explicit unsupported-platform limitation note",
-    });
+  if (supportedPlatforms.length === 1) {
+    if (!isNonEmptyString(resolvedAuth.singlePlatformLimitationNote)) {
+      rejections.push({
+        code: "single_platform_limitation_note_missing",
+        layer: "C",
+        path: "layerC.authorization.singlePlatformLimitationNote",
+        message:
+          "Single-platform pilot must declare explicit unsupported-platform limitation note",
+      });
+    } else if (
+      isExplicitPlaceholderString(resolvedAuth.singlePlatformLimitationNote)
+    ) {
+      cMissing.push("authorized_test_device");
+    }
   }
   if (
     supportedPlatforms.includes("ios") &&
@@ -5122,6 +5251,10 @@ function evaluateLayerCInternal(
         return;
       }
 
+      const layerBAttempts = dispatchCount(matched.correlatedB.attempts);
+      const matchedTiming = layerBResult.deliveryTimingByKey.get(
+        evidenceKey(matched.record.notificationId, matched.record.receiptId),
+      );
       if (
         resendSource === "partner_resend" ||
         dedupeRaw.partnerResendDispatches !== undefined
@@ -5149,9 +5282,6 @@ function evaluateLayerCInternal(
               "resendAttemptCount must equal partnerResendDispatches.length",
           });
         }
-        const matchedTiming = layerBResult.deliveryTimingByKey.get(
-          evidenceKey(matched.record.notificationId, matched.record.receiptId),
-        );
         const partnerAcceptedMs =
           matchedTiming?.earliestDeviceAcceptMs ??
           parseUtcMs(matched.correlatedB.timestamps.partnerAcceptedAtUtc);
@@ -5216,10 +5346,6 @@ function evaluateLayerCInternal(
           }
         });
       } else {
-        const layerBAttempts = dispatchCount(matched.correlatedB.attempts);
-        const matchedTiming = layerBResult.deliveryTimingByKey.get(
-          evidenceKey(matched.record.notificationId, matched.record.receiptId),
-        );
         if (layerBAttempts < 2) {
           rejections.push({
             code: "dedupe_resend_evidence_missing",
@@ -5229,22 +5355,6 @@ function evaluateLayerCInternal(
               "Notification has only one evidenced dispatch and no partnerResendDispatches",
           });
         } else {
-          if (
-            matchedTiming &&
-            observedMs <
-              Math.max(
-                matchedTiming.finalDispatchMs,
-                matchedTiming.finalConfirmedMs,
-              )
-          ) {
-            rejections.push({
-              code: "dedupe_resend_evidence_invalid",
-              layer: "C",
-              path: `${pathPrefix}.observedAtUtc`,
-              message:
-                "Dedupe observation window must cover the retried Layer B dispatch and final confirmation",
-            });
-          }
           if (
             isPositiveSafeInteger(dedupeRaw.resendAttemptCount) &&
             dedupeRaw.resendAttemptCount !== layerBAttempts
@@ -5258,6 +5368,24 @@ function evaluateLayerCInternal(
             });
           }
         }
+      }
+
+      if (
+        layerBAttempts >= 2 &&
+        matchedTiming &&
+        observedMs <
+          Math.max(
+            matchedTiming.finalDispatchMs,
+            matchedTiming.finalConfirmedMs,
+          )
+      ) {
+        rejections.push({
+          code: "dedupe_resend_evidence_invalid",
+          layer: "C",
+          path: `${pathPrefix}.observedAtUtc`,
+          message:
+            "Dedupe observation window must cover the retried Layer B dispatch and final confirmation",
+        });
       }
 
       verifiedDedupeNotifDeviceKeys.add(dedupeKey);

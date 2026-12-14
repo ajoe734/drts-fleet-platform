@@ -22,6 +22,7 @@ import { PartnerNotificationNavigationRepository } from "../../../../apps/api/sr
 import { TenantPartnerController } from "../../../../apps/api/src/modules/tenant-partner/tenant-partner.controller";
 import { WebhookDispatchService } from "../../../../apps/api/src/modules/tenant-partner/webhook-dispatch.service";
 import { notificationExpiresAt } from "../../../../apps/api/src/modules/multi-taxi/partner-notification.transport";
+import { PassengerPushPersistenceUnknownError } from "../../../../apps/api/src/modules/multi-taxi/multi-taxi.service";
 import type { OwnedOrderStatus } from "@drts/contracts";
 
 /**
@@ -3970,5 +3971,568 @@ describe("Codex2 R5 offline receipt regressions", () => {
     preIo.record.timestamps.partnerAcceptedAtUtc = "2026-12-13T10:05:04.000Z";
     preIo.device.partnerAcceptedAtUtc = "2026-12-13T10:05:04.000Z";
     expectRejection(preIo.bundle, "layerB", "retry_attempt_evidence_invalid");
+  });
+});
+
+describe("Codex2 R6 offline receipt regressions", () => {
+  it("R6-F1 enforces 120s claim lease ceiling on success & failure write-backs even without claimedAtUtc", async () => {
+    // 1. retryCase() last attempt without claimedAtUtc (10:05:13Z send) + writeback at +120s / +121s -> rejected
+    for (const writebackUtc of [
+      "2026-12-13T10:07:13.000Z",
+      "2026-12-13T10:07:14.000Z",
+    ]) {
+      const { bundle, record, last } = retryCase();
+      delete last.claimedAtUtc;
+      record.outbox.deliveredAtUtc =
+        record.outbox.nextAttemptAtUtc =
+        record.deliveryContext.deliveredAtUtc =
+          writebackUtc;
+      expectRejection(
+        bundle,
+        "layerB",
+        "retry_lease_recovery_timestamp_invalid",
+      );
+    }
+
+    // 2. Single-attempt delivery without attempts[] (10:00:02Z send) + writeback at +120s -> rejected; +43s -> valid
+    const singleExpired = createSyntheticBundle();
+    const dExp = singleExpired.layerB!.deliveries![0]!;
+    dExp.outbox.deliveredAtUtc =
+      dExp.outbox.nextAttemptAtUtc =
+      dExp.deliveryContext.deliveredAtUtc =
+        "2026-12-13T10:02:02.000Z";
+    expectRejection(
+      singleExpired,
+      "layerB",
+      "retry_lease_recovery_timestamp_invalid",
+    );
+
+    const singleValidSlowDb = createSyntheticBundle();
+    const dSlow = singleValidSlowDb.layerB!.deliveries![0]!;
+    dSlow.outbox.deliveredAtUtc =
+      dSlow.outbox.nextAttemptAtUtc =
+      dSlow.deliveryContext.deliveredAtUtc =
+        "2026-12-13T10:00:45.000Z";
+    expect(
+      evaluateSyntheticLivePushBundle(singleValidSlowDb, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    // 3. Persisted failure writeback at lease expiry (with claimedAtUtc/leaseExpiresAtUtc) -> rejected
+    const failWithClaim = retryCase();
+    failWithClaim.first.claimedAtUtc = "2026-12-13T10:05:01.000Z";
+    failWithClaim.first.leaseExpiresAtUtc = "2026-12-13T10:07:01.000Z";
+    failWithClaim.first.attemptedAtUtc =
+      failWithClaim.record.timestamps.firstAttemptAtUtc =
+        "2026-12-13T10:06:58.000Z";
+    failWithClaim.first.failedAtUtc = "2026-12-13T10:07:01.000Z";
+    failWithClaim.first.nextAttemptAtUtc = "2026-12-13T10:07:11.000Z";
+    failWithClaim.last.claimedAtUtc = "2026-12-13T10:07:11.000Z";
+    failWithClaim.moveRetry("2026-12-13T10:07:11.000Z");
+    expectRejection(
+      failWithClaim.bundle,
+      "layerB",
+      "retry_lease_recovery_timestamp_invalid",
+    );
+
+    // 4. Persisted failure writeback at +120s from attempt start (without claimedAtUtc) -> rejected
+    const failNoClaim = retryCase();
+    delete failNoClaim.first.claimedAtUtc;
+    failNoClaim.first.failedAtUtc = "2026-12-13T10:07:02.000Z";
+    failNoClaim.first.nextAttemptAtUtc = "2026-12-13T10:07:12.000Z";
+    failNoClaim.moveRetry("2026-12-13T10:07:12.000Z");
+    expectRejection(
+      failNoClaim.bundle,
+      "layerB",
+      "retry_lease_recovery_timestamp_invalid",
+    );
+
+    // 5. Positive boundaries: persisted failure 1s before lease expiry & legal reclaim on recoveryCase(true)
+    const failBeforeExpiry = retryCase();
+    failBeforeExpiry.first.claimedAtUtc = "2026-12-13T10:05:01.000Z";
+    failBeforeExpiry.first.leaseExpiresAtUtc = "2026-12-13T10:07:01.000Z";
+    failBeforeExpiry.first.attemptedAtUtc =
+      failBeforeExpiry.record.timestamps.firstAttemptAtUtc =
+        "2026-12-13T10:06:58.000Z";
+    failBeforeExpiry.first.failedAtUtc = "2026-12-13T10:07:00.000Z";
+    failBeforeExpiry.first.nextAttemptAtUtc = "2026-12-13T10:07:10.000Z";
+    failBeforeExpiry.last.claimedAtUtc = "2026-12-13T10:07:10.000Z";
+    failBeforeExpiry.moveRetry("2026-12-13T10:07:10.000Z");
+    expect(
+      evaluateSyntheticLivePushBundle(failBeforeExpiry.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    const legalReclaim = recoveryCase(true);
+    expect(
+      evaluateSyntheticLivePushBundle(legalReclaim.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    // 6. Production harness: lease expires before failure writeback -> PassengerPushPersistenceUnknownError, sending, retryDisposition=null
+    vi.useFakeTimers();
+    try {
+      const h = await harness();
+      h.fetch.mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + 120_000);
+        return { ok: false, status: 503, text: async () => "" };
+      });
+      await expect(
+        h.service.deliverPassengerNotification(h.row),
+      ).rejects.toThrow(PassengerPushPersistenceUnknownError);
+      expect(h.row.status).toBe("sending");
+      expect(h.getContext()?.retryDisposition).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("R6-F2 rejects HTTP dispatch-to-ACK beyond per-attempt deadline while excluding retry wait and DB writeback", async () => {
+    // 1. retryCase() last attempt 10:05:13Z, ACK 10:06:15Z (+62s), writeback 10:06:16Z, device/click 10:06:20/21/25Z -> rejected
+    const withAckTs = retryCase();
+    withAckTs.last.acknowledgedAtUtc =
+      withAckTs.record.timestamps.partnerAcceptedAtUtc =
+      withAckTs.device.partnerAcceptedAtUtc =
+        "2026-12-13T10:06:15.000Z";
+    withAckTs.record.outbox.deliveredAtUtc =
+      withAckTs.record.outbox.nextAttemptAtUtc =
+      withAckTs.record.deliveryContext.deliveredAtUtc =
+        "2026-12-13T10:06:16.000Z";
+    withAckTs.device.deviceReceivedAtUtc = "2026-12-13T10:06:20.000Z";
+    withAckTs.click.clickedAtUtc = "2026-12-13T10:06:21.000Z";
+    withAckTs.click.openedAtUtc = "2026-12-13T10:06:25.000Z";
+    expectRejection(withAckTs.bundle, "layerB", "attempt_ack_timeout_exceeded");
+
+    // 2. Same scenario with last.acknowledgedAtUtc omitted -> rejected
+    const withoutAckTs = retryCase();
+    delete withoutAckTs.last.acknowledgedAtUtc;
+    withoutAckTs.record.timestamps.partnerAcceptedAtUtc =
+      withoutAckTs.device.partnerAcceptedAtUtc = "2026-12-13T10:06:15.000Z";
+    withoutAckTs.record.outbox.deliveredAtUtc =
+      withoutAckTs.record.outbox.nextAttemptAtUtc =
+      withoutAckTs.record.deliveryContext.deliveredAtUtc =
+        "2026-12-13T10:06:16.000Z";
+    withoutAckTs.device.deviceReceivedAtUtc = "2026-12-13T10:06:20.000Z";
+    withoutAckTs.click.clickedAtUtc = "2026-12-13T10:06:21.000Z";
+    withoutAckTs.click.openedAtUtc = "2026-12-13T10:06:25.000Z";
+    expectRejection(
+      withoutAckTs.bundle,
+      "layerB",
+      "attempt_ack_timeout_exceeded",
+    );
+
+    // 3. Single-attempt delivery (10:00:02Z send, ACK 10:01:04Z +62s, writeback 10:01:05Z) -> rejected
+    const singleAckSlow = createSyntheticBundle();
+    const sd = singleAckSlow.layerB!.deliveries![0]!;
+    sd.timestamps.partnerAcceptedAtUtc =
+      singleAckSlow.layerC!.deviceDeliveries![0]!.partnerAcceptedAtUtc =
+        "2026-12-13T10:01:04.000Z";
+    sd.outbox.deliveredAtUtc =
+      sd.outbox.nextAttemptAtUtc =
+      sd.deliveryContext.deliveredAtUtc =
+        "2026-12-13T10:01:05.000Z";
+    singleAckSlow.layerC!.deviceDeliveries![0]!.deviceReceivedAtUtc =
+      "2026-12-13T10:01:08.000Z";
+    singleAckSlow.layerC!.clickHandoffs![0]!.clickedAtUtc =
+      "2026-12-13T10:01:15.000Z";
+    singleAckSlow.layerC!.clickHandoffs![0]!.openedAtUtc =
+      "2026-12-13T10:01:17.000Z";
+    expectRejection(singleAckSlow, "layerB", "attempt_ack_timeout_exceeded");
+
+    // 4. Positive boundaries: normal retry backoff wait (10s) and slow DB writeback (32s < 120s lease) remain valid
+    const normalRetry = retryCase();
+    expect(
+      evaluateSyntheticLivePushBundle(normalRetry.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    const slowDbAfterFastAck = retryCase();
+    slowDbAfterFastAck.last.acknowledgedAtUtc =
+      slowDbAfterFastAck.record.timestamps.partnerAcceptedAtUtc =
+      slowDbAfterFastAck.device.partnerAcceptedAtUtc =
+        "2026-12-13T10:05:15.000Z";
+    slowDbAfterFastAck.record.outbox.deliveredAtUtc =
+      slowDbAfterFastAck.record.outbox.nextAttemptAtUtc =
+      slowDbAfterFastAck.record.deliveryContext.deliveredAtUtc =
+        "2026-12-13T10:05:45.000Z";
+    expect(
+      evaluateSyntheticLivePushBundle(slowDbAfterFastAck.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    // 5. Production WebhookDispatchService.dispatchAttempt (201, attempt 2, 10s deadline): 2s -> delivered, 62s -> queued
+    vi.useFakeTimers();
+    try {
+      const { record } = retryCase();
+      const rawJson = JSON.stringify(record.ack);
+      const runWithBodyDelay = async (delayMs: number) => {
+        const svc = new WebhookDispatchService(async () => ({
+          ok: true,
+          status: 201,
+          text: () =>
+            new Promise<string>((resolve) => {
+              setTimeout(() => resolve(rawJson), delayMs);
+            }),
+        }));
+        const pending = svc.dispatchAttempt({
+          deliveryId: record.deliveryId,
+          tenantId: record.tenantId,
+          eventType: record.wireEvent,
+          url: ENDPOINT_URL_SYNTH,
+          secretValue: "test-signing-key",
+          secretVersion: ENDPOINT_SECRET_VERSION,
+          attempt: 2,
+          payload: record.wirePayload,
+          retryPolicy: record.deliveryContext.retryPolicySnapshot,
+          partnerAckV1: {
+            mode: "partner_ack_v1",
+            expected: {
+              notificationId: record.notificationId,
+              deliveryId: record.deliveryId,
+              partnerEntrySlug: record.entrySlug,
+            },
+          },
+        });
+        await vi.advanceTimersByTimeAsync(delayMs);
+        return await pending;
+      };
+
+      const fast = await runWithBodyDelay(2_000);
+      expect(fast.status).toBe("delivered");
+      expect(fast.partnerAckV1?.kind).toBe("accepted");
+
+      const slow = await runWithBodyDelay(62_000);
+      expect(slow.status).toBe("queued");
+      expect(slow.partnerAckV1).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("R6-F3 requires C-1 dedupe observation to cover Layer B retry & final confirmation even with partner_resend", () => {
+    const setupPartnerResendRecovery = (observedAtUtc: string) => {
+      const scenario = recoveryCase(true);
+      scenario.first.acknowledgedAtUtc = "2026-12-13T10:05:04.000Z";
+      scenario.last.acknowledgedAtUtc = "2026-12-13T10:07:05.000Z";
+      scenario.device.deviceReceivedAtUtc = "2026-12-13T10:05:15.000Z";
+      scenario.dedupe.observedAtUtc = observedAtUtc;
+      scenario.dedupe.resendSource = "partner_resend";
+      scenario.dedupe.partnerResendDispatches = [
+        {
+          resendIndex: 1,
+          dispatchedAtUtc: "2026-12-13T10:05:06.000Z",
+          providerDispatchRef: "provider-disp-r6-001",
+        },
+        {
+          resendIndex: 2,
+          dispatchedAtUtc: "2026-12-13T10:05:08.000Z",
+          providerDispatchRef: "provider-disp-r6-002",
+        },
+      ];
+      return scenario;
+    };
+
+    // Observed at 10:05:30Z before platform retry at 10:07:03Z/10:07:05Z -> rejected
+    const uncovered = setupPartnerResendRecovery("2026-12-13T10:05:30.000Z");
+    expectRejection(
+      uncovered.bundle,
+      "layerC",
+      "dedupe_resend_evidence_invalid",
+    );
+
+    // Observed at 10:07:22Z covering both partner resends and platform final retry -> valid
+    const covered = setupPartnerResendRecovery("2026-12-13T10:07:22.000Z");
+    expect(
+      evaluateSyntheticLivePushBundle(covered.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    // Positive partner-resend-only case (single Layer B attempt) preserved
+    const singleAttemptResend = createSyntheticBundle();
+    const d0 = singleAttemptResend.layerB!.deliveries![0]!;
+    singleAttemptResend.layerC!.dedupeVerifications!.push({
+      notificationId: d0.notificationId,
+      deviceCode: singleAttemptResend.layerC!.deviceDeliveries![0]!.deviceCode,
+      resendAttemptCount: 2,
+      renderedCountOnDevice: 1,
+      observedAtUtc: "2026-12-13T10:00:12.000Z",
+      resendSource: "partner_resend",
+      partnerResendDispatches: [
+        {
+          resendIndex: 1,
+          dispatchedAtUtc: "2026-12-13T10:00:05.000Z",
+          providerDispatchRef: "provider-disp-single-001",
+        },
+        {
+          resendIndex: 2,
+          dispatchedAtUtc: "2026-12-13T10:00:07.000Z",
+          providerDispatchRef: "provider-disp-single-002",
+        },
+      ],
+    });
+    expect(
+      evaluateSyntheticLivePushBundle(singleAttemptResend, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+  });
+
+  it("R6-F4 accepts early device receipt after a prior verified duplicate ACK + unknown_db_failure while guarding unaccepted bounds", async () => {
+    const buildThreeAttemptCase = () => {
+      const scenario = retryCase();
+      const { record, last, device, click, dedupe } = scenario;
+      const middle = {
+        ...structuredClone(last),
+        attemptNumber: 2,
+        fenceToken: 8,
+        outcome: "unknown_db_failure" as const,
+        retryDisposition: null,
+        failureReason: null,
+        claimedAtUtc: "2026-12-13T10:05:13.000Z",
+        leaseExpiresAtUtc: "2026-12-13T10:07:13.000Z",
+        attemptedAtUtc: "2026-12-13T10:05:13.000Z",
+        acknowledgedAtUtc: "2026-12-13T10:05:15.000Z",
+        httpStatus: 201,
+        ackStatus: "duplicate" as const,
+        receiptId: record.ack.receipt_id,
+      };
+      last.attemptNumber = 3;
+      last.fenceToken = 9;
+      last.claimedAtUtc = "2026-12-13T10:07:13.000Z";
+      last.attemptedAtUtc = "2026-12-13T10:07:14.000Z";
+      last.acknowledgedAtUtc = "2026-12-13T10:07:15.000Z";
+      last.outcome = "partner_accepted";
+      last.httpStatus = 201;
+      last.ackStatus = "duplicate";
+      last.receiptId = record.ack.receipt_id;
+      record.attempts = [scenario.first, middle, last];
+      record.outbox.attemptCount = 3;
+      record.claim.fenceToken = 9;
+      record.pushDeliveryReceipt.fenceToken = 9;
+      record.outbox.deliveredAtUtc =
+        record.outbox.nextAttemptAtUtc =
+        record.deliveryContext.deliveredAtUtc =
+          "2026-12-13T10:07:16.000Z";
+      record.timestamps.partnerAcceptedAtUtc = device.partnerAcceptedAtUtc =
+        "2026-12-13T10:07:15.000Z";
+      dedupe.resendAttemptCount = 3;
+      dedupe.observedAtUtc = "2026-12-13T10:07:22.000Z";
+      click.clickedAtUtc = "2026-12-13T10:07:24.000Z";
+      click.openedAtUtc = "2026-12-13T10:07:26.000Z";
+      device.deviceReceivedAtUtc = "2026-12-13T10:07:18.000Z";
+      return scenario;
+    };
+
+    // Baseline after final attempt -> valid
+    const baseline = buildThreeAttemptCase();
+    expect(
+      evaluateSyntheticLivePushBundle(baseline.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    // Early receipt at 10:05:20Z (after attempt 2's verified duplicate ACK at 10:05:15Z) -> valid
+    const earlyFinalTs = buildThreeAttemptCase();
+    earlyFinalTs.device.deviceReceivedAtUtc = "2026-12-13T10:05:20.000Z";
+    expect(
+      evaluateSyntheticLivePushBundle(earlyFinalTs.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    // device.partnerAcceptedAtUtc referencing attempt 2's ACK (10:05:15Z) + early receipt -> valid
+    const earlyDevicePartnerTs = buildThreeAttemptCase();
+    earlyDevicePartnerTs.device.partnerAcceptedAtUtc =
+      "2026-12-13T10:05:15.000Z";
+    earlyDevicePartnerTs.device.deviceReceivedAtUtc =
+      "2026-12-13T10:05:20.000Z";
+    expect(
+      evaluateSyntheticLivePushBundle(earlyDevicePartnerTs.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+
+    // Before attempt 2's verified ACK (10:05:14Z < 10:05:15Z) or during attempt 1 timeout (10:05:05Z) -> rejected
+    const beforeSecondAck = buildThreeAttemptCase();
+    beforeSecondAck.device.deviceReceivedAtUtc = "2026-12-13T10:05:14.000Z";
+    expectRejection(
+      beforeSecondAck.bundle,
+      "layerC",
+      "device_timestamp_invalid",
+    );
+
+    const duringFirstTimeout = buildThreeAttemptCase();
+    duringFirstTimeout.device.deviceReceivedAtUtc = "2026-12-13T10:05:05.000Z";
+    expectRejection(
+      duringFirstTimeout.bundle,
+      "layerC",
+      "device_timestamp_invalid",
+    );
+
+    // Timeout-only and pre-IO unknown DB failure remain strict
+    const timeoutOnly = retryCase();
+    timeoutOnly.device.deviceReceivedAtUtc = "2026-12-13T10:05:08.000Z";
+    timeoutOnly.dedupe.observedAtUtc = "2026-12-13T10:05:25.000Z";
+    expectRejection(timeoutOnly.bundle, "layerC", "device_timestamp_invalid");
+
+    const preIoOnly = recoveryCase(false);
+    preIoOnly.device.deviceReceivedAtUtc = "2026-12-13T10:05:15.000Z";
+    preIoOnly.dedupe.observedAtUtc = "2026-12-13T10:07:22.000Z";
+    expectRejection(preIoOnly.bundle, "layerC", "device_timestamp_invalid");
+
+    // Production harness combining transport.test.ts:112-181 (timeout -> duplicate+DB fail -> duplicate delivered)
+    vi.useFakeTimers();
+    try {
+      const h = await harness();
+      const normal = h.fetch.getMockImplementation()!;
+      h.fetch.mockImplementationOnce(async (...args) => {
+        await normal(...args);
+        throw new Error("connection timed out after durable enqueue");
+      });
+      const firstOutcome = await h.service.deliverPassengerNotification(h.row);
+      expect(firstOutcome).toMatchObject({
+        result: "provider_error",
+        retryDisposition: "automatic",
+        attemptCount: 1,
+      });
+
+      await vi.advanceTimersByTimeAsync(
+        Date.parse(firstOutcome.nextAttemptAt) - Date.now(),
+      );
+      h.repository.recordPushDeliveryOutcome.mockRejectedValueOnce(
+        new Error("commit unavailable"),
+      );
+      await expect(
+        h.service.deliverPassengerNotification(h.row),
+      ).rejects.toThrow(PassengerPushPersistenceUnknownError);
+      expect(h.row.status).toBe("sending");
+      expect(h.received.size).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(120_001);
+      const thirdOutcome = await h.service.deliverPassengerNotification(h.row);
+      expect(thirdOutcome).toMatchObject({
+        result: "delivered",
+        receiptId: "real-partner-receipt-42",
+        attemptCount: 3,
+      });
+      expect(h.fetch.mock.calls[2]![1]?.body).toBe(
+        h.fetch.mock.calls[0]![1]?.body,
+      );
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("R6-F5 marks explicit placeholders on bindingId, webhookId, and singlePlatformLimitationNote as unverified while rejecting contradictions", () => {
+    // 1. Consistent TBD on bindingId across bindingSnapshot, activationTransition, and deliveryContext -> unverified
+    const pendingBindingId = createSyntheticBundle();
+    pendingBindingId.layerB!.bindingSnapshot!.bindingId = "TBD";
+    pendingBindingId.layerB!.bindingSnapshot!.activationTransition!.bindingId =
+      "TBD";
+    pendingBindingId.layerB!.deliveries!.forEach((d) => {
+      d.deliveryContext.bindingId = "TBD";
+    });
+    const bindingIdRes = evaluateSyntheticLivePushBundle(pendingBindingId, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(bindingIdRes.layerB.state).toBe("unverified");
+    expect(bindingIdRes.layerB.proof).toBeNull();
+    expect(bindingIdRes.layerB.missingRequirements).toContain(
+      "authorized_partner_test_endpoint",
+    );
+    expect(bindingIdRes.overallState).toBe("unverified");
+    expect(bindingIdRes.proof).toBeNull();
+
+    // Contradictory bindingId alongside TBD still rejects
+    pendingBindingId.layerB!.deliveries![0]!.deliveryContext.bindingId =
+      "binding-synth-001";
+    expectRejection(
+      pendingBindingId,
+      "layerB",
+      "delivery_context_readback_mismatch",
+    );
+
+    // 2. Consistent TBD on webhookId across bindingSnapshot and deliveryContext -> unverified
+    const pendingWebhookId = createSyntheticBundle();
+    pendingWebhookId.layerB!.bindingSnapshot!.webhookId = "TBD";
+    pendingWebhookId.layerB!.deliveries!.forEach((d) => {
+      d.deliveryContext.webhookId = "TBD";
+    });
+    const webhookIdRes = evaluateSyntheticLivePushBundle(pendingWebhookId, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(webhookIdRes.layerB.state).toBe("unverified");
+    expect(webhookIdRes.layerB.proof).toBeNull();
+    expect(webhookIdRes.layerB.missingRequirements).toContain(
+      "authorized_partner_test_endpoint",
+    );
+    expect(webhookIdRes.overallState).toBe("unverified");
+    expect(webhookIdRes.proof).toBeNull();
+
+    // Contradictory webhookId alongside TBD still rejects
+    pendingWebhookId.layerB!.deliveries![0]!.deliveryContext.webhookId =
+      "webhook-synth-001";
+    expectRejection(
+      pendingWebhookId,
+      "layerB",
+      "delivery_context_readback_mismatch",
+    );
+
+    // 3. Android-only Layer C with singlePlatformLimitationNote="TBD" -> unverified, B stays valid; "" -> rejected; real note -> valid
+    const buildAndroidOnly = (note: string) => {
+      const b = createSyntheticBundle();
+      const authC = b.layerC!.authorization!;
+      authC.supportedPlatforms = ["android"];
+      authC.verifiedPlatforms = ["android"];
+      authC.devices = authC.devices.filter((d) => d.platform === "android");
+      authC.singlePlatformLimitationNote = note;
+      b.layerC!.deviceDeliveries = b.layerC!.deviceDeliveries!.filter(
+        (d) => d.platform === "android",
+      );
+      const andDeviceCodes = new Set(authC.devices.map((d) => d.deviceCode));
+      b.layerC!.clickHandoffs = b.layerC!.clickHandoffs!.filter((h) =>
+        andDeviceCodes.has(h.deviceCode),
+      );
+      return b;
+    };
+
+    const noteTbd = buildAndroidOnly("TBD");
+    const noteTbdRes = evaluateSyntheticLivePushBundle(noteTbd, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(noteTbdRes.layerB.state).toBe("synthetic_valid");
+    expect(noteTbdRes.layerC.state).toBe("unverified");
+    expect(noteTbdRes.layerC.proof).toBeNull();
+    expect(noteTbdRes.layerC.missingRequirements).toContain(
+      "authorized_test_device",
+    );
+    expect(noteTbdRes.overallState).toBe("unverified");
+    expect(noteTbdRes.proof).toBeNull();
+
+    // Contradiction alongside singlePlatformLimitationNote="TBD" still rejects
+    noteTbd.layerC!.authorization!.partnerCode = "OTHER-PARTNER";
+    expectRejection(noteTbd, "layerC", "layer_c_partner_endpoint_mismatch");
+
+    const noteEmpty = buildAndroidOnly("");
+    expectRejection(
+      noteEmpty,
+      "layerC",
+      "single_platform_limitation_note_missing",
+    );
+
+    const noteReal = buildAndroidOnly("Android-only pilot; iOS out of scope");
+    expect(
+      evaluateSyntheticLivePushBundle(noteReal, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
   });
 });
