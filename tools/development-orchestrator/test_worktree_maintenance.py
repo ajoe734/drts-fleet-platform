@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 from control_plane.infra import worktree_maintenance
 from control_plane.runtime import supervisor_runtime as supervisor
+from control_plane.tests.test_supervisor_tick import recording_ports
+from control_plane.usecases.supervisor_tick import SupervisorTickOptions, SupervisorTickRunner
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -341,6 +345,79 @@ class DiskGuardTests(unittest.TestCase):
             self.assertIn(r"local-\udcff", event["errors"][0])
             self.assertIn("disk full", event["errors"][0])
 
+    def _archive_tick_fixture(self, tmp: Path) -> tuple[dict, Path, Path, Path]:
+        root = tmp / "repo"
+        root.mkdir()
+        self._init_repo(root)
+        dirty, clean = tmp / "a-dirty", tmp / "b-clean"
+        for path in (dirty, clean):
+            _git(root, "worktree", "add", "--detach", str(path), "dev")
+        config = self._repo_config(root)
+        settings = {"archive_root": str(tmp / "archive"), "max_copied_file_bytes": 5}
+        config["supervisor"]["worker_workspace_cleanup"] = settings
+        (dirty / "a").write_bytes(b"prior")
+        previous, warnings = worktree_maintenance._archive_dirty_worktree(dirty, settings)
+        self.assertEqual(warnings, [])
+        self.assertIsNotNone(previous)
+        (dirty / "a").unlink()
+        return config, dirty, clean, previous
+
+    def _assert_archive_failure_isolated(self, config: dict, dirty: Path, clean: Path, previous: Path) -> str:
+        calls = []
+        ports = replace(
+            recording_ports(calls, focus_mode="execution"),
+            cleanup_inactive_worker_worktrees=worktree_maintenance.cleanup_inactive_worker_worktrees,
+        )
+        state = ports.load_runtime_state(config)
+        tick = SupervisorTickRunner(ports).run(config, SupervisorTickOptions(watch=False, manage_pid_file=False))
+        result = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
+        self.assertEqual((result["failed"], result["removed"], result["archived"]), (1, 1, 0), result)
+        self.assertTrue(dirty.is_dir())
+        self.assertFalse(clean.exists())
+        self.assertEqual(list(previous.parent.iterdir()), [previous])
+        self.assertEqual((previous / "files" / "a").read_bytes(), b"prior")
+        event = json.loads(Path(config["paths"]["activity_log"]).read_text(encoding="utf-8"))
+        self.assertEqual(event["errors"], result["errors"])
+        self.assertTrue(tick.saved)
+        self.assertLess(calls.index("dispatch_ready"), calls.index("process_queue"))
+        return result["errors"][0]
+
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued filenames")
+    def test_untracked_file_created_during_copy_prevents_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, dirty, clean, previous = self._archive_tick_fixture(Path(tmpdir))
+            (dirty / "a").write_bytes(b"local")
+            late = dirty / os.fsdecode(b"late-\xff")
+            copyfile = shutil.copyfile
+
+            def add_during_copy(source, destination, **kwargs):
+                if source == dirty / "a":
+                    late.write_bytes(b"late contents")
+                return copyfile(source, destination, **kwargs)
+
+            with mock.patch.object(shutil, "copyfile", side_effect=add_during_copy):
+                error = self._assert_archive_failure_isolated(config, dirty, clean, previous)
+            self.assertIn("untracked", error)
+            self.assertEqual((dirty / "a").read_bytes(), b"local")
+            self.assertEqual(late.read_bytes(), b"late contents")
+
+    @unittest.skipUnless(os.name == "posix", "requires symbolic links")
+    def test_symlink_loop_in_staged_file_parent_does_not_stop_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, dirty, clean, previous = self._archive_tick_fixture(Path(tmpdir))
+            parent = dirty / "中文"
+            parent.mkdir()
+            (parent / "file").write_bytes(b"index")
+            _git(dirty, "add", "中文/file")
+            (parent / "file").unlink()
+            parent.rmdir()
+            parent.symlink_to("中文")
+
+            error = self._assert_archive_failure_isolated(config, dirty, clean, previous)
+            self.assertIn("archive:", error)
+            self.assertEqual(os.readlink(parent), "中文")
+            self.assertEqual(_git(dirty, "show", ":中文/file").stdout, "index")
+
     def test_failed_archive_retries_keep_only_the_previous_complete_archive(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "repo"
@@ -357,9 +434,13 @@ class DiskGuardTests(unittest.TestCase):
             (dirty / "scratch").write_bytes(b"local-only")
             run = subprocess.run
 
-            def fail_git_command(*args):
+            def fail_git_command(*args, skip=0):
                 def run_git(command, **kwargs):
+                    nonlocal skip
                     if command == ["git", *args]:
+                        if skip:
+                            skip -= 1
+                            return run(command, **kwargs)
                         if kwargs.get("check"):
                             raise subprocess.CalledProcessError(1, command)
                         return subprocess.CompletedProcess(command, 1, "", "failed")
@@ -375,6 +456,7 @@ class DiskGuardTests(unittest.TestCase):
                 )),
                 ("manifest failed", mock.patch.object(Path, "write_text", side_effect=OSError("manifest failed"))),
                 ("encode", mock.patch.object(Path, "write_text", side_effect=UnicodeError("encode failed"))),
+                ("ls-files", fail_git_command("ls-files", "--others", "--exclude-standard", "-z", skip=1)),
             ):
                 with self.subTest(error=error), failure:
                     outcome = worktree_maintenance._cleanup_registered_worktree(root, dirty, settings)
@@ -423,6 +505,9 @@ class DiskGuardTests(unittest.TestCase):
             link, = manifest["copied_files"]
             self.assertEqual((link["path"], link["kind"]), ("link", "symlink"))
             self.assertEqual(os.fsencode(link["target"]), b"target-\xff")
+            restored = root / link["path"]
+            restored.symlink_to(link["target"])
+            self.assertEqual(os.readlink(os.fsencode(restored)), b"target-\xff")
 
     def test_release_skips_worktree_whose_add_is_still_in_progress(self) -> None:
         """A live `git worktree add` holds `initializing`; do not race it."""
