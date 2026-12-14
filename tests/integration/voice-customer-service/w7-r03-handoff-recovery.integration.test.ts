@@ -1387,7 +1387,7 @@ describe.skipIf(!connectionString)(
       const contactRef = String(completeVerify.data.contact_ref);
       const grantRef = String(completeVerify.data.grant_ref);
 
-      // Persist durable callbackRecipient contact revision & consent for alternatePhone.
+      // Prior consent for this same number must not authorize the new callback.
       const alternate = await h.contactService.updateContactRole({
         voiceSessionId: sessionB.voiceSessionId,
         role: "callbackRecipient",
@@ -1474,9 +1474,11 @@ describe.skipIf(!connectionString)(
       const cbBinding = await h.pool.query<{
         task_id: string;
         revision_number: number;
+        replaced_revision: number;
+        role_source: string;
         consent_ref: string;
       }>(
-        `SELECT b.task_id, b.revision_number, r.consent_ref
+        `SELECT b.task_id, b.revision_number, r.replaced_revision, r.role_source, r.consent_ref
          FROM voice.callback_task_contact_binding b
          JOIN voice.contact_role_revision r
            ON r.voice_session_id = b.voice_session_id AND r.revision_number = b.revision_number
@@ -1487,10 +1489,18 @@ describe.skipIf(!connectionString)(
       expect(cbBinding.rows).toEqual([
         {
           task_id: callbackIdB,
-          revision_number: alternate.newRevision.revision,
-          consent_ref: `consent-cb-${grantRef}`,
+          revision_number: alternate.newRevision.revision + 1,
+          replaced_revision: alternate.newRevision.revision,
+          role_source: "explicit",
+          consent_ref: presentCb.data.confirmation_id,
         },
       ]);
+      expect(await h.callbackService.getTaskForRead(callbackIdB)).toMatchObject(
+        {
+          contactPhone: alternatePhone,
+          consentRef: presentCb.data.confirmation_id,
+        },
+      );
 
       const cbLink = await h.pool.query<{
         resource_type: string;
@@ -1555,7 +1565,7 @@ describe.skipIf(!connectionString)(
 
       // Subcase A: original ANI callback task persisted cleanly under its own session & contact revision.
       const sessionA = await h.seedSession({ callerPhone: sharedCallerPhone });
-      await h.contactService.initializeContacts({
+      const initialAni = await h.contactService.initializeContacts({
         voiceSessionId: sessionA.voiceSessionId,
         callerPhone: sharedCallerPhone,
         bookerName: "原號碼乘客",
@@ -1631,20 +1641,38 @@ describe.skipIf(!connectionString)(
 
       const cbRowA = await h.pool.query<{
         status: string;
+        revision_number: number;
+        replaced_revision: number;
+        role_source: string;
         consent_ref: string;
       }>(
-        `SELECT t.status, r.consent_ref
+        `SELECT t.status, b.revision_number, r.replaced_revision, r.role_source, r.consent_ref
          FROM voice.callback_task t
          JOIN voice.callback_task_contact_binding b
            ON b.task_id = t.task_id AND b.voice_session_id = t.voice_session_id
          JOIN voice.contact_role_revision r
            ON r.voice_session_id = b.voice_session_id AND r.revision_number = b.revision_number
-         WHERE t.task_id = $1 AND t.voice_session_id = $2 AND b.role = 'callbackRecipient'`,
+         WHERE t.task_id = $1 AND t.voice_session_id = $2
+           AND b.role = 'callbackRecipient' AND r.role = 'callbackRecipient'`,
         [callbackIdA, sessionA.voiceSessionId],
       );
       expect(cbRowA.rows).toEqual([
-        { status: "pending", consent_ref: "consent-ani-h10-a" },
+        {
+          status: "pending",
+          revision_number: initialAni.latestRevisionNumber + 1,
+          replaced_revision: initialAni.revisions.find(
+            (r) => r.role === "callbackRecipient",
+          )!.revision,
+          role_source: "explicit",
+          consent_ref: presentAni.data.confirmation_id,
+        },
       ]);
+      expect(await h.callbackService.getTaskForRead(callbackIdA)).toMatchObject(
+        {
+          contactPhone: sharedCallerPhone,
+          consentRef: presentAni.data.confirmation_id,
+        },
+      );
       expect(
         await h.authorizationService.listAuthorizedOrderIds(
           sessionA.voiceSessionId,
@@ -1657,6 +1685,7 @@ describe.skipIf(!connectionString)(
         originalAniCallbackId: callbackIdA,
         alternateNumberCallbackId: callbackIdB,
         alternateRevision: cbBinding.rows[0]?.revision_number,
+        originalAniRevision: cbRowA.rows[0]?.revision_number,
         grant: grantRow.rows[0],
         escalationDenied: {
           listBookings: listBookingsProbe.error_code,

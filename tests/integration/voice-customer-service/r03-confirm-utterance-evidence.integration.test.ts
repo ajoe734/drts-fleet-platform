@@ -4,7 +4,7 @@
  * effect without substituting booking qualification, ownership or repositories.
  * Schema harness follows dbqa-v0147.integration.test.ts verbatim.
  */
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -29,6 +29,10 @@ import { VoiceContactService } from "../../../apps/api/src/modules/voice-booking
 import { VoiceCallbackService } from "../../../apps/api/src/modules/voice-booking/voice-callback.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
+import {
+  callbackOtpProvider,
+  verifyCallbackContact,
+} from "../../unit/voice-r03-callback-recipient-20261210/verified-callback";
 import { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
 import {
   muLawToPcm16,
@@ -157,7 +161,7 @@ describe.skipIf(!connectionString)(
       },
       undefined,
       undefined,
-      { callbacks },
+      { callbacks, otp: callbackOtpProvider() as never },
     );
 
     beforeAll(async () => {
@@ -189,6 +193,58 @@ describe.skipIf(!connectionString)(
       if (created) await admin.query(`DROP DATABASE IF EXISTS ${databaseName}`);
       await admin.end();
     }, 30_000);
+
+    async function callbackProposals(claims: VoiceCapabilityTokenClaims) {
+      const {
+        voiceSessionId,
+        resourceScopeId,
+        routeProfileVersion,
+        leaseEpoch,
+      } = claims;
+      await contacts.initializeContacts({
+        voiceSessionId,
+        callerPhone: "0912345678",
+      });
+      const execute = async (call: VoiceAgentToolCall) => {
+        const session = (await repository.findSessionById(voiceSessionId))!;
+        return ports.executeToolCall(call, {
+          claims,
+          trustedContext: {
+            voiceSessionId,
+            resourceScopeId,
+            routeProfileVersion,
+            leaseEpoch,
+            sessionVersion: session.sessionVersion,
+            controlOwner: "ai",
+            inputEpoch: session.inputEpoch,
+            lastProcessedInputSequence: 0,
+            providerCallId: session.providerCallId,
+            providerResponseId: randomUUID(),
+            providerConnectionGeneration: 1,
+            executionRef: randomUUID(),
+            sourceUtteranceRefs: [randomUUID()],
+          },
+          signal: AbortSignal.timeout(10_000),
+          authorizedOrderIds: [],
+        });
+      };
+      const contactRef = await verifyCallbackContact(execute);
+      return async () => {
+        const prepared = await execute({
+          name: "prepare_callback",
+          args: {
+            contact_ref: contactRef,
+            callback_window: "今天稍後",
+            pending_goal: "確認接送地址",
+          },
+        });
+        expect(prepared).toMatchObject({
+          outcome: "ok",
+          data: { proposal_ref: expect.any(String) },
+        });
+        return { proposalRef: String(prepared.data.proposal_ref) };
+      };
+    }
 
     async function fixture(
       playAudio?: NativeConfirmationReadbackAudioPlayer,
@@ -226,51 +282,6 @@ describe.skipIf(!connectionString)(
       VALUES ($1,$2,'test',$2,$3,$4,$5,1,'collecting','active',1,0)`,
         [sid, callId, scopeId, lineId, profileId],
       );
-      // Real durable caller/contact initialization, unrelated to utterance evidence.
-      await contacts.initializeContacts({
-        voiceSessionId: sid,
-        callerPhone: "0912345678",
-        consentRef: "callback-contact-consent",
-      });
-      async function proposal() {
-        const operationRef = `op_${randomUUID()}`,
-          taskRef = `task_${randomUUID()}`;
-        const intent = await repository.createOrGetTaskIntent({
-          voiceSessionId: sid,
-          taskRef,
-          operationRef,
-          action: "schedule_callback",
-          effect: "schedule_callback",
-          targetResourceType: "callback",
-        });
-        return repository.createProposal({
-          proposalRef: `prop_${randomUUID()}`,
-          voiceSessionId: sid,
-          intentId: intent.intentId,
-          taskRef,
-          operationRef,
-          proposalVersion: 1,
-          effect: "schedule_callback",
-          resourceRefs: [],
-          payload: { callbackWindow: "今天稍後", pendingGoal: "確認接送地址" },
-          payloadHash: createHash("sha256")
-            .update(
-              JSON.stringify({
-                callbackWindow: "今天稍後",
-                pendingGoal: "確認接送地址",
-              }),
-            )
-            .digest("hex"),
-          resourceVersions: {},
-          policyVersion: "callback-v1",
-          locationEvidenceRefs: [],
-          authoritativeReadback: "請確認安排回撥以更正接送地址。",
-          readbackVersion: "v1",
-          confirmationPurpose: "schedule_callback",
-          expiresAt: new Date(Date.now() + 180_000).toISOString(),
-        });
-      }
-      const p = await proposal();
       const claims: VoiceCapabilityTokenClaims = {
         iss: "drts_voice_capability_issuer",
         aud: "voice-tool-gateway",
@@ -282,6 +293,8 @@ describe.skipIf(!connectionString)(
         leaseEpoch: 1,
         scopes: ["session_execute"],
       };
+      const proposal = await callbackProposals(claims);
+      const p = await proposal();
       const contexts: TrustedExecutionContext[] = [];
       let mutate: ((request: VoiceToolExecutionRequest) => void) | undefined;
       // Only authenticated worker HTTP/capability transport is replaced. The
@@ -1195,47 +1208,6 @@ describe.skipIf(!connectionString)(
       VALUES ($1,$2,'test',$2,$3,$4,$5,1,'collecting','active',1,0)`,
         [sid, callId, scopeId, lineId, profileId],
       );
-      await contacts.initializeContacts({
-        voiceSessionId: sid,
-        callerPhone: "0912345678",
-        consentRef: "callback-contact-consent",
-      });
-      const operationRef = `op_${randomUUID()}`,
-        taskRef = `task_${randomUUID()}`;
-      const intent = await repository.createOrGetTaskIntent({
-        voiceSessionId: sid,
-        taskRef,
-        operationRef,
-        action: "schedule_callback",
-        effect: "schedule_callback",
-        targetResourceType: "callback",
-      });
-      const p = await repository.createProposal({
-        proposalRef: `prop_${randomUUID()}`,
-        voiceSessionId: sid,
-        intentId: intent.intentId,
-        taskRef,
-        operationRef,
-        proposalVersion: 1,
-        effect: "schedule_callback",
-        resourceRefs: [],
-        payload: { callbackWindow: "今天稍後", pendingGoal: "確認接送地址" },
-        payloadHash: createHash("sha256")
-          .update(
-            JSON.stringify({
-              callbackWindow: "今天稍後",
-              pendingGoal: "確認接送地址",
-            }),
-          )
-          .digest("hex"),
-        resourceVersions: {},
-        policyVersion: "callback-v1",
-        locationEvidenceRefs: [],
-        authoritativeReadback: "請確認安排回撥以更正接送地址。",
-        readbackVersion: "v1",
-        confirmationPurpose: "schedule_callback",
-        expiresAt: new Date(Date.now() + 180_000).toISOString(),
-      });
       const claims: VoiceCapabilityTokenClaims = {
         iss: "drts_voice_capability_issuer",
         aud: "voice-tool-gateway",
@@ -1247,6 +1219,8 @@ describe.skipIf(!connectionString)(
         leaseEpoch: 1,
         scopes: ["session_execute"],
       };
+      const proposal = await callbackProposals(claims);
+      const p = await proposal();
       const controller = new VoiceBookingController(
         {} as never,
         {} as never,
