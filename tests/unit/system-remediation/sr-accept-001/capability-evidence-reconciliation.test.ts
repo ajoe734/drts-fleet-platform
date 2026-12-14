@@ -41,7 +41,29 @@ import {
 // combined 39/39, exit 0. timeout 40s node -e TypeScript 5.9.3 compiler API
 // strict noEmit (two files): zero diagnostics, exit 0. Prettier and diff --check
 // recorded on closeout. No root typecheck/live hosted/merge/parent acceptance.
-// Broken shared node_modules symlinks require direct existing .pnpm packages.
+// F10/F11 review of PR #3953 b2d1d7dd78756c7a10a71b9763ec7f0bea907059:
+// Finding | boundary & cited source | old -> new regression | remaining scope
+// F10 | taskMissing + both receipt loops; SR-LIVE-PUSH-001.md §6 and
+//       tests/e2e/system-remediation/sr-live-push-001/evidence.ts:585-599;
+//       old complete() with just readiness-report/TBD/N/A/pending or
+//       not_applicable accepted C023/N10, C001/R01, C003, R01, N10.
+//       New F10 rejects placeholders by task acceptance key / receipt,
+//       preserves redacted references, legitimate exclusion and exemption.
+// F11 | validSha + loadSources(source/README.md:7 audit SHA) + per-row
+//       system validation; old zero Git candidate/merge, historical/zero
+//       system or mutually absent system SHAs passed affected rows.
+//       New F11 rejects each; complete() still passes with three distinct SHAs.
+// Reproduction on old code + new F10/F11 tests: timeout 70s node --input-type=module
+// -e 'startVitest(...)' Vitest 4.1.4, config:false/node/vitest alias:
+// 17 pass, F10 + F11 fail, exit 1 (real assertion failures; no external mocks).
+// Fixed code, same command: 19/19 exit 0; combined scope/readiness 41/41
+// exit 0. TypeScript 5.9.3 strict noEmit two files: 0 diagnostics; ESLint 9.39.4
+// equivalent base config with direct .pnpm imports: 0 errors/warnings;
+// Prettier 3.8.2 --check and git diff --check: exit 0. The head commit SHA is
+// captured in the task handoff. Not run: full root typecheck, live environment,
+// real ancestry/CI/merge or parent SR-ACCEPT-001 external acceptance; synthetic
+// evidence is an offline preflight only. Broken shared node_modules symlinks
+// require direct existing .pnpm packages for offline checks.
 const version = "a".repeat(40);
 const taskVersion = "b".repeat(40);
 const mergedVersion = "c".repeat(40);
@@ -563,6 +585,123 @@ describe("SR-ACCEPT-001-DEV-3 authoritative itemized evidence preflight", () => 
         );
     }
     // Old 7f6992bbc: duplicate preceding the valid task left C001/R01 passed.
+  });
+  it("F10: explicit evidence placeholders are missing, not redacted references", () => {
+    for (const placeholder of [
+      "readiness-report",
+      "TBD",
+      "N/A",
+      "pending",
+      "not_applicable",
+    ]) {
+      const input = complete();
+      const task = input.tasks.find((t) => t.id === "SR-LIVE-PUSH-001")!;
+      task.acceptance_evidence!.partner_endpoint_receipt_and_durable_outbox_evidence!.evidence_ref =
+        placeholder;
+      for (const id of ["C023", "N10"])
+        expect(row(input, id).missing).toContain(
+          "task:SR-LIVE-PUSH-001:acceptance:partner_endpoint_receipt_and_durable_outbox_evidence:missing",
+        );
+      expect(reconcileEvidence(sources, input).passed).toBe(false);
+    }
+    for (const field of ["ci_run_url", "merge_evidence_ref"] as const) {
+      const input = complete();
+      input.tasks.find((t) => t.id === "SR-PUBLIC-001")![field] =
+        "not_applicable";
+      for (const id of ["C001", "R01"])
+        expect(row(input, id).missing).toContain(
+          `task:SR-PUBLIC-001:${field === "ci_run_url" ? "ci_missing_or_mismatch" : "merge_missing"}`,
+        );
+    }
+    for (const [id, field, value, diagnostic] of [
+      ["C003", "readback_ref", "not_applicable", "real_check_missing"],
+      ["R01", "evidence_ref", "pending", "real_check_missing"],
+      ["N10", "readback_ref", "N/A", "real_check_missing"],
+    ] as const) {
+      const input = complete();
+      const receipt = input.receipts.find((r) => r.subject_id === id)!;
+      receipt[field] = value;
+      expect(row(input, id).missing).toContain(
+        `receipt:${receipt.task_id}:${diagnostic}`,
+      );
+    }
+    // The complete fixture already passes with redacted:// references, and C126's
+    // source-backed exclusion plus C003's two-sided noncanonical case remain positive.
+  });
+  it("F11: null Git SHAs and historical audit are not versioned acceptance", () => {
+    for (const change of ["merge", "candidate"] as const) {
+      const input = complete();
+      const t = input.tasks.find((x) => x.id === "SR-PUBLIC-001")!;
+      if (change === "merge") t.merge_sha = "0".repeat(40);
+      else
+        t.candidate_sha =
+          t.reviewed_sha =
+          t.ci_sha =
+          t.merged_candidate_sha =
+            "0".repeat(40);
+      for (const id of ["C001", "R01"])
+        expect(row(input, id).missing).toContain(
+          `task:SR-PUBLIC-001:${change === "merge" ? "merge_missing" : "candidate_review_mismatch"}`,
+        );
+    }
+    const historical = JSON.parse(
+      fs.readFileSync(
+        path.join(
+          root,
+          "docs/04-uat/system-remediation-20260906/readiness.json",
+        ),
+        "utf8",
+      ),
+    ) as {
+      historical_audit_sha: string;
+    };
+    for (const value of [
+      "0".repeat(40),
+      historical.historical_audit_sha,
+      "not_applicable",
+    ]) {
+      const input = complete();
+      const altered = JSON.parse(
+        JSON.stringify(input).replaceAll(input.system_sha, value),
+      ) as Inputs;
+      const result = reconcileEvidence(sources, altered);
+      expect(result.invalid).toContain("system:invalid_sha");
+      expect(result.rows).toHaveLength(178);
+      expect(
+        result.rows.every((r) => r.missing.includes("system:invalid_sha")),
+      ).toBe(true);
+      expect(result.passed).toBe(false);
+    }
+    const individual = complete();
+    const receipt = individual.receipts.find((r) => r.subject_id === "N14")!;
+    Reflect.deleteProperty(receipt, "system_sha");
+    expect(row(individual, "N14").missing).toContain(
+      `receipt:${receipt.task_id}:version_mismatch`,
+    );
+    const push = individual.tasks.find((t) => t.id === "SR-LIVE-PUSH-001")!;
+    Reflect.deleteProperty(
+      push.acceptance_evidence!
+        .partner_endpoint_receipt_and_durable_outbox_evidence!,
+      "system_sha",
+    );
+    expect(row(individual, "C023").missing).toContain(
+      "task:SR-LIVE-PUSH-001:acceptance:partner_endpoint_receipt_and_durable_outbox_evidence:version_mismatch",
+    );
+    const absent = complete();
+    Reflect.deleteProperty(absent, "system_sha");
+    absent.receipts.forEach((r) => Reflect.deleteProperty(r, "system_sha"));
+    absent.tasks.forEach((t) =>
+      Object.values(t.acceptance_evidence ?? {}).forEach((e) =>
+        Reflect.deleteProperty(e, "system_sha"),
+      ),
+    );
+    const result = reconcileEvidence(sources, absent);
+    for (const id of ["C133", "N14"])
+      expect(result.rows.find((r) => r.id === id)!.missing).toContain(
+        "system:invalid_sha",
+      );
+    expect(result.passed).toBe(false);
+    // Distinct task candidate b*, merge c*, system a* remain a valid positive fixture.
   });
   it("F9: malformed declaration is local to its row; IAM markers remain legal", () => {
     const authority = structuredClone(sources);

@@ -94,6 +94,8 @@ export type Sources = {
   coverage: Coverage;
   /** Independently obtained current task projection; never derive from receipt snapshots or initial manifests. */
   taskAuthority: TaskAuthorityProjection;
+  /** Immutable audit boundary from source/README.md, never an input receipt. */
+  historicalAuditSha: string;
 };
 
 /** Caller supplies a fresh, read-only projection of canonical task records (including archived tasks).
@@ -106,16 +108,48 @@ export function loadSources(
   const base = path.join(root, "docs/04-uat/system-remediation-20260906");
   const read = (name: string) =>
     JSON.parse(fs.readFileSync(path.join(base, name), "utf8")) as unknown;
+  const auditSource = fs.readFileSync(
+    path.join(base, "source/README.md"),
+    "utf8",
+  );
+  const historicalAuditSha = auditSource.match(
+    /audit deployed SHA[：:]\s*([a-f0-9]{40})/i,
+  )?.[1];
+  if (!historicalAuditSha)
+    throw new Error("historical audit boundary missing from source/README.md");
   return {
     capabilities: read("source/capabilities.json") as Capability[],
     findings: read("source/findings.json") as Issue[],
     newGaps: read("source/new-gaps.json") as Issue[],
     coverage: read("coverage.json") as Coverage,
     taskAuthority,
+    historicalAuditSha,
   };
 }
 
 const sha = /^[a-f0-9]{40}$/;
+const validSha = (value: unknown): value is string =>
+  typeof value === "string" && sha.test(value) && value !== "0".repeat(40);
+// Only exact explicit markers are invalid: opaque redacted references remain valid.
+const placeholderRefs = new Set([
+  "todo",
+  "tbd",
+  "tba",
+  "pending",
+  "none",
+  "n/a",
+  "na",
+  "not_applicable",
+  "not applicable",
+  "readiness-report",
+  "unconfirmed",
+  "placeholder",
+  "待補",
+  "待定",
+  "待驗",
+]);
+const evidenceRef = (value: unknown): value is string =>
+  nonempty(value) && !placeholderRefs.has(value.trim().toLowerCase());
 // Match the orchestrator's known agents; reject nonstandard names rather than
 // treating unrecognized spellings/legacy aliases as distinct reviewers.
 const knownAgents = new Set([
@@ -142,7 +176,11 @@ const unique = (ids: readonly string[], label: string, invalid: string[]) => {
 /** Requires explicit receipts for *each* verification task, even without an implementation task. */
 export function reconcileEvidence(sources: Sources, input: Inputs): Result {
   const invalid: string[] = [];
-  if (!sha.test(input.system_sha)) invalid.push("system:invalid_sha");
+  const validSystem =
+    validSha(input.system_sha) &&
+    validSha(sources.historicalAuditSha) &&
+    input.system_sha !== sources.historicalAuditSha;
+  if (!validSystem) invalid.push("system:invalid_sha");
   const capIds = sources.capabilities.map((c) => c.ID);
   const issues = [...sources.findings, ...sources.newGaps];
   const issueIds = issues.map((i) => i.編號 ?? i.ID ?? "");
@@ -253,11 +291,13 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
         missing.push(`task:${id}:requirements_mismatch`);
       for (const key of required) {
         const evidence = t.acceptance_evidence?.[key];
-        if (!evidence || !nonempty(evidence.evidence_ref)) {
+        if (!evidence || !evidenceRef(evidence.evidence_ref)) {
           missing.push(`task:${id}:acceptance:${key}:missing`);
         } else if (
           evidence.task_candidate_sha !== t.candidate_sha ||
           evidence.merge_sha !== t.merge_sha ||
+          !validSystem ||
+          !validSha(evidence.system_sha) ||
           evidence.system_sha !== input.system_sha ||
           (key.endsWith("candidate_sha") &&
             evidence.evidence_ref !== input.system_sha)
@@ -274,23 +314,20 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
       )
         missing.push(`task:${id}:invalid_not_applicable`);
     } else {
-      if (
-        !sha.test(t.candidate_sha ?? "") ||
-        t.reviewed_sha !== t.candidate_sha
-      )
+      if (!validSha(t.candidate_sha) || t.reviewed_sha !== t.candidate_sha)
         missing.push(`task:${id}:candidate_review_mismatch`);
       if (
         t.ci_sha !== t.candidate_sha ||
         t.ci_status !== "success" ||
-        !nonempty(t.ci_run_url)
+        !evidenceRef(t.ci_run_url)
       )
         missing.push(`task:${id}:ci_missing_or_mismatch`);
       // A merge field is necessary but not an ancestry proof: the parent must check
       // Git history for the exact candidate before final acceptance.
       if (
-        !sha.test(t.merge_sha ?? "") ||
+        !validSha(t.merge_sha) ||
         t.merged_candidate_sha !== t.candidate_sha ||
-        !nonempty(t.merge_evidence_ref)
+        !evidenceRef(t.merge_evidence_ref)
       )
         missing.push(`task:${id}:merge_missing`);
     }
@@ -298,7 +335,7 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
   for (const cap of sources.capabilities) {
     const id = cap.ID;
     const cov = sources.coverage[id];
-    const missing: string[] = [];
+    const missing: string[] = validSystem ? [] : ["system:invalid_sha"];
     if (!cov) {
       rows.push({
         id,
@@ -306,7 +343,7 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
         implementation_tasks: [],
         verification_tasks: [],
         source_refs: [],
-        missing: ["coverage:missing"],
+        missing: [...missing, "coverage:missing"],
         passed: false,
       });
       continue;
@@ -377,11 +414,13 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
       }
       const t = taskMap.get(tid);
       if (
+        !validSystem ||
+        !validSha(r.system_sha) ||
         r.system_sha !== input.system_sha ||
         r.task_candidate_sha !== t?.candidate_sha
       )
         missing.push(`receipt:${tid}:version_mismatch`);
-      if (!nonempty(r.evidence_ref))
+      if (!evidenceRef(r.evidence_ref))
         missing.push(`receipt:${tid}:evidence_missing`);
       if (excluded) {
         if (
@@ -396,7 +435,7 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
         r.status !== "passed" ||
         !Number.isInteger(r.sample_count) ||
         r.sample_count < 1 ||
-        !nonempty(r.readback_ref)
+        !evidenceRef(r.readback_ref)
       ) {
         missing.push(`receipt:${tid}:real_check_missing`);
       }
@@ -415,7 +454,7 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
     const link = issueLinks.get(id)!;
     const impl = [...link.impl].sort();
     const verify = [...link.verify].sort();
-    const missing: string[] = [];
+    const missing: string[] = validSystem ? [] : ["system:invalid_sha"];
     if (!link.caps.size) missing.push("source:unlinked_issue");
     if (!verify.length) missing.push("verification:missing_tasks");
     for (const tid of new Set([...impl, ...verify])) taskMissing(tid, missing);
@@ -429,6 +468,8 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
         continue;
       }
       if (
+        !validSystem ||
+        !validSha(r.system_sha) ||
         r.system_sha !== input.system_sha ||
         r.task_candidate_sha !== taskMap.get(tid)?.candidate_sha
       )
@@ -437,8 +478,8 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
         r.status !== "passed" ||
         !Number.isInteger(r.sample_count) ||
         r.sample_count < 1 ||
-        !nonempty(r.evidence_ref) ||
-        !nonempty(r.readback_ref)
+        !evidenceRef(r.evidence_ref) ||
+        !evidenceRef(r.readback_ref)
       )
         missing.push(`receipt:${tid}:real_check_missing`);
     }
