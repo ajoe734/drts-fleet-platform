@@ -58,9 +58,11 @@ describe("ui-route-e2e partner booking", () => {
   it("collects the partner smoke and both surface projects at the hosted entry", async () => {
     expect(step.if).toBeUndefined();
     const commands = job.steps.flatMap((s) => s.run?.split("\n") ?? []);
-    expect(commands.filter((line) => line.includes(configFile))).toEqual([
-      `pnpm exec playwright test -c ${configFile}`,
-    ]);
+    expect(
+      commands.filter((line) =>
+        /partner-booking-surfaces|tenant-localization/.test(line),
+      ),
+    ).toEqual([`pnpm exec playwright test -c ${configFile}`]);
 
     // Playwright's collection API loads the real specs and applies project
     // filters. It never calls global setup, webServer or a test body.
@@ -219,20 +221,35 @@ describe("ui-route-e2e partner booking", () => {
       /^jq -e '([^']+)' (\S+)\s*$/,
     )!;
     expect(report).toEqual(["json", { outputFile }]);
-    const checkResults = (statuses: string[]) => {
-      const tests = statuses.map((status) => ({
-        projectName: localization,
-        results: [{ status }],
+    const checkResults = (statuses: string[], projectName = localization) => {
+      const specs = statuses.map((status, i) => ({
+        title: `smoke ${i}`,
+        tests: [{ projectName, results: [{ status }] }],
       }));
-      tests.push({ projectName: "outage", results: [{ status: "skipped" }] });
+      const suites = [
+        { title: "partner booking localization smoke", specs },
+        {
+          title: "partner map booking UI",
+          specs: [
+            {
+              title: "map",
+              tests: [
+                { projectName: "outage", results: [{ status: "skipped" }] },
+              ],
+            },
+          ],
+        },
+      ];
       return spawnSync("jq", ["-e", filter!], {
-        input: JSON.stringify({ suites: [{ specs: [{ tests }] }] }),
+        input: JSON.stringify({ suites: [{ suites }] }),
         timeout: 5_000,
       }).status;
     };
     const passed = Array<string>(6).fill("passed");
     expect(checkResults(passed)).toBe(0);
+    expect(checkResults(passed, "healthy")).toBe(1);
     expect(checkResults(passed.slice(1))).toBe(1);
     expect(checkResults([...passed.slice(1), "skipped"])).toBe(1);
+    expect(checkResults([...passed.slice(1), "failed"])).toBe(1);
   });
 });

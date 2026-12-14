@@ -1955,7 +1955,7 @@ jobs:
         run: pnpm --filter @drts/api build
       - name: Run deterministic 39-route UI suite
         env:
-          # Keep both map authorities and add a registry-backed site to the same partner run.
+          # Keep the map mock for healthy/outage and run localization on the seeded route API.
           PARTNER_BOOKING_ROUTE_REGISTRY: "1"
         run: |
           PGPASSWORD=postgres psql \
@@ -2156,8 +2156,11 @@ jobs:
       - name: Verify partner booking localization ran without skips
         run: |
           jq -e '
-            [.. | objects | .tests[]? | select(.projectName == "partner-booking-localization")]
-            | length >= 6 and all(.results[-1].status == "passed")
+            [.. | objects | select(.title == "partner booking localization smoke")
+             | .specs[] | .title as $title | .tests[]
+             | select(.projectName == "partner-booking-localization")
+             | {title: $title, status: .results[-1].status}]
+            | ., ((unique_by(.title) | length) >= 6 and all(.status == "passed"))
           ' .artifacts/partner-booking-results.json
       - name: Upload partner booking browser results
         if: always()
