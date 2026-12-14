@@ -21,6 +21,7 @@ const sources = {
 const samples = 160;
 const rate = 8000;
 const minMarkers = 6;
+const minFrameEnergy = samples * 500 ** 2;
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 
 function requireEvidence(condition, reason) {
@@ -123,9 +124,9 @@ function captureCount(log) {
   return Number.parseInt(counts[0], 10);
 }
 
-// Same 20 ms spectral test as audio.has_tone. A single forbidden frame
-// invalidates the control even though the caller needs three to interrupt.
-function hasTone(frame, hz, energy) {
+// At these exact 20 ms bins a real tone splits its energy equally between
+// positive and negative frequencies. audio.has_tone requires a 70% share.
+function hasTone(frame, hz, referenceEnergy) {
   let real = 0,
     imag = 0;
   for (const [i, value] of frame.entries()) {
@@ -133,7 +134,7 @@ function hasTone(frame, hz, energy) {
     real += value * Math.cos(phase);
     imag += value * Math.sin(phase);
   }
-  return real ** 2 + imag ** 2 >= 0.35 * samples * energy;
+  return real ** 2 + imag ** 2 >= 0.35 * samples * referenceEnergy;
 }
 
 function firstMarker(frame) {
@@ -143,9 +144,18 @@ function firstMarker(frame) {
     requireEvidence(Math.abs(value) < 32000, "Clipped audio frame");
     energy += value * value;
   }
-  if (energy <= samples * 500 ** 2) return 0;
-  requireEvidence(!hasTone(frame, 700, energy), "Unexpected second caller WAV");
-  requireEvidence(!hasTone(frame, 950, energy), "Unexpected return marker");
+  if (energy <= minFrameEnergy) return 0;
+  // A forbidden tone need only reach the weakest qualifying marker power.
+  // Other tones in a mix must not raise that threshold. Only the positive
+  // first-marker count requires dominance over the entire frame.
+  requireEvidence(
+    !hasTone(frame, 700, minFrameEnergy),
+    "Unexpected second caller WAV",
+  );
+  requireEvidence(
+    !hasTone(frame, 950, minFrameEnergy),
+    "Unexpected return marker",
+  );
   return Number(hasTone(frame, 450, energy));
 }
 
