@@ -1137,8 +1137,16 @@ def _current_commit(path: Path) -> str | None:
 
 
 def _worktree_is_dirty(path: Path) -> bool:
-    result = _git_capture(path, ["status", "--porcelain"])
-    return result.returncode != 0 or bool((result.stdout or "").strip())
+    # Both filenames and warnings can contain arbitrary bytes. Git can also
+    # exit zero with only a warning when it cannot read a directory.
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all"],
+            cwd=path, capture_output=True, timeout=30.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return result.returncode != 0 or bool(result.stdout or result.stderr)
 
 
 def _reusable_review_worktree(path: Path, commit: str) -> bool:
