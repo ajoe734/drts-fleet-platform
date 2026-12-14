@@ -9,7 +9,8 @@ Required Acceptance Key: `existing_driver_eas_hosted_readback_and_signed_artifac
 **Controlled evidence.** The historical workflow and findings below predate
 [PD-01](../../../support/unblock/NATIVE-SIGNED-BUILD-READBACK-20261123/NATIVE-SIGNED-BUILD-READBACK-20261123-UNBLOCK-PLANNING-DECISION.md).
 Keep new build IDs, lookup inputs, logs and original receipts private. See
-[the offline public index](#5-offline-public-index) for the selected Driver pair.
+[the offline public index](#5-offline-public-index) for the selected Driver pair
+and [the CLI output contract](#7-cli-output-contract) for the limits of log protection.
 
 ## 1. Purpose and Scope
 
@@ -148,8 +149,8 @@ provides no bytes to index.
 
 After merge, the release operator for `NATIVE-SIGNED-BUILD-READBACK-20261123`
 must still verify private input, transport, logs, retention and access controls
-before any official exact-ID readback. The existing guard prints IDs and the
-workflow uploads the original receipt. This module leaves both unchanged.
+before any official exact-ID readback. The [guard output](#7-cli-output-contract)
+omits IDs. The workflow still receives the inputs and uploads the original receipt.
 Keep the exact-ID mapping, originals and failures under those controls. Only
 the index may be referenced publicly after that review.
 
@@ -188,3 +189,137 @@ timeout 60s pnpm exec eslint "$dir/public-receipt-index.cjs" "$tests/public-rece
 timeout 30s pnpm exec prettier --check "$dir/public-receipt-index.cjs" "$tests/public-receipt-index.test.ts" "$dir/README.md"
 timeout 30s git diff --check 8594f3ffb HEAD
 ```
+
+## 6. Controlled PD-01 binding check
+
+After `NATIVE-SIGNED-BUILD-READBACK-20261123-DEV-2` merges, the owner of
+`NATIVE-SIGNED-BUILD-READBACK-20261123` can cite the merged verifier revision
+in the next report. Use [verifyControlledReceiptBinding](controlled-receipt-binding.cjs)
+at PD-01 step 6, inside the authorized evidence review, before referencing the
+§5 index. The verifier runs entirely in memory. It performs no lookup, file
+access or environment reads.
+
+1. Obtain the two distinct lowercase build UUIDs from the controlled platform
+   mapping and the full lowercase checkout SHA from the independently reviewed
+   lookup revision containing the inspector fix. Never infer them from the
+   receipt. The build source stays pinned to
+   `fe90a5812bbf9ee3f2c31f1f0c35b674d5fcf2b2`. Using it as the lookup checkout
+   SHA is rejected.
+2. Supply the original `writeReceipt` Buffer and the previously retained §5
+   index object. Recreating both inputs from a replacement defeats the
+   comparison. The verifier regenerates the entire index, including its
+   byte-for-byte SHA-256 reference and both platform artifact checks.
+3. Pass the private expectations in memory. Keep them, the original and any
+   failures within the controlled route. Never log the inputs.
+
+```js
+const {
+  verifyControlledReceiptBinding,
+} = require("./controlled-receipt-binding.cjs");
+const result = verifyControlledReceiptBinding(receiptBytes, retainedIndex, {
+  androidBuildId,
+  iosBuildId,
+  reviewedHeadSha,
+});
+```
+
+`binding_matched` means the indexed pair agrees with those inputs. Each row's
+`id` and observed `metadataComparison.id` must match its platform. The receipt's
+`checkedOutHeadSha` and each observed `metadataComparison.sourceRevision.checkedOutHeadSha`
+must match the execution SHA. Both downstream cards must list Android then iOS, use the producer's exact
+acceptance keys and agree with the observed and signed states. The live card
+must leave all physical-device gates open. Even a queued build can count as
+observed in `lookupExistingBuilds`.
+
+Stop on `blocked` or any exception. Results contain only `status`, a fixed
+`reason` (null on match), `controlledReceiptSha256` and the two platform/status
+rows. The rows preserve §5 failure categories. Exceptions use the §5 codes,
+`INVALID_EXPECTATIONS` or `PUBLIC_INDEX_MISMATCH`. Neither a match nor a digest
+authenticates the caller, the retained index or the hosted execution. The
+authorized private route, official signed artifact checks and all original
+acceptance gates in §5 remain outstanding. No workflow or permission changes
+are part of this check.
+
+### Controlled verification evidence (§0.7)
+
+Base `334b8d092` contains #3902. The [synthetic tests](../../../tests/unit/native-existing-builds/controlled-receipt-binding.test.ts)
+call the real producer with simulated Git, EAS, download and inspection results.
+Code and tests at `5ca4f6ea4` passed all 77 tests (26 new), strict scoped
+typechecking and ESLint, each with exit 0. The canonical workspace stores
+the local logs under `.local/native-signed-build-readback-20261123-dev-2/`.
+
+| Check                                | Evidence                                                                                                                                                                                                                                                           | Limit                                                                                                    |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| Pair, execution and downstream cards | The §5 index alone still returns `pair_indexed` for a coordinated ID swap. `checkRows` and `checkBindings` block it, missing or repeated IDs, checkout drift, false summaries and conflicting keys, targets or gates.                                              | The caller supplies the independent mapping and review evidence.                                         |
+| Source, artifacts and failures       | `createPublicReceiptIndex` rejects source, platform and digest changes. Missing rows, denied or skipped lookups, cancellations, errors and pending builds stay blocked.                                                                                            | No official EAS or device results.                                                                       |
+| Private errors and exact bytes       | The targeted tests below failed with exit 1 at `8ebd2264e` (caller exception escaped) and `20c237ff1` (Buffer conversion used the old bytes). Fixed errors and a direct byte copy pass both. Changing a private field or dropping a newline also fails comparison. | See `8ebd2264e-input-error-probe.log` and `20c237ff1-buffer-probe.log`. Only synthetic inputs were used. |
+| Candidate                            | Repeat the scoped checks below. The handoff identifies the full SHA and its `<candidate-sha>.log`.                                                                                                                                                                 | Gemini review, hosted CI and merge are tracked separately for that SHA.                                  |
+
+From the repository root in Bash, the first two commands after setup isolate
+the regressions. The remaining commands cover both modules.
+
+```bash
+dir=operations/verification/native-existing-builds
+tests=tests/unit/native-existing-builds
+modules=("$dir/public-receipt-index.cjs" "$dir/controlled-receipt-binding.cjs")
+cases=("$tests/public-receipt-index.test.ts" "$tests/controlled-receipt-binding.test.ts")
+timeout 90s pnpm exec vitest run "$tests/controlled-receipt-binding.test.ts" -t "does not forward"
+timeout 90s pnpm exec vitest run "$tests/controlled-receipt-binding.test.ts" -t "actual Buffer"
+timeout 180s pnpm exec vitest run "$tests/"
+timeout 90s pnpm exec tsc --noEmit --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes --target ES2022 --module preserve --moduleResolution bundler --types node --allowJs --checkJs "${modules[@]}" "$tests"/*.test.ts
+timeout 60s pnpm exec eslint "${modules[@]}" "${cases[@]}" --max-warnings=0
+timeout 30s pnpm exec prettier --check "${modules[@]}" "${cases[@]}" "$dir/README.md"
+timeout 30s git diff --check 334b8d092 HEAD
+```
+
+## 7. CLI output contract
+
+The [Driver workflow](../../../.github/workflows/build-driver-ios.yml) runs
+`lookup.cjs guard` as a separate step. It checks the exit status and never
+parses stdout. On success [main](lookup.cjs) exits 0, leaves stderr empty and
+writes exactly one line. The mode is validated by `guardConfig`. The version
+is the pinned EAS CLI version. The guard never runs EAS.
+
+```text
+{"phase":"guard","result":"pass","mode":"lookup-existing","cliVersion":"21.4.0"}
+```
+
+On rejection or an unexpected exception the CLI exits 1 with empty stdout
+and one fixed `LOOKUP_FAILED` diagnostic on stderr. The separate `lookup`
+step validates the environment again. A blocked or incomplete lookup writes
+its controlled receipt, reports only the status and a fixed message on stderr,
+then exits 1. The receipt retains both build IDs, project identity, source and
+checkout SHAs, and downstream bindings for §§5–6.
+
+### Offline verification and handoff (§0.7)
+
+`NATIVE-SIGNED-BUILD-READBACK-20261123-DEV-3` started from `origin/dev`
+`9f7baa950a06f45516ee5b8f0f6927b25d51b702` with #3805, #3902 and #3915.
+The [CLI tests](../../../tests/unit/native-existing-builds/lookup.test.ts)
+spawn Node with a synthetic environment and the repository's pinned project
+constant. An isolated PATH excludes Git and npx so the checkout falls back
+to a synthetic SHA and no external lookup can run.
+
+| Check                        | Base → code at `ca6a84c7d`                                                                                                                                                            | Evidence and limits                                                                                                                                            |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Successful guard             | The probe found the project ID, both build IDs and both SHAs in stdout (probe exit 1). No input matched either stream after the change (probe exit 0). The guard exited 0 both times. | Exact stdout and stderr assertions exclude extra lines and fields.                                                                                             |
+| Failure and private original | The CLI forwarded exception codes and printed the absolute receipt path on incomplete lookup. It now withholds both. All 10 new cases failed at base and passed after repair.         | Invalid inputs and a filesystem error still exit 1. The test reads the file from `writeReceipt` and checks IDs, SHAs and both target lists.                    |
+| Callers and regression       | Repository search found no consumer of guard JSON. The workflow, permissions, `guardConfig`, receipt producer, inspector, index and binding checks are unchanged.                     | 113 Vitest cases and 3 workflow timeout tests passed. Scoped typecheck, lint, formatting and diff checks exited 0. Signed fixtures cover parser behavior only. |
+
+Repeat the checks from the repository root with Node 22.23.2 and pnpm 10.33.0.
+The canonical workspace keeps commands and exit codes under
+`.local/native-signed-build-readback-20261123-dev-3/` in `base-and-callers.log`,
+`<sha>-probe.log`, `<sha>-cli.log` and `<candidate-sha>.log`.
+
+```bash
+tests=tests/unit/native-existing-builds
+timeout 90s pnpm exec vitest run "$tests/lookup.test.ts" -t "lookup.cjs CLI output"
+timeout 180s pnpm exec vitest run "$tests/" tests/unit/driver-native-build/driver-native-build.test.ts tests/unit/driver-native-production-order-api/driver-native-production-order-api.test.ts --maxWorkers=3
+timeout 30s python3 -B -m unittest tools/ci/test_workflow_timeouts.py
+```
+
+After Gemini review and CI on the same candidate, cite the **merge SHA** and
+offline results in the next `NATIVE-SIGNED-BUILD-READBACK-20261123` report
+under PD-01 step 5. Dispatch inputs, runner logs, artifact paths, access and
+retention still require independent verification. No hosted readback was run.
+The original acceptance remains blocked, including the step 6 signed evidence.

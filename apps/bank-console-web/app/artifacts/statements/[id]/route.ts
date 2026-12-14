@@ -8,6 +8,7 @@ import {
 } from "@/lib/session";
 import { loadBankStatementsData } from "@/lib/bank-dev-read-models";
 import { bankApiFetchRaw } from "@/lib/server-bank-api";
+import { createPdfSignatureHeaders } from "../../artifact-crypto";
 
 const FORWARDED_SIGNATURE_HEADERS = [
   "x-drts-artifact-id",
@@ -446,7 +447,7 @@ export async function GET(
     }
 
     const upstreamContentType = upstream.headers.get("content-type") ?? "";
-    const bytes = new Uint8Array(await upstream.arrayBuffer());
+    const bytes = Buffer.from(await upstream.arrayBuffer());
     if (
       !upstreamContentType.toLowerCase().includes("application/pdf") ||
       !isPdfBytes(bytes)
@@ -494,6 +495,9 @@ export async function GET(
       "Content-Length": String(bytes.byteLength),
       "Cache-Control": "private, no-store",
       "X-Content-Type-Options": "nosniff",
+      // The validated X-DRTS-Artifact-Sha256 covers these same bytes. The
+      // download HMAC and statement data hash keep their own headers below.
+      ...createPdfSignatureHeaders(bytes),
     });
 
     for (const headerName of FORWARDED_SIGNATURE_HEADERS) {

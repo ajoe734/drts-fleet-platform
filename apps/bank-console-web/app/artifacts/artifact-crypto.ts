@@ -1,5 +1,6 @@
 import {
   createHash,
+  createPrivateKey,
   sign,
   verify,
   constants,
@@ -130,8 +131,12 @@ export function signPayloadBytes(
   const buf = typeof payload === "string" ? Buffer.from(payload, "utf-8") : payload;
 
   try {
+    const key = createPrivateKey(activeConfig.privateKeyPem);
+    if (key.asymmetricKeyType !== "rsa") {
+      throw new Error("Expected an RSA signing key");
+    }
     const signatureBuffer = sign("sha256", buf, {
-      key: activeConfig.privateKeyPem,
+      key,
       padding: constants.RSA_PKCS1_PADDING,
     });
 
@@ -151,6 +156,22 @@ export function signPayloadBytes(
       signature: `(SIGNING_FAILED: ${message})`,
     };
   }
+}
+
+/** Detached signature over the complete PDF. Never forward signer errors or keys. */
+export function createPdfSignatureHeaders(bytes: Buffer): Record<string, string> {
+  const result = signPayloadBytes(bytes);
+  const signed =
+    result.status === "SIGNED" &&
+    result.keyId !== "NONE" &&
+    /^[A-Za-z0-9._:/@-]+$/.test(result.keyId);
+  return {
+    "X-DRTS-PDF-Signature-Version": "1",
+    "X-DRTS-PDF-Signature-Status": signed ? "SIGNED" : "UNSIGNED",
+    "X-DRTS-PDF-Signature-Algorithm": signed ? result.algorithm : "NONE",
+    "X-DRTS-PDF-Signature-Key-Id": signed ? result.keyId : "NONE",
+    ...(signed ? { "X-DRTS-PDF-Signature": result.signature } : {}),
+  };
 }
 
 /**
