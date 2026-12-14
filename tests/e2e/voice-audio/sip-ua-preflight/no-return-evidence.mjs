@@ -486,8 +486,11 @@ function rtcpReport(packet, sender, peer, count) {
   );
   if (sr) {
     const packets = packet.readUInt32BE(20);
+    // PJSUA2 compares TX packets with its cached SR (initially zero).
+    // Without new transmissions it builds an RR instead.
+    const previous = sender.sent ?? 0;
     requireEvidence(
-      packets >= (sender.sent ?? 0) &&
+      (sender.isCaller ? packets > previous : packets >= previous) &&
         packets <= sender.rtp.packets &&
         (packets > 0 || !sender.rtp.packets) &&
         packet.readUInt32BE(24) === packets * samples,
@@ -540,11 +543,22 @@ function rtcpMetadata(packet, count) {
   );
 }
 
-// pjsua_aud_channel_stop sends BYE, then pjmedia_stream_destroy sends
+function sameReception(previous, current) {
+  // SSRC, loss, sequence, jitter and last SR must agree. Only the delay
+  // since an actual last SR can advance between the two calls.
+  return (
+    current.equals(previous) ||
+    (current.readUInt32BE(16) !== 0 &&
+      current.subarray(0, 20).equals(previous.subarray(0, 20)) &&
+      current.readUInt32BE(20) > previous.readUInt32BE(20))
+  );
+}
+
+// pjsua_aud_stop_stream sends BYE, then pjmedia_stream_destroy sends
 // another. Both contain a report, the same CNAME and a reasonless BYE.
 // With no intervening sends the second report must be RR, never SR.
 function rtcpBye(sender, report, sdes, bye) {
-  const complete =
+  const pjmediaBye =
     sender.isCaller &&
     report?.[0] === 0x81 &&
     sdes?.[8] === 1 &&
@@ -554,20 +568,16 @@ function rtcpBye(sender, report, sdes, bye) {
   const block = report?.subarray(-24);
   if (sender.bye) {
     const stop = sender.stop;
-    // The delay since the last SR can advance between the two calls.
     requireEvidence(
-      complete &&
+      pjmediaBye &&
         stop &&
         report[1] === 201 &&
         sdes.equals(stop.sdes) &&
-        block.subarray(0, 20).equals(stop.block.subarray(0, 20)) &&
-        (block.readUInt32BE(16)
-          ? block.readUInt32BE(20) >= stop.block.readUInt32BE(20)
-          : block.readUInt32BE(20) === stop.block.readUInt32BE(20)),
+        sameReception(stop.block, block),
       "Unexpected RTCP after BYE",
     );
     sender.stop = undefined;
-  } else if (complete) {
+  } else if (pjmediaBye) {
     requireEvidence(
       report[1] === 201 || sender.sent === sender.rtp.packets,
       "Inconsistent final RTCP sender counts",
