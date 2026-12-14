@@ -341,6 +341,15 @@ def _worktree_changed_paths_for_archive(worktree: Path) -> dict[str, bool]:
     return paths
 
 
+def _staged_archive_state(worktree: Path) -> bytes:
+    # Include modes and full object IDs so staging different bytes at the
+    # same path is visible without reading a second copy of the patch.
+    return subprocess.check_output(
+        ["git", "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"],
+        cwd=worktree, stderr=subprocess.PIPE, timeout=30.0,
+    )
+
+
 def _resolve_archive_path(path: Path) -> Path:
     # Strict resolution reports link loops even on versions of pathlib that
     # otherwise return an unresolved path. Older versions raise RuntimeError.
@@ -403,6 +412,11 @@ def _matches_archived_entry(worktree_root: Path, files_root: Path, entry: dict[s
 
 def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[str, Any]) -> list[str]:
     warnings: list[str] = []
+    # Classify before either patch. A later git add must never turn a
+    # required copy into an optional one. Check the index across the listing
+    # too, since an add can race the very first ls-files.
+    staged = _staged_archive_state(worktree)
+    paths = _worktree_changed_paths_for_archive(worktree)
     snapshots = (
         (["status", "--short", "--branch", "--untracked-files=all"], "git-status.txt"),
         (["diff", "--binary", "--full-index"], "git-diff.patch"),
@@ -437,7 +451,6 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
     files_root = archive_dir / "files"
 
     worktree_root = _resolve_archive_path(worktree)
-    paths = _worktree_changed_paths_for_archive(worktree)
     for rel_path in paths:
         source = worktree / rel_path
         # Check the parent first so a leaf symlink is archived as a link.
@@ -516,6 +529,8 @@ def _write_worktree_archive(worktree: Path, archive_dir: Path, settings: dict[st
     # Symlink targets are recoverable only from this file.
     if manifest_path.read_text(encoding="utf-8") != manifest_text:
         return ["manifest.json differs from the recorded archive"]
+    if _staged_archive_state(worktree) != staged:
+        return ["Git index changed during archive"]
     return warnings
 
 
