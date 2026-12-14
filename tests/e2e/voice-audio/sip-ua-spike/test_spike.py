@@ -25,6 +25,7 @@ from comparison_inputs import (
     DEFAULT_BARESIP_MODULE_PATH, SAMPLES, SIPP_CONTROL_PORT, generate_comparison_inputs,
     parse_and_validate_baresip_config, parse_and_validate_sipp_xml, validate_comparison_bundle,
 )
+import comparison_results
 import verify_capture
 from verify_capture import (
     ELF_MAGIC, FIELDS, MANIFEST_MEMBER, PINNED_PBX_PACKAGE, REQUIRED_TIMING_MODULE,
@@ -33,6 +34,12 @@ from verify_capture import (
 )
 
 CALL_ID = sha256(b"test-dialog")
+BARESIP_DIALOG_ID = "test-dialog-baresip"
+BARESIP_CALL_ID = sha256(BARESIP_DIALOG_ID.encode())
+# Stand-ins for a hosted run's actual PCAP SHA-256 (comparison_results.main() computes this
+# from the real captured PCAP file); the two UAs' captures must come from distinct files.
+SIPP_PCAP_SHA256 = sha256(b"sipp-pcap-fixture")
+BARESIP_PCAP_SHA256 = sha256(b"baresip-pcap-fixture")
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SPIKE_DIR = Path(__file__).resolve().parent
 INPUTS_LOCK_PATH = REPO_ROOT / "operations/verification/voice-pbx-release-build/inputs.lock.json"
@@ -47,10 +54,10 @@ def row(time, src, dst, **fields):
     } | fields
 
 
-def sip(time, method, seq, status="", sdp=""):
+def sip(time, method, seq, status="", sdp="", dialog_id="test-dialog"):
     src, dst = (15060, 15061) if status else (15061, 15060)
     return row(time, src, dst, **{
-        "sip.Call-ID": "test-dialog", "sip.CSeq.method": method, "sip.CSeq.seq": seq,
+        "sip.Call-ID": dialog_id, "sip.CSeq.method": method, "sip.CSeq.seq": seq,
         "sip.Status-Code": status, "sdp.media.port": sdp,
         "sip.r-uri.user": "media-spike" if method == "INVITE" and not status else "",
     })
@@ -68,10 +75,12 @@ def stream(start, src, dst, tones):
     ]
 
 
-def trace():
+def trace(dialog_id="test-dialog"):
     rows = [
-        sip(0, "INVITE", "12", sdp="16000"), sip(0.04, "INVITE", "12", "200", "16012"),
-        sip(0.05, "ACK", "12"), sip(1.9, "BYE", "13"), sip(1.91, "BYE", "13", "200"),
+        sip(0, "INVITE", "12", sdp="16000", dialog_id=dialog_id),
+        sip(0.04, "INVITE", "12", "200", "16012", dialog_id=dialog_id),
+        sip(0.05, "ACK", "12", dialog_id=dialog_id), sip(1.9, "BYE", "13", dialog_id=dialog_id),
+        sip(1.91, "BYE", "13", "200", dialog_id=dialog_id),
     ]
     rows += stream(0.10, 16000, 16012, [FIRST_HZ] * 25 + [0] * 10 + [INTERRUPT_HZ] * 20)
     rows += stream(0.22, 16012, 16000, [RETURN_HZ] * 55)
@@ -682,6 +691,49 @@ class TraceTests(unittest.TestCase):
         rows += stream(0.22, 16012, 16000, [RETURN_HZ] * 10)
         with self.assertRaisesRegex(ValueError, "no sustained duplex"):
             validate_trace(sorted(rows, key=lambda row: float(row["frame.time_relative"])), CALL_ID)
+
+    def _late_return_trace(self, return_start, return_frames=32):
+        rows = [
+            sip(0, "INVITE", "12", sdp="16000"), sip(0.04, "INVITE", "12", "200", "16012"),
+            sip(0.05, "ACK", "12"), sip(1.50, "BYE", "13"), sip(1.51, "BYE", "13", "200"),
+        ]
+        rows += stream(0.10, 16000, 16012, [FIRST_HZ] * 30 + [INTERRUPT_HZ] * 30)
+        rows += stream(return_start, 16012, 16000, [RETURN_HZ] * return_frames)
+        return sorted(rows, key=lambda record: float(record["frame.time_relative"]))
+
+    def test_return_triggered_ordering_violation_is_rejected(self):
+        # The return leg (0.74s) starts after the caller's interruption segment begins
+        # (0.70s): a legitimate scheduled-playback timing, but not return-triggered.
+        rows = self._late_return_trace(0.74)
+        with self.assertRaisesRegex(ValueError, "return-driven interruption out of order"):
+            validate_trace(rows, CALL_ID)
+
+    def test_scheduled_mode_allows_late_return_with_sustained_overlap(self):
+        rows = self._late_return_trace(0.74)
+        sent, returned, report = validate_trace(rows, CALL_ID, require_return_triggered=False)
+        self.assertEqual(report["caller_to_pbx"]["packets"], 60)
+        self.assertEqual(report["pbx_to_caller"]["packets"], 32)
+        self.assertGreaterEqual(report["overlapping_return_packets"], 6)
+
+    def test_scheduled_mode_still_rejects_missing_duplex_overlap(self):
+        # The return leg finishes well before the caller's interruption segment starts
+        # (0.70s): a timed playback is still required to show real bidirectional overlap.
+        rows = self._late_return_trace(0.12, return_frames=20)
+        with self.assertRaisesRegex(ValueError, "no sustained duplex"):
+            validate_trace(rows, CALL_ID, require_return_triggered=False)
+
+    def test_caller_segment_order_violation_is_rejected_regardless_of_mode(self):
+        rows = [
+            sip(0, "INVITE", "12", sdp="16000"), sip(0.04, "INVITE", "12", "200", "16012"),
+            sip(0.05, "ACK", "12"), sip(1.9, "BYE", "13"), sip(1.91, "BYE", "13", "200"),
+        ]
+        rows += stream(0.10, 16000, 16012, [INTERRUPT_HZ] * 25 + [0] * 10 + [FIRST_HZ] * 20)
+        rows += stream(0.22, 16012, 16000, [RETURN_HZ] * 55)
+        rows = sorted(rows, key=lambda record: float(record["frame.time_relative"]))
+        for require_return_triggered in (True, False):
+            with self.subTest(require_return_triggered=require_return_triggered):
+                with self.assertRaisesRegex(ValueError, "caller segments out of order"):
+                    validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
 
     def test_wire_evidence_also_requires_pbx_ingress_wav(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
@@ -2159,3 +2211,403 @@ class ComparisonInputsTests(unittest.TestCase):
             )
             self.assertEqual(tampered_cli.returncode, 1, tampered_cli.stdout + tampered_cli.stderr)
             self.assertIn("exactly 1 baresip loopback account", tampered_cli.stderr)
+
+
+class ComparisonResultsTests(unittest.TestCase):
+    """Offline post-run SIPp/baresip comparison evidence checks sharing verify_capture's parsing path."""
+
+    def _short_tmpdir(self):
+        return tempfile.TemporaryDirectory(prefix="drts-sip-cmp-result-")
+
+    def _bundle_and_manifest(self, directory):
+        out = Path(directory) / "bundle"
+        generate_comparison_inputs(out)
+        manifest = json.loads((out / "comparison-manifest.json").read_text(encoding="utf-8"))
+        return out, manifest
+
+    def _valid_report(self, manifest, ua_key, *, candidate_sha="a" * 40, call_id_sha256=None, pcap_sha256=None):
+        # call_id_sha256/pcap_sha256 default per ua_key (not a single shared default): a
+        # caller that overrides only one UA's identifiers via ``_captures`` below must not
+        # silently get the other UA's defaults baked into an unrelated report.
+        if call_id_sha256 is None:
+            call_id_sha256 = CALL_ID if ua_key == "sipp" else BARESIP_CALL_ID
+        if pcap_sha256 is None:
+            pcap_sha256 = SIPP_PCAP_SHA256 if ua_key == "sipp" else BARESIP_PCAP_SHA256
+        section = manifest[ua_key]
+        return {field: section[field] for field in comparison_results.RUN_REPORT_MANIFEST_FIELDS} | {
+            "candidate_sha": candidate_sha, "call_id_sha256": call_id_sha256, "pcap_sha256": pcap_sha256,
+        }
+
+    def _captures(
+        self,
+        directory,
+        manifest,
+        *,
+        sipp_rows=None,
+        baresip_rows=None,
+        sipp_call_id=None,
+        baresip_call_id=None,
+        sipp_pcap_sha256=None,
+        baresip_pcap_sha256=None,
+        sipp_report=None,
+        baresip_report=None,
+        candidate_sha="a" * 40,
+    ):
+        # SIPp and baresip are two independent calls against the PBX; the default
+        # fixtures use two distinct dialogs (Call-IDs) and distinct synthetic PCAP
+        # identifiers so a normal passing comparison never relies on a single reused
+        # capture being counted for both UAs.
+        sipp_dir = Path(tempfile.mkdtemp(dir=directory, prefix="sipp-capture-"))
+        baresip_dir = Path(tempfile.mkdtemp(dir=directory, prefix="baresip-capture-"))
+        sipp_call_id_sha256 = CALL_ID if sipp_call_id is None else sipp_call_id
+        baresip_call_id_sha256 = BARESIP_CALL_ID if baresip_call_id is None else baresip_call_id
+        sipp_pcap = SIPP_PCAP_SHA256 if sipp_pcap_sha256 is None else sipp_pcap_sha256
+        baresip_pcap = BARESIP_PCAP_SHA256 if baresip_pcap_sha256 is None else baresip_pcap_sha256
+        return {
+            "sipp": {
+                "directory": sipp_dir,
+                "rows": trace() if sipp_rows is None else sipp_rows,
+                "call_id_sha256": sipp_call_id_sha256,
+                "pcap_sha256": sipp_pcap,
+                "report": (
+                    self._valid_report(
+                        manifest, "sipp", candidate_sha=candidate_sha,
+                        call_id_sha256=sipp_call_id_sha256, pcap_sha256=sipp_pcap,
+                    )
+                    if sipp_report is None else sipp_report
+                ),
+            },
+            "baresip": {
+                "directory": baresip_dir,
+                "rows": trace(BARESIP_DIALOG_ID) if baresip_rows is None else baresip_rows,
+                "call_id_sha256": baresip_call_id_sha256,
+                "pcap_sha256": baresip_pcap,
+                "report": (
+                    self._valid_report(
+                        manifest, "baresip", candidate_sha=candidate_sha,
+                        call_id_sha256=baresip_call_id_sha256, pcap_sha256=baresip_pcap,
+                    )
+                    if baresip_report is None else baresip_report
+                ),
+            },
+        }
+
+    def test_normal_duplex_comparison_passes_for_both_uas(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            captures = self._captures(directory, manifest)
+            result = comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+            self.assertEqual(result["evidence_class"], "sip_ua_comparison_result")
+            self.assertEqual(result["candidate_sha"], "a" * 40)
+            for ua_key in ("sipp", "baresip"):
+                section = result[ua_key]
+                self.assertEqual(section["ua"], ua_key)
+                self.assertEqual(section["version"], manifest[ua_key]["version"])
+                self.assertIs(section["return_triggered_interruption"], False)
+                self.assertIs(section["scheduled_playback_only"], True)
+                self.assertEqual(section["dynamic_barge_in_status"], "not_run")
+                self.assertEqual(section["fault_injection_status"], "not_run")
+                self.assertEqual(section["candidate_sha"], "a" * 40)
+                expected_call_id = CALL_ID if ua_key == "sipp" else BARESIP_CALL_ID
+                expected_pcap = SIPP_PCAP_SHA256 if ua_key == "sipp" else BARESIP_PCAP_SHA256
+                self.assertEqual(section["call_id_sha256"], expected_call_id)
+                self.assertEqual(section["pcap_sha256"], expected_pcap)
+                self.assertEqual(section["trace"]["call_id_sha256"], expected_call_id)
+                self.assertGreater(section["trace"]["overlapping_return_packets"], 6)
+                self.assertEqual(
+                    set(section["reconstructed_wav_sha256"]), {"caller-rtp.wav", "return-rtp.wav"},
+                )
+                self.assertNotEqual(
+                    section["reconstructed_wav_sha256"]["caller-rtp.wav"],
+                    section["reconstructed_wav_sha256"]["return-rtp.wav"],
+                )
+
+    def test_missing_return_audio_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            baresip_trace = trace(BARESIP_DIALOG_ID)
+            silent_rows = [row for row in baresip_trace if row["udp.srcport"] != "16012"]
+            for original in baresip_trace:
+                if original["udp.srcport"] == "16012":
+                    silent_rows.append(original | {"rtp.payload": pcm_to_ulaw(SILENCE).hex()})
+            silent_rows = sorted(silent_rows, key=lambda row: float(row["frame.time_relative"]))
+            captures = self._captures(directory, manifest, baresip_rows=silent_rows)
+            with self.assertRaisesRegex(EvidenceError, "missing synthetic WAV marker"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_missing_track_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            no_return_rows = [row for row in trace() if row["udp.srcport"] != "16012"]
+            captures = self._captures(directory, manifest, sipp_rows=no_return_rows)
+            with self.assertRaisesRegex(EvidenceError, "missing directional RTP"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_wrong_call_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            captures = self._captures(directory, manifest, sipp_call_id="unrelated hash")
+            with self.assertRaisesRegex(EvidenceError, "Call-ID"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_version_mismatch_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            baresip_report = self._valid_report(manifest, "baresip") | {"version": "4.13.0"}
+            captures = self._captures(directory, manifest, baresip_report=baresip_report)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "version"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_false_capability_claim_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+
+            sipp_report = self._valid_report(manifest, "sipp") | {"return_triggered_interruption": True}
+            captures = self._captures(directory, manifest, sipp_report=sipp_report)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "disagrees with pinned"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+            baresip_report = self._valid_report(manifest, "baresip") | {"dynamic_barge_in_status": "passed"}
+            captures = self._captures(directory, manifest, baresip_report=baresip_report)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "disagrees with pinned"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_fault_injection_passed_claim_is_rejected_for_both_uas(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+
+            sipp_report = self._valid_report(manifest, "sipp") | {"fault_injection_status": "passed"}
+            captures = self._captures(directory, manifest, sipp_report=sipp_report)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "disagrees with pinned"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+            baresip_report = self._valid_report(manifest, "baresip") | {"fault_injection_status": "passed"}
+            captures = self._captures(directory, manifest, baresip_report=baresip_report)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "disagrees with pinned"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_run_report_rejects_malformed_or_extra_keys(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            incomplete_report = {
+                key: value for key, value in self._valid_report(manifest, "sipp").items()
+                if key != "fault_injection_status"
+            }
+            captures = self._captures(directory, manifest, sipp_report=incomplete_report)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "keys mismatch"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_manifest_tampering_toward_false_capability_is_also_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            manifest_path = out / "comparison-manifest.json"
+            tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+            tampered["sipp"]["return_triggered_interruption"] = True
+            manifest_path.unlink()
+            manifest_path.write_text(json.dumps(tampered, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            captures = self._captures(
+                directory, manifest, sipp_report=self._valid_report(tampered, "sipp"),
+            )
+            with self.assertRaisesRegex(
+                comparison_results.ComparisonResultError, "return_triggered_interruption must be false",
+            ):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_tampered_manifest_contract_is_rejected(self):
+        mutations = {
+            "truncated_sipp_return_capture_wavs": lambda data: data["sipp"]["return_capture"].__setitem__(
+                "reconstructed_wavs", data["sipp"]["return_capture"]["reconstructed_wavs"][:-1],
+            ),
+            "missing_baresip_return_capture": lambda data: data["baresip"].pop("return_capture"),
+            "forged_official_driver_version": lambda data: data["official_spike_driver"].__setitem__(
+                "version", "0.0.0",
+            ),
+            "forged_fixture_profile_ptime": lambda data: data["fixture_profile"].__setitem__("ptime_ms", 40),
+            "forged_first_wav_sha256": lambda data: data["files"]["first_wav"].__setitem__("sha256", "0" * 64),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(case=label):
+                with self._short_tmpdir() as directory:
+                    out, manifest = self._bundle_and_manifest(directory)
+                    manifest_path = out / "comparison-manifest.json"
+                    tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    mutate(tampered)
+                    manifest_path.unlink()
+                    manifest_path.write_text(json.dumps(tampered, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                    # The existing pre-run validator independently confirms this mutation is a
+                    # genuine comparison-manifest.json contract violation, not a quirk of the
+                    # post-run-specific checks this module adds.
+                    with self.assertRaises(ComparisonInputError):
+                        validate_comparison_bundle(out)
+                    captures = self._captures(directory, tampered)
+                    with self.assertRaises(comparison_results.ComparisonResultError):
+                        comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_tampered_return_capture_and_source_audio_contract_is_rejected(self):
+        def _replace_first_wav_with_interrupt_bytes(out, data):
+            first_path = out / "audio" / "caller-first.wav"
+            interrupt_path = out / "audio" / "caller-interrupt.wav"
+            first_path.write_bytes(interrupt_path.read_bytes())
+            data["files"]["first_wav"]["bytes"] = first_path.stat().st_size
+            data["files"]["first_wav"]["sha256"] = file_sha256(first_path)
+
+        mutations = {
+            # ``set(capture.keys())`` only confirms ``ua_rx_dump`` is present as a key;
+            # it never checks that its value still points at the pinned capture path.
+            "null_baresip_ua_rx_dump": (
+                lambda out, data: data["baresip"]["return_capture"].__setitem__("ua_rx_dump", None)
+            ),
+            # ``list(x)`` on a dict yields its keys: rewriting reconstructed_wavs as an
+            # object keyed by the same two filenames (mapping each to a tampered value)
+            # would pass a shallow ``list(capture["reconstructed_wavs"]) == [...]`` check.
+            "sipp_reconstructed_wavs_rewritten_as_object": (
+                lambda out, data: data["sipp"]["return_capture"].__setitem__(
+                    "reconstructed_wavs", {"caller-rtp.wav": None, "return-rtp.wav": None},
+                )
+            ),
+            # A float pbx_rtp_port_range that is numerically equal to the pinned ints
+            # would pass a per-key ``type(actual) is type(expected)`` check applied only
+            # at the fixture_profile top level, since the mismatched types are nested
+            # inside the pbx_rtp_port_range list, not at that top level.
+            "fixture_profile_port_range_as_floats": (
+                lambda out, data: data["fixture_profile"].__setitem__(
+                    "pbx_rtp_port_range", [16010.0, 16019.0],
+                )
+            ),
+            "sipp_media_schedule_scheduled_playback_only_false": (
+                lambda out, data: data["sipp"]["media_schedule"].__setitem__("scheduled_playback_only", False)
+            ),
+            # The manifest's self-reported sha256 only proves internal consistency with
+            # the on-disk bytes, not that those bytes are the correct shared caller-first
+            # tone; swapping in caller-interrupt.wav's bytes and rehashing to match would
+            # pass a hash-only check.
+            "first_wav_bytes_replaced_by_interrupt_wav": _replace_first_wav_with_interrupt_bytes,
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(case=label):
+                with self._short_tmpdir() as directory:
+                    out, manifest = self._bundle_and_manifest(directory)
+                    manifest_path = out / "comparison-manifest.json"
+                    tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    mutate(out, tampered)
+                    manifest_path.unlink()
+                    manifest_path.write_text(json.dumps(tampered, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                    # The existing pre-run validator independently confirms this mutation is a
+                    # genuine comparison-manifest.json/audio-source contract violation, not a
+                    # quirk of the post-run-specific checks this module adds.
+                    with self.assertRaises(ComparisonInputError):
+                        validate_comparison_bundle(out)
+                    captures = self._captures(directory, tampered)
+                    with self.assertRaises(comparison_results.ComparisonResultError):
+                        comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_reused_capture_across_uas_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            # Same dialog, Call-ID, output directories, and reports for both UA keys: a
+            # single physical capture masquerading as two independent SIPp/baresip runs.
+            captures = self._captures(directory, manifest, baresip_rows=trace(), baresip_call_id=CALL_ID)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "reused capture"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_invalid_candidate_sha_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            captures = self._captures(directory, manifest)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "candidate_sha"):
+                comparison_results.compare_results(out, candidate_sha="not-a-sha", captures=captures)
+
+    def test_swapped_capture_identifiers_across_uas_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            captures = self._captures(directory, manifest)
+            # Only rows and call_id_sha256 cross over between UA keys; pcap_sha256,
+            # directory, and report stay put, as if a caller swapped which UA's signaling
+            # trace it attached to an otherwise-correct, unrelated capture. The existing
+            # same-Call-ID reused-capture guard does not fire here (the two swapped
+            # values still differ from each other); only the report's own declared
+            # call_id_sha256, which was not swapped, disagrees with its new capture.
+            swapped = {
+                "sipp": captures["sipp"] | {
+                    "rows": captures["baresip"]["rows"],
+                    "call_id_sha256": captures["baresip"]["call_id_sha256"],
+                },
+                "baresip": captures["baresip"] | {
+                    "rows": captures["sipp"]["rows"],
+                    "call_id_sha256": captures["sipp"]["call_id_sha256"],
+                },
+            }
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "call_id_sha256"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=swapped)
+
+    def test_swapped_pcap_identifier_across_uas_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            captures = self._captures(directory, manifest)
+            swapped = {
+                "sipp": captures["sipp"] | {"pcap_sha256": captures["baresip"]["pcap_sha256"]},
+                "baresip": captures["baresip"] | {"pcap_sha256": captures["sipp"]["pcap_sha256"]},
+            }
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "pcap_sha256"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=swapped)
+
+    def test_fully_swapped_captures_across_uas_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            captures = self._captures(directory, manifest)
+            # Rows, Call-ID, and PCAP identifier all cross over together, as a CLI
+            # invocation would if --sipp-pcap/--sipp-call-id and
+            # --baresip-pcap/--baresip-call-id were swapped while --sipp-report/
+            # --baresip-report stayed pointed at each UA's own real report. The swapped
+            # values stay mutually consistent with each other (and with the real SIP
+            # signaling in the swapped-in rows), so only the report binding catches this.
+            swapped = {
+                "sipp": captures["sipp"] | {
+                    "rows": captures["baresip"]["rows"],
+                    "call_id_sha256": captures["baresip"]["call_id_sha256"],
+                    "pcap_sha256": captures["baresip"]["pcap_sha256"],
+                },
+                "baresip": captures["baresip"] | {
+                    "rows": captures["sipp"]["rows"],
+                    "call_id_sha256": captures["sipp"]["call_id_sha256"],
+                    "pcap_sha256": captures["sipp"]["pcap_sha256"],
+                },
+            }
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "call_id_sha256"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=swapped)
+
+    def test_report_cannot_be_replayed_under_a_different_candidate_sha(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            # Valid-format but different from the candidate_sha baked into the reports by
+            # _captures()/_valid_report(): a validated capture replayed to mislabel an
+            # unrelated candidate, as opposed to test_invalid_candidate_sha_is_rejected's
+            # malformed-SHA case.
+            captures = self._captures(directory, manifest)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "candidate_sha"):
+                comparison_results.compare_results(out, candidate_sha="b" * 40, captures=captures)
+
+    def test_late_scheduled_return_is_accepted_only_for_timed_comparison(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            late_rows = [
+                sip(0, "INVITE", "12", sdp="16000", dialog_id=BARESIP_DIALOG_ID),
+                sip(0.04, "INVITE", "12", "200", "16012", dialog_id=BARESIP_DIALOG_ID),
+                sip(0.05, "ACK", "12", dialog_id=BARESIP_DIALOG_ID),
+                sip(1.50, "BYE", "13", dialog_id=BARESIP_DIALOG_ID),
+                sip(1.51, "BYE", "13", "200", dialog_id=BARESIP_DIALOG_ID),
+            ]
+            late_rows += stream(0.10, 16000, 16012, [FIRST_HZ] * 30 + [INTERRUPT_HZ] * 30)
+            late_rows += stream(0.74, 16012, 16000, [RETURN_HZ] * 32)
+            late_rows = sorted(late_rows, key=lambda record: float(record["frame.time_relative"]))
+
+            # The same rows fail the PJSUA2-strict return-triggered ordering directly.
+            with self.assertRaisesRegex(ValueError, "return-driven interruption out of order"):
+                validate_trace(late_rows, BARESIP_CALL_ID)
+
+            captures = self._captures(directory, manifest, baresip_rows=late_rows)
+            result = comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+            baresip_section = result["baresip"]
+            self.assertGreaterEqual(baresip_section["trace"]["overlapping_return_packets"], 6)
+            self.assertEqual(baresip_section["dynamic_barge_in_status"], "not_run")
+            self.assertEqual(baresip_section["fault_injection_status"], "not_run")
