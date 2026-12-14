@@ -1134,6 +1134,7 @@ export class VoiceConfirmationService {
               !binding ||
               binding.callId !== session.callId ||
               binding.lease !== session.leaseEpoch ||
+              binding.identityGrantRef !== proposal.identityGrantRef ||
               !input.authorizedOrderIds?.includes(binding.bookingRef) ||
               !(await hasRebookAccess(
                 this.repository,

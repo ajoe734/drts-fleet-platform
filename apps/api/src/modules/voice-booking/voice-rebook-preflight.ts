@@ -377,6 +377,7 @@ export function qualificationHash(result: {
 export interface RebookBinding {
   attemptRef: string;
   bookingRef: string;
+  identityGrantRef: string | null;
   originalVersion: number;
   originalStatus: OwnedOrderRecord["status"];
   originalHash: string;
@@ -439,6 +440,9 @@ export async function verifiedBinding(
       rebookSeal(p.authoritativeReadback, p.locationEvidenceRefs) ||
     b.attemptRef !== request.attemptRef ||
     b.bookingRef !== request.publicProjection.booking_ref ||
+    b.identityGrantRef !== p.identityGrantRef ||
+    (b.identityGrantRef !== null &&
+      (typeof b.identityGrantRef !== "string" || !b.identityGrantRef.trim())) ||
     b.originalHash !== request.publicProjection.original_hash ||
     !Number.isSafeInteger(b.originalVersion) ||
     b.originalVersion < 1 ||

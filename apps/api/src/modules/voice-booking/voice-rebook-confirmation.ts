@@ -3,6 +3,7 @@ import {
   type TrustedExecutionContext,
 } from "@drts/contracts";
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
+import { isSessionOriginOrderLink } from "./voice-booking-authorization.service";
 import type {
   VoiceBookingRepository,
   VoiceConfirmationRecord,
@@ -132,6 +133,7 @@ export async function hasRebookAccess(
       (g) =>
         g.voiceSessionId === sid &&
         g.purpose === "booking_access" &&
+        g.grantRef === binding.identityGrantRef &&
         g.revokedAt === null &&
         Date.parse(g.expiresAt) > Date.now() &&
         g.allowedResourceRefs.includes(bookingRef),
@@ -149,6 +151,7 @@ export async function hasRebookAccess(
         l.voiceSessionId === sid &&
         l.callId === callId &&
         l.resourceType === "order" &&
+        isSessionOriginOrderLink(l) &&
         l.resourceRef === bookingRef &&
         l.intentId !== cancellation?.intentId,
     )
@@ -158,6 +161,8 @@ export async function hasRebookAccess(
     if (
       intent.voiceSessionId !== sid ||
       intent.boundOrderId !== bookingRef ||
+      (intent.action !== "create_owned_order" &&
+        intent.action !== "create_booking") ||
       intent.operationRef === cancelOp
     )
       continue;

@@ -1682,6 +1682,22 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+    const authorization = await new VoiceBookingAuthorizationService(
+      repo,
+      this.domain?.ownedMobilityRepository,
+    ).resolveOrderMutationAuthorization({
+      voiceSessionId: sid,
+      resourceScopeId: context.claims.resourceScopeId,
+      orderId: bookingRef,
+    });
+    if (!authorization.authorized) {
+      return this.rejected(
+        "prepare_booking",
+        "RESOURCE_NOT_ACCESSIBLE",
+        "無法核對原單的換車授權。",
+        corr,
+      );
+    }
     const order = await this.domain?.ownedMobility
       ?.getOrderForRead(bookingRef)
       .catch(() => null);
@@ -1750,6 +1766,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const rebook: RebookBinding = {
       attemptRef: request.attemptRef,
       bookingRef,
+      identityGrantRef: authorization.grantRef,
       originalVersion: order.aggregateVersion,
       originalStatus: order.status,
       originalHash: originalConditions(order),
@@ -1787,6 +1804,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       resourceVersions: { [bookingRef]: request.resourceVersion! },
       payload: sealed,
       payloadHash: computePayloadHash(sealed),
+      identityGrantRef: rebook.identityGrantRef,
       policyVersion: result.bookingRequirements.policyVersion,
       locationEvidenceRefs: locations,
       authoritativeReadback: readback,
@@ -1830,6 +1848,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   private async prepareRebookCancellation(
     order: OwnedOrderRecord,
     request: RebookRequest,
+    grantRef: string | null,
     reason: string | undefined,
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
   ) {
@@ -1850,6 +1869,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       !replacement ||
       !b ||
       replacement.status !== "prepared" ||
+      grantRef !== b.identityGrantRef ||
       leaseEpoch !== b.lease ||
       b.originalHash !== originalConditions(order) ||
       b.bookingRef !== order.orderId ||
@@ -1915,6 +1935,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       payload,
       payloadHash: computePayloadHash(payload),
       policyVersion: `cancel-policy-v1:${order.runtimeProfileCode}`,
+      identityGrantRef: b.identityGrantRef,
       locationEvidenceRefs: [],
       amountMinor: terms.feeMinor,
       currency: "TWD",
@@ -2308,6 +2329,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return this.prepareRebookCancellation(
         order,
         request,
+        prepareAuth.authorized ? prepareAuth.grantRef : null,
         args.reason,
         context,
       );
