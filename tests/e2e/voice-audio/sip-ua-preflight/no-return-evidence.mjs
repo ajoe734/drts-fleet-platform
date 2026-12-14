@@ -540,12 +540,50 @@ function rtcpMetadata(packet, count) {
   );
 }
 
+// pjsua_aud_channel_stop sends BYE, then pjmedia_stream_destroy sends
+// another. Both contain a report, the same CNAME and a reasonless BYE.
+// With no intervening sends the second report must be RR, never SR.
+function rtcpBye(sender, report, sdes, bye) {
+  const complete =
+    sender.isCaller &&
+    report?.[0] === 0x81 &&
+    sdes?.[8] === 1 &&
+    sdes[9] > 0 &&
+    sdes[10 + sdes[9]] === 0 &&
+    bye.length === 8;
+  const block = report?.subarray(-24);
+  if (sender.bye) {
+    const stop = sender.stop;
+    // The delay since the last SR can advance between the two calls.
+    requireEvidence(
+      complete &&
+        stop &&
+        report[1] === 201 &&
+        sdes.equals(stop.sdes) &&
+        block.subarray(0, 20).equals(stop.block.subarray(0, 20)) &&
+        (block.readUInt32BE(16)
+          ? block.readUInt32BE(20) >= stop.block.readUInt32BE(20)
+          : block.readUInt32BE(20) === stop.block.readUInt32BE(20)),
+      "Unexpected RTCP after BYE",
+    );
+    sender.stop = undefined;
+  } else if (complete) {
+    requireEvidence(
+      report[1] === 201 || sender.sent === sender.rtp.packets,
+      "Inconsistent final RTCP sender counts",
+    );
+    sender.stop = { block, sdes };
+  }
+  sender.bye = true;
+}
+
 function rtcp(data, sender, peer) {
   requireEvidence(data.length >= 8, "Truncated RTCP datagram");
+  let report, sdes;
   for (let at = 0; at < data.length; ) {
     requireEvidence(
-      at + 8 <= data.length && (data[at] & 0xe0) === 0x80 && !sender.bye,
-      "Invalid RTCP header, padding or order",
+      at + 8 <= data.length && (data[at] & 0xe0) === 0x80,
+      "Invalid RTCP header or padding",
     );
     const length = (data.readUInt16BE(at + 2) + 1) * 4;
     requireEvidence(
@@ -560,16 +598,24 @@ function rtcp(data, sender, peer) {
     requireEvidence(sender.ssrc === ssrc, "Inconsistent RTCP SSRC");
     if (type === 200 || type === 201) {
       rtcpReport(packet, sender, peer, count);
+      requireEvidence(at === 0, "Unexpected RTCP report order");
+      report = packet;
     } else {
       requireEvidence(
-        (type === 202 && at > 0) || type === 203,
+        (type === 202 && report && !sdes) || type === 203,
         "Unexpected RTCP packet",
       );
       rtcpMetadata(packet, count);
-      if (type === 203) sender.bye = true;
+      if (type === 203) {
+        requireEvidence(at + length === data.length, "RTCP data after BYE");
+        rtcpBye(sender, report, sdes, packet);
+        return;
+      }
+      sdes = packet;
     }
     at += length;
   }
+  requireEvidence(!sender.bye, "Missing closing RTCP BYE");
 }
 
 function verifyTiming({ invite, answer, ack, bye, byeOk }, sent) {

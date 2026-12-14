@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { expect, test } from "vitest";
 
-const expectedTests = 56;
+const expectedTests = 69;
 // Match the standalone suite deadline, including all isolated CLI invocations.
 const suiteTimeoutMs = 30_000;
 
