@@ -213,6 +213,23 @@ export function domainSeam(verified: boolean) {
   const receipts = new Map<string, Record<string, unknown>>();
   const repository = {
     findSessionById: async () => ({ ...session }),
+    findResourceScopeById: async (
+      scopeId: string,
+    ): ReturnType<VoiceBookingRepository["findResourceScopeById"]> => {
+      if (scopeId !== session.resourceScopeId) return null;
+      return {
+        scopeId,
+        brandId: "synthetic-brand",
+        operatingUnitId: null,
+        runtimeMapping: {
+          runtimeProfileCode: "ordinary_taxi",
+          serviceProductCode: "taxi_realtime",
+        },
+        grantedBy: "synthetic-fixture",
+        status: "active",
+        version: 1,
+      };
+    },
     findResolvedLocationByRef: async (_sid: string, ref: string) =>
       locations.get(ref) ?? null,
     createOrGetTaskIntent: async (input: Record<string, unknown>) => {

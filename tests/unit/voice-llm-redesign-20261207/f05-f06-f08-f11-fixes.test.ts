@@ -12,6 +12,7 @@ import { ComplaintService } from "../../../apps/api/src/modules/complaint/compla
 import { applyVoiceBookingQualification } from "../../../apps/api/src/modules/owned-mobility/voice-booking-qualification";
 import { PaymentRefundService } from "../../../apps/api/src/modules/passenger-app/payment/payment-refund.service";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 
@@ -129,6 +130,57 @@ function makeOrder(
       policyVersion: "scope-v1",
       validationReference: "prop_init",
     },
+    bookingQualification: {
+      resourceScopeId: SCOPE_ID,
+      scopeVersion: 1,
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_realtime",
+      requestedAt: new Date().toISOString(),
+      timeZone: "Asia/Taipei",
+      timingMode: "on_demand",
+      pickup: {
+        rawText: "台北車站東三門",
+        selectedCandidateId: "cand_1",
+        entranceId: null,
+        address: {
+          address: "台北車站東三門",
+          lat: 25.0478,
+          lng: 121.5191,
+          resolvedAt: new Date().toISOString(),
+          coordinateSource: "provider_candidate",
+          geocodeConfidence: "exact",
+        },
+        resolutionVersion: "provider:now",
+        validUntil: new Date(Date.now() + 110_000).toISOString(),
+      },
+      dropoff: {
+        rawText: "台北市信義區市府路1號",
+        selectedCandidateId: "cand_2",
+        entranceId: null,
+        address: {
+          address: "台北市信義區市府路1號",
+          lat: 25.0375,
+          lng: 121.5637,
+          resolvedAt: new Date().toISOString(),
+          coordinateSource: "provider_candidate",
+          geocodeConfidence: "exact",
+        },
+        resolutionVersion: "provider:now",
+        validUntil: new Date(Date.now() + 110_000).toISOString(),
+      },
+      serviceArea: {
+        decision: "serviceable",
+        serviceProductType: "taxi_realtime",
+        evaluatedAt: new Date().toISOString(),
+        stops: [],
+        serviceAreaCodes: [],
+        geometryVersionRefs: [],
+        reasonCodes: [],
+        reasonMessages: [],
+      },
+      validUntil: new Date(Date.now() + 110_000).toISOString(),
+      validatedAt: new Date().toISOString(),
+    },
     ...overrides,
   };
 }
@@ -164,11 +216,17 @@ function makeHarness(options?: {
     [
       "loc_pickup_1",
       {
+        rawText: "台北車站東三門",
+        selectedCandidateId: "cand_1",
+        entranceId: null,
+        resolutionVersion: "provider:now",
+        validUntil: new Date(Date.now() + 110_000).toISOString(),
         address: {
           address: "台北車站東三門",
           normalizedAddress: "台北市中正區北平西路3號東三門",
           lat: 25.0478,
           lng: 121.5191,
+          resolvedAt: new Date().toISOString(),
           coordinateSource: "provider_candidate",
           geocodeConfidence: "exact",
         },
@@ -177,11 +235,17 @@ function makeHarness(options?: {
     [
       "loc_dropoff_1",
       {
+        rawText: "台北市信義區市府路1號",
+        selectedCandidateId: "cand_2",
+        entranceId: null,
+        resolutionVersion: "provider:now",
+        validUntil: new Date(Date.now() + 110_000).toISOString(),
         address: {
           address: "台北市信義區市府路1號",
           normalizedAddress: "台北市信義區市府路1號",
           lat: 25.0375,
           lng: 121.5637,
+          resolvedAt: new Date().toISOString(),
           coordinateSource: "provider_candidate",
           geocodeConfidence: "exact",
         },
@@ -195,9 +259,30 @@ function makeHarness(options?: {
       callId: CALL_ID,
       resourceScopeId: SCOPE_ID,
       leaseEpoch: 1,
+      controlOwner: "ai",
+      dialogState: "active",
+      sessionVersion: 1,
+      inputEpoch: 1,
+    })),
+    findResourceScopeById: vi.fn(async () => ({
+      scopeId: SCOPE_ID,
+      status: "active",
+      version: 1,
+      runtimeMapping: {
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_realtime",
+      },
     })),
     findResolvedLocationByRef: vi.fn(
       async (_sid: string, ref: string) => locations.get(ref) ?? null,
+    ),
+    findResolvedPickupByPointRef: vi.fn(async (_sid: string, ref: string) =>
+      ref === "pp_east3_gate"
+        ? {
+            ...locations.get("loc_pickup_1"),
+            pickupPlan: { pickupPointRef: ref },
+          }
+        : null,
     ),
     createOrGetTaskIntent: vi.fn(async (input: Record<string, unknown>) => {
       const key = `${input.voiceSessionId}:${input.operationRef}`;
@@ -255,6 +340,14 @@ function makeHarness(options?: {
     }),
   };
 
+  // VOICE-R03-QUALIFICATION-REQUALIFY-20261210: create_booking's dispatch
+  // follow-up enqueue now fails closed instead of silently skipping when
+  // `tx`/`commands` are unavailable, so this harness must provide a
+  // working transaction executor and command service (fixture capability
+  // only -- this does not relax any production assertion).
+  const fakeTx = { query: vi.fn(async () => ({ rows: [] })) };
+  const commandsService = { enqueue: vi.fn(async () => undefined) };
+
   const confirmation = {
     presentProposalConfirmation: vi.fn(
       async ({ proposalRef }: { proposalRef: string }) => {
@@ -282,7 +375,7 @@ function makeHarness(options?: {
         const confirmationId = `conf_${input.proposalRef}`;
         const executionResult =
           options?.invokeOnConfirmed !== false && input.onConfirmed
-            ? await input.onConfirmed({}, p, confirmationId)
+            ? await input.onConfirmed(fakeTx, p, confirmationId)
             : undefined;
         return {
           ok: true as const,
@@ -362,8 +455,10 @@ function makeHarness(options?: {
       } as never,
       contacts: {} as never,
       repository: repository as never,
-      drafts: {
-        areas: {
+      drafts: new VoiceBookingDraftService(
+        repository as never,
+        { resolve: vi.fn() } as never,
+        {
           evaluate: vi.fn((cmd: { serviceProductType: string }) => ({
             decision: "serviceable" as const,
             serviceProductType: cmd.serviceProductType,
@@ -395,10 +490,22 @@ function makeHarness(options?: {
             reasonCodes: [],
             reasonMessages: [],
           })),
-        },
-      } as never,
+        } as never,
+        {
+          prepareRuntimeProfileServiceProduct: vi.fn(async () => undefined),
+          getRuntimeServiceProductByType: vi.fn((type: string) => ({
+            active: true,
+            timing: type === "taxi_reservation" ? "reservation" : "realtime",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          })),
+          assertRuntimeProfileServiceProductActive: vi.fn(() => ({
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          })),
+        } as never,
+      ),
       confirmation: confirmation as never,
       credential: "cred-1",
+      commands: commandsService as never,
     },
     undefined,
     undefined,
@@ -768,8 +875,48 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
     expect(prepFail.outcome).toBe("rejected");
   });
 
-  it("F09: persists luggage/capabilities/pickup_point on change_booking, avoids claiming unknown cancel fee is free, and rejects drifted cancel commits", async () => {
+  it("F09: persists luggage/pickup_point on change_booking after requalification, rejects wheelchair/oversized requirement changes under the formal qualification core, avoids claiming unknown cancel fee is free, and rejects drifted cancel commits", async () => {
     const h = makeHarness();
+
+    // VOICE-R03-QUALIFICATION-REQUALIFY-20261210: change_booking now re-runs
+    // the same formal qualification core as create_booking
+    // (`qualifyResolved` -> `validateBookingRequirements`), which requires
+    // verified vehicle capability / human handling for wheelchair or
+    // oversized-luggage requests (SD §6.4) instead of silently persisting
+    // them -- previously change_booking bypassed this validation entirely
+    // and this exact request would have been accepted (old behavior).
+    const chgPrepUnsupported = await h.ports.executeToolCall(
+      {
+        name: "prepare_booking_change",
+        args: {
+          booking_ref: ORDER_ID,
+          changes: {
+            luggage_size: "oversized",
+            required_capabilities: ["wheelchair"],
+          },
+        },
+      },
+      h.ctx("prep_chg_unsupported"),
+    );
+    expect(chgPrepUnsupported.outcome).toBe("ok");
+    await expect(
+      h.ports.executeToolCall(
+        {
+          name: "respond_to_confirmation",
+          args: {
+            proposal_ref: String(chgPrepUnsupported.data.proposal_ref),
+            decision: "confirm",
+          },
+        },
+        h.ctx("exec_chg_unsupported"),
+      ),
+    ).rejects.toMatchObject({ code: "BOOKING_REQUIREMENTS_UNSUPPORTED" });
+    expect(h.orders.get(ORDER_ID)?.bookingRequirements?.luggageSize).toBe(
+      "standard",
+    );
+    expect(
+      h.orders.get(ORDER_ID)?.bookingRequirements?.requiredCapabilities,
+    ).toEqual([]);
 
     const chgPrep = await h.ports.executeToolCall(
       {
@@ -778,8 +925,6 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
           booking_ref: ORDER_ID,
           changes: {
             luggage_count: 2,
-            luggage_size: "oversized",
-            required_capabilities: ["wheelchair"],
             pickup_point_ref: "pp_east3_gate",
           },
         },
@@ -801,10 +946,6 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
     const updatedOrder = h.orders.get(ORDER_ID)!;
     expect(updatedOrder.luggageCount).toBe(2);
     expect(updatedOrder.bookingRequirements?.luggageCount).toBe(2);
-    expect(updatedOrder.bookingRequirements?.luggageSize).toBe("oversized");
-    expect(updatedOrder.bookingRequirements?.requiredCapabilities).toEqual([
-      "wheelchair",
-    ]);
     expect(updatedOrder.pickup.addressId).toBe("pp_east3_gate");
 
     // Cancel preview with undefined cancellationFeeMinor must NOT claim free

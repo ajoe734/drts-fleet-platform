@@ -58,19 +58,42 @@ def open_blocker_fingerprint(blockers: Iterable[Any] | None, task_id: str) -> tu
     return digest, len(rows)
 
 
-def candidate_ci_recovery_identity(task: Mapping[str, Any]) -> dict[str, str] | None:
-    """Return the retained review identity, or None if no original handoff stands."""
+def _retained_handoff(task: Mapping[str, Any]) -> dict[str, str] | None:
+    """Bind identity independently of the route this particular handoff can resume."""
     identity = {key: task.get(key) for key in CANDIDATE_CI_RECOVERY_IDENTITY_KEYS}
     if any(not isinstance(value, str) or not value.strip() for value in identity.values()):
         return None
     if not _FULL_SHA.fullmatch(identity["candidate_sha"]) or identity["owner"] == identity["reviewer"]:
         return None
-    if task.get("reviewed_sha") or task.get("merge_sha"):
+    if task.get("merge_sha"):
         return None
     handoff = {key: identity[key] for key in identity if key != "pr_url"}
     if task.get("candidate_review_handoff") != handoff:
         return None
     return identity
+
+
+def candidate_ci_recovery_identity(task: Mapping[str, Any]) -> dict[str, str] | None:
+    """The blocked Chair route is still limited to unapproved candidates."""
+    return None if task.get("reviewed_sha") else _retained_handoff(task)
+
+
+def retained_ci_retry(state: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
+    """Only a failed, unmodified owner handoff awaiting CI, never an independent hold."""
+    if task.get("status") != "in_progress" or task.get("ci_status") != "failure":
+        return False
+    identity = _retained_handoff(task)
+    if not identity or task.get("ci_sha") != identity["candidate_sha"]:
+        return False
+    if task.get("reviewed_sha") and task["reviewed_sha"] != identity["candidate_sha"]:
+        return False
+    if task.get("mutates_canonical") is False or any(task.get(k) for k in (
+        "external_gate", "waiting_for", "non_dispatchable", "dispatch_hold_reason",
+        "acceptance_review_request", "pending_review_decision", "review_decision_intent",
+    )) or open_task_blockers(state.get("blockers"), task["id"]):
+        return False
+    index = {row["id"]: row for row in state["tasks"]}
+    return all(index.get(dep, {}).get("status") == "done" for dep in task.get("depends_on") or ())
 
 
 def candidate_ci_blockers_recoverable(
