@@ -8614,7 +8614,7 @@ export class OwnedMobilityService
    * a terminal state (lost_race, cancelled_by_platform).  Called by
    * ForwarderService when the external platform resolves the race.
    */
-  cancelForwarderTasks(
+  async cancelForwarderTasks(
     mirrorOrderId: string,
     terminalStatus: string,
     requestId?: string,
@@ -8629,41 +8629,62 @@ export class OwnedMobilityService
     }
 
     const now = new Date().toISOString();
-    const cancelledTasks: DriverTaskRecord[] = [];
-
-    for (const task of activeTasks) {
-      task.status = "cancelled";
-      task.completedAt = now;
-
-      const assignment = this.findTaskByAssignmentId(task.assignmentId)
-        ? this.dispatchAssignments.find(
-            (a) => a.assignmentId === task.assignmentId,
-          )
-        : null;
-      if (assignment && ["assigned", "accepted"].includes(assignment.status)) {
-        assignment.status = "cancelled";
-        assignment.updatedAt = now;
-      }
-
-      this.appendTrace(mirrorOrderId, "forwarder.terminal_state", {
+    const cancelledTasks = activeTasks.map((task) => ({
+      ...this.cloneTask(task),
+      status: "cancelled" as const,
+      completedAt: now,
+    }));
+    const cancelledAssignments = activeTasks.flatMap((task) => {
+      const assignment = this.dispatchAssignments.find(
+        (candidate) =>
+          candidate.assignmentId === task.assignmentId &&
+          candidate.orderId === mirrorOrderId &&
+          candidate.taskId === task.taskId &&
+          ["assigned", "accepted"].includes(candidate.status),
+      );
+      return assignment
+        ? [{ ...assignment, status: "cancelled" as const, updatedAt: now }]
+        : [];
+    });
+    const traceLogs = activeTasks.map((task) =>
+      this.buildTraceLog(mirrorOrderId, "forwarder.terminal_state", {
         terminalStatus,
         taskId: task.taskId,
         driverId: task.driverId,
-      });
-
-      cancelledTasks.push(task);
-    }
-
-    this.persistChanges(
-      {
-        driverTasks: cancelledTasks,
-        dispatchTraceLogs: this.dispatchTraceLogs.slice(
-          0,
-          cancelledTasks.length,
-        ),
-      },
-      "cancel_forwarder_tasks",
+      }),
     );
+
+    // Forwarder mirrors currently project virtual tasks; ingest does not
+    // create owned assignments. If a mirror-linked assignment is present,
+    // persist its closure with the task/trace and release only its own
+    // reservation in the same repository transaction. Do not publish an
+    // in-memory cancellation until the durable write has acknowledged.
+    const repository = this.ownedMobilityRepository;
+    if (repository?.isEnabled()) {
+      await repository.withTransaction(async (tx) => {
+        await repository.persistOrderWorkflow(tx, {
+          dispatchAssignments: cancelledAssignments,
+          driverTasks: cancelledTasks,
+          dispatchTraceLogs: traceLogs,
+        });
+        for (const assignment of cancelledAssignments) {
+          await repository.releaseDispatchResourceReservations(
+            assignment.assignmentId,
+            tx,
+          );
+        }
+      });
+    }
+    this.driverTasks = this.driverTasks.map(
+      (task) => cancelledTasks.find((closed) => closed.taskId === task.taskId) ?? task,
+    );
+    this.dispatchAssignments = this.dispatchAssignments.map(
+      (assignment) =>
+        cancelledAssignments.find(
+          (closed) => closed.assignmentId === assignment.assignmentId,
+        ) ?? assignment,
+    );
+    this.dispatchTraceLogs = [...traceLogs.reverse(), ...this.dispatchTraceLogs];
     this.recordAudit(
       {
         actorId: null,

@@ -1261,7 +1261,7 @@ export class ForwarderService implements OnModuleInit {
         requestId,
       );
 
-      this.closeDriverTasksOnTerminalState(committed, requestId);
+      await this.closeDriverTasksOnTerminalState(committed, requestId);
 
       return {
         status: committed.status,
@@ -1343,7 +1343,7 @@ export class ForwarderService implements OnModuleInit {
         requestId,
       );
 
-      this.closeDriverTasksOnTerminalState(committed, requestId);
+      await this.closeDriverTasksOnTerminalState(committed, requestId);
 
       return this.cloneOrder(committed);
     });
@@ -1405,7 +1405,7 @@ export class ForwarderService implements OnModuleInit {
     return Boolean(this.findAdapter(platformCode));
   }
 
-  private closeDriverTasksOnTerminalState(
+  private async closeDriverTasksOnTerminalState(
     forwardedOrder: ForwardedOrderRecord,
     requestId?: string,
   ) {
@@ -1417,20 +1417,17 @@ export class ForwarderService implements OnModuleInit {
       return;
     }
 
-    try {
-      this.ownedMobilityService.cancelForwarderTasks(
-        forwardedOrder.mirrorOrderId,
-        forwardedOrder.status,
-        requestId,
-      );
-      this.logger.log(
-        `Closed driver tasks for forwarder order ${forwardedOrder.mirrorOrderId} (${forwardedOrder.status})`,
-      );
-    } catch (error) {
-      this.logger.warn(
-        `Failed to close driver tasks for forwarder order ${forwardedOrder.mirrorOrderId}: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+    // A failed owned workflow write must be visible to the caller. The mirror
+    // status has already committed; a repeated terminal sync can retry the
+    // cancellation without duplicating a successful task transition.
+    await this.ownedMobilityService.cancelForwarderTasks(
+      forwardedOrder.mirrorOrderId,
+      forwardedOrder.status,
+      requestId,
+    );
+    this.logger.log(
+      `Closed driver tasks for forwarder order ${forwardedOrder.mirrorOrderId} (${forwardedOrder.status})`,
+    );
   }
 
   private resolveNextStatus(nativeStatus: string) {
