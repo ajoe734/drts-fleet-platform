@@ -4759,6 +4759,8 @@ function extractStructuredDriverIds(value: unknown): string[] {
       "binding",
       "deviceBinding",
       "device_binding",
+      "push_detail",
+      "pushDetail",
     ] as const) {
       const nested = node[nestedKey];
       if (isRecord(nested)) {
@@ -4952,6 +4954,37 @@ function extractSosAckMetadata(value: unknown): {
   };
 }
 
+interface SosTimelineImmutableFact {
+  normalizedTimelineId: string;
+  eventType: string;
+  factFingerprint: string;
+  attachmentUploadId: string | null;
+}
+
+function canonicalizeSosTimelineValue(
+  value: unknown,
+  parentKey?: string,
+): unknown {
+  if (typeof value === "string") {
+    const normKey = parentKey ? canonicalizeKeyForComparison(parentKey) : "";
+    if (normKey === "attachment_id" || normKey === "sos_event_id") {
+      return normalizeUuidRefForComparison(value.trim());
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeSosTimelineValue(item));
+  }
+  if (isRecord(value)) {
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter(([, v]) => v !== undefined)
+        .map(([k, v]) => [k, canonicalizeSosTimelineValue(v, k)]),
+    );
+  }
+  return value;
+}
+
 function extractSosEventCorrelationMetadata(value: unknown): {
   clientEventIds: string[];
   origTrigUsList: bigint[];
@@ -4961,6 +4994,7 @@ function extractSosEventCorrelationMetadata(value: unknown): {
   fleetReportConfirmedUsList: bigint[];
   timelineIds: string[];
   attachmentIds: string[];
+  timelineFacts: SosTimelineImmutableFact[];
   driverIds: string[];
   orderIds: string[];
   hasNullOrderId: boolean;
@@ -4978,6 +5012,7 @@ function extractSosEventCorrelationMetadata(value: unknown): {
     fleetReportConfirmedUsList: [],
     timelineIds: [],
     attachmentIds: [],
+    timelineFacts: [],
     driverIds: [],
     orderIds: [],
     hasNullOrderId: false,
@@ -5005,6 +5040,7 @@ function extractSosEventCorrelationMetadata(value: unknown): {
   const fleetReportConfirmedUsSet = new Set<bigint>();
   const timelineIds = new Set<string>();
   const attachmentIds = new Set<string>();
+  const timelineFacts: SosTimelineImmutableFact[] = [];
   const driverIds = new Set<string>();
   const orderIds = new Set<string>();
   let hasNullOrderId = false;
@@ -5147,7 +5183,55 @@ function extractSosEventCorrelationMetadata(value: unknown): {
       }
       const rawTlId = entry.timelineId ?? entry.timeline_id;
       if (isValidReferenceId(rawTlId, { allowSyntheticTaskPrefix: true })) {
-        timelineIds.add(rawTlId.trim());
+        const trimmedTlId = rawTlId.trim();
+        timelineIds.add(trimmedTlId);
+        const rawEvType = entry.eventType ?? entry.event_type;
+        const normEvType =
+          typeof rawEvType === "string" ? rawEvType.trim().toLowerCase() : "";
+        const rawActorType = entry.actorType ?? entry.actor_type;
+        const normActorType =
+          typeof rawActorType === "string"
+            ? rawActorType.trim().toLowerCase()
+            : "";
+        const rawActorId = entry.actorId ?? entry.actor_id;
+        const normActorId =
+          typeof rawActorId === "string" && rawActorId.trim() !== ""
+            ? normActorType === "driver"
+              ? normalizeDriverIdentity(rawActorId)
+              : rawActorId.trim()
+            : null;
+        const occUs = parseUtcTimestampUs(
+          entry.occurredAt ?? entry.occurred_at,
+        );
+        const recUs = parseUtcTimestampUs(
+          entry.recordedAt ?? entry.recorded_at,
+        );
+        const canonicalPayloadStr = isRecord(entry.payload)
+          ? stableStringifyCanonicalKeys(
+              canonicalizeSosTimelineValue(entry.payload),
+            )
+          : null;
+        const rawAttId = isRecord(entry.payload)
+          ? (entry.payload.attachmentId ?? entry.payload.attachment_id)
+          : undefined;
+        const attachmentUploadId =
+          normEvType === "attachment_uploaded" &&
+          isValidReferenceId(rawAttId, { allowSyntheticTaskPrefix: true })
+            ? normalizeUuidRefForComparison(rawAttId.trim())
+            : null;
+        timelineFacts.push({
+          normalizedTimelineId: normalizeUuidRefForComparison(trimmedTlId),
+          eventType: normEvType,
+          factFingerprint: JSON.stringify({
+            eventType: normEvType,
+            actorType: normActorType,
+            actorId: normActorId,
+            occurredAtUs: occUs !== null ? occUs.toString() : null,
+            recordedAtUs: recUs !== null ? recUs.toString() : null,
+            payload: canonicalPayloadStr,
+          }),
+          attachmentUploadId,
+        });
       }
       const tlContainers: Record<string, unknown>[] = isRecord(entry.payload)
         ? [entry, entry.payload]
@@ -5198,6 +5282,7 @@ function extractSosEventCorrelationMetadata(value: unknown): {
     fleetReportConfirmedUsList: Array.from(fleetReportConfirmedUsSet),
     timelineIds: Array.from(timelineIds),
     attachmentIds: Array.from(attachmentIds),
+    timelineFacts,
     driverIds: Array.from(driverIds),
     orderIds: Array.from(orderIds),
     hasNullOrderId,
@@ -9647,13 +9732,70 @@ function inspectStructuredPayloadObject(
             ) {
               return "sos_timeline_attachment_driver_mismatch";
             }
-            const prevUp = attachmentUploadedAtById.get(normAttId);
-            if (prevUp === undefined || occUs < prevUp) {
-              attachmentUploadedAtById.set(normAttId, occUs);
+            if (attachmentUploadedAtById.has(normAttId)) {
+              return "sos_timeline_duplicate_attachment_upload";
             }
+            attachmentUploadedAtById.set(normAttId, occUs);
           } else {
             if (hasActorTypeField && normActorTypeVal !== "system") {
               return "invalid_sos_timeline";
+            }
+            if (
+              "scanStatus" in nestedPayload &&
+              "scan_status" in nestedPayload &&
+              nestedPayload.scanStatus !== nestedPayload.scan_status
+            ) {
+              return "sos_timeline_attachment_scan_invalid";
+            }
+            const hasScanStatus =
+              ("scanStatus" in nestedPayload &&
+                nestedPayload.scanStatus !== undefined) ||
+              ("scan_status" in nestedPayload &&
+                nestedPayload.scan_status !== undefined);
+            let normScanStatus: string | null = null;
+            if (hasScanStatus) {
+              const rawScanStatus =
+                nestedPayload.scanStatus ?? nestedPayload.scan_status;
+              if (typeof rawScanStatus !== "string") {
+                return "sos_timeline_attachment_scan_invalid";
+              }
+              normScanStatus = rawScanStatus.trim().toLowerCase();
+              if (
+                normScanStatus !== "pending" &&
+                normScanStatus !== "clean" &&
+                normScanStatus !== "infected" &&
+                normScanStatus !== "error"
+              ) {
+                return "sos_timeline_attachment_scan_invalid";
+              }
+            }
+            if (
+              "failClosed" in nestedPayload &&
+              "fail_closed" in nestedPayload &&
+              nestedPayload.failClosed !== nestedPayload.fail_closed
+            ) {
+              return "sos_timeline_attachment_scan_invalid";
+            }
+            const hasFailClosed =
+              ("failClosed" in nestedPayload &&
+                nestedPayload.failClosed !== undefined) ||
+              ("fail_closed" in nestedPayload &&
+                nestedPayload.fail_closed !== undefined);
+            if (hasFailClosed) {
+              const rawFailClosed =
+                "failClosed" in nestedPayload &&
+                nestedPayload.failClosed !== undefined
+                  ? nestedPayload.failClosed
+                  : nestedPayload.fail_closed;
+              if (typeof rawFailClosed !== "boolean") {
+                return "sos_timeline_attachment_scan_invalid";
+              }
+              if (
+                normScanStatus !== null &&
+                rawFailClosed !== (normScanStatus !== "clean")
+              ) {
+                return "sos_timeline_attachment_scan_invalid";
+              }
             }
             attachmentScanEvents.push({ attachmentId: normAttId, occUs });
           }
@@ -10135,7 +10277,10 @@ function inspectStructuredPayloadObject(
         return "push_event_id_mismatch";
       }
     }
-    if ("driverId" in payload || "driver_id" in payload) {
+    if (
+      ("driverId" in payload && payload.driverId !== undefined) ||
+      ("driver_id" in payload && payload.driver_id !== undefined)
+    ) {
       if (
         "driverId" in payload &&
         "driver_id" in payload &&
@@ -10148,7 +10293,10 @@ function inspectStructuredPayloadObject(
         return "invalid_driver_id";
       }
     }
-    if ("deviceId" in payload || "device_id" in payload) {
+    if (
+      ("deviceId" in payload && payload.deviceId !== undefined) ||
+      ("device_id" in payload && payload.device_id !== undefined)
+    ) {
       if (
         "deviceId" in payload &&
         "device_id" in payload &&
@@ -10164,7 +10312,8 @@ function inspectStructuredPayloadObject(
     const hasPushIdKeyPresent = pushIdKeys.some((k) => k in payload);
     if (
       hasPushIdKeyPresent &&
-      ("bindingId" in payload || "binding_id" in payload)
+      (("bindingId" in payload && payload.bindingId !== undefined) ||
+        ("binding_id" in payload && payload.binding_id !== undefined))
     ) {
       if (
         "bindingId" in payload &&
@@ -10725,6 +10874,8 @@ const EMBEDDED_PAYLOAD_KEYS_BY_SCENARIO: Record<
   process_kill_and_reopen: ["task", "order", "orderSummary", "order_summary"],
   device_reboot_recovery: ["task", "order", "orderSummary", "order_summary"],
   push_notification_delivery: [
+    "pushDetail",
+    "push_detail",
     "deliveryStatus",
     "delivery_status",
     "pushStatus",
@@ -11052,6 +11203,266 @@ function isSameStructuredClientServerCopy(
       stableStringifyCanonicalKeys(clientObs.payload) ===
         stableStringifyCanonicalKeys(serverObs.payload) &&
       !hasIndependentEnvelopeProvenance)
+  );
+}
+
+const ROW_ROOT_WRAPPER_KEYS = new Set<string>([
+  "platform",
+  "device_alias",
+  "os",
+  "build_receipt_ref",
+  "source_sha",
+  "observed_runtime_sha",
+  "scenario",
+  "utc_start",
+  "utc_end",
+  "synthetic_task_event_ref",
+  "expected",
+  "observed_client",
+  "observed_server_or_recipient",
+  "outcome",
+  "redacted_evidence_path",
+  "redacted_evidence_sha256",
+  "cleanup",
+  "note",
+  "notes",
+  "evidence_origin",
+  "is_synthetic",
+  "offline_simulation",
+  "permissions_detail",
+  "auth_keyboard_detail",
+  "navigation_detail",
+  "proof_detail",
+  "lifecycle_detail",
+  "push_detail",
+  "sos_detail",
+  "cleanup_detail",
+  "meta",
+  "data",
+  "error",
+]);
+
+const ATT_ROOT_WRAPPER_KEYS = new Set<string>([
+  ...ROW_ROOT_WRAPPER_KEYS,
+  "server_readback",
+  "push_event_id",
+  "sos_event_id",
+  "isolated_recipient_ref",
+]);
+
+const SERVER_READBACK_WRAPPER_KEYS = new Set<string>([
+  "source",
+  "receipt_id",
+  "event_ref",
+  "status",
+  "readback_observed",
+  "observed_at_utc",
+  "accepted_at_utc",
+  "recipient_ref",
+  "meta",
+  "data",
+  "error",
+]);
+
+const EMPTY_WRAPPER_KEYS = new Set<string>();
+
+const DETAIL_WRAPPER_KEYS_BY_KEY: Readonly<
+  Record<string, ReadonlySet<string>>
+> = {
+  permissions_detail: new Set([
+    "location",
+    "camera",
+    "notifications",
+    "permissions",
+    "meta",
+    "data",
+    "error",
+  ]),
+  auth_keyboard_detail: new Set([
+    "registration_or_login_observed",
+    "task_list_reached_observed",
+    "keyboard_input_observed",
+    "server_session_readback_observed",
+    "credentials_and_registration_code_redacted",
+    "meta",
+    "data",
+    "error",
+  ]),
+  navigation_detail: new Set([
+    "order_accepted_observed",
+    "accepted_task_status",
+    "accepted_at_utc",
+    "map_ui_observed",
+    "external_navigation_return_observed",
+    "server_order_readback_observed",
+    "meta",
+    "data",
+    "error",
+  ]),
+  proof_detail: new Set([
+    "camera_capture_observed",
+    "non_pii_test_photo",
+    "server_attachment_readback_observed",
+    "proof",
+    "photos",
+    "proof_requirements",
+    "signature_id",
+    "expense_items",
+    "meta",
+    "data",
+    "error",
+  ]),
+  lifecycle_detail: new Set([
+    "network_state",
+    "os_permission_state",
+    "foreground_observed",
+    "background_or_lockscreen_observed",
+    "background_delivery_state",
+    "recovery_same_order_readback_observed",
+    "duplicate_detected",
+    "server_timeline_correlated",
+    "claimed_continuous_tracking_while_killed",
+    "meta",
+    "data",
+    "error",
+  ]),
+  push_detail: new Set([
+    "push_event_id",
+    "device_receipt_observed",
+    "server_event_correlated",
+    "delivery_status",
+    "push_status",
+    "status",
+    "delivered_at",
+    "delivered_at_utc",
+    "received_at",
+    "received_at_utc",
+    "driver_id",
+    "device_id",
+    "binding_id",
+    "meta",
+    "data",
+    "error",
+  ]),
+  sos_detail: new Set([
+    "sos_event_id",
+    "isolated_recipient_authorized",
+    "isolated_recipient_ref",
+    "production_emergency_not_triggered",
+    "offline_pending_observed",
+    "recipient_unreceived_while_offline_observed",
+    "emitted_at_utc",
+    "server_ingested_at_utc",
+    "recipient_acked_at_utc",
+    "recipient_settled_at_utc",
+    "attachment_or_status_readback_observed",
+    "meta",
+    "data",
+    "error",
+  ]),
+  cleanup_detail: new Set([
+    "logged_out",
+    "session_revoked",
+    "synthetic_order_released",
+    "customer_data_untouched",
+    "unresolved_items",
+    "bindings",
+    "device_bindings",
+    "binding",
+    "device_binding",
+    "session",
+    "meta",
+    "data",
+    "error",
+  ]),
+};
+
+function isSameStructuredClientServerContainerCopy(
+  clientObs: ParsedStructuredObservation,
+  container: Record<string, unknown>,
+  wrapperKeys: ReadonlySet<string>,
+): boolean {
+  if ("data" in container && container.data !== undefined) {
+    const containerEnvelope = unwrapStructuredApiEnvelope(container);
+    if (isSameStructuredClientServerCopy(clientObs, containerEnvelope)) {
+      return true;
+    }
+  }
+  const cliRootObj = isRecord(clientObs.root) ? clientObs.root : null;
+  const cliMetaObj =
+    cliRootObj && isRecord(cliRootObj.meta) ? cliRootObj.meta : null;
+  const srvMetaObj = isRecord(container.meta) ? container.meta : null;
+  const cliReq = cliMetaObj
+    ? (cliMetaObj.request_id ?? cliMetaObj.requestId)
+    : undefined;
+  const srvReq = srvMetaObj
+    ? (srvMetaObj.request_id ?? srvMetaObj.requestId)
+    : undefined;
+  const hasDistinctReqId =
+    typeof cliReq === "string" &&
+    typeof srvReq === "string" &&
+    cliReq.trim() !== "" &&
+    srvReq.trim() !== "" &&
+    cliReq.trim().toLowerCase() !== srvReq.trim().toLowerCase();
+  const hasSameReqId =
+    typeof cliReq === "string" &&
+    typeof srvReq === "string" &&
+    cliReq.trim() !== "" &&
+    cliReq.trim().toLowerCase() === srvReq.trim().toLowerCase();
+  if (hasSameReqId) {
+    return true;
+  }
+  if (!clientObs.valid || !isRecord(clientObs.payload)) {
+    return false;
+  }
+  const cliMetaTsUs = cliMetaObj
+    ? parseUtcTimestampUs(cliMetaObj.timestamp)
+    : null;
+  const srvMetaTsUs = srvMetaObj
+    ? parseUtcTimestampUs(srvMetaObj.timestamp)
+    : null;
+  const hasIndependentFlatEnvelopeProvenance =
+    clientObs.root !== clientObs.payload &&
+    srvMetaObj !== null &&
+    hasDistinctReqId &&
+    cliMetaTsUs !== null &&
+    srvMetaTsUs !== null &&
+    cliMetaTsUs !== srvMetaTsUs;
+  if (hasIndependentFlatEnvelopeProvenance) {
+    return false;
+  }
+  const clientCanonicalKeys = new Set<string>();
+  for (const [k, v] of Object.entries(clientObs.payload)) {
+    if (v !== undefined) {
+      clientCanonicalKeys.add(canonicalizeKeyForComparison(k));
+    }
+  }
+  if (clientCanonicalKeys.size === 0) {
+    return false;
+  }
+  const extractedBusiness: Record<string, unknown> = {};
+  let hasNonWrapperBusinessKey = false;
+  for (const [k, v] of Object.entries(container)) {
+    if (v === undefined) {
+      continue;
+    }
+    const ck = canonicalizeKeyForComparison(k);
+    if (ck === "meta" || ck === "data" || ck === "error") {
+      continue;
+    }
+    if (!wrapperKeys.has(ck)) {
+      hasNonWrapperBusinessKey = true;
+      extractedBusiness[ck] = v;
+    } else if (clientCanonicalKeys.has(ck)) {
+      extractedBusiness[ck] = v;
+    }
+  }
+  if (!hasNonWrapperBusinessKey) {
+    return false;
+  }
+  return (
+    stableStringifyCanonicalKeys(extractedBusiness) ===
+    stableStringifyCanonicalKeys(clientObs.payload)
   );
 }
 
@@ -12433,6 +12844,39 @@ function validateScenarioDetail(
       const detail = isRecord(rawContainer.push_detail)
         ? rawContainer.push_detail
         : null;
+      if (detail) {
+        for (const [camelKey, snakeKey, errCode] of [
+          ["driverId", "driver_id", "INVALID_PUSH_DRIVER_ID"],
+          ["deviceId", "device_id", "INVALID_PUSH_DEVICE_ID"],
+          ["bindingId", "binding_id", "INVALID_PUSH_BINDING_ID"],
+        ] as const) {
+          const hasCamel = camelKey in detail && detail[camelKey] !== undefined;
+          const hasSnake = snakeKey in detail && detail[snakeKey] !== undefined;
+          if (!hasCamel && !hasSnake) {
+            continue;
+          }
+          if (hasCamel && hasSnake && detail[camelKey] !== detail[snakeKey]) {
+            pushError(
+              errCode,
+              "background_offline_sos_evidence",
+              `${sPath}.push_detail.${snakeKey}`,
+              `Scenario ${compositeKey} push_detail.${snakeKey} and ${camelKey} disagree.`,
+            );
+            continue;
+          }
+          const rawFieldVal = hasCamel ? detail[camelKey] : detail[snakeKey];
+          if (
+            !isValidReferenceId(rawFieldVal, { allowSyntheticTaskPrefix: true })
+          ) {
+            pushError(
+              errCode,
+              "background_offline_sos_evidence",
+              `${sPath}.push_detail.${hasCamel ? camelKey : snakeKey}`,
+              `Scenario ${compositeKey} push_detail.${hasCamel ? camelKey : snakeKey} must be a non-empty valid reference ID.`,
+            );
+          }
+        }
+      }
       const pushId =
         detail && isNonEmptyString(detail.push_event_id)
           ? detail.push_event_id.trim()
@@ -16137,6 +16581,7 @@ export function evaluateLiveDriverEvidence(
       fleetReportConfirmedUsList: bigint[];
       timelineIds: string[];
       attachmentIds: string[];
+      timelineFacts: SosTimelineImmutableFact[];
       driverIds: string[];
       orderIds: string[];
       hasNullOrderId: boolean;
@@ -16787,22 +17232,40 @@ export function evaluateLiveDriverEvidence(
             `Scenario ${compositeKey} observed_client and observed_server_or_recipient cannot be identical copies without independent observation.`,
           );
         }
-        if (
-          "data" in rec &&
-          rec.data !== undefined &&
-          looksLikeStructuredJson(trimmedClientObs)
-        ) {
+        if (looksLikeStructuredJson(trimmedClientObs)) {
           const parsedClientObs =
             tryParseStructuredJsonObservation(trimmedClientObs);
-          const rowRootEnvelope = unwrapStructuredApiEnvelope(rec);
           if (
-            isSameStructuredClientServerCopy(parsedClientObs, rowRootEnvelope)
+            isSameStructuredClientServerContainerCopy(
+              parsedClientObs,
+              rec,
+              ROW_ROOT_WRAPPER_KEYS,
+            )
           ) {
             pushError(
               "REUSED_SCENARIO_OBSERVATION",
               "background_offline_sos_evidence",
               sPath,
-              `Scenario ${compositeKey} observed_client cannot copy the embedded row root server envelope without independent observation.`,
+              `Scenario ${compositeKey} observed_client cannot copy the embedded row root server data without independent observation.`,
+            );
+          }
+          const canonicalDetailKey =
+            SCENARIO_DETAIL_KEY_MAP[scenarioName as LifecycleScenarioName];
+          const detailContainer = rec[canonicalDetailKey];
+          if (
+            isRecord(detailContainer) &&
+            isSameStructuredClientServerContainerCopy(
+              parsedClientObs,
+              detailContainer,
+              DETAIL_WRAPPER_KEYS_BY_KEY[canonicalDetailKey] ??
+                EMPTY_WRAPPER_KEYS,
+            )
+          ) {
+            pushError(
+              "REUSED_SCENARIO_OBSERVATION",
+              "background_offline_sos_evidence",
+              `${sPath}.${canonicalDetailKey}`,
+              `Scenario ${compositeKey} observed_client cannot copy the embedded ${canonicalDetailKey} server data without independent observation.`,
             );
           }
         }
@@ -17518,6 +17981,7 @@ export function evaluateLiveDriverEvidence(
           m.fleetReportConfirmedUsList.length > 0 ||
           m.timelineIds.length > 0 ||
           m.attachmentIds.length > 0 ||
+          m.timelineFacts.length > 0 ||
           m.driverIds.length > 0 ||
           m.orderIds.length > 0 ||
           m.hasNullOrderId ||
@@ -18750,29 +19214,46 @@ export function evaluateLiveDriverEvidence(
                 ].filter((c) => c.length > 0 && looksLikeStructuredJson(c)),
               ),
             );
-            if (
-              "data" in parsedArtifact &&
-              parsedArtifact.data !== undefined &&
-              clientCopyCandidates.length > 0
-            ) {
-              const attRootEnvelope =
-                unwrapStructuredApiEnvelope(parsedArtifact);
+            if (clientCopyCandidates.length > 0) {
               for (const cliCandidate of clientCopyCandidates) {
                 const parsedCliCandidate =
                   tryParseStructuredJsonObservation(cliCandidate);
                 if (
-                  isSameStructuredClientServerCopy(
+                  isSameStructuredClientServerContainerCopy(
                     parsedCliCandidate,
-                    attRootEnvelope,
+                    parsedArtifact,
+                    ATT_ROOT_WRAPPER_KEYS,
                   )
                 ) {
                   pushError(
                     "REUSED_SCENARIO_OBSERVATION",
                     "background_offline_sos_evidence",
                     ref.fieldPath,
-                    `Scenario ${ref.platform}:${ref.scenario} observed_client cannot copy the embedded attachment root server envelope without independent observation.`,
+                    `Scenario ${ref.platform}:${ref.scenario} observed_client cannot copy the embedded attachment root server data without independent observation.`,
                   );
                   mismatches.push("embedded_root_reused_client_observation");
+                  break;
+                }
+                const attDetailContainer =
+                  ref.detailKey !== ""
+                    ? parsedArtifact[ref.detailKey]
+                    : undefined;
+                if (
+                  isRecord(attDetailContainer) &&
+                  isSameStructuredClientServerContainerCopy(
+                    parsedCliCandidate,
+                    attDetailContainer,
+                    DETAIL_WRAPPER_KEYS_BY_KEY[ref.detailKey] ??
+                      EMPTY_WRAPPER_KEYS,
+                  )
+                ) {
+                  pushError(
+                    "REUSED_SCENARIO_OBSERVATION",
+                    "background_offline_sos_evidence",
+                    `${ref.fieldPath}.${ref.detailKey}`,
+                    `Scenario ${ref.platform}:${ref.scenario} observed_client cannot copy the embedded ${ref.detailKey} server data without independent observation.`,
+                  );
+                  mismatches.push("embedded_detail_reused_client_observation");
                   break;
                 }
               }
@@ -18807,9 +19288,10 @@ export function evaluateLiveDriverEvidence(
                 const parsedCliCandidate =
                   tryParseStructuredJsonObservation(cliCandidate);
                 if (
-                  isSameStructuredClientServerCopy(
+                  isSameStructuredClientServerContainerCopy(
                     parsedCliCandidate,
-                    srEnvelope,
+                    sr,
+                    SERVER_READBACK_WRAPPER_KEYS,
                   )
                 ) {
                   pushError(
@@ -18858,7 +19340,7 @@ export function evaluateLiveDriverEvidence(
               const srTargets: Array<{
                 obj: unknown;
                 observedAtUs: bigint | null;
-              }> = [{ obj: sr, observedAtUs: srAtUs }];
+              }> = [{ obj: sr, observedAtUs: effectiveSrCeilingUs }];
               const hasUnwrappedSrData =
                 srEnvelope.valid && srEnvelope.payload !== sr;
               if (hasUnwrappedSrData) {
@@ -19693,6 +20175,7 @@ export function evaluateLiveDriverEvidence(
                   m.fleetReportConfirmedUsList.length > 0 ||
                   m.timelineIds.length > 0 ||
                   m.attachmentIds.length > 0 ||
+                  m.timelineFacts.length > 0 ||
                   m.driverIds.length > 0 ||
                   m.orderIds.length > 0 ||
                   m.hasNullOrderId ||
@@ -19835,7 +20318,7 @@ export function evaluateLiveDriverEvidence(
               const srStructuredIssue = inspectStructuredPayloadObject(
                 sr,
                 srObsContext,
-                srAtUs,
+                effectiveSrCeilingUs,
                 { isAttachmentServerReadback: true },
               );
               if (isRecord(sr.meta)) {
@@ -20913,6 +21396,9 @@ export function evaluateLiveDriverEvidence(
         let hasNullTaskId = false;
         const distinctVehicleIds = new Set<string>();
         let hasNullVehicleId = false;
+        const factByTimelineId = new Map<string, string>();
+        const uploadTimelineIdsByAttachmentId = new Map<string, Set<string>>();
+        let hasTimelineReplayConflict = false;
         for (const evObs of platSosEvents) {
           for (const cid of evObs.clientEventIds) {
             distinctClientEventIds.add(cid);
@@ -20950,6 +21436,43 @@ export function evaluateLiveDriverEvidence(
           if (evObs.hasNullVehicleId) {
             hasNullVehicleId = true;
           }
+          for (const fact of evObs.timelineFacts) {
+            const existingFingerprint = factByTimelineId.get(
+              fact.normalizedTimelineId,
+            );
+            if (existingFingerprint === undefined) {
+              factByTimelineId.set(
+                fact.normalizedTimelineId,
+                fact.factFingerprint,
+              );
+            } else if (existingFingerprint !== fact.factFingerprint) {
+              hasTimelineReplayConflict = true;
+            }
+            if (fact.attachmentUploadId !== null) {
+              let uploadTlSet = uploadTimelineIdsByAttachmentId.get(
+                fact.attachmentUploadId,
+              );
+              if (!uploadTlSet) {
+                uploadTlSet = new Set<string>();
+                uploadTimelineIdsByAttachmentId.set(
+                  fact.attachmentUploadId,
+                  uploadTlSet,
+                );
+              }
+              uploadTlSet.add(fact.normalizedTimelineId);
+              if (uploadTlSet.size > 1) {
+                hasTimelineReplayConflict = true;
+              }
+            }
+          }
+        }
+        if (hasTimelineReplayConflict) {
+          pushError(
+            "SOS_TIMELINE_REPLAY_CONFLICT",
+            "background_offline_sos_evidence",
+            "$.scenarios",
+            `Platform ${plat} offline_sos_recovery_and_settlement reports conflicting SOS timeline facts or duplicate attachment upload entries across observations/readbacks.`,
+          );
         }
         if (
           distinctClientEventIds.size > 1 ||
@@ -21381,11 +21904,18 @@ export function evaluateLiveDriverEvidence(
       const platTaskIds = explicitTaskIdsByPlatform.get(plat);
       const platOrderIds = explicitOrderIdsByPlatform.get(plat);
       if (platTaskIds && platTaskIds.size > 0) {
+        const normalizedPlatTaskIds = new Set(
+          Array.from(platTaskIds, normalizeUuidRefForComparison),
+        );
+        const orderRef = orderRefsByPlatform.get(plat);
         const orderCandidates =
           platOrderIds && platOrderIds.size > 0
             ? Array.from(platOrderIds)
-            : orderRefsByPlatform.get(plat)
-              ? [orderRefsByPlatform.get(plat)!]
+            : orderRef &&
+                !normalizedPlatTaskIds.has(
+                  normalizeUuidRefForComparison(orderRef),
+                )
+              ? [orderRef]
               : [];
         for (const tid of platTaskIds) {
           for (const oid of orderCandidates) {
@@ -21393,22 +21923,31 @@ export function evaluateLiveDriverEvidence(
           }
         }
       }
+      const mergedSosTaskIds = new Set<string>();
+      const mergedSosOrderIds = new Set<string>();
+      let mergedSosHasNullOrderId = false;
       for (const evObs of sosEventObsByPlatform.get(plat) ?? []) {
         for (const tid of evObs.taskIds) {
-          for (const oid of evObs.orderIds) {
-            recordTaskOrderLink(tid, oid, false);
-          }
-          if (evObs.hasNullOrderId) {
-            recordTaskOrderLink(tid, null, true);
-          }
+          mergedSosTaskIds.add(tid);
+        }
+        for (const oid of evObs.orderIds) {
+          mergedSosOrderIds.add(oid);
+        }
+        if (evObs.hasNullOrderId) {
+          mergedSosHasNullOrderId = true;
+        }
+      }
+      for (const tid of mergedSosTaskIds) {
+        for (const oid of mergedSosOrderIds) {
+          recordTaskOrderLink(tid, oid, false);
+        }
+        if (mergedSosHasNullOrderId) {
+          recordTaskOrderLink(tid, null, true);
         }
       }
     }
     for (const [normTid, link] of taskIdToOrders.entries()) {
-      if (
-        link.orderIds.size > 1 ||
-        (link.orderIds.size > 0 && link.hasNullOrderId)
-      ) {
+      if (link.orderIds.size > 1 || link.hasNullOrderId) {
         pushError(
           "SOS_TASK_ORDER_MISMATCH",
           "background_offline_sos_evidence",
