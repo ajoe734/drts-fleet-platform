@@ -3198,6 +3198,82 @@ function isPostRecoveryPositiveSosClause(
     : hasPositiveReceiptOrAck || hasPositiveSettlement;
 }
 
+function scrubValidSosAttachmentScanHistoryForTextCheck(
+  trimmed: string,
+): string {
+  const parsed = tryParseStructuredJsonObservation(trimmed);
+  if (
+    !parsed.isJsonLike ||
+    !parsed.valid ||
+    parsed.envelopeError !== null ||
+    !isRecord(parsed.payload) ||
+    !Array.isArray(parsed.payload.timeline)
+  ) {
+    return trimmed;
+  }
+  const VALID_SCRUB_SCAN_STATUSES = new Set<string>([
+    "pending",
+    "clean",
+    "infected",
+    "error",
+    "unavailable",
+  ]);
+  let changed = false;
+  const scrubbedTimeline = parsed.payload.timeline.map((entry) => {
+    if (!isRecord(entry)) {
+      return entry;
+    }
+    const rawEvType = entry.eventType ?? entry.event_type;
+    const evType =
+      typeof rawEvType === "string" ? rawEvType.trim().toLowerCase() : "";
+    if (evType !== "attachment_scan_updated" || !isRecord(entry.payload)) {
+      return entry;
+    }
+    const rawScanStatus = entry.payload.scanStatus ?? entry.payload.scan_status;
+    const normScanStatus =
+      typeof rawScanStatus === "string"
+        ? rawScanStatus.trim().toLowerCase()
+        : "";
+    if (!VALID_SCRUB_SCAN_STATUSES.has(normScanStatus)) {
+      return entry;
+    }
+    changed = true;
+    const scrubbedPayload: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(entry.payload)) {
+      if (k === "scanStatus" || k === "scan_status") {
+        continue;
+      }
+      if (
+        (k === "scanReason" || k === "scan_reason") &&
+        (typeof v === "string" || v === null)
+      ) {
+        continue;
+      }
+      scrubbedPayload[k] = v;
+    }
+    return {
+      ...entry,
+      payload: scrubbedPayload,
+    };
+  });
+  if (!changed) {
+    return trimmed;
+  }
+  if (parsed.root !== parsed.payload && isRecord(parsed.root)) {
+    return JSON.stringify({
+      ...parsed.root,
+      data: {
+        ...parsed.payload,
+        timeline: scrubbedTimeline,
+      },
+    });
+  }
+  return JSON.stringify({
+    ...parsed.payload,
+    timeline: scrubbedTimeline,
+  });
+}
+
 function isNegativeOrMissingReadbackText(
   value: unknown,
   options?: { scenario?: LifecycleScenarioName; field?: string },
@@ -3463,8 +3539,15 @@ function isNegativeOrMissingReadbackText(
       return !hasPostRecoveryPositive;
     }
   }
+  const textForGeneralCheck =
+    isJsonLike &&
+    options?.scenario === "offline_sos_recovery_and_settlement" &&
+    (options.field === "observed_server_or_recipient" ||
+      options.field === "observed_client")
+      ? scrubValidSosAttachmentScanHistoryForTextCheck(trimmed)
+      : trimmed;
   return matchesGeneralNegativeClause(
-    trimmed,
+    textForGeneralCheck,
     !isJsonLike,
     options?.scenario,
     options?.field,
@@ -4954,8 +5037,19 @@ function extractSosAckMetadata(value: unknown): {
   };
 }
 
+const SOS_LIFECYCLE_STAGES = [
+  "incident_created",
+  "duty_acknowledged",
+  "investigation_started",
+  "resolved",
+  "closed",
+] as const;
+type SosLifecycleStage = (typeof SOS_LIFECYCLE_STAGES)[number];
+const SOS_UNIQUE_LIFECYCLE_STAGE_SET = new Set<string>(SOS_LIFECYCLE_STAGES);
+
 interface SosTimelineImmutableFact {
   normalizedTimelineId: string;
+  normalizedSosEventId: string | null;
   eventType: string;
   factFingerprint: string;
   attachmentUploadId: string | null;
@@ -5169,6 +5263,20 @@ function extractSosEventCorrelationMetadata(value: unknown): {
       }
     }
   }
+  const rawFallbackSosId =
+    (isRecord(target.event)
+      ? (target.event.sosEventId ?? target.event.sos_event_id)
+      : undefined) ??
+    (isRecord(target.data) && isRecord(target.data.event)
+      ? (target.data.event.sosEventId ?? target.data.event.sos_event_id)
+      : undefined) ??
+    target.sosEventId ??
+    target.sos_event_id;
+  const fallbackContainerSosId = isValidReferenceId(rawFallbackSosId, {
+    allowSyntheticTaskPrefix: true,
+  })
+    ? normalizeUuidRefForComparison(rawFallbackSosId.trim())
+    : null;
   const timelineSources = [
     target.timeline,
     isRecord(target.data) ? target.data.timeline : undefined,
@@ -5185,6 +5293,19 @@ function extractSosEventCorrelationMetadata(value: unknown): {
       if (isValidReferenceId(rawTlId, { allowSyntheticTaskPrefix: true })) {
         const trimmedTlId = rawTlId.trim();
         timelineIds.add(trimmedTlId);
+        const rawEntrySosId =
+          entry.sosEventId ??
+          entry.sos_event_id ??
+          entry.eventId ??
+          entry.event_id ??
+          (isRecord(entry.payload)
+            ? (entry.payload.sosEventId ?? entry.payload.sos_event_id)
+            : undefined);
+        const normalizedSosEventId = isValidReferenceId(rawEntrySosId, {
+          allowSyntheticTaskPrefix: true,
+        })
+          ? normalizeUuidRefForComparison(rawEntrySosId.trim())
+          : fallbackContainerSosId;
         const rawEvType = entry.eventType ?? entry.event_type;
         const normEvType =
           typeof rawEvType === "string" ? rawEvType.trim().toLowerCase() : "";
@@ -5221,6 +5342,7 @@ function extractSosEventCorrelationMetadata(value: unknown): {
             : null;
         timelineFacts.push({
           normalizedTimelineId: normalizeUuidRefForComparison(trimmedTlId),
+          normalizedSosEventId,
           eventType: normEvType,
           factFingerprint: JSON.stringify({
             eventType: normEvType,
@@ -6568,6 +6690,9 @@ function validateStructuredProofPayload(
 
   for (const holder of proofHolders) {
     const rawProof = holder.proof;
+    if (rawProof === null && !requireProofBundle) {
+      continue;
+    }
     if (!isRecord(rawProof) || !Array.isArray(rawProof.photos)) {
       return "missing_proof_bundle";
     }
@@ -7768,7 +7893,19 @@ function inspectStructuredPayloadObject(
     if (orderIdValues.length > 1 || taskIdValues.length > 1) {
       return "order_ref_mismatch";
     }
-    if (hasOrderRefKey && !refCandidates.some((v) => v === expectedTaskRef)) {
+    const hasContainerSyntheticRefMatch =
+      options?.isAttachmentServerReadback === true &&
+      typeof payload.synthetic_task_event_ref === "string" &&
+      payload.synthetic_task_event_ref.trim() === expectedTaskRef;
+    if (
+      hasOrderRefKey &&
+      !refCandidates.some((v) => v === expectedTaskRef) &&
+      !(
+        hasContainerSyntheticRefMatch &&
+        orderIdValues.length === 0 &&
+        taskIdValues.length > 0
+      )
+    ) {
       return "order_ref_mismatch";
     }
     if (
@@ -9481,16 +9618,8 @@ function inspectStructuredPayloadObject(
       ) {
         return "sos_timeline_incomplete";
       }
-      const SOS_LIFECYCLE_STAGES = [
-        "incident_created",
-        "duty_acknowledged",
-        "investigation_started",
-        "resolved",
-        "closed",
-      ] as const;
-      type SosLifecycleStage = (typeof SOS_LIFECYCLE_STAGES)[number];
       const isSosLifecycleStage = (val: string): val is SosLifecycleStage =>
-        (SOS_LIFECYCLE_STAGES as readonly string[]).includes(val);
+        SOS_UNIQUE_LIFECYCLE_STAGE_SET.has(val);
       const seenLifecycleStages = new Map<
         SosLifecycleStage,
         { occUs: bigint; recUs: bigint }
@@ -9764,7 +9893,8 @@ function inspectStructuredPayloadObject(
                 normScanStatus !== "pending" &&
                 normScanStatus !== "clean" &&
                 normScanStatus !== "infected" &&
-                normScanStatus !== "error"
+                normScanStatus !== "error" &&
+                normScanStatus !== "unavailable"
               ) {
                 return "sos_timeline_attachment_scan_invalid";
               }
@@ -10841,38 +10971,65 @@ const SOS_EMBEDDED_PAYLOAD_KEYS = [
   "won_acknowledgement",
 ] as const;
 
+const SAME_ORDER_EMBEDDED_PAYLOAD_KEYS = [
+  "task",
+  "order",
+  "orderSummary",
+  "order_summary",
+  "taskId",
+  "task_id",
+  "orderId",
+  "order_id",
+  "driverId",
+  "driver_id",
+  "orderDomain",
+  "order_domain",
+  "sourcePlatform",
+  "source_platform",
+  "complianceGates",
+  "compliance_gates",
+  "taskStatus",
+  "task_status",
+  "orderStatus",
+  "order_status",
+  "localStatus",
+  "local_status",
+  "acceptedAt",
+  "accepted_at",
+  "completedAt",
+  "completed_at",
+  "proof",
+  "photos",
+  "proofRequirements",
+  "proof_requirements",
+  "driverActionState",
+  "driver_action_state",
+  "requiresReauth",
+  "requires_reauth",
+  "requiresManualFallback",
+  "requires_manual_fallback",
+  "forwardedStatus",
+  "forwarded_status",
+  "dispatchJobId",
+  "dispatch_job_id",
+  "assignmentId",
+  "assignment_id",
+  "vehicleId",
+  "vehicle_id",
+] as const;
+
 const EMBEDDED_PAYLOAD_KEYS_BY_SCENARIO: Record<
   LifecycleScenarioName,
   readonly string[]
 > = {
   permissions_denied_and_regranted: ["permissions"],
   auth_and_keyboard_input: AUTH_EMBEDDED_PAYLOAD_KEYS,
-  order_accept_trip_navigation: [
-    "task",
-    "order",
-    "orderSummary",
-    "order_summary",
-  ],
-  proof_photo_capture_and_readback: [
-    "task",
-    "order",
-    "orderSummary",
-    "order_summary",
-  ],
-  foreground_background_lockscreen: [
-    "task",
-    "order",
-    "orderSummary",
-    "order_summary",
-  ],
-  weak_network_offline_recovery: [
-    "task",
-    "order",
-    "orderSummary",
-    "order_summary",
-  ],
-  process_kill_and_reopen: ["task", "order", "orderSummary", "order_summary"],
-  device_reboot_recovery: ["task", "order", "orderSummary", "order_summary"],
+  order_accept_trip_navigation: SAME_ORDER_EMBEDDED_PAYLOAD_KEYS,
+  proof_photo_capture_and_readback: SAME_ORDER_EMBEDDED_PAYLOAD_KEYS,
+  foreground_background_lockscreen: SAME_ORDER_EMBEDDED_PAYLOAD_KEYS,
+  weak_network_offline_recovery: SAME_ORDER_EMBEDDED_PAYLOAD_KEYS,
+  process_kill_and_reopen: SAME_ORDER_EMBEDDED_PAYLOAD_KEYS,
+  device_reboot_recovery: SAME_ORDER_EMBEDDED_PAYLOAD_KEYS,
   push_notification_delivery: [
     "pushDetail",
     "push_detail",
@@ -11148,6 +11305,36 @@ function stableStringifyCanonicalKeys(value: unknown): string {
     .join(",")}}`;
 }
 
+function extractComparableObservationPayloadAndMeta(
+  obs: ParsedStructuredObservation,
+): {
+  valid: boolean;
+  metaObj: Record<string, unknown> | null;
+  businessPayload: unknown;
+} {
+  if (!obs.valid || obs.root === null || obs.payload === null) {
+    return { valid: false, metaObj: null, businessPayload: null };
+  }
+  const rootObj = isRecord(obs.root) ? obs.root : null;
+  const metaObj = rootObj && isRecord(rootObj.meta) ? rootObj.meta : null;
+  if (obs.root !== obs.payload) {
+    return { valid: true, metaObj, businessPayload: obs.payload };
+  }
+  if (isRecord(obs.payload) && metaObj !== null) {
+    const stripped: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obs.payload)) {
+      if (v !== undefined && canonicalizeKeyForComparison(k) !== "meta") {
+        stripped[k] = v;
+      }
+    }
+    if (Object.keys(stripped).length === 0) {
+      return { valid: false, metaObj, businessPayload: null };
+    }
+    return { valid: true, metaObj, businessPayload: stripped };
+  }
+  return { valid: true, metaObj, businessPayload: obs.payload };
+}
+
 function isSameStructuredClientServerCopy(
   clientObs: ParsedStructuredObservation,
   serverObs: ParsedStructuredObservation,
@@ -11155,12 +11342,10 @@ function isSameStructuredClientServerCopy(
   if (clientObs.root === null || serverObs.root === null) {
     return false;
   }
-  const cliRootObj = isRecord(clientObs.root) ? clientObs.root : null;
-  const srvRootObj = isRecord(serverObs.root) ? serverObs.root : null;
-  const cliMetaObj =
-    cliRootObj && isRecord(cliRootObj.meta) ? cliRootObj.meta : null;
-  const srvMetaObj =
-    srvRootObj && isRecord(srvRootObj.meta) ? srvRootObj.meta : null;
+  const cliInfo = extractComparableObservationPayloadAndMeta(clientObs);
+  const srvInfo = extractComparableObservationPayloadAndMeta(serverObs);
+  const cliMetaObj = cliInfo.metaObj;
+  const srvMetaObj = srvInfo.metaObj;
   const cliReq = cliMetaObj
     ? (cliMetaObj.request_id ?? cliMetaObj.requestId)
     : undefined;
@@ -11185,23 +11370,23 @@ function isSameStructuredClientServerCopy(
     ? parseUtcTimestampUs(srvMetaObj.timestamp)
     : null;
   const hasIndependentEnvelopeProvenance =
-    clientObs.root !== clientObs.payload &&
-    serverObs.root !== serverObs.payload &&
+    cliMetaObj !== null &&
+    srvMetaObj !== null &&
     hasDistinctReqId &&
     cliMetaTsUs !== null &&
     srvMetaTsUs !== null &&
     cliMetaTsUs !== srvMetaTsUs;
 
   return (
+    hasSameReqId ||
     stableStringifyCanonicalKeys(clientObs.root) ===
       stableStringifyCanonicalKeys(serverObs.root) ||
-    hasSameReqId ||
-    (clientObs.valid &&
-      serverObs.valid &&
-      clientObs.payload !== null &&
-      serverObs.payload !== null &&
-      stableStringifyCanonicalKeys(clientObs.payload) ===
-        stableStringifyCanonicalKeys(serverObs.payload) &&
+    (cliInfo.valid &&
+      srvInfo.valid &&
+      cliInfo.businessPayload !== null &&
+      srvInfo.businessPayload !== null &&
+      stableStringifyCanonicalKeys(cliInfo.businessPayload) ===
+        stableStringifyCanonicalKeys(srvInfo.businessPayload) &&
       !hasIndependentEnvelopeProvenance)
   );
 }
@@ -11273,7 +11458,6 @@ const DETAIL_WRAPPER_KEYS_BY_KEY: Readonly<
     "location",
     "camera",
     "notifications",
-    "permissions",
     "meta",
     "data",
     "error",
@@ -11303,11 +11487,6 @@ const DETAIL_WRAPPER_KEYS_BY_KEY: Readonly<
     "camera_capture_observed",
     "non_pii_test_photo",
     "server_attachment_readback_observed",
-    "proof",
-    "photos",
-    "proof_requirements",
-    "signature_id",
-    "expense_items",
     "meta",
     "data",
     "error",
@@ -11330,16 +11509,7 @@ const DETAIL_WRAPPER_KEYS_BY_KEY: Readonly<
     "push_event_id",
     "device_receipt_observed",
     "server_event_correlated",
-    "delivery_status",
-    "push_status",
     "status",
-    "delivered_at",
-    "delivered_at_utc",
-    "received_at",
-    "received_at_utc",
-    "driver_id",
-    "device_id",
-    "binding_id",
     "meta",
     "data",
     "error",
@@ -11366,11 +11536,6 @@ const DETAIL_WRAPPER_KEYS_BY_KEY: Readonly<
     "synthetic_order_released",
     "customer_data_untouched",
     "unresolved_items",
-    "bindings",
-    "device_bindings",
-    "binding",
-    "device_binding",
-    "session",
     "meta",
     "data",
     "error",
@@ -11388,9 +11553,8 @@ function isSameStructuredClientServerContainerCopy(
       return true;
     }
   }
-  const cliRootObj = isRecord(clientObs.root) ? clientObs.root : null;
-  const cliMetaObj =
-    cliRootObj && isRecord(cliRootObj.meta) ? cliRootObj.meta : null;
+  const cliInfo = extractComparableObservationPayloadAndMeta(clientObs);
+  const cliMetaObj = cliInfo.metaObj;
   const srvMetaObj = isRecord(container.meta) ? container.meta : null;
   const cliReq = cliMetaObj
     ? (cliMetaObj.request_id ?? cliMetaObj.requestId)
@@ -11412,7 +11576,7 @@ function isSameStructuredClientServerContainerCopy(
   if (hasSameReqId) {
     return true;
   }
-  if (!clientObs.valid || !isRecord(clientObs.payload)) {
+  if (!cliInfo.valid || !isRecord(cliInfo.businessPayload)) {
     return false;
   }
   const cliMetaTsUs = cliMetaObj
@@ -11422,7 +11586,7 @@ function isSameStructuredClientServerContainerCopy(
     ? parseUtcTimestampUs(srvMetaObj.timestamp)
     : null;
   const hasIndependentFlatEnvelopeProvenance =
-    clientObs.root !== clientObs.payload &&
+    cliMetaObj !== null &&
     srvMetaObj !== null &&
     hasDistinctReqId &&
     cliMetaTsUs !== null &&
@@ -11432,7 +11596,7 @@ function isSameStructuredClientServerContainerCopy(
     return false;
   }
   const clientCanonicalKeys = new Set<string>();
-  for (const [k, v] of Object.entries(clientObs.payload)) {
+  for (const [k, v] of Object.entries(cliInfo.businessPayload)) {
     if (v !== undefined) {
       clientCanonicalKeys.add(canonicalizeKeyForComparison(k));
     }
@@ -11462,7 +11626,7 @@ function isSameStructuredClientServerContainerCopy(
   }
   return (
     stableStringifyCanonicalKeys(extractedBusiness) ===
-    stableStringifyCanonicalKeys(clientObs.payload)
+    stableStringifyCanonicalKeys(cliInfo.businessPayload)
   );
 }
 
@@ -12894,7 +13058,31 @@ function validateScenarioDetail(
           `Scenario ${compositeKey} must correlate push_event_id across server event and physical device receipt.`,
         );
       } else {
-        for (const dsKey of ["delivery_status", "deliveryStatus"] as const) {
+        for (const [camelKey, snakeKey] of [
+          ["deliveryStatus", "delivery_status"],
+          ["pushStatus", "push_status"],
+        ] as const) {
+          if (
+            camelKey in detail &&
+            snakeKey in detail &&
+            detail[camelKey] !== undefined &&
+            detail[snakeKey] !== undefined &&
+            detail[camelKey] !== detail[snakeKey]
+          ) {
+            pushError(
+              "INCOMPLETE_PUSH_EVIDENCE",
+              "background_offline_sos_evidence",
+              `${sPath}.push_detail.${snakeKey}`,
+              `Scenario ${compositeKey} push_detail.${snakeKey} and ${camelKey} disagree.`,
+            );
+          }
+        }
+        for (const dsKey of [
+          "delivery_status",
+          "deliveryStatus",
+          "push_status",
+          "pushStatus",
+        ] as const) {
           if (dsKey in detail && detail[dsKey] !== undefined) {
             const normDs =
               typeof detail[dsKey] === "string"
@@ -12903,7 +13091,8 @@ function validateScenarioDetail(
             if (
               !normDs ||
               (!VALID_PUSH_READBACK_STATUSES.has(normDs) &&
-                !CLIENT_PUSH_RECEIPT_OBSERVED_STATUSES.has(normDs))
+                !CLIENT_PUSH_RECEIPT_OBSERVED_STATUSES.has(normDs) &&
+                !VALID_PUSH_DOMAIN_STATUSES.has(normDs))
             ) {
               pushError(
                 "INCOMPLETE_PUSH_EVIDENCE",
@@ -21398,6 +21587,12 @@ export function evaluateLiveDriverEvidence(
         let hasNullVehicleId = false;
         const factByTimelineId = new Map<string, string>();
         const uploadTimelineIdsByAttachmentId = new Map<string, Set<string>>();
+        const timelineIdByEventStage = new Map<string, string>();
+        const fallbackSosEventKey =
+          platSosEvents
+            .flatMap((e) => e.timelineFacts)
+            .find((f) => f.normalizedSosEventId !== null)
+            ?.normalizedSosEventId ?? "";
         let hasTimelineReplayConflict = false;
         for (const evObs of platSosEvents) {
           for (const cid of evObs.clientEventIds) {
@@ -21447,6 +21642,18 @@ export function evaluateLiveDriverEvidence(
               );
             } else if (existingFingerprint !== fact.factFingerprint) {
               hasTimelineReplayConflict = true;
+            }
+            if (SOS_UNIQUE_LIFECYCLE_STAGE_SET.has(fact.eventType)) {
+              const stageKey = `${fact.normalizedSosEventId ?? fallbackSosEventKey}:${fact.eventType}`;
+              const existingStageTimelineId =
+                timelineIdByEventStage.get(stageKey);
+              if (existingStageTimelineId === undefined) {
+                timelineIdByEventStage.set(stageKey, fact.normalizedTimelineId);
+              } else if (
+                existingStageTimelineId !== fact.normalizedTimelineId
+              ) {
+                hasTimelineReplayConflict = true;
+              }
             }
             if (fact.attachmentUploadId !== null) {
               let uploadTlSet = uploadTimelineIdsByAttachmentId.get(
