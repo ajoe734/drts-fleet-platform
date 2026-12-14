@@ -243,7 +243,7 @@ def _release_dead_initializing_lock(
     return True, f"released dead initializing lock after {age / 3600.0:.1f}h"
 
 
-def _worktree_archive_root(settings: dict[str, Any], *, create: bool = False) -> Path:
+def _worktree_archive_path(settings: dict[str, Any]) -> Path:
     raw_value = settings.get("archive_root")
     if raw_value:
         root = Path(str(raw_value)).expanduser()
@@ -251,11 +251,33 @@ def _worktree_archive_root(settings: dict[str, Any], *, create: bool = False) ->
         root = Path(tempfile.gettempdir()) / f"{REPO_ROOT.name}-worktree-archive"
     if not root.is_absolute():
         root = Path(tempfile.gettempdir()) / root
+    return root
+
+
+def _worktree_archive_root(settings: dict[str, Any], *, create: bool = False) -> Path:
+    root = _worktree_archive_path(settings)
     # Non-strict resolution can silently collapse "loop/.." to an unrelated
     # parent. Only the writer may create a missing root, before resolving it.
     if create:
         root.mkdir(parents=True, exist_ok=True)
     return root.resolve(strict=True)
+
+
+def _protected_archive_roots(config: dict[str, Any], cleanup_settings: dict[str, Any]) -> set[Path]:
+    # Either sweep can remove a tree holding the other sweep's snapshots.
+    # Include the current caller's overrides as well as both configured roots.
+    roots: set[Path] = set()
+    for settings in (worktree_cleanup_settings(config), disk_guard_settings(config), cleanup_settings):
+        if "archive_root" not in settings:
+            continue
+        try:
+            # Follow existing links even before the first snapshot creates
+            # the final directories. This lookup can only veto removal.
+            roots.add(_worktree_archive_path(settings).resolve(strict=False))
+        except (OSError, RuntimeError, ValueError):
+            # The writer and pruner handle invalid roots with strict resolution.
+            continue
+    return roots
 
 
 def _archive_retention_limit(settings: dict[str, Any]) -> int:
@@ -623,7 +645,9 @@ def _cleanup_registered_worktree(
 SESSION_CLAIM_FILENAME = ".orchestrator-session"
 
 
-def _protected_worktree(path: Path, repo_root: Path, active_roots: set[str]) -> str | None:
+def _protected_worktree(
+    path: Path, repo_root: Path, active_roots: set[str], archive_roots: set[Path],
+) -> str | None:
     """Why this worktree must not be reclaimed, or None if it may be.
 
     Reclamation used to ask "is this under .artifacts/worktrees/auto?" and skip
@@ -645,6 +669,9 @@ def _protected_worktree(path: Path, repo_root: Path, active_roots: set[str]) -> 
         return "canonical checkout"
     if str(path) in active_roots:
         return "active worker workspace"
+    # Even a clean worktree can contain the only copy under an ignored path.
+    if any(root.is_relative_to(path) for root in archive_roots):
+        return "worktree archive"
     # The supervisor executes from a release worktree. Removing one pulls the
     # code out from under the running process.
     if _path_is_within(path, repo_root / ".artifacts" / "releases"):
@@ -714,6 +741,7 @@ def _cleanup_registered_worker_worktrees(
 
     max_removed = max(0, int(cleanup_settings.get("max_worktrees_removed_per_tick", 200)))
     active_roots = active_worker_workspace_roots(state)
+    archive_roots = _protected_archive_roots(config, cleanup_settings)
     checked = removed = skipped = failed = archived = unlocked = 0
     errors: list[str] = []
     warnings: list[str] = []
@@ -725,7 +753,7 @@ def _cleanup_registered_worker_worktrees(
         if not raw_path:
             continue
         path = Path(raw_path).expanduser().resolve()
-        if _protected_worktree(path, repo_root, active_roots) is not None:
+        if _protected_worktree(path, repo_root, active_roots, archive_roots) is not None:
             continue
         checked += 1
         # A lock is an explicit ownership signal from Git, so it is respected --
