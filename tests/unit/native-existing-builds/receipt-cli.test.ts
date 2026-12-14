@@ -140,6 +140,25 @@ describe("offline PD-01 receipt CLI", () => {
     ]);
   });
 
+  it("keeps noncanonical whitespace and private fields in the digest alone", () => {
+    const receipt = JSON.parse(fs.readFileSync(original, "utf8"));
+    receipt.privateUrl = "https://example.invalid/controlled?secret=fixture";
+    const bytes = Buffer.from(JSON.stringify(receipt) + "\r\n");
+    fs.writeFileSync(original, bytes);
+    expect(run(["export"])).toEqual(success);
+    const retained = fs.readFileSync(index, "utf8");
+    expect(JSON.parse(retained)).toStrictEqual(createPublicReceiptIndex(bytes));
+    for (const value of [
+      ...Object.values(expected),
+      project,
+      diagnostic,
+      receipt.privateUrl,
+    ])
+      expect(retained).not.toContain(value);
+    expect(run(["verify"])).toEqual(success);
+    expect(fs.readFileSync(original)).toEqual(bytes);
+  });
+
   it("never truncates the original, its aliases or an existing index", () => {
     const bytes = fs.readFileSync(original);
     expect(run(["export"], { PD01_INDEX_FILE: original })).toEqual(failure);
@@ -174,6 +193,18 @@ describe("offline PD-01 receipt CLI", () => {
     writeReceipt(receipt, original);
     expect(run(["export"])).toEqual(failure);
     expect(fs.existsSync(index)).toBe(false);
+  });
+
+  it("rejects an already retained blocked index without rewriting it", () => {
+    const receipt = JSON.parse(fs.readFileSync(original, "utf8"));
+    receipt.builds.pop();
+    writeReceipt(receipt, original);
+    const blocked = createPublicReceiptIndex(fs.readFileSync(original));
+    expect(blocked.status).toBe("blocked");
+    const retained = JSON.stringify(blocked);
+    fs.writeFileSync(index, retained);
+    expect(run(["verify"])).toEqual(failure);
+    expect(fs.readFileSync(index, "utf8")).toBe(retained);
   });
 
   it("rejects a coordinated platform ID swap even with a matching retained index", async () => {
