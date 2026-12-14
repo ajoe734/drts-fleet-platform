@@ -39,6 +39,7 @@ import type {
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
+import { generateDeterministicUuid } from "../../common/durable-identity";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
 import { buildTaskAvailableActions } from "../incident/driver-ops-instruction";
 import { OwnedMobilityService } from "../owned-mobility/owned-mobility.service";
@@ -135,6 +136,17 @@ export class ForwarderService implements OnModuleInit {
   >();
 
   private readonly orderAcceptRequestIdsByEpoch = new Map<string, string>();
+
+  private readonly driverActionAudits = new Map<
+    string,
+    {
+      auditId: string;
+      requestId: string;
+      actionName: string;
+      driverId: string;
+      offerEpoch: number;
+    }
+  >();
 
   constructor(
     private readonly regulatoryRegistryService: RegulatoryRegistryService,
@@ -740,18 +752,48 @@ export class ForwarderService implements OnModuleInit {
         throw this.driverTaskViewNotFound(taskId);
       }
 
+      const currentView = this.mapForwardedOrderToView(canonical);
+      const rejectDescriptor = buildTaskAvailableActions(currentView, {
+        isSuppressed: false,
+        isDriverWriter: true,
+      }).find((item) => item.action === "reject");
+      if (!rejectDescriptor || !rejectDescriptor.enabled) {
+        throw new ApiRequestError(
+          HttpStatus.FORBIDDEN,
+          "ACTION_NOT_AUTHORIZED",
+          "Reject action is currently disabled for this order.",
+          {
+            driverId,
+            taskId,
+            action: "reject",
+            disabledReasonCode:
+              rejectDescriptor?.disabledReasonCode ?? "ACTION_DISABLED",
+          },
+        );
+      }
+
       const draft = this.cloneOrder(canonical);
       draft.candidateDriverIds = draft.candidateDriverIds.filter(
         (candidateDriverId) => candidateDriverId !== driverId,
       );
       draft.updatedAt = new Date().toISOString();
+      const effectiveOfferEpoch =
+        expectedOfferEpoch ?? (this.orderOfferEpochs.get(taskId) ?? 0);
+      const effectiveRequestId = requestId?.trim() || randomUUID();
       const committed = await this.persistOrFail(
         draft,
         {},
         "reject_forwarded_order",
-        requestId,
+        effectiveRequestId,
       );
-      this.recordAudit(
+      const auditId = this.buildForwardedDriverAuditId({
+        actionName: "reject_forwarded_order",
+        resourceId: committed.mirrorOrderId,
+        driverId,
+        offerEpoch: effectiveOfferEpoch,
+        requestId: effectiveRequestId,
+      });
+      const auditLog = this.recordAudit(
         {
           actorId: driverId,
           actorType: "ops_user",
@@ -760,6 +802,7 @@ export class ForwarderService implements OnModuleInit {
           actionName: "reject_forwarded_order",
           resourceType: "forwarded_order",
           resourceId: committed.mirrorOrderId,
+          auditId,
           ...(reason?.trim()
             ? { oldValuesSummary: { reason: reason.trim() } }
             : {}),
@@ -768,7 +811,18 @@ export class ForwarderService implements OnModuleInit {
             candidateDriverIds: committed.candidateDriverIds,
           },
         },
-        requestId,
+        effectiveRequestId,
+      );
+      this.recordDriverActionAudit(
+        committed.mirrorOrderId,
+        effectiveOfferEpoch,
+        driverId,
+        "reject",
+        auditLog ?? {
+          auditId,
+          requestId: effectiveRequestId,
+          actionName: "reject_forwarded_order",
+        },
       );
 
       return this.buildForwardedDriverActionResponse(
@@ -1114,6 +1168,53 @@ export class ForwarderService implements OnModuleInit {
     );
   }
 
+  getDriverActionAudit(
+    orderId: string,
+    driverId: string,
+    action: "accept" | "reject",
+    expectedOfferEpoch?: number,
+  ) {
+    const offerEpoch =
+      expectedOfferEpoch ?? (this.orderOfferEpochs.get(orderId) ?? 0);
+    return (
+      this.driverActionAudits.get(
+        `${orderId}::${offerEpoch}::${driverId}::${action}`,
+      ) ?? null
+    );
+  }
+
+  private buildForwardedDriverAuditId(input: {
+    actionName: string;
+    resourceId: string;
+    driverId: string;
+    offerEpoch: number;
+    requestId: string;
+  }): string {
+    return generateDeterministicUuid(
+      "audit_log",
+      `forwarder:${input.actionName}:forwarded_order:${input.resourceId}:${input.driverId}:epoch:${input.offerEpoch}:${input.requestId}`,
+    );
+  }
+
+  private recordDriverActionAudit(
+    orderId: string,
+    offerEpoch: number,
+    driverId: string,
+    action: "accept" | "reject",
+    auditLog: Pick<AuditLogRecord, "auditId" | "requestId" | "actionName">,
+  ): void {
+    this.driverActionAudits.set(
+      `${orderId}::${offerEpoch}::${driverId}::${action}`,
+      {
+        auditId: auditLog.auditId,
+        requestId: auditLog.requestId,
+        actionName: auditLog.actionName,
+        driverId,
+        offerEpoch,
+      },
+    );
+  }
+
   getCanonicalAcceptRequestId(
     orderId: string,
     driverId: string,
@@ -1327,6 +1428,7 @@ export class ForwarderService implements OnModuleInit {
             },
             effectiveRequestId,
             command.driverId,
+            currentOfferEpoch,
           );
           this.recordAcceptRequestId(
             orderId,
@@ -1402,6 +1504,7 @@ export class ForwarderService implements OnModuleInit {
             },
             effectiveRequestId,
             command.driverId,
+            currentOfferEpoch,
           );
           this.recordAcceptRequestId(
             orderId,
@@ -1439,10 +1542,12 @@ export class ForwarderService implements OnModuleInit {
         draft.status = "accept_pending";
         draft.acceptedDriverId = command.driverId;
         draft.lastSyncError = null;
-        draft.manualFallback = {
-          ...draft.manualFallback,
-          required: false,
-        };
+        if (!draft.manualFallback.required) {
+          draft.manualFallback = {
+            ...draft.manualFallback,
+            required: false,
+          };
+        }
         draft.updatedAt = new Date().toISOString();
         const adapterHealth = this.updateAdapterHealth(
           draft.platformCode,
@@ -1460,6 +1565,7 @@ export class ForwarderService implements OnModuleInit {
           "relay_driver_accept",
           effectiveRequestId,
           command.driverId,
+          currentOfferEpoch,
         );
         this.recordAcceptRequestId(
           orderId,
@@ -1467,7 +1573,14 @@ export class ForwarderService implements OnModuleInit {
           command.driverId,
           effectiveRequestId,
         );
-        this.recordAudit(
+        const auditId = this.buildForwardedDriverAuditId({
+          actionName: "relay_driver_accept",
+          resourceId: committed.mirrorOrderId,
+          driverId: command.driverId,
+          offerEpoch: currentOfferEpoch,
+          requestId: effectiveRequestId,
+        });
+        const auditLog = this.recordAudit(
           {
             actorId: command.driverId,
             actorType: "ops_user",
@@ -1476,12 +1589,24 @@ export class ForwarderService implements OnModuleInit {
             actionName: "relay_driver_accept",
             resourceType: "forwarded_order",
             resourceId: committed.mirrorOrderId,
+            auditId,
             newValuesSummary: {
               status: committed.status,
               acceptedDriverId: committed.acceptedDriverId,
             },
           },
           effectiveRequestId,
+        );
+        this.recordDriverActionAudit(
+          committed.mirrorOrderId,
+          currentOfferEpoch,
+          command.driverId,
+          "accept",
+          auditLog ?? {
+            auditId,
+            requestId: effectiveRequestId,
+            actionName: "relay_driver_accept",
+          },
         );
 
         return {
@@ -1993,6 +2118,7 @@ export class ForwarderService implements OnModuleInit {
     command: ReportForwarderSyncFailureCommand,
     requestId?: string,
     acceptedDriverId?: string,
+    offerEpoch?: number,
   ): Promise<{ order: ForwardedOrderRecord; persisted: boolean }> {
     const failedAt = new Date().toISOString();
     let lastSyncError: ForwarderSyncErrorRecord = {
@@ -2007,19 +2133,23 @@ export class ForwarderService implements OnModuleInit {
     draft.status = "sync_failed";
     draft.acceptedDriverId = acceptedDriverId ?? draft.acceptedDriverId;
     draft.lastSyncError = lastSyncError;
-    draft.manualFallback = {
-      required: true,
-      reason: command.manualFallbackReason?.trim() || command.errorMessage,
-      requestedAt: failedAt,
-      requestedBy: null,
-      notes: null,
-    };
-    draft.reconciliationJob = this.createReconciliationJob(
-      draft,
-      "sync_failed",
-      command.errorMessage,
-      failedAt,
-    );
+    if (!draft.manualFallback.required) {
+      draft.manualFallback = {
+        required: true,
+        reason: command.manualFallbackReason?.trim() || command.errorMessage,
+        requestedAt: failedAt,
+        requestedBy: null,
+        notes: null,
+      };
+    }
+    if (draft.reconciliationJob?.status !== "queued") {
+      draft.reconciliationJob = this.createReconciliationJob(
+        draft,
+        "sync_failed",
+        command.errorMessage,
+        failedAt,
+      );
+    }
     draft.updatedAt = failedAt;
     const adapterHealth = this.updateAdapterHealth(
       draft.platformCode,
@@ -2064,7 +2194,18 @@ export class ForwarderService implements OnModuleInit {
 
     this.commitOrder(draft);
 
-    this.recordAudit(
+    const effectiveAuditRequestId = requestId?.trim() || randomUUID();
+    const auditId =
+      acceptedDriverId && offerEpoch !== undefined
+        ? this.buildForwardedDriverAuditId({
+            actionName: "mark_forwarder_sync_failed",
+            resourceId: draft.mirrorOrderId,
+            driverId: acceptedDriverId,
+            offerEpoch,
+            requestId: effectiveAuditRequestId,
+          })
+        : undefined;
+    const auditLog = this.recordAudit(
       {
         actorId: acceptedDriverId ?? null,
         actorType: acceptedDriverId ? "ops_user" : "system",
@@ -2073,6 +2214,7 @@ export class ForwarderService implements OnModuleInit {
         actionName: "mark_forwarder_sync_failed",
         resourceType: "forwarded_order",
         resourceId: draft.mirrorOrderId,
+        ...(auditId ? { auditId } : {}),
         newValuesSummary: {
           status: draft.status,
           errorCode: lastSyncError.code,
@@ -2082,8 +2224,23 @@ export class ForwarderService implements OnModuleInit {
             draft.reconciliationJob?.reconciliationJobId ?? null,
         },
       },
-      requestId,
+      acceptedDriverId && offerEpoch !== undefined
+        ? effectiveAuditRequestId
+        : requestId,
     );
+    if (acceptedDriverId && offerEpoch !== undefined && auditId) {
+      this.recordDriverActionAudit(
+        draft.mirrorOrderId,
+        offerEpoch,
+        acceptedDriverId,
+        "accept",
+        auditLog ?? {
+          auditId,
+          requestId: effectiveAuditRequestId,
+          actionName: "mark_forwarder_sync_failed",
+        },
+      );
+    }
 
     return { order: draft, persisted };
   }
@@ -2743,7 +2900,7 @@ export class ForwarderService implements OnModuleInit {
         fixedPrice: false,
         quotedFare: null,
       },
-      deadlineAt: order.reconciliationJob?.createdAt ?? null,
+      deadlineAt: null,
       updatedAt: order.updatedAt,
     };
   }
@@ -3038,13 +3195,16 @@ export class ForwarderService implements OnModuleInit {
   }
 
   private recordAudit(
-    input: Omit<AuditLogRecord, "auditId" | "createdAt" | "requestId">,
+    input: Omit<AuditLogRecord, "auditId" | "createdAt" | "requestId"> & {
+      auditId?: string;
+    },
     requestId?: string,
-  ) {
+  ): AuditLogRecord | undefined {
     const auditLogInput: Omit<
       AuditLogRecord,
       "auditId" | "createdAt" | "requestId"
     > & {
+      auditId?: string;
       requestId?: string;
     } = {
       ...input,
@@ -3052,7 +3212,7 @@ export class ForwarderService implements OnModuleInit {
     if (requestId) {
       auditLogInput.requestId = requestId;
     }
-    this.auditNotificationService.recordAuditLog(auditLogInput);
+    return this.auditNotificationService.recordAuditLog(auditLogInput);
   }
 
   /**
@@ -3113,6 +3273,7 @@ export class ForwarderService implements OnModuleInit {
     context: string,
     requestId?: string,
     acceptedDriverId?: string,
+    offerEpoch?: number,
   ): Promise<ForwardedOrderRecord> {
     this.clearStaleMirrorWriteAckUncertainty(draft);
     const changes: PersistForwarderChanges = {
@@ -3134,6 +3295,7 @@ export class ForwarderService implements OnModuleInit {
         },
         requestId,
         acceptedDriverId,
+        offerEpoch,
       );
       throw new ApiRequestError(
         HttpStatus.BAD_GATEWAY,

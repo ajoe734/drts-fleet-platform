@@ -2838,4 +2838,548 @@ describe("ForwarderController", () => {
       expect(h.adapterAcceptSpy).toHaveBeenCalledTimes(0);
     }
   });
+
+  it("isolates reject and accept audit/receipt records across drivers and offer epochs even when x-request-id collides, while preserving coalescing and readback (R9-A)", async () => {
+    const driverA = "drv-demo-001";
+    const driverB = "drv-demo-004";
+    const makeHarness = async () => {
+      type GateState = {
+        entered: () => void;
+        release: () => void;
+        enteredPromise: Promise<void>;
+        releasePromise: Promise<void>;
+      };
+      let loadCount = 0;
+      let gateOnCallIndex: number | null = null;
+      let activeGate: GateState | null = null;
+      const repoStub = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async () => {
+          loadCount += 1;
+          if (
+            gateOnCallIndex !== null &&
+            loadCount === gateOnCallIndex &&
+            activeGate
+          ) {
+            const g = activeGate;
+            gateOnCallIndex = null;
+            activeGate = null;
+            g.entered();
+            await g.releasePromise;
+          }
+          return [];
+        },
+      };
+      const armGateAtCall = (targetCall: number): GateState => {
+        loadCount = 0;
+        let entered!: () => void;
+        const enteredPromise = new Promise<void>((r) => {
+          entered = r;
+        });
+        let release!: () => void;
+        const releasePromise = new Promise<void>((r) => {
+          release = r;
+        });
+        activeGate = { entered, release, enteredPromise, releasePromise };
+        gateOnCallIndex = targetCall;
+        return activeGate;
+      };
+      const auditNotificationService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        repoStub as never,
+      );
+      const sandboxAdapter = new SandboxAdapter();
+      const adapterAcceptSpy = vi.spyOn(sandboxAdapter, "accept");
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+      );
+      await forwarderService.onModuleInit();
+      const controller = new ForwarderController(
+        forwarderService,
+        auditNotificationService,
+        regulatoryRegistryService,
+      );
+      return {
+        armGateAtCall,
+        auditNotificationService,
+        adapterAcceptSpy,
+        forwarderService,
+        controller,
+      };
+    };
+
+    // 1) Cross-driver reject with identical x-request-id
+    {
+      const h = await makeHarness();
+      const ingested = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r9a-rej`,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        "req-r9a-rej-ing",
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, driverB] },
+        "req-r9a-rej-bcast",
+      );
+
+      const gate = h.armGateAtCall(2);
+      const rejectAPromise = h.controller.rejectForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        { reason: "too_far" },
+        "req-r9a-shared-reject",
+      );
+      await gate.enteredPromise;
+
+      const rejectBResp = await h.controller.rejectForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverB),
+        { reason: "busy" },
+        "req-r9a-shared-reject",
+      );
+      gate.release();
+      const rejectAResp = await rejectAPromise;
+
+      expect(rejectAResp.data.actionReceipt?.actorId).toBe(driverA);
+      expect(rejectBResp.data.actionReceipt?.actorId).toBe(driverB);
+      expect(rejectAResp.data.actionReceipt?.auditId).toBeTruthy();
+      expect(rejectBResp.data.actionReceipt?.auditId).toBeTruthy();
+      expect(rejectAResp.data.actionReceipt?.auditId).not.toBe(
+        rejectBResp.data.actionReceipt?.auditId,
+      );
+      const rejectLogs = h.auditNotificationService
+        .listAuditLogs()
+        .filter(
+          (entry) =>
+            entry.resourceId === ingested.mirrorOrderId &&
+            entry.actionName === "reject_forwarded_order",
+        );
+      expect(rejectLogs).toHaveLength(2);
+      expect(new Set(rejectLogs.map((entry) => entry.actorId))).toEqual(
+        new Set([driverA, driverB]),
+      );
+    }
+
+    // 2) Cross-epoch accept with identical x-request-id (re-broadcast to B, and re-broadcast to A)
+    for (const round2Driver of [driverB, driverA] as const) {
+      const h = await makeHarness();
+      const ingested = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r9a-acc-${round2Driver}`,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        `req-r9a-acc-ing-${round2Driver}`,
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA, driverB] },
+        `req-r9a-acc-b1-${round2Driver}`,
+      );
+
+      const gate = h.armGateAtCall(3);
+      const acceptRound1Promise = h.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "req-r9a-shared-accept",
+      );
+      await gate.enteredPromise;
+
+      await h.forwarderService.syncNativeStatus(
+        ingested.mirrorOrderId,
+        { nativeStatus: "lost_race" },
+        `req-r9a-acc-lost-${round2Driver}`,
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [round2Driver] },
+        `req-r9a-acc-b2-${round2Driver}`,
+      );
+
+      const acceptRound2Resp = await h.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(round2Driver),
+        {},
+        "req-r9a-shared-accept",
+      );
+      gate.release();
+      const acceptRound1Resp = await acceptRound1Promise;
+
+      expect(h.adapterAcceptSpy).toHaveBeenCalledTimes(2);
+      expect(acceptRound1Resp.data.actionReceipt?.actorId).toBe(driverA);
+      expect(acceptRound2Resp.data.actionReceipt?.actorId).toBe(round2Driver);
+      expect(acceptRound1Resp.data.actionReceipt?.auditId).toBeTruthy();
+      expect(acceptRound2Resp.data.actionReceipt?.auditId).toBeTruthy();
+      expect(acceptRound1Resp.data.actionReceipt?.auditId).not.toBe(
+        acceptRound2Resp.data.actionReceipt?.auditId,
+      );
+      const acceptLogs = h.auditNotificationService
+        .listAuditLogs()
+        .filter(
+          (entry) =>
+            entry.resourceId === ingested.mirrorOrderId &&
+            entry.actionName === "relay_driver_accept",
+        );
+      expect(acceptLogs).toHaveLength(2);
+      expect(new Set(acceptLogs.map((entry) => entry.auditId)).size).toBe(2);
+    }
+
+    // 3) Same-driver same-epoch idempotent readback still returns original accept auditId even after re-read
+    {
+      const h = await makeHarness();
+      const ingested = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r9a-readback`,
+        },
+        "req-r9a-rb-ing",
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-r9a-rb-b1",
+      );
+      const firstAccept = await h.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "req-r9a-rb-first",
+      );
+      const readbackAccept = await h.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        "req-r9a-rb-retry",
+      );
+      expect(h.adapterAcceptSpy).toHaveBeenCalledTimes(1);
+      expect(readbackAccept.data.actionReceipt?.auditId).toBe(
+        firstAccept.data.actionReceipt?.auditId,
+      );
+      expect(readbackAccept.data.actionReceipt?.requestId).toBe(
+        "req-r9a-rb-first",
+      );
+    }
+  });
+
+  it("blocks rejectForwardedOrder with 403 when manual fallback engages mid-read, preserves manual fallback across in-flight adapter.accept success/failure until native sync, and never fabricates deadlineAt/expiresAt (R9-B)", async () => {
+    const driverA = "drv-demo-001";
+    const makeHarness = async () => {
+      type GateState = {
+        entered: () => void;
+        release: () => void;
+        enteredPromise: Promise<void>;
+        releasePromise: Promise<void>;
+      };
+      let loadCount = 0;
+      let gateOnCallIndex: number | null = null;
+      let activeGate: GateState | null = null;
+      let activeSuppressions: Array<Record<string, unknown>> = [];
+      const repoStub = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async () => {
+          loadCount += 1;
+          if (
+            gateOnCallIndex !== null &&
+            loadCount === gateOnCallIndex &&
+            activeGate
+          ) {
+            const g = activeGate;
+            gateOnCallIndex = null;
+            activeGate = null;
+            g.entered();
+            await g.releasePromise;
+          }
+          return activeSuppressions;
+        },
+      };
+      const armGateAtCall = (targetCall: number): GateState => {
+        loadCount = 0;
+        let entered!: () => void;
+        const enteredPromise = new Promise<void>((r) => {
+          entered = r;
+        });
+        let release!: () => void;
+        const releasePromise = new Promise<void>((r) => {
+          release = r;
+        });
+        activeGate = { entered, release, enteredPromise, releasePromise };
+        gateOnCallIndex = targetCall;
+        return activeGate;
+      };
+      const auditNotificationService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        repoStub as never,
+      );
+      const sandboxAdapter = new SandboxAdapter();
+      const origAccept = sandboxAdapter.accept.bind(sandboxAdapter);
+      const acceptSpy = vi.spyOn(sandboxAdapter, "accept");
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter],
+      );
+      await forwarderService.onModuleInit();
+      const controller = new ForwarderController(
+        forwarderService,
+        auditNotificationService,
+        regulatoryRegistryService,
+      );
+      return {
+        armGateAtCall,
+        setSuppressions: (rows: Array<Record<string, unknown>>) => {
+          activeSuppressions = rows;
+        },
+        sandboxAdapter,
+        origAccept,
+        acceptSpy,
+        forwarderService,
+        controller,
+      };
+    };
+
+    // 1) Mid-read engageManualFallback blocks rejectForwardedOrder inside service lock (403 ACTION_NOT_AUTHORIZED), while pure suppression still allows reject
+    {
+      const h = await makeHarness();
+      const ingested = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r9b-rej`,
+        },
+        "req-r9b-rej-ing",
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-r9b-rej-b1",
+      );
+
+      const gate = h.armGateAtCall(1);
+      const rejectPromise = h.controller.rejectForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        { reason: "too_far" },
+        "req-r9b-rej-stale",
+      );
+      await gate.enteredPromise;
+
+      await h.forwarderService.engageManualFallback(
+        ingested.mirrorOrderId,
+        { reason: "ops_takeover", requestedBy: "ops-r9b-1" },
+        "req-r9b-rej-fb",
+      );
+
+      const viewsWhilePaused = await h.controller.listDriverTaskViews(
+        driverIdentity(driverA),
+        undefined,
+        "req-r9b-views-1",
+      );
+      const viewItem = viewsWhilePaused.data.items.find(
+        (item) => item.taskId === ingested.mirrorOrderId,
+      );
+      expect(viewItem?.deadlineAt).toBeNull();
+      expect(
+        viewItem?.availableActions?.find((a) => a.action === "reject"),
+      ).toMatchObject({
+        action: "reject",
+        enabled: false,
+        disabledReasonCode: "MANUAL_FALLBACK_PENDING",
+      });
+      const fbInst = viewsWhilePaused.data.opsInstructions.find(
+        (inst) =>
+          inst.taskId === ingested.mirrorOrderId &&
+          inst.kind === "manual_fallback_pending",
+      );
+      expect(fbInst).toBeDefined();
+      expect(fbInst?.expiresAt).toBeUndefined();
+
+      gate.release();
+      await expect(rejectPromise).rejects.toMatchObject({
+        status: 403,
+        code: "ACTION_NOT_AUTHORIZED",
+      });
+      expect(
+        h.forwarderService
+          .listOrders()
+          .find((o) => o.mirrorOrderId === ingested.mirrorOrderId)
+          ?.candidateDriverIds,
+      ).toEqual([driverA]);
+
+      // Pure suppression (no manual fallback) still permits rejectForwardedOrder
+      const supOrder = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r9b-sup-rej`,
+        },
+        "req-r9b-sup-ing",
+      );
+      await h.forwarderService.broadcastOrder(
+        supOrder.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        "req-r9b-sup-b1",
+      );
+      h.setSuppressions([
+        {
+          suppressionId: "sup-r9b-1",
+          driverId: driverA,
+          status: "active",
+          reason: "incident_hold",
+          reasonMessage: "Active incident hold",
+          platformCode: "drts",
+          serviceBucket: "standard_taxi",
+          effectiveStart: "2026-01-01T00:00:00.000Z",
+          effectiveEnd: null,
+          auditId: "aud-sup-r9b-1",
+          createdAt: "2026-01-01T00:00:00.000Z",
+        },
+      ]);
+      const supReject = await h.controller.rejectForwardedOrder(
+        supOrder.mirrorOrderId,
+        driverIdentity(driverA),
+        { reason: "suppressed_decline" },
+        "req-r9b-sup-rej",
+      );
+      expect(supReject.data.outcome).toBe("rejected");
+    }
+
+    // 2) Delayed SandboxAdapter.accept (success AND failure) during engageManualFallback preserves manualFallback + queued reconciliationJob until syncNativeStatus resolves
+    for (const branch of ["success", "failure"] as const) {
+      const h = await makeHarness();
+      const ingested = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r9b-${branch}`,
+        },
+        `req-r9b-${branch}-ing`,
+      );
+      await h.forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverA] },
+        `req-r9b-${branch}-b1`,
+      );
+
+      let adapterEntered!: () => void;
+      const adapterEnteredPromise = new Promise<void>((r) => {
+        adapterEntered = r;
+      });
+      let adapterRelease!: () => void;
+      const adapterGate = new Promise<void>((r) => {
+        adapterRelease = r;
+      });
+      h.acceptSpy.mockImplementationOnce(async (input) => {
+        adapterEntered();
+        await adapterGate;
+        if (branch === "failure") {
+          throw new Error("Simulated slow adapter failure during fallback");
+        }
+        return h.origAccept(input);
+      });
+
+      const acceptPromise = h.controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverA),
+        {},
+        `req-r9b-${branch}-acc`,
+      );
+      await adapterEnteredPromise;
+
+      const engaged = await h.forwarderService.engageManualFallback(
+        ingested.mirrorOrderId,
+        {
+          reason: `ops_takeover_${branch}`,
+          requestedBy: `ops-${branch}`,
+          notes: `manual-note-${branch}`,
+        },
+        `req-r9b-${branch}-fb`,
+      );
+      const expectedJobId = engaged.reconciliationJob?.reconciliationJobId;
+      expect(expectedJobId).toBeTruthy();
+
+      adapterRelease();
+      const acceptResp = await acceptPromise;
+      expect(acceptResp.data.outcome).toBe(
+        branch === "success" ? "accept_pending" : "sync_failed",
+      );
+
+      const storedAfterAccept = h.forwarderService
+        .listOrders()
+        .find((o) => o.mirrorOrderId === ingested.mirrorOrderId);
+      expect(storedAfterAccept?.manualFallback.required).toBe(true);
+      expect(storedAfterAccept?.manualFallback.requestedBy).toBe(
+        `ops-${branch}`,
+      );
+      expect(storedAfterAccept?.manualFallback.notes).toBe(
+        `manual-note-${branch}`,
+      );
+      expect(storedAfterAccept?.reconciliationJob?.status).toBe("queued");
+      if (branch === "failure") {
+        expect(storedAfterAccept?.reconciliationJob?.reconciliationJobId).toBe(
+          expectedJobId,
+        );
+        expect(storedAfterAccept?.reconciliationJob?.reason).toBe(
+          "manual_fallback",
+        );
+      }
+
+      const viewsAfterAccept = await h.controller.listDriverTaskViews(
+        driverIdentity(driverA),
+        undefined,
+        `req-r9b-${branch}-v1`,
+      );
+      const afterItem = viewsAfterAccept.data.items.find(
+        (item) => item.taskId === ingested.mirrorOrderId,
+      );
+      expect(afterItem?.requiresManualFallback).toBe(true);
+      expect(afterItem?.deadlineAt).toBeNull();
+      const afterInst = viewsAfterAccept.data.opsInstructions.find(
+        (inst) =>
+          inst.taskId === ingested.mirrorOrderId &&
+          inst.kind === "manual_fallback_pending",
+      );
+      expect(afterInst).toBeDefined();
+      expect(afterInst?.expiresAt).toBeUndefined();
+
+      // Normal syncNativeStatus clears manualFallback + queued reconciliationJob + instructions
+      await h.forwarderService.syncNativeStatus(
+        ingested.mirrorOrderId,
+        { nativeStatus: "confirmed_by_platform" },
+        `req-r9b-${branch}-sync`,
+      );
+      const storedAfterSync = h.forwarderService
+        .listOrders()
+        .find((o) => o.mirrorOrderId === ingested.mirrorOrderId);
+      expect(storedAfterSync?.manualFallback.required).toBe(false);
+      expect(storedAfterSync?.reconciliationJob?.status).toBe("completed");
+      const viewsAfterSync = await h.controller.listDriverTaskViews(
+        driverIdentity(driverA),
+        undefined,
+        `req-r9b-${branch}-v2`,
+      );
+      expect(
+        viewsAfterSync.data.opsInstructions.some(
+          (inst) =>
+            inst.taskId === ingested.mirrorOrderId &&
+            (inst.kind === "manual_fallback_pending" ||
+              inst.kind === "sync_failed"),
+        ),
+      ).toBe(false);
+    }
+  });
 });

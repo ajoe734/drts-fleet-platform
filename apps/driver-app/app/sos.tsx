@@ -870,36 +870,19 @@ async function syncCoordinatorCase(
       return;
     }
 
-    const pendingSyncAttachments = [
-      ...sendingCase.attachments,
-      ...(sendingCase.supplements ?? []).flatMap(
-        (supplement) => supplement.attachments,
-      ),
-    ];
-    const canRetryScanDirectly = Boolean(
-      sendingCase.receipt?.sosEventId &&
-        pendingSyncAttachments.length > 0 &&
-        pendingSyncAttachments.every(
-          (attachment) =>
-            attachment.uploadState === "confirmed" &&
-            Boolean(attachment.serverAttachmentId),
-        ) &&
-        pendingSyncAttachments.some(
-          (attachment) =>
-            attachment.scanStatus === "pending" ||
-            attachment.scanStatus === "unavailable" ||
-            attachment.scanStatus === "error",
-        ),
-    );
+    const hasExistingReceipt = Boolean(sendingCase.receipt?.sosEventId);
 
     let submittedCase: DriverSosActiveCase;
     let sosEventId: string;
     let eventNo: string;
 
-    if (canRetryScanDirectly) {
+    if (hasExistingReceipt) {
+      const latestCopy = latestCoordinatorCopyOf(sendingCase);
       submittedCase = {
-        ...latestCoordinatorCopyOf(sendingCase),
-        syncState: "attachment_pending",
+        ...latestCopy,
+        syncState: hasPendingSosAttachments(latestCopy)
+          ? "attachment_pending"
+          : "submitted",
         sessionLostAt: null,
         autoResendBlocked: false,
       };
@@ -2105,6 +2088,18 @@ export default function DriverSosScreen() {
     await syncCoordinatorCase(targetCase, manualRetry, options);
   }
 
+  const isActiveCaseTerminalOrDismissed = Boolean(
+    activeCase &&
+      (activeCase.falseAlarm.dismissed ||
+        isDriverSosStatusTerminal(activeCase.status)),
+  );
+
+  useEffect(() => {
+    if (isActiveCaseTerminalOrDismissed) {
+      setSupplementAttachments([]);
+    }
+  }, [isActiveCaseTerminalOrDismissed]);
+
   async function pickAttachments(
     target: "initial" | "supplement",
     existing: DriverSosAttachmentDraft[],
@@ -2112,11 +2107,20 @@ export default function DriverSosScreen() {
     const pickDriverId = currentDriverId();
     const pickSessionEpoch = currentSessionEpoch();
     const pickLogoutGeneration = getDriverSosLogoutGeneration();
+    const activeBeforePick =
+      sosCoordinatorCase ?? latestCaseRef.current ?? activeCase;
     const pickCaseClientEventId =
-      target === "supplement"
-        ? (latestCaseRef.current ?? activeCase)?.clientEventId ?? null
-        : null;
+      target === "supplement" ? activeBeforePick?.clientEventId ?? null : null;
     if (!isDriverIdentityProvisioned() || !pickDriverId) {
+      return;
+    }
+    if (
+      target === "supplement" &&
+      (!activeBeforePick ||
+        activeBeforePick.falseAlarm.dismissed ||
+        isDriverSosStatusTerminal(activeBeforePick.status) ||
+        !isOwnedBy(activeBeforePick, pickDriverId))
+    ) {
       return;
     }
 
@@ -2161,6 +2165,7 @@ export default function DriverSosScreen() {
         !currentCase ||
         currentCase.clientEventId !== pickCaseClientEventId ||
         currentCase.falseAlarm.dismissed ||
+        isDriverSosStatusTerminal(currentCase.status) ||
         !isOwnedBy(currentCase, pickDriverId)
       ) {
         return;
@@ -2342,6 +2347,13 @@ export default function DriverSosScreen() {
       setScreenError(() => driverMessage("m1939"));
       return;
     }
+    const latest = latestCopyOf(activeCase);
+    if (
+      latest.falseAlarm.dismissed ||
+      isDriverSosStatusTerminal(latest.status)
+    ) {
+      return;
+    }
     if (supplementAttachments.length === 0) {
       setScreenError(() => driverMessage("m1940"));
       return;
@@ -2352,7 +2364,7 @@ export default function DriverSosScreen() {
       sessionEpoch: currentSessionEpoch(),
       driverId: currentDriverId(),
     };
-    const queuedCase = queueDriverSosSupplement(latestCopyOf(activeCase), {
+    const queuedCase = queueDriverSosSupplement(latest, {
       note: "",
       attachments: supplementAttachments,
     });
@@ -2955,38 +2967,42 @@ export default function DriverSosScreen() {
             <Text style={styles.callDispatchCopy}>
               {driverMessage("m1965")}
             </Text>
-            <View style={styles.sectionActions}>
-              <Btn
-                theme={THEME}
-                variant="secondary"
-                size="sm"
-                onPress={() =>
-                  void pickAttachments("supplement", supplementAttachments)
-                }
-              >
-                {driverMessage("m1966")}
-              </Btn>
-              <Btn
-                theme={THEME}
-                variant="primary"
-                size="sm"
-                disabled={supplementAttachments.length === 0}
-                onPress={() => void handleQueueSupplement()}
-              >
-                {driverMessage("m1967")}
-              </Btn>
-            </View>
-            <AttachmentList
-              attachments={supplementAttachments}
-              emptyLabel={driverMessage("m1968")}
-              onRemove={(attachmentId) =>
-                setSupplementAttachments((current) =>
-                  current.filter(
-                    (attachment) => attachment.id !== attachmentId,
-                  ),
-                )
-              }
-            />
+            {!isActiveCaseTerminalOrDismissed ? (
+              <>
+                <View style={styles.sectionActions}>
+                  <Btn
+                    theme={THEME}
+                    variant="secondary"
+                    size="sm"
+                    onPress={() =>
+                      void pickAttachments("supplement", supplementAttachments)
+                    }
+                  >
+                    {driverMessage("m1966")}
+                  </Btn>
+                  <Btn
+                    theme={THEME}
+                    variant="primary"
+                    size="sm"
+                    disabled={supplementAttachments.length === 0}
+                    onPress={() => void handleQueueSupplement()}
+                  >
+                    {driverMessage("m1967")}
+                  </Btn>
+                </View>
+                <AttachmentList
+                  attachments={supplementAttachments}
+                  emptyLabel={driverMessage("m1968")}
+                  onRemove={(attachmentId) =>
+                    setSupplementAttachments((current) =>
+                      current.filter(
+                        (attachment) => attachment.id !== attachmentId,
+                      ),
+                    )
+                  }
+                />
+              </>
+            ) : null}
             {activeCase.supplements.some(
               (supplement) => supplement.attachments.length > 0,
             ) ? (

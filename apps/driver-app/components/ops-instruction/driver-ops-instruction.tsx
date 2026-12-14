@@ -106,13 +106,14 @@ export function isUiRefreshStaleOrCached(
   if (!refresh) {
     return false;
   }
-  if (refresh.source === "cache") {
+  if (refresh.source === "cache" || refresh.source === "static") {
     return true;
   }
   const effective = resolveEffectiveRefreshMetadata(refresh, null, nowMs);
   return (
     effective.dataFreshness === "stale" ||
-    effective.dataFreshness === "degraded"
+    effective.dataFreshness === "degraded" ||
+    effective.dataFreshness === "unknown"
   );
 }
 

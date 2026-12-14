@@ -680,7 +680,6 @@ export function deriveDriverOpsInstructions(
         taskId: task.taskId,
         orderId: task.orderId,
         effectiveAt: task.updatedAt || nowIso,
-        expiresAt: task.deadlineAt,
         availableActions: [],
       });
     }
@@ -701,7 +700,6 @@ export function deriveDriverOpsInstructions(
         taskId: task.taskId,
         orderId: task.orderId,
         effectiveAt: task.updatedAt || nowIso,
-        expiresAt: task.deadlineAt,
         availableActions: [],
       });
     }
@@ -722,7 +720,6 @@ export function deriveDriverOpsInstructions(
         taskId: task.taskId,
         orderId: task.orderId,
         effectiveAt: task.updatedAt || nowIso,
-        expiresAt: task.deadlineAt,
         availableActions: [],
       });
     } else if (task.localStatus === "lost_race") {

@@ -1503,7 +1503,7 @@ export default function JobsScreen() {
     networkOfflineRef.current = offline;
     setNetworkOfflineState(offline);
   }
-  const [, setRefreshFreshnessTick] = useState(0);
+  const [refreshFreshnessTick, setRefreshFreshnessTick] = useState(0);
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
   type PendingForwardedRejectTarget = {
@@ -1900,6 +1900,7 @@ export default function JobsScreen() {
       return;
     }
     const timer = setTimeout(() => {
+      setPendingForwardedReject(null);
       setRefreshFreshnessTick((tick) => tick + 1);
     }, soonestMs);
     return () => clearTimeout(timer);
@@ -1928,6 +1929,8 @@ export default function JobsScreen() {
     usingCachedSnapshot,
     jobsRefreshOfflineLocked,
     refreshMetadata,
+    refreshFreshnessTick,
+    networkOffline,
   ]);
 
   function requestForwardedReject(task: UnifiedDriverTaskView) {

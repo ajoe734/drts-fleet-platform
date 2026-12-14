@@ -32,6 +32,7 @@ import {
   ApiRequestError,
   toApiSuccessEnvelope,
 } from "../../common/api-envelope";
+import { generateDeterministicUuid } from "../../common/durable-identity";
 import {
   CurrentIdentity,
   RequireRealms,
@@ -199,6 +200,16 @@ export class ForwarderController {
     resolvedRequestId: string,
     allowFallbackAudit = true,
     canonicalRequestId?: string | null,
+    options?: {
+      boundAudit?: {
+        auditId: string;
+        requestId: string;
+        actionName: string;
+        driverId: string;
+        offerEpoch: number;
+      } | null;
+      offerEpoch?: number;
+    },
   ): ActionReceipt | undefined {
     if (!this.auditNotificationService) {
       return undefined;
@@ -213,25 +224,50 @@ export class ForwarderController {
         : actionName === "driver_reject_forwarded_order"
           ? new Set([actionName, "reject_forwarded_order"])
           : new Set([actionName]);
-    const existing = this.auditNotificationService
-      .getAuditLogsSnapshot?.()
-      ?.find(
-        (entry) =>
-          allowedAuditActionNames.has(entry.actionName) &&
-          (entry.requestId === resolvedRequestId ||
-            (Boolean(canonicalRequestId) &&
-              entry.requestId === canonicalRequestId)) &&
-          (entry.resourceId === taskId ||
-            entry.resourceId === result.managementCorrelationIds?.mirrorOrderId),
-      );
+    const hasServiceAuditBinding =
+      typeof (
+        this.forwarderService as unknown as {
+          getDriverActionAudit?: unknown;
+        }
+      ).getDriverActionAudit === "function";
+    const auditLogs = this.auditNotificationService.getAuditLogsSnapshot?.();
+    const existing = options?.boundAudit
+      ? auditLogs?.find(
+          (entry) =>
+            entry.auditId === options.boundAudit!.auditId &&
+            allowedAuditActionNames.has(entry.actionName) &&
+            entry.actorId === driverId &&
+            (entry.resourceId === taskId ||
+              entry.resourceId ===
+                result.managementCorrelationIds?.mirrorOrderId),
+        )
+      : hasServiceAuditBinding
+        ? undefined
+        : auditLogs?.find(
+            (entry) =>
+              allowedAuditActionNames.has(entry.actionName) &&
+              (entry.requestId === resolvedRequestId ||
+                (Boolean(canonicalRequestId) &&
+                  entry.requestId === canonicalRequestId)) &&
+              (entry.actorId === driverId ||
+                entry.actorId === (identity?.actorId ?? driverId)) &&
+              (entry.resourceId === taskId ||
+                entry.resourceId ===
+                  result.managementCorrelationIds?.mirrorOrderId),
+          );
     if (!existing && !allowFallbackAudit) {
       return undefined;
     }
     const actorType = resolveAuditLogActorType(identity?.actorType);
+    const fallbackActorId = identity?.actorId ?? driverId;
     const auditLog =
       existing ??
       this.auditNotificationService.recordAuditLog({
-        actorId: identity?.actorId ?? driverId,
+        auditId: generateDeterministicUuid(
+          "audit_log",
+          `forwarder:${actionName}:forwarded_order:${taskId}:${fallbackActorId}:epoch:${options?.offerEpoch ?? 0}:${resolvedRequestId}`,
+        ),
+        actorId: fallbackActorId,
         actorType,
         tenantId: identity?.tenantId ?? null,
         moduleName: "forwarder",
@@ -546,6 +582,23 @@ export class ForwarderController {
         driverId,
         offerEpoch,
       ) ?? null;
+    const boundAcceptAudit =
+      (
+        this.forwarderService as unknown as {
+          getDriverActionAudit?: (
+            orderId: string,
+            targetDriverId: string,
+            action: "accept" | "reject",
+            expectedOfferEpoch?: number,
+          ) => {
+            auditId: string;
+            requestId: string;
+            actionName: string;
+            driverId: string;
+            offerEpoch: number;
+          } | null;
+        }
+      ).getDriverActionAudit?.(taskId, driverId, "accept", offerEpoch) ?? null;
     const actionReceipt = this.resolveForwardedActionReceipt(
       "driver_accept_forwarded_order",
       taskId,
@@ -555,6 +608,10 @@ export class ForwarderController {
       resolvedRequestId,
       wasBroadcasted,
       canonicalAcceptRequestId,
+      {
+        boundAudit: boundAcceptAudit,
+        ...(offerEpoch !== undefined ? { offerEpoch } : {}),
+      },
     );
     return toApiSuccessEnvelope(
       {
@@ -611,6 +668,23 @@ export class ForwarderController {
           identity,
         )
       : null;
+    const boundRejectAudit =
+      (
+        this.forwarderService as unknown as {
+          getDriverActionAudit?: (
+            orderId: string,
+            targetDriverId: string,
+            action: "accept" | "reject",
+            expectedOfferEpoch?: number,
+          ) => {
+            auditId: string;
+            requestId: string;
+            actionName: string;
+            driverId: string;
+            offerEpoch: number;
+          } | null;
+        }
+      ).getDriverActionAudit?.(taskId, driverId, "reject", offerEpoch) ?? null;
     const actionReceipt =
       wasBroadcasted && result.outcome === "rejected"
         ? this.resolveForwardedActionReceipt(
@@ -621,6 +695,11 @@ export class ForwarderController {
             identity,
             resolvedRequestId,
             wasBroadcasted,
+            undefined,
+            {
+              boundAudit: boundRejectAudit,
+              ...(offerEpoch !== undefined ? { offerEpoch } : {}),
+            },
           )
         : undefined;
     return toApiSuccessEnvelope(

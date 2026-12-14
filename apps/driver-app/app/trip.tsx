@@ -2466,7 +2466,9 @@ export default function TripScreen() {
           !transientReadFailure &&
           !presenceTransientFailure &&
           completedWithoutDisconnect &&
-          !isUiRefreshStaleOrCached(effectiveRefresh, nowForCommitMs);
+          !isUiRefreshStaleOrCached(effectiveRefresh, nowForCommitMs) &&
+          !isUiRefreshStaleOrCached(resolvedView?.refresh, nowForCommitMs) &&
+          !isUiRefreshStaleOrCached(resolvedTask?.refresh, nowForCommitMs);
         setTripRefreshOfflineLocked(!authoritativeLiveRead);
         const mergedSuppressions = Array.from(
           new Map(
@@ -2644,6 +2646,46 @@ export default function TripScreen() {
   }, [taskDetail?.taskId, taskDetail?.status]);
 
   useEffect(() => {
+    if (
+      pendingForwardedReject &&
+      (!isForwardedOffer ||
+        visibleForwardedActionResult !== null ||
+        !forwardedRejectAllowed ||
+        forwardedOfferRefreshLocked ||
+        forwardedOfferOfflineBlocked)
+    ) {
+      setPendingForwardedReject(null);
+    }
+  }, [
+    pendingForwardedReject,
+    isForwardedOffer,
+    visibleForwardedActionResult,
+    forwardedRejectAllowed,
+    forwardedOfferRefreshLocked,
+    forwardedOfferOfflineBlocked,
+  ]);
+
+  useEffect(() => {
+    if (
+      pendingOwnedComplete &&
+      (isForwardedTrip || !ownedCompleteAllowed || completeActionDisabled)
+    ) {
+      setPendingOwnedComplete(null);
+    }
+  }, [
+    pendingOwnedComplete,
+    isForwardedTrip,
+    ownedCompleteAllowed,
+    completeActionDisabled,
+  ]);
+
+  useEffect(() => {
+    if (ownedRejectionOpen && !ownedRejectAllowed) {
+      setOwnedRejectionOpen(false);
+    }
+  }, [ownedRejectionOpen, ownedRejectAllowed]);
+
+  useEffect(() => {
     const candidates = [
       tripRefresh,
       taskViewDetail?.refresh,
@@ -2661,6 +2703,7 @@ export default function TripScreen() {
       return;
     }
     const timer = setTimeout(() => {
+      setPendingForwardedReject(null);
       setRefreshFreshnessTick((tick) => tick + 1);
     }, soonestMs);
     return () => clearTimeout(timer);
@@ -2820,12 +2863,60 @@ export default function TripScreen() {
     });
   }, [isTripInProgress, taskDetail?.taskId]);
 
+  const currentReplayDriverId = isDriverIdentityProvisioned()
+    ? getDriverId()
+    : null;
+  const replayEligibleTaskId =
+    taskDetail?.taskId &&
+    ownedCompleteAllowed &&
+    Boolean(currentReplayDriverId) &&
+    (!taskDetail.driverId || taskDetail.driverId === currentReplayDriverId)
+      ? taskDetail.taskId
+      : null;
+
+  function isCurrentTaskEligibleForCompletionReplay(
+    targetTaskId: string | null,
+  ): boolean {
+    if (!targetTaskId || !isDriverIdentityProvisioned()) {
+      return false;
+    }
+    const activeDriver = getDriverId();
+    const currentTask = taskDetailRef.current;
+    const currentView = taskViewDetailRef.current;
+    if (
+      !currentTask ||
+      currentTask.taskId !== targetTaskId ||
+      (currentTask.driverId && currentTask.driverId !== activeDriver) ||
+      isForwardedTask(currentTask, currentView) ||
+      (currentTask.status !== "on_trip" &&
+        currentTask.status !== "proof_pending")
+    ) {
+      return false;
+    }
+    const currentBucket =
+      orderDetailRef.current?.serviceBucket ??
+      currentView?.orderSummary?.serviceBucket ??
+      null;
+    return isOwnedTaskActionAuthorized(
+      currentTask,
+      currentView,
+      "complete",
+      tripSuppressionsRef.current,
+      currentBucket,
+    );
+  }
+
   usePendingCompletionReplay({
-    activeTaskId: taskDetail?.taskId ?? null,
+    activeTaskId: replayEligibleTaskId,
     submittingAction,
     setSubmittingAction,
     getPendingCompletion: getPendingDriverTaskCompletion,
-    replayPendingCompletion: replayPendingDriverTaskCompletion,
+    replayPendingCompletion: async () => {
+      if (!isCurrentTaskEligibleForCompletionReplay(replayEligibleTaskId)) {
+        return null;
+      }
+      return replayPendingDriverTaskCompletion();
+    },
     getIdentityIssue: getDriverIdentityIssue,
     onReplayCompleted: async (replayedTask) => {
       if (!tripMountedRef.current) {

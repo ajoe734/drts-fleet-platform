@@ -371,6 +371,49 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
       expect(first.some((item) => item.platformCode === "grab")).toBe(false);
     });
 
+    it("does not fabricate expiresAt from task.deadlineAt on reauth_required, manual_fallback_pending, or sync_failed (R9-B)", () => {
+      const instructions = deriveDriverOpsInstructions({
+        driverId: "drv-a",
+        audience: "driver",
+        tasks: [
+          {
+            taskId: "fwd-r9b-exp",
+            orderId: "ord-r9b-exp",
+            orderDomain: "forwarded",
+            sourcePlatform: "forwarder_sandbox",
+            platformDisplayName: "Forwarder Sandbox",
+            externalOrderId: "ext-r9b-exp",
+            nativeStatus: "manual_fallback",
+            localStatus: "sync_failed",
+            driverActionState: "blocked",
+            allowedActions: [],
+            routeLocked: true,
+            fareAuthority: "external_platform",
+            settlementAuthority: "external_platform",
+            driverPayoutAuthority: "external_platform",
+            requiresManualFallback: true,
+            requiresReauth: true,
+            syncIssueSummary: "Manual fallback required",
+            blockingReason: null,
+            pickupSummary: "A",
+            dropoffSummary: "B",
+            deadlineAt: "2026-12-14T01:00:00.000Z",
+            updatedAt: "2026-12-14T01:05:00.000Z",
+          },
+        ],
+      });
+
+      for (const kind of [
+        "reauth_required",
+        "manual_fallback_pending",
+        "sync_failed",
+      ] as const) {
+        const inst = instructions.find((item) => item.kind === kind);
+        expect(inst).toBeDefined();
+        expect(inst?.expiresAt).toBeUndefined();
+      }
+    });
+
     it("never grants owned lifecycle actions on forwarded tasks and blocks suppressed accepts", () => {
       const forwardedActions = buildTaskAvailableActions(
         {
