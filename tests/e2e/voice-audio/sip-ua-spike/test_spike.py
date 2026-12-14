@@ -25,6 +25,7 @@ from comparison_inputs import (
     DEFAULT_BARESIP_MODULE_PATH, SAMPLES, SIPP_CONTROL_PORT, generate_comparison_inputs,
     parse_and_validate_baresip_config, parse_and_validate_sipp_xml, validate_comparison_bundle,
 )
+import comparison_results
 import verify_capture
 from verify_capture import (
     ELF_MAGIC, FIELDS, MANIFEST_MEMBER, PINNED_PBX_PACKAGE, REQUIRED_TIMING_MODULE,
@@ -2159,3 +2160,150 @@ class ComparisonInputsTests(unittest.TestCase):
             )
             self.assertEqual(tampered_cli.returncode, 1, tampered_cli.stdout + tampered_cli.stderr)
             self.assertIn("exactly 1 baresip loopback account", tampered_cli.stderr)
+
+
+class ComparisonResultsTests(unittest.TestCase):
+    """Offline post-run SIPp/baresip comparison evidence checks sharing verify_capture's parsing path."""
+
+    def _short_tmpdir(self):
+        return tempfile.TemporaryDirectory(prefix="drts-sip-cmp-result-")
+
+    def _bundle_and_manifest(self, directory):
+        out = Path(directory) / "bundle"
+        generate_comparison_inputs(out)
+        manifest = json.loads((out / "comparison-manifest.json").read_text(encoding="utf-8"))
+        return out, manifest
+
+    def _valid_report(self, manifest, ua_key):
+        section = manifest[ua_key]
+        return {field: section[field] for field in comparison_results.RUN_REPORT_FIELDS}
+
+    def _captures(
+        self,
+        directory,
+        manifest,
+        *,
+        sipp_rows=None,
+        baresip_rows=None,
+        sipp_call_id=None,
+        baresip_call_id=None,
+        sipp_report=None,
+        baresip_report=None,
+    ):
+        sipp_dir = Path(tempfile.mkdtemp(dir=directory, prefix="sipp-capture-"))
+        baresip_dir = Path(tempfile.mkdtemp(dir=directory, prefix="baresip-capture-"))
+        return {
+            "sipp": {
+                "directory": sipp_dir,
+                "rows": trace() if sipp_rows is None else sipp_rows,
+                "call_id_sha256": CALL_ID if sipp_call_id is None else sipp_call_id,
+                "report": self._valid_report(manifest, "sipp") if sipp_report is None else sipp_report,
+            },
+            "baresip": {
+                "directory": baresip_dir,
+                "rows": trace() if baresip_rows is None else baresip_rows,
+                "call_id_sha256": CALL_ID if baresip_call_id is None else baresip_call_id,
+                "report": self._valid_report(manifest, "baresip") if baresip_report is None else baresip_report,
+            },
+        }
+
+    def test_normal_duplex_comparison_passes_for_both_uas(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            captures = self._captures(directory, manifest)
+            result = comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+            self.assertEqual(result["evidence_class"], "sip_ua_comparison_result")
+            self.assertEqual(result["candidate_sha"], "a" * 40)
+            for ua_key in ("sipp", "baresip"):
+                section = result[ua_key]
+                self.assertEqual(section["ua"], ua_key)
+                self.assertEqual(section["version"], manifest[ua_key]["version"])
+                self.assertIs(section["return_triggered_interruption"], False)
+                self.assertIs(section["scheduled_playback_only"], True)
+                self.assertEqual(section["dynamic_barge_in_status"], "not_run")
+                self.assertEqual(section["fault_injection_status"], "not_run")
+                self.assertEqual(section["trace"]["call_id_sha256"], CALL_ID)
+                self.assertGreater(section["trace"]["overlapping_return_packets"], 6)
+                self.assertEqual(
+                    set(section["reconstructed_wav_sha256"]), {"caller-rtp.wav", "return-rtp.wav"},
+                )
+                self.assertNotEqual(
+                    section["reconstructed_wav_sha256"]["caller-rtp.wav"],
+                    section["reconstructed_wav_sha256"]["return-rtp.wav"],
+                )
+
+    def test_missing_return_audio_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            silent_rows = [row for row in trace() if row["udp.srcport"] != "16012"]
+            for original in trace():
+                if original["udp.srcport"] == "16012":
+                    silent_rows.append(original | {"rtp.payload": pcm_to_ulaw(SILENCE).hex()})
+            silent_rows = sorted(silent_rows, key=lambda row: float(row["frame.time_relative"]))
+            captures = self._captures(directory, manifest, baresip_rows=silent_rows)
+            with self.assertRaisesRegex(EvidenceError, "missing synthetic WAV marker"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_missing_track_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            no_return_rows = [row for row in trace() if row["udp.srcport"] != "16012"]
+            captures = self._captures(directory, manifest, sipp_rows=no_return_rows)
+            with self.assertRaisesRegex(EvidenceError, "missing directional RTP"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_wrong_call_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            captures = self._captures(directory, manifest, sipp_call_id="unrelated hash")
+            with self.assertRaisesRegex(EvidenceError, "Call-ID"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_version_mismatch_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            baresip_report = self._valid_report(manifest, "baresip") | {"version": "4.13.0"}
+            captures = self._captures(directory, manifest, baresip_report=baresip_report)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "version"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_false_capability_claim_is_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+
+            sipp_report = self._valid_report(manifest, "sipp") | {"return_triggered_interruption": True}
+            captures = self._captures(directory, manifest, sipp_report=sipp_report)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "disagrees with pinned"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+            baresip_report = self._valid_report(manifest, "baresip") | {"dynamic_barge_in_status": "passed"}
+            captures = self._captures(directory, manifest, baresip_report=baresip_report)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "disagrees with pinned"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_run_report_rejects_malformed_or_extra_keys(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            incomplete_report = {
+                key: value for key, value in self._valid_report(manifest, "sipp").items()
+                if key != "fault_injection_status"
+            }
+            captures = self._captures(directory, manifest, sipp_report=incomplete_report)
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "keys mismatch"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_manifest_tampering_toward_false_capability_is_also_rejected(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            manifest_path = out / "comparison-manifest.json"
+            tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+            tampered["sipp"]["return_triggered_interruption"] = True
+            manifest_path.unlink()
+            manifest_path.write_text(json.dumps(tampered, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            captures = self._captures(
+                directory, manifest, sipp_report=self._valid_report(tampered, "sipp"),
+            )
+            with self.assertRaisesRegex(
+                comparison_results.ComparisonResultError, "return_triggered_interruption must be false",
+            ):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)

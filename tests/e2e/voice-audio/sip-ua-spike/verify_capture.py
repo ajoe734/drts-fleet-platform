@@ -29,6 +29,7 @@ MANIFEST_MEMBER = f"{PBX_PREFIX}/share/drts-build.json"
 REQUIRED_TIMING_MODULE = "res_timing_timerfd.so"
 TIMING_MODULE_MEMBER = f"{PBX_PREFIX}/lib/asterisk/modules/{REQUIRED_TIMING_MODULE}"
 ELF_MAGIC = b"\x7fELF"
+RECONSTRUCTED_TRACK_NAMES = ("caller-rtp.wav", "return-rtp.wav")
 
 
 @dataclass(frozen=True)
@@ -357,6 +358,14 @@ def validate_trace(rows, call_id):
     }
 
 
+def write_reconstructed_tracks(directory, sent, received):
+    """Write the shared sent/received RTP-to-WAV reconstruction every UA driver's evidence path uses."""
+    caller_name, return_name = RECONSTRUCTED_TRACK_NAMES
+    write_wav(directory / caller_name, sent)
+    write_wav(directory / return_name, received)
+    return {name: file_sha256(directory / name) for name in RECONSTRUCTED_TRACK_NAMES}
+
+
 def summarize_run(directory, pcap, rows, candidate, package):
     ua = json.loads((directory / "ua.json").read_text())
     peer = json.loads((directory / "peer.json").read_text())
@@ -383,9 +392,8 @@ def summarize_run(directory, pcap, rows, candidate, package):
         verify_ingress(read_wav(directory / "pbx-ingress.wav"))
     except ValueError as error:
         raise EvidenceError(str(error)) from error
-    write_wav(directory / "caller-rtp.wav", sent)
-    write_wav(directory / "return-rtp.wav", returned)
-    wav_names = (*sources, "pbx-ingress.wav", "caller-rtp.wav", "return-rtp.wav")
+    reconstructed_wav_sha256 = write_reconstructed_tracks(directory, sent, returned)
+    wav_names = (*sources, "pbx-ingress.wav")
     return {
         "evidence_class": "sip_pbx_media_spike",
         "candidate_sha": candidate,
@@ -397,7 +405,9 @@ def summarize_run(directory, pcap, rows, candidate, package):
         "trace": trace,
         "ua": {key: ua[key] for key in ("ua_version", "interrupt_after_rx_frames", *times)},
         "pbx": {key: peer[key] for key in ("cleanup", *peer_keys)},
-        "wav_sha256": {name: file_sha256(directory / name) for name in wav_names},
+        "wav_sha256": {
+            name: file_sha256(directory / name) for name in wav_names
+        } | reconstructed_wav_sha256,
     }
 
 
