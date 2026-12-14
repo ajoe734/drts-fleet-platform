@@ -316,79 +316,85 @@ export class GoogleGeoProvider implements GeoProvider {
           ),
       )
       .slice(0, config.maxRequestsPerSearch);
-    const reserved = reserveGoogleDestinationRequests(
-      eligible.length,
-      config.maxRequestsPerCall,
-    );
-    // Concurrent optional lookups add at most one timeout window to a search.
-    await Promise.all(
-      eligible.slice(0, reserved).map(async (candidate) => {
-        const controller = new AbortController();
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          const timeout = new Promise<never>((_, reject) => {
-            timer = setTimeout(() => {
-              controller.abort();
-              reject(new Error("destinations_timeout"));
-            }, config.timeoutMs);
-          });
-          const payload = await Promise.race([
-            (async () => {
-              const response = await this.fetcher(DESTINATIONS_URL, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  "X-Goog-Api-Key": this.requiredKey(
-                    "GOOGLE_MAPS_GEOCODING_API_KEY",
-                  ),
-                  "X-Goog-FieldMask":
-                    "destinations.primary,destinations.entrances,destinations.navigationPoints",
-                },
-                body: JSON.stringify({
-                  place: `places/${candidate.placeId}`,
-                  languageCode: "zh-TW",
-                  regionCode: "TW",
-                }),
-                signal: controller.signal,
+    if (eligible.length === 0) return;
+
+    // Reservation, parallel lookups and response bodies share one deadline.
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(null);
+      }, config.timeoutMs);
+    });
+    try {
+      const reserved = await Promise.race([
+        reserveGoogleDestinationRequests(
+          eligible.length,
+          config.maxRequestsPerCall,
+        ),
+        timeout,
+      ]);
+      if (!reserved) return;
+      await Promise.all(
+        eligible.slice(0, reserved).map(async (candidate) => {
+          const placeId = candidate.placeId!;
+          try {
+            const payload = await Promise.race([
+              this.requestDestination(placeId, controller.signal),
+              timeout,
+            ]);
+            const destinations = Array.isArray(payload?.destinations)
+              ? payload.destinations
+              : [];
+            const destination = destinations
+              .map((item) => this.record(item))
+              .find((item) => {
+                const primary = this.record(item?.primary);
+                return (
+                  primary?.placeId === placeId ||
+                  primary?.place === `places/${placeId}`
+                );
               });
-              if (!response.ok) throw new Error("destinations_http_error");
-              return this.record(await response.json());
-            })(),
-            timeout,
-          ]);
-          const destinations = Array.isArray(payload?.destinations)
-            ? payload.destinations
-            : [];
-          const destination = destinations
-            .map((item) => this.record(item))
-            .find((item) => {
-              const primary = this.record(item?.primary);
-              return (
-                primary?.placeId === candidate.placeId ||
-                primary?.place === `places/${candidate.placeId}`
-              );
-            });
-          if (!destination) return;
-          const options = this.destinationOptions(
-            destination,
-            candidate.placeId!,
-          );
-          if (options.length === 0) return;
-          candidate.metadata = {
-            ...candidate.metadata,
-            pickupPointOptions: options,
-            // Only Google-provided descriptions verify a passenger's description.
-            verifiedFeatures: options.flatMap((option) =>
-              option.displayName ? [option.displayName] : [],
-            ),
-          };
-        } catch {
-          // Enrichment availability never changes the underlying geocode result.
-        } finally {
-          if (timer !== undefined) clearTimeout(timer);
-        }
+            if (!destination) return;
+            const options = this.destinationOptions(destination, placeId);
+            if (options.length === 0) return;
+            candidate.metadata = {
+              ...candidate.metadata,
+              pickupPointOptions: options,
+              // Only Google-provided descriptions verify a passenger's description.
+              verifiedFeatures: options.flatMap((option) =>
+                option.displayName ? [option.displayName] : [],
+              ),
+            };
+          } catch {
+            // Enrichment availability never changes the underlying geocode result.
+          }
+        }),
+      );
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  private async requestDestination(placeId: string, signal: AbortSignal) {
+    const response = await this.fetcher(DESTINATIONS_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": this.requiredKey("GOOGLE_MAPS_GEOCODING_API_KEY"),
+        "X-Goog-FieldMask":
+          "destinations.primary,destinations.entrances,destinations.navigationPoints",
+      },
+      body: JSON.stringify({
+        place: `places/${placeId}`,
+        languageCode: "zh-TW",
+        regionCode: "TW",
       }),
-    );
+      signal,
+    });
+    if (!response.ok) throw new Error("destinations_http_error");
+    return this.record(await response.json());
   }
 
   private destinationOptions(
