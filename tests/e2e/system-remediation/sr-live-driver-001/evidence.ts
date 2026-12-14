@@ -777,6 +777,7 @@ const CANONICAL_LATIN_SECRET_KEYS = [
   "plate_no",
   "plate_number",
   "license_plate",
+  "vehicle_plate_no",
   "driver_surname",
   "surname",
   "driver_name",
@@ -873,6 +874,14 @@ const CANONICAL_LATIN_EXTRA_STRUCTURAL_KEYS = [
   "raw_trajectory",
   "waypoints",
   "route_history",
+  "vehicle_plate_number",
+  "vehicle_license_plate",
+  "current_vehicle_plate_no",
+  "final_plate_no",
+  "requested_plate_no",
+  "canonical_plate_no",
+  "normalized_plate_no",
+  "raw_plate",
 ] as const;
 
 const CANONICAL_CJK_SENSITIVE_SECRET_LABELS = [
@@ -1421,6 +1430,7 @@ const SPACE_SEP_LATIN_UI_LABELS = [
   "dropoff[\\s-]+address",
   "plate[\\s-]+number",
   "license[\\s-]+plate",
+  "vehicle[\\s-]+plate[\\s-]+no",
   "national[\\s-]+id",
   "route[\\s-]+summary",
   "encoded[\\s-]+polyline",
@@ -2983,26 +2993,64 @@ function hasCjkSyntheticOrNonLiveClaim(value: string): boolean {
   );
 }
 
+function hasSyntheticJsonNode(node: unknown): boolean {
+  if (typeof node === "string") {
+    return isSyntheticOrNonLiveObservationText(node);
+  }
+  if (Array.isArray(node)) {
+    return node.some(hasSyntheticJsonNode);
+  }
+  if (!isRecord(node)) {
+    return false;
+  }
+  for (const synKey of [
+    "isSynthetic",
+    "is_synthetic",
+    "offlineSimulation",
+    "offline_simulation",
+  ] as const) {
+    if (synKey in node && node[synKey] !== undefined) {
+      const val = node[synKey];
+      if (
+        val === true ||
+        (typeof val === "string" && val.trim().toLowerCase() === "true")
+      ) {
+        return true;
+      }
+    }
+  }
+  if (findNonPhysicalDeviceFlagKey(node) !== null) {
+    return true;
+  }
+  for (const originKey of ["evidenceOrigin", "evidence_origin"] as const) {
+    if (originKey in node && node[originKey] !== undefined) {
+      const originVal = node[originKey];
+      if (
+        typeof originVal === "string" &&
+        originVal.trim() !== "physical_device_live" &&
+        isSyntheticOrNonLiveSource(originVal)
+      ) {
+        return true;
+      }
+    }
+  }
+  return Object.values(node).some(hasSyntheticJsonNode);
+}
+
 function isSyntheticOrNonLiveObservationText(value: string): boolean {
   const trimmed = value.trim();
   if (looksLikeStructuredJson(trimmed)) {
     try {
       const parsed: unknown = JSON.parse(trimmed);
-      const visitValues = (node: unknown): boolean => {
-        if (typeof node === "string") {
-          return isSyntheticOrNonLiveObservationText(node);
-        }
-        if (Array.isArray(node)) {
-          return node.some(visitValues);
-        }
-        if (isRecord(node)) {
-          return Object.values(node).some(visitValues);
-        }
-        return false;
-      };
-      return visitValues(parsed);
+      return hasSyntheticJsonNode(parsed);
     } catch {
       // Fall through to raw string inspection for malformed JSON.
+    }
+  } else if (trimmed.includes("{") || trimmed.includes("[")) {
+    for (const span of findTopLevelJsonSpans(trimmed)) {
+      if (hasSyntheticJsonNode(span.parsed)) {
+        return true;
+      }
     }
   }
   if (isSyntheticOrNonLiveSource(value, { allowSyntheticTaskPrefix: true })) {
@@ -3982,6 +4030,82 @@ function tryParseStructuredJsonObservation(
     };
   }
   return unwrapStructuredApiEnvelope(root);
+}
+
+const EMBEDDED_UNPARSEABLE_JSON_FRAGMENT_REGEX =
+  /(?:^|[\s:;=(\n\r])(?:\{\s*(?:"|[A-Za-z0-9_$]+\s*:|\})|\[\s*(?:\{|\[|"))/;
+
+function hasUnparseableEmbeddedJsonFragment(
+  text: string,
+  spans: ReadonlyArray<{ start: number; end: number; parsed: unknown }>,
+  maxSpans = 32,
+): boolean {
+  let remainder = "";
+  let cursor = 0;
+  for (const span of spans) {
+    remainder += `${text.slice(cursor, span.start)} `;
+    cursor = span.end;
+  }
+  remainder += text.slice(cursor);
+  if (
+    spans.length >= maxSpans &&
+    (remainder.includes("{") || remainder.includes("["))
+  ) {
+    return true;
+  }
+  return EMBEDDED_UNPARSEABLE_JSON_FRAGMENT_REGEX.test(remainder);
+}
+
+function isApiEnvelopeObservation(obs: ParsedStructuredObservation): boolean {
+  return (
+    isRecord(obs.root) &&
+    (obs.root !== obs.payload ||
+      "data" in obs.root ||
+      "meta" in obs.root ||
+      "error" in obs.root)
+  );
+}
+
+function extractStructuredObservationsFromText(value: string): {
+  mode: "none" | "whole" | "embedded";
+  observations: ParsedStructuredObservation[];
+  hasUnparseableFragment: boolean;
+} {
+  const trimmed = value.trim();
+  if (looksLikeStructuredJson(trimmed)) {
+    return {
+      mode: "whole",
+      observations: [tryParseStructuredJsonObservation(trimmed)],
+      hasUnparseableFragment: false,
+    };
+  }
+  if (trimmed.includes("{") || trimmed.includes("[")) {
+    const spans = findTopLevelJsonSpans(trimmed, 32);
+    const hasUnparseableFragment = hasUnparseableEmbeddedJsonFragment(
+      trimmed,
+      spans,
+      32,
+    );
+    if (spans.length === 0 && !hasUnparseableFragment) {
+      return {
+        mode: "none",
+        observations: [],
+        hasUnparseableFragment: false,
+      };
+    }
+    return {
+      mode: "embedded",
+      observations: spans.map((span) =>
+        unwrapStructuredApiEnvelope(span.parsed),
+      ),
+      hasUnparseableFragment,
+    };
+  }
+  return {
+    mode: "none",
+    observations: [],
+    hasUnparseableFragment: false,
+  };
 }
 
 function isTimestampInWindows(
@@ -9995,10 +10119,12 @@ function inspectStructuredPayloadObject(
       let dutyAckTimelineCount = 0;
       let opsAlertRenderedCount = 0;
       let dutyAlertDispatchedCount = 0;
+      let timelineHasIncidentCreated = false;
       const opsAlertRenderedAnchors: Array<{
         sosEventId: string;
         occUs: bigint;
         recUs: bigint;
+        receiptRecUs: bigint | null;
         incidentId: string;
       }> = [];
       for (const preEntry of payload.timeline) {
@@ -10008,6 +10134,10 @@ function inspectStructuredPayloadObject(
         const preEvRaw = preEntry.eventType ?? preEntry.event_type;
         const preEvType =
           typeof preEvRaw === "string" ? preEvRaw.trim().toLowerCase() : "";
+        if (preEvType === "incident_created") {
+          timelineHasIncidentCreated = true;
+          continue;
+        }
         if (preEvType !== "ops_alert_rendered") {
           continue;
         }
@@ -10072,10 +10202,29 @@ function inspectStructuredPayloadObject(
         ) {
           continue;
         }
+        if (
+          "opsAlertReceiptRecordedAt" in prePayload &&
+          "ops_alert_receipt_recorded_at" in prePayload &&
+          prePayload.opsAlertReceiptRecordedAt !==
+            prePayload.ops_alert_receipt_recorded_at
+        ) {
+          continue;
+        }
+        const rawPreReceiptRecAt =
+          prePayload.opsAlertReceiptRecordedAt ??
+          prePayload.ops_alert_receipt_recorded_at;
+        let preReceiptRecUs: bigint | null = null;
+        if (rawPreReceiptRecAt !== undefined) {
+          preReceiptRecUs = parseUtcTimestampUs(rawPreReceiptRecAt);
+          if (preReceiptRecUs === null) {
+            continue;
+          }
+        }
         opsAlertRenderedAnchors.push({
           sosEventId: preSosId,
           occUs: preOccUs,
           recUs: preRecUs,
+          receiptRecUs: preReceiptRecUs,
           incidentId: rawPreIncId.trim(),
         });
       }
@@ -10228,7 +10377,13 @@ function inspectStructuredPayloadObject(
         const isOpsAlertRenderedEvent = evType === "ops_alert_rendered";
         const rawOcc = entry.occurredAt ?? entry.occurred_at;
         const occUs = parseUtcTimestampUs(rawOcc);
-        let isPairedDutyAlertDispatched = false;
+        let matchedDutyAlertAnchor: {
+          sosEventId: string;
+          occUs: bigint;
+          recUs: bigint;
+          receiptRecUs: bigint | null;
+          incidentId: string;
+        } | null = null;
         if (
           evType === "duty_alert_dispatched" &&
           occUs !== null &&
@@ -10274,13 +10429,22 @@ function inspectStructuredPayloadObject(
             dutyRenderedUs === occUs &&
             dutyIncId !== null
           ) {
-            isPairedDutyAlertDispatched = opsAlertRenderedAnchors.some(
-              (anchor) =>
-                anchor.sosEventId === dutySosId &&
-                anchor.occUs === occUs &&
-                anchor.incidentId === dutyIncId,
-            );
+            matchedDutyAlertAnchor =
+              opsAlertRenderedAnchors.find(
+                (anchor) =>
+                  anchor.sosEventId === dutySosId &&
+                  anchor.occUs === occUs &&
+                  anchor.incidentId === dutyIncId,
+              ) ?? null;
           }
+        }
+        const isPairedDutyAlertDispatched = matchedDutyAlertAnchor !== null;
+        if (
+          evType === "duty_alert_dispatched" &&
+          timelineHasIncidentCreated &&
+          !isPairedDutyAlertDispatched
+        ) {
+          return "sos_duty_alert_dispatched_unpaired";
         }
         if (
           occUs === null ||
@@ -10326,8 +10490,12 @@ function inspectStructuredPayloadObject(
           (isOpsAlertRenderedEvent || isPairedDutyAlertDispatched
             ? occUs > recUs + OPS_RENDER_RECEIPT_FUTURE_TOLERANCE_US
             : recUs < occUs) ||
-          (isPairedDutyAlertDispatched &&
-            ((srvRecvUs !== null && (occUs < srvRecvUs || recUs < srvRecvUs)) ||
+          (matchedDutyAlertAnchor !== null &&
+            (recUs < matchedDutyAlertAnchor.recUs ||
+              (matchedDutyAlertAnchor.receiptRecUs !== null &&
+                recUs < matchedDutyAlertAnchor.receiptRecUs) ||
+              (srvRecvUs !== null &&
+                (occUs < srvRecvUs || recUs < srvRecvUs)) ||
               (sosTimeline?.ingestedUs != null &&
                 (occUs < sosTimeline.ingestedUs ||
                   recUs < sosTimeline.ingestedUs)) ||
@@ -11974,29 +12142,13 @@ const ALLOWED_API_ENVELOPE_OUTER_KEYS = new Set<string>([
   "notes",
 ]);
 
-function inspectStructuredObservation(
-  value: string,
+function inspectSingleStructuredObservation(
+  parsedObs: ParsedStructuredObservation,
   ctx: StructuredObservationContext,
+  options?: { isEmbeddedNonEnvelopeFragment?: boolean },
 ): string | null {
   const { scenario, utcStartUs, utcEndUs, devWindowStartUs, devWindowEndUs } =
     ctx;
-  const trimmed = value.trim();
-  if (scenario === "order_accept_trip_navigation") {
-    if (
-      /\b(?:pending_acceptance|driver_rejected|not\s+accepted|order\s+(?:rejected|cancelled|canceled|declined|pending))\b/i.test(
-        trimmed,
-      ) ||
-      /(?:拒單|未接單|尚未接單|待接單|接單失敗|訂單已取消)/.test(trimmed) ||
-      /"(?:acceptedAt|accepted_at)"\s*:\s*null\b/i.test(trimmed)
-    ) {
-      return "order_not_accepted";
-    }
-  }
-
-  const parsedObs = tryParseStructuredJsonObservation(trimmed);
-  if (!parsedObs.isJsonLike) {
-    return null;
-  }
   if (!parsedObs.valid || parsedObs.envelopeError !== null) {
     return parsedObs.envelopeError ?? "malformed_structured_json";
   }
@@ -12093,9 +12245,55 @@ function inspectStructuredObservation(
     }
   }
 
+  if (
+    options?.isEmbeddedNonEnvelopeFragment &&
+    isRecord(parsedObs.payload) &&
+    Object.keys(parsedObs.payload).length === 0
+  ) {
+    return "empty_structured_payload";
+  }
+
   return inspectStructuredPayloadObject(parsedObs.payload, ctx, metaTsUs, {
-    isAttachmentServerReadback: false,
+    isAttachmentServerReadback: options?.isEmbeddedNonEnvelopeFragment === true,
   });
+}
+
+function inspectStructuredObservation(
+  value: string,
+  ctx: StructuredObservationContext,
+): string | null {
+  const { scenario } = ctx;
+  const trimmed = value.trim();
+  if (scenario === "order_accept_trip_navigation") {
+    if (
+      /\b(?:pending_acceptance|driver_rejected|not\s+accepted|order\s+(?:rejected|cancelled|canceled|declined|pending))\b/i.test(
+        trimmed,
+      ) ||
+      /(?:拒單|未接單|尚未接單|待接單|接單失敗|訂單已取消)/.test(trimmed) ||
+      /"(?:acceptedAt|accepted_at)"\s*:\s*null\b/i.test(trimmed)
+    ) {
+      return "order_not_accepted";
+    }
+  }
+
+  const extracted = extractStructuredObservationsFromText(trimmed);
+  if (extracted.mode === "none") {
+    return null;
+  }
+  if (extracted.hasUnparseableFragment) {
+    return "malformed_embedded_structured_json";
+  }
+  for (const obs of extracted.observations) {
+    const isEmbeddedNonEnvelopeFragment =
+      extracted.mode === "embedded" && !isApiEnvelopeObservation(obs);
+    const issue = inspectSingleStructuredObservation(obs, ctx, {
+      isEmbeddedNonEnvelopeFragment,
+    });
+    if (issue !== null) {
+      return issue;
+    }
+  }
+  return null;
 }
 
 function normalizeSensitiveKeyName(key: string): string {
@@ -12287,13 +12485,46 @@ function isExcludedBusinessComparisonEntry(
   return false;
 }
 
+const NESTED_TRANSPORT_META_KEYS = new Set<string>([
+  "request_id",
+  "trace_id",
+  "correlation_id",
+  "x_request_id",
+]);
+
+const NESTED_META_WRAPPER_KEYS = new Set<string>([
+  "meta",
+  "request",
+  "request_meta",
+  "response_meta",
+  "envelope_meta",
+  "transport_meta",
+]);
+
+const NESTED_META_WRAPPER_INNER_KEYS = new Set<string>([
+  "request_id",
+  "timestamp",
+  "trace_id",
+  "correlation_id",
+  "x_request_id",
+  "status_code",
+  "http_status",
+  "http_status_code",
+]);
+
 function stripNestedRedactedValuesForBusinessComparison(
   value: unknown,
+  metaValueSets?: ReadonlyMap<string, ReadonlySet<string>>,
+  insideMetaWrapper = false,
 ): unknown {
   if (Array.isArray(value)) {
     return value.map((item) =>
       isRecord(item) || Array.isArray(item)
-        ? stripNestedRedactedValuesForBusinessComparison(item)
+        ? stripNestedRedactedValuesForBusinessComparison(
+            item,
+            metaValueSets,
+            insideMetaWrapper,
+          )
         : item,
     );
   }
@@ -12313,11 +12544,20 @@ function stripNestedRedactedValuesForBusinessComparison(
     if (
       ((ck === "note" || ck === "notes") &&
         isEmptyBusinessComparisonNoteValue(v)) ||
-      isRedactedOrMaskedBusinessValue(v)
+      isRedactedOrMaskedBusinessValue(v) ||
+      NESTED_TRANSPORT_META_KEYS.has(ck) ||
+      (insideMetaWrapper &&
+        (NESTED_META_WRAPPER_INNER_KEYS.has(ck) ||
+          ((ck === "ok" || ck === "success") && v === true))) ||
+      metaValueSets?.get(ck)?.has(stableStringifyCanonicalKeys(v)) === true
     ) {
       continue;
     }
-    const cleaned = stripNestedRedactedValuesForBusinessComparison(v);
+    const cleaned = stripNestedRedactedValuesForBusinessComparison(
+      v,
+      metaValueSets,
+      insideMetaWrapper || NESTED_META_WRAPPER_KEYS.has(ck),
+    );
     if (
       isRecord(v) &&
       Object.keys(v).length > 0 &&
@@ -12331,18 +12571,25 @@ function stripNestedRedactedValuesForBusinessComparison(
   return out;
 }
 
-function buildCanonicalMetaValueMap(
-  metaObj?: Record<string, unknown> | null,
-): Map<string, string> {
-  const metaCanonicalValues = new Map<string, string>();
-  if (metaObj) {
+function buildCanonicalMetaValueSets(
+  ...metaObjs: Array<Record<string, unknown> | null | undefined>
+): Map<string, Set<string>> {
+  const metaCanonicalValues = new Map<string, Set<string>>();
+  for (const metaObj of metaObjs) {
+    if (!metaObj) {
+      continue;
+    }
     for (const [mk, mv] of Object.entries(metaObj)) {
-      if (mv !== undefined) {
-        metaCanonicalValues.set(
-          canonicalizeKeyForComparison(mk),
-          stableStringifyCanonicalKeys(mv),
-        );
+      if (mv === undefined) {
+        continue;
       }
+      const ck = canonicalizeKeyForComparison(mk);
+      let vals = metaCanonicalValues.get(ck);
+      if (!vals) {
+        vals = new Set<string>();
+        metaCanonicalValues.set(ck, vals);
+      }
+      vals.add(stableStringifyCanonicalKeys(mv));
     }
   }
   return metaCanonicalValues;
@@ -12350,12 +12597,22 @@ function buildCanonicalMetaValueMap(
 
 function stripBindingKeysForBusinessComparison(
   value: unknown,
-  metaObj?: Record<string, unknown> | null,
+  metaOrValueSets?:
+    | ReadonlyMap<string, ReadonlySet<string>>
+    | Record<string, unknown>
+    | null,
 ): unknown {
   if (!isRecord(value)) {
     return value;
   }
-  const metaCanonicalValues = buildCanonicalMetaValueMap(metaObj);
+  const metaValueSets: ReadonlyMap<
+    string,
+    ReadonlySet<string>
+  > = metaOrValueSets instanceof Map
+    ? metaOrValueSets
+    : buildCanonicalMetaValueSets(
+        isRecord(metaOrValueSets) ? metaOrValueSets : null,
+      );
   const stripped: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value)) {
     if (v === undefined) {
@@ -12364,12 +12621,15 @@ function stripBindingKeysForBusinessComparison(
     const ck = canonicalizeKeyForComparison(k);
     if (
       isExcludedBusinessComparisonEntry(ck, v) ||
-      (metaCanonicalValues.has(ck) &&
-        metaCanonicalValues.get(ck) === stableStringifyCanonicalKeys(v))
+      metaValueSets.get(ck)?.has(stableStringifyCanonicalKeys(v)) === true
     ) {
       continue;
     }
-    const cleaned = stripNestedRedactedValuesForBusinessComparison(v);
+    const cleaned = stripNestedRedactedValuesForBusinessComparison(
+      v,
+      metaValueSets,
+      NESTED_META_WRAPPER_KEYS.has(ck),
+    );
     if (
       isRecord(v) &&
       Object.keys(v).length > 0 &&
@@ -12415,6 +12675,7 @@ function extractMetaRequestIds(metaObj: Record<string, unknown> | null): {
 
 function extractComparableObservationPayloadAndMeta(
   obs: ParsedStructuredObservation,
+  sharedMetaValueSets?: ReadonlyMap<string, ReadonlySet<string>>,
 ): {
   valid: boolean;
   metaObj: Record<string, unknown> | null;
@@ -12427,7 +12688,7 @@ function extractComparableObservationPayloadAndMeta(
   const metaObj = rootObj && isRecord(rootObj.meta) ? rootObj.meta : null;
   const businessPayload = stripBindingKeysForBusinessComparison(
     obs.payload,
-    metaObj,
+    sharedMetaValueSets ?? metaObj,
   );
   if (businessPayload === null) {
     return { valid: false, metaObj, businessPayload: null };
@@ -12442,10 +12703,24 @@ function isSameStructuredClientServerCopy(
   if (clientObs.root === null || serverObs.root === null) {
     return false;
   }
-  const cliInfo = extractComparableObservationPayloadAndMeta(clientObs);
-  const srvInfo = extractComparableObservationPayloadAndMeta(serverObs);
-  const cliMetaObj = cliInfo.metaObj;
-  const srvMetaObj = srvInfo.metaObj;
+  const cliRootObj = isRecord(clientObs.root) ? clientObs.root : null;
+  const srvRootObj = isRecord(serverObs.root) ? serverObs.root : null;
+  const cliMetaObj =
+    cliRootObj && isRecord(cliRootObj.meta) ? cliRootObj.meta : null;
+  const srvMetaObj =
+    srvRootObj && isRecord(srvRootObj.meta) ? srvRootObj.meta : null;
+  const sharedMetaValueSets = buildCanonicalMetaValueSets(
+    cliMetaObj,
+    srvMetaObj,
+  );
+  const cliInfo = extractComparableObservationPayloadAndMeta(
+    clientObs,
+    sharedMetaValueSets,
+  );
+  const srvInfo = extractComparableObservationPayloadAndMeta(
+    serverObs,
+    sharedMetaValueSets,
+  );
   const cliReqInfo = extractMetaRequestIds(cliMetaObj);
   const srvReqInfo = extractMetaRequestIds(srvMetaObj);
   const hasDistinctReqId =
@@ -12649,9 +12924,18 @@ function isSameStructuredClientServerContainerCopy(
       return true;
     }
   }
-  const cliInfo = extractComparableObservationPayloadAndMeta(clientObs);
-  const cliMetaObj = cliInfo.metaObj;
+  const cliRootObj = isRecord(clientObs.root) ? clientObs.root : null;
+  const cliMetaObj =
+    cliRootObj && isRecord(cliRootObj.meta) ? cliRootObj.meta : null;
   const srvMetaObj = isRecord(container.meta) ? container.meta : null;
+  const sharedMetaValueSets = buildCanonicalMetaValueSets(
+    cliMetaObj,
+    srvMetaObj,
+  );
+  const cliInfo = extractComparableObservationPayloadAndMeta(
+    clientObs,
+    sharedMetaValueSets,
+  );
   const cliReqInfo = extractMetaRequestIds(cliMetaObj);
   const srvReqInfo = extractMetaRequestIds(srvMetaObj);
   const hasDistinctReqId =
@@ -12691,7 +12975,6 @@ function isSameStructuredClientServerContainerCopy(
   if (clientCanonicalKeys.size === 0) {
     return false;
   }
-  const srvMetaCanonicalValues = buildCanonicalMetaValueMap(srvMetaObj);
   const extractedBusiness: Record<string, unknown> = {};
   let hasNonWrapperBusinessKey = false;
   for (const [k, v] of Object.entries(container)) {
@@ -12704,13 +12987,16 @@ function isSameStructuredClientServerContainerCopy(
       ck === "data" ||
       ck === "error" ||
       isExcludedBusinessComparisonEntry(ck, v) ||
-      (srvMetaCanonicalValues.has(ck) &&
-        srvMetaCanonicalValues.get(ck) === stableStringifyCanonicalKeys(v))
+      sharedMetaValueSets.get(ck)?.has(stableStringifyCanonicalKeys(v)) === true
     ) {
       continue;
     }
     if (!wrapperKeys.has(ck)) {
-      const cleaned = stripNestedRedactedValuesForBusinessComparison(v);
+      const cleaned = stripNestedRedactedValuesForBusinessComparison(
+        v,
+        sharedMetaValueSets,
+        NESTED_META_WRAPPER_KEYS.has(ck),
+      );
       if (
         !(
           isRecord(v) &&
@@ -12723,7 +13009,11 @@ function isSameStructuredClientServerContainerCopy(
         extractedBusiness[ck] = cleaned;
       }
     } else if (clientCanonicalKeys.has(ck)) {
-      extractedBusiness[ck] = stripNestedRedactedValuesForBusinessComparison(v);
+      extractedBusiness[ck] = stripNestedRedactedValuesForBusinessComparison(
+        v,
+        sharedMetaValueSets,
+        NESTED_META_WRAPPER_KEYS.has(ck),
+      );
     }
   }
   if (!hasNonWrapperBusinessKey) {
@@ -12733,6 +13023,105 @@ function isSameStructuredClientServerContainerCopy(
     stableStringifyCanonicalKeys(extractedBusiness) ===
     stableStringifyCanonicalKeys(cliInfo.businessPayload)
   );
+}
+
+function isQualifyingEmbeddedDedupObservation(
+  obs: ParsedStructuredObservation,
+  scenario: LifecycleScenarioName,
+): boolean {
+  if (!obs.valid || obs.root === null || obs.payload === null) {
+    return false;
+  }
+  if (isApiEnvelopeObservation(obs)) {
+    return true;
+  }
+  if (!isRecord(obs.payload)) {
+    return false;
+  }
+  const p = obs.payload;
+  if ("requestId" in p || "request_id" in p) {
+    return true;
+  }
+  if (SAME_ORDER_SCENARIOS.has(scenario)) {
+    return [
+      "orderId",
+      "order_id",
+      "taskId",
+      "task_id",
+      "task",
+      "order",
+      "proof",
+      "photos",
+    ].some((k) => k in p && p[k] !== undefined);
+  }
+  if (scenario === "auth_and_keyboard_input") {
+    return [
+      "bindingId",
+      "binding_id",
+      "sessionId",
+      "session_id",
+      "issuedAt",
+      "issued_at",
+      "session",
+      "binding",
+      "deviceBinding",
+      "device_binding",
+    ].some((k) => k in p && p[k] !== undefined);
+  }
+  if (scenario === "push_notification_delivery") {
+    return [
+      "pushEventId",
+      "push_event_id",
+      "deliveryStatus",
+      "delivery_status",
+      "deliveredAt",
+      "delivered_at",
+      "receivedAt",
+      "received_at",
+    ].some((k) => k in p && p[k] !== undefined);
+  }
+  if (scenario === "offline_sos_recovery_and_settlement") {
+    return [
+      "sosEventId",
+      "sos_event_id",
+      "event",
+      "timeline",
+      "receipt",
+      "incidentId",
+      "incident_id",
+    ].some((k) => k in p && p[k] !== undefined);
+  }
+  if (scenario === "post_test_cleanup") {
+    return [
+      "deviceBindings",
+      "device_bindings",
+      "bindings",
+      "revokedAt",
+      "revoked_at",
+    ].some((k) => k in p && p[k] !== undefined);
+  }
+  if (scenario === "permissions_denied_and_regranted") {
+    return ["permissions", "location", "camera", "notifications"].some(
+      (k) => k in p && p[k] !== undefined,
+    );
+  }
+  return false;
+}
+
+function extractStructuredObservationsForDedup(
+  raw: string,
+  scenario: LifecycleScenarioName,
+): ParsedStructuredObservation[] {
+  const extracted = extractStructuredObservationsFromText(raw);
+  if (extracted.mode === "whole") {
+    return extracted.observations;
+  }
+  if (extracted.mode === "embedded") {
+    return extracted.observations.filter((obs) =>
+      isQualifyingEmbeddedDedupObservation(obs, scenario),
+    );
+  }
+  return [];
 }
 
 function isValidBackendVersion(value: unknown): value is string {
@@ -12998,6 +13387,13 @@ function findTopLevelJsonSpans(
     }
     if (end !== -1) {
       const candidate = text.slice(i, end);
+      if (
+        ch === "[" &&
+        !/^\[\s*(?:\{|\[|"|-?\d|true\b|false\b|null\b|\])/.test(candidate)
+      ) {
+        i += 1;
+        continue;
+      }
       try {
         const parsed: unknown = JSON.parse(candidate);
         if (isRecord(parsed) || Array.isArray(parsed)) {
@@ -13540,6 +13936,10 @@ function inspectSyntheticAndOriginFlags(
           visit(parsedJson, curPath, false);
         } catch {
           // Malformed JSON strings are rejected by structured observation/artifact checks.
+        }
+      } else if (trimmed.includes("{") || trimmed.includes("[")) {
+        for (const span of findTopLevelJsonSpans(trimmed)) {
+          visit(span.parsed, curPath, false);
         }
       }
       return;
@@ -18521,19 +18921,27 @@ export function evaluateLiveDriverEvidence(
         const normServerObs = trimmedServerObs
           .toLowerCase()
           .replace(/\s+/g, " ");
+        const clientDedupObs = extractStructuredObservationsForDedup(
+          trimmedClientObs,
+          scenarioName as LifecycleScenarioName,
+        );
+        const serverDedupObs = extractStructuredObservationsForDedup(
+          trimmedServerObs,
+          scenarioName as LifecycleScenarioName,
+        );
         let sameStructuredClientAndServer = false;
-        if (
-          looksLikeStructuredJson(trimmedClientObs) &&
-          looksLikeStructuredJson(trimmedServerObs)
-        ) {
-          const parsedClientObs =
-            tryParseStructuredJsonObservation(trimmedClientObs);
-          const parsedServerObs =
-            tryParseStructuredJsonObservation(trimmedServerObs);
-          sameStructuredClientAndServer = isSameStructuredClientServerCopy(
-            parsedClientObs,
-            parsedServerObs,
-          );
+        for (const parsedClientObs of clientDedupObs) {
+          for (const parsedServerObs of serverDedupObs) {
+            if (
+              isSameStructuredClientServerCopy(parsedClientObs, parsedServerObs)
+            ) {
+              sameStructuredClientAndServer = true;
+              break;
+            }
+          }
+          if (sameStructuredClientAndServer) {
+            break;
+          }
         }
         if (
           sameStructuredClientAndServer ||
@@ -18546,41 +18954,46 @@ export function evaluateLiveDriverEvidence(
             `Scenario ${compositeKey} observed_client and observed_server_or_recipient cannot be identical copies without independent observation.`,
           );
         }
-        if (looksLikeStructuredJson(trimmedClientObs)) {
-          const parsedClientObs =
-            tryParseStructuredJsonObservation(trimmedClientObs);
-          if (
-            isSameStructuredClientServerContainerCopy(
-              parsedClientObs,
-              rec,
-              ROW_ROOT_WRAPPER_KEYS,
-            )
-          ) {
-            pushError(
-              "REUSED_SCENARIO_OBSERVATION",
-              "background_offline_sos_evidence",
-              sPath,
-              `Scenario ${compositeKey} observed_client cannot copy the embedded row root server data without independent observation.`,
-            );
+        if (clientDedupObs.length > 0) {
+          for (const parsedClientObs of clientDedupObs) {
+            if (
+              isSameStructuredClientServerContainerCopy(
+                parsedClientObs,
+                rec,
+                ROW_ROOT_WRAPPER_KEYS,
+              )
+            ) {
+              pushError(
+                "REUSED_SCENARIO_OBSERVATION",
+                "background_offline_sos_evidence",
+                sPath,
+                `Scenario ${compositeKey} observed_client cannot copy the embedded row root server data without independent observation.`,
+              );
+              break;
+            }
           }
           const canonicalDetailKey =
             SCENARIO_DETAIL_KEY_MAP[scenarioName as LifecycleScenarioName];
           const detailContainer = rec[canonicalDetailKey];
-          if (
-            isRecord(detailContainer) &&
-            isSameStructuredClientServerContainerCopy(
-              parsedClientObs,
-              detailContainer,
-              DETAIL_WRAPPER_KEYS_BY_KEY[canonicalDetailKey] ??
-                EMPTY_WRAPPER_KEYS,
-            )
-          ) {
-            pushError(
-              "REUSED_SCENARIO_OBSERVATION",
-              "background_offline_sos_evidence",
-              `${sPath}.${canonicalDetailKey}`,
-              `Scenario ${compositeKey} observed_client cannot copy the embedded ${canonicalDetailKey} server data without independent observation.`,
-            );
+          if (isRecord(detailContainer)) {
+            for (const parsedClientObs of clientDedupObs) {
+              if (
+                isSameStructuredClientServerContainerCopy(
+                  parsedClientObs,
+                  detailContainer,
+                  DETAIL_WRAPPER_KEYS_BY_KEY[canonicalDetailKey] ??
+                    EMPTY_WRAPPER_KEYS,
+                )
+              ) {
+                pushError(
+                  "REUSED_SCENARIO_OBSERVATION",
+                  "background_offline_sos_evidence",
+                  `${sPath}.${canonicalDetailKey}`,
+                  `Scenario ${compositeKey} observed_client cannot copy the embedded ${canonicalDetailKey} server data without independent observation.`,
+                );
+                break;
+              }
+            }
           }
         }
       }
@@ -20553,20 +20966,21 @@ export function evaluateLiveDriverEvidence(
               }
             }
 
-            const clientCopyCandidates = Array.from(
+            const clientCopyRawStrings = Array.from(
               new Set(
                 [
                   ref.observedClient,
                   isNonEmptyString(parsedArtifact.observed_client)
                     ? parsedArtifact.observed_client.trim()
                     : "",
-                ].filter((c) => c.length > 0 && looksLikeStructuredJson(c)),
+                ].filter((c) => c.length > 0),
               ),
             );
-            if (clientCopyCandidates.length > 0) {
-              for (const cliCandidate of clientCopyCandidates) {
-                const parsedCliCandidate =
-                  tryParseStructuredJsonObservation(cliCandidate);
+            const clientDedupObsList = clientCopyRawStrings.flatMap((c) =>
+              extractStructuredObservationsForDedup(c, ref.scenario),
+            );
+            if (clientDedupObsList.length > 0) {
+              for (const parsedCliCandidate of clientDedupObsList) {
                 if (
                   isSameStructuredClientServerContainerCopy(
                     parsedCliCandidate,
@@ -20583,27 +20997,32 @@ export function evaluateLiveDriverEvidence(
                   mismatches.push("embedded_root_reused_client_observation");
                   break;
                 }
-                const attDetailContainer =
-                  ref.detailKey !== ""
-                    ? parsedArtifact[ref.detailKey]
-                    : undefined;
-                if (
-                  isRecord(attDetailContainer) &&
-                  isSameStructuredClientServerContainerCopy(
-                    parsedCliCandidate,
-                    attDetailContainer,
-                    DETAIL_WRAPPER_KEYS_BY_KEY[ref.detailKey] ??
-                      EMPTY_WRAPPER_KEYS,
-                  )
-                ) {
-                  pushError(
-                    "REUSED_SCENARIO_OBSERVATION",
-                    "background_offline_sos_evidence",
-                    `${ref.fieldPath}.${ref.detailKey}`,
-                    `Scenario ${ref.platform}:${ref.scenario} observed_client cannot copy the embedded ${ref.detailKey} server data without independent observation.`,
-                  );
-                  mismatches.push("embedded_detail_reused_client_observation");
-                  break;
+              }
+              const attDetailContainer =
+                ref.detailKey !== ""
+                  ? parsedArtifact[ref.detailKey]
+                  : undefined;
+              if (isRecord(attDetailContainer)) {
+                for (const parsedCliCandidate of clientDedupObsList) {
+                  if (
+                    isSameStructuredClientServerContainerCopy(
+                      parsedCliCandidate,
+                      attDetailContainer,
+                      DETAIL_WRAPPER_KEYS_BY_KEY[ref.detailKey] ??
+                        EMPTY_WRAPPER_KEYS,
+                    )
+                  ) {
+                    pushError(
+                      "REUSED_SCENARIO_OBSERVATION",
+                      "background_offline_sos_evidence",
+                      `${ref.fieldPath}.${ref.detailKey}`,
+                      `Scenario ${ref.platform}:${ref.scenario} observed_client cannot copy the embedded ${ref.detailKey} server data without independent observation.`,
+                    );
+                    mismatches.push(
+                      "embedded_detail_reused_client_observation",
+                    );
+                    break;
+                  }
                 }
               }
             }
@@ -20633,9 +21052,7 @@ export function evaluateLiveDriverEvidence(
                   `server_readback(${srEnvelope.envelopeError ?? "invalid_api_envelope"})`,
                 );
               }
-              for (const cliCandidate of clientCopyCandidates) {
-                const parsedCliCandidate =
-                  tryParseStructuredJsonObservation(cliCandidate);
+              for (const parsedCliCandidate of clientDedupObsList) {
                 if (
                   isSameStructuredClientServerContainerCopy(
                     parsedCliCandidate,
