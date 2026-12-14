@@ -136,6 +136,22 @@ const PERSISTENCE_REPORT_JOB_STATUSES = [
   "failed",
   "expired",
 ];
+const ALLOWED_PERSISTENCE_EVIDENCE_KEYS = new Set([
+  "runtimeSha",
+  "runtime_sha",
+  "definitionSha",
+  "definition_sha",
+  "agencyId",
+  "agency_id",
+  "collectedAt",
+  "collected_at",
+  "window",
+  "queryScope",
+  "query_scope",
+  "jobs",
+  "truncated",
+  "complete",
+]);
 const ALLOWED_PERSISTENCE_QUERY_SCOPE_KEYS = new Set([
   "source",
   "jobType",
@@ -490,11 +506,24 @@ const JWT_RE =
 const SIGNED_QUERY_RE =
   /[?&](?:signature|sig|X-Goog-Signature|X-Goog-Credential|access_token)=/i;
 const RAW_CSV_HEADER_RE = /\brecordId,orderId,tripId\b/;
-const TAIWAN_MOBILE_RE =
-  /(?:(?<![0-9A-Za-z])(?:(?:00)?886[\s._()/-]*0?9|09)|\(09)(?:[\s._()/-]*\d){8}(?![0-9A-Za-z])/;
-const INTL_PHONE_RE = /\+[1-9]\d{0,2}(?:[\s._()/-]*\d){7,13}(?![0-9A-Za-z])/;
-const TAIWAN_LANDLINE_RE =
-  /(?:(?<![0-9A-Za-z])(?:00)?886[\s._/-]*(?:(?:\(0?[2-8]\)|0?[2-8])[\s._/-]*(?:\d{7,8}|\d{3,4}[\s._/-]+\d{4})|(?:\(0?(?:37|82|89)\)|0?(?:37|82|89))[\s._/-]*(?:\d{6}|\d{3}[\s._/-]+\d{3})|(?:\(0?49\)|0?49)[\s._/-]*(?:\d{7}|\d{3}[\s._/-]+\d{4})|(?:\(0?(?:826|836)\)|0?(?:826|836))[\s._/-]*(?:\d{5}|\d{2,3}[\s._/-]+\d{2,3}))|(?:(?:\(0[2-8]\)|(?<![0-9A-Za-z])0[2-8])[\s._/-]*(?:\d{7,8}|\d{3,4}[\s._/-]+\d{4})|(?:\(0(?:37|82|89)\)|(?<![0-9A-Za-z])0(?:37|82|89))[\s._/-]*(?:\d{6}|\d{3}[\s._/-]+\d{3})|(?:\(049\)|(?<![0-9A-Za-z])049)[\s._/-]*(?:\d{7}|\d{3}[\s._/-]+\d{4})|(?:\(0(?:826|836)\)|(?<![0-9A-Za-z])0(?:826|836))[\s._/-]*(?:\d{5}|\d{2,3}[\s._/-]+\d{2,3})))(?![0-9A-Za-z])/;
+const PHONE_SEP_OR_PAREN = "[\\s._()/-]*";
+const PHONE_EXT_SUFFIX =
+  "(?:[\\s._/-]*(?:\\([\\s._/-]*(?:ext\\.?|x|#|分機|轉)[\\s.:_/-]*\\d{1,8}[\\s._/-]*\\)|(?:ext\\.?|x|#|分機|轉)[\\s.:_/-]*\\d{1,8}))?";
+const PHONE_END_BOUNDARY = `${PHONE_EXT_SUFFIX}(?![0-9A-Za-z])`;
+const ISO_DATE_TOKEN_RE =
+  /(?<![0-9])(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![0-9])/g;
+const TAIWAN_MOBILE_RE = new RegExp(
+  `(?:(?<![0-9A-Za-z])(?:(?:00)?886${PHONE_SEP_OR_PAREN}0?9|09)|\\(09)(?:${PHONE_SEP_OR_PAREN}\\d){8}${PHONE_END_BOUNDARY}`,
+  "i",
+);
+const INTL_PHONE_RE = new RegExp(
+  `\\+[1-9]\\d{0,2}(?:${PHONE_SEP_OR_PAREN}\\d){7,13}${PHONE_END_BOUNDARY}`,
+  "i",
+);
+const TAIWAN_LANDLINE_RE = new RegExp(
+  `(?:(?<![0-9A-Za-z])(?:00)?886${PHONE_SEP_OR_PAREN}(?:(?:\\(0?[2-8]\\)|0?[2-8])(?:${PHONE_SEP_OR_PAREN}\\d){7,8}|(?:\\(0?(?:37|82|89)\\)|0?(?:37|82|89))(?:${PHONE_SEP_OR_PAREN}\\d){6}|(?:\\(0?49\\)|0?49)(?:${PHONE_SEP_OR_PAREN}\\d){7}|(?:\\(0?(?:826|836)\\)|0?(?:826|836))(?:${PHONE_SEP_OR_PAREN}\\d){5})|(?:(?:\\(0[2-8]\\)|(?<![0-9A-Za-z])0[2-8])(?:${PHONE_SEP_OR_PAREN}\\d){7,8}|(?:\\(0(?:37|82|89)\\)|(?<![0-9A-Za-z])0(?:37|82|89))(?:${PHONE_SEP_OR_PAREN}\\d){6}|(?:\\(049\\)|(?<![0-9A-Za-z])049)(?:${PHONE_SEP_OR_PAREN}\\d){7}|(?:\\(0(?:826|836)\\)|(?<![0-9A-Za-z])0(?:826|836))(?:${PHONE_SEP_OR_PAREN}\\d){5}))${PHONE_END_BOUNDARY}`,
+  "i",
+);
 const TAIWAN_NATIONAL_ID_RE = /(?<![0-9A-Za-z])[A-Z][12]\d{8}(?![0-9A-Za-z])/;
 const IPV4_RE =
   /(?<!\d)((?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))(?:\/(\d{1,2}))?(?!\d)/g;
@@ -731,17 +760,21 @@ function toSafeReceiptIdentifier(value, { maxLength = 120 } = {}) {
   return normalized;
 }
 
+function hasPhoneNumberPattern(text) {
+  if (TAIWAN_MOBILE_RE.test(text) || INTL_PHONE_RE.test(text)) {
+    return true;
+  }
+  const landlineCandidate = text.replace(ISO_DATE_TOKEN_RE, " ");
+  return TAIWAN_LANDLINE_RE.test(landlineCandidate);
+}
+
 function stringHasSensitivePattern(text) {
   if (EMAIL_RE.test(text)) return "email-pattern";
   if (BEARER_RE.test(text)) return "bearer-pattern";
   if (JWT_RE.test(text)) return "jwt-pattern";
   if (SIGNED_QUERY_RE.test(text)) return "signed-url-pattern";
   if (RAW_CSV_HEADER_RE.test(text)) return "raw-csv-pattern";
-  if (
-    TAIWAN_MOBILE_RE.test(text) ||
-    INTL_PHONE_RE.test(text) ||
-    TAIWAN_LANDLINE_RE.test(text)
-  ) {
+  if (hasPhoneNumberPattern(text)) {
     return "phone-pattern";
   }
   if (TAIWAN_NATIONAL_ID_RE.test(text)) {
@@ -2307,13 +2340,27 @@ function checkVersionPair(
   if (defRes.conflict) {
     return `${prefix}-definition-sha-mismatch`;
   }
-  if (expectedDefinitionSha && defRes.present && defRes.value !== undefined) {
-    if (
-      typeof defRes.value !== "string" ||
-      defRes.value !== expectedDefinitionSha
-    ) {
+  if (defRes.present && defRes.value !== undefined) {
+    if (typeof defRes.value !== "string" || !SHA40_RE.test(defRes.value)) {
       return `${prefix}-definition-sha-mismatch`;
     }
+    if (expectedDefinitionSha && defRes.value !== expectedDefinitionSha) {
+      return `${prefix}-definition-sha-mismatch`;
+    }
+  }
+  return null;
+}
+
+function readValidatedDefinitionSha(container) {
+  if (!isPlainObject(container)) return null;
+  const defRes = readDualField(container, "definitionSha", "definition_sha");
+  if (
+    !defRes.conflict &&
+    defRes.present &&
+    typeof defRes.value === "string" &&
+    SHA40_RE.test(defRes.value)
+  ) {
+    return defRes.value;
   }
   return null;
 }
@@ -3383,10 +3430,41 @@ function evaluatePersistenceEvidence({
       reason: "invalid-persistence-evidence-contract",
     };
   }
+  for (const [k, v] of Object.entries(persistenceEvidence)) {
+    if (
+      v !== undefined &&
+      v !== null &&
+      !ALLOWED_PERSISTENCE_EVIDENCE_KEYS.has(k)
+    ) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "invalid-persistence-evidence-contract",
+      };
+    }
+  }
+  if (
+    (persistenceEvidence.truncated !== undefined &&
+      persistenceEvidence.truncated !== null &&
+      typeof persistenceEvidence.truncated !== "boolean") ||
+    (persistenceEvidence.complete !== undefined &&
+      persistenceEvidence.complete !== null &&
+      typeof persistenceEvidence.complete !== "boolean") ||
+    (typeof persistenceEvidence.truncated === "boolean" &&
+      typeof persistenceEvidence.complete === "boolean" &&
+      persistenceEvidence.truncated === persistenceEvidence.complete)
+  ) {
+    return {
+      status: "fail",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "invalid-persistence-evidence-contract",
+    };
+  }
+  let effectivePersistenceDefinitionSha = expectedDefinitionSha ?? null;
   const versionErr = checkVersionPair(
     persistenceEvidence,
     expectedRuntimeSha,
-    expectedDefinitionSha,
+    effectivePersistenceDefinitionSha,
     "persistence-evidence",
     { requireRuntimeSha: true },
   );
@@ -3397,18 +3475,44 @@ function evaluatePersistenceEvidence({
       reason: versionErr,
     };
   }
-  if (persistenceEvidence.agencyId !== expectedAgencyId) {
+  if (effectivePersistenceDefinitionSha === null) {
+    effectivePersistenceDefinitionSha =
+      readValidatedDefinitionSha(persistenceEvidence);
+  }
+  const persistenceAgencyRes = readDualField(
+    persistenceEvidence,
+    "agencyId",
+    "agency_id",
+  );
+  if (
+    persistenceAgencyRes.conflict ||
+    !persistenceAgencyRes.present ||
+    persistenceAgencyRes.value !== expectedAgencyId
+  ) {
     return {
       status: "fail",
       authoritativeNoJobCreatedVerified: false,
       reason: "persistence-evidence-agency-mismatch",
     };
   }
+  const persistenceCollectedAtRes = readDualField(
+    persistenceEvidence,
+    "collectedAt",
+    "collected_at",
+  );
+  if (persistenceCollectedAtRes.conflict) {
+    return {
+      status: "fail",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "invalid-persistence-collected-at",
+    };
+  }
   const hasCollectedAt =
-    persistenceEvidence.collectedAt !== undefined &&
-    persistenceEvidence.collectedAt !== null;
+    persistenceCollectedAtRes.present &&
+    persistenceCollectedAtRes.value !== undefined &&
+    persistenceCollectedAtRes.value !== null;
   const collectedAtMs = hasCollectedAt
-    ? parseIsoMs(persistenceEvidence.collectedAt)
+    ? parseIsoMs(persistenceCollectedAtRes.value)
     : null;
   if (hasCollectedAt && collectedAtMs === null) {
     return {
@@ -3417,6 +3521,19 @@ function evaluatePersistenceEvidence({
       reason: "invalid-persistence-collected-at",
     };
   }
+  const queryScopeRes = readDualField(
+    persistenceEvidence,
+    "queryScope",
+    "query_scope",
+  );
+  if (queryScopeRes.conflict) {
+    return {
+      status: "fail",
+      authoritativeNoJobCreatedVerified: false,
+      reason: "invalid-persistence-query-scope",
+    };
+  }
+  const rawQueryScope = queryScopeRes.present ? queryScopeRes.value : undefined;
   let persistenceWindowBounds = null;
   if (
     persistenceEvidence.window !== undefined &&
@@ -3480,12 +3597,6 @@ function evaluatePersistenceEvidence({
   const seenJobIds = new Set();
   const seenJobRequestIds = new Map();
 
-  const effectivePersistenceDefinitionSha =
-    expectedDefinitionSha ??
-    readOptionalString(
-      persistenceEvidence.definitionSha ?? persistenceEvidence.definition_sha,
-    );
-
   for (const job of persistenceEvidence.jobs) {
     if (!isPlainObject(job)) {
       return {
@@ -3507,35 +3618,57 @@ function evaluatePersistenceEvidence({
         reason: jobVersionErr,
       };
     }
-    if (typeof job.jobId !== "string" || !SAFE_TOKEN_ID_RE.test(job.jobId)) {
+    if (effectivePersistenceDefinitionSha === null) {
+      effectivePersistenceDefinitionSha = readValidatedDefinitionSha(job);
+    }
+    const jobIdRes = readDualField(job, "jobId", "job_id");
+    if (
+      jobIdRes.conflict ||
+      !jobIdRes.present ||
+      typeof jobIdRes.value !== "string" ||
+      !SAFE_TOKEN_ID_RE.test(jobIdRes.value)
+    ) {
       return {
         status: "fail",
         authoritativeNoJobCreatedVerified: false,
         reason: "invalid-persistence-job-entry",
       };
     }
-    if (seenJobIds.has(job.jobId)) {
+    const jobId = jobIdRes.value;
+    if (seenJobIds.has(jobId)) {
       return {
         status: "fail",
         authoritativeNoJobCreatedVerified: false,
         reason: "duplicate-persistence-job-id",
       };
     }
-    seenJobIds.add(job.jobId);
-    if (
-      job.jobType !== undefined &&
-      job.jobType !== null &&
-      job.jobType !== PERSISTENCE_JOB_TYPE
-    ) {
+    seenJobIds.add(jobId);
+    const jobTypeRes = readDualField(job, "jobType", "job_type");
+    if (jobTypeRes.conflict) {
       return {
         status: "fail",
         authoritativeNoJobCreatedVerified: false,
-        reason: "persistence-job-outside-query-scope",
+        reason: "invalid-persistence-job-entry",
       };
+    }
+    if (jobTypeRes.present && jobTypeRes.value !== undefined) {
+      if (jobTypeRes.value === null || typeof jobTypeRes.value !== "string") {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "invalid-persistence-job-entry",
+        };
+      }
+      if (jobTypeRes.value !== PERSISTENCE_JOB_TYPE) {
+        return {
+          status: "fail",
+          authoritativeNoJobCreatedVerified: false,
+          reason: "persistence-job-outside-query-scope",
+        };
+      }
     }
     if (
       job.status !== undefined &&
-      job.status !== null &&
       (typeof job.status !== "string" ||
         !PERSISTENCE_REPORT_JOB_STATUSES.includes(job.status))
     ) {
@@ -3545,9 +3678,21 @@ function evaluatePersistenceEvidence({
         reason: "invalid-persistence-job-entry",
       };
     }
+    const createdAtRes = readDualField(job, "createdAt", "created_at");
+    if (createdAtRes.conflict) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "invalid-persistence-job-entry",
+      };
+    }
     let createdMs = null;
-    if (job.createdAt !== undefined && job.createdAt !== null) {
-      createdMs = parseIsoMs(job.createdAt);
+    if (
+      createdAtRes.present &&
+      createdAtRes.value !== undefined &&
+      createdAtRes.value !== null
+    ) {
+      createdMs = parseIsoMs(createdAtRes.value);
       if (createdMs === null) {
         return {
           status: "fail",
@@ -3574,9 +3719,21 @@ function evaluatePersistenceEvidence({
         };
       }
     }
+    const updatedAtRes = readDualField(job, "updatedAt", "updated_at");
+    if (updatedAtRes.conflict) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "invalid-persistence-job-entry",
+      };
+    }
     let updatedMs = null;
-    if (job.updatedAt !== undefined && job.updatedAt !== null) {
-      updatedMs = parseIsoMs(job.updatedAt);
+    if (
+      updatedAtRes.present &&
+      updatedAtRes.value !== undefined &&
+      updatedAtRes.value !== null
+    ) {
+      updatedMs = parseIsoMs(updatedAtRes.value);
       if (updatedMs === null || (createdMs !== null && updatedMs < createdMs)) {
         return {
           status: "fail",
@@ -3592,8 +3749,119 @@ function evaluatePersistenceEvidence({
         };
       }
     }
-    if (downloadedJobIds.has(job.jobId) && job.status != null) {
-      const earliestDownloadMs = expectedJobDownloadMs.get(job.jobId) ?? null;
+    const hasExplicitArtifact =
+      Object.prototype.hasOwnProperty.call(job, "artifact") &&
+      job.artifact !== undefined;
+    if (hasExplicitArtifact) {
+      if (job.artifact === null) {
+        if (downloadedJobIds.has(jobId)) {
+          const earliestDownloadMs = expectedJobDownloadMs.get(jobId) ?? null;
+          if (job.status === "completed") {
+            return {
+              status: "fail",
+              authoritativeNoJobCreatedVerified: false,
+              reason: "persistence-job-status-contradicts-download",
+            };
+          }
+          if (
+            (job.status === "pending" ||
+              job.status === "queued" ||
+              job.status === "running" ||
+              job.status === undefined) &&
+            earliestDownloadMs !== null &&
+            ((collectedAtMs !== null && collectedAtMs >= earliestDownloadMs) ||
+              (updatedMs !== null && updatedMs >= earliestDownloadMs))
+          ) {
+            return {
+              status: "fail",
+              authoritativeNoJobCreatedVerified: false,
+              reason: "persistence-job-status-contradicts-download",
+            };
+          }
+        }
+      } else {
+        if (!isPlainObject(job.artifact)) {
+          return {
+            status: "fail",
+            authoritativeNoJobCreatedVerified: false,
+            reason: "invalid-persistence-job-entry",
+          };
+        }
+        const artifactIdRes = readDualField(
+          job.artifact,
+          "artifactId",
+          "artifact_id",
+        );
+        if (
+          artifactIdRes.conflict ||
+          !artifactIdRes.present ||
+          typeof artifactIdRes.value !== "string" ||
+          artifactIdRes.value.trim() !== artifactIdRes.value ||
+          artifactIdRes.value.length === 0 ||
+          artifactIdRes.value.length > 200
+        ) {
+          return {
+            status: "fail",
+            authoritativeNoJobCreatedVerified: false,
+            reason: "invalid-persistence-job-entry",
+          };
+        }
+        const artifactCreatedRes = readDualField(
+          job.artifact,
+          "createdAt",
+          "created_at",
+        );
+        if (artifactCreatedRes.conflict) {
+          return {
+            status: "fail",
+            authoritativeNoJobCreatedVerified: false,
+            reason: "invalid-persistence-job-entry",
+          };
+        }
+        if (
+          artifactCreatedRes.present &&
+          artifactCreatedRes.value !== undefined
+        ) {
+          if (artifactCreatedRes.value === null) {
+            return {
+              status: "fail",
+              authoritativeNoJobCreatedVerified: false,
+              reason: "invalid-persistence-job-entry",
+            };
+          }
+          const artifactCreatedMs = parseIsoMs(artifactCreatedRes.value);
+          if (artifactCreatedMs === null) {
+            return {
+              status: "fail",
+              authoritativeNoJobCreatedVerified: false,
+              reason: "invalid-persistence-job-entry",
+            };
+          }
+          if (collectedAtMs !== null && artifactCreatedMs > collectedAtMs) {
+            return {
+              status: "fail",
+              authoritativeNoJobCreatedVerified: false,
+              reason: "persistence-collected-at-before-job",
+            };
+          }
+          if (downloadedJobIds.has(jobId)) {
+            const earliestDownloadMs = expectedJobDownloadMs.get(jobId) ?? null;
+            if (
+              earliestDownloadMs !== null &&
+              artifactCreatedMs > earliestDownloadMs + skewMs
+            ) {
+              return {
+                status: "fail",
+                authoritativeNoJobCreatedVerified: false,
+                reason: "persistence-job-completed-after-download",
+              };
+            }
+          }
+        }
+      }
+    }
+    if (downloadedJobIds.has(jobId) && job.status != null) {
+      const earliestDownloadMs = expectedJobDownloadMs.get(jobId) ?? null;
       if (job.status === "failed") {
         return {
           status: "fail",
@@ -3638,9 +3906,9 @@ function evaluatePersistenceEvidence({
           : (updatedMs ?? collectedAtMs);
       if (expiredAtMs !== null) {
         const latestAuditDownloadMs =
-          auditJobCompletedDownloadLatestMs.get(job.jobId) ?? null;
+          auditJobCompletedDownloadLatestMs.get(jobId) ?? null;
         const latestOpDownloadMs =
-          opJobCompletedDownloadLatestMs.get(job.jobId) ?? null;
+          opJobCompletedDownloadLatestMs.get(jobId) ?? null;
         if (
           (latestAuditDownloadMs !== null &&
             latestAuditDownloadMs > expiredAtMs + skewMs) ||
@@ -3655,9 +3923,8 @@ function evaluatePersistenceEvidence({
           };
         }
         const latestAuditStatusMs =
-          auditJobStatusSuccessLatestMs.get(job.jobId) ?? null;
-        const latestOpStatusMs =
-          opJobStatusSuccessLatestMs.get(job.jobId) ?? null;
+          auditJobStatusSuccessLatestMs.get(jobId) ?? null;
+        const latestOpStatusMs = opJobStatusSuccessLatestMs.get(jobId) ?? null;
         if (
           (latestAuditStatusMs !== null &&
             latestAuditStatusMs > expiredAtMs + skewMs) ||
@@ -3672,9 +3939,8 @@ function evaluatePersistenceEvidence({
           };
         }
         const latestAuditCreateMs =
-          auditJobCreateSuccessLatestMs.get(job.jobId) ?? null;
-        const latestOpCreateMs =
-          opJobCreateSuccessLatestMs.get(job.jobId) ?? null;
+          auditJobCreateSuccessLatestMs.get(jobId) ?? null;
+        const latestOpCreateMs = opJobCreateSuccessLatestMs.get(jobId) ?? null;
         if (
           (latestAuditCreateMs !== null &&
             latestAuditCreateMs > expiredAtMs + skewMs) ||
@@ -3697,8 +3963,8 @@ function evaluatePersistenceEvidence({
           : (updatedMs ?? collectedAtMs);
       if (completedByMs !== null) {
         const latestNotReadyAuditMs =
-          auditJobNotReadyLatestMs.get(job.jobId) ?? null;
-        const latestNotReadyOpMs = opJobNotReadyLatestMs.get(job.jobId) ?? null;
+          auditJobNotReadyLatestMs.get(jobId) ?? null;
+        const latestNotReadyOpMs = opJobNotReadyLatestMs.get(jobId) ?? null;
         if (
           (latestNotReadyAuditMs !== null &&
             latestNotReadyAuditMs > completedByMs + skewMs) ||
@@ -3714,9 +3980,16 @@ function evaluatePersistenceEvidence({
         }
       }
     }
+    const metaRes = readDualField(
+      job,
+      "multiTaxiTripExport",
+      "multi_taxi_trip_export",
+    );
     if (
-      job.multiTaxiTripExport !== undefined &&
-      !isPlainObject(job.multiTaxiTripExport)
+      metaRes.conflict ||
+      (metaRes.present &&
+        metaRes.value !== undefined &&
+        !isPlainObject(metaRes.value))
     ) {
       return {
         status: "fail",
@@ -3724,9 +3997,11 @@ function evaluatePersistenceEvidence({
         reason: "invalid-persistence-job-entry",
       };
     }
-    if (isPlainObject(job.multiTaxiTripExport)) {
+    const jobMeta =
+      metaRes.present && metaRes.value !== undefined ? metaRes.value : null;
+    if (jobMeta) {
       const metaVersionErr = checkVersionPair(
-        job.multiTaxiTripExport,
+        jobMeta,
         expectedRuntimeSha,
         effectivePersistenceDefinitionSha,
         "persistence-job",
@@ -3738,12 +4013,13 @@ function evaluatePersistenceEvidence({
           reason: metaVersionErr,
         };
       }
+      if (effectivePersistenceDefinitionSha === null) {
+        effectivePersistenceDefinitionSha = readValidatedDefinitionSha(jobMeta);
+      }
     }
     let normMetaScope = null;
-    if (job.multiTaxiTripExport?.scope !== undefined) {
-      const parsedMetaScope = normalizeFilterObject(
-        job.multiTaxiTripExport.scope,
-      );
+    if (jobMeta?.scope !== undefined) {
+      const parsedMetaScope = normalizeFilterObject(jobMeta.scope);
       if (!parsedMetaScope.valid) {
         return {
           status: "fail",
@@ -3779,8 +4055,8 @@ function evaluatePersistenceEvidence({
     const jobScope = normMetaScope ?? normJobFilters;
     if (
       jobScope !== null &&
-      expectedJobScopes.has(job.jobId) &&
-      !scopesEqualExact(jobScope, expectedJobScopes.get(job.jobId))
+      expectedJobScopes.has(jobId) &&
+      !scopesEqualExact(jobScope, expectedJobScopes.get(jobId))
     ) {
       return {
         status: "fail",
@@ -3800,9 +4076,9 @@ function evaluatePersistenceEvidence({
     }
     if (
       jobScope !== null &&
-      expectedJobAuditScopes.has(job.jobId) &&
+      expectedJobAuditScopes.has(jobId) &&
       !auditFilterMatchesScope(
-        expectedJobAuditScopes.get(job.jobId),
+        expectedJobAuditScopes.get(jobId),
         jobScope,
         false,
         { resourceType: "trip_record_export" },
@@ -3814,10 +4090,7 @@ function evaluatePersistenceEvidence({
         reason: "persistence-job-scope-mismatch",
       };
     }
-    const metaCountCandidates = [
-      job.multiTaxiTripExport?.recordCount,
-      job.multiTaxiTripExport?.record_count,
-    ];
+    const metaCountCandidates = [jobMeta?.recordCount, jobMeta?.record_count];
     const outerCountCandidates = [job.recordCount, job.record_count];
     const presentCounts = [];
     let hasExplicitNullOuterCount = false;
@@ -3861,8 +4134,8 @@ function evaluatePersistenceEvidence({
     }
     if (
       uniqueCounts.length === 1 &&
-      expectedJobRecordCounts.has(job.jobId) &&
-      expectedJobRecordCounts.get(job.jobId) !== uniqueCounts[0]
+      expectedJobRecordCounts.has(jobId) &&
+      expectedJobRecordCounts.get(jobId) !== uniqueCounts[0]
     ) {
       return {
         status: "fail",
@@ -3879,8 +4152,8 @@ function evaluatePersistenceEvidence({
     }
     if (
       createdMs !== null &&
-      expectedJobEarliestMs.has(job.jobId) &&
-      createdMs > expectedJobEarliestMs.get(job.jobId) + skewMs
+      expectedJobEarliestMs.has(jobId) &&
+      createdMs > expectedJobEarliestMs.get(jobId) + skewMs
     ) {
       return {
         status: "fail",
@@ -3888,7 +4161,7 @@ function evaluatePersistenceEvidence({
         reason: "persistence-job-created-after-usage",
       };
     }
-    if (createdMs !== null && nonReplayCreatedJobs.has(job.jobId)) {
+    if (createdMs !== null && nonReplayCreatedJobs.has(jobId)) {
       if (createdMs < startMs - skewMs) {
         return {
           status: "fail",
@@ -3896,7 +4169,7 @@ function evaluatePersistenceEvidence({
           reason: "persistence-job-created-before-probe-window",
         };
       }
-      const createInfo = nonReplayCreatedJobs.get(job.jobId);
+      const createInfo = nonReplayCreatedJobs.get(jobId);
       if (
         (createInfo.auditOccurredMs !== null &&
           createdMs <
@@ -3914,7 +4187,7 @@ function evaluatePersistenceEvidence({
         };
       }
     }
-    if (updatedMs !== null && nonReplayCreatedJobs.has(job.jobId)) {
+    if (updatedMs !== null && nonReplayCreatedJobs.has(jobId)) {
       if (updatedMs < startMs - skewMs) {
         return {
           status: "fail",
@@ -3922,7 +4195,7 @@ function evaluatePersistenceEvidence({
           reason: "persistence-job-updated-before-probe-window",
         };
       }
-      const createInfo = nonReplayCreatedJobs.get(job.jobId);
+      const createInfo = nonReplayCreatedJobs.get(jobId);
       if (
         (createInfo.auditOccurredMs !== null &&
           updatedMs <
@@ -3942,7 +4215,7 @@ function evaluatePersistenceEvidence({
     }
     if (
       collectedAtMs !== null &&
-      nonReplayCreatedJobs.has(job.jobId) &&
+      nonReplayCreatedJobs.has(jobId) &&
       !(hasViewerCreateDenial && collectedAtMs < knownMinCollectedAtMs)
     ) {
       if (collectedAtMs < startMs - skewMs) {
@@ -3952,7 +4225,7 @@ function evaluatePersistenceEvidence({
           reason: "persistence-collected-at-before-job",
         };
       }
-      const createInfo = nonReplayCreatedJobs.get(job.jobId);
+      const createInfo = nonReplayCreatedJobs.get(jobId);
       if (
         (createInfo.auditOccurredMs !== null &&
           collectedAtMs <
@@ -3972,8 +4245,9 @@ function evaluatePersistenceEvidence({
     }
     const rawAgencyCandidates = [
       job.agencyId,
-      job.multiTaxiTripExport?.agencyId,
-      job.multiTaxiTripExport?.agency_id,
+      job.agency_id,
+      jobMeta?.agencyId,
+      jobMeta?.agency_id,
     ];
     let presentAgencyCount = 0;
     for (const agencyVal of rawAgencyCandidates) {
@@ -3999,12 +4273,22 @@ function evaluatePersistenceEvidence({
       };
     }
     const rawPrincipalCandidates = [
-      job.multiTaxiTripExport?.requestedByActorId,
-      job.multiTaxiTripExport?.requested_by_actor_id,
+      jobMeta?.requestedByActorId,
+      jobMeta?.requested_by_actor_id,
+      jobMeta?.requestedByPrincipalId,
+      jobMeta?.requested_by_principal_id,
+      jobMeta?.actorId,
+      jobMeta?.actor_id,
+      jobMeta?.principalId,
+      jobMeta?.principal_id,
       job.requestedByActorId,
+      job.requested_by_actor_id,
       job.requestedByPrincipalId,
+      job.requested_by_principal_id,
       job.actorId,
+      job.actor_id,
       job.principalId,
+      job.principal_id,
     ];
     const presentPrincipals = [];
     for (const candidate of rawPrincipalCandidates) {
@@ -4049,20 +4333,50 @@ function evaluatePersistenceEvidence({
     }
     const jobPrincipal = uniquePrincipals[0];
     parsedJobs.push({
-      jobId: job.jobId,
+      jobId,
       principalId: jobPrincipal,
       status: job.status ?? null,
       createdMs,
       updatedMs,
     });
+    const outerReqRes = readDualField(job, "requestId", "request_id");
+    const innerReqRes = jobMeta
+      ? readDualField(jobMeta, "requestId", "request_id")
+      : { conflict: false, present: false, value: undefined };
+    if (outerReqRes.conflict || innerReqRes.conflict) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "persistence-job-request-id-conflict",
+      };
+    }
+    if (
+      outerReqRes.present &&
+      outerReqRes.value !== undefined &&
+      innerReqRes.present &&
+      innerReqRes.value !== undefined &&
+      JSON.stringify(outerReqRes.value) !== JSON.stringify(innerReqRes.value)
+    ) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "persistence-job-request-id-conflict",
+      };
+    }
+    const rawJobReqId =
+      outerReqRes.present && outerReqRes.value !== undefined
+        ? outerReqRes.value
+        : innerReqRes.present && innerReqRes.value !== undefined
+          ? innerReqRes.value
+          : null;
     let jobReqId = null;
-    if (job.requestId !== undefined && job.requestId !== null) {
+    if (rawJobReqId !== null) {
       if (
-        typeof job.requestId !== "string" ||
-        job.requestId.trim() !== job.requestId ||
-        job.requestId.length === 0 ||
-        job.requestId.length > 100 ||
-        !SAFE_TOKEN_ID_RE.test(job.requestId)
+        typeof rawJobReqId !== "string" ||
+        rawJobReqId.trim() !== rawJobReqId ||
+        rawJobReqId.length === 0 ||
+        rawJobReqId.length > 100 ||
+        !SAFE_TOKEN_ID_RE.test(rawJobReqId)
       ) {
         return {
           status: "fail",
@@ -4070,7 +4384,7 @@ function evaluatePersistenceEvidence({
           reason: "invalid-persistence-job-entry",
         };
       }
-      jobReqId = job.requestId;
+      jobReqId = rawJobReqId;
     }
     const matchesViewerRefusalReq = Boolean(
       jobReqId && viewerRefusalRequestIds.has(jobReqId),
@@ -4084,7 +4398,7 @@ function evaluatePersistenceEvidence({
         jobPrincipal === viewerPrincipalId &&
         !isOutsideProbeWindow)
     ) {
-      unexpectedJobs.push(job.jobId);
+      unexpectedJobs.push(jobId);
     }
     if (jobReqId && !matchesViewerRefusalReq) {
       if (seenJobRequestIds.has(jobReqId)) {
@@ -4094,7 +4408,7 @@ function evaluatePersistenceEvidence({
           reason: "duplicate-persistence-job-request-id",
         };
       }
-      seenJobRequestIds.set(jobReqId, job.jobId);
+      seenJobRequestIds.set(jobReqId, jobId);
       if (operationByRequestId.has(jobReqId)) {
         const matchedOp = operationByRequestId.get(jobReqId);
         if (
@@ -4109,7 +4423,7 @@ function evaluatePersistenceEvidence({
         }
         if (
           matchedOp.expectedResourceId &&
-          matchedOp.expectedResourceId !== job.jobId
+          matchedOp.expectedResourceId !== jobId
         ) {
           return {
             status: "fail",
@@ -4139,7 +4453,7 @@ function evaluatePersistenceEvidence({
             reason: "persistence-job-request-id-contradicts-audit",
           };
         }
-        if (matchedRec.resourceId && matchedRec.resourceId !== job.jobId) {
+        if (matchedRec.resourceId && matchedRec.resourceId !== jobId) {
           return {
             status: "fail",
             authoritativeNoJobCreatedVerified: false,
@@ -4157,7 +4471,7 @@ function evaluatePersistenceEvidence({
           };
         }
       }
-      const nonReplayCreateInfo = nonReplayCreatedJobs.get(job.jobId);
+      const nonReplayCreateInfo = nonReplayCreatedJobs.get(jobId);
       if (
         nonReplayCreateInfo?.requestId &&
         jobReqId !== nonReplayCreateInfo.requestId
@@ -4175,9 +4489,9 @@ function evaluatePersistenceEvidence({
         op.action === "export_create" &&
         op.expectedOutcome === "success" &&
         op.expectedResourceId &&
-        op.expectedResourceId === job.jobId,
+        op.expectedResourceId === jobId,
     );
-    const expectedOwner = expectedJobOwners.get(job.jobId);
+    const expectedOwner = expectedJobOwners.get(jobId);
     if (
       (exporterCreateOps.length > 0 &&
         exporterPrincipalId &&
@@ -4319,8 +4633,8 @@ function evaluatePersistenceEvidence({
     return null;
   };
 
-  if (persistenceEvidence.queryScope != null) {
-    if (!isPlainObject(persistenceEvidence.queryScope)) {
+  if (rawQueryScope != null) {
+    if (!isPlainObject(rawQueryScope)) {
       return {
         status: "fail",
         authoritativeNoJobCreatedVerified: false,
@@ -4328,7 +4642,7 @@ function evaluatePersistenceEvidence({
       };
     }
 
-    qs = persistenceEvidence.queryScope;
+    qs = rawQueryScope;
     for (const [k, v] of Object.entries(qs)) {
       if (
         v !== undefined &&
@@ -4368,6 +4682,26 @@ function evaluatePersistenceEvidence({
       typeof qs.truncated === "boolean" &&
       typeof qs.complete === "boolean" &&
       qs.truncated === qs.complete
+    ) {
+      return {
+        status: "fail",
+        authoritativeNoJobCreatedVerified: false,
+        reason: "invalid-persistence-query-scope",
+      };
+    }
+    if (
+      (typeof persistenceEvidence.truncated === "boolean" &&
+        typeof qs.truncated === "boolean" &&
+        persistenceEvidence.truncated !== qs.truncated) ||
+      (typeof persistenceEvidence.complete === "boolean" &&
+        typeof qs.complete === "boolean" &&
+        persistenceEvidence.complete !== qs.complete) ||
+      (typeof persistenceEvidence.truncated === "boolean" &&
+        typeof qs.complete === "boolean" &&
+        persistenceEvidence.truncated === qs.complete) ||
+      (typeof persistenceEvidence.complete === "boolean" &&
+        typeof qs.truncated === "boolean" &&
+        persistenceEvidence.complete === qs.truncated)
     ) {
       return {
         status: "fail",
@@ -4549,11 +4883,21 @@ function evaluatePersistenceEvidence({
       };
     }
 
+    const isReadbackIncompletePreViewer =
+      persistenceEvidence.truncated === true ||
+      persistenceEvidence.complete === false ||
+      qs.truncated === true ||
+      qs.complete === false;
+
     if (!hasViewerCreateDenial) {
       const isExplicitCompleteReadbackScope =
+        !isReadbackIncompletePreViewer &&
         collectedAtMs !== null &&
         persistenceWindowBounds !== null &&
-        (qs.complete === true || qs.truncated === false) &&
+        (qs.complete === true ||
+          qs.truncated === false ||
+          persistenceEvidence.complete === true ||
+          persistenceEvidence.truncated === false) &&
         (!hasSingleStatus || qs.status === "all") &&
         (!hasStatusesList ||
           PERSISTENCE_REPORT_JOB_STATUSES.every((status) =>
@@ -4648,7 +4992,13 @@ function evaluatePersistenceEvidence({
     };
   }
 
-  if (qs.truncated === true || qs.complete === false) {
+  const isReadbackIncomplete =
+    persistenceEvidence.truncated === true ||
+    persistenceEvidence.complete === false ||
+    qs.truncated === true ||
+    qs.complete === false;
+
+  if (isReadbackIncomplete) {
     return {
       status: "pending",
       authoritativeNoJobCreatedVerified: false,
@@ -4916,16 +5266,20 @@ export function evaluateAgencyAccessAuditEvidence({
     recordMinMap(expectedJobReplayObservedMs, jobId, ms);
   const recordJobDownloadMs = (jobId, ms) =>
     recordMinMap(expectedJobDownloadMs, jobId, ms);
+  let resolvedDefinitionSha = expectedDefinitionSha ?? null;
   for (const op of operations) {
     const opErr = validateOperationExpectations(op, {
       expectedRuntimeSha,
-      expectedDefinitionSha,
+      expectedDefinitionSha: resolvedDefinitionSha,
       expectedAgencyId,
       startMs,
       endMs,
       skewMs,
     });
     if (opErr) return buildFail(opErr);
+    if (resolvedDefinitionSha === null) {
+      resolvedDefinitionSha = readValidatedDefinitionSha(op);
+    }
     if (op.requestId !== null && op.requestId !== undefined) {
       if (seenOpRequestIds.has(op.requestId)) {
         return buildFail("duplicate-operation-request-id");
@@ -5237,12 +5591,15 @@ export function evaluateAgencyAccessAuditEvidence({
     const auditVersionErr = checkVersionPair(
       auditEvidence,
       expectedRuntimeSha,
-      expectedDefinitionSha,
+      resolvedDefinitionSha,
       "audit-evidence",
       { requireRuntimeSha: true },
     );
     if (auditVersionErr) {
       return buildFail(auditVersionErr);
+    }
+    if (resolvedDefinitionSha === null) {
+      resolvedDefinitionSha = readValidatedDefinitionSha(auditEvidence);
     }
     if (
       auditEvidence.agencyId !== undefined &&
@@ -5289,12 +5646,6 @@ export function evaluateAgencyAccessAuditEvidence({
     const seenAccessIds = new Set();
     const byRequestId = new Map();
 
-    const effectiveAuditDefinitionSha =
-      expectedDefinitionSha ??
-      readOptionalString(
-        auditEvidence.definitionSha ?? auditEvidence.definition_sha,
-      );
-
     for (const rawRecord of auditEvidence.records) {
       const normalized = normalizeAccessLogRecord(rawRecord);
       if (!normalized.valid) {
@@ -5303,11 +5654,14 @@ export function evaluateAgencyAccessAuditEvidence({
       const recordVersionErr = checkVersionPair(
         rawRecord,
         expectedRuntimeSha,
-        effectiveAuditDefinitionSha,
+        resolvedDefinitionSha,
         "audit-record",
       );
       if (recordVersionErr) {
         return buildFail(recordVersionErr);
+      }
+      if (resolvedDefinitionSha === null) {
+        resolvedDefinitionSha = readValidatedDefinitionSha(rawRecord);
       }
       const rec = normalized.record;
       if (seenAccessIds.has(rec.accessId)) {
@@ -6083,7 +6437,7 @@ export function evaluateAgencyAccessAuditEvidence({
   const persistence = evaluatePersistenceEvidence({
     persistenceEvidence,
     expectedRuntimeSha,
-    expectedDefinitionSha,
+    expectedDefinitionSha: resolvedDefinitionSha,
     expectedAgencyId,
     startMs,
     endMs,
@@ -6223,6 +6577,30 @@ export function evaluatePlatformAdminAuditCheck(
     };
   }
 
+  if (bundle != null && safeRuntimeSha !== null) {
+    const bundleVersionErr = checkVersionPair(
+      bundle,
+      safeRuntimeSha,
+      cfg?.definitionSha ?? null,
+      "audit-evidence-bundle",
+    );
+    if (bundleVersionErr) {
+      return {
+        status: "fail",
+        reason: bundleVersionErr,
+        expectedRuntimeSha: safeRuntimeSha,
+        expectedAgencyId: safeAgencyId,
+        auditStatus: "fail",
+        persistenceStatus: "fail",
+        correlatedOperationCount: 0,
+        totalOperationCount: Array.isArray(observedContext.operations)
+          ? observedContext.operations.length
+          : 0,
+        operationResults: [],
+      };
+    }
+  }
+
   const observedOperations = Array.isArray(observedContext.operations)
     ? observedContext.operations
     : [];
@@ -6230,7 +6608,7 @@ export function evaluatePlatformAdminAuditCheck(
     ? observedContext.roleBindings
     : {};
 
-  return evaluateAgencyAccessAuditEvidence({
+  const evaluation = evaluateAgencyAccessAuditEvidence({
     expectedRuntimeSha: cfg?.runtimeSha,
     expectedDefinitionSha: cfg?.definitionSha ?? null,
     expectedAgencyId: cfg?.fixture?.agencyId,
@@ -6240,4 +6618,22 @@ export function evaluatePlatformAdminAuditCheck(
     auditEvidence: bundle?.auditEvidence ?? null,
     persistenceEvidence: bundle?.persistenceEvidence ?? null,
   });
+  const bundleDefSha =
+    cfg?.definitionSha == null ? readValidatedDefinitionSha(bundle) : null;
+  if (evaluation.status !== "fail" && bundleDefSha !== null) {
+    const bundleScopedCheck = evaluateAgencyAccessAuditEvidence({
+      expectedRuntimeSha: cfg?.runtimeSha,
+      expectedDefinitionSha: bundleDefSha,
+      expectedAgencyId: cfg?.fixture?.agencyId,
+      window: observedContext.window,
+      roleBindings: observedRoleBindings,
+      operations: observedOperations,
+      auditEvidence: bundle?.auditEvidence ?? null,
+      persistenceEvidence: bundle?.persistenceEvidence ?? null,
+    });
+    if (bundleScopedCheck.status === "fail") {
+      return bundleScopedCheck;
+    }
+  }
+  return evaluation;
 }

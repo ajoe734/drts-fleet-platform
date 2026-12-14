@@ -9453,4 +9453,762 @@ describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
       }
     }
   });
+
+  it("Round-14 Finding 1: rejects phone numbers with arbitrary separators and extensions across leaks/receipts/fixtures/exportRecord/save while preserving safe IDs, 64-char truncation and locale exceptions", async () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r14-f1-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const phoneWithSepAndExtMarkers = [
+      "SYNTHETIC_PASSENGER_NAME-02-2345-6789x123",
+      "SYNTHETIC_PASSENGER_NAME-02-23-45-67-89",
+      "SYNTHETIC_PASSENGER_NAME-02-23-45-67-89 ext. 123",
+      "SYNTHETIC_PASSENGER_NAME-(02) 23-45-67-89#45",
+      "0912-34-56-78x12",
+      "+886-2-23-45-67-89 ext 99",
+      "886-2-23-45-67-89x123",
+      "02-2345-6789分機123",
+    ];
+    for (const marker of phoneWithSepAndExtMarkers) {
+      expect(
+        findSensitiveReceiptLeaks({ expectedFilter: { orderId: marker } }),
+      ).toEqual([{ path: "expectedFilter.orderId", kind: "phone-pattern" }]);
+
+      const okMatrix = structuredClone(buildPositiveMatrix());
+      const j0 = okMatrix.persistenceEvidence.jobs[0]!;
+      okMatrix.operations[4]!.expectedFilter = { orderId: marker };
+      okMatrix.auditEvidence.records[4]!.filter = { orderId: marker };
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: okMatrix.operations[6]!.expectedFilter,
+          operations: okMatrix.operations.slice(4),
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+      for (const res of Object.values(runBoth(okMatrix))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "sensitive-field-detected-in-receipt",
+        });
+        expect(JSON.stringify(res)).not.toContain(marker);
+      }
+
+      const errMatrix = structuredClone(buildPositiveMatrix());
+      errMatrix.operations[5]!.expectedFilter = {
+        month: "2099-13",
+        orderId: marker,
+      };
+      errMatrix.auditEvidence.records[5]!.filter = {
+        month: "2099-13",
+        orderId: marker,
+      };
+      expect(() =>
+        buildExporterExportReceipt({
+          agencyId: j0.agencyId,
+          jobId: j0.jobId,
+          scope: errMatrix.operations[6]!.expectedFilter,
+          operations: errMatrix.operations.slice(4),
+        }),
+      ).toThrow("sensitive-field-detected-in-receipt");
+      for (const res of Object.values(runBoth(errMatrix))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "sensitive-field-detected-in-receipt",
+        });
+        expect(JSON.stringify(res)).not.toContain(marker);
+      }
+
+      const expectedFixtureErr = /^[A-Za-z0-9_.:-]+$/.test(marker)
+        ? "sensitive-field-detected-in-receipt"
+        : "fixture-id";
+      expect(() =>
+        validateSingleFixture({
+          agencyId: AGENCY_ID,
+          recordId: SCOPE.recordId,
+          orderId: marker,
+          tripId: SCOPE.tripId,
+          serviceDate: "2026-11-19",
+        }),
+      ).toThrow(expectedFixtureErr);
+
+      const originalCwd = process.cwd();
+      const saveTmp = mkdtempSync(join(tmpdir(), "r14-save-"));
+      try {
+        process.chdir(saveTmp);
+        expect(() =>
+          saveTripRecordReceipt("trip-record", {
+            checks: [{ expectedFilter: { orderId: marker } }],
+          }),
+        ).toThrow("sensitive-field-detected-in-receipt");
+      } finally {
+        process.chdir(originalCwd);
+        rmSync(saveTmp, { recursive: true, force: true });
+      }
+    }
+
+    for (const probeMarker of [
+      "SYNTHETIC_PASSENGER_NAME-02-2345-6789x123",
+      "SYNTHETIC_PASSENGER_NAME-02-23-45-67-89",
+    ]) {
+      const taintedFixture = {
+        agencyId: AGENCY_ID,
+        recordId: SCOPE.recordId,
+        orderId: probeMarker,
+        tripId: SCOPE.tripId,
+      };
+      await expect(
+        exportRecord(
+          createExportPageStub({ role: "viewer" }),
+          "viewer",
+          {
+            origin: "https://fixture.invalid",
+            runtimeSha: RUNTIME_SHA,
+            fixture: taintedFixture,
+          },
+          { record_id: SCOPE.recordId },
+          playwrightExpectMock,
+        ),
+      ).rejects.toThrow("sensitive-field-detected-in-receipt");
+
+      const taintedCsvBytes = Buffer.from(
+        "recordId,orderId,tripId,routeSource,collectedFareMinor,paymentStatus,tollMinor,retainUntil\r\n" +
+          `${SCOPE.recordId},${probeMarker},${SCOPE.tripId},driver_gps,25000,captured,0,2030-01-01T00:00:00Z\r\n`,
+        "utf8",
+      );
+      const taintedManifestHash = createHash("sha256")
+        .update(taintedCsvBytes)
+        .digest("hex");
+      await expect(
+        exportRecord(
+          createExportPageStub({
+            role: "exporter",
+            previewPayload: {
+              scope: {
+                record_id: SCOPE.recordId,
+                order_id: probeMarker,
+                trip_id: SCOPE.tripId,
+              },
+              record_count: 1,
+              format: "csv",
+              purpose_required: true,
+              previewed_at: new Date().toISOString(),
+            },
+            statusPayloads: [
+              {
+                job_id: "JOB-synth-1",
+                status: "completed",
+                scope: {
+                  record_id: SCOPE.recordId,
+                  order_id: probeMarker,
+                  trip_id: SCOPE.tripId,
+                },
+                purpose:
+                  "Authorized shared-dev synthetic same-trip R11 acceptance",
+                record_count: 1,
+                requested_by_actor_id: EXPORTER_BINDING.principalId,
+                agency_id: AGENCY_ID,
+                download_available: true,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+            ],
+            csvBytes: taintedCsvBytes,
+            manifestHash: taintedManifestHash,
+          }),
+          "exporter",
+          {
+            origin: "https://fixture.invalid",
+            runtimeSha: RUNTIME_SHA,
+            fixture: taintedFixture,
+          },
+          {
+            record_id: SCOPE.recordId,
+            order_id: probeMarker,
+            trip_id: SCOPE.tripId,
+            route: { source: "driver_gps" },
+            collected_fare_minor: 25000,
+            payment_status: "captured",
+            toll_minor: 0,
+            retain_until: "2030-01-01T00:00:00Z",
+          },
+          playwrightExpectMock,
+          EXPORTER_BINDING,
+        ),
+      ).rejects.toThrow("sensitive-field-detected-in-receipt");
+    }
+
+    // Preserves legitimate non-phone IDs, 64-char truncation, and locale exceptions
+    for (const safeId of [
+      "order_synth_01",
+      "mtr_20261119_01",
+      "req-2026-04-01-001-01",
+      "2026-04-01-00001",
+      "req-2026-04-15-00001",
+      "ABC-1234",
+    ]) {
+      expect(
+        findSensitiveReceiptLeaks({ expectedFilter: { orderId: safeId } }),
+      ).toEqual([]);
+    }
+    const valid64 = structuredClone(buildPositiveMatrix());
+    const fullScope64 = { recordId: `${"x".repeat(63)} end` };
+    valid64.operations[4]!.expectedFilter = fullScope64;
+    valid64.operations[6]!.expectedFilter = fullScope64;
+    valid64.auditEvidence.records[4]!.filter = {
+      recordId: fullScope64.recordId.slice(0, 64),
+    };
+    valid64.auditEvidence.records[6]!.filter = {
+      recordId: fullScope64.recordId.slice(0, 64),
+    };
+    valid64.persistenceEvidence.jobs[0]!.filters = fullScope64;
+    const j0 = valid64.persistenceEvidence.jobs[0]!;
+    const validRc = buildExporterExportReceipt({
+      agencyId: j0.agencyId,
+      jobId: j0.jobId,
+      scope: fullScope64,
+      operations: valid64.operations.slice(4),
+    });
+    valid64.operations.splice(
+      4,
+      8,
+      ...(validRc.operations as SyntheticOperation[]),
+    );
+    for (const res of Object.values(runBoth(valid64))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+      });
+    }
+
+    const localeCwd = process.cwd();
+    const localeTmp = mkdtempSync(join(tmpdir(), "r14-locale-save-"));
+    try {
+      process.chdir(localeTmp);
+      expect(() =>
+        saveTripRecordReceipt("locale", {
+          checks: [
+            {
+              check: "matrix:illegal-locale-cookie-fallback",
+              cookieValue: "fr",
+            },
+            {
+              check: "matrix:redirect-uri-bounce:tripExports",
+              noSessionCookie: true,
+            },
+            {
+              check: "matrix:invite-token-preserved-across-locale",
+              token: "matrix-harness-placeholder-token",
+              syntheticPlaceholderToken: true,
+            },
+          ],
+        }),
+      ).not.toThrow();
+    } finally {
+      process.chdir(localeCwd);
+      rmSync(localeTmp, { recursive: true, force: true });
+    }
+  });
+
+  it("Round-14 Finding 2: enforces persistent artifact/status/jobType consistency with authoritative download while preserving compact omission, pre-download snapshots and safe completed artifacts", () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r14-f2-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    const buildCompletedJobMatrix = () => {
+      const d = structuredClone(buildPositiveMatrix());
+      const j = d.persistenceEvidence.jobs[0]!;
+      j.jobType = "multi_taxi_trip_records";
+      j.status = "completed";
+      j.createdAt = "2026-11-20T04:01:19.500Z";
+      j.updatedAt = "2026-11-20T04:01:24.000Z";
+      j.filters = structuredClone(d.operations[6]!.expectedFilter);
+      j.multiTaxiTripExport = {
+        agencyId: j.agencyId,
+        requestedByActorId: j.requestedByActorId,
+        scope: structuredClone(j.filters),
+        recordCount: 1,
+      };
+      return d;
+    };
+
+    for (const badCase of [
+      {
+        mutate: (j: Record<string, unknown>) => {
+          j.artifact = null;
+        },
+        reason: "persistence-job-status-contradicts-download",
+      },
+      {
+        mutate: (j: Record<string, unknown>) => {
+          j.artifact = { artifactId: "artifact-synth" };
+          j.status = null;
+        },
+        reason: "invalid-persistence-job-entry",
+      },
+      {
+        mutate: (j: Record<string, unknown>) => {
+          j.artifact = { artifactId: "artifact-synth" };
+          j.jobType = null;
+        },
+        reason: "invalid-persistence-job-entry",
+      },
+      {
+        mutate: (j: Record<string, unknown>) => {
+          j.artifact = "bad-artifact";
+        },
+        reason: "invalid-persistence-job-entry",
+      },
+      {
+        mutate: (j: Record<string, unknown>) => {
+          j.artifact = {};
+        },
+        reason: "invalid-persistence-job-entry",
+      },
+      {
+        mutate: (j: Record<string, unknown>) => {
+          delete j.status;
+          j.artifact = null;
+        },
+        reason: "persistence-job-status-contradicts-download",
+      },
+    ]) {
+      const d = buildCompletedJobMatrix();
+      badCase.mutate(
+        d.persistenceEvidence.jobs[0] as unknown as Record<string, unknown>,
+      );
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: badCase.reason,
+          viewerNoJobCreatedPersistence: {
+            authoritativeNoJobCreatedVerified: false,
+          },
+        });
+      }
+    }
+
+    // Positive 1: compact omitted jobType/status/artifact
+    for (const res of Object.values(runBoth(buildPositiveMatrix()))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: true,
+        },
+      });
+    }
+
+    // Positive 2: pre-download incomplete snapshot before 04:01:49.800 download
+    const preDownload = buildCompletedJobMatrix();
+    preDownload.persistenceEvidence.collectedAt = "2026-11-20T04:01:25.000Z";
+    preDownload.persistenceEvidence.jobs[0]!.status = "pending";
+    preDownload.persistenceEvidence.jobs[0]!.artifact = null;
+    for (const res of Object.values(runBoth(preDownload))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: true,
+        },
+      });
+    }
+
+    // Positive 3: valid completed artifact with distinct logical sha256 passes and never leaks raw artifact fields
+    const completedValid = buildCompletedJobMatrix();
+    const logicalSha = "e".repeat(64);
+    completedValid.persistenceEvidence.jobs[0]!.artifact = {
+      artifactId: "artifact-synth",
+      sha256: logicalSha,
+      createdAt: "2026-11-20T04:01:24.000Z",
+    };
+    for (const res of Object.values(runBoth(completedValid))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: true,
+        },
+      });
+      const serialized = JSON.stringify(res);
+      expect(serialized).not.toContain("artifact-synth");
+      expect(serialized).not.toContain(logicalSha);
+    }
+  });
+
+  it("Round-14 Finding 3: enforces snake_case/camelCase job aliases and top-level persistence completeness/format while preserving native jobs without requestId and complete viewer zero-job readback", () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r14-f3-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            definitionSha: DEF_SHA,
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    // Contradictory request_id with requestId kept -> fail
+    const reqConflict = structuredClone(buildPositiveMatrix());
+    reqConflict.persistenceEvidence.jobs[0]!.request_id =
+      reqConflict.operations[1]!.requestId;
+    for (const res of Object.values(runBoth(reqConflict))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "persistence-job-request-id-conflict",
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: false,
+        },
+      });
+    }
+
+    // request_id matching viewer refusal with requestId deleted -> fail
+    const reqViewerRefusal = structuredClone(buildPositiveMatrix());
+    delete reqViewerRefusal.persistenceEvidence.jobs[0]!.requestId;
+    reqViewerRefusal.persistenceEvidence.jobs[0]!.request_id =
+      reqViewerRefusal.operations[1]!.requestId;
+    for (const res of Object.values(runBoth(reqViewerRefusal))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "viewer-refusal-created-persistent-export-job",
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: false,
+        },
+      });
+    }
+
+    // requested_by_actor_id conflicting with exporter -> fail
+    const actorConflict = structuredClone(buildPositiveMatrix());
+    actorConflict.persistenceEvidence.jobs[0]!.requested_by_actor_id =
+      VIEWER_BINDING.principalId;
+    for (const res of Object.values(runBoth(actorConflict))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "persistence-job-attribution-conflict",
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: false,
+        },
+      });
+    }
+
+    // Native job without requestId/request_id and consistent snake_case job fields pass
+    const nativeJob = structuredClone(buildPositiveMatrix());
+    delete nativeJob.persistenceEvidence.jobs[0]!.requestId;
+    for (const res of Object.values(runBoth(nativeJob))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: true,
+        },
+      });
+    }
+
+    const snakeJob = structuredClone(buildPositiveMatrix());
+    delete snakeJob.persistenceEvidence.jobs[0]!.requestId;
+    delete snakeJob.persistenceEvidence.jobs[0]!.requestedByActorId;
+    snakeJob.persistenceEvidence.jobs[0]!.request_id =
+      snakeJob.operations[6]!.requestId;
+    snakeJob.persistenceEvidence.jobs[0]!.requested_by_actor_id =
+      EXPORTER_BINDING.principalId;
+    for (const res of Object.values(runBoth(snakeJob))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: true,
+        },
+      });
+    }
+
+    const buildViewerZeroMatrix = () => {
+      const d = structuredClone(buildPositiveMatrix());
+      d.operations[6]!.idempotentReplay = false;
+      delete d.persistenceEvidence.queryScope.actorScope;
+      d.persistenceEvidence.queryScope.requestedByActorId =
+        VIEWER_BINDING.principalId;
+      d.persistenceEvidence.jobs = [];
+      return d;
+    };
+
+    // Top-level truncated:true or complete:false -> pending
+    for (const flag of [{ truncated: true }, { complete: false }]) {
+      const d = buildViewerZeroMatrix();
+      Object.assign(d.persistenceEvidence, flag);
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "pending",
+          reason: "persistence-readback-truncated",
+          viewerNoJobCreatedPersistence: {
+            status: "pending",
+            authoritativeNoJobCreatedVerified: false,
+          },
+        });
+      }
+    }
+
+    // Unsupported top-level completeness format or unknown key -> fail
+    for (const badTop of [
+      { truncated: "true" },
+      { hasMore: true },
+      { truncated: true, complete: true },
+    ]) {
+      const d = buildViewerZeroMatrix();
+      Object.assign(d.persistenceEvidence, badTop);
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "invalid-persistence-evidence-contract",
+          viewerNoJobCreatedPersistence: {
+            authoritativeNoJobCreatedVerified: false,
+          },
+        });
+      }
+    }
+
+    // Cross-contradiction between top-level truncated and queryScope.complete -> fail
+    const crossContradict = buildViewerZeroMatrix();
+    (crossContradict.persistenceEvidence as Record<string, unknown>).truncated =
+      true;
+    crossContradict.persistenceEvidence.queryScope.complete = true;
+    for (const res of Object.values(runBoth(crossContradict))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "invalid-persistence-query-scope",
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: false,
+        },
+      });
+    }
+
+    // Complete viewer-only zero jobs -> pass
+    for (const okTop of [{}, { complete: true }, { truncated: false }]) {
+      const d = buildViewerZeroMatrix();
+      Object.assign(d.persistenceEvidence, okTop);
+      for (const res of Object.values(runBoth(d))) {
+        expect(res).toMatchObject({
+          status: "pass",
+          correlatedOperationCount: 12,
+          viewerNoJobCreatedPersistence: {
+            authoritativeNoJobCreatedVerified: true,
+          },
+        });
+      }
+    }
+  });
+
+  it("Round-14 Finding 4: detects cross-source definitionSha conflicts even when expectedDefinitionSha is omitted while preserving single-runtime and consistent-SHA baselines", () => {
+    const runBoth = (d: ReturnType<typeof buildPositiveMatrix>) => {
+      const direct = evaluateAgencyAccessAuditEvidence(d);
+      const tmpDir = mkdtempSync(join(tmpdir(), "r14-f4-"));
+      try {
+        const bundlePath = join(tmpDir, "bundle.json");
+        writeFileSync(
+          bundlePath,
+          JSON.stringify({
+            auditEvidence: d.auditEvidence,
+            persistenceEvidence: d.persistenceEvidence,
+          }),
+        );
+        const admin = evaluatePlatformAdminAuditCheck(
+          {
+            runtimeSha: RUNTIME_SHA,
+            ...(d.expectedDefinitionSha !== undefined
+              ? { definitionSha: d.expectedDefinitionSha }
+              : {}),
+            fixture: { agencyId: AGENCY_ID },
+          },
+          d,
+          { [AUDIT_EVIDENCE_ENV_VAR]: bundlePath },
+        );
+        return { direct, admin };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    // Case 1: expectedDefinitionSha omitted, persistenceEvidence.definitionSha != auditEvidence.definitionSha
+    const pConflict = structuredClone(buildPositiveMatrix());
+    delete (pConflict as Record<string, unknown>).expectedDefinitionSha;
+    pConflict.persistenceEvidence.definitionSha = OTHER_SHA;
+    for (const res of Object.values(runBoth(pConflict))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "persistence-evidence-definition-sha-mismatch",
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: false,
+        },
+      });
+    }
+
+    // Case 2: expectedDefinitionSha omitted, o[4].definition_sha != auditEvidence.definitionSha (direct and receipt-spliced)
+    const opDirect = structuredClone(buildPositiveMatrix());
+    delete (opDirect as Record<string, unknown>).expectedDefinitionSha;
+    (opDirect.operations[4] as Record<string, unknown>).definition_sha =
+      OTHER_SHA;
+    for (const res of Object.values(runBoth(opDirect))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "audit-evidence-definition-sha-mismatch",
+      });
+    }
+    const opReceipt = structuredClone(opDirect);
+    const j0 = opReceipt.persistenceEvidence.jobs[0]!;
+    const rc = buildExporterExportReceipt({
+      agencyId: j0.agencyId,
+      jobId: j0.jobId,
+      scope: opReceipt.operations[6]!.expectedFilter,
+      operations: opReceipt.operations.slice(4),
+    });
+    opReceipt.operations.splice(
+      4,
+      8,
+      ...(rc.operations as SyntheticOperation[]),
+    );
+    for (const res of Object.values(runBoth(opReceipt))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "audit-evidence-definition-sha-mismatch",
+      });
+    }
+
+    // Case 3: expectedDefinitionSha omitted, o[4].definition_sha != o[6].definitionSha
+    const opVsOp = structuredClone(buildPositiveMatrix());
+    delete (opVsOp as Record<string, unknown>).expectedDefinitionSha;
+    (opVsOp.operations[4] as Record<string, unknown>).definition_sha =
+      OTHER_SHA;
+    opVsOp.operations[6]!.definitionSha = DEF_SHA;
+    for (const res of Object.values(runBoth(opVsOp))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "operation-definition-sha-mismatch",
+      });
+    }
+
+    // Case 4: container definitionSha omitted, r[0].definitionSha != p.jobs[0].definitionSha
+    const recVsJob = structuredClone(buildPositiveMatrix());
+    delete (recVsJob as Record<string, unknown>).expectedDefinitionSha;
+    delete (recVsJob.auditEvidence as Record<string, unknown>).definitionSha;
+    delete (recVsJob.persistenceEvidence as Record<string, unknown>)
+      .definitionSha;
+    (
+      recVsJob.auditEvidence.records[0] as unknown as Record<string, unknown>
+    ).definitionSha = DEF_SHA;
+    recVsJob.persistenceEvidence.jobs[0]!.definitionSha = OTHER_SHA;
+    for (const res of Object.values(runBoth(recVsJob))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "persistence-job-definition-sha-mismatch",
+      });
+    }
+
+    // Case 5: explicit invalid definitionSha: null or non-SHA40 without expectedDefinitionSha
+    for (const badDef of [null, "not-a-sha"]) {
+      const badDefMatrix = structuredClone(buildPositiveMatrix());
+      delete (badDefMatrix as Record<string, unknown>).expectedDefinitionSha;
+      (
+        badDefMatrix.persistenceEvidence as Record<string, unknown>
+      ).definitionSha = badDef;
+      for (const res of Object.values(runBoth(badDefMatrix))) {
+        expect(res).toMatchObject({
+          status: "fail",
+          reason: "persistence-evidence-definition-sha-mismatch",
+        });
+      }
+    }
+
+    // Positive 1: pure single-runtime without any definitionSha
+    const singleRuntime = structuredClone(buildPositiveMatrix());
+    delete (singleRuntime as Record<string, unknown>).expectedDefinitionSha;
+    delete (singleRuntime.auditEvidence as Record<string, unknown>)
+      .definitionSha;
+    delete (singleRuntime.persistenceEvidence as Record<string, unknown>)
+      .definitionSha;
+    for (const res of Object.values(runBoth(singleRuntime))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: true,
+        },
+      });
+    }
+
+    // Positive 2: omitted expectedDefinitionSha with consistent DEF_SHA across sources
+    const consistentDef = structuredClone(buildPositiveMatrix());
+    delete (consistentDef as Record<string, unknown>).expectedDefinitionSha;
+    (consistentDef.operations[4] as Record<string, unknown>).definition_sha =
+      DEF_SHA;
+    for (const res of Object.values(runBoth(consistentDef))) {
+      expect(res).toMatchObject({
+        status: "pass",
+        correlatedOperationCount: 12,
+        viewerNoJobCreatedPersistence: {
+          authoritativeNoJobCreatedVerified: true,
+        },
+      });
+    }
+  });
 });
