@@ -2000,11 +2000,11 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         "2026-12-13T10:21:00Z";
       disjointValid.devices[1]!.authorized_window_start_utc =
         "2026-12-13T10:24:00Z";
-      disjointValid.versionBinding.observedAtUtc = "2026-12-13T10:20:30Z";
+      disjointValid.versionBinding.observedAtUtc = "2026-12-13T10:05:00Z";
       disjointValid.versionBinding.backendVersionReadback!.observedAtUtc =
-        "2026-12-13T10:20:30Z";
+        "2026-12-13T10:05:00Z";
       disjointValid.versionBinding.platformObservedAtUtc = {
-        ANDROID: "2026-12-13T10:20:30Z",
+        ANDROID: "2026-12-13T10:05:00Z",
         IOS: "2026-12-13T10:24:30Z",
       };
       const disjointRes = evaluateLiveDriverEvidence(disjointValid, {
@@ -14774,10 +14774,11 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           const posRes = runRound9Case((b) => {
             b.scenarios[idx]![field] = text;
           });
+          expect(posRes.errors).toEqual([]);
+          expect(posRes.unverifiedItems).toEqual([]);
           expect(posRes.passed).toBe(true);
           expect(posRes.liveAcceptanceEligible).toBe(true);
           expect(posRes.canAutoRecordAcceptance).toBe(false);
-          expect(posRes.errors).toEqual([]);
         }
       }, 30_000);
     });
@@ -15411,10 +15412,634 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           const posRes = runRound9Case((b) => {
             b.scenarios[idx]![field] = text;
           });
+          expect(posRes.errors).toEqual([]);
+          expect(posRes.unverifiedItems).toEqual([]);
           expect(posRes.passed).toBe(true);
           expect(posRes.liveAcceptanceEligible).toBe(true);
           expect(posRes.canAutoRecordAcceptance).toBe(false);
+        }
+      }, 30_000);
+    });
+
+    describe("Round-21 Codex2 review remediations", () => {
+      it("1. rejects explicit production emergency trigger text and flags across testEnvironment, sos_detail, and server_readback while preserving negated emergency positives", () => {
+        for (const text of [
+          "SOS 已簽收結清，已觸發正式警報",
+          "SOS settled, production emergency triggered",
+        ]) {
+          const negText = runRound9Case((b) => {
+            b.scenarios[18]!.observed_server_or_recipient = text;
+          });
+          expect(negText.passed).toBe(false);
+          expect(negText.liveAcceptanceEligible).toBe(false);
+          expect(negText.canAutoRecordAcceptance).toBe(false);
+          expect(negText.errors.map((e) => e.code)).toContain(
+            "MISSING_OR_NEGATIVE_READBACK_TEXT",
+          );
+        }
+
+        for (const key of [
+          "production_emergency_triggered",
+          "productionEmergencyTriggered",
+        ] as const) {
+          const negEnv = runRound9Case((b) => {
+            (b.testEnvironment as unknown as Record<string, unknown>)[key] =
+              true;
+          });
+          expect(negEnv.passed).toBe(false);
+          expect(negEnv.liveAcceptanceEligible).toBe(false);
+          expect(negEnv.canAutoRecordAcceptance).toBe(false);
+          expect(negEnv.errors.length).toBeGreaterThan(0);
+
+          const negDetail = runRound9Case((b) => {
+            (b.scenarios[18]!.sos_detail as unknown as Record<string, unknown>)[
+              key
+            ] = true;
+          });
+          expect(negDetail.passed).toBe(false);
+          expect(negDetail.liveAcceptanceEligible).toBe(false);
+          expect(negDetail.canAutoRecordAcceptance).toBe(false);
+          expect(negDetail.errors.length).toBeGreaterThan(0);
+
+          const negSr = runRound9Case(undefined, (idx, payload) => {
+            if (idx !== 18) {
+              return false;
+            }
+            (payload.server_readback as Record<string, unknown>)[key] = true;
+            return true;
+          });
+          expect(negSr.passed).toBe(false);
+          expect(negSr.liveAcceptanceEligible).toBe(false);
+          expect(negSr.canAutoRecordAcceptance).toBe(false);
+          expect(negSr.errors.length).toBeGreaterThan(0);
+        }
+
+        for (const posText of [
+          "SOS 已簽收結清，未觸發正式警報",
+          "SOS settled, production emergency not triggered",
+        ]) {
+          const posRes = runRound9Case((b) => {
+            b.scenarios[18]!.observed_server_or_recipient = posText;
+          });
           expect(posRes.errors).toEqual([]);
+          expect(posRes.unverifiedItems).toEqual([]);
+          expect(posRes.passed).toBe(true);
+          expect(posRes.liveAcceptanceEligible).toBe(true);
+          expect(posRes.canAutoRecordAcceptance).toBe(false);
+        }
+
+        const posFalseFlags = runRound9Case(
+          (b) => {
+            (
+              b.testEnvironment as unknown as Record<string, unknown>
+            ).production_emergency_triggered = false;
+            (
+              b.scenarios[18]!.sos_detail as unknown as Record<string, unknown>
+            ).production_emergency_triggered = false;
+          },
+          (idx, payload) => {
+            if (idx !== 18) {
+              return false;
+            }
+            (
+              payload.server_readback as Record<string, unknown>
+            ).production_emergency_triggered = false;
+            return true;
+          },
+        );
+        expect(posFalseFlags.passed).toBe(true);
+        expect(posFalseFlags.liveAcceptanceEligible).toBe(true);
+        expect(posFalseFlags.canAutoRecordAcceptance).toBe(false);
+        expect(posFalseFlags.errors).toEqual([]);
+      }, 30_000);
+
+      it("2. detects and redacts space-separated CJK codes/coordinates and semicolon-separated roster leaks across all five diagnostic outputs while preserving newline-delimited redacted registration codes", () => {
+        const leakCases = [
+          {
+            idx: 2,
+            sample: "六位數註冊碼 998877",
+            leakedTokens: ["998877"],
+          },
+          {
+            idx: 18,
+            sample: "緯度 25.03300 經度 121.56540",
+            leakedTokens: ["25.03300", "121.56540"],
+          },
+          {
+            idx: 4,
+            sample: "旅客名單：[REDACTED]；TEST-TWO",
+            leakedTokens: ["TEST-TWO"],
+          },
+          {
+            idx: 4,
+            sample: "旅客名單：「[REDACTED]」；TEST-TWO",
+            leakedTokens: ["TEST-TWO"],
+          },
+        ] as const;
+
+        for (const { idx, sample, leakedTokens } of leakCases) {
+          const negClient = runRound9Case((b) => {
+            b.scenarios[idx]!.observed_client =
+              `${b.scenarios[idx]!.observed_client}\n${sample}`;
+          });
+          expect(negClient.passed).toBe(false);
+          expect(negClient.liveAcceptanceEligible).toBe(false);
+          expect(negClient.canAutoRecordAcceptance).toBe(false);
+          expect(negClient.errors.map((e) => e.code)).toContain(
+            "SENSITIVE_DATA_LEAK",
+          );
+          expect(negClient.sensitiveLeaks.length).toBeGreaterThan(0);
+
+          const negNote = runRound9Case(undefined, (attIdx, payload) => {
+            if (attIdx !== idx) {
+              return false;
+            }
+            payload.note = sample;
+            return true;
+          });
+          expect(negNote.passed).toBe(false);
+          expect(negNote.liveAcceptanceEligible).toBe(false);
+          expect(negNote.canAutoRecordAcceptance).toBe(false);
+          expect(negNote.errors.map((e) => e.code)).toContain(
+            "SENSITIVE_DATA_LEAK",
+          );
+
+          const redactedText = redactDriverEvidenceText(sample);
+          const redactedNoteJson = JSON.stringify(
+            redactDriverEvidenceObject({ note: sample }),
+          );
+          const declLeak = runRound9Case((b) => {
+            b.unverifiedDeclarations = [
+              {
+                gate: "bundle",
+                path: "$",
+                code: "NO_PROOF",
+                blocksLiveAcceptance: true,
+                message: sample,
+              },
+            ];
+          });
+          expect(declLeak.passed).toBe(false);
+          expect(declLeak.liveAcceptanceEligible).toBe(false);
+          expect(declLeak.canAutoRecordAcceptance).toBe(false);
+          const summary = formatEvaluationFailureSummary(declLeak);
+
+          for (const tok of leakedTokens) {
+            expect(redactedText).not.toContain(tok);
+            expect(redactedNoteJson).not.toContain(tok);
+            for (const err of declLeak.errors) {
+              expect(err.message).not.toContain(tok);
+            }
+            for (const item of declLeak.unverifiedItems) {
+              expect(item.message).not.toContain(tok);
+            }
+            expect(summary).not.toContain(tok);
+          }
+        }
+
+        const safeCases = [
+          {
+            idx: 2,
+            replace: true,
+            sample:
+              "Registration code: [REDACTED]\nLogin and keyboard input completed",
+          },
+          {
+            idx: 2,
+            replace: true,
+            sample:
+              "Login and keyboard input completed\n六位數註冊碼 [REDACTED]",
+          },
+          {
+            idx: 18,
+            replace: false,
+            sample: "緯度 [REDACTED_COORDINATES] 經度 [REDACTED_COORDINATES]",
+          },
+          {
+            idx: 4,
+            replace: false,
+            sample: "旅客名單：[REDACTED]；[REDACTED]",
+          },
+        ] as const;
+
+        for (const { idx, replace, sample } of safeCases) {
+          expect(redactDriverEvidenceText(sample)).toBe(sample);
+          const posRes = runRound9Case((b) => {
+            b.scenarios[idx]!.observed_client = replace
+              ? sample
+              : `${b.scenarios[idx]!.observed_client}\n${sample}`;
+          });
+          expect(posRes.errors).toEqual([]);
+          expect(posRes.unverifiedItems).toEqual([]);
+          expect(posRes.passed).toBe(true);
+          expect(posRes.liveAcceptanceEligible).toBe(true);
+          expect(posRes.canAutoRecordAcceptance).toBe(false);
+        }
+      }, 30_000);
+
+      it("3. reconciles root/detail taskId and validates outer proof copies on manifest rows, attachments, and embedded proofDetail while preserving matching copies and photo reordering", () => {
+        const taskOnlyObs = JSON.stringify(
+          toSnakeCaseApiEnvelope(
+            makeRichOrderTask().task,
+            "REQ-R21-TASK-01",
+            "2026-12-13T10:13:40Z",
+          ),
+        );
+        const swappedProof = () => {
+          const p = structuredClone(makeRichOrderTask().task.proof) as Record<
+            string,
+            unknown
+          >;
+          p.photos = ["TEST-PHOTO-AND-04", "TEST-PHOTO-AND-02"];
+          return p;
+        };
+        const reorderedProof = () => {
+          const p = structuredClone(makeRichOrderTask().task.proof) as Record<
+            string,
+            unknown
+          >;
+          p.photos = ["TEST-PHOTO-AND-02", "TEST-PHOTO-AND-01"];
+          return p;
+        };
+
+        const rowNegMutations: Array<
+          (
+            row: Record<string, unknown>,
+            detail: Record<string, unknown>,
+          ) => void
+        > = [
+          (row) => {
+            row.task_id = "TASK-AND-999";
+          },
+          (row) => {
+            row.proof = null;
+          },
+          (row) => {
+            row.proof = swappedProof();
+          },
+          (_row, detail) => {
+            detail.task_id = "TASK-AND-999";
+          },
+        ];
+        for (const mutateRow of rowNegMutations) {
+          const negRow = runRound9Case((b) => {
+            b.scenarios[6]!.observed_server_or_recipient = taskOnlyObs;
+            mutateRow(
+              b.scenarios[6]! as unknown as Record<string, unknown>,
+              b.scenarios[6]!.proof_detail! as unknown as Record<
+                string,
+                unknown
+              >,
+            );
+          });
+          expect(negRow.passed).toBe(false);
+          expect(negRow.liveAcceptanceEligible).toBe(false);
+          expect(negRow.canAutoRecordAcceptance).toBe(false);
+          expect(negRow.errors.length).toBeGreaterThan(0);
+        }
+
+        const attNegMutations: Array<
+          (payload: Record<string, unknown>) => void
+        > = [
+          (payload) => {
+            payload.task_id = "TASK-AND-999";
+          },
+          (payload) => {
+            payload.proof = null;
+          },
+          (payload) => {
+            payload.proof = swappedProof();
+          },
+          (payload) => {
+            (payload.proof_detail as Record<string, unknown>).task_id =
+              "TASK-AND-999";
+          },
+        ];
+        for (const mutateAtt of attNegMutations) {
+          const negAtt = runRound9Case(
+            (b) => {
+              b.scenarios[6]!.observed_server_or_recipient = taskOnlyObs;
+            },
+            (idx, payload) => {
+              if (idx !== 6) {
+                return false;
+              }
+              mutateAtt(payload);
+              return true;
+            },
+          );
+          expect(negAtt.passed).toBe(false);
+          expect(negAtt.liveAcceptanceEligible).toBe(false);
+          expect(negAtt.canAutoRecordAcceptance).toBe(false);
+          expect(negAtt.errors.length).toBeGreaterThan(0);
+        }
+
+        const posRow = runRound9Case((b) => {
+          b.scenarios[6]!.observed_server_or_recipient = taskOnlyObs;
+          const row = b.scenarios[6]! as unknown as Record<string, unknown>;
+          row.task_id = "TASK-AND-001";
+          row.proof = reorderedProof();
+          (
+            b.scenarios[6]!.proof_detail as unknown as Record<string, unknown>
+          ).task_id = "TASK-AND-001";
+        });
+        expect(posRow.passed).toBe(true);
+        expect(posRow.liveAcceptanceEligible).toBe(true);
+        expect(posRow.canAutoRecordAcceptance).toBe(false);
+        expect(posRow.errors).toEqual([]);
+
+        const posAtt = runRound9Case(
+          (b) => {
+            b.scenarios[6]!.observed_server_or_recipient = taskOnlyObs;
+          },
+          (idx, payload) => {
+            if (idx !== 6) {
+              return false;
+            }
+            payload.task_id = "TASK-AND-001";
+            payload.proof = reorderedProof();
+            return true;
+          },
+        );
+        expect(posAtt.errors).toEqual([]);
+        expect(posAtt.passed).toBe(true);
+        expect(posAtt.liveAcceptanceEligible).toBe(true);
+        expect(posAtt.canAutoRecordAcceptance).toBe(false);
+
+        const makeWithEmbeddedProof = () => {
+          const a = makeRichOrderTask() as ReturnType<
+            typeof makeRichOrderTask
+          > & {
+            proofDetail?: Record<string, unknown>;
+          };
+          a.proofDetail = {
+            camera_capture_observed: true,
+            non_pii_test_photo: true,
+            server_attachment_readback_observed: true,
+            proof: structuredClone(a.task.proof),
+          };
+          return a;
+        };
+
+        for (const placement of ["client", "obs", "sr"] as const) {
+          const negEmbTask = makeWithEmbeddedProof();
+          negEmbTask.proofDetail!.taskId = "TASK-AND-999";
+          const negRes = placeScenarioPayload(
+            6,
+            placement,
+            negEmbTask,
+            "REQ-R21-EMB-TASK-NEG",
+            "2026-12-13T10:13:40Z",
+          );
+          expect(negRes.passed).toBe(false);
+          expect(negRes.liveAcceptanceEligible).toBe(false);
+          expect(negRes.canAutoRecordAcceptance).toBe(false);
+          expect(negRes.errors.map((e) => e.code)).toContain(
+            "INCONSISTENT_PLATFORM_TASK_ID",
+          );
+
+          const posEmbTask = makeWithEmbeddedProof();
+          posEmbTask.proofDetail!.taskId = "TASK-AND-001";
+          const posRes = placeScenarioPayload(
+            6,
+            placement,
+            posEmbTask,
+            "REQ-R21-EMB-TASK-POS",
+            "2026-12-13T10:13:40Z",
+          );
+          expect(posRes.errors).toEqual([]);
+          expect(posRes.unverifiedItems).toEqual([]);
+          expect(posRes.passed).toBe(true);
+          expect(posRes.liveAcceptanceEligible).toBe(true);
+          expect(posRes.canAutoRecordAcceptance).toBe(false);
+        }
+      }, 30_000);
+
+      it("4. rejects contradictory authorization flags and camelCase/lowercase aliases on devices[0] while preserving matching copies", () => {
+        const negDeviceAliases: Array<[string, unknown]> = [
+          ["authorized", false],
+          ["authorizationWindowRef", "WIN-20261213-REVOKED"],
+          ["authorizedWindowEndUtc", "2026-12-13T09:30:00Z"],
+          ["deviceAlias", "driver-ios-01"],
+          ["os", "iOS 17.6"],
+        ];
+
+        for (const [key, val] of negDeviceAliases) {
+          const negDev = runRound9Case((b) => {
+            (b.devices[0]! as unknown as Record<string, unknown>)[key] = val;
+          });
+          expect(negDev.passed).toBe(false);
+          expect(negDev.liveAcceptanceEligible).toBe(false);
+          expect(negDev.canAutoRecordAcceptance).toBe(false);
+          expect(negDev.errors.length).toBeGreaterThan(0);
+        }
+
+        const posDev = runRound9Case((b) => {
+          const dev0 = b.devices[0]! as unknown as Record<string, unknown>;
+          dev0.authorized = true;
+          dev0.authorizationWindowRef = b.devices[0]!.authorization_window_ref;
+          dev0.authorizedWindowEndUtc = b.devices[0]!.authorized_window_end_utc;
+          dev0.deviceAlias = b.devices[0]!.device_alias;
+          dev0.os = b.devices[0]!.OS;
+        });
+        expect(posDev.passed).toBe(true);
+        expect(posDev.liveAcceptanceEligible).toBe(true);
+        expect(posDev.canAutoRecordAcceptance).toBe(false);
+        expect(posDev.errors).toEqual([]);
+      }, 30_000);
+
+      it("5. validates backendVersionReadback SHA aliases, enforces pre-run version observation per platform, and marks uncovered disjoint platform observations as unverified", () => {
+        const f40 = "f".repeat(40);
+        for (const key of ["observed_sha", "observed_runtime_SHA"] as const) {
+          const negSha = runRound9Case((b) => {
+            (
+              b.versionBinding.backendVersionReadback! as unknown as Record<
+                string,
+                unknown
+              >
+            )[key] = f40;
+          });
+          expect(negSha.passed).toBe(false);
+          expect(negSha.liveAcceptanceEligible).toBe(false);
+          expect(negSha.canAutoRecordAcceptance).toBe(false);
+          expect(negSha.errors.length).toBeGreaterThan(0);
+        }
+
+        const posShaAliases = runRound9Case((b) => {
+          const br = b.versionBinding
+            .backendVersionReadback! as unknown as Record<string, unknown>;
+          br.observed_sha = LIVE_RUNTIME_SHA;
+          br.observed_runtime_SHA = LIVE_RUNTIME_SHA;
+        });
+        expect(posShaAliases.passed).toBe(true);
+        expect(posShaAliases.liveAcceptanceEligible).toBe(true);
+        expect(posShaAliases.canAutoRecordAcceptance).toBe(false);
+        expect(posShaAliases.errors).toEqual([]);
+
+        const negLateGlobal = runRound9Case((b) => {
+          b.versionBinding.observedAtUtc = "2026-12-13T10:45:00Z";
+          b.versionBinding.backendVersionReadback!.observedAtUtc =
+            "2026-12-13T10:45:00Z";
+        });
+        expect(negLateGlobal.passed).toBe(false);
+        expect(negLateGlobal.liveAcceptanceEligible).toBe(false);
+        expect(negLateGlobal.canAutoRecordAcceptance).toBe(false);
+        expect(negLateGlobal.errors.map((e) => e.code)).toContain(
+          "OBSERVED_AT_AFTER_SCENARIO_START",
+        );
+
+        const negLateIosDisjoint = runRound9Case((b) => {
+          b.devices[0]!.authorized_window_end_utc = "2026-12-13T10:21:00Z";
+          b.devices[1]!.authorized_window_start_utc = "2026-12-13T10:24:00Z";
+          b.versionBinding.observedAtUtc = "2026-12-13T10:05:00Z";
+          b.versionBinding.backendVersionReadback!.observedAtUtc =
+            "2026-12-13T10:05:00Z";
+          b.versionBinding.platformObservedAtUtc = {
+            ANDROID: "2026-12-13T10:05:00Z",
+            IOS: "2026-12-13T10:45:00Z",
+          };
+        });
+        expect(negLateIosDisjoint.passed).toBe(false);
+        expect(negLateIosDisjoint.liveAcceptanceEligible).toBe(false);
+        expect(negLateIosDisjoint.canAutoRecordAcceptance).toBe(false);
+        expect(negLateIosDisjoint.errors.map((e) => e.code)).toContain(
+          "OBSERVED_AT_AFTER_SCENARIO_START",
+        );
+
+        const unverifiedDisjoint = runRound9Case((b) => {
+          b.devices[0]!.authorized_window_end_utc = "2026-12-13T10:21:00Z";
+          b.devices[1]!.authorized_window_start_utc = "2026-12-13T10:24:00Z";
+          b.versionBinding.observedAtUtc = "2026-12-13T10:05:00Z";
+          b.versionBinding.backendVersionReadback!.observedAtUtc =
+            "2026-12-13T10:05:00Z";
+          b.versionBinding.platformObservedAtUtc = {
+            ANDROID: "2026-12-13T10:05:00Z",
+            IOS: "2026-12-13T10:24:30Z",
+          };
+        });
+        expect(unverifiedDisjoint.errors).toEqual([]);
+        expect(unverifiedDisjoint.passed).toBe(false);
+        expect(unverifiedDisjoint.liveAcceptanceEligible).toBe(false);
+        expect(unverifiedDisjoint.canAutoRecordAcceptance).toBe(false);
+        expect(unverifiedDisjoint.gates.live_candidate_sha).toBe("unverified");
+        expect(
+          unverifiedDisjoint.unverifiedItems.some(
+            (u) =>
+              u.blocksLiveAcceptance &&
+              u.code === "MISSING_PLATFORM_BACKEND_VERSION_READBACK",
+          ),
+        ).toBe(true);
+
+        const posDisjointWithIosReadback = runRound9Case((b) => {
+          b.devices[0]!.authorized_window_end_utc = "2026-12-13T10:21:00Z";
+          b.devices[1]!.authorized_window_start_utc = "2026-12-13T10:24:00Z";
+          b.versionBinding.observedAtUtc = "2026-12-13T10:05:00Z";
+          b.versionBinding.backendVersionReadback!.observedAtUtc =
+            "2026-12-13T10:05:00Z";
+          b.versionBinding.platformObservedAtUtc = {
+            ANDROID: "2026-12-13T10:05:00Z",
+            IOS: "2026-12-13T10:24:30Z",
+          };
+          (
+            b.versionBinding as unknown as Record<string, unknown>
+          ).platformBackendVersionReadbacks = {
+            IOS: {
+              source: "cloud_run_revision_readback",
+              observedVersion: b.versionBinding.observedBackendVersion,
+              observedSha: LIVE_RUNTIME_SHA,
+              observedAtUtc: "2026-12-13T10:24:30Z",
+              readbackRef: "CR-READBACK-20261213-IOS-01",
+            },
+          };
+        });
+        expect(posDisjointWithIosReadback.passed).toBe(true);
+        expect(posDisjointWithIosReadback.liveAcceptanceEligible).toBe(true);
+        expect(posDisjointWithIosReadback.canAutoRecordAcceptance).toBe(false);
+        expect(posDisjointWithIosReadback.errors).toEqual([]);
+        expect(posDisjointWithIosReadback.unverifiedItems).toEqual([]);
+      }, 30_000);
+
+      it("6. rejects unenumerated partial permission regrant and missing/lost/wrong-device scenario failures while preserving full regrant and valid scenario positives", () => {
+        const negCases: Array<{
+          idx: number;
+          field: "observed_client" | "observed_server_or_recipient";
+          text: string;
+        }> = [
+          {
+            idx: 0,
+            field: "observed_client",
+            text: "All permissions denied then only camera permission regranted",
+          },
+          {
+            idx: 0,
+            field: "observed_server_or_recipient",
+            text: "All permissions denied then only camera permission regranted",
+          },
+          {
+            idx: 4,
+            field: "observed_client",
+            text: "Order accepted, navigation never returned",
+          },
+          {
+            idx: 6,
+            field: "observed_server_or_recipient",
+            text: "Server confirmed proof photo, attachment missing",
+          },
+          {
+            idx: 12,
+            field: "observed_client",
+            text: "App reopened after process kill, order was lost",
+          },
+          {
+            idx: 16,
+            field: "observed_server_or_recipient",
+            text: "Push delivered to the wrong device",
+          },
+        ];
+
+        for (const { idx, field, text } of negCases) {
+          const negRes = runRound9Case((b) => {
+            b.scenarios[idx]![field] = text;
+          });
+          expect(negRes.passed).toBe(false);
+          expect(negRes.liveAcceptanceEligible).toBe(false);
+          expect(negRes.canAutoRecordAcceptance).toBe(false);
+          expect(negRes.errors.map((e) => e.code)).toContain(
+            "MISSING_OR_NEGATIVE_READBACK_TEXT",
+          );
+        }
+
+        const posCases: Array<{
+          idx: number;
+          field: "observed_client" | "observed_server_or_recipient";
+          text: string;
+        }> = [
+          {
+            idx: 0,
+            field: "observed_client",
+            text: "All permissions denied then all permissions regranted",
+          },
+          {
+            idx: 0,
+            field: "observed_client",
+            text: "All permissions denied then location, camera, and notification permissions regranted",
+          },
+          {
+            idx: 0,
+            field: "observed_client",
+            text: "Camera permission was regranted after being denied",
+          },
+        ];
+
+        for (const { idx, field, text } of posCases) {
+          const posRes = runRound9Case((b) => {
+            b.scenarios[idx]![field] = text;
+          });
+          expect(posRes.errors).toEqual([]);
+          expect(posRes.unverifiedItems).toEqual([]);
+          expect(posRes.passed).toBe(true);
+          expect(posRes.liveAcceptanceEligible).toBe(true);
+          expect(posRes.canAutoRecordAcceptance).toBe(false);
         }
       }, 30_000);
     });
