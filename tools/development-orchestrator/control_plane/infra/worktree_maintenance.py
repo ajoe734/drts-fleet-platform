@@ -257,8 +257,12 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
     snapshots are only a best-effort recovery aid (the real work lives on the
     pushed branches/PRs), so we cap them by age then by total size.
     """
-    root = _worktree_archive_root(settings)
-    if not root.exists():
+    try:
+        root = _worktree_archive_root(settings)
+        children = list(root.iterdir())
+    except (OSError, RuntimeError, ValueError):
+        # An unavailable or unresolvable root is never a reason to prune
+        # another directory. The disk guard can continue its other work.
         return {"removed": 0, "freed_bytes": 0}
     retention_days = max(0.0, float(settings.get("archive_retention_days", 1.0) or 0.0))
     max_total_bytes = max(0, int(settings.get("archive_max_total_bytes", 2 * 1024 * 1024 * 1024) or 0))
@@ -274,10 +278,6 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
         return total
 
     entries: list[tuple[Path, float, int]] = []
-    try:
-        children = list(root.iterdir())
-    except OSError:
-        return {"removed": 0, "freed_bytes": 0}
     for child in children:
         try:
             mtime = child.stat().st_mtime
@@ -347,10 +347,10 @@ def _resolve_archive_path(path: Path) -> Path:
 
 
 def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[Path | None, list[str]]:
-    archive_root = _worktree_archive_root(settings)
     try:
+        archive_root = _worktree_archive_root(settings)
         archive_root.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         return None, [f"archive root unavailable: {exc}"]
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
