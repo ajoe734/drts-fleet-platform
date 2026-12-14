@@ -807,6 +807,19 @@ const CANONICAL_LATIN_SECRET_KEYS = [
   "claim_number",
   "claim_reference",
   "policy_number",
+  "passenger_name",
+  "passenger_phone",
+  "passenger_mobile",
+  "passenger_email",
+  "passenger_address",
+  "caller_name",
+  "caller_phone",
+  "booker_name",
+  "booker_phone",
+  "customer_name",
+  "customer_phone",
+  "rider_name",
+  "rider_phone",
 ] as const;
 
 const CANONICAL_LATIN_INLINE_ADDRESS_LABELS = [
@@ -994,6 +1007,20 @@ const CANONICAL_CJK_SENSITIVE_SECRET_LABELS = [
   "聯絡人電話",
   "联络人电话",
   "姓名",
+  "乘客姓名",
+  "乘客電話",
+  "乘客电话",
+  "乘客手機",
+  "乘客手机",
+  "旅客姓名",
+  "旅客電話",
+  "旅客电话",
+  "訂車人姓名",
+  "订车人姓名",
+  "訂車人電話",
+  "订车人电话",
+  "來電號碼",
+  "来电号码",
 ] as const;
 
 const CANONICAL_CJK_SENSITIVE_LOCATION_LABELS = [
@@ -3589,6 +3616,32 @@ function unwrapStructuredApiEnvelope(
     const metaRec = isRecord(root.meta) ? root.meta : null;
     const hasMetaTimestamp = Boolean(metaRec && "timestamp" in metaRec);
     const metaTimestampRaw = hasMetaTimestamp ? metaRec?.timestamp : undefined;
+    if (metaRec !== null) {
+      const seenMetaReqNorm = new Set<string>();
+      for (const [mk, mv] of Object.entries(metaRec)) {
+        if (
+          mv !== undefined &&
+          canonicalizeKeyForComparison(mk) === "request_id"
+        ) {
+          seenMetaReqNorm.add(
+            typeof mv === "string"
+              ? `str:${mv.trim().toLowerCase()}`
+              : `other:${typeof mv}:${String(mv)}`,
+          );
+        }
+      }
+      if (seenMetaReqNorm.size > 1) {
+        return {
+          isJsonLike: true,
+          valid: false,
+          root,
+          payload: null,
+          envelopeError: "conflicting_api_meta_request_id",
+          hasMetaTimestamp,
+          metaTimestampRaw,
+        };
+      }
+    }
     if (
       "error" in root &&
       root.error !== null &&
@@ -4827,7 +4880,7 @@ function extractStructuredDriverIds(value: unknown): string[] {
     if (!parsedObs.isJsonLike || !parsedObs.valid) {
       return [];
     }
-    target = parsedObs.payload;
+    target = isRecord(parsedObs.root) ? parsedObs.root : parsedObs.payload;
   }
   if (!isRecord(target)) {
     return [];
@@ -5046,6 +5099,10 @@ const SOS_LIFECYCLE_STAGES = [
 ] as const;
 type SosLifecycleStage = (typeof SOS_LIFECYCLE_STAGES)[number];
 const SOS_UNIQUE_LIFECYCLE_STAGE_SET = new Set<string>(SOS_LIFECYCLE_STAGES);
+const SOS_UNIQUE_SINGLETON_TIMELINE_EVENT_SET = new Set<string>([
+  ...SOS_LIFECYCLE_STAGES,
+  "ops_alert_rendered",
+]);
 
 interface SosTimelineImmutableFact {
   normalizedTimelineId: string;
@@ -9629,8 +9686,13 @@ function inspectStructuredPayloadObject(
       const attachmentScanEvents: Array<{
         attachmentId: string;
         occUs: bigint;
+        recUs: bigint;
+        scanStatus: string;
+        scanAttemptCount: number;
+        orderIndex: number;
       }> = [];
       let dutyAckTimelineCount = 0;
+      let opsAlertRenderedCount = 0;
       for (const entry of payload.timeline) {
         if (!isRecord(entry)) {
           return "invalid_sos_timeline";
@@ -9777,6 +9839,7 @@ function inspectStructuredPayloadObject(
         }
         const isIndependentAttachmentEvent =
           SOS_INDEPENDENT_ATTACHMENT_TIMELINE_EVENTS.has(evType);
+        const isOpsAlertRenderedEvent = evType === "ops_alert_rendered";
         const rawOcc = entry.occurredAt ?? entry.occurred_at;
         const occUs = parseUtcTimestampUs(rawOcc);
         if (
@@ -9795,6 +9858,7 @@ function inspectStructuredPayloadObject(
               (sosTimeline?.ingestedUs != null &&
                 occUs < sosTimeline.ingestedUs))) ||
           (!isIndependentAttachmentEvent &&
+            !isOpsAlertRenderedEvent &&
             eventUpdatedAtUs !== null &&
             occUs > eventUpdatedAtUs)
         ) {
@@ -9823,6 +9887,194 @@ function inspectStructuredPayloadObject(
         }
         if (metaTsUs !== null && metaTsUs < recUs) {
           return "invalid_api_meta_timestamp";
+        }
+        if (isOpsAlertRenderedEvent) {
+          opsAlertRenderedCount += 1;
+          if (opsAlertRenderedCount > 1) {
+            return "sos_duplicate_ops_alert_rendered";
+          }
+          if (hasActorTypeField && normActorTypeVal !== "ops") {
+            return "sos_ops_alert_rendered_invalid";
+          }
+          if (
+            (srvRecvUs !== null && (occUs < srvRecvUs || recUs < srvRecvUs)) ||
+            (sosTimeline?.ingestedUs != null &&
+              (occUs < sosTimeline.ingestedUs ||
+                recUs < sosTimeline.ingestedUs)) ||
+            (fleetConfirmedUs !== null &&
+              (occUs < fleetConfirmedUs || recUs < fleetConfirmedUs))
+          ) {
+            return "sos_timeline_timestamp_invalid";
+          }
+          if (nestedPayload !== null) {
+            const hasCamelFleet =
+              "fleetReportConfirmedAt" in nestedPayload &&
+              nestedPayload.fleetReportConfirmedAt !== undefined;
+            const hasSnakeFleet =
+              "fleet_report_confirmed_at" in nestedPayload &&
+              nestedPayload.fleet_report_confirmed_at !== undefined;
+            let plFleetUs: bigint | null = null;
+            if (hasCamelFleet || hasSnakeFleet) {
+              if (
+                hasCamelFleet &&
+                hasSnakeFleet &&
+                nestedPayload.fleetReportConfirmedAt !==
+                  nestedPayload.fleet_report_confirmed_at
+              ) {
+                return "sos_ops_alert_rendered_invalid";
+              }
+              plFleetUs = parseUtcTimestampUs(
+                nestedPayload.fleetReportConfirmedAt ??
+                  nestedPayload.fleet_report_confirmed_at,
+              );
+              if (
+                plFleetUs === null ||
+                !isTimestampInWindows(
+                  plFleetUs,
+                  utcStartUs,
+                  utcEndUs,
+                  devWindowStartUs,
+                  devWindowEndUs,
+                ) ||
+                (origTrigUs !== null && plFleetUs < origTrigUs) ||
+                (srvRecvUs !== null && plFleetUs < srvRecvUs) ||
+                (sosTimeline?.ingestedUs != null &&
+                  plFleetUs < sosTimeline.ingestedUs) ||
+                plFleetUs > occUs ||
+                plFleetUs > recUs ||
+                (metaTsUs !== null && plFleetUs > metaTsUs) ||
+                (fleetConfirmedUs !== null && plFleetUs !== fleetConfirmedUs)
+              ) {
+                return "sos_ops_alert_rendered_invalid";
+              }
+            }
+
+            const hasCamelRendered =
+              "opsAlertRenderedAt" in nestedPayload &&
+              nestedPayload.opsAlertRenderedAt !== undefined;
+            const hasSnakeRendered =
+              "ops_alert_rendered_at" in nestedPayload &&
+              nestedPayload.ops_alert_rendered_at !== undefined;
+            let plRenderedUs: bigint | null = null;
+            if (hasCamelRendered || hasSnakeRendered) {
+              if (
+                hasCamelRendered &&
+                hasSnakeRendered &&
+                nestedPayload.opsAlertRenderedAt !==
+                  nestedPayload.ops_alert_rendered_at
+              ) {
+                return "sos_ops_alert_rendered_invalid";
+              }
+              plRenderedUs = parseUtcTimestampUs(
+                nestedPayload.opsAlertRenderedAt ??
+                  nestedPayload.ops_alert_rendered_at,
+              );
+              if (
+                plRenderedUs === null ||
+                !isTimestampInWindows(
+                  plRenderedUs,
+                  utcStartUs,
+                  utcEndUs,
+                  devWindowStartUs,
+                  devWindowEndUs,
+                ) ||
+                plRenderedUs !== occUs ||
+                (metaTsUs !== null && plRenderedUs > metaTsUs)
+              ) {
+                return "sos_ops_alert_rendered_invalid";
+              }
+            }
+
+            const hasCamelReceiptRec =
+              "opsAlertReceiptRecordedAt" in nestedPayload &&
+              nestedPayload.opsAlertReceiptRecordedAt !== undefined;
+            const hasSnakeReceiptRec =
+              "ops_alert_receipt_recorded_at" in nestedPayload &&
+              nestedPayload.ops_alert_receipt_recorded_at !== undefined;
+            let plReceiptRecUs: bigint | null = null;
+            if (hasCamelReceiptRec || hasSnakeReceiptRec) {
+              if (
+                hasCamelReceiptRec &&
+                hasSnakeReceiptRec &&
+                nestedPayload.opsAlertReceiptRecordedAt !==
+                  nestedPayload.ops_alert_receipt_recorded_at
+              ) {
+                return "sos_ops_alert_rendered_invalid";
+              }
+              plReceiptRecUs = parseUtcTimestampUs(
+                nestedPayload.opsAlertReceiptRecordedAt ??
+                  nestedPayload.ops_alert_receipt_recorded_at,
+              );
+              const effFleetUs = plFleetUs ?? fleetConfirmedUs;
+              if (
+                plReceiptRecUs === null ||
+                !isTimestampInWindows(
+                  plReceiptRecUs,
+                  utcStartUs,
+                  utcEndUs,
+                  devWindowStartUs,
+                  devWindowEndUs,
+                ) ||
+                (origTrigUs !== null && plReceiptRecUs < origTrigUs) ||
+                (srvRecvUs !== null && plReceiptRecUs < srvRecvUs) ||
+                (sosTimeline?.ingestedUs != null &&
+                  plReceiptRecUs < sosTimeline.ingestedUs) ||
+                (effFleetUs !== null && plReceiptRecUs < effFleetUs) ||
+                plReceiptRecUs > recUs ||
+                (metaTsUs !== null && plReceiptRecUs > metaTsUs)
+              ) {
+                return "sos_ops_alert_rendered_invalid";
+              }
+            }
+
+            const hasCamelLatency =
+              "alertToOpsLatencyMs" in nestedPayload &&
+              nestedPayload.alertToOpsLatencyMs !== undefined;
+            const hasSnakeLatency =
+              "alert_to_ops_latency_ms" in nestedPayload &&
+              nestedPayload.alert_to_ops_latency_ms !== undefined;
+            let hasValidLatency = false;
+            if (hasCamelLatency || hasSnakeLatency) {
+              if (
+                hasCamelLatency &&
+                hasSnakeLatency &&
+                nestedPayload.alertToOpsLatencyMs !==
+                  nestedPayload.alert_to_ops_latency_ms
+              ) {
+                return "sos_ops_alert_rendered_invalid";
+              }
+              const rawLatency = hasCamelLatency
+                ? nestedPayload.alertToOpsLatencyMs
+                : nestedPayload.alert_to_ops_latency_ms;
+              if (
+                typeof rawLatency !== "number" ||
+                !Number.isFinite(rawLatency) ||
+                !Number.isInteger(rawLatency) ||
+                rawLatency < 0
+              ) {
+                return "sos_ops_alert_rendered_invalid";
+              }
+              const effFleetUs = plFleetUs ?? fleetConfirmedUs;
+              if (
+                effFleetUs !== null &&
+                BigInt(rawLatency) !== occUs / 1000n - effFleetUs / 1000n
+              ) {
+                return "sos_ops_alert_rendered_invalid";
+              }
+              hasValidLatency = true;
+            }
+
+            if (
+              hasOfficialSosEventMetadata &&
+              field === "observed_server_or_recipient" &&
+              (plFleetUs === null ||
+                plRenderedUs === null ||
+                plReceiptRecUs === null ||
+                !hasValidLatency)
+            ) {
+              return "sos_ops_alert_rendered_invalid";
+            }
+          }
         }
         if (isIndependentAttachmentEvent) {
           if (nestedPayload === null) {
@@ -9881,23 +10133,23 @@ function inspectStructuredPayloadObject(
                 nestedPayload.scanStatus !== undefined) ||
               ("scan_status" in nestedPayload &&
                 nestedPayload.scan_status !== undefined);
-            let normScanStatus: string | null = null;
-            if (hasScanStatus) {
-              const rawScanStatus =
-                nestedPayload.scanStatus ?? nestedPayload.scan_status;
-              if (typeof rawScanStatus !== "string") {
-                return "sos_timeline_attachment_scan_invalid";
-              }
-              normScanStatus = rawScanStatus.trim().toLowerCase();
-              if (
-                normScanStatus !== "pending" &&
-                normScanStatus !== "clean" &&
-                normScanStatus !== "infected" &&
-                normScanStatus !== "error" &&
-                normScanStatus !== "unavailable"
-              ) {
-                return "sos_timeline_attachment_scan_invalid";
-              }
+            if (!hasScanStatus) {
+              return "sos_timeline_attachment_scan_invalid";
+            }
+            const rawScanStatus =
+              nestedPayload.scanStatus ?? nestedPayload.scan_status;
+            if (typeof rawScanStatus !== "string") {
+              return "sos_timeline_attachment_scan_invalid";
+            }
+            const normScanStatus = rawScanStatus.trim().toLowerCase();
+            if (
+              normScanStatus !== "pending" &&
+              normScanStatus !== "clean" &&
+              normScanStatus !== "infected" &&
+              normScanStatus !== "error" &&
+              normScanStatus !== "unavailable"
+            ) {
+              return "sos_timeline_attachment_scan_invalid";
             }
             if (
               "failClosed" in nestedPayload &&
@@ -9911,23 +10163,65 @@ function inspectStructuredPayloadObject(
                 nestedPayload.failClosed !== undefined) ||
               ("fail_closed" in nestedPayload &&
                 nestedPayload.fail_closed !== undefined);
-            if (hasFailClosed) {
-              const rawFailClosed =
-                "failClosed" in nestedPayload &&
-                nestedPayload.failClosed !== undefined
-                  ? nestedPayload.failClosed
-                  : nestedPayload.fail_closed;
-              if (typeof rawFailClosed !== "boolean") {
-                return "sos_timeline_attachment_scan_invalid";
-              }
-              if (
-                normScanStatus !== null &&
-                rawFailClosed !== (normScanStatus !== "clean")
-              ) {
-                return "sos_timeline_attachment_scan_invalid";
-              }
+            if (!hasFailClosed) {
+              return "sos_timeline_attachment_scan_invalid";
             }
-            attachmentScanEvents.push({ attachmentId: normAttId, occUs });
+            const rawFailClosed =
+              "failClosed" in nestedPayload &&
+              nestedPayload.failClosed !== undefined
+                ? nestedPayload.failClosed
+                : nestedPayload.fail_closed;
+            if (
+              typeof rawFailClosed !== "boolean" ||
+              rawFailClosed !== (normScanStatus !== "clean")
+            ) {
+              return "sos_timeline_attachment_scan_invalid";
+            }
+            if (
+              "scanAttemptCount" in nestedPayload &&
+              "scan_attempt_count" in nestedPayload &&
+              nestedPayload.scanAttemptCount !==
+                nestedPayload.scan_attempt_count
+            ) {
+              return "sos_timeline_attachment_scan_invalid";
+            }
+            const hasScanAttemptCount =
+              ("scanAttemptCount" in nestedPayload &&
+                nestedPayload.scanAttemptCount !== undefined) ||
+              ("scan_attempt_count" in nestedPayload &&
+                nestedPayload.scan_attempt_count !== undefined);
+            if (!hasScanAttemptCount) {
+              return "sos_timeline_attachment_scan_invalid";
+            }
+            const rawAttemptCount =
+              "scanAttemptCount" in nestedPayload &&
+              nestedPayload.scanAttemptCount !== undefined
+                ? nestedPayload.scanAttemptCount
+                : nestedPayload.scan_attempt_count;
+            if (
+              typeof rawAttemptCount !== "number" ||
+              !Number.isFinite(rawAttemptCount) ||
+              !Number.isInteger(rawAttemptCount) ||
+              rawAttemptCount < 0
+            ) {
+              return "sos_timeline_attachment_scan_invalid";
+            }
+            if (
+              (normScanStatus === "clean" ||
+                normScanStatus === "infected" ||
+                normScanStatus === "error") &&
+              rawAttemptCount < 1
+            ) {
+              return "sos_timeline_attachment_scan_invalid";
+            }
+            attachmentScanEvents.push({
+              attachmentId: normAttId,
+              occUs,
+              recUs,
+              scanStatus: normScanStatus,
+              scanAttemptCount: rawAttemptCount,
+              orderIndex: attachmentScanEvents.length,
+            });
           }
         }
         const tlContainers: Record<string, unknown>[] = nestedPayload
@@ -10216,6 +10510,7 @@ function inspectStructuredPayloadObject(
       ) {
         return "sos_timeline_terminal_status_mismatch";
       }
+      const scanEventsByAttId = new Map<string, typeof attachmentScanEvents>();
       for (const scanEv of attachmentScanEvents) {
         const uploadedAtUs = attachmentUploadedAtById.get(scanEv.attachmentId);
         if (uploadedAtUs === undefined) {
@@ -10223,6 +10518,40 @@ function inspectStructuredPayloadObject(
         }
         if (scanEv.occUs < uploadedAtUs) {
           return "sos_timeline_timestamp_invalid";
+        }
+        let group = scanEventsByAttId.get(scanEv.attachmentId);
+        if (!group) {
+          group = [];
+          scanEventsByAttId.set(scanEv.attachmentId, group);
+        }
+        group.push(scanEv);
+      }
+      for (const group of scanEventsByAttId.values()) {
+        group.sort((a, b) => {
+          if (a.occUs !== b.occUs) {
+            return a.occUs < b.occUs ? -1 : 1;
+          }
+          if (a.recUs !== b.recUs) {
+            return a.recUs < b.recUs ? -1 : 1;
+          }
+          return a.orderIndex - b.orderIndex;
+        });
+        for (let i = 1; i < group.length; i += 1) {
+          const prev = group[i - 1]!;
+          const curr = group[i]!;
+          if (prev.scanStatus === "clean" || prev.scanStatus === "infected") {
+            return "sos_timeline_attachment_scan_invalid";
+          }
+          if (
+            curr.scanStatus === "unavailable" ||
+            curr.scanStatus === "pending"
+          ) {
+            if (curr.scanAttemptCount !== prev.scanAttemptCount) {
+              return "sos_timeline_attachment_scan_invalid";
+            }
+          } else if (curr.scanAttemptCount <= prev.scanAttemptCount) {
+            return "sos_timeline_attachment_scan_invalid";
+          }
         }
       }
       let prevOccUs: bigint | null = null;
@@ -11143,6 +11472,35 @@ function validateEmbeddedScenarioContainer(
   return null;
 }
 
+const ALLOWED_API_ENVELOPE_OUTER_KEYS = new Set<string>([
+  "data",
+  "meta",
+  "error",
+  "ok",
+  "success",
+  "status_code",
+  "request_id",
+  "timestamp",
+  "platform",
+  "device_alias",
+  "scenario",
+  "source_sha",
+  "artifact_source_sha",
+  "observed_runtime_sha",
+  "os",
+  "build_receipt_ref",
+  "synthetic_task_event_ref",
+  "live_candidate_sha",
+  "event_ref",
+  "isolated_recipient_ref",
+  "recipient_ref",
+  "evidence_origin",
+  "is_synthetic",
+  "offline_simulation",
+  "note",
+  "notes",
+]);
+
 function inspectStructuredObservation(
   value: string,
   ctx: StructuredObservationContext,
@@ -11188,6 +11546,16 @@ function inspectStructuredObservation(
   }
 
   if (isRecord(parsedObs.root) && parsedObs.root !== parsedObs.payload) {
+    for (const [outerKey, outerVal] of Object.entries(parsedObs.root)) {
+      if (
+        outerVal !== undefined &&
+        !ALLOWED_API_ENVELOPE_OUTER_KEYS.has(
+          canonicalizeKeyForComparison(outerKey),
+        )
+      ) {
+        return "ambiguous_dual_layer_api_envelope";
+      }
+    }
     const rootFlagIssue = inspectNegativeOrNonPhysicalObjectFlags(
       parsedObs.root,
     );
@@ -11305,6 +11673,74 @@ function stableStringifyCanonicalKeys(value: unknown): string {
     .join(",")}}`;
 }
 
+const BUSINESS_COMPARISON_EXCLUDED_BINDING_KEYS = new Set<string>([
+  "platform",
+  "device_alias",
+  "scenario",
+  "source_sha",
+  "artifact_source_sha",
+  "observed_runtime_sha",
+  "os",
+  "build_receipt_ref",
+  "synthetic_task_event_ref",
+  "live_candidate_sha",
+  "event_ref",
+  "isolated_recipient_ref",
+  "recipient_ref",
+  "evidence_origin",
+  "is_synthetic",
+  "offline_simulation",
+  "meta",
+]);
+
+function stripBindingKeysForBusinessComparison(value: unknown): unknown {
+  if (!isRecord(value)) {
+    return value;
+  }
+  const stripped: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (
+      v !== undefined &&
+      !BUSINESS_COMPARISON_EXCLUDED_BINDING_KEYS.has(
+        canonicalizeKeyForComparison(k),
+      )
+    ) {
+      stripped[k] = v;
+    }
+  }
+  return Object.keys(stripped).length > 0 ? stripped : null;
+}
+
+function extractMetaRequestIds(metaObj: Record<string, unknown> | null): {
+  validIds: Set<string>;
+  validSingleId: string | null;
+} {
+  const validIds = new Set<string>();
+  const allRawNormalized = new Set<string>();
+  let hasInvalid = false;
+  if (metaObj !== null) {
+    for (const [k, v] of Object.entries(metaObj)) {
+      if (v === undefined || canonicalizeKeyForComparison(k) !== "request_id") {
+        continue;
+      }
+      if (typeof v === "string") {
+        allRawNormalized.add(`str:${v.trim().toLowerCase()}`);
+      } else {
+        allRawNormalized.add(`other:${typeof v}:${String(v)}`);
+      }
+      if (isValidReferenceId(v, { allowSyntheticTaskPrefix: true })) {
+        validIds.add(v.trim().toLowerCase());
+      } else {
+        hasInvalid = true;
+      }
+    }
+  }
+  const hasConflict = hasInvalid || allRawNormalized.size > 1;
+  const validSingleId =
+    !hasConflict && validIds.size === 1 ? Array.from(validIds)[0]! : null;
+  return { validIds, validSingleId };
+}
+
 function extractComparableObservationPayloadAndMeta(
   obs: ParsedStructuredObservation,
 ): {
@@ -11317,22 +11753,11 @@ function extractComparableObservationPayloadAndMeta(
   }
   const rootObj = isRecord(obs.root) ? obs.root : null;
   const metaObj = rootObj && isRecord(rootObj.meta) ? rootObj.meta : null;
-  if (obs.root !== obs.payload) {
-    return { valid: true, metaObj, businessPayload: obs.payload };
+  const businessPayload = stripBindingKeysForBusinessComparison(obs.payload);
+  if (businessPayload === null) {
+    return { valid: false, metaObj, businessPayload: null };
   }
-  if (isRecord(obs.payload) && metaObj !== null) {
-    const stripped: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(obs.payload)) {
-      if (v !== undefined && canonicalizeKeyForComparison(k) !== "meta") {
-        stripped[k] = v;
-      }
-    }
-    if (Object.keys(stripped).length === 0) {
-      return { valid: false, metaObj, businessPayload: null };
-    }
-    return { valid: true, metaObj, businessPayload: stripped };
-  }
-  return { valid: true, metaObj, businessPayload: obs.payload };
+  return { valid: true, metaObj, businessPayload };
 }
 
 function isSameStructuredClientServerCopy(
@@ -11346,23 +11771,19 @@ function isSameStructuredClientServerCopy(
   const srvInfo = extractComparableObservationPayloadAndMeta(serverObs);
   const cliMetaObj = cliInfo.metaObj;
   const srvMetaObj = srvInfo.metaObj;
-  const cliReq = cliMetaObj
-    ? (cliMetaObj.request_id ?? cliMetaObj.requestId)
-    : undefined;
-  const srvReq = srvMetaObj
-    ? (srvMetaObj.request_id ?? srvMetaObj.requestId)
-    : undefined;
+  const cliReqInfo = extractMetaRequestIds(cliMetaObj);
+  const srvReqInfo = extractMetaRequestIds(srvMetaObj);
   const hasDistinctReqId =
-    typeof cliReq === "string" &&
-    typeof srvReq === "string" &&
-    cliReq.trim() !== "" &&
-    srvReq.trim() !== "" &&
-    cliReq.trim().toLowerCase() !== srvReq.trim().toLowerCase();
-  const hasSameReqId =
-    typeof cliReq === "string" &&
-    typeof srvReq === "string" &&
-    cliReq.trim() !== "" &&
-    cliReq.trim().toLowerCase() === srvReq.trim().toLowerCase();
+    cliReqInfo.validSingleId !== null &&
+    srvReqInfo.validSingleId !== null &&
+    cliReqInfo.validSingleId !== srvReqInfo.validSingleId;
+  let hasSameReqId = false;
+  for (const id of cliReqInfo.validIds) {
+    if (srvReqInfo.validIds.has(id)) {
+      hasSameReqId = true;
+      break;
+    }
+  }
   const cliMetaTsUs = cliMetaObj
     ? parseUtcTimestampUs(cliMetaObj.timestamp)
     : null;
@@ -11556,25 +11977,16 @@ function isSameStructuredClientServerContainerCopy(
   const cliInfo = extractComparableObservationPayloadAndMeta(clientObs);
   const cliMetaObj = cliInfo.metaObj;
   const srvMetaObj = isRecord(container.meta) ? container.meta : null;
-  const cliReq = cliMetaObj
-    ? (cliMetaObj.request_id ?? cliMetaObj.requestId)
-    : undefined;
-  const srvReq = srvMetaObj
-    ? (srvMetaObj.request_id ?? srvMetaObj.requestId)
-    : undefined;
+  const cliReqInfo = extractMetaRequestIds(cliMetaObj);
+  const srvReqInfo = extractMetaRequestIds(srvMetaObj);
   const hasDistinctReqId =
-    typeof cliReq === "string" &&
-    typeof srvReq === "string" &&
-    cliReq.trim() !== "" &&
-    srvReq.trim() !== "" &&
-    cliReq.trim().toLowerCase() !== srvReq.trim().toLowerCase();
-  const hasSameReqId =
-    typeof cliReq === "string" &&
-    typeof srvReq === "string" &&
-    cliReq.trim() !== "" &&
-    cliReq.trim().toLowerCase() === srvReq.trim().toLowerCase();
-  if (hasSameReqId) {
-    return true;
+    cliReqInfo.validSingleId !== null &&
+    srvReqInfo.validSingleId !== null &&
+    cliReqInfo.validSingleId !== srvReqInfo.validSingleId;
+  for (const id of cliReqInfo.validIds) {
+    if (srvReqInfo.validIds.has(id)) {
+      return true;
+    }
   }
   if (!cliInfo.valid || !isRecord(cliInfo.businessPayload)) {
     return false;
@@ -11611,7 +12023,12 @@ function isSameStructuredClientServerContainerCopy(
       continue;
     }
     const ck = canonicalizeKeyForComparison(k);
-    if (ck === "meta" || ck === "data" || ck === "error") {
+    if (
+      ck === "meta" ||
+      ck === "data" ||
+      ck === "error" ||
+      BUSINESS_COMPARISON_EXCLUDED_BINDING_KEYS.has(ck)
+    ) {
       continue;
     }
     if (!wrapperKeys.has(ck)) {
@@ -21643,7 +22060,7 @@ export function evaluateLiveDriverEvidence(
             } else if (existingFingerprint !== fact.factFingerprint) {
               hasTimelineReplayConflict = true;
             }
-            if (SOS_UNIQUE_LIFECYCLE_STAGE_SET.has(fact.eventType)) {
+            if (SOS_UNIQUE_SINGLETON_TIMELINE_EVENT_SET.has(fact.eventType)) {
               const stageKey = `${fact.normalizedSosEventId ?? fallbackSosEventKey}:${fact.eventType}`;
               const existingStageTimelineId =
                 timelineIdByEventStage.get(stageKey);
