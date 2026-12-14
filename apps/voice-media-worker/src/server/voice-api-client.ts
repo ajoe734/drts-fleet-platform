@@ -94,6 +94,7 @@ export function buildTrustedExecutionContext(input: {
   inputEpoch?: number;
   lastProcessedInputSequence?: number;
   sourceUtteranceRefs?: string[];
+  confirmationUtterance?: TrustedExecutionContext["confirmationUtterance"];
   providerConnectionGeneration?: number;
 }): TrustedExecutionContext {
   return {
@@ -109,6 +110,9 @@ export function buildTrustedExecutionContext(input: {
     providerCallId: input.providerCallId,
     executionRef: input.executionRef ?? `exec_${input.providerCallId}`,
     sourceUtteranceRefs: input.sourceUtteranceRefs ?? [],
+    ...(input.confirmationUtterance
+      ? { confirmationUtterance: { ...input.confirmationUtterance } }
+      : {}),
     inputEpoch: input.inputEpoch ?? 0,
     lastProcessedInputSequence: input.lastProcessedInputSequence ?? 0,
   };
@@ -1417,6 +1421,7 @@ export class VoiceApiClient {
   ): Promise<T> {
     if (!signal) return operation;
     if (signal.aborted) {
+      void operation.catch(() => undefined);
       return Promise.reject(
         new Error(
           "voice_api_client_aborted: operation was already aborted before it could run.",
@@ -1485,6 +1490,7 @@ export class VoiceApiClient {
     const fetchImpl = this.config.fetchImpl ?? fetch;
     let response: Response;
     try {
+      signal?.throwIfAborted();
       response = await this.raceAgainstAbort(
         signal,
         fetchImpl(new URL(path, this.config.baseUrl), {

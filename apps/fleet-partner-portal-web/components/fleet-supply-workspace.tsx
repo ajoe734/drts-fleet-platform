@@ -1804,6 +1804,15 @@ function DraftFormFrame({
   );
 }
 
+// Read event values in the handler. React can run the updater after
+// currentTarget has been cleared, so only close over the draft values.
+function createDraftUpdater<T extends object>(
+  setForm: Dispatch<SetStateAction<T>>,
+) {
+  return (fields: Partial<T>) =>
+    setForm((current) => ({ ...current, ...fields }));
+}
+
 function DriverDraftFields({
   form,
   setForm,
@@ -1821,6 +1830,7 @@ function DriverDraftFields({
   const { t } = useTranslation();
   const theme = buildFleetTheme();
   const fid = (field: string) => fieldId(formKey, field);
+  const updateDraft = createDraftUpdater(setForm);
   return (
     <>
       <div style={sectionGrid()}>
@@ -1834,12 +1844,7 @@ function DriverDraftFields({
             value={form.name}
             autoComplete="name"
             inputMode="text"
-            onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                name: e.currentTarget.value,
-              }))
-            }
+            onChange={(e) => updateDraft({ name: e.currentTarget.value })}
           />
         </FormField>
         <FormField
@@ -1853,12 +1858,7 @@ function DriverDraftFields({
             type="tel"
             inputMode="tel"
             autoComplete="tel"
-            onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                mobile: e.currentTarget.value,
-              }))
-            }
+            onChange={(e) => updateDraft({ mobile: e.currentTarget.value })}
           />
         </FormField>
         {showOnboardingEmail ? (
@@ -1874,12 +1874,7 @@ function DriverDraftFields({
               maxLength={254}
               readOnly={emailReadOnly}
               value={form.email ?? ""}
-              onChange={(e) =>
-                setForm((current) => ({
-                  ...current,
-                  email: e.currentTarget.value,
-                }))
-              }
+              onChange={(e) => updateDraft({ email: e.currentTarget.value })}
             />
           </FormField>
         ) : null}
@@ -1894,10 +1889,9 @@ function DriverDraftFields({
             inputMode="text"
             autoComplete="off"
             onChange={(e) =>
-              setForm((current) => ({
-                ...current,
+              updateDraft({
                 professionalDriverLicenseNo: e.currentTarget.value,
-              }))
+              })
             }
           />
         </FormField>
@@ -1912,10 +1906,7 @@ function DriverDraftFields({
             value={form.professionalDriverLicenseExpiry}
             onChange={(e) => {
               const nextValue = e.currentTarget.value;
-              setForm((current) => ({
-                ...current,
-                professionalDriverLicenseExpiry: nextValue,
-              }));
+              updateDraft({ professionalDriverLicenseExpiry: nextValue });
             }}
           />
         </FormField>
@@ -1930,10 +1921,7 @@ function DriverDraftFields({
             inputMode="text"
             autoComplete="off"
             onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                taxiDriverRegistrationNo: e.currentTarget.value,
-              }))
+              updateDraft({ taxiDriverRegistrationNo: e.currentTarget.value })
             }
           />
         </FormField>
@@ -1948,10 +1936,7 @@ function DriverDraftFields({
             inputMode="text"
             autoComplete="address-level2"
             onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                taxiDriverRegistrationArea: e.currentTarget.value,
-              }))
+              updateDraft({ taxiDriverRegistrationArea: e.currentTarget.value })
             }
           />
         </FormField>
@@ -1966,10 +1951,7 @@ function DriverDraftFields({
             value={form.taxiDriverRegistrationExpiry}
             onChange={(e) => {
               const nextValue = e.currentTarget.value;
-              setForm((current) => ({
-                ...current,
-                taxiDriverRegistrationExpiry: nextValue,
-              }));
+              updateDraft({ taxiDriverRegistrationExpiry: nextValue });
             }}
           />
         </FormField>
@@ -1983,10 +1965,9 @@ function DriverDraftFields({
             inputMode="text"
             autoComplete="off"
             onChange={(e) =>
-              setForm((current) => ({
-                ...current,
+              updateDraft({
                 preferredVehicleSubmissionId: e.currentTarget.value || null,
-              }))
+              })
             }
           />
         </FormField>
@@ -2029,10 +2010,7 @@ function DriverDraftFields({
         <ProductChecklist
           selected={form.supportedServiceProductCodes}
           onChange={(value) =>
-            setForm((current) => ({
-              ...current,
-              supportedServiceProductCodes: value,
-            }))
+            updateDraft({ supportedServiceProductCodes: value })
           }
         />
       </div>
@@ -2055,6 +2033,7 @@ function VehicleDraftFields({
   const { t } = useTranslation();
   const theme = buildFleetTheme();
   const fid = (field: string) => fieldId(formKey, field);
+  const updateDraft = createDraftUpdater(setForm);
   return (
     <>
       <div style={sectionGrid()}>
@@ -2074,10 +2053,7 @@ function VehicleDraftFields({
             readOnly={plateReadOnly}
             onChange={(e) => {
               if (plateReadOnly) return;
-              setForm((current) => ({
-                ...current,
-                plateNo: e.currentTarget.value,
-              }));
+              updateDraft({ plateNo: e.currentTarget.value });
             }}
           />
         </FormField>
@@ -2090,10 +2066,7 @@ function VehicleDraftFields({
             id={fid("licenseType")}
             value={form.licenseType}
             onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                licenseType: e.currentTarget.value,
-              }))
+              updateDraft({ licenseType: e.currentTarget.value })
             }
             options={[
               {
@@ -2113,12 +2086,7 @@ function VehicleDraftFields({
             value={form.brand ?? ""}
             inputMode="text"
             autoComplete="off"
-            onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                brand: e.currentTarget.value,
-              }))
-            }
+            onChange={(e) => updateDraft({ brand: e.currentTarget.value })}
           />
         </FormField>
         <FormField id={fid("model")} label={t("supply.vehicleField.model")}>
@@ -2127,12 +2095,7 @@ function VehicleDraftFields({
             value={form.model ?? ""}
             inputMode="text"
             autoComplete="off"
-            onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                model: e.currentTarget.value,
-              }))
-            }
+            onChange={(e) => updateDraft({ model: e.currentTarget.value })}
           />
         </FormField>
         <FormField
@@ -2144,14 +2107,10 @@ function VehicleDraftFields({
             type="number"
             inputMode="numeric"
             value={String(form.modelYear ?? "")}
-            onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                modelYear: e.currentTarget.value
-                  ? Number(e.currentTarget.value)
-                  : null,
-              }))
-            }
+            onChange={(e) => {
+              const value = e.currentTarget.value;
+              updateDraft({ modelYear: value ? Number(value) : null });
+            }}
           />
         </FormField>
         <FormField
@@ -2165,10 +2124,7 @@ function VehicleDraftFields({
             inputMode="numeric"
             value={String(form.seatCount)}
             onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                seatCount: Number(e.currentTarget.value),
-              }))
+              updateDraft({ seatCount: Number(e.currentTarget.value) })
             }
           />
         </FormField>
@@ -2183,10 +2139,7 @@ function VehicleDraftFields({
             inputMode="numeric"
             value={String(form.luggageCapacity)}
             onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                luggageCapacity: Number(e.currentTarget.value),
-              }))
+              updateDraft({ luggageCapacity: Number(e.currentTarget.value) })
             }
           />
         </FormField>
@@ -2201,10 +2154,7 @@ function VehicleDraftFields({
             inputMode="text"
             autoComplete="address-level2"
             onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                businessArea: e.currentTarget.value,
-              }))
+              updateDraft({ businessArea: e.currentTarget.value })
             }
           />
         </FormField>
@@ -2218,10 +2168,9 @@ function VehicleDraftFields({
             inputMode="text"
             autoComplete="off"
             onChange={(e) =>
-              setForm((current) => ({
-                ...current,
+              updateDraft({
                 currentDriverSubmissionId: e.currentTarget.value || null,
-              }))
+              })
             }
           />
         </FormField>
@@ -2234,14 +2183,10 @@ function VehicleDraftFields({
             type="number"
             inputMode="numeric"
             value={String(form.doorCount ?? "")}
-            onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                doorCount: e.currentTarget.value
-                  ? Number(e.currentTarget.value)
-                  : null,
-              }))
-            }
+            onChange={(e) => {
+              const value = e.currentTarget.value;
+              updateDraft({ doorCount: value ? Number(value) : null });
+            }}
           />
         </FormField>
         <FormField id={fid("color")} label={t("supply.vehicleField.color")}>
@@ -2250,12 +2195,7 @@ function VehicleDraftFields({
             value={form.color ?? ""}
             inputMode="text"
             autoComplete="off"
-            onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                color: e.currentTarget.value,
-              }))
-            }
+            onChange={(e) => updateDraft({ color: e.currentTarget.value })}
           />
         </FormField>
       </div>
@@ -2295,10 +2235,7 @@ function VehicleDraftFields({
         <ProductChecklist
           selected={form.supportedServiceProductCodes}
           onChange={(value) =>
-            setForm((current) => ({
-              ...current,
-              supportedServiceProductCodes: value,
-            }))
+            updateDraft({ supportedServiceProductCodes: value })
           }
         />
       </div>
@@ -2309,10 +2246,7 @@ function VehicleDraftFields({
             type="checkbox"
             checked={form.airportTransferEligible}
             onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                airportTransferEligible: e.currentTarget.checked,
-              }))
+              updateDraft({ airportTransferEligible: e.currentTarget.checked })
             }
           />{" "}
           {t("supply.vehicleField.airportTransferEligible")}
@@ -2322,10 +2256,7 @@ function VehicleDraftFields({
             type="checkbox"
             checked={form.fixedFareAllowed}
             onChange={(e) =>
-              setForm((current) => ({
-                ...current,
-                fixedFareAllowed: e.currentTarget.checked,
-              }))
+              updateDraft({ fixedFareAllowed: e.currentTarget.checked })
             }
           />{" "}
           {t("supply.vehicleField.fixedFareAllowed")}

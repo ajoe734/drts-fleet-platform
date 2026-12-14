@@ -20,6 +20,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import {
   voiceAgentToolCallSchema,
   type BookingQualification,
@@ -552,11 +553,33 @@ describe.skipIf(!connectionString)(
       return record;
     }
 
+    async function captureHistoryAnswer(
+      voiceSessionId: string,
+      confirmationId: string,
+    ) {
+      return captureR03CallerEvidence(
+        voiceSessionId,
+        confirmationId,
+        async (playback) => {
+          const armed = await confirmationService.markProposalReadbackCompleted(
+            {
+              voiceSessionId,
+              confirmationId,
+              ...playback,
+            },
+          );
+          expect(armed).toBe(true);
+          return armed;
+        },
+      );
+    }
+
     async function runGatewayTool(
       session: { voiceSessionId: string; scopeId: string },
       name: VoiceAgentToolCall["name"],
       args: Record<string, unknown>,
       execRef: string,
+      answer?: Awaited<ReturnType<typeof captureR03CallerEvidence>>,
     ) {
       const issued = capabilityService.issue(WORKLOAD_IDENTITY, {
         voiceSessionId: session.voiceSessionId,
@@ -577,20 +600,33 @@ describe.skipIf(!connectionString)(
           signal: new AbortController().signal,
         },
       );
+      if (
+        name === "respond_to_confirmation" &&
+        !answer?.confirmationUtterance
+      ) {
+        throw new Error("Missing post-readback caller answer");
+      }
+      // Presentation and arming advance the session version. Read the current
+      // input epoch even when the caller is replaying an accepted operation.
+      const current = await repository.findSessionById(session.voiceSessionId);
+      if (!current) throw new Error("Missing history test session");
       const trustedContext: TrustedExecutionContext = {
         voiceSessionId: session.voiceSessionId,
         resourceScopeId: session.scopeId,
         routeProfileVersion: 1,
         controlOwner: "ai",
         leaseEpoch: 1,
-        sessionVersion: 1,
-        providerConnectionGeneration: 1,
-        providerResponseId: `resp_${execRef}`,
-        providerCallId: `call_${execRef}`,
+        sessionVersion: current.sessionVersion,
+        providerConnectionGeneration:
+          answer?.confirmationUtterance?.playbackGeneration ?? 1,
         executionRef: execRef,
-        sourceUtteranceRefs: ["utt_1"],
-        inputEpoch: 1,
-        lastProcessedInputSequence: 1,
+        ...(answer ?? {
+          providerResponseId: `resp_${execRef}`,
+          providerCallId: `call_${execRef}`,
+          sourceUtteranceRefs: [`utt_${execRef}`],
+        }),
+        inputEpoch: current.inputEpoch,
+        lastProcessedInputSequence: current.lastAppliedControlSequence,
       };
       return gateway.executeToolCall({
         toolCall: voiceAgentToolCallSchema.parse({ name, args }),
@@ -1760,14 +1796,10 @@ describe.skipIf(!connectionString)(
         "reval_rev_pres",
       );
       expect(presChg.outcome).toBe("ok");
-      expect(
-        await confirmationService.markProposalReadbackCompleted({
-          voiceSessionId: sRevoke.voiceSessionId,
-          confirmationId: String(presChg.data.confirmation_id),
-          playbackSequence: 1,
-          playbackGeneration: 1,
-        }),
-      ).toBe(true);
+      const revokedChangeAnswer = await captureHistoryAnswer(
+        sRevoke.voiceSessionId,
+        String(presChg.data.confirmation_id),
+      );
 
       await pool.query(
         "UPDATE voice.identity_grant SET revoked_at = now() WHERE grant_ref = $1",
@@ -1779,6 +1811,7 @@ describe.skipIf(!connectionString)(
         "respond_to_confirmation",
         { proposal_ref: chgPropRef, decision: "confirm" },
         "reval_rev_conf",
+        revokedChangeAnswer,
       );
       expect(confRevoked.outcome).toBe("rejected");
       expect(confRevoked.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
@@ -1829,14 +1862,10 @@ describe.skipIf(!connectionString)(
         "reval_exp_pres",
       );
       expect(presCan.outcome).toBe("ok");
-      expect(
-        await confirmationService.markProposalReadbackCompleted({
-          voiceSessionId: sExpire.voiceSessionId,
-          confirmationId: String(presCan.data.confirmation_id),
-          playbackSequence: 1,
-          playbackGeneration: 1,
-        }),
-      ).toBe(true);
+      const expiredCancelAnswer = await captureHistoryAnswer(
+        sExpire.voiceSessionId,
+        String(presCan.data.confirmation_id),
+      );
 
       await pool.query(
         "UPDATE voice.identity_grant SET expires_at = now() - interval '1 minute' WHERE grant_ref = $1",
@@ -1848,6 +1877,7 @@ describe.skipIf(!connectionString)(
         "respond_to_confirmation",
         { proposal_ref: canPropRef, decision: "confirm" },
         "reval_exp_conf",
+        expiredCancelAnswer,
       );
       expect(confExpired.outcome).toBe("rejected");
       expect(confExpired.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
@@ -1895,19 +1925,16 @@ describe.skipIf(!connectionString)(
         "reval_ok_chg_pres",
       );
       expect(presOkChg.outcome).toBe("ok");
-      expect(
-        await confirmationService.markProposalReadbackCompleted({
-          voiceSessionId: sValid.voiceSessionId,
-          confirmationId: String(presOkChg.data.confirmation_id),
-          playbackSequence: 1,
-          playbackGeneration: 1,
-        }),
-      ).toBe(true);
+      const changeAnswer = await captureHistoryAnswer(
+        sValid.voiceSessionId,
+        String(presOkChg.data.confirmation_id),
+      );
       const confOkChg = await runGatewayTool(
         sValid,
         "respond_to_confirmation",
         { proposal_ref: okChgPropRef, decision: "confirm" },
         "reval_ok_chg_conf",
+        changeAnswer,
       );
       expect(confOkChg.outcome).toBe("ok");
       expect(confOkChg.data.receipt_status).toBe("succeeded");
@@ -1937,19 +1964,16 @@ describe.skipIf(!connectionString)(
         "reval_ok_can_pres",
       );
       expect(presOkCan.outcome).toBe("ok");
-      expect(
-        await confirmationService.markProposalReadbackCompleted({
-          voiceSessionId: sValid.voiceSessionId,
-          confirmationId: String(presOkCan.data.confirmation_id),
-          playbackSequence: 2,
-          playbackGeneration: 1,
-        }),
-      ).toBe(true);
+      const cancelAnswer = await captureHistoryAnswer(
+        sValid.voiceSessionId,
+        String(presOkCan.data.confirmation_id),
+      );
       const confOkCan = await runGatewayTool(
         sValid,
         "respond_to_confirmation",
         { proposal_ref: okCanPropRef, decision: "confirm" },
         "reval_ok_can_conf",
+        cancelAnswer,
       );
       expect(confOkCan.outcome).toBe("ok");
       expect(confOkCan.data.status).toBe("cancelled");
@@ -1970,6 +1994,7 @@ describe.skipIf(!connectionString)(
         "respond_to_confirmation",
         { proposal_ref: okChgPropRef, decision: "confirm" },
         "reval_ok_replay",
+        changeAnswer,
       );
       expect(replayAccepted.outcome).toBe("ok");
       expect(replayAccepted.data.receipt_status).toBe("succeeded");
@@ -2023,19 +2048,16 @@ describe.skipIf(!connectionString)(
         "link_iso_pres",
       );
       expect(presHist.outcome).toBe("ok");
-      expect(
-        await confirmationService.markProposalReadbackCompleted({
-          voiceSessionId: session.voiceSessionId,
-          confirmationId: String(presHist.data.confirmation_id),
-          playbackSequence: 1,
-          playbackGeneration: 1,
-        }),
-      ).toBe(true);
+      const historyAnswer = await captureHistoryAnswer(
+        session.voiceSessionId,
+        String(presHist.data.confirmation_id),
+      );
       const confHist = await runGatewayTool(
         session,
         "respond_to_confirmation",
         { proposal_ref: histPropRef, decision: "confirm" },
         "link_iso_conf",
+        historyAnswer,
       );
       expect(confHist.outcome).toBe("ok");
 
@@ -2163,19 +2185,16 @@ describe.skipIf(!connectionString)(
         "link_iso_exp_pres",
       );
       expect(expPres.outcome).toBe("ok");
-      expect(
-        await confirmationService.markProposalReadbackCompleted({
-          voiceSessionId: sessionExp.voiceSessionId,
-          confirmationId: String(expPres.data.confirmation_id),
-          playbackSequence: 1,
-          playbackGeneration: 1,
-        }),
-      ).toBe(true);
+      const beforeExpiryAnswer = await captureHistoryAnswer(
+        sessionExp.voiceSessionId,
+        String(expPres.data.confirmation_id),
+      );
       const expConf = await runGatewayTool(
         sessionExp,
         "respond_to_confirmation",
         { proposal_ref: expPropRef, decision: "confirm" },
         "link_iso_exp_conf",
+        beforeExpiryAnswer,
       );
       expect(expConf.outcome).toBe("ok");
 
