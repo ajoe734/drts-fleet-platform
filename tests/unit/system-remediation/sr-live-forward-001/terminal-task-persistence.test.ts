@@ -457,6 +457,12 @@ describe("terminal mirror cancellation repository contract (offline, synthetic l
         expect(h.tasks.get(task.taskId)?.status).toBe("completed");
         expect(h.traces.size).toBe(0);
         expect(h.writes.every((write) => write.traces.length === 0)).toBe(true);
+        expect(
+          h.owned.getActiveDispatchAssignmentForOrder(mirror.mirrorOrderId),
+        ).toBeNull();
+        expect(
+          h.owned.getActiveDriverTaskForAssignment(assignment.assignmentId),
+        ).toBeNull();
       }
     },
   );
@@ -545,6 +551,12 @@ describe("terminal mirror cancellation repository contract (offline, synthetic l
     expect(h.assignments.get(assignment.assignmentId)?.status).toBe("accepted");
     expect(h.tasks.get(task.taskId)?.status).toBe("accepted");
     expect(h.reservations.get(assignment.assignmentId)).toBe("held");
+    expect(
+      h.owned.getActiveDispatchAssignmentForOrder(mirror.mirrorOrderId)?.status,
+    ).toBe("accepted");
+    expect(
+      h.owned.getActiveDriverTaskForAssignment(assignment.assignmentId)?.status,
+    ).toBe("accepted");
     h.setFailRelease(false);
     await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
       nativeStatus: "lost_race",
@@ -589,27 +601,57 @@ describe("terminal mirror cancellation repository contract (offline, synthetic l
         h.failTaskReadOnce();
         await fresh.onModuleInit();
         if (entry === "reconciliation")
-          await forwarder.engageManualFallback(mirror.mirrorOrderId, { reason: "test" });
+          await forwarder.engageManualFallback(mirror.mirrorOrderId, {
+            reason: "test",
+          });
         h.failTaskReadOnce();
         if (entry === "reconciliation")
-          await expect(forwarder.completeReconciliation(mirror.mirrorOrderId, {
-            nativeStatus: status, mismatchCount: 0,
-          })).rejects.toThrow("task read failed");
+          await expect(
+            forwarder.completeReconciliation(mirror.mirrorOrderId, {
+              nativeStatus: status,
+              mismatchCount: 0,
+            }),
+          ).rejects.toThrow("task read failed");
         else
-          await expect(forwarder.syncNativeStatus(mirror.mirrorOrderId, {
-            nativeStatus: status,
-          })).rejects.toThrow("task read failed");
+          await expect(
+            forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+              nativeStatus: status,
+            }),
+          ).rejects.toThrow("task read failed");
         expect(h.writes).toHaveLength(0);
         if (entry === "reconciliation")
           await forwarder.completeReconciliation(mirror.mirrorOrderId, {
-            nativeStatus: status, mismatchCount: 0,
+            nativeStatus: status,
+            mismatchCount: 0,
           });
-        else await forwarder.syncNativeStatus(mirror.mirrorOrderId, { nativeStatus: status });
+        else
+          await forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+            nativeStatus: status,
+          });
         expect(h.tasks.get(task.taskId)?.status).toBe("cancelled");
-        expect(h.assignments.get(assignment.assignmentId)?.status).toBe("cancelled");
+        expect(h.assignments.get(assignment.assignmentId)?.status).toBe(
+          "cancelled",
+        );
         expect(h.reservations.get(assignment.assignmentId)).toBe("released");
         expect(h.traces.size).toBe(1);
         expect(h.writes).toHaveLength(1);
+        if (entry === "reconciliation")
+          await forwarder.completeReconciliation(mirror.mirrorOrderId, {
+            nativeStatus: status,
+            mismatchCount: 0,
+          });
+        else
+          await forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+            nativeStatus: status,
+          });
+        expect(h.traces.size).toBe(1);
+        expect(h.writes).toHaveLength(1);
+        expect(
+          fresh.getActiveDispatchAssignmentForOrder(mirror.mirrorOrderId),
+        ).toBeNull();
+        expect(
+          fresh.getActiveDriverTaskForAssignment(assignment.assignmentId),
+        ).toBeNull();
       }
     },
   );
@@ -629,28 +671,65 @@ describe("terminal mirror cancellation repository contract (offline, synthetic l
           const second = h.newOwned();
           await second.onModuleInit();
           if (entry === "reconciliation")
-            await h.forwarder.engageManualFallback(mirror.mirrorOrderId, { reason: "test" });
+            await h.forwarder.engageManualFallback(mirror.mirrorOrderId, {
+              reason: "test",
+            });
           if (mode === "ack") {
             h.loseCommitAck();
-            await expect(entry === "sync"
-              ? h.forwarder.syncNativeStatus(mirror.mirrorOrderId, { nativeStatus: status })
-              : h.forwarder.completeReconciliation(mirror.mirrorOrderId, { nativeStatus: status, mismatchCount: 0 })
+            await expect(
+              entry === "sync"
+                ? h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+                    nativeStatus: status,
+                  })
+                : h.forwarder.completeReconciliation(mirror.mirrorOrderId, {
+                    nativeStatus: status,
+                    mismatchCount: 0,
+                  }),
             ).rejects.toThrow("commit ACK lost");
           } else {
             await second.cancelForwarderTasks(mirror.mirrorOrderId, status);
           }
-          expect(h.owned.getActiveDispatchAssignmentForOrder(mirror.mirrorOrderId)?.status).toBe("accepted");
+          expect(
+            h.owned.getActiveDispatchAssignmentForOrder(mirror.mirrorOrderId)
+              ?.status,
+          ).toBe("accepted");
           if (entry === "sync")
-            await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, { nativeStatus: status });
-          else await h.forwarder.completeReconciliation(mirror.mirrorOrderId, { nativeStatus: status, mismatchCount: 0 });
-          expect(h.owned.getActiveDispatchAssignmentForOrder(mirror.mirrorOrderId)).toBeNull();
-          expect(h.owned.getActiveDriverTaskForAssignment(assignment.assignmentId)).toBeNull();
-          expect(h.owned.getReportingSnapshot().driverTasks.find((t) => t.taskId === task.taskId)?.status).toBe("cancelled");
-          expect(h.owned.getReportingSnapshot().dispatchAssignments.find((a) => a.assignmentId === assignment.assignmentId)?.status).toBe("cancelled");
+            await h.forwarder.syncNativeStatus(mirror.mirrorOrderId, {
+              nativeStatus: status,
+            });
+          else
+            await h.forwarder.completeReconciliation(mirror.mirrorOrderId, {
+              nativeStatus: status,
+              mismatchCount: 0,
+            });
+          expect(
+            h.owned.getActiveDispatchAssignmentForOrder(mirror.mirrorOrderId),
+          ).toBeNull();
+          expect(
+            h.owned.getActiveDriverTaskForAssignment(assignment.assignmentId),
+          ).toBeNull();
+          expect(
+            h.owned
+              .getReportingSnapshot()
+              .driverTasks.find((t) => t.taskId === task.taskId)?.status,
+          ).toBe("cancelled");
+          expect(
+            h.owned
+              .getReportingSnapshot()
+              .dispatchAssignments.find(
+                (a) => a.assignmentId === assignment.assignmentId,
+              )?.status,
+          ).toBe("cancelled");
           expect(h.traces.size).toBe(1);
           expect(h.reservations.get(assignment.assignmentId)).toBe("released");
-          expect(h.writes.filter((write) => write.traces.length > 0)).toHaveLength(1);
-          expect(h.writes.every((write) => write.assignments.length === write.tasks.length)).toBe(true);
+          expect(
+            h.writes.filter((write) => write.traces.length > 0),
+          ).toHaveLength(1);
+          expect(
+            h.writes.every(
+              (write) => write.assignments.length === write.tasks.length,
+            ),
+          ).toBe(true);
         }
       }
     },
@@ -662,28 +741,65 @@ describe("terminal mirror cancellation repository contract (offline, synthetic l
       for (const status of ["lost_race", "cancelled_by_platform"] as const) {
         for (const foreignStatus of ["accepted", "completed"] as const) {
           const h = harness();
-          const a = await h.forwarder.ingestExternalOrder({ platformCode: PLATFORM_CODE_UBER, externalOrderId: `cross-a-${entry}-${status}-${foreignStatus}`, payload: {} });
-          const b = await h.forwarder.ingestExternalOrder({ platformCode: PLATFORM_CODE_UBER, externalOrderId: `cross-b-${entry}-${status}-${foreignStatus}`, payload: {} });
+          const a = await h.forwarder.ingestExternalOrder({
+            platformCode: PLATFORM_CODE_UBER,
+            externalOrderId: `cross-a-${entry}-${status}-${foreignStatus}`,
+            payload: {},
+          });
+          const b = await h.forwarder.ingestExternalOrder({
+            platformCode: PLATFORM_CODE_UBER,
+            externalOrderId: `cross-b-${entry}-${status}-${foreignStatus}`,
+            payload: {},
+          });
           const own = h.seed(a.mirrorOrderId, "A");
           const foreign = h.seed(b.mirrorOrderId, "B");
           h.assignments.delete(own.assignment.assignmentId);
           h.reservations.delete(own.assignment.assignmentId);
           const task = h.tasks.get(own.task.taskId);
-          const foreignAssignment = h.assignments.get(foreign.assignment.assignmentId);
-          if (!task || !foreignAssignment) throw new Error("missing seeded rows");
+          const foreignAssignment = h.assignments.get(
+            foreign.assignment.assignmentId,
+          );
+          if (!task || !foreignAssignment)
+            throw new Error("missing seeded rows");
           task.assignmentId = foreign.assignment.assignmentId;
           foreignAssignment.status = foreignStatus;
-          if (foreignStatus === "completed") h.reservations.set(foreign.assignment.assignmentId, "released");
+          if (foreignStatus === "completed")
+            h.reservations.set(foreign.assignment.assignmentId, "released");
           await h.owned.onModuleInit();
           if (entry === "reconciliation") {
-            await h.forwarder.engageManualFallback(a.mirrorOrderId, { reason: "test" });
-            await h.forwarder.completeReconciliation(a.mirrorOrderId, { nativeStatus: status, mismatchCount: 0 });
-          } else await h.forwarder.syncNativeStatus(a.mirrorOrderId, { nativeStatus: status });
+            await h.forwarder.engageManualFallback(a.mirrorOrderId, {
+              reason: "test",
+            });
+            await h.forwarder.completeReconciliation(a.mirrorOrderId, {
+              nativeStatus: status,
+              mismatchCount: 0,
+            });
+          } else
+            await h.forwarder.syncNativeStatus(a.mirrorOrderId, {
+              nativeStatus: status,
+            });
           expect(h.tasks.get(own.task.taskId)?.status).toBe("cancelled");
           expect(h.traces.size).toBe(1);
-          expect(h.assignments.get(foreign.assignment.assignmentId)?.status).toBe(foreignStatus);
-          expect(h.reservations.get(foreign.assignment.assignmentId)).toBe(foreignStatus === "accepted" ? "held" : "released");
+          expect(
+            h.assignments.get(foreign.assignment.assignmentId)?.status,
+          ).toBe(foreignStatus);
+          expect(h.reservations.get(foreign.assignment.assignmentId)).toBe(
+            foreignStatus === "accepted" ? "held" : "released",
+          );
           expect(h.tasks.get(foreign.task.taskId)?.status).toBe("accepted");
+          if (entry === "reconciliation")
+            await h.forwarder.completeReconciliation(a.mirrorOrderId, {
+              nativeStatus: status,
+              mismatchCount: 0,
+            });
+          else
+            await h.forwarder.syncNativeStatus(a.mirrorOrderId, {
+              nativeStatus: status,
+            });
+          expect(h.traces.size).toBe(1);
+          expect(
+            h.assignments.get(foreign.assignment.assignmentId)?.status,
+          ).toBe(foreignStatus);
         }
       }
     },

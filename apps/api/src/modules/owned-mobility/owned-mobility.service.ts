@@ -8647,7 +8647,8 @@ export class OwnedMobilityService
                 ["assigned", "accepted"].includes(cached.status),
             ),
         ))
-    ) return [];
+    )
+      return [];
 
     const now = new Date().toISOString();
     const cancelledTasks: DriverTaskRecord[] = [];
@@ -8782,7 +8783,10 @@ export class OwnedMobilityService
       ];
     }
     if (!cancelledTasks.length) return [];
-    this.dispatchTraceLogs = [...traceLogs.reverse(), ...this.dispatchTraceLogs];
+    this.dispatchTraceLogs = [
+      ...traceLogs.reverse(),
+      ...this.dispatchTraceLogs,
+    ];
     this.recordAudit(
       {
         actorId: null,
