@@ -20,7 +20,15 @@ export type TaskSnapshot = {
   /** Redacted PR/merge receipt explicitly binding the candidate to the merge. */
   merged_candidate_sha?: string;
   merge_evidence_ref?: string;
-  acceptance_evidence?: Record<string, string>;
+  acceptance_evidence?: Record<
+    string,
+    {
+      evidence_ref: string;
+      task_candidate_sha: string;
+      merge_sha: string;
+      system_sha: string;
+    }
+  >;
   required_acceptance?: string[];
 };
 export type Receipt = {
@@ -78,9 +86,11 @@ export type Sources = {
   findings: Issue[];
   newGaps: Issue[];
   coverage: Coverage;
+  /** Tracked task manifests, never supplied by mutable task snapshots. */
+  requiredByTask: Record<string, string[]>;
 };
 
-/** Loads the four tracked authorities, not readiness.json's historical status projection. */
+/** Loads coverage, three original sources and task acceptance manifests; not readiness.json. */
 export function loadSources(
   root = path.resolve(__dirname, "../../../.."),
 ): Sources {
@@ -92,6 +102,22 @@ export function loadSources(
     findings: read("source/findings.json") as Issue[],
     newGaps: read("source/new-gaps.json") as Issue[],
     coverage: read("coverage.json") as Coverage,
+    requiredByTask: Object.fromEntries(
+      [
+        "system-remediation-20260906",
+        "unattended-voice-booking-20260906",
+      ].flatMap((name) => {
+        const manifest = JSON.parse(
+          fs.readFileSync(
+            path.join(root, "tools/task-dispatch/manifests", `${name}.json`),
+            "utf8",
+          ),
+        ) as { tasks: { id: string; required_acceptance?: string[] }[] };
+        return manifest.tasks.map(
+          (task) => [task.id, task.required_acceptance ?? []] as const,
+        );
+      }),
+    ),
   };
 }
 
@@ -139,10 +165,14 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
     taskMap.set(t.id, t);
   }
   const receipts = new Map<string, Receipt>();
+  const duplicateReceipts = new Set<string>();
   const subjectIds = new Set([...capIds, ...issueIds]);
   for (const r of input.receipts) {
     const key = `${r.subject_id}/${r.task_id}`;
-    if (receipts.has(key)) invalid.push(`receipt:duplicate:${key}`);
+    if (receipts.has(key)) {
+      invalid.push(`receipt:duplicate:${key}`);
+      duplicateReceipts.add(key);
+    }
     receipts.set(key, r);
     if (!subjectIds.has(r.subject_id))
       invalid.push(`receipt:unknown_subject:${key}`);
@@ -173,7 +203,33 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
       !nonempty(t.reviewed_sha)
     )
       missing.push(`task:${id}:independent_review_missing`);
-    const na = !t.mutates_canonical;
+    const na = t.mutates_canonical === false;
+    const required = sources.requiredByTask[id];
+    if (!Array.isArray(required))
+      missing.push(`task:${id}:requirements_unknown`);
+    else {
+      if (
+        (required.length > 0 && !Array.isArray(t.required_acceptance)) ||
+        (Array.isArray(t.required_acceptance) &&
+          required.length !== t.required_acceptance.length) ||
+        required.some((key) => !t.required_acceptance?.includes(key))
+      )
+        missing.push(`task:${id}:requirements_mismatch`);
+      for (const key of required) {
+        const evidence = t.acceptance_evidence?.[key];
+        if (!evidence || !nonempty(evidence.evidence_ref)) {
+          missing.push(`task:${id}:acceptance:${key}:missing`);
+        } else if (
+          evidence.task_candidate_sha !== t.candidate_sha ||
+          evidence.merge_sha !== t.merge_sha ||
+          evidence.system_sha !== input.system_sha ||
+          (key.endsWith("candidate_sha") &&
+            evidence.evidence_ref !== input.system_sha)
+        ) {
+          missing.push(`task:${id}:acceptance:${key}:version_mismatch`);
+        }
+      }
+    }
     if (na) {
       if (
         t.candidate_sha !== "not_applicable" ||
@@ -181,12 +237,6 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
         t.merge_sha !== "not_applicable"
       )
         missing.push(`task:${id}:invalid_not_applicable`);
-      if (
-        t.required_acceptance?.some(
-          (k) => !nonempty(t.acceptance_evidence?.[k]),
-        )
-      )
-        missing.push(`task:${id}:acceptance_missing`);
     } else {
       if (
         !sha.test(t.candidate_sha ?? "") ||
@@ -207,12 +257,6 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
         !nonempty(t.merge_evidence_ref)
       )
         missing.push(`task:${id}:merge_missing`);
-      if (
-        t.required_acceptance?.some(
-          (k) => !nonempty(t.acceptance_evidence?.[k]),
-        )
-      )
-        missing.push(`task:${id}:acceptance_missing`);
     }
   };
   for (const cap of sources.capabilities) {
@@ -252,29 +296,40 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
       missing.push("coverage:source_mismatch");
     const declared = cap["需求／證據"]
       .split(/[,，\s]+/)
-      .filter((ref) => issueSet.has(ref));
+      .filter((ref) => /^[RN]\d+$/.test(ref));
+    unique(declared, `${id}:declared_issue`, missing);
+    for (const ref of declared)
+      if (!issueSet.has(ref)) missing.push(`source:unknown_declared:${ref}`);
     if (
-      declared.length !== refs.length ||
-      declared.some((ref) => !refs.includes(ref))
+      Array.isArray(refs) &&
+      (declared.length !== refs.length ||
+        declared.some((ref) => !refs.includes(ref)) ||
+        refs.some((ref) => !declared.includes(ref)))
     )
       missing.push("source:reference_mismatch");
-    for (const ref of refs) {
+    for (const ref of Array.isArray(refs) ? refs : []) {
       if (!issueSet.has(ref)) {
         missing.push(`source:unknown:${ref}`);
         continue;
       }
       const link = issueLinks.get(ref)!;
       link.caps.add(id);
-      impl.forEach((t) => link.impl.add(t));
-      verify.forEach((t) => link.verify.add(t));
+      if (Array.isArray(impl)) impl.forEach((t) => link.impl.add(t));
+      if (Array.isArray(verify)) verify.forEach((t) => link.verify.add(t));
     }
     const excluded = cap.狀態 === "範圍排除";
-    if (!verify.length) missing.push("verification:missing_tasks");
-    if (excluded && impl.length)
+    if (!Array.isArray(verify) || !verify.length)
+      missing.push("verification:missing_tasks");
+    if (excluded && Array.isArray(impl) && impl.length)
       missing.push("exclusion:implementation_present");
-    for (const tid of [...new Set([...impl, ...verify])])
+    for (const tid of new Set([
+      ...(Array.isArray(impl) ? impl : []),
+      ...(Array.isArray(verify) ? verify : []),
+    ]))
       taskMissing(tid, missing);
-    for (const tid of verify) {
+    for (const tid of Array.isArray(verify) ? verify : []) {
+      if (duplicateReceipts.has(`${id}/${tid}`))
+        missing.push(`receipt:${tid}:duplicate`);
       const r = receipts.get(`${id}/${tid}`);
       if (!r) {
         missing.push(`receipt:${tid}:missing`);
@@ -309,9 +364,9 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
     rows.push({
       id,
       kind: "capability",
-      implementation_tasks: [...impl],
-      verification_tasks: [...verify],
-      source_refs: [...refs],
+      implementation_tasks: Array.isArray(impl) ? [...impl] : [],
+      verification_tasks: Array.isArray(verify) ? [...verify] : [],
+      source_refs: Array.isArray(refs) ? [...refs] : [],
       missing,
       passed: !missing.length,
     });
@@ -323,8 +378,11 @@ export function reconcileEvidence(sources: Sources, input: Inputs): Result {
     const missing: string[] = [];
     if (!link.caps.size) missing.push("source:unlinked_issue");
     if (!verify.length) missing.push("verification:missing_tasks");
+    for (const tid of new Set([...impl, ...verify])) taskMissing(tid, missing);
     // Issues have their own reproduction/readback receipt, not merely a capability's pass.
     for (const tid of verify) {
+      if (duplicateReceipts.has(`${id}/${tid}`))
+        missing.push(`receipt:${tid}:duplicate`);
       const r = receipts.get(`${id}/${tid}`);
       if (!r) {
         missing.push(`receipt:${tid}:missing`);
