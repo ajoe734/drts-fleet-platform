@@ -151,6 +151,7 @@ from control_plane.infra.artifact_retention import (
     prune_stale_releases,
 )
 from control_plane.infra.worktree_maintenance import (
+    _diagnostic as _worktree_diagnostic,
     _disk_guard_path,
     _disk_guard_should_cleanup,
     _prune_worktree_archive,
@@ -1621,7 +1622,15 @@ def attach_workspace_metadata(
     marker = "\n\nSupervisor-assigned workspace:"
     marker_index = request.message.find(marker)
     base_message = request.message[:marker_index] if marker_index != -1 else request.message
-    request.message = base_message.rstrip() + notice + acceptance_review_notice
+    # Adapters write the prompt as UTF-8 and hash it for the activity log.
+    # Keep the actual cwd in metadata, argv and the environment byte-exact.
+    display_notice = _worktree_diagnostic(notice)
+    if display_notice != notice:
+        display_notice += (
+            "- The workspace path above contains escaped bytes. Use the assigned cwd "
+            "or \"$ORCH_WORKSPACE_ROOT\" for filesystem operations.\n"
+        )
+    request.message = base_message.rstrip() + display_notice + acceptance_review_notice
 
 
 def summarize_runtime(state: dict[str, Any], approval_state: dict[str, Any]) -> dict[str, Any]:

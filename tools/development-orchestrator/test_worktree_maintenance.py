@@ -15,7 +15,7 @@ from unittest import mock
 
 import watch_events
 from adapters import codex
-from control_plane.infra import worktree_maintenance
+from control_plane.infra import runtime_repo, worktree_maintenance
 from control_plane.runtime import supervisor_runtime as supervisor
 from control_plane.tests.test_supervisor_tick import recording_ports
 from control_plane.usecases.supervisor_tick import SupervisorTickOptions, SupervisorTickRunner
@@ -541,6 +541,40 @@ class DiskGuardTests(unittest.TestCase):
         self.assertEqual(started["worker_run_id"], record["run_id"])
         self.assertIn(str(workspace), started["command_summary"]["args_preview"])
         return state
+
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued names")
+    def test_workspace_snapshot_round_trips_bytes_and_literal_escape_through_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            config = self._repo_config(repo)
+            config["paths"]["event_queue"] = str(repo / "queue.jsonl")
+            workers = {}
+            paths = {"bytes": repo / os.fsdecode(b"owner-\xff"), "literal": repo / r"owner-\udcff"}
+            for run_id, path in paths.items():
+                path.mkdir()
+                request = supervisor.DeliveryRequest(
+                    "codex", "codex", "codex", "wake", "ISOLATED-NEXT", "owned_ready_dispatch",
+                    metadata={"mode": "execution"},
+                )
+                supervisor.attach_workspace_metadata(
+                    config, request, path, "codex/isolated-next", "dev", "existing_worktree",
+                )
+                request.message.encode("utf-8")
+                workers[run_id] = {
+                    "status": "running", "workspace_root": str(path),
+                    "request_snapshot": supervisor.request_snapshot(request),
+                }
+            supervisor.save_runtime_state(config, {"workers": workers})
+            restored = runtime_repo.load_runtime_state(config)
+            self.assertEqual(worktree_maintenance.active_worker_workspace_roots(restored), set(map(str, paths.values())))
+            # The watcher also reads and rewrites this document independently of dispatch.
+            runtime_repo.save_runtime_state(config, restored)
+            saved = json.loads(Path(config["paths"]["state_file"]).read_text(encoding="utf-8"))
+            for run_id, path in paths.items():
+                worker = saved["workers"][run_id]
+                self.assertEqual(worker["workspace_root"], str(path))
+                retry = supervisor.request_from_snapshot(worker["request_snapshot"])
+                self.assertEqual(os.fsencode(retry.metadata["workspace_root"]), os.fsencode(path))
 
     @unittest.skipUnless(os.name == "posix", "requires byte-valued names")
     def test_literal_registrations_survive_both_sweeps_and_worker_delivery(self) -> None:
