@@ -212,7 +212,7 @@ describe("R03 F13 formal conversational bridge with real Google mapping", () => 
       outcome: "ok",
       data: { operational_status: "eligible", unresolved_constraints: [] },
     });
-    expect(options[0]).not.toHaveProperty("accessible");
+    expect(options[0]!.accessible).toBeUndefined();
     const saved = await repository.findLocationTaskByRef(
       String(found.data.location_task_ref),
     );

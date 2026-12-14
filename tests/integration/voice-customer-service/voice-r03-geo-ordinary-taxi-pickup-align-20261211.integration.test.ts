@@ -1,26 +1,30 @@
 /**
  * R03 F13: real caller -> geo -> proposal -> confirmation -> committed order.
  * Uses dbqa-v0147's isolated-database/migration recipe, never DATABASE_URL.
- * Only the external GeoProvider and unused telephony/vehicle boundaries are
- * replaced. No location rows, proposals, confirmation tickets, qualifications,
+ * Only external geo, media/telephony, worker transport and vehicle boundaries
+ * are replaced. No location rows, proposals, confirmation tickets, qualifications,
  * ownership grants or successful receipts are seeded. Session/route/scope rows
  * represent gateway admission; playback completion uses the real media callback.
  *
  * A missing UV_BOOKING_TEST_DATABASE_URL skips locally, which is NOT PG evidence.
  * Hosted execution/no-skip enforcement belongs to VOICE-R03-PG-REGRESSION-CI-GATE.
- * Readback/eligible-ref assertions intentionally retain the requirements of
- * GEO-PORTS-WIRING / QUALIFICATION-REQUALIFY; do not weaken them to pass old ports.
  */
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import type {
-  GeocodeCandidate,
-  VoiceAgentToolCall,
-  VoiceLocationClues,
-  VoiceToolExecutionResult,
+import {
+  voiceToolExecutionRequestSchema,
+  type GeocodeCandidate,
+  type VoiceAgentToolCall,
+  type VoiceLocationClues,
+  type VoiceToolExecutionResult,
 } from "@drts/contracts";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  createR03Bridge,
+  transmitReadback,
+} from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
+import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispatch-events.service";
 import { AuditLogRepository } from "../../../apps/api/src/modules/audit-notification/audit-log.repository";
@@ -117,6 +121,7 @@ describe.skipIf(!connectionString)(
       connect: () => pool.connect(),
     } as unknown as DatabaseService;
     const repository = new VoiceBookingRepository(database);
+    const authorization = new VoiceBookingAuthorizationService(repository);
     const sessionRepository = new VoiceSessionRepository(database);
     const orders = new OwnedMobilityRepository(database);
     const audit = new AuditNotificationService(new AuditLogRepository());
@@ -146,6 +151,19 @@ describe.skipIf(!connectionString)(
     );
 
     beforeAll(async () => {
+      products.createServiceProduct({
+        serviceProductType: "taxi_realtime",
+        displayName: "一般計程車",
+        timing: "realtime",
+        active: true,
+        defaultBillingMode: "meter",
+      });
+      products.upsertRuntimeProfilePolicy({
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_realtime",
+        active: true,
+        effectiveFrom: "2026-01-01T00:00:00.000Z",
+      });
       await admin.query(`CREATE DATABASE ${databaseName}`);
       created = true;
       const url = new URL(connectionString!);
@@ -233,7 +251,7 @@ describe.skipIf(!connectionString)(
         search: async (command) => ({
           provider: "google",
           query: command.q,
-          candidates: command.q === "目的地" ? [dropoff] : candidates,
+          candidates: command.q.includes("目的地") ? [dropoff] : candidates,
           degraded: false,
           generatedAt: new Date().toISOString(),
         }),
@@ -347,11 +365,14 @@ describe.skipIf(!connectionString)(
             providerResponseId: randomUUID(),
             providerCallId: callId,
             executionRef: randomUUID(),
-            sourceUtteranceRefs: [`utt_${randomUUID()}`],
+            sourceUtteranceRefs: [],
             inputEpoch: session.inputEpoch,
-            lastProcessedInputSequence: 2,
+            lastProcessedInputSequence: session.lastAppliedControlSequence,
           },
-          authorizedOrderIds: [],
+          authorizedOrderIds: await authorization.listAuthorizedOrderIds(
+            sid,
+            scopeId,
+          ),
           verifiedCallScope: {
             lineBindingId: lineId,
             resourceScope: { brandId, runtimeMapping },
@@ -415,16 +436,101 @@ describe.skipIf(!connectionString)(
           },
         });
       }
-      return {
-        sid,
-        ports,
-        context,
-        confirmation,
-        execute,
-        search,
-        select,
-        prepare,
-      };
+      // The native player receives the actual stored proposal. Its completion
+      // callback arms that ticket, and only post-playback inbound caller audio
+      // can supply the trusted evidence for the subsequent confirmation.
+      async function confirm(proposalRef: string) {
+        const response = {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: proposalRef, decision: "confirm" },
+        } as const;
+        let playedText: string | undefined;
+        let premature: VoiceToolExecutionResult | undefined;
+        let ordersBeforePlayback: number | undefined;
+        const bridge = createR03Bridge(
+          sid,
+          {
+            getSession: async () => {
+              const row = (await repository.findSessionById(sid))!;
+              return {
+                session: {
+                  voiceSessionId: row.voiceSessionId,
+                  resourceScopeId: row.resourceScopeId,
+                  routeProfileVersion: row.routeProfileVersion,
+                  leaseEpoch: row.leaseEpoch,
+                  sessionVersion: row.sessionVersion,
+                  inputEpoch: row.inputEpoch,
+                  lastAppliedControlSequence: row.lastAppliedControlSequence,
+                },
+              };
+            },
+            issueCapability: async () => ({
+              token: "external-worker",
+              tokenType: "Bearer",
+              expiresIn: 300,
+              claims: (await context()).claims,
+            }),
+            executeToolCall: async (_sid, _token, raw, signal) => {
+              const request = voiceToolExecutionRequestSchema.parse(raw);
+              return ports.executeToolCall(request.toolCall, {
+                ...(await context()),
+                trustedContext: request.trustedContext,
+                signal: signal ?? AbortSignal.timeout(10000),
+              });
+            },
+            markConfirmationReadbackCompleted: async (
+              _sid,
+              _token,
+              id,
+              meta,
+            ) => ({
+              confirmationId: id,
+              ...meta,
+              armed: await confirmation.markProposalReadbackCompleted({
+                voiceSessionId: sid,
+                confirmationId: id,
+                ...meta,
+              }),
+            }),
+          },
+          async ({ text }, signal, transmitted) => {
+            playedText = text;
+            premature = await execute(response);
+            ordersBeforePlayback = (
+              await pool.query(
+                "SELECT count(*)::int AS n FROM ops.phase1_owned_orders WHERE call_id=$1",
+                [callId],
+              )
+            ).rows[0].n;
+            transmitReadback(transmitted);
+            return !signal.aborted;
+          },
+        );
+        try {
+          const presented = await bridge.tool({
+            name: "present_confirmation",
+            args: { proposal_ref: proposalRef },
+          });
+          expect(presented.outcome).toBe("ok");
+          await bridge.played(1);
+          expect(bridge.events[0]?.event_type).toBe(
+            "confirmation_readback_completed",
+          );
+          expect(premature).toMatchObject({
+            outcome: "rejected",
+            error_code: "CONFIRMATION_NOT_ARMED",
+          });
+          expect(ordersBeforePlayback).toBe(0);
+          expect(playedText).toBe(presented.data.authoritative_readback);
+          bridge.speech();
+          bridge.silence();
+          const confirmed = await bridge.tool(response);
+          return { presented, playedText, confirmed };
+        } finally {
+          bridge.close();
+        }
+      }
+      return { sid, execute, search, select, prepare, confirm };
     }
 
     it.each([
@@ -477,9 +583,10 @@ describe.skipIf(!connectionString)(
         });
         expect(saved?.resolvedLocation?.entranceId).toBeNull();
         const destination = await f.select(
-          await f.search("dropoff"),
+          await f.search("dropoff", { entrance_description: "東側大門" }),
           "dropoff",
         );
+        expect(destination.data.operational_status).toBe("eligible");
         const prepared = await f.prepare(
           String(selected.data!.location_ref),
           String(destination.data!.location_ref),
@@ -491,49 +598,16 @@ describe.skipIf(!connectionString)(
         expect(
           (proposal!.payload.pickupLocation as { address: unknown }).address,
         ).toEqual(address);
-        const presented = await f.execute({
-          name: "present_confirmation",
-          args: { proposal_ref: proposalRef },
-        });
-        expect(presented.outcome).toBe("ok");
-        expect(presented.data!.authoritative_readback).toBe(
-          prepared.data!.authoritative_readback,
+        const { presented, playedText, confirmed } =
+          await f.confirm(proposalRef);
+        expect(playedText).toBe(prepared.data!.authoritative_readback);
+        expect(playedText).toContain(
+          `上車地點 ${candidate.address}（乘客描述：`,
         );
-        // Soft only to continue exercising the transaction, not to waive readback:
-        // a missing note still fails this test. Current ports need GEO-PORTS-WIRING.
-        expect
-          .soft(presented.data!.authoritative_readback)
-          .toContain("乘客描述");
-        for (const note of notes)
-          expect.soft(presented.data!.authoritative_readback).toContain(note);
-        const beforePlayback = await f.execute({
-          name: "respond_to_confirmation",
-          args: { proposal_ref: proposalRef, decision: "confirm" },
-        });
-        expect(beforePlayback).toMatchObject({
-          outcome: "rejected",
-          error_code: "CONFIRMATION_NOT_ARMED",
-        });
-        expect(
-          (
-            await pool.query(
-              "SELECT count(*)::int AS n FROM ops.phase1_owned_orders WHERE call_id = (SELECT call_id FROM voice.session WHERE voice_session_id=$1)",
-              [f.sid],
-            )
-          ).rows[0].n,
-        ).toBe(0);
-        expect(
-          await f.confirmation.markProposalReadbackCompleted({
-            voiceSessionId: f.sid,
-            confirmationId: String(presented.data!.confirmation_id),
-            playbackSequence: 1,
-            playbackGeneration: 1,
-          }),
-        ).toBe(true);
-        const confirmed = await f.execute({
-          name: "respond_to_confirmation",
-          args: { proposal_ref: proposalRef, decision: "confirm" },
-        });
+        for (const note of notes) expect(playedText).toContain(note);
+        expect(playedText).toContain(
+          `下車地點 ${dropoff.address}（乘客描述：東側大門）`,
+        );
         expect(confirmed).toMatchObject({
           outcome: "ok",
           data: { receipt_status: "succeeded" },
@@ -543,6 +617,14 @@ describe.skipIf(!connectionString)(
         );
         expect(order?.pickup).toEqual(address);
         expect(order?.bookingQualification?.pickup.address).toEqual(address);
+        expect(order?.dropoff).toMatchObject({
+          address: `${dropoff.address}（乘客描述：東側大門）`,
+          normalizedAddress: dropoff.address,
+          ...dropoff.location,
+        });
+        expect(order?.bookingQualification?.dropoff.address).toEqual(
+          order?.dropoff,
+        );
         expect(order?.bookingQualification?.serviceArea.decision).toBe(
           "serviceable",
         );
@@ -576,6 +658,18 @@ describe.skipIf(!connectionString)(
             )
           ).rows,
         ).toEqual([{ status: "succeeded" }]);
+        expect(
+          await f.execute({
+            name: "get_booking",
+            args: { booking_ref: order!.orderId },
+          }),
+        ).toMatchObject({
+          outcome: "ok",
+          data: {
+            pickup_address: order!.pickup.address,
+            dropoff_address: order!.dropoff.address,
+          },
+        });
         const stranger = await fixture();
         const denied = await stranger.execute({
           name: "get_booking",
@@ -718,25 +812,8 @@ describe.skipIf(!connectionString)(
       );
       expect(prepared.outcome).toBe("ok");
       const proposalRef = String(prepared.data!.proposal_ref);
-      const presented = await f.execute({
-        name: "present_confirmation",
-        args: { proposal_ref: proposalRef },
-      });
-      expect(presented.outcome).toBe("ok");
-      expect(
-        await f.confirmation.markProposalReadbackCompleted({
-          voiceSessionId: f.sid,
-          confirmationId: String(presented.data!.confirmation_id),
-          playbackSequence: 1,
-          playbackGeneration: 1,
-        }),
-      ).toBe(true);
-      expect(
-        await f.execute({
-          name: "respond_to_confirmation",
-          args: { proposal_ref: proposalRef, decision: "confirm" },
-        }),
-      ).toMatchObject({
+      const { confirmed } = await f.confirm(proposalRef);
+      expect(confirmed).toMatchObject({
         outcome: "rejected",
         error_code: "PICKUP_NOT_SERVICEABLE",
       });
