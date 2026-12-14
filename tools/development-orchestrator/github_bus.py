@@ -1142,6 +1142,32 @@ def _has_active_worker(runtime_state: dict[str, Any], task_id: str) -> bool:
                for w in runtime_state.get("workers", {}).values())
 
 
+def _retry_has_local_work(config: dict[str, Any], task: dict[str, Any]) -> bool:
+    """A published head can lag an owner checkpoint or a dirty task worktree."""
+    if not config.get("paths", {}).get("status_file"):
+        return False
+    root = config_path(config, "status_file").parent
+    ref = f"refs/heads/{task['candidate_branch']}"
+    try:
+        # Query the registered worktree for this branch only. A released
+        # worktree can still have an unpublished local tip. Keep paths as bytes.
+        result = subprocess.check_output(
+            ["git", "for-each-ref", "--format=%(refname)%00%(objectname)%00%(worktreepath)", ref],
+            cwd=root, stderr=subprocess.PIPE, timeout=5,
+        )
+        if not result.startswith(ref.encode() + b"\0"):
+            return False
+        _, tip, workspace = result.removesuffix(b"\n").split(b"\0", 2)
+        if tip != task["candidate_sha"].encode():
+            return True
+        return bool(workspace and subprocess.check_output(
+            ["git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=normal"],
+            cwd=workspace, stderr=subprocess.PIPE, timeout=5,
+        ))
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
 def reconcile_candidate_lifecycle(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -1259,7 +1285,8 @@ def reconcile_candidate_lifecycle(
         if task.get("candidate_generation"):
             env["OBSERVED_CANDIDATE_GENERATION"] = task["candidate_generation"]
         if retry:
-            if retry_snapshot != claim_snapshot(task) or _has_active_worker(runtime_state, task["id"]):
+            if (_retry_has_local_work(config, task) or retry_snapshot != claim_snapshot(task)
+                    or _has_active_worker(runtime_state, task["id"])):
                 continue
             env["OBSERVED_RETRY_SNAPSHOT"] = retry_snapshot
             env["CI_RUN_URL"] = recovery_url

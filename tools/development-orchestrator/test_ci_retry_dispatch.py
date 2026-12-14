@@ -72,10 +72,12 @@ class RetryDispatchTest(unittest.TestCase):
         def git(*args):
             return subprocess.check_output(["git", *args], cwd=root, text=True, timeout=10).strip()
 
-        git("init", "-q", "-b", "feature")
+        git("init", "-q", "-b", "dev")
         git("-c", "user.name=Owner", "-c", "user.email=owner@example.org",
             "commit", "-q", "--allow-empty", "-m", "Candidate")
         sha = git("rev-parse", "HEAD")
+        owner = root / "owner"
+        git("worktree", "add", "-q", "-b", "feature", str(owner))
         self.observation["headRefOid"] = self.run["head_sha"] = sha
 
         def read():
@@ -117,6 +119,11 @@ class RetryDispatchTest(unittest.TestCase):
         execute("start", "Check existing retry", actor="Codex", run_id="follow-up")
         execute("progress", "Await existing checks", actor="Codex", run_id="follow-up")
         self.assertEqual(read()["candidate_review_handoff"], original["candidate_review_handoff"])
+        # The remote head alone cannot rule out local owner work.
+        pending = owner / "repair"
+        pending.write_text("unpublished")
+        self.assertFalse(poll())
+        pending.unlink()
         self.assertTrue(poll())
         task = read()
         self.assertEqual((task["status"], task["ci_status"], task["reviewed_sha"]), ("integrating", "success", sha))
@@ -128,6 +135,13 @@ class RetryDispatchTest(unittest.TestCase):
         events = [json.loads(line)["type"] for line in (root / "ai-activity-log.jsonl").read_text().splitlines()]
         self.assertEqual(events.count("candidate_handoff"), 1)
         self.assertEqual(events.count("candidate_approved"), 1)
+
+        with mock.patch.dict(self.run, conclusion="failure"), mock.patch.dict(self.check, conclusion="FAILURE"):
+            self.assertTrue(poll())
+        git("-C", str(owner), "-c", "user.name=Owner", "-c", "user.email=owner@example.org",
+            "commit", "-q", "--allow-empty", "-m", "Unpushed checkpoint")
+        self.assertFalse(poll())
+        self.assertEqual(read()["status"], "in_progress")
 
     def test_unreviewed_retry_requires_independent_review(self):
         self.apply(self.reconcile())
