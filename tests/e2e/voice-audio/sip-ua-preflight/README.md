@@ -152,12 +152,13 @@ timeout 15s node "$d/no-return-evidence.mjs" "$run_dir" "$VOICE_SPIKE_CANDIDATE_
 - 依 `caller.configure` 的 noVad 和 20 ms 送音時鐘，本離線檢查要求至少 350 包且首尾跨度至少 6.9 秒。各向 RTP 只接受單一 SSRC、PT 0、160 bytes、無擴充標頭，序號連續且時間戳步距 160，允許回繞。回程可無 RTP，若有則每個 PCMU 樣本解碼後須為零。序號核對能發現串流內缺包，無法單憑封包缺席證明對端的發送意圖，故同時要求 runner 保留實際參數。
 - RTCP 可缺席。若在 SDP 兩端 RTP 埠各加一的流向看到 RTCP，逐段核對版本、長度與 SSRC。受控格式限無 padding 的 SR、RR、隨附的 SDES 及 BYE，每端只有一個來源。PBX 沒送 RTP 時仍可用固定 SSRC 回報 caller 的接收狀況。每份 SR 或 RR 至多一個接收區塊。只有 caller 尚未收到回程 RTP 時可用 24 bytes 全零的空區塊。其餘區塊須指向已擷取的對向 RTP，區間與累計遺失都為零，延伸最高序號在當時已見的範圍內。
 - SR 的送包數不得超過當時同向的擷取量，payload 位元組數須為送包數乘 160。送包數與延伸最高序號均不得倒退。固定版 caller 只在新增發送後組 SR。RTCP BYE 必須結束該 datagram，此後同端不能再送 RTP。只允許 caller 停流和銷毀串流時的兩份一致結束報告，第二份必須是 RR、相同 SDES 與 BYE。詳細條件見下方 PJSUA2 對照。
+- SR、RR 接收區塊的 LSR 和 DLSR 同為零時，可不引用任何 SR。若有引用，LSR 須等於先前擷取的對端 SR 的 NTP 中間 32 位。DLSR 是收到該 SR 後經過的時間，以 1/65536 秒計。上限取兩包的擷取時差加 20 ms，向上取整至下一個計時單位。即使兩份結束報告彼此一致，也逐份核對來源和時差。
 
 ### DEV-3 離線重跑
 
-下列 [71 項 Node 單測](./no-return-evidence.test.mjs) 只在臨時目錄合成封包、WAV、日誌與 runner 數值，
+下列 [84 項 Node 單測](./no-return-evidence.test.mjs) 只在臨時目錄合成封包、WAV、日誌與 runner 數值，
 實際呼叫驗證函式與 CLI。套件欄位在此是測試資料，沒有解包或載入。
-[根層入口](./no-return-evidence.node.test.ts) 逐項核對 TAP，要求 71 項全過，拒絕缺項、取消、跳過與待辦。
+[根層入口](./no-return-evidence.node.test.ts) 逐項核對 TAP，要求 84 項全過，拒絕缺項、取消、跳過與待辦。
 單次 CLI 測試限 3 秒，整組 Node 子程序限 30 秒，外層 Vitest 案例限 35 秒。
 
 ```bash
@@ -219,7 +220,8 @@ timeout 30s python3 tools/ci/git/check_canonical_consistency.py --ci --base orig
     "6ae969fab9c939ed9ad2ea838f5c24e9643ce4d3 f106a0ce8d06984c31c0cc0fc13c4673a1512f15" \
     "7760ee1703c7f5843b94371c59e7974a6411ef73 26b5d2c994665f592a9e55e0f9c58053f9995465" \
     "ff470006bb45c8103b9f732fbf97df666e53145b 3afe6bdc23d3bb11927c89507ee6f514dc53134d" \
-    "bd616541e6950a95c71fe0af382f4799ddfca13a 3292f76df9bef20b104a2a64e920a3a03679a38a"; do
+    "bd616541e6950a95c71fe0af382f4799ddfca13a 3292f76df9bef20b104a2a64e920a3a03679a38a" \
+    "fb988e3ad56744bcc8b04d87241d70c3f2dd7027 6e536293a1364344c907c61910f87c98b76bd22d"; do
     read -r suite previous <<<"$pair"
     git show "$suite:$d/no-return-evidence.test.mjs" >"$probe/no-return-evidence.test.mjs"
     for ref in "$previous" HEAD; do
@@ -350,3 +352,26 @@ SHA-256 `04b2eb1f0f01aa0ad1945b167171843448a51aa6b7c3e806496d434f13a112b7` 與 [
 - `verified/checks.txt` 記錄上方限時命令。專測 71/71、語音 263/263、根層單入口 1/1、雙入口 2/2、六檔合跑 338/338，均退出 0，零跳過。列檔 1257，語音 7，本入口 1。hosted PG 只列檔。
 - 兩入口及根層型別、ESLint、Prettier、差異、提交格式和文件一致性檢查均退出 0。`verified/dependencies.before`、`verified/dependencies.after` 與首次檢查前的原依賴連結一致。交接候選僅再補本文件，另見 `candidate-checks.txt`。
 - 同版獨審交 Codex2，CI 與 dev 合併待 GitHub bus 收錄。未修改 #3850，`VOICE-E2E-SIP-UA-SPIKE-001` 接回時仍須替換 `run-hosted.sh` 第 80–88 行，保留 baseline 和 ingress 核對，獨審確認舊捷徑消失。隔離 runner、私有擷取、三種 UA 比較、選型凍結及實際媒體驗收留原卡。未執行 hosted，live D2 0。
+
+#### Codex2 複審後的 RTCP 來源與時差核對
+
+[#3930](https://github.com/ajoe734/drts-fleet-platform/pull/3930) 退修版 `6e536293a1364344c907c61910f87c98b76bd22d`，審查 generation `38486a3b0b1549d2b2d7529a78ff2a77`。
+[#3850 的擷取範圍](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/run-hosted.sh#L48-L77) 涵蓋通話前到清場後的兩向 RTCP。
+依[鎖檔](../../../../operations/verification/voice-pbx-release-build/inputs.lock.json) 核對 pjproject 2.17 和 Asterisk 22.12.0 原包 SHA-256。
+`pjmedia/src/pjmedia/rtcp.c:572–583,1040–1067` 和 `res/res_rtp_asterisk.c:7138–7140,4934–4938,4957–4958` 均記錄收到的 SR 與接收時間。
+若 SR 的 NTP 中間 32 位恰為零，pjmedia 清零兩欄。Asterisk 仍可填入非零延遲，此時也須找得到該 SR。
+
+`dd6faad74f6fba988d7e44219338e37599755fd1` 的 `verifyTrace` 依擷取順序將時間經 `rtcp` 傳給 `rtcpReport`。
+每端固定一個 SSRC，各自按 NTP 中間 32 位記錄 SR 時間，包含無接收區塊或有合法空區塊的 SR。
+接收端可能稍晚才處理封包，因此只檢查 DLSR 上限。離線容差採 `caller.py:102,120` 的一個 20 ms 輪詢週期，另容許計時量化。
+沒有 RTCP 或未引用 SR 時，無法由這兩欄推論有無遺失未被引用的報告。
+
+| 合成 PCAP 與觸發情境                                    | 退修版 → 修正版的正式 CLI 結果                                                                                                       |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| 無回程 RTP，5010 ms 的 PBX RR 引用 5000 ms 的 caller SR | 358 包維持退出 0。刪除被引用的 SR、只在 5011 ms 補入、改錯 LSR 或把 10 ms 延遲改成 60.01 秒，均由 0 變 1。                           |
+| 靜音回程，兩份 caller RR 或結束 SR 加 RR 引用 PBX SR    | 709 包、延遲由 2041 增至 2042 ms 維持退出 0。移除唯一 PBX SR 後，即使兩份報告相符，兩案均由 0 變 1。                                 |
+| 兩向 SR 自帶接收區塊                                    | 同端 SR 時戳相同、對端只有不同或稍後的 SR、任一結束報告延遲過長，均由 0 變 1。來源吻合、零延遲或合理量化、序號及時間戳回繞仍可通過。 |
+
+上述兩份缺包樣本的 SHA-256 分別為 `799689d6e5e7b7357172f59bb879db30e7b5b4af6b17310881c7a5677c36b544`（357 包）及
+`b9bc686caeff5964961053170183444e8521d22207ffe003ec30c83c7eaeae16`（708 包，兩份 RR）。
+每案以 `fixture.capture` 重算 PCAP、擷取計數和雜湊。上方固定測試 `fb988e3ad` 在退修版為 72/84，退出 1。修正後 84/84，退出 0。
