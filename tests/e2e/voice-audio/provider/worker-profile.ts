@@ -4,7 +4,8 @@
  * `scopeShape`) against what the real worker's own production resolvers
  * would currently compute from an explicitly supplied, synthetic
  * `NodeJS.ProcessEnv` -- never `process.env`, never a secret, never a live
- * session.
+ * session. Based on `origin/dev` at `9a6cd0688` (which includes `f6e880478`,
+ * VOICE-E2E-LIVE-PROVIDER-001-DEV, PR #3893).
  *
  * `./preflight.mjs` only compares the *proposed* plan to an independently
  * pinned *approved* plan; neither side of that comparison ever calls the
@@ -24,6 +25,13 @@
  * - `createRuntimeHostedNativeVoiceAccess` (same module) -- the separate
  *   `VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED` gate that can leave the native
  *   route "enabled" while still refusing to ever dial out.
+ * - `composeNativeVoiceDuplexSessionFactory` (same module) -- the exact
+ *   factory builder `server.ts`'s `main()` also calls once `hostedAccess` is
+ *   configured; building it (never invoking the function it returns) is
+ *   what actually validates a Vertex target's `PROJECT_ID`/`VERTEX_LOCATION`/
+ *   `MODEL_ID` format, so this module calls it the same way to catch the
+ *   same fail-closed path `server.ts` hits, instead of declaring hosted
+ *   transport "configured" on credential presence alone.
  * - `DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE` (`../../../../apps/
  *   voice-media-worker/src/providers/native-voice/
  *   openai-realtime-duplex-session.ts`) -- the fixed OpenAI model/protocol
@@ -32,9 +40,29 @@
  * No new provider-selection logic is added here: every field below is read
  * straight off the return value of one of those functions, called with the
  * caller's own synthetic `env`. This module never reads `process.env`,
- * performs no I/O, dials no provider, and never builds or returns anything
- * containing a credential, token, or raw environment value -- only the enum
- * values, fixed model/protocol literals and booleans those resolvers return.
+ * performs no I/O, dials no provider, and never constructs (let alone
+ * invokes) a live transport, session, or socket.
+ *
+ * ## No raw environment values ever leave this module
+ *
+ * `resolveGeminiLiveVertexConfig(env)` returns whatever
+ * `VOICE_NATIVE_GEMINI_MODEL_ID`/`VOICE_NATIVE_GEMINI_LOCATION` were set to,
+ * completely unvalidated -- if a run's environment were ever misconfigured
+ * to carry a credential-shaped or otherwise identifiable string in one of
+ * those variables, naively returning that value here would leak it into
+ * this module's output. So `ResolvedWorkerProfile` never stores those raw
+ * strings in a plain, JSON-serializable property at all: `matchesModel` /
+ * `matchesRegion` / `matchesProtocol` are closures that capture the
+ * resolved value and expose only a boolean comparison against a caller-
+ * supplied approved value. A function value is silently dropped by
+ * `JSON.stringify` (and by any structured-clone/log pipeline that only
+ * serializes plain data), so there is no property for a raw env string to
+ * occupy in the first place -- this is a structural guarantee, not just a
+ * coding convention. `WorkerProfileFieldResult`'s `"mismatch"` variant
+ * likewise carries no value at all, only the fixed `status` tag; the
+ * specific field that disagreed is still visible via
+ * `WorkerProfileConsistencyResult.reason` (a fixed `"<field>_mismatch"` /
+ * `"<field>_unconfirmed"` code), never the values themselves.
  *
  * ## Usage (original card: before billing, before a SIP call, before
  * `main()`)
@@ -54,12 +82,32 @@
  * every other precheck input -- never a value trusted from the proposed
  * request itself.
  *
- * `result.consistent` is `true` only when every field matches AND the
- * native route AND hosted transport are both actually enabled under that
- * env. **Neither `result.consistent` nor any individual field's `"match"`
- * status is live authorization, a budget reservation, or evidence** -- same
- * posture as `preflightProvider`'s `liveAuthorized: false`. A passing result
- * only means this specific drift class is absent; it says nothing about
+ * To run the already-merged `./preflight.mjs` plan check and this worker-
+ * profile drift check together in one call, use
+ * `checkPreflightAndWorkerProfile`, which dynamically (and lazily) imports
+ * `./preflight.mjs`'s own `preflightProvider` -- that module stays plain
+ * JavaScript (no `allowJs` needed for this TypeScript project) and this
+ * module never duplicates any of its request/receipt/budget validation:
+ *
+ * ```ts
+ * import { checkPreflightAndWorkerProfile } from "./worker-profile";
+ *
+ * const result = await checkPreflightAndWorkerProfile(
+ *   request,
+ *   controller,
+ *   approvedScope,
+ *   intendedEnv,
+ * );
+ * if (!result.ok) throw new Error(result.workerProfile.reason ?? result.preflight.reason ?? "rejected");
+ * ```
+ *
+ * `result.consistent` (and `checkPreflightAndWorkerProfile`'s `result.ok`)
+ * is `true` only when every confirmable field matches AND the native route
+ * AND hosted transport are both actually enabled under that env. **Neither
+ * of those, nor any individual field's `"match"` status, is live
+ * authorization, a budget reservation, or evidence** -- same posture as
+ * `preflightProvider`'s `liveAuthorized: false`. A passing result only
+ * means this specific drift class is absent; it says nothing about
  * SIP/Asterisk/RTP reachability, model tool-call behavior, or cost, which
  * remain the original card's own acceptance.
  *
@@ -85,6 +133,7 @@
  * `consistent` is `false` whenever any field is `"unconfirmed"`.
  */
 import {
+  composeNativeVoiceDuplexSessionFactory,
   createRuntimeHostedNativeVoiceAccess,
   resolveConfiguredNativeVoiceProvider,
   resolveGeminiLiveVertexConfig,
@@ -93,34 +142,61 @@ import {
 import { DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE } from "../../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
 import { composeNativeVoiceRoute } from "../../../../apps/voice-media-worker/src/server/native-voice-route";
 
+/** Compares a caller-supplied approved value against a value this module
+ * resolved internally, without ever exposing that resolved value. */
+type FieldMatcher = (approvedValue: string) => boolean;
+
 export interface ResolvedWorkerProfile {
   readonly routeEnabled: boolean;
   /** Static reason string from `composeNativeVoiceRoute`; `undefined` when enabled. */
   readonly routeDisabledReason: string | undefined;
+  /** `false` when the hosted-transport gate is off, credentials are absent,
+   * OR (see module doc) the resolved Vertex target's `PROJECT_ID`/
+   * `VERTEX_LOCATION`/`MODEL_ID` fails the same format check
+   * `composeNativeVoiceDuplexSessionFactory` enforces in `server.ts`. */
   readonly hostedTransportConfigured: boolean;
   readonly provider: NativeVoiceProviderKind | undefined;
-  readonly model: string | undefined;
-  readonly region: string | undefined;
-  readonly protocol: string | undefined;
+  readonly matchesModel: FieldMatcher | undefined;
+  readonly matchesRegion: FieldMatcher | undefined;
+  readonly matchesProtocol: FieldMatcher | undefined;
 }
 
 /**
  * Resolves what the real worker would compose for native voice given
  * `env`, by calling the same production functions `server.ts` calls at
  * `main()` time. Pure and synchronous: no network, no file I/O, no process
- * environment read other than the `env` passed in.
+ * environment read other than the `env` passed in, and no live transport,
+ * session, or socket is ever constructed -- only the inert factory builder
+ * `server.ts` itself calls to validate a hosted Vertex target's shape.
  */
 export function resolveWorkerProfile(
   env: NodeJS.ProcessEnv,
 ): ResolvedWorkerProfile {
   const routeDecision = composeNativeVoiceRoute(env);
-  const hostedTransportConfigured =
-    createRuntimeHostedNativeVoiceAccess(env, new AbortController().signal) !==
-    undefined;
-  const provider = resolveConfiguredNativeVoiceProvider(env);
   const routeDisabledReason = routeDecision.enabled
     ? undefined
     : routeDecision.reason;
+  const hostedAccess = createRuntimeHostedNativeVoiceAccess(
+    env,
+    new AbortController().signal,
+  );
+  const provider = resolveConfiguredNativeVoiceProvider(env);
+
+  // server.ts's main() also calls composeNativeVoiceDuplexSessionFactory
+  // once hostedAccess is configured; that synchronously builds (but never
+  // invokes) the real transport factory and throws on a malformed Vertex
+  // target. Replicate that exact fail-closed gate instead of treating
+  // credential presence alone as "hosted transport configured".
+  let hostedTransportConfigured = hostedAccess !== undefined;
+  if (hostedAccess !== undefined) {
+    try {
+      composeNativeVoiceDuplexSessionFactory({ env, hostedAccess });
+    } catch {
+      // Fixed, non-sensitive downgrade -- never reflect the exception
+      // message or any raw env value here.
+      hostedTransportConfigured = false;
+    }
+  }
 
   if (provider === "gemini_live") {
     const geminiConfig = resolveGeminiLiveVertexConfig(env);
@@ -129,9 +205,10 @@ export function resolveWorkerProfile(
       routeDisabledReason,
       hostedTransportConfigured,
       provider,
-      model: geminiConfig.modelId,
-      region: geminiConfig.location,
-      protocol: undefined,
+      matchesModel: (approvedModel) => geminiConfig.modelId === approvedModel,
+      matchesRegion: (approvedRegion) =>
+        geminiConfig.location === approvedRegion,
+      matchesProtocol: undefined, // unconfirmable -- see module doc
     };
   }
 
@@ -141,9 +218,12 @@ export function resolveWorkerProfile(
       routeDisabledReason,
       hostedTransportConfigured,
       provider,
-      model: DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE.modelId,
-      region: undefined,
-      protocol: DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE.protocolVersion,
+      matchesModel: (approvedModel) =>
+        DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE.modelId === approvedModel,
+      matchesRegion: undefined, // unconfirmable -- see module doc
+      matchesProtocol: (approvedProtocol) =>
+        DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE.protocolVersion ===
+        approvedProtocol,
     };
   }
 
@@ -152,9 +232,9 @@ export function resolveWorkerProfile(
     routeDisabledReason,
     hostedTransportConfigured,
     provider: undefined,
-    model: undefined,
-    region: undefined,
-    protocol: undefined,
+    matchesModel: undefined,
+    matchesRegion: undefined,
+    matchesProtocol: undefined,
   };
 }
 
@@ -175,13 +255,12 @@ export type WorkerProfileFieldName =
   | "region"
   | "protocol";
 
+// No variant carries a value: a raw env string (model/region) must never be
+// able to reach this type, and the matching approved value is already known
+// to the caller, so there is nothing safe to add by echoing either side.
 export type WorkerProfileFieldResult =
   | { readonly status: "match" }
-  | {
-      readonly status: "mismatch";
-      readonly approved: string;
-      readonly resolved: string;
-    }
+  | { readonly status: "mismatch" }
   | { readonly status: "unconfirmed" };
 
 export interface WorkerProfileConsistencyResult {
@@ -198,24 +277,61 @@ export interface WorkerProfileConsistencyResult {
   readonly hostedTransportConfigured: boolean;
 }
 
-function compareRequiredField(
+const APPROVED_PROVIDER_KINDS: ReadonlySet<string> = new Set([
+  "openai_realtime",
+  "gemini_live",
+]);
+
+/** Fails closed on any approved scope whose fields are not exactly the
+ * shape this module requires -- including a loosely-typed JS caller passing
+ * a `provider` outside the real enum (e.g. the sentinel string `"none"`,
+ * which must never be treated as a legitimate approved value). */
+function isValidApprovedScope(approved: ApprovedLiveWorkerScope): boolean {
+  return (
+    APPROVED_PROVIDER_KINDS.has(approved?.provider) &&
+    typeof approved.model === "string" &&
+    approved.model.trim().length > 0 &&
+    typeof approved.region === "string" &&
+    approved.region.trim().length > 0 &&
+    typeof approved.protocol === "string" &&
+    approved.protocol.trim().length > 0
+  );
+}
+
+function compareProviderField(
   approvedValue: string,
-  resolvedValue: string | undefined,
+  resolvedValue: NativeVoiceProviderKind | undefined,
 ): WorkerProfileFieldResult {
-  const resolved = resolvedValue ?? "none";
-  return resolved === approvedValue
+  // No "resolvedValue ?? <sentinel string>" coercion: an unresolved
+  // provider must never be able to equal any caller-supplied approved
+  // string, no matter what that string is.
+  if (resolvedValue === undefined) return { status: "mismatch" };
+  return resolvedValue === approvedValue
     ? { status: "match" }
-    : { status: "mismatch", approved: approvedValue, resolved };
+    : { status: "mismatch" };
 }
 
 function compareConfirmableField(
   approvedValue: string,
-  resolvedValue: string | undefined,
+  matches: FieldMatcher | undefined,
 ): WorkerProfileFieldResult {
-  if (resolvedValue === undefined) return { status: "unconfirmed" };
-  return resolvedValue === approvedValue
-    ? { status: "match" }
-    : { status: "mismatch", approved: approvedValue, resolved: resolvedValue };
+  if (!matches) return { status: "unconfirmed" };
+  return matches(approvedValue) ? { status: "match" } : { status: "mismatch" };
+}
+
+function unconfirmedFields(): Record<
+  WorkerProfileFieldName,
+  WorkerProfileFieldResult
+> {
+  // A fresh object per call -- never a shared module-level singleton -- so
+  // nothing a caller does to one result's `fields` can ever leak into
+  // another call's result.
+  return {
+    provider: { status: "unconfirmed" },
+    model: { status: "unconfirmed" },
+    region: { status: "unconfirmed" },
+    protocol: { status: "unconfirmed" },
+  };
 }
 
 /**
@@ -227,11 +343,26 @@ export function compareWorkerProfileToApprovedScope(
   approved: ApprovedLiveWorkerScope,
   resolved: ResolvedWorkerProfile,
 ): WorkerProfileConsistencyResult {
+  if (!isValidApprovedScope(approved)) {
+    return {
+      consistent: false,
+      liveAuthorized: false,
+      reason: "invalid_approved_scope",
+      fields: unconfirmedFields(),
+      routeEnabled: resolved.routeEnabled,
+      routeDisabledReason: resolved.routeDisabledReason,
+      hostedTransportConfigured: resolved.hostedTransportConfigured,
+    };
+  }
+
   const fields: Record<WorkerProfileFieldName, WorkerProfileFieldResult> = {
-    provider: compareRequiredField(approved.provider, resolved.provider),
-    model: compareConfirmableField(approved.model, resolved.model),
-    region: compareConfirmableField(approved.region, resolved.region),
-    protocol: compareConfirmableField(approved.protocol, resolved.protocol),
+    provider: compareProviderField(approved.provider, resolved.provider),
+    model: compareConfirmableField(approved.model, resolved.matchesModel),
+    region: compareConfirmableField(approved.region, resolved.matchesRegion),
+    protocol: compareConfirmableField(
+      approved.protocol,
+      resolved.matchesProtocol,
+    ),
   };
 
   const mismatched = (
@@ -278,4 +409,77 @@ export function checkWorkerProfileConsistency(
     approved,
     resolveWorkerProfile(env),
   );
+}
+
+// `./preflight.mjs` is plain JavaScript on purpose (see its own doc) so the
+// root TS project's `allowJs: false` stays untouched. A typed dynamic
+// import -- matching tests/unit/agency-portal-business/
+// shared-agency-daily-dispatch.test.ts's own pattern -- lets this module
+// call the real, already-merged `preflightProvider` without re-implementing
+// any of its request/receipt/budget validation here.
+export type PreflightProviderResult =
+  | {
+      readonly ok: false;
+      readonly liveAuthorized: false;
+      readonly reason: string;
+    }
+  | {
+      readonly ok: true;
+      readonly liveAuthorized: false;
+      readonly reason: null;
+      readonly sessions: number;
+      readonly reservedUsdMicros: number;
+    };
+
+type PreflightProviderFn = (
+  request: unknown,
+  controller: unknown,
+) => PreflightProviderResult;
+
+// A non-literal specifier keeps this a type-opaque dynamic import (`any`)
+// instead of tsc trying -- and, with `allowJs: false`, failing -- to resolve
+// declaration types for a plain-JS module from a literal import() argument.
+const PREFLIGHT_MODULE_PATH = "./preflight.mjs";
+
+let preflightProviderPromise: Promise<PreflightProviderFn> | undefined;
+
+function loadPreflightProvider(): Promise<PreflightProviderFn> {
+  preflightProviderPromise ??= import(PREFLIGHT_MODULE_PATH).then(
+    (mod) =>
+      (mod as { preflightProvider: PreflightProviderFn }).preflightProvider,
+  );
+  return preflightProviderPromise;
+}
+
+export interface PreflightAndWorkerProfileResult {
+  /** `true` only when `preflight.ok` AND `workerProfile.consistent`. */
+  readonly ok: boolean;
+  readonly liveAuthorized: false;
+  readonly preflight: PreflightProviderResult;
+  readonly workerProfile: WorkerProfileConsistencyResult;
+}
+
+/**
+ * The original card's single entry point: runs the already-merged SIP
+ * precheck contract (`./preflight.mjs`'s `preflightProvider`) AND this
+ * module's own worker-profile drift check, and is `ok` only when both
+ * agree. `preflightProvider` alone has no signal for worker-side env drift
+ * (see module doc); this function exists so the original card never has to
+ * call the two checks separately and risk skipping one.
+ */
+export async function checkPreflightAndWorkerProfile(
+  request: unknown,
+  controller: unknown,
+  approved: ApprovedLiveWorkerScope,
+  env: NodeJS.ProcessEnv,
+): Promise<PreflightAndWorkerProfileResult> {
+  const preflightProvider = await loadPreflightProvider();
+  const preflight = preflightProvider(request, controller);
+  const workerProfile = checkWorkerProfileConsistency(approved, env);
+  return {
+    ok: preflight.ok && workerProfile.consistent,
+    liveAuthorized: false,
+    preflight,
+    workerProfile,
+  };
 }
