@@ -150,6 +150,32 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
     ).toBe("cancelled");
   });
 
+  it("keeps the original if the caller phone disappears after the cancellation readback", async () => {
+    const h = fixture();
+    const { oldRef } = await h.pair();
+    await h.arm(oldRef);
+    h.caller.phone = "";
+    const result = await h.confirm(oldRef);
+    expect(result.outcome).toBe("rejected");
+    expect(result.error_code).toBe("CAPABILITY_UNAVAILABLE");
+    expect(result.error_message).toContain("未取消原訂單");
+    expect(h.order.status).toBe("created");
+    expect(h.cancel).not.toHaveBeenCalled();
+    expect(h.create).not.toHaveBeenCalled();
+    expect(h.commands).toHaveLength(0);
+  });
+
+  it("allows a standalone cancellation if the caller phone disappears after playback", async () => {
+    const h = fixture();
+    const prepared = await h.cancellation();
+    const ref = String(prepared.data.proposal_ref);
+    await h.arm(ref);
+    h.caller.phone = "";
+    expect((await h.confirm(ref)).data.status).toBe("cancelled");
+    expect(h.cancel).toHaveBeenCalledOnce();
+    expect(h.create).not.toHaveBeenCalled();
+  });
+
   it("routes a business vehicle change to preflight even without a task hint", async () => {
     const h = fixture();
     const result = await h.run("prepare_booking_change", {
@@ -412,31 +438,56 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
     expect(h.cancel).toHaveBeenCalledOnce();
   });
 
-  it("rechecks the second action after cancellation and never projects a failed creation as success", async () => {
-    const h = fixture();
-    const { oldRef, newRef } = await h.pair();
-    await h.arm(oldRef);
-    expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
-    await h.arm(newRef);
-    h.setActive(false);
-    const result = await h.confirm(newRef, "yes-create");
-    expect(result.error_code).toBe("CAPABILITY_UNAVAILABLE");
-    expect(result.error_message).toContain("原單已取消");
-    expect(result.data).toMatchObject({
-      original_booking_ref: "original",
-      original_status: "cancelled",
-      cancellation_operation_ref: h.proposals.get(oldRef)!.operationRef,
-      operation_ref: h.proposals.get(newRef)!.operationRef,
-      receipt_status: "failed",
-    });
-    expect(h.order.status).toBe("cancelled");
-    expect(h.create).not.toHaveBeenCalled();
-    expect(h.commands).toHaveLength(0);
-    expect(
-      await h.repo.findOperationReceiptByExecutionRef(
-        h.session.voiceSessionId,
-        h.proposals.get(newRef)!.operationRef,
-      ),
-    ).toMatchObject({ effect: "create_booking", state: "failed" });
-  });
+  it.each([
+    ["withdrawn product", "CAPABILITY_UNAVAILABLE"],
+    ["missing caller phone", "IDENTITY_REQUIRED"],
+  ])(
+    "reports separate receipts for %s after the second readback",
+    async (reason, errorCode) => {
+      const h = fixture();
+      const { oldRef, newRef } = await h.pair();
+      await h.arm(oldRef);
+      expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
+      await h.arm(newRef);
+      if (reason === "missing caller phone") h.caller.phone = "";
+      else h.setActive(false);
+      const result = await h.confirm(newRef, "yes-create");
+      expect(result.outcome).toBe("rejected");
+      expect(result.error_code).toBe(errorCode);
+      const cancelled = h.proposals.get(oldRef)!.operationRef;
+      const failed = h.proposals.get(newRef)!.operationRef;
+      expect(cancelled).not.toBe(failed);
+      expect(result.data).toMatchObject({
+        original_booking_ref: "original",
+        original_status: "cancelled",
+        cancellation_operation_ref: cancelled,
+        operation_ref: failed,
+        receipt_status: "failed",
+      });
+      expect(h.order.status).toBe("cancelled");
+      expect(h.cancel).toHaveBeenCalledOnce();
+      expect(h.create).not.toHaveBeenCalled();
+      expect(h.commands).toHaveLength(0);
+      const receipt = (ref: string) =>
+        h.repo.findOperationReceiptByExecutionRef(
+          h.session.voiceSessionId,
+          ref,
+        );
+      expect(await receipt(cancelled)).toMatchObject({
+        effect: "cancel_booking",
+        state: "succeeded",
+        resourceRef: "original",
+      });
+      expect(await receipt(failed)).toMatchObject({
+        effect: "create_booking",
+        state: "failed",
+      });
+      expect(result.error_message).toContain("原單已取消");
+      expect(result.error_message).toContain("未建立新單");
+      if (reason === "missing caller phone") {
+        expect(result.error_message).toContain("電話");
+        expect(result.error_message).toContain("分別查詢");
+      }
+    },
+  );
 });
