@@ -363,6 +363,31 @@ export class OwnedMobilityController {
     return task;
   }
 
+  private assertNotForwardedMirrorTask(
+    task: Pick<
+      DriverTaskRecord,
+      "taskId" | "orderId" | "driverId" | "sourcePlatform"
+    >,
+    action: string,
+  ): void {
+    const platform = task.sourcePlatform?.trim();
+    if (platform && platform !== "drts") {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "ACTION_NOT_AUTHORIZED",
+        "Forwarded mirror tasks cannot execute owned-dispatch driver actions.",
+        {
+          driverId: task.driverId,
+          taskId: task.taskId,
+          orderId: task.orderId,
+          sourcePlatform: platform,
+          action,
+          disabledReasonCode: "FORWARDED_TASK_OWNED_ACTION_FORBIDDEN",
+        },
+      );
+    }
+  }
+
   private resolveOpsDispatchStreamActorId(
     identity: BootstrapRequestIdentity | null,
   ) {
@@ -1629,6 +1654,7 @@ export class OwnedMobilityController {
       identity,
       true,
     );
+    this.assertNotForwardedMirrorTask(currentTask, "accept");
     if (currentTask.status === "pending_acceptance") {
       const order =
         typeof this.ownedMobilityService.getOrderForRead === "function"
@@ -1659,7 +1685,10 @@ export class OwnedMobilityController {
       const acceptDescriptor = availableActions.find(
         (item) => item.action === "accept",
       );
-      if (isSuppressed || (acceptDescriptor && !acceptDescriptor.enabled)) {
+      if (
+        isSuppressed ||
+        acceptDescriptor?.disabledReasonCode === "MATCHING_SUPPRESSED"
+      ) {
         throw new ApiRequestError(
           HttpStatus.CONFLICT,
           "MATCHING_SUPPRESSED",
@@ -1669,6 +1698,20 @@ export class OwnedMobilityController {
             taskId,
             disabledReasonCode:
               acceptDescriptor?.disabledReasonCode ?? "MATCHING_SUPPRESSED",
+          },
+        );
+      }
+      if (!acceptDescriptor || !acceptDescriptor.enabled) {
+        throw new ApiRequestError(
+          HttpStatus.FORBIDDEN,
+          "ACTION_NOT_AUTHORIZED",
+          "Accept action is currently disabled for this task.",
+          {
+            driverId: currentTask.driverId,
+            taskId,
+            action: "accept",
+            disabledReasonCode:
+              acceptDescriptor?.disabledReasonCode ?? "ACTION_DISABLED",
           },
         );
       }
@@ -1701,7 +1744,12 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.assertDriverTaskAccess(taskId, identity, true);
+    const currentTask = await this.assertDriverTaskAccess(
+      taskId,
+      identity,
+      true,
+    );
+    this.assertNotForwardedMirrorTask(currentTask, "reject");
     const resolvedRequestId = requestId?.trim() || randomUUID();
     const task = await this.ownedMobilityService.rejectDriverTask(
       taskId,
@@ -1730,7 +1778,12 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.assertDriverTaskAccess(taskId, identity, true);
+    const currentTask = await this.assertDriverTaskAccess(
+      taskId,
+      identity,
+      true,
+    );
+    this.assertNotForwardedMirrorTask(currentTask, "depart");
     const resolvedRequestId = requestId?.trim() || randomUUID();
     const task = await this.ownedMobilityService.departDriverTask(
       taskId,
@@ -1759,7 +1812,12 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.assertDriverTaskAccess(taskId, identity, true);
+    const currentTask = await this.assertDriverTaskAccess(
+      taskId,
+      identity,
+      true,
+    );
+    this.assertNotForwardedMirrorTask(currentTask, "update_eta");
     const task = await this.ownedMobilityService.updateDriverTaskEta(
       taskId,
       command.etaMinutes,
@@ -1783,7 +1841,12 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.assertDriverTaskAccess(taskId, identity, true);
+    const currentTask = await this.assertDriverTaskAccess(
+      taskId,
+      identity,
+      true,
+    );
+    this.assertNotForwardedMirrorTask(currentTask, "arrived_pickup");
     const resolvedRequestId = requestId?.trim() || randomUUID();
     const task = await this.ownedMobilityService.arrivedPickup(
       taskId,
@@ -1812,7 +1875,12 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.assertDriverTaskAccess(taskId, identity, true);
+    const currentTask = await this.assertDriverTaskAccess(
+      taskId,
+      identity,
+      true,
+    );
+    this.assertNotForwardedMirrorTask(currentTask, "start");
     const resolvedRequestId = requestId?.trim() || randomUUID();
     const task = await this.ownedMobilityService.startDriverTask(
       taskId,
@@ -1841,7 +1909,12 @@ export class OwnedMobilityController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null = null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    await this.assertDriverTaskAccess(taskId, identity, true);
+    const currentTask = await this.assertDriverTaskAccess(
+      taskId,
+      identity,
+      true,
+    );
+    this.assertNotForwardedMirrorTask(currentTask, "complete");
     const resolvedRequestId = requestId?.trim() || randomUUID();
     const completedTask = await this.ownedMobilityService.completeDriverTask(
       taskId,

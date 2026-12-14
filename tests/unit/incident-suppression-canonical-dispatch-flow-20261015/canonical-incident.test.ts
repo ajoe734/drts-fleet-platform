@@ -29,6 +29,8 @@ import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobili
 import { CallcenterService } from "../../../apps/api/src/modules/callcenter/callcenter.service";
 import { OwnedMobilityTaskEventsService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
 import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
+import { ForwarderController } from "../../../apps/api/src/modules/forwarder/forwarder.controller";
+import { ForwarderService } from "../../../apps/api/src/modules/forwarder/forwarder.service";
 import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
 import { EligibilityContextResolver } from "../../../apps/api/src/modules/vehicle-eligibility/eligibility-context-resolver.service";
 import { RuntimeEligibilityEvaluator } from "../../../apps/api/src/modules/vehicle-eligibility/runtime-eligibility-evaluator.service";
@@ -1905,5 +1907,244 @@ describe("R5-A scoped matching suppression across OwnedMobilityService & Vehicle
         .listAuditLogs()
         .filter((entry) => entry.actionName === "accept_task"),
     ).toHaveLength(0);
+  });
+
+  it("treats forwarded mirror tasks as forwarded read-only across ForwarderController and blocks all owned lifecycle actions on OwnedMobilityController & OwnedMobilityService while keeping genuine owned tasks working (R10-B)", async () => {
+    const driverId = command.relatedDriverId;
+    const driverIdentity = {
+      authMode: "bootstrap_headers",
+      actorType: "driver_user",
+      actorId: driverId,
+      realm: "driver",
+      tenantId: null,
+      roleFamilies: ["driver"],
+      roles: ["driver_user"],
+      scopes: ["driver:read", "driver:write"],
+      requestId: null,
+    } as import("../../../apps/api/src/common/auth").BootstrapRequestIdentity;
+
+    // 1) Mirror task registered via registerForwarderSource before assignDispatch
+    const mirrorCtx = await enabledAssignment();
+    mirrorCtx.fixture.registerForwarderSource(
+      mirrorCtx.booking.orderId,
+      "forwarder_sandbox",
+    );
+    const mirrorAssignment = await mirrorCtx.fixture.assignDispatch({
+      dispatchJobId: mirrorCtx.job.dispatchJobId,
+      vehicleId: "veh-av-demo-001",
+      driverId,
+    });
+    const ownedController = new OwnedMobilityController(
+      mirrorCtx.fixture,
+      {} as never,
+      undefined,
+      mirrorCtx.audit,
+      undefined,
+      mirrorCtx.registry,
+    );
+    const forwarderService = new ForwarderService(
+      mirrorCtx.registry,
+      mirrorCtx.audit,
+      [],
+      undefined,
+      mirrorCtx.fixture,
+    );
+    const forwarderController = new ForwarderController(
+      forwarderService,
+      mirrorCtx.audit,
+      mirrorCtx.registry,
+    );
+
+    const ownedTaskResp = await ownedController.getDriverTask(
+      mirrorAssignment.taskId,
+      driverIdentity,
+      "req-r10b-owned-get",
+    );
+    expect(ownedTaskResp.data.sourcePlatform).toBe("forwarder_sandbox");
+    expect(ownedTaskResp.data.availableActions).toEqual([]);
+
+    const viewResp = await forwarderController.getDriverTaskView(
+      mirrorAssignment.taskId,
+      driverIdentity,
+      undefined,
+      "req-r10b-fwd-view",
+    );
+    expect(viewResp.data).toMatchObject({
+      taskId: mirrorAssignment.taskId,
+      orderDomain: "forwarded",
+      sourcePlatform: "forwarder_sandbox",
+      routeLocked: true,
+      allowedActions: [],
+      availableActions: [],
+      fareAuthority: "external_platform",
+      settlementAuthority: "external_platform",
+      driverPayoutAuthority: "external_platform",
+    });
+
+    const listResp = await forwarderController.listDriverTaskViews(
+      driverIdentity,
+      undefined,
+      "req-r10b-fwd-list",
+    );
+    expect(
+      listResp.data.items.find(
+        (item) => item.taskId === mirrorAssignment.taskId,
+      ),
+    ).toMatchObject({
+      orderDomain: "forwarded",
+      sourcePlatform: "forwarder_sandbox",
+      routeLocked: true,
+      allowedActions: [],
+      availableActions: [],
+    });
+
+    // All 7 owned controller write actions must fail 403 ACTION_NOT_AUTHORIZED
+    await expect(
+      ownedController.acceptDriverTask(
+        mirrorAssignment.taskId,
+        { acceptedAt: "2026-12-14T08:50:00.000Z" },
+        driverIdentity,
+        "req-r10b-acc",
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "ACTION_NOT_AUTHORIZED" });
+    await expect(
+      ownedController.rejectDriverTask(
+        mirrorAssignment.taskId,
+        {
+          rejectedAt: "2026-12-14T08:50:01.000Z",
+          reasonCode: "driver_unavailable",
+        },
+        driverIdentity,
+        "req-r10b-rej",
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "ACTION_NOT_AUTHORIZED" });
+    await expect(
+      ownedController.departDriverTask(
+        mirrorAssignment.taskId,
+        { departedAt: "2026-12-14T08:50:02.000Z" },
+        driverIdentity,
+        "req-r10b-dep",
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "ACTION_NOT_AUTHORIZED" });
+    await expect(
+      ownedController.updateDriverTaskEta(
+        mirrorAssignment.taskId,
+        { etaMinutes: 5 },
+        driverIdentity,
+        "req-r10b-eta",
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "ACTION_NOT_AUTHORIZED" });
+    await expect(
+      ownedController.arrivePickup(
+        mirrorAssignment.taskId,
+        { arrivedAt: "2026-12-14T08:50:03.000Z" },
+        driverIdentity,
+        "req-r10b-arr",
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "ACTION_NOT_AUTHORIZED" });
+    await expect(
+      ownedController.startDriverTask(
+        mirrorAssignment.taskId,
+        { startedAt: "2026-12-14T08:50:04.000Z" },
+        driverIdentity,
+        "req-r10b-start",
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "ACTION_NOT_AUTHORIZED" });
+    await expect(
+      ownedController.completeDriverTask(
+        mirrorAssignment.taskId,
+        {
+          completedAt: "2026-12-14T08:50:05.000Z",
+          actualDistanceKm: 1.5,
+          actualDurationSec: 120,
+        },
+        driverIdentity,
+        "req-r10b-comp",
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "ACTION_NOT_AUTHORIZED" });
+
+    // Direct OwnedMobilityService calls must also reject 403 ACTION_NOT_AUTHORIZED
+    await expect(
+      mirrorCtx.fixture.acceptDriverTask(
+        mirrorAssignment.taskId,
+        { acceptedAt: "2026-12-14T08:50:06.000Z" },
+        "req-r10b-svc-acc",
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "ACTION_NOT_AUTHORIZED" });
+
+    expect(mirrorCtx.fixture.getDriverTask(mirrorAssignment.taskId).status).toBe(
+      "pending_acceptance",
+    );
+    expect(
+      mirrorCtx.audit
+        .listAuditLogs()
+        .filter((entry) => entry.resourceId === mirrorAssignment.taskId),
+    ).toHaveLength(0);
+
+    // 2) Genuine owned task (no registerForwarderSource) still works normally
+    const ownedCtx = await enabledAssignment();
+    const ownedAssignment = await ownedCtx.fixture.assignDispatch({
+      dispatchJobId: ownedCtx.job.dispatchJobId,
+      vehicleId: "veh-av-demo-001",
+      driverId,
+    });
+    const genuineOwnedController = new OwnedMobilityController(
+      ownedCtx.fixture,
+      {} as never,
+      undefined,
+      ownedCtx.audit,
+      undefined,
+      ownedCtx.registry,
+    );
+    const genuineForwarder = new ForwarderController(
+      new ForwarderService(
+        ownedCtx.registry,
+        ownedCtx.audit,
+        [],
+        undefined,
+        ownedCtx.fixture,
+      ),
+      ownedCtx.audit,
+      ownedCtx.registry,
+    );
+    const genuineView = await genuineForwarder.getDriverTaskView(
+      ownedAssignment.taskId,
+      driverIdentity,
+      undefined,
+      "req-r10b-gen-view",
+    );
+    expect(genuineView.data).toMatchObject({
+      orderDomain: "owned",
+      sourcePlatform: "drts",
+      routeLocked: false,
+    });
+    const acc = await genuineOwnedController.acceptDriverTask(
+      ownedAssignment.taskId,
+      { acceptedAt: "2026-12-14T08:55:00.000Z" },
+      driverIdentity,
+      "req-r10b-gen-acc",
+    );
+    expect(acc.data.status).toBe("accepted");
+    const dep = await genuineOwnedController.departDriverTask(
+      ownedAssignment.taskId,
+      { departedAt: "2026-12-14T08:56:00.000Z" },
+      driverIdentity,
+      "req-r10b-gen-dep",
+    );
+    expect(dep.data.status).toBe("enroute_pickup");
+    const arr = await genuineOwnedController.arrivePickup(
+      ownedAssignment.taskId,
+      { arrivedAt: "2026-12-14T08:57:00.000Z" },
+      driverIdentity,
+      "req-r10b-gen-arr",
+    );
+    expect(arr.data.status).toBe("arrived_pickup");
+    const started = await genuineOwnedController.startDriverTask(
+      ownedAssignment.taskId,
+      { startedAt: "2026-12-14T08:58:00.000Z" },
+      driverIdentity,
+      "req-r10b-gen-start",
+    );
+    expect(started.data.status).toBe("on_trip");
   });
 });

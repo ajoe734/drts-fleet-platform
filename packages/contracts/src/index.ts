@@ -7090,6 +7090,18 @@ export interface ForwardedOrderManualFallbackRecord {
   notes: string | null;
 }
 
+export interface ForwardedOrderDriverActionAuditBinding {
+  auditId: string;
+  requestId: string;
+  actionName: string;
+  driverId: string;
+  offerEpoch: number;
+  action: Extract<DriverTaskAction, "accept" | "reject">;
+  actorType?: AuditLogRecord["actorType"];
+  tenantId?: string | null;
+  createdAt?: string;
+}
+
 export interface ForwardedOrderRecord {
   mirrorOrderId: string;
   platformCode: PlatformCode;
@@ -7106,6 +7118,8 @@ export interface ForwardedOrderRecord {
   lastSyncError: ForwarderSyncErrorRecord | null;
   manualFallback: ForwardedOrderManualFallbackRecord;
   reconciliationJob: ReconciliationJobRecord | null;
+  offerEpoch?: number;
+  driverActionAudits?: ForwardedOrderDriverActionAuditBinding[];
   createdAt: string;
   updatedAt: string;
 }

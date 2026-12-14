@@ -414,6 +414,40 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
       }
     });
 
+    it("does not copy presence.tokenExpiresAt into reauth_required instruction.expiresAt (R10-A)", () => {
+      const tokenExpiresAt = "2026-12-17T01:00:00.000Z";
+      const nowIso = "2026-12-17T03:00:00.000Z";
+      const instructions = deriveDriverOpsInstructions({
+        driverId: "drv-r10a",
+        audience: "driver",
+        nowIso,
+        presences: [
+          {
+            driverId: "drv-r10a",
+            platformCode: "forwarder_sandbox",
+            accountId: "sandbox-drv-r10a",
+            status: "online",
+            eligibility: "eligible",
+            tokenExpiresAt,
+            reauthRequired: true,
+            lastOnlineAt: null,
+            lastOfflineAt: null,
+            lastHeartbeatAt: null,
+            updatedAt: nowIso,
+            bindingState: "reauth_required",
+            availableActions: [
+              { action: "reauth", enabled: true, riskLevel: "medium" },
+            ],
+          },
+        ],
+      });
+      const inst = instructions.find(
+        (item) => item.kind === "reauth_required",
+      );
+      expect(inst).toBeDefined();
+      expect(inst?.expiresAt).toBeUndefined();
+    });
+
     it("never grants owned lifecycle actions on forwarded tasks and blocks suppressed accepts", () => {
       const forwardedActions = buildTaskAvailableActions(
         {

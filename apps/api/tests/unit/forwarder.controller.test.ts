@@ -6,10 +6,15 @@ import type { BootstrapRequestIdentity } from "../../src/common/auth";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
 import { ForwarderController } from "../../src/modules/forwarder/forwarder.controller";
+import { ForwarderRepository } from "../../src/modules/forwarder/forwarder.repository";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
+import { GRAB_TAIWAN_PLATFORM_CODE } from "../../src/modules/forwarder/grab-taiwan.adapter";
 import { SandboxAdapter } from "../../src/modules/forwarder/sandbox.adapter";
 import { FORWARDER_SANDBOX_FIXTURES } from "../../src/modules/forwarder/sandbox.fixtures";
+import { PlatformPresenceController } from "../../src/modules/platform-presence/platform-presence.controller";
+import { PlatformPresenceService } from "../../src/modules/platform-presence/platform-presence.service";
 import { RegulatoryRegistryService } from "../../src/modules/regulatory-registry/regulatory-registry.service";
+import { VehicleEligibilityService } from "../../src/modules/vehicle-eligibility/vehicle-eligibility.service";
 
 function driverIdentity(driverId: string): BootstrapRequestIdentity {
   return {
@@ -3381,5 +3386,702 @@ describe("ForwarderController", () => {
         ),
       ).toBe(false);
     }
+  });
+
+  it("enforces platform presence eligibility (bound_offline / reauth_required) across broadcast, taskView, acceptForwardedOrder, and relayDriverAccept, keeps other platforms & normal online eligible, and separates reauth instruction expiresAt from tokenExpiresAt (R10-A)", async () => {
+    const driverId = "drv-demo-001";
+    const readWriteIdentity: BootstrapRequestIdentity = {
+      ...driverIdentity(driverId),
+      scopes: ["dispatch:read", "driver:read", "driver:write"],
+    };
+    const makeHarness = async () => {
+      const repoStub = {
+        isEnabled: () => true,
+        loadDriverMatchingSuppressions: async () => [],
+      };
+      const auditNotificationService = new AuditNotificationService();
+      const regulatoryRegistryService = new RegulatoryRegistryService(
+        undefined,
+        auditNotificationService,
+        new DriverProfileService(auditNotificationService),
+        repoStub as never,
+      );
+      const vehicleEligibilityService = new VehicleEligibilityService(
+        regulatoryRegistryService,
+        auditNotificationService,
+      );
+      const sandboxAdapter = new SandboxAdapter();
+      const adapterAcceptSpy = vi.spyOn(sandboxAdapter, "accept");
+      const grabStubAdapter = {
+        platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+        capabilitySummary: {
+          mode: "api" as const,
+          productionStatus: "stub" as const,
+          supportsInboundWebhook: true,
+          supportsOutboundActions: true,
+          supportedWebhookEvents: [],
+          notes: [],
+        },
+        accept: vi.fn(async (input: { externalOrderId: string }) => ({
+          acknowledged: true,
+          platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+          externalOrderId: input.externalOrderId,
+          detail: "grab_stub_ok",
+        })),
+        reject: vi.fn(async (input: { externalOrderId: string }) => ({
+          acknowledged: true,
+          platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+          externalOrderId: input.externalOrderId,
+          detail: "grab_stub_reject",
+        })),
+        complete: vi.fn(),
+        heartbeat: vi.fn(),
+        fetchEarnings: vi.fn(),
+        verifyWebhook: vi.fn(),
+        getHealthSnapshot: vi.fn(async () => ({
+          status: "healthy" as const,
+          reason: "stub",
+          credentialStatus: "valid",
+          authStatus: "authenticated",
+          webhookStatus: "active",
+          rateLimitStatus: "ok",
+          message: "ok",
+          checkedAt: new Date().toISOString(),
+        })),
+      };
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditNotificationService,
+        [sandboxAdapter, grabStubAdapter as never],
+        undefined,
+        undefined,
+        vehicleEligibilityService,
+      );
+      await forwarderService.onModuleInit();
+      const presenceService = new PlatformPresenceService(
+        undefined,
+        forwarderService,
+        undefined,
+        sandboxAdapter,
+      );
+      const presenceController = new PlatformPresenceController(
+        presenceService,
+        auditNotificationService,
+      );
+      const controller = new ForwarderController(
+        forwarderService,
+        auditNotificationService,
+        regulatoryRegistryService,
+        presenceService,
+      );
+      return {
+        auditNotificationService,
+        adapterAcceptSpy,
+        grabAcceptSpy: grabStubAdapter.accept,
+        forwarderService,
+        presenceService,
+        presenceController,
+        controller,
+      };
+    };
+
+    // 1) bound_offline: getSummary canReceiveOrders=false -> broadcastOrder rejects;
+    //    if broadcasted while online then setOffline -> taskView disables accept, accept & relayDriverAccept reject before adapter.accept,
+    //    while another platform (grab_taiwan) remains eligible & acceptable.
+    {
+      const h = await makeHarness();
+      const bound = await h.presenceController.bindAccount(
+        readWriteIdentity,
+        { platformCode: "forwarder_sandbox" },
+        undefined,
+        "req-r10a-bind-off",
+      );
+      const summary = await h.presenceController.getSummary(
+        readWriteIdentity,
+        undefined,
+        "req-r10a-sum-off",
+      );
+      const sbx = summary.data.presences.find(
+        (p) => p.platformCode === "forwarder_sandbox",
+      );
+      expect(sbx?.bindingState).toBe("bound_offline");
+      expect(sbx?.canReceiveOrders).toBe(false);
+
+      const offlineOrder = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: "r10a-bound-offline-1",
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "standard_taxi",
+          },
+        },
+        "req-r10a-ing-off",
+      );
+      await expect(
+        h.forwarderService.broadcastOrder(
+          offlineOrder.mirrorOrderId,
+          { candidateDriverIds: [driverId] },
+          "req-r10a-bcast-off",
+        ),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+      });
+
+      // Another platform (grab_taiwan) is NOT blocked by forwarder_sandbox bound_offline
+      const grabOrder = await h.forwarderService.ingestExternalOrder(
+        {
+          platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+          externalOrderId: "r10a-grab-ok-1",
+          payload: {
+            pickupSummary: "台北車站",
+            dropoffSummary: "松山機場",
+            serviceBucket: "standard_taxi",
+          },
+        },
+        "req-r10a-grab-ing",
+      );
+      await h.forwarderService.broadcastOrder(
+        grabOrder.mirrorOrderId,
+        { candidateDriverIds: [driverId] },
+        "req-r10a-grab-bcast",
+      );
+      const grabAccept = await h.controller.acceptForwardedOrder(
+        grabOrder.mirrorOrderId,
+        readWriteIdentity,
+        {},
+        "req-r10a-grab-acc",
+      );
+      expect(grabAccept.data.outcome).toBe("accept_pending");
+      expect(h.grabAcceptSpy).toHaveBeenCalledTimes(1);
+
+      // Broadcast forwarder_sandbox while bound_online, then go offline before accept/view/relay
+      const validExpiry = new Date(
+        Date.now() + 96 * 60 * 60 * 1000,
+      ).toISOString();
+      await h.presenceController.setOnline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: validExpiry,
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        "req-r10a-on-1",
+      );
+      const midOfflineOrder = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: "r10a-mid-offline-1",
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "standard_taxi",
+          },
+        },
+        "req-r10a-ing-midoff",
+      );
+      await h.forwarderService.broadcastOrder(
+        midOfflineOrder.mirrorOrderId,
+        { candidateDriverIds: [driverId] },
+        "req-r10a-bcast-midoff",
+      );
+      await h.presenceController.setOffline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        "req-r10a-setoff",
+      );
+
+      const viewAfterOffline = await h.controller.getDriverTaskView(
+        midOfflineOrder.mirrorOrderId,
+        readWriteIdentity,
+        undefined,
+        "req-r10a-view-off",
+      );
+      const acceptDesc = viewAfterOffline.data.availableActions?.find(
+        (a) => a.action === "accept",
+      );
+      expect(acceptDesc?.enabled).toBe(false);
+      expect(acceptDesc?.disabledReasonCode).toBe("PLATFORM_OFFLINE");
+
+      await expect(
+        h.controller.acceptForwardedOrder(
+          midOfflineOrder.mirrorOrderId,
+          readWriteIdentity,
+          {},
+          "req-r10a-acc-off",
+        ),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "ACTION_NOT_AUTHORIZED",
+      });
+      await expect(
+        h.forwarderService.relayDriverAccept(
+          midOfflineOrder.mirrorOrderId,
+          { driverId },
+          "req-r10a-relay-off",
+        ),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "ACTION_NOT_AUTHORIZED",
+      });
+      expect(h.adapterAcceptSpy).toHaveBeenCalledTimes(0);
+    }
+
+    // 2) reauth_required (tokenExpiresAt = now - 2h): canReceiveOrders=false, broadcast rejects,
+    //    and if broadcasted while online then token expires, view sets requiresReauth=true,
+    //    accept disabled with PLATFORM_REAUTH_REQUIRED, reauth instruction omits expiresAt, and accept/relay reject.
+    {
+      const h = await makeHarness();
+      const bound = await h.presenceController.bindAccount(
+        readWriteIdentity,
+        { platformCode: "forwarder_sandbox" },
+        undefined,
+        "req-r10a-bind-reauth",
+      );
+      const pastExpiry = new Date(
+        Date.now() - 2 * 60 * 60 * 1000,
+      ).toISOString();
+      await h.presenceController.setOnline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: pastExpiry,
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        "req-r10a-reauth-on",
+      );
+      const summary = await h.presenceController.getSummary(
+        readWriteIdentity,
+        undefined,
+        "req-r10a-sum-reauth",
+      );
+      const sbx = summary.data.presences.find(
+        (p) => p.platformCode === "forwarder_sandbox",
+      );
+      expect(sbx?.bindingState).toBe("reauth_required");
+      expect(sbx?.canReceiveOrders).toBe(false);
+      const presenceReauthInst = summary.data.opsInstructions?.find(
+        (i) => i.kind === "reauth_required",
+      );
+      expect(presenceReauthInst).toBeDefined();
+      expect(presenceReauthInst?.expiresAt).toBeUndefined();
+
+      const reauthOrder = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: "r10a-reauth-1",
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "standard_taxi",
+          },
+        },
+        "req-r10a-ing-reauth",
+      );
+      await expect(
+        h.forwarderService.broadcastOrder(
+          reauthOrder.mirrorOrderId,
+          { candidateDriverIds: [driverId] },
+          "req-r10a-bcast-reauth",
+        ),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+      });
+
+      // Broadcast while valid, then expire token before view/accept/relay
+      const validExpiry = new Date(
+        Date.now() + 96 * 60 * 60 * 1000,
+      ).toISOString();
+      await h.presenceController.setOnline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: validExpiry,
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        "req-r10a-valid-on",
+      );
+      await h.forwarderService.broadcastOrder(
+        reauthOrder.mirrorOrderId,
+        { candidateDriverIds: [driverId] },
+        "req-r10a-bcast-valid",
+      );
+      await h.presenceController.setOnline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: pastExpiry,
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        "req-r10a-expire-mid",
+      );
+
+      const viewReauth = await h.controller.getDriverTaskView(
+        reauthOrder.mirrorOrderId,
+        readWriteIdentity,
+        undefined,
+        "req-r10a-view-reauth",
+      );
+      expect(viewReauth.data.requiresReauth).toBe(true);
+      const acceptDesc = viewReauth.data.availableActions?.find(
+        (a) => a.action === "accept",
+      );
+      expect(acceptDesc?.enabled).toBe(false);
+      expect(acceptDesc?.disabledReasonCode).toBe("PLATFORM_REAUTH_REQUIRED");
+      const taskReauthInst = viewReauth.data.opsInstructions?.find(
+        (i) => i.kind === "reauth_required",
+      );
+      expect(taskReauthInst?.expiresAt).toBeUndefined();
+
+      await expect(
+        h.controller.acceptForwardedOrder(
+          reauthOrder.mirrorOrderId,
+          readWriteIdentity,
+          {},
+          "req-r10a-acc-reauth",
+        ),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "ACTION_NOT_AUTHORIZED",
+      });
+      await expect(
+        h.forwarderService.relayDriverAccept(
+          reauthOrder.mirrorOrderId,
+          { driverId },
+          "req-r10a-relay-reauth",
+        ),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "ACTION_NOT_AUTHORIZED",
+      });
+      expect(h.adapterAcceptSpy).toHaveBeenCalledTimes(0);
+    }
+
+    // 3) bound_online with valid token: full positive flow succeeds
+    {
+      const h = await makeHarness();
+      const bound = await h.presenceController.bindAccount(
+        readWriteIdentity,
+        { platformCode: "forwarder_sandbox" },
+        undefined,
+        "req-r10a-bind-ok",
+      );
+      const validExpiry = new Date(
+        Date.now() + 96 * 60 * 60 * 1000,
+      ).toISOString();
+      await h.presenceController.setOnline(
+        readWriteIdentity,
+        {
+          platformCode: "forwarder_sandbox",
+          tokenExpiresAt: validExpiry,
+          expectedAccountId: bound.data.accountId,
+          expectedBindingEpoch: bound.data.bindingEpoch,
+        },
+        undefined,
+        "req-r10a-on-ok",
+      );
+      const okOrder = await h.forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: "r10a-online-ok-1",
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            serviceBucket: "standard_taxi",
+          },
+        },
+        "req-r10a-ing-ok",
+      );
+      await h.forwarderService.broadcastOrder(
+        okOrder.mirrorOrderId,
+        { candidateDriverIds: [driverId] },
+        "req-r10a-bcast-ok",
+      );
+      const okView = await h.controller.getDriverTaskView(
+        okOrder.mirrorOrderId,
+        readWriteIdentity,
+        undefined,
+        "req-r10a-view-ok",
+      );
+      expect(okView.data.requiresReauth).toBe(false);
+      expect(
+        okView.data.availableActions?.find((a) => a.action === "accept")
+          ?.enabled,
+      ).toBe(true);
+      const accepted = await h.controller.acceptForwardedOrder(
+        okOrder.mirrorOrderId,
+        readWriteIdentity,
+        {},
+        "req-r10a-acc-ok",
+      );
+      expect(accepted.data.outcome).toBe("accept_pending");
+      expect(accepted.data.actionReceipt?.status).toBe("accepted");
+      expect(h.adapterAcceptSpy).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("persists offerEpoch and driverActionAudits in ForwardedOrderRecord across ForwarderService restart, reconstructs receipts even without recent audit snapshot, isolates new rounds with colliding x-request-id, and preserves same-round coalescing (R10-C)", async () => {
+    const driverA = "drv-demo-001";
+    const driverB = "drv-demo-004";
+    const storedOrders = new Map<string, string>();
+    const storedHealth = new Map<string, string>();
+
+    const dbStub = {
+      isEnabled: () => true,
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.includes("INSERT INTO ops.phase1_forwarded_orders")) {
+          const mirrorOrderId = String(params?.[0]);
+          const jsonRecord = String(params?.[6]);
+          storedOrders.set(mirrorOrderId, jsonRecord);
+          return { rows: [], rowCount: 1 };
+        }
+        if (sql.includes("INSERT INTO ops.phase1_adapter_health")) {
+          const platformCode = String(params?.[0]);
+          const jsonRecord = String(params?.[3]);
+          storedHealth.set(platformCode, jsonRecord);
+          return { rows: [], rowCount: 1 };
+        }
+        if (sql.includes("FROM ops.phase1_forwarded_orders")) {
+          return {
+            rows: [...storedOrders.values()].map((raw) => ({
+              record: JSON.parse(raw),
+            })),
+            rowCount: storedOrders.size,
+          };
+        }
+        if (sql.includes("FROM ops.phase1_adapter_health")) {
+          return {
+            rows: [...storedHealth.values()].map((raw) => ({
+              record: JSON.parse(raw),
+            })),
+            rowCount: storedHealth.size,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      }),
+    };
+
+    const forwarderRepository = new ForwarderRepository(dbStub as never);
+    const sharedAuditService = new AuditNotificationService();
+    const repoStub = {
+      isEnabled: () => true,
+      loadDriverMatchingSuppressions: async () => [],
+    };
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      undefined,
+      sharedAuditService,
+      new DriverProfileService(sharedAuditService),
+      repoStub as never,
+    );
+
+    const createInstance = async (
+      auditService = sharedAuditService,
+      adapterSpyRef?: { spy: ReturnType<typeof vi.spyOn> },
+    ) => {
+      const sandboxAdapter = new SandboxAdapter();
+      const acceptSpy = vi.spyOn(sandboxAdapter, "accept");
+      if (adapterSpyRef) adapterSpyRef.spy = acceptSpy;
+      const forwarderService = new ForwarderService(
+        regulatoryRegistryService,
+        auditService,
+        [sandboxAdapter],
+        forwarderRepository,
+      );
+      await forwarderService.onModuleInit();
+      const controller = new ForwarderController(
+        forwarderService,
+        auditService,
+        regulatoryRegistryService,
+      );
+      return { forwarderService, controller, acceptSpy };
+    };
+
+    // Round 1: driverA accepts with x-request-id "same-request" -> accept_pending
+    const inst1 = await createInstance();
+    const ingested = await inst1.forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: "r10c-restart-001",
+        payload: {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+          serviceBucket: "business_dispatch",
+        },
+      },
+      "req-r10c-ing",
+    );
+    await inst1.forwarderService.broadcastOrder(
+      ingested.mirrorOrderId,
+      { candidateDriverIds: [driverA, driverB] },
+      "req-r10c-bcast-1",
+    );
+    const round1Accept = await inst1.controller.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverA),
+      {},
+      "same-request",
+    );
+    expect(round1Accept.data.outcome).toBe("accept_pending");
+    expect(round1Accept.data.actionReceipt).toBeDefined();
+    const round1AuditId = round1Accept.data.actionReceipt!.auditId;
+    expect(round1Accept.data.actionReceipt!.requestId).toBe("same-request");
+
+    // Restart 1: new ForwarderService sharing repo AND sharedAuditService
+    const inst2 = await createInstance(sharedAuditService);
+    const retryAfterRestart = await inst2.controller.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverA),
+      {},
+      "retry-1",
+    );
+    expect(retryAfterRestart.data.outcome).toBe("accept_pending");
+    expect(retryAfterRestart.data.actionReceipt).toBeDefined();
+    expect(retryAfterRestart.data.actionReceipt!.auditId).toBe(round1AuditId);
+    expect(retryAfterRestart.data.actionReceipt!.requestId).toBe(
+      "same-request",
+    );
+    expect(inst2.acceptSpy).toHaveBeenCalledTimes(0);
+
+    // Restart 2: even with a fresh AuditNotificationService (no Round 1 snapshot!),
+    // retry readback must STILL reconstruct the canonical ActionReceipt with round1AuditId
+    const emptyAuditService = new AuditNotificationService();
+    const initialEmptyAuditCount =
+      emptyAuditService.getAuditLogsSnapshot().length;
+    const instEmptyAudit = await createInstance(emptyAuditService);
+    const retryNoSnapshot = await instEmptyAudit.controller.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverA),
+      {},
+      "retry-2",
+    );
+    expect(retryNoSnapshot.data.actionReceipt).toBeDefined();
+    expect(retryNoSnapshot.data.actionReceipt!.auditId).toBe(round1AuditId);
+    expect(retryNoSnapshot.data.actionReceipt!.requestId).toBe("same-request");
+    expect(emptyAuditService.getAuditLogsSnapshot()).toHaveLength(
+      initialEmptyAuditCount,
+    );
+    expect(
+      emptyAuditService
+        .getAuditLogsSnapshot()
+        .filter((entry) => entry.moduleName === "forwarder"),
+    ).toHaveLength(0);
+
+    // Round 2: lost_race -> re-broadcast -> accept with colliding "same-request" must use new offerEpoch & distinct auditId
+    await inst2.forwarderService.syncNativeStatus(
+      ingested.mirrorOrderId,
+      { nativeStatus: "lost_race" },
+      "req-r10c-lost",
+    );
+    await inst2.forwarderService.broadcastOrder(
+      ingested.mirrorOrderId,
+      { candidateDriverIds: [driverA, driverB] },
+      "req-r10c-bcast-2",
+    );
+    const round2Accept = await inst2.controller.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverA),
+      {},
+      "same-request",
+    );
+    expect(round2Accept.data.outcome).toBe("accept_pending");
+    expect(round2Accept.data.actionReceipt).toBeDefined();
+    const round2AuditId = round2Accept.data.actionReceipt!.auditId;
+    expect(round2AuditId).not.toBe(round1AuditId);
+    expect(
+      sharedAuditService
+        .listAuditLogs()
+        .filter((entry) => entry.actionName === "relay_driver_accept")
+        .map((entry) => entry.auditId),
+    ).toEqual(expect.arrayContaining([round1AuditId, round2AuditId]));
+
+    // Same-round reject + restart + new-round reject with colliding x-request-id
+    await inst2.forwarderService.syncNativeStatus(
+      ingested.mirrorOrderId,
+      { nativeStatus: "lost_race" },
+      "req-r10c-lost-2",
+    );
+    await inst2.forwarderService.broadcastOrder(
+      ingested.mirrorOrderId,
+      { candidateDriverIds: [driverA, driverB] },
+      "req-r10c-bcast-3",
+    );
+    const round3Reject = await inst2.controller.rejectForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverA),
+      { reason: "busy" },
+      "same-reject-req",
+    );
+    expect(round3Reject.data.outcome).toBe("rejected");
+    const round3RejectAuditId = round3Reject.data.actionReceipt!.auditId;
+
+    // Restart after reject, re-broadcast round 4, reject with same x-request-id
+    const inst3 = await createInstance(sharedAuditService);
+    await inst3.forwarderService.broadcastOrder(
+      ingested.mirrorOrderId,
+      { candidateDriverIds: [driverA, driverB] },
+      "req-r10c-bcast-4",
+    );
+    const round4Reject = await inst3.controller.rejectForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverA),
+      { reason: "busy" },
+      "same-reject-req",
+    );
+    expect(round4Reject.data.outcome).toBe("rejected");
+    expect(round4Reject.data.actionReceipt!.auditId).not.toBe(
+      round3RejectAuditId,
+    );
+
+    // Same-round coalescing after restart still sends 1 adapter.accept and shares auditId
+    let releaseCoalesced!: () => void;
+    const coalescedGate = new Promise<void>((resolve) => {
+      releaseCoalesced = resolve;
+    });
+    let coalescedEntered!: () => void;
+    const coalescedEnteredPromise = new Promise<void>((resolve) => {
+      coalescedEntered = resolve;
+    });
+    const spyRef = { spy: vi.fn() as unknown as ReturnType<typeof vi.spyOn> };
+    const inst4 = await createInstance(sharedAuditService, spyRef);
+    spyRef.spy.mockImplementationOnce(async () => {
+      coalescedEntered();
+      await coalescedGate;
+      return {
+        acknowledged: true,
+        platformCode: "forwarder_sandbox",
+        externalOrderId: "r10c-restart-001",
+        detail: "ok",
+      };
+    });
+    const p1 = inst4.controller.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverB),
+      {},
+      "req-r10c-coal-1",
+    );
+    await coalescedEnteredPromise;
+    const p2 = inst4.controller.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverB),
+      {},
+      "req-r10c-coal-2",
+    );
+    releaseCoalesced();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(spyRef.spy).toHaveBeenCalledTimes(1);
+    expect(r1.data.actionReceipt?.auditId).toBeDefined();
+    expect(r2.data.actionReceipt?.auditId).toBe(r1.data.actionReceipt?.auditId);
+    expect(r2.data.actionReceipt?.requestId).toBe("req-r10c-coal-1");
   });
 });

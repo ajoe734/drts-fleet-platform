@@ -9350,12 +9350,50 @@ export class OwnedMobilityService
     return this.applyAcceptDriverTask(taskId, command, requestId);
   }
 
+  private isForwardedMirrorTask(
+    task: Pick<DriverTaskRecord, "sourcePlatform" | "orderId">,
+  ): boolean {
+    const platform = task.sourcePlatform?.trim();
+    return Boolean(
+      (platform && platform !== "drts") ||
+        this.forwarderSourceMap.has(task.orderId),
+    );
+  }
+
+  private assertOwnedDriverTaskActionAllowed(
+    task: Pick<
+      DriverTaskRecord,
+      "taskId" | "orderId" | "driverId" | "sourcePlatform"
+    >,
+    action: string,
+  ): void {
+    if (this.isForwardedMirrorTask(task)) {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "ACTION_NOT_AUTHORIZED",
+        "Forwarded mirror tasks cannot execute owned-dispatch driver actions.",
+        {
+          driverId: task.driverId,
+          taskId: task.taskId,
+          orderId: task.orderId,
+          sourcePlatform:
+            task.sourcePlatform ??
+            this.forwarderSourceMap.get(task.orderId) ??
+            null,
+          action,
+          disabledReasonCode: "FORWARDED_TASK_OWNED_ACTION_FORBIDDEN",
+        },
+      );
+    }
+  }
+
   private async applyAcceptDriverTask(
     taskId: string,
     command: DriverAcceptTaskCommand,
     requestId?: string,
   ) {
     const task = this.requireTask(taskId);
+    this.assertOwnedDriverTaskActionAllowed(task, "accept");
     const assignment = this.requireAssignment(task.assignmentId);
     const order = this.requireOrder(task.orderId);
     const now = new Date().toISOString();
@@ -9418,6 +9456,7 @@ export class OwnedMobilityService
             );
           }
           const lockedTask = bundle.task;
+          this.assertOwnedDriverTaskActionAllowed(lockedTask, "accept");
           this.assertDriverTaskTransition(lockedTask, "accepted");
           const currentOrder = bundle.order;
           await this.assertDriverAcceptMatchingSuppressionClear(
@@ -9497,6 +9536,7 @@ export class OwnedMobilityService
             { taskId },
           );
         }
+        this.assertOwnedDriverTaskActionAllowed(lockedTask, "accept");
         this.assertDriverTaskTransition(lockedTask, "accepted");
         const currentOrder = this.requireOrder(lockedTask.orderId);
         await this.assertDriverAcceptMatchingSuppressionClear(
@@ -9673,6 +9713,7 @@ export class OwnedMobilityService
       );
     }
     const task = this.requireTask(taskId);
+    this.assertOwnedDriverTaskActionAllowed(task, "reject");
     const assignment = this.requireAssignment(task.assignmentId);
     const order = this.requireOrder(task.orderId);
     const now = new Date().toISOString();
@@ -9730,6 +9771,7 @@ export class OwnedMobilityService
               { taskId },
             );
           }
+          this.assertOwnedDriverTaskActionAllowed(lockedTask, "reject");
           this.assertDriverTaskTransition(lockedTask, "rejected");
 
           const updatedTask: DriverTaskRecord = {
@@ -9881,6 +9923,7 @@ export class OwnedMobilityService
       );
     }
     const task = this.requireTask(taskId);
+    this.assertOwnedDriverTaskActionAllowed(task, "depart");
     const order = this.requireOrder(task.orderId);
     const repository = this.ownedMobilityRepository;
     if (
@@ -9902,6 +9945,7 @@ export class OwnedMobilityService
             { taskId },
           );
         }
+        this.assertOwnedDriverTaskActionAllowed(bundle.task, "depart");
         this.assertDriverTaskTransition(bundle.task, "enroute_pickup");
         const updatedTask = {
           ...this.cloneTask(bundle.task, bundle.order),
@@ -10696,6 +10740,7 @@ export class OwnedMobilityService
     requestId?: string,
   ) {
     const task = this.requireTask(taskId);
+    this.assertOwnedDriverTaskActionAllowed(task, "update_eta");
     const order = this.requireOrder(task.orderId);
 
     const prepare = (
@@ -10785,6 +10830,7 @@ export class OwnedMobilityService
                 { taskId },
               );
             }
+            this.assertOwnedDriverTaskActionAllowed(bundle.task, "update_eta");
             const prepared = prepare(bundle.task, bundle.order);
             prepared.updatedOrder.aggregateVersion =
               await repository.updateOrderWithCas(
@@ -10859,6 +10905,7 @@ export class OwnedMobilityService
     requestId?: string,
   ) {
     const task = this.requireTask(taskId);
+    this.assertOwnedDriverTaskActionAllowed(task, "arrived_pickup");
     if (command.waypointSequence !== undefined) {
       return this.recordOwnedWaypointVisit(
         taskId,
@@ -10943,6 +10990,7 @@ export class OwnedMobilityService
     requestId?: string,
   ) {
     const task = this.requireTask(taskId);
+    this.assertOwnedDriverTaskActionAllowed(task, "start");
     if (this.getOwnedTravelWaypoints(task, this.requireOrder(task.orderId))) {
       return this.recordOwnedWaypointVisit(
         taskId,
@@ -11053,6 +11101,7 @@ export class OwnedMobilityService
     }
 
     const task = this.requireTask(taskId);
+    this.assertOwnedDriverTaskActionAllowed(task, "complete");
     const assignment = this.requireAssignment(task.assignmentId);
     const order = this.requireOrder(task.orderId);
 
@@ -11350,6 +11399,7 @@ export class OwnedMobilityService
     const dispatchJob = { ...params.bundle.dispatchJob };
     const assignment = { ...params.bundle.assignment };
     const task = this.cloneTask(params.bundle.task);
+    this.assertOwnedDriverTaskActionAllowed(task, "complete");
 
     // A terminal replay may return its prior result, but every new completion
     // (including proof_pending writes) must reconcile before changing capacity.

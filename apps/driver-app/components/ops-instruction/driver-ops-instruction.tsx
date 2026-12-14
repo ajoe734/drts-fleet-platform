@@ -117,6 +117,24 @@ export function isUiRefreshStaleOrCached(
   );
 }
 
+export function isUiRefreshConfirmedFresh(
+  refresh: UiRefreshMetadata | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!refresh) {
+    return false;
+  }
+  if (refresh.source === "cache" || refresh.source === "static") {
+    return false;
+  }
+  const generatedAt = refresh.generatedAt?.trim();
+  if (!generatedAt || !Number.isFinite(Date.parse(generatedAt))) {
+    return false;
+  }
+  const effective = resolveEffectiveRefreshMetadata(refresh, null, nowMs);
+  return effective.dataFreshness === "fresh";
+}
+
 export function getUiRefreshRemainingFreshMs(
   refresh: UiRefreshMetadata | null | undefined,
   nowMs: number = Date.now(),

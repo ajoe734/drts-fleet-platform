@@ -47,6 +47,7 @@ import {
   DriverRefreshMetadataBar,
   getUiRefreshRemainingFreshMs,
   isForwardedTaskActionAuthorized,
+  isUiRefreshConfirmedFresh,
   isUiRefreshStaleOrCached,
 } from "@/components/ops-instruction/driver-ops-instruction";
 import { AuthorityBanner, PlatformBadge } from "@/components/ui";
@@ -1490,6 +1491,7 @@ export default function JobsScreen() {
   const [jobsRefreshOfflineLocked, setJobsRefreshOfflineLockedState] =
     useState(false);
   const jobsRefreshOfflineLockedRef = useRef(false);
+  const requiresConfirmedFreshTaskUnlockRef = useRef(false);
   function setJobsRefreshOfflineLocked(locked: boolean) {
     jobsRefreshOfflineLockedRef.current = locked;
     setJobsRefreshOfflineLockedState(locked);
@@ -1601,6 +1603,7 @@ export default function JobsScreen() {
       setActiveNotice(null);
       setLastSyncedAt(null);
       setUsingCachedSnapshot(false);
+      requiresConfirmedFreshTaskUnlockRef.current = false;
       setJobsRefreshOfflineLocked(!readNavigatorOnline());
       setPendingForwardedReject(null);
       setQueuedCompletionTaskId(null);
@@ -1747,11 +1750,32 @@ export default function JobsScreen() {
       const fetchedAt = new Date().toISOString();
       setLastSyncedAt(fetchedAt);
       setUsingCachedSnapshot(false);
-      setJobsRefreshOfflineLocked(
-        !completedWithoutDisconnect ||
-          degraded ||
-          isUiRefreshStaleOrCached(effectiveRefresh, Date.now()),
+      const nowForLockMs = Date.now();
+      const anyTaskRefreshStale = fetchedTasks.some((item) =>
+        isUiRefreshStaleOrCached(item.refresh, nowForLockMs),
       );
+      const listRefreshConfirmedFresh = isUiRefreshConfirmedFresh(
+        effectiveRefresh,
+        nowForLockMs,
+      );
+      const allTasksRefreshConfirmedFresh =
+        fetchedTasks.length > 0 &&
+        fetchedTasks.every((item) =>
+          isUiRefreshConfirmedFresh(item.refresh, nowForLockMs),
+        );
+      const taskRefreshConfirmedFresh =
+        !anyTaskRefreshStale &&
+        (listRefreshConfirmedFresh || allTasksRefreshConfirmedFresh);
+      const shouldLock =
+        !completedWithoutDisconnect ||
+        degraded ||
+        isUiRefreshStaleOrCached(effectiveRefresh, nowForLockMs) ||
+        (requiresConfirmedFreshTaskUnlockRef.current &&
+          !taskRefreshConfirmedFresh);
+      if (!shouldLock) {
+        requiresConfirmedFreshTaskUnlockRef.current = false;
+      }
+      setJobsRefreshOfflineLocked(shouldLock);
       saveDriverJobsSnapshot(fetchedTasks, nextOrderMap, fetchedAt, {
         refresh: effectiveRefresh,
         opsInstructions: nextInstructions,
@@ -2044,6 +2068,7 @@ export default function JobsScreen() {
 
       jobsLoadGenerationRef.current += 1;
       jobsRefreshSeqRef.current += 1;
+      requiresConfirmedFreshTaskUnlockRef.current = true;
       setRefreshing(false);
       setPendingForwardedReject(null);
       setJobsRefreshOfflineLocked(true);

@@ -986,9 +986,17 @@ async function sendPendingDriverTaskCompletion(
   }
 }
 
-export async function replayPendingDriverTaskCompletion(): Promise<DriverTaskRecord | null> {
+export async function replayPendingDriverTaskCompletion(options?: {
+  canSend?: (pending: PendingDriverTaskCompletion) => boolean;
+}): Promise<DriverTaskRecord | null> {
   const pending = await loadPendingDriverTaskCompletion();
-  return pending ? sendPendingDriverTaskCompletion(pending) : null;
+  if (!pending) {
+    return null;
+  }
+  if (options?.canSend && !options.canSend(pending)) {
+    return null;
+  }
+  return sendPendingDriverTaskCompletion(pending);
 }
 
 export async function listUnifiedDriverTasksWithMeta(filters?: {

@@ -48,6 +48,7 @@ import {
   DriverRefreshMetadataBar,
   getUiRefreshRemainingFreshMs,
   isForwardedTaskActionAuthorized,
+  isUiRefreshConfirmedFresh,
   isUiRefreshStaleOrCached,
 } from "@/components/ops-instruction/driver-ops-instruction";
 import DriverTripMap, {
@@ -1387,6 +1388,11 @@ export default function TripScreen() {
     useState<UnifiedDriverTaskView | null>(null);
   const taskViewDetailRef = useRef(taskViewDetail);
   taskViewDetailRef.current = taskViewDetail;
+  const claimedPendingCompletionRef = useRef<{
+    taskId: string;
+    requestId: string;
+    driverId: string | null;
+  } | null>(null);
   const [platformPresenceSummary, setPlatformPresenceSummary] =
     useState<PlatformPresenceSummary | null>(null);
   const [tripRefresh, setTripRefresh] = useState<UiRefreshMetadata | null>(
@@ -1406,6 +1412,7 @@ export default function TripScreen() {
   const [tripRefreshOfflineLocked, setTripRefreshOfflineLockedState] =
     useState(false);
   const tripRefreshOfflineLockedRef = useRef(false);
+  const requiresConfirmedFreshTaskUnlockRef = useRef(false);
   function setTripRefreshOfflineLocked(locked: boolean) {
     tripRefreshOfflineLockedRef.current = locked;
     setTripRefreshOfflineLockedState(locked);
@@ -2153,6 +2160,8 @@ export default function TripScreen() {
       tripLoadPendingRef.current = false;
       clearTripRefreshTimer();
       setTripRefreshOfflineLocked(!readNavigatorOnline());
+      requiresConfirmedFreshTaskUnlockRef.current = false;
+      claimedPendingCompletionRef.current = null;
       setPendingForwardedReject(null);
       setPendingOwnedComplete(null);
       completedForwardedRejectRef.current = null;
@@ -2392,6 +2401,8 @@ export default function TripScreen() {
         isTemporaryTripRefreshError(presenceReadError);
 
       const commitTask = () => {
+        taskDetailRef.current = resolvedTask;
+        taskViewDetailRef.current = resolvedView;
         setTaskDetail(resolvedTask);
         if (preservingCompletedReject && matchingCompletedReject) {
           setForwardedActionResult(matchingCompletedReject.result);
@@ -2430,6 +2441,7 @@ export default function TripScreen() {
         setQueuedCompletionTaskId(pendingCompletion?.taskId ?? null);
         setQueuedCompletionUpdatedAt(pendingCompletion?.updatedAt ?? null);
         setPlatformPresenceSummary(presenceSummary);
+        taskViewDetailRef.current = resolvedView;
         setTaskViewDetail(resolvedView);
         const nowForCommitMs = Date.now();
         const forwardedTask = isForwardedTask(resolvedTask, resolvedView);
@@ -2447,10 +2459,12 @@ export default function TripScreen() {
               resolvedView?.refresh,
               unifiedMeta?.refresh,
             ];
+        const taskEffectiveRefresh = pickEarliestExpiringRefresh(
+          relevantRefreshes,
+          nowForCommitMs,
+        );
         const baseEffectiveRefresh =
-          pickEarliestExpiringRefresh(relevantRefreshes, nowForCommitMs) ??
-          presenceSummary?.refresh ??
-          null;
+          taskEffectiveRefresh ?? presenceSummary?.refresh ?? null;
         const completedWithoutDisconnect =
           startedOnline &&
           networkEpochRef.current === startNetworkEpoch &&
@@ -2461,6 +2475,14 @@ export default function TripScreen() {
             ? { ...baseEffectiveRefresh, dataFreshness: "stale" as const }
             : baseEffectiveRefresh;
         setTripRefresh(effectiveRefresh);
+        const effectiveTaskRefresh =
+          !completedWithoutDisconnect && taskEffectiveRefresh
+            ? { ...taskEffectiveRefresh, dataFreshness: "stale" as const }
+            : taskEffectiveRefresh;
+        const taskRefreshConfirmedFresh =
+          isUiRefreshConfirmedFresh(effectiveTaskRefresh, nowForCommitMs) &&
+          !isUiRefreshStaleOrCached(resolvedView?.refresh, nowForCommitMs) &&
+          !isUiRefreshStaleOrCached(resolvedTask?.refresh, nowForCommitMs);
         const authoritativeLiveRead =
           Boolean(firstTask) &&
           !transientReadFailure &&
@@ -2468,7 +2490,12 @@ export default function TripScreen() {
           completedWithoutDisconnect &&
           !isUiRefreshStaleOrCached(effectiveRefresh, nowForCommitMs) &&
           !isUiRefreshStaleOrCached(resolvedView?.refresh, nowForCommitMs) &&
-          !isUiRefreshStaleOrCached(resolvedTask?.refresh, nowForCommitMs);
+          !isUiRefreshStaleOrCached(resolvedTask?.refresh, nowForCommitMs) &&
+          (!requiresConfirmedFreshTaskUnlockRef.current ||
+            taskRefreshConfirmedFresh);
+        if (authoritativeLiveRead) {
+          requiresConfirmedFreshTaskUnlockRef.current = false;
+        }
         setTripRefreshOfflineLocked(!authoritativeLiveRead);
         const mergedSuppressions = Array.from(
           new Map(
@@ -2496,12 +2523,14 @@ export default function TripScreen() {
               .map((item) => [item.instructionId, item]),
           ).values(),
         );
+        tripSuppressionsRef.current = mergedSuppressions;
         setTripSuppressions(mergedSuppressions);
         setTripOpsInstructions(mergedInstructions);
       };
       const forwarded = isForwardedTask(resolvedTask, resolvedView);
       if (!resolvedTask?.orderId || forwarded) {
         commitTask();
+        orderDetailRef.current = null;
         setOrderDetail(null);
         setError(
           preservingCompletedReject && transientReadFailure
@@ -2520,6 +2549,9 @@ export default function TripScreen() {
         ? previousTask.routeRevision
         : undefined;
       const clearTripPair = () => {
+        taskDetailRef.current = null;
+        taskViewDetailRef.current = null;
+        orderDetailRef.current = null;
         setTaskDetail(null);
         setTaskViewDetail(null);
         setPlatformPresenceSummary(null);
@@ -2537,6 +2569,7 @@ export default function TripScreen() {
           return;
         }
         commitTask();
+        orderDetailRef.current = order;
         setOrderDetail(order);
         setError(null);
       } catch (orderError) {
@@ -2910,12 +2943,58 @@ export default function TripScreen() {
     activeTaskId: replayEligibleTaskId,
     submittingAction,
     setSubmittingAction,
-    getPendingCompletion: getPendingDriverTaskCompletion,
+    getPendingCompletion: async () => {
+      const pending = await getPendingDriverTaskCompletion();
+      claimedPendingCompletionRef.current = pending
+        ? {
+            taskId: pending.taskId,
+            requestId: pending.requestId,
+            driverId: isDriverIdentityProvisioned() ? getDriverId() : null,
+          }
+        : null;
+      return pending;
+    },
     replayPendingCompletion: async () => {
-      if (!isCurrentTaskEligibleForCompletionReplay(replayEligibleTaskId)) {
+      const expectedTaskId = replayEligibleTaskId;
+      const expectedDriverId = isDriverIdentityProvisioned()
+        ? getDriverId()
+        : null;
+      const expectedPending = claimedPendingCompletionRef.current;
+      if (!isCurrentTaskEligibleForCompletionReplay(expectedTaskId)) {
         return null;
       }
-      return replayPendingDriverTaskCompletion();
+      return replayPendingDriverTaskCompletion({
+        canSend: (pending) => {
+          if (!tripMountedRef.current) {
+            return false;
+          }
+          if (!expectedDriverId || !isDriverIdentityProvisioned()) {
+            return false;
+          }
+          const currentDriverId = getDriverId();
+          if (currentDriverId !== expectedDriverId) {
+            return false;
+          }
+          if (
+            !expectedTaskId ||
+            pending.taskId !== expectedTaskId ||
+            (selectedTaskIdRef.current &&
+              selectedTaskIdRef.current !== pending.taskId)
+          ) {
+            return false;
+          }
+          if (
+            expectedPending &&
+            (pending.requestId !== expectedPending.requestId ||
+              pending.taskId !== expectedPending.taskId ||
+              (expectedPending.driverId &&
+                expectedPending.driverId !== currentDriverId))
+          ) {
+            return false;
+          }
+          return isCurrentTaskEligibleForCompletionReplay(pending.taskId);
+        },
+      });
     },
     getIdentityIssue: getDriverIdentityIssue,
     onReplayCompleted: async (replayedTask) => {
@@ -3504,6 +3583,7 @@ export default function TripScreen() {
   function invalidateTripReadAndLockRefresh() {
     tripLoadGenerationRef.current += 1;
     tripLoadPendingRef.current = false;
+    requiresConfirmedFreshTaskUnlockRef.current = true;
     setPendingForwardedReject(null);
     setTripRefreshOfflineLocked(true);
     setTripRefresh((current) =>

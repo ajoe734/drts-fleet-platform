@@ -626,7 +626,6 @@ export function deriveDriverOpsInstructions(
         driverId,
         platformCode: presence.platformCode,
         effectiveAt: presence.updatedAt || nowIso,
-        expiresAt: presence.tokenExpiresAt ?? null,
         availableActions: (presence.availableActions ?? []).filter(
           (action) =>
             action.action === "reauth" ||
@@ -843,10 +842,15 @@ export function buildTaskAvailableActions(
   options?: {
     isSuppressed?: boolean;
     isDriverWriter?: boolean;
+    platformCannotReceiveOrders?: boolean;
+    platformBlockedReasonCode?: string;
   },
 ): ResourceActionDescriptor[] {
   const isDriverWriter = options?.isDriverWriter ?? true;
   const isSuppressed = Boolean(options?.isSuppressed);
+  const platformCannotReceiveOrders = Boolean(
+    options?.platformCannotReceiveOrders,
+  );
 
   if (task.orderDomain === "forwarded") {
     if (task.localStatus !== "broadcasted") {
@@ -868,6 +872,14 @@ export function buildTaskAvailableActions(
       } else if (enabled && task.requiresReauth) {
         enabled = false;
         disabledReasonCode = "PLATFORM_REAUTH_REQUIRED";
+      } else if (
+        enabled &&
+        action === "accept" &&
+        platformCannotReceiveOrders
+      ) {
+        enabled = false;
+        disabledReasonCode =
+          options?.platformBlockedReasonCode ?? "PLATFORM_CANNOT_RECEIVE_ORDERS";
       } else if (enabled && task.requiresManualFallback) {
         enabled = false;
         disabledReasonCode = "MANUAL_FALLBACK_PENDING";

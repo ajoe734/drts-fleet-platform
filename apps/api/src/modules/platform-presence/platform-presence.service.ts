@@ -84,7 +84,37 @@ export class PlatformPresenceService {
     @Optional()
     @Inject(PLATFORM_PRESENCE_SELF_SERVICE_CONFIG)
     private readonly selfServiceConfig?: PlatformPresenceSelfServiceConfig,
-  ) {}
+  ) {
+    if (
+      this.forwarderService &&
+      typeof this.forwarderService.registerPlatformPresenceProvider === "function"
+    ) {
+      this.forwarderService.registerPlatformPresenceProvider(
+        (driverId, platformCode) =>
+          this.getDriverPlatformPresenceForForwarder(driverId, platformCode),
+      );
+    }
+  }
+
+  async getDriverPlatformPresenceForForwarder(
+    driverId: string,
+    platformCode: PlatformCode,
+  ): Promise<PlatformPresenceRecord | null> {
+    const presences = await this.listStoredForDriver(driverId);
+    const record = presences.find((item) => item.platformCode === platformCode);
+    if (!record) {
+      return null;
+    }
+    const context = await this.resolveSuspensionContext(driverId);
+    const adapterHealth = this.listAdapterHealthSafely();
+    const adapterStatus = this.mapAdapterStatus(
+      record.platformCode,
+      adapterHealth,
+    );
+    return this.decoratePresenceRecord(record, context, adapterStatus, {
+      canWrite: false,
+    });
+  }
 
   private dbEnabled(): boolean {
     return this.repo?.isEnabled() ?? false;
