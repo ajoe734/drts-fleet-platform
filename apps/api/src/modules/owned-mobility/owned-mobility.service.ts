@@ -9297,6 +9297,13 @@ export class OwnedMobilityService
           const lockedTask = bundle.task;
           this.assertDriverTaskTransition(lockedTask, "accepted");
           const currentOrder = bundle.order;
+          await this.assertDriverAcceptMatchingSuppressionClear(
+            lockedTask.driverId,
+            taskId,
+            currentOrder,
+            tx,
+            lockedTask.sourcePlatform,
+          );
           const updatedTask: DriverTaskRecord = {
             ...lockedTask,
             status: "accepted",
@@ -9368,6 +9375,14 @@ export class OwnedMobilityService
           );
         }
         this.assertDriverTaskTransition(lockedTask, "accepted");
+        const currentOrder = this.requireOrder(lockedTask.orderId);
+        await this.assertDriverAcceptMatchingSuppressionClear(
+          lockedTask.driverId,
+          taskId,
+          currentOrder,
+          tx,
+          lockedTask.sourcePlatform,
+        );
 
         const updatedTask: DriverTaskRecord = {
           ...lockedTask,
@@ -9431,26 +9446,45 @@ export class OwnedMobilityService
       this.dispatchTraceLogs = [committed.traceLog, ...this.dispatchTraceLogs];
     } else {
       this.assertDriverTaskTransition(task, "accepted");
-      task.status = "accepted";
-      task.acceptedAt = command.acceptedAt;
-      assignment.status = "accepted";
-      assignment.acceptedAt = command.acceptedAt;
-      assignment.updatedAt = now;
-      order.status = "driver_accepted";
-      order.updatedAt = now;
-      const traceLog = this.appendTrace(order.orderId, "driver.accepted", {
-        taskId,
-        assignmentId: assignment.assignmentId,
-      });
-      await this.persistChangesRequired(
-        {
-          orders: [order],
-          dispatchAssignments: [assignment],
-          driverTasks: [task],
-          dispatchTraceLogs: [traceLog],
-        },
-        "accept_driver_task",
+      const finalizeInMemoryAccept = () => {
+        task.status = "accepted";
+        task.acceptedAt = command.acceptedAt;
+        assignment.status = "accepted";
+        assignment.acceptedAt = command.acceptedAt;
+        assignment.updatedAt = now;
+        order.status = "driver_accepted";
+        order.updatedAt = now;
+        const traceLog = this.appendTrace(order.orderId, "driver.accepted", {
+          taskId,
+          assignmentId: assignment.assignmentId,
+        });
+        return this.persistChangesRequired(
+          {
+            orders: [order],
+            dispatchAssignments: [assignment],
+            driverTasks: [task],
+            dispatchTraceLogs: [traceLog],
+          },
+          "accept_driver_task",
+        );
+      };
+      const maybeSuppressionPromise = this.afterMaybePromise(
+        this.assertDriverAcceptMatchingSuppressionClear(
+          task.driverId,
+          taskId,
+          order,
+          undefined,
+          task.sourcePlatform,
+        ),
+        finalizeInMemoryAccept,
       );
+      if (
+        maybeSuppressionPromise &&
+        typeof (maybeSuppressionPromise as PromiseLike<unknown>).then ===
+          "function"
+      ) {
+        await maybeSuppressionPromise;
+      }
     }
     await this.recordAudit(
       {
@@ -16971,6 +17005,93 @@ export class OwnedMobilityService
     }
 
     return null;
+  }
+
+  private assertDriverAcceptMatchingSuppressionClear(
+    driverId: string,
+    taskId: string,
+    order: OwnedOrderRecord,
+    executor?: Parameters<
+      RegulatoryRegistryService["assertCurrentMatchingSuppressionClear"]
+    >[1],
+    sourcePlatformFallback?: string | null,
+  ): void | Promise<void> {
+    const registry = this.regulatoryRegistryService as
+      | Partial<RegulatoryRegistryService>
+      | undefined;
+    if (!registry) {
+      return;
+    }
+    const baseTarget = this.resolveOrderMatchingSuppressionTarget(order);
+    const target = {
+      ...baseTarget,
+      platformCode:
+        baseTarget.platformCode ??
+        (sourcePlatformFallback?.trim() ? sourcePlatformFallback.trim() : null),
+    };
+    const mapSuppressionError = (error: unknown): never => {
+      if (
+        error instanceof ApiRequestError &&
+        error.code === "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT"
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "MATCHING_SUPPRESSED",
+          "Driver has an active matching suppression and cannot accept this task.",
+          {
+            driverId,
+            taskId,
+            disabledReasonCode: "MATCHING_SUPPRESSED",
+          },
+        );
+      }
+      throw error;
+    };
+    const assertFallbackClear = () => {
+      if (
+        typeof registry.hasActiveMatchingSuppression === "function" &&
+        registry.hasActiveMatchingSuppression(driverId, Date.now(), target)
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "MATCHING_SUPPRESSED",
+          "Driver has an active matching suppression and cannot accept this task.",
+          {
+            driverId,
+            taskId,
+            disabledReasonCode: "MATCHING_SUPPRESSED",
+          },
+        );
+      }
+    };
+    try {
+      if (typeof registry.assertCurrentMatchingSuppressionClear === "function") {
+        const result = registry.assertCurrentMatchingSuppressionClear(
+          driverId,
+          executor,
+          target,
+        );
+        if (
+          result &&
+          typeof (result as PromiseLike<unknown>).then === "function"
+        ) {
+          return Promise.resolve(result).catch(mapSuppressionError);
+        }
+        return;
+      }
+      if (typeof registry.prepareMatchingSuppressions === "function") {
+        const prepared = registry.prepareMatchingSuppressions(driverId);
+        if (
+          prepared &&
+          typeof (prepared as PromiseLike<unknown>).then === "function"
+        ) {
+          return Promise.resolve(prepared).then(assertFallbackClear);
+        }
+      }
+      assertFallbackClear();
+    } catch (error) {
+      mapSuppressionError(error);
+    }
   }
 
   private resolveOrderMatchingSuppressionTarget(

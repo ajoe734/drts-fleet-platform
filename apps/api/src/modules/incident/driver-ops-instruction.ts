@@ -475,6 +475,23 @@ export function mapPersistedSuppressionToPublic(
   };
 }
 
+export function hasDriverWriteScope(
+  identity: { scopes?: readonly string[] } | null | undefined,
+): boolean {
+  if (!identity) {
+    return true;
+  }
+  const scopes = Array.isArray(identity.scopes) ? identity.scopes : [];
+  if (scopes.length === 0) {
+    return true;
+  }
+  return (
+    scopes.includes("driver:write") ||
+    scopes.includes("driver:*") ||
+    scopes.includes("*")
+  );
+}
+
 export interface DeriveDriverOpsInstructionsInput {
   driverId: string;
   suppressions?: readonly DriverMatchingSuppression[];
@@ -483,7 +500,65 @@ export interface DeriveDriverOpsInstructionsInput {
   tasks?: readonly UnifiedDriverTaskView[];
   ownedTasks?: readonly DriverTaskRecord[];
   audience?: "driver" | "ops";
+  isDriverWriter?: boolean;
   nowIso?: string;
+}
+
+function applyDriverWriteScopeToDescriptor(
+  descriptor: ResourceActionDescriptor,
+  isDriverWriter: boolean,
+): ResourceActionDescriptor {
+  if (isDriverWriter || !descriptor.enabled) {
+    return descriptor;
+  }
+  return {
+    ...descriptor,
+    enabled: false,
+    disabledReasonCode: descriptor.disabledReasonCode ?? "DRIVER_WRITE_FORBIDDEN",
+  };
+}
+
+function resolveProofRequiredCompleteActionsFromView(
+  task: UnifiedDriverTaskView,
+  isDriverWriter: boolean,
+): ResourceActionDescriptor[] {
+  if (task.orderDomain !== "owned") {
+    return [];
+  }
+  if (Array.isArray(task.availableActions)) {
+    const completeDescriptor = task.availableActions.find(
+      (descriptor) => descriptor.action === "complete",
+    );
+    return completeDescriptor
+      ? [applyDriverWriteScopeToDescriptor(completeDescriptor, isDriverWriter)]
+      : [];
+  }
+  if (!task.allowedActions.includes("complete")) {
+    return [];
+  }
+  return buildTaskAvailableActions(task, { isDriverWriter }).filter(
+    (descriptor) => descriptor.action === "complete",
+  );
+}
+
+function resolveProofRequiredCompleteActionsFromOwnedTask(
+  owned: DriverTaskRecord,
+  isDriverWriter: boolean,
+): ResourceActionDescriptor[] {
+  if (owned.sourcePlatform != null) {
+    return [];
+  }
+  if (Array.isArray(owned.availableActions)) {
+    const completeDescriptor = owned.availableActions.find(
+      (descriptor) => descriptor.action === "complete",
+    );
+    return completeDescriptor
+      ? [applyDriverWriteScopeToDescriptor(completeDescriptor, isDriverWriter)]
+      : [];
+  }
+  return buildOwnedTaskRecordAvailableActions(owned, {
+    isDriverWriter,
+  }).filter((descriptor) => descriptor.action === "complete");
 }
 
 /**
@@ -688,6 +763,7 @@ export function deriveDriverOpsInstructions(
 
     if (task.localStatus === "proof_pending") {
       const instructionId = `inst:task:${task.taskId}:proof_required`;
+      const isDriverWriter = input.isDriverWriter ?? true;
       byId.set(instructionId, {
         instructionId,
         kind: "proof_required",
@@ -700,16 +776,10 @@ export function deriveDriverOpsInstructions(
         taskId: task.taskId,
         orderId: task.orderId,
         effectiveAt: task.updatedAt || nowIso,
-        availableActions:
-          task.orderDomain === "owned"
-            ? [
-                {
-                  action: "complete",
-                  enabled: true,
-                  riskLevel: "medium",
-                },
-              ]
-            : [],
+        availableActions: resolveProofRequiredCompleteActionsFromView(
+          task,
+          isDriverWriter,
+        ),
       });
     }
   }
@@ -721,6 +791,7 @@ export function deriveDriverOpsInstructions(
     if (owned.status === "proof_pending") {
       const instructionId = `inst:task:${owned.taskId}:proof_required`;
       if (!byId.has(instructionId)) {
+        const isDriverWriter = input.isDriverWriter ?? true;
         byId.set(instructionId, {
           instructionId,
           kind: "proof_required",
@@ -733,13 +804,10 @@ export function deriveDriverOpsInstructions(
           taskId: owned.taskId,
           orderId: owned.orderId,
           effectiveAt: owned.startedAt ?? owned.acceptedAt ?? nowIso,
-          availableActions: [
-            {
-              action: "complete",
-              enabled: true,
-              riskLevel: "medium",
-            },
-          ],
+          availableActions: resolveProofRequiredCompleteActionsFromOwnedTask(
+            owned,
+            isDriverWriter,
+          ),
         });
       }
     }

@@ -249,6 +249,27 @@ export class SqlTransport {
               (r.record as { orderId?: string } | undefined)?.orderId ===
               values[0],
           );
+        else if (
+          table === "ops.phase1_dispatch_assignments" &&
+          text.includes("SELECT assignment_id FROM ops.phase1_driver_tasks WHERE task_id = $1")
+        )
+          stored = stored.filter(
+            (r) =>
+              (r.record as { taskId?: string } | undefined)?.taskId ===
+              values[0],
+          );
+        else if (text.includes("WHERE task_id = $1"))
+          stored = stored.filter(
+            (r) =>
+              (r.record as { taskId?: string } | undefined)?.taskId ===
+              values[0],
+          );
+        else if (text.includes("WHERE dispatch_job_id = $1"))
+          stored = stored.filter(
+            (r) =>
+              (r.record as { dispatchJobId?: string } | undefined)
+                ?.dispatchJobId === values[0],
+          );
         if (text.includes("SELECT count(*)"))
           records = [{ count: String(stored.length) }];
         else if (text.includes("SELECT dispatch_job_id"))
@@ -256,7 +277,7 @@ export class SqlTransport {
             dispatch_job_id: (r.record as { dispatchJobId: string })
               .dispatchJobId,
           }));
-        else if (text.includes("SELECT assignment_id"))
+        else if (text.trimStart().startsWith("SELECT assignment_id"))
           records = stored.map((r) => ({
             assignment_id: (r.record as { assignmentId: string }).assignmentId,
           }));

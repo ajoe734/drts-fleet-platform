@@ -1921,22 +1921,6 @@ export default function JobsScreen() {
     refreshMetadata,
   ]);
 
-  function isTemporaryJobsActionError(actionError: unknown): boolean {
-    if (actionError instanceof TypeError) {
-      return true;
-    }
-    if (actionError instanceof Error && actionError.name === "AbortError") {
-      return true;
-    }
-    if (actionError && typeof actionError === "object") {
-      const status = (actionError as { statusCode?: unknown }).statusCode;
-      if (typeof status === "number") {
-        return status === 429 || status >= 500;
-      }
-    }
-    return false;
-  }
-
   function requestForwardedReject(task: UnifiedDriverTaskView) {
     if (
       pendingForwardedRejectRef.current !== null ||
@@ -2046,12 +2030,21 @@ export default function JobsScreen() {
       }
       if (!isCurrentAction()) return;
 
-      if (isTemporaryJobsActionError(actionError)) {
-        setJobsRefreshOfflineLocked(true);
-        setRefreshMetadata((current) =>
-          current ? { ...current, dataFreshness: "stale" } : current,
-        );
-      }
+      setPendingForwardedReject(null);
+      setJobsRefreshOfflineLocked(true);
+      setRefreshMetadata((current) =>
+        current ? { ...current, dataFreshness: "stale" } : current,
+      );
+      setTasks((current) =>
+        current.map((item) =>
+          item.taskId === task.taskId && item.refresh
+            ? {
+                ...item,
+                refresh: { ...item.refresh, dataFreshness: "stale" },
+              }
+            : item,
+        ),
+      );
       setActiveNotice({
         tone: "danger",
         title: driverMessage("m0335"),

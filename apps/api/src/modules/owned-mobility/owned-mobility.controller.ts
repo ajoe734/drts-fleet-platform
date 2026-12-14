@@ -84,6 +84,7 @@ import {
   buildOwnedTaskRecordAvailableActions,
   deriveDriverOpsInstructions,
   hasApplicableActiveMatchingSuppression,
+  hasDriverWriteScope,
   resolveAuditLogActorType,
 } from "../incident/driver-ops-instruction";
 import { PlatformPresenceService } from "../platform-presence/platform-presence.service";
@@ -126,6 +127,7 @@ export class OwnedMobilityController {
       identity?.realm === "driver" || identity?.actorType === "driver_user"
         ? "driver"
         : "ops";
+    const isDriverWriter = hasDriverWriteScope(identity);
     await this.regulatoryRegistryService?.prepareMatchingSuppressions?.(
       driverId,
     );
@@ -137,7 +139,7 @@ export class OwnedMobilityController {
     const presenceSummary = this.platformPresenceService
       ? await (audience === "driver"
           ? this.platformPresenceService.summaryWithBindableCatalog(driverId, {
-              canWrite: true,
+              canWrite: isDriverWriter,
             })
           : this.platformPresenceService.summaryForNonDriver(driverId))
       : null;
@@ -165,6 +167,7 @@ export class OwnedMobilityController {
         isDriverIdentityMatching(task.driverId, driverId),
       ),
       audience,
+      isDriverWriter,
     });
     return { matchingSuppressions, opsInstructions };
   }
@@ -1503,6 +1506,7 @@ export class OwnedMobilityController {
     );
     const availableActions = buildOwnedTaskRecordAvailableActions(task, {
       isSuppressed,
+      isDriverWriter: hasDriverWriteScope(identity),
     });
     return toApiSuccessEnvelope(
       {
@@ -1558,17 +1562,17 @@ export class OwnedMobilityController {
       true,
     );
     if (currentTask.status === "pending_acceptance") {
-      const context = await this.resolveDriverOpsContext(
-        currentTask.driverId,
-        [currentTask],
-        identity,
-      );
       const order =
         typeof this.ownedMobilityService.getOrderForRead === "function"
           ? await this.ownedMobilityService
               .getOrderForRead(currentTask.orderId)
               .catch(() => null)
           : null;
+      const context = await this.resolveDriverOpsContext(
+        currentTask.driverId,
+        [currentTask],
+        identity,
+      );
       const isSuppressed = hasApplicableActiveMatchingSuppression(
         context.matchingSuppressions,
         {
@@ -1579,7 +1583,10 @@ export class OwnedMobilityController {
       );
       const availableActions = buildOwnedTaskRecordAvailableActions(
         currentTask,
-        { isSuppressed },
+        {
+          isSuppressed,
+          isDriverWriter: hasDriverWriteScope(identity),
+        },
       );
       const acceptDescriptor = availableActions.find(
         (item) => item.action === "accept",

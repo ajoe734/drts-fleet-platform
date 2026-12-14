@@ -2328,5 +2328,334 @@ describe("DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209", () => {
         afterExpiry.data.presences.every((p) => p.bindingState === "bound_offline"),
       ).toBe(true);
     });
+
+    it("unifies read/write scope and action descriptors across OwnedMobilityController, ForwarderController unified views, and proof_required instructions (R7-E)", async () => {
+      const auditService = new AuditNotificationService();
+      const registry = new RegulatoryRegistryService(
+        undefined,
+        auditService,
+        new DriverProfileService(auditService),
+      );
+      const ownedService = new OwnedMobilityService(
+        registry,
+        auditService,
+        new CallcenterService(auditService),
+        new OwnedMobilityTaskEventsService(new EventEmitter2()),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        createEnterpriseGeoServiceStub() as never,
+        createEnterpriseFareRepositoryStub() as never,
+      );
+      const ownedController = new OwnedMobilityController(
+        ownedService,
+        {} as never,
+        undefined,
+        auditService,
+        undefined,
+        registry,
+      );
+      const forwarderService = new ForwarderService(
+        registry,
+        auditService,
+        [],
+        undefined,
+        ownedService,
+      );
+      const forwarderController = new ForwarderController(
+        forwarderService,
+        auditService,
+        registry,
+      );
+
+      const booking = await ownedService.createTenantBooking(
+        {
+          businessDispatchSubtype: "enterprise_dispatch",
+          reservationWindowStart: new Date(
+            Date.now() + 2 * 3600_000,
+          ).toISOString(),
+          reservationWindowEnd: new Date(
+            Date.now() + 3 * 3600_000,
+          ).toISOString(),
+          pickup: { address: "Pickup" },
+          dropoff: { address: "Dropoff" },
+          passenger: { name: "Rider R7-E", phone: "0912000001" },
+          signoffRequired: true,
+        },
+        "tenant-demo-001",
+      );
+      const dispatchJob = ownedService.dispatchOrder(booking.orderId, {
+        mode: "auto",
+      });
+      const assignment = ownedService.assignDispatch({
+        dispatchJobId: dispatchJob.dispatchJobId,
+        vehicleId: "veh-av-demo-001",
+        driverId: "safety-op-001",
+      });
+      const driverId = "safety-op-001";
+      const readOnlyIdentity: BootstrapRequestIdentity = {
+        ...makeDriverIdentity(driverId),
+        scopes: ["driver:read", "dispatch:read"],
+      };
+      const writeIdentity: BootstrapRequestIdentity = {
+        ...makeDriverIdentity(driverId),
+        scopes: ["driver:read", "driver:write", "dispatch:read"],
+      };
+
+      // 1) pending_acceptance with read-only scopes: BOTH OwnedController and ForwarderController unified views mark accept/reject DRIVER_WRITE_FORBIDDEN
+      const roPendingTask = await ownedController.getDriverTask(
+        assignment.taskId,
+        readOnlyIdentity,
+        "req-r7e-ro-pending-owned",
+      );
+      const roPendingViews = await forwarderController.listDriverTaskViews(
+        readOnlyIdentity,
+        undefined,
+        "req-r7e-ro-pending-list",
+      );
+      const roPendingDetail = await forwarderController.getDriverTaskView(
+        assignment.taskId,
+        readOnlyIdentity,
+        undefined,
+        "req-r7e-ro-pending-detail",
+      );
+      for (const action of ["accept", "reject"] as const) {
+        expect(
+          roPendingTask.data.availableActions?.find((d) => d.action === action),
+        ).toMatchObject({
+          action,
+          enabled: false,
+          disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+        });
+        expect(
+          roPendingViews.data.items[0]?.availableActions?.find(
+            (d) => d.action === action,
+          ),
+        ).toMatchObject({
+          action,
+          enabled: false,
+          disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+        });
+        expect(
+          roPendingDetail.data.availableActions?.find(
+            (d) => d.action === action,
+          ),
+        ).toMatchObject({
+          action,
+          enabled: false,
+          disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+        });
+      }
+
+      // 2) Advance to on_trip -> read-only scopes mark complete DRIVER_WRITE_FORBIDDEN on BOTH paths
+      await ownedController.acceptDriverTask(
+        assignment.taskId,
+        { acceptedAt: "2026-04-29T12:05:00.000Z" },
+        writeIdentity,
+        "req-r7e-accept",
+      );
+      await ownedController.departDriverTask(
+        assignment.taskId,
+        { departedAt: "2026-04-29T12:10:00.000Z" },
+        writeIdentity,
+        "req-r7e-depart",
+      );
+      await ownedController.arrivePickup(
+        assignment.taskId,
+        { arrivedAt: "2026-04-29T12:20:00.000Z" },
+        writeIdentity,
+        "req-r7e-arrive",
+      );
+      await ownedController.startDriverTask(
+        assignment.taskId,
+        { startedAt: "2026-04-29T12:25:00.000Z" },
+        writeIdentity,
+        "req-r7e-start",
+      );
+
+      const roOnTripTask = await ownedController.getDriverTask(
+        assignment.taskId,
+        readOnlyIdentity,
+        "req-r7e-ro-ontrip-owned",
+      );
+      const roOnTripViews = await forwarderController.listDriverTaskViews(
+        readOnlyIdentity,
+        undefined,
+        "req-r7e-ro-ontrip-list",
+      );
+      const roOnTripDetail = await forwarderController.getDriverTaskView(
+        assignment.taskId,
+        readOnlyIdentity,
+        undefined,
+        "req-r7e-ro-ontrip-detail",
+      );
+      expect(
+        roOnTripTask.data.availableActions?.find((d) => d.action === "complete"),
+      ).toMatchObject({
+        action: "complete",
+        enabled: false,
+        disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+      });
+      expect(
+        roOnTripViews.data.items[0]?.availableActions?.find(
+          (d) => d.action === "complete",
+        ),
+      ).toMatchObject({
+        action: "complete",
+        enabled: false,
+        disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+      });
+      expect(
+        roOnTripDetail.data.availableActions?.find(
+          (d) => d.action === "complete",
+        ),
+      ).toMatchObject({
+        action: "complete",
+        enabled: false,
+        disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+      });
+
+      // 3) Advance to proof_pending -> test BOTH read-only (must NOT emit enabled complete anywhere) and write-capable (both unified & owned emit enabled complete)
+      await expect(
+        ownedController.completeDriverTask(
+          assignment.taskId,
+          {
+            completedAt: "2026-04-29T12:40:00.000Z",
+            actualDistanceKm: 5.0,
+            actualDurationSec: 900,
+            proof: {
+              photos: ["cHJvb2YtcGhvdG8tMDAx"],
+            },
+          },
+          writeIdentity,
+          "req-r7e-proof-pend",
+        ),
+      ).rejects.toMatchObject({ status: 400, code: "PROOF_REQUIRED" });
+
+      const roProofTask = await ownedController.getDriverTask(
+        assignment.taskId,
+        readOnlyIdentity,
+        "req-r7e-ro-proof-owned",
+      );
+      const roProofViews = await forwarderController.listDriverTaskViews(
+        readOnlyIdentity,
+        undefined,
+        "req-r7e-ro-proof-list",
+      );
+      const roProofDetail = await forwarderController.getDriverTaskView(
+        assignment.taskId,
+        readOnlyIdentity,
+        undefined,
+        "req-r7e-ro-proof-detail",
+      );
+
+      expect(
+        roProofTask.data.availableActions?.find((d) => d.action === "complete"),
+      ).toMatchObject({
+        action: "complete",
+        enabled: false,
+        disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+      });
+      expect(
+        roProofViews.data.items[0]?.availableActions?.find(
+          (d) => d.action === "complete",
+        ),
+      ).toMatchObject({
+        action: "complete",
+        enabled: false,
+        disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+      });
+      expect(
+        roProofDetail.data.availableActions?.find(
+          (d) => d.action === "complete",
+        ),
+      ).toMatchObject({
+        action: "complete",
+        enabled: false,
+        disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+      });
+      for (const instList of [
+        roProofTask.data.opsInstructions,
+        roProofViews.data.opsInstructions,
+        roProofViews.data.items[0]?.opsInstructions ?? [],
+        roProofDetail.data.opsInstructions,
+      ]) {
+        const proofInst = instList.find((i) => i.kind === "proof_required");
+        expect(proofInst).toBeDefined();
+        expect(
+          proofInst?.availableActions.find((d) => d.action === "complete"),
+        ).toMatchObject({
+          action: "complete",
+          enabled: false,
+          disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+        });
+      }
+
+      // Write-capable proof_pending -> unified list/detail AND owned task AND proof_required instruction agree on enabled complete
+      const rwProofTask = await ownedController.getDriverTask(
+        assignment.taskId,
+        writeIdentity,
+        "req-r7e-rw-proof-owned",
+      );
+      const rwProofViews = await forwarderController.listDriverTaskViews(
+        writeIdentity,
+        undefined,
+        "req-r7e-rw-proof-list",
+      );
+      const rwProofDetail = await forwarderController.getDriverTaskView(
+        assignment.taskId,
+        writeIdentity,
+        undefined,
+        "req-r7e-rw-proof-detail",
+      );
+      expect(
+        rwProofTask.data.availableActions?.find((d) => d.action === "complete"),
+      ).toMatchObject({ action: "complete", enabled: true });
+      expect(rwProofViews.data.items[0]?.allowedActions).toContain("complete");
+      expect(
+        rwProofViews.data.items[0]?.availableActions?.find(
+          (d) => d.action === "complete",
+        ),
+      ).toMatchObject({ action: "complete", enabled: true });
+      expect(rwProofDetail.data.allowedActions).toContain("complete");
+      expect(
+        rwProofDetail.data.availableActions?.find(
+          (d) => d.action === "complete",
+        ),
+      ).toMatchObject({ action: "complete", enabled: true });
+
+      // deriveDriverOpsInstructions must never re-enable complete when unified view explicitly has availableActions: []
+      const derivedEmpty = deriveDriverOpsInstructions({
+        driverId,
+        tasks: [
+          {
+            ...rwProofDetail.data,
+            allowedActions: [],
+            availableActions: [],
+          },
+        ],
+      });
+      const proofFromEmpty = derivedEmpty.find(
+        (i) => i.kind === "proof_required",
+      );
+      expect(proofFromEmpty?.availableActions).toEqual([]);
+    });
   });
 });

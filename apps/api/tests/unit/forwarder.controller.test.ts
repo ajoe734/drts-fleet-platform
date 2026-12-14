@@ -717,6 +717,137 @@ describe("ForwarderController", () => {
     ).toEqual([]);
   });
 
+  it("blocks forwarded accept when matching suppression activates mid-read or on direct ForwarderService calls before adapter.accept (R7-A)", async () => {
+    const driverId = "drv-demo-001";
+    const futureExpiry = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    let currentSuppressionRows: Array<Record<string, unknown>> = [];
+    const repoStub = {
+      isEnabled: () => true,
+      loadDriverMatchingSuppressions: async (targetDriverId?: string) =>
+        targetDriverId
+          ? currentSuppressionRows.filter((row) => row.driver_id === targetDriverId)
+          : currentSuppressionRows,
+    };
+
+    const auditNotificationService = new AuditNotificationService();
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+      repoStub as never,
+    );
+    const sandboxAdapter = new SandboxAdapter();
+    const adapterAcceptSpy = vi.spyOn(sandboxAdapter, "accept");
+    const forwarderService = new ForwarderService(
+      regulatoryRegistryService,
+      auditNotificationService,
+      [sandboxAdapter],
+    );
+    await forwarderService.onModuleInit();
+
+    const controller = new ForwarderController(
+      forwarderService,
+      auditNotificationService,
+      regulatoryRegistryService,
+    );
+
+    const ingested = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r7a-mid`,
+      },
+      "req-r7a-fwd-ing",
+    );
+    await forwarderService.broadcastOrder(
+      ingested.mirrorOrderId,
+      { candidateDriverIds: [driverId] },
+      "req-r7a-fwd-bcast",
+    );
+
+    const suppressionRow = {
+      source_incident_id: "INC-F2-001",
+      driver_id: driverId,
+      active: true,
+      reason_code: "incident",
+      expires_at: futureExpiry,
+      lifted_at: null,
+      updated_at: "2026-12-14T08:30:00.000Z",
+      record: {
+        sourceIncidentId: "INC-F2-001",
+        driverId,
+        active: true,
+        reasonCode: "incident",
+        expiresAt: futureExpiry,
+        liftedAt: null,
+        auditId: "11111111-1111-4111-8111-111111111111",
+      },
+    };
+
+    // Suppression arrives right before getDriverTaskViewForRead returns
+    const origGetViewForRead = forwarderService.getDriverTaskViewForRead.bind(
+      forwarderService,
+    );
+    vi.spyOn(forwarderService, "getDriverTaskViewForRead").mockImplementationOnce(
+      async (targetDriverId, targetTaskId) => {
+        const view = await origGetViewForRead(targetDriverId, targetTaskId);
+        currentSuppressionRows = [suppressionRow];
+        await regulatoryRegistryService.prepareMatchingSuppressions(driverId);
+        return view;
+      },
+    );
+
+    await expect(
+      controller.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverIdentity(driverId),
+        {},
+        "req-r7a-fwd-ctrl-mid",
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "MATCHING_SUPPRESSED",
+    });
+    expect(adapterAcceptSpy).toHaveBeenCalledTimes(0);
+    expect(
+      forwarderService.getDriverTaskView(driverId, ingested.mirrorOrderId)
+        .localStatus,
+    ).toBe("broadcasted");
+
+    // Direct service entry points must also re-verify before adapter.accept
+    await expect(
+      forwarderService.acceptForwardedOrder(
+        ingested.mirrorOrderId,
+        driverId,
+        "req-r7a-fwd-svc-accept",
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "MATCHING_SUPPRESSED",
+    });
+    await expect(
+      forwarderService.relayDriverAccept(
+        ingested.mirrorOrderId,
+        { driverId },
+        "req-r7a-fwd-svc-relay",
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "MATCHING_SUPPRESSED",
+    });
+    expect(adapterAcceptSpy).toHaveBeenCalledTimes(0);
+
+    // Reject while suppressed remains allowed; lifted suppression restores normal accept
+    currentSuppressionRows = [];
+    const okResponse = await controller.acceptForwardedOrder(
+      ingested.mirrorOrderId,
+      driverIdentity(driverId),
+      {},
+      "req-r7a-fwd-ok",
+    );
+    expect(okResponse.data.outcome).toBe("accept_pending");
+    expect(adapterAcceptSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("blocks acceptForwardedOrder, relayDriverAccept, and rejectForwardedOrder before side effects when view descriptors are disabled (e.g. authStatus=reauth_required) (R2-B)", async () => {
     const driverId = "drv-demo-001";
     const repoStub = {
@@ -1977,5 +2108,242 @@ describe("ForwarderController", () => {
     expect(driverBRes.data.actionReceipt?.auditId).not.toBe(
       reDispatchFailRes.data.actionReceipt?.auditId,
     );
+  });
+
+  it("rejects stale accept 409 and never borrows the new round's requestId or auditId even after driver A accepts the re-broadcasted round (R7-B)", async () => {
+    const driverA = "drv-demo-001";
+    const auditNotificationService = new AuditNotificationService();
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+    );
+    const sandboxAdapter = new SandboxAdapter();
+    const origAccept = sandboxAdapter.accept.bind(sandboxAdapter);
+    const acceptSpy = vi.spyOn(sandboxAdapter, "accept");
+
+    const forwarderService = new ForwarderService(
+      regulatoryRegistryService,
+      auditNotificationService,
+      [sandboxAdapter],
+    );
+    await forwarderService.onModuleInit();
+    const controller = new ForwarderController(
+      forwarderService,
+      auditNotificationService,
+      regulatoryRegistryService,
+    );
+
+    // Branch 1: stale adapter.accept succeeds AFTER driver A has already accepted the re-broadcasted round
+    const orderSuccess = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r7b-ok`,
+      },
+      "req-r7b-ing-1",
+    );
+    await forwarderService.broadcastOrder(
+      orderSuccess.mirrorOrderId,
+      { candidateDriverIds: [driverA] },
+      "req-r7b-bcast-1",
+    );
+
+    let entered1!: () => void;
+    const entered1Promise = new Promise<void>((r) => {
+      entered1 = r;
+    });
+    let release1!: () => void;
+    const gate1 = new Promise<void>((r) => {
+      release1 = r;
+    });
+    acceptSpy.mockImplementationOnce(async (input) => {
+      entered1();
+      await gate1;
+      return origAccept(input);
+    });
+
+    const staleSuccessPromise = controller.acceptForwardedOrder(
+      orderSuccess.mirrorOrderId,
+      driverIdentity(driverA),
+      {},
+      "req-r7b-stale-ok",
+    );
+    await entered1Promise;
+    await forwarderService.syncNativeStatus(
+      orderSuccess.mirrorOrderId,
+      { nativeStatus: "lost_race" },
+      "req-r7b-lost-1",
+    );
+    await forwarderService.broadcastOrder(
+      orderSuccess.mirrorOrderId,
+      { candidateDriverIds: [driverA] },
+      "req-r7b-rebcast-1",
+    );
+
+    // Driver A accepts the new round BEFORE the stale round finishes
+    const newRoundOk = await controller.acceptForwardedOrder(
+      orderSuccess.mirrorOrderId,
+      driverIdentity(driverA),
+      {},
+      "req-r7-new-1",
+    );
+    expect(newRoundOk.data.outcome).toBe("accept_pending");
+    expect(newRoundOk.data.actionReceipt?.actionId).toBe("req-r7-new-1");
+    expect(newRoundOk.data.actionReceipt?.requestId).toBe("req-r7-new-1");
+
+    release1();
+    await expect(staleSuccessPromise).rejects.toMatchObject({
+      status: 409,
+      code: "FORWARDED_OFFER_SUPERSEDED",
+    });
+    expect(
+      forwarderService.getDriverTaskView(driverA, orderSuccess.mirrorOrderId)
+        .localStatus,
+    ).toBe("accept_pending");
+    expect(
+      forwarderService.getCanonicalAcceptRequestId(
+        orderSuccess.mirrorOrderId,
+        driverA,
+      ),
+    ).toBe("req-r7-new-1");
+
+    // Branch 2: stale adapter.accept throws AFTER driver A has already accepted the re-broadcasted round
+    const orderFail = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r7b-fail`,
+      },
+      "req-r7b-ing-2",
+    );
+    await forwarderService.broadcastOrder(
+      orderFail.mirrorOrderId,
+      { candidateDriverIds: [driverA] },
+      "req-r7b-bcast-2",
+    );
+
+    let entered2!: () => void;
+    const entered2Promise = new Promise<void>((r) => {
+      entered2 = r;
+    });
+    let release2!: () => void;
+    const gate2 = new Promise<void>((r) => {
+      release2 = r;
+    });
+    acceptSpy.mockImplementationOnce(async () => {
+      entered2();
+      await gate2;
+      throw new Error("Stale adapter failure after new accept");
+    });
+
+    const staleFailPromise = controller.acceptForwardedOrder(
+      orderFail.mirrorOrderId,
+      driverIdentity(driverA),
+      {},
+      "req-r7b-stale-fail",
+    );
+    await entered2Promise;
+    await forwarderService.syncNativeStatus(
+      orderFail.mirrorOrderId,
+      { nativeStatus: "lost_race" },
+      "req-r7b-lost-2",
+    );
+    await forwarderService.broadcastOrder(
+      orderFail.mirrorOrderId,
+      { candidateDriverIds: [driverA] },
+      "req-r7b-rebcast-2",
+    );
+
+    const newRoundFailAfter = await controller.acceptForwardedOrder(
+      orderFail.mirrorOrderId,
+      driverIdentity(driverA),
+      {},
+      "req-r7-new-2",
+    );
+    expect(newRoundFailAfter.data.outcome).toBe("accept_pending");
+    expect(newRoundFailAfter.data.actionReceipt?.requestId).toBe(
+      "req-r7-new-2",
+    );
+
+    release2();
+    await expect(staleFailPromise).rejects.toMatchObject({
+      status: 409,
+      code: "FORWARDED_OFFER_SUPERSEDED",
+    });
+    expect(
+      forwarderService.getDriverTaskView(driverA, orderFail.mirrorOrderId)
+        .localStatus,
+    ).toBe("accept_pending");
+    expect(
+      forwarderService.getCanonicalAcceptRequestId(
+        orderFail.mirrorOrderId,
+        driverA,
+      ),
+    ).toBe("req-r7-new-2");
+
+    // Branch 3: post-accept re-dispatch + new accept during controller loadMatchingSuppressions must not borrow round 2's receipt/auditId
+    const orderPostAccept = await forwarderService.ingestExternalOrder(
+      {
+        ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+        externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-r7b-post`,
+      },
+      "req-r7b-ing-3",
+    );
+    await forwarderService.broadcastOrder(
+      orderPostAccept.mirrorOrderId,
+      { candidateDriverIds: [driverA] },
+      "req-r7b-bcast-3",
+    );
+    let round2AuditId: string | null = null;
+    const origPrepare = regulatoryRegistryService.prepareMatchingSuppressions.bind(
+      regulatoryRegistryService,
+    );
+    // Spy on prepareMatchingSuppressions during the post-accept read inside acceptForwardedOrder:
+    // call 1 is inside assertDriverCanPerformForwardedAction, call 2 is inside acceptForwardedOrder post-accept
+    const prepSpy = vi.spyOn(
+      regulatoryRegistryService,
+      "prepareMatchingSuppressions",
+    );
+    let prepCount = 0;
+    prepSpy.mockImplementation(async (targetDriverId?: string) => {
+      prepCount += 1;
+      await origPrepare(targetDriverId);
+      if (prepCount === 2) {
+        await forwarderService.syncNativeStatus(
+          orderPostAccept.mirrorOrderId,
+          { nativeStatus: "lost_race" },
+          "req-r7b-lost-3",
+        );
+        await forwarderService.broadcastOrder(
+          orderPostAccept.mirrorOrderId,
+          { candidateDriverIds: [driverA] },
+          "req-r7b-rebcast-3",
+        );
+        const r2 = await forwarderService.acceptForwardedOrder(
+          orderPostAccept.mirrorOrderId,
+          driverA,
+          "req-r7-post-round2",
+        );
+        expect(r2.outcome).toBe("accept_pending");
+        round2AuditId =
+          auditNotificationService
+            .listAuditLogs()
+            .find((entry) => entry.requestId === "req-r7-post-round2")
+            ?.auditId ?? null;
+      }
+    });
+
+    const round1Resp = await controller.acceptForwardedOrder(
+      orderPostAccept.mirrorOrderId,
+      driverIdentity(driverA),
+      {},
+      "req-r7-post-round1",
+    );
+    prepSpy.mockRestore();
+    expect(round2AuditId).toBeTruthy();
+    expect(round1Resp.data.actionReceipt?.actionId).toBe("req-r7-post-round1");
+    expect(round1Resp.data.actionReceipt?.requestId).toBe(
+      "req-r7-post-round1",
+    );
+    expect(round1Resp.data.actionReceipt?.auditId).not.toBe(round2AuditId);
   });
 });

@@ -351,19 +351,44 @@ function isOwnedTaskActionAuthorized(
   ) {
     return false;
   }
-  const taskDescriptor = task?.availableActions?.find(
-    (item) => item.action === action,
-  );
-  if (taskDescriptor) {
-    return taskDescriptor.enabled;
+  if (Array.isArray(task?.availableActions)) {
+    const taskDescriptor = task.availableActions.find(
+      (item) => item.action === action,
+    );
+    if (!taskDescriptor || !taskDescriptor.enabled) {
+      return false;
+    }
   }
-  const viewDescriptor = taskView?.availableActions?.find(
-    (item) => item.action === action,
-  );
-  if (viewDescriptor) {
-    return viewDescriptor.enabled;
+  if (taskView) {
+    if (Array.isArray(taskView.availableActions)) {
+      const viewDescriptor = taskView.availableActions.find(
+        (item) => item.action === action,
+      );
+      if (!viewDescriptor || !viewDescriptor.enabled) {
+        return false;
+      }
+    }
+    if (
+      Array.isArray(taskView.allowedActions) &&
+      !taskView.allowedActions.includes(action)
+    ) {
+      return false;
+    }
   }
   return true;
+}
+
+function mapOwnedPrimaryActionToTaskAction(
+  action: TripPrimaryActionKey,
+  taskStatus: DriverTaskRecord["status"] | undefined,
+): DriverTaskAction {
+  if (taskStatus === "on_trip" && (action === "arrived" || action === "depart")) {
+    return "complete";
+  }
+  if (action === "arrived") {
+    return "arrived_pickup";
+  }
+  return action;
 }
 
 function mapUnifiedStatusToTaskRecordStatus(
@@ -1376,6 +1401,8 @@ export default function TripScreen() {
   const [tripSuppressions, setTripSuppressions] = useState<
     DriverMatchingSuppression[]
   >([]);
+  const tripSuppressionsRef = useRef(tripSuppressions);
+  tripSuppressionsRef.current = tripSuppressions;
   const [tripRefreshOfflineLocked, setTripRefreshOfflineLockedState] =
     useState(false);
   const tripRefreshOfflineLockedRef = useRef(false);
@@ -1668,7 +1695,54 @@ export default function TripScreen() {
   const ownedRejectAllowed =
     !isForwardedTrip &&
     taskDetail?.status === "pending_acceptance" &&
-    (taskViewDetail?.allowedActions.includes("reject") ?? true);
+    isOwnedTaskActionAuthorized(
+      taskDetail,
+      taskViewDetail,
+      "reject",
+      tripSuppressions,
+      taskServiceBucket,
+    );
+  const ownedDepartAllowed =
+    !isForwardedTrip &&
+    taskDetail?.status === "accepted" &&
+    isOwnedTaskActionAuthorized(
+      taskDetail,
+      taskViewDetail,
+      "depart",
+      tripSuppressions,
+      taskServiceBucket,
+    );
+  const ownedArrivedPickupAllowed =
+    !isForwardedTrip &&
+    taskDetail?.status === "enroute_pickup" &&
+    isOwnedTaskActionAuthorized(
+      taskDetail,
+      taskViewDetail,
+      "arrived_pickup",
+      tripSuppressions,
+      taskServiceBucket,
+    );
+  const ownedStartAllowed =
+    !isForwardedTrip &&
+    taskDetail?.status === "arrived_pickup" &&
+    isOwnedTaskActionAuthorized(
+      taskDetail,
+      taskViewDetail,
+      "start",
+      tripSuppressions,
+      taskServiceBucket,
+    );
+  const ownedCompleteAllowed =
+    !isForwardedTrip &&
+    (taskDetail?.status === "on_trip" ||
+      taskDetail?.status === "proof_pending") &&
+    isOwnedTaskActionAuthorized(
+      taskDetail,
+      taskViewDetail,
+      "complete",
+      tripSuppressions,
+      taskServiceBucket,
+    );
   const forwardedOfferOfflineBlocked =
     isForwardedOffer && sourcePlatformOffline;
   // These explain a blocked platform offer only. Other trips (including every
@@ -1811,7 +1885,8 @@ export default function TripScreen() {
                           : tripStatusPresentation.detail);
   const completeActionDisabled =
     primaryTripAction?.action === "complete"
-      ? (waypointProgress.required && !waypointProgress.complete) ||
+      ? !ownedCompleteAllowed ||
+        (waypointProgress.required && !waypointProgress.complete) ||
         Boolean(actualFareError) ||
         shouldDisableCompleteTripAction({
           submittingAction,
@@ -1823,6 +1898,19 @@ export default function TripScreen() {
           completionBlockedByTracking,
         })
       : false;
+  const primaryOwnedActionAuthorized =
+    !isForwardedTrip && primaryTripAction
+      ? isOwnedTaskActionAuthorized(
+          taskDetail,
+          taskViewDetail,
+          mapOwnedPrimaryActionToTaskAction(
+            primaryTripAction.action,
+            taskDetail?.status,
+          ),
+          tripSuppressions,
+          taskServiceBucket,
+        )
+      : true;
   const bottomPrimaryAction = primaryTripAction
     ? {
         title:
@@ -1842,9 +1930,7 @@ export default function TripScreen() {
             ? completeActionDisabled
             : submittingAction !== null ||
               ownedRejectionOpen ||
-              (!isForwardedTrip &&
-                primaryTripAction.action === "accept" &&
-                !ownedAcceptAllowed),
+              (!isForwardedTrip && !primaryOwnedActionAuthorized),
       }
     : tripExperienceState === "forwarded_offered" &&
         visibleForwardedActionResult === null
@@ -2876,19 +2962,24 @@ export default function TripScreen() {
     }
     const currentTask = taskDetailRef.current ?? taskDetail;
     const currentView = taskViewDetailRef.current ?? taskViewDetail;
+    const currentOrderBucket =
+      orderDetailRef.current?.serviceBucket ??
+      currentView?.orderSummary?.serviceBucket ??
+      null;
     if (
       !currentTask?.taskId ||
       isForwardedTask(currentTask, currentView) ||
       (currentTask.status !== "on_trip" &&
         currentTask.status !== "proof_pending") ||
-      completeActionDisabled
+      completeActionDisabled ||
+      !isOwnedTaskActionAuthorized(
+        currentTask,
+        currentView,
+        "complete",
+        tripSuppressionsRef.current,
+        currentOrderBucket,
+      )
     ) {
-      return;
-    }
-    const completeDescriptor = currentView?.availableActions?.find(
-      (entry) => entry.action === "complete",
-    );
-    if (completeDescriptor && !completeDescriptor.enabled) {
       return;
     }
     if (alertCompleteValidationBlockerIfAny()) {
@@ -2913,9 +3004,10 @@ export default function TripScreen() {
     const currentTask = taskDetailRef.current ?? taskDetail;
     const currentView = taskViewDetailRef.current ?? taskViewDetail;
     const activeDriver = isDriverIdentityProvisioned() ? getDriverId() : null;
-    const completeDescriptor = currentView?.availableActions?.find(
-      (entry) => entry.action === "complete",
-    );
+    const currentOrderBucket =
+      orderDetailRef.current?.serviceBucket ??
+      currentView?.orderSummary?.serviceBucket ??
+      null;
     if (
       !currentTask?.taskId ||
       currentTask.taskId !== target.taskId ||
@@ -2924,7 +3016,13 @@ export default function TripScreen() {
       (currentTask.status !== "on_trip" &&
         currentTask.status !== "proof_pending") ||
       completeActionDisabled ||
-      (completeDescriptor !== undefined && !completeDescriptor.enabled)
+      !isOwnedTaskActionAuthorized(
+        currentTask,
+        currentView,
+        "complete",
+        tripSuppressionsRef.current,
+        currentOrderBucket,
+      )
     ) {
       setPendingOwnedComplete(null);
       return;
@@ -2998,11 +3096,10 @@ export default function TripScreen() {
         return;
       }
     } else if (
-      action === "accept" &&
       !isOwnedTaskActionAuthorized(
         taskDetail,
         taskViewDetail,
-        "accept",
+        mapOwnedPrimaryActionToTaskAction(action, taskDetail.status),
         tripSuppressions,
         orderDetail?.serviceBucket ??
           taskViewDetail?.orderSummary?.serviceBucket ??
@@ -3279,12 +3376,19 @@ export default function TripScreen() {
       }
       if (!isCurrentAction()) return;
 
-      if (isTemporaryTripRefreshError(acceptError)) {
-        setTripRefreshOfflineLocked(true);
-        setTripRefresh((current) =>
-          current ? { ...current, dataFreshness: "stale" } : current,
-        );
-      }
+      setPendingForwardedReject(null);
+      setTripRefreshOfflineLocked(true);
+      setTripRefresh((current) =>
+        current ? { ...current, dataFreshness: "stale" } : current,
+      );
+      setTaskViewDetail((current) =>
+        current?.refresh
+          ? {
+              ...current,
+              refresh: { ...current.refresh, dataFreshness: "stale" },
+            }
+          : current,
+      );
       Alert.alert(driverMessage("m1618"), getErrorMessage(acceptError));
     } finally {
       forwardedAcceptInFlightRef.current = false;
@@ -3482,6 +3586,14 @@ export default function TripScreen() {
       setTripRefreshOfflineLocked(true);
       setTripRefresh((current) =>
         current ? { ...current, dataFreshness: "stale" } : current,
+      );
+      setTaskViewDetail((current) =>
+        current?.refresh
+          ? {
+              ...current,
+              refresh: { ...current.refresh, dataFreshness: "stale" },
+            }
+          : current,
       );
       Alert.alert(driverMessage("m1618"), getErrorMessage(rejectError));
     } finally {
@@ -3779,6 +3891,9 @@ export default function TripScreen() {
               ) {
                 return true;
               }
+              if (!descriptor.enabled) {
+                return false;
+              }
               if (descriptor.action === "accept") {
                 return isForwardedOffer
                   ? forwardedAcceptAllowed
@@ -3787,14 +3902,27 @@ export default function TripScreen() {
               if (descriptor.action === "reject") {
                 return isForwardedOffer ? forwardedRejectAllowed : false;
               }
-              return (
-                !isForwardedTrip &&
-                (descriptor.action === "depart" ||
-                  descriptor.action === "start" ||
-                  descriptor.action === "complete")
-              );
+              if (isForwardedTrip) {
+                return false;
+              }
+              if (descriptor.action === "depart") {
+                return ownedDepartAllowed;
+              }
+              if (descriptor.action === "arrived_pickup") {
+                return ownedArrivedPickupAllowed;
+              }
+              if (descriptor.action === "start") {
+                return ownedStartAllowed;
+              }
+              if (descriptor.action === "complete") {
+                return ownedCompleteAllowed && !completeActionDisabled;
+              }
+              return false;
             }}
             onActionPress={(instruction, descriptor) => {
+              if (!descriptor.enabled) {
+                return;
+              }
               if (
                 TRIP_PLATFORM_INSTRUCTION_ACTIONS.has(descriptor.action) &&
                 instruction.platformCode
@@ -3822,6 +3950,11 @@ export default function TripScreen() {
                   descriptor.action === "start")
               ) {
                 void handleAction(descriptor.action);
+              } else if (
+                !isForwardedTrip &&
+                descriptor.action === "arrived_pickup"
+              ) {
+                void handleAction("arrived");
               }
             }}
           />

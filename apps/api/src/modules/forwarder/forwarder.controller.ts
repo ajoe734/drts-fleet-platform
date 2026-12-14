@@ -45,6 +45,7 @@ import {
   deriveDriverOpsInstructions,
   doesMatchingSuppressionApply,
   hasApplicableActiveMatchingSuppression,
+  hasDriverWriteScope,
   resolveAuditLogActorType,
 } from "../incident/driver-ops-instruction";
 import { RegulatoryRegistryService } from "../regulatory-registry/regulatory-registry.service";
@@ -63,18 +64,7 @@ export class ForwarderController {
   private hasDriverWriteScope(
     identity: BootstrapRequestIdentity | null,
   ): boolean {
-    if (!identity) {
-      return true;
-    }
-    const scopes = Array.isArray(identity.scopes) ? identity.scopes : [];
-    if (scopes.length === 0) {
-      return true;
-    }
-    return (
-      scopes.includes("driver:write") ||
-      scopes.includes("driver:*") ||
-      scopes.includes("*")
-    );
+    return hasDriverWriteScope(identity);
   }
 
   private async loadMatchingSuppressions(
@@ -160,15 +150,19 @@ export class ForwarderController {
       isSuppressed,
       isDriverWriter,
     });
+    const enrichedView: UnifiedDriverTaskView = {
+      ...view,
+      availableActions,
+    };
     const opsInstructions = deriveDriverOpsInstructions({
       driverId,
       suppressions: applicableSuppressions,
-      tasks: [view],
+      tasks: [enrichedView],
       audience: "driver",
+      isDriverWriter,
     }).filter((inst) => !inst.taskId || inst.taskId === view.taskId);
     return {
-      ...view,
-      availableActions,
+      ...enrichedView,
       opsInstructions,
     };
   }
@@ -276,10 +270,6 @@ export class ForwarderController {
     identity: BootstrapRequestIdentity | null,
     options?: { allowViewNotFoundPassthrough?: boolean },
   ): Promise<{ wasBroadcasted: boolean }> {
-    const matchingSuppressions = await this.loadMatchingSuppressions(
-      driverId,
-      identity,
-    );
     const serviceReads = this.forwarderService as unknown as {
       getDriverTaskViewForRead?: (
         targetDriverId: string,
@@ -312,6 +302,11 @@ export class ForwarderController {
     if (currentView && currentView.localStatus !== "broadcasted") {
       return { wasBroadcasted: false };
     }
+
+    const matchingSuppressions = await this.loadMatchingSuppressions(
+      driverId,
+      identity,
+    );
 
     const scopeTarget = this.resolveOrderSuppressionScope(taskId, currentView);
     const isSuppressed = hasApplicableActiveMatchingSuppression(
@@ -449,6 +444,7 @@ export class ForwarderController {
       suppressions: matchingSuppressions,
       tasks: enrichedItems,
       audience: "driver",
+      isDriverWriter: this.hasDriverWriteScope(identity),
     });
     return toApiSuccessEnvelope(
       {
@@ -509,6 +505,18 @@ export class ForwarderController {
         "accept",
         identity,
       );
+    const offerEpochBeforeAccept =
+      typeof (
+        this.forwarderService as unknown as {
+          getOrderOfferEpoch?: (id: string) => number;
+        }
+      ).getOrderOfferEpoch === "function"
+        ? (
+            this.forwarderService as unknown as {
+              getOrderOfferEpoch: (id: string) => number;
+            }
+          ).getOrderOfferEpoch(taskId)
+        : undefined;
     const result = await this.forwarderService.acceptForwardedOrder(
       taskId,
       driverId,
@@ -527,8 +535,11 @@ export class ForwarderController {
         )
       : null;
     const canonicalAcceptRequestId =
-      this.forwarderService.getCanonicalAcceptRequestId?.(taskId, driverId) ??
-      null;
+      this.forwarderService.getCanonicalAcceptRequestId?.(
+        taskId,
+        driverId,
+        offerEpochBeforeAccept,
+      ) ?? null;
     const actionReceipt = this.resolveForwardedActionReceipt(
       "driver_accept_forwarded_order",
       taskId,

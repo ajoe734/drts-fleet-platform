@@ -351,7 +351,10 @@ export function DriverOpsInstructionList({
                         variant="secondary"
                         size="xs"
                         disabled={!descriptor.enabled}
-                        onPress={() => onActionPress(item, descriptor)}
+                        onPress={() => {
+                          if (!descriptor.enabled) return;
+                          onActionPress(item, descriptor);
+                        }}
                       >
                         {descriptor.action}
                       </Btn>

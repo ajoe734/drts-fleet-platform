@@ -66,7 +66,9 @@ import {
   createDriverSosAttachmentDraft,
   formatSosDescription,
   getDriverSosLogoutGeneration,
+  hasPendingSosAttachments,
   hasUndeliveredSosKeptThroughSignOut,
+  isSosAttachmentPending,
   noteDriverSosDelivered,
   noteDriverSosSessionCleared,
   sosSavedHereLabel,
@@ -440,24 +442,38 @@ function isOwnedBy(
     : true;
 }
 
-/**
- * Supplement photos still to upload. Only photos are ever uploaded: there is
- * no API for supplement notes, so a note-only supplement stored by an older
- * app version is kept silently and never counts as pending.
- */
+/** Supplements that still have photos waiting to upload or scan. */
 function hasPendingSupplementPhotos(activeCase: DriverSosActiveCase): boolean {
-  return activeCase.supplements.some(
+  return (activeCase.supplements ?? []).some(
     (supplement) =>
-      supplement.attachments.length > 0 && supplement.state !== "complete",
+      supplement.attachments.length > 0 &&
+      (supplement.state !== "complete" ||
+        supplement.attachments.some(isSosAttachmentPending)),
   );
 }
 
-/** A supplement added during the send still needs its own upload. */
+/** Primary or supplement attachments still waiting on scan completion. */
+function hasPendingAttachmentScan(activeCase: DriverSosActiveCase): boolean {
+  const isScanPending = (attachment: {
+    scanStatus?: string | null;
+  }) =>
+    attachment.scanStatus === "pending" ||
+    attachment.scanStatus === "unavailable" ||
+    attachment.scanStatus === "error";
+  if (activeCase.attachments.some(isScanPending)) {
+    return true;
+  }
+  return (activeCase.supplements ?? []).some((supplement) =>
+    supplement.attachments.some(isScanPending),
+  );
+}
+
+/** A primary or supplement photo still needs upload or scan completion. */
 function keepPendingSupplementsVisible(
   activeCase: DriverSosActiveCase,
 ): DriverSosActiveCase {
   return activeCase.syncState === "complete" &&
-    hasPendingSupplementPhotos(activeCase)
+    hasPendingSosAttachments(activeCase)
     ? { ...activeCase, syncState: "attachment_pending" }
     : activeCase;
 }
@@ -870,7 +886,10 @@ async function syncCoordinatorCase(
       return;
     }
     const submittedCase: DriverSosActiveCase = {
-      ...markDriverSosCaseSubmitted(latestCoordinatorCopyOf(sendingCase), result),
+      ...markDriverSosCaseSubmitted(
+        latestCoordinatorCopyOf(sendingCase),
+        result,
+      ),
       sessionLostAt: null,
       autoResendBlocked: false,
     };
@@ -892,6 +911,8 @@ async function syncCoordinatorCase(
         receipt: result.actionReceipt,
       };
     }
+    const sosEventId = result.receipt.sosEventId;
+    const eventNo = result.receipt.eventNo;
     const attachments = [
       ...submittedCase.attachments,
       ...submittedCase.supplements.flatMap(
@@ -899,7 +920,7 @@ async function syncCoordinatorCase(
       ),
     ];
     if (attachments.length === 0) {
-      sosUiNotice = () => driverMessage("m1701", [result.receipt.eventNo]);
+      sosUiNotice = () => driverMessage("m1701", [eventNo]);
       notifySosSubscribers();
       return;
     }
@@ -911,7 +932,7 @@ async function syncCoordinatorCase(
       }
     };
     const attachmentSync = await syncDriverSosAttachments({
-      sosEventId: result.receipt.sosEventId,
+      sosEventId,
       attachments,
       transport: {
         async prepare(attachment) {
@@ -998,10 +1019,10 @@ async function syncCoordinatorCase(
     sosUiNotice = () =>
       attachmentSync.unavailableCount + attachmentSync.failedCount > 0
         ? driverMessage("m1932", [
-            result.receipt.eventNo,
+            eventNo,
             localizeDriverText(savedHere),
           ])
-        : driverMessage("m1933", [result.receipt.eventNo]);
+        : driverMessage("m1933", [eventNo]);
     notifySosSubscribers();
   } catch (error) {
     if (error instanceof StaleSosContextError) {
@@ -1138,7 +1159,7 @@ function normalizeLoadedCase(
   if (
     loaded.receipt &&
     (loaded.syncState === "submitted" || loaded.syncState === "complete") &&
-    hasPendingSupplementPhotos(loaded)
+    (hasPendingSupplementPhotos(loaded) || hasPendingAttachmentScan(loaded))
   ) {
     loaded = { ...loaded, syncState: "attachment_pending" };
   }

@@ -133,6 +133,8 @@ export class ForwarderService implements OnModuleInit {
     }
   >();
 
+  private readonly orderAcceptRequestIdsByEpoch = new Map<string, string>();
+
   constructor(
     private readonly regulatoryRegistryService: RegulatoryRegistryService,
     private readonly auditNotificationService: AuditNotificationService,
@@ -600,11 +602,28 @@ export class ForwarderService implements OnModuleInit {
         await this.relayDriverAccept(taskId, { driverId }, requestId);
       } catch (error) {
         if (
-          (error instanceof ApiRequestError &&
-            error.code === "FORWARDED_OFFER_SUPERSEDED") ||
-          (this.orderOfferEpochs.get(taskId) ?? 0) !== initialOfferEpoch
+          error instanceof ApiRequestError &&
+          error.code === "FORWARDED_OFFER_SUPERSEDED"
         ) {
           throw error;
+        }
+        const latestOfferEpoch = this.orderOfferEpochs.get(taskId) ?? 0;
+        if (latestOfferEpoch !== initialOfferEpoch) {
+          forwardedOrder = this.requireOrder(taskId);
+          if (!forwardedOrder.candidateDriverIds.includes(driverId)) {
+            throw this.driverTaskViewNotFound(taskId);
+          }
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "FORWARDED_OFFER_SUPERSEDED",
+            "Forwarded offer was re-dispatched while local accept relay was in flight.",
+            {
+              orderId: taskId,
+              driverId,
+              offerEpoch: initialOfferEpoch,
+              currentOfferEpoch: latestOfferEpoch,
+            },
+          );
         }
         forwardedOrder = this.requireOrder(taskId);
         if (
@@ -626,6 +645,23 @@ export class ForwarderService implements OnModuleInit {
       // may have resolved this order to something other than accept_pending
       // while the relay call above was in flight.
       forwardedOrder = this.requireOrder(taskId);
+      const latestOfferEpoch = this.orderOfferEpochs.get(taskId) ?? 0;
+      if (latestOfferEpoch !== initialOfferEpoch) {
+        if (!forwardedOrder.candidateDriverIds.includes(driverId)) {
+          throw this.driverTaskViewNotFound(taskId);
+        }
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "FORWARDED_OFFER_SUPERSEDED",
+          "Forwarded offer was re-dispatched while local accept relay was in flight.",
+          {
+            orderId: taskId,
+            driverId,
+            offerEpoch: initialOfferEpoch,
+            currentOfferEpoch: latestOfferEpoch,
+          },
+        );
+      }
     }
 
     if (forwardedOrder.acceptedDriverId !== driverId) {
@@ -910,7 +946,180 @@ export class ForwarderService implements OnModuleInit {
     });
   }
 
-  getCanonicalAcceptRequestId(orderId: string, driverId: string): string | null {
+  private assertDriverAcceptMatchingSuppressionClear(
+    order: ForwardedOrderRecord,
+    driverId: string,
+  ): void | Promise<void> {
+    const registry = this.regulatoryRegistryService as
+      | Partial<RegulatoryRegistryService>
+      | undefined;
+    if (!registry) {
+      return;
+    }
+    const serviceBucket = this.resolveServiceBucket(
+      order.payload,
+      order.authoritativeSnapshot,
+    );
+    const target = {
+      platformCode: order.platformCode?.trim() || null,
+      serviceBucket,
+      failClosedOnUnknownScope: true,
+    };
+    const mapSuppressionError = (error: unknown): never => {
+      if (
+        error instanceof ApiRequestError &&
+        error.code === "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT"
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "MATCHING_SUPPRESSED",
+          "Driver has an active matching suppression and cannot accept this order.",
+          {
+            driverId,
+            taskId: order.mirrorOrderId,
+            orderId: order.mirrorOrderId,
+            disabledReasonCode: "MATCHING_SUPPRESSED",
+          },
+        );
+      }
+      throw error;
+    };
+    const assertFallbackClear = () => {
+      if (
+        typeof registry.hasActiveMatchingSuppression === "function" &&
+        registry.hasActiveMatchingSuppression(driverId, Date.now(), target)
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "MATCHING_SUPPRESSED",
+          "Driver has an active matching suppression and cannot accept this order.",
+          {
+            driverId,
+            taskId: order.mirrorOrderId,
+            orderId: order.mirrorOrderId,
+            disabledReasonCode: "MATCHING_SUPPRESSED",
+          },
+        );
+      }
+    };
+    try {
+      if (typeof registry.assertCurrentMatchingSuppressionClear === "function") {
+        const result = registry.assertCurrentMatchingSuppressionClear(
+          driverId,
+          undefined,
+          target,
+        );
+        if (
+          result &&
+          typeof (result as PromiseLike<unknown>).then === "function"
+        ) {
+          return Promise.resolve(result).catch(mapSuppressionError);
+        }
+        return;
+      }
+      if (typeof registry.prepareMatchingSuppressions === "function") {
+        const prepared = registry.prepareMatchingSuppressions(driverId);
+        if (
+          prepared &&
+          typeof (prepared as PromiseLike<unknown>).then === "function"
+        ) {
+          return Promise.resolve(prepared).then(assertFallbackClear);
+        }
+      }
+      assertFallbackClear();
+    } catch (error) {
+      mapSuppressionError(error);
+    }
+  }
+
+  private resolveStaleRelayState(
+    orderId: string,
+    driverId: string,
+    expectedOfferEpoch: number,
+  ): {
+    fresh: ForwardedOrderRecord;
+    earlyReturn?: {
+      status: ForwardedOrderStatus;
+      acceptedDriverId: string | null;
+    };
+  } {
+    const fresh = this.requireOrder(orderId);
+    if (!fresh.candidateDriverIds.includes(driverId)) {
+      return {
+        fresh,
+        earlyReturn: {
+          status: fresh.status,
+          acceptedDriverId: fresh.acceptedDriverId,
+        },
+      };
+    }
+    const latestOfferEpoch = this.orderOfferEpochs.get(orderId) ?? 0;
+    if (latestOfferEpoch !== expectedOfferEpoch) {
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "FORWARDED_OFFER_SUPERSEDED",
+        "Forwarded offer was re-dispatched while local accept relay was in flight.",
+        {
+          orderId,
+          driverId,
+          offerEpoch: expectedOfferEpoch,
+          currentOfferEpoch: latestOfferEpoch,
+        },
+      );
+    }
+    if (fresh.status !== "broadcasted") {
+      return {
+        fresh,
+        earlyReturn: {
+          status: fresh.status,
+          acceptedDriverId: fresh.acceptedDriverId,
+        },
+      };
+    }
+    return { fresh };
+  }
+
+  getOrderOfferEpoch(orderId: string): number {
+    return this.orderOfferEpochs.get(orderId) ?? 0;
+  }
+
+  private recordAcceptRequestId(
+    orderId: string,
+    offerEpoch: number,
+    driverId: string,
+    requestId: string,
+  ): void {
+    this.orderAcceptRequestIds.set(orderId, {
+      offerEpoch,
+      driverId,
+      requestId,
+    });
+    this.orderAcceptRequestIdsByEpoch.set(
+      `${orderId}::${offerEpoch}::${driverId}`,
+      requestId,
+    );
+  }
+
+  getCanonicalAcceptRequestId(
+    orderId: string,
+    driverId: string,
+    expectedOfferEpoch?: number,
+  ): string | null {
+    if (expectedOfferEpoch !== undefined) {
+      const entry = this.orderAcceptRequestIds.get(orderId);
+      if (
+        entry &&
+        entry.offerEpoch === expectedOfferEpoch &&
+        entry.driverId === driverId
+      ) {
+        return entry.requestId;
+      }
+      return (
+        this.orderAcceptRequestIdsByEpoch.get(
+          `${orderId}::${expectedOfferEpoch}::${driverId}`,
+        ) ?? null
+      );
+    }
     const entry = this.orderAcceptRequestIds.get(orderId);
     if (!entry) return null;
     const currentEpoch = this.orderOfferEpochs.get(orderId) ?? 0;
@@ -1011,32 +1220,64 @@ export class ForwarderService implements OnModuleInit {
         );
       }
 
-      const adapter = this.findAdapter(forwardedOrder.platformCode);
+      const latestBeforeRelay = this.requireOrder(orderId);
+      const latestEpochBeforeRelay = this.orderOfferEpochs.get(orderId) ?? 0;
+      if (latestEpochBeforeRelay !== currentOfferEpoch) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "FORWARDED_OFFER_SUPERSEDED",
+          "Forwarded offer was re-dispatched while local accept relay was in flight.",
+          {
+            orderId,
+            driverId: command.driverId,
+            offerEpoch: currentOfferEpoch,
+            currentOfferEpoch: latestEpochBeforeRelay,
+          },
+        );
+      }
+      if (
+        latestBeforeRelay.status !== "broadcasted" ||
+        !latestBeforeRelay.candidateDriverIds.includes(command.driverId)
+      ) {
+        return {
+          status: latestBeforeRelay.status,
+          acceptedDriverId: latestBeforeRelay.acceptedDriverId,
+        };
+      }
+      const suppressionCheck = this.assertDriverAcceptMatchingSuppressionClear(
+        latestBeforeRelay,
+        command.driverId,
+      );
+      if (
+        suppressionCheck &&
+        typeof (suppressionCheck as PromiseLike<unknown>).then === "function"
+      ) {
+        await suppressionCheck;
+      }
+      if ((this.orderOfferEpochs.get(orderId) ?? 0) !== currentOfferEpoch) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "FORWARDED_OFFER_SUPERSEDED",
+          "Forwarded offer was re-dispatched while local accept relay was in flight.",
+          {
+            orderId,
+            driverId: command.driverId,
+            offerEpoch: currentOfferEpoch,
+            currentOfferEpoch: this.orderOfferEpochs.get(orderId) ?? 0,
+          },
+        );
+      }
+
+      const adapter = this.findAdapter(latestBeforeRelay.platformCode);
       if (!adapter) {
         return this.withLock(orderId, async () => {
-          const fresh = this.requireOrder(orderId);
-          if (
-            fresh.status !== "broadcasted" ||
-            !fresh.candidateDriverIds.includes(command.driverId)
-          ) {
-            return {
-              status: fresh.status,
-              acceptedDriverId: fresh.acceptedDriverId,
-            };
-          }
-          const latestOfferEpoch = this.orderOfferEpochs.get(orderId) ?? 0;
-          if (latestOfferEpoch !== currentOfferEpoch) {
-            throw new ApiRequestError(
-              HttpStatus.CONFLICT,
-              "FORWARDED_OFFER_SUPERSEDED",
-              "Forwarded offer was re-dispatched while local accept relay was in flight.",
-              {
-                orderId,
-                driverId: command.driverId,
-                offerEpoch: currentOfferEpoch,
-                currentOfferEpoch: latestOfferEpoch,
-              },
-            );
+          const { fresh, earlyReturn } = this.resolveStaleRelayState(
+            orderId,
+            command.driverId,
+            currentOfferEpoch,
+          );
+          if (earlyReturn) {
+            return earlyReturn;
           }
           const draft = this.cloneOrder(fresh);
           const { order: failedOrder, persisted } = await this.markSyncFailed(
@@ -1052,11 +1293,12 @@ export class ForwarderService implements OnModuleInit {
             effectiveRequestId,
             command.driverId,
           );
-          this.orderAcceptRequestIds.set(orderId, {
-            offerEpoch: currentOfferEpoch,
-            driverId: command.driverId,
-            requestId: effectiveRequestId,
-          });
+          this.recordAcceptRequestId(
+            orderId,
+            currentOfferEpoch,
+            command.driverId,
+            effectiveRequestId,
+          );
           throw new ApiRequestError(
             HttpStatus.SERVICE_UNAVAILABLE,
             "FORWARDER_ADAPTER_UNAVAILABLE",
@@ -1100,29 +1342,13 @@ export class ForwarderService implements OnModuleInit {
 
       if (!adapterAcknowledged) {
         return this.withLock(orderId, async () => {
-          const fresh = this.requireOrder(orderId);
-          if (
-            fresh.status !== "broadcasted" ||
-            !fresh.candidateDriverIds.includes(command.driverId)
-          ) {
-            return {
-              status: fresh.status,
-              acceptedDriverId: fresh.acceptedDriverId,
-            };
-          }
-          const latestOfferEpoch = this.orderOfferEpochs.get(orderId) ?? 0;
-          if (latestOfferEpoch !== currentOfferEpoch) {
-            throw new ApiRequestError(
-              HttpStatus.CONFLICT,
-              "FORWARDED_OFFER_SUPERSEDED",
-              "Forwarded offer was re-dispatched while local accept relay was in flight.",
-              {
-                orderId,
-                driverId: command.driverId,
-                offerEpoch: currentOfferEpoch,
-                currentOfferEpoch: latestOfferEpoch,
-              },
-            );
+          const { fresh, earlyReturn } = this.resolveStaleRelayState(
+            orderId,
+            command.driverId,
+            currentOfferEpoch,
+          );
+          if (earlyReturn) {
+            return earlyReturn;
           }
 
           const errorMessage =
@@ -1142,11 +1368,12 @@ export class ForwarderService implements OnModuleInit {
             effectiveRequestId,
             command.driverId,
           );
-          this.orderAcceptRequestIds.set(orderId, {
-            offerEpoch: currentOfferEpoch,
-            driverId: command.driverId,
-            requestId: effectiveRequestId,
-          });
+          this.recordAcceptRequestId(
+            orderId,
+            currentOfferEpoch,
+            command.driverId,
+            effectiveRequestId,
+          );
           throw new ApiRequestError(
             HttpStatus.BAD_GATEWAY,
             "FORWARDER_ACCEPT_RELAY_FAILED",
@@ -1164,29 +1391,13 @@ export class ForwarderService implements OnModuleInit {
       }
 
       return this.withLock(orderId, async () => {
-        const fresh = this.requireOrder(orderId);
-        if (
-          fresh.status !== "broadcasted" ||
-          !fresh.candidateDriverIds.includes(command.driverId)
-        ) {
-          return {
-            status: fresh.status,
-            acceptedDriverId: fresh.acceptedDriverId,
-          };
-        }
-        const latestOfferEpoch = this.orderOfferEpochs.get(orderId) ?? 0;
-        if (latestOfferEpoch !== currentOfferEpoch) {
-          throw new ApiRequestError(
-            HttpStatus.CONFLICT,
-            "FORWARDED_OFFER_SUPERSEDED",
-            "Forwarded offer was re-dispatched while local accept relay was in flight.",
-            {
-              orderId,
-              driverId: command.driverId,
-              offerEpoch: currentOfferEpoch,
-              currentOfferEpoch: latestOfferEpoch,
-            },
-          );
+        const { fresh, earlyReturn } = this.resolveStaleRelayState(
+          orderId,
+          command.driverId,
+          currentOfferEpoch,
+        );
+        if (earlyReturn) {
+          return earlyReturn;
         }
 
         const draft = this.cloneOrder(fresh);
@@ -1215,11 +1426,12 @@ export class ForwarderService implements OnModuleInit {
           effectiveRequestId,
           command.driverId,
         );
-        this.orderAcceptRequestIds.set(orderId, {
-          offerEpoch: currentOfferEpoch,
-          driverId: command.driverId,
-          requestId: effectiveRequestId,
-        });
+        this.recordAcceptRequestId(
+          orderId,
+          currentOfferEpoch,
+          command.driverId,
+          effectiveRequestId,
+        );
         this.recordAudit(
           {
             actorId: command.driverId,
@@ -2535,6 +2747,7 @@ export class ForwarderService implements OnModuleInit {
       case "arrived_pickup":
         return ["start"];
       case "on_trip":
+      case "proof_pending":
         return ["complete"];
       default:
         return [];

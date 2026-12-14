@@ -1014,7 +1014,71 @@ function getSosScanStatusRank(
 ): number {
   if (!status) return 0;
   if (status === "pending") return 1;
-  return 2;
+  if (status === "unavailable" || status === "error") return 2;
+  return 3;
+}
+
+export function isSosAttachmentPending(
+  attachment: DriverSosAttachmentDraft,
+): boolean {
+  return (
+    attachment.uploadState !== "confirmed" ||
+    attachment.scanStatus === "pending" ||
+    attachment.scanStatus === "unavailable" ||
+    attachment.scanStatus === "error"
+  );
+}
+
+export function hasPendingSosAttachments(
+  activeCase: DriverSosActiveCase,
+): boolean {
+  if (activeCase.attachments.some(isSosAttachmentPending)) {
+    return true;
+  }
+  return (activeCase.supplements ?? []).some(
+    (supplement) =>
+      supplement.attachments.length > 0 &&
+      (supplement.state !== "complete" ||
+        supplement.attachments.some(isSosAttachmentPending)),
+  );
+}
+
+function reconcileMergedCaseSyncState(
+  base: DriverSosActiveCase,
+  incoming: DriverSosActiveCase,
+  merged: DriverSosActiveCase,
+): DriverSosActiveCase {
+  if (!merged.receipt || merged.syncState === "sending") {
+    return merged;
+  }
+  if (hasPendingSosAttachments(merged)) {
+    if (
+      base.syncState === "attachment_pending" ||
+      incoming.syncState === "attachment_pending" ||
+      merged.syncState === "complete"
+    ) {
+      return {
+        ...merged,
+        syncState: "attachment_pending",
+        lastError: merged.lastError ?? base.lastError ?? incoming.lastError,
+      };
+    }
+    return merged;
+  }
+  const hasAnyAttachment =
+    merged.attachments.length > 0 ||
+    (merged.supplements ?? []).some((s) => s.attachments.length > 0);
+  if (
+    hasAnyAttachment &&
+    (base.syncState === "complete" || incoming.syncState === "complete")
+  ) {
+    return {
+      ...merged,
+      syncState: "complete",
+      lastError: null,
+    };
+  }
+  return merged;
 }
 
 function mergeSosAttachmentDraft(
@@ -1055,7 +1119,14 @@ function mergeSosAttachmentDraft(
     serverAttachmentId:
       primary.serverAttachmentId ?? secondary.serverAttachmentId,
     scanStatus,
-    lastError: primary.uploadState === "confirmed" ? null : primary.lastError,
+    lastError:
+      primary.uploadState === "confirmed" &&
+      (!scanStatus ||
+        scanStatus === "pending" ||
+        scanStatus === "clean" ||
+        scanStatus === "infected")
+        ? null
+        : (primary.lastError ?? secondary.lastError),
   };
 }
 
@@ -1087,10 +1158,28 @@ function mergeSosSupplementDraft(
   const baseRank = SOS_SUPPLEMENT_STATE_RANK[base.state] ?? 0;
   const incomingRank = SOS_SUPPLEMENT_STATE_RANK[incoming.state] ?? 0;
   const primary = baseRank > incomingRank ? base : incoming;
+  const mergedAttachments = mergeSosAttachmentList(
+    base.attachments,
+    incoming.attachments,
+  );
+  let state = primary.state;
+  let lastError = primary.lastError;
+  if (mergedAttachments.length > 0) {
+    if (mergedAttachments.some(isSosAttachmentPending)) {
+      if (state === "complete") {
+        state = "attachment_pending";
+      }
+      lastError = lastError ?? base.lastError ?? incoming.lastError;
+    } else if (base.state === "complete" || incoming.state === "complete") {
+      state = "complete";
+      lastError = null;
+    }
+  }
   return {
     ...primary,
-    attachments: mergeSosAttachmentList(base.attachments, incoming.attachments),
-    lastError: primary.state === "complete" ? null : primary.lastError,
+    state,
+    attachments: mergedAttachments,
+    lastError: state === "complete" ? null : lastError,
   };
 }
 
@@ -1122,11 +1211,11 @@ export function mergeStoredSosAttachments(
     const existing = storedSupById.get(s.id);
     return existing ? mergeSosSupplementDraft(existing, s) : s;
   });
-  return {
+  return reconcileMergedCaseSyncState(stored, next, {
     ...next,
     attachments: mergedAttachments,
     supplements: [...missingSupplements, ...updatedNextSupplements],
-  };
+  });
 }
 
 export function mergeSameDriverSosCases(
@@ -1197,7 +1286,7 @@ export function mergeSameDriverSosCases(
       timeline: [...extraTimeline, ...merged.timeline],
     };
   }
-  return merged;
+  return reconcileMergedCaseSyncState(base, incoming, merged);
 }
 
 async function readStoredCase(): Promise<DriverSosActiveCase | null> {

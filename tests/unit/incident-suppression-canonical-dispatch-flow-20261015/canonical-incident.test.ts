@@ -23,6 +23,8 @@ import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispa
 import { RegulatoryRegistryService } from "../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 import { RegulatoryRegistryRepository } from "../../../apps/api/src/modules/regulatory-registry/regulatory-registry.repository";
 import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import { OwnedMobilityController } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.controller";
+import { OwnedAutonomousDispatchExecutorService } from "../../../apps/api/src/modules/owned-mobility/owned-autonomous-dispatch-executor.service";
 import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { CallcenterService } from "../../../apps/api/src/modules/callcenter/callcenter.service";
 import { OwnedMobilityTaskEventsService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
@@ -1602,5 +1604,212 @@ describe("R5-A scoped matching suppression across OwnedMobilityService & Vehicle
     expect(
       caseB.owned.getDispatchAssignmentsForOrder(caseB.booking.orderId),
     ).toHaveLength(1);
+  });
+
+  it("blocks owned driver accept when matching suppression activates mid-read or via OwnedAutonomousDispatchExecutorService / repo tx lock, while preserving cross-scope, lift, reject, and on-trip transitions (R7-A)", async () => {
+    const driverId = command.relatedDriverId;
+    const driverIdentity = {
+      authMode: "bootstrap_headers",
+      actorType: "driver_user",
+      actorId: driverId,
+      realm: "driver",
+      tenantId: null,
+      roleFamilies: ["driver"],
+      roles: ["driver_user"],
+      scopes: ["driver:read", "driver:write"],
+      requestId: null,
+    } as import("../../../apps/api/src/common/auth").BootstrapRequestIdentity;
+
+    // 1) Mid-read suppression on OwnedMobilityController.acceptDriverTask (suppression activates after getOrderForRead reads)
+    const midRead = await enabledAssignment();
+    const midAssignment = await midRead.fixture.assignDispatch({
+      dispatchJobId: midRead.job.dispatchJobId,
+      vehicleId: "veh-av-demo-001",
+      driverId,
+    });
+    const midController = new OwnedMobilityController(
+      midRead.fixture,
+      {} as never,
+      undefined,
+      midRead.audit,
+      undefined,
+      midRead.registry,
+    );
+    const origGetOrderForRead = midRead.fixture.getOrderForRead.bind(
+      midRead.fixture,
+    );
+    vi.spyOn(midRead.fixture, "getOrderForRead").mockImplementationOnce(
+      async (orderId: string) => {
+        const order = await origGetOrderForRead(orderId);
+        await midRead.controller.createIncident(command);
+        await midRead.registry.prepareMatchingSuppressions(driverId);
+        return order;
+      },
+    );
+
+    await expect(
+      midController.acceptDriverTask(
+        midAssignment.taskId,
+        { acceptedAt: "2026-12-14T08:30:00.000Z" },
+        driverIdentity,
+        "req-r7a-owned-mid-read",
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "MATCHING_SUPPRESSED",
+    });
+    expect(
+      midRead.registry.hasActiveMatchingSuppression(driverId, Date.now(), {
+        platformCode: "drts",
+        serviceBucket: "business_dispatch",
+        failClosedOnUnknownScope: true,
+      }),
+    ).toBe(true);
+    expect(midRead.registry.getDriverAvailability(driverId, "business_dispatch")).toBe(
+      false,
+    );
+    expect(midRead.fixture.getDriverTask(midAssignment.taskId).status).toBe(
+      "pending_acceptance",
+    );
+    expect(
+      midRead.audit
+        .listAuditLogs()
+        .filter((entry) => entry.actionName === "accept_task"),
+    ).toHaveLength(0);
+
+    // 2) Direct OwnedAutonomousDispatchExecutorService.handleDriverAccept must also reject MATCHING_SUPPRESSED
+    const execCtx = await enabledAssignment();
+    const execAssignment = await execCtx.fixture.assignDispatch({
+      dispatchJobId: execCtx.job.dispatchJobId,
+      vehicleId: "veh-av-demo-001",
+      driverId,
+    });
+    const execController = new OwnedMobilityController(
+      execCtx.fixture,
+      {} as never,
+      undefined,
+      execCtx.audit,
+      undefined,
+      execCtx.registry,
+    );
+    await execCtx.controller.createIncident(command);
+    await execCtx.registry.prepareMatchingSuppressions(driverId);
+    await expect(
+      execController.acceptDriverTask(
+        execAssignment.taskId,
+        { acceptedAt: "2026-12-14T08:31:00.000Z" },
+        driverIdentity,
+        "req-r7a-owned-ctrl-first",
+      ),
+    ).rejects.toMatchObject({ status: 409, code: "MATCHING_SUPPRESSED" });
+
+    const executor = new OwnedAutonomousDispatchExecutorService(execCtx.fixture);
+    await expect(
+      executor.handleDriverAccept(
+        execAssignment.taskId,
+        { acceptedAt: "2026-12-14T08:31:05.000Z" },
+        { requestId: "req-r7a-owned-exec" },
+      ),
+    ).rejects.toMatchObject({ status: 409, code: "MATCHING_SUPPRESSED" });
+    expect(execCtx.fixture.getDriverTask(execAssignment.taskId).status).toBe(
+      "pending_acceptance",
+    );
+
+    // 3) Repository-backed in-tx lock path rechecks ops.phase1_driver_matching_suppressions with zero writes
+    const txCtx = await enabledAssignment();
+    const txAssignment = await txCtx.owned.assignDispatch({
+      dispatchJobId: txCtx.job.dispatchJobId,
+      vehicleId: "veh-av-demo-001",
+      driverId,
+    });
+    await txCtx.controller.createIncident(command);
+    const txCallStart = txCtx.db.calls.length;
+    await expect(
+      Promise.resolve().then(() =>
+        txCtx.owned.acceptDriverTask(
+          txAssignment.taskId,
+          { acceptedAt: "2026-12-14T08:32:00.000Z" },
+          "req-r7a-owned-tx",
+        ),
+      ),
+    ).rejects.toMatchObject({ status: 409, code: "MATCHING_SUPPRESSED" });
+    const txQueries = txCtx.db.calls.slice(txCallStart);
+    const txLock = txQueries.find(
+      (q) =>
+        q.text.includes("reg.phase1_registry_drivers") &&
+        q.text.includes("FOR UPDATE"),
+    );
+    expect(txLock?.connection).toBeGreaterThan(0);
+    expect(
+      txQueries.some(
+        (q) =>
+          q.connection === txLock!.connection &&
+          q.text.includes("ops.phase1_driver_matching_suppressions"),
+      ),
+    ).toBe(true);
+    expect(txQueries.some((q) => q.text === "ROLLBACK")).toBe(true);
+    expect(
+      txQueries.some(
+        (q) =>
+          q.text.includes("UPDATE ops.phase1_owned_orders") ||
+          q.text.includes("INSERT INTO ops.phase1_driver_tasks") ||
+          q.text.includes("UPDATE ops.phase1_driver_tasks"),
+      ),
+    ).toBe(false);
+    expect(txCtx.owned.getDriverTask(txAssignment.taskId).status).toBe(
+      "pending_acceptance",
+    );
+
+    // 4) Preserves: reject while suppressed, cross-scope allow, lift allow, and in-progress trip transitions
+    const rejectResult = await execController.rejectDriverTask(
+      execAssignment.taskId,
+      {
+        rejectedAt: "2026-12-14T08:33:00.000Z",
+        reasonCode: "driver_unavailable",
+      },
+      driverIdentity,
+      "req-r7a-owned-reject",
+    );
+    expect(rejectResult.data.status).toBe("rejected");
+
+    // Cross-scope hold (grab_taiwan) must NOT block drts accept
+    const crossCtx = await enabledAssignment();
+    const crossAssignment = await crossCtx.fixture.assignDispatch({
+      dispatchJobId: crossCtx.job.dispatchJobId,
+      vehicleId: "veh-av-demo-001",
+      driverId,
+    });
+    const crossController = new OwnedMobilityController(
+      crossCtx.fixture,
+      {} as never,
+      undefined,
+      crossCtx.audit,
+      undefined,
+      crossCtx.registry,
+    );
+    seedScopedManualHold(crossCtx.db, {
+      suppressionId: "manual:r7a-cross-platform",
+      platformCode: "grab_taiwan",
+      serviceBucket: null,
+    });
+    await crossCtx.registry.prepareMatchingSuppressions(driverId);
+    const crossAccepted = await crossController.acceptDriverTask(
+      crossAssignment.taskId,
+      { acceptedAt: "2026-12-14T08:34:00.000Z" },
+      driverIdentity,
+      "req-r7a-owned-cross-ok",
+    );
+    expect(crossAccepted.data.status).toBe("accepted");
+
+    // In-progress trip transitions remain allowed even if suppression activates after accept
+    await crossCtx.controller.createIncident(command);
+    await crossCtx.registry.prepareMatchingSuppressions(driverId);
+    const departed = await crossController.departDriverTask(
+      crossAssignment.taskId,
+      { departedAt: "2026-12-14T08:35:00.000Z" },
+      driverIdentity,
+      "req-r7a-owned-depart",
+    );
+    expect(departed.data.status).toBe("enroute_pickup");
   });
 });

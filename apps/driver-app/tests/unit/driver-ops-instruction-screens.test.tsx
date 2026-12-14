@@ -2118,8 +2118,8 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
         });
       });
       vi.stubGlobal("fetch", fetchMock);
-
       await initializeDriverIdentity();
+
       let renderer!: ScreenTestRenderer;
       await act(async () => {
         renderer = createScreen(<Trip />);
@@ -2506,6 +2506,237 @@ describe("Driver App R3-B Trip offline/stale forwarded offer action lock with re
       });
       await flushFake();
       expect(postCalls).toHaveLength(2);
+    } finally {
+      act(() => renderer.unmount());
+    }
+  });
+
+  it("locks Trip accept, reject, instruction actions, and confirm modal after 409 FORWARDED_OFFER_SUPERSEDED until fresh valid live reload (R7-C)", async () => {
+    let phase: "superseded_409" | "cancelled" | "recovered" = "superseded_409";
+    const postCalls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const nowIso = new Date().toISOString();
+      if (url.includes("/api/driver/tasks")) {
+        return new Response(JSON.stringify({ data: { items: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/driver/task-views")) {
+        const view =
+          phase === "cancelled"
+            ? makeForwardedBroadcastView("FWD-rej-001", {
+                localStatus: "cancelled_by_platform",
+                nativeStatus: "cancelled_by_platform",
+                driverActionState: "read_only",
+                allowedActions: [],
+                availableActions: [],
+                refresh: {
+                  generatedAt: nowIso,
+                  staleAfterMs: 5000,
+                  dataFreshness: "fresh",
+                  source: "live",
+                },
+              })
+            : makeForwardedBroadcastView("FWD-rej-001", {
+                refresh: {
+                  generatedAt: nowIso,
+                  staleAfterMs: 5000,
+                  dataFreshness: "fresh",
+                  source: "live",
+                },
+              });
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [view],
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs: 5000,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+              opsInstructions:
+                phase === "cancelled"
+                  ? []
+                  : [
+                      {
+                        instructionId: "inst-r7c-trip",
+                        kind: "forwarded_offer_action_required",
+                        severity: "info",
+                        title: "Offer available",
+                        message: "Accept or reject this offer.",
+                        driverId: "drv-trip-001",
+                        platformCode: "forwarder_sandbox",
+                        taskId: "FWD-rej-001",
+                        orderId: "FWD-rej-001",
+                        effectiveAt: nowIso,
+                        availableActions: [
+                          { action: "accept", enabled: true, riskLevel: "low" },
+                          {
+                            action: "reject",
+                            enabled: true,
+                            riskLevel: "medium",
+                          },
+                        ],
+                      },
+                    ],
+              matchingSuppressions: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/platform-presence")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              driverId: "drv-trip-001",
+              presences: [
+                {
+                  platformCode: "forwarder_sandbox",
+                  driverId: "drv-trip-001",
+                  status: "online",
+                  bindingState: "bound_online",
+                  accountId: "acc-1",
+                  eligibility: "eligible",
+                  reauthRequired: false,
+                  updatedAt: nowIso,
+                  availableActions: [],
+                },
+              ],
+              adapterStatuses: [],
+              matchingSuppressions: [],
+              opsInstructions: [],
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs: 5000,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (
+        url.includes("/api/driver/forwarded-orders/FWD-rej-001/accept") ||
+        url.includes("/api/driver/forwarded-orders/FWD-rej-001/reject")
+      ) {
+        postCalls.push(url);
+        if (phase === "superseded_409") {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "FORWARDED_OFFER_SUPERSEDED",
+                message: "Forwarded offer was re-dispatched.",
+              },
+            }),
+            { status: 409, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              action: url.endsWith("/accept") ? "accept" : "reject",
+              outcome: url.endsWith("/accept")
+                ? "accept_pending"
+                : "rejected",
+              driverMessage: "OK",
+              taskView: makeForwardedBroadcastView("FWD-rej-001", {
+                localStatus: url.endsWith("/accept")
+                  ? "accept_pending"
+                  : "rejected",
+                driverActionState: url.endsWith("/accept")
+                  ? "awaiting_platform"
+                  : "read_only",
+                allowedActions: [],
+                availableActions: [],
+              }),
+              actionReceipt: {
+                actionId: "act-r7c-trip",
+                auditId: "aud-r7c-trip",
+                resourceType: "forwarded_order",
+                resourceId: "FWD-rej-001",
+                status: "accepted",
+                message: "OK",
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await initializeDriverIdentity();
+    let renderer!: ScreenTestRenderer;
+    await act(async () => {
+      renderer = createScreen(<Trip />);
+    });
+    try {
+      await flushFake();
+
+      // 1. Fresh 5s accept gets 409 FORWARDED_OFFER_SUPERSEDED
+      const initialAccept = findButtonByText(renderer, "接受平台訂單");
+      expect(initialAccept?.props.disabled).toBe(false);
+      await act(async () => {
+        initialAccept!.props.onPress();
+      });
+      await flushFake();
+      expect(postCalls).toHaveLength(1);
+
+      // Within 5s without reload: accept, reject, and instruction buttons must all stay locked
+      const lockedAccept = findButtonByText(renderer, "接受平台訂單", {
+        includeDisabled: true,
+      });
+      const lockedReject = findButtonByText(renderer, "婉拒平台訂單", {
+        includeDisabled: true,
+      });
+      expect(lockedAccept?.props.disabled).toBe(true);
+      expect(lockedReject?.props.disabled).toBe(true);
+
+      await act(async () => {
+        lockedAccept?.props.onPress?.();
+        lockedReject?.props.onPress?.();
+        findButtonByText(renderer, "accept", { includeDisabled: true })?.props.onPress?.();
+        findButtonByText(renderer, "reject", { includeDisabled: true })?.props.onPress?.();
+      });
+      await flushFake();
+      expect(renderer.root.findAllByType("Modal")).toHaveLength(0);
+      expect(postCalls).toHaveLength(1);
+
+      // 2. Live reload with cancelled descriptor keeps actions unavailable (0 extra POSTs)
+      phase = "cancelled";
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await flushFake();
+      expect(
+        findButtonByText(renderer, "接受平台訂單", { includeDisabled: true }),
+      ).toBeUndefined();
+      expect(postCalls).toHaveLength(1);
+
+      // 3. Live reload with fresh new-round valid descriptor restores accept
+      phase = "recovered";
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await flushFake();
+      const recoveredAccept = findButtonByText(renderer, "接受平台訂單");
+      expect(recoveredAccept?.props.disabled).toBe(false);
+      await act(async () => {
+        recoveredAccept!.props.onPress();
+      });
+      await flushFake();
+      expect(postCalls).toHaveLength(2);
+      expect(visibleScreenText(renderer)).toContain("aud-r7c-trip");
     } finally {
       act(() => renderer.unmount());
     }
@@ -3080,6 +3311,169 @@ describe("Driver App R4-E & R4-H Jobs cache/stale/network lock & reject confirma
       expect(postCalls).toHaveLength(2);
       expect(postCalls[1]).toContain("/reject");
       expect(visibleScreenText(renderer)).toContain("aud-jobs-r4h");
+    } finally {
+      act(() => renderer.unmount());
+    }
+  });
+
+  it("locks Jobs accept, reject, swipe, and confirm modal after 409 FORWARDED_OFFER_SUPERSEDED until fresh valid live reload (R7-C)", async () => {
+    let phase: "superseded_409" | "cancelled" | "recovered" = "superseded_409";
+    const postCalls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const nowIso = new Date().toISOString();
+      if (url.includes("/api/admin/flags/")) {
+        return new Response(
+          JSON.stringify({ data: { key: "driver-app.tasks", enabled: true } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/task-views")) {
+        const view =
+          phase === "cancelled"
+            ? makeForwardedBroadcastView("FWD-jobs-r7c", {
+                localStatus: "cancelled_by_platform",
+                driverActionState: "read_only",
+                allowedActions: [],
+                availableActions: [],
+                refresh: {
+                  generatedAt: nowIso,
+                  staleAfterMs: 5000,
+                  dataFreshness: "fresh",
+                  source: "live",
+                },
+              })
+            : makeForwardedBroadcastView("FWD-jobs-r7c", {
+                refresh: {
+                  generatedAt: nowIso,
+                  staleAfterMs: 5000,
+                  dataFreshness: "fresh",
+                  source: "live",
+                },
+              });
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [view],
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs: 5000,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+              opsInstructions: [],
+              matchingSuppressions: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (
+        url.includes("/api/driver/forwarded-orders/FWD-jobs-r7c/accept") ||
+        url.includes("/api/driver/forwarded-orders/FWD-jobs-r7c/reject")
+      ) {
+        postCalls.push(url);
+        if (phase === "superseded_409") {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "FORWARDED_OFFER_SUPERSEDED",
+                message: "Forwarded offer was re-dispatched.",
+              },
+            }),
+            { status: 409, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              action: url.endsWith("/accept") ? "accept" : "reject",
+              outcome: url.endsWith("/accept")
+                ? "accept_pending"
+                : "rejected",
+              driverMessage: "OK",
+              taskView: null,
+              actionReceipt: {
+                actionId: "act-r7c-jobs",
+                auditId: "aud-r7c-jobs",
+                resourceType: "forwarded_order",
+                resourceId: "FWD-jobs-r7c",
+                status: "accepted",
+                message: "OK",
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await initializeDriverIdentity();
+    let renderer!: ScreenTestRenderer;
+    await act(async () => {
+      renderer = createScreen(<Jobs />);
+    });
+    try {
+      await flushFake();
+
+      // 1. First accept gets 409 FORWARDED_OFFER_SUPERSEDED
+      const initialAccept = findButtonByText(renderer, "接受平台訂單");
+      expect(initialAccept).toBeDefined();
+      await act(async () => {
+        initialAccept!.props.onPress();
+      });
+      await flushFake();
+      expect(postCalls).toHaveLength(1);
+
+      // Within 5s without reload: buttons must disappear/disable and swipe must stay locked
+      expect(findButtonByText(renderer, "接受平台訂單")).toBeUndefined();
+      expect(findButtonByText(renderer, "婉拒平台訂單")).toBeUndefined();
+
+      const toggleBtn = findButtonByText(renderer, "清單檢視");
+      expect(toggleBtn).toBeDefined();
+      await act(async () => {
+        toggleBtn!.props.onPress();
+      });
+      await flushFake();
+      const lockedSwipeSurfaces = renderer.root.findAll(
+        (node: { props: Record<string, unknown> }) =>
+          typeof node.props.onPanResponderRelease === "function",
+      );
+      expect(lockedSwipeSurfaces).toHaveLength(0);
+      expect(postCalls).toHaveLength(1);
+
+      // 2. Sync with cancelled descriptor keeps actions unavailable
+      phase = "cancelled";
+      await act(async () => {
+        findButtonByText(renderer, "同步")!.props.onPress();
+      });
+      await flushFake();
+      expect(findButtonByText(renderer, "接受平台訂單")).toBeUndefined();
+      expect(postCalls).toHaveLength(1);
+
+      // 3. Sync with fresh new-round valid descriptor restores swipe accept
+      phase = "recovered";
+      await act(async () => {
+        findButtonByText(renderer, "同步")!.props.onPress();
+      });
+      await flushFake();
+      const liveSwipe = renderer.root.findAll(
+        (node: { props: Record<string, unknown> }) =>
+          typeof node.props.onPanResponderRelease === "function",
+      )[0];
+      expect(liveSwipe).toBeDefined();
+      await act(async () => {
+        liveSwipe!.props.onPanResponderRelease({}, { dx: 120, dy: 0 });
+      });
+      await flushFake();
+      expect(postCalls).toHaveLength(2);
+      expect(visibleScreenText(renderer)).toContain("aud-r7c-jobs");
     } finally {
       act(() => renderer.unmount());
     }
@@ -3767,6 +4161,7 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     expect(putCount).toBe(1);
     expect(visibleScreenText(renderer)).toContain("aud-sos-att-r5c");
     const finalStored = JSON.parse(storage.get("drts.driver.sos.activeCase")!) as {
+      syncState: string;
       status: string | null;
       receipt: { eventNo: string } | null;
       dutyAcknowledgement: { acknowledgedByActorId: string | null };
@@ -3776,6 +4171,7 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
         scanStatus: string | null;
       }>;
     };
+    expect(finalStored.syncState).toBe("attachment_pending");
     expect(finalStored.status).toBe("acknowledged");
     expect(finalStored.dutyAcknowledgement.acknowledgedByActorId).toBe(
       "ops-duty-r5c",
@@ -3812,6 +4208,342 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     expect(nextText).not.toContain("SOS-R6D-1");
     expect(nextText).not.toContain("aud-sos-att-r5c");
     act(() => nextDriverRenderer.unmount());
+  });
+
+  async function runR7dUnavailableAttachmentFlow(
+    orderMode: "reverse" | "forward",
+  ) {
+    const delayedDutyWrite = deferred<void>();
+    const dutyWriteReached = deferred<void>();
+    let pausedDutyOnce = false;
+    let mainPostCount = 0;
+    const sosIdempotencyKeys = new Set<string>();
+    let putCount = 0;
+    let retryScanCount = 0;
+
+    screenMocks.setItemImpl = async (key, value) => {
+      if (
+        orderMode === "reverse" &&
+        key === "drts.driver.sos.activeCase" &&
+        !pausedDutyOnce &&
+        value.includes("ops-duty-r5c")
+      ) {
+        pausedDutyOnce = true;
+        dutyWriteReached.resolve();
+        await delayedDutyWrite.promise;
+      }
+      storage.set(key, value);
+    };
+
+    screenMocks.pickImages.mockResolvedValue({
+      canceled: false,
+      assets: [
+        {
+          uri: "file:///tmp/sos-photo-r7d.jpg",
+          fileName: "sos-photo-r7d.jpg",
+          mimeType: "image/jpeg",
+          fileSize: 1024,
+        },
+      ],
+    });
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === "file:///tmp/sos-photo-r7d.jpg") {
+          return new Response(new Blob(["abc"], { type: "image/jpeg" }), {
+            status: 200,
+          });
+        }
+        if (url.includes("/api/auth/driver/device/register")) {
+          return makeRegisterSessionResponse("drv-next-r7d", "dev-next-r7d");
+        }
+        if (
+          url.includes("/api/driver/task-views") ||
+          url.includes("/api/driver/tasks")
+        ) {
+          return new Response(JSON.stringify({ data: { items: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/api/driver/sos-events")) {
+          mainPostCount += 1;
+          const headers = new Headers(init?.headers);
+          const idempKey = headers.get("Idempotency-Key");
+          if (idempKey) {
+            sosIdempotencyKeys.add(idempKey);
+          }
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            clientEventId?: string;
+          };
+          return new Response(
+            JSON.stringify({
+              data: {
+                event: {
+                  sosEventId: "sos-r7d-1",
+                  incidentId: "INC-sos-r7d-1",
+                  eventNo: "SOS-R7D-1",
+                  clientEventId: body.clientEventId ?? "cli-r7d",
+                  driverId: "drv-first",
+                  status: "submitted",
+                  dutyAcknowledgement: {
+                    acknowledgedAt: null,
+                    acknowledgedByActorId: null,
+                  },
+                  createdAt: "2026-12-14T08:40:00.000Z",
+                  updatedAt: "2026-12-14T08:40:00.000Z",
+                },
+                receipt: {
+                  sosEventId: "sos-r7d-1",
+                  incidentId: "INC-sos-r7d-1",
+                  eventNo: "SOS-R7D-1",
+                  clientEventId: body.clientEventId ?? "cli-r7d",
+                  fleetReportConfirmedAt: "2026-12-14T08:40:00.000Z",
+                  duplicate: false,
+                  serverReceivedAt: "2026-12-14T08:40:00.000Z",
+                },
+                actionReceipt: {
+                  actionId: "act-sos-r7d",
+                  auditId: "aud-sos-init-r7d",
+                  resourceType: "sos_event",
+                  resourceId: "sos-r7d-1",
+                  status: "completed",
+                  message: "SOS SOS-R7D-1 recorded.",
+                },
+              },
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (
+          url.includes(
+            "/api/driver/sos-events/sos-r7d-1/attachments/upload-intents",
+          )
+        ) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                objectKey: "sos/sos-r7d-1/photo.jpg",
+                uploadUrl: "https://upload.example.test/r7d-photo.jpg",
+                method: "PUT",
+                headers: {},
+              },
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "https://upload.example.test/r7d-photo.jpg") {
+          if (orderMode === "reverse") {
+            await dutyWriteReached.promise;
+          }
+          if ((init?.method ?? "GET").toUpperCase() === "PUT") {
+            putCount += 1;
+          }
+          return new Response(null, { status: 200 });
+        }
+        if (
+          url.includes("/api/driver/sos-events/sos-r7d-1/attachments/confirm")
+        ) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                attachment: {
+                  attachmentId: "att-r5c-1",
+                  sosEventId: "sos-r7d-1",
+                  objectKey: "sos/sos-r7d-1/photo.jpg",
+                  attachmentType: "photo",
+                  originalFileName: "sos-photo-r7d.jpg",
+                  mimeType: "image/jpeg",
+                  fileSize: 1024,
+                  scanStatus: "unavailable",
+                  scanReason: "scanner_unavailable",
+                  uploadedAt: "2026-12-14T08:40:02.000Z",
+                  createdAt: "2026-12-14T08:40:02.000Z",
+                  updatedAt: "2026-12-14T08:40:02.000Z",
+                },
+                actionReceipt: {
+                  actionId: "act-sos-att-r7d",
+                  auditId: "aud-sos-att-r7d",
+                  resourceType: "sos_attachment",
+                  resourceId: "att-r5c-1",
+                  status: "accepted",
+                  message: "Attachment confirmed; scan unavailable.",
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (
+          url.includes(
+            "/api/driver/sos-events/sos-r7d-1/attachments/att-r5c-1/retry-scan",
+          )
+        ) {
+          retryScanCount += 1;
+          return new Response(
+            JSON.stringify({
+              data: {
+                attachmentId: "att-r5c-1",
+                sosEventId: "sos-r7d-1",
+                attachmentType: "photo",
+                objectKey: "sos/sos-r7d-1/photo.jpg",
+                originalFileName: "sos-photo-r7d.jpg",
+                contentType: "image/jpeg",
+                fileSize: 1024,
+                checksumSha256: "abc",
+                scanStatus: "clean",
+                scannerProvider: "clamav",
+                scanReason: null,
+                scanAttemptCount: 2,
+                lastScanAttemptAt: "2026-12-14T08:41:00.000Z",
+                uploadedAt: "2026-12-14T08:40:02.000Z",
+                scannedAt: "2026-12-14T08:41:00.000Z",
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/driver/sos-events/sos-r7d-1")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                event: {
+                  status: "acknowledged",
+                  dutyAcknowledgement: {
+                    acknowledgedByActorId: "ops-duty-r5c",
+                    acknowledgedAt: "2026-12-14T08:40:01.000Z",
+                    channel: "console",
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    await initializeDriverIdentity();
+    let renderer!: ScreenTestRenderer;
+    await act(async () => {
+      renderer = createScreen(<Sos />);
+    });
+    await flush();
+
+    await act(async () => {
+      findButtonByText(renderer, "加入附件")!.props.onPress();
+    });
+    await flush();
+
+    let longPressPromise!: Promise<void>;
+    await act(async () => {
+      longPressPromise = Promise.resolve(
+        findLongPressSosButton(renderer).props.onLongPress(),
+      );
+    });
+    if (orderMode === "reverse") {
+      for (let i = 0; i < 40; i++) {
+        await flush();
+        if (pausedDutyOnce) break;
+      }
+      await dutyWriteReached.promise;
+      for (let i = 0; i < 40; i++) {
+        await flush();
+        const raw = storage.get("drts.driver.sos.activeCase");
+        if (raw && raw.includes('"att-r5c-1"')) break;
+      }
+      expect(storage.get("drts.driver.sos.activeCase")).toContain(
+        '"attachment_pending"',
+      );
+      delayedDutyWrite.resolve();
+    }
+    await act(async () => {
+      await longPressPromise;
+    });
+    await flush();
+
+    expect(mainPostCount).toBe(1);
+    expect(putCount).toBe(1);
+    const persistedBeforeReload = JSON.parse(
+      storage.get("drts.driver.sos.activeCase")!,
+    ) as {
+      syncState: string;
+      status: string | null;
+      dutyAcknowledgement: { acknowledgedByActorId: string | null };
+      attachments: Array<{
+        uploadState: string;
+        serverAttachmentId: string | null;
+        scanStatus: string | null;
+      }>;
+    };
+    expect(persistedBeforeReload.syncState).toBe("attachment_pending");
+    expect(persistedBeforeReload.status).toBe("acknowledged");
+    expect(
+      persistedBeforeReload.dutyAcknowledgement.acknowledgedByActorId,
+    ).toBe("ops-duty-r5c");
+    expect(persistedBeforeReload.attachments[0]).toMatchObject({
+      uploadState: "confirmed",
+      serverAttachmentId: "att-r5c-1",
+      scanStatus: "unavailable",
+    });
+
+    // Reload -> "重新送出" MUST be visible; pressing it calls retry-scan once with 0 extra PUTs and 0 main re-POSTs
+    act(() => renderer.unmount());
+    let reloadedRenderer!: ScreenTestRenderer;
+    await act(async () => {
+      reloadedRenderer = createScreen(<Sos />);
+    });
+    await flush();
+
+    const resendBtn = findButtonByText(reloadedRenderer, "重新送出");
+    expect(resendBtn).toBeDefined();
+    await act(async () => {
+      resendBtn!.props.onPress();
+    });
+    await flush();
+
+    expect(retryScanCount).toBe(1);
+    expect(putCount).toBe(1);
+    expect(mainPostCount).toBeGreaterThanOrEqual(1);
+    expect(sosIdempotencyKeys.size).toBe(1);
+    expect(findButtonByText(reloadedRenderer, "重新送出")).toBeUndefined();
+
+    const persistedAfterRetry = JSON.parse(
+      storage.get("drts.driver.sos.activeCase")!,
+    ) as {
+      syncState: string;
+      attachments: Array<{ scanStatus: string | null }>;
+    };
+    expect(persistedAfterRetry.syncState).toBe("complete");
+    expect(persistedAfterRetry.attachments[0]?.scanStatus).toBe("clean");
+    act(() => reloadedRenderer.unmount());
+
+    // Switch driver -> isolated (no drv-first case or retry button)
+    await act(async () => {
+      await clearDriverProvisioning();
+      await registerDriverDevice("654321", "0988777666");
+    });
+    let nextDriverRenderer!: ScreenTestRenderer;
+    await act(async () => {
+      nextDriverRenderer = createScreen(<Sos />);
+    });
+    await flush();
+    expect(visibleScreenText(nextDriverRenderer)).not.toContain("SOS-R7D-1");
+    expect(findButtonByText(nextDriverRenderer, "重新送出")).toBeUndefined();
+    act(() => nextDriverRenderer.unmount());
+  }
+
+  it("preserves attachment_pending and retry-scan capability for unavailable scanStatus in reverse concurrent write order (R7-D)", async () => {
+    await runR7dUnavailableAttachmentFlow("reverse");
+  });
+
+  it("preserves attachment_pending and retry-scan capability for unavailable scanStatus in forward concurrent write order (R7-D)", async () => {
+    await runR7dUnavailableAttachmentFlow("forward");
   });
 
   it("blocks delayed Earnings summary & error from leaking across driver switch and same-driver re-login (R5-D)", async () => {
@@ -5117,5 +5849,343 @@ describe("Driver App Round 6 Regressions (R5-C..R5-H) with real ApiClient", () =
     expect(postCalls).toHaveLength(1);
     expect(postCalls[0]).toContain("/FWD-jobs-002/reject");
     act(() => tripRenderer.unmount());
+  });
+
+  it("blocks owned actions and instructions when unified view or taskRecord availableActions disables/omits them, while allowing legitimate proof_pending completion (R7-E)", async () => {
+    let scenario:
+      | "empty_unified_proof_pending"
+      | "disabled_task_record_no_unified"
+      | "readonly_pending_acceptance"
+      | "enabled_proof_pending" = "empty_unified_proof_pending";
+    const postCalls: string[] = [];
+    const nowIso = new Date().toISOString();
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/admin/flags/")) {
+        return new Response(
+          JSON.stringify({ data: { key: "driver-app.tasks", enabled: true } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/tasks/task-r7e-1/order")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              orderId: "ord-r7e-1",
+              serviceBucket: "business_dispatch",
+              pickup: { address: "A" },
+              dropoff: { address: "B" },
+              proofRequirements: {
+                minPhotoCount: 0,
+                signoffRequired: false,
+                expenseProofRequired: false,
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (
+        url.includes("/api/driver/tasks/task-r7e-1/complete") ||
+        url.includes("/api/driver/tasks/task-r7e-1/accept") ||
+        url.includes("/api/driver/tasks/task-r7e-1/reject")
+      ) {
+        postCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            data: {
+              taskId: "task-r7e-1",
+              orderId: "ord-r7e-1",
+              dispatchJobId: "job-r7e-1",
+              assignmentId: "asn-r7e-1",
+              driverId: "drv-first",
+              vehicleId: "veh-1",
+              sourcePlatform: null,
+              routeProvided: false,
+              waypoints: [],
+              status: "completed",
+              completedAt: nowIso,
+              updatedAt: nowIso,
+              actionReceipt: {
+                actionId: "act-r7e-ok",
+                auditId: "aud-r7e-ok",
+                resourceType: "driver_task",
+                resourceId: "task-r7e-1",
+                status: "completed",
+                message: "Task completed.",
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      const isPendingAcc = scenario === "readonly_pending_acceptance";
+      const taskAvailableActions =
+        scenario === "disabled_task_record_no_unified"
+          ? [
+              {
+                action: "complete",
+                enabled: false,
+                riskLevel: "medium",
+                disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+              },
+            ]
+          : isPendingAcc
+            ? [
+                {
+                  action: "accept",
+                  enabled: false,
+                  riskLevel: "low",
+                  disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+                },
+                {
+                  action: "reject",
+                  enabled: false,
+                  riskLevel: "medium",
+                  disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+                },
+              ]
+            : [{ action: "complete", enabled: true, riskLevel: "medium" }];
+      const taskRecord = {
+        taskId: "task-r7e-1",
+        orderId: "ord-r7e-1",
+        dispatchJobId: "job-r7e-1",
+        assignmentId: "asn-r7e-1",
+        driverId: "drv-first",
+        vehicleId: "veh-1",
+        sourcePlatform: null,
+        routeProvided: false,
+        waypoints: [],
+        status: isPendingAcc ? "pending_acceptance" : "proof_pending",
+        acceptedAt: isPendingAcc ? null : nowIso,
+        departedAt: isPendingAcc ? null : nowIso,
+        arrivedPickupAt: isPendingAcc ? null : nowIso,
+        startedAt: isPendingAcc ? null : nowIso,
+        completedAt: null,
+        availableActions: taskAvailableActions,
+        updatedAt: nowIso,
+      };
+      const proofInstruction = {
+        instructionId: "inst:task:task-r7e-1:proof_required",
+        kind: "proof_required",
+        severity: "warning",
+        title: "Completion proof required",
+        message: "Upload the required completion proof.",
+        driverId: "drv-first",
+        platformCode: null,
+        taskId: "task-r7e-1",
+        orderId: "ord-r7e-1",
+        effectiveAt: nowIso,
+        availableActions:
+          scenario === "empty_unified_proof_pending"
+            ? [{ action: "complete", enabled: true, riskLevel: "medium" }]
+            : scenario === "disabled_task_record_no_unified"
+              ? [
+                  {
+                    action: "complete",
+                    enabled: false,
+                    riskLevel: "medium",
+                    disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+                  },
+                ]
+              : scenario === "enabled_proof_pending"
+                ? [{ action: "complete", enabled: true, riskLevel: "medium" }]
+                : [],
+      };
+      if (url.includes("/api/driver/tasks/task-r7e-1")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              ...taskRecord,
+              opsInstructions: isPendingAcc ? [] : [proofInstruction],
+              matchingSuppressions: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/tasks")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [taskRecord],
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs: 30_000,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+              opsInstructions: isPendingAcc ? [] : [proofInstruction],
+              matchingSuppressions: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/driver/task-views")) {
+        const unifiedItems =
+          scenario === "disabled_task_record_no_unified"
+            ? []
+            : [
+                {
+                  taskId: "task-r7e-1",
+                  orderId: "ord-r7e-1",
+                  orderDomain: "owned",
+                  sourcePlatform: "drts",
+                  platformDisplayName: "DRTS",
+                  externalOrderId: null,
+                  localStatus: isPendingAcc
+                    ? "pending_acceptance"
+                    : "proof_pending",
+                  driverActionState: isPendingAcc ? "action_required" : "blocked",
+                  allowedActions:
+                    scenario === "enabled_proof_pending" ? ["complete"] : [],
+                  availableActions:
+                    scenario === "enabled_proof_pending"
+                      ? [
+                          {
+                            action: "complete",
+                            enabled: true,
+                            riskLevel: "medium",
+                          },
+                        ]
+                      : [],
+                  routeLocked: false,
+                  requiresManualFallback: false,
+                  requiresReauth: false,
+                  syncIssueSummary: null,
+                  blockingReason: null,
+                  pickupSummary: "A",
+                  dropoffSummary: "B",
+                  orderSummary: {
+                    orderId: "ord-r7e-1",
+                    serviceBucket: "business_dispatch",
+                    serviceProductCode: null,
+                    dispatchSemantics: "realtime",
+                    fixedPrice: false,
+                    quotedFare: null,
+                  },
+                  refresh: {
+                    generatedAt: nowIso,
+                    staleAfterMs: 30_000,
+                    dataFreshness: "fresh",
+                    source: "live",
+                  },
+                },
+              ];
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: unifiedItems,
+              refresh: {
+                generatedAt: nowIso,
+                staleAfterMs: 30_000,
+                dataFreshness: "fresh",
+                source: "live",
+              },
+              opsInstructions: isPendingAcc ? [] : [proofInstruction],
+              matchingSuppressions: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await initializeDriverIdentity();
+    screenMocks.params = { taskId: "task-r7e-1" };
+
+    // 1) empty_unified_proof_pending: unified allowedActions=[] & availableActions=[] -> 0 /complete POSTs
+    let renderer!: ScreenTestRenderer;
+    await act(async () => {
+      renderer = createScreen(<Trip />);
+    });
+    await flush();
+
+    const bottomComplete1 = findButtonByText(renderer, "完成行程", {
+      includeDisabled: true,
+    });
+    expect(bottomComplete1?.props.disabled).toBe(true);
+    const instComplete1 = findButtonByText(renderer, "complete", {
+      includeDisabled: true,
+    });
+    await act(async () => {
+      bottomComplete1?.props.onPress?.();
+      instComplete1?.props.onPress?.();
+    });
+    await flush();
+    expect(renderer.root.findAllByType("Modal")).toHaveLength(0);
+    expect(postCalls).toHaveLength(0);
+    act(() => renderer.unmount());
+
+    // 2) disabled_task_record_no_unified: taskRecord.availableActions disables complete & no unified view -> 0 /complete POSTs
+    scenario = "disabled_task_record_no_unified";
+    await act(async () => {
+      renderer = createScreen(<Trip />);
+    });
+    await flush();
+    const bottomComplete2 = findButtonByText(renderer, "完成行程", {
+      includeDisabled: true,
+    });
+    expect(bottomComplete2?.props.disabled).toBe(true);
+    const instComplete2 = findButtonByText(renderer, "complete", {
+      includeDisabled: true,
+    });
+    await act(async () => {
+      bottomComplete2?.props.onPress?.();
+      instComplete2?.props.onPress?.();
+    });
+    await flush();
+    expect(renderer.root.findAllByType("Modal")).toHaveLength(0);
+    expect(postCalls).toHaveLength(0);
+    act(() => renderer.unmount());
+
+    // 3) readonly_pending_acceptance: accept disabled & reject omitted/unauthorized -> 0 POSTs
+    scenario = "readonly_pending_acceptance";
+    await act(async () => {
+      renderer = createScreen(<Trip />);
+    });
+    await flush();
+    const roAccept = findButtonByText(renderer, "接受任務", {
+      includeDisabled: true,
+    });
+    const roReject = findButtonByText(renderer, "婉拒任務", {
+      includeDisabled: true,
+    });
+    expect(roAccept?.props.disabled).toBe(true);
+    expect(roReject).toBeUndefined();
+    await act(async () => {
+      roAccept?.props.onPress?.();
+    });
+    await flush();
+    expect(postCalls).toHaveLength(0);
+    act(() => renderer.unmount());
+
+    // 4) enabled_proof_pending: valid descriptors on both paths -> Modal opens & completes cleanly
+    scenario = "enabled_proof_pending";
+    await act(async () => {
+      renderer = createScreen(<Trip />);
+    });
+    await flush();
+    const okComplete = findButtonByText(renderer, "完成行程");
+    expect(okComplete?.props.disabled).toBe(false);
+    await act(async () => {
+      okComplete!.props.onPress();
+    });
+    await flush();
+    expect(renderer.root.findAllByType("Modal")).toHaveLength(1);
+    await act(async () => {
+      findButtonByText(renderer, "確認完成")!.props.onPress();
+    });
+    await flush();
+    expect(postCalls).toHaveLength(1);
+    expect(postCalls[0]).toContain("/api/driver/tasks/task-r7e-1/complete");
+    expect(visibleScreenText(renderer)).toContain("aud-r7e-ok");
+    act(() => renderer.unmount());
   });
 });

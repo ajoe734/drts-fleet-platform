@@ -27,6 +27,7 @@ import {
   noteDriverSosSessionCleared,
   queueDriverSosSupplement,
   loadDriverSosActiveCase,
+  mergeSameDriverSosCases,
   saveDriverSosActiveCase,
   setDriverSosOutboxSession,
   type DriverSosAttachmentDraft,
@@ -1061,6 +1062,161 @@ describe("driver-sos-outbox", () => {
         scanStatus: "pending",
         lastError: null,
       });
+    });
+
+    it("preserves attachment_pending syncState across both write orders for unavailable/pending/error attachments and terminal scanStatus monotonicity (R7-D)", async () => {
+      const store = new Map<string, string>();
+      vi.mocked(SecureStore.getItemAsync).mockImplementation(
+        async (key) => store.get(key) ?? null,
+      );
+      vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
+        store.delete(key);
+      });
+      vi.mocked(SecureStore.setItemAsync).mockImplementation(
+        async (key, value) => {
+          store.set(key, value);
+        },
+      );
+      setDriverSosOutboxSession("drv-r7d", { sessionEpoch: 1, resetEpoch: true });
+
+      const base = {
+        ...deliveredCopyOf(newCase()),
+        ownerDriverId: "drv-r7d",
+        attachments: [
+          {
+            id: "att-r7d",
+            uri: "file:///tmp/photo.jpg",
+            fileName: "photo.jpg",
+            mimeType: "image/jpeg",
+            fileSize: 123,
+            addedAt: "2026-07-20T09:00:00.000Z",
+            uploadState: "local" as const,
+            serverAttachmentId: null,
+            scanStatus: null,
+            lastError: null,
+          },
+        ],
+      };
+
+      const dutySubmitted = {
+        ...base,
+        syncState: "submitted" as const,
+        status: "acknowledged" as const,
+        dutyAcknowledgement: {
+          acknowledgedAt: "2026-07-20T09:05:00.000Z",
+          acknowledgedByActorId: "ops-duty-r7d",
+        },
+      };
+
+      for (const scanStatus of ["unavailable", "pending", "error"] as const) {
+        const attachmentPending = {
+          ...base,
+          syncState: "attachment_pending" as const,
+          lastError: "SOS 已送達；部分附件仍等待儲存或掃描服務。",
+          attachments: [
+            {
+              ...base.attachments[0]!,
+              uploadState: "confirmed" as const,
+              serverAttachmentId: `att-${scanStatus}`,
+              scanStatus,
+              lastError: `scan_${scanStatus}`,
+            },
+          ],
+        };
+
+        // Order 1: attachment_pending (base) merged with delayed duty submitted (incoming)
+        const mergedReverse = mergeSameDriverSosCases(
+          attachmentPending,
+          dutySubmitted,
+        );
+        expect(mergedReverse.syncState).toBe("attachment_pending");
+        expect(mergedReverse.attachments[0]).toMatchObject({
+          uploadState: "confirmed",
+          serverAttachmentId: `att-${scanStatus}`,
+          scanStatus,
+        });
+        expect(mergedReverse.dutyAcknowledgement.acknowledgedByActorId).toBe(
+          "ops-duty-r7d",
+        );
+
+        // Order 2: duty submitted (base) merged with attachment_pending (incoming)
+        const mergedForward = mergeSameDriverSosCases(
+          dutySubmitted,
+          attachmentPending,
+        );
+        expect(mergedForward.syncState).toBe("attachment_pending");
+        expect(mergedForward.attachments[0]).toMatchObject({
+          uploadState: "confirmed",
+          serverAttachmentId: `att-${scanStatus}`,
+          scanStatus,
+        });
+      }
+
+      // Terminal scanStatus "clean" / "infected" outranks "unavailable" / "error" / "pending"
+      const cleanCase = {
+        ...base,
+        syncState: "complete" as const,
+        attachments: [
+          {
+            ...base.attachments[0]!,
+            uploadState: "confirmed" as const,
+            serverAttachmentId: "att-clean",
+            scanStatus: "clean" as const,
+            lastError: null,
+          },
+        ],
+      };
+      const staleUnavailableCase = {
+        ...base,
+        syncState: "attachment_pending" as const,
+        attachments: [
+          {
+            ...base.attachments[0]!,
+            uploadState: "confirmed" as const,
+            serverAttachmentId: "att-clean",
+            scanStatus: "unavailable" as const,
+            lastError: "scan_unavailable",
+          },
+        ],
+      };
+      const mergedTerminal = mergeSameDriverSosCases(
+        cleanCase,
+        staleUnavailableCase,
+      );
+      expect(mergedTerminal.syncState).toBe("complete");
+      expect(mergedTerminal.attachments[0]?.scanStatus).toBe("clean");
+
+      // Supplement pending preservation across stale complete/submitted merge
+      const withPendingSupplement = {
+        ...base,
+        syncState: "attachment_pending" as const,
+        attachments: [],
+        supplements: [
+          {
+            id: "sup-1",
+            note: "",
+            createdAt: "2026-07-20T09:02:00.000Z",
+            state: "attachment_pending" as const,
+            lastError: "scan_unavailable",
+            attachments: [
+              {
+                ...base.attachments[0]!,
+                id: "sup-att-1",
+                uploadState: "confirmed" as const,
+                serverAttachmentId: "srv-sup-1",
+                scanStatus: "unavailable" as const,
+                lastError: "scan_unavailable",
+              },
+            ],
+          },
+        ],
+      };
+      const mergedSup = mergeSameDriverSosCases(
+        withPendingSupplement,
+        { ...dutySubmitted, attachments: [] },
+      );
+      expect(mergedSup.syncState).toBe("attachment_pending");
+      expect(mergedSup.supplements[0]?.state).toBe("attachment_pending");
     });
   });
 });
