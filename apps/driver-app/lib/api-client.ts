@@ -1,4 +1,8 @@
 import { setDriverLocaleOwner } from "./driver-locale";
+import {
+  clearDriverJobsSnapshot,
+  setDriverJobsCacheSession,
+} from "./driver-jobs-cache";
 /**
  * Driver App API client factory and token lifecycle authority.
  *
@@ -135,14 +139,19 @@ function createLocalId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-function applySession(session: DriverDeviceProvisioningSession | null) {
+function applySession(
+  session: DriverDeviceProvisioningSession | null,
+  options?: { resetEpoch?: boolean },
+) {
   provisionedSession = session;
   client = session
     ? createDriverBearerClient(API_URL, session.accessToken)
     : DEV_DRIVER_ID
       ? createDriverClient(API_URL, DEV_DRIVER_ID)
       : null;
-  setDriverLocaleOwner(session?.driverId ?? DEV_DRIVER_ID ?? null);
+  const driverId = session?.driverId ?? DEV_DRIVER_ID ?? null;
+  setDriverLocaleOwner(driverId);
+  setDriverJobsCacheSession(driverId, options);
 }
 
 function setDriverIdentityIssue(message: string | null) {
@@ -582,6 +591,7 @@ async function clearProtectedCachedData(
     explicitLogout: !options.keepUndeliveredSos,
     keptUndeliveredSos: keepSosCase,
   });
+  clearDriverJobsSnapshot({ advanceEpoch: true });
   await Promise.allSettled([
     // A kept SOS is flagged on the device, so the sign-in screen still warns
     // after the app restarts (the in-memory note does not survive that).
@@ -673,8 +683,8 @@ async function clearStoredSession(
   options: { keepUndeliveredSos?: boolean } = {},
 ) {
   provisionedSession = null;
+  applySession(null, { resetEpoch: true });
   await driverStorage.deleteItemAsync(DRIVER_SESSION_KEY);
-  applySession(null);
   await clearProtectedCachedData(options);
 }
 
@@ -716,10 +726,13 @@ async function clearPendingDriverTaskCompletion(): Promise<void> {
   await driverStorage.deleteItemAsync(DRIVER_PENDING_TASK_COMPLETION_KEY);
 }
 
-async function persistSession(session: DriverDeviceProvisioningSession) {
+async function persistSession(
+  session: DriverDeviceProvisioningSession,
+  options?: { resetEpoch?: boolean },
+) {
   provisionedSession = session;
   await driverStorage.setItemAsync(DRIVER_SESSION_KEY, JSON.stringify(session));
-  applySession(session);
+  applySession(session, options);
 }
 
 export function hasDriverDevOverride(): boolean {
@@ -747,7 +760,7 @@ export async function initializeDriverIdentity(): Promise<void> {
       await driverStorage.getItemAsync(DRIVER_SESSION_KEY);
     if (!storedSessionJson) {
       setDriverIdentityIssue(null);
-      applySession(null);
+      applySession(null, { resetEpoch: true });
       hydrated = true;
       return;
     }
@@ -831,7 +844,7 @@ async function registerDriverDeviceWithProof(
     deviceLabel: deviceLabel?.trim() || null,
   });
   setDriverIdentityIssue(null);
-  await persistSession(session);
+  await persistSession(session, { resetEpoch: true });
   await discardSosCaseOfOtherDriver(session.driverId);
   noteDriverSosSignedIn();
   hydrated = true;

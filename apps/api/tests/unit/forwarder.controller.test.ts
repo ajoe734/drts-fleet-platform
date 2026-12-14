@@ -716,4 +716,131 @@ describe("ForwarderController", () => {
         .filter((entry) => entry.requestId === "req-f3-false-reject"),
     ).toEqual([]);
   });
+
+  it("blocks acceptForwardedOrder, relayDriverAccept, and rejectForwardedOrder before side effects when view descriptors are disabled (e.g. authStatus=reauth_required) (R2-B)", async () => {
+    const driverId = "drv-demo-001";
+    const repoStub = {
+      isEnabled: () => true,
+      loadDriverMatchingSuppressions: async () => [],
+    };
+    const auditNotificationService = new AuditNotificationService();
+    const regulatoryRegistryService = new RegulatoryRegistryService(
+      undefined,
+      auditNotificationService,
+      new DriverProfileService(auditNotificationService),
+      repoStub as never,
+    );
+    const sandboxAdapter = new SandboxAdapter();
+    const adapterAcceptSpy = vi.spyOn(sandboxAdapter, "accept");
+    const forwarderService = new ForwarderService(
+      regulatoryRegistryService,
+      auditNotificationService,
+      [sandboxAdapter],
+    );
+    await forwarderService.onModuleInit();
+
+    const controller = new ForwarderController(
+      forwarderService,
+      auditNotificationService,
+      regulatoryRegistryService,
+    );
+
+    const ingestReauthBroadcastedOrder = async (suffix: string) => {
+      const ingested = await forwarderService.ingestExternalOrder(
+        {
+          ...FORWARDER_SANDBOX_FIXTURES.inboundOrder,
+          externalOrderId: `${FORWARDER_SANDBOX_FIXTURES.inboundOrder.externalOrderId}-${suffix}`,
+          payload: {
+            ...FORWARDER_SANDBOX_FIXTURES.inboundOrder.payload,
+            authStatus: "reauth_required",
+          },
+        },
+        `req-r2b-ingest-${suffix}`,
+      );
+      await forwarderService.broadcastOrder(
+        ingested.mirrorOrderId,
+        { candidateDriverIds: [driverId] },
+        `req-r2b-bcast-${suffix}`,
+      );
+      const taskView = await controller.getDriverTaskView(
+        ingested.mirrorOrderId,
+        driverIdentity(driverId),
+        undefined,
+        `req-r2b-view-${suffix}`,
+      );
+      expect(taskView.data.availableActions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            action: "accept",
+            enabled: false,
+            disabledReasonCode: "PLATFORM_REAUTH_REQUIRED",
+          }),
+          expect.objectContaining({
+            action: "reject",
+            enabled: false,
+            disabledReasonCode: "PLATFORM_REAUTH_REQUIRED",
+          }),
+        ]),
+      );
+      return ingested.mirrorOrderId;
+    };
+
+    const acceptOrderId = await ingestReauthBroadcastedOrder("r2b-accept");
+    const relayOrderId = await ingestReauthBroadcastedOrder("r2b-relay");
+    const rejectOrderId = await ingestReauthBroadcastedOrder("r2b-reject");
+
+    // 1. acceptForwardedOrder rejected before adapter.accept
+    await expect(
+      controller.acceptForwardedOrder(
+        acceptOrderId,
+        driverIdentity(driverId),
+        {},
+        "req-r2b-try-accept",
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: "ACTION_NOT_AUTHORIZED",
+    });
+    expect(adapterAcceptSpy).not.toHaveBeenCalled();
+    expect(forwarderService.getOrder(acceptOrderId).status).toBe("broadcasted");
+    expect(forwarderService.getOrder(acceptOrderId).candidateDriverIds).toEqual([
+      driverId,
+    ]);
+
+    // 2. relayDriverAccept rejected before adapter.accept
+    await expect(
+      controller.relayDriverAccept(
+        relayOrderId,
+        { driverId },
+        "req-r2b-try-relay",
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: "ACTION_NOT_AUTHORIZED",
+    });
+    expect(adapterAcceptSpy).not.toHaveBeenCalled();
+    expect(forwarderService.getOrder(relayOrderId).status).toBe("broadcasted");
+
+    // 3. rejectForwardedOrder rejected before removing candidate or emitting receipt/audit
+    await expect(
+      controller.rejectForwardedOrder(
+        rejectOrderId,
+        driverIdentity(driverId),
+        { reason: "blocked by reauth" },
+        "req-r2b-try-reject",
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: "ACTION_NOT_AUTHORIZED",
+    });
+    expect(forwarderService.getOrder(rejectOrderId).status).toBe("broadcasted");
+    expect(forwarderService.getOrder(rejectOrderId).candidateDriverIds).toEqual([
+      driverId,
+    ]);
+    expect(
+      auditNotificationService
+        .listAuditLogs()
+        .filter((entry) => entry.requestId === "req-r2b-try-reject"),
+    ).toEqual([]);
+  });
 });

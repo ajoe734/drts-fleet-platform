@@ -1,6 +1,7 @@
 import React from "react";
 import { act, create } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiClientError } from "@drts/api-client";
 
 const ports = vi.hoisted(() => {
   const requests: Array<{ method: string; args: unknown[] }> = [];
@@ -82,6 +83,7 @@ const ports = vi.hoisted(() => {
     params: {} as Record<string, string>,
     provisioned: true,
     forwardedAccept: vi.fn(),
+    forwardedReject: vi.fn(),
   };
 });
 
@@ -243,7 +245,7 @@ vi.mock("@/lib/api-client", () => ({
   replayPendingDriverTaskCompletion: async () => null,
   submitDriverTaskCompletion: vi.fn(),
   acceptForwardedDriverOffer: ports.forwardedAccept,
-  rejectForwardedDriverOffer: vi.fn(),
+  rejectForwardedDriverOffer: ports.forwardedReject,
   revokeDriverDeviceBinding: vi.fn(),
   registerDriverDevice: vi.fn(),
 }));
@@ -471,6 +473,7 @@ beforeEach(() => {
     configurable: true,
   });
   ports.forwardedAccept.mockReset();
+  ports.forwardedReject.mockReset();
   ports.requests.length = 0;
   ports.overrides.clear();
   ports.storage.clear();
@@ -1326,6 +1329,385 @@ describe("normal Driver committed bilingual presentation", () => {
     );
   });
 
+  it("polls forwarded-only Trip every 15s using driver task-views without calling admin-only getOrder (403) and preserves platform status updates (R2-C)", async () => {
+    vi.useFakeTimers();
+    ports.params = { taskId: "FWD-only-001" };
+    ports.overrides.set("listDriverTasksWithMeta", async () => ({
+      items: [],
+      refresh: {
+        generatedAt: "2026-12-14T00:10:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+    }));
+    const getOrderSpy = vi.fn(async () => {
+      throw new ApiClientError({
+        statusCode: 403,
+        code: "FORBIDDEN",
+        message: "Forbidden",
+        retryable: false,
+        rawBody: JSON.stringify({
+          error: { code: "FORBIDDEN", message: "Forbidden" },
+        }),
+      });
+    });
+    ports.overrides.set("getOrder", getOrderSpy);
+
+    let pollCount = 0;
+    ports.overrides.set("listUnifiedDriverTasksWithMeta", async () => {
+      pollCount += 1;
+      const isSecondPoll = pollCount >= 2;
+      return {
+        items: [
+          {
+            taskId: "FWD-only-001",
+            orderId: "FWD-only-001",
+            orderDomain: "forwarded",
+            sourcePlatform: "forwarder_sandbox",
+            platformDisplayName: "Forwarder Sandbox",
+            externalOrderId: "SBX-ONLY-1",
+            localStatus: isSecondPoll ? "cancelled_by_platform" : "lost_race",
+            driverActionState: "blocked",
+            allowedActions: [],
+            availableActions: [],
+            routeLocked: true,
+            requiresManualFallback: false,
+            requiresReauth: false,
+            syncIssueSummary: null,
+            blockingReason: null,
+            pickupSummary: "台北車站",
+            dropoffSummary: "松山機場",
+            opsInstructions: [
+              {
+                instructionId: isSecondPoll
+                  ? "inst:task:FWD-only-001:cancelled"
+                  : "inst:task:FWD-only-001:lost_race",
+                kind: isSecondPoll ? "cancelled_by_platform" : "lost_race",
+                severity: isSecondPoll ? "warning" : "info",
+                title: isSecondPoll
+                  ? "Cancelled by platform"
+                  : "Forwarded offer assigned elsewhere",
+                message: isSecondPoll
+                  ? "Offer FWD-only-001 was cancelled by platform."
+                  : "Offer FWD-only-001 was won by another driver.",
+                driverId: ports.settings.driverId,
+                taskId: "FWD-only-001",
+                effectiveAt: isSecondPoll
+                  ? "2026-12-14T01:00:15.000Z"
+                  : "2026-12-14T01:00:00.000Z",
+                availableActions: [],
+              },
+            ],
+          },
+        ],
+        refresh: {
+          generatedAt: isSecondPoll
+            ? "2026-12-14T01:00:15.000Z"
+            : "2026-12-14T01:00:00.000Z",
+          staleAfterMs: 5000,
+          dataFreshness: "fresh",
+          source: "live",
+        },
+        opsInstructions: [],
+        matchingSuppressions: [],
+      };
+    });
+
+    const renderer = await mount(Trip);
+    expect(visible(renderer)).toContain(
+      "Offer FWD-only-001 was won by another driver.",
+    );
+    expect(visible(renderer)).not.toContain("Forbidden");
+    expect(getOrderSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      vi.advanceTimersByTime(15_000);
+    });
+    await flush();
+
+    const afterPoll = visible(renderer);
+    expect(afterPoll).toContain("Offer FWD-only-001 was cancelled by platform.");
+    expect(afterPoll).toContain(
+      new Date("2026-12-14T01:00:15.000Z").toLocaleString("zh-TW"),
+    );
+    expect(afterPoll).not.toContain("Forbidden");
+    expect(getOrderSpy).not.toHaveBeenCalled();
+  });
+
+  it("preserves settled forwarded reject outcome & ActionReceipt scoped by driver/taskId while distinguishing genuine missing tasks and clearing on switch/logout (R2-D)", async () => {
+    ports.params = { taskId: "FWD-rej-001" };
+    ports.overrides.set("listDriverTasksWithMeta", async () => ({
+      items: [],
+      refresh: {
+        generatedAt: "2026-12-14T02:00:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+    }));
+    let rejectedDone = false;
+    ports.overrides.set("listUnifiedDriverTasksWithMeta", async () => ({
+      items: rejectedDone
+        ? []
+        : [
+            {
+              taskId: "FWD-rej-001",
+              orderId: "FWD-rej-001",
+              orderDomain: "forwarded",
+              sourcePlatform: "forwarder_sandbox",
+              platformDisplayName: "Forwarder Sandbox",
+              externalOrderId: "SBX-REJ-1",
+              localStatus: "broadcasted",
+              driverActionState: "action_required",
+              allowedActions: ["accept", "reject"],
+              availableActions: [
+                { action: "accept", enabled: true, riskLevel: "low" },
+                {
+                  action: "reject",
+                  enabled: true,
+                  riskLevel: "medium",
+                  requiresReason: false,
+                },
+              ],
+              routeLocked: true,
+              requiresManualFallback: false,
+              requiresReauth: false,
+              syncIssueSummary: null,
+              blockingReason: null,
+              pickupSummary: "台北車站",
+              dropoffSummary: "松山機場",
+            },
+          ],
+      refresh: {
+        generatedAt: "2026-12-14T02:00:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+      opsInstructions: [],
+      matchingSuppressions: [],
+    }));
+    ports.overrides.set("getUnifiedDriverTask", async () => {
+      throw new ApiClientError({
+        statusCode: 404,
+        code: "DRIVER_TASK_VIEW_NOT_FOUND",
+        message: "Not found",
+        retryable: false,
+        rawBody: JSON.stringify({
+          error: { code: "DRIVER_TASK_VIEW_NOT_FOUND", message: "Not found" },
+        }),
+      });
+    });
+    ports.forwardedReject.mockImplementation(async () => {
+      rejectedDone = true;
+      return {
+        action: "reject",
+        outcome: "rejected",
+        driverMessage: "已婉拒這筆訂單。",
+        taskView: null,
+        actionReceipt: {
+          actionId: "act-fwd-rej-1",
+          auditId: "aud-fwd-rej-1",
+          resourceType: "forwarded_order",
+          resourceId: "FWD-rej-001",
+          status: "completed",
+          message: "已婉拒這筆訂單。",
+        },
+        managementCorrelationIds: {
+          mirrorOrderId: "FWD-rej-001",
+          reconciliationJobId: null,
+        },
+      };
+    });
+
+    const renderer = await mount(Trip);
+    press(renderer, "婉拒平台訂單");
+    await flush();
+
+    const afterReject = visible(renderer);
+    expect(afterReject).not.toContain("找不到所選任務");
+    expect(afterReject).toContain("aud-fwd-rej-1");
+    expect(afterReject).toContain("已婉拒這筆訂單");
+    const offerButtons = renderer.root.findAll(
+      (node) =>
+        (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+        (buttonText(node).includes("接受平台訂單") ||
+          buttonText(node).includes("婉拒平台訂單")),
+    );
+    expect(offerButtons).toHaveLength(0);
+
+    // Switching to an actually nonexistent task clears preserved state and shows genuine not-found
+    ports.params = { taskId: "FWD-missing-999" };
+    await act(async () => {
+      (renderer as unknown as { update: (el: React.ReactElement) => void }).update(
+        <Trip />,
+      );
+    });
+    await flush();
+    const afterSwitch = visible(renderer);
+    expect(afterSwitch).not.toContain("aud-fwd-rej-1");
+    expect(afterSwitch).toContain("找不到所選任務");
+
+    // Re-reject on a fresh task and verify protected cache clear wipes preserved state & receipt
+    rejectedDone = false;
+    ports.params = { taskId: "FWD-rej-001" };
+    await act(async () => {
+      (renderer as unknown as { update: (el: React.ReactElement) => void }).update(
+        <Trip />,
+      );
+    });
+    await flush();
+    press(renderer, "婉拒平台訂單");
+    await flush();
+    expect(visible(renderer)).toContain("aud-fwd-rej-1");
+
+    await act(async () => {
+      for (const handler of [...ports.cacheClearHandlers]) {
+        handler({ reason: "logout" });
+      }
+    });
+    await flush();
+    expect(visible(renderer)).not.toContain("aud-fwd-rej-1");
+  });
+
+  it("lets newly active suppression from getPlatformPresence override earlier enabled accept descriptor on Trip while preserving reject and accepted progression (R2-E)", async () => {
+    const { task, order } = routeFixture("pending_acceptance");
+    const acceptTaskSpy = vi.fn(async () => ({ ...task, status: "accepted" }));
+    ports.overrides.set("acceptTask", acceptTaskSpy);
+    ports.overrides.set("listDriverTasksWithMeta", async () => ({
+      items: [
+        {
+          ...task,
+          acceptedAt: null,
+          availableActions: [
+            { action: "accept", enabled: true, riskLevel: "low" },
+            {
+              action: "reject",
+              enabled: true,
+              riskLevel: "medium",
+              requiresReason: true,
+            },
+          ],
+        },
+      ],
+      refresh: {
+        generatedAt: "2026-12-14T03:00:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+      matchingSuppressions: [],
+      opsInstructions: [],
+    }));
+    ports.overrides.set("listUnifiedDriverTasksWithMeta", async () => ({
+      items: [
+        {
+          taskId: task.taskId,
+          orderId: task.orderId,
+          orderDomain: "owned",
+          sourcePlatform: "drts",
+          localStatus: "pending_acceptance",
+          driverActionState: "action_required",
+          allowedActions: ["accept", "reject"],
+          availableActions: [
+            { action: "accept", enabled: true, riskLevel: "low" },
+            {
+              action: "reject",
+              enabled: true,
+              riskLevel: "medium",
+              requiresReason: true,
+            },
+          ],
+          routeLocked: false,
+          requiresManualFallback: false,
+          requiresReauth: false,
+          syncIssueSummary: null,
+          blockingReason: null,
+        },
+      ],
+      refresh: {
+        generatedAt: "2026-12-14T03:00:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+      matchingSuppressions: [],
+      opsInstructions: [],
+    }));
+    ports.overrides.set("getPlatformPresence", async () => ({
+      driverId: ports.settings.driverId,
+      presences: [],
+      adapterStatuses: [],
+      matchingSuppressions: [
+        {
+          suppressionId: "incident:INC-LATE-HOLD-1",
+          driverId: ports.settings.driverId,
+          platformCode: null,
+          reason: "incident_hold",
+          reasonMessage: "Late incident hold arrived",
+          status: "active",
+          createdAt: "2026-12-14T03:00:01.000Z",
+          releasedAt: null,
+          createdByActorId: "ops-1",
+          expiresAt: "2099-12-15T00:00:00.000Z",
+          releaseAction: null,
+          auditId: "aud-late-hold-1",
+        },
+      ],
+      opsInstructions: [],
+      refresh: {
+        generatedAt: "2026-12-14T03:00:01.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+    }));
+    ports.overrides.set("getDriverTaskOrder", async () => order);
+
+    const renderer = await mount(Trip);
+    expect(visible(renderer)).toContain("Late incident hold arrived");
+
+    const acceptButtons = renderer.root.findAll(
+      (node) =>
+        (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+        buttonText(node).includes("接受任務"),
+    );
+    expect(acceptButtons.length).toBeGreaterThan(0);
+    for (const btn of acceptButtons) {
+      expect(btn.props.disabled).toBe(true);
+      if (typeof btn.props.onPress === "function") {
+        await act(async () => {
+          void btn.props.onPress();
+        });
+        await flush();
+      }
+    }
+    expect(acceptTaskSpy).not.toHaveBeenCalled();
+
+    const rejectButtons = renderer.root.findAll(
+      (node) =>
+        (node.type === "TouchableOpacity" || node.type === "Pressable") &&
+        buttonText(node).includes("婉拒"),
+    );
+    expect(rejectButtons.some((btn) => btn.props.disabled !== true)).toBe(true);
+
+    // Accepted owned task still allows depart progression under active suppression
+    const acceptedFixture = routeFixture("accepted");
+    ports.overrides.set("listDriverTasksWithMeta", async () => ({
+      items: [acceptedFixture.task],
+    }));
+    ports.overrides.set("listUnifiedDriverTasksWithMeta", async () => ({
+      items: [],
+    }));
+    const acceptedRenderer = await mount(Trip);
+    press(acceptedRenderer, "前往接送點");
+    await flush();
+    expect(
+      ports.requests.some((req) => req.method === "departTask"),
+    ).toBe(true);
+  });
+
   it("scopes Trip ActionReceipt to selected task & identity, ignores late A responses after switching to B, and clears receipts/refresh on protected cache clear (Finding 6)", async () => {
     const fixtureA = routeFixture("pending_acceptance");
     const taskA = { ...fixtureA.task, taskId: "task-A", orderId: "order-A", acceptedAt: null };
@@ -1538,5 +1920,62 @@ describe("normal Driver committed bilingual presentation", () => {
       });
       expect(visible(sosRenderer)).not.toContain("aud-sos-clear-1");
     }
+  });
+
+  it("preserves matchingSuppressions, opsInstructions, and refresh on Cockpit when task-views degrades to listDriverTasksWithMeta (R2-F)", async () => {
+    ports.overrides.set("listUnifiedDriverTasksWithMeta", async () => {
+      throw new Error("task-views unavailable");
+    });
+    ports.overrides.set("listUnifiedDriverTasks", async () => {
+      throw new Error("task-views unavailable");
+    });
+    ports.overrides.set("listDriverTasksWithMeta", async () => ({
+      items: [],
+      matchingSuppressions: [
+        {
+          suppressionId: "incident:INC-COCKPIT-FB-1",
+          driverId: ports.settings.driverId,
+          platformCode: null,
+          reason: "incident_hold",
+          reasonMessage: "Cockpit degraded hold active",
+          status: "active",
+          createdAt: "2026-12-14T00:00:00.000Z",
+          releasedAt: null,
+          createdByActorId: "ops-1",
+          expiresAt: "2026-12-15T00:00:00.000Z",
+          releaseAction: null,
+          auditId: "aud-cockpit-fb-1",
+        },
+      ],
+      opsInstructions: [
+        {
+          instructionId: "inst:suppression:incident:INC-COCKPIT-FB-1",
+          kind: "incident_hold",
+          severity: "critical",
+          title: "Incident matching hold active",
+          message: "Cockpit degraded instruction visible",
+          driverId: ports.settings.driverId,
+          platformCode: null,
+          effectiveAt: "2026-12-14T00:00:00.000Z",
+          expiresAt: "2026-12-15T00:00:00.000Z",
+          availableActions: [],
+        },
+      ],
+      refresh: {
+        generatedAt: "2026-12-14T04:15:00.000Z",
+        staleAfterMs: 5000,
+        dataFreshness: "fresh",
+        source: "live",
+      },
+    }));
+
+    const renderer = await mount(Cockpit);
+    const text = visible(renderer);
+    expect(text).toContain("Cockpit degraded hold active");
+    expect(text).toContain("Cockpit degraded instruction visible");
+    expect(text).toContain("aud-cockpit-fb-1");
+    expect(text).toContain(
+      new Date("2026-12-14T04:15:00.000Z").toLocaleString("zh-TW"),
+    );
   });
 });

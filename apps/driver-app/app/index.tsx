@@ -21,6 +21,7 @@ import {
   type DriverMatchingSuppression,
   type DriverOpsInstruction,
   type DriverTaskAction,
+  type DriverTaskListResponse,
   type EmptyStateEnvelope,
   type NotificationRecord,
   PLATFORM_CODE_FORWARDER_SANDBOX,
@@ -761,6 +762,29 @@ async function loadWorkspaceData(): Promise<WorkspaceLoadResult> {
       };
     } catch (unifiedError) {
       try {
+        const clientWithLegacyMeta = client as typeof client & {
+          listDriverTasksWithMeta?: () => Promise<DriverTaskListResponse>;
+        };
+        if (typeof clientWithLegacyMeta.listDriverTasksWithMeta === "function") {
+          const legacyResponse =
+            await clientWithLegacyMeta.listDriverTasksWithMeta();
+          if (
+            legacyResponse &&
+            typeof legacyResponse === "object" &&
+            !Array.isArray(legacyResponse) &&
+            Array.isArray(legacyResponse.items)
+          ) {
+            return {
+              tasks: legacyResponse.items.map(
+                buildFallbackUnifiedDriverTaskView,
+              ),
+              refresh: legacyResponse.refresh ?? null,
+              opsInstructions: legacyResponse.opsInstructions ?? [],
+              matchingSuppressions: legacyResponse.matchingSuppressions ?? [],
+              fallbackMode: true,
+            };
+          }
+        }
         const legacyTasks = await client.listDriverTasks();
         return {
           tasks: legacyTasks.map(buildFallbackUnifiedDriverTaskView),

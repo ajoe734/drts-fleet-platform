@@ -203,10 +203,12 @@ export class ForwarderController {
     };
   }
 
-  private async assertDriverCanAcceptForwardedOrder(
+  private async assertDriverCanPerformForwardedAction(
     taskId: string,
     driverId: string,
+    action: "accept" | "reject",
     identity: BootstrapRequestIdentity | null,
+    options?: { allowViewNotFoundPassthrough?: boolean },
   ): Promise<{ wasBroadcasted: boolean }> {
     const matchingSuppressions = await this.loadMatchingSuppressions(
       driverId,
@@ -222,12 +224,24 @@ export class ForwarderController {
         targetTaskId: string,
       ) => UnifiedDriverTaskView;
     };
-    const currentView =
-      typeof serviceReads.getDriverTaskViewForRead === "function"
-        ? await serviceReads.getDriverTaskViewForRead(driverId, taskId)
-        : typeof serviceReads.getDriverTaskView === "function"
-          ? serviceReads.getDriverTaskView(driverId, taskId)
-          : null;
+    let currentView: UnifiedDriverTaskView | null = null;
+    try {
+      currentView =
+        typeof serviceReads.getDriverTaskViewForRead === "function"
+          ? await serviceReads.getDriverTaskViewForRead(driverId, taskId)
+          : typeof serviceReads.getDriverTaskView === "function"
+            ? serviceReads.getDriverTaskView(driverId, taskId)
+            : null;
+    } catch (error) {
+      if (
+        options?.allowViewNotFoundPassthrough &&
+        error instanceof ApiRequestError &&
+        error.code === "DRIVER_TASK_VIEW_NOT_FOUND"
+      ) {
+        return { wasBroadcasted: false };
+      }
+      throw error;
+    }
 
     if (currentView && currentView.localStatus !== "broadcasted") {
       return { wasBroadcasted: false };
@@ -248,13 +262,14 @@ export class ForwarderController {
       },
       { isSuppressed, isDriverWriter },
     );
-    const acceptDescriptor = availableActions.find(
-      (item) => item.action === "accept",
+    const actionDescriptor = availableActions.find(
+      (item) => item.action === action,
     );
-    if (!acceptDescriptor || !acceptDescriptor.enabled) {
+    if (!actionDescriptor || !actionDescriptor.enabled) {
       if (
-        isSuppressed ||
-        acceptDescriptor?.disabledReasonCode === "MATCHING_SUPPRESSED"
+        action === "accept" &&
+        (isSuppressed ||
+          actionDescriptor?.disabledReasonCode === "MATCHING_SUPPRESSED")
       ) {
         throw new ApiRequestError(
           HttpStatus.CONFLICT,
@@ -270,12 +285,13 @@ export class ForwarderController {
       throw new ApiRequestError(
         HttpStatus.FORBIDDEN,
         "ACTION_NOT_AUTHORIZED",
-        "Accept action is currently disabled for this order.",
+        `${action === "accept" ? "Accept" : "Reject"} action is currently disabled for this order.`,
         {
           driverId,
           taskId,
+          action,
           disabledReasonCode:
-            acceptDescriptor?.disabledReasonCode ?? "ACTION_DISABLED",
+            actionDescriptor?.disabledReasonCode ?? "ACTION_DISABLED",
         },
       );
     }
@@ -418,11 +434,13 @@ export class ForwarderController {
   ) {
     const driverId = this.resolveDriverId(identity, command.driverId);
     const resolvedRequestId = requestId?.trim() || randomUUID();
-    const { wasBroadcasted } = await this.assertDriverCanAcceptForwardedOrder(
-      taskId,
-      driverId,
-      identity,
-    );
+    const { wasBroadcasted } =
+      await this.assertDriverCanPerformForwardedAction(
+        taskId,
+        driverId,
+        "accept",
+        identity,
+      );
     const result = await this.forwarderService.acceptForwardedOrder(
       taskId,
       driverId,
@@ -470,6 +488,13 @@ export class ForwarderController {
   ) {
     const driverId = this.resolveDriverId(identity, command.driverId);
     const resolvedRequestId = requestId?.trim() || randomUUID();
+    const { wasBroadcasted } =
+      await this.assertDriverCanPerformForwardedAction(
+        taskId,
+        driverId,
+        "reject",
+        identity,
+      );
     const result = await this.forwarderService.rejectForwardedOrder(
       taskId,
       driverId,
@@ -489,7 +514,7 @@ export class ForwarderController {
         )
       : null;
     const actionReceipt =
-      result.outcome === "rejected"
+      wasBroadcasted && result.outcome === "rejected"
         ? this.resolveForwardedActionReceipt(
             "driver_reject_forwarded_order",
             taskId,
@@ -497,7 +522,7 @@ export class ForwarderController {
             result,
             identity,
             resolvedRequestId,
-            true,
+            wasBroadcasted,
           )
         : undefined;
     return toApiSuccessEnvelope(
@@ -530,23 +555,13 @@ export class ForwarderController {
     @Headers("x-request-id") requestId?: string,
   ) {
     if (command?.driverId?.trim()) {
-      const driverId = command.driverId.trim();
-      const matchingSuppressions = await this.loadMatchingSuppressions(
-        driverId,
+      await this.assertDriverCanPerformForwardedAction(
+        orderId,
+        command.driverId.trim(),
+        "accept",
         null,
+        { allowViewNotFoundPassthrough: true },
       );
-      if (matchingSuppressions.some((item) => item.status === "active")) {
-        throw new ApiRequestError(
-          HttpStatus.CONFLICT,
-          "MATCHING_SUPPRESSED",
-          "Driver has an active matching suppression and cannot accept this order.",
-          {
-            driverId,
-            orderId,
-            disabledReasonCode: "MATCHING_SUPPRESSED",
-          },
-        );
-      }
     }
     return toApiSuccessEnvelope(
       await this.forwarderService.relayDriverAccept(
