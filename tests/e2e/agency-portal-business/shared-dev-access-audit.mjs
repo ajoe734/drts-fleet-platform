@@ -554,15 +554,18 @@ const PHONE_EXT_SUFFIX =
   "(?:[\\s._/-]*(?:\\([\\s._/-]*(?:ext\\.?|x|#|分機|轉)[\\s.:_/-]*\\d{1,8}[\\s._/-]*\\)|(?:ext\\.?|x|#|分機|轉)[\\s.:_/-]*\\d{1,8}))?";
 const PHONE_END_BOUNDARY = `${PHONE_EXT_SUFFIX}(?![0-9A-Za-z])`;
 // Excludes a date token from phone-digit masking when it is immediately
-// preceded by what looks like a landline area code + separator, in either
-// local form (the "02-" in "02-2026-11-20") or international form (the
-// "886-2-" in "886-2-2026-11-20"): both shapes are plausible real landline
-// numbers whose trailing 8 digits happen to parse as a calendar date, so
-// they must stay intact for TAIWAN_LANDLINE_RE to still see all of its
-// digits. A bare date with no such lead-in (e.g. "2026-04-01-00001") is
-// still masked.
+// preceded by what looks like a landline area code or the mobile trunk
+// digit, plus separator, in either local form (the "02-" in
+// "02-2026-11-20", the "09-" in "09-2026-11-20") or international form
+// (the "886-2-" in "886-2-2026-11-20", the "886-9-" in
+// "886-9-2026-11-20"): all of these shapes are plausible real phone
+// numbers (landline area codes 02-08, or the mobile trunk digit 9 in
+// "09"/"886-9") whose trailing 8 digits happen to parse as a calendar
+// date, so they must stay intact for TAIWAN_LANDLINE_RE/TAIWAN_MOBILE_RE
+// to still see all of their digits. A bare date with no such lead-in
+// (e.g. "2026-04-01-00001") is still masked.
 const ISO_DATE_TOKEN_RE =
-  /(?<![0-9])(?<!0[2-8][\s._()/-]{0,4})(?<!(?:00)?886[\s._()/-]{0,4}0?[2-8][\s._()/-]{0,4})(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![0-9])/g;
+  /(?<![0-9])(?<!0[2-9][\s._()/-]{0,4})(?<!(?:00)?886[\s._()/-]{0,4}0?[2-9][\s._()/-]{0,4})(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![0-9])/g;
 // A phone-type label (TEL/MOBILE/PHONE, any case via the "i" flag below)
 // immediately preceding the digits also counts as a start boundary, so a
 // labelled number is not missed just because the label itself is alnum
@@ -1734,6 +1737,33 @@ function projectReceiptOperation(op) {
   ) {
     throw new Error("invalid-manifest-hash");
   }
+  if (readDualField(op, "resourceType", "resource_type").conflict) {
+    throw new Error("invalid-operation-resource-type");
+  }
+  if (
+    readDualField(op, "expectedReasonCode", "expected_reason_code").conflict
+  ) {
+    throw new Error("invalid-error-code");
+  }
+  if (
+    readDualField(op, "expectedResourceId", "expected_resource_id").conflict
+  ) {
+    throw new Error("invalid-operation-expected-resource-id");
+  }
+  if (readDualField(op, "expectedRowCount", "expected_row_count").conflict) {
+    throw new Error("invalid-operation-expected-counts");
+  }
+  if (
+    readDualField(op, "expectedTotalCount", "expected_total_count").conflict
+  ) {
+    throw new Error("invalid-operation-expected-counts");
+  }
+  if (readDualField(op, "idempotentReplay", "idempotent_replay").conflict) {
+    throw new Error("invalid-operation-idempotent-replay");
+  }
+  if (readDualField(op, "expectedFilter", "expected_filter").conflict) {
+    throw new Error("invalid-operation-expected-filter");
+  }
   if (
     op.denialLayer !== undefined &&
     op.denialLayer !== null &&
@@ -2385,20 +2415,29 @@ export function normalizeAccessLogRecord(raw) {
         }
       } else if (
         optStrKey === "resourceId" ||
-        optStrKey === "exportManifestHash"
+        optStrKey === "exportManifestHash" ||
+        optStrKey === "reasonCode" ||
+        optStrKey === "requestId" ||
+        optStrKey === "sessionId"
       ) {
         // These are compared byte-for-byte against the repository's own
-        // readback (recordId/jobId identity, manifest hash of the actual
-        // exported bytes): trimming whitespace or folding an empty string
-        // into null would let a corrupted/truncated value silently pass
-        // as a legitimate, differently-shaped, or omitted one. Keep the
-        // raw string exactly as read back.
+        // readback: resourceId/exportManifestHash anchor the record/job
+        // identity and the exported bytes' manifest hash, while
+        // requestId/sessionId/reasonCode are the relational keys used to
+        // correlate a record to an operation. Trimming whitespace or
+        // folding an empty string into null would let a corrupted or
+        // truncated readback silently pass as a legitimate, differently
+        // shaped, or omitted value instead of being rejected as malformed
+        // below. Keep the raw string exactly as read back.
       } else {
         fields[optStrKey] = readOptionalString(fields[optStrKey]);
       }
     }
   }
-  if (fields.reasonCode && !SAFE_REASON_CODE_RE.test(fields.reasonCode)) {
+  if (
+    fields.reasonCode !== null &&
+    !SAFE_REASON_CODE_RE.test(fields.reasonCode)
+  ) {
     return { valid: false, reason: "invalid-access-log-contract" };
   }
   if (fields.resourceId !== null && !SAFE_TOKEN_ID_RE.test(fields.resourceId)) {
@@ -2411,8 +2450,14 @@ export function normalizeAccessLogRecord(raw) {
     return { valid: false, reason: "invalid-access-log-contract" };
   }
   if (
-    fields.requestId &&
+    fields.requestId !== null &&
     (fields.requestId.length > 100 || !SAFE_TOKEN_ID_RE.test(fields.requestId))
+  ) {
+    return { valid: false, reason: "invalid-access-log-contract" };
+  }
+  if (
+    fields.sessionId !== null &&
+    (fields.sessionId.length > 200 || !SAFE_TOKEN_ID_RE.test(fields.sessionId))
   ) {
     return { valid: false, reason: "invalid-access-log-contract" };
   }
@@ -2568,11 +2613,47 @@ function inspectRoleBinding(roleName, binding, expectedAgencyId) {
       binding: null,
     };
   }
-  if (binding.agencyId !== undefined && binding.agencyId !== null) {
+  // Resolve every identity field through its dual-key alias up front,
+  // rather than reading the camelCase property directly: a binding
+  // mutated to carry only a snake_case alias (e.g. deleting sessionId and
+  // setting session_id directly, bypassing extractDeidentifiedRoleBinding)
+  // must still be seen, not silently read as absent just because the
+  // camelCase key is missing.
+  const agencyIdRes = readDualField(binding, "agencyId", "agency_id");
+  const membershipIdRes = readDualField(
+    binding,
+    "membershipId",
+    "membership_id",
+  );
+  const sessionIdRes = readDualField(binding, "sessionId", "session_id");
+  const principalIdResolved = resolveConflictFreeAlias(binding, [
+    "principal_id",
+    "principalId",
+    "actor_id",
+    "actorId",
+  ]);
+  if (
+    agencyIdRes.conflict ||
+    membershipIdRes.conflict ||
+    sessionIdRes.conflict ||
+    principalIdResolved.conflict
+  ) {
+    return {
+      state: "invalid",
+      reason: `invalid-${roleName}-role-binding`,
+      binding: null,
+    };
+  }
+  const resolvedAgencyId = agencyIdRes.value;
+  const resolvedMembershipId = membershipIdRes.value;
+  const resolvedSessionId = sessionIdRes.value;
+  const resolvedPrincipalId = principalIdResolved.value;
+
+  if (resolvedAgencyId !== undefined && resolvedAgencyId !== null) {
     if (
-      typeof binding.agencyId !== "string" ||
-      !SAFE_ID_RE.test(binding.agencyId) ||
-      binding.agencyId !== expectedAgencyId
+      typeof resolvedAgencyId !== "string" ||
+      !SAFE_ID_RE.test(resolvedAgencyId) ||
+      resolvedAgencyId !== expectedAgencyId
     ) {
       return {
         state: "invalid",
@@ -2581,11 +2662,15 @@ function inspectRoleBinding(roleName, binding, expectedAgencyId) {
       };
     }
   }
-  for (const idField of ["principalId", "membershipId", "sessionId"]) {
+  for (const idValue of [
+    resolvedPrincipalId,
+    resolvedMembershipId,
+    resolvedSessionId,
+  ]) {
     if (
-      binding[idField] !== undefined &&
-      binding[idField] !== null &&
-      !readOptionalString(binding[idField])
+      idValue !== undefined &&
+      idValue !== null &&
+      !readOptionalString(idValue)
     ) {
       return {
         state: "invalid",
@@ -2628,42 +2713,10 @@ function inspectRoleBinding(roleName, binding, expectedAgencyId) {
     }
   }
 
-  for (const [camelKey, snakeKey] of [
-    ["agencyId", "agency_id"],
-    ["principalId", "principal_id"],
-    ["membershipId", "membership_id"],
-    ["sessionId", "session_id"],
-  ]) {
-    if (readDualField(binding, camelKey, snakeKey).conflict) {
-      return {
-        state: "invalid",
-        reason: `invalid-${roleName}-role-binding`,
-        binding: null,
-      };
-    }
-  }
-  // principalId additionally accepts actor_id/actorId (RequestIdentity
-  // shape, see extractDeidentifiedRoleBinding above); a binding object
-  // inspected directly (bypassing extraction) must reject the same
-  // conflicting aliases rather than silently ignoring them.
-  if (
-    resolveConflictFreeAlias(binding, [
-      "principal_id",
-      "principalId",
-      "actor_id",
-      "actorId",
-    ]).conflict
-  ) {
-    return {
-      state: "invalid",
-      reason: `invalid-${roleName}-role-binding`,
-      binding: null,
-    };
-  }
-  const principalId = readOptionalString(binding.principalId);
-  const membershipId = readOptionalString(binding.membershipId);
-  const sessionId = readOptionalString(binding.sessionId);
-  const hasAgency = binding.agencyId === expectedAgencyId;
+  const principalId = readOptionalString(resolvedPrincipalId);
+  const membershipId = readOptionalString(resolvedMembershipId);
+  const sessionId = readOptionalString(resolvedSessionId);
+  const hasAgency = resolvedAgencyId === expectedAgencyId;
   const hasRoles = Array.isArray(binding.roles);
   if (!hasAgency || !principalId || !membershipId || !hasRoles) {
     return {
@@ -3174,6 +3227,33 @@ function validateOperationExpectations(
     readDualField(op, "expectedManifestHash", "expected_manifest_hash").conflict
   ) {
     return "invalid-operation-expected-manifest-hash";
+  }
+  if (readDualField(op, "resourceType", "resource_type").conflict) {
+    return "invalid-operation-resource-type";
+  }
+  if (
+    readDualField(op, "expectedReasonCode", "expected_reason_code").conflict
+  ) {
+    return "invalid-operation-reason-code";
+  }
+  if (
+    readDualField(op, "expectedResourceId", "expected_resource_id").conflict
+  ) {
+    return "invalid-operation-expected-resource-id";
+  }
+  if (readDualField(op, "expectedRowCount", "expected_row_count").conflict) {
+    return "invalid-operation-expected-counts";
+  }
+  if (
+    readDualField(op, "expectedTotalCount", "expected_total_count").conflict
+  ) {
+    return "invalid-operation-expected-counts";
+  }
+  if (readDualField(op, "idempotentReplay", "idempotent_replay").conflict) {
+    return "invalid-operation-idempotent-replay";
+  }
+  if (readDualField(op, "expectedFilter", "expected_filter").conflict) {
+    return "invalid-operation-expected-filter";
   }
 
   return null;
@@ -6470,7 +6550,16 @@ export function evaluateAgencyAccessAuditEvidence({
         auditStatus = "pending";
         auditReason = "no-observed-operations-to-correlate";
       }
-    } else if (normalizedRecords.length === 0) {
+    } else if (normalizedRecords.length === 0 && !isAuditReadbackIncomplete) {
+      // A confirmed-complete page (not truncated, and total not greater
+      // than the records returned) that still has zero records while real
+      // operations need correlating is a genuine absence of audit
+      // evidence: fail. A page known to be incomplete (total greater than
+      // the records this page returned, or explicitly truncated/
+      // incomplete) proves nothing either way about those operations, so
+      // it falls through to the per-operation loop below, where an empty
+      // byRequestId map on an incomplete readback already resolves each
+      // operation to "pending" via the isAuditReadbackIncomplete branch.
       return buildFail("audit-evidence-empty-records");
     } else {
       let anyFailed = false;
