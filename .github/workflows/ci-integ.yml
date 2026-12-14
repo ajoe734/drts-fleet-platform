@@ -1984,13 +1984,12 @@ jobs:
               sys.exit(f"APT directory not found: {apt_root}")
 
           target_uri_re = re.compile(
-              r"^https?://packages\.microsoft\.com/ubuntu/24\.04/prod(?:/.*)?$",
-              re.IGNORECASE,
+              r"(?i:https?://packages\.microsoft\.com)/ubuntu/24\.04/prod/?"
           )
 
 
           def is_target_uri(token: str) -> bool:
-              return bool(target_uri_re.match(token))
+              return bool(target_uri_re.fullmatch(token))
 
 
           def disable_list_file(path: Path, *, allow_rename: bool) -> None:

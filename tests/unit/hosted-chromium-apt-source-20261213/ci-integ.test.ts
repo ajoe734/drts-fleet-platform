@@ -283,9 +283,12 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025-DEV: ui-route-e2e hos
 
   it("does not swallow errors on Microsoft APT isolation or Playwright Chromium install, and never relaxes APT verification", () => {
     const runScript = routeStep!.run!;
-    expect(extractMicrosoftAptIsolationScript(runScript)).toContain(
-      "packages\\.microsoft\\.com/ubuntu/24\\.04/prod",
+    const isolationScript = extractMicrosoftAptIsolationScript(runScript);
+    expect(isolationScript).toContain(
+      "(?i:https?://packages\\.microsoft\\.com)/ubuntu/24\\.04/prod/?",
     );
+    expect(isolationScript).not.toContain("(?:/.*)?");
+    expect(isolationScript).not.toContain("re.IGNORECASE");
 
     const lines = runScript.split("\n");
     const isolateLine = lines.find((line) =>
@@ -593,6 +596,70 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025-DEV: positive APT sou
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("accepts case-insensitive scheme and host with optional trailing slash for exact /ubuntu/24.04/prod", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "ms-apt-scheme-host-case-"));
+    try {
+      const sourcesDir = path.join(dir, "sources.list.d");
+      mkdirSync(sourcesDir, { recursive: true });
+
+      writeFileSync(path.join(dir, "sources.list"), UBUNTU_SOURCES_LIST);
+      writeFileSync(path.join(sourcesDir, "ubuntu.sources"), UBUNTU_SOURCES);
+      writeFileSync(
+        path.join(sourcesDir, "upper-host.list"),
+        "deb HTTPS://PACKAGES.MICROSOFT.COM/ubuntu/24.04/prod noble main\n",
+      );
+      writeFileSync(
+        path.join(sourcesDir, "mixed-case-trailing.list"),
+        "deb HtTp://Packages.Microsoft.Com/ubuntu/24.04/prod/ noble main\n",
+      );
+      writeFileSync(
+        path.join(sourcesDir, "upper-host.sources"),
+        [
+          "Types: deb",
+          "URIs: HTTPS://PACKAGES.MICROSOFT.COM/ubuntu/24.04/prod",
+          "Suites: noble",
+          "Components: main",
+          "",
+        ].join("\n"),
+      );
+      writeFileSync(
+        path.join(sourcesDir, "mixed-case-trailing.sources"),
+        [
+          "Types: deb",
+          "URIs: HtTp://Packages.Microsoft.Com/ubuntu/24.04/prod/",
+          "Suites: noble",
+          "Components: main",
+          "",
+        ].join("\n"),
+      );
+
+      const res = runIsolationScript(dir);
+      expect(res.stderr).toBe("");
+      expect(res.status).toBe(0);
+
+      for (const file of [
+        "upper-host.list",
+        "mixed-case-trailing.list",
+        "upper-host.sources",
+        "mixed-case-trailing.sources",
+      ]) {
+        expect(existsSync(path.join(sourcesDir, file))).toBe(false);
+        expect(existsSync(path.join(sourcesDir, `${file}.disabled`))).toBe(
+          true,
+        );
+      }
+
+      expect(readFileSync(path.join(dir, "sources.list"), "utf8")).toBe(
+        UBUNTU_SOURCES_LIST,
+      );
+      expect(
+        readFileSync(path.join(sourcesDir, "ubuntu.sources"), "utf8"),
+      ).toBe(UBUNTU_SOURCES);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025-DEV: negative and error-propagation guardrails", () => {
@@ -680,6 +747,306 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025-DEV: negative and err
       expect(
         readFileSync(path.join(sourcesDir, "disabled-ms.sources"), "utf8"),
       ).toBe(disabledMsSources);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps non-target Microsoft subpaths, path-case variants, double slashes, and query strings enabled untouched", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "ms-apt-subpath-negative-"));
+    try {
+      const sourcesDir = path.join(dir, "sources.list.d");
+      mkdirSync(sourcesDir, { recursive: true });
+
+      const fixtures: Record<string, string> = {
+        "prod-preview.list":
+          "deb https://packages.microsoft.com/ubuntu/24.04/prod/preview noble main\n",
+        "prod-preview.sources": [
+          "Types: deb",
+          "URIs: https://packages.microsoft.com/ubuntu/24.04/prod/preview",
+          "Suites: noble",
+          "Components: main",
+          "Signed-By: /usr/share/keyrings/microsoft.gpg",
+          "",
+        ].join("\n"),
+        "prod-double-slash.list":
+          "deb https://packages.microsoft.com/ubuntu/24.04/prod// noble main\n",
+        "prod-double-slash.sources": [
+          "Types: deb",
+          "URIs: https://packages.microsoft.com/ubuntu/24.04/prod//",
+          "Suites: noble",
+          "Components: main",
+          "",
+        ].join("\n"),
+        "prod-upper.list":
+          "deb https://packages.microsoft.com/ubuntu/24.04/PROD noble main\n",
+        "prod-upper.sources": [
+          "Types: deb",
+          "URIs: https://packages.microsoft.com/ubuntu/24.04/PROD",
+          "Suites: noble",
+          "Components: main",
+          "",
+        ].join("\n"),
+        "ubuntu-upper.list":
+          "deb https://packages.microsoft.com/Ubuntu/24.04/prod noble main\n",
+        "ubuntu-upper.sources": [
+          "Types: deb",
+          "URIs: https://packages.microsoft.com/Ubuntu/24.04/prod",
+          "Suites: noble",
+          "Components: main",
+          "",
+        ].join("\n"),
+        "prod-beta.sources": [
+          "Types: deb",
+          "URIs: https://packages.microsoft.com/ubuntu/24.04/prod-beta",
+          "Suites: noble",
+          "Components: main",
+          "",
+        ].join("\n"),
+        "prod-query.list":
+          "deb https://packages.microsoft.com/ubuntu/24.04/prod?channel=preview noble main\n",
+      };
+
+      writeFileSync(path.join(dir, "sources.list"), UBUNTU_SOURCES_LIST);
+      writeFileSync(path.join(sourcesDir, "ubuntu.sources"), UBUNTU_SOURCES);
+      for (const [name, content] of Object.entries(fixtures)) {
+        writeFileSync(path.join(sourcesDir, name), content);
+      }
+
+      const res = runIsolationScript(dir);
+      expect(res.stderr).toBe("");
+      expect(res.status).toBe(0);
+
+      expect(readFileSync(path.join(dir, "sources.list"), "utf8")).toBe(
+        UBUNTU_SOURCES_LIST,
+      );
+      expect(
+        readFileSync(path.join(sourcesDir, "ubuntu.sources"), "utf8"),
+      ).toBe(UBUNTU_SOURCES);
+
+      for (const [name, content] of Object.entries(fixtures)) {
+        expect(existsSync(path.join(sourcesDir, name))).toBe(true);
+        expect(existsSync(path.join(sourcesDir, `${name}.disabled`))).toBe(
+          false,
+        );
+        expect(readFileSync(path.join(sourcesDir, name), "utf8")).toBe(content);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates only exact /ubuntu/24.04/prod in mixed .list and .sources files while preserving non-target subpaths and path-case variants", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "ms-apt-mixed-subpath-"));
+    try {
+      const sourcesDir = path.join(dir, "sources.list.d");
+      mkdirSync(sourcesDir, { recursive: true });
+
+      writeFileSync(
+        path.join(dir, "sources.list"),
+        [
+          "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu noble main",
+          "deb https://packages.microsoft.com/ubuntu/24.04/prod/preview noble main",
+          "deb https://packages.microsoft.com/ubuntu/24.04/PROD noble main",
+          "deb https://packages.microsoft.com/ubuntu/24.04/prod-beta noble main",
+          "deb https://packages.microsoft.com/ubuntu/24.04/prod noble main",
+          "deb HTTPS://PACKAGES.MICROSOFT.COM/ubuntu/24.04/prod/ noble main",
+          "",
+        ].join("\n"),
+      );
+
+      writeFileSync(
+        path.join(sourcesDir, "mixed-ms-subpaths.list"),
+        [
+          "deb http://archive.ubuntu.com/ubuntu noble-updates main",
+          "deb https://packages.microsoft.com/ubuntu/24.04/prod/preview noble main",
+          "deb https://packages.microsoft.com/ubuntu/24.04/PROD noble main",
+          "deb https://packages.microsoft.com/ubuntu/24.04/prod-beta noble main",
+          "deb https://packages.microsoft.com/ubuntu/24.04/prod noble main",
+          "deb HTTPS://PACKAGES.MICROSOFT.COM/ubuntu/24.04/prod/ noble main",
+          "",
+        ].join("\n"),
+      );
+
+      writeFileSync(
+        path.join(sourcesDir, "mixed-ms-stanzas.sources"),
+        [
+          "Types: deb",
+          "URIs: http://archive.ubuntu.com/ubuntu/",
+          "Suites: noble",
+          "Components: main",
+          "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg",
+          "",
+          "Types: deb",
+          "URIs: https://packages.microsoft.com/ubuntu/24.04/prod/preview",
+          "Suites: noble",
+          "Components: main",
+          "Signed-By: /usr/share/keyrings/microsoft.gpg",
+          "",
+          "Types: deb",
+          "URIs: https://packages.microsoft.com/ubuntu/24.04/PROD",
+          "Suites: noble",
+          "Components: main",
+          "Signed-By: /usr/share/keyrings/microsoft.gpg",
+          "",
+          "Types: deb",
+          "URIs: HTTPS://PACKAGES.MICROSOFT.COM/ubuntu/24.04/prod/",
+          "Suites: noble",
+          "Components: main",
+          "Signed-By: /usr/share/keyrings/microsoft.gpg",
+          "",
+        ].join("\n"),
+      );
+
+      writeFileSync(
+        path.join(sourcesDir, "mixed-ms-uris-inline.sources"),
+        [
+          "Types: deb",
+          "URIs: http://archive.ubuntu.com/ubuntu/ https://packages.microsoft.com/ubuntu/24.04/prod/preview https://packages.microsoft.com/ubuntu/24.04/PROD https://packages.microsoft.com/ubuntu/24.04/prod HTTP://Packages.Microsoft.Com/ubuntu/24.04/prod/",
+          "Suites: noble",
+          "Components: main",
+          "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg",
+          "",
+        ].join("\n"),
+      );
+
+      writeFileSync(
+        path.join(sourcesDir, "mixed-ms-uris-folded.sources"),
+        [
+          "Types: deb",
+          "URIs:",
+          " http://archive.ubuntu.com/ubuntu/",
+          " https://packages.microsoft.com/ubuntu/24.04/prod/preview",
+          " https://packages.microsoft.com/ubuntu/24.04/PROD",
+          " https://packages.microsoft.com/ubuntu/24.04/prod",
+          " HTTP://Packages.Microsoft.Com/ubuntu/24.04/prod/",
+          "Suites: noble",
+          "Components: main",
+          "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg",
+          "",
+        ].join("\n"),
+      );
+
+      const firstRun = runIsolationScript(dir);
+      expect(firstRun.stderr).toBe("");
+      expect(firstRun.status).toBe(0);
+
+      expect(existsSync(path.join(dir, "sources.list"))).toBe(true);
+      expect(existsSync(path.join(dir, "sources.list.disabled"))).toBe(false);
+      expect(existsSync(path.join(sourcesDir, "mixed-ms-subpaths.list"))).toBe(
+        true,
+      );
+      expect(
+        existsSync(path.join(sourcesDir, "mixed-ms-subpaths.list.disabled")),
+      ).toBe(false);
+      expect(
+        existsSync(path.join(sourcesDir, "mixed-ms-stanzas.sources")),
+      ).toBe(true);
+      expect(
+        existsSync(path.join(sourcesDir, "mixed-ms-stanzas.sources.disabled")),
+      ).toBe(false);
+
+      expect(readFileSync(path.join(dir, "sources.list"), "utf8")).toBe(
+        [
+          "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu noble main",
+          "deb https://packages.microsoft.com/ubuntu/24.04/prod/preview noble main",
+          "deb https://packages.microsoft.com/ubuntu/24.04/PROD noble main",
+          "deb https://packages.microsoft.com/ubuntu/24.04/prod-beta noble main",
+          "# deb https://packages.microsoft.com/ubuntu/24.04/prod noble main",
+          "# deb HTTPS://PACKAGES.MICROSOFT.COM/ubuntu/24.04/prod/ noble main",
+          "",
+        ].join("\n"),
+      );
+
+      expect(
+        readFileSync(path.join(sourcesDir, "mixed-ms-subpaths.list"), "utf8"),
+      ).toBe(
+        [
+          "deb http://archive.ubuntu.com/ubuntu noble-updates main",
+          "deb https://packages.microsoft.com/ubuntu/24.04/prod/preview noble main",
+          "deb https://packages.microsoft.com/ubuntu/24.04/PROD noble main",
+          "deb https://packages.microsoft.com/ubuntu/24.04/prod-beta noble main",
+          "# deb https://packages.microsoft.com/ubuntu/24.04/prod noble main",
+          "# deb HTTPS://PACKAGES.MICROSOFT.COM/ubuntu/24.04/prod/ noble main",
+          "",
+        ].join("\n"),
+      );
+
+      expect(
+        readFileSync(path.join(sourcesDir, "mixed-ms-stanzas.sources"), "utf8"),
+      ).toBe(
+        [
+          "Types: deb",
+          "URIs: http://archive.ubuntu.com/ubuntu/",
+          "Suites: noble",
+          "Components: main",
+          "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg",
+          "",
+          "Types: deb",
+          "URIs: https://packages.microsoft.com/ubuntu/24.04/prod/preview",
+          "Suites: noble",
+          "Components: main",
+          "Signed-By: /usr/share/keyrings/microsoft.gpg",
+          "",
+          "Types: deb",
+          "URIs: https://packages.microsoft.com/ubuntu/24.04/PROD",
+          "Suites: noble",
+          "Components: main",
+          "Signed-By: /usr/share/keyrings/microsoft.gpg",
+          "",
+          "# Types: deb",
+          "# URIs: HTTPS://PACKAGES.MICROSOFT.COM/ubuntu/24.04/prod/",
+          "# Suites: noble",
+          "# Components: main",
+          "# Signed-By: /usr/share/keyrings/microsoft.gpg",
+          "",
+        ].join("\n"),
+      );
+
+      const expectedMixedUrisOutput = [
+        "Types: deb",
+        "URIs: http://archive.ubuntu.com/ubuntu/ https://packages.microsoft.com/ubuntu/24.04/prod/preview https://packages.microsoft.com/ubuntu/24.04/PROD",
+        "Suites: noble",
+        "Components: main",
+        "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg",
+        "",
+      ].join("\n");
+
+      expect(
+        readFileSync(
+          path.join(sourcesDir, "mixed-ms-uris-inline.sources"),
+          "utf8",
+        ),
+      ).toBe(expectedMixedUrisOutput);
+      expect(
+        readFileSync(
+          path.join(sourcesDir, "mixed-ms-uris-folded.sources"),
+          "utf8",
+        ),
+      ).toBe(expectedMixedUrisOutput);
+
+      const snapshotStanzas = readFileSync(
+        path.join(sourcesDir, "mixed-ms-stanzas.sources"),
+        "utf8",
+      );
+      const secondRun = runIsolationScript(dir);
+      expect(secondRun.stderr).toBe("");
+      expect(secondRun.status).toBe(0);
+      expect(
+        readFileSync(path.join(sourcesDir, "mixed-ms-stanzas.sources"), "utf8"),
+      ).toBe(snapshotStanzas);
+      expect(
+        readFileSync(
+          path.join(sourcesDir, "mixed-ms-uris-inline.sources"),
+          "utf8",
+        ),
+      ).toBe(expectedMixedUrisOutput);
+      expect(
+        readFileSync(
+          path.join(sourcesDir, "mixed-ms-uris-folded.sources"),
+          "utf8",
+        ),
+      ).toBe(expectedMixedUrisOutput);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
