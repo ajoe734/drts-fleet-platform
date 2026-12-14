@@ -9,6 +9,7 @@ import { AuditNotificationService } from "../../src/modules/audit-notification/a
 import { DriverSettingsController } from "../../src/modules/driver-settings/driver-settings.controller";
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
+import { SandboxAdapter } from "../../src/modules/forwarder/sandbox.adapter";
 import { PlatformPresenceService } from "../../src/modules/platform-presence/platform-presence.service";
 import { ShiftAttendanceService } from "../../src/modules/shift-attendance/shift-attendance.service";
 import { CallcenterService } from "../../src/modules/callcenter/callcenter.service";
@@ -44,7 +45,8 @@ async function fixture(distanceKm: number | null = 0.1) {
   ];
   const presence = new PlatformPresenceService();
   const shifts = new ShiftAttendanceService(audit);
-  const forwarder = new ForwarderService(registry, audit);
+  const adapter = new SandboxAdapter();
+  const forwarder = new ForwarderService(registry, audit, [adapter]);
   args[18] = presence;
   args[24] = createEnterpriseGeoServiceStub();
   args[25] = createEnterpriseFareRepositoryStub();
@@ -78,6 +80,7 @@ async function fixture(distanceKm: number | null = 0.1) {
     presence,
     shifts,
     profiles,
+    adapter,
     forwarder,
   };
 }
@@ -973,6 +976,149 @@ describe("cancellation while matching", () => {
       ).toEqual([]);
       expect(
         audit
+          .listAuditLogs()
+          .filter((log) => log.actionName === "auto_accept_task"),
+      ).toEqual([]);
+    },
+  );
+});
+
+async function competingRelay() {
+  const f = await pendingOffer();
+  const { forwarder, adapter } = f;
+  const { mirrorOrderId } = await forwarder.ingestExternalOrder({
+    platformCode: adapter.platformCode,
+    externalOrderId: "other-platform-trip",
+    payload: { serviceBucket: "standard_taxi" },
+  });
+  await forwarder.broadcastOrder(mirrorOrderId, {
+    candidateDriverIds: [driverId],
+  });
+  const accept = () => forwarder.acceptForwardedOrder(mirrorOrderId, driverId);
+  const confirm = async () => {
+    await forwarder.syncNativeStatus(mirrorOrderId, {
+      nativeStatus: "confirmed_by_platform",
+    });
+    expect(forwarder.listOrders()).toMatchObject([
+      {
+        acceptedDriverId: driverId,
+        status: "confirmed_by_platform",
+      },
+    ]);
+  };
+  return { ...f, accept, confirm };
+}
+
+function duringFinalPresence(
+  presence: PlatformPresenceService,
+  change: () => Promise<void>,
+) {
+  const read = presence.findDispatchBlockingPresence.bind(presence);
+  let count = 0;
+  vi.spyOn(presence, "findDispatchBlockingPresence").mockImplementation(
+    async (...args) => {
+      if (++count === 2) await change();
+      return read(...args);
+    },
+  );
+  return () => expect(count).toBeGreaterThanOrEqual(2);
+}
+
+describe("competing relay and owned acceptance", () => {
+  it.each(["confirmed", "awaiting ACK", "final presence"] as const)(
+    "keeps owned pending when a relay is %s",
+    async (stage) => {
+      const { adapter, mobility, presence, finish, taskId, accept, confirm } =
+        await competingRelay();
+      if (stage === "awaiting ACK") {
+        let sent!: () => void;
+        let release!: () => void;
+        const started = new Promise<void>((resolve) => {
+          sent = resolve;
+        });
+        const ack = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const original = adapter.accept.bind(adapter);
+        vi.spyOn(adapter, "accept").mockImplementation(async (input) => {
+          sent();
+          await ack;
+          return original(input);
+        });
+        const relay = accept();
+        await Promise.race([started, relay]);
+        await finish();
+        release();
+        await relay;
+        await confirm();
+      } else if (stage === "final presence") {
+        const checked = duringFinalPresence(presence, async () => {
+          await accept();
+          await confirm();
+        });
+        await finish();
+        checked();
+      } else {
+        await accept();
+        await confirm();
+        await finish();
+      }
+      expect(mobility.getDriverTask(taskId).status).toBe("pending_acceptance");
+    },
+  );
+
+  it("stops relay before contacting the provider after owned acceptance wins", async () => {
+    const { adapter, mobility, finish, taskId, accept } =
+      await competingRelay();
+    const send = vi.spyOn(adapter, "accept");
+    await finish();
+    expect(mobility.getDriverTask(taskId).status).toBe("accepted");
+    await expect(accept()).rejects.toMatchObject({ status: 409 });
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
+describe("qualification during final presence read", () => {
+  it.each([
+    "offline",
+    "clock out",
+    "binding revoked",
+    "moved",
+    "opt out",
+  ] as const)(
+    "does not occupy after the driver has changed to %s",
+    async (change) => {
+      const f = await pendingOffer();
+      const checked = duringFinalPresence(f.presence, async () => {
+        if (change === "offline")
+          f.registry.updateDriverWorkState(driverId, { workState: "offline" });
+        if (change === "clock out") await f.shifts.clockOut({ driverId });
+        if (change === "binding revoked")
+          f.profiles.recordDeviceBindingRevocation(driverId, "binding-1", now);
+        if (change === "moved") {
+          vi.setSystemTime(Date.now() + 1000);
+          await f.registry.recordDriverLocation({
+            driverId,
+            lat: pickup.lat + 0.2,
+            lng: pickup.lng,
+            accuracyM: 10,
+          });
+        }
+        if (change === "opt out")
+          await f.settings.updateSettings(driverId, {
+            autoAcceptByPlatform: { owned: false },
+          });
+      });
+      await f.finish();
+      checked();
+      expect(f.mobility.getDriverTask(f.taskId).status).toBe(
+        "pending_acceptance",
+      );
+      expect(
+        f.executor.getInMemReservations().map((row) => row.status),
+      ).toEqual(["held", "held"]);
+      expect(
+        f.audit
           .listAuditLogs()
           .filter((log) => log.actionName === "auto_accept_task"),
       ).toEqual([]);

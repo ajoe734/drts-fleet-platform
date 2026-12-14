@@ -3,6 +3,7 @@ import type {
   DriverAcceptTaskCommand,
   DriverLocationSnapshot,
 } from "@drts/contracts";
+import { PLATFORM_CODE_FORWARDER_SANDBOX } from "@drts/contracts";
 import type { DatabaseService } from "../../common/db";
 import {
   dispatchLocation,
@@ -27,6 +28,8 @@ export async function lockOwnedAvailability(
   const { rows } = await tx.query<DispatchLocationRow>(
     `SELECT loc.lat, loc.lng, loc.accuracy_m, loc.recorded_at, loc.updated_at
        FROM ops.phase1_driver_locations loc
+       JOIN reg.phase1_registry_drivers driver
+         ON driver.driver_id = loc.driver_id AND driver.work_state = 'available'
        JOIN telemetry.driver_location_events event
          ON event.driver_id = loc.driver_id AND event.recorded_at = loc.recorded_at
         AND event.received_at = loc.updated_at
@@ -41,13 +44,22 @@ export async function lockOwnedAvailability(
         AND shift.status = 'active' AND shift.clock_out_at IS NULL
         AND shift.clock_in_at <= event.recorded_at
         AND (shift.vehicle_id IS NULL OR shift.vehicle_id = $2)
-      FOR SHARE OF loc, binding, shift`,
+      FOR SHARE OF loc, binding, shift, driver`,
     [driverId, vehicleId],
   );
   const row = rows[0];
   if (rows.length !== 1 || !row) return null;
-  // Serialise against a pending relay on an existing broadcast. Do not
-  // claim, accept or otherwise mutate a provider order from owned dispatch.
+  // Lock all existing rows, including online rows which could become busy
+  // between the presence check and the assignment transition.
+  const presence = await tx.query<{ online_status: string }>(
+    `SELECT online_status FROM ops.phase1_platform_presence
+      WHERE driver_id = $1 AND platform_code <> $2
+      ORDER BY platform_code FOR SHARE`,
+    [driverId, PLATFORM_CODE_FORWARDER_SANDBOX],
+  );
+  if (presence.rows.some((row) => row.online_status === "busy")) return null;
+  // A broadcast alone conveys no driver acceptance. Provider status remains
+  // authoritative for a mirror with an accepted driver.
   const mirrors = await tx.query<{ status: string; driver_id: string | null }>(
     `SELECT status, record->>'acceptedDriverId' AS driver_id
        FROM ops.phase1_forwarded_orders

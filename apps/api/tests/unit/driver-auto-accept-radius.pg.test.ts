@@ -1,5 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { EventEmitter2 } from "@nestjs/event-emitter";
+import { OpsDispatchEventsService } from "../../src/common/ops-dispatch-events.service";
+import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
+import { RegulatoryRegistryService } from "../../src/modules/regulatory-registry/regulatory-registry.service";
+import { PlatformPresenceRepository } from "../../src/modules/platform-presence/platform-presence.repository";
+import { PlatformPresenceService } from "../../src/modules/platform-presence/platform-presence.service";
 import { DatabaseService } from "../../src/common/db";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { DriverDeviceSessionRepository } from "../../src/modules/auth/driver-device-session.repository";
@@ -101,9 +107,18 @@ describe.skipIf(!process.env.DATABASE_URL)(
           createdAt: time,
           updatedAt: time,
         });
-        await new RegulatoryRegistryRepository(
-          database,
-        ).recordDriverLocationEvent({
+        const registry = new RegulatoryRegistryRepository(database);
+        const audit = new AuditNotificationService();
+        const seed = new RegulatoryRegistryService(
+          new OpsDispatchEventsService(new EventEmitter2()),
+          audit,
+          new DriverProfileService(audit),
+        )
+          .listDrivers()
+          .find((row) => row.driverId === "drv-demo-001")!;
+        const driver = { ...seed, driverId, workState: "available" as const };
+        await registry.persistChanges({ drivers: [driver] });
+        await registry.recordDriverLocationEvent({
           eventId: randomUUID(),
           driverId,
           deviceId,
@@ -133,6 +148,24 @@ describe.skipIf(!process.env.DATABASE_URL)(
         expect(
           await lockOwnedAvailability(database, driverId, randomUUID()),
         ).toBeNull();
+        await registry.persistChanges({
+          drivers: [{ ...driver, workState: "offline" }],
+        });
+        expect(
+          await lockOwnedAvailability(database, driverId, vehicleId),
+        ).toBeNull();
+        await registry.persistChanges({ drivers: [driver] });
+        const presence = new PlatformPresenceService(
+          new PlatformPresenceRepository(database),
+        );
+        await presence.setBusy(driverId, "grab");
+        expect(
+          await lockOwnedAvailability(database, driverId, vehicleId),
+        ).toBeNull();
+        await presence.setOffline(driverId, "grab");
+        expect(
+          await lockOwnedAvailability(database, driverId, vehicleId),
+        ).toEqual(currentLocation);
         await bindings.saveBinding({
           ...binding,
           status: "revoked",

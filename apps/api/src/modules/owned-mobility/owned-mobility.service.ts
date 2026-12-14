@@ -127,6 +127,7 @@ import type {
   PassengerRideTracking,
   PassengerRideDropoffRouteEstimate,
   DriverTrackingStatus,
+  ShiftRecord,
   PassengerBookingFareDisclosure,
   PassengerProfile,
   QueueCheckInCommand,
@@ -9530,11 +9531,20 @@ export class OwnedMobilityService
       );
   }
 
-  private async liveOwnedLocation(driverId: string, vehicleId: string) {
-    if (!this.shifts || !this.forwarder) return null;
-    const tracking =
-      await this.regulatoryRegistryService.getDriverTrackingStatus(driverId);
-    const location = tracking.currentLocation;
+  private assertLiveOwnedAvailability(
+    task: DriverTaskRecord,
+    order: OwnedOrderRecord,
+    tracking: DriverTrackingStatus,
+    shifts: ShiftRecord[],
+  ) {
+    const { driverId, vehicleId } = task;
+    const location = this.regulatoryRegistryService
+      .listLatestDriverLocations()
+      .find((row) => row.driverId === driverId);
+    const driver = this.regulatoryRegistryService
+      .listDrivers()
+      .find((row) => row.driverId === driverId);
+    const current = this.driverSettingsService?.getSettings(driverId);
     if (
       !location ||
       !tracking.lastDeviceId ||
@@ -9543,17 +9553,18 @@ export class OwnedMobilityService
       tracking.currentTaskId ||
       (tracking.currentVehicleId && tracking.currentVehicleId !== vehicleId) ||
       tracking.lastHeartbeatRecordedAt !== location.recordedAt ||
-      tracking.lastHeartbeatReceivedAt !== location.updatedAt
-    )
-      return null;
-    // In no-DB mode device registration/revocation updates the driver's
-    // profile, exposed by the registry. DB acceptance locks the IAM row.
-    const shifts = await this.shifts.listShifts(driverId);
-    const driver = this.regulatoryRegistryService
-      .listDrivers()
-      .find((row) => row.driverId === driverId);
-    if (
-      !driver?.dispatchEligible ||
+      tracking.lastHeartbeatReceivedAt !== location.updatedAt ||
+      tracking.currentLocation?.lat !== location.lat ||
+      tracking.currentLocation.lng !== location.lng ||
+      driver?.workState !== "available" ||
+      !driver.dispatchEligible ||
+      current?.autoAcceptAllowed?.owned !== true ||
+      current.autoAcceptByPlatform?.owned !== true ||
+      !withinOwnedDispatchRadius(
+        order.pickup,
+        { driverId, currentLocation: location },
+        current.maxAcceptRadius,
+      ) ||
       !driver.deviceBindings.some(
         (binding) =>
           binding.deviceId === tracking.lastDeviceId &&
@@ -9569,6 +9580,7 @@ export class OwnedMobilityService
           (!shift.vehicleId || shift.vehicleId === vehicleId) &&
           Date.parse(shift.clockedInAt) <= Date.parse(location.recordedAt),
       ) ||
+      !this.forwarder ||
       this.forwarder
         .listOrders()
         .some(
@@ -9579,8 +9591,11 @@ export class OwnedMobilityService
             ),
         )
     )
-      return null;
-    return location;
+      throw new ApiRequestError(
+        409,
+        "AUTO_ACCEPT_INELIGIBLE",
+        "Driver availability changed during acceptance.",
+      );
   }
 
   private async recheckAutomaticAcceptance(
@@ -9629,7 +9644,7 @@ export class OwnedMobilityService
     if (!candidate) throw deny();
     const location = tx
       ? await lockOwnedAvailability(tx, driverId, vehicleId)
-      : await this.liveOwnedLocation(driverId, vehicleId);
+      : candidate.currentLocation;
     if (!location) throw deny();
     if (this.runtimeEligibilityEvaluator && this.vehicleEligibilityService) {
       const eligibility = await this.runtimeEligibilityEvaluator.evaluate({
@@ -9653,16 +9668,20 @@ export class OwnedMobilityService
       await this.platformPresenceService.findDispatchBlockingPresence(driverId)
     )
       throw deny();
-    const current = tx
-      ? settings
-      : this.driverSettingsService.getSettings(driverId);
+    if (!tx) {
+      if (!this.shifts) throw deny();
+      // Presence and the eligibility evaluator may have yielded to a driver
+      // action. Read the heartbeat and shift after those asynchronous checks.
+      const tracking =
+        await this.regulatoryRegistryService.getDriverTrackingStatus(driverId);
+      const shifts = await this.shifts.listShifts(driverId);
+      return { tracking, shifts };
+    }
     if (
-      current.autoAcceptAllowed?.owned !== true ||
-      current.autoAcceptByPlatform?.owned !== true ||
       !withinOwnedDispatchRadius(
         order.pickup,
         { driverId, currentLocation: location },
-        current.maxAcceptRadius,
+        settings.maxAcceptRadius,
       )
     )
       throw deny();
@@ -9899,7 +9918,7 @@ export class OwnedMobilityService
     } else {
       if (auto) {
         const dispatchJob = this.requireDispatchJob(task.dispatchJobId);
-        await this.recheckAutomaticAcceptance(auto, {
+        const availability = await this.recheckAutomaticAcceptance(auto, {
           task,
           assignment,
           order,
@@ -9908,6 +9927,7 @@ export class OwnedMobilityService
         // The no-DB cancellation path can replace objects while eligibility
         // reads are outstanding. Fence the live references without an await.
         if (
+          !availability ||
           this.requireOrder(order.orderId) !== order ||
           this.requireTask(taskId) !== task ||
           this.getActiveDispatchAssignmentForOrder(order.orderId) !== assignment
@@ -9917,6 +9937,12 @@ export class OwnedMobilityService
             "AUTO_ACCEPT_INELIGIBLE",
             "The offer changed during acceptance.",
           );
+        this.assertLiveOwnedAvailability(
+          task,
+          order,
+          availability.tracking,
+          availability.shifts,
+        );
         this.assertCurrentAutomaticOffer(auto, {
           task,
           assignment,
